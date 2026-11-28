@@ -26,8 +26,9 @@ EXPECTED = {
 }
 WINDOW = ("2026-11-27T13:30:00+00:00", "2026-11-27T20:00:00+00:00")
 SYMBOLS = ("GD30", "GGAL", "PAMP", "AL30", "YPFD", "BMA", "CEPU", "ALUA")
-SAMPLE_SIZE = 48
-INTERVAL = 1.20
+STAGES = ((60, 0.98), (90, 0.66), (120, 0.495))
+STAGE_SECONDS = 65
+SAMPLE_SIZE = sum(ceil(STAGE_SECONDS / spacing) for _, spacing in STAGES)
 HEADER_NAMES = ("X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
                 "RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset",
                 "X-RateLimit-Limit-Minute", "X-RateLimit-Remaining-Minute", "Retry-After")
@@ -165,39 +166,57 @@ def sample_account(client, api, error_type):
     client.opener = transport
     measurements = []
     client.wire_observer = lambda endpoint, start, end, status, _: measurements.append((endpoint, end-start, status))
-    outcome = "SAMPLE_COMPLETED"
-    for index in range(SAMPLE_SIZE):
-        if transport.attempts:
-            time.sleep(max(0, transport.attempts[-1] + INTERVAL - time.monotonic()))
-        symbol = SYMBOLS[(index // 3) % len(SYMBOLS)]
-        endpoint = ("asset", "quote", "depth")[index % 3]
-        try:
-            if endpoint == "asset":
-                client.call("get_asset_info", {"symbol": symbol, "market": "BCBA"})
-            else:
-                payload = client.read_market_data(endpoint, symbol, "BCBA", "T1")
-                if not isinstance(payload, dict) or (payload.get("symbol"), payload.get("market"),
-                        payload.get("settlement_term")) != (symbol, "BCBA", "T1"):
-                    outcome = "RESPONSE_IDENTITY_UNVERIFIED"
-                    break
-        except error_type as error:
-            outcome = {"429": "PROVIDER_RATE_LIMIT", "401": "AUTH_HOLD", "403": "FORBIDDEN"}.get(
-                str(error.status_code), "PROVIDER_RESPONSE_UNVERIFIED")
+    outcome, results = "SAMPLE_COMPLETED", []
+    for target_rate, spacing in STAGES:
+        added = len(transport.attempts)
+        start = time.monotonic()
+        deadline = start + STAGE_SECONDS
+        while True:
+            if transport.attempts:
+                time.sleep(max(0, transport.attempts[-1] + spacing - time.monotonic()))
+            if time.monotonic() >= deadline or len(transport.attempts) >= SAMPLE_SIZE:
+                break
+            index = len(transport.attempts)
+            symbol = SYMBOLS[(index // 3) % len(SYMBOLS)]
+            endpoint = ("asset", "quote", "depth")[index % 3]
+            try:
+                if endpoint == "asset":
+                    client.call("get_asset_info", {"symbol": symbol, "market": "BCBA"})
+                else:
+                    payload = client.read_market_data(endpoint, symbol, "BCBA", "T1")
+                    if not isinstance(payload, dict) or (payload.get("symbol"), payload.get("market"),
+                            payload.get("settlement_term")) != (symbol, "BCBA", "T1"):
+                        outcome = "RESPONSE_IDENTITY_UNVERIFIED"
+                        break
+            except error_type as error:
+                outcome = {"429": "PROVIDER_RATE_LIMIT", "401": "AUTH_HOLD", "403": "FORBIDDEN"}.get(
+                    str(error.status_code), "PROVIDER_RESPONSE_UNVERIFIED")
+                break
+            remaining = [v for k,v in transport.headers.items() if "Remaining" in k]
+            if remaining and min(remaining) == 0:
+                outcome = "PROVIDER_REMAINING_ZERO"
+                break
+        times = transport.attempts[added:]
+        observed = measurements[added:]
+        confirmed = [t for t, (_, _, status) in zip(times, observed) if status == "200"]
+        peak = max((i + 1 - bisect_left(confirmed, t - 60)
+                    for i,t in enumerate(confirmed)), default=0)
+        if outcome == "SAMPLE_COMPLETED" and peak < target_rate:
+            outcome = "TARGET_PACING_NOT_SUSTAINED"
+        results.append({"target_per_minute": target_rate, "state": outcome,
+                        "peak_http_200_in_60s": peak, "attempts": len(times),
+                        "elapsed_seconds": round(time.monotonic() - start, 3),
+                        "offer_elapsed_seconds": round(times[-1]-times[0], 3) if times else 0,
+                        "http_status": dict(Counter(r[2] for r in observed)),
+                        "latency_ms": {kind: summary([1000*elapsed for endpoint,elapsed,status in observed
+                                                     if endpoint == kind and status == "200"])
+                                       for kind in ("asset","quote","depth")}})
+        if outcome != "SAMPLE_COMPLETED":
             break
-        remaining = [v for k,v in transport.headers.items() if "Remaining" in k]
-        if remaining and min(remaining) == 0:
-            outcome = "PROVIDER_REMAINING_ZERO"
-            break
-    times = transport.attempts
-    confirmed = [t for t, (_, _, status) in zip(times, measurements) if status == "200"]
-    return {"state": outcome, "attempts": len(times), "http_status": dict(Counter(r[2] for r in measurements)),
-            "peak_http_200_in_60s": max((i + 1 - bisect_left(confirmed, t - 60)
-                                        for i,t in enumerate(confirmed)), default=0),
-            "offer_elapsed_seconds": round(times[-1]-times[0], 3) if times else 0,
-            "latest_numeric_quota_headers": transport.headers,
-            "latency_ms": {kind: summary([1000*elapsed for endpoint,elapsed,status in measurements
-                                          if endpoint == kind and status == "200"])
-                           for kind in ("asset","quote","depth")}}
+    return {"state": outcome, "attempts": len(transport.attempts),
+            "peak_http_200_in_60s": max(r["peak_http_200_in_60s"] for r in results),
+            "http_status": dict(Counter(r[2] for r in measurements)),
+            "latest_numeric_quota_headers": transport.headers, "stages": results}
 
 
 def observe():
@@ -261,7 +280,7 @@ def main():
                    "try:\n print(json.dumps(n['observe'](), sort_keys=True))\n"
                    "except Exception as error:\n print(json.dumps({'state':'NO_VERIFICADO','error_type':type(error).__name__,'reason':str(error) if len(str(error)) < 100 and str(error).replace('_','').isupper() and str(error).replace('_','').isalnum() else 'HOST_READ_FAILED'}))\n")
         with connection(os.environ) as (ssh, _, _):
-            process = ssh_run(ssh, ["/usr/bin/python3", "-I", "-B", "-"], data=payload.encode(), timeout=125)
+            process = ssh_run(ssh, ["/usr/bin/python3", "-I", "-B", "-"], data=payload.encode(), timeout=221)
         require(process.returncode == 0, "HOST_TRANSPORT_UNVERIFIED")
         observed = decode_receipt(process.stdout)
         if observed.get("state") == "NO_VERIFICADO":
