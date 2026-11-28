@@ -26,7 +26,7 @@ EXPECTED = {
 }
 WINDOW = ("2026-11-27T13:30:00+00:00", "2026-11-27T20:00:00+00:00")
 SYMBOLS = ("GD30", "GGAL", "PAMP", "AL30", "YPFD", "BMA", "CEPU", "ALUA")
-STAGES = ((60, 0.98), (90, 0.66), (120, 0.495))
+STAGES = ((120, 0.495),)
 STAGE_SECONDS = 65
 SAMPLE_SIZE = sum(ceil(STAGE_SECONDS / spacing) for _, spacing in STAGES)
 HEADER_NAMES = ("X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
@@ -134,6 +134,7 @@ class MeteredMarketGET:
         self.opener = opener
         self.attempts = []
         self.headers = {}
+        self.authentication_hint = None
         self.allowed = set()
         for symbol in SYMBOLS:
             self.allowed.add(api + f"/broker/assets/{symbol}?market=BCBA")
@@ -150,6 +151,11 @@ class MeteredMarketGET:
             response = self.opener.open(request, timeout=min(timeout, 4))
         except HTTPError as error:
             self.measure_headers(error.headers)
+            if error.code == 401:
+                challenge = error.headers.get("WWW-Authenticate", "")
+                hint = re.search(r'\berror="?([a-z_]+)', challenge)
+                if hint and hint[1] in {"invalid_token", "expired_token", "invalid_request"}:
+                    self.authentication_hint = hint[1]
             raise
         self.measure_headers(response.headers)
         return response
@@ -216,7 +222,8 @@ def sample_account(client, api, error_type):
     return {"state": outcome, "attempts": len(transport.attempts),
             "peak_http_200_in_60s": max(r["peak_http_200_in_60s"] for r in results),
             "http_status": dict(Counter(r[2] for r in measurements)),
-            "latest_numeric_quota_headers": transport.headers, "stages": results}
+            "latest_numeric_quota_headers": transport.headers,
+            "authentication_hint": transport.authentication_hint, "stages": results}
 
 
 def observe():
@@ -252,8 +259,24 @@ def observe():
             if health._credentials() != mounted._credentials():
                 sample = {"state": "SKIPPED_ACCOUNT_BINDING", "attempts": 0}
             else:
-                health.authenticate()
-                sample = sample_account(health, API, IOLRestError)
+                cache_deadline = time.monotonic() + 35
+                cached = health._cached()
+                while (not health._current(cached, time.time()) or cached["renew_at"] - time.time() < 75):
+                    if time.monotonic() >= cache_deadline:
+                        break
+                    time.sleep(5)
+                    cached = health._cached()
+                if health._current(cached, time.time()) and cached["renew_at"] - time.time() >= 75:
+                    health.active = cached
+                    initial_validity = round(cached["renew_at"] - time.time(), 3)
+                    sample = sample_account(health, API, IOLRestError)
+                    last_cache = health._cached()
+                    sample["starting_local_bearer_validity_seconds"] = initial_validity
+                    sample["ending_local_bearer_validity_seconds"] = round(cached["renew_at"] - time.time(), 3)
+                    sample["cached_bearer_changed_during_sample"] = (
+                        last_cache.get("access_token") != cached["access_token"] if last_cache else None)
+                else:
+                    sample = {"state": "SKIPPED_CACHE_WINDOW_TOO_SHORT", "attempts": 0}
                 sample["account_config_matches_observer"] = True
         except (IOLRestError, OSError):
             sample = {"state": "SKIPPED_CACHED_SESSION_UNAVAILABLE", "attempts": 0}
@@ -280,7 +303,7 @@ def main():
                    "try:\n print(json.dumps(n['observe'](), sort_keys=True))\n"
                    "except Exception as error:\n print(json.dumps({'state':'NO_VERIFICADO','error_type':type(error).__name__,'reason':str(error) if len(str(error)) < 100 and str(error).replace('_','').isupper() and str(error).replace('_','').isalnum() else 'HOST_READ_FAILED'}))\n")
         with connection(os.environ) as (ssh, _, _):
-            process = ssh_run(ssh, ["/usr/bin/python3", "-I", "-B", "-"], data=payload.encode(), timeout=221)
+            process = ssh_run(ssh, ["/usr/bin/python3", "-I", "-B", "-"], data=payload.encode(), timeout=135)
         require(process.returncode == 0, "HOST_TRANSPORT_UNVERIFIED")
         observed = decode_receipt(process.stdout)
         if observed.get("state") == "NO_VERIFICADO":
