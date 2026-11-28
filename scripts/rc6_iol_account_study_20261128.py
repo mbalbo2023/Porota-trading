@@ -259,14 +259,22 @@ def observe():
             if health._credentials() != mounted._credentials():
                 sample = {"state": "SKIPPED_ACCOUNT_BINDING", "attempts": 0}
             else:
-                cache_deadline = time.monotonic() + 35
+                rejected_cache_renew_at = stamp("2026-11-28T22:49:53+00:00")
+                wait_started = time.monotonic()
+                cache_deadline = wait_started + 435
                 cached = health._cached()
-                while (not health._current(cached, time.time()) or cached["renew_at"] - time.time() < 75):
+                while (not health._current(cached, time.time()) or cached["renew_at"] - time.time() < 75
+                       or cached["renew_at"] <= rejected_cache_renew_at):
                     if time.monotonic() >= cache_deadline:
                         break
-                    time.sleep(5)
+                    time.sleep(min(10, max(0, cache_deadline - time.monotonic())))
                     cached = health._cached()
-                if health._current(cached, time.time()) and cached["renew_at"] - time.time() >= 75:
+                if (health._current(cached, time.time()) and cached["renew_at"] - time.time() >= 75
+                        and cached["renew_at"] > rejected_cache_renew_at):
+                    latest, _ = read_release_state(identity)
+                    require(all(latest.get(key) == value for key,value in EXPECTED.items())
+                            and database_snapshot(db) == before
+                            and not byma_paper_spot_open(datetime.now(timezone.utc)), "RUNTIME_IDENTITY_CHANGED")
                     health.active = cached
                     initial_validity = round(cached["renew_at"] - time.time(), 3)
                     sample = sample_account(health, API, IOLRestError)
@@ -276,8 +284,9 @@ def observe():
                     sample["cached_bearer_changed_during_sample"] = (
                         last_cache.get("access_token") != cached["access_token"] if last_cache else None)
                 else:
-                    sample = {"state": "SKIPPED_CACHE_WINDOW_TOO_SHORT", "attempts": 0}
+                    sample = {"state": "SKIPPED_NO_ROTATED_BEARER", "attempts": 0}
                 sample["account_config_matches_observer"] = True
+                sample["elapsed_since_wait_started_seconds"] = round(time.monotonic() - wait_started, 3)
         except (IOLRestError, OSError):
             sample = {"state": "SKIPPED_CACHED_SESSION_UNAVAILABLE", "attempts": 0}
     after, _ = read_release_state(identity)
@@ -303,7 +312,7 @@ def main():
                    "try:\n print(json.dumps(n['observe'](), sort_keys=True))\n"
                    "except Exception as error:\n print(json.dumps({'state':'NO_VERIFICADO','error_type':type(error).__name__,'reason':str(error) if len(str(error)) < 100 and str(error).replace('_','').isupper() and str(error).replace('_','').isalnum() else 'HOST_READ_FAILED'}))\n")
         with connection(os.environ) as (ssh, _, _):
-            process = ssh_run(ssh, ["/usr/bin/python3", "-I", "-B", "-"], data=payload.encode(), timeout=135)
+            process = ssh_run(ssh, ["/usr/bin/python3", "-I", "-B", "-"], data=payload.encode(), timeout=530)
         require(process.returncode == 0, "HOST_TRANSPORT_UNVERIFIED")
         observed = decode_receipt(process.stdout)
         if observed.get("state") == "NO_VERIFICADO":

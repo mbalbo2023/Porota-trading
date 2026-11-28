@@ -20,7 +20,7 @@ jobs:
       github.head_ref == 'audit/rc6-iol-account-capacity-20261128' &&
       github.actor == 'mbalbo2023' && github.run_attempt == '1'
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
