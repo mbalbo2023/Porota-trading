@@ -44,12 +44,16 @@ jobs:
           trigger = json.loads(Path('scripts/rc6_wheel_evidence_20261130.json').read_text())
           assert set(trigger) == {'session_date_ar', 'capture', 'run_id', 'attempt'}
           assert trigger['session_date_ar'] == DAY and type(trigger['capture']) is bool
-          assert type(trigger['run_id']) is int and trigger['run_id'] > 0
-          assert type(trigger['attempt']) is int and 1 <= trigger['attempt'] <= 50
+          if trigger['capture']:
+              assert type(trigger['run_id']) is int and trigger['run_id'] > 0
+              assert type(trigger['attempt']) is int and 1 <= trigger['attempt'] <= 50
+          else:
+              assert trigger['run_id'] is None and trigger['attempt'] is None
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               print('capture=' + str(trigger['capture']).lower(), file=out)
-              print('run_id=' + str(trigger['run_id']), file=out)
-              print(f"artifact=porota-runtime-{trigger['run_id']}-{trigger['attempt']}", file=out)
+              if trigger['capture']:
+                  print('run_id=' + str(trigger['run_id']), file=out)
+                  print(f"artifact=porota-runtime-{trigger['run_id']}-{trigger['attempt']}", file=out)
           print('WHEEL_ROLLUP_FIXTURES=PASS')
           PY
       - name: Read the exact Promote V2 receipt
