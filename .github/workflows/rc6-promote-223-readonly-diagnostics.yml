@@ -54,47 +54,44 @@ jobs:
           retention-days: 30
           if-no-files-found: error
   replay:
+    needs: dashboard
     if: >-
+      always() &&
       github.repository == 'mbalbo2023/Porota-trading' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'audit/rc6-promote-223-diagnostics-20261129' &&
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
       github.run_attempt == '1'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      TESTED_IMAGE: sha256:e7367cdc4212ac6a3b7388aaeaef6cb563cb8be0899193ef4630566770c42d97
+    timeout-minutes: 9
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - name: Download immutable Predeploy image
+      - name: Download exact installed runtime receipt
         uses: actions/download-artifact@v4
         with:
-          run-id: 46288912568
-          name: porota-predeploy-v2-02786cb8c46534cea2ffd0337fd6382290a03f01
-          path: ${{ runner.temp }}/rc6-223-release
+          run-id: 46297403691
+          name: porota-runtime-46297403691-1
+          path: ${{ runner.temp }}/rc6-223-physical
           github-token: ${{ github.token }}
-      - name: Verify and load the exact image in the Actions runner
+      - name: Replay on the Droplet in an isolated container
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
         run: |
-          cd "$RUNNER_TEMP/rc6-223-release"
-          echo 'e72b3315c03fee2490a92d6432d0d661d476a5c620fa6f6ba76e380426d29a30  porota-predeploy-image.tar.gz' | sha256sum --check
-          docker load --input porota-predeploy-image.tar.gz
-          test "$(docker image inspect --format '{{.Id}}' "$TESTED_IMAGE")" = "$TESTED_IMAGE"
-      - name: Replay original fixture suite and retain failing case identifiers
-        run: |
-          timeout 385 docker run --rm -i --network none --cap-drop ALL --security-opt no-new-privileges:true \
-            --user 1000:1000 --cpus 0.75 --memory 512m --pids-limit 96 --env POROTA_IOL_OFFHOST_IPC=1 \
-            --no-healthcheck --entrypoint python "$TESTED_IMAGE" -B - replay \
-            < scripts/rc6_promote_223_diagnostics.py > "$RUNNER_TEMP/replay-223.json"
+          python3 -B -m scripts.rc6_promote_223_diagnostics droplet-replay \
+            "$RUNNER_TEMP/rc6-223-physical/runtime.json" "$RUNNER_TEMP/replay-223-droplet.json"
           jq '{status, count, failed_or_skipped, failed_cases, domain: .domains.apis_current_book}' \
-            "$RUNNER_TEMP/replay-223.json"
-      - name: Upload replay evidence
+            "$RUNNER_TEMP/replay-223-droplet.json"
+      - name: Upload isolated Droplet replay evidence
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rc6-replay-223-diagnostic
-          path: ${{ runner.temp }}/replay-223.json
+          name: rc6-replay-223-droplet-diagnostic
+          path: ${{ runner.temp }}/replay-223-droplet.json
           retention-days: 30
           if-no-files-found: error
