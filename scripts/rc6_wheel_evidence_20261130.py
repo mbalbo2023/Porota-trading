@@ -22,6 +22,20 @@ ALIASES = {"CEDEAR": "CEDEARS", "ETF": "ETFS", "ON": "OBLIGACIONES", "CAUCION": 
 STAGES = {"t10": clock(10, 21, 10), "opening": clock(10, 30, 15), "cut": clock(10, 45, 5)}
 SOURCE = Path("/opt/porota-trading")
 SCHEMA = "porota.rc6.wheel-window.v1"
+OWNER_STATUS = """import json
+from rc6_iol_market_gateway import IOLGatewayClient, iol_gateway_socket_path
+
+client = IOLGatewayClient(socket_path=iol_gateway_socket_path('/app/data/paper_v17/observer_v17.db'),
+                          timeout_seconds=1)
+row = client.owner_status()
+assert row.get('provider') == 'IOL_REST' and row.get('wire_budget_attached') is True
+print(json.dumps({
+    'websocket': {key: value for key, value in row.get('trade_coverage', {}).items()
+                  if type(value) is int or key in ('pool_state', 'degradation_reason')},
+    'authenticated': row.get('authenticated') is True,
+    'wire_total': row.get('wire_attempts'), 'wire_429_total': row.get('rate_limited_attempts'),
+}))
+"""
 
 
 def stamp(value):
@@ -330,6 +344,17 @@ def remote(expected, stage):
             require(installed is not None and installed <= now, "INSTALLED_RELEASE_START_UNAVAILABLE")
             window_from = max(opening, installed)
             result["gateway"] = gateway_snapshot(db, window_from)
+            if not result["gateway"].get("websocket"):
+                # Older releases retain ACKs in the owner only. One bounded
+                # local control RPC, no market endpoint or new subscription request.
+                try:
+                    read = manager.docker.call("container", "exec", current["roles"]["observer"],
+                                               "timeout", "3s", "python", "-B", "-c", OWNER_STATUS, timeout=5)
+                    observed = json.loads(read)
+                    result["gateway"]["owner_status_sample"] = observed if isinstance(observed, dict) else {
+                        "reason": "IOL_OWNER_STATUS_RESPONSE_INVALID"}
+                except (OSError, RuntimeError, TypeError, ValueError):
+                    result["gateway"]["owner_status_sample"] = {"reason": "IOL_OWNER_STATUS_UNAVAILABLE"}
             result["host"] = _host_capacity(manager)
             result["worker_receipts"] = worker_receipts(db)
         if stage == "cut":
