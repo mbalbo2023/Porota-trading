@@ -328,8 +328,9 @@ def test_exit_reader_detail_explains_unverified_cadence_and_budget():
            "detail": "0 errores; baseline_cadence=NO_VERIFICADO; budget_round=NO_VERIFICADO"}
     html = value_html(row, detail)
     assert "unverified-reason" in html
-    assert "baseline_cadence=NO_VERIFICADO" in html
-    assert "budget_round=NO_VERIFICADO" in html
+    assert "0 errores" in html
+    assert "baseline_cadence=NO_VERIFICADO" not in html
+    assert "budget_round=NO_VERIFICADO" not in html
     assert "cadencia del lector de salidas" in html
     assert "presupuesto compartido" in html
 

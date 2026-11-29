@@ -159,8 +159,9 @@ def test_vivo_esta_enrutado_al_panel_consolidado(tmp_path, monkeypatch):
         assert vivo.text.count("id='porota-paper-mode'") == 1
         assert "MODO SIMULACIÓN PRODUCTIVA" in vivo.text
         # DB local zero without observer heartbeat is not a runtime receipt.
-        assert "real_orders_sent=0 (último valor almacenado)" in vivo.text
-        assert "estado actual NO_VERIFICADO" in vivo.text
+        assert "real_orders_sent=0 en SQLite" in vivo.text
+        assert "Falta un recibo independiente para el corte actual." in vivo.text
+        assert "estado actual NO_VERIFICADO" not in vivo.text
         assert "órdenes reales: NINGUNA" not in vivo.text
         assert "R" * 40 not in vivo.text
         for path in ("/observacion", "/testing"):
@@ -170,8 +171,9 @@ def test_vivo_esta_enrutado_al_panel_consolidado(tmp_path, monkeypatch):
             assert respuesta.text.count("id='porota-canonical-nav'") == 1
             assert respuesta.text.count("id='porota-paper-mode'") == 1
             assert "MODO SIMULACIÓN PRODUCTIVA" in respuesta.text
-            assert "real_orders_sent=0 (último valor almacenado)" in respuesta.text
-            assert "estado actual NO_VERIFICADO" in respuesta.text
+            assert "real_orders_sent=0 en SQLite" in respuesta.text
+            assert "Falta un recibo independiente para el corte actual." in respuesta.text
+            assert "estado actual NO_VERIFICADO" not in respuesta.text
             assert "órdenes reales: NINGUNA" not in respuesta.text
             assert "R" * 40 not in respuesta.text
             assert "Esperando tu autorización" not in respuesta.text

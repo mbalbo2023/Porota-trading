@@ -40,7 +40,10 @@ NAVIGATION_LABELS = {item.path: item.label for item in DESTINATIONS} | {
 SUBROUTES = {item.key: tuple(view_path(item, tab) for tab, _ in item.tabs) for item in DESTINATIONS}
 DETAIL_LIMIT = 60
 SECONDARY_ROUTES = {"/validacion": "sistema/validacion", "/sistema/validacion?channel=campaign": "sistema/validacion",
-                    "/sistema/scheduler?offset=20": "sistema/scheduler"}
+                    "/sistema/scheduler?offset=20": "sistema/scheduler",
+                    "/trading/cauciones?caucion_view=decisiones": "trading/cauciones",
+                    "/analitica/contrafactuales?channel=gates": "analitica/contrafactuales",
+                    "/analitica/contrafactuales?channel=exits": "analitica/contrafactuales"}
 UNKNOWN_AUDIT = r"""root => {
     const normalize = value => (value || '').normalize('NFD').replace(/\p{Diacritic}/gu, '').trim().toLowerCase();
     const textPattern = /(?:^|[^\p{L}\p{N}])(NO[_\s-]+VERIFICAD[OA])(?=$|[^\p{L}\p{N}])/giu;
@@ -459,6 +462,9 @@ def audit_selected_identity(page, base_url, deadline):
         content = page.locator("#terminal-content")
         require(response and response.ok and content.get_attribute("data-view") == "instrumentos/" + tab,
                 "DASHBOARD_SELECTED_ROUTE_FAILED")
+        if tab == "ficha":
+            require(content.get_by_role("heading", name="Identidad canónica", exact=True).is_visible(),
+                    "DASHBOARD_EXACT_IDENTITY_NOT_PROJECTED")
         findings.append(content.evaluate(UNKNOWN_AUDIT))
         rows = audit_row_details(page, deadline)
         findings.append(rows["unverified_labels"])

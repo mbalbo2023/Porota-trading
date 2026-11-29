@@ -218,6 +218,8 @@ jobs:
       - name: Exercise the candidate dashboard in Chromium on synthetic data
         if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
         id: trader_browser
+        env:
+          POROTA_RC6_MARKET_PROVIDER: IOL_REST
         run: |
           set -Eeuo pipefail
           if git diff --quiet "$BASE_SHA" "$CANDIDATE_SHA" -- \
