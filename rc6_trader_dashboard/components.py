@@ -122,6 +122,7 @@ PAGE_REASONS = {"SHADOW_CUT_NOT_FRESH": "El corte SHADOW está vencido. Revisá 
                 "COMMITTED_GENERATION_REJECTED": "La lectura rechazó la generación SHADOW por integridad o publicación incompleta.",
                 "DATASET_NOT_PUBLISHED": "La fuente no publicó el conjunto de datos requerido.",
                 "DATASET_SCHEMA_OR_READ_ERROR": "El esquema o la lectura de la fuente impidieron consultar los registros.",
+                "CATALOG_READ_ERROR": "Falló la lectura del catálogo para resolver la identidad exacta.",
                 "DATABASE_READ_UNAVAILABLE": "No se pudo abrir SQLite en modo de solo lectura.",
                 "EVIDENCE_NOT_PUBLISHED": "El publicador no dejó un recibo en la ruta esperada.",
                 "EVIDENCE_INVALID": "El recibo contiene JSON o un esquema inválido.",

@@ -76,7 +76,9 @@ class FamilyUiContractTests(unittest.TestCase):
         self.assertNotIn("data-status='NO_VERIFICADO'", markup)
         real_error = components.table(Page("market_snapshots", reason="CATALOG_READ_ERROR"),
                                       "Mercado", components.fields("symbol|Ticker"), table_id="market")
-        self.assertIn("NO_VERIFICADO · CATALOG_READ_ERROR", real_error)
+        self.assertIn("Falló la lectura del catálogo para resolver la identidad exacta.", real_error)
+        self.assertIn("CATALOG_READ_ERROR", real_error)
+        self.assertNotIn("NO_VERIFICADO · CATALOG_READ_ERROR", real_error)
 
     def test_shadow_family_channel_is_explicit(self):
         page = Page("committed SHADOW", [{"family": "OBLIGACIONES", "strategy": "OBSERVE_ONLY"}], 1, "AVAILABLE")
