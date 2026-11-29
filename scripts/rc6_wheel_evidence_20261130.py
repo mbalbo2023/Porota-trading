@@ -19,7 +19,12 @@ COORDS = ("source_sha", "source_tree", "image_id", "attempt")
 FAMILIES = ("ACCIONES", "CEDEARS", "ETFS", "BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES", "FUTUROS", "CAUCIONES", "FCI")
 ALIASES = {"CEDEAR": "CEDEARS", "ETF": "ETFS", "ON": "OBLIGACIONES", "CAUCION": "CAUCIONES",
            "OBLIGACIONES_NEGOCIABLES": "OBLIGACIONES", "OPCION": "OPCIONES", "FUTURO": "FUTUROS"}
-STAGES = {"t10": clock(10, 21, 10), "opening": clock(10, 30, 15), "cut": clock(10, 45, 5)}
+STAGES = {
+    "t10": clock(10, 21, 10),
+    "opening": clock(10, 30, 15),
+    "cut": clock(10, 45, 5),
+    "spot_warmup": clock(11, 50, 5),
+}
 SOURCE = Path("/opt/porota-trading")
 SCHEMA = "porota.rc6.wheel-window.v1"
 OWNER_STATUS = """import json
@@ -336,7 +341,10 @@ def remote(expected, stage):
         unit = _service(properties, "PREOPEN") if not problem else {}
         result["scheduled_t10"] = _scheduled_t10(identity, current, {"service": unit}, now)
         if stage != "t10":
-            opening = datetime.combine(local.date(), clock(10, 30), TZ).astimezone(timezone.utc)
+            # The first cut covers the earlier windows. Avoid having older rows
+            # fill the bounded query when testing the cash-market warm-up.
+            window_start = clock(11, 0) if stage == "spot_warmup" else clock(10, 30)
+            opening = datetime.combine(local.date(), window_start, TZ).astimezone(timezone.utc)
             phases = current.get("deployment_phases") or {}
             installed = stamp((phases.get("physical_installation") or {}).get("containers_started_at"))
             if installed is None:
@@ -357,7 +365,7 @@ def remote(expected, stage):
                     result["gateway"]["owner_status_sample"] = {"reason": "IOL_OWNER_STATUS_UNAVAILABLE"}
             result["host"] = _host_capacity(manager)
             result["worker_receipts"] = worker_receipts(db)
-        if stage == "cut":
+        if stage in ("cut", "spot_warmup"):
             result["window"] = {"from": window_from.isoformat(), "through": now.isoformat(),
                                 "partial_release_window": window_from > opening,
                                 **persisted_window(db, window_from, now)}

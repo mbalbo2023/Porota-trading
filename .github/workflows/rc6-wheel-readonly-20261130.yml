@@ -17,7 +17,7 @@ jobs:
       github.head_ref == 'audit/rc6-wheel-evidence-20261130' &&
       github.actor == 'mbalbo2023'
     runs-on: ubuntu-24.04
-    timeout-minutes: 38
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -30,7 +30,8 @@ jobs:
           import json
           import os
           from pathlib import Path
-          from scripts.rc6_wheel_evidence_20261130 import DAY, FAMILIES, paper_cycles, times_by_key
+          from scripts.rc6_wheel_evidence_20261130 import DAY, FAMILIES, STAGES, paper_cycles, times_by_key
+          assert tuple(STAGES) == ('t10', 'opening', 'cut', 'spot_warmup')
           trade = '2026-11-30T13:30:05+00:00'
           book = '2026-11-30T13:30:07+00:00'
           receive = '2026-11-30T13:30:08+00:00'
@@ -59,7 +60,7 @@ jobs:
           name: ${{ steps.configuration.outputs.artifact }}
           path: ${{ runner.temp }}/rc6-installed-release
           github-token: ${{ github.token }}
-      - name: Read T-10, opening and 10:45 ART cut
+      - name: Read T-10, opening and both market cuts
         if: steps.configuration.outputs.capture == 'true'
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -70,7 +71,7 @@ jobs:
           set -Eeuo pipefail
           mkdir -p "$RUNNER_TEMP/rc6-wheel-proof"
           status=0
-          for stage in t10 opening cut; do
+          for stage in t10 opening cut spot_warmup; do
             python3 -B -m scripts.rc6_wheel_evidence_20261130 "$stage" \
               "$RUNNER_TEMP/rc6-installed-release/runtime.json" \
               "$RUNNER_TEMP/rc6-wheel-proof/$stage.json" || status=1
