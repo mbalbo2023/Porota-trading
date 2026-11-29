@@ -45,7 +45,18 @@ def render(destination, tab, projection, content):
     links = "".join(f"<a href='{item.path}' {current(item.key == destination.key)}><span class='nav-icon' aria-hidden='true'>{item.icon}</span>{item.label}</a>" for item in DESTINATIONS)
     retained = urlencode({k: v for k, v in projection.filters.items() if v and k != "offset"})
     tabs = "".join(f"<a href='{view_path(destination, key)}{e('?' + retained) if retained else ''}' {current(key == tab)}>{label}</a>" for key, label in destination.tabs)
-    real_order_status, real_order_alert = _real_order_receipt(state, projection.release_evidence)
+    real_order_count = state.get("real_orders_sent")
+    _, real_order_alert = _real_order_receipt(state)
+    if type(real_order_count) is int and real_order_count >= 0:
+        order_status = str(real_order_count)
+        order_class = "badge-blocked" if real_order_count else "badge-pass"
+    else:
+        order_status = ("SQLite observer_state no publicó real_orders_sent" if real_order_count is None
+                        else "Contador SQLite inválido")
+        order_class = "badge-blocked"
+    orders = (f"<span class='order-status'><span class='badge {order_class}'>{e(order_status)}</span>"
+              "<a href='/sistema/evidencia#evidencia-ordenes-reales' "
+              "aria-label='Evidencia de órdenes reales'>Evidencia</a></span>")
     iol_profile = getattr(projection, "market_provider", "PPI") == "IOL_REST"
     auth = projection.iol_authentication if iol_profile else {"state": state.get("ppi_auth"),
             "reason": "El registro del observer no aporta estado de autenticación PPI."}
@@ -75,7 +86,7 @@ def render(destination, tab, projection, content):
             PAGE_REASONS.get(projection.shadow.get("reason"),
                 "El corte SHADOW no publica una política de capacidad vigente."))),
         ("Autenticación IOL REST" if iol_profile else "Autenticación PPI", badge(auth["state"], reason=auth.get("reason"))),
-        ("Órdenes reales observadas", e(real_order_status)),
+        ("Órdenes reales", orders),
         ("Heartbeat", clock_value("Antigüedad del heartbeat", state.get("heartbeat_at"), state.get("heartbeat_age"),
                                   state["heartbeat_freshness"], "El observer no aporta un heartbeat utilizable para este corte.")),
         ("Último dato de mercado", clock_value("Antigüedad del dato de mercado", market_clock, market_age, market_freshness,
@@ -84,7 +95,7 @@ def render(destination, tab, projection, content):
     )
     strip_parts = []
     for label, value in values:
-        aria = " role='status' aria-live='polite'" if label == "Órdenes reales observadas" else ""
+        aria = " role='status' aria-live='polite'" if label == "Órdenes reales" else ""
         strip_parts.append(f"<div class='strip-item'{aria}><b>{e(label)}</b><span>{value}</span></div>")
     strip = "".join(strip_parts)
     warning = (f"<div class='notice critical' role='alert'>{e(real_order_alert)}</div>"

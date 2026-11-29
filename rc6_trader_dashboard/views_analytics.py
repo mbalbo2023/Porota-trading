@@ -112,8 +112,8 @@ def render(p, destination, tab):
         cards="<div class='metric-grid'>"+''.join(metric(key,counts.get(key),'Muestra publicada, no ejecución ni rentabilidad',kind='number')
             for key in ('WOULD_CONFIRM','WOULD_WARN','WOULD_REJECT','INSUFFICIENT_EVIDENCE'))+"</div>"
         return links+note+decision_panel+cards+render_table(p,destination,tab,page,'Aprendizaje contrafáctico histórico',
-            fields('symbol|Ticker;profile|Perfil SHADOW;original_decision|Decisión factual;outcome|Comparación|status;currency|Moneda'),
-            fields('family|Familia;candidate_id|Evidence ID;evidence_at|Evidencia|time;compared_at|Comparación|time;reason|Límite / fundamento;entry_authority|Autoridad de entrada'),
+            fields('symbol|Ticker;profile|Perfil SHADOW;original_decision|Decisión factual;evidence_at|Fecha de evidencia|datetime;outcome|Comparación|status;currency|Moneda'),
+            fields('family|Familia;candidate_id|Evidence ID;compared_at|Comparación|time;reason|Límite / fundamento;entry_authority|Autoridad de entrada'),
             note='WOULD_CONFIRM/WARN/REJECT exige publicación comparable y clocks válidos. Un reporte antiguo sigue visible como histórico; no acredita salud LIVE.')
     if tab == "performance":
         return render_table(p, destination, tab, p.performance(), "Performance por moneda / estrategia / familia", PERFORMANCE, PERFORMANCE_DETAIL,

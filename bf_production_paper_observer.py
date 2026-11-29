@@ -2359,9 +2359,12 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         policy = CollectionPolicy()
         reported = iol_metrics.get("wire_budget") if isinstance(iol_metrics, dict) else None
         reported = reported if isinstance(reported, dict) else {}
-        provider_budget = reported.get("capacity_per_minute")
-        calls_per_minute = (min(provider_budget, policy.max_calls_per_minute)
-                            if type(provider_budget) is int and provider_budget > 0 else policy.max_calls_per_minute)
+        owner_budget = reported.get("capacity_per_minute")
+        calls_per_minute = (owner_budget if type(owner_budget) is int and owner_budget > 0
+                            else policy.max_calls_per_minute)
+        wire_spacing = reported.get("min_interval_seconds", policy.min_interval_seconds)
+        if type(wire_spacing) not in (int, float) or not math.isfinite(wire_spacing) or wire_spacing <= 0:
+            wire_spacing = policy.min_interval_seconds
         scanner_calls = len(ROLE_ENDPOINTS["scanner"])
         # Leave space for a full EXIT pass and an OAuth request in each rolling
         # window. A shorter polling interval can place several batches in it.
@@ -2378,7 +2381,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         batches_per_minute = math.ceil(60 / cadence)
         available_calls = max(0, calls_per_minute - exit_calls - auth_calls)
         limit = min(limit, available_calls // (scanner_calls * batches_per_minute))
-        seconds_per_key = scanner_calls * max(policy.min_interval_seconds, 60 / calls_per_minute)
+        seconds_per_key = scanner_calls * max(wire_spacing, 60 / calls_per_minute)
         # The independent EXIT reader supervises the whole portfolio even when
         # existing positions exhaust the scanner's observation budget.
         opened = opened[:limit]

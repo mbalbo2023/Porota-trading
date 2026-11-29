@@ -582,6 +582,11 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
                      "POROTA_CONTRACT_EVIDENCE_MODE": config.get("POROTA_CONTRACT_EVIDENCE_MODE", "ENABLED")})
     if provider == "IOL_REST":
         observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT})
+        reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE")
+        if reads_per_minute is not None:
+            require(isinstance(reads_per_minute, str) and re.fullmatch(r"[1-9][0-9]*", reads_per_minute),
+                    "IOL_MARKET_READ_BUDGET_INVALID")
+            observer["POROTA_IOL_READS_PER_MINUTE"] = reads_per_minute
         for name in ("POROTA_FI_EVIDENCE_MANIFEST_SHA256", "POROTA_FI_IOL_MARKET_POLICY_SHA256"):
             pin = config.get(name, "")
             if isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin):

@@ -181,6 +181,7 @@ def test_no_auth_no_mutation_and_token_clean_redirect(client):
 def test_pagination_is_server_side_and_filters_survive(client):
     response = client.get("/instrumentos?currency=ARS&market=BYMA")
     soup = BeautifulSoup(response.text, "html.parser")
+    assert soup.select_one("form.filters") is None
     assert len(soup.select("tr[data-row]")) == 10
     more = soup.find("a", string="Mostrar 10 más")
     assert "offset=10" in more["href"] and "currency=ARS" in more["href"]
@@ -191,6 +192,29 @@ def test_pagination_is_server_side_and_filters_survive(client):
     assert len(last.select("tr[data-row]")) == 5
     assert not last.find("a", string="Mostrar 10 más")
     assert "1–10 de 25" in response.text
+
+
+def test_operator_lists_show_recorded_operation_dates(database):
+    def page(path):
+        rendered, _ = build_page(path, {}, database)
+        return BeautifulSoup(rendered, "html.parser")
+
+    for path in ("/en-vivo/oportunidades", "/en-vivo/posiciones", "/en-vivo/cierres",
+                 "/instrumentos", "/instrumentos/ficha", "/universo/discovery",
+                 "/universo/tradeability", "/universo/excluidos"):
+        assert page(path).select_one("form.filters") is None, path
+    for path, label, timestamp in (
+            ("/en-vivo/decisiones", "Decisión", "05/10/2026 13:00:00 ART"),
+            ("/en-vivo/posiciones", "Apertura", "05/10/2026 13:00:00 ART"),
+            ("/analitica", "Primera apertura", "05/10/2026 12:50:00 ART"),
+            ("/analitica/salidas", "Cierre", "05/10/2026 13:00:00 ART")):
+        by_column = f"td[data-label='{label}']:not(.secondary) time"
+        assert page(path).select_one(by_column).get_text(strip=True) == timestamp
+    assert page("/en-vivo").select_one(".preview-list time").get_text(strip=True) == "05/10/2026 13:00:00 ART"
+    strip = page("/en-vivo").select_one("#operational-strip")
+    assert strip.select_one(".order-status .badge").get_text(strip=True) == "0"
+    assert "Deploy V2 acreditó" not in strip.get_text(" ", strip=True)
+    assert page("/sistema/evidencia").select_one("#evidencia-ordenes-reales") is not None
 
 
 def test_exact_identity_ignores_same_ticker_currency_and_history(database):

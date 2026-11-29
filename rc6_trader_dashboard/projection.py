@@ -73,6 +73,14 @@ def decimal_sign(value):
     return (1 if amount > 0 else -1 if amount < 0 else 0) if amount is not None else None
 
 
+def utc_clock(value):
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return stamp.astimezone(timezone.utc).isoformat(timespec="microseconds") if stamp.utcoffset() is not None else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def json_object(value):
     if isinstance(value, dict):
         return value
@@ -188,6 +196,7 @@ class Store(AbstractContextManager):
             self.connection.create_aggregate("decimal_sum", 1, DecimalSum)
             self.connection.create_function("decimal_add", 2, decimal_add, deterministic=True)
             self.connection.create_function("decimal_sign", 1, decimal_sign, deterministic=True)
+            self.connection.create_function("utc_clock", 1, utc_clock, deterministic=True)
             self.connection.execute("PRAGMA query_only=ON")
             self.connection.execute("BEGIN")
             if self.trace:
@@ -1031,12 +1040,19 @@ class Projection:
     def performance(self, today=False):
         s = self.store
         required = {"status", "currency", "asset_class", "strategy_version", "net_pnl", "gross_pnl", "entry_cost", "exit_cost"}
-        if not required <= s.columns("paper_positions"):
+        columns = s.columns("paper_positions")
+        if not required <= columns:
             return Page("paper_positions", reason="PERFORMANCE_CURRENCY_ATTRIBUTION_UNAVAILABLE")
         condition, params = "status='CLOSED'", ()
         if today:
+            if "closed_at" not in columns:
+                return Page("paper_positions", reason="PERFORMANCE_CLOSE_CLOCK_UNAVAILABLE")
             day, params = self.daily_where("closed_at")
             condition += " AND " + day
+        first_open = ("CASE WHEN COUNT(utc_clock(opened_at)) = COUNT(*) THEN MIN(utc_clock(opened_at)) END"
+                      if "opened_at" in columns else "NULL")
+        last_close = ("CASE WHEN COUNT(utc_clock(closed_at)) = COUNT(*) THEN MAX(utc_clock(closed_at)) END"
+                      if "closed_at" in columns else "NULL")
         errors = len(s.errors)
         rows = s.query(f"""SELECT currency,asset_class family,strategy_version strategy,COUNT(*) sample_size,
             decimal_sum(net_pnl) net_pnl,decimal_sum(gross_pnl) gross_pnl,
@@ -1046,7 +1062,7 @@ class Projection:
             SUM(CASE WHEN decimal_sign(net_pnl) IS NULL THEN 1 ELSE 0 END) invalid_amounts,
             decimal_sum(CASE WHEN decimal_sign(net_pnl)>0 THEN net_pnl ELSE '0' END) positive_sum,
             decimal_sum(CASE WHEN decimal_sign(net_pnl)<0 THEN net_pnl ELSE '0' END) negative_sum,
-            MAX(closed_at) as_of
+            {first_open} first_opened_at,{last_close} as_of
             FROM paper_positions WHERE {condition}
             GROUP BY currency,asset_class,strategy_version ORDER BY currency,asset_class,strategy_version LIMIT 10 OFFSET ?""", (*params, self.offset))
         totals = s.query(f"SELECT COUNT(*) n FROM (SELECT 1 FROM paper_positions WHERE {condition} GROUP BY currency,asset_class,strategy_version)", params)
@@ -1064,6 +1080,10 @@ class Projection:
                        avg_loss=str(negative / row["losses"]) if row["losses"] and negative is not None and valid else None,
                        drawdown=UNKNOWN, edge="NO_VERIFICADO · requiere OOS y muestra suficiente",
                        source="paper_positions · agregados de ledger por moneda/estrategia/familia")
+            if row["first_opened_at"] is None:
+                row["first_opened_at_reason"] = "El grupo incluye operaciones sin un reloj de apertura válido."
+            if row["as_of"] is None:
+                row["as_of_reason"] = "El grupo incluye operaciones sin un reloj de cierre válido."
         return Page("paper_positions · CLOSED ledger aggregates", rows, totals[0]["n"] if totals else None, "AVAILABLE", self.offset)
 
     def close_win_rate_today(self):

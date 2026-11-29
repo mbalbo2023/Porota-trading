@@ -401,14 +401,15 @@ def test_iol_scanner_phases_use_only_iol_and_hold_unqualified_trade_clock(tmp_pa
     assert [row[0] for row in events] == ["GGAL: IOL_LAST_TRADE_CLOCK_UNVERIFIED"]
 
 
-@pytest.mark.parametrize(("seconds", "opened_count", "expected"), [
-    (60, 0, 12), (60, 2, 11), (30, 0, 6), (60, 21, 0),
+@pytest.mark.parametrize(("seconds", "opened_count", "owner_budget", "expected"), [
+    (60, 0, None, 12), (60, 2, None, 11), (30, 0, None, 6), (60, 21, None, 0),
+    (30, 2, 120, 19),
 ])
 def test_iol_scanner_plan_respects_wire_limit_and_leaves_room_for_exit(
-        tmp_path, monkeypatch, seconds, opened_count, expected):
+        tmp_path, monkeypatch, seconds, opened_count, owner_budget, expected):
     import bf_production_paper_observer as observer
     from be_paper_engine import PaperStore
-    from iol_shadow_collector_rc6 import CollectionPolicy
+    from iol_shadow_collector_rc6 import CollectionPolicy, RateGovernor
 
     keys = [(f"TEST{i}", "ACCIONES", GGAL[2], GGAL[3], GGAL[4]) for i in range(64)]
     store = PaperStore(tmp_path / "wire-budget.sqlite")
@@ -424,17 +425,23 @@ def test_iol_scanner_plan_respects_wire_limit_and_leaves_room_for_exit(
     monkeypatch.setattr(observer, "ACTIVE_SYMBOL_LIMIT", 20)
     monkeypatch.setattr(observer, "now_iso", lambda: AT.isoformat())
 
-    selected, eligible, _, _, plan = observer._cycle_plan(store, iol=True)
+    metrics = None
+    if owner_budget is not None:
+        policy = CollectionPolicy(max_calls_per_minute=owner_budget, min_interval_seconds=60 / owner_budget)
+        policy.validate()
+        metrics = {"wire_budget": RateGovernor(policy).snapshot(reserved_exit=4, reserved_auth=1)}
+    selected, eligible, _, _, plan = observer._cycle_plan(store, iol=True, iol_metrics=metrics)
 
     budget = plan["iol_rest_budget"]
     assert eligible == len(keys)
+    assert budget["calls_per_minute"] == (owner_budget or CollectionPolicy().max_calls_per_minute)
     assert len(selected) == budget["scanner_batch_limit"] == expected
     opened_requests = tuple((key[0], key[1], key[4]) for key in keys[:min(opened_count, expected)])
     assert selected[:opened_count] == opened_requests
     assert set(map(tuple, plan["cold"])).isdisjoint(map(tuple, plan["opening_identities"]))
     if expected:
         planned_calls = expected * budget["scanner_calls_per_instrument"] * budget["batches_per_minute"]
-        assert planned_calls + budget["planned_exit_calls"] + 1 <= CollectionPolicy().max_calls_per_minute
+        assert planned_calls + budget["planned_exit_calls"] + 1 <= budget["calls_per_minute"]
     else:
         assert not plan["opening_identities"]
 
@@ -1001,7 +1008,7 @@ def test_iol_gateway_budget_counts_concurrent_scanner_collector_health_and_reser
     assert transport.calls.count("token") == 1
     assert status["wire_budget"] == {
         "capacity_per_minute": 40, "used_last_minute": 39, "available_non_exit": 0,
-        "reserved_exit": 2, "reserved_auth": 1, "cooldown_seconds": 0}
+        "min_interval_seconds": 1.0, "reserved_exit": 2, "reserved_auth": 1, "cooldown_seconds": 0}
     assert status["wire_usage"]["http_results"] == {
         "health/oauth/200": 1, "collector/asset/200": 18, "scanner/quote/200": 18,
         "exit_reader/asset/200": 1, "exit_reader/depth/200": 1}

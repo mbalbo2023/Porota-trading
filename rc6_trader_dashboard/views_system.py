@@ -3,9 +3,10 @@ import json
 from pathlib import Path
 from shutil import disk_usage
 
-from .components import clock_text, fields, definition_list, detail, notice, metric
+from .components import clock_text, fields, definition_list, detail, e, notice, metric
 from .datasets import artifact, config, logs
 from .projection import Page
+from .shell import _real_order_receipt
 from .view_common import render_table, WORKERS, WORKER_DETAIL, SOURCES, SOURCE_DETAIL
 
 
@@ -55,6 +56,7 @@ def render(p, destination, tab):
                             identity=False, evidence=False,
                             note="El próximo disparo usa el primero de los relojes disponibles. Los tiempos de un snapshot vencido se conservan como evidencia histórica.")
     if tab == "evidencia":
+        receipt, _ = _real_order_receipt(p.runtime, p.release_evidence)
         cut = p.shadow
         pointer, manifest = cut.get("pointer", {}), cut.get("manifest", {})
         quality = cut["report"].get("input_quality", {})
@@ -67,7 +69,9 @@ def render(p, destination, tab):
                "observation_coverage": ("COBERTURA_PARCIAL" if truncated is True else
                                         "SCOPE_COMPLETO" if truncated is False else None),
                "observation_coverage_reason": "El manifiesto SHADOW no aporta el indicador de truncamiento."}
-        return (notice("Sólo CURRENT.json y su generación comprometida/coherente. El adapter requiere el reader canónico de #466; latest/checkpoint/status independientes no son autoridad.") +
+        return (f"<section class='panel' id='evidencia-ordenes-reales'><h2>Evidencia de órdenes reales</h2>"
+                f"<p>{e(receipt)}</p></section>" +
+                notice("Sólo CURRENT.json y su generación comprometida/coherente. El adapter requiere el reader canónico de #466; latest/checkpoint/status independientes no son autoridad.") +
                 "<section class='panel'><h2>Validación — Camino a Producción</h2>"
                 "<p>Consultar el estado y las brechas de M0–M11, uno por uno. "
                 "El dinero real continúa bloqueado por política RC6.</p>"

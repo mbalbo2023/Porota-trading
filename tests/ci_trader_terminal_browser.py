@@ -136,11 +136,12 @@ def run(output):
             page.locator("#refresh-data").click()
             page.wait_for_function("document.getElementById('refresh-status').textContent.includes('Datos actualizados')")
             assert page.locator("#" + detail_id).count() == 1
-            assert page.locator("#filter-currency").input_value() == "ARS"
+            assert page.locator("form.filters").count() == 0
             assert page.evaluate("document.activeElement.id") == "refresh-data"
             assert abs(page.evaluate("window.scrollY") - y) < 2
             assert "/instrumentos?currency=ARS" in page.url
             print("BROWSER_INTERACTION_GREEN=manual", flush=True)
+            page.goto("http://terminal.test/trading/equity-spot")
             page.locator("#filter-q").fill("pending-filter")
             page.locator("#refresh-data").click()
             assert page.locator("#filter-q").input_value() == "pending-filter"
@@ -148,7 +149,7 @@ def run(output):
             # If Voice Access starts a new interaction during an outstanding
             # read, the manual refresh must preserve that interaction too.
             print("BROWSER_INTERACTION_START=outstanding-read", flush=True)
-            page.goto("http://terminal.test/instrumentos")
+            page.goto("http://terminal.test/trading/equity-spot")
             page.evaluate("window.savedFetch=window.fetch; window.fetch=(...args)=>new Promise(resolve=>{window.resumeRefresh=()=>window.savedFetch(...args).then(resolve);}); void 0")
             page.locator("#refresh-data").click()
             page.locator("#filter-q").fill("interaction-during-read")
@@ -161,7 +162,7 @@ def run(output):
             assert page.evaluate("document.activeElement.id") == "filter-q"
             print("BROWSER_INTERACTION_GREEN=outstanding-read", flush=True)
             # Exercise the actual interval callback without a blocking sleep.
-            page.goto("http://terminal.test/instrumentos")
+            page.goto("http://terminal.test/trading/equity-spot")
             page.clock.install()
             page.locator("#auto-refresh").click()
             page.locator("#filter-q").focus()
