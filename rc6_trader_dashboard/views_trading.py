@@ -24,12 +24,25 @@ STRATEGIES = fields("family|Familia;strategy|Estrategia;status|Estado de estrate
 STRATEGY_DETAIL = fields("lifecycle_owner|Lifecycle owner;eligible|Eligible|number;tradeable|Tradeable|number;hot|HOT|number;cadence|Cadencia;as_of|Última evaluación|time;open_positions|Posiciones abiertas|number;trades_today|Operaciones hoy|number;net_pnl|PnL neto|money;blocker|Principal bloqueo;source_authority|Autoridad de fuente")
 
 
+def family_detail_fields(family, tab=None):
+    group = tab or next((name for name, members in FAMILY_GROUPS.items() if family in members), None)
+    excluded = set()
+    if group == "equity-spot" and family not in {"CEDEAR", "CEDEARS"}:
+        excluded = {"metadata.cedear_ratio", "metadata.underlying", "metadata.underlying_clock"}
+    if family == "FUTUROS":
+        excluded = {"metadata.right", "metadata.strike", "metadata.iv", "metadata.greeks"}
+    if family == "OPCIONES":
+        excluded = {"metadata.variation"}
+    return tuple(field for field in FAMILY_DETAILS.get(group, ()) if field.key not in excluded)
+
+
 def render(p, destination, tab):
     if tab == "resumen":
         page = shadow_rows(p, "strategies")
         if not page.rows:
             page = family_summary(p)
         return render_table(p, destination, tab, page, "Routing de familias · evaluación SHADOW", STRATEGIES, STRATEGY_DETAIL,
+                            aggregate=True,
                             note="Estas filas provienen del puente de observación sin writer. OBSERVE_ONLY aquí no describe al observer PAPER: sus posiciones y decisiones factuales están en En Vivo. HOT prioriza observación, no es BUY. Readiness no concede entry_authority.")
     if tab == "cauciones":
         decisions = p.filters.get("caucion_view") == "decisiones"
@@ -72,8 +85,9 @@ def render(p, destination, tab):
     note = {"equity-spot": "ACCIONES / CEDEARS / ETF: signal, economics y risk conservan autoridades independientes.",
             "scalping": "Scalping: HOT/WARM/DISCOVERY observan; warmup no reemplaza economics/risk ni MaxHold/EOD.",
             "renta-fija": "Renta fija usa convención nominal/precio y settlement propios. No hay fallback a momentum equity.",
-            "derivados": "Opciones / futuros requieren contrato exacto y lifecycle especializado; IV/Greeks/OI no verificados no habilitan entradas.",
+            "derivados": "Opciones y futuros requieren el contrato exacto y un lifecycle especializado. Los datos derivados requieren un recibo propio vigente.",
             "tesoreria": "FCI usa NAV y plazos de suscripción/rescate; no se enruta por momentum scanner. Cauciones tiene su vista propia."}[tab]
     page = p.catalog(families=FAMILY_GROUPS[tab])
     return render_table(p, destination, tab, page, dict(destination.tabs)[tab], CATALOG,
-                        (*FAMILY_DETAILS[tab], *CATALOG_DETAIL), filters=True, catalog=True, note=note)
+                        lambda row: (*family_detail_fields(row.get("family"), tab), *CATALOG_DETAIL),
+                        filters=True, catalog=True, note=note)

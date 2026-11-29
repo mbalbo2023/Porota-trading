@@ -59,18 +59,21 @@ def clock(value):
         return UNKNOWN
 
 
+def clock_text(value, *, missing="Falta el reloj con zona horaria del recibo"):
+    formatted = clock(value)
+    return missing if formatted == UNKNOWN else formatted
+
+
 def unverified(reason, *, value=UNKNOWN, status=False, inline=False):
-    """Keep uncertainty and the reason visible together in the same field."""
-    label = (f"<span class='badge badge-unknown' data-status='{e(value)}'>"
-             f"<span aria-hidden='true'>·</span> {e(value)}</span>" if status else e(value))
-    message = str(sanitized(reason))[:240]
+    """Display the evidence gap. Keep machine status in data attributes."""
+    message = operator_text(str(sanitized(reason)))[:320]
     if message == "[REDACTED] sensitive detail":
         message = "El recibo contiene un motivo sensible. Consultá la evidencia sanitizada."
+    css = "unverified-value" + (" badge badge-unknown" if status else "")
     if inline:
-        return (f"<span class='unverified-value'>"
-                f"<span class='unverified-reason'>{e(value)} · {e(message)}</span></span>")
-    return (f"<span class='unverified-value'>{label}"
-            f"<small class='unverified-reason'>{e(message)}</small></span>")
+        css += " inline-reason"
+    return (f"<span class='{css}' data-status='{e(value) if unknown_value(value) else UNKNOWN}'>"
+            f"<span class='unverified-reason'>{e(message)}</span></span>")
 
 
 def unknown_value(value):
@@ -83,7 +86,8 @@ def badge(value, *, reason=None):
     if unknown_value(text):
         if reason is None and text == "NO_VERIFICADO_AWAITING_RECONCILIATION":
             reason = "La generación SHADOW espera una reconciliación comprometida."
-        return unverified(reason or "El registro no aporta un estado verificable.", value=text, status=True)
+        return unverified(reason or "El productor del estado no publicó un resultado para este corte.",
+                          value=text, status=True)
     key = text.upper()
     if key == "HOT":
         tone, icon = "hot", "◆"
@@ -97,7 +101,7 @@ def badge(value, *, reason=None):
         tone, icon = "blocked", "!"
     else:
         tone, icon = "unknown", "·"
-    return f"<span class='badge badge-{tone}' data-status='{e(key)}'><span aria-hidden='true'>{icon}</span> {e(text)}</span>"
+    return f"<span class='badge badge-{tone}' data-status='{e(key)}'><span aria-hidden='true'>{icon}</span> {e(operator_text(text))}</span>"
 
 
 @dataclass(frozen=True)
@@ -117,8 +121,33 @@ PAGE_REASONS = {"SHADOW_CUT_NOT_FRESH": "El corte SHADOW está vencido. Revisá 
                 "COMMITTED_GENERATION_NOT_PUBLISHED": "El worker SHADOW aún no publicó una generación comprometida.",
                 "COMMITTED_GENERATION_REJECTED": "La lectura rechazó la generación SHADOW por integridad o publicación incompleta.",
                 "DATASET_NOT_PUBLISHED": "La fuente no publicó el conjunto de datos requerido.",
-                "DATASET_SCHEMA_OR_READ_ERROR": "El esquema o la lectura de la fuente impidieron verificar los registros."}
-EMBEDDED_UNKNOWN = re.compile(r"(?<!\w)NO[_\s-]+VERIFICAD[OA](?!\w)", re.IGNORECASE)
+                "DATASET_SCHEMA_OR_READ_ERROR": "El esquema o la lectura de la fuente impidieron consultar los registros.",
+                "DATABASE_READ_UNAVAILABLE": "No se pudo abrir SQLite en modo de solo lectura.",
+                "EVIDENCE_NOT_PUBLISHED": "El publicador no dejó un recibo en la ruta esperada.",
+                "EVIDENCE_INVALID": "El recibo contiene JSON o un esquema inválido.",
+                "EVIDENCE_READ_FAILED": "La lectura del archivo de recibo falló.",
+                "CONTRACT_EVIDENCE_UNAVAILABLE": "SQLite no expone las tablas o columnas de evidencia contractual.",
+                "CONTRACT_EVIDENCE_READ_ERROR": "Falló la lectura del snapshot contractual de esta variante.",
+                "CONTRACT_EVIDENCE_DIGEST_MISMATCH": "El hash del snapshot no coincide con el contrato de esta variante.",
+                "EXACT_CONTRACT_NOT_PUBLISHED": "No hay un snapshot contractual publicado para esta combinación de ticker, familia, mercado, moneda y plazo.",
+                "EXACT_QUOTE_NOT_PUBLISHED": "market_snapshots no registra un libro para esta combinación de ticker, familia, mercado, moneda y plazo.",
+                "EXACT_QUOTE_IDENTITY_UNAVAILABLE": "market_snapshots no expone las columnas requeridas para consultar la identidad exacta.",
+                "EVIDENCE_SIZE_LIMIT": "El recibo supera el límite de lectura.",
+                "EVIDENCE_NOT_REGULAR": "La ruta de evidencia no apunta a un archivo regular."}
+EMBEDDED_UNKNOWN = re.compile(r"(?<![^\W_])NO[_\s-]+VERIFICAD[OA](?![^\W_])", re.IGNORECASE)
+DISPLAY_REASONS = {
+    "DEPTH_NO_VERIFICADO": "El libro no acredita profundidad utilizable",
+    "MONEDA_NO_VERIFICADA": "El registro del importe no acredita moneda",
+    "NO_VERIFICADO_AWAITING_RECONCILIATION": "El worker SHADOW aún no comprometió la reconciliación",
+    "NO_VERIFICADO_OOS": "Falta publicar la evaluación fuera de muestra",
+}
+
+
+def operator_text(text):
+    """Translate evidence codes at the display boundary, keeping their qualifiers."""
+    for code, description in DISPLAY_REASONS.items():
+        text = text.replace(code, description)
+    return EMBEDDED_UNKNOWN.sub("SIN_RECIBO_PUBLICADO", text)
 
 
 def result_html(value, rendered):
@@ -142,13 +171,24 @@ def field_reason(row, field, value):
         reason = row.get("reason") or row.get("blocked_reason")
     if isinstance(reason, str) and reason.strip() and not unknown_value(reason):
         return PAGE_REASONS.get(reason, reason)
+    if field.kind == "status" and isinstance(value, str) and value in DISPLAY_REASONS:
+        return DISPLAY_REASONS[value]
+    source = row.get("_dataset") or row.get("source")
+    scope = f" ({source})" if isinstance(source, str) and not unknown_value(source) else ""
+    missing = value is None or value == "" or unknown_value(value)
+    if row.get("_read_reason") in {"DATASET_NOT_PUBLISHED", "DATASET_SCHEMA_OR_READ_ERROR", "DATABASE_READ_UNAVAILABLE"}:
+        return f"{field.label} · {PAGE_REASONS[row['_read_reason']]}{scope}"
     if field.kind == "time":
-        return f"El registro no acredita una fecha con zona horaria para {field.label}."
+        return (f"Falta el reloj de {field.label}{scope}." if missing else
+                f"El reloj de {field.label}{scope} aporta una fecha con zona horaria inválida o ausente.")
     if field.kind in {"money", "count", "number", "percent", "score"}:
-        return f"El registro no aporta un valor numérico utilizable para {field.label}."
-    if field.kind == "status" and value == "NO_VERIFICADO_AWAITING_RECONCILIATION":
-        return "La generación SHADOW espera una reconciliación comprometida."
-    return f"El registro no publica evidencia suficiente para {field.label}."
+        return (f"Falta el valor numérico de {field.label}{scope}." if missing else
+                f"El valor de {field.label}{scope} no es un número finito válido.")
+    if field.key == "entry_authority":
+        return f"Falta el recibo de admisión PAPER de esta variante{scope}."
+    if field.key == "reason":
+        return f"El productor no publicó el motivo para esta fila{scope}."
+    return f"El productor de esta fila{scope} no publicó {field.label}."
 
 
 def value_html(row, field):
@@ -168,7 +208,7 @@ def value_html(row, field):
         if field.kind == "money":
             currency = row.get("currency")
             rendered += (f" <span class='currency'>{e(currency)}</span>" if currency and not unknown_value(currency) else
-                         " " + unverified("El registro no acredita la moneda de este importe.", value="MONEDA_NO_VERIFICADA"))
+                         " " + unverified(field_reason(row, Field("currency", "Moneda de este importe"), currency)))
             return result_html(value, rendered) if field.key in RESULT_KEYS else rendered
         if field.kind == "percent":
             return rendered + " %"
@@ -178,13 +218,13 @@ def value_html(row, field):
     if isinstance(value, bool):
         return "Sí" if value else "No"
     if isinstance(value, (list, dict)):
-        text = json.dumps(sanitized(value), ensure_ascii=False, sort_keys=True, default=str)[:4096]
+        text = json.dumps(sanitized(value), ensure_ascii=False, sort_keys=True, default=str)
         if EMBEDDED_UNKNOWN.search(text):
             reason = ("Los lectores o supervisores marcados no aportan un estado o reloj acreditado al corte."
-                      if field.key == "workers" else f"El registro no acredita los valores marcados de {field.label}.")
-            return unverified(reason, value=text)
-        return e(text)
-    text = str(sanitized(value))[:4096]
+                      if field.key == "workers" else f"Falta un recibo para los campos indicados en {field.label}.")
+            return e(operator_text(text)[:4096]) + " " + unverified(reason)
+        return e(text[:4096])
+    text = str(sanitized(value))
     if field.key == "detail" and row.get("source") == "paper_exit_reader_state":
         reasons = []
         if "baseline_cadence=NO_VERIFICADO" in text:
@@ -192,8 +232,8 @@ def value_html(row, field):
         if "budget_round=NO_VERIFICADO" in text:
             reasons.append("El presupuesto compartido aún no acredita este recorrido de salidas.")
         if reasons:
-            return unverified(" ".join(reasons), value=text)
-    return e(text)
+            return e(operator_text(text)[:4096]) + " " + unverified(" ".join(reasons))
+    return e(operator_text(text)[:4096])
 
 
 IDENTITY = fields("symbol|Ticker;family|Familia;market|Mercado;currency|Moneda;settlement|Settlement")
@@ -244,7 +284,8 @@ def table(page, title, columns, extra=(), *, path="", filters=None, table_id="ma
         for i, f in enumerate(columns)
     ]
     body = []
-    for index, row in enumerate(page.rows[:10]):
+    for index, raw in enumerate(page.rows[:10]):
+        row = {**raw, "_dataset": page.source, "_read_reason": page.reason}
         key = row.get("paper_id") or row.get("request_id") or row.get("decision_key") or row.get("identity") or json.dumps(
             {name: row[name] for name in ("symbol", "family", "market", "currency", "settlement", "strategy", "worker", "component", "setting", "id", "lifecycle_id", "unit", "store") if name in row},
             sort_keys=True, default=str)
@@ -258,7 +299,8 @@ def table(page, title, columns, extra=(), *, path="", filters=None, table_id="ma
         # Family aggregates and service health rows have no instrument identity.
         # Keep their factual check/source fields without adding inapplicable keys.
         evidence_fields = (AGGREGATE_EVIDENCE if aggregate else EVIDENCE) if evidence else ()
-        drawer_fields = tuple(dict.fromkeys((*(() if aggregate or not identity else IDENTITY), *columns, *extra, *evidence_fields)))
+        row_extra = extra(row) if callable(extra) else extra
+        drawer_fields = tuple(dict.fromkeys((*(() if aggregate or not identity else IDENTITY), *columns, *row_extra, *evidence_fields)))
         if not identity and row.get("grain") == "SERVICE_CHECK":
             # The internal PAPER checker publishes a check and a receipt, not
             # provider/event clocks or market-data quality for an instrument.
@@ -269,7 +311,7 @@ def table(page, title, columns, extra=(), *, path="", filters=None, table_id="ma
     if not body:
         if page.reason in {"SELECT_EXACT_IDENTITY_FOR_MARKET", "SELECT_EXACT_IDENTITY_FOR_CONTRACT"}:
             message = "REQUIERE_IDENTIDAD · Seleccione ticker, familia, mercado, moneda y settlement en el buscador."
-        elif page.state == "AVAILABLE":
+        elif page.state == "AVAILABLE" and not page.reason:
             message = "Sin registros en este scope."
         else:
             message = unverified(PAGE_REASONS.get(page.reason,
@@ -296,7 +338,7 @@ def metric(label, value, subtitle="", *, kind="text", currency=None, result=Fals
     shown = value_html({"v": value, "v_reason": reason, "currency": currency}, Field("v", label, kind))
     if result and kind == "money" and value is not None:
         shown = result_html(value, shown)
-    return f"<article class='metric-card'><h2>{e(label)}</h2><div class='metric-value'>{shown}</div><p>{e(subtitle)}</p></article>"
+    return f"<article class='metric-card'><h2>{e(label)}</h2><div class='metric-value'>{shown}</div><p>{e(operator_text(subtitle))}</p></article>"
 
 
 def filters_form(path, values, *, catalog=False, positions=False):
@@ -318,7 +360,7 @@ def filters_form(path, values, *, catalog=False, positions=False):
 
 
 def notice(text, critical=False):
-    return f"<div class='notice {'critical' if critical else ''}' role='note'>{e(text)}</div>"
+    return f"<div class='notice {'critical' if critical else ''}' role='note'>{e(operator_text(text))}</div>"
 
 
 def funnel(counts, scope="Falta un corte comprometido para este embudo"):
@@ -335,5 +377,5 @@ def timeline(events, title="Promociones / demociones / descartes en vivo", *, ve
         return f"<li><time>{when}</time><b>{symbol}</b>{state}<p>{reason}</p></li>"
     items = "".join(event(row) for row in events[:5])
     empty = ("<li class='muted'>Sin eventos en este scope (0).</li>" if verified_empty else
-             "<li class='muted'>NO_VERIFICADO · Sin eventos comprometidos disponibles.</li>")
+             "<li class='muted'>Falta una generación SHADOW comprometida con la secuencia de eventos.</li>")
     return f"<section class='panel'><h2>{e(title)}</h2><ol class='timeline'>{items or empty}</ol></section>"

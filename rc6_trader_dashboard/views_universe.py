@@ -26,10 +26,12 @@ def render(p, destination, tab):
             page = family_summary(p)
         return render_table(p, destination, tab, page, "Routing & policy por familia", STRATEGIES,
                             (*STRATEGY_DETAIL, *fields("cadence_class|Cadence class;deep_analysis_eligibility|Deep-analysis eligibility;reason|Por qué OBSERVE_ONLY")),
+                            aggregate=True,
                             note=("Canal SHADOW experimental: OBSERVE_ONLY y entry_authority=No aquí no describen la autorización del observer PAPER. Consultar En Vivo para decisiones y posiciones factuales."
                                   if from_shadow else "Resumen agregado del catálogo porque la vista SHADOW de familias no aportó filas. Esto no acredita ausencia de corte SHADOW ni aperturas PAPER."))
     if tab == "coverage":
         return render_table(p, destination, tab, shadow_rows(p, "capacity"), "Coverage causal", CAPACITY, CAPACITY_DETAIL,
+                            identity=False, evidence=False,
                             note="Untouched/late se informa sólo con evidencia causal. No se certifica detección completa ni capacidad por benchmark fuera de rueda.")
     kind = {"discovery": "discovery", "tradeability": "tradeability", "excluidos": "exclusions"}[tab]
     return render_table(p, destination, tab, shadow_rows(p, kind), dict(destination.tabs)[tab], OPPORTUNITIES, OPPORTUNITY_DETAIL,

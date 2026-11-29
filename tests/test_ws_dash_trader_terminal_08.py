@@ -216,8 +216,9 @@ def test_missing_candidate_contract_and_database_fail_closed(database, tmp_path)
     missing = tmp_path / "never-create.db"
     html, _ = build_page("/", {}, missing)
     assert not missing.exists()
-    assert "NO_VERIFICADO" in html
-    assert "real_orders_sent=NO_VERIFICADO" in html
+    visible = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
+    assert "NO_VERIFICADO" not in visible
+    assert "SQLite observer_state no publicó real_orders_sent" in visible
 
 
 def test_currencies_are_separate_and_money_is_decimal(database):
@@ -328,12 +329,12 @@ def test_canonical_reports_exposes_only_published_paper_action4(database):
     target.write_text(json.dumps(payload))
     with Store(database, now=NOW) as s:
         rejected = _action4_card(Projection(s))
-    assert "NO_VERIFICADO" in rejected and "/api/reports/action4" not in rejected
+    assert "no cumple el contrato de seguridad PAPER" in rejected and "/api/reports/action4" not in rejected
     payload["safety"]["real_orders_sent"] = False
     target.write_text(json.dumps(payload))
     with Store(database, now=NOW) as s:
         rejected_boolean = _action4_card(Projection(s))
-    assert "NO_VERIFICADO" in rejected_boolean and "/api/reports/action4" not in rejected_boolean
+    assert "no cumple el contrato de seguridad PAPER" in rejected_boolean and "/api/reports/action4" not in rejected_boolean
 
 
 def test_counterfactual_profiles_show_three_verified_lanes_without_extra_table(database):
@@ -752,7 +753,7 @@ def test_scalar_diagnostic_secrets_and_invalid_amounts_do_not_leak():
     html = table(sample, "Reader", fields("component|Fuente;amount|Monto|money"), fields("detail|Diagnóstico"))
     assert "example-private-value" not in html
     assert "[REDACTED] sensitive detail" in html
-    assert "not-a-number" not in html and "NO_VERIFICADO" in html
+    assert "not-a-number" not in html and "no es un número finito válido" in html
 
 
 def test_cauciones_have_visible_navigation_and_separate_paper_decisions(client, database):
@@ -843,7 +844,7 @@ def test_home_does_not_call_failed_performance_read_an_empty_day(client, monkeyp
     from rc6_trader_dashboard.components import timeline
     assert "Sin registros en este scope (0)" in preview(Page("paper_positions", [], 0, "AVAILABLE"), "Posiciones", "/en-vivo/posiciones")
     assert "NO_VERIFICADO" not in timeline([], verified_empty=True)
-    assert "NO_VERIFICADO" in timeline([])
+    assert "Falta una generación SHADOW comprometida" in timeline([])
     failed = Page("paper_positions", reason="PERFORMANCE_READ_ERROR")
     assert "PERFORMANCE_READ_ERROR" in preview(failed, "Posiciones", "/en-vivo/posiciones")
     monkeypatch.setattr(Projection, "performance", lambda self, today=False: failed)
@@ -1009,6 +1010,34 @@ def test_unverified_cells_and_modal_keep_reason_visible_and_strip_credentials():
     assert any("lectores o supervisores" in reason for reason in reasons)
     assert "api_token=private" not in html
     assert all(item.select_one(".unverified-reason") for item in doc.select(".unverified-value"))
+    assert "NO_VERIFICADO" not in doc.get_text(" ", strip=True)
+
+
+@pytest.mark.parametrize("recorded_at,count,sha,expected", [
+    (STAMP, 0, "a" * 40, "Deploy V2 acreditó PAPER/0 al instalar"),
+    (STAMP, False, "a" * 40, "no cumple la atestación PAPER/0"),
+    (STAMP, 1, "a" * 40, "no cumple la atestación PAPER/0"),
+    (STAMP, 0, "b" * 40, "corresponde a otro SHA o árbol"),
+    ((NOW + timedelta(seconds=1)).isoformat(), 0, "a" * 40, "posterior al corte"),
+])
+def test_shell_binds_deploy_cut_without_claiming_a_live_attestation(tmp_path, monkeypatch, recorded_at, count, sha, expected):
+    from rc6_trader_dashboard.shell import _real_order_receipt
+
+    db = tmp_path / "data" / "paper_v17" / "observer.db"
+    folder = db.parent.parent / "deploy"
+    folder.mkdir(parents=True)
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "f" * 40)
+    (folder / "CURRENT_STATE_V2.json").write_text(json.dumps({
+        "candidate_sha": sha, "candidate_tree_sha": "f" * 40, "image_id": "sha256:" + "a" * 64,
+        "deployment_sha": "e" * 40, "download_receipt_sha256": "0" * 64, "recorded_at": recorded_at,
+        "validation_status": "VALIDATED_RUNTIME", "mode": "PRODUCTION_PAPER",
+        "real_order_capability": "BLOCKED", "real_order_routes": "NOT_CALLED", "real_orders_sent": count,
+    }))
+    state = {"real_orders_sent": 0, "heartbeat_at": STAMP}
+    message, alert = _real_order_receipt(state, Projection(Store(db, now=NOW)).release_evidence)
+    assert expected in message and "Falta un recibo independiente para el corte actual." in message and not alert
+    assert _real_order_receipt({**state, "real_orders_sent": 1}, ({}, ""))[1]
 
 
 def test_iol_profile_displays_live_authority_and_ppi_historical_provenance(database, monkeypatch):
@@ -1032,5 +1061,5 @@ def test_iol_profile_displays_live_authority_and_ppi_historical_provenance(datab
     strip = doc.select_one("#operational-strip")
     assert "Autenticación IOL REST" in strip.get_text(" ", strip=True)
     assert "Autenticación PPI" not in strip.get_text(" ", strip=True)
-    assert any("observación IOL REST vigente" in reason.get_text(" ", strip=True)
+    assert any("IOL REST" in reason.get_text(" ", strip=True) and "mercado" in reason.get_text(" ", strip=True)
                for reason in strip.select(".unverified-reason"))

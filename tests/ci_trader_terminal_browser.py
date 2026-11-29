@@ -5,29 +5,88 @@ synthetic ledgers and intercepted HTTP, never a provider or deployed runtime.
 The exact Python/financial contract remains automatically discovered pytest.
 """
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 from pathlib import Path
 import sys
 import tempfile
+from threading import Thread
 from urllib.parse import urlsplit, parse_qs
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from rc6_trader_dashboard.navigation import CANONICAL_PATHS, LEGACY
 from rc6_trader_dashboard.routes import build_page
+from scripts import rc6_dashboard_playwright_postdeploy as visual
+
+
+def fixture_database(temporary):
+    fixture = importlib.util.spec_from_file_location("ws08_browser_fixture", ROOT / "tests/test_ws_dash_trader_terminal_08.py")
+    module = importlib.util.module_from_spec(fixture)
+    fixture.loader.exec_module(module)
+    return module.database.__wrapped__(Path(temporary))
+
+
+@contextmanager
+def serve_fixture(database):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            if parsed.path == "/health":
+                payload, headers = '{"status":"ok"}', {"Content-Type": "application/json"}
+            elif parsed.path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
+            else:
+                params = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
+                payload, headers = build_page(parsed.path, params, database)
+                headers["Content-Type"] = "text/html; charset=utf-8"
+            body = payload.encode("utf-8")
+            self.send_response(200)
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def run_exact(output, channel):
+    output.mkdir(parents=True, exist_ok=True)
+    result = {"schema": visual.SCHEMA, "state": "BLOQUEADO", "routes": [],
+              "dataset": "SYNTHETIC_FIXTURE", "provider_requests": 0}
+    try:
+        with tempfile.TemporaryDirectory(prefix="porota-trader-ui-") as temporary:
+            with serve_fixture(fixture_database(temporary)) as base_url:
+                visual.navigate(base_url, result, channel=channel)
+                visual.require_full_coverage(result)
+        result["state"] = "ARTEFACTO_VALIDADO"
+    finally:
+        (output / "browser-gate.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    print(json.dumps({key: value for key, value in result.items() if key != "routes"}, ensure_ascii=False))
 
 
 def run(output):
     from playwright.sync_api import sync_playwright
-    fixture = importlib.util.spec_from_file_location("ws08_browser_fixture", ROOT / "tests/test_ws_dash_trader_terminal_08.py")
-    module = importlib.util.module_from_spec(fixture)
-    fixture.loader.exec_module(module)
     output.mkdir(parents=True, exist_ok=True)
     findings, requests, renders = [], [], []
     with tempfile.TemporaryDirectory(prefix="porota-ws08-browser-") as temporary:
-        database = module.database.__wrapped__(Path(temporary))
+        database = fixture_database(temporary)
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
             page = browser.new_page(viewport={"width": 1440, "height": 980}, reduced_motion="reduce")
@@ -66,14 +125,17 @@ def run(output):
             page.set_viewport_size({"width": 800, "height": 980})
             print("BROWSER_INTERACTION_START=manual", flush=True)
             page.goto("http://terminal.test/instrumentos?currency=ARS")
-            detail_id = page.locator("details.row-detail").first.get_attribute("id")
-            page.locator("details.row-detail summary").first.click()
+            trigger = page.locator("tr[data-row] button[data-detail-dialog]").first
+            detail_id = trigger.get_attribute("aria-controls")
+            trigger.click()
+            assert page.locator("#" + detail_id).get_attribute("open") is not None
+            page.keyboard.press("Escape")
             page.evaluate("window.scrollTo(0,250)")
             page.locator("#refresh-data").focus()
             y = page.evaluate("window.scrollY")
             page.locator("#refresh-data").click()
             page.wait_for_function("document.getElementById('refresh-status').textContent.includes('Datos actualizados')")
-            assert page.locator("#" + detail_id).get_attribute("open") is not None
+            assert page.locator("#" + detail_id).count() == 1
             assert page.locator("#filter-currency").input_value() == "ARS"
             assert page.evaluate("document.activeElement.id") == "refresh-data"
             assert abs(page.evaluate("window.scrollY") - y) < 2
@@ -127,4 +189,10 @@ def run(output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
-    run(parser.parse_args().output)
+    parser.add_argument("--exact", action="store_true")
+    parser.add_argument("--channel", default="chrome")
+    args = parser.parse_args()
+    if args.exact:
+        run_exact(args.output, args.channel)
+    else:
+        run(args.output)

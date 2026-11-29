@@ -3,7 +3,7 @@ import re
 from cg_paper_workspace import artifact_root
 from dg_dashboard_daily_result_ux_hf6 import public_report_row
 from rc6_action4_audit import published_audit_is_safe
-from .components import Field, fields, funnel, metric, notice, e, clock, badge, sanitized, unverified, value_html
+from .components import PAGE_REASONS, Field, fields, funnel, metric, notice, e, clock_text, badge, sanitized, unverified, value_html
 from .datasets import shadow_rows, artifact
 from .view_common import render_table, PERFORMANCE, PERFORMANCE_DETAIL, CLOSES, CLOSE_DETAIL, committed_funnel
 
@@ -19,8 +19,10 @@ def _action4_card(p):
     """Show the already published PAPER audit; page views never run the job."""
     payload, state = p.bounded_file("reports/rc6_action4_auditoria_latest.json",
                                     root=artifact_root(p.store.path))
-    if state != "AVAILABLE" or not published_audit_is_safe(payload):
-        return notice("Action 4 · NO_VERIFICADO: auditoría PAPER publicada ausente, inválida o fuera del límite de lectura.")
+    if state != "AVAILABLE":
+        return notice("Action 4 · " + PAGE_REASONS.get(state, state))
+    if not published_audit_is_safe(payload):
+        return notice("Action 4 · El recibo publicado no cumple el contrato de seguridad PAPER de la auditoría.")
     window = payload.get("window") if isinstance(payload.get("window"), dict) else {}
     origin = payload.get("origin") if isinstance(payload.get("origin"), dict) else {}
     separation = payload.get("separation") if isinstance(payload.get("separation"), dict) else {}
@@ -47,7 +49,8 @@ def _action4_card(p):
     lesson_panel = ("<h3>Lecciones del cierre · " + e(daily["periodo"]) + "</h3>"
                     "<p class='muted'>Resumen descriptivo del recibo diario; no acredita ventaja ni la rueda actual.</p>"
                     "<ul>" + lesson_rows + "</ul>") if lesson_rows else (
-                    "<p class='muted'>Lecciones de cierre NO_VERIFICADO: falta un recibo PAPER con sesión MARKET_CLOSED para este día.</p>")
+                    "<p class='muted'>El recibo de cierre no incluye lecciones para esta rueda.</p>" if verified_day else
+                    "<p class='muted'>Falta un recibo PAPER con cierre MARKET_CLOSED y fecha de la rueda.</p>")
     return ("<section class='panel'><h2>Action 4 · auditoría publicada</h2>"
             "<p class='muted'>Recibo histórico PAPER; su fecha no certifica la rueda actual.</p>"
             f"<dl class='facts'>{rows}</dl>" + lesson_panel +
@@ -114,11 +117,13 @@ def render(p, destination, tab):
             note='WOULD_CONFIRM/WARN/REJECT exige publicación comparable y clocks válidos. Un reporte antiguo sigue visible como histórico; no acredita salud LIVE.')
     if tab == "performance":
         return render_table(p, destination, tab, p.performance(), "Performance por moneda / estrategia / familia", PERFORMANCE, PERFORMANCE_DETAIL,
+                            aggregate=True,
                             note="El win rate se presenta junto a la muestra, los costos, el neto, la expectativa y el profit factor cuando están definidos. La ventaja y la calibración fuera de muestra requieren evidencia propia.")
     if tab == "senales":
         return render_table(p, destination, tab, shadow_rows(p, "signals"), "Señales & cohorts · score_is_probability=false",
                             fields("family|Familia;strategy|Estrategia;state|OOS|status;sample_size|Muestra|number;score_bucket|Bucket de score"),
                             fields("hit_rate|Hit rate|percent;forward_returns|Forward returns;mfe|MFE validada;mae|MAE validada;auc|AUC dataset validado;calibration|Calibración OOS;registry_version|Registry / versión"),
+                            aggregate=True,
                             note="La cohorte SHADOW agrega instrumentos. AUC y calibración requieren la publicación del conjunto de datos correspondiente.")
     if tab == "salidas":
         return render_table(p, destination, tab, p.positions(closed=True), "Salidas factuales PAPER", CLOSES,
@@ -134,7 +139,7 @@ def render(p, destination, tab):
         for row in local.get("rows", []):
             from .projection import json_object
             identity=json_object(row["identity_json"]); body=json_object(row["body_json"])
-            local_panel += "<p class='muted'>" + e(str(identity.get("symbol"))+" / "+str(identity.get("currency"))+" / "+str(identity.get("settlement"))+" · "+str(row["session"])+" · "+str(body.get("quality"))+" · minutos "+str(body.get("captured_minutes"))+"/"+str(body.get("expected_minutes"))+" · faltantes "+str(body.get("missing_minutes"))+" · publicación "+clock(row["known_at"])) + "</p>"
+            local_panel += "<p class='muted'>" + e(str(identity.get("symbol"))+" / "+str(identity.get("currency"))+" / "+str(identity.get("settlement"))+" · "+str(row["session"])+" · "+str(body.get("quality"))+" · minutos "+str(body.get("captured_minutes"))+"/"+str(body.get("expected_minutes"))+" · faltantes "+str(body.get("missing_minutes"))+" · publicación "+clock_text(row["known_at"])) + "</p>"
         return local_panel + render_table(p, destination, tab, p.history(), "Calidad & coverage histórica",
                             fields("symbol|Ticker;family|Familia;row_count|Filas históricas|number;series_last_session|Última sesión;freshness|Sesiones históricas|status"),
                             fields("date_from|Desde;date_to|Hasta;expected_last_session|Última sesión esperada;last_ingest_at|Última ingesta|time;ingest_freshness|Frescura de ingesta|status;coverage|Coverage;gaps|Gaps;depth|Profundidad;candles|Velas;readiness_authority|Autoridad sobre readiness;source|Fuente"),
@@ -148,6 +153,7 @@ def render(p, destination, tab):
         counts = p.counts()
         return _action4_card(p) + committed_funnel(p) + render_table(p, destination, tab, p.performance(today=True), "Journal de la rueda · ART", PERFORMANCE,
                                            (*PERFORMANCE_DETAIL, *fields("exit_reasons|Motivos de salida;why_no_trade|Why no trade;late_missed|Late/missed discovery causal;no_trade_baseline|No-trade baseline;cash_opportunity_cost|Costo de oportunidad caja|money;caucion_opportunity_cost|Costo de oportunidad caución|money;alerts|Alertas / incidentes")),
+                                           aggregate=True,
                                            note="No-trade baseline y late/missed requieren evidencia causal. Se conservan moneda y atribución; no se reconstruyen oportunidades perdidas por intuición.")
     page = p.store.page("report_registry", order="id DESC" if "id" in p.store.columns("report_registry") else "", offset=p.offset)
     for row in page.rows:

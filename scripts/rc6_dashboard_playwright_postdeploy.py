@@ -33,7 +33,7 @@ from scripts.porota_actions_host import connection, decode_receipt, require, val
 
 SCHEMA = "porota.dashboard.playwright.v1"
 BODY_LIMIT = 2 * 1024**2
-PROXY_SECONDS = 240
+PROXY_SECONDS = 420
 PRIMARY_ROUTES = tuple(item.path for item in DESTINATIONS)
 NAVIGATION_LABELS = {item.path: item.label for item in DESTINATIONS} | {
     view_path(item, tab): label for item in DESTINATIONS for tab, label in item.tabs if view_path(item, tab) != item.path}
@@ -43,7 +43,7 @@ SECONDARY_ROUTES = {"/validacion": "sistema/validacion", "/sistema/validacion?ch
                     "/sistema/scheduler?offset=20": "sistema/scheduler"}
 UNKNOWN_AUDIT = r"""root => {
     const normalize = value => (value || '').normalize('NFD').replace(/\p{Diacritic}/gu, '').trim().toLowerCase();
-    const textPattern = /(?:^|[^\p{L}\p{N}_])(NO[_\s-]+VERIFICAD[OA])(?=$|[^\p{L}\p{N}_])/giu;
+    const textPattern = /(?:^|[^\p{L}\p{N}])(NO[_\s-]+VERIFICAD[OA])(?=$|[^\p{L}\p{N}])/giu;
     const hasVisibleText = element => element && element.getClientRects().length &&
         getComputedStyle(element).visibility === 'visible' && element.textContent.trim().length > 0;
     const legacyReason = /(?:\bfalta(?:n)?\b|\brequiere\b|\brevisar\b|\bsin (?:reloj|registros|eventos|datos|recibo|evidencia|publicaci[oó]n|consulta)\b|\bausente\b|\bvencid[oa]\b|\bno (?:disponible|publicad[oa]|acreditad[oa])\b|\bfuera del l[ií]mite\b)/iu;
@@ -365,6 +365,110 @@ def audit_route(page, base_url, path, view, row):
         row["unverified_labels"] = page.locator("body").evaluate(UNKNOWN_AUDIT)
 
 
+def audit_controls(page, row, deadline):
+    from playwright.sync_api import Error
+
+    scope = page.locator("#terminal-content")
+    buttons = scope.locator("button[data-detail-dialog]:visible:not(tr[data-row] button)")
+    disclosures = scope.locator("details > summary:visible")
+    forms = scope.locator("form.filters[method='get']:visible")
+    counts = {"non_row_dialogs": buttons.count(), "dialogs_closed_by_button": 0,
+              "disclosures": disclosures.count(), "disclosures_checked": 0,
+              "filters": forms.count(), "filters_checked": 0, "pagination": "NO_NEXT_PAGE"}
+    row["controls"] = counts
+    findings = []
+    for button in buttons.all():
+        if time.monotonic() >= deadline:
+            break
+        target = button.get_attribute("aria-controls")
+        if not target or not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", target):
+            continue
+        dialog = scope.locator("dialog[id=" + json.dumps(target) + "]")
+        try:
+            button.click(timeout=1_200)
+            if dialog.count() == 1 and dialog.evaluate("d => d.open && d.matches(':modal')"):
+                findings.append(dialog.evaluate(UNKNOWN_AUDIT))
+                dialog.get_by_role("button", name="Cerrar detalle", exact=True).click(timeout=1_200)
+                counts["dialogs_closed_by_button"] += int(not dialog.evaluate("d => d.open"))
+        except Error:
+            page.keyboard.press("Escape")
+    for summary in disclosures.all():
+        if time.monotonic() >= deadline:
+            break
+        parent = summary.locator("xpath=..")
+        opened = parent.evaluate("d => d.open")
+        try:
+            summary.click(timeout=1_200)
+            if parent.evaluate("d => d.open") != opened:
+                if not opened:
+                    findings.append(parent.evaluate(UNKNOWN_AUDIT))
+                summary.click(timeout=1_200)
+                counts["disclosures_checked"] += int(parent.evaluate("d => d.open") == opened)
+        except Error:
+            continue
+    path = row["path"]
+    for form in forms.all():
+        if time.monotonic() >= deadline:
+            break
+        form.locator("#filter-q").fill("RC6_AUDIT_FILTER")
+        with page.expect_navigation(wait_until="domcontentloaded", timeout=5_000) as filtered:
+            form.get_by_role("button", name="Aplicar filtros", exact=True).click(timeout=1_500)
+        if not (filtered.value and filtered.value.ok and
+                parse_qs(urlsplit(page.url).query).get("q") == ["RC6_AUDIT_FILTER"] and
+                scope.get_attribute("data-view") == "/".join(CANONICAL_PATHS[path])):
+            continue
+        findings.append(scope.evaluate(UNKNOWN_AUDIT))
+        with page.expect_navigation(wait_until="domcontentloaded", timeout=5_000) as cleared:
+            scope.get_by_role("link", name="Limpiar filtros", exact=True).click(timeout=1_500)
+        counts["filters_checked"] += int(bool(cleared.value and cleared.value.ok and
+                                             "q" not in parse_qs(urlsplit(page.url).query)))
+    next_page = scope.get_by_role("link", name="Mostrar 10 más", exact=True).first
+    if next_page.count():
+        counts["pagination"] = "BLOQUEADO"
+        with page.expect_navigation(wait_until="domcontentloaded", timeout=6_000) as advanced:
+            next_page.click(timeout=1_500)
+        if advanced.value and advanced.value.ok and parse_qs(urlsplit(page.url).query).get("offset") == ["10"]:
+            findings.append(scope.evaluate(UNKNOWN_AUDIT))
+            later_rows = audit_row_details(page, deadline)
+            row["later_page_details"] = later_rows
+            findings.append(later_rows["unverified_labels"])
+            counts["pagination"] = "CHECKED"
+        page.goto(urljoin(page.url, path), wait_until="domcontentloaded", timeout=8_000)
+    row["controls_unverified_labels"] = unknown_rollup(findings)
+
+
+def audit_selected_identity(page, base_url, deadline):
+    page.goto(base_url + "/instrumentos", wait_until="domcontentloaded", timeout=8_000)
+    button = page.locator("#terminal-content tr[data-row] button[data-detail-dialog]").first
+    if not button.count():
+        return {"state": "BLOQUEADO", "reason": "CATALOG_NO_SELECTABLE_IDENTITY", "routes": []}
+    button.click(timeout=2_000)
+    link = page.locator("dialog[open] a[href^='/instrumentos/ficha?identity=']").first
+    if not link.count():
+        return {"state": "BLOQUEADO", "reason": "CATALOG_ROW_WITHOUT_EXACT_IDENTITY", "routes": []}
+    with page.expect_navigation(wait_until="domcontentloaded", timeout=6_000) as selected:
+        link.click(timeout=1_500)
+    query = urlsplit(page.url).query
+    keys = json.loads(parse_qs(query).get("identity", ["null"])[0])
+    require(selected.value and selected.value.ok and isinstance(keys, list) and len(keys) == 5
+            and all(isinstance(key, str) and key for key in keys), "DASHBOARD_SELECTION_INVALID")
+    routes, findings = [], []
+    for tab in ("ficha", "mercado", "contrato", "evidencia"):
+        path = "/instrumentos/" + tab
+        response = page.goto(base_url + path + "?" + query, wait_until="domcontentloaded", timeout=8_000)
+        content = page.locator("#terminal-content")
+        require(response and response.ok and content.get_attribute("data-view") == "instrumentos/" + tab,
+                "DASHBOARD_SELECTED_ROUTE_FAILED")
+        findings.append(content.evaluate(UNKNOWN_AUDIT))
+        rows = audit_row_details(page, deadline)
+        findings.append(rows["unverified_labels"])
+        controls = {"path": path}
+        audit_controls(page, controls, deadline)
+        findings.append(controls["controls_unverified_labels"])
+        routes.append({"path": path, "details": rows, "controls": controls["controls"]})
+    return {"state": "CHECKED", "routes": routes, "unverified_labels": unknown_rollup(findings)}
+
+
 def audit_milestones(page, receipt):
     from playwright.sync_api import Error, TimeoutError, expect
 
@@ -403,7 +507,7 @@ def audit_milestones(page, receipt):
     receipt["milestone_unverified_labels"] = unknown_rollup(findings)
 
 
-def navigate(base_url, receipt):
+def navigate(base_url, receipt, *, channel="chrome"):
     from playwright.sync_api import Error, expect, sync_playwright
 
     def restrict(route):
@@ -414,7 +518,7 @@ def navigate(base_url, receipt):
 
     deadline = time.monotonic() + PROXY_SECONDS - 25
     with sync_playwright() as playwright:
-        with playwright.chromium.launch(channel="chrome") as browser:
+        with playwright.chromium.launch(channel=channel) as browser:
             context = browser.new_context(viewport={"width": 1440, "height": 900}, service_workers="block")
             context.route("**/*", restrict)
             page = context.new_page()
@@ -435,8 +539,9 @@ def navigate(base_url, receipt):
                     audit_route(page, base_url, path, view, row)
                     if row["verified"]:
                         row["first_page_details"] = audit_row_details(page, deadline - 30)
+                        audit_controls(page, row, deadline - 30)
                 except Error:
-                    row["reason"] = "DASHBOARD_VIEW_UNVERIFIED"
+                    row.update(verified=False, reason="DASHBOARD_VIEW_UNVERIFIED")
                 row["elapsed_ms"] = round((time.monotonic() - started) * 1000)
 
             details = [row["first_page_details"] for row in receipt["routes"] if "first_page_details" in row]
@@ -444,16 +549,22 @@ def navigate(base_url, receipt):
                                              for key in ("available", "attempted", "opened", "labels_match",
                                                          "fields_match", "focus_restored")}
             checks = [row["unverified_labels"] for row in receipt["routes"] if "unverified_labels" in row]
+            checks += [row["controls_unverified_labels"] for row in receipt["routes"]
+                       if "controls_unverified_labels" in row]
             receipt["unverified_labels"] = unknown_rollup(checks + [row["unverified_labels"] for row in details])
             receipt["menu_navigation_count"] = sum(row.get("menu_click_verified", False) for row in receipt["routes"])
             receipt["javascript_error_count"] = len(errors)
             require(all(row["verified"] for row in receipt["routes"]), "DASHBOARD_ROUTES_FAILED")
             secondary_results = {}
+            secondary_checks = []
             for path, view in SECONDARY_ROUTES.items():
                 response = page.goto(base_url + path, wait_until="domcontentloaded", timeout=6_000)
                 secondary_results[path] = bool(response and response.status == 200 and
                     page.locator("#terminal-content").get_attribute("data-view") == view)
+                secondary_checks.append(page.locator("body").evaluate(UNKNOWN_AUDIT))
             receipt["secondary_routes"] = secondary_results
+            receipt["secondary_unverified_labels"] = unknown_rollup(secondary_checks)
+            receipt["selected_identity"] = audit_selected_identity(page, base_url, deadline - 12)
 
             page.goto(base_url + "/sistema/evidencia", wait_until="domcontentloaded", timeout=10_000)
             page.locator("a[href='/sistema/validacion']").first.click()
@@ -472,11 +583,36 @@ def navigate(base_url, receipt):
             require(all(secondary_results.values()) and not errors, "DASHBOARD_ROUTES_FAILED")
 
 
+def require_full_coverage(receipt):
+    require(receipt["menu_navigation_count"] == len(CANONICAL_PATHS) and all(
+        row["menus"][key] for row in receipt["routes"] for key in
+        ("primary_destinations_match", "subview_destinations_match", "active_primary", "active_subview")),
+        "DASHBOARD_MENU_COVERAGE_INCOMPLETE")
+    detail_counts = receipt["first_page_details"]
+    later = [row["later_page_details"] for row in receipt["routes"] if "later_page_details" in row]
+    selection = receipt["selected_identity"]
+    require(selection["state"] == "CHECKED" and len(selection["routes"]) == 4,
+            "DASHBOARD_EXACT_IDENTITY_UNVERIFIED")
+    for counts in (detail_counts, *later, *(row["details"] for row in selection["routes"])):
+        require(all(counts[key] == counts["available"] for key in
+                    ("attempted", "opened", "labels_match", "fields_match", "focus_restored")),
+                "DASHBOARD_DETAIL_COVERAGE_INCOMPLETE")
+    for item in (*receipt["routes"], *selection["routes"]):
+        controls = item["controls"]
+        require(controls["non_row_dialogs"] == controls["dialogs_closed_by_button"]
+                and controls["disclosures"] == controls["disclosures_checked"]
+                and controls["filters"] == controls["filters_checked"] and controls["pagination"] != "BLOQUEADO",
+                "DASHBOARD_CONTROL_COVERAGE_INCOMPLETE")
+    require(sum(receipt[key]["total"] for key in ("unverified_labels", "milestone_unverified_labels",
+                                                "secondary_unverified_labels"))
+            + selection["unverified_labels"]["total"] == 0, "DASHBOARD_GENERIC_LABELS_VISIBLE")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-receipt", type=Path)
     parser.add_argument("--receipt", type=Path)
-    parser.add_argument("--require-explained", action="store_true")
+    parser.add_argument("--require-explained", action="store_true", help="Require full coverage and zero visible generic labels.")
     parser.add_argument("--serve", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.serve:
@@ -496,17 +632,7 @@ def main():
         with dashboard_tunnel(expected, os.environ) as base_url:
             navigate(base_url, receipt)
         if args.require_explained:
-            require(receipt["menu_navigation_count"] == len(CANONICAL_PATHS) and all(
-                row["menus"][key] for row in receipt["routes"] for key in
-                ("primary_destinations_match", "subview_destinations_match", "active_primary", "active_subview")),
-                "DASHBOARD_MENU_COVERAGE_INCOMPLETE")
-            detail_counts = receipt["first_page_details"]
-            require(all(detail_counts[key] == detail_counts["available"] for key in
-                        ("attempted", "opened", "labels_match", "fields_match", "focus_restored")),
-                    "DASHBOARD_DETAIL_COVERAGE_INCOMPLETE")
-            require((receipt["unverified_labels"]["unexplained"] +
-                     receipt["milestone_unverified_labels"]["unexplained"]) == 0,
-                    "DASHBOARD_UNVERIFIED_LABELS_UNEXPLAINED")
+            require_full_coverage(receipt)
         receipt.update(state="VERIFICADO", real_orders_sent=0, browser="chromium", read_only=True)
     except Exception as error:
         receipt["reason"] = (str(error) if isinstance(error, ValueError) and
