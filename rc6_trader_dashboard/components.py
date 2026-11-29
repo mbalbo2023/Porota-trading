@@ -145,6 +145,7 @@ DISPLAY_REASONS = {
 
 def operator_text(text):
     """Translate evidence codes at the display boundary, keeping their qualifiers."""
+    text = str(text)
     for code, description in DISPLAY_REASONS.items():
         text = text.replace(code, description)
     return EMBEDDED_UNKNOWN.sub("SIN_RECIBO_PUBLICADO", text)

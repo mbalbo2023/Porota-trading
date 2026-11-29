@@ -1038,6 +1038,7 @@ def test_shell_binds_deploy_cut_without_claiming_a_live_attestation(tmp_path, mo
     message, alert = _real_order_receipt(state, Projection(Store(db, now=NOW)).release_evidence)
     assert expected in message and "Falta un recibo independiente para el corte actual." in message and not alert
     assert _real_order_receipt({**state, "real_orders_sent": 1}, ({}, ""))[1]
+    assert "estado local de SQLite" in _real_order_receipt(state)[0]
 
 
 def test_iol_profile_displays_live_authority_and_ppi_historical_provenance(database, monkeypatch):

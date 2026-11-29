@@ -6,13 +6,13 @@ from .projection import UNKNOWN
 from urllib.parse import urlencode
 
 
-def _real_order_receipt(state, release):
+def _real_order_receipt(state, release=None):
     """The local counter and the physical postflight refer to different cuts."""
     value = state.get("real_orders_sent")
     if type(value) is int and value > 0:
         return (f"real_orders_sent={value} · ALERTA: valor registrado en BD local",
                 "Alerta de seguridad: contador de órdenes reales distinto de cero.")
-    marker, failure = release
+    marker, failure = release or ({}, "Este panel consulta solamente el estado local de SQLite.")
     if marker:
         cut = clock_text(marker["recorded_at"])
         proof = f"Deploy V2 acreditó PAPER/0 al instalar · {cut} · imagen {marker['image_id']}"
