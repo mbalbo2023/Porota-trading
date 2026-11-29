@@ -4104,6 +4104,8 @@ def run():
                     feasibility["iol_wire_usage"] = metrics["wire_usage"]
                 if metrics and isinstance(metrics.get("wire_budget"), dict):
                     feasibility["iol_wire_budget"] = metrics["wire_budget"]
+                if metrics and isinstance(metrics.get("trade_coverage"), dict):
+                    feasibility["iol_trade_coverage"] = metrics["trade_coverage"]
             _write_scanner_metrics(store, "UNIVERSE",
                   (cycle_started, cycle_finished, eligible_total, len(symbols), cycle_ok,
                    cycle_failures, duration, cursor_before, cursor_after, recommended,

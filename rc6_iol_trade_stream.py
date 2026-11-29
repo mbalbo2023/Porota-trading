@@ -143,6 +143,7 @@ class IOLTradeStream:
         self._trades = {}
         self._quotes = {}
         self._quotes_enabled = quotes
+        self._accepted_frames = {"trade_at": 0, "quote_at": 0}
         self._subscribed = {}
         self._state = "WAITING_FOR_SCANNER"
         self._stream_token = None
@@ -208,6 +209,10 @@ class IOLTradeStream:
     def _keys(self):
         with self._lock:
             return set(self._wanted)
+
+    def _frame_counts(self):
+        with self._lock:
+            return self._accepted_frames["trade_at"], self._accepted_frames["quote_at"]
 
     def _has_wanted(self):
         with self._lock:
@@ -291,6 +296,7 @@ class IOLTradeStream:
                 if (self._wanted.get(key) == active[key]
                         and (previous is None or evidence[field] >= previous[field])):
                     cache[key] = evidence
+                    self._accepted_frames[field] += 1
 
         if token != self._bearer() or (pool is not None and not pool._session_allowed(token, authenticate=True)):
             return
@@ -606,6 +612,9 @@ class IOLTradeStreamPool:
                       "catalog_transport_keys": len(self._catalog), "continuous_desired": len(self._assigned),
                       "continuous_subscribed": len(continuous), "rotating_desired": overflow,
                       "rotating_subscribed": len(rotating)}
+            frames = [stream._frame_counts() for stream in self._streams]
+            counts["accepted_trade_frames_total"] = sum(trade for trade, _ in frames)
+            counts["accepted_quote_frames_total"] = sum(quote for _, quote in frames)
             if include_keys:
                 counts["continuous_ack_keys"] = list(map(list, sorted(continuous)))
             return counts
