@@ -35,4 +35,4 @@ def render(p, destination, tab):
                             note="Untouched/late se informa sólo con evidencia causal. No se certifica detección completa ni capacidad por benchmark fuera de rueda.")
     kind = {"discovery": "discovery", "tradeability": "tradeability", "excluidos": "exclusions"}[tab]
     return render_table(p, destination, tab, shadow_rows(p, kind), dict(destination.tabs)[tab], OPPORTUNITIES, OPPORTUNITY_DETAIL,
-                        filters=True, note="Tradeability NO es señal direccional ni probabilidad. HOT ≠ BUY; DISCOVERY/WARM no tienen entry_authority.")
+                        note="Tradeability NO es señal direccional ni probabilidad. HOT ≠ BUY; DISCOVERY/WARM no tienen entry_authority.")

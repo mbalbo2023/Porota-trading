@@ -148,10 +148,10 @@ class CollectionPolicy:
     def validate(self) -> None:
         if not 1 <= self.batch_size <= MAX_BATCH_SIZE:
             raise ValueError("batch_size must be between 1 and 50")
-        if self.min_interval_seconds < 1.0:
-            raise ValueError("min_interval_seconds must be at least 1.0")
-        if not 1 <= self.max_calls_per_minute <= 40:
-            raise ValueError("max_calls_per_minute must be between 1 and 40")
+        if not isfinite(self.min_interval_seconds) or self.min_interval_seconds <= 0:
+            raise ValueError("min_interval_seconds must be positive and finite")
+        if type(self.max_calls_per_minute) is not int or self.max_calls_per_minute < 1:
+            raise ValueError("max_calls_per_minute must be a positive integer")
         if self.metadata_ttl_seconds < 60:
             raise ValueError("metadata_ttl_seconds must be at least 60")
         if self.retry_attempts < 0:
@@ -187,6 +187,7 @@ class RateGovernor:
         cooldown = max(0.0, self.open_until - now)
         return {
             "capacity_per_minute": capacity, "used_last_minute": used,
+            "min_interval_seconds": self.policy.min_interval_seconds,
             "reserved_exit": reserved_exit, "reserved_auth": reserved_auth,
             "available_non_exit": 0 if cooldown else max(0, capacity - used - reserved_exit - reserved_auth),
             "cooldown_seconds": cooldown,

@@ -414,17 +414,26 @@ def audit_controls(page, row, deadline):
         if time.monotonic() >= deadline:
             break
         form.locator("#filter-q").fill("RC6_AUDIT_FILTER")
-        with page.expect_navigation(wait_until="domcontentloaded", timeout=5_000) as filtered:
-            form.get_by_role("button", name="Aplicar filtros", exact=True).click(timeout=1_500)
+        # Keep the click's actionability timeout separate from the page render.
+        # Otherwise the click can time out after submitting a valid GET.
+        began = time.monotonic()
+        with page.expect_navigation(url=lambda url: urlsplit(url).path == path,
+                                    wait_until="domcontentloaded", timeout=8_000) as filtered:
+            form.get_by_role("button", name="Aplicar filtros", exact=True).click(timeout=1_500, no_wait_after=True)
         if not (filtered.value and filtered.value.ok and
                 parse_qs(urlsplit(page.url).query).get("q") == ["RC6_AUDIT_FILTER"] and
                 scope.get_attribute("data-view") == "/".join(CANONICAL_PATHS[path])):
             continue
+        applied_ms = round((time.monotonic() - began) * 1_000)
         findings.append(scope.evaluate(UNKNOWN_AUDIT))
-        with page.expect_navigation(wait_until="domcontentloaded", timeout=5_000) as cleared:
-            scope.get_by_role("link", name="Limpiar filtros", exact=True).click(timeout=1_500)
+        began = time.monotonic()
+        with page.expect_navigation(url=lambda url: urlsplit(url).path == path,
+                                    wait_until="domcontentloaded", timeout=8_000) as cleared:
+            scope.get_by_role("link", name="Limpiar filtros", exact=True).click(timeout=1_500, no_wait_after=True)
         counts["filters_checked"] += int(bool(cleared.value and cleared.value.ok and
                                              "q" not in parse_qs(urlsplit(page.url).query)))
+        row.setdefault("filter_timing", []).append(
+            {"apply_ms": applied_ms, "clear_ms": round((time.monotonic() - began) * 1_000)})
     next_page = scope.get_by_role("link", name="Mostrar 10 más", exact=True).first
     if next_page.count():
         counts["pagination"] = "BLOQUEADO"

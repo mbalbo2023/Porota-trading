@@ -3,7 +3,7 @@ from .components import PAGE_REASONS, Field, badge, clock, e, metric, notice, nu
 from .projection import UNKNOWN, freshness
 
 
-def preview(page, title, path, *, key="symbol"):
+def preview(page, title, path, *, key="symbol", clocks=()):
     def short_reason(row):
         reason = row.get("reason_summary") or row.get("reason") or row.get("exit_reason") or row.get("close_reason")
         if not reason or reason == UNKNOWN:
@@ -14,7 +14,9 @@ def preview(page, title, path, *, key="symbol"):
         identity = value_html(row, Field(key, "Identidad de la vista previa"))
         state = badge(row.get("state") or row.get("status") or row.get("final"), reason=row.get("reason"))
         currency = value_html(row, Field("currency", "Moneda")) if key == "symbol" else ""
-        return f"<li><b>{identity}</b>{state}<span>{currency}</span><small>{short_reason(row)}</small></li>"
+        timing = " · ".join(f"{e(field.label)} {value_html(row, field)}" for field in clocks)
+        when = f"<small>{timing}</small>" if timing else ""
+        return f"<li><b>{identity}</b>{state}<span>{currency}</span>{when}<small>{short_reason(row)}</small></li>"
     rows = "".join(item(row) for row in page.rows[:5])
     empty = ("<li>Sin registros en este scope (0).</li>" if page.state == "AVAILABLE" else
              "<li>" + unverified(PAGE_REASONS.get(page.reason, page.reason or "La fuente no publicó registros para este alcance.")) + "</li>")

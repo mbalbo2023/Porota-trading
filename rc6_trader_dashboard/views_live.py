@@ -25,20 +25,25 @@ def render(p, destination, tab):
                         f"De {len(watched)} con heartbeat exigido · incluye sólo heartbeats vigentes", kind="count")
         content = "<div class='metric-grid'>" + cards + "</div>" + committed_funnel(p)
         content += "<div class='split-panels'>" + preview(shadow_rows(p, "opportunities"), "Oportunidades", "/en-vivo/oportunidades") + timeline(events.rows, verified_empty=events.state == "AVAILABLE") + "</div>"
-        content += "<div class='split-panels'>" + preview(p.positions(limit=5), "1. Operaciones abiertas ahora", "/en-vivo/posiciones") + preview(p.positions(closed=True, today=True, limit=5), "2. Operaciones cerradas hoy", "/en-vivo/cierres") + "</div>"
-        content += preview(p.decisions(), "3. Decisiones en vivo — BUY / HOLD / abstenciones", "/en-vivo/decisiones")
+        content += "<div class='split-panels'>" + preview(
+            p.positions(limit=5), "Operaciones abiertas", "/en-vivo/posiciones",
+            clocks=fields("opened_at|Apertura|datetime")) + preview(
+            p.positions(closed=True, today=True, limit=5), "Operaciones cerradas hoy", "/en-vivo/cierres",
+            clocks=fields("opened_at|Apertura|datetime;closed_at|Cierre|datetime")) + "</div>"
+        content += preview(p.decisions(), "Decisiones en vivo", "/en-vivo/decisiones",
+                           clocks=fields("decided_at|Decisión|datetime"))
         content += preview(shadow_rows(p, "capacity"), "Capacidad & Coverage", "/en-vivo/capacidad", key="engine")
         content += "<a class='text-link' href='/scalping'>Abrir Scalping en Trading</a>"
         return content
     if tab == "oportunidades":
         events = shadow_rows(p, "events")
         return (render_table(p, destination, tab, shadow_rows(p, "opportunities"), "Mesa de oportunidades", OPPORTUNITIES, OPPORTUNITY_DETAIL,
-                             filters=True, note="HOT indica prioridad de observación, no BUY. Si capacidad OPEN no está demostrada, una fila HOT conserva señal NOT_READY y SCANNER_CAPACITY. Tradeability no es señal direccional ni probabilidad.") + timeline(events.rows, verified_empty=events.state == "AVAILABLE"))
+                             note="HOT indica prioridad de observación, no BUY. Si capacidad OPEN no está demostrada, una fila HOT conserva señal NOT_READY y SCANNER_CAPACITY. Tradeability no es señal direccional ni probabilidad.") + timeline(events.rows, verified_empty=events.state == "AVAILABLE"))
     if tab == "decisiones":
         return render_table(p, destination, tab, p.decisions(), "Decisiones factuales PAPER", DECISIONS, DECISION_DETAIL,
                             note="Cada decisión conserva signal, economics y risk. HOLD sin gate de compra muestra NOT_EVALUATED para economics/risk. La verificación de BUY exige un recibo del gate; cada HOLD muestra su motivo publicado. El score no es una probabilidad.")
     if tab == "posiciones":
-        return render_table(p, destination, tab, p.positions(), "Posiciones y seguridad de salida", POSITIONS, POSITION_DETAIL, filters=True,
+        return render_table(p, destination, tab, p.positions(), "Posiciones y seguridad de salida", POSITIONS, POSITION_DETAIL,
                             note="La ganancia o pérdida PAPER no realizada usa el bid fresco, la entrada, la cantidad remanente, el multiplicador y el costo histórico. Un fill ejecutable requiere evidencia vigente y coherente. MFE y MAE requieren una trayectoria validada.")
     if tab == "cierres":
         stats = p.close_win_rate_today()
@@ -49,9 +54,9 @@ def render(p, destination, tab):
         summary = ("<div class='metric-grid'>" +
                    metric("Win rate de cierres hoy", stats["win_rate"], detail, kind="percent") +
                    metric("Muestra de cierres hoy", stats["sample"],
-                          "Posiciones cerradas PAPER · rueda ART · mismos filtros", kind="number") + "</div>")
+                          "Posiciones cerradas PAPER · rueda ART", kind="number") + "</div>")
         return summary + render_table(p, destination, tab, p.positions(closed=True, today=True),
-                                      "Cierres de la rueda · ART", CLOSES, CLOSE_DETAIL, filters=True)
+                                      "Cierres de la rueda · ART", CLOSES, CLOSE_DETAIL)
     if tab == "capacidad":
         return render_table(p, destination, tab, shadow_rows(p, "capacity"), "Capacidad & Coverage", CAPACITY, CAPACITY_DETAIL,
                             identity=False, evidence=False,

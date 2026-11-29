@@ -46,12 +46,13 @@ def number(value, decimals=2):
         return UNKNOWN
 
 
-def clock(value):
+def clock(value, *, include_year=False):
     try:
         stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         if stamp.tzinfo is None:
             return UNKNOWN
-        return stamp.astimezone(TZ).strftime("%d/%m %H:%M:%S ART")
+        date_format = "%d/%m/%Y" if include_year else "%d/%m"
+        return stamp.astimezone(TZ).strftime(date_format + " %H:%M:%S ART")
     except (TypeError, ValueError, OverflowError):
         # Provider boundary clocks (observed year1) may parse successfully but
         # underflow when historical ART offsets are applied. Display unknown;
@@ -180,7 +181,7 @@ def field_reason(row, field, value):
     missing = value is None or value == "" or unknown_value(value)
     if row.get("_read_reason") in {"DATASET_NOT_PUBLISHED", "DATASET_SCHEMA_OR_READ_ERROR", "DATABASE_READ_UNAVAILABLE"}:
         return f"{field.label} · {PAGE_REASONS[row['_read_reason']]}{scope}"
-    if field.kind == "time":
+    if field.kind in {"time", "datetime"}:
         return (f"Falta el reloj de {field.label}{scope}." if missing else
                 f"El reloj de {field.label}{scope} aporta una fecha con zona horaria inválida o ausente.")
     if field.kind in {"money", "count", "number", "percent", "score"}:
@@ -199,9 +200,11 @@ def value_html(row, field):
         return badge(value, reason=field_reason(row, field, value))
     if value is None or value == "" or unknown_value(value):
         return unverified(field_reason(row, field, value))
-    if field.kind == "time":
-        formatted = clock(value)
-        return unverified(field_reason(row, field, value)) if formatted == UNKNOWN else e(formatted)
+    if field.kind in {"time", "datetime"}:
+        formatted = clock(value, include_year=field.kind == "datetime")
+        if formatted == UNKNOWN:
+            return unverified(field_reason(row, field, value))
+        return f"<time datetime='{e(value)}'>{e(formatted)}</time>" if field.kind == "datetime" else e(formatted)
     if field.kind in {"money", "count", "number", "percent", "score"}:
         formatted = number(value, 0 if field.kind == "count" else 2)
         if formatted == UNKNOWN:
@@ -280,7 +283,7 @@ def pager(page, path, filters, table_id):
 def table(page, title, columns, extra=(), *, path="", filters=None, table_id="main-table", aggregate=False, identity=True, evidence=True):
     column_classes = [
         " ".join(name for name, enabled in (
-            ("secondary", i > 2),
+            ("secondary", i > 2 and f.kind != "datetime"),
             ("readiness-column", f.key == "readiness" and f.kind == "status"),
         ) if enabled)
         for i, f in enumerate(columns)
