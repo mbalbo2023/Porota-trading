@@ -131,8 +131,10 @@ class Bar:
 
 
 def init_schema(store):
+    from rc6_iol_intraday import TRADE_SAMPLE_IDENTITY_SQL
+
     with store.connect() as c:
-        c.executescript('''
+        c.executescript(f'''
         CREATE TABLE IF NOT EXISTS candle_series(
           series_id TEXT PRIMARY KEY, identity_json TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS candle_versions(
@@ -159,6 +161,9 @@ def init_schema(store):
           body_json TEXT NOT NULL, UNIQUE(origin,row_key,body_hash));
         CREATE INDEX IF NOT EXISTS idx_iol_trade_sample_time
           ON historical_raw_archive(recorded_at,id)
+          WHERE origin='IOL_REST_TRADE_SAMPLE' AND quality='SAMPLED';
+        CREATE INDEX IF NOT EXISTS idx_iol_trade_sample_identity_time
+          ON historical_raw_archive({TRADE_SAMPLE_IDENTITY_SQL},recorded_at,id)
           WHERE origin='IOL_REST_TRADE_SAMPLE' AND quality='SAMPLED';
         ''')
 

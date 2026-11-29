@@ -1602,6 +1602,130 @@ def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_rese
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
 
 
+def _archived_scalping_trade(db, key, number, trade_at, received_at):
+    from bl_candle_engine import archive_raw
+
+    receipt = f"{number:064x}"
+    assert archive_raw(db, origin="IOL_REST_TRADE_SAMPLE", row_key=receipt, quality="SAMPLED",
+                       recorded_at=received_at, payload={"identity": key, "trade_at": trade_at.isoformat(),
+                       "wire_sha256": receipt, "price": "100",
+                       "iol_day_counter": {"nominals": str(number), "gateway_generation": "a" * 64,
+                                           "stream_session": "b" * 64}})
+
+
+def test_iol_scalping_reads_complete_window_for_selected_identity(tmp_path):
+    from bl_candle_engine import init_schema
+    from rc6_iol_intraday import read_windows
+
+    store = PaperStore(tmp_path / "scalping-scoped-windows.sqlite")
+    init_schema(store)
+    other_currency = (GGAL[0], GGAL[1], GGAL[2], "USD", GGAL[4])
+    with store.connect() as db:
+        for number in range(16):
+            event = AT - timedelta(seconds=2, minutes=15 - number)
+            _archived_scalping_trade(db, GGAL, number + 1, event, event + timedelta(seconds=1))
+        for number in range(1024):
+            event = AT - timedelta(microseconds=number + 10)
+            _archived_scalping_trade(db, other_currency, number + 32, event, event)
+        db.execute("""INSERT INTO historical_raw_archive(origin,row_key,body_hash,recorded_at,quality,body_json)
+            VALUES('IOL_REST_TRADE_SAMPLE','broken','broken',?,'SAMPLED','{')""", (AT.isoformat(),))
+        assert GGAL not in read_windows(db, AT)
+        windows = read_windows(db, AT, identities=(GGAL, GGAL))
+        assert list(windows) == [GGAL]
+        assert len(windows[GGAL]["points"]) == 15
+        assert all(point["volume"] == Decimal(1) for point in windows[GGAL]["points"])
+        assert read_windows(db, AT, identities=()) == {}
+
+
+@pytest.mark.parametrize("scenario", ["valid", "newer_cycle", "owner_changed", "budget_changed", "expired",
+                                      "missing", "no_hot"])
+def test_iol_scalping_worker_uses_verified_shadow_lane(tmp_path, monkeypatch, scenario):
+    import bu_instrument_catalog as catalog
+    import cf_intraday_scalping as scalping
+    import rc6_iol_market_gateway as gateway
+    from bl_candle_engine import init_schema
+    from rc6_dynamic_universe.iol_capacity import cycle_evidence, safe_iol_capacity
+    from rc6_trader_dashboard import generation
+
+    store = PaperStore(tmp_path / "scalping-shadow-priority.sqlite")
+    init_schema(store)
+    first, second, warm, unselected = ((ticker, *GGAL[1:]) for ticker in ("YPFD", "GGAL", "PAMP", "ALUA"))
+    keys = (first, second, warm, unselected)
+    budget = {"calls_per_minute": 40, "scanner_batch_limit": 6, "scanner_calls_per_instrument": 3,
+              "batches_per_minute": 1, "planned_exit_calls": 2}
+    metrics = {"provider": "IOL_REST", "authenticated": True, "trade_stream_state": "SUBSCRIBED",
+               "session_generation": "a" * 64, "rate_limited_attempts": 0,
+               "wire_budget": {"capacity_per_minute": 40, "reserved_exit": 2, "reserved_auth": 1}}
+    cycles = []
+    lag = timedelta(minutes=1) if scenario == "newer_cycle" else timedelta()
+    with store.connect() as db:
+        db.execute("""CREATE TABLE universe_cycle_metrics(
+            id INTEGER PRIMARY KEY, detail, started_at, finished_at)""")
+        for index in range(4 if lag else 3):
+            start = AT - timedelta(seconds=130 - index * 60) - lag
+            finish = start + timedelta(seconds=6)
+            tick = finish.isoformat()
+            metrics["wire_attempts"] = len(keys) * 3 * (index + 1)
+            pairs = [[key, tick, tick, tick, metrics["session_generation"]] for key in keys]
+            cycle = cycle_evidence(metrics, pairs, budget, complete=True)
+            db.execute("INSERT INTO universe_cycle_metrics(detail,started_at,finished_at) VALUES(?,?,?)",
+                       (json.dumps({"iol_capacity_cycle": cycle}), start.isoformat(), tick))
+            cycles.append({**cycle, "started_at": start.isoformat(), "finished_at": tick})
+        for index, key in enumerate(keys):
+            for number in range(16):
+                event = AT - timedelta(seconds=2, minutes=15 - number)
+                _archived_scalping_trade(db, key, 16 * index + number + 1, event, event)
+    report_at = AT - lag
+    capacity = safe_iol_capacity(cycles[:3], as_of=report_at)
+    assert capacity["safe_limit"] == 3
+    pipeline = {"STRATEGY_ELIGIBLE": True, "TRADEABLE": True, "SIGNAL_READY": True}
+    report = {"mode": "SHADOW", "status": "SHADOW_OBSERVING", "phase": "OPEN",
+              "real_orders_sent": 0, "real_routes": "NOT_CALLED", "as_of": report_at.isoformat(),
+              "engines": {"SCALPING": {"capacity": capacity, "preopen_digest": "b" * 64,
+                  "selected": [warm, first, second], "telemetry": [
+                      {"identity": key, "state": "WARM" if key == warm or scenario == "no_hot" else "HOT",
+                       "signal_result": "SAMPLES_READY", "pipeline": pipeline,
+                       "strategy_source_at": report_at.isoformat(), "book_at": report_at.isoformat()} for key in keys]}}}
+    cut = {"state": "COMMITTED_COHERENT_SHADOW", "report": report}
+    if scenario == "owner_changed":
+        metrics["session_generation"] = "c" * 64
+    elif scenario == "budget_changed":
+        metrics["wire_budget"]["capacity_per_minute"] = 41
+    elif scenario == "expired":
+        report["as_of"] = (AT - timedelta(minutes=3)).isoformat()
+    elif scenario == "missing":
+        cut = {"state": "NO_VERIFICADO", "reason": "COMMITTED_GENERATION_NOT_PUBLISHED"}
+    monkeypatch.setattr(generation, "read_shadow", lambda _: cut)
+    monkeypatch.setattr(gateway, "IOLGatewayClient",
+                        lambda **_: SimpleNamespace(owner_status=lambda: metrics))
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setattr(catalog, "iol_spot_catalog", lambda *_, **__: {key: key for key in keys})
+    evaluated, selections = [], []
+
+    def evaluate(store, key, *, at, iol_windows):
+        evaluated.append(key)
+        assert len(iol_windows[key]["points"]) == 15
+        return "HOLD"
+
+    monkeypatch.setattr(scalping, "evaluate_candidate", evaluate)
+    monkeypatch.setattr(scalping, "_heartbeat", lambda *_, **kw: selections.append(json.loads(kw["detail"]))
+                        if "detail" in kw else None)
+    stop = Event()
+    monkeypatch.setattr(stop, "wait", lambda _: stop.set())
+    scalping.run_worker(store, stop, clock_fn=lambda: AT)
+    if scenario in {"valid", "newer_cycle"}:
+        assert evaluated == [first, second]
+        assert selections[0]["observed"] == [list(first), list(second)]
+    elif scenario == "no_hot":
+        assert not evaluated
+        assert selections[0]["priority_reason"] == "IOL_SCALPING_SHADOW_NO_HOT_KEYS"
+    else:
+        assert set(evaluated) == set(keys)
+        assert selections[0]["priority_source"] == "BASELINE"
+    with store.connect() as db:
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("asset_reused", (False, True))
 def test_iol_dynamic_capacity_uses_completed_live_cycle_evidence(asset_reused):
     from rc6_dynamic_universe.iol_capacity import cycle_evidence, paper_capacity, safe_iol_capacity
