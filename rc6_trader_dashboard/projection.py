@@ -11,6 +11,7 @@ from functools import cached_property
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import time
@@ -106,10 +107,13 @@ def validated_metrics(payload, now):
     by_metric = result.get("metric_provenance", {})
     for metric in ("yield", "duration", "parity", "accrued", "iv", "greeks", "open_interest"):
         provenance = by_metric.get(metric, {}) if isinstance(by_metric, dict) else {}
+        grade = freshness(provenance.get("as_of"), now) if isinstance(provenance, dict) else UNKNOWN
         valid = (isinstance(provenance, dict) and provenance.get("validated") is True
-                 and provenance.get("source") and freshness(provenance.get("as_of"), now) == "FRESH")
-        if not valid:
+                 and provenance.get("source") and grade == "FRESH")
+        if not valid and metric in result:
             result.pop(metric, None)
+            result[metric + "_reason"] = ("Venció la medición del productor de esta métrica."
+                if grade == "STALE" else "Faltan fuente, validación o reloj vigente para la métrica de esta variante.")
     return result
 
 
@@ -301,6 +305,33 @@ class Projection:
                 "heartbeat_freshness": freshness(state.get("heartbeat_at"), self.now, heartbeat_budget),
                 "market_age": age(state.get("last_market_data_at"), self.now),
                 "market_freshness": freshness(state.get("last_market_data_at"), self.now)}
+
+    @cached_property
+    def release_evidence(self):
+        """A Deploy V2 marker attests its installation cut only."""
+        sha = os.getenv("POROTA_BUILD_SHA", "")
+        tree = os.getenv("POROTA_CANDIDATE_TREE_SHA", "")
+        if not all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (sha, tree)):
+            return {}, "El proceso del dashboard no tiene SHA y árbol de release configurados."
+        row, status = self.bounded_file("CURRENT_STATE_V2.json", root=self.store.path.parent.parent / "deploy")
+        if status != "AVAILABLE":
+            return {}, status
+        if (row.get("candidate_sha"), row.get("candidate_tree_sha")) != (sha, tree):
+            return {}, "El marcador de Deploy V2 corresponde a otro SHA o árbol."
+        if row.get("validation_status") != "VALIDATED_RUNTIME":
+            return {}, "Deploy V2 todavía no publicó la validación física del release."
+        if not all(isinstance(row.get(key), str) and re.fullmatch(pattern, row[key])
+                   for key, pattern in (("image_id", r"sha256:[0-9a-f]{64}"),
+                                        ("deployment_sha", r"[0-9a-f]{40}"),
+                                        ("download_receipt_sha256", r"[0-9a-f]{64}"))):
+            return {}, "El marcador de Deploy V2 no aporta digest, SHA de promoción y hash de descarga válidos."
+        if age(row.get("recorded_at"), self.now) is None:
+            return {}, "El marcador de Deploy V2 tiene reloj inválido o posterior al corte."
+        if (row.get("mode") != "PRODUCTION_PAPER" or row.get("real_order_capability") != "BLOCKED"
+                or row.get("real_order_routes") != "NOT_CALLED" or type(row.get("real_orders_sent")) is not int
+                or row["real_orders_sent"] != 0):
+            return {}, "El marcador de Deploy V2 no cumple la atestación PAPER/0."
+        return row, ""
 
     @cached_property
     def shadow_root(self):
@@ -1076,7 +1107,12 @@ class Projection:
                 data = stream.read(FILE_LIMIT + 1)
             if len(data) > FILE_LIMIT:
                 return {}, "EVIDENCE_SIZE_LIMIT"
-            payload = json.loads(data)
-            return (payload, "AVAILABLE") if isinstance(payload, dict) else ({}, "EVIDENCE_INVALID")
-        except (OSError, ValueError, TypeError):
+        except FileNotFoundError:
             return {}, "EVIDENCE_NOT_PUBLISHED"
+        except OSError:
+            return {}, "EVIDENCE_READ_FAILED"
+        try:
+            payload = json.loads(data)
+        except (ValueError, TypeError):
+            return {}, "EVIDENCE_INVALID"
+        return (payload, "AVAILABLE") if isinstance(payload, dict) else ({}, "EVIDENCE_INVALID")

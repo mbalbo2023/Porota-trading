@@ -121,9 +121,11 @@ def test_dashboard_no_enmascara_el_contador_de_ordenes_reales():
     assert 'state["real_orders_sent"] = 0' not in source
     assert '_card("Órdenes reales", "0"' not in source
     # Local SQLite zero/NULL/text/bool never certifies physical PAPER/0.
-    for value in (None, 0, "0", False):
+    for value, diagnosis in ((None, "no publicó real_orders_sent"), (0, "real_orders_sent=0 en SQLite"),
+                             ("0", "contador de órdenes reales inválido"), (False, "contador de órdenes reales inválido")):
         card = dashboard._real_orders_local_card(value)
-        assert "NO_VERIFICADO" in card
+        assert diagnosis in card and "estado local de SQLite" in card
+        assert "NO_VERIFICADO" not in card
         assert "NINGUNA" not in card and "card-green" not in card
     positive = dashboard._real_orders_local_card(3)
     assert "real_orders_sent=3" in positive

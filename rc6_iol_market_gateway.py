@@ -61,7 +61,8 @@ SALE_BOOK_RETENTION = 256
 PREPARE_TRADES_LIMIT = MAX_TRADES // 2  # A full batch must fit the 4 KiB IPC request.
 RECENT_TRADE_SECONDS = 120
 TRADE_POOL_COUNTS = ("catalog_transport_keys", "continuous_desired", "continuous_subscribed",
-                     "rotating_desired", "rotating_subscribed", "open_connections")
+                     "rotating_desired", "rotating_subscribed", "open_connections",
+                     "accepted_trade_frames_total", "accepted_quote_frames_total")
 TRADE_POOL_STATES = frozenset({"WAITING_FOR_SESSION", "WAITING_FOR_SCANNER", "WAITING_FOR_BEARER",
                                "SUBSCRIBING", "SUBSCRIBED", "DEGRADED"})
 TRADE_POOL_REASONS = frozenset({"", "IOL_WS_ROTATION_CAPACITY", "IOL_WS_RATE_LIMITED", "IOL_WS_FORBIDDEN",

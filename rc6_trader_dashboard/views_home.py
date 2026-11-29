@@ -1,5 +1,5 @@
 """Home is state and attention, with five-item previews instead of inventories."""
-from .components import PAGE_REASONS, Field, badge, clock, e, metric, notice, number, fields, definition_list, unverified, value_html
+from .components import PAGE_REASONS, Field, badge, clock, e, metric, notice, number, fields, definition_list, operator_text, unverified, value_html
 from .projection import UNKNOWN, freshness
 
 
@@ -8,12 +8,13 @@ def preview(page, title, path, *, key="symbol"):
         reason = row.get("reason_summary") or row.get("reason") or row.get("exit_reason") or row.get("close_reason")
         if not reason or reason == UNKNOWN:
             return unverified("El registro no publica el motivo de esta observación.")
-        value = str(reason)
+        value = operator_text(str(reason))
         return e(value if len(value) <= 130 else value[:127] + "… (ver detalle)")
     def item(row):
         identity = value_html(row, Field(key, "Identidad de la vista previa"))
         state = badge(row.get("state") or row.get("status") or row.get("final"), reason=row.get("reason"))
-        return f"<li><b>{identity}</b>{state}<span>{e(row.get('currency') or '')}</span><small>{short_reason(row)}</small></li>"
+        currency = value_html(row, Field("currency", "Moneda")) if key == "symbol" else ""
+        return f"<li><b>{identity}</b>{state}<span>{currency}</span><small>{short_reason(row)}</small></li>"
     rows = "".join(item(row) for row in page.rows[:5])
     empty = ("<li>Sin registros en este scope (0).</li>" if page.state == "AVAILABLE" else
              "<li>" + unverified(PAGE_REASONS.get(page.reason, page.reason or "La fuente no publicó registros para este alcance.")) + "</li>")

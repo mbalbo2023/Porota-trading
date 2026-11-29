@@ -1,30 +1,31 @@
 """Shared shell; only eight primary links on every trader page."""
-from .components import Field, badge, clock, e, unverified, value_html
+from .components import PAGE_REASONS, Field, badge, clock, clock_text, e, operator_text, unverified, value_html
 from .design_system import CSS, SCRIPT
 from .navigation import DESTINATIONS, view_path
 from .projection import UNKNOWN
 from urllib.parse import urlencode
 
 
-def _real_order_receipt(state):
-    """A mutable local SQLite counter never attests an external runtime fact.
-
-    In particular, a locally forged fresh heartbeat does not establish the
-    identity of the writer or bind the observation to a deployed image/SHA.
-    This projection has no cryptographically bound runtime receipt yet.
-    """
+def _real_order_receipt(state, release=None):
+    """The local counter and the physical postflight refer to different cuts."""
     value = state.get("real_orders_sent")
-    if type(value) is not int or value < 0:
-        # SQLite can expose malformed or unavailable facts. False and "0"
-        # must not silently pass as a verified integer counter.
-        return ("real_orders_sent=NO_VERIFICADO · estado actual NO_VERIFICADO · falta un contador numérico válido en la base observada.",
-                "Alerta de integridad: contador de órdenes reales no verificable." if value is not None else "")
-    if value > 0:
+    if type(value) is int and value > 0:
         return (f"real_orders_sent={value} · ALERTA: valor registrado en BD local",
                 "Alerta de seguridad: contador de órdenes reales distinto de cero.")
-    return (f"real_orders_sent=0 (último valor almacenado) · observación histórica"
-            f" · BD local (heartbeat {clock(state.get('heartbeat_at'))})"
-            " · origen/runtime no acreditado · estado actual NO_VERIFICADO", "")
+    marker, failure = release or ({}, "Este panel consulta solamente el estado local de SQLite.")
+    if marker:
+        cut = clock_text(marker["recorded_at"])
+        proof = f"Deploy V2 acreditó PAPER/0 al instalar · {cut} · imagen {marker['image_id']}"
+    else:
+        proof = PAGE_REASONS.get(failure, failure)
+    if value is None:
+        return f"SQLite observer_state no publicó real_orders_sent · {proof}", ""
+    if type(value) is not int or value < 0:
+        return (f"SQLite observer_state publicó un contador de órdenes reales inválido · {proof}",
+                "Alerta de integridad: contador de órdenes reales inválido.")
+    heartbeat = clock_text(state.get("heartbeat_at"), missing="observer_state sin reloj de heartbeat válido")
+    return (f"real_orders_sent=0 en SQLite · heartbeat {heartbeat} · {proof}"
+            " · Falta un recibo independiente para el corte actual.", "")
 
 
 def render(destination, tab, projection, content):
@@ -44,17 +45,23 @@ def render(destination, tab, projection, content):
     links = "".join(f"<a href='{item.path}' {current(item.key == destination.key)}><span class='nav-icon' aria-hidden='true'>{item.icon}</span>{item.label}</a>" for item in DESTINATIONS)
     retained = urlencode({k: v for k, v in projection.filters.items() if v and k != "offset"})
     tabs = "".join(f"<a href='{view_path(destination, key)}{e('?' + retained) if retained else ''}' {current(key == tab)}>{label}</a>" for key, label in destination.tabs)
-    real_order_status, real_order_alert = _real_order_receipt(state)
+    real_order_status, real_order_alert = _real_order_receipt(state, projection.release_evidence)
     iol_profile = getattr(projection, "market_provider", "PPI") == "IOL_REST"
     auth = projection.iol_authentication if iol_profile else {"state": state.get("ppi_auth"),
             "reason": "El registro del observer no aporta estado de autenticación PPI."}
     market_clock = state.get("last_market_data_at")
     market_age = state.get("market_age")
     market_freshness = state["market_freshness"]
+    market_gap = "El observer no publica un reloj de mercado utilizable para este corte."
     if iol_profile:
         from .projection import freshness
         row = projection.store.one("api_health", "component=?", ("IOL_REST_MARKETDATA",))
-        if row.get("state") != "VERDE" or freshness(row.get("checked_at"), projection.now, 180) != "FRESH":
+        check = freshness(row.get("checked_at"), projection.now, 180)
+        market_gap = ("api_health no publicó un chequeo IOL_REST_MARKETDATA." if not row else
+                      "Venció el chequeo IOL REST de mercado (180 s)." if check == "STALE" else
+                      "El chequeo IOL REST carece de reloj válido." if check == UNKNOWN else
+                      "Falta una observación IOL REST vigente con reloj de mercado.")
+        if row.get("state") != "VERDE" or check != "FRESH":
             market_clock, market_age, market_freshness = None, None, UNKNOWN
     def clock_value(label, timestamp, seconds, state, reason):
         if clock(timestamp) == UNKNOWN or seconds is None:
@@ -64,29 +71,28 @@ def render(destination, tab, projection, content):
     values = (
         ("Modo runtime", value_html(state, Field("mode", "Modo runtime"))),
         ("Sesión", value_html(state, Field("session_state", "Fase de rueda"))),
-        ("Selector / capacidad", e(selector)),
+        ("Selector / capacidad", e(selector) if selector != UNKNOWN else unverified(
+            PAGE_REASONS.get(projection.shadow.get("reason"),
+                "El corte SHADOW no publica una política de capacidad vigente."))),
         ("Autenticación IOL REST" if iol_profile else "Autenticación PPI", badge(auth["state"], reason=auth.get("reason"))),
         ("Órdenes reales observadas", e(real_order_status)),
         ("Heartbeat", clock_value("Antigüedad del heartbeat", state.get("heartbeat_at"), state.get("heartbeat_age"),
                                   state["heartbeat_freshness"], "El observer no aporta un heartbeat utilizable para este corte.")),
         ("Último dato de mercado", clock_value("Antigüedad del dato de mercado", market_clock, market_age, market_freshness,
-                                               "Falta una observación IOL REST vigente con reloj de mercado." if iol_profile else
-                                               "El observer no publica un reloj de mercado utilizable para este corte.")),
+                                               market_gap)),
         ("Reloj operativo", e(clock(projection.now.isoformat()))),
     )
     strip_parts = []
     for label, value in values:
         aria = " role='status' aria-live='polite'" if label == "Órdenes reales observadas" else ""
-        missing_selector = label == "Selector / capacidad" and selector == UNKNOWN
-        classes = "strip-item unverified-value" if missing_selector else "strip-item"
-        explanation = ("<small class='unverified-reason'>Falta un corte SHADOW vigente que acredite la capacidad.</small>"
-                       if missing_selector else "")
-        strip_parts.append(f"<div class='{classes}'{aria}><b>{e(label)}</b><span>{value}</span>{explanation}</div>")
+        strip_parts.append(f"<div class='strip-item'{aria}><b>{e(label)}</b><span>{value}</span></div>")
     strip = "".join(strip_parts)
     warning = (f"<div class='notice critical' role='alert'>{e(real_order_alert)}</div>"
                if real_order_alert else "")
     title = dict(destination.tabs)[tab]
-    mode_label = "MODO SIMULACIÓN PRODUCTIVA" if state.get("mode") == "PRODUCTION_PAPER" else "Modo runtime: " + str(state.get("mode") or UNKNOWN)
+    mode_label = ("MODO SIMULACIÓN PRODUCTIVA" if state.get("mode") == "PRODUCTION_PAPER" else
+                  "Modo runtime " + operator_text(str(state["mode"])) if state.get("mode") else
+                  "observer_state no publicó el modo runtime")
     return ("<!doctype html><html lang='es-AR'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
             f"<meta name='referrer' content='no-referrer'><title>{e(destination.label)} · {e(title)} — POROTA TRADING RC6</title><style id='trader-terminal-tokens'>{CSS}</style></head><body>"
             "<a class='skip-link' href='#terminal-content'>Ir al contenido</a>"

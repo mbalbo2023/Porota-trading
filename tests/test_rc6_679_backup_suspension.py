@@ -85,4 +85,5 @@ def test_dashboard_discloses_suspension_without_claiming_deletion():
     html = render(SimpleNamespace(offset=0, filters={}), BY_KEY["sistema"], "backups")
     assert "SUSPENDED_BY_OPERATOR" in html
     assert "no acredita el borrado" in html
-    assert "NO_VERIFICADO" in html
+    assert "La política suspendió la generación de backups de este almacén." in html
+    assert "NO_VERIFICADO" not in html

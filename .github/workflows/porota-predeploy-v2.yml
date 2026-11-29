@@ -215,6 +215,31 @@ jobs:
           test "$functional_result" -eq 0
           test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$functional")" = '0|false'
 
+      - name: Exercise the candidate dashboard in Chromium on synthetic data
+        if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
+        id: trader_browser
+        env:
+          POROTA_RC6_MARKET_PROVIDER: IOL_REST
+        run: |
+          set -Eeuo pipefail
+          if git diff --quiet "$BASE_SHA" "$CANDIDATE_SHA" -- \
+            rc6_trader_dashboard scripts/rc6_dashboard_playwright_postdeploy.py tests/ci_trader_terminal_browser.py; then
+            exit 0
+          fi
+          echo 'ran=true' >> "$GITHUB_OUTPUT"
+          command -v google-chrome >/dev/null
+          python3 -m pip install --disable-pip-version-check -r requirements.lock.txt playwright==1.55.0
+          python3 -B tests/ci_trader_terminal_browser.py --exact --output "$RUNNER_TEMP/porota-browser-proof"
+
+      - name: Preserve the dashboard coverage receipt
+        if: always() && steps.trader_browser.outputs.ran == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: porota-dashboard-browser-${{ env.CANDIDATE_SHA }}
+          path: ${{ runner.temp }}/porota-browser-proof/browser-gate.json
+          if-no-files-found: warn
+          retention-days: 30
+
       - name: Export and validate the immutable release
         if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
         shell: bash

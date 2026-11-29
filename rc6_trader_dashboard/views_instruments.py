@@ -2,12 +2,11 @@
 from .components import fields, definition_list, detail, notice
 from .datasets import contracts, instrument_market
 from .view_common import render_table, CATALOG, CATALOG_DETAIL, SOURCE_DETAIL
-from .views_trading import FAMILY_DETAILS
+from .views_trading import family_detail_fields
 
 
 def family_fields(family):
-    from .views_trading import FAMILY_GROUPS
-    return next((FAMILY_DETAILS[key] for key, values in FAMILY_GROUPS.items() if family in values), ())
+    return family_detail_fields(family)
 
 
 def render(p, destination, tab):

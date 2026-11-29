@@ -129,13 +129,15 @@ def test_header_preserves_factual_off_baseline_for_measured_live_cut():
                "heartbeat_freshness": "FRESH", "market_freshness": "STALE"}
     cut = {"report": {"as_of": (NOW - timedelta(seconds=65)).isoformat(),
                       "capacity_policy": {"status": "OFF_BASELINE"}}}
-    p = SimpleNamespace(now=NOW, runtime=runtime, filters={}, shadow=cut, shadow_fresh=True)
+    p = SimpleNamespace(now=NOW, runtime=runtime, filters={}, shadow=cut, shadow_fresh=True,
+                        release_evidence=({}, "El fixture no publicó un marcador de Deploy."))
     tab = destination.tabs[0][0]
     fresh = render_shell(destination, tab, p, "")
     assert "Selector / capacidad</b><span>OFF_BASELINE</span>" in fresh
     p.shadow_fresh = False
     stale = render_shell(destination, tab, p, "")
-    assert "Selector / capacidad</b><span>NO_VERIFICADO</span>" in stale
+    assert "El corte SHADOW no publica una política de capacidad vigente." in stale
+    assert "Selector / capacidad</b><span>NO_VERIFICADO</span>" not in stale
 
 
 def test_home_attention_highlights_blocking_ars_daily_risk():

@@ -54,9 +54,11 @@ def render(p, destination, tab):
                                       "Cierres de la rueda · ART", CLOSES, CLOSE_DETAIL, filters=True)
     if tab == "capacidad":
         return render_table(p, destination, tab, shadow_rows(p, "capacity"), "Capacidad & Coverage", CAPACITY, CAPACITY_DETAIL,
+                            identity=False, evidence=False,
                             note="La capacidad real exige evidencia OPEN. Un benchmark fuera de rueda no certifica capacidad operativa.")
     if tab == "workers":
-        return render_table(p, destination, tab, p.workers(), "Workers críticos de la rueda", WORKERS, WORKER_DETAIL)
+        return render_table(p, destination, tab, p.workers(), "Workers críticos de la rueda", WORKERS, WORKER_DETAIL,
+                            identity=False, evidence=False)
     cohort=p.market_freshness_cohort()
     panel="<section class='panel'><h2>Relojes por identidad · muestra local</h2>"+notice(
         'Hasta 10 identidades de los últimos 500 registros locales, con prioridad para posiciones abiertas. El diagnóstico compara los relojes de libro, negocio y recepción con una vigencia de 120 s. '+cohort.reason)

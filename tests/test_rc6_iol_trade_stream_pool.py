@@ -161,14 +161,18 @@ def test_540_acknowledged_trades_are_simultaneous_with_stable_assignments_and_ex
         wait_for(lambda: len(market.pending) == 11)
         assert pool.coverage_metrics()["continuous_desired"] == 540
         assert pool.coverage_metrics()["continuous_subscribed"] == 0
+        assert pool.coverage_metrics()["accepted_trade_frames_total"] == 0
+        assert pool.coverage_metrics()["accepted_quote_frames_total"] == 0
         assert pool.recent_trades() == ()
         assert pool.evidence(keys[0]) is None
         market.release_acks()
         wait_for(lambda: len(pool.recent_trades()) == 540)
+        wait_for(lambda: pool.coverage_metrics()["accepted_quote_frames_total"] == 540)
         status = pool.coverage_metrics()
         assert status == {"pool_state": "SUBSCRIBED", "degradation_reason": "", "open_connections": 11,
                           "catalog_transport_keys": 540, "continuous_desired": 540, "continuous_subscribed": 540,
-                          "continuous_ack_keys": list(map(list, keys)), "rotating_desired": 0, "rotating_subscribed": 0}
+                          "continuous_ack_keys": list(map(list, keys)), "rotating_desired": 0, "rotating_subscribed": 0,
+                          "accepted_trade_frames_total": 540, "accepted_quote_frames_total": 540}
         assert all(right - left >= 0.017 for left, right in zip(market.connected, market.connected[1:]))
         assert {request["token"] for _, request in market.calls if request["action"] == "auth_token"} == {"demo-oauth-receipt"}
         assert {request["action"] for _, request in market.calls} == {"auth_token", "subscribe"}

@@ -1,8 +1,9 @@
 """Technical detail belongs here; no host commands or mutations."""
 import json
 from pathlib import Path
+from shutil import disk_usage
 
-from .components import fields, definition_list, detail, notice, metric
+from .components import clock_text, fields, definition_list, detail, notice, metric
 from .datasets import artifact, config, logs
 from .projection import Page
 from .view_common import render_table, WORKERS, WORKER_DETAIL, SOURCES, SOURCE_DETAIL
@@ -11,11 +12,22 @@ from .view_common import render_table, WORKERS, WORKER_DETAIL, SOURCES, SOURCE_D
 def render(p, destination, tab):
     if tab == "resumen":
         state = p.runtime
+        release, release_gap = p.release_evidence
+        try:
+            storage = disk_usage(p.store.path.parent).free / 1024**3 if p.store.connection else None
+        except OSError:
+            storage = None
         cards = "".join((metric("Proceso runtime", state.get("process_state"), "observer_state", kind="status"),
-                         metric("Lectura SQLite", "AVAILABLE" if p.store.connection else "NO_VERIFICADO", "mode=ro / query_only"),
+                         metric("Lectura SQLite", "AVAILABLE" if p.store.connection else None, "mode=ro / query_only",
+                                reason="DATABASE_READ_UNAVAILABLE"),
                          metric("Dashboard", "REQUEST_RENDERED", "Esta solicitud, sin certificar host runtime"),
-                         metric("Disco / última identidad Deploy", None, "Requiere snapshot operativo publicado")))
-        return "<div class='metric-grid'>" + cards + "</div>" + render_table(p, destination, tab, p.workers(), "Salud crítica", WORKERS, WORKER_DETAIL)
+                         metric("Disco del volumen SQLite (GiB libres)", storage, "Medido al renderizar",
+                                kind="number", reason="El dashboard no pudo medir el volumen de observer_v17.db."),
+                         metric("Imagen acreditada por Deploy V2", release.get("image_id"),
+                                f"SHA {release['deployment_sha']} · {clock_text(release['recorded_at'])}" if release else
+                                "data/deploy/CURRENT_STATE_V2.json", reason=release_gap)))
+        return "<div class='metric-grid'>" + cards + "</div>" + render_table(
+            p, destination, tab, p.workers(), "Salud crítica", WORKERS, WORKER_DETAIL, identity=False, evidence=False)
     if tab == "salud":
         state = p.runtime
         cards = "".join((metric("Heartbeat del observer", state.get("heartbeat_freshness"),
@@ -26,6 +38,7 @@ def render(p, destination, tab):
                                 "Corte comprometido; revisar evidencia", kind="status")))
         return "<div class='metric-grid'>" + cards + "</div>" + render_table(
             p, destination, tab, p.workers(), "Salud de runtime y workers", WORKERS, WORKER_DETAIL,
+            identity=False, evidence=False,
             note="Integraciones tiene su propia vista. Un heartbeat o un HTTP 200 no acreditan actividad PAPER ni fills.")
     if tab == "integraciones":
         return render_table(p, destination, tab, p.sources(), "Salud de integración · sin autoridad BUY", SOURCES,
@@ -33,12 +46,13 @@ def render(p, destination, tab):
                             identity=False)
     if tab == "workers":
         return render_table(p, destination, tab, p.workers(critical=False), "Workers & lag", WORKERS,
-                            (*WORKER_DETAIL, *fields("failures|Fallos|number;lag|Lag (s)|number")))
+                            (*WORKER_DETAIL, *fields("failures|Fallos|number;lag|Lag (s)|number")),
+                            identity=False, evidence=False)
     if tab == "scheduler":
         return render_table(p, destination, tab, artifact(p, "scheduler"), "Scheduler · snapshot read-only",
                             fields("unit|Unidad / job;state|Estado|status;freshness|Snapshot freshness|status;next_run|Próximo disparo|time;last_run|Último disparo|time"),
                             fields("enabled|Habilitado;active|Activo;execution_label|Ejecución observada;last_result|Resultado informado por systemd;exec_main_status|Exit status;next_calendar|Próxima por calendario|time;next_monotonic|Próxima por reloj monotónico|time;next_elapse_monotonic|Lectura monotónica original;description|Descripción;reason|Detalle"),
-                            identity=False,
+                            identity=False, evidence=False,
                             note="El próximo disparo usa el primero de los relojes disponibles. Los tiempos de un snapshot vencido se conservan como evidencia histórica.")
     if tab == "evidencia":
         cut = p.shadow
@@ -51,7 +65,8 @@ def render(p, destination, tab):
                "members": manifest.get("files"), "retention": cut["report"].get("evidence_retention"),
                "preopen_digest": cut["report"].get("preopen_file"), "as_of": cut["report"].get("as_of"),
                "observation_coverage": ("COBERTURA_PARCIAL" if truncated is True else
-                                        "SCOPE_COMPLETO" if truncated is False else "NO_VERIFICADO")}
+                                        "SCOPE_COMPLETO" if truncated is False else None),
+               "observation_coverage_reason": "El manifiesto SHADOW no aporta el indicador de truncamiento."}
         return (notice("Sólo CURRENT.json y su generación comprometida/coherente. El adapter requiere el reader canónico de #466; latest/checkpoint/status independientes no son autoridad.") +
                 "<section class='panel'><h2>Validación — Camino a Producción</h2>"
                 "<p>Consultar el estado y las brechas de M0–M11, uno por uno. "
@@ -74,17 +89,19 @@ def render(p, destination, tab):
         if suspended:
             page = Page("ops/policy/rc6-disk-housekeeping-v1.json",
                         [{"store": store, "state": "SUSPENDED_BY_OPERATOR",
-                          "coverage": "NO_VERIFICADO", "protected": "NO_VERIFICADO"}
+                          "reason": "La política suspendió la generación de backups de este almacén."}
                          for store in ("general", "paper", "history")], 3, "AVAILABLE")
             return notice("Generación de backups suspendida por decisión del operador. "
                           "Esta vista no acredita el borrado de archivos previos; consultar el recibo de host.") + render_table(
                 p, destination, tab, page, "Backups · política vigente",
-                fields("store|Store;state|Estado|status;last_backup_at|Último backup|time;coverage|Coverage;protected|Protegido"),
-                fields("last_checkpoint_at|Checkpoint|time;retention|Retención;reason|Excepción"))
+                fields("store|Almacén;state|Estado|status"), fields("reason|Motivo"),
+                identity=False, evidence=False)
         return render_table(p, destination, tab, artifact(p, "backups"), "Backups & protected stores",
                             fields("store|Store;state|Estado|status;last_backup_at|Último backup|time;coverage|Coverage;protected|Protegido"),
                             fields("last_checkpoint_at|Checkpoint|time;retention|Retención;reason|Excepción"))
     if tab == "logs":
-        return render_table(p, destination, tab, logs(p), "Logs sanitizados · últimas 10 líneas", fields("state|Scope|status;line|Mensaje")) + "<a class='text-link' href='/api/trader/logs/download'>Descargar últimas líneas sanitizadas</a>"
+        return render_table(p, destination, tab, logs(p), "Logs sanitizados · últimas 10 líneas",
+                            fields("state|Scope|status;line|Mensaje"), identity=False) + "<a class='text-link' href='/api/trader/logs/download'>Descargar últimas líneas sanitizadas</a>"
     return render_table(p, destination, tab, config(p), "Configuración efectiva no secreta", fields("setting|Setting;value|Valor;origin|Origen;state|Estado|status"),
+                        identity=False, evidence=False,
                         note="Configuración no secreta; los modos operativos continúan usando observer_state como autoridad.")
