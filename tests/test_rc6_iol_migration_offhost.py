@@ -401,12 +401,13 @@ def test_iol_scanner_phases_use_only_iol_and_hold_unqualified_trade_clock(tmp_pa
     assert [row[0] for row in events] == ["GGAL: IOL_LAST_TRADE_CLOCK_UNVERIFIED"]
 
 
-@pytest.mark.parametrize(("seconds", "opened_count", "owner_budget", "expected"), [
-    (60, 0, None, 12), (60, 2, None, 11), (30, 0, None, 6), (60, 21, None, 0),
-    (30, 2, 120, 19),
+@pytest.mark.parametrize(("seconds", "opened_count", "owner_budget", "batch_limit", "selected_count"), [
+    (60, 0, None, 12, 12), (60, 2, None, 11, 11), (30, 0, None, 6, 6), (60, 21, None, 0, 0),
+    # All 64 identities fit the active basket, so the cold slot has no candidate.
+    (30, 2, 120, 19, 18),
 ])
 def test_iol_scanner_plan_respects_wire_limit_and_leaves_room_for_exit(
-        tmp_path, monkeypatch, seconds, opened_count, owner_budget, expected):
+        tmp_path, monkeypatch, seconds, opened_count, owner_budget, batch_limit, selected_count):
     import bf_production_paper_observer as observer
     from be_paper_engine import PaperStore
     from iol_shadow_collector_rc6 import CollectionPolicy, RateGovernor
@@ -423,6 +424,8 @@ def test_iol_scanner_plan_respects_wire_limit_and_leaves_room_for_exit(
     monkeypatch.setattr(observer.financial_catalog, "iol_spot_catalog", lambda *_, **__: keys)
     monkeypatch.setattr(observer, "INTERVAL", seconds)
     monkeypatch.setattr(observer, "ACTIVE_SYMBOL_LIMIT", 20)
+    monkeypatch.setattr(observer, "SIGNAL_MIN_SAMPLES", 6)
+    monkeypatch.setattr(observer, "SIGNAL_WINDOW_MINUTES", 90)
     monkeypatch.setattr(observer, "now_iso", lambda: AT.isoformat())
 
     metrics = None
@@ -435,12 +438,13 @@ def test_iol_scanner_plan_respects_wire_limit_and_leaves_room_for_exit(
     budget = plan["iol_rest_budget"]
     assert eligible == len(keys)
     assert budget["calls_per_minute"] == (owner_budget or CollectionPolicy().max_calls_per_minute)
-    assert len(selected) == budget["scanner_batch_limit"] == expected
-    opened_requests = tuple((key[0], key[1], key[4]) for key in keys[:min(opened_count, expected)])
+    assert budget["scanner_batch_limit"] == batch_limit
+    assert len(selected) == selected_count <= batch_limit
+    opened_requests = tuple((key[0], key[1], key[4]) for key in keys[:min(opened_count, batch_limit)])
     assert selected[:opened_count] == opened_requests
     assert set(map(tuple, plan["cold"])).isdisjoint(map(tuple, plan["opening_identities"]))
-    if expected:
-        planned_calls = expected * budget["scanner_calls_per_instrument"] * budget["batches_per_minute"]
+    if batch_limit:
+        planned_calls = batch_limit * budget["scanner_calls_per_instrument"] * budget["batches_per_minute"]
         assert planned_calls + budget["planned_exit_calls"] + 1 <= budget["calls_per_minute"]
     else:
         assert not plan["opening_identities"]
