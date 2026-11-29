@@ -49,12 +49,12 @@ def render(destination, tab, projection, content):
     _, real_order_alert = _real_order_receipt(state)
     if type(real_order_count) is int and real_order_count >= 0:
         order_status = str(real_order_count)
-        order_class = "badge-blocked" if real_order_count else "badge-pass"
+        order_class = " badge-blocked" if real_order_count else ""
     else:
         order_status = ("SQLite observer_state no publicó real_orders_sent" if real_order_count is None
                         else "Contador SQLite inválido")
-        order_class = "badge-blocked"
-    orders = (f"<span class='order-status'><span class='badge {order_class}'>{e(order_status)}</span>"
+        order_class = " badge-blocked"
+    orders = (f"<span class='order-status'><span class='badge{order_class}'>{e(order_status)}</span>"
               "<a href='/sistema/evidencia#evidencia-ordenes-reales' "
               "aria-label='Evidencia de órdenes reales'>Evidencia</a></span>")
     iol_profile = getattr(projection, "market_provider", "PPI") == "IOL_REST"

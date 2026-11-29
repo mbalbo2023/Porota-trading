@@ -209,13 +209,14 @@ def _make_iol_gateway_owner(store, socket_path):
     allowed, opened, references = _iol_gateway_scopes(store)
     config = os.getenv("POROTA_IOL_REST_CONFIG")
     credentials = {"config": config} if config else {}
-    # Starting profile from the authenticated off-hours IOL ramp (130 HTTP
-    # 200 at 120 GET/min target). The provider's 429 response still governs.
-    reads_per_minute = int(os.getenv("POROTA_IOL_READS_PER_MINUTE", "120"))
-    if reads_per_minute < 1:
-        raise ValueError("IOL_MARKET_READ_BUDGET_INVALID")
-    market_policy = CollectionPolicy(max_calls_per_minute=reads_per_minute,
-                                     min_interval_seconds=60 / reads_per_minute)
+    market_policy = CollectionPolicy()
+    configured_reads = os.getenv("POROTA_IOL_READS_PER_MINUTE")
+    if configured_reads is not None:
+        reads_per_minute = int(configured_reads)
+        if reads_per_minute < 1:
+            raise ValueError("IOL_MARKET_READ_BUDGET_INVALID")
+        market_policy = CollectionPolicy(max_calls_per_minute=reads_per_minute,
+                                         min_interval_seconds=60 / reads_per_minute)
     market_policy.validate()
     rest = IOLRestReadOnly(socket_path.parent / "rest-session",
         governor=RateGovernor(market_policy, max_wait_seconds=1.0), owner_managed_auth=True,
