@@ -1,0 +1,55 @@
+name: RC6 preopen dashboard and installed inventory
+on:
+  pull_request:
+    branches: [audit/rc6-preopen-visual-base-20261130]
+    types: [opened, synchronize]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-preopen-visual-readonly-20261130
+  cancel-in-progress: false
+jobs:
+  inspection:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'audit/rc6-preopen-visual-20261130' &&
+      github.actor == 'mbalbo2023' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Download exact physical release receipt
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 46217900183
+          name: porota-runtime-46217900183-1
+          path: ${{ runner.temp }}/rc6-release-proof
+          github-token: ${{ github.token }}
+      - name: Prepare Chromium in the runner
+        run: |
+          python3 -m venv "$RUNNER_TEMP/rc6-browser"
+          "$RUNNER_TEMP/rc6-browser/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome
+      - name: Read installed inventory and navigate authenticated dashboard
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          "$RUNNER_TEMP/rc6-browser/bin/python" -B -m scripts.rc6_preopen_visual_20261130 \
+            --reference "$RUNNER_TEMP/rc6-release-proof/runtime.json" \
+            --output "$RUNNER_TEMP/rc6-preopen-visual.json"
+      - name: Preserve only aggregate evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc6-preopen-visual-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-preopen-visual.json
+          retention-days: 30
+          if-no-files-found: error
