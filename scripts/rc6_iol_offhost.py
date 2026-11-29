@@ -163,11 +163,17 @@ def _summarize_instrument_cases(tests, elapsed):
 def summarize_focus(junit, exit_code, *, gateway_ipc):
     tests = {}
     elapsed = {}
+    failed_cases = {}
     if junit.is_file():
         for case in ElementTree.parse(junit).iter("testcase"):
             name = _test_name(case)
-            passed = not any(case.find(problem) is not None for problem in ("error", "skipped", "failure"))
-            tests[name] = passed and name not in tests
+            problem = next((kind for kind in ("error", "skipped", "failure") if case.find(kind) is not None), None)
+            tests[name] = problem is None and name not in tests
+            if not tests[name] and len(failed_cases) < 20 and re.fullmatch(r"[A-Za-z0-9_.\[\]:/,+-]{1,220}", name):
+                entry = case.find(problem) if problem is not None else None
+                frames = re.findall(r"(tests/[A-Za-z0-9_/]+\.py:\d+): ([A-Za-z0-9_]+)",
+                                    (entry.text or "") if entry is not None else "")
+                failed_cases[name] = {"case": name, "kind": problem or "duplicate", "frames": frames[-3:]}
             try:
                 seconds = float(case.get("time", ""))
                 if math.isfinite(seconds) and seconds >= 0:
@@ -203,6 +209,7 @@ def summarize_focus(junit, exit_code, *, gateway_ipc):
               and all(row["fixture_test"] == "PASS" and row["native_scanner"] != "UNVERIFIED"
                       and row["paper_cycle"] != "UNVERIFIED" for row in families.values()))
     return {"schema": "porota.iol.focus.v1", "status": "PASS" if passed else "FAIL",
+            "failed_cases": list(failed_cases.values()),
             "count": len(tests), "failed_or_skipped": sum(not passed for passed in tests.values()),
             "native_gateway_transport": "AF_UNIX_PEERCRED" if gateway_ipc and passed else "IN_PROCESS",
             "iol_gateway_transport": ("AF_UNIX_PEERCRED" if gateway_ipc and
