@@ -915,7 +915,7 @@ def _intraday_freshness_reason(contract, *, at, latest_event_at):
 def scalping_intraday_reason(connection, identity, at, *, quote=None, iol_window_end=None):
     """Revalidate the same price source on the broker's write transaction."""
     if quote is not None and quote.metadata_source == "IOL_REST":
-        window = iol_intraday.read_windows(connection, at).get(identity)
+        window = iol_intraday.read_windows(connection, at, identities=(identity,)).get(identity)
         points, contract = iol_intraday.inputs(window)
         latest = points[-1]["event_at"] if points else None
         return (_intraday_freshness_reason(contract, at=at, latest_event_at=latest)
@@ -1215,7 +1215,7 @@ def promote_paper_candidate(store, record, *, at):
           ORDER BY id DESC LIMIT 1""", identity).fetchone()
         iol = quote_row is not None and quote_row["metadata_source"] == "IOL_REST"
         if iol:
-            window = iol_intraday.read_windows(connection, at).get(identity)
+            window = iol_intraday.read_windows(connection, at, identities=(identity,)).get(identity)
             points, contract = iol_intraday.inputs(window)
             latest_event_at = points[-1]["event_at"] if points else None
         else:
@@ -1369,6 +1369,41 @@ def _heartbeat(store, *, at, state, cursor, selected=0, successful=0, failed=0,
 
 
 
+def _iol_scalping_priority(store, at, batch_limit):
+    from cg_paper_workspace import artifact_root
+    from rc6_dynamic_universe.iol_capacity import paper_capacity, paper_scalping_priority, read_cycles
+    from rc6_iol_market_gateway import IOLGatewayClient, iol_gateway_socket_path
+    from rc6_ppi_shared_feed import SharedFeedUnavailable
+    from rc6_trader_dashboard.generation import read_shadow
+
+    cut = read_shadow(artifact_root(store.path) / "dynamic-shadow")
+    if cut["state"] != "COMMITTED_COHERENT_SHADOW":
+        return None, cut["reason"]
+    try:
+        proof_at = aware_datetime(cut["report"]["engines"]["SCALPING"]["capacity"]["generated_at"])
+    except (KeyError, TypeError, ValueError):
+        return None, "IOL_SCALPING_SHADOW_CAPACITY_UNAVAILABLE"
+    # The scanner can finish a new cycle while SHADOW publishes the previous cut.
+    with closing(store.connect()) as connection:
+        cycles = read_cycles(connection, through=proof_at)
+    if not cycles:
+        return None, "IOL_CAPACITY_WARMING"
+    try:
+        metrics = IOLGatewayClient(socket_path=iol_gateway_socket_path(store.path),
+                                   timeout_seconds=1).owner_status()
+    except SharedFeedUnavailable:
+        return None, "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"
+    budget = cycles[-1].get("budget")
+    live_budget = metrics.get("wire_budget")
+    if (not isinstance(budget, dict) or not isinstance(live_budget, dict)
+            or live_budget.get("capacity_per_minute") != budget.get("calls_per_minute")
+            or live_budget.get("reserved_exit") != budget.get("planned_exit_calls")
+            or live_budget.get("reserved_auth") != budget.get("planned_auth_calls", 1)):
+        return None, "IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED"
+    capacity = paper_capacity(cycles, metrics, budget, as_of=at)
+    return paper_scalping_priority(capacity, cut["report"], as_of=at, limit=batch_limit)
+
+
 def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
     from bu_instrument_catalog import iol_spot_catalog
 
@@ -1381,11 +1416,14 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 stop.wait(20)
                 continue
             try:
+                priority, priority_reason = _iol_scalping_priority(store, at, batch_limit)
                 with closing(store.connect()) as connection:
-                    windows = iol_intraday.read_windows(connection, at)
-                recent = sorted((key for key, window in windows.items()
-                    if 0 <= (at - window["fresh_trade_at"]).total_seconds() <= INTRADAY_SOURCE_MAX_AGE_SECONDS),
-                    key=lambda key: (-len(windows[key]["points"]), key))[:batch_limit]
+                    windows = iol_intraday.read_windows(connection, at, identities=priority)
+                recent = [key for key in (windows if priority is None else priority) if key in windows
+                          and 0 <= (at - windows[key]["fresh_trade_at"]).total_seconds() <= INTRADAY_SOURCE_MAX_AGE_SECONDS]
+                if priority is None:
+                    recent.sort(key=lambda key: (-len(windows[key]["points"]), key))
+                    recent = recent[:batch_limit]
                 evaluated, confirmed, candidates = [], 0, 0
                 if any(windows[key]["points"] for key in recent):
                     eligible = iol_spot_catalog(store, now=at)
@@ -1405,6 +1443,8 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 _heartbeat(store, at=at, state="RUNNING" if confirmed else "OBSERVING_IOL", cursor=0,
                            selected=len(recent), successful=len(recent), confirmed=confirmed, candidates=candidates,
                            detail=json.dumps({"source": iol_intraday.SOURCE, "reason": reason,
+                               "priority_source": "BASELINE" if priority is None else "SHADOW_SCALPING",
+                               "priority_reason": priority_reason,
                                "observed": recent, "evaluated": evaluated}, sort_keys=True))
             except sqlite3.OperationalError:
                 _heartbeat(store, at=at, state="DEGRADED", cursor=0, failed=1,

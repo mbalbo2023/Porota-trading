@@ -12,6 +12,12 @@ from rc6_signal_contracts import CONFIRMED_INTERVAL_VOLUME, SCALPING_TEMPORAL_CO
 SOURCE = "IOL_WS_TRADE_TS"
 FAMILIES = frozenset({"ACCIONES", "CEDEARS", "ETFS"})
 FRESH_SECONDS = 120
+_TRADE_SAMPLE_FILTER = "origin='IOL_REST_TRADE_SAMPLE' AND quality='SAMPLED'"
+TRADE_SAMPLE_IDENTITY_SQL = "CASE WHEN json_valid(body_json) THEN json_extract(body_json, '$.identity') END"
+_TRADE_SAMPLE_ROWS = f"""SELECT row_key,body_hash,recorded_at,body_json
+    FROM historical_raw_archive WHERE {_TRADE_SAMPLE_FILTER}
+      AND recorded_at BETWEEN ? AND ?"""
+_RECENT_SAMPLE_LIMIT = "ORDER BY recorded_at DESC,id DESC LIMIT 1024"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
@@ -19,7 +25,7 @@ def _stamp(value):
     return aware_datetime(value).astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
-def read_windows(connection, at):
+def read_windows(connection, at, *, identities=None):
     """Read a bounded window without creating, resampling or modifying data."""
     now = aware_datetime(at)
     if not byma_paper_spot_open(now) or not connection.execute(
@@ -27,11 +33,16 @@ def read_windows(connection, at):
     ).fetchone():
         return {}
     cutoff = now - timedelta(seconds=SCALPING_TEMPORAL_CONTRACT["lookback_limit_seconds"])
-    rows = connection.execute("""SELECT row_key,body_hash,recorded_at,body_json
-        FROM historical_raw_archive
-        WHERE origin='IOL_REST_TRADE_SAMPLE' AND quality='SAMPLED'
-          AND recorded_at BETWEEN ? AND ?
-        ORDER BY recorded_at DESC,id DESC LIMIT 1024""", (_stamp(cutoff), _stamp(now))).fetchall()
+    bounds = (_stamp(cutoff), _stamp(now))
+    if identities is None:
+        rows = connection.execute(f"{_TRADE_SAMPLE_ROWS} {_RECENT_SAMPLE_LIMIT}", bounds).fetchall()
+    else:
+        sql = f"{_TRADE_SAMPLE_ROWS} AND {TRADE_SAMPLE_IDENTITY_SQL} = ? {_RECENT_SAMPLE_LIMIT}"
+        rows = []
+        for identity in dict.fromkeys(map(tuple, identities)):
+            if len(identity) == 5 and all(isinstance(part, str) and part for part in identity):
+                value = json.dumps(identity, ensure_ascii=False, separators=(",", ":"))
+                rows.extend(connection.execute(sql, (*bounds, value)))
     windows = {}
     for receipt, body_hash, recorded_at, raw in reversed(rows):
         if not _DIGEST.fullmatch(receipt) or hashlib.sha256(raw.encode()).hexdigest() != body_hash:

@@ -40,11 +40,13 @@ def cycle_evidence(metrics, pairs, budget, *, complete):
     return receipt
 
 
-def read_cycles(connection):
+def read_cycles(connection, *, through=None):
     if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='universe_cycle_metrics'").fetchone():
         return []
+    cutoff = stamp(through).isoformat() if through is not None else None
     rows = connection.execute("""SELECT started_at,finished_at,detail
-        FROM universe_cycle_metrics ORDER BY id DESC LIMIT ?""", (_CYCLE_COUNT,)).fetchall()
+        FROM universe_cycle_metrics WHERE (? IS NULL OR julianday(finished_at) <= julianday(?))
+        ORDER BY id DESC LIMIT ?""", (cutoff, cutoff, _CYCLE_COUNT)).fetchall()
     cycles = []
     for started, finished, detail in reversed(rows):
         try:
@@ -182,6 +184,51 @@ def paper_capacity(cycles, metrics, budget, *, as_of):
     return capacity
 
 
+def _verified_shadow_engine(report, capacity, name, at):
+    engine = report["engines"][name]
+    evidence = engine["capacity"]
+    if (report.get("mode") != "SHADOW" or report.get("status") != "SHADOW_OBSERVING"
+            or report.get("phase") != "OPEN" or type(report.get("real_orders_sent")) is not int
+            or report["real_orders_sent"] != 0 or report.get("real_routes") != "NOT_CALLED"
+            or not 0 <= (at - stamp(report["as_of"])).total_seconds() <= CADENCE_SECONDS
+            or not fullmatch(r"[0-9a-f]{64}", engine.get("preopen_digest") or "")
+            or any(evidence.get(field) != capacity[field] for field in
+                   ("evidence_digest", "configuration_fingerprint", "safe_limit", "expires_at"))):
+        raise ValueError("IOL_PAPER_SHADOW_CAPACITY_MISMATCH")
+    return engine
+
+
+def _hot_signal_ready(row, at):
+    return (row["state"] == "HOT" and row.get("signal_result") == "SAMPLES_READY"
+            and row["pipeline"].get("SIGNAL_READY") is True
+            and all(0 <= (at - stamp(row[clock])).total_seconds() <= FRESH_SECONDS
+                    for clock in ("strategy_source_at", "book_at")))
+
+
+def paper_scalping_priority(capacity, report, *, as_of, limit):
+    """Choose observation keys from SCALPING; PAPER still evaluates every signal."""
+    if capacity["status"] != "SHADOW_RECOMMENDATION":
+        return None, capacity["reason_codes"][0]
+    at = stamp(as_of)
+    try:
+        engine = _verified_shadow_engine(report, capacity, "SCALPING", at)
+        telemetry = {tuple(row["identity"]): row for row in engine["telemetry"]}
+        measured = set(map(tuple, capacity["measured_identities"]))
+        selected = []
+        for key in dict.fromkeys(map(tuple, engine["selected"])):
+            if key not in measured or key[1] not in EQUITY_FAMILIES:
+                continue
+            row = telemetry[key]
+            pipeline = row["pipeline"]
+            if (pipeline.get("STRATEGY_ELIGIBLE") is True and pipeline.get("TRADEABLE") is True
+                    and _hot_signal_ready(row, at)):
+                selected.append(key)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError):
+        return None, "IOL_SCALPING_SHADOW_SELECTION_UNVERIFIED"
+    keys = tuple(selected[:min(limit, capacity["safe_limit"])])
+    return keys, "IOL_SCALPING_SHADOW_PRIORITY" if keys else "IOL_SCALPING_SHADOW_NO_HOT_KEYS"
+
+
 def prioritize_paper_equities(symbols, plan, identities, opened, capacity, report, *, as_of):
     """Use a committed, same-capacity SHADOW plan to prioritize PAPER reads.
 
@@ -194,16 +241,7 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
     if capacity["status"] != "SHADOW_RECOMMENDATION":
         return symbols, plan
     try:
-        engine = report["engines"]["EQUITY_SPOT"]
-        evidence = engine["capacity"]
-        if (report.get("mode") != "SHADOW" or report.get("status") != "SHADOW_OBSERVING"
-                or report.get("phase") != "OPEN" or type(report.get("real_orders_sent")) is not int
-                or report["real_orders_sent"] != 0 or report.get("real_routes") != "NOT_CALLED"
-                or not 0 <= (at - stamp(report["as_of"])).total_seconds() <= CADENCE_SECONDS
-                or not fullmatch(r"[0-9a-f]{64}", engine.get("preopen_digest") or "")
-                or any(evidence.get(name) != capacity[name] for name in
-                       ("evidence_digest", "configuration_fingerprint", "safe_limit", "expires_at"))):
-            raise ValueError("IOL_PAPER_SHADOW_CAPACITY_MISMATCH")
+        engine = _verified_shadow_engine(report, capacity, "EQUITY_SPOT", at)
         telemetry = {tuple(row["identity"]): row for row in engine["telemetry"]}
         exact = {key: request for request, key in identities.items()}
         measured = set(map(tuple, capacity["measured_identities"]))
@@ -224,10 +262,7 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
             state = row["state"]
             if state == "WARM":
                 eligible.append((exact[key], "WARM"))
-            elif (state == "HOT" and row.get("signal_result") == "SAMPLES_READY"
-                    and pipeline.get("SIGNAL_READY") is True
-                    and all(0 <= (at - stamp(row[clock])).total_seconds() <= FRESH_SECONDS
-                            for clock in ("strategy_source_at", "book_at"))):
+            elif _hot_signal_ready(row, at):
                 eligible.append((exact[key], "STRATEGY_HOT"))
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
         plan["iol_dynamic_selection"]["reason_codes"] = ["IOL_PAPER_SHADOW_SELECTION_UNVERIFIED"]

@@ -110,8 +110,12 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
             from be_paper_engine import PaperStore
             from rc6_iol_intraday import FRESH_SECONDS, inputs, quote_matches, read_windows
             from rc6_signal_contracts import event_window_contract
+            from .iol_capacity import read_cycles, safe_iol_capacity
 
-            for key, window in read_windows(connection, at).items():
+            capacity = safe_iol_capacity(read_cycles(connection, through=at), as_of=at)
+            identities = (capacity["measured_identities"]
+                          if capacity["status"] == "SHADOW_RECOMMENDATION" else None)
+            for key, window in read_windows(connection, at, identities=identities).items():
                 points, _ = inputs(window)
                 if not event_window_contract(points, at)["passed"]:
                     continue
