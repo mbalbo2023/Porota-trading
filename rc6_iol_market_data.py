@@ -48,6 +48,17 @@ def read_iol_market_payload(rest, endpoint, identity):
     return rest.read_market_data(endpoint, symbol, venue, TERMS[term])
 
 
+def validate_asset_identity(asset, identity):
+    symbol, family, market, currency, _ = identity
+    if (not isinstance(asset, dict)
+            or (asset.get("symbol"), asset.get("market")) != (symbol, MARKETS[market])):
+        raise IOLRestError("IOL_ASSET_IDENTITY_MISMATCH")
+    if asset.get("currency") != currency:
+        raise IOLRestError("IOL_ASSET_CURRENCY_UNVERIFIED")
+    if canonical_family(asset.get("type")) != family:
+        raise IOLRestError("IOL_ASSET_FAMILY_UNVERIFIED")
+
+
 def iol_trade_stream_key(identity):
     """Return the IOL subscription key for the exact economic identity.
 
@@ -143,13 +154,7 @@ class IOLMarketReader:
         # The depth response can omit currency. Bind it to an independent exact
         # asset response as well as to the symbol/market/term depth response.
         asset, _ = self._read("asset", identity)
-        if (not isinstance(asset, dict)
-                or (asset.get("symbol"), asset.get("market")) != venue_key[:2]):
-            raise IOLRestError("IOL_ASSET_IDENTITY_MISMATCH")
-        if asset.get("currency") != currency:
-            raise IOLRestError("IOL_ASSET_CURRENCY_UNVERIFIED")
-        if canonical_family(asset.get("type")) != family:
-            raise IOLRestError("IOL_ASSET_FAMILY_UNVERIFIED")
+        validate_asset_identity(asset, identity)
 
         current = None
         evidence = None

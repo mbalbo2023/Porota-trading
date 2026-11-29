@@ -20,8 +20,11 @@ from iol_shadow_collector_rc6 import (
     COM19031_1800_FAMILIES, CircuitOpenError, RateGovernor, is_late_observation_window,
 )
 from fe_fixed_income_nominal_contract_rc6 import FAMILIES as FIXED_INCOME_FAMILIES
+from rc6_dynamic_universe.routing import EQUITY_FAMILIES
 from rc6_fixed_income_iol_evidence import create_iol_book, iol_quote_book_fields
-from rc6_iol_market_data import IOLMarketReader, MARKETS, SPOT, TERMS, iol_trade_stream_key, read_iol_market_payload
+from rc6_iol_market_data import (
+    IOLMarketReader, MARKETS, SPOT, TERMS, iol_trade_stream_key, read_iol_market_payload, validate_asset_identity,
+)
 from rc6_iol_trade_stream import MAX_TRADES, TRADE_EVIDENCE, TRADE_STATUS, matched_trade
 from rc6_ppi_shared_feed import (
     NATIVE_RPC_WAIT_SECONDS, ReadOnlyUnixFeedClient, ReadOnlyUnixFeedServer,
@@ -48,6 +51,8 @@ REFERENCE_METHODS = {
 }
 REFERENCE_OPTION_TTL = 120.0
 REFERENCE_OPTION_LIMIT = 1024
+SCANNER_ASSET_TTL_SECONDS = 120.0
+SCANNER_ASSET_LIMIT = 1024
 TRADE_COVERAGE_STATES = frozenset({"TRADE_OBSERVED", "IOL_TRADE_SAMPLE_ABSENT", "SUBSCRIPTION_PENDING",
                                    "NOT_READY", "SCOPE_DENIED"})
 SALE_BOOK2_FIELDS = {"op", "consumer", "identity", "session_generation", "book1_receipt_sha256",
@@ -152,6 +157,14 @@ class _CatalogScope:
     state: str = "CURRENT"
 
 
+@dataclass(frozen=True)
+class _ScannerAsset:
+    payload: dict
+    received_at: datetime
+    expires_at: float
+    bearer_sha256: bytes
+
+
 class IOLMarketGateway(ReadOnlyUnixFeedServer):
     """Keep the REST session and budget in the owner, one endpoint per demand."""
 
@@ -172,6 +185,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._scope_lock = Lock()
         self._last_scanner_attempts = {}
         self._last_scanner_books = {}
+        self._scanner_assets = {}
+        self._scanner_asset_reuses = 0
         self.trade_stream = trade_stream
         self.refresh_scope(allowed, opened=opened, reference_allowed=reference_allowed)
         self._wire = deque(maxlen=rest.governor.policy.max_calls_per_minute * 2)
@@ -224,6 +239,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         with self._scope_lock:
             self._scope = _CatalogScope(scoped, references, dict(reference_symbols), stream_keys, stream_identities,
                                         planned_exit_calls, revision)
+            self._scanner_assets.clear()
             if previous is not None and self.trade_stream is not None:
                 retired = {key for key, identity in previous.stream_identities.items()
                            if stream_identities.get(key) != identity}
@@ -240,7 +256,9 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             sync(self._scope.stream_identities)
 
     def note_scope_refresh_failed(self):
-        self._scope = replace(self._scope, state="LAST_VERIFIED")
+        with self._scope_lock:
+            self._scope = replace(self._scope, state="LAST_VERIFIED")
+            self._scanner_assets.clear()
 
     def _wire_reserves(self, scope):
         capacity = self._rest.governor.policy.max_calls_per_minute
@@ -277,6 +295,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             "attempts_last_minute": len(recent),
             "http_results": dict(results),
             "response_body_bytes_read": sum(row[5] or 0 for row in recent),
+            "scanner_asset_reuses_total": self._scanner_asset_reuses,
             "latency_ms_p50": round(1000 * latencies[ceil(.5 * len(latencies)) - 1], 2) if latencies else None,
             "latency_ms_p95": round(1000 * latencies[ceil(.95 * len(latencies)) - 1], 2) if latencies else None,
         }
@@ -360,15 +379,31 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             self._reference_options.pop(next(iter(self._reference_options)))
         return chain
 
+    def _scanner_asset(self, identity, scope):
+        """Reuse the original receipt within its verified catalog and bearer."""
+        bearer = self._rest.stream_bearer()
+        if bearer is None:
+            return None
+        governor = self._rest.governor
+        now = governor.clock()
+        with self._scope_lock:
+            entry = self._scanner_assets.get(identity)
+            if (entry is not None and scope is self._scope
+                    and governor.open_until <= now < entry.expires_at
+                    and entry.bearer_sha256 == sha256(bearer.encode()).digest()):
+                return entry
+        return None
+
     def _capture(self, *, endpoint, identity, priority, consumer, peer_pid, arguments=None, allow_renew=True):
         reference = arguments is not None
+        scope = self._scope
         if reference:
             if not self._reference_permitted(peer_pid):
                 return self._response("IOL_GATEWAY_UNREGISTERED_CLIENT")
         else:
             if not self._role_permitted(consumer, peer_pid):
                 return self._response("IOL_GATEWAY_UNREGISTERED_CLIENT")
-            if identity not in self.allowed[consumer]:
+            if identity not in scope.allowed[consumer]:
                 return self._response("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
         governor = self._rest.governor
         before = governor.calls_total
@@ -401,8 +436,14 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                     trade_key = self._scope.stream_keys.get(identity)
                     if trade_key is not None:
                         self.trade_stream.want(trade_key)
-            payload = read_iol_market_payload(self._rest, endpoint, identity)
-            received = aware_datetime(self._clock()).astimezone(timezone.utc)
+            reusable = (consumer == "scanner" and endpoint == "asset"
+                        and identity[1] in EQUITY_FAMILIES and scope.state == "CURRENT")
+            asset = self._scanner_asset(identity, scope) if reusable else None
+            if asset is None:
+                payload = read_iol_market_payload(self._rest, endpoint, identity)
+                received = aware_datetime(self._clock()).astimezone(timezone.utc)
+            else:
+                payload, received = asset.payload, asset.received_at
             received_ns = time.monotonic_ns()
             if not isinstance(payload, dict):
                 raise ValueError("IOL_GATEWAY_MARKET_PAYLOAD_INVALID")
@@ -422,8 +463,21 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                         payload[TRADE_STATUS] = hold or "IOL_TRADE_QUOTE_MISMATCH"
             body = {"endpoint": endpoint, "identity": list(identity),
                     "received_at": received.isoformat(), "payload": payload}
+            if asset is not None:
+                body["asset_reused"] = True
             if len(_canonical_bytes(body)) > 120_000:
                 raise ValueError("IOL_GATEWAY_MARKET_PAYLOAD_INVALID")
+            if reusable and asset is None:
+                validate_asset_identity(payload, identity)
+                bearer = self._rest.stream_bearer()
+                with self._scope_lock:
+                    if bearer is not None and scope is self._scope:
+                        self._scanner_assets.pop(identity, None)
+                        self._scanner_assets[identity] = _ScannerAsset(
+                            payload, received, governor.clock() + SCANNER_ASSET_TTL_SECONDS,
+                            sha256(bearer.encode()).digest())
+                        if len(self._scanner_assets) > SCANNER_ASSET_LIMIT:
+                            self._scanner_assets.pop(next(iter(self._scanner_assets)))
             proof = {"provider": "IOL_REST", "session_generation": self._generation, **body}
             fields = {}
             if fixed_income and endpoint == "asset":
@@ -447,6 +501,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                         self._fi_exit_books.append(receipt)
             if endpoint == "depth":
                 captured_book_ns = received_ns
+            if asset is not None:
+                self._scanner_asset_reuses += 1
             return self._response("OK", wire_calls=governor.calls_total-before,
                                   receipt_sha256=_sha(proof), **body, **fields)
         except CircuitOpenError:
@@ -804,9 +860,16 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
                                retry_after=response.get("retry_after_seconds"))
         proof = {key: response.get(key) for key in
                  ("provider", "session_generation", "endpoint", "identity", "received_at", "payload")}
+        wire_calls = response.get("wire_calls")
+        if response.get("asset_reused") is True:
+            proof["asset_reused"] = True
+            valid_wire = (consumer == "scanner" and endpoint == "asset"
+                          and identity[1] in EQUITY_FAMILIES and wire_calls == 0)
+        else:
+            valid_wire = "asset_reused" not in response and type(wire_calls) is int and wire_calls >= 1
         if (proof["endpoint"] != endpoint or proof["identity"] != list(identity)
                 or not isinstance(proof["payload"], dict)
-                or type(response.get("wire_calls")) is not int or response["wire_calls"] < 1
+                or type(wire_calls) is not int or not valid_wire
                 or response.get("receipt_sha256") != _sha(proof)):
             raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED")
         if native_books is not None and endpoint == "depth":

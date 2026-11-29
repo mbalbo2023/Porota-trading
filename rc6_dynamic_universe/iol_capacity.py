@@ -7,11 +7,13 @@ from re import fullmatch
 from co_market_sessions_hf6 import byma_paper_spot_open
 from rc6_iol_intraday import FRESH_SECONDS
 from .common import digest, stamp
+from .routing import EQUITY_FAMILIES
 
 
 SCHEMA = "rc6.iol-scanner-capacity.v1"
 CADENCE_SECONDS = FRESH_SECONDS
 _CYCLE_COUNT = 3
+_ASSET_REUSE_COUNTER = "scanner_asset_reuses_total"
 
 
 def paired_sample(quote, identity):
@@ -26,12 +28,16 @@ def paired_sample(quote, identity):
 
 def cycle_evidence(metrics, pairs, budget, *, complete):
     metrics = metrics or {}
-    return {"schema": SCHEMA, "complete": complete,
-            "provider": metrics.get("provider"), "authenticated": metrics.get("authenticated") is True,
-            "subscribed": metrics.get("trade_stream_state") == "SUBSCRIBED",
-            "generation": metrics.get("session_generation"), "wire_attempts": metrics.get("wire_attempts"),
-            "rate_limited_attempts": metrics.get("rate_limited_attempts"),
-            "pairs": pairs, "budget": budget}
+    receipt = {"schema": SCHEMA, "complete": complete,
+               "provider": metrics.get("provider"), "authenticated": metrics.get("authenticated") is True,
+               "subscribed": metrics.get("trade_stream_state") == "SUBSCRIBED",
+               "generation": metrics.get("session_generation"), "wire_attempts": metrics.get("wire_attempts"),
+               "rate_limited_attempts": metrics.get("rate_limited_attempts"),
+               "pairs": pairs, "budget": budget}
+    wire_usage = metrics.get("wire_usage")
+    if isinstance(wire_usage, dict) and _ASSET_REUSE_COUNTER in wire_usage:
+        receipt[_ASSET_REUSE_COUNTER] = wire_usage[_ASSET_REUSE_COUNTER]
+    return receipt
 
 
 def read_cycles(connection):
@@ -88,7 +94,7 @@ def safe_iol_capacity(cycles, *, as_of):
         config = _configuration(cycles[-1])
         generation = config["generation"]
         limit = config["budget"]["scanner_batch_limit"]
-        previous_start, previous_end, previous_wire = None, None, None
+        previous_start, previous_end, previous_wire, previous_reuses = None, None, None, None
         no_rate_limits = _wire_count(cycles[0]["rate_limited_attempts"])
         tracked = None
         max_gap = 0
@@ -102,6 +108,7 @@ def safe_iol_capacity(cycles, *, as_of):
                     or not 0 <= (now-start).total_seconds() <= (_CYCLE_COUNT + 1) * CADENCE_SECONDS):
                 raise ValueError("IOL_CAPACITY_STALE_OR_FUTURE")
             wire = _wire_count(cycle["wire_attempts"])
+            reuses = _wire_count(cycle[_ASSET_REUSE_COUNTER]) if _ASSET_REUSE_COUNTER in cycle else None
             if _wire_count(cycle["rate_limited_attempts"]) != no_rate_limits:
                 raise ValueError("IOL_CAPACITY_RATE_LIMITED")
             pairs = {}
@@ -122,13 +129,17 @@ def safe_iol_capacity(cycles, *, as_of):
                 step = (start - previous_start).total_seconds()
                 if not previous_end <= start or not 0 < step <= CADENCE_SECONDS:
                     raise ValueError("IOL_CAPACITY_CADENCE_UNVERIFIED")
-                if wire - previous_wire < 3 * len(pairs):
+                confirmed_reuses = reuses - previous_reuses if reuses is not None and previous_reuses is not None else 0
+                reusable_assets = sum(key[1] in EQUITY_FAMILIES for key in pairs)
+                required_wire = 3 * len(pairs) - min(reusable_assets, confirmed_reuses)
+                if confirmed_reuses < 0 or wire - previous_wire < required_wire:
                     raise ValueError("IOL_CAPACITY_WIRE_COUNTER_INVALID")
                 max_gap = max(max_gap, step)
                 tracked = {key: row for key, row in pairs.items() if key in tracked
                            and row[0] > tracked[key][0] and row[1] >= tracked[key][1]
                            and 0 < (row[2] - tracked[key][2]).total_seconds() <= CADENCE_SECONDS}
             previous_start, previous_end, previous_wire = start, end, wire
+            previous_reuses = reuses
         expires = previous_end + timedelta(seconds=CADENCE_SECONDS)
         if now > expires:
             raise ValueError("IOL_CAPACITY_STALE_OR_FUTURE")
@@ -154,6 +165,8 @@ def paper_capacity(cycles, metrics, budget, *, as_of):
     if capacity["status"] != "SHADOW_RECOMMENDATION":
         return capacity
     latest = cycles[-1]
+    wire_usage = metrics.get("wire_usage") if isinstance(metrics, dict) else None
+    live_reuses = wire_usage.get(_ASSET_REUSE_COUNTER) if isinstance(wire_usage, dict) else None
     if (not isinstance(metrics, dict) or metrics.get("provider") != "IOL_REST"
             or metrics.get("authenticated") is not True
             or metrics.get("trade_stream_state") != "SUBSCRIBED"
@@ -162,6 +175,8 @@ def paper_capacity(cycles, metrics, budget, *, as_of):
             or metrics["wire_attempts"] < latest["wire_attempts"]
             or type(metrics.get("rate_limited_attempts")) is not int
             or metrics["rate_limited_attempts"] != latest["rate_limited_attempts"]
+            or (_ASSET_REUSE_COUNTER in latest and
+                (type(live_reuses) is not int or live_reuses < latest[_ASSET_REUSE_COUNTER]))
             or latest["budget"] != budget):
         return {"status": "NO_VERIFICADO", "reason_codes": ["IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED"]}
     return capacity

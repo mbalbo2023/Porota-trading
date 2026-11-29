@@ -29,7 +29,7 @@ from iol_shadow_collector_rc6 import CollectionPolicy, RateGovernor
 from rc6_iol_history_reference import ingest_daily_reference
 from rc6_iol_market_data import IOLMarketReader, iol_trade_stream_key
 from rc6_iol_market_gateway import (
-    CONTROL_SCHEMA, IOLGatewayClient, IOLGatewayMarketReader, IOLGatewayReferenceClient,
+    CONTROL_SCHEMA, SCANNER_ASSET_TTL_SECONDS, IOLGatewayClient, IOLGatewayMarketReader, IOLGatewayReferenceClient,
     IOLMarketGateway, iol_gateway_socket_path,
 )
 from rc6_iol_trade_stream import IOLTradeStream, TRADE_EVIDENCE, last_trade
@@ -669,7 +669,7 @@ def replay_iol_spot_paper(tmp_path, monkeypatch, gateway, identity, *, price_sca
     from tests.test_rc6_ppi_gateway_family_ready import ReplayClock, _preopen
 
     ticker, family, market, currency, term = identity
-    server, client, transport, _ = gateway
+    server, client, transport, advance = gateway
     register(client, "scanner")
     register(client, "exit_reader")
 
@@ -760,6 +760,8 @@ def replay_iol_spot_paper(tmp_path, monkeypatch, gateway, identity, *, price_sca
     funnel = planner.plan(at=opening, capacity=capacity, previous=funnel, **profile)
     assert funnel["telemetry"][0]["state"] == "WARM"
     for index, price in enumerate(range(95, 104)):
+        if index:
+            advance(60)
         transport.now = AT + timedelta(minutes=index)
         ReplayClock.value = transport.now
         transport.price = round(price * price_scale, 2)
@@ -802,7 +804,8 @@ def replay_iol_spot_paper(tmp_path, monkeypatch, gateway, identity, *, price_sca
     closing = store.latest_quote(position)
     assert closing.metadata_source == "IOL_REST" and closing.trade_at is None
     assert closing.opening_block_reason == "IOL_EXIT_OBSERVATION_ONLY"
-    assert transport.calls == ["token"] + [ticker, "quote", "depth"] * 9 + [ticker, "depth"]
+    assert transport.calls == (["token"] + [ticker, "quote", "depth", "quote", "depth"] * 4
+                               + [ticker, "quote", "depth", ticker, "depth"])
     key = tuple(position[name] for name in ("symbol", "asset_class", "settlement", "currency", "market"))
     verdict = PositionExitSupervisor(broker, clock_fn=lambda: transport.now.isoformat()).tick({key: closing})[0]
     assert (verdict.state, verdict.cause) == ("CLOSED", "TAKE_PROFIT_PAPER")
@@ -909,6 +912,58 @@ def _scheduled_reference_clients(server, client):
     return ReferenceClient("fixture.db", consumer="collector"), ReferenceClient("fixture.db", consumer="health")
 
 
+def test_iol_scanner_reuses_attested_asset_but_reads_each_quote_and_book(iol_gateway):
+    _, client, transport, advance = iol_gateway
+    register(client, "scanner")
+    register(client, "exit_reader")
+    _, asset_at = client.market_read("asset", GGAL, consumer="scanner", priority="HOT")
+    market = IOLGatewayMarketReader(client, consumer="scanner", clock=lambda: transport.now,
+                                    trade_clock=lambda payload: payload["last_updated"])
+
+    for _ in range(2):
+        advance(30)
+        transport.now += timedelta(seconds=30)
+        observation = market.observe(GGAL, priority="HOT")
+        assert observation.current.received_at == transport.now.isoformat()
+        assert observation.book.received_at == transport.now.isoformat()
+        assert observation.quote.book_at == (transport.now - timedelta(seconds=1)).isoformat()
+
+    _, reused_at = client.market_read("asset", GGAL, consumer="scanner", priority="HOT")
+    _, exit_at = client.market_read("asset", GGAL, consumer="exit_reader", priority="EXIT_CRITICAL")
+    assert asset_at == reused_at == AT
+    assert exit_at == transport.now
+    assert transport.calls == ["token", "GGAL", "quote", "depth", "quote", "depth", "GGAL"]
+    assert client.owner_status()["wire_usage"]["scanner_asset_reuses_total"] == 3
+
+
+@pytest.mark.parametrize("invalidated_by", ("age", "catalog", "unverified_catalog", "session", "other_term"))
+def test_iol_scanner_reads_asset_again_when_attestation_is_no_longer_bound(iol_gateway, invalidated_by):
+    server, client, transport, advance = iol_gateway
+    register(client, "scanner")
+    immediate = (*GGAL[:4], "INMEDIATA")
+    server.refresh_scope({"scanner": (GGAL, immediate), "exit_reader": (GGAL,)})
+    client.market_read("asset", GGAL, consumer="scanner", priority="HOT")
+
+    transport.now += timedelta(seconds=1)
+    if invalidated_by == "age":
+        advance(SCANNER_ASSET_TTL_SECONDS)
+    elif invalidated_by == "catalog":
+        server.refresh_scope({"scanner": (GGAL,), "exit_reader": (GGAL,)})
+    elif invalidated_by == "unverified_catalog":
+        server.note_scope_refresh_failed()
+    elif invalidated_by == "session":
+        transport.now += timedelta(seconds=901)
+
+    identity = immediate if invalidated_by == "other_term" else GGAL
+    transport.overrides["GGAL"] = {"currency": "USD"}
+    market = IOLGatewayMarketReader(client, consumer="scanner", clock=lambda: transport.now,
+                                    trade_clock=lambda payload: payload["last_updated"])
+    with pytest.raises(IOLRestError, match="IOL_ASSET_CURRENCY_UNVERIFIED"):
+        market.observe(identity, priority="HOT")
+    assert transport.calls.count("GGAL") == 2
+    assert client.owner_status()["wire_usage"]["scanner_asset_reuses_total"] == 0
+
+
 def test_iol_gateway_budget_counts_concurrent_scanner_collector_health_and_reserved_exit(iol_gateway):
     server, client, transport, _ = iol_gateway
     collector, health = _scheduled_reference_clients(server, client)
@@ -918,7 +973,7 @@ def test_iol_gateway_budget_counts_concurrent_scanner_collector_health_and_reser
 
     def scanner_reads():
         for _ in range(18):
-            client.market_read("asset", GGAL, consumer="scanner", priority="HOT")
+            client.market_read("quote", GGAL, consumer="scanner", priority="HOT")
 
     args = {"symbol": "GGAL", "market": "BCBA"}
 
@@ -936,7 +991,7 @@ def test_iol_gateway_budget_counts_concurrent_scanner_collector_health_and_reser
     with pytest.raises(IOLRestError, match="IOL_GATEWAY_RATE_HOLD"):
         collector.call("get_asset_info", args)
     with pytest.raises(IOLRestError, match="IOL_GATEWAY_RATE_HOLD"):
-        client.market_read("asset", GGAL, consumer="scanner", priority="HOT")
+        client.market_read("quote", GGAL, consumer="scanner", priority="HOT")
 
     for endpoint in ("asset", "depth"):
         client.market_read(endpoint, GGAL, consumer="exit_reader", priority="EXIT_CRITICAL")
@@ -948,7 +1003,7 @@ def test_iol_gateway_budget_counts_concurrent_scanner_collector_health_and_reser
         "capacity_per_minute": 40, "used_last_minute": 39, "available_non_exit": 0,
         "reserved_exit": 2, "reserved_auth": 1, "cooldown_seconds": 0}
     assert status["wire_usage"]["http_results"] == {
-        "health/oauth/200": 1, "collector/asset/200": 18, "scanner/asset/200": 18,
+        "health/oauth/200": 1, "collector/asset/200": 18, "scanner/quote/200": 18,
         "exit_reader/asset/200": 1, "exit_reader/depth/200": 1}
     transport.now += timedelta(seconds=901)
     with pytest.raises(IOLRestError, match="IOL_GATEWAY_RATE_HOLD"):
@@ -1536,8 +1591,9 @@ def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_rese
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
 
 
-def test_iol_dynamic_capacity_uses_completed_live_cycle_evidence():
-    from rc6_dynamic_universe.iol_capacity import cycle_evidence, safe_iol_capacity
+@pytest.mark.parametrize("asset_reused", (False, True))
+def test_iol_dynamic_capacity_uses_completed_live_cycle_evidence(asset_reused):
+    from rc6_dynamic_universe.iol_capacity import cycle_evidence, paper_capacity, safe_iol_capacity
     from rc6_dynamic_universe.live import run_shadow
     from tests.test_rc6_dynamic_orchestrator import OPEN, catalog, frozen, identity, obs
 
@@ -1548,11 +1604,15 @@ def test_iol_dynamic_capacity_uses_completed_live_cycle_evidence():
               "batches_per_minute": 1, "planned_exit_calls": 2}
     checkpoint = None
     freeze = frozen(instruments)
+    calls_per_identity = 2 if asset_reused else 3
     for minute in range(1, 10):
         start = OPEN + timedelta(minutes=minute)
         at = start + timedelta(seconds=6)
         metrics = {"provider": "IOL_REST", "authenticated": True, "trade_stream_state": "SUBSCRIBED",
-                   "session_generation": "a" * 64, "wire_attempts": 12 * minute, "rate_limited_attempts": 0}
+                   "session_generation": "a" * 64,
+                   "wire_attempts": calls_per_identity * len(keys) * minute, "rate_limited_attempts": 0}
+        if asset_reused:
+            metrics["wire_usage"] = {"scanner_asset_reuses_total": len(keys) * minute}
         pairs = [[list(key), start.isoformat(), (start + timedelta(seconds=1)).isoformat(), at.isoformat(),
                   metrics["session_generation"]] for key in keys]
         cycles.append({**cycle_evidence(metrics, pairs, budget, complete=True),
@@ -1576,6 +1636,16 @@ def test_iol_dynamic_capacity_uses_completed_live_cycle_evidence():
     changed = [*cycles[-3:-1], {**cycles[-1], "rate_limited_attempts": 1}]
     assert safe_iol_capacity(changed, as_of=at)["reason_codes"] == ["IOL_CAPACITY_RATE_LIMITED"]
     assert safe_iol_capacity(cycles[-3:], as_of=at + timedelta(minutes=3))["safe_limit"] == 0
+    if asset_reused:
+        deficient = {**cycles[-1], "wire_attempts": metrics["wire_attempts"] - 1}
+        assert safe_iol_capacity([*cycles[-3:-1], deficient], as_of=at)["reason_codes"] == [
+            "IOL_CAPACITY_WIRE_COUNTER_INVALID"]
+        unproven = {key: value for key, value in cycles[-1].items() if key != "scanner_asset_reuses_total"}
+        assert safe_iol_capacity([*cycles[-3:-1], unproven], as_of=at)["reason_codes"] == [
+            "IOL_CAPACITY_WIRE_COUNTER_INVALID"]
+        assert paper_capacity(cycles[-3:], metrics, budget, as_of=at)["safe_limit"] == 3
+        status = paper_capacity(cycles[-3:], {**metrics, "wire_usage": {}}, budget, as_of=at)
+        assert status["reason_codes"] == ["IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED"]
 
 
 @pytest.mark.parametrize("failure", [None, "owner", "429", "unsealed", "stale", "wrong_capacity"])
