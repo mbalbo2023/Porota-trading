@@ -1,5 +1,4 @@
 """View adapters to existing facts and a coherent future SHADOW cut."""
-from datetime import datetime
 import json
 import os
 import re
