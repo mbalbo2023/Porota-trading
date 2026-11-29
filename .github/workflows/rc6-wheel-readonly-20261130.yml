@@ -104,6 +104,6 @@ jobs:
         run: |
           set -Eeuo pipefail
           python -m pip install --disable-pip-version-check -r requirements.lock.txt
-          mapfile -t modules < <(rg -l 'rc6_trader_dashboard|bg_paper_dashboard|o_dashboard' tests -g 'test_*.py' | sort)
+          mapfile -t modules < <(git grep -lE 'rc6_trader_dashboard|bg_paper_dashboard|o_dashboard' -- 'tests/test_*.py' | sort)
           test "${#modules[@]}" -gt 0
           timeout 180 python -m pytest -q --tb=no --disable-warnings --maxfail=25 "${modules[@]}"
