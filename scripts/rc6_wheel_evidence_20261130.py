@@ -237,6 +237,61 @@ def gateway_snapshot(db, started):
             "websocket_gap": None if coverage else "SCANNER_RECEIPT_LACKS_WEBSOCKET_ACK_AND_FRAME_COUNTERS"}
 
 
+def shadow_snapshot(db, since, until):
+    from cg_paper_workspace import artifact_root
+    from rc6_trader_dashboard.generation import read_shadow
+
+    cut = read_shadow(artifact_root(db) / "dynamic-shadow")
+    if cut["state"] != "COMMITTED_COHERENT_SHADOW":
+        return {"state": "NO_VERIFICADO", "reason": cut["reason"]}
+    report = cut["report"]
+    published = stamp(report.get("as_of"))
+    if not published or not since <= published <= until:
+        return {"state": "NO_VERIFICADO", "reason": "SHADOW_GENERATION_OUTSIDE_RELEASE_WINDOW"}
+    cohorts = []
+    funnel = report.get("operational_funnel") or {}
+    fields = {"CATALOG_READY", "STRATEGY_ELIGIBLE", "TRADEABLE", "DISCOVERY_TOUCHED", "WARM", "HOT",
+              "SIGNAL_CANDIDATE", "ECONOMICS_PASS", "RISK_PASS", "PAPER_OPENED"}
+    for item in funnel.get("by_currency_channel", [])[:16]:
+        if not isinstance(item, dict) or not isinstance(item.get("stages"), dict):
+            continue
+        currency, channel = item.get("currency"), item.get("channel")
+        if currency not in {"ARS", "USD", "USD_MEP", "USD_CCL", "USDT"} or channel not in {"UNIVERSE_SHADOW", "NATIVE_FACTUAL"}:
+            continue
+        counts = {key: value for key, value in item["stages"].items()
+                  if key in fields and type(value) is int and value >= 0}
+        cohorts.append({"currency": currency, "channel": channel, "stages": counts})
+    return {"state": "OBSERVED" if cohorts else "NO_VERIFICADO", "as_of": published.isoformat(),
+            "reason": None if cohorts else "SHADOW_GENERATION_WITHOUT_FUNNEL_COHORTS", "funnel": cohorts,
+            "manifest_sha256": cut["pointer"]["manifest_sha256"]}
+
+
+def worker_receipts(db):
+    queries = {
+        "scanner": "SELECT process_state,heartbeat_at,last_market_data_at FROM observer_state WHERE id=1",
+        "exit": "SELECT state,heartbeat_at,NULL FROM paper_exit_reader_state WHERE id=1",
+        "scalping": "SELECT state,heartbeat_at,NULL FROM intraday_scalping_worker_state WHERE id=1",
+        "candles": "SELECT state,heartbeat_at,NULL FROM candle_worker_state WHERE id=1",
+        "cauciones": "SELECT state,heartbeat_at,last_attempt_at FROM paper_caucion_cash_sweep_state WHERE id=1",
+        "notifications": "SELECT state,heartbeat_at,last_success_at FROM paper_notification_worker WHERE id=1",
+    }
+    output = {}
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=.3)) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        for role, query in queries.items():
+            try:
+                row = connection.execute(query).fetchone()
+            except sqlite3.Error:
+                row = None
+            heartbeat, last = (stamp(value) for value in row[1:]) if row else (None, None)
+            code = row[0] if row and isinstance(row[0], str) and re.fullmatch(r"[A-Z_]{2,48}", row[0]) else None
+            output[role] = {"state": code, "heartbeat_at": heartbeat.isoformat() if heartbeat else None,
+                            "last_useful_at": last.isoformat() if last else None,
+                            "reason": None if heartbeat else "WORKER_PULSE_NOT_PUBLISHED_OR_CLOCK_INVALID"}
+    return output
+
+
 def remote(expected, stage):
     if os.getuid() != os.geteuid() or os.getuid() <= 0 or not re.fullmatch(r"[0-9a-f]{40}", expected["source_sha"]):
         raise ValueError("SOURCE_CUSTODY_REQUIRED")
@@ -276,6 +331,7 @@ def remote(expected, stage):
             window_from = max(opening, installed)
             result["gateway"] = gateway_snapshot(db, window_from)
             result["host"] = _host_capacity(manager)
+            result["worker_receipts"] = worker_receipts(db)
         if stage == "cut":
             result["window"] = {"from": window_from.isoformat(), "through": now.isoformat(),
                                 "partial_release_window": window_from > opening,
@@ -283,6 +339,7 @@ def remote(expected, stage):
             inventory = run_host_inventory(manager, current)
             result["scheduler"] = inventory["scheduler"]
             result["database_inventory"] = inventory["runtime"]
+            result["shadow"] = shadow_snapshot(db, window_from, datetime.now(timezone.utc))
             from scripts.rc6_candle_inmarket_evidence import IOL_SAMPLE_SOURCE, collect_inputs
 
             try:
