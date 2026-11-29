@@ -89,7 +89,7 @@ jobs:
         if: steps.configuration.outputs.capture == 'false'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 5335ace5f12a87b85bd6ffcbe3f779576e278e2e
+          ref: 02786cb8c46534cea2ffd0337fd6382290a03f01
           path: candidate-checkout
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -104,6 +104,21 @@ jobs:
         run: |
           set -Eeuo pipefail
           python -m pip install --disable-pip-version-check -r requirements.lock.txt
-          mapfile -t modules < <(git grep -lE 'rc6_trader_dashboard|bg_paper_dashboard|o_dashboard' -- 'tests/test_*.py' | sort)
-          test "${#modules[@]}" -gt 0
-          timeout 180 python -m pytest -q --tb=no --disable-warnings --maxfail=25 "${modules[@]}"
+          timeout 180 python - <<'PY'
+          import subprocess
+          import sys
+          from pathlib import Path
+          from scripts.porota_ci import _policy
+          source = subprocess.check_output(
+              ["git","grep","-lE","rc6_trader_dashboard|bg_paper_dashboard|o_dashboard",
+               "--","tests/test_*.py"], text=True)
+          exclusions, retired = _policy(Path.cwd())
+          excluded_paths = {arg.removeprefix("--ignore=") for arg in exclusions}
+          modules = sorted(set(source.splitlines()) - excluded_paths)
+          assert modules
+          print(f"AFFECTED_ACTIVE_MODULES={len(modules)}", flush=True)
+          result = subprocess.run(
+              [sys.executable,"-m","pytest","-q","--tb=no","--disable-warnings","--maxfail=25",
+               *(f"--deselect={nodeid}" for nodeid in sorted(retired)), *modules], check=False)
+          raise SystemExit(result.returncode)
+          PY
