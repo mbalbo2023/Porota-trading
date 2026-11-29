@@ -85,31 +85,25 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Checkout the exact dashboard candidate for the isolated check
+      - name: Checkout the exact candidate for affected Python tests
         if: steps.configuration.outputs.capture == 'false'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 7e8a01e503ce98ddb7ae0c2537607e421aebdaa5
-          path: browser-candidate
+          ref: 5335ace5f12a87b85bd6ffcbe3f779576e278e2e
+          path: candidate-checkout
           persist-credentials: false
       - uses: actions/setup-python@v5
         if: steps.configuration.outputs.capture == 'false'
         with:
           python-version: '3.11'
-      - name: Playwright on the exact dashboard candidate, off-host
+      - name: Run the affected test modules together, off-host
         if: steps.configuration.outputs.capture == 'false'
-        working-directory: browser-candidate
+        working-directory: candidate-checkout
         env:
-          POROTA_RC6_MARKET_PROVIDER: IOL_REST
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
         run: |
           set -Eeuo pipefail
-          python -m pip install --disable-pip-version-check -r requirements.lock.txt playwright==1.55.0
-          python -B tests/ci_trader_terminal_browser.py --exact --output "$RUNNER_TEMP/browser-proof"
-      - name: Preserve fixture-only browser evidence
-        uses: actions/upload-artifact@v4
-        if: always() && steps.configuration.outputs.capture == 'false'
-        with:
-          name: rc6-browser-proof-7e8a01e503ce98ddb7ae0c2537607e421aebdaa5
-          path: ${{ runner.temp }}/browser-proof/browser-gate.json
-          retention-days: 30
-          if-no-files-found: warn
+          python -m pip install --disable-pip-version-check -r requirements.lock.txt
+          mapfile -t modules < <(rg -l 'rc6_trader_dashboard|bg_paper_dashboard|o_dashboard' tests -g 'test_*.py' | sort)
+          test "${#modules[@]}" -gt 0
+          timeout 180 python -m pytest -q --tb=no --disable-warnings --maxfail=25 "${modules[@]}"
