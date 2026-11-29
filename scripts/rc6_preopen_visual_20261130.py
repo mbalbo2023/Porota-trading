@@ -72,10 +72,11 @@ def secondary_controls(page):
     """Open visible table-state dialogs and disclosures besides the canonical row dialogs."""
     buttons = page.locator(
         "#terminal-content button[data-detail-dialog]:visible:not(tr[data-row] button)").all()
-    summaries = page.locator("#terminal-content details:not([open]) > summary:visible")
+    summaries = page.locator("#terminal-content details > summary:visible")
     counts = {"non_row_dialogs": len(buttons), "dialog_closed_by_button": 0,
               "disclosures": summaries.count(), "disclosures_opened": 0,
-              "get_filters": page.locator("form.filters[method='get']").count(), "get_filters_verified": 0}
+              "get_filters": page.locator("form.filters[method='get']").count(), "get_filters_verified": 0,
+              "filter_resets_verified": 0}
     for button in buttons:
         target = button.get_attribute("aria-controls")
         if not target or not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", target):
@@ -95,8 +96,8 @@ def secondary_controls(page):
             opened = summary.evaluate("s => s.parentElement.open")
             if opened:
                 summary.locator("xpath=..").evaluate(visual.UNKNOWN_AUDIT)
-                counts["disclosures_opened"] += 1
                 summary.click(timeout=1200)
+                counts["disclosures_opened"] += int(not summary.evaluate("s => s.parentElement.open"))
         except Error:
             continue
     return counts
@@ -105,7 +106,9 @@ def secondary_controls(page):
 def audit_browser(expected, result):
     anchor = "        tally.total += count;"
     require(visual.UNKNOWN_AUDIT.count(anchor) == 1, "AUDIT_FIELD_ADAPTER_MISMATCH")
-    visual.UNKNOWN_AUDIT = visual.UNKNOWN_AUDIT.replace(anchor, anchor + FIELD_TALLY)
+    boundary = r"[^\p{L}\p{N}_]"
+    require(visual.UNKNOWN_AUDIT.count(boundary) == 2, "AUDIT_LITERAL_ADAPTER_MISMATCH")
+    visual.UNKNOWN_AUDIT = visual.UNKNOWN_AUDIT.replace(boundary, r"[^\p{L}\p{N}]").replace(anchor, anchor + FIELD_TALLY)
     original_route, original_details, original_milestones = visual.audit_route, visual.audit_row_details, visual.audit_milestones
     current = {}
 
@@ -128,6 +131,11 @@ def audit_browser(expected, result):
                     form.get_by_role("button", name="Aplicar filtros", exact=True).click(timeout=1500)
                 if loaded.value and loaded.value.ok and page.locator("#terminal-content").get_attribute("data-view") == "/".join(visual.CANONICAL_PATHS[path]):
                     controls["get_filters_verified"] += 1
+                    reset = page.locator("form.filters").get_by_role("link", name="Limpiar filtros", exact=True)
+                    if reset.count() == 1 and reset.get_attribute("href") == path:
+                        with page.expect_navigation(wait_until="domcontentloaded", timeout=3500) as cleared:
+                            reset.click(timeout=1500)
+                        controls["filter_resets_verified"] += int(cleared.value is not None and cleared.value.ok)
             except Error:
                 continue
         return counts
@@ -169,8 +177,9 @@ def main():
         result["reason"] = code if re.fullmatch(r"[A-Z0-9_]{1,80}", code) else "BROWSER_OR_TUNNEL_FAILED"
     receipt["observed_at"] = datetime.now(timezone.utc).isoformat()
     args.output.write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    print(f"RC6_VISUAL={result['state']} RC6_INVENTORY={inventory['state']}")
-    return 0 if result["state"] == "VALIDADO_RUNTIME" and inventory.get("real_orders_sent") == 0 else 1
+    inventory_pass = inventory.get("real_orders_sent") == 0
+    print(f"RC6_VISUAL={result['state']} RC6_INVENTORY={'OBSERVED' if inventory_pass else 'BLOQUEADO'}")
+    return 0 if result["state"] == "VALIDADO_RUNTIME" and inventory_pass else 1
 
 
 if __name__ == "__main__":
