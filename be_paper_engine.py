@@ -67,9 +67,10 @@ TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 
 class NativeSignalPrices(list):
     """Unchanged factual price vector with its contemporaneous source evidence."""
-    def __init__(self, values, observations):
+    def __init__(self, values, observations, *, vector_selection=None):
         super().__init__(values)
         self.observations = observations
+        self.vector_selection = vector_selection
 
 
 def _iol_spot_signal(q):
@@ -1409,6 +1410,9 @@ class PaperBroker:
         if spread is not None:
             result["spread"] = str(spread)
         result['temporal_contract'].update(self._signal_temporal_check(values, q, at))
+        selection = getattr(values, "vector_selection", None)
+        if selection:
+            result["temporal_contract"]["vector_selection"] = selection
         local = aware_datetime(at).astimezone(TZ)
         if q.asset_class == "FUTUROS" and q.contract is not None:
             from rc6_ppi_future_contract_policy import PAPER_CLOSE, PAPER_EXIT_MINUTES
@@ -1474,6 +1478,44 @@ class PaperBroker:
         if not 0 <= (cutoff-times[-1]).total_seconds() <= self.trade_max_age_seconds:
             return result | {'reason_code':'SIGNAL_EVENT_SOURCE_STALE'}
         return result | {'temporal_ready':True,'reason_code':'SIGNAL_TEMPORAL_READY'}
+
+    def _signal_prices_for_scoring(self, values, q, at):
+        temporal = self._signal_temporal_check(values, q, at)
+        if (q.metadata_source != "IOL_REST" or temporal["reason_code"] not in {
+                "SIGNAL_EVENT_SPAN_INSUFFICIENT", "SIGNAL_EVENT_INTERVAL_TOO_SHORT"}):
+            return values, temporal
+
+        # Keep the newest verified event, then choose older events by clock
+        # alone from the same exact price vector. Use the original temporal
+        # contract again before scoring the selected events.
+        observations = values.observations
+        try:
+            clocks = [aware_datetime(row["source_at"]) for row in observations]
+        except (KeyError, ValueError, TypeError):
+            return values, temporal
+        if any(first >= second for first, second in zip(clocks, clocks[1:])):
+            return values, temporal
+
+        required = max(self.signal_min_samples, temporal["scored_event_count"])
+        selection = [len(clocks) - 1]
+        for index in range(len(clocks) - 2, -1, -1):
+            gap = (clocks[selection[-1]] - clocks[index]).total_seconds()
+            if gap > temporal["maximum_gap_seconds"]:
+                break
+            if gap < temporal["safety_floor_seconds_per_interval"]:
+                continue
+            selection.append(index)
+            if len(selection) == required:
+                break
+        if len(selection) != required:
+            return values, temporal
+
+        selection.reverse()
+        spaced = NativeSignalPrices([values[index] for index in selection],
+                                    [observations[index] for index in selection],
+                                    vector_selection="IOL_MINIMUM_EVENT_SPACING")
+        rechecked = self._signal_temporal_check(spaced, q, at)
+        return (spaced, rechecked) if rechecked["temporal_ready"] else (values, temporal)
 
     def _option_underlying_evidence(self, q, at):
         """Read one exact underlying from the active provider's PAPER book.
@@ -1815,7 +1857,7 @@ class PaperBroker:
                                       f"{self.signal_min_samples} muestras"), {
                 "samples": len(values), "reason_code": "SIGNAL_WARMUP",
                 "entry_signal_inputs": self._entry_signal_inputs(values, q, at)}
-        temporal = self._signal_temporal_check(values, q, at)
+        values, temporal = self._signal_prices_for_scoring(values, q, at)
         if not temporal['temporal_ready']:
             return 'HOLD', ZERO, temporal['reason_code'], {
                 'samples':len(values),'reason_code':temporal['reason_code'],
