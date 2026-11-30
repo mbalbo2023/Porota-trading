@@ -249,7 +249,7 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
         cold = tuple(request for request in symbols if request in cold_candidates)
         pinned = tuple(request for request in symbols if request in opened)
         reserved = set(pinned) | set(cold)
-        limit = plan["iol_rest_budget"]["scanner_batch_limit"]
+        limit = plan.get("iol_dispatch_limit", plan["iol_rest_budget"]["scanner_batch_limit"])
         free = min(capacity["safe_limit"] - len(pinned), limit - len(pinned) - len(cold))
         eligible = []
         for key in dict.fromkeys(map(tuple, engine["selected"])):

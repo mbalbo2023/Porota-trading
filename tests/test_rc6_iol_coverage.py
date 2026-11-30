@@ -154,5 +154,16 @@ def test_acknowledged_stream_shrinks_dispatch_interval_at_same_rest_rate(tmp_pat
     assert slow["cadence_seconds"] == 60 and slow["iol_rest_budget"]["scanner_batch_limit"] == 12
     assert fast["cadence_seconds"] == 30 and fast["iol_rest_budget"]["scanner_batch_limit"] == 6
     assert fast["iol_rest_budget"]["batches_per_minute"] == 2
+
+    for available, expected in ((5, 1), (0, 0)):
+        live = {**governor, "wire_budget": {**governor["wire_budget"], "available_non_exit": available},
+                "trade_coverage": {"continuous_subscribed": 550}}
+        selected, _, before, after, plan = observer._cycle_plan(store, iol=True, iol_metrics=live)
+        assert len(selected) == plan["iol_dispatch_limit"] == expected
+        assert plan["iol_rest_budget"] == fast["iol_rest_budget"]
+        assert plan["configuration_fingerprint"] == fast["configuration_fingerprint"]
+        if not available:
+            assert before == after
+            assert plan["read_scopes"] == []
     assert fast["iol_stream_coverage"]["rest_scanner_keys_per_minute"] == 12
     assert fast["iol_stream_coverage"]["dispatch"]["rest_full_signal_window_possible"] is False

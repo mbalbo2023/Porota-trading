@@ -159,6 +159,13 @@ class _CatalogScope:
 
 
 @dataclass(frozen=True)
+class _ScannerWireReservation:
+    identity: tuple[str, ...]
+    pending_calls: int
+    expires_at: float
+
+
+@dataclass(frozen=True)
 class _ScannerAsset:
     payload: dict
     received_at: datetime
@@ -188,6 +195,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._last_scanner_books = {}
         self._scanner_assets = {}
         self._scanner_asset_reuses = 0
+        self._scanner_wire = None
         self.trade_stream = trade_stream
         self.refresh_scope(allowed, opened=opened, reference_allowed=reference_allowed)
         self._wire = deque(maxlen=rest.governor.policy.max_calls_per_minute * 2)
@@ -414,6 +422,16 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             exit_reserve = 0
         self._rest.wire_reserve = exit_reserve + auth_reserve
         self._rest.oauth_wire_reserve = exit_reserve
+        # All native reads run in the same owner thread. A scanner observation
+        # spans more than one RPC, so keep the budget for its remaining reads.
+        reservation = self._scanner_wire
+        if reservation is not None and (governor.clock() >= reservation.expires_at
+                                        or reservation.identity not in scope.allowed["scanner"]):
+            self._scanner_wire = reservation = None
+        if consumer == "scanner":
+            self._scanner_wire = None
+        elif consumer == "collector" and reservation is not None:
+            self._rest.wire_reserve += reservation.pending_calls
         original_renew = self._rest.allow_renew
         captured_book_ns = None
         try:
@@ -440,6 +458,11 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             reusable = (consumer == "scanner" and endpoint == "asset"
                         and identity[1] in EQUITY_FAMILIES and scope.state == "CURRENT")
             asset = self._scanner_asset(identity, scope) if reusable else None
+            if consumer == "scanner" and endpoint == "asset":
+                needed = len(ROLE_ENDPOINTS["scanner"]) - int(asset is not None)
+                budget = governor.snapshot(reserved_exit=exit_reserve, reserved_auth=auth_reserve)
+                if budget["available_non_exit"] < needed:
+                    return self._response("IOL_GATEWAY_RATE_HOLD")
             if asset is None:
                 payload = read_iol_market_payload(self._rest, endpoint, identity)
                 received = aware_datetime(self._clock()).astimezone(timezone.utc)
@@ -504,6 +527,13 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 captured_book_ns = received_ns
             if asset is not None:
                 self._scanner_asset_reuses += 1
+            if consumer == "scanner" and endpoint == "asset":
+                self._scanner_wire = _ScannerWireReservation(
+                    identity, len(ROLE_ENDPOINTS["scanner"]) - 1, governor.clock() + NATIVE_RPC_WAIT_SECONDS)
+            elif (consumer == "scanner" and endpoint == "quote" and reservation is not None
+                  and reservation.identity == identity):
+                self._scanner_wire = replace(
+                    reservation, pending_calls=1, expires_at=governor.clock() + NATIVE_RPC_WAIT_SECONDS)
             return self._response("OK", wire_calls=governor.calls_total-before,
                                   receipt_sha256=_sha(proof), **body, **fields)
         except CircuitOpenError:

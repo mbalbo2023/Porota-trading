@@ -368,6 +368,26 @@ def audit_route(page, base_url, path, view, row):
         row["unverified_labels"] = page.locator("body").evaluate(UNKNOWN_AUDIT)
 
 
+def _filter_navigation(page, control, path, *, search, deadline):
+    expires_at = min(deadline, time.monotonic() + 8)
+
+    def timeout_ms():
+        return max(1, int((expires_at - time.monotonic()) * 1_000))
+
+    def matches(url):
+        location = urlsplit(url)
+        values = parse_qs(location.query)
+        return location.path == path and (values.get("q") == [search] if search else "q" not in values)
+
+    with page.expect_response(
+        lambda response: response.request.is_navigation_request() and response.request.method == "GET"
+        and matches(response.url), timeout=timeout_ms(),
+    ) as navigated:
+        control.click(timeout=timeout_ms(), no_wait_after=True)
+    page.wait_for_url(matches, wait_until="domcontentloaded", timeout=timeout_ms())
+    return navigated.value.ok
+
+
 def audit_controls(page, row, deadline):
     from playwright.sync_api import Error
 
@@ -413,25 +433,22 @@ def audit_controls(page, row, deadline):
     for form in forms.all():
         if time.monotonic() >= deadline:
             break
-        form.locator("#filter-q").fill("RC6_AUDIT_FILTER")
-        # Keep the click's actionability timeout separate from the page render.
-        # Otherwise the click can time out after submitting a valid GET.
+        row["filter_stage"] = "APPLY"
+        search = "RC6_AUDIT_FILTER"
+        form.locator("#filter-q").fill(search)
         began = time.monotonic()
-        with page.expect_navigation(url=lambda url: urlsplit(url).path == path,
-                                    wait_until="domcontentloaded", timeout=8_000) as filtered:
-            form.get_by_role("button", name="Aplicar filtros", exact=True).click(timeout=1_500, no_wait_after=True)
-        if not (filtered.value and filtered.value.ok and
-                parse_qs(urlsplit(page.url).query).get("q") == ["RC6_AUDIT_FILTER"] and
-                scope.get_attribute("data-view") == "/".join(CANONICAL_PATHS[path])):
+        apply = form.get_by_role("button", name="Aplicar filtros", exact=True)
+        if (not _filter_navigation(page, apply, path, search=search, deadline=deadline)
+                or scope.get_attribute("data-view") != "/".join(CANONICAL_PATHS[path])):
             continue
         applied_ms = round((time.monotonic() - began) * 1_000)
         findings.append(scope.evaluate(UNKNOWN_AUDIT))
+        row["filter_stage"] = "CLEAR"
         began = time.monotonic()
-        with page.expect_navigation(url=lambda url: urlsplit(url).path == path,
-                                    wait_until="domcontentloaded", timeout=8_000) as cleared:
-            scope.get_by_role("link", name="Limpiar filtros", exact=True).click(timeout=1_500, no_wait_after=True)
-        counts["filters_checked"] += int(bool(cleared.value and cleared.value.ok and
-                                             "q" not in parse_qs(urlsplit(page.url).query)))
+        clear = scope.get_by_role("link", name="Limpiar filtros", exact=True)
+        if _filter_navigation(page, clear, path, search=None, deadline=deadline):
+            counts["filters_checked"] += 1
+            row.pop("filter_stage")
         row.setdefault("filter_timing", []).append(
             {"apply_ms": applied_ms, "clear_ms": round((time.monotonic() - began) * 1_000)})
     next_page = scope.get_by_role("link", name="Mostrar 10 más", exact=True).first

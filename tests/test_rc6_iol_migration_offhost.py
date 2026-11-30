@@ -1025,6 +1025,56 @@ def test_iol_gateway_budget_counts_concurrent_scanner_collector_health_and_reser
     assert len(transport.calls) == 40
 
 
+@pytest.mark.parametrize("abandon", [False, True])
+def test_iol_gateway_preserves_remaining_scanner_reads_under_collector_contention(iol_gateway, abandon):
+    from rc6_ppi_shared_feed import NATIVE_RPC_WAIT_SECONDS
+
+    server, client, transport, advance = iol_gateway
+    collector, health = _scheduled_reference_clients(server, client)
+    register(client, "scanner")
+    register(client, "exit_reader")
+    assert health.call("authenticate", {}) == {"result": "AUTHENTICATED"}
+    args = {"symbol": "GGAL", "market": "BCBA"}
+
+    for _ in range(32):
+        collector.call("get_asset_info", args)
+    client.market_read("asset", GGAL, consumer="scanner", priority="HOT")
+    collector.call("get_asset_info", args)
+    assert len(transport.calls) == 35
+    with pytest.raises(IOLRestError, match="IOL_GATEWAY_RATE_HOLD"):
+        collector.call("get_asset_info", args)
+    assert len(transport.calls) == 35
+
+    if abandon:
+        advance(NATIVE_RPC_WAIT_SECONDS)
+        collector.call("get_asset_info", args)
+        assert len(transport.calls) == 36
+        return
+
+    client.market_read("quote", GGAL, consumer="scanner", priority="HOT")
+    with pytest.raises(IOLRestError, match="IOL_GATEWAY_RATE_HOLD"):
+        collector.call("get_asset_info", args)
+    client.market_read("depth", GGAL, consumer="scanner", priority="HOT")
+    assert len(transport.calls) == 37
+    for endpoint in ("asset", "depth"):
+        client.market_read(endpoint, GGAL, consumer="exit_reader", priority="EXIT_CRITICAL")
+    assert client.owner_status()["wire_budget"]["used_last_minute"] == 39
+
+
+def test_iol_gateway_does_not_start_an_uncached_scanner_read_with_only_two_calls(iol_gateway):
+    server, client, transport, _ = iol_gateway
+    collector, health = _scheduled_reference_clients(server, client)
+    register(client, "scanner")
+    assert health.call("authenticate", {}) == {"result": "AUTHENTICATED"}
+    for _ in range(34):
+        collector.call("get_asset_info", {"symbol": "GGAL", "market": "BCBA"})
+    assert client.owner_status()["wire_budget"]["available_non_exit"] == 2
+
+    with pytest.raises(IOLRestError, match="IOL_GATEWAY_RATE_HOLD"):
+        client.market_read("asset", GGAL, consumer="scanner", priority="HOT")
+    assert len(transport.calls) == 35
+
+
 def test_iol_gateway_exit_overtakes_queued_shadow_and_shadow_429_reaches_other_roles(iol_gateway, monkeypatch):
     server, client, transport, advance = iol_gateway
     collector, health = _scheduled_reference_clients(server, client)

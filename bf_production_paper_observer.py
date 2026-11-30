@@ -2352,6 +2352,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     limit = ACTIVE_SYMBOL_LIMIT
     cadence = INTERVAL
     seconds_per_key = 2 * PPI_CALL_BUDGET_SECONDS
+    dispatch_limit = None
     if iol:
         from iol_shadow_collector_rc6 import CollectionPolicy
         from rc6_iol_market_gateway import ROLE_ENDPOINTS
@@ -2381,6 +2382,9 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         batches_per_minute = math.ceil(60 / cadence)
         available_calls = max(0, calls_per_minute - exit_calls - auth_calls)
         limit = min(limit, available_calls // (scanner_calls * batches_per_minute))
+        current_room = reported.get("available_non_exit")
+        if type(current_room) is int and current_room >= 0:
+            dispatch_limit = min(limit, current_room // scanner_calls)
         seconds_per_key = scanner_calls * max(wire_spacing, 60 / calls_per_minute)
         # The independent EXIT reader supervises the whole portfolio even when
         # existing positions exhaust the scanner's observation budget.
@@ -2393,7 +2397,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     budget = dict(limit=limit, cycle_seconds=cycle_seconds, required_samples=SIGNAL_MIN_SAMPLES,
                   window_seconds=SIGNAL_WINDOW_MINUTES * 60)
     symbols, before, after, plan = sampling_plan(
-        universe, opened, focus, **budget,
+        universe, opened, focus, **budget, dispatch_limit=dispatch_limit,
         now=checked_at, cursor=row[0] if row else 0, previous=previous)
     if not iol and not catalog_error and not legacy_catalog:
         from rc6_dynamic_universe.promotion import capacity_controller_from_environment
@@ -2419,6 +2423,8 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         plan["catalog_status"] = "ELIGIBLE_INSTRUMENTS" if exact else "NO_ELIGIBLE_INSTRUMENTS"
     if iol:
         plan["cadence_seconds"] = cadence
+        if dispatch_limit is not None:
+            plan["iol_dispatch_limit"] = dispatch_limit
         plan["iol_rest_budget"] = {
             "calls_per_minute": calls_per_minute,
             "scanner_batch_limit": limit,
@@ -3889,6 +3895,8 @@ def run():
             catalog_read_error = active_plan.get("catalog_status") == "CATALOG_READ_ERROR"
             observation_hold = ("CAUCION_LEDGER_INVALID" if caucion_ledger_blocked else
                                 "CATALOG_READ_ERROR" if catalog_read_error else "")
+            if not observation_hold and active_plan.get("iol_dispatch_limit") == 0:
+                observation_hold = "IOL_GATEWAY_RATE_HOLD"
             fresh_observation = False
             # Readiness completed; a long current/book round must not leave
             # the heartbeat frozen at the previous cycle's completion.

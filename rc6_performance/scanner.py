@@ -66,7 +66,7 @@ def plan_active_universe(ranked_identities, budget):
 
 
 def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samples,
-                  window_seconds, now, cursor=0, previous=None):
+                  window_seconds, now, cursor=0, previous=None, dispatch_limit=None):
     """Keep a warm basket for a whole window and reserve bounded cold discovery.
 
     Catalog order is the existing point-in-time family-balanced order. No return
@@ -106,13 +106,21 @@ def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samp
         warm = [pool[(start + i) % len(pool)] for i in range(cap)]
         started = at
         start = (start + cap) % max(1, len(pool))
+    selected_pinned = pinned
+    dispatch_cold, dispatch_warm = cold_slots, warm_slots
+    if dispatch_limit is not None:
+        # Keep the basket and its fingerprint stable while live wire room varies.
+        selected_pinned = pinned[:dispatch_limit]
+        dispatch_free = dispatch_limit - len(selected_pinned)
+        dispatch_cold = min(cold_slots, max(0, dispatch_free - 1))
+        dispatch_warm = min(warm_slots, dispatch_free - dispatch_cold)
     warm_cursor = int(old.get("warm_cursor", 0) if keep else cursor) % max(1, len(warm))
-    hot = [warm[(warm_cursor + i) % len(warm)] for i in range(min(warm_slots, len(warm)))]
+    hot = [warm[(warm_cursor + i) % len(warm)] for i in range(min(dispatch_warm, len(warm)))]
     warm_cursor = (warm_cursor + len(hot)) % max(1, len(warm))
     # Cold observations never gain opening authority until promoted to warm.
     cold, visited = [], 0
     cursor = int(cursor) % max(1, len(catalog))
-    while len(cold) < cold_slots and visited < len(catalog):
+    while len(cold) < dispatch_cold and visited < len(catalog):
         item = catalog[(cursor + visited) % len(catalog)]
         visited += 1
         if item not in set(pinned) | set(warm):
@@ -133,4 +141,4 @@ def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samp
             "catalog_effect": "NONE", "basket_reused": keep,
             "opening_identities": pinned + warm if feasible else []}
     advance = visited if cold else len(hot)
-    return tuple(pinned + hot + cold), cursor, (cursor + advance) % max(1, len(catalog)), plan
+    return tuple(selected_pinned + hot + cold), cursor, (cursor + advance) % max(1, len(catalog)), plan
