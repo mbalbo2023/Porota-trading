@@ -720,13 +720,16 @@ def _pdf(story, path):
     doc.build(blocks)
 
 
-def generate_report(store, period_type, period_key, start, end):
+def generate_report(store, period_type, period_key, start, end, *, compress_ai_json=False):
+    """Generate a report; the scheduled close can store its JSON compressed."""
     init_schema(store)
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     safe_key = re.sub(r"[^0-9A-Za-z_-]", "-", period_key)
     pdf_path = REPORT_DIR / f"informe_{period_type.lower()}_{safe_key}.pdf"
     legacy_json = REPORT_DIR / f"lecciones_ia_{period_type.lower()}_{safe_key}.json"
-    ai_path = legacy_json if legacy_json.is_file() else legacy_json.with_suffix(".json.gz")
+    ai_path = legacy_json
+    if compress_ai_json and not legacy_json.is_file():
+        ai_path = legacy_json.with_suffix(".json.gz")
     data = _period_data(store, start, end)
     if os.getenv("PAPER_NEWS_INGEST_ENABLED", "false").lower() not in {"1", "true", "yes"}:
         # Conservar evidencia ya persistida, pero no mezclarla con nuevas
@@ -807,7 +810,8 @@ def ensure_reports(store, include_today=False):
     init_schema(store)
 
     def checked_report(period_type, period_key, start, end):
-        pdf, ai = generate_report(store, period_type, period_key, start, end)
+        pdf, ai = generate_report(store, period_type, period_key, start, end,
+                                  compress_ai_json=True)
         if not _report_files_present(pdf, ai):
             raise ReportArtifactIncomplete(f"{period_type}:{period_key}")
         return pdf, ai
