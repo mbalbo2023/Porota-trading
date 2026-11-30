@@ -33,10 +33,11 @@ SCALPING_REASONS = {
 }
 
 
-def catalog_family_fallback(p, destination, tab, shadow):
+def family_catalog_note(shadow):
+    if shadow.state == "AVAILABLE":
+        return "El corte SHADOW publicó el enrutamiento sin filas. Se muestra la aptitud del catálogo."
     reason = PAGE_REASONS.get(shadow.reason, "El corte SHADOW no acredita el enrutamiento por familia.")
-    return render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
-                        FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, aggregate=True, note=reason)
+    return reason + " Se muestra la aptitud del catálogo."
 
 
 def scalping_status(p):
@@ -95,8 +96,9 @@ def family_detail_fields(family, tab=None):
 def render(p, destination, tab):
     if tab == "resumen":
         page = shadow_rows(p, "strategies")
-        if page.state != "AVAILABLE":
-            return catalog_family_fallback(p, destination, tab, page)
+        if page.state != "AVAILABLE" or page.total == 0:
+            return render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
+                                FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, aggregate=True, note=family_catalog_note(page))
         return render_table(p, destination, tab, page, "Routing de familias · evaluación SHADOW", STRATEGIES, STRATEGY_DETAIL,
                             aggregate=True,
                             note="Estas filas provienen del puente de observación sin writer. OBSERVE_ONLY aquí no describe al observer PAPER: sus posiciones y decisiones factuales están en En Vivo. HOT prioriza observación, no es BUY. Readiness no concede entry_authority.")

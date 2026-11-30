@@ -88,19 +88,20 @@ class FamilyUiContractTests(unittest.TestCase):
         self.assertIn("SHADOW experimental", render.call_args.kwargs["note"])
         self.assertIn("observer PAPER", render.call_args.kwargs["note"])
         fallback = Page("financial_instrument_catalog", [{"family": "BONOS"}], 1, "AVAILABLE")
-        with patch.object(views_universe, "shadow_rows", return_value=Page("SHADOW")), \
+        rejected = Page("SHADOW", reason="COMMITTED_GENERATION_REJECTED")
+        with patch.object(views_universe, "shadow_rows", return_value=rejected), \
              patch.object(views_universe, "family_summary", return_value=fallback), \
              patch.object(views_universe, "render_table", return_value="rendered") as render:
             views_universe.render(None, None, "familias")
-        self.assertIn("no aportó filas", render.call_args.kwargs["note"])
-        self.assertIn("no acredita ausencia de corte SHADOW", render.call_args.kwargs["note"])
+        self.assertEqual(render.call_args.args[4], "Aptitud del catálogo por familia")
+        self.assertIn("La lectura rechazó la generación SHADOW", render.call_args.kwargs["note"])
         # A valid but empty cut also has no rows. The fallback cannot call
         # it nonexistent just because the catalog has rows to display.
         with patch.object(views_universe, "shadow_rows", return_value=Page("committed SHADOW", [], 0, "AVAILABLE")), \
              patch.object(views_universe, "family_summary", return_value=fallback), \
              patch.object(views_universe, "render_table", return_value="rendered") as render:
             views_universe.render(None, None, "familias")
-        self.assertIn("no aportó filas", render.call_args.kwargs["note"])
+        self.assertIn("publicó el enrutamiento sin filas", render.call_args.kwargs["note"])
 
     def test_signal_cohort_does_not_claim_instrument_score(self):
         page = Page("committed SHADOW", [], 0, "AVAILABLE")
