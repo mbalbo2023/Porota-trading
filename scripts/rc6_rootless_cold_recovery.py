@@ -27,12 +27,12 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-# Deploy V2 #226 and its physical COLD inspection receipt.
-FROZEN_SOURCE_SHA = '074416c24536c412b5b5bdfd1562bae202ff8992'
-FROZEN_TREE = 'bcb02728d30bf4b2aa9a388b18aa1466ef456418'
+# Deploy V2 #227 physical install and the already certified failed snapshot.
+FROZEN_SOURCE_SHA = 'a093b5e758fd8f07bee342670367d5d8ae040703'
+FROZEN_TREE = '6a1ebd7670ac73828635f0e26c1e8dd4b2f8c3bc'
 FROZEN_CIDS = {
-    'observer': 'd775429c2da64c3ba97aa510a10c092f57999236897da3b5f92fb2b3c511ed92',
-    'dashboard': '43bd5800d3bcf5bda183d8899361861a61a2aaf7d24252caf40a9494b2d084d1',
+    'observer': 'e8b547dbc0d6aada3eced2a74a501c6ea9690b92073b7c033add832c26902fa8',
+    'dashboard': 'c97738467950c6adc7cfcf26b801aeba45589133b77bfced3f3e73928d5d7c5f',
 }
 EXPECTED_COLD = {
     'snapshot_id': '5d0bd5d3df7a4fc5beba5ddb3fbf71e2',
@@ -57,8 +57,8 @@ class ColdHold(ValueError):
 class StopProofHold(ColdHold):
     """Keep only typed Docker stop predicates after the original runtime is restored."""
 
-    def __init__(self, evidence):
-        super().__init__('ROOTLESS_PAIR_NOT_CLEANLY_STOPPED')
+    def __init__(self, evidence, reason='ROOTLESS_PAIR_NOT_CLEANLY_STOPPED'):
+        super().__init__(reason)
         self.evidence = evidence
 
 
@@ -646,7 +646,18 @@ def stopped_admission(host_module, host, current, lock_held, *, expected_databas
     """Recheck Docker source/CIDs + flat DB after stop at EACH archive boundary."""
     demand(lock_held is True, 'ROOTLESS_LOCK_REQUIRED')
     host.boundary()
-    host.check_inventory(current)
+    try:
+        host.check_inventory(current)
+    except host_module.Hold as error:
+        if str(error) != 'RUNTIME_OOM':
+            raise
+        evidence = {}
+        for role in ('observer', 'dashboard'):
+            try:
+                evidence[role] = stopped_role_proof(host.inspect(current['roles'][role]))
+            except (OSError, ValueError, RuntimeError):
+                evidence[role] = {'state': 'NO_VERIFICADO'}
+        raise StopProofHold(evidence, 'RUNTIME_OOM') from error
     pair = {role: host.check_role(current, role) for role in ('observer', 'dashboard')}
     evidence = {role: stopped_role_proof(item) for role, item in pair.items()}
     observer_ok = all(evidence['observer'][field] for field in (
