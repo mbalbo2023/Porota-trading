@@ -14,7 +14,7 @@ from pathlib import Path
 from time import monotonic
 
 
-SCHEMA = "porota.rc6.storage.cleanup.preview.v1"
+SCHEMA = "porota.rc6.storage.cleanup.apply.v1"
 SHA = re.compile(r"[0-9a-f]{40}")
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 ROOT = Path("/opt/porota-trading")
@@ -155,7 +155,7 @@ def load_installed_source_and_uid():
 
 # The reviewed census measured these exact private writer-owned stage files.
 STAGING = re.compile(r"\.computed-report\.[A-Za-z0-9_-]{5,24}\.tmp\Z")
-EXPECTED = (4, 10940416, 1792234243934671600)
+EXPECTED = (4, 10940416, int("1792234243934671645"))
 
 
 def pin(meta):
@@ -180,38 +180,59 @@ def candidates(fd, uid):
     return found
 
 
-TRACE = {"stage": "ENTRY"}
-
-
 def staging_cleanup(root, uid, committed):
-    TRACE["stage"] = "STAGING_ROOT_OPEN"
     rootfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         info = os.fstat(rootfd)
-        TRACE.update(root_uid_matches=info.st_uid == uid, root_mode=oct(stat.S_IMODE(info.st_mode)))
-        TRACE["stage"] = "STAGING_PRESENT"
-        visible = candidates(rootfd, uid)
-        measured = (len(visible), sum(blocks(meta) for meta in visible.values()),
-                    max((meta.st_mtime_ns for meta in visible.values()), default=0))
-        TRACE.update(files_before=measured[0], allocated_bytes=measured[1], expected_matches=measured==EXPECTED)
         require(info.st_uid == uid and not info.st_mode & 0o077, "SHADOW_STAGING_DIRECTORY_CUSTODY")
-        TRACE["stage"] = "WRITER_LOCK_OPEN"
         lock = os.open("writer.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=rootfd)
         try:
             lock_meta = os.fstat(lock)
-            TRACE.update(writer_uid_matches=lock_meta.st_uid==uid, writer_mode=oct(stat.S_IMODE(lock_meta.st_mode)))
             require(stat.S_ISREG(lock_meta.st_mode) and lock_meta.st_uid == uid and lock_meta.st_nlink == 1
                     and not lock_meta.st_mode & 0o077, "SHADOW_STAGING_LOCK_CUSTODY")
-            TRACE["stage"] = "WRITER_FLOCK"
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            TRACE["stage"] = "DIR_STABLE"
             require(identity_key(root.lstat()) == identity_key(info)
                     and pin(lookup(rootfd, "writer.lock")) == pin(lock_meta), "SHADOW_STAGING_SCOPE_MOVED")
-            TRACE["stage"] = "COMMITTED_CUT"
-            state = committed(root, require_current_status=False)
-            TRACE["committed_cut_verified"] = type(state.get("pointer",{}).get("generation_id")) is str
-            TRACE["stage"] = "PREVIEW_COMPLETE"
-            return dict(TRACE)
+            previous = committed(root, require_current_status=False)["pointer"]["generation_id"]
+            targets = candidates(rootfd, uid)
+            measured = (len(targets), sum(blocks(meta) for meta in targets.values()),
+                        max((meta.st_mtime_ns for meta in targets.values()), default=0))
+            require(not targets or measured == EXPECTED, "SHADOW_STAGING_DIFFERS_FROM_REVIEWED_CENSUS")
+            candidate_mtime_ns = str(measured[2])
+
+            def preserved():
+                return {name: pin(lookup(rootfd, name)) for name in os.listdir(rootfd)
+                        if name not in targets}
+
+            protected = preserved()
+            before = os.fstatvfs(rootfd)
+            removed_bytes, removed_count, failure = 0, 0, None
+            for name, meta in sorted(targets.items()):
+                try:
+                    require(pin(lookup(rootfd, name)) == pin(meta), "SHADOW_STAGING_TARGET_CHANGED")
+                    os.unlink(name, dir_fd=rootfd)
+                    removed_bytes += blocks(meta)
+                    removed_count += 1
+                except (OSError, ValueError):
+                    failure = "SHADOW_STAGING_APPLY_PARTIAL"
+                    break
+            try:
+                os.fsync(rootfd)
+            except OSError:
+                failure = "SHADOW_STAGING_FSYNC_FAILED"
+            after = os.fstatvfs(rootfd)
+            try:
+                same = protected == preserved()
+                same_cut = committed(root, require_current_status=False)["pointer"]["generation_id"] == previous
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                same, same_cut = False, False
+            return {"action": "APPLIED" if targets else "ALREADY_CLEAN", "failure": failure,
+                    "files_before": len(targets), "files_removed": removed_count,
+                    "last_candidate_mtime_ns": candidate_mtime_ns,
+                    "allocated_bytes_removed": removed_bytes,
+                    "files_after": len(candidates(rootfd, uid)), "free_before": before.f_bavail * before.f_frsize,
+                    "free_after": after.f_bavail * after.f_frsize,
+                    "protected_names_and_inodes_preserved": same, "committed_cut_preserved": same_cut}
         finally:
             os.close(lock)
     finally:
@@ -219,22 +240,18 @@ def staging_cleanup(root, uid, committed):
 
 
 def sample(product, tree):
-    TRACE["stage"] = "UID_SOURCE"
     uid, source = load_installed_source_and_uid()
     from co_market_sessions_hf6 import byma_paper_spot_phase
     from scripts.porota_rootless_host import DB_RELATIVE, Host, Identity, no_alias, read_release_state, user_lock
-    TRACE["stage"] = "IMPORT_SHADOW"
     from rc6_shadow_runtime.persistence import read_committed_generation
 
     at = datetime.now(timezone.utc)
     require(byma_paper_spot_phase(at) == "CLOSED", "AUDIT_OUTSIDE_CLOSED_MARKET")
     os.nice(12)
     identity = Identity.current()
-    TRACE["stage"] = "DEPLOY_MUTEX"
     lock_path = no_alias(identity.state / 'deploy.lock')
     require(lock_path.is_file(), 'DEPLOY_OWNER_LOCK_ABSENT')
     with user_lock(lock_path):
-        TRACE["stage"] = "RELEASE_RECEIPT"
         current, _ = read_release_state(identity)
         require(current["source_sha"] == source and current["source_tree"] == tree
                 and current.get("state") == "VALIDADO_RUNTIME", "INSTALLED_RELEASE_MISMATCH")
@@ -243,18 +260,15 @@ def sample(product, tree):
         require(product == '122929e73d4a10690caa9a4ca1af88c08783a09c'
                 and source == '02814b7a7c51c8e584020a746664443f5830865f'
                 and current['attempt'] == '46321013458-1', 'CLEANUP_RELEASE_NOT_REVIEWED')
-        TRACE["stage"] = "DAEMON_SCOPE"
         manager = Host(ROOT, identity)
         require(manager.boundary() == current["daemon_id"], "PRIVATE_DAEMON_MISMATCH")
         require(set(current["roles"]) == {"observer", "dashboard"}, "POROTA_PAIR_REQUIRED")
-        TRACE["stage"] = "EXACT_ROLES"
         roles = {role: manager.check_role(current, role) for role in ("observer", "dashboard")}
         require(all(item["State"].get("Running") is True for item in roles.values()), "POROTA_PAIR_NOT_RUNNING")
         data = no_alias(ROOT / "data")
         hot = no_alias(ROOT / DB_RELATIVE)
         require(identity_key(hot.stat()) == (current["database"]["device"], current["database"]["inode"]),
                 "PAPER_SQLITE_INODE_MISMATCH")
-        TRACE["stage"] = "STAGING_SCOPE"
         shadow_root = no_alias(hot.parent / "artifacts" / hot.name / "dynamic-shadow")
         receipt = staging_cleanup(shadow_root, uid, read_committed_generation)
         stable_roles = False
@@ -270,8 +284,10 @@ def sample(product, tree):
             "image_id": current["image_id"], "release_attempt": current["attempt"],
             "approved_temporary_only": True, "live_sqlite_opened": False, "provider_requests_generated": 0,
             "orders_guard_from_release_receipt": "BLOCKED", "real_orders_sent_from_release_receipt": 0,
-            "preview": receipt, "same_release_roles_running": stable_roles,
-            "result": "COMPLETE" if stable_roles else "PARTIAL",
+            "cleanup": receipt, "same_release_roles_running": stable_roles,
+            "result": ("COMPLETE" if not receipt["failure"] and not receipt["files_after"]
+                       and receipt["protected_names_and_inodes_preserved"] and receipt["committed_cut_preserved"]
+                       and stable_roles else "PARTIAL"),
             "ppi_watch_queried": False, "foreign_containers_inspected": 0,
         }
 
@@ -280,7 +296,7 @@ def failure(exc):
     reason = str(exc)
     return {"schema": SCHEMA, "state": "NO_VERIFICADO",
             "reason": reason if re.fullmatch(r"[A-Z][A-Z0-9_]{2,65}", reason) else "STORAGE_SAMPLE_UNAVAILABLE",
-            "trace": dict(TRACE), "error_class": type(exc).__name__, "errno": getattr(exc, "errno", None)}
+            "error_class": type(exc).__name__, "errno": getattr(exc, "errno", None)}
 
 
 def main():
