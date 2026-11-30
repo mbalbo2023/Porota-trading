@@ -553,11 +553,14 @@ def audit_engines(database, at):
             WHERE f.source='PRODUCTION_PAPER' AND julianday(f.filled_at) BETWEEN julianday(?) AND julianday(?)
             ORDER BY f.id DESC LIMIT 513""", (audit_start.isoformat(), at.isoformat()))
 
+    deadline = monotonic() + 4.0
     try:
         catalog = iol_spot_catalog(ReadOnlyStore(), now=at, include_contracts=True)
-    except (sqlite3.Error, TypeError, KeyError, ValueError):
+    except (sqlite3.Error, TypeError, KeyError, ValueError) as exc:
         catalog = None
-        gaps["iol_catalog"] = "RUNTIME_EXACT_CATALOG_READ_UNAVAILABLE"
+        gaps["iol_catalog"] = code(getattr(exc, "sqlite_errorname", "")) or type(exc).__name__.upper()
+        if isinstance(exc, KeyError) and exc.args and exc.args[0] in {"last_seen_at", "metadata_json", "status", "source"}:
+            gaps["iol_catalog_missing_field"] = exc.args[0]
 
     in_session, trace_rows = [], []
     oldest = None
@@ -695,6 +698,17 @@ def sample(product, tree, slot, wheel=False):
         metrics = database_metrics(database, at, installed, wheel=wheel)
         if metrics["scalping"].get("priority_reason") == "COMMITTED_GENERATION_REJECTED":
             metrics["shadow_first_failure"] = shadow_failure_metadata(database)
+            from scripts.rc6_cold2_successor import inspect as inspect_cold
+            try:
+                archive = inspect_cold(ROOT, hash_pack=False)
+                metrics["shadow_archive_preflight"] = {k: archive[k] for k in (
+                    "snapshot_id", "manifest_sha256", "pack_sha256", "pack_bytes", "queue_failed",
+                    "archive_complete", "failure_code", "failure_phase")}
+                report = archive.get("failed_computed_report")
+                if report:
+                    metrics["shadow_archive_preflight"]["failed_report_bytes"] = report["bytes"]
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                metrics["shadow_archive_preflight"] = {"reason": code(str(exc)) or type(exc).__name__.upper()}
         metrics["local_history"] = history_read_metadata(database)
         metrics["engine_audit"] = audit_engines(database, at)
         preopen, error = _show_unit(PREOPEN)
