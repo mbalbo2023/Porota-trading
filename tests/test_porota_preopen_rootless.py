@@ -596,7 +596,7 @@ def test_iol_recovers_technical_t10_for_current_release_without_rewriting_daily(
     assert not gate.admission_status(now=now, candidate_sha=SHA)[0]
 
 
-@pytest.mark.parametrize("defect", ["operator_pause", "provider", "explicit_hold", "wrong_day", "late_t10",
+@pytest.mark.parametrize("defect", ["operator_pause", "provider", "explicit_hold", "wrong_day",
                                     "not_live", "probe_red", "stale_probe", "invalid_owner", "real_order"])
 def test_iol_recovery_keeps_operator_provider_clock_and_safety_holds(operator, monkeypatch, defect):
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
@@ -615,8 +615,6 @@ def test_iol_recovery_keeps_operator_provider_clock_and_safety_holds(operator, m
         original["reason"] = "PAPER_PREOPEN_PROVIDER_MISMATCH"
     elif defect == "wrong_day":
         original["trade_day_ar"] = AT.replace(day=AT.day - 1).date().isoformat()
-    elif defect == "late_t10":
-        original["issued_at_ar"] = AT.replace(minute=30).isoformat()
     elif defect == "not_live":
         result["dry_equivalent"] = True
     elif defect == "probe_red":
@@ -631,3 +629,65 @@ def test_iol_recovery_keeps_operator_provider_clock_and_safety_holds(operator, m
     receipt = gate.publish_release_revalidation(result, now=now, expected_source_sha=SHA)
     assert receipt["status"] == "NO_GO_PAPER_SCALPING"
     assert daily.read_bytes() == raw
+
+
+@pytest.mark.parametrize(("kind", "expected"), [
+    ("absent", "T10_ABSENT"), ("late", "T10_LATE"),
+    ("other_release", "T10_OTHER_RELEASE"), ("prior_session", "T10_PRIOR_SESSION"),
+])
+def test_iol_proof_restores_the_current_session_with_an_incomplete_t10(operator, monkeypatch, kind, expected):
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    now = AT.replace(hour=15)
+    directory = operator["identity"].operator
+    daily = directory / gate.HOST_V2_RECEIPT.name
+    raw = None
+    if kind != "absent":
+        source_time = {"late": AT.replace(minute=30), "prior_session": AT.replace(day=13)}.get(kind, AT)
+        phase = "MANUAL_OR_OUTSIDE_SCHEDULE" if kind == "late" else "T_MINUS_10"
+        result = {**live_iol_preopen(source_time), "phase": phase}
+        original = gate.publish_preopen(result, now=source_time)
+        if kind == "other_release":
+            original["candidate_sha"] = "f" * 40
+        raw = write_private(daily, original)
+
+    read_gate = gate._read_gate
+    monkeypatch.setattr(gate, "_read_gate", lambda path, **kwargs: read_gate(path, root_owned=False))
+    monkeypatch.setattr(gate, "RUNTIME_V2_RECEIPT", daily)
+    monkeypatch.setattr(gate, "evaluate_rearm", lambda now, **_: rearm.evaluate_rearm(now=now, context="host"))
+    assert not gate.admission_status(now=now, candidate_sha=SHA)[0]
+    assert gate.iol_recovery_due(directory, now=now)
+
+    receipt = gate.publish_release_revalidation(live_iol_preopen(now), now=now, expected_source_sha=SHA)
+    assert receipt["t10_state"] == expected and receipt["status"] == "GO_PAPER_SCALPING"
+    assert receipt["daily_gate_sha256"] == (hashlib.sha256(raw).hexdigest() if raw is not None else None)
+    assert gate.admission_status(now=now, candidate_sha=SHA) == (True, "")
+    assert not gate.iol_recovery_due(directory, now=now)
+    assert not gate.admission_status(now=now.replace(hour=17), candidate_sha=SHA)[0]
+    if raw is None:
+        assert not daily.exists()
+    else:
+        assert daily.read_bytes() == raw
+
+    write_private(directory / gate.REVALIDATION_NAME, {**receipt, "image_id": "sha256:" + "f" * 64})
+    assert not gate.admission_status(now=now, candidate_sha=SHA)[0]
+    assert gate.iol_recovery_due(directory, now=now)
+
+
+def test_invalid_daily_custody_is_not_treated_as_missing(operator, monkeypatch):
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    now = AT.replace(hour=15)
+    directory = operator["identity"].operator
+    daily = directory / gate.HOST_V2_RECEIPT.name
+    daily.symlink_to(directory / "missing")
+    result = gate.publish_release_revalidation(live_iol_preopen(now), now=now, expected_source_sha=SHA)
+    assert result["reason"] == "PAPER_RELEASE_REVALIDATION_DAILY_GATE_INVALID"
+    assert not gate.iol_recovery_due(directory, now=now)
+
+
+def test_iol_intraday_marks_only_the_t10_timer_as_advisory():
+    check = {"state": "RED", "units": {"porota-preopen-rc6.timer": {"state": "RED"}}}
+    diagnostic = preopen._intraday_timer_check(check)
+    assert diagnostic["state"] == "AMBER" and diagnostic["reason"] == "T10_TIMER_NOT_READY"
+    assert diagnostic["units"]["porota-preopen-rc6.timer"]["state"] == "RED"
+    check["units"]["porota-fast-functional-health-rc6.timer"] = {"state": "RED"}
+    assert preopen._intraday_timer_check(check)["state"] == "RED"

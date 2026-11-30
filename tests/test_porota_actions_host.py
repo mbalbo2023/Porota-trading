@@ -169,6 +169,24 @@ class HostTransportTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, reason):
                     host.scheduler_postflight([], self.release, 'health', 'IOL_REST')
 
+    def test_promotion_preserves_sanitized_intraday_checks_bound_to_release(self):
+        command = {**self.release, 'source': 'PAPER_RELEASE_REVALIDATION', 'exit_code': 2,
+                   'result': 'NO_GO_PAPER_SCALPING', 'reason': 'PAPER_INTRADAY_REVALIDATION_PROBE_FAILED',
+                   't10_state': 'T10_OTHER_RELEASE', 'preopen_red_checks': ['observer_db'],
+                   'preopen_red_reasons': {'observer_db': 'IOL_OWNER_STATUS_UNAVAILABLE'},
+                   'checked_at_utc': '2026-11-30T19:56:00+00:00', 'checked_at_ar': '2026-11-30T16:56:00-03:00',
+                   'detail': 'SENSITIVE_PROVIDER_RESPONSE'}
+        data = {**self.release, 'schema': 'porota.rootless.job.v1', 'state': 'EXECUTED',
+                'real_orders_sent': 0, 'commands': [command]}
+        with patch.object(host, 'ssh_run', return_value=subprocess.CompletedProcess(
+                [], 2, json.dumps(data).encode(), b'')):
+            outcome = host.scheduler_postflight([], self.release, 'paper_opening', 'PAPER_RELEASE_REVALIDATION')
+        self.assertEqual(outcome['t10_state'], 'T10_OTHER_RELEASE')
+        self.assertEqual(outcome['preopen_red_reasons'], {'observer_db': 'IOL_OWNER_STATUS_UNAVAILABLE'})
+        self.assertEqual(outcome['source_tree'], self.release['source_tree'])
+        self.assertEqual(outcome['checked_at_ar'], '2026-11-30T16:56:00-03:00')
+        self.assertNotIn('SENSITIVE_PROVIDER_RESPONSE', json.dumps(outcome))
+
     def test_credentials_validate_without_echoing_their_values(self):
         env = {'DO_HOST': 'host.example.com', 'DO_USER': 'porotaadmin',
                'DO_SSH_KEY': 'private key', 'DO_KNOWN_HOSTS': 'host ssh-ed25519 test'}

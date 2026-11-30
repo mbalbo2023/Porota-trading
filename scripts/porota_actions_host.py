@@ -229,6 +229,38 @@ def iol_rest_units(ssh, installer, mode):
     return receipt
 
 
+def paper_opening_diagnostics(command, release):
+    from rc6_paper_admission_gate import IOL_T10_STATES
+    from rc6_scheduler_snapshot import instant
+    from scripts.porota_rootless_jobs import PREOPEN_RED_KEYS
+
+    details = {}
+    for key in ('source_sha', 'source_tree', 'image_id'):
+        if key in command:
+            require(command[key] == release[key], 'RUNTIME_RELEASE_MISMATCH')
+            details[key] = release[key]
+    for key in ('checked_at_utc', 'checked_at_ar'):
+        checked = instant(command.get(key))
+        if checked is not None:
+            details[key] = checked.isoformat()
+    t10 = command.get('t10_state')
+    if isinstance(t10, str) and t10 in IOL_T10_STATES:
+        details['t10_state'] = t10
+    if command.get('t10_timer_state') == 'T10_TIMER_NOT_READY':
+        details['t10_timer_state'] = 'T10_TIMER_NOT_READY'
+    names = command.get('preopen_red_checks')
+    if (isinstance(names, list) and 0 < len(names) <= len(PREOPEN_RED_KEYS)
+            and all(isinstance(name, str) and name in PREOPEN_RED_KEYS for name in names)):
+        details['preopen_red_checks'] = names
+        reasons = command.get('preopen_red_reasons')
+        if isinstance(reasons, dict):
+            details['preopen_red_reasons'] = {
+                name: code for name, code in reasons.items() if name in names
+                and isinstance(code, str) and re.fullmatch(r'(?:BYMA_WATCH_|BYMA_AUTHORITY_|BYMA_PENDING_|BYMA_DRY_|IOL_)[A-Z_0-9]{1,73}', code)
+            }
+    return details
+
+
 def scheduler_postflight(ssh, release, role, source):
     unverified = {'state': 'NO_VERIFICADO', 'source': source, 'role': role}
     try:
@@ -266,6 +298,8 @@ def scheduler_postflight(ssh, release, role, source):
         http_status = commands[0].get('http_status')
         if type(http_status) is int and 100 <= http_status <= 599:
             evidence['http_status'] = http_status
+        if role == 'paper_opening':
+            evidence.update(paper_opening_diagnostics(commands[0], release))
         return evidence
     reason = (failure if isinstance(failure, str) and re.fullmatch(r'[A-Z_0-9]{1,96}', failure)
               else 'SCHEDULER_PROBE_CONTRACT_UNVERIFIED')

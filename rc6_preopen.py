@@ -999,6 +999,15 @@ def foreign_market_policy(today):
             'policy':'OBSERVE_AND_RECORD_QUOTES; HOLD_NEW_CEDEAR_OPENINGS_WHILE_US_MARKET_CLOSED'}
 
 
+def _intraday_timer_check(check):
+    units = check.get("units")
+    if (check.get("state") == "RED" and isinstance(units, dict)
+            and {unit for unit, value in units.items() if value.get("state") == "RED"}
+            == {"porota-preopen-rc6.timer"}):
+        return {**check, "state": "AMBER", "reason": "T10_TIMER_NOT_READY"}
+    return check
+
+
 def main(phase_override=None, deploy_scheduler_candidate=None, publish_paper_gate=False,
          revalidate_release=None):
     now = datetime.now(TZ)
@@ -1040,6 +1049,8 @@ def main(phase_override=None, deploy_scheduler_candidate=None, publish_paper_gat
         # Legacy function name is kept for compatibility; its evidence is now
         # a bounded *dynamic* catalog sample, never an eight-symbol whitelist.
         checks['paper_catalog_diagnostic'] = focus_contracts(DB)
+    if revalidate_release is not None and checks['observer_db'].get('market_provider') == 'IOL_REST':
+        checks['required_rc6_timers'] = _intraday_timer_check(checks['required_rc6_timers'])
     if deploy_scheduler_candidate is not None:
         for key in SOURCE_CHECK_PROVIDER:
             checks[key] = deploy_optional_source_availability(key, checks[key])
@@ -1075,8 +1086,8 @@ def main(phase_override=None, deploy_scheduler_candidate=None, publish_paper_gat
             result['external_source_alerts'] = alerts
     rearm_authorized, _, rearm_summary = evaluate_rearm(now=now, context='host')
     if rearm_authorized:
-        # This is source-bound operator consent, not an execution permission.
-        # The actual PAPER admission remains behind a fresh v2 T-10 receipt.
+        # Admission also needs the daily or intraday session proof and the
+        # checks for the exact instrument at the point of execution.
         result['operator_rearm_authority'] = rearm_summary
     if paused:
         result['operator_paper_paused'] = True
