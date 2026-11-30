@@ -24,6 +24,9 @@ REVISION = re.compile(r"[0-9a-f]{40}")
 REQUEST_PATH = re.compile(r"ops/supervision/requests/(\d{4}-\d{2}-\d{2}T\d{2}-\d{2})\.json")
 CODE = re.compile(r"[A-Z0-9_]{1,96}")
 TAIL = 256
+WHEEL_DETAIL = "WHEEL_INTROSPECTION"
+FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
+CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
     "porota-preopen-rc6.timer", "porota-fast-functional-health-rc6.timer",
     "porota-iol-shadow-collector-rc6.timer", "porota-rc6-candle-inmarket-verify.timer",
@@ -70,9 +73,9 @@ def payload(value):
         return {}
 
 
-def read_rows(connection, gaps, field, sql):
+def read_rows(connection, gaps, field, sql, parameters=()):
     try:
-        return connection.execute(sql).fetchall()
+        return connection.execute(sql, parameters).fetchall()
     except sqlite3.Error:
         gaps[field] = "SQLITE_SAMPLE_UNAVAILABLE"
         return []
@@ -120,15 +123,178 @@ def fills_metrics(rows, at, installed, gap):
     counters = Counter()
     for family, side, filled in rows:
         moment = instant(filled)
+        side = FILL_SIDES.get(side)
         if (moment and installed <= moment <= at and moment.astimezone(ART).date() == at.astimezone(ART).date()
-                and code(family) and side in {"BUY", "SELL"}):
+                and code(family) and side is not None):
             counters[f"{family}/{side}"] += 1
     return {"window": "CURRENT_ART_DAY_AND_INSTALLED_RELEASE", "rows_examined": len(rows),
             "tail_limit": TAIL, "tail_limit_reached": len(rows) == TAIL, "reason": gap,
             "observed_by_family_and_side": dict(counters) if not gap else None}
 
 
-def database_metrics(database, at, installed):
+def exact_contract(parts):
+    if (isinstance(parts, (list, tuple)) and len(parts) == 5
+            and all(isinstance(part, str) and CONTRACT_PART.fullmatch(part) for part in parts)
+            and "UNKNOWN" not in parts):
+        return tuple(parts)
+    return None
+
+
+def session_ledger(connection, gaps, at, installed):
+    midnight = at.astimezone(ART).replace(hour=0, minute=0, second=0, microsecond=0)
+    start = max(midnight, installed)
+    bounds = (start.isoformat(), at.isoformat())
+    fills = read_rows(connection, gaps, "session_fills", """SELECT p.asset_class,f.side,COUNT(*),MAX(f.filled_at)
+        FROM paper_fills f LEFT JOIN paper_positions p ON p.paper_id=f.paper_id
+        WHERE f.source='PRODUCTION_PAPER'
+          AND julianday(f.filled_at) BETWEEN julianday(?) AND julianday(?)
+        GROUP BY p.asset_class,f.side""", bounds)
+    by_family, unclassified = Counter(), 0
+    for family, side, total, _ in fills:
+        action = FILL_SIDES.get(side)
+        if action and code(family):
+            by_family[f"{family}/{action}"] += total
+        else:
+            unclassified += total
+    events = read_rows(connection, gaps, "session_execution_events", """SELECT event_type,COUNT(*)
+        FROM paper_events WHERE source='PRODUCTION_PAPER'
+          AND event_type IN ('PAPER_FILLED_BUY','PAPER_FILLED_SELL','PAPER_CAUCION_PLACED',
+                             'PAPER_CAUCION_MATURED','PAPER_FUTURE_OPEN','PAPER_FUTURE_CLOSE')
+          AND julianday(event_at) BETWEEN julianday(?) AND julianday(?)
+        GROUP BY event_type""", bounds)
+    open_rows = read_rows(connection, gaps, "open_positions", """SELECT asset_class,COUNT(*)
+        FROM paper_positions WHERE source='PRODUCTION_PAPER' AND status='OPEN'
+        GROUP BY asset_class""")
+    return {
+        "from": start.isoformat(), "through": at.isoformat(), "paper_source": "PRODUCTION_PAPER",
+        "fills_state": "NO_VERIFICADO" if "session_fills" in gaps else "OBSERVED",
+        "spot_fills_total": sum(row[2] for row in fills) if "session_fills" not in gaps else None,
+        "spot_fills_by_family_and_side": dict(by_family) if "session_fills" not in gaps else None,
+        "spot_fills_unclassified": unclassified if "session_fills" not in gaps else None,
+        "last_fill_at": max((clock(row[3]) for row in fills if clock(row[3])), default=None),
+        "spot_open_by_family": {key: total for key, total in open_rows if code(key)}
+            if "open_positions" not in gaps else None,
+        "execution_events": dict(events) if "session_execution_events" not in gaps else None,
+    }
+
+
+def wheel_metrics(connection, gaps, at, gateway, scalping, observer_detail):
+    from rc6_iol_intraday import inputs, read_windows
+    from rc6_signal_contracts import event_window_contract
+
+    cycles = []
+    for started, finished, raw in gateway:
+        record = payload(raw)
+        cycle = mapping(record.get("iol_capacity_cycle"))
+        if cycle.get("provider") != "IOL_REST":
+            continue
+        usage = mapping(record.get("iol_wire_usage"))
+        consumers, statuses = Counter(), Counter()
+        for key, total in mapping(usage.get("http_results")).items():
+            parts = key.split("/")
+            if len(parts) >= 3 and re.fullmatch(r"[a-zA-Z0-9_]{1,32}", parts[0]) and count(total) is not None:
+                consumers[parts[0].upper()] += total
+                if re.fullmatch(r"[1-5][0-9]{2}", parts[-1]):
+                    statuses[parts[-1]] += total
+        budget = mapping(record.get("iol_wire_budget"))
+        pairs = []
+        pair_rows = cycle.get("pairs")
+        pair_rows = pair_rows if isinstance(pair_rows, list) else []
+        for pair in pair_rows[:8]:
+            if isinstance(pair, list) and len(pair) == 5 and exact_contract(pair[0]):
+                pairs.append({"identity": exact_contract(pair[0]), "trade_at": clock(pair[1]),
+                              "book_at": clock(pair[2]), "observed_at": clock(pair[3]),
+                              "same_gateway_as_cycle": pair[4] == cycle.get("generation")})
+        cycles.append({"started_at": clock(started), "finished_at": clock(finished),
+                       "reason": code(record.get("opening_hold_reason")), "complete": cycle.get("complete") is True,
+                       "pair_count": len(pair_rows), "pair_sample": pairs,
+                       "counts": {key: value for key, value in mapping(record.get("observation_counts")).items()
+                                  if re.fullmatch(r"[a-z_]{1,48}", key) and count(value) is not None},
+                       "budget": {key: count(budget.get(key)) for key in ("capacity_per_minute", "used_last_minute",
+                                  "reserved_exit", "reserved_auth", "available_non_exit")},
+                       "wire_consumers_last_minute": dict(consumers), "wire_statuses_last_minute": dict(statuses),
+                       "wire_last_second": count(usage.get("attempts_last_second"))})
+    detail = payload(scalping[0][7]) if scalping else {}
+    observed = detail.get("evaluated")
+    observed = observed if isinstance(observed, list) else []
+    identities = list(dict.fromkeys(key for raw in observed if (key := exact_contract(raw))))[:6]
+    cut = instant(scalping[0][1]) if scalping else None
+    windows = []
+    if identities and cut and cut <= at:
+        try:
+            persisted = read_windows(connection, cut, identities=identities)
+            for key in identities:
+                window = persisted.get(key)
+                points, _ = inputs(window)
+                verdict = event_window_contract(points, cut)
+                windows.append({"identity": key, "state": "OBSERVED" if window else "NO_VERIFICADO",
+                                "source_events": count(verdict["samples"]),
+                                "span_seconds": verdict["observed_span_seconds"],
+                                "reason": code(verdict["reason_code"]) or ("CONFIRMED" if verdict["passed"] else None),
+                                "passed": verdict["passed"],
+                                "last_trade_at": window["fresh_trade_at"].isoformat() if window else None})
+        except (sqlite3.Error, TypeError, ValueError):
+            gaps["scalping_exact"] = "SCALPING_WINDOW_READ_UNAVAILABLE"
+    bars = read_rows(connection, gaps, "candle_resolution_sample", """SELECT s.identity_json,v.bar_end,v.known_at,v.body_json
+        FROM (SELECT series_id,bar_end,known_at,body_json FROM candle_versions ORDER BY id DESC LIMIT 256) v
+        JOIN candle_series s ON s.series_id=v.series_id""")
+    first = {}
+    for series, end, known, raw in bars:
+        key = payload(series)
+        resolution = key.get("resolution")
+        if resolution in {"1m", "5m"} and resolution not in first:
+            first[resolution] = {"identity": exact_contract([key.get(k) for k in
+                ("symbol","asset_class","market","currency","settlement")]), "bar_end": clock(end),
+                "known_at": clock(known), "quality": code(payload(raw).get("quality")),
+                "source": code(key.get("source")), "source_rows_examined": len(bars)}
+    notifications = read_rows(connection, gaps, "iol_hold_alerts", """SELECT kind,state,created_at,sent_at,body
+        FROM paper_notification_outbox ORDER BY id DESC LIMIT 64""")
+    related = []
+    for kind, state, created, sent, message in notifications:
+        body = str(message).casefold()
+        message_at = instant(created)
+        if (message_at and message_at.astimezone(ART).date() == at.astimezone(ART).date()
+                and "iol" in body and any(word in body for word in ("hold","pausa","suspend","bloque"))):
+            related.append({"kind": code(kind), "delivery_state": code(state), "created_at": clock(created),
+                            "sent_at": clock(sent), "mentions_verification": "verific" in body})
+            if len(related) == 5:
+                break
+    return {"scanner_cycles": cycles, "observer_reason": code(str(observer_detail).split(":", 1)[0]),
+            "scalping_exact_windows": windows, "scalping_heartbeat_cutoff": cut.isoformat() if cut else None,
+            "scalping_identities_examined": len(identities), "latest_candle_by_resolution_in_tail": first,
+            "iol_hold_notifications": related, "notification_rows_examined": len(notifications)}
+
+
+ADMISSION_PROBE = """import json,os,sys
+from datetime import datetime
+sys.path.insert(0,'/app')
+from rc6_paper_admission_gate import admission_status
+moment, source = sys.argv[1:3]
+identity = os.environ.get('POROTA_BUILD_SHA') == source
+provider = os.environ.get('POROTA_RC6_MARKET_PROVIDER')
+allowed, reason = admission_status(now=datetime.fromisoformat(moment), candidate_sha=source)
+print(json.dumps({'source_bound':identity,'provider':provider,'allowed':allowed,'reason':reason}))
+"""
+
+
+def inspect_admission(manager, current, at):
+    from scripts.porota_rootless_host import Hold
+
+    try:
+        cid = current["roles"]["observer"]
+        if not re.fullmatch(r"[a-f0-9]{64}", cid):
+            return {"state": "NO_VERIFICADO", "reason": "OBSERVER_ADMISSION_TARGET_UNVERIFIED"}
+        output = manager.docker.call("container", "exec", cid, "python", "-I", "-B",
+                                     "-c", ADMISSION_PROBE, at.isoformat(), current["source_sha"], timeout=6)
+        gate = json.loads(output)
+        if gate.get("source_bound") is True and gate.get("provider") == "IOL_REST" and type(gate.get("allowed")) is bool:
+            return {"state": "GO" if gate["allowed"] else "HOLD", "reason": code(gate.get("reason"))}
+    except (Hold, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass
+    return {"state": "NO_VERIFICADO", "reason": "ADMISSION_PROBE_UNAVAILABLE"}
+
+
+def database_metrics(database, at, installed, *, wheel=False):
     gaps = {}
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.4)) as connection:
         connection.execute("PRAGMA query_only=ON")
@@ -138,15 +304,16 @@ def database_metrics(database, at, installed):
         ready = connection.execute("PRAGMA query_only").fetchone() == (1,)
         require(ready and connection.execute("SELECT 1").fetchone() == (1,), "OBSERVER_SQLITE_READ_UNVERIFIED")
         observer = connection.execute("""SELECT mode,real_orders_sent,process_state,session_state,heartbeat_at,
-            last_market_data_at FROM observer_state WHERE id=1""").fetchone()
+            last_market_data_at,detail FROM observer_state WHERE id=1""").fetchone()
         require(observer and observer[0] == "PRODUCTION_PAPER" and type(observer[1]) is int and observer[1] == 0,
                 "OBSERVER_PAPER_SAFETY_UNVERIFIED")
         scalping = read_rows(connection, gaps, "scalping", """SELECT state,heartbeat_at,selected,successful,
             confirmed_identities,candidates,real_orders_sent,detail FROM intraday_scalping_worker_state WHERE id=1""")
         candles = read_rows(connection, gaps, "candles", "SELECT state,heartbeat_at,cursor FROM candle_worker_state WHERE id=1")
         candle_last = read_rows(connection, gaps, "candle_tail", "SELECT id,bar_end,known_at FROM candle_versions ORDER BY id DESC LIMIT 1")
-        gateway = read_rows(connection, gaps, "gateway", "SELECT started_at,finished_at,detail FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1")
-        quote = read_rows(connection, gaps, "market_snapshot", """SELECT metadata_source,observed_at,trade_at,book_at
+        gateway = read_rows(connection, gaps, "gateway", "SELECT started_at,finished_at,detail FROM universe_cycle_metrics ORDER BY id DESC LIMIT 5" if wheel
+                            else "SELECT started_at,finished_at,detail FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1")
+        quote = read_rows(connection, gaps, "market_snapshot", """SELECT metadata_source,observed_at,trade_at,book_at,symbol,asset_class,market,currency,settlement
             FROM market_snapshots ORDER BY id DESC LIMIT 1""")
         workers = {}
         for role, table in (("exit_reader", "paper_exit_reader_state"), ("cauciones", "paper_caucion_cash_sweep_state"),
@@ -154,8 +321,11 @@ def database_metrics(database, at, installed):
             row = read_rows(connection, gaps, role, f"SELECT state,heartbeat_at FROM {table} WHERE id=1")
             workers[role] = {"state": code(row[0][0]), "heartbeat_at": clock(row[0][1])} if row else None
         fills = read_rows(connection, gaps, "paper_fills", f"""SELECT p.asset_class,f.side,f.filled_at
-            FROM (SELECT paper_id,side,filled_at FROM paper_fills ORDER BY id DESC LIMIT {TAIL}) f
+            FROM (SELECT paper_id,side,filled_at FROM paper_fills WHERE source = 'PRODUCTION_PAPER'
+                  ORDER BY id DESC LIMIT {TAIL}) f
             LEFT JOIN paper_positions p ON p.paper_id=f.paper_id""")
+        ledger = session_ledger(connection, gaps, at, installed)
+        introspection = wheel_metrics(connection, gaps, at, gateway, scalping, observer[6]) if wheel else None
 
     return {"query_only": ready, "mode": observer[0], "real_orders_sent": observer[1],
             "observer": {"state": code(observer[2]), "session": code(observer[3]), "heartbeat_at": clock(observer[4]),
@@ -167,8 +337,9 @@ def database_metrics(database, at, installed):
                         "latest_bar_end": clock(candle_last[0][1]) if candle_last else None,
                         "latest_known_at": clock(candle_last[0][2]) if candle_last else None},
             "last_quote": {"source": code(quote[0][0]), "observed_at": clock(quote[0][1]), "trade_at": clock(quote[0][2]),
-                           "book_at": clock(quote[0][3])} if quote else None,
-            "paper_fills": fills_metrics(fills, at, installed, gaps.get("paper_fills")), "query_gaps": gaps}
+                           "book_at": clock(quote[0][3]), "identity": exact_contract(quote[0][4:])} if quote else None,
+            "paper_fills": fills_metrics(fills, at, installed, gaps.get("paper_fills")),
+            "session_ledger": ledger, "wheel_introspection": introspection, "query_gaps": gaps}
 
 
 def locate_installed_source():
@@ -193,7 +364,7 @@ def locate_installed_source():
     return candidate, source
 
 
-def sample(product, tree, slot):
+def sample(product, tree, slot, wheel=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -218,7 +389,7 @@ def sample(product, tree, slot):
         database = ROOT / DB_RELATIVE
         before = database_snapshot(database)
         require(before == current["database"], "DATABASE_IDENTITY_MISMATCH")
-        metrics = database_metrics(database, at, installed)
+        metrics = database_metrics(database, at, installed, wheel=wheel)
         preopen, error = _show_unit(PREOPEN)
         t10 = _scheduled_t10(identity, current, {"service": _service(preopen, "PREOPEN") if not error else {}}, at)
         containers = {}
@@ -236,6 +407,8 @@ def sample(product, tree, slot):
             timers[name] = {k: status[k] for k in ("load", "active", "enabled")}
             if error:
                 timer_errors[name] = code(error)
+        if wheel:
+            metrics["admission_gate"] = inspect_admission(manager, current, at)
         require(database_snapshot(database) == before, "DATABASE_IDENTITY_CHANGED_DURING_SAMPLE")
         return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": at.isoformat(),
                 "phase": byma_paper_spot_phase(at), "product_sha": product, "source_sha": candidate,
@@ -257,10 +430,13 @@ def request_slot(now):
     require(match, "SUPERVISION_REQUEST_PATH_INVALID")
     slot = match[1]
     raw = Path(path).read_bytes()
-    require(len(raw) < 512 and json.loads(raw) == {"schema": REQUEST, "slot": slot}, "SUPERVISION_REQUEST_INVALID")
+    require(len(raw) < 512, "SUPERVISION_REQUEST_INVALID")
+    request = json.loads(raw)
+    standard = {"schema": REQUEST, "slot": slot}
+    require(request in (standard, {**standard, "detail": WHEEL_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
-    return slot
+    return slot, request.get("detail") == WHEEL_DETAIL
 
 
 def main():
@@ -270,9 +446,9 @@ def main():
     slot = None
     try:
         require(REVISION.fullmatch(product) and REVISION.fullmatch(tree), "SUPERVISION_PRODUCT_IDENTITY_INVALID")
-        slot = request_slot(datetime.now(ART))
+        slot, wheel = request_slot(datetime.now(ART))
         with connection(os.environ) as (ssh, _scp, _target):
-            proc = ssh_run(ssh, ("/usr/bin/python3", "-I", "-B", "-", "--remote", product, tree, slot),
+            proc = ssh_run(ssh, ("/usr/bin/python3", "-I", "-B", "-", "--remote", product, tree, slot, "1" if wheel else "0"),
                            data=Path(__file__).read_bytes(), timeout=60)
         require(proc.returncode == 0, "SUPERVISION_HOST_READ_FAILED")
         receipt = decode_receipt(proc.stdout)
@@ -295,9 +471,10 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
-        product, tree, slot = sys.argv[2:]
+        product, tree, slot, profile = sys.argv[2:]
         try:
-            receipt = sample(product, tree, slot)
+            require(profile in {"0", "1"}, "SUPERVISION_PROFILE_INVALID")
+            receipt = sample(product, tree, slot, wheel=profile == "1")
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
