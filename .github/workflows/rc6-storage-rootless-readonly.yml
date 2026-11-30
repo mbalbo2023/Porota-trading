@@ -1,4 +1,4 @@
-name: RC6 rootless abandoned SHADOW staging cleanup
+name: RC6 rootless pack references and report compression estimate
 
 on:
   push:
@@ -27,11 +27,11 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Check the probe without host access
+      - name: Check the read-only probe without host access
         shell: bash
         run: python3 -m py_compile scripts/rc6_storage_rootless_readonly.py
 
-      - name: Reconcile and clean the reviewed abandoned SHADOW staging
+      - name: Read pack receipts and estimate reversible report compression
         env:
           GH_TOKEN: ${{ github.token }}
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -50,7 +50,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-storage-staging-cleanup-${{ github.run_id }}-${{ github.run_attempt }}
+          name: rc6-storage-pack-reports-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rc6-storage.json
           retention-days: 30
           if-no-files-found: warn
