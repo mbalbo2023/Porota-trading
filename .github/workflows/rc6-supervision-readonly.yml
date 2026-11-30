@@ -1,9 +1,9 @@
-name: RC6 supervision READ_ONLY
+name: RC6 factual motor trace READ_ONLY
 
 on:
   push:
-    branches: [diagnostic/rc6-supervision-readonly]
-    paths: ['ops/supervision/requests/*.json']
+    branches: [diagnostic/rc6-engines-readonly-20261130]
+    paths: ['ops/supervision/requests/2026-11-30T12-49.json']
 
 permissions:
   contents: read
@@ -28,7 +28,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      - name: Sample the installed release without provider traffic
+      - name: Trace the installed PAPER motors and decisions
         env:
           GH_TOKEN: ${{ github.token }}
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -47,7 +47,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-supervision-${{ github.run_id }}-${{ github.run_attempt }}
+          name: rc6-engine-trace-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rc6-supervision.json
           retention-days: 30
           if-no-files-found: warn
