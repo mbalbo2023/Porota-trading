@@ -615,7 +615,8 @@ class RootlessAdmissionTests(unittest.TestCase):
         book={'state':'PAPER_FLAT','session':'BOOT_CALENDAR','identity':[1,2]}
         with patch.dict(sys.modules,{'scripts.rc6_cold2_successor':successor}), \
              patch.object(host_module,'Host',return_value=host), \
-             patch.object(host_module,'user_lock',return_value=nullcontext()), \
+             patch.object(host_module,'DEPLOY_LOCK_WAIT_SECONDS',240,create=True), \
+             patch.object(host_module,'user_lock',return_value=nullcontext()) as lock, \
              patch.object(successor,'inspect',return_value=release), \
              patch.object(cold,'frozen_release',return_value=(current,{
                  'dashboard':{'Id':cold.FROZEN_CIDS['dashboard']}})), \
@@ -647,6 +648,7 @@ class RootlessAdmissionTests(unittest.TestCase):
                          'SIGKILL_137')
         self.assertEqual(stopped_result['restoration_failure_signature'],
                          'RUNTIME_POSTFLIGHT_UNVERIFIED')
+        self.assertEqual(lock.call_args.kwargs['wait_seconds'], 240)
 
     def test_idempotent_resume_accepts_existing_running_observer_with_fresh_health(self):
         from datetime import datetime, timezone

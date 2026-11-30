@@ -766,7 +766,7 @@ def resume_only(host_module, host):
     """
     identity = host.identity
     started = datetime.now(timezone.utc)
-    with host_module.user_lock(identity.state/'deploy.lock'):
+    with host_module.user_lock(identity.state/'deploy.lock', wait_seconds=host_module.DEPLOY_LOCK_WAIT_SECONDS):
         current, release = host_module.read_release_state(identity)
         demand(current['source_sha'] == FROZEN_SOURCE_SHA and
                current['source_tree'] == FROZEN_TREE and current['roles'] == FROZEN_CIDS and
@@ -892,7 +892,7 @@ def operate(operation, root):
     restore_failure = None
     recovery_failure = None
     recovery_stage = 'STOP_PAIR'
-    with host_module.user_lock(host.identity.state/'deploy.lock'):
+    with host_module.user_lock(host.identity.state/'deploy.lock', wait_seconds=host_module.DEPLOY_LOCK_WAIT_SECONDS):
         # Fence against the lock-acquisition gap before touching runtime.
         current_recheck, roles_recheck = frozen_release(host_module, host)
         demand(current_recheck == current and restart_policy_witness(roles_recheck) == policy,
