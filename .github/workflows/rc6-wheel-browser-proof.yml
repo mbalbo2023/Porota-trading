@@ -1,0 +1,35 @@
+name: RC6 exact candidate offline Chromium evidence
+on:
+  push:
+    branches: [diagnostic/rc6-wheel-browser-proof-20261130]
+    paths: ['.github/workflows/rc6-wheel-browser-proof.yml']
+permissions:
+  contents: read
+jobs:
+  browser:
+    if: github.repository == 'mbalbo2023/Porota-trading' && github.actor == 'mbalbo2023' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      POROTA_RC6_MARKET_PROVIDER: IOL_REST
+      EXACT_CANDIDATE: 5a73c6e5b29cd2c59c7f2194792f4d718ac68252
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.EXACT_CANDIDATE }}
+          persist-credentials: false
+      - name: Run the existing full terminal Playwright gate off-host
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$EXACT_CANDIDATE"
+          python3 -m pip install --disable-pip-version-check -r requirements.lock.txt playwright==1.55.0
+          python3 -B tests/ci_trader_terminal_browser.py --exact --output "$RUNNER_TEMP/porota-browser-proof"
+          jq -e '.state=="ARTEFACTO_VALIDADO" and .provider_requests==0' "$RUNNER_TEMP/porota-browser-proof/browser-gate.json" >/dev/null
+          printf '%s\n' "$EXACT_CANDIDATE" > "$RUNNER_TEMP/porota-browser-proof/candidate-sha"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc6-wheel-chromium-proof-${{ github.run_id }}
+          path: ${{ runner.temp }}/porota-browser-proof/
+          if-no-files-found: warn
