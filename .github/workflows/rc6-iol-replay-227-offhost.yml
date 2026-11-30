@@ -1,0 +1,68 @@
+name: RC6 replay of immutable release 227 offhost
+
+on:
+  push:
+    branches: [diagnostic/rc6-supervision-readonly]
+    paths: [ops/supervision/replay/227.json]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  replay:
+    if: >-
+      ${{ github.repository == 'mbalbo2023/Porota-trading' &&
+          github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout the exact promoted product tree
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 989910fc7c322bb2b37e6f6630cc89d545d38aa5
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Acquire the already tested immutable package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          python3 -B -m scripts.porota_actions_release --directory "$RUNNER_TEMP/porota-227/release" \
+            --candidate-sha a093b5e758fd8f07bee342670367d5d8ae040703 --run-id 46491176561
+          jq -e '.artifact_id == 15412079399 and
+            .artifact_digest == "sha256:81e5f2585e47e99e3761157ac1ba0c54693daf7f4deb721717a3a5676e3b6793" and
+            .image_id == "sha256:80775f1b518a9312f6d00035c66e34c6493a4def3b37b921a04d7242f8e26ce3"' \
+            "$RUNNER_TEMP/porota-227/download.json" >/dev/null
+
+      - name: Exercise the existing isolated fixture suite with the exact image
+        run: |
+          set -Eeuo pipefail
+          evidence="$RUNNER_TEMP/porota-227"
+          image=$(jq -er '.image_id' "$evidence/download.json")
+          docker image load --input "$evidence/release/porota-predeploy-image.tar.gz"
+          cid=$(docker container create --pull never --network none --cap-drop ALL \
+            --security-opt no-new-privileges:true --user 1000:1000 --cpus 0.75 --memory 512m --pids-limit 96 \
+            --env POROTA_IOL_OFFHOST_IPC=1 --no-healthcheck --entrypoint python "$image" \
+            -B -m scripts.rc6_iol_installed_replay)
+          [[ "$cid" =~ ^[0-9a-f]{64}$ ]]
+          trap 'docker container rm --force "$cid" >/dev/null' EXIT
+          docker container inspect "$cid" | jq -e --arg image "$image" '.[0] |
+            .Image == $image and .HostConfig.NetworkMode == "none" and (.Mounts | length) == 0' >/dev/null
+          docker container start --attach "$cid" > "$evidence/replay.json"
+          docker container inspect "$cid" | jq -e '.[0] |
+            .State.OOMKilled == false and .State.ExitCode == 0' >/dev/null
+          jq -e '.schema == "porota.iol.focus.v1" and .status == "PASS" and .failed_or_skipped == 0 and
+            .multi_instrument_replay.status == "PASS"' "$evidence/replay.json"
+
+      - name: Preserve the offhost replay receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-replay-227-offhost-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/porota-227/download.json
+            ${{ runner.temp }}/porota-227/replay.json
+          if-no-files-found: warn
+          retention-days: 30
