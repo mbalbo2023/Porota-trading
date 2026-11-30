@@ -840,7 +840,7 @@ def closed_session_audit(database, at, installed):
 
 def specialized_session_audit(database, at, installed):
     """Read the independent scalping and contract ledgers plus the report used by the UI."""
-    from scripts.porota_rootless_host import no_alias, read_regular
+    from scripts.porota_rootless_host import Hold, no_alias, read_regular
 
     since = datetime(2026, 11, 30, tzinfo=ART)
     until = min(at, since + timedelta(days=1))
@@ -901,6 +901,9 @@ def specialized_session_audit(database, at, installed):
                              code(profile.get("action")) or "UNTYPED")] += 1
         profiles = {"generated_at": clock(payload.get("generated_at")), "published": len(published),
                     "in_scope": len(scope), "comparisons": [[*key, n] for key, n in sorted(comparisons.items())]}
+    except Hold as exc:
+        gaps["profiles"] = ("PROFILE_PUBLICATION_MISSING" if isinstance(exc.__cause__, FileNotFoundError)
+                            else code(str(exc)) or "PROFILE_PROJECTION_UNAVAILABLE")
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         gaps["profiles"] = "PROFILE_PROJECTION_UNAVAILABLE_OR_INVALID"
     return {"from": bounds[0], "through_exclusive": bounds[1], "installed": installed.isoformat(),
