@@ -1,4 +1,4 @@
-name: RC6 rootless storage duplication READ_ONLY
+name: RC6 rootless storage cleanup census READ_ONLY
 
 on:
   push:
@@ -31,7 +31,7 @@ jobs:
         shell: bash
         run: python3 -m py_compile scripts/rc6_storage_rootless_readonly.py
 
-      - name: Check repeated layers and stable SQLite file metadata
+      - name: Inventory artifact custody and producer references
         env:
           GH_TOKEN: ${{ github.token }}
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -50,7 +50,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-storage-duplication-${{ github.run_id }}-${{ github.run_attempt }}
+          name: rc6-storage-cleanup-census-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rc6-storage.json
           retention-days: 30
           if-no-files-found: warn
