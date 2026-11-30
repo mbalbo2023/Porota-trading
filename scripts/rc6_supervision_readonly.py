@@ -26,6 +26,7 @@ CODE = re.compile(r"[A-Z0-9_]{1,96}")
 TAIL = 256
 WHEEL_DETAIL = "WHEEL_INTROSPECTION"
 COLD_DETAIL = "WHEEL_AND_COLD_POSTSTOP"
+PREOPEN_DETAIL = "PREOPEN_CHECKS"
 COLD_EVENT_WINDOW = ("2026-11-30T19:38:15Z", "2026-11-30T19:44:00Z")
 COLD_EVENT_CIDS = {
     "observer": "d775429c2da64c3ba97aa510a10c092f57999236897da3b5f92fb2b3c511ed92",
@@ -474,7 +475,38 @@ def cold_poststop_events(docker):
     return {"from": since, "through": until, "roles": results}
 
 
-def sample(product, tree, slot, wheel=False, cold_poststop=False):
+def observe_preopen(root, source, identity, current):
+    from scripts.porota_rootless_jobs import host_job_environment
+
+    command = ("/usr/bin/python3", "-B", str(source / "rc6_preopen.py"))
+    try:
+        result = subprocess.run(command, cwd=root, env=host_job_environment(root, identity, current, source),
+                                capture_output=True, text=True, timeout=15, check=False)
+        require(result.returncode in {0, 2} and len(result.stdout) <= 131072,
+                "PREOPEN_DIAGNOSTIC_RESPONSE_INVALID")
+        payload = json.loads(result.stdout)
+        require(payload.get("schema") == "POROTA_RC6_PREOPEN_V3" and payload.get("read_only") is True
+                and payload.get("direct_telegram_send") is False
+                and payload.get("network_order_test_performed") is False,
+                "PREOPEN_DIAGNOSTIC_CONTRACT_INVALID")
+        checks = payload["checks"]
+        red = {}
+        for name in payload["red_checks"]:
+            check = checks[name]
+            units = check.get("units") or {}
+            red[code(name.upper())] = {
+                "reason": code(str(check.get("reason") or "").upper()),
+                "red_units": [unit for unit, proof in units.items()
+                              if re.fullmatch(r"porota-[a-z0-9-]{1,80}\.timer", unit)
+                              and proof.get("state") == "RED"],
+            }
+        return {"status": code(payload["status"]), "phase": code(payload["phase"]),
+                "generated_at": clock(payload["generated_at_ar"]), "red_checks": red}
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        return {"status": "NO_VERIFICADO", "reason": "PREOPEN_DIAGNOSTIC_UNAVAILABLE"}
+
+
+def sample(product, tree, slot, wheel=False, cold_poststop=False, preopen_checks=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -524,6 +556,8 @@ def sample(product, tree, slot, wheel=False, cold_poststop=False):
             metrics["admission_gate"] = inspect_admission(manager, current, at)
         if cold_poststop:
             metrics["cold_poststop_events"] = cold_poststop_events(manager.docker)
+        if preopen_checks:
+            metrics["preopen_readonly"] = observe_preopen(ROOT, source, identity, current)
         require(database_snapshot(database) == before, "DATABASE_IDENTITY_CHANGED_DURING_SAMPLE")
         return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": at.isoformat(),
                 "phase": byma_paper_spot_phase(at), "product_sha": product, "source_sha": candidate,
@@ -549,10 +583,11 @@ def request_slot(now):
     request = json.loads(raw)
     standard = {"schema": REQUEST, "slot": slot}
     require(request in (standard, {**standard, "detail": WHEEL_DETAIL},
-                        {**standard, "detail": COLD_DETAIL}), "SUPERVISION_REQUEST_INVALID")
+                        {**standard, "detail": COLD_DETAIL},
+                        {**standard, "detail": PREOPEN_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
-    return slot, {None: "0", WHEEL_DETAIL: "1", COLD_DETAIL: "2"}[request.get("detail")]
+    return slot, {None: "0", WHEEL_DETAIL: "1", COLD_DETAIL: "2", PREOPEN_DETAIL: "3"}[request.get("detail")]
 
 
 def main():
@@ -589,8 +624,9 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2"}, "SUPERVISION_PROFILE_INVALID")
-            receipt = sample(product, tree, slot, wheel=profile != "0", cold_poststop=profile == "2")
+            require(profile in {"0", "1", "2", "3"}, "SUPERVISION_PROFILE_INVALID")
+            receipt = sample(product, tree, slot, wheel=profile in {"1", "2"},
+                             cold_poststop=profile == "2", preopen_checks=profile == "3")
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
