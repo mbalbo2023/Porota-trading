@@ -24,6 +24,15 @@ jobs:
           set -Eeuo pipefail
           test "$(git rev-parse HEAD)" = "$EXACT_CANDIDATE"
           python3 -m pip install --disable-pip-version-check -r requirements.lock.txt playwright==1.55.0
+          python3 -B - <<'PY'
+          from pathlib import Path
+          path = Path("scripts/rc6_dashboard_playwright_postdeploy.py")
+          content = path.read_text()
+          before = '                except Error:\n                    row.update(verified=False, reason="DASHBOARD_VIEW_UNVERIFIED")'
+          after = '                except Error as err:\n                    print("SYNTHETIC_CHROMIUM_ERROR", path, str(err)[:900], flush=True)\n                    row.update(verified=False, reason="DASHBOARD_VIEW_UNVERIFIED")'
+          assert content.count(before) == 1
+          path.write_text(content.replace(before, after))
+          PY
           python3 -B tests/ci_trader_terminal_browser.py --exact --output "$RUNNER_TEMP/porota-browser-proof"
           jq -e '.state=="ARTEFACTO_VALIDADO" and .provider_requests==0' "$RUNNER_TEMP/porota-browser-proof/browser-gate.json" >/dev/null
           printf '%s\n' "$EXACT_CANDIDATE" > "$RUNNER_TEMP/porota-browser-proof/candidate-sha"
