@@ -16,7 +16,7 @@ from time import monotonic
 from zoneinfo import ZoneInfo
 
 
-SCHEMA = "porota.rc6.supervision.readonly.v1"
+SCHEMA = "porota.rc6.shadow.dashboard.readonly.v1"
 REQUEST = "porota.rc6.supervision.request.v1"
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 ROOT = Path("/opt/porota-trading")
@@ -364,6 +364,120 @@ def locate_installed_source():
     return candidate, source
 
 
+def shadow_screen_evidence(database, at):
+    from rc6_shadow_runtime.cold_audit import Directory
+    from rc6_shadow_runtime.persistence import EvidenceFiles, read_committed_generation
+    from rc6_trader_dashboard.generation import PAYLOAD_LIMIT, read_shadow
+    from scripts.porota_rootless_host import no_alias
+
+    root = no_alias(database.parent / "artifacts" / database.name / "dynamic-shadow")
+    files = EvidenceFiles(root, payload_limit=PAYLOAD_LIMIT)
+
+    def read(call):
+        try:
+            return call(), None
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            return None, code(str(exc)) or type(exc).__name__
+
+    before, pointer_error = read(lambda: files.read("CURRENT.json"))
+    live, status_error = read(lambda: files.read("status.json"))
+    view = read_shadow(root)
+    strict, native_reason = read(lambda: read_committed_generation(root, payload_limit=PAYLOAD_LIMIT))
+    historical, old_reason = (strict, None) if strict else read(lambda: read_committed_generation(
+        root, payload_limit=PAYLOAD_LIMIT, require_current_status=False))
+    after, _ = read(lambda: files.read("CURRENT.json"))
+    h = mapping(historical)
+    report = mapping(h.get("report"))
+    capacity = mapping(mapping(mapping(report.get("engines")).get("SCALPING")).get("capacity"))
+    live = mapping(live)
+    diagnostics = mapping(live.get("runtime_sql_diagnostics"))
+    live_scope = {k: code(live.get(k)) for k in ("status","runtime_read_stage","sqlite_errorname")}
+    for field in ("error_class","error_module","evidence_file"):
+        raw = live.get(field)
+        if isinstance(raw, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw):
+            live_scope[field] = raw
+    for field in ("error_line","evidence_measured_bytes","evidence_limit_bytes","sqlite_errorcode"):
+        live_scope[field] = count(live.get(field))
+    live_scope["as_of"] = clock(live.get("as_of"))
+    live_scope["runtime_deadline_expired"] = live.get("runtime_deadline_expired") is True
+    live_scope["sqlite_diagnostics"] = {k: v for k,v in diagnostics.items()
+        if isinstance(k,str) and re.fullmatch(r"[a-z_]{1,48}",k)
+        and (count(v) is not None or code(v) or type(v) is bool)}
+    old_status = mapping(h.get("status"))
+    cold = {}
+    try:
+        with Directory(files) as folder:
+            queue = mapping(folder.read("queue.json"))
+            snapshot = queue.get("snapshot_id")
+            receipt = (mapping(folder.read("receipt-" + snapshot + ".json"))
+                if isinstance(snapshot,str) and re.fullmatch(r"[a-f0-9]{32}",snapshot) else {})
+            cold = {"queue_state":code(queue.get("state")),"state":code(receipt.get("state")),
+                    "error_code":code(receipt.get("error_code")), "phase":code(receipt.get("error_phase"))}
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        cold = {"read_error":code(str(exc)) or type(exc).__name__}
+    return {
+        "checked_at": at.isoformat(), "dashboard_state": code(view.get("state")),
+        "dashboard_reason": code(view.get("reason")), "strict_reader_error": native_reason,
+        "pointer_present": isinstance(before,dict), "pointer_stable": bool(before and before == after),
+        "pointer_error": pointer_error, "status_read_error": status_error, "status": live_scope,
+        "historical_cut_verified": bool(historical), "historical_reader_error": old_reason,
+        "historical_as_of": clock(old_status.get("as_of")),
+        "historical_capacity_generated_at": clock(capacity.get("generated_at")),
+        "same_status_clock": bool(live and old_status and live.get("as_of") == old_status.get("as_of")),
+        "same_status_code": bool(live and old_status and live.get("status") == old_status.get("status")),
+        "same_report_digest": bool(live and old_status and live.get("report_digest") == old_status.get("report_digest")),
+        "cold": cold,
+    }
+
+
+def shown_dashboard_rows(database, at):
+    gaps = {}
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.35)) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        deadline = monotonic() + 1.0
+        connection.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
+        probes = ("AAL","42986","55496","71090","71092","81153","81377","81662")
+        rows = read_rows(connection, gaps, "shown_catalog", """SELECT c.ticker,c.instrument_type,c.market,c.currency,
+            c.settlement,c.settlement_source,c.last_seen_at,c.metadata_json,r.can_simulate,r.status,r.detail
+            FROM financial_instrument_catalog c LEFT JOIN candidate_identity_v2 r
+              ON r.ticker=c.ticker AND r.instrument_type=c.instrument_type AND r.market=c.market
+              AND r.currency=c.currency AND r.settlement=c.settlement
+            WHERE c.ticker IN (?,?,?,?,?,?,?,?) AND c.market='BYMA'
+              AND c.settlement='A-24HS' LIMIT 32""", probes)
+        tags = []
+        for *identity, settlement_source, seen, raw, ready, state, detail in rows:
+            meta = payload(raw)
+            symbol = next((x for x in (meta.get("simbolo"),meta.get("ticker"),meta.get("symbol"))
+                           if isinstance(x,str) and CONTRACT_PART.fullmatch(x)), None)
+            if all(isinstance(x,str) and CONTRACT_PART.fullmatch(x) for x in identity):
+                tags.append({"identity":identity,"settlement_source":code(settlement_source),
+                             "checked_at":clock(seen), "matching_source_symbol":symbol,
+                             "source_marker":code(meta.get("_discovery_source") or meta.get("source")),
+                             "can_simulate":ready if type(ready) is int and ready in (0,1) else None,
+                             "candidate_status":code(state),"reason_code":code(detail)})
+        counts = read_rows(connection, gaps, "catalog_ready_counts", """SELECT instrument_type,COUNT(*)
+            FROM candidate_identity_v2 WHERE can_simulate=1 AND UPPER(status)='AVAILABLE'
+            GROUP BY instrument_type""")
+        state = read_rows(connection, gaps,"market_health_now","""SELECT component,state,checked_at
+            FROM api_health WHERE component IN ('IOL_REST_MARKETDATA','IOL_REST_AUTH')""")
+        local = at.astimezone(ART)
+        start = local.replace(hour=11,minute=55,second=30,microsecond=0)
+        end = local.replace(hour=11,minute=58,second=0,microsecond=0)
+        cycles = read_rows(connection,gaps,"cycles_during_screenshots","""SELECT started_at,finished_at,detail FROM
+            (SELECT started_at,finished_at,detail FROM universe_cycle_metrics ORDER BY id DESC LIMIT 160)
+            WHERE julianday(finished_at) BETWEEN julianday(?) AND julianday(?) ORDER BY finished_at""",
+            (start.isoformat(),end.isoformat()))
+        return {"catalog_exact_rows":{"rows":tags,"limit":32,"as_of":at.isoformat()},
+                "catalog_ready_by_family":{family:total for family,total in counts if code(family)},
+                "market_health_now":{name:{"state":code(state),"checked_at":clock(stamp)}
+                                     for name,state,stamp in state if code(name)},
+                "scanner_at_screenshot_time":scanner_metrics(cycles[-1:]) if cycles else None,
+                "scanner_cycles_during_screenshots":[{"finished_at":clock(finished),
+                    "reason":code(payload(detail).get("opening_hold_reason")),
+                    "available_non_exit":count(mapping(payload(detail).get("iol_wire_budget")).get("available_non_exit"))}
+                    for _,finished,detail in cycles if clock(finished)], "gaps":gaps}
+
+
 def sample(product, tree, slot, wheel=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
@@ -407,8 +521,8 @@ def sample(product, tree, slot, wheel=False):
             timers[name] = {k: status[k] for k in ("load", "active", "enabled")}
             if error:
                 timer_errors[name] = code(error)
-        if wheel:
-            metrics["admission_gate"] = inspect_admission(manager, current, at)
+        metrics["shadow_evidence"] = shadow_screen_evidence(database, at)
+        metrics["dashboard_rows"] = shown_dashboard_rows(database, at)
         require(database_snapshot(database) == before, "DATABASE_IDENTITY_CHANGED_DURING_SAMPLE")
         return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": at.isoformat(),
                 "phase": byma_paper_spot_phase(at), "product_sha": product, "source_sha": candidate,
