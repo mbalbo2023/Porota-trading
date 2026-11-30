@@ -31,7 +31,7 @@ jobs:
         shell: bash
         run: python3 -m py_compile scripts/rc6_storage_rootless_readonly.py
 
-      - name: Read stable main-file metadata without SQL
+      - name: Reconcile the stable main file and observe WAL motion separately
         env:
           GH_TOKEN: ${{ github.token }}
           DO_HOST: ${{ secrets.DO_HOST }}

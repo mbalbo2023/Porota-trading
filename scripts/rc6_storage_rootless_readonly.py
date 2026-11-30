@@ -262,8 +262,11 @@ def checkpointed_layout(path):
             layout = SQLitePageMetadata(fd, st.st_size).layout()
         finally:
             os.close(fd)
-        require(tuple(file_pin(item) for item in paths) == before, "PAPER_MAIN_FILE_CHANGED")
-        layout["observed_wal_bytes"] = before[1][2] if before[1] else 0
+        observed = tuple(file_pin(item) for item in paths)
+        require(observed[0] == before[0] and observed[2] == before[2], "PAPER_MAIN_FILE_CHANGED")
+        layout["observed_wal_bytes_at_start"] = before[1][2] if before[1] else 0
+        layout["observed_wal_bytes_at_end"] = observed[1][2] if observed[1] else 0
+        layout["wal_updated_during_read"] = observed[1] != before[1]
         layout["coverage"] = "CHECKPOINTED_MAIN_ONLY_WAL_NOT_APPLIED"
         return layout
     except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
@@ -301,6 +304,10 @@ def sample(product, tree):
         require(identity_key(hot.stat()) == (current["database"]["device"], current["database"]["inode"]),
                 "PAPER_SQLITE_INODE_MISMATCH")
         receipt = checkpointed_layout(hot)
+        for _ in range(2):
+            if receipt.get("reason") != "PAPER_MAIN_FILE_CHANGED":
+                break
+            receipt = checkpointed_layout(hot)
         stable_roles = False
         try:
             stable_roles = all(manager.check_role(current, role)["State"].get("Running") is True
