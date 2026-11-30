@@ -95,11 +95,13 @@ def verify_archived_report_download(root, token, uid):
     tested = set()
     scanned_views = 0
     encountered = Counter()
-    for location in ("/analitica/reportes", "/analitica/reportes?offset=20"):
+    for location in ("/analitica/reportes", "/analitica/reportes?offset=10", "/analitica/reportes?offset=20"):
         status, _, body = dashboard_get(location, token, 2 * 1024**2)
         require(status == 200, "DASHBOARD_REPORT_LIST_UNAVAILABLE")
         scanned_views += 1
-        ids = re.findall(rb"/api/reports/([1-9][0-9]{0,9})/pdf", body)
+        # Download links in this view can be suppressed by the provenance projection.
+        # Use the visible versioned report identifier and let the actual AI endpoint authorize it.
+        ids = re.findall(rb"""<td\s+data-label=['"]Reporte['"][^>]*>\s*([1-9][0-9]{0,9})\s*</td>""", body)
         for ident in list(dict.fromkeys(ids))[:8]:
             if ident in tested:
                 continue
