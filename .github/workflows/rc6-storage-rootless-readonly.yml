@@ -1,0 +1,56 @@
+name: RC6 rootless storage READ_ONLY
+
+on:
+  push:
+    branches: [diagnostic/rc6-storage-rootless-20261130]
+    paths: ['.github/workflows/rc6-storage-rootless-readonly.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc6-storage-rootless-readonly
+  cancel-in-progress: false
+
+jobs:
+  storage:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.event_name == 'push' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Checkout the exact audit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check the probe without host access
+        shell: bash
+        run: python3 -m py_compile scripts/rc6_storage_rootless_readonly.py
+
+      - name: Read the dedicated rootless storage metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          product=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/deploy/rc6-pr69-isolated-20260915" --jq '.object.sha')
+          [[ "$product" =~ ^[0-9a-f]{40}$ ]]
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$product" --jq '.tree.sha')
+          python3 -B -m scripts.rc6_storage_rootless_readonly "$product" "$tree" "$RUNNER_TEMP/rc6-storage.json"
+
+      - name: Preserve the sanitized storage receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-storage-rootless-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-storage.json
+          retention-days: 30
+          if-no-files-found: warn
