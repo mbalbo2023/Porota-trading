@@ -1,4 +1,4 @@
-name: RC6 rootless lossless report archival
+name: RC6 verify archived report on the installed dashboard
 
 on:
   push:
@@ -31,7 +31,7 @@ jobs:
         shell: bash
         run: python3 -m py_compile scripts/rc6_storage_rootless_readonly.py
 
-      - name: Archive the approved Porota reports after exact runtime validation
+      - name: Verify the source archive and an actual authenticated download
         env:
           GH_TOKEN: ${{ github.token }}
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -50,7 +50,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-storage-lossless-report-archive-${{ github.run_id }}-${{ github.run_attempt }}
+          name: rc6-storage-archived-report-http-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rc6-storage.json
           retention-days: 30
           if-no-files-found: warn

@@ -17,7 +17,7 @@ from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 
-SCHEMA = "porota.rc6.storage.report_archive.apply.v1"
+SCHEMA = "porota.rc6.storage.report_archive.read_verify.v1"
 SHA = re.compile(r"[0-9a-f]{40}")
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 ROOT = Path("/opt/porota-trading")
@@ -78,153 +78,6 @@ MAX_REPORT_BYTES = 64 * 1024**2
 MAX_BATCH_BYTES = 1536 * 1024**2
 
 
-def report_file(info, uid):
-    return (stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_nlink == 1
-            and not info.st_mode & 0o027 and 0 < info.st_size <= MAX_REPORT_BYTES)
-
-
-def input_digest(stream, expected_size, deadline):
-    digest, count = sha256(), 0
-    while chunk := stream.read(BLOCK):
-        count += len(chunk)
-        require(count <= expected_size and monotonic() < deadline, "REPORT_ARCHIVE_READ_BUDGET")
-        digest.update(chunk)
-    require(count == expected_size, "REPORT_ARCHIVE_SIZE_MISMATCH")
-    return digest.hexdigest()
-
-
-def store_gzip(stream, staged, expected_size, deadline):
-    original, count = sha256(), 0
-    with gzip.GzipFile(filename="", fileobj=staged, mode="wb", compresslevel=1, mtime=0) as encoder:
-        while chunk := stream.read(BLOCK):
-            count += len(chunk)
-            require(count <= expected_size and monotonic() < deadline, "REPORT_ARCHIVE_WRITE_BUDGET")
-            original.update(chunk)
-            encoder.write(chunk)
-    require(count == expected_size, "REPORT_ARCHIVE_SIZE_MISMATCH")
-    return original.hexdigest()
-
-
-def archive_report(directory, name, info, uid, deadline):
-    destination = name + ".gz"
-    readonly = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOATIME
-    with os.fdopen(os.open(name, readonly, dir_fd=directory), "rb") as original:
-        require(pin(os.fstat(original.fileno())) == pin(info) and report_file(info, uid),
-                "REPORT_ARCHIVE_SOURCE_MOVED")
-        try:
-            existing = os.open(destination, readonly, dir_fd=directory)
-        except FileNotFoundError:
-            existing = None
-
-        if existing is None:
-            # A killed runner releases this unpublished inode, including after ENOSPC.
-            pending = os.open(".", os.O_TMPFILE | os.O_RDWR | os.O_CLOEXEC, 0o600, dir_fd=directory)
-            with os.fdopen(pending, "w+b") as staged:
-                original_digest = store_gzip(original, staged, info.st_size, deadline)
-                staged.flush()
-                os.fchmod(staged.fileno(), stat.S_IMODE(info.st_mode))
-                os.utime(staged.fileno(), ns=(info.st_atime_ns, info.st_mtime_ns))
-                os.fsync(staged.fileno())
-                physical = os.fstat(staged.fileno())
-                if blocks(physical) >= blocks(info):
-                    return {"state": "NO_SAVINGS"}
-                staged.seek(0)
-                with gzip.GzipFile(fileobj=staged, mode="rb") as decoder:
-                    require(input_digest(decoder, info.st_size, deadline) == original_digest,
-                            "REPORT_ARCHIVE_RESTORE_MISMATCH")
-                require(pin(lookup(directory, name)) == pin(info), "REPORT_ARCHIVE_SOURCE_MOVED")
-                os.link("/proc/self/fd/" + str(staged.fileno()), destination,
-                        dst_dir_fd=directory, follow_symlinks=True)
-                os.fsync(directory)
-                published = lookup(directory, destination)
-                require(identity_key(published) == identity_key(physical)
-                        and report_file(published, uid), "REPORT_ARCHIVE_PUBLISH_MISMATCH")
-        else:
-            with os.fdopen(existing, "rb") as sidecar:
-                original_digest = input_digest(original, info.st_size, deadline)
-                published = os.fstat(sidecar.fileno())
-                require(report_file(published, uid), "REPORT_ARCHIVE_DESTINATION_CONFLICT")
-                with gzip.GzipFile(fileobj=sidecar, mode="rb") as decoder:
-                    require(input_digest(decoder, info.st_size, deadline) == original_digest,
-                            "REPORT_ARCHIVE_DESTINATION_CONFLICT")
-            os.fsync(directory)
-
-        require(pin(os.fstat(original.fileno())) == pin(info)
-                and pin(lookup(directory, name)) == pin(info)
-                and pin(lookup(directory, destination)) == pin(published),
-                "REPORT_ARCHIVE_SOURCE_OR_DESTINATION_MOVED")
-        os.unlink(name, dir_fd=directory)
-        os.fsync(directory)
-    return {"state": "ARCHIVED", "original_bytes": info.st_size,
-            "original_allocated_bytes": blocks(info), "archive_allocated_bytes": blocks(published),
-            "digest": original_digest}
-
-
-def convert_reports(root, uid, at, resolver, close_hour=17):
-    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        root_info = os.fstat(directory)
-        require(root_info.st_uid == uid and not root_info.st_mode & 0o022, "REPORT_ARCHIVE_DIRECTORY_CUSTODY")
-        names = os.listdir(directory)
-        require(len(names) <= 1200, "REPORT_ARCHIVE_DIRECTORY_BOUND")
-        expired_before = at.timestamp() - 4 * 3600
-        targets, skipped = [], Counter()
-        for name in sorted(names):
-            if not REPORT.fullmatch(name):
-                continue
-            info = lookup(directory, name)
-            if report_file(info, uid) and info.st_mtime < expired_before:
-                targets.append((name, info))
-            else:
-                skipped["UNREVIEWED_FILE_OR_RECENT_WRITER"] += 1
-        require(len(targets) <= 125 and sum(info.st_size for _, info in targets) <= MAX_BATCH_BYTES,
-                "REPORT_ARCHIVE_BATCH_BOUND")
-        before = os.fstatvfs(directory)
-        require(before.f_bavail * before.f_frsize >= 2 * 1024**3, "REPORT_ARCHIVE_RESERVE")
-        totals = Counter()
-        report_digests = {}
-        verification = sha256()
-        deadline = monotonic() + 100
-        for name, info in targets:
-            try:
-                require(identity_key(root.lstat()) == identity_key(root_info), "REPORT_ARCHIVE_DIRECTORY_MOVED")
-                require(monotonic() < deadline, "REPORT_ARCHIVE_READ_BUDGET")
-                cut_local = datetime.now(timezone.utc).astimezone(ART)
-                require(cut_local.hour < close_hour or cut_local.weekday() >= 5,
-                        "REPORT_ARCHIVE_WRITER_WINDOW_ENDED")
-                result = archive_report(directory, name, info, uid, deadline)
-                if result["state"] != "ARCHIVED":
-                    skipped[result["state"]] += 1
-                    continue
-                totals["files_archived"] += 1
-                for field in ("original_bytes", "original_allocated_bytes", "archive_allocated_bytes"):
-                    totals[field] += result[field]
-                verification.update(bytes.fromhex(result["digest"]))
-                report_digests[name] = (result["original_bytes"], result["digest"])
-                require(resolver(root / name) == root / (name + ".gz"), "REPORT_ARCHIVE_READ_PATH_MISMATCH")
-                totals["legacy_paths_resolved"] += 1
-            except (OSError, ValueError, EOFError) as exc:
-                code = str(exc)
-                skipped[code if re.fullmatch(r"REPORT_ARCHIVE_[A-Z_]{1,60}", code)
-                        else "REPORT_ARCHIVE_IO_OR_FORMAT_ERROR"] += 1
-                if code != "REPORT_ARCHIVE_DESTINATION_CONFLICT":
-                    break
-        after = os.fstatvfs(directory)
-        return {
-            "selected_files": len(targets), "files_archived": totals["files_archived"],
-            "archive_verification_sha256": verification.hexdigest(), "original_bytes": totals["original_bytes"],
-            "legacy_paths_resolved": totals["legacy_paths_resolved"],
-            "original_allocated_bytes": totals["original_allocated_bytes"],
-            "archive_allocated_bytes": totals["archive_allocated_bytes"],
-            "net_allocated_bytes_recovered": totals["original_allocated_bytes"] - totals["archive_allocated_bytes"],
-            "free_before": before.f_bavail * before.f_frsize,
-            "free_after": after.f_bavail * after.f_frsize, "skipped_or_failed": dict(skipped),
-            "_verified_locally": report_digests,
-        }
-    finally:
-        os.close(directory)
-
-
 def dashboard_get(path, token, limit):
     connection = HTTPConnection("127.0.0.1", 8000, timeout=4)
     try:
@@ -237,40 +90,70 @@ def dashboard_get(path, token, limit):
         connection.close()
 
 
-def verify_dashboard_download(token, known):
-    if not known:
-        return {"state": "NO_APLICA", "reason": "NO_FILES_ARCHIVED"}
-    if not token or "\n" in token or "\r" in token:
-        return {"state": "NO_VERIFICADO", "reason": "DASHBOARD_REPORT_AUTH_UNAVAILABLE"}
-    try:
-        status, _, page = dashboard_get("/reportes", token, 2 * 1024**2)
+def verify_archived_report_download(root, token, uid):
+    require(bool(token) and "\r" not in token and "\n" not in token, "DASHBOARD_REPORT_AUTH_UNAVAILABLE")
+    tested = set()
+    scanned_views = 0
+    encountered = Counter()
+    for location in ("/analitica/reportes", "/analitica/reportes?offset=20"):
+        status, _, body = dashboard_get(location, token, 2 * 1024**2)
         require(status == 200, "DASHBOARD_REPORT_LIST_UNAVAILABLE")
-        links = re.findall(rb"href=['\"](/api/reports/[1-9][0-9]{0,9}/ai)['\"]", page)
-        for link in list(dict.fromkeys(links))[:5]:
-            status, headers, body = dashboard_get(link.decode("ascii"), token, 24 * 1024**2)
-            if status != 200:
+        scanned_views += 1
+        ids = re.findall(rb"/api/reports/([1-9][0-9]{0,9})/pdf", body)
+        for ident in list(dict.fromkeys(ids))[:8]:
+            if ident in tested:
                 continue
-            disposition = dict((key.lower(), value) for key, value in headers).get("content-disposition", "")
-            match = re.search(r"(?:filename\*=UTF-8''|filename=\")([^\";\r\n]+)", disposition)
-            name = unquote(match.group(1)) if match else ""
-            if name in known:
-                require((len(body), sha256(body).hexdigest()) == known[name], "DASHBOARD_ARCHIVED_JSON_MISMATCH")
-                return {"state": "VERIFICADO", "http_status": status}
-        return {"state": "NO_VERIFICADO", "reason": "NO_VISIBLE_ARCHIVED_REPORT_SAMPLE"}
-    except (OSError, ValueError, HTTPException) as exc:
-        reason = str(exc)
-        return {"state": "NO_VERIFICADO", "reason": reason if re.fullmatch("[A-Z_]{2,80}", reason)
-                else "DASHBOARD_REPORT_READ_UNAVAILABLE"}
+            tested.add(ident)
+            result, headers, plain = dashboard_get(
+                "/api/reports/" + ident.decode("ascii") + "/ai", token, 24 * 1024**2)
+            encountered[str(result)] += 1
+            if result != 200:
+                continue
+            headers = {key.lower(): value for key, value in headers}
+            stored = re.search(r"(?:filename\*=UTF-8''|filename=\")([^\";\r\n]+)",
+                               headers.get("content-disposition", ""))
+            name = unquote(stored.group(1)) if stored else ""
+            if REPORT.fullmatch(name) is None:
+                continue
+            raw_file, archive = root / name, root / (name + ".gz")
+            if raw_file.exists():
+                continue
+            try:
+                info = archive.lstat()
+            except FileNotFoundError:
+                continue
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == uid,
+                    "REPORT_DASHBOARD_ARCHIVE_BOUNDARY")
+            require(headers.get("content-type", "").startswith("application/json"),
+                    "REPORT_DASHBOARD_CONTENT_TYPE")
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME | os.O_CLOEXEC
+            expected = sha256()
+            size = 0
+            with os.fdopen(os.open(archive, flags), "rb") as stream:
+                require(pin(os.fstat(stream.fileno())) == pin(info), "REPORT_DASHBOARD_ARCHIVE_CHANGED")
+                with gzip.GzipFile(fileobj=stream, mode="rb") as decoder:
+                    while chunk := decoder.read(BLOCK):
+                        size += len(chunk)
+                        require(size <= len(plain), "REPORT_DASHBOARD_CONTENT_MISMATCH")
+                        expected.update(chunk)
+                require(pin(os.fstat(stream.fileno())) == pin(info), "REPORT_DASHBOARD_ARCHIVE_CHANGED")
+            require(pin(archive.lstat()) == pin(info) and size == len(plain)
+                    and expected.hexdigest() == sha256(plain).hexdigest(),
+                    "REPORT_DASHBOARD_CONTENT_MISMATCH")
+            return {"state": "VERIFICADO", "http_status": 200, "raw_json_bytes": size,
+                    "archived_bytes": info.st_size, "restored_sha256": expected.hexdigest(),
+                    "legacy_path_present": False, "visible_views_checked": scanned_views,
+                    "download_status_counts": dict(encountered)}
+    return {"state": "NO_VERIFICADO", "reason": "DASHBOARD_ARCHIVED_REPORT_NOT_VISIBLE",
+            "visible_views_checked": scanned_views, "download_status_counts": dict(encountered)}
 
 
 def sample(product, tree):
     uid, source = load_installed_source_and_uid()
     from co_market_sessions_hf6 import byma_paper_spot_phase
     from scripts.porota_rootless_host import DB_RELATIVE, Host, Identity, no_alias, parse_env, read_release_state, user_lock
-    from rc6_report_retention import report_json_path
 
     at = datetime.now(timezone.utc)
-    local = at.astimezone(ART)
     require(byma_paper_spot_phase(at) == "CLOSED", "AUDIT_OUTSIDE_CLOSED_MARKET")
     os.nice(15)
     identity = Identity.current()
@@ -293,18 +176,9 @@ def sample(product, tree):
         require(identity_key(hot.stat()) == (current["database"]["device"], current["database"]["inode"]),
                 "PAPER_SQLITE_INODE_MISMATCH")
         reports = no_alias(hot.parent / "artifacts" / hot.name / "reports")
-        # Observer reports run on business days after the configured close hour.
-        close_overrides = [item.split("=", 1)[1] for item in roles["observer"]["Config"]["Env"]
-                           if item.startswith("MARKET_CLOSE_HOUR=")]
-        require(len(close_overrides) <= 1, "REPORT_ARCHIVE_WRITER_WINDOW_AMBIGUOUS")
-        close_hour = int(close_overrides[0]) if close_overrides else 17
-        require(0 <= close_hour <= 23 and (local.hour < close_hour or local.weekday() >= 5),
-                "REPORT_ARCHIVE_WRITER_WINDOW_ENDED")
-        receipt = convert_reports(reports, uid, at, report_json_path, close_hour)
-        report_digests = receipt.pop("_verified_locally")
         dashboard_env = parse_env("\n".join(roles["dashboard"]["Config"]["Env"]))
-        receipt["dashboard_download_check"] = verify_dashboard_download(
-            dashboard_env.get("DASHBOARD_ACCESS_TOKEN", ""), report_digests)
+        receipt = verify_archived_report_download(
+            reports, dashboard_env.get("DASHBOARD_ACCESS_TOKEN", ""), uid)
         stable_roles = False
         try:
             stable_roles = all(manager.check_role(current, role)["State"].get("Running") is True
@@ -316,11 +190,10 @@ def sample(product, tree):
             "finished_at": datetime.now(timezone.utc).isoformat(), "uid": uid, "rootless": True,
             "product_sha": product, "source_sha": source, "source_tree": tree,
             "image_id": current["image_id"], "release_attempt": current["attempt"],
-            "lossless_report_archive_only": True, "live_sqlite_opened": False, "provider_requests_generated": 0,
+            "read_only": True, "live_sqlite_opened": False, "provider_requests_generated": 0,
             "orders_guard_from_release_receipt": "BLOCKED", "real_orders_sent_from_release_receipt": 0,
-            "cleanup": receipt, "same_release_roles_running": stable_roles,
-            "result": ("COMPLETE" if receipt["selected_files"] == (receipt["legacy_paths_resolved"]
-                           + receipt["skipped_or_failed"].get("NO_SAVINGS", 0)) and stable_roles else "PARTIAL"),
+            "archived_report_http": receipt, "same_release_roles_running": stable_roles,
+            "result": "COMPLETE" if receipt["state"] == "VERIFICADO" and stable_roles else "PARTIAL",
             "ppi_watch_queried": False, "foreign_containers_inspected": 0,
         }
 
@@ -348,7 +221,7 @@ def main():
         require(result.get("schema") == SCHEMA, "STORAGE_RECEIPT_SCHEMA")
         if result.get("state") == "OBSERVED":
             require(type(result.get("uid")) is int and result["uid"] > 0 and result.get("rootless") is True
-                    and result.get("lossless_report_archive_only") is True and result.get("live_sqlite_opened") is False
+                    and result.get("read_only") is True and result.get("live_sqlite_opened") is False
                     and result.get("provider_requests_generated") == 0
                     and result.get("foreign_containers_inspected") == 0 and result.get("ppi_watch_queried") is False
                     and result.get("product_sha") == product and result.get("source_tree") == tree,
