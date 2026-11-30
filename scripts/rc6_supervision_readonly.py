@@ -274,7 +274,8 @@ identity = os.environ.get('POROTA_BUILD_SHA') == source
 provider = os.environ.get('POROTA_RC6_MARKET_PROVIDER')
 allowed, reason = admission_status(now=datetime.fromisoformat(moment), candidate_sha=source)
 print(json.dumps({'source_bound':identity,'provider':provider,'allowed':allowed,'reason':reason,
-    'fixed_income_iol_policy_configured':bool(os.environ.get('POROTA_FI_IOL_MARKET_POLICY_SHA256'))}))
+    'fixed_manifest_configured':bool(os.environ.get('POROTA_FI_EVIDENCE_MANIFEST_SHA256')),
+    'fixed_iol_policy_configured':bool(os.environ.get('POROTA_FI_IOL_MARKET_POLICY_SHA256'))}))
 """
 
 
@@ -290,7 +291,8 @@ def inspect_admission(manager, current, at):
         gate = json.loads(output)
         if gate.get("source_bound") is True and gate.get("provider") == "IOL_REST" and type(gate.get("allowed")) is bool:
             return {"state": "GO" if gate["allowed"] else "HOLD", "reason": code(gate.get("reason")),
-                    "fixed_income_iol_policy_configured": gate.get("fixed_income_iol_policy_configured") is True}
+                    "fixed_manifest_configured": gate.get("fixed_manifest_configured") is True,
+                    "fixed_iol_policy_configured": gate.get("fixed_iol_policy_configured") is True}
     except (Hold, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         pass
     return {"state": "NO_VERIFICADO", "reason": "ADMISSION_PROBE_UNAVAILABLE"}
@@ -437,173 +439,118 @@ def history_read_metadata(database):
         return {"state": "NO_VERIFICADO", "reason": "HISTORICAL_DATABASE_READ_UNAVAILABLE"}
 
 
-ENGINE_FAMILIES = frozenset({
-    "ACCIONES", "CEDEARS", "ETFS", "BONOS", "LETRAS", "OBLIGACIONES",
-    "OPCIONES", "FUTUROS", "CAUCIONES", "FCI", "INDICES",
-})
-FOCUS = frozenset({"A3", "A3C", "A3D", "AAL", "AL35", "GD35", "AL30", "YPFD", "PAMP", "SH",
-                   "42986", "55496", "71090", "71092", "81153", "81377", "81662"})
-
-
-def decision_identity(key):
-    if not isinstance(key, str):
+def verify_signal_vector(clocks, minimum, maximum, used):
+    """Test temporal feasibility of a fixed published vector, without a price or a signal."""
+    if type(minimum) not in (int, float) or type(maximum) not in (int, float) or type(used) is not int:
         return None
-    fields = key.split(":", 7)
-    if len(fields) < 7 or fields[2] not in ENGINE_FAMILIES:
+    if not 0 < minimum <= maximum <= 3600 or not 3 <= used <= 20:
         return None
-    _, symbol, family, first, second, third = fields[:6]
-    market, currency, settlement = (first, second, third) if fields[0] == "SCALPING" else (third, second, first)
-    return exact_contract((symbol, family, market, currency, settlement))
+    stamps = [instant(x) for x in clocks]
+    if not stamps or any(x is None for x in stamps) or any(a >= b for a, b in zip(stamps, stamps[1:])):
+        return None
+    latest = stamps[-1]
+    kept = [latest]
+    for event in reversed(stamps[:-1]):
+        gap = (kept[-1] - event).total_seconds()
+        if gap < minimum:
+            continue
+        if gap > maximum:
+            break
+        kept.append(event)
+        if len(kept) == used:
+            break
+    return {"available": len(stamps), "retained": len(kept), "passes_count": len(kept) == used,
+            "retained_span_seconds": (latest - kept[-1]).total_seconds()}
 
 
-def motor_codes(reason):
-    if not isinstance(reason, str):
-        return ()
-    # Only stable identifiers, never free-form exception text or raw features.
-    return tuple(tag for tag in re.split(r"[:; ,]+", reason)[:12] if code(tag)
-                 and ("_" in tag or tag == "HOLD"))
-
-
-def audit_engines(database, at):
-    from bu_instrument_catalog import iol_spot_catalog
-
+def latest_motor_detail(database, at):
+    start = at.astimezone(ART).replace(hour=10, minute=30, second=0, microsecond=0)
+    bounds = (start.isoformat(), at.isoformat())
     gaps = {}
-    audit_start = at.astimezone(ART).replace(hour=10, minute=30, second=0, microsecond=0)
-    limit = 2048
-    deadline = monotonic() + 2.5
-
-    class ReadOnlyStore:
-        path = database
-
-        def connect(self):
-            db = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.15)
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA query_only=ON")
-            db.set_progress_handler(lambda: int(monotonic() > deadline), 500)
-            return db
-
-    with closing(ReadOnlyStore().connect()) as db:
-        db.execute("BEGIN")
-        decisions = read_rows(db, gaps, "motor_decisions", """SELECT d.decision_key,d.decided_at,d.action,
-            SUBSTR(d.reason,1,144),CASE WHEN LENGTH(d.features_json)<=65536 AND json_valid(d.features_json)
-                THEN json_extract(d.features_json,'$.reason_code') END,
-            CASE WHEN LENGTH(d.features_json)<=65536 AND json_valid(d.features_json)
-                THEN json_extract(d.features_json,'$.pre_signal_rejection') END,
-            g.final_result,SUBSTR(g.reason,1,144),g.technical_gate,g.ai_gate,g.patrimonial_gate
-            FROM (SELECT * FROM paper_decisions WHERE source='PRODUCTION_PAPER' ORDER BY id DESC LIMIT ?) d
-            LEFT JOIN trade_gate_evaluations g USING(decision_key) ORDER BY d.id DESC""", (limit,))
-        census = read_rows(db, gaps, "motor_catalog_counts", """SELECT instrument_type,status,can_simulate,COUNT(*)
-            FROM candidate_identity_v2 GROUP BY instrument_type,status,can_simulate""")
-        ready = read_rows(db, gaps, "motor_catalog_ready", """SELECT ticker,instrument_type,market,currency,settlement
-            FROM candidate_identity_v2 WHERE status='AVAILABLE' AND can_simulate=1 ORDER BY instrument_type,ticker LIMIT 24""")
-        cases = read_rows(db, gaps, "motor_exact_catalog", """SELECT c.ticker,c.instrument_type,c.market,c.currency,
-            c.settlement,c.capability,c.status,c.settlement_source,p.can_simulate,p.status,SUBSTR(p.detail,1,240)
-            FROM financial_instrument_catalog c LEFT JOIN candidate_identity_v2 p
-            USING(ticker,instrument_type,market,currency,settlement)
-            WHERE c.ticker IN (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) AND c.settlement='A-24HS' AND c.market='BYMA'
-            ORDER BY c.instrument_type,c.ticker,c.currency LIMIT 50""", tuple(sorted(FOCUS)))
-        caucion = read_rows(db, gaps, "motor_caucion_state", """SELECT state,code,heartbeat_at
-            FROM paper_caucion_cash_sweep_state WHERE id=1""")
-        cycles = read_rows(db, gaps, "motor_cycles", """SELECT eligible_total,selected_count,successful_count,
-            failed_count,started_at,finished_at,detail
-            FROM universe_cycle_metrics ORDER BY id DESC LIMIT 7""")
-        events = read_rows(db, gaps, "motor_events", """SELECT event_type,COUNT(*)
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.15)) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        deadline = monotonic() + 2.0
+        connection.set_progress_handler(lambda: int(monotonic() > deadline), 500)
+        events = read_rows(connection, gaps, "motor_event_codes", """SELECT event_type, event_at, SUBSTR(detail,1,195)
             FROM paper_events WHERE source='PRODUCTION_PAPER'
-            AND event_type IN ('SCALPING_PAPER_FILLED_BUY','ECONOMIC_GATE_UNSUPPORTED','ECONOMIC_GATE_BINDING',
-            'DATA_REJECTED','DATA_ERROR','PAPER_FUTURE_OPEN','PAPER_FUTURE_CLOSE','FCI_PAPER_OPEN',
-            'IOL_CANDLE_TRADE_SAMPLE_HOLD','AI_VETO_PAPER','PAPER_CAUCION_PLACED')
-            AND julianday(event_at) BETWEEN julianday(?) AND julianday(?) GROUP BY 1""",
-            (audit_start.isoformat(), at.isoformat()))
+              AND event_type IN ('DATA_ERROR','DATA_REJECTED','IOL_CANDLE_TRADE_SAMPLE_HOLD')
+              AND julianday(event_at) BETWEEN julianday(?) AND julianday(?)
+            ORDER BY event_at LIMIT 1600""", bounds)
+        vectors = read_rows(connection, gaps, "historical_signal_vectors", """WITH tail AS
+              (SELECT decision_key,decided_at,CASE WHEN LENGTH(features_json)<=65536 AND json_valid(features_json)
+                THEN features_json END f FROM paper_decisions WHERE source='PRODUCTION_PAPER' ORDER BY id DESC LIMIT 2048),
+              picked AS (SELECT decision_key,decided_at, f FROM tail
+              WHERE julianday(decided_at) BETWEEN julianday(?) AND julianday(?)
+                AND json_extract(f,'$.reason_code') IN
+                  ('SIGNAL_EVENT_SPAN_INSUFFICIENT','SIGNAL_EVENT_INTERVAL_TOO_SHORT'))
+              SELECT decision_key,decided_at, json_extract(f,'$.reason_code'),
+                json_extract(f,'$.entry_signal_inputs.temporal_contract.scored_event_count'),
+                json_extract(f,'$.entry_signal_inputs.temporal_contract.minimum_span_seconds'),
+                json_extract(f,'$.entry_signal_inputs.temporal_contract.safety_floor_seconds_per_interval'),
+                json_extract(f,'$.entry_signal_inputs.temporal_contract.maximum_gap_seconds'),
+                json_extract(f,'$.entry_signal_inputs.temporal_contract.scored_span_seconds'),
+                (SELECT json_group_array(json_extract(value,'$.source_at'))
+                 FROM json_each(f,'$.entry_signal_inputs.price_samples') WHERE type='object')
+              FROM picked""", bounds)
+        catalog = read_rows(connection, gaps, "specialized_catalog_reasons", """SELECT instrument_type,status,
+            SUBSTR(detail,1,180),COUNT(*) FROM candidate_identity_v2
+            WHERE instrument_type IN ('FUTUROS','OPCIONES','FCI','INDICES','LETRAS','OBLIGACIONES')
+            GROUP BY 1,2,3 ORDER BY 1,4 DESC LIMIT 256""")
+        cycles = read_rows(connection,gaps,"persisted_selector_path","""SELECT finished_at,
+            CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
+            FROM universe_cycle_metrics ORDER BY id DESC LIMIT 7""")
 
-    try:
-        catalog = iol_spot_catalog(ReadOnlyStore(), now=at, include_contracts=True)
-    except (sqlite3.Error, TypeError, KeyError, ValueError):
-        catalog = None
-        gaps["iol_catalog"] = "RUNTIME_EXACT_CATALOG_READ_UNAVAILABLE"
+    safe_types = {"OperationalError", "IntegrityError", "ValueError", "TypeError", "ArithmeticError", "OSError"}
+    event_counts, event_first = {}, {}
+    for event, stamp, detail in events:
+        text = detail.rsplit(":", 1)[-1].strip() if isinstance(detail, str) else ""
+        reason = text if text in safe_types else code(text) or "NO_STABLE_REASON_EMITTED"
+        event_counts.setdefault(event, Counter())[reason] += 1
+        event_first.setdefault(event, {}).setdefault(reason, clock(stamp))
 
-    in_session = []
-    oldest = None
-    for key, decision_at, action, reason, reason_code, rejected, final, gate_reason, technical, ai, risk in decisions:
-        stamp = instant(decision_at)
-        if stamp is None or stamp > at:
+    stats, examples = Counter(), []
+    for key, moment, reason, used, span_min, min_gap, max_gap, span, vector in vectors:
+        parts = key.split(":", 7) if isinstance(key, str) else []
+        if len(parts) < 7 or parts[2] not in {"ACCIONES", "CEDEARS", "ETFS"}:
             continue
-        oldest = min(stamp, oldest) if oldest else stamp
-        if stamp < audit_start:
+        exact = exact_contract((parts[1], parts[2], parts[5], parts[4], parts[3]))
+        if exact is None:
             continue
-        variant = decision_identity(key)
-        family = variant[1] if variant else "UNCLASSIFIED"
-        tag_source = gate_reason if final else reason_code or reason
-        tags = motor_codes(tag_source)
-        if not tags:
-            msg = str(tag_source or "").lower()
-            for prefix, label in (("historial", "HISTORY_GATE"), ("muestras", "SIGNAL_SAMPLE_GATE"),
-                                  ("economía no evaluable", "ECONOMICS_UNEVALUABLE"),
-                                  ("gemini no disponible", "AI_UNAVAILABLE")):
-                if msg.startswith(prefix):
-                    tags = (label,)
-                    break
-        stage = "GATE" if final else "PRE_SIGNAL" if rejected == 1 else "DECISION"
-        strategy = "SCALPING" if key.startswith("SCALPING:") else "NATIVE"
-        in_session.append((family, strategy, stage, code(action), code(final),
-                           tags[-1] if tags else "REASON_CODE_NOT_PUBLISHED", stamp.isoformat(), variant))
-
-    summaries = {}
-    for family in sorted({r[0] for r in in_session}):
-        rows = [x for x in in_session if x[0] == family]
-        actions = Counter(f"{strategy}/{action}" for _, strategy, _, action, _, _, _, _ in rows)
-        gate_outcomes = Counter(f"{final}/{why}" for _, _, _, _, final, why, _, _ in rows if final)
-        grouped = Counter((stage, why) for _, _, stage, _, _, why, _, _ in rows)
-        samples = []
-        for (stage, why), total in grouped.most_common(8):
-            bucket = [r for r in rows if r[2] == stage and r[5] == why]
-            exact = next((r[7] for r in bucket if r[7] and r[7][0] in FOCUS), bucket[0][7])
-            samples.append({"stage": stage, "why": why, "count": total, "identity_example": exact,
-                            "first_at": min(r[6] for r in bucket), "last_at": max(r[6] for r in bucket)})
-        summaries[family] = {"records": len(rows), "actions": dict(actions), "gates": dict(gate_outcomes),
-                             "observed_reasons": samples}
-
-    stages = []
-    for eligible, selected, ok, failed, started, finished, detail in cycles:
-        info = payload(detail)
-        plan = mapping(info.get("active_plan"))
-        scopes = plan.get("read_scopes")
-        by_family = Counter()
-        if isinstance(scopes, list):
-            for scope in scopes[:64]:
-                key = exact_contract(mapping(scope).get("identity"))
-                if key:
-                    by_family[key[1]] += 1
-        stages.append({"started_at": clock(started), "finished_at": clock(finished),
-                       "eligible": count(eligible), "selected": count(selected), "received": count(ok),
-                       "failed": count(failed), "families_selected": dict(by_family),
-                       "catalog_status": code(plan.get("catalog_status")),
-                       "opening_hold_reason": code(info.get("opening_hold_reason")),
-                       "priority": {k: code(plan.get(k)) for k in (
-                           "iol_priority_source", "iol_priority_reason", "priority_source", "priority_reason")}})
-    catalog_rows = []
-    for *raw_key, capability, stat, settlement_source, allowed, status, reason in cases:
-        key = exact_contract(raw_key)
-        # Preserve unresolved currency as a catalog row, never as an exact identity.
-        if key is None and raw_key[3] == "UNKNOWN":
-            key = tuple(raw_key)
-        if key:
-            catalog_rows.append({"identity": key, "capability": code(capability),
-                "catalog_status": code(stat), "settlement_source": code(settlement_source),
-                "ledger_status": code(status), "can_simulate": allowed if allowed in (0, 1) else None,
-                "reasons": motor_codes(reason), "in_iol_scanner_catalog": (key in catalog) if catalog is not None else None})
-    return {"scope_start": audit_start.isoformat(), "limit": limit, "decisions_examined": len(decisions),
-            "full_session_decisions": "motor_decisions" not in gaps and
-                                      (len(decisions) < limit or oldest is not None and oldest < audit_start),
-            "decisions_by_family": summaries,
-            "catalog_counts": [{"family": family, "state": code(status), "can_simulate": count(allowed), "count": total}
-                               for family, status, allowed, total in census if family in ENGINE_FAMILIES],
-            "catalog_ready_variants": [key for row in ready if (key := exact_contract(tuple(row)))],
-            "observed_example_variants": catalog_rows,
-            "iol_scanner_eligibility": dict(Counter(key[1] for key in catalog)) if catalog is not None else None,
-            "latest_scanner_cycles": stages,
-            "cauciones": [{"state": code(state), "reason": code(reason), "heartbeat_at": clock(beat)}
-                          for state, reason, beat in caucion],
-            "session_events": {event: n for event, n in events if code(event)}, "gaps": gaps}
+        try:
+            stamps = json.loads(vector)
+        except (ValueError, TypeError):
+            stamps = []
+        verdict = verify_signal_vector(stamps, min_gap, max_gap, used)
+        state = "SAME_VECTOR_HAS_SPACED_SEQUENCE" if verdict and verdict["passes_count"] else (
+                "SPACED_REPLAY_DID_NOT_PASS" if verdict else "VECTOR_TIMING_UNVERIFIED")
+        stats[(parts[2], reason, state)] += 1
+        if len(examples) < 22 and (not examples or
+                verdict and verdict["passes_count"] or len(examples) < 10):
+            if all(row["identity"] != exact or row["state"] != state for row in examples):
+                examples.append({"identity": exact, "at": clock(moment), "reason": code(reason),
+                                 "scored_span_seconds": span, "minimum_span_seconds": span_min,
+                                 "minimum_gap_seconds": min_gap, "maximum_gap_seconds": max_gap,
+                                 "used_events": used, "test": verdict, "state": state})
+    catalog_groups = {}
+    for fam, status, detail, total in catalog:
+        parsed = [x for x in re.split("[:; ,]+", detail or "") if code(x) and "_" in x]
+        # Each instrument can carry more than one blocker. Census counts
+        # occurrences and never treats the totals across blockers as disjoint.
+        for why in set(parsed):
+            catalog_groups.setdefault(fam, Counter())[why] += total
+    return {"events": {kind: dict(c) for kind,c in event_counts.items()}, "first_event": event_first,
+            "event_tail_limit":1600,"events_examined":len(events), "vectors_examined":len(vectors),
+            "vector_states": [{"family":fam,"reason":reason,"state":state,"count":n}
+                              for (fam,reason,state),n in sorted(stats.items())],
+            "vector_examples": examples,
+            "specialized_catalog_reasons": {fam: dict(c.most_common(10)) for fam,c in catalog_groups.items()},
+            "catalog_group_limit":256, "catalog_groups_examined":len(catalog),
+            "selector": [{"at":clock(at),"status":code(row.get("status")),
+                          "reasons":[c for c in row.get("reason_codes",[]) if code(c)]}
+                         for at,raw in cycles
+                         if (row:=mapping(mapping(payload(raw).get("active_plan")).get("iol_dynamic_selection")))],
+            "gaps":gaps}
 
 
 def sample(product, tree, slot, wheel=False):
@@ -635,7 +582,7 @@ def sample(product, tree, slot, wheel=False):
         if metrics["scalping"].get("priority_reason") == "COMMITTED_GENERATION_REJECTED":
             metrics["shadow_first_failure"] = shadow_failure_metadata(database)
         metrics["local_history"] = history_read_metadata(database)
-        metrics["engine_audit"] = audit_engines(database, at)
+        metrics["motor_detail"] = latest_motor_detail(database, at)
         preopen, error = _show_unit(PREOPEN)
         t10 = _scheduled_t10(identity, current, {"service": _service(preopen, "PREOPEN") if not error else {}}, at)
         containers = {}
