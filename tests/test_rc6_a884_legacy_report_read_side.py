@@ -117,7 +117,7 @@ def test_financial_monthly_view_never_sums_around_unknown_closed_pnl(monkeypatch
 
 def test_compressed_ai_report_keeps_the_legacy_download_contract(monkeypatch, tmp_path):
     client, row, pdf = _report_client(
-        monkeypatch, tmp_path, detail="CONTENIDO_NO_VERIFICADO: ordenes_reales/FX",
+        monkeypatch, tmp_path, detail="0 operaciones; CONTENIDO_NO_VERIFICADO: ordenes_reales/FX",
         state="AMARILLO")
     original = pdf.parent / "lecciones_ia_diario_2026-10-30.json"
     compressed = original.with_suffix(".json.gz")
@@ -129,3 +129,7 @@ def test_compressed_ai_report_keeps_the_legacy_download_contract(monkeypatch, tm
         assert response.status_code == 200
         assert response.content == body
         assert original.name in response.headers["content-disposition"]
+    row["detail"] = "0 operaciones; 0 noticias"
+    denied = client.get("/api/reports/17/ai")
+    assert denied.status_code == 409
+    assert "LEGACY_CONTENIDO_SIN_PROVENIENCIA" in denied.text
