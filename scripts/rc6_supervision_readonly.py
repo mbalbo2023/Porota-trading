@@ -25,6 +25,13 @@ REQUEST_PATH = re.compile(r"ops/supervision/requests/(\d{4}-\d{2}-\d{2}T\d{2}-\d
 CODE = re.compile(r"[A-Z0-9_]{1,96}")
 TAIL = 256
 WHEEL_DETAIL = "WHEEL_INTROSPECTION"
+COLD_DETAIL = "WHEEL_AND_COLD_POSTSTOP"
+COLD_EVENT_WINDOW = ("2026-11-30T19:38:15Z", "2026-11-30T19:44:00Z")
+COLD_EVENT_CIDS = {
+    "observer": "d775429c2da64c3ba97aa510a10c092f57999236897da3b5f92fb2b3c511ed92",
+    "dashboard": "43bd5800d3bcf5bda183d8899361861a61a2aaf7d24252caf40a9494b2d084d1",
+}
+COLD_EVENT_ACTIONS = ("oom", "kill", "die", "stop", "start")
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -435,7 +442,39 @@ def history_read_metadata(database):
         return {"state": "NO_VERIFICADO", "reason": "HISTORICAL_DATABASE_READ_UNAVAILABLE"}
 
 
-def sample(product, tree, slot, wheel=False):
+def cold_poststop_events(docker):
+    since, until = COLD_EVENT_WINDOW
+    lower, upper = map(lambda value: int(instant(value).timestamp()), COLD_EVENT_WINDOW)
+    results = {}
+    for role, cid in COLD_EVENT_CIDS.items():
+        filters = ["--filter=type=container", f"--filter=container={cid}"]
+        filters.extend(f"--filter=event={action}" for action in COLD_EVENT_ACTIONS)
+        try:
+            raw = docker.call("events", "--since", since, "--until", until, *filters,
+                              "--format", "{{json .}}", timeout=5)
+            require(len(raw) <= 32768, "COLD_EVENT_RESULT_OVERSIZE")
+            events = []
+            for line in raw.splitlines():
+                event = json.loads(line)
+                actor, action, stamp = event["Actor"], event["Action"], event["time"]
+                require(event["Type"] == "container" and actor["ID"] == cid
+                        and action in COLD_EVENT_ACTIONS and type(stamp) is int
+                        and lower <= stamp <= upper, "COLD_EVENT_IDENTITY_MISMATCH")
+                row = {"at": datetime.fromtimestamp(stamp, timezone.utc).isoformat(), "action": action}
+                attrs = actor.get("Attributes", {})
+                if action == "die" and attrs.get("exitCode") in {"0", "1", "137", "143"}:
+                    row["exit_code"] = int(attrs["exitCode"])
+                if action == "kill" and attrs.get("signal") in {"9", "15"}:
+                    row["signal"] = int(attrs["signal"])
+                events.append(row)
+            state = "OBSERVED" if events else "NO_RETAINED_EVENTS"
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            state, events = "READ_FAILED", []
+        results[role] = {"state": state, "events": events}
+    return {"from": since, "through": until, "roles": results}
+
+
+def sample(product, tree, slot, wheel=False, cold_poststop=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -483,6 +522,8 @@ def sample(product, tree, slot, wheel=False):
                 timer_errors[name] = code(error)
         if wheel:
             metrics["admission_gate"] = inspect_admission(manager, current, at)
+        if cold_poststop:
+            metrics["cold_poststop_events"] = cold_poststop_events(manager.docker)
         require(database_snapshot(database) == before, "DATABASE_IDENTITY_CHANGED_DURING_SAMPLE")
         return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": at.isoformat(),
                 "phase": byma_paper_spot_phase(at), "product_sha": product, "source_sha": candidate,
@@ -507,10 +548,11 @@ def request_slot(now):
     require(len(raw) < 512, "SUPERVISION_REQUEST_INVALID")
     request = json.loads(raw)
     standard = {"schema": REQUEST, "slot": slot}
-    require(request in (standard, {**standard, "detail": WHEEL_DETAIL}), "SUPERVISION_REQUEST_INVALID")
+    require(request in (standard, {**standard, "detail": WHEEL_DETAIL},
+                        {**standard, "detail": COLD_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
-    return slot, request.get("detail") == WHEEL_DETAIL
+    return slot, {None: "0", WHEEL_DETAIL: "1", COLD_DETAIL: "2"}[request.get("detail")]
 
 
 def main():
@@ -520,9 +562,9 @@ def main():
     slot = None
     try:
         require(REVISION.fullmatch(product) and REVISION.fullmatch(tree), "SUPERVISION_PRODUCT_IDENTITY_INVALID")
-        slot, wheel = request_slot(datetime.now(ART))
+        slot, profile = request_slot(datetime.now(ART))
         with connection(os.environ) as (ssh, _scp, _target):
-            proc = ssh_run(ssh, ("/usr/bin/python3", "-I", "-B", "-", "--remote", product, tree, slot, "1" if wheel else "0"),
+            proc = ssh_run(ssh, ("/usr/bin/python3", "-I", "-B", "-", "--remote", product, tree, slot, profile),
                            data=Path(__file__).read_bytes(), timeout=60)
         require(proc.returncode == 0, "SUPERVISION_HOST_READ_FAILED")
         receipt = decode_receipt(proc.stdout)
@@ -547,8 +589,8 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1"}, "SUPERVISION_PROFILE_INVALID")
-            receipt = sample(product, tree, slot, wheel=profile == "1")
+            require(profile in {"0", "1", "2"}, "SUPERVISION_PROFILE_INVALID")
+            receipt = sample(product, tree, slot, wheel=profile != "0", cold_poststop=profile == "2")
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
