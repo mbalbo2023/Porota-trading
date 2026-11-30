@@ -678,14 +678,14 @@ def replay_temporal_input(raw, raw_lineage, variant, quote_at, why):
     if why not in {"SIGNAL_EVENT_SPAN_INSUFFICIENT", "SIGNAL_EVENT_INTERVAL_TOO_SHORT"}:
         return None
     try:
-        inputs = json.loads(raw or "{}")
+        inputs = raw
         contract = inputs["temporal_contract"]
         samples = inputs["price_samples"]
         if (not variant or inputs["price_sample_status"] != "NATIVE_EXACT_VECTOR"
                 or contract["reason_code"] != why or len(samples) != inputs["samples"]
                 or not 3 <= len(samples) <= 256):
             return "SIGNAL_VECTOR_NOT_ATTESTED"
-        lineage = json.loads(raw_lineage or "{}")
+        lineage = raw_lineage
         as_of = instant(inputs.get("available_at"))
         signaled = instant(lineage.get("signal_at"))
         decided = instant(lineage.get("decision_at"))
@@ -727,20 +727,15 @@ def closed_session_audit(database, at, installed):
     gaps, ledger, trace = {}, {}, []
     cap, page = 4608, 192
     replay, clocks, by_reason = Counter(), Counter(), Counter()
+    # The complete factual capture verified exactly one decision for every id
+    # in this range (Actions artifact 15435570755). Reuse that denominator.
+    first_id, last_session_id = 106805, 108441
     query = """SELECT d.id,d.decision_key,d.decided_at,d.action,SUBSTR(d.reason,1,144),
-             CASE WHEN length(d.features_json)<=65536 AND json_valid(d.features_json)
-                   THEN json_extract(d.features_json,'$.reason_code') END,
-             CASE WHEN length(d.features_json)<=65536 AND json_valid(d.features_json)
-                   THEN json_extract(d.features_json,'$.pre_signal_rejection') END,
              g.final_result,e.payload_sha256 IS NOT NULL,g.technical_gate,g.ai_gate,g.patrimonial_gate,
-             CASE WHEN length(d.features_json)<=65536 AND json_valid(d.features_json)
-                   THEN json_extract(d.features_json,'$.entry_signal_inputs') END,
-             SUBSTR(g.reason,1,144),
-             CASE WHEN length(d.features_json)<=65536 AND json_valid(d.features_json)
-                   THEN json_extract(d.features_json,'$.performance_lineage') END
+             CASE WHEN length(d.features_json)<=65536 THEN d.features_json END, SUBSTR(g.reason,1,144)
         FROM paper_decisions d LEFT JOIN trade_gate_evaluations g USING(decision_key)
         LEFT JOIN decision_evidence_snapshots e USING(decision_key)
-        WHERE d.id>? AND d.source='PRODUCTION_PAPER'
+        WHERE d.id>? AND d.id<=? AND d.source='PRODUCTION_PAPER'
           AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<julianday(?)
         ORDER BY d.id LIMIT ?"""
     ledgers = {
@@ -764,13 +759,22 @@ def closed_session_audit(database, at, installed):
         overall_deadline = monotonic() + 18
         deadline = overall_deadline
         db.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
-        last_id = 0
+        last_id = first_id - 1
         while len(trace) <= cap:
             deadline = min(overall_deadline, monotonic() + 0.8)
-            rows = read_rows(db, gaps, "decision_pages", query, (last_id, *bounds, page))
+            try:
+                rows = db.execute(query, (last_id, last_session_id, *bounds, page)).fetchall()
+            except sqlite3.Error as error:
+                gaps["decision_pages"] = code(getattr(error, "sqlite_errorname", None)) or "SQLITE_SAMPLE_UNAVAILABLE"
+                break
             if not rows:
                 break
-            for pid, key, raw_at, action, reason, reason_code, pre_signal, final, evidence, technical, ai, risk, inputs, gate_reason, lineage in rows:
+            for pid, key, raw_at, action, reason, final, evidence, technical, ai, risk, features_json, gate_reason in rows:
+                features = payload(features_json)
+                reason_code = features.get("reason_code")
+                pre_signal = features.get("pre_signal_rejection")
+                inputs = mapping(features.get("entry_signal_inputs"))
+                lineage = mapping(features.get("performance_lineage"))
                 stamp, variant = instant(raw_at), decision_identity(key)
                 if stamp is None:
                     clocks["INVALID_DECISION_CLOCK"] += 1
@@ -785,8 +789,7 @@ def closed_session_audit(database, at, installed):
                 outcome = replay_temporal_input(inputs, lineage, variant, stamp, why)
                 if outcome:
                     replay[outcome] += 1
-                source = mapping(json.loads(lineage or "{}"))
-                decision_stamp = clock(source.get("decision_at"))
+                decision_stamp = clock(lineage.get("decision_at"))
                 by_reason[(segment, variant[1] if variant else "UNCLASSIFIED", why)] += 1
                 trace.append((pid, stamp.isoformat(), decision_stamp, segment, variant, strategy, stage, code(action),
                               code(final), why, bool(evidence), code(technical), code(ai), code(risk), outcome))
@@ -818,8 +821,8 @@ def closed_session_audit(database, at, installed):
                 gaps[name] = "LEDGER_GROUP_LIMIT"
             ledger[name] = [[segment, code(kind), code(state), code(source), total]
                             for segment, kind, state, source, total in rows] if name not in gaps else None
-    if len(trace) > cap:
-        gaps["decision_pages"] = "DECISION_ROW_LIMIT"
+    if len(trace) != last_session_id - first_id + 1:
+        gaps.setdefault("decision_pages", "VERIFIED_DECISION_DENOMINATOR_CHANGED")
     trace = trace[:cap]
     columns = ("id", "quote_at", "decision_at", "segment", "identity", "strategy", "stage", "action",
                "gate_result", "reason", "pit_snapshot", "technical", "ai", "risk", "spacing_replay")
