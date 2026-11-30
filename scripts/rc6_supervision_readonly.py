@@ -28,6 +28,7 @@ CODE = re.compile(r"[A-Z0-9_]{1,96}")
 TAIL = 256
 WHEEL_DETAIL = "WHEEL_INTROSPECTION"
 SESSION_DETAIL = "CLOSED_SESSION_20261130"
+SPECIALIZED_DETAIL = "SPECIALIZED_SESSION_20261130"
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -837,7 +838,79 @@ def closed_session_audit(database, at, installed):
             "session_ledgers": ledger, "retained_spacing_replay": dict(replay), "gaps": gaps}
 
 
-def sample(product, tree, slot, wheel=False, closed_session=False):
+def specialized_session_audit(database, at, installed):
+    """Read the independent scalping and contract ledgers plus the report used by the UI."""
+    from scripts.porota_rootless_host import no_alias, read_regular
+
+    since = datetime(2026, 11, 30, tzinfo=ART)
+    until = min(at, since + timedelta(days=1))
+    bounds = since.isoformat(), until.isoformat()
+    gaps, scalping, snap_groups, cauciones = {}, [], Counter(), Counter()
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        deadline = monotonic() + 2
+        db.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
+        rows = read_rows(db, gaps, "scalping_candidates", """SELECT
+            evaluated_at,symbol,asset_class,market,currency,settlement,action,points,SUBSTR(reason,1,112)
+            FROM scalping_candidates INDEXED BY idx_shadow_candidate_evaluated_jd
+            WHERE julianday(evaluated_at)>=julianday(?) AND julianday(evaluated_at)<julianday(?)
+            ORDER BY julianday(evaluated_at),id LIMIT 4097""", bounds)
+        if len(rows) > 4096:
+            gaps["scalping_candidates"] = "SCALPING_ROW_LIMIT"
+        for stamp, symbol, family, market, currency, settlement, action, points, reason in rows[:4096]:
+            key = exact_contract((symbol, family, market, currency, settlement))
+            actual_why = code(reason) or next(iter(motor_codes(reason)), None)
+            scalping.append((clock(stamp), key, code(action), count(points), actual_why))
+        deadline = monotonic() + 1
+        rows = read_rows(db, gaps, "snapshot_keys", """SELECT decision_key,schema_version
+            FROM decision_evidence_snapshots WHERE captured_at>=? AND captured_at<?
+                AND julianday(captured_at)>=julianday(?) AND julianday(captured_at)<julianday(?)
+            LIMIT 10001""", ((since - timedelta(days=1)).date().isoformat(),
+                              (until + timedelta(days=2)).date().isoformat(), *bounds))
+        if len(rows) > 10000:
+            gaps["snapshot_keys"] = "SNAPSHOT_KEY_LIMIT"
+        for key, _ in rows[:10000]:
+            prefix = key.partition(":")[0].upper().replace("-", "_")
+            snap_groups[code(prefix) or "OTHER"] += 1
+        deadline = monotonic() + 1
+        rows = read_rows(db, gaps, "caucion_attempts", """SELECT status,code,COUNT(*)
+            FROM paper_caucion_cash_sweep_attempts
+            WHERE julianday(evaluated_at)>=julianday(?) AND julianday(evaluated_at)<julianday(?)
+            GROUP BY status,code""", bounds)
+        for status, reason, total in rows:
+            cauciones[(code(status) or "UNTYPED", code(reason) or "UNTYPED")] += total
+
+    report = database.parent / "artifacts" / database.name / "reports" / "decision_evidence_counterfactual_latest.json"
+    profiles = {}
+    try:
+        payload = json.loads(read_regular(no_alias(report), 128 * 1024))
+        require(payload.get("compact_projection") is True and payload.get("read_only") is True
+                and payload.get("real_orders_authorized") is False, "PROFILE_PROJECTION_INVALID")
+        published = payload["decisions"]
+        require(isinstance(published, list) and len(published) <= 100, "PROFILE_CARDINALITY")
+        scope = [row for row in published if (known := instant(mapping(row).get("evidence_at")))
+                 and since <= known < until]
+        comparisons = Counter()
+        for row in scope:
+            actual = code(row.get("factual_decision")) or "UNTYPED"
+            for profile in (row.get("profiles") or [])[:3]:
+                profile = mapping(profile)
+                comparisons[(actual, code(profile.get("name")) or "UNTYPED",
+                             code(profile.get("state")) or "UNTYPED",
+                             code(profile.get("action")) or "UNTYPED")] += 1
+        profiles = {"generated_at": clock(payload.get("generated_at")), "published": len(published),
+                    "in_scope": len(scope), "comparisons": [[*key, n] for key, n in sorted(comparisons.items())]}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        gaps["profiles"] = "PROFILE_PROJECTION_UNAVAILABLE_OR_INVALID"
+    return {"from": bounds[0], "through_exclusive": bounds[1], "installed": installed.isoformat(),
+            "scalping_trace": packed_trace(("at", "identity", "action", "points", "reason"), scalping),
+            "snapshots_by_prefix": dict(snap_groups),
+            "caucion_attempts": [[*key, n] for key, n in sorted(cauciones.items())],
+            "published_profiles": profiles, "gaps": gaps}
+
+
+def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -879,6 +952,8 @@ def sample(product, tree, slot, wheel=False, closed_session=False):
         metrics["local_history"] = history_read_metadata(database)
         if closed_session:
             metrics["closed_session_audit"] = closed_session_audit(database, at, installed)
+        elif specialized:
+            metrics["specialized_session_audit"] = specialized_session_audit(database, at, installed)
         else:
             metrics["engine_audit"] = audit_engines(database, at)
         preopen, error = _show_unit(PREOPEN)
@@ -927,10 +1002,10 @@ def request_slot(now):
     request = json.loads(raw)
     standard = {"schema": REQUEST, "slot": slot}
     require(request in (standard, {**standard, "detail": WHEEL_DETAIL},
-                        {**standard, "detail": SESSION_DETAIL}), "SUPERVISION_REQUEST_INVALID")
+                        {**standard, "detail": SESSION_DETAIL}, {**standard, "detail": SPECIALIZED_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
-    return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2"}[request.get("detail")]
+    return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2", SPECIALIZED_DETAIL: "3"}[request.get("detail")]
 
 
 def main():
@@ -967,8 +1042,8 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2"}, "SUPERVISION_PROFILE_INVALID")
-            receipt = sample(product, tree, slot, wheel=profile == "1", closed_session=profile == "2")
+            require(profile in {"0", "1", "2", "3"}, "SUPERVISION_PROFILE_INVALID")
+            receipt = sample(product, tree, slot, wheel=profile == "1", closed_session=profile == "2", specialized=profile == "3")
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
