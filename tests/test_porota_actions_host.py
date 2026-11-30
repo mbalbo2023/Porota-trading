@@ -137,7 +137,7 @@ class HostTransportTests(unittest.TestCase):
                   'state': 'READ_ONLY_OBSERVED', 'controller_roles': 8, 'real_orders_sent': 0,
                   'ppi_watch_touched': False, 'boca_touched': False,
                   'mutations': 0, 'pack_content_hash_verified': True,
-                  'source_sha': '21b6d6b3882a35f1f5ad0469df739c5b0d6d2f76'}
+                  'source_sha': host.FROZEN_COLD_SHA}
         def remote(_connection, command, **kwargs):
             commands.append(command)
             if host.STAGE_CREATE in command:
@@ -167,7 +167,7 @@ class HostTransportTests(unittest.TestCase):
         base = {'schema': 'rc6.rootless.cold-recovery.v1', 'operation':'cold_recover',
                 'state':'COLD_ARCHIVE_COMPLETE','controller_roles':8,
                 'real_orders_sent':0,'ppi_watch_touched':False,'boca_touched':False,
-                'mutations':1,'source_sha':'21b6d6b3882a35f1f5ad0469df739c5b0d6d2f76',
+                'mutations':1,'source_sha':host.FROZEN_COLD_SHA,
                 'archive_complete':True,'cold_queue_failed':False,'runtime_validated':True}
         host.validate_cold_receipt(base,'cold_recover',0)
         for invalid in ({'state':'READ_ONLY_OBSERVED'}, {'controller_roles':6},

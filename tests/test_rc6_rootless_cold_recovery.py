@@ -44,6 +44,32 @@ class FlatPaperTests(unittest.TestCase):
         self.assertEqual(observed['real_orders_sent'], 0)
         self.assertEqual(observed['session'], 'MARKET_OPEN')
 
+    def test_iol_running_paper_book_does_not_require_a_ppi_login(self):
+        now = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(self.db) as connection:
+            connection.execute('UPDATE observer_state SET ppi_auth=?,heartbeat_at=?,last_market_data_at=?',
+                               ('NOT_ATTEMPTED',now,now))
+        # The Action stages the classifier from the frozen product, while CI
+        # also runs this control-plane unit on main's older PPI classifier.
+        from scripts import porota_rootless_host as frozen_host
+        with patch.object(frozen_host, 'classify_runtime', return_value={'status':'READY'}) as classifier:
+            self.assertEqual(cold.flat_book(self.db, provider='IOL_REST')['state'], 'PAPER_FLAT')
+        self.assertEqual(classifier.call_args.kwargs['provider'], 'IOL_REST')
+        self.assertEqual(classifier.call_args.args[0]['ppi_auth'], 'NOT_ATTEMPTED')
+        with self.assertRaisesRegex(cold.ColdHold,'PAPER_PROCESS_NOT_QUIESCIBLE'):
+            cold.flat_book(self.db)
+
+    def test_recovery_requires_the_current_approved_snapshot_manifest_and_pack(self):
+        successor = Mock()
+        successor.inspect.return_value = {**cold.EXPECTED_COLD, 'queue_failed':True}
+        self.assertTrue(cold.inspect_exact_failure(successor, self.db.parent)['queue_failed'])
+        successor.inspect.assert_called_once_with(self.db.parent, hash_pack=True)
+        for field in ('snapshot_id', 'manifest_sha256', 'pack_sha256'):
+            with self.subTest(field=field):
+                successor.inspect.return_value = {**cold.EXPECTED_COLD, field:'0' * 64}
+                with self.assertRaisesRegex(cold.ColdHold, 'COLD_APPROVED_FAILURE_IDENTITY_CHANGED'):
+                    cold.inspect_exact_failure(successor, self.db.parent)
+
     def test_ppi_only_degraded_boot_sessions_use_existing_runtime_classifier(self):
         scenarios=(('BOOT_CALENDAR','COOLDOWN','PPI en espera de reintento;'),
                    ('BOOT_PPI_LOGIN','ERROR','Login fallo:'),
@@ -585,8 +611,7 @@ class RootlessAdmissionTests(unittest.TestCase):
         host.identity.operator=Path('/nonexistent/test-operator')
         current={'source_sha':cold.FROZEN_SOURCE_SHA,'source_tree':cold.FROZEN_TREE,
                  'roles':dict(cold.FROZEN_CIDS)}
-        release={'source_names':[],'queue_failed':True,'archive_complete':False,
-                 'failure_code':'SHADOW_COLD_DISK_RESERVE_BREACHED'}
+        release={**cold.EXPECTED_COLD, 'source_names':[], 'queue_failed':True, 'archive_complete':False}
         book={'state':'PAPER_FLAT','session':'BOOT_CALENDAR','identity':[1,2]}
         with patch.dict(sys.modules,{'scripts.rc6_cold2_successor':successor}), \
              patch.object(host_module,'Host',return_value=host), \

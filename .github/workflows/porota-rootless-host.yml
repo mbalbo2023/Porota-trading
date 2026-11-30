@@ -58,7 +58,7 @@ jobs:
         if: inputs.operation == 'cold_inspect' || inputs.operation == 'cold_recover' || inputs.operation == 'cold_resume'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 21b6d6b3882a35f1f5ad0469df739c5b0d6d2f76
+          ref: 074416c24536c412b5b5bdfd1562bae202ff8992
           path: .frozen_cold_source
           persist-credentials: false
           sparse-checkout: |
@@ -72,8 +72,8 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          test "$(git -C .frozen_cold_source rev-parse HEAD)" = 21b6d6b3882a35f1f5ad0469df739c5b0d6d2f76
-          test "$(git -C .frozen_cold_source rev-parse 'HEAD^{tree}')" = b83cc6c167b0b80837099fe035f83311947a744e
+          test "$(git -C .frozen_cold_source rev-parse HEAD)" = 074416c24536c412b5b5bdfd1562bae202ff8992
+          test "$(git -C .frozen_cold_source rev-parse 'HEAD^{tree}')" = bcb02728d30bf4b2aa9a388b18aa1466ef456418
           echo 'Frozen source SHA/tree matched the deployed VALIDADO_RUNTIME package' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Execute the versioned host operation
