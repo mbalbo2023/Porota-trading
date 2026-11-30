@@ -671,7 +671,7 @@ def audit_engines(database, at):
             "session_events": {event: n for event, n in events if code(event)}, "gaps": gaps}
 
 
-def replay_temporal_input(raw, variant, stamp, why):
+def replay_temporal_input(raw, raw_lineage, variant, quote_at, why):
     """Replay event selection on the original exact PIT vector, without an order."""
     from rc6_signal_contracts import spaced_event_indices
 
@@ -685,8 +685,13 @@ def replay_temporal_input(raw, variant, stamp, why):
                 or contract["reason_code"] != why or len(samples) != inputs["samples"]
                 or not 3 <= len(samples) <= 256):
             return "SIGNAL_VECTOR_NOT_ATTESTED"
-        as_of = instant(inputs["available_at"])
-        if not as_of or as_of > stamp:
+        lineage = json.loads(raw_lineage or "{}")
+        as_of = instant(inputs.get("available_at"))
+        signaled = instant(lineage.get("signal_at"))
+        decided = instant(lineage.get("decision_at"))
+        if not as_of or not signaled or not decided or lineage.get("clock_mode") != "NATIVE":
+            return "SIGNAL_DECISION_CLOCK_NOT_PERSISTED"
+        if not quote_at <= as_of <= signaled <= decided:
             return "SIGNAL_VECTOR_PIT_INVALID"
         clocks = []
         for row in samples:
@@ -730,7 +735,9 @@ def closed_session_audit(database, at, installed):
              g.final_result,e.payload_sha256 IS NOT NULL,g.technical_gate,g.ai_gate,g.patrimonial_gate,
              CASE WHEN length(d.features_json)<=65536 AND json_valid(d.features_json)
                    THEN json_extract(d.features_json,'$.entry_signal_inputs') END,
-             SUBSTR(g.reason,1,144)
+             SUBSTR(g.reason,1,144),
+             CASE WHEN length(d.features_json)<=65536 AND json_valid(d.features_json)
+                   THEN json_extract(d.features_json,'$.performance_lineage') END
         FROM paper_decisions d LEFT JOIN trade_gate_evaluations g USING(decision_key)
         LEFT JOIN decision_evidence_snapshots e USING(decision_key)
         WHERE d.id>? AND d.source='PRODUCTION_PAPER'
@@ -763,7 +770,7 @@ def closed_session_audit(database, at, installed):
             rows = read_rows(db, gaps, "decision_pages", query, (last_id, *bounds, page))
             if not rows:
                 break
-            for pid, key, raw_at, action, reason, reason_code, pre_signal, final, evidence, technical, ai, risk, inputs, gate_reason in rows:
+            for pid, key, raw_at, action, reason, reason_code, pre_signal, final, evidence, technical, ai, risk, inputs, gate_reason, lineage in rows:
                 stamp, variant = instant(raw_at), decision_identity(key)
                 if stamp is None:
                     clocks["INVALID_DECISION_CLOCK"] += 1
@@ -771,13 +778,17 @@ def closed_session_audit(database, at, installed):
                 segment = "227" if stamp >= installed else "226" if stamp <= last_observed_226 else "BETWEEN_CUTS"
                 strategy = "SCALPING" if key.startswith("SCALPING:") else "NATIVE"
                 stage = "GATE" if final else "PRE_SIGNAL" if pre_signal == 1 else "DECISION"
+                if reason_code == "PRE_SIGNAL_OR_DATA_HOLD_UNMAPPED":
+                    reason_code = None
                 tags = motor_codes(gate_reason if final else code(reason_code) or reason)
                 why = tags[-1] if tags else "REASON_CODE_NOT_PUBLISHED"
-                outcome = replay_temporal_input(inputs, variant, stamp, why)
+                outcome = replay_temporal_input(inputs, lineage, variant, stamp, why)
                 if outcome:
                     replay[outcome] += 1
+                source = mapping(json.loads(lineage or "{}"))
+                decision_stamp = clock(source.get("decision_at"))
                 by_reason[(segment, variant[1] if variant else "UNCLASSIFIED", why)] += 1
-                trace.append((pid, stamp.isoformat(), segment, variant, strategy, stage, code(action),
+                trace.append((pid, stamp.isoformat(), decision_stamp, segment, variant, strategy, stage, code(action),
                               code(final), why, bool(evidence), code(technical), code(ai), code(risk), outcome))
             last_id = rows[-1][0]
             if len(rows) < page:
@@ -810,7 +821,7 @@ def closed_session_audit(database, at, installed):
     if len(trace) > cap:
         gaps["decision_pages"] = "DECISION_ROW_LIMIT"
     trace = trace[:cap]
-    columns = ("id", "at", "segment", "identity", "strategy", "stage", "action",
+    columns = ("id", "quote_at", "decision_at", "segment", "identity", "strategy", "stage", "action",
                "gate_result", "reason", "pit_snapshot", "technical", "ai", "risk", "spacing_replay")
     packed = packed_trace(columns, trace)
     if len(packed["data"]) > 87000:
