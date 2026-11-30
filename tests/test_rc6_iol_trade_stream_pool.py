@@ -249,6 +249,7 @@ def test_forbidden_supplemental_socket_reuses_only_an_already_authorized_socket(
         assert len(market.connected) == 2
         assert pool.coverage_receipt(keys[-1])["mode"] == "ROTATING"
         assert pool.coverage_receipt(keys[-1])["status"] == "ACKNOWLEDGED"
+        wait_for(lambda: pool.evidence(keys[-1]) is not None)
         receipt = pool.evidence(keys[-1])
         assert receipt["price"] == WIRE_PRICE
         bearer[0] = "renewed-by-owner"
