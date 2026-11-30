@@ -582,11 +582,10 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
                      "POROTA_CONTRACT_EVIDENCE_MODE": config.get("POROTA_CONTRACT_EVIDENCE_MODE", "ENABLED")})
     if provider == "IOL_REST":
         observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT})
-        reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE")
-        if reads_per_minute is not None:
-            require(isinstance(reads_per_minute, str) and re.fullmatch(r"[1-9][0-9]*", reads_per_minute),
-                    "IOL_MARKET_READ_BUDGET_INVALID")
-            observer["POROTA_IOL_READS_PER_MINUTE"] = reads_per_minute
+        reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE", "120")
+        require(isinstance(reads_per_minute, str) and re.fullmatch(r"[1-9][0-9]*", reads_per_minute),
+                "IOL_MARKET_READ_BUDGET_INVALID")
+        observer["POROTA_IOL_READS_PER_MINUTE"] = reads_per_minute
         for name in ("POROTA_FI_EVIDENCE_MANIFEST_SHA256", "POROTA_FI_IOL_MARKET_POLICY_SHA256"):
             pin = config.get(name, "")
             if isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin):
@@ -942,9 +941,12 @@ def observe_iol_owner(database):
     if "trade_stream_configured" not in owner:
         configured = owner.get("trade_stream_state") in {
             "WAITING_FOR_SCANNER", "CONNECTING", "SUBSCRIBED", "WAITING_FOR_RECONNECT"}
+    budget = owner.get("wire_budget", {})
     return {"owner_pid": owner["owner_pid"], "registered": registered,
             "authenticated": owner.get("authenticated") is True, "wire_attempts": owner.get("wire_attempts"),
-            "trade_stream_configured": configured is True}
+            "trade_stream_configured": configured is True,
+            "reads_per_minute": budget.get("capacity_per_minute"),
+            "collector_slots_per_minute": budget.get("collector_slots_per_minute", 0)}
 
 
 RUNTIME_PROBE = '''import json,os,sqlite3
@@ -1112,6 +1114,7 @@ class Host:
         self.receipt["market_provider"] = "IOL_REST"
         observer, dashboard = runtime_environments(config, dashboard, release["source_sha"], release["source_tree"],
                                                    provider=self.receipt["market_provider"])
+        self.receipt["iol_reads_per_minute"] = int(observer["POROTA_IOL_READS_PER_MINUTE"])
         self.receipt["fixed_income_sale_requested"] = observer.get("POROTA_FI_HISTORICAL_PAPER_SALE") == "1"
         for role, values in (("observer", observer), ("dashboard", dashboard)):
             require(all("\n" not in v and "\r" not in v for v in values.values()), "ENV_INVALID")
@@ -1209,6 +1212,8 @@ class Host:
                             owner.get("registered") != {role: children[role]["pid"] for role in ("scanner", "exit_reader")}):
                         sleep(5)
                         continue
+                    require(owner.get("reads_per_minute") == document["iol_reads_per_minute"],
+                            "IOL_RUNTIME_READ_BUDGET_MISMATCH")
                     evidence.update({"iol_gateway": owner, "ppi_auth": row["ppi_auth"],
                                      "market_session": row["session_state"]})
                 return evidence

@@ -456,7 +456,8 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
             record_iol_trade_sample(store, observation, as_of=now_iso())
         except (OSError, sqlite3.Error, ValueError, TypeError, ArithmeticError) as exc:
             with suppress(OSError, sqlite3.Error):
-                store.event("IOL_CANDLE_TRADE_SAMPLE_HOLD", type(exc).__name__)
+                code = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
+                store.event("IOL_CANDLE_TRADE_SAMPLE_HOLD", f"{identity[0]}: {code}")
     return observation.quote
 
 
@@ -2380,9 +2381,12 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         if type(subscribed) is int and subscribed > 0:
             cadence = min(cadence, IOL_CONTINUOUS_DISPATCH_SECONDS)
         batches_per_minute = math.ceil(60 / cadence)
-        available_calls = max(0, calls_per_minute - exit_calls - auth_calls)
+        collector_slots = reported.get("collector_slots_per_minute", 0)
+        if type(collector_slots) is not int or not 0 <= collector_slots <= calls_per_minute:
+            collector_slots = 0
+        available_calls = max(0, calls_per_minute - exit_calls - auth_calls - collector_slots)
         limit = min(limit, available_calls // (scanner_calls * batches_per_minute))
-        current_room = reported.get("available_non_exit")
+        current_room = reported.get("available_scanner", reported.get("available_non_exit"))
         if type(current_room) is int and current_room >= 0:
             dispatch_limit = min(limit, current_room // scanner_calls)
         seconds_per_key = scanner_calls * max(wire_spacing, 60 / calls_per_minute)
@@ -2434,6 +2438,8 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         }
         if auth_calls != 1:
             plan["iol_rest_budget"]["planned_auth_calls"] = auth_calls
+        if collector_slots:
+            plan["iol_rest_budget"]["planned_collector_calls"] = collector_slots
         if iol_metrics is not None and exact and not catalog_error:
             from cg_paper_workspace import artifact_root
             from rc6_dynamic_universe.iol_capacity import paper_capacity, prioritize_paper_equities
@@ -3954,11 +3960,11 @@ def run():
                         reason = "IOL_GATEWAY_EXACT_IDENTITY_REQUIRED" if iol else "PPI_GATEWAY_EXACT_IDENTITY_REQUIRED"
                         store.event("DATA_REJECTED", f"{symbol}: {reason}")
                         continue
-                    if (iol and priority == "DISCOVERY" and
-                            stream_states.get(tuple(scope_identity)) == "IOL_TRADE_SAMPLE_ABSENT"):
-                        # Opening with no provider trade would fail following
-                        # the REST quote anyway. Let discovery gather the
-                        # trade before spending an asset, quote or book call.
+                    if (iol and priority != "OPENED_CRITICAL" and stream_states.get(tuple(scope_identity))
+                            in {"IOL_TRADE_SAMPLE_ABSENT", "TRADE_OUTSIDE_WINDOW"}):
+                        # Leave the subscription active. A stale or missing
+                        # trade cannot qualify this opening read; exact EXIT
+                        # reads are scheduled separately.
                         cycle_stream_wait += 1
                         continue
                     cycle_requested += 1

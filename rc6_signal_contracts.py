@@ -34,6 +34,22 @@ def register_exact_time(connection):
     connection.create_function("rc6_instant_us", 1, lambda v: instant_us(v) if v else None, deterministic=True)
 
 
+def spaced_event_indices(clocks, count, *, minimum_gap_seconds, maximum_gap_seconds):
+    """Select real events backward from the latest, without filling gaps."""
+    if len(clocks) < count or any(first >= second for first, second in zip(clocks, clocks[1:])):
+        return []
+    selected = [len(clocks) - 1]
+    for index in range(len(clocks) - 2, -1, -1):
+        gap = (clocks[selected[-1]] - clocks[index]).total_seconds()
+        if gap > maximum_gap_seconds:
+            break
+        if gap >= minimum_gap_seconds:
+            selected.append(index)
+            if len(selected) == count:
+                return selected[::-1]
+    return []
+
+
 def event_window_contract(points, at):
     times = [aware_datetime(p["event_at"]) for p in points]
     tail = times[-15:]

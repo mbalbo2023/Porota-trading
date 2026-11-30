@@ -8,6 +8,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from threading import Event, Thread
@@ -136,19 +137,22 @@ def reader(tmp_path, identity=GGAL):
 
 
 @contextmanager
-def open_fixture_iol_gateway(tmp_path, tmp_path_factory, identity=GGAL):
+def open_fixture_iol_gateway(tmp_path, tmp_path_factory, identity=GGAL, *, rate=None, collector_slots=0):
     market, transport = reader(tmp_path, identity)
     tick = {"monotonic": 0.0}
 
     def advance(seconds):
         tick["monotonic"] += seconds
 
+    policy = CollectionPolicy() if rate is None else CollectionPolicy(
+        max_calls_per_minute=rate, min_interval_seconds=60 / rate)
     market.rest.governor = RateGovernor(
-        CollectionPolicy(), clock=lambda: tick["monotonic"], sleep=advance, max_wait_seconds=1)
+        policy, clock=lambda: tick["monotonic"], sleep=advance, max_wait_seconds=1)
     directory = tmp_path_factory.mktemp("iol-socket")
     directory.chmod(0o700)
     server = IOLMarketGateway(market.rest, allowed={"scanner": (identity,), "exit_reader": (identity,)},
-        socket_path=directory / "gateway.sock", supervisor_pid=os.getpid(), clock=lambda: transport.now)
+        socket_path=directory / "gateway.sock", supervisor_pid=os.getpid(), clock=lambda: transport.now,
+        scheduled_references=bool(collector_slots), collector_slots_per_minute=collector_slots)
 
     class InProcessClient(IOLGatewayClient):
         def _request(self, packet, **kwargs):
@@ -178,6 +182,22 @@ def open_fixture_iol_gateway(tmp_path, tmp_path_factory, identity=GGAL):
 def iol_gateway(tmp_path, tmp_path_factory):
     with open_fixture_iol_gateway(tmp_path, tmp_path_factory) as gateway:
         yield gateway
+
+
+def test_iol_paper_deploy_sets_the_verified_rate_and_respects_an_explicit_override():
+    from scripts.porota_rootless_host import Hold, runtime_environments
+
+    dashboard = {"DASHBOARD_ACCESS_TOKEN": "offhost-dashboard"}
+    observer, dashboard_env = runtime_environments({}, dashboard, "a" * 40, "b" * 40, provider="IOL_REST")
+    assert observer["POROTA_IOL_READS_PER_MINUTE"] == "120"
+    assert observer["REAL_ORDER_CAPABILITY"] == "BLOCKED"
+    assert "POROTA_IOL_READS_PER_MINUTE" not in dashboard_env
+    override, _ = runtime_environments({"POROTA_IOL_READS_PER_MINUTE": "40"}, dashboard,
+                                      "a" * 40, "b" * 40, provider="IOL_REST")
+    assert override["POROTA_IOL_READS_PER_MINUTE"] == "40"
+    with pytest.raises(Hold, match="IOL_MARKET_READ_BUDGET_INVALID"):
+        runtime_environments({"POROTA_IOL_READS_PER_MINUTE": "0"}, dashboard,
+                             "a" * 40, "b" * 40, provider="IOL_REST")
 
 
 def register(client, role, pid=None):
@@ -617,6 +637,39 @@ def test_iol_inmarket_candle_evidence_binds_both_frames_to_receipts(tmp_path, mo
     assert not result["iol_sampled_progress"]
 
 
+def test_iol_candle_receipt_survives_one_sqlite_writer_conflict(tmp_path, monkeypatch):
+    import bl_candle_engine as candles
+
+    store = PaperStore(str(tmp_path / "sample.db"))
+    store.state(mode="PRODUCTION_PAPER", real_orders_sent=0)
+    market, _ = reader(tmp_path, GGAL)
+    observation = market.observe(GGAL)
+    with closing(sqlite3.connect(store.path, timeout=0)) as writer, closing(
+            sqlite3.connect(store.path, timeout=0)) as contender:
+        writer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError) as blocked:
+            contender.execute("BEGIN IMMEDIATE")
+        writer.rollback()
+    assert blocked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+
+    real_record = candles._record_sampled_trade
+    attempts = []
+
+    def record(*args, **kwargs):
+        attempts.append(kwargs["receipt_id"])
+        if len(attempts) == 1:
+            raise blocked.value
+        return real_record(*args, **kwargs)
+
+    monkeypatch.setattr(candles, "_record_sampled_trade", record)
+    assert record_iol_trade_sample(store, observation, as_of=AT)
+    assert attempts == [observation.current.data_sha256] * 2
+    assert not record_iol_trade_sample(store, observation, as_of=AT)
+    with closing(store.connect()) as db:
+        assert db.execute("SELECT COUNT(*) FROM historical_raw_archive").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM candle_samples").fetchone()[0] == 2
+
+
 def test_iol_local_eod_archive_does_not_certify_postclose_provider(tmp_path, monkeypatch):
     from bf_production_paper_observer import _support_schema
     from cg_paper_workspace import artifact_root
@@ -1023,6 +1076,79 @@ def test_iol_gateway_budget_counts_concurrent_scanner_collector_health_and_reser
     with pytest.raises(IOLRestError, match="IOL_GATEWAY_RATE_HOLD"):
         client.market_read("asset", GGAL, consumer="exit_reader", priority="EXIT_CRITICAL")
     assert len(transport.calls) == 40
+
+
+@pytest.mark.parametrize("collector_first", [True, False])
+def test_iol_120_profile_protects_both_consumers_and_exit(tmp_path, tmp_path_factory, collector_first):
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, rate=120, collector_slots=20) as fixture:
+        server, client, transport, advance = fixture
+        collector, health = _scheduled_reference_clients(server, client)
+        register(client, "scanner")
+        register(client, "exit_reader")
+        assert health.call("authenticate", {}) == {"result": "AUTHENTICATED"}
+
+        def collect():
+            args = {"symbol": "GGAL", "market": "BCBA"}
+            for _ in range(20):
+                collector.call("get_asset_info", args)
+            with pytest.raises(IOLRestError, match="IOL_GATEWAY_RATE_HOLD"):
+                collector.call("get_asset_info", args)
+
+        def scan():
+            for _ in range(93):
+                client.market_read("quote", GGAL, consumer="scanner", priority="HOT")
+            for endpoint in ("asset", "quote", "depth"):
+                client.market_read(endpoint, GGAL, consumer="scanner", priority="HOT")
+            with pytest.raises(IOLRestError, match="IOL_GATEWAY_RATE_HOLD"):
+                client.market_read("quote", GGAL, consumer="scanner", priority="HOT")
+
+        for read in ((collect, scan) if collector_first else (scan, collect)):
+            read()
+        for endpoint in ("asset", "depth"):
+            client.market_read(endpoint, GGAL, consumer="exit_reader", priority="EXIT_CRITICAL")
+        status = client.owner_status()
+        assert status["wire_budget"]["capacity_per_minute"] == 120
+        assert status["wire_budget"]["collector_slots_per_minute"] == 20
+        assert status["wire_budget"]["available_scanner"] == 0
+        assert status["wire_attempts"] == len(transport.calls) == 119
+        assert status["wire_usage"]["attempts_last_minute"] == 119
+        assert status["rate_limited_attempts"] == 0
+        advance(60)
+        assert client.owner_status()["wire_budget"]["available_scanner"] == 97
+
+
+@pytest.mark.parametrize("rotate_session", [False, True])
+def test_iol_same_session_trade_can_match_a_quote_when_a_new_frame_arrives_in_flight(
+        iol_gateway, monkeypatch, rotate_session):
+    server, client, transport, _ = iol_gateway
+    register(client, "scanner")
+    key = iol_trade_stream_key(GGAL)
+    existing = {"trade_at": (AT - timedelta(seconds=2)).isoformat(),
+                "received_at": (AT - timedelta(seconds=1)).isoformat(), "price": "100", "shares": "100",
+                "transport_key": list(key), "stream_session": "a" * 64}
+    later = {**existing, "price": "101", "trade_at": (AT + timedelta(seconds=1)).isoformat(),
+             "received_at": (AT + timedelta(seconds=2)).isoformat(),
+             "stream_session": ("b" if rotate_session else "a") * 64}
+    original_open = transport.open
+
+    def open_quote(request, timeout):
+        response = original_open(request, timeout)
+        if urlsplit(request.full_url).path.endswith("/quote"):
+            transport.now = AT + timedelta(seconds=3)
+        return response
+
+    monkeypatch.setattr(transport, "open", open_quote)
+    server.trade_stream = SimpleNamespace(want=lambda k: None, state="SUBSCRIBED",
+        observation=lambda k: (existing if transport.now == AT else later, ""))
+    market = IOLGatewayMarketReader(client, consumer="scanner", clock=lambda: transport.now)
+    if rotate_session:
+        with pytest.raises(IOLRestError, match="IOL_TRADE_QUOTE_MISMATCH"):
+            market.observe(GGAL)
+    else:
+        observation = market.observe(GGAL)
+        assert observation.quote.trade_at == existing["trade_at"]
+        assert observation.quote.iol_trade_evidence["stream_session"] == existing["stream_session"]
+    assert transport.calls.count("quote") == 1
 
 
 @pytest.mark.parametrize("abandon", [False, True])
@@ -1537,8 +1663,9 @@ def test_iol_archive_distinguishes_day_nominals_from_trade_matching_field(tmp_pa
         assert archived == {"nominals": expected, "gateway_generation": server._generation}
 
 
+@pytest.mark.parametrize("interval_seconds", [60, 30])
 def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_reset(
-        tmp_path, monkeypatch, iol_gateway):
+        tmp_path, monkeypatch, iol_gateway, interval_seconds):
     import bu_instrument_catalog as catalog
     import bv_paper_runtime as runtime
     import cf_intraday_scalping as scalping
@@ -1583,21 +1710,22 @@ def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_rese
                                           observation=lambda key: (trade_evidence(key), ""), state="SUBSCRIBED")
     market = IOLGatewayMarketReader(client, consumer="scanner", clock=lambda: transport.now)
 
-    def sample(minute):
+    def sample(index):
         advance(60)
-        transport.now = AT + timedelta(minutes=minute)
+        transport.now = AT + timedelta(seconds=interval_seconds * index)
         ReplayClock.value = transport.now
-        transport.price = 100 + minute
+        transport.price = 100 + index
         observation = market.observe(GGAL, contract=contract)
         assert record_iol_trade_sample(store, observation, as_of=transport.now)
         store.add_quote(observation.quote)
         with store.connect() as db:
             return read_windows(db, transport.now)
 
-    for minute in range(16):
+    last_sample_index = 14 * 60 // interval_seconds + 1
+    for index in range(last_sample_index + 1):
         counter += 17
-        windows = sample(minute)
-        assert len(windows[GGAL]["points"]) == minute
+        windows = sample(index)
+        assert len(windows[GGAL]["points"]) == index
     assert all(point["volume"] == Decimal(17) for point in windows[GGAL]["points"])
     assert scalping.evaluate_candidate(store, record, at=transport.now, iol_windows=windows) == "BUY_CANDIDATE"
     assert GGAL in read_runtime(store.path, as_of=transport.now, market_provider="IOL_REST")["iol_windows"]
@@ -1634,9 +1762,9 @@ def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_rese
     assert position["symbol"] == GGAL[0]
     stream_session = "b" * 64
     counter += 17
-    assert len(sample(16)[GGAL]["points"]) == 16
+    assert len(sample(last_sample_index + 1)[GGAL]["points"]) == last_sample_index + 1
     counter = 1
-    assert sample(17)[GGAL]["points"] == []
+    assert sample(last_sample_index + 2)[GGAL]["points"] == []
     advance(60)
     transport.now += timedelta(minutes=1)
     transport.price = float(Decimal(position["target_price"]) + Decimal("0.30"))

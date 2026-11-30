@@ -1398,7 +1398,8 @@ def _iol_scalping_priority(store, at, batch_limit):
     if (not isinstance(budget, dict) or not isinstance(live_budget, dict)
             or live_budget.get("capacity_per_minute") != budget.get("calls_per_minute")
             or live_budget.get("reserved_exit") != budget.get("planned_exit_calls")
-            or live_budget.get("reserved_auth") != budget.get("planned_auth_calls", 1)):
+            or live_budget.get("reserved_auth") != budget.get("planned_auth_calls", 1)
+            or live_budget.get("collector_slots_per_minute", 0) != budget.get("planned_collector_calls", 0)):
         return None, "IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED"
     capacity = paper_capacity(cycles, metrics, budget, as_of=at)
     return paper_scalping_priority(capacity, cut["report"], as_of=at, limit=batch_limit)

@@ -1480,6 +1480,8 @@ class PaperBroker:
         return result | {'temporal_ready':True,'reason_code':'SIGNAL_TEMPORAL_READY'}
 
     def _signal_prices_for_scoring(self, values, q, at):
+        from rc6_signal_contracts import spaced_event_indices
+
         temporal = self._signal_temporal_check(values, q, at)
         if (q.metadata_source != "IOL_REST" or temporal["reason_code"] not in {
                 "SIGNAL_EVENT_SPAN_INSUFFICIENT", "SIGNAL_EVENT_INTERVAL_TOO_SHORT"}):
@@ -1493,24 +1495,13 @@ class PaperBroker:
             clocks = [aware_datetime(row["source_at"]) for row in observations]
         except (KeyError, ValueError, TypeError):
             return values, temporal
-        if any(first >= second for first, second in zip(clocks, clocks[1:])):
-            return values, temporal
-
         required = max(self.signal_min_samples, temporal["scored_event_count"])
-        selection = [len(clocks) - 1]
-        for index in range(len(clocks) - 2, -1, -1):
-            gap = (clocks[selection[-1]] - clocks[index]).total_seconds()
-            if gap > temporal["maximum_gap_seconds"]:
-                break
-            if gap < temporal["safety_floor_seconds_per_interval"]:
-                continue
-            selection.append(index)
-            if len(selection) == required:
-                break
-        if len(selection) != required:
+        selection = spaced_event_indices(clocks, required,
+            minimum_gap_seconds=temporal["safety_floor_seconds_per_interval"],
+            maximum_gap_seconds=temporal["maximum_gap_seconds"])
+        if not selection:
             return values, temporal
 
-        selection.reverse()
         spaced = NativeSignalPrices([values[index] for index in selection],
                                     [observations[index] for index in selection],
                                     vector_selection="IOL_MINIMUM_EVENT_SPACING")
