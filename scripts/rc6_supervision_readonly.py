@@ -364,6 +364,77 @@ def locate_installed_source():
     return candidate, source
 
 
+def shadow_failure_metadata(database):
+    """Read the durable first failure without opening the pack or report."""
+    from rc6_shadow_runtime.cold_audit import Directory, IDENT, _manifest
+    from rc6_shadow_runtime.persistence import EvidenceFiles
+    from scripts.porota_rootless_host import no_alias
+
+    def epoch_clock(value):
+        if type(value) not in (int, float):
+            return None
+        try:
+            return datetime.fromtimestamp(value, timezone.utc).isoformat()
+        except (ValueError, OverflowError, OSError):
+            return None
+
+    try:
+        root = no_alias(database.parent / "artifacts" / database.name / "dynamic-shadow")
+        with Directory(EvidenceFiles(root)) as folder:
+            queue = mapping(folder.read("queue.json"))
+            if queue.get("state") != "FAILED":
+                return {"state": code(queue.get("state")), "reason": "NO_FAILED_COLD_QUEUE_OBSERVED"}
+            snapshot = queue.get("snapshot_id")
+            if not isinstance(snapshot, str) or not IDENT.fullmatch(snapshot):
+                raise ValueError("SHADOW_COLD_SNAPSHOT_ID")
+            manifest = _manifest(folder, queue)
+            failure = mapping(folder.read("receipt-" + snapshot + ".json"))
+            require(failure.get("state") == "FAILED" and failure.get("snapshot_id") == snapshot
+                    and failure.get("manifest_sha256") == queue["manifest_sha256"], "SHADOW_FIRST_FAILURE_BINDING")
+            failed_at = epoch_clock(failure.get("failed_at"))
+            deadline_at = epoch_clock(manifest.get("deadline_at"))
+            sealed_at = epoch_clock(manifest.get("sealed_at"))
+            require(failed_at and deadline_at and sealed_at, "SHADOW_FIRST_FAILURE_CLOCKS_UNVERIFIED")
+            failed_epoch = failure["failed_at"]
+            timing = ("CLOCK_REGRESSED" if failed_epoch < manifest["sealed_at"] else
+                      "EXPIRED" if failed_epoch > manifest["deadline_at"] else "WITHIN_WINDOW")
+            return {"state": "FAILED", "snapshot_id": snapshot, "manifest_sha256": queue["manifest_sha256"],
+                    "first_failure_at": failed_at, "source_as_of": clock(manifest.get("source_as_of")),
+                    "sealed_at": sealed_at, "deadline_at": deadline_at, "deadline_comparison": timing,
+                    "error_code": code(failure.get("error_code")), "error_phase": code(failure.get("error_phase")),
+                    "pack_bytes": count(manifest.get("pack_bytes"))}
+    except FileNotFoundError:
+        return {"state": "NO_VERIFICADO", "reason": "SHADOW_COLD_QUEUE_NOT_PUBLISHED"}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"state": "NO_VERIFICADO", "reason": code(str(exc)) or "SHADOW_FIRST_FAILURE_UNAVAILABLE"}
+
+
+def history_read_metadata(database):
+    """Use the prior persisted EOD and cursor with a bounded read-only SQLite query."""
+    from scripts.porota_rootless_host import no_alias
+
+    try:
+        path = no_alias(database.parent.parent / "market_history.db")
+        gaps = {}
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.15)) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            deadline = monotonic() + 0.25
+            connection.set_progress_handler(lambda: int(monotonic() > deadline), 250)
+            daily = read_rows(connection, gaps, "local_eod", """SELECT session, known_at,
+                    CASE WHEN length(CAST(body_json AS BLOB)) <= 65536 THEN body_json END
+                FROM history_local_daily_v1 ORDER BY session DESC, known_at DESC LIMIT 5""")
+            cursor = read_rows(connection, gaps, "local_eod_cursor",
+                               "SELECT state,as_of FROM local_eod_cursor_v1 LIMIT 2")
+        return {"state": "OBSERVED" if daily else "NO_VERIFICADO",
+                "rows": [{"session": session if isinstance(session, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", session) else None,
+                          "known_at": clock(known_at), "quality": code(payload(body).get("quality"))}
+                         for session, known_at, body in daily],
+                "cursor": [{"state": code(state), "as_of": clock(as_of)} for state, as_of in cursor],
+                "gaps": gaps}
+    except (OSError, ValueError, sqlite3.Error):
+        return {"state": "NO_VERIFICADO", "reason": "HISTORICAL_DATABASE_READ_UNAVAILABLE"}
+
+
 def sample(product, tree, slot, wheel=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
@@ -390,6 +461,9 @@ def sample(product, tree, slot, wheel=False):
         before = database_snapshot(database)
         require(before == current["database"], "DATABASE_IDENTITY_MISMATCH")
         metrics = database_metrics(database, at, installed, wheel=wheel)
+        if metrics["scalping"].get("priority_reason") == "COMMITTED_GENERATION_REJECTED":
+            metrics["shadow_first_failure"] = shadow_failure_metadata(database)
+        metrics["local_history"] = history_read_metadata(database)
         preopen, error = _show_unit(PREOPEN)
         t10 = _scheduled_t10(identity, current, {"service": _service(preopen, "PREOPEN") if not error else {}}, at)
         containers = {}
