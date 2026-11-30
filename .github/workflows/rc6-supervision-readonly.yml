@@ -3,7 +3,7 @@ name: RC6 live engine and Gateway trace READ_ONLY
 on:
   push:
     branches: [diagnostic/rc6-engines-readonly-20261130]
-    paths: ['ops/supervision/requests/2026-11-30T16-08.json']
+    paths: ['ops/supervision/requests/*.json']
 
 permissions:
   contents: read

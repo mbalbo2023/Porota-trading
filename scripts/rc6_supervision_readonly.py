@@ -27,6 +27,7 @@ REQUEST_PATH = re.compile(r"ops/supervision/requests/(\d{4}-\d{2}-\d{2}T\d{2}-\d
 CODE = re.compile(r"[A-Z0-9_]{1,96}")
 TAIL = 256
 WHEEL_DETAIL = "WHEEL_INTROSPECTION"
+SESSION_DETAIL = "CLOSED_SESSION_20261130"
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -670,7 +671,143 @@ def audit_engines(database, at):
             "session_events": {event: n for event, n in events if code(event)}, "gaps": gaps}
 
 
-def sample(product, tree, slot, wheel=False):
+def replay_temporal_input(raw, variant, stamp, why):
+    """Replay event selection on the original exact PIT vector, without an order."""
+    from rc6_signal_contracts import spaced_event_indices
+
+    if why not in {"SIGNAL_EVENT_SPAN_INSUFFICIENT", "SIGNAL_EVENT_INTERVAL_TOO_SHORT"}:
+        return None
+    try:
+        inputs = json.loads(raw or "{}")
+        contract = inputs["temporal_contract"]
+        samples = inputs["price_samples"]
+        if (not variant or inputs["price_sample_status"] != "NATIVE_EXACT_VECTOR"
+                or contract["reason_code"] != why or len(samples) != inputs["samples"]
+                or not 3 <= len(samples) <= 256):
+            return "SIGNAL_VECTOR_NOT_ATTESTED"
+        clocks = []
+        for row in samples:
+            if tuple(row[k] for k in ("symbol", "asset_class", "market", "currency", "settlement")) != variant:
+                return "SIGNAL_VECTOR_IDENTITY_MISMATCH"
+            source, received, known = (instant(row[k]) for k in ("source_at", "received_at", "known_at"))
+            if not source or not received or not known or not source <= received <= known <= stamp:
+                return "SIGNAL_VECTOR_PIT_INVALID"
+            clocks.append(source)
+        floor = contract["safety_floor_seconds_per_interval"]
+        maximum = contract["maximum_gap_seconds"]
+        required = max(contract["minimum_samples"], contract["scored_event_count"])
+        if (type(floor) is not int or floor != 60 or not isinstance(maximum, (int, float))
+                or type(required) is not int or not 3 <= required <= 256
+                or any(a >= b for a, b in zip(clocks, clocks[1:]))):
+            return "SIGNAL_TEMPORAL_CONTRACT_INVALID"
+        if (stamp - clocks[-1]).total_seconds() > maximum:
+            return "SIGNAL_SOURCE_STALE"
+        found = spaced_event_indices(clocks, required, minimum_gap_seconds=floor,
+                                     maximum_gap_seconds=maximum)
+        return "SPACED_VECTOR_ADVANCES_TO_SIGNAL" if found else "SPACED_VECTOR_STILL_HOLD"
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return "SIGNAL_VECTOR_NOT_PERSISTED"
+
+
+def closed_session_audit(database, at, installed):
+    """Reconcile the ART business date across release boundaries using a single snapshot."""
+    since = datetime(2026, 11, 30, tzinfo=ART)
+    through = min(at, since + timedelta(days=1))
+    require(through > since, "SESSION_AUDIT_WINDOW_INVALID")
+    bounds = (since.isoformat(), through.isoformat())
+    last_observed_226 = datetime.fromisoformat("2026-11-30T19:35:42.411781+00:00")
+    gaps, ledger, trace = {}, {}, []
+    cap, page = 4608, 192
+    replay, clocks, by_reason = Counter(), Counter(), Counter()
+    query = """SELECT d.id,d.decision_key,d.decided_at,d.action,SUBSTR(d.reason,1,144),
+             CASE WHEN length(d.features_json)<=65536 AND json_valid(d.features_json)
+                   THEN json_extract(d.features_json,'$.reason_code') END,
+             CASE WHEN length(d.features_json)<=65536 AND json_valid(d.features_json)
+                   THEN json_extract(d.features_json,'$.pre_signal_rejection') END,
+             g.final_result,e.payload_sha256 IS NOT NULL,g.technical_gate,g.ai_gate,g.patrimonial_gate,
+             CASE WHEN length(d.features_json)<=65536 AND json_valid(d.features_json)
+                   THEN json_extract(d.features_json,'$.entry_signal_inputs') END,
+             SUBSTR(g.reason,1,144)
+        FROM paper_decisions d LEFT JOIN trade_gate_evaluations g USING(decision_key)
+        LEFT JOIN decision_evidence_snapshots e USING(decision_key)
+        WHERE d.id>? AND d.source='PRODUCTION_PAPER'
+          AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<julianday(?)
+        ORDER BY d.id LIMIT ?"""
+    ledgers = {
+        "spot_fills": ("paper_fills f LEFT JOIN paper_positions p USING(paper_id)", "f.filled_at",
+                       "COALESCE(p.asset_class,'ORPHANED'),f.side,f.source"),
+        "spot_entries": ("paper_positions", "opened_at", "asset_class,status,source"),
+        "spot_exits": ("paper_positions", "closed_at", "asset_class,status,source"),
+        "futures_open": ("paper_future_positions", "opened_at", "status,'FUTUROS','NATIVE'"),
+        "futures_close": ("paper_future_positions", "closed_at", "status,'FUTUROS','NATIVE'"),
+        "cauciones_place": ("paper_cauciones", "opened_at", "status,'CAUCIONES',source"),
+        "cauciones_settle": ("paper_cauciones", "settled_at", "status,'CAUCIONES',source"),
+        "family_events": ("paper_family_lifecycle_events", "occurred_at", "family,to_state,'NATIVE'"),
+        "execution_events": ("paper_events", "event_at", "event_type,'EVENT',source"),
+        "standalone_gates": ("trade_gate_evaluations", "evaluated_at", "final_result,technical_gate,patrimonial_gate"),
+        "pit_snapshots": ("decision_evidence_snapshots", "captured_at", "'CAPTURED','PIT','NATIVE'"),
+    }
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        require(db.execute("PRAGMA query_only").fetchone() == (1,), "SESSION_QUERY_ONLY_REQUIRED")
+        deadline = monotonic() + 4
+        db.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
+        last_id = 0
+        while len(trace) <= cap:
+            rows = read_rows(db, gaps, "decision_pages", query, (last_id, *bounds, page))
+            if not rows:
+                break
+            for pid, key, raw_at, action, reason, reason_code, pre_signal, final, evidence, technical, ai, risk, inputs, gate_reason in rows:
+                stamp, variant = instant(raw_at), decision_identity(key)
+                if stamp is None:
+                    clocks["INVALID_DECISION_CLOCK"] += 1
+                    continue
+                segment = "227" if stamp >= installed else "226" if stamp <= last_observed_226 else "BETWEEN_CUTS"
+                strategy = "SCALPING" if key.startswith("SCALPING:") else "NATIVE"
+                stage = "GATE" if final else "PRE_SIGNAL" if pre_signal == 1 else "DECISION"
+                tags = motor_codes(gate_reason if final else code(reason_code) or reason)
+                why = tags[-1] if tags else "REASON_CODE_NOT_PUBLISHED"
+                outcome = replay_temporal_input(inputs, variant, stamp, why)
+                if outcome:
+                    replay[outcome] += 1
+                by_reason[(segment, variant[1] if variant else "UNCLASSIFIED", why)] += 1
+                trace.append((pid, stamp.isoformat(), segment, variant, strategy, stage, code(action),
+                              code(final), why, bool(evidence), code(technical), code(ai), code(risk), outcome))
+            last_id = rows[-1][0]
+            if len(rows) < page:
+                break
+        for name, (table, field, projection) in ledgers.items():
+            deadline = monotonic() + 0.65
+            # Bound each table separately so a SQL error or a long scan does not hide the remaining ledgers.
+            rows = read_rows(db, gaps, name, f"""SELECT
+                CASE WHEN julianday({field})>=julianday(?) THEN '227'
+                     WHEN julianday({field})<=julianday(?) THEN '226' ELSE 'BETWEEN_CUTS' END,
+                {projection},COUNT(*) FROM {table}
+                WHERE julianday({field})>=julianday(?) AND julianday({field})<julianday(?)
+                GROUP BY 1,2,3,4 LIMIT 512""",
+                (installed.isoformat(), last_observed_226.isoformat(), *bounds))
+            if len(rows) == 512:
+                gaps[name] = "LEDGER_GROUP_LIMIT"
+            ledger[name] = [[segment, code(kind), code(state), code(source), total]
+                            for segment, kind, state, source, total in rows] if name not in gaps else None
+    if len(trace) > cap:
+        gaps["decision_pages"] = "DECISION_ROW_LIMIT"
+    trace = trace[:cap]
+    columns = ("id", "at", "segment", "identity", "strategy", "stage", "action",
+               "gate_result", "reason", "pit_snapshot", "technical", "ai", "risk", "spacing_replay")
+    packed = packed_trace(columns, trace)
+    if len(packed["data"]) > 87000:
+        gaps["decision_export"] = "HOST_RECEIPT_BYTE_LIMIT"
+        packed = {**packed_trace(columns, []), "projected_rows": len(trace)}
+    return {"from": bounds[0], "through_exclusive": bounds[1],
+            "last_observed_226": last_observed_226.isoformat(), "installed_227": installed.isoformat(),
+            "decision_trace": packed, "missing_clock": dict(clocks),
+            "decision_counts": [[*key, total] for key, total in sorted(by_reason.items())],
+            "session_ledgers": ledger, "retained_spacing_replay": dict(replay), "gaps": gaps}
+
+
+def sample(product, tree, slot, wheel=False, closed_session=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -710,7 +847,10 @@ def sample(product, tree, slot, wheel=False):
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 metrics["shadow_archive_preflight"] = {"reason": code(str(exc)) or type(exc).__name__.upper()}
         metrics["local_history"] = history_read_metadata(database)
-        metrics["engine_audit"] = audit_engines(database, at)
+        if closed_session:
+            metrics["closed_session_audit"] = closed_session_audit(database, at, installed)
+        else:
+            metrics["engine_audit"] = audit_engines(database, at)
         preopen, error = _show_unit(PREOPEN)
         t10 = _scheduled_t10(identity, current, {"service": _service(preopen, "PREOPEN") if not error else {}}, at)
         containers = {}
@@ -756,10 +896,11 @@ def request_slot(now):
     require(len(raw) < 512, "SUPERVISION_REQUEST_INVALID")
     request = json.loads(raw)
     standard = {"schema": REQUEST, "slot": slot}
-    require(request in (standard, {**standard, "detail": WHEEL_DETAIL}), "SUPERVISION_REQUEST_INVALID")
+    require(request in (standard, {**standard, "detail": WHEEL_DETAIL},
+                        {**standard, "detail": SESSION_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
-    return slot, request.get("detail") == WHEEL_DETAIL
+    return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2"}[request.get("detail")]
 
 
 def main():
@@ -769,9 +910,9 @@ def main():
     slot = None
     try:
         require(REVISION.fullmatch(product) and REVISION.fullmatch(tree), "SUPERVISION_PRODUCT_IDENTITY_INVALID")
-        slot, wheel = request_slot(datetime.now(ART))
+        slot, profile = request_slot(datetime.now(ART))
         with connection(os.environ) as (ssh, _scp, _target):
-            proc = ssh_run(ssh, ("/usr/bin/python3", "-I", "-B", "-", "--remote", product, tree, slot, "1" if wheel else "0"),
+            proc = ssh_run(ssh, ("/usr/bin/python3", "-I", "-B", "-", "--remote", product, tree, slot, profile),
                            data=Path(__file__).read_bytes(), timeout=60)
         require(proc.returncode == 0, "SUPERVISION_HOST_READ_FAILED")
         receipt = decode_receipt(proc.stdout)
@@ -796,8 +937,8 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1"}, "SUPERVISION_PROFILE_INVALID")
-            receipt = sample(product, tree, slot, wheel=profile == "1")
+            require(profile in {"0", "1", "2"}, "SUPERVISION_PROFILE_INVALID")
+            receipt = sample(product, tree, slot, wheel=profile == "1", closed_session=profile == "2")
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
