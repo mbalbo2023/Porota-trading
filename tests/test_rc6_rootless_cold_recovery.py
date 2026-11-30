@@ -759,6 +759,25 @@ class RootlessAdmissionTests(unittest.TestCase):
             with self.assertRaises(cold.ColdHold):
                 cold.stopped_admission(source,host,{'roles':cid},True)
 
+    def test_poststop_oom_preserves_role_categories_and_still_refuses_archive(self):
+        roles = {'observer': 'a' * 64, 'dashboard': 'b' * 64}
+        host = Mock()
+        source = Mock(Hold=ValueError)
+        host.check_inventory.side_effect = ValueError('RUNTIME_OOM')
+        host.inspect.side_effect = [
+            {'State': {'Running': False, 'Status': 'exited', 'Pid': 0,
+                       'OOMKilled': True, 'ExitCode': 0, 'Error': 'private'}},
+            {'State': {'Running': False, 'Status': 'exited', 'Pid': 0,
+                       'OOMKilled': False, 'ExitCode': 143}},
+        ]
+        with patch.object(cold, 'flat_book') as book:
+            with self.assertRaisesRegex(cold.StopProofHold, 'RUNTIME_OOM') as hold:
+                cold.stopped_admission(source, host, {'roles': roles}, True)
+            book.assert_not_called()
+        self.assertFalse(hold.exception.evidence['observer']['oom_false'])
+        self.assertTrue(hold.exception.evidence['dashboard']['oom_false'])
+        self.assertNotIn('private', str(hold.exception.evidence))
+
     def test_operator_pause_config_fingerprint_detects_drift_without_reading_secret(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder=Path(temporary)

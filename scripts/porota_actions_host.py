@@ -84,8 +84,8 @@ def validate_runtime_receipt(receipt, release, returncode):
     require(receipt.get('cleanup', {}).get('state') == 'COMPLETE', 'RUNTIME_CLEANUP_INCOMPLETE')
 
 
-FROZEN_COLD_SHA = '074416c24536c412b5b5bdfd1562bae202ff8992'
-FROZEN_COLD_TREE = 'bcb02728d30bf4b2aa9a388b18aa1466ef456418'
+FROZEN_COLD_SHA = 'a093b5e758fd8f07bee342670367d5d8ae040703'
+FROZEN_COLD_TREE = '6a1ebd7670ac73828635f0e26c1e8dd4b2f8c3bc'
 FROZEN_COLD_FILES = ('porota_rootless_host.py', 'rc6_cold2_successor.py',
                      'rc6_cold2_quarantine.py')
 
