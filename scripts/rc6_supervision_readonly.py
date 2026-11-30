@@ -685,12 +685,15 @@ def replay_temporal_input(raw, variant, stamp, why):
                 or contract["reason_code"] != why or len(samples) != inputs["samples"]
                 or not 3 <= len(samples) <= 256):
             return "SIGNAL_VECTOR_NOT_ATTESTED"
+        as_of = instant(inputs["available_at"])
+        if not as_of or as_of > stamp:
+            return "SIGNAL_VECTOR_PIT_INVALID"
         clocks = []
         for row in samples:
             if tuple(row[k] for k in ("symbol", "asset_class", "market", "currency", "settlement")) != variant:
                 return "SIGNAL_VECTOR_IDENTITY_MISMATCH"
             source, received, known = (instant(row[k]) for k in ("source_at", "received_at", "known_at"))
-            if not source or not received or not known or not source <= received <= known <= stamp:
+            if not source or not received or not known or not source <= received <= known <= as_of:
                 return "SIGNAL_VECTOR_PIT_INVALID"
             clocks.append(source)
         floor = contract["safety_floor_seconds_per_interval"]
@@ -700,7 +703,7 @@ def replay_temporal_input(raw, variant, stamp, why):
                 or type(required) is not int or not 3 <= required <= 256
                 or any(a >= b for a, b in zip(clocks, clocks[1:]))):
             return "SIGNAL_TEMPORAL_CONTRACT_INVALID"
-        if (stamp - clocks[-1]).total_seconds() > maximum:
+        if (as_of - clocks[-1]).total_seconds() > maximum:
             return "SIGNAL_SOURCE_STALE"
         found = spaced_event_indices(clocks, required, minimum_gap_seconds=floor,
                                      maximum_gap_seconds=maximum)
@@ -743,7 +746,7 @@ def closed_session_audit(database, at, installed):
         "cauciones_place": ("paper_cauciones", "opened_at", "status,'CAUCIONES',source"),
         "cauciones_settle": ("paper_cauciones", "settled_at", "status,'CAUCIONES',source"),
         "family_events": ("paper_family_lifecycle_events", "occurred_at", "family,to_state,'NATIVE'"),
-        "execution_events": ("paper_events", "event_at", "event_type,'EVENT',source"),
+        "execution_events": ("""paper_events INDEXED BY idx_shadow_event_type_at_jd""", "event_at", "event_type,'EVENT',source"),
         "standalone_gates": ("trade_gate_evaluations", "evaluated_at", "final_result,technical_gate,patrimonial_gate"),
         "pit_snapshots": ("decision_evidence_snapshots", "captured_at", "'CAPTURED','PIT','NATIVE'"),
     }
@@ -751,10 +754,12 @@ def closed_session_audit(database, at, installed):
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         require(db.execute("PRAGMA query_only").fetchone() == (1,), "SESSION_QUERY_ONLY_REQUIRED")
-        deadline = monotonic() + 4
+        overall_deadline = monotonic() + 18
+        deadline = overall_deadline
         db.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
         last_id = 0
         while len(trace) <= cap:
+            deadline = min(overall_deadline, monotonic() + 0.8)
             rows = read_rows(db, gaps, "decision_pages", query, (last_id, *bounds, page))
             if not rows:
                 break
@@ -778,15 +783,26 @@ def closed_session_audit(database, at, installed):
             if len(rows) < page:
                 break
         for name, (table, field, projection) in ledgers.items():
-            deadline = monotonic() + 0.65
+            deadline = monotonic() + 0.8
+            filters, extra = "", ()
+            if name == "execution_events":
+                filters = """AND event_type IN ('PAPER_FILLED_BUY','PAPER_FILLED_SELL',
+                    'SCALPING_PAPER_FILLED_BUY','PAPER_CAUCION_PLACED','PAPER_CAUCION_MATURED',
+                    'PAPER_FUTURE_OPEN','PAPER_FUTURE_CLOSE','FCI_PAPER_OPEN','FCI_PAPER_REDEEM',
+                    'DATA_ERROR','DATA_REJECTED','IOL_CANDLE_TRADE_SAMPLE_HOLD','PAPER_ADMISSION_HOLD',
+                    'ECONOMIC_GATE_UNSUPPORTED','ECONOMIC_GATE_BINDING')"""
+            if name == "pit_snapshots":
+                filters = "AND captured_at>=? AND captured_at<?"
+                extra = ((since - timedelta(days=1)).date().isoformat(),
+                         (through + timedelta(days=2)).date().isoformat())
             # Bound each table separately so a SQL error or a long scan does not hide the remaining ledgers.
             rows = read_rows(db, gaps, name, f"""SELECT
                 CASE WHEN julianday({field})>=julianday(?) THEN '227'
                      WHEN julianday({field})<=julianday(?) THEN '226' ELSE 'BETWEEN_CUTS' END,
                 {projection},COUNT(*) FROM {table}
-                WHERE julianday({field})>=julianday(?) AND julianday({field})<julianday(?)
+                WHERE julianday({field})>=julianday(?) AND julianday({field})<julianday(?) {filters}
                 GROUP BY 1,2,3,4 LIMIT 512""",
-                (installed.isoformat(), last_observed_226.isoformat(), *bounds))
+                (installed.isoformat(), last_observed_226.isoformat(), *bounds, *extra))
             if len(rows) == 512:
                 gaps[name] = "LEDGER_GROUP_LIMIT"
             ledger[name] = [[segment, code(kind), code(state), code(source), total]
