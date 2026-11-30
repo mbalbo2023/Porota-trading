@@ -92,3 +92,24 @@ def test_compact_does_not_promote_bad_hash_or_future_publication(tmp_path, monke
     view = read_bounded(tmp_path, as_of=datetime(2026, 9, 20, tzinfo=timezone.utc))
     assert view["state"] == "NO_VERIFICADO"
     assert view["total"] is None
+
+
+def test_default_compact_publication_reaches_both_dashboard_readers(tmp_path, monkeypatch):
+    from cg_paper_workspace import artifact_root
+    from rc6_trader_dashboard.counterfactuals import profile_decisions
+    from rc6_trader_dashboard.projection import Projection, Store
+
+    payload = _payload()
+    database = tmp_path / "paper.db"
+    _db(database, payload, report._canonical_hash(payload), monkeypatch)
+    result = report.build(db_path=database)
+    result["generated_at"] = "2026-09-19T20:00:00+00:00"
+    compact = report.write_counterfactual(result)
+    assert compact == artifact_root(database) / "reports" / report.COUNTERFACTUAL_NAME
+    now = datetime(2026, 9, 20, tzinfo=timezone.utc)
+    with Store(database, now=now) as store:
+        page = profile_decisions(Projection(store))
+    assert page.total == 1
+    view = read_bounded(as_of=now)
+    assert view["state"] == "HISTORICAL_OBSERVABLE"
+    assert view["counts"]["WOULD_CONFIRM"] > 0

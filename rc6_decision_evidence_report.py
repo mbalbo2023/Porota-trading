@@ -176,7 +176,8 @@ def write_counterfactual(payload: dict[str, Any], *, root: Path | str | None = N
         raw = json.dumps(compact, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
     if len(raw) > COUNTERFACTUAL_MAX_BYTES:
         raise ValueError("COUNTERFACTUAL_PUBLICATION_BYTE_BUDGET")
-    target = output_path(root).with_name(COUNTERFACTUAL_NAME)
+    reports = Path(root) if root is not None else artifact_root(database_path()) / "reports"
+    target = reports / COUNTERFACTUAL_NAME
     target.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile("wb", dir=target.parent, prefix=".decision-counterfactual-", suffix=".tmp", delete=False) as handle:
         handle.write(raw); handle.flush(); os.fsync(handle.fileno())
