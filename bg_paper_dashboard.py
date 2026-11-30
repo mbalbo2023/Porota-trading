@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import gzip
 import math
 from collections import Counter
 import json
@@ -14,11 +15,11 @@ from contextlib import closing
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
 from zoneinfo import ZoneInfo
 
 from fastapi import Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from bl_candle_engine import fingerprint
 from cb_caucion_audit import allocation_history
@@ -27,6 +28,7 @@ from ci_operational_context import breadth_observation, sector_observation
 import rc6_counterfactual_learning as counterfactual_learning
 from rc6_action4_audit import published_audit_is_safe, validate_weekly_payload
 import rc6_decision_evidence_view as decision_evidence_view
+from rc6_report_retention import report_json_path
 import cd_spot_ledger as spot_ledger
 from bs_instrument_contracts import aware_datetime
 from ak_byma_calendar import es_dia_habil_operativo
@@ -3569,7 +3571,19 @@ def install(app,check_auth):
             raise HTTPException(409,LEGACY_REPORT_PROVENANCE_MISSING)
         path=Path(rows[0]["pdf_path" if kind=="pdf" else "ai_path"]) if rows and rows[0].get("pdf_path" if kind=="pdf" else "ai_path") else None
         root=(artifact_root(DB_PATH) / 'reports').resolve()
-        if not path or not path.resolve().is_relative_to(root) or not path.exists(): raise HTTPException(404,"Informe no disponible")
+        if path and kind == "ai":
+            path = report_json_path(path)
+        if not path or not path.resolve().is_relative_to(root) or not path.is_file():
+            raise HTTPException(404,"Informe no disponible")
+        if kind == "ai" and path.name.endswith(".json.gz"):
+            def json_chunks():
+                with gzip.open(path, "rb") as archived:
+                    while chunk := archived.read(64 * 1024):
+                        yield chunk
+
+            filename = quote(path.name.removesuffix(".gz"), safe="")
+            return StreamingResponse(json_chunks(), media_type="application/json",
+                                     headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"})
         return FileResponse(path,media_type="application/pdf" if kind=="pdf" else "application/json",filename=path.name)
     @app.get("/api/logs/current")
     def log_download(request:Request,source:str=Query(default="observer"),token:str=Query(default=""),authorization:str|None=Header(default=None)):
