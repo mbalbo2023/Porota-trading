@@ -153,11 +153,11 @@ TABLE_FIELDS = {
     "paper_supervisor_state": "id heartbeat_at state detail",
     "paper_exit_reader_state": "id heartbeat_at state detail",
     "paper_runtime_state": "id heartbeat_at state detail",
-    "intraday_scalping_worker_state": "id heartbeat_at state selected successful failed candidates real_orders_sent detail",
+    "intraday_scalping_worker_state": "id heartbeat_at state selected successful failed confirmed_identities candidates real_orders_sent detail",
     "paper_caucion_cash_sweep_state": "id heartbeat_at state last_attempt_at code paper_id real_orders_sent detail",
     "api_health": "component state detail checked_at last_success_at source",
     "source_sync": "source status last_attempt_at last_success_at items detail",
-    "financial_instrument_catalog": "ticker instrument_type market currency settlement description last_seen_at status capability metadata_json",
+    "financial_instrument_catalog": "ticker instrument_type market currency settlement settlement_source description last_seen_at status capability metadata_json",
     "candidate_identity_v2": "ticker instrument_type market currency settlement can_simulate status detail checked_at",
     "contract_evidence_v2_current": "family ticker market currency settlement source_class snapshot_id evidence_hash observed_at",
     "contract_evidence_v2_snapshots": "snapshot_id family ticker market currency settlement source_class observed_at evidence_hash evidence_json",
@@ -171,7 +171,7 @@ TABLE_FIELDS = {
     "production_history": "symbol instrument_type settlement date_from date_to downloaded_at row_count",
     "history_canonical_v2": "ticker symbol family instrument_type market currency settlement date price_basis adjustment_basis trading_date quality_state source_class source_ref source status row_count rows first_at last_at downloaded_at observed_at known_at",
     "paper_learning_samples": "paper_id source strategy_version feature_timestamp label_timestamp net_return_pct outcome duration_minutes features_json",
-    "report_registry": "id created_at generated_at report_type period_type period_key period_start period_end state pdf_path ai_path",
+    "report_registry": "id created_at generated_at report_type period_type period_key period_start period_end state pdf_path ai_path detail",
     "operational_jobs": "job_key job_name state started_at finished_at last_run_at next_run_at last_success_at detail",
     "paper_notification_worker": "id heartbeat_at state detail last_success_at last_error",
     "history_local_daily_v1": "series_id session known_at identity_json body_json body_hash",
@@ -475,15 +475,15 @@ class Projection:
         for row in rows:
             identity = tuple(row[c] for c in ("ticker", "instrument_type", "market", "currency", "settlement"))
             candidate = mapping.get(identity, {})
+            metadata = contract_labels(validated_metrics(json_object(row.pop("metadata_json", None)), self.now))
             row.update(family=row["instrument_type"], symbol=row["ticker"],
                        identity=json.dumps(identity, separators=(",", ":")),
                        readiness="RUNTIME_READY" if candidate.get("can_simulate") == 1 and candidate.get("status", "").upper() == "AVAILABLE" else "NO_READY" if candidate else UNKNOWN,
                        readiness_as_of=candidate.get("checked_at"), reason=candidate.get("detail"),
-                       source="financial_instrument_catalog · PPI identity; candidate_identity_v2 readiness",
+                       source="financial_instrument_catalog · candidate_identity_v2",
+                       identity_source=metadata.get("_discovery_source") or metadata.get("source"),
                        freshness=freshness(row.get("last_seen_at"), self.now, 14 * 86400),
-                       entry_authority=UNKNOWN)
-            row["metadata"] = contract_labels(validated_metrics(json_object(row.pop("metadata_json", None)), self.now))
-            row["strategy_route"] = row["metadata"].get("strategy_route")
+                       entry_authority=UNKNOWN, metadata=metadata, strategy_route=metadata.get("strategy_route"))
         if len(s.errors) != errors:
             return Page("financial_instrument_catalog + candidate_identity_v2", reason="CATALOG_READ_ERROR")
         return Page("financial_instrument_catalog + candidate_identity_v2", rows,
@@ -733,6 +733,21 @@ class Projection:
                        source="DailyRisk · paper_daily_risk")
         return page
 
+    def worker_status(self, table, label, budget=30):
+        row = self.store.one(table)
+        stamp = row.get("heartbeat_at")
+        grade = freshness(stamp, self.now, budget)
+        return {**row, "worker": label, "source": table, "as_of": stamp,
+                "age_seconds": age(stamp, self.now), "heartbeat_budget_seconds": budget,
+                "observed_state": row.get("state", UNKNOWN), "freshness": grade,
+                "state": row.get("state", UNKNOWN) if grade == "FRESH" else grade}
+
+    @cached_property
+    def scalping_worker(self):
+        # A heartbeat follows each bounded batch, including its evaluation time.
+        interval = max(60, min(3600, self.integer(os.getenv("PAPER_INTRADAY_SCAN_SECONDS"), 180)))
+        return self.worker_status("intraday_scalping_worker_state", "Scalping", interval + 120)
+
     def workers(self, critical=True):
         s = self.store
         rows = []
@@ -740,17 +755,8 @@ class Projection:
                     ("intraday_scalping_worker_state", "Scalping"),
                     ("paper_caucion_cash_sweep_state", "Cauciones · cash sweep"))
         for table, label in datasets:
-            row = s.one(table)
-            stamp = row.get("heartbeat_at")
-            # Scalping publishes once per bounded batch, then waits at least
-            # 180s by default. A 30s heartbeat TTL made a healthy batch stale.
-            budget = (max(60, min(3600, self.integer(os.getenv("PAPER_INTRADAY_SCAN_SECONDS"), 180))) + 120
-                      if table == "intraday_scalping_worker_state" else 30)
-            rows.append({**row, "worker": label, "source": table, "as_of": stamp,
-                         "age_seconds": age(stamp, self.now), "heartbeat_budget_seconds": budget,
-                         "observed_state": row.get("state", UNKNOWN),
-                         "freshness": freshness(stamp, self.now, budget),
-                         "state": row.get("state", UNKNOWN) if freshness(stamp, self.now, budget) == "FRESH" else freshness(stamp, self.now, budget)})
+            rows.append(self.scalping_worker if table == "intraday_scalping_worker_state"
+                        else self.worker_status(table, label))
         runtime = self.runtime
         rows.append({"worker": "Runtime PAPER factual", "source": "observer_state", "as_of": runtime.get("heartbeat_at"),
                      "age_seconds": runtime.get("heartbeat_age"), "freshness": runtime["heartbeat_freshness"],
@@ -789,188 +795,7 @@ class Projection:
         try:
             if s.connection is not None:
                 s.connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 200)
-            samples = s.query('SELECT '+s.select('market_snapshots')+''' FROM market_snapshots
-                WHERE id>COALESCE((SELECT MAX(id) FROM market_snapshots),0)-500
-                ORDER BY id DESC LIMIT 500''')
-            positions = (s.query('SELECT '+s.select('paper_positions')+
-                         " FROM paper_positions WHERE status='OPEN' ORDER BY opened_at DESC LIMIT 10")
-                         if set(identity) | {'status','opened_at'} <= s.columns('paper_positions') else [])
-        finally:
-            if s.connection is not None:
-                s.connection.set_progress_handler(None, 0)
-        if len(s.errors) != errors or time.monotonic() > deadline:
-            return Page('market_snapshots', reason='COHORT_READ_BUDGET_OR_SCHEMA')
-        latest = {}
-        for row in samples:
-            latest.setdefault(tuple(row.get(k) for k in identity), row)
-        keys = list(dict.fromkeys(tuple(row.get(k) for k in identity) for row in positions))
-        focus = self.filters.get('q')
-        if focus:
-            keys += [key for key in latest if key[0] == focus and key not in keys]
-        keys += [key for key in latest if key not in keys]
-        rows = []
-        for key in keys[:10]:
-            quote = latest.get(key, {})
-            received_at = quote.get('received_at') or quote.get('observed_at')
-            row = dict(zip(identity, key))
-            row.update(family=row.pop('asset_class'), source=quote.get('source'),
-                       as_of=quote.get('observed_at'),
-                       book_at=quote.get('book_at'), trade_at=quote.get('trade_at'),
-                       received_at=received_at,
-                       book_freshness=freshness(quote.get('book_at'), self.now, 120),
-                       trade_freshness=freshness(quote.get('trade_at'), self.now, 120),
-                       receipt_freshness=freshness(received_at, self.now, 120),
-                       entry_authority='NONE · diagnostics only')
-            rows.append(row)
-        return Page('Latest500 local records /10 identities; OPEN priority', rows,
-                    len(rows) if rows else None, 'OBSERVED_SAMPLE' if rows else UNKNOWN,
-                    reason='BOUNDED_COHORT_NOT_GLOBAL_COVERAGE;120s diagnostic clocks')
-
-    def sources(self):
-        # api_health is an observed record, not a live ping on every render.
-        # Match freshness to the writer's cadence; never re-label an old
-        # successful check as a currently healthy connection.
-        public_seconds = max(900, min(86400, self.integer(os.getenv("PUBLIC_SOURCE_CHECK_SECONDS"), 21600)))
-        structured_seconds = max(900, min(86400, self.integer(os.getenv("PUBLIC_STRUCTURED_CAPTURE_SECONDS"), 900)))
-        budgets = {
-            "BYMA_OPEN_DATA": public_seconds + 3600,
-            "BYMA_WEB": public_seconds + 3600,
-            "BYMA_CALENDAR": public_seconds + 3600,
-            "BYMA_INSTRUMENTS_API": public_seconds + 3600,
-            "BYMA_STRUCTURED_CAPTURE": structured_seconds + 600,
-            "PPI_PRODUCTION_CATALOG": 36 * 3600,
-            "ROFEX_MARKETDATA": 36 * 3600,
-            "PPI_PRODUCTION_HISTORY": 48 * 3600,
-            "PPI_BACKGROUND_INGEST": 48 * 3600,
-        }
-        # These four service checks are written together by _runtime_readiness
-        # every PAPER_READINESS_CHECK_SECONDS while MARKET_CLOSED. Keep this
-        # bounded service-check clock distinct from quote/provider freshness.
-        readiness_interval = self.integer(os.getenv("PAPER_READINESS_CHECK_SECONDS", "300"), 0)
-        readiness_budget = readiness_interval + 15 if 60 <= readiness_interval <= 600 else 180
-        paper_readiness_components = ("PAPER_ECONOMIC_GATE_SHADOW", "PAPER_FOCUS_COVERAGE",
-                                      "PAPER_SIGNAL_ROTATION", "PAPER_SIGNAL_SAMPLING")
-        for component in paper_readiness_components:
-            budgets[component] = readiness_budget
-        cols = self.store.columns("api_health")
-        iol_profile = self.market_provider == "IOL_REST"
-        components = ("IOL_REST_MARKETDATA", "IOL_REST_AUTH") if iol_profile else ("PPI_PRODUCTION_MARKETDATA", "PPI_PRODUCTION_AUTH")
-        order = (f"CASE component WHEN '{components[0]}' THEN 0 "
-                 f"WHEN '{components[1]}' THEN 1 ELSE 2 END,component") if "component" in cols else ""
-        # Reserve the first row for IOL. Its collector writes mounted JSON,
-        # not source_sync; read the same scoped projection as /api/dashboard/truth.
-        page = self.store.page("api_health", order=order, offset=max(0, self.offset - 1),
-                               limit=9 if self.offset == 0 else 10)
-        page.offset = self.offset
-        for row in page.rows:
-            component = str(row.get("component") or "")
-            observed = row.get("state") or UNKNOWN
-            ppi_attribution = any(str(row.get(key, "")).upper().startswith("PPI") for key in ("source", "component"))
-            primary = component in components if iol_profile else ppi_attribution and self.market_provider == "PPI"
-            checked = row.get("checked_at")
-            budget = budgets.get(component, 180)
-            state_age = age(checked, self.now)
-            row.update(role="PRIMARY" if primary else "COMPLEMENT / OBSERVE_ONLY",
-                       as_of=checked, provider_clock=None, receipt_clock=checked,
-                       scope=component, lkg=row.get("last_success_at"),
-                       observed_state=observed, checked_age_seconds=state_age)
-            if component in paper_readiness_components:
-                row["grain"] = "SERVICE_CHECK"
-            row.update(check_freshness=freshness(checked, self.now, budget),
-                       data_freshness=UNKNOWN, data_quality="NO_VERIFICADO",
-                       decision_effect="IDENTITY_OR_MARKET_INPUT" if primary else "OBSERVE_ONLY")
-            if iol_profile and ppi_attribution:
-                row.update(role="HISTORICAL_CONTEXT", state="OPERATIONAL_ACCESS_DISABLED",
-                           freshness=freshness(checked, self.now, budget), decision_effect="HISTORICAL_PROVENANCE",
-                           data_quality="HISTORICAL_CHECK_ONLY", cadence="NO_OPERATIONAL_ACCESS",
-                           reason="La huella de PPI se conserva con su procedencia histórica. El perfil RC6 usa IOL REST.")
-                continue
-            if component in {"PPI_PRODUCTION_MARKETDATA", "IOL_REST_MARKETDATA"} and (
-                    not iol_profile or observed == "VERDE" and freshness(checked, self.now, budget) == "FRESH"):
-                row.update(provider_clock=self.runtime.get("last_market_data_at"),
-                           data_freshness=self.runtime["market_freshness"],
-                           data_quality="CURRENT_SAMPLES_ONLY")
-            if component == "GEMINI_DECISION":
-                row.update(decision_effect="OBSERVE_ONLY_CONFIGURATION_UNVERIFIED",data_quality="HISTORICAL_CHECK_ONLY")
-            if component == "PPI_PRODUCTION_AUTH":
-                # A successful login is event-driven. The current observer
-                # heartbeat and session state, not an old login row, attest it.
-                runtime = self.runtime
-                current = runtime["heartbeat_freshness"] == "FRESH"
-                row.update(cadence="OBSERVER_SESSION", freshness=runtime["heartbeat_freshness"],
-                           state=("VERDE" if runtime.get("ppi_auth") == "OK" else
-                                  "ROJO" if runtime.get("ppi_auth") == "ERROR" else UNKNOWN) if current else UNKNOWN)
-            elif iol_profile and component == "IOL_REST_AUTH":
-                auth = self.iol_authentication
-                row.update(cadence="GATEWAY_SESSION_OBSERVATION", freshness=freshness(checked, self.now, budget),
-                           state=auth["state"], reason=auth["reason"])
-            elif component == "GEMINI_DECISION":
-                # The AI check is event-driven; an old GREEN is historical.
-                current = freshness(checked, self.now, 180) == "FRESH"
-                row.update(cadence="EVENT_DRIVEN", freshness="FRESH" if current else UNKNOWN,
-                           state=observed if current else UNKNOWN)
-            else:
-                quality = freshness(checked, self.now, budget)
-                row.update(cadence=("SUBSCRIPTION_REQUIRED" if component == "BYMA_INSTRUMENTS_API"
-                                    else f"CHECK_WITHIN_{budget}s"),
-                           freshness=quality,
-                           state=(observed if component == "BYMA_INSTRUMENTS_API" and observed == "GRIS"
-                                  else observed if quality == "FRESH" else UNKNOWN))
-        if self.offset == 0:
-            from er_dashboard_truth_projection_rc6 import iol_truth
-            iol = iol_truth()
-            quotes, families = iol["quotes"], iol["families"]
-            quote_states = quotes.get("states") or {}
-            sections = families.get("sections") or {}
-            quote_clock, family_clock = quotes.get("as_of"), families.get("as_of")
-            current = (freshness(quote_clock, self.now, 180) == "FRESH"
-                       and freshness(family_clock, self.now, 180) == "FRESH")
-            live = quote_states.get("LIVE", 0)
-            unavailable = sum(section.get("state") == "SOURCE_UNAVAILABLE"
-                              for section in sections.values())
-            state = ("SOURCE_UNAVAILABLE" if not quotes.get("total") and not sections else
-                     "STALE" if not current else
-                     "PARTIAL_LIVE" if (live < quotes.get("total", 0) or unavailable) else "LIVE")
-            sync = self.store.page("source_sync", where="source LIKE ?", params=("IOL%",),
-                                   order="last_attempt_at DESC", limit=1)
-            observed = sync.rows[0] if sync.rows else {}
-            breakdown = ", ".join(f"{key}={value}" for key, value in sorted(quote_states.items()))
-            page.rows.insert(0, {"component": "IOL · caché de referencia" if iol_profile else "IOL · caché complementario",
-                                 "role": "REFERENCE / OBSERVE_ONLY" if iol_profile else "COMPLEMENT / OBSERVE_ONLY",
-                                 "state": state, "observed_state": quotes.get("state") or UNKNOWN,
-                                 "freshness": "FRESH" if current else "STALE" if quote_clock or family_clock else UNKNOWN,
-                                 "data_freshness": freshness(quote_clock, self.now, 180),
-                                 "data_quality": f"{quotes.get('total', 0)} cotizaciones: {breakdown}; {unavailable}/{len(sections)} secciones no disponibles",
-                                 "as_of": quote_clock, "receipt_clock": quote_clock,
-                                 "checked_age_seconds": age(quote_clock, self.now),
-                                 "cadence": "MOUNTED_IOL_CACHE; max 180s; sin llamada al proveedor",
-                                 "lkg": families.get("last_known_good_at"), "scope": "IOL quotes + families (por sección)",
-                                 "source": iol["source"], "decision_effect": "OBSERVE_ONLY",
-                                 "reason": "El Gateway IOL acredita la fuente operativa por separado." if iol_profile else None,
-                                 "detail": f"Familias {families.get('state')}; reloj {family_clock}; secciones no disponibles: " +
-                                           (", ".join(k for k, v in sections.items() if v.get("state") == "SOURCE_UNAVAILABLE") or "ninguna") +
-                                           "; source_sync IOL: " + (observed.get("status") or "SIN_FILAS")})
-        if page.total == 0 or page.total is None:
-            if self.offset == 0:
-                page.rows += [{"component": label, "role": role, "state": UNKNOWN, "scope": label,
-                               "source": "api_health", "freshness": UNKNOWN} for label, role in (
-                    (("IOL REST" if iol_profile else "PPI"), "PRIMARY"), ("BYMA public", "OBSERVE_ONLY"), ("A3 / ROFEX", "OBSERVE_ONLY"))]
-            page.total = None
-            page.state = UNKNOWN
-        else:
-            page.total += 1
-            page.source += " + IOL cache (source_sync diagnostic only)"
-        return page
-
-    def history(self):
-        s = self.store
-        def canonical(history_store):
-            cols = history_store.columns("history_canonical_v2")
-            identity = ("symbol", "instrument_type", "market", "currency", "settlement", "price_basis", "adjustment_basis")
-            if not set(identity) | {"date", "observed_at", "source"} <= cols:
-                return None
-            grouped = ",".join(identity)
-            sources = "CASE WHEN COUNT(DISTINCT source)=1 THEN MIN(source) ELSE 'MULTIPLE_SOURCES' END"
+            s…3335 tokens truncated…UNT(DISTINCT source)=1 THEN MIN(source) ELSE 'MULTIPLE_SOURCES' END"
             quality = "SUM(CASE WHEN quality_state='FULL_OHLC' THEN 1 ELSE 0 END) full_ohlc," if "quality_state" in cols else ""
             errors = len(history_store.errors)
             deadline=time.monotonic()+.25

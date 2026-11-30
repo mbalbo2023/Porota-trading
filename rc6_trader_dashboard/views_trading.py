@@ -1,6 +1,6 @@
 """Family-specific fields never fall back to an equity signal."""
-from .components import fields, metric, notice
-from .projection import UNKNOWN, freshness
+from .components import PAGE_REASONS, Field, clock_text, e, fields, metric, notice, unverified
+from .projection import UNKNOWN, freshness, json_object
 from .datasets import shadow_rows, family_summary
 from .view_common import render_table, CATALOG, CATALOG_DETAIL, OPPORTUNITIES, OPPORTUNITY_DETAIL
 
@@ -20,8 +20,64 @@ FAMILY_DETAILS = {
     "cauciones": fields("metadata.settled_free_cash|Caja libre liquidada|money;metadata.rate|Tasa;metadata.tenor|Plazo;metadata.minimum|Mínimo verificado;metadata.step|Incremento verificado;metadata.costs|Costos|money;metadata.maturity|Vencimiento|time;metadata.opportunity_cost|Costo de oportunidad|money;metadata.sweep_state|Estado allocation/sweep|status;metadata.strategy_status|Estado de estrategia|status"),
     "tesoreria": fields("metadata.nav_clock|NAV clock|time;metadata.subscription_state|Suscripción|status;metadata.redemption_state|Rescate|status;metadata.liquidity_horizon|Horizonte de liquidez;metadata.strategy_status|Estado de estrategia|status"),
 }
-STRATEGIES = fields("family|Familia;strategy|Estrategia;status|Estado de estrategia|status;entry_authority|Autoridad de entrada;ready|Aptas en catálogo|number")
+STRATEGIES = fields("family|Familia;strategy|Estrategia;status|Estado de estrategia|status;entry_authority|Autoridad de entrada;ready|Aptas en catálogo|count")
 STRATEGY_DETAIL = fields("lifecycle_owner|Lifecycle owner;eligible|Eligible|number;tradeable|Tradeable|number;hot|HOT|number;cadence|Cadencia;as_of|Última evaluación|time;open_positions|Posiciones abiertas|number;trades_today|Operaciones hoy|number;net_pnl|PnL neto|money;blocker|Principal bloqueo;source_authority|Autoridad de fuente")
+FAMILY_CATALOG = fields("family|Familia;candidates|Variantes en catálogo|count;ready|Aptas en catálogo|count")
+FAMILY_CATALOG_DETAIL = fields("as_of|Último chequeo de catálogo|time")
+
+SCALPING_REASONS = {
+    "IOL_SCALPING_WINDOW_WARMING": "Las ventanas aún están reuniendo muestras.",
+    "IOL_INTERVAL_VOLUME_UNVERIFIED": "Falta acreditar volumen en las ventanas observadas.",
+    "IOL_FRESH_TRADE_SAMPLE_UNAVAILABLE": "Faltan negocios recientes para iniciar la evaluación.",
+    "IOL_SCALPING_EVALUATING": "El worker verificó ventanas intradía.",
+}
+
+
+def catalog_family_fallback(p, destination, tab, shadow):
+    reason = PAGE_REASONS.get(shadow.reason, "El corte SHADOW no acredita el enrutamiento por familia.")
+    return render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
+                        FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, aggregate=True, note=reason)
+
+
+def scalping_status(p):
+    row = p.scalping_worker
+    current = row["freshness"] == "FRESH"
+    if not current:
+        reason = ("Venció el último corte del worker SCALPING." if row["freshness"] == "STALE" else
+                  "El worker SCALPING no publicó un corte con hora válida.")
+        return notice(reason)
+
+    cut = "Corte del worker · " + clock_text(row["as_of"])
+    detail = json_object(row.get("detail"))
+    reason = SCALPING_REASONS.get(detail.get("reason")) if isinstance(detail.get("reason"), str) else None
+    priority = detail.get("priority_source")
+    if priority == "BASELINE":
+        cause = detail.get("priority_reason")
+        cut += " · Selección base"
+        if isinstance(cause, str) and cause in PAGE_REASONS:
+            cut += ". " + PAGE_REASONS[cause]
+    elif priority == "SHADOW_SCALPING":
+        cut += " · Prioridad SHADOW"
+    evaluated = detail.get("evaluated")
+    if (not isinstance(evaluated, list) or len(evaluated) > 40 or
+            not all(isinstance(key, list) and len(key) == 5 and
+                    all(isinstance(part, str) and 0 < len(part) <= 64 and part.isprintable() and part not in {"UNKNOWN", UNKNOWN}
+                        for part in key) for key in evaluated)):
+        evaluated = None
+    cards = "".join((
+        metric("Worker SCALPING", row.get("state"), kind="status"),
+        metric("Variantes evaluadas", len(evaluated) if evaluated is not None else None, kind="count",
+               reason="El worker no publicó la lista de variantes evaluadas."),
+        metric("Ventanas confirmadas", row.get("confirmed_identities"), kind="count"),
+        metric("Candidatos de entrada", row.get("candidates"), kind="count"),
+    ))
+    exact = ""
+    if evaluated:
+        exact = ("<details><summary class='button'>Ver variantes evaluadas</summary><ul class='preview-list'>" +
+                 "".join(f"<li>{e(' · '.join(key))}</li>" for key in evaluated) + "</ul></details>")
+    return ("<section class='panel' aria-label='Corte del worker SCALPING'>" +
+            f"<p class='source-line'>{e(cut)}</p>" + (f"<p>{e(reason)}</p>" if reason else "") +
+            f"<div class='metric-grid'>{cards}</div>{exact}</section>")
 
 
 def family_detail_fields(family, tab=None):
@@ -39,8 +95,8 @@ def family_detail_fields(family, tab=None):
 def render(p, destination, tab):
     if tab == "resumen":
         page = shadow_rows(p, "strategies")
-        if not page.rows:
-            page = family_summary(p)
+        if page.state != "AVAILABLE":
+            return catalog_family_fallback(p, destination, tab, page)
         return render_table(p, destination, tab, page, "Routing de familias · evaluación SHADOW", STRATEGIES, STRATEGY_DETAIL,
                             aggregate=True,
                             note="Estas filas provienen del puente de observación sin writer. OBSERVE_ONLY aquí no describe al observer PAPER: sus posiciones y decisiones factuales están en En Vivo. HOT prioriza observación, no es BUY. Readiness no concede entry_authority.")
@@ -88,6 +144,14 @@ def render(p, destination, tab):
             "derivados": "Opciones y futuros requieren el contrato exacto y un lifecycle especializado. Los datos derivados requieren un recibo propio vigente.",
             "tesoreria": "FCI usa NAV y plazos de suscripción/rescate; no se enruta por momentum scanner. Cauciones tiene su vista propia."}[tab]
     page = p.catalog(families=FAMILY_GROUPS[tab])
-    return render_table(p, destination, tab, page, dict(destination.tabs)[tab], CATALOG,
+    title = dict(destination.tabs)[tab]
+    lead, columns = "", CATALOG
+    if tab == "scalping":
+        title = "Catálogo de referencia para SCALPING"
+        if p.market_provider == "IOL_REST":
+            lead = scalping_status(p)
+    elif tab == "renta-fija":
+        columns = (Field("symbol", "Símbolo del catálogo"), *CATALOG[1:])
+    return lead + render_table(p, destination, tab, page, title, columns,
                         lambda row: (*family_detail_fields(row.get("family"), tab), *CATALOG_DETAIL),
                         filters=True, catalog=True, note=note)

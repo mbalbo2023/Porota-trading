@@ -10,7 +10,7 @@ CLOSE_DETAIL = fields("time_in_position_seconds|Duración (s)|number;gross_pnl|P
 DECISIONS = fields("decided_at|Decisión|datetime;symbol|Identidad;final|Resultado factual|status;strategy|Estrategia;economics|Economics|status;reason|Motivo principal")
 DECISION_DETAIL = fields("previous_state|Estado previo|status;signal|Señal|status;risk|Risk|status;score|Score · NO PROBABILIDAD|score;features|Variables causales;expected_cost|Costo esperado|money;provider_clock|Reloj provider|time;receipt_clock|Reloj recibido|time;liquidity|Liquidez / profundidad;risk_usage|Uso del riesgo;decision_key|Evidence ID;evidence|Evidencia inmutable;gates|Gate factual")
 CATALOG = fields("symbol|Ticker;family|Familia;readiness|Aptitud de catálogo (no apertura PAPER)|status;market|Mercado;currency|Moneda;settlement|Settlement")
-CATALOG_DETAIL = fields("description|Descripción;status|Estado del catálogo|status;readiness_as_of|Readiness as_of|time;last_seen_at|Catálogo as_of|time;strategy_route|Ruta de estrategia;universe_state|Estado del universo|status;tradeability|Tradeability · NO PROBABILIDAD|score;metadata|Contrato / evidencia de catálogo;active_position|Posición activa;candidate|Candidato observado")
+CATALOG_DETAIL = fields("description|Descripción;identity_source|Origen de la identidad;settlement_source|Evidencia del plazo;status|Estado del catálogo|status;readiness_as_of|Readiness as_of|time;last_seen_at|Catálogo as_of|time;strategy_route|Ruta de estrategia;universe_state|Estado del universo|status;tradeability|Tradeability · NO PROBABILIDAD|score;metadata|Contrato / evidencia de catálogo;active_position|Posición activa;candidate|Candidato observado")
 CAPACITY = fields("engine|Engine;state|Evidencia OPEN|status;safe_capacity|Capacidad demostrada|number;baseline|Baseline;hot|HOT|number;warm|WARM|number")
 CAPACITY_DETAIL = fields("discovery|DISCOVERY|number;p50_age_seconds|Discovery age p50 (s)|number;p95_age_seconds|Discovery age p95 (s)|number;max_discovery_age|Discovery age max (s)|number;touched_fraction_in_window|Touched fraction;fresh_useful_fraction|Useful observation fraction;distinct_observation_fraction|Distinct observation fraction;planned_revisit|Revisit planificado (s)|number;achieved_revisit|Revisit logrado (s)|number;scanner_capacity_rejects|Scanner capacity rejects|number;endpoint_budgets|Endpoint budgets;opened_priority|Prioridad OPENED / EXIT;latency_p50|Latencia p50 (ms)|number;latency_p95|Latencia p95 (ms)|number;capacity|Evidencia de capacidad;by_family_source|Coverage por familia/fuente;missed_late_discovery|Late/missed discovery causal")
 WORKERS = fields("worker|Worker;state|Estado|status;as_of|Heartbeat|time;age_seconds|Age (s)|number;freshness|Freshness|status")
@@ -34,11 +34,11 @@ def render_table(p, destination, tab, page, title, columns, detail=(), *, filter
 
 
 def committed_funnel(p):
-    from .components import funnel, e, clock, unverified
+    from .components import PAGE_REASONS, funnel, e, clock, unverified
     from urllib.parse import urlencode
     if not p.shadow_fresh:
-        return notice("Embudo no disponible: " + (p.shadow.get("reason") or
-                      "corte SHADOW vencido; revisar worker y hora de publicación"))
+        reason = PAGE_REASONS.get(p.shadow.get("reason") or "SHADOW_CUT_NOT_FRESH", "Falta un corte SHADOW vigente.")
+        return notice("Embudo sin un corte verificable. " + reason)
     report = p.shadow["report"].get("operational_funnel", {})
     groups = report.get("by_currency_channel", []) if isinstance(report, dict) else []
     groups = [r for r in groups if isinstance(r, dict) and isinstance(r.get("stages"), dict)]

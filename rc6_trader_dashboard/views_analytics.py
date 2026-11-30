@@ -120,8 +120,8 @@ def render(p, destination, tab):
                             aggregate=True,
                             note="El win rate se presenta junto a la muestra, los costos, el neto, la expectativa y el profit factor cuando están definidos. La ventaja y la calibración fuera de muestra requieren evidencia propia.")
     if tab == "senales":
-        return render_table(p, destination, tab, shadow_rows(p, "signals"), "Señales & cohorts · score_is_probability=false",
-                            fields("family|Familia;strategy|Estrategia;state|OOS|status;sample_size|Muestra|number;score_bucket|Bucket de score"),
+        return render_table(p, destination, tab, shadow_rows(p, "signals"), "Señales y cohortes SHADOW",
+                            fields("family|Familia;strategy|Estrategia;state|Fuera de muestra|status;sample_size|Muestra|count;score_bucket|Tramo de puntaje"),
                             fields("hit_rate|Hit rate|percent;forward_returns|Forward returns;mfe|MFE validada;mae|MAE validada;auc|AUC dataset validado;calibration|Calibración OOS;registry_version|Registry / versión"),
                             aggregate=True,
                             note="La cohorte SHADOW agrega instrumentos. AUC y calibración requieren la publicación del conjunto de datos correspondiente.")
@@ -162,6 +162,6 @@ def render(p, destination, tab):
         row["report_type"] = row.get("report_type") or row.get("period_type")
     result = render_table(p, destination, tab, page, "Reportes versionados",
                           fields("id|Reporte;report_type|Tipo;created_at|Publicado|time;state|Estado|status"),
-                          fields("period_start|Desde;period_end|Hasta;download|Descarga autenticada"),
+                          fields("period_start|Desde;period_end|Hasta;download|Descarga autenticada|report_download"),
                           identity=False, evidence=False)
     return _action4_card(p) + result + "<a class='text-link' href='/api/reports/weekly/download'>Descargar reporte semanal disponible</a>"
