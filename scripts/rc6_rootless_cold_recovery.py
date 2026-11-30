@@ -27,12 +27,19 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-# Taken from the *verified* Deploy V2 #43758003307, not main or product HEAD.
-FROZEN_SOURCE_SHA = '21b6d6b3882a35f1f5ad0469df739c5b0d6d2f76'
-FROZEN_TREE = 'b83cc6c167b0b80837099fe035f83311947a744e'
+# Deploy V2 #226 and its physical COLD inspection receipt.
+FROZEN_SOURCE_SHA = '074416c24536c412b5b5bdfd1562bae202ff8992'
+FROZEN_TREE = 'bcb02728d30bf4b2aa9a388b18aa1466ef456418'
 FROZEN_CIDS = {
-    'observer': 'fffe3a7f286bef92bdc02076d8b76adb1631299645c879fea0786af9d3d908fa',
-    'dashboard': '66775f99bf999b23e433f8930f1a041727002915cd43faf3eacf8e70e653943f',
+    'observer': 'd775429c2da64c3ba97aa510a10c092f57999236897da3b5f92fb2b3c511ed92',
+    'dashboard': '43bd5800d3bcf5bda183d8899361861a61a2aaf7d24252caf40a9494b2d084d1',
+}
+EXPECTED_COLD = {
+    'snapshot_id': '5d0bd5d3df7a4fc5beba5ddb3fbf71e2',
+    'manifest_sha256': 'a1920090d0095a65fb67fdefdf0d04d075953c50419ffb3412bfc86c3b6f5fc8',
+    'pack_sha256': '1b12360b4398ca3e66c1563b3048aabda9fd4fa86237c27c39d5fc4154670d7f',
+    'failure_code': 'SHADOW_COLD_DEADLINE_EXPIRED_OR_CLOCK_REGRESSED',
+    'failure_phase': 'REPORT_VERIFY',
 }
 RESERVE = 2 * 1024**3
 PPI_AUTH_SESSIONS = frozenset((
@@ -60,7 +67,7 @@ def demand(condition, reason):
         raise ColdHold(reason)
 
 
-def flat_book(path, *, stopped=False, clean_exit=False, stopped_after=None):
+def flat_book(path, *, stopped=False, clean_exit=False, stopped_after=None, provider='PPI'):
     """Read the already-deployed SQLite PAPER book; never mutate the DB/WAL."""
     try:
         before = path.lstat()
@@ -102,6 +109,15 @@ def flat_book(path, *, stopped=False, clean_exit=False, stopped_after=None):
                     session in PPI_AUTH_SESSIONS and isinstance(detail,str) and detail.startswith(
                         ('Login fallo:','PPI en espera de reintento;',
                          'Login local bloqueado por interlock'))
+                if provider == 'IOL_REST':
+                    from scripts import porota_rootless_host as frozen_host
+                    observed = {'mode':mode, 'real_orders_sent':orders, 'process_state':process,
+                                'session_state':session, 'ppi_auth':ppi_auth, 'detail':detail,
+                                'heartbeat_at':heartbeat, 'last_market_data_at':last_market_data}
+                    now = datetime.now(timezone.utc)
+                    healthy = (frozen_host.classify_runtime(observed, now=now,
+                              started=now-timedelta(seconds=180), provider=provider)['status'] == 'READY')
+                    degraded = False
                 demand(healthy or degraded,'PAPER_PROCESS_NOT_QUIESCIBLE')
                 try:
                     stamp = datetime.fromisoformat(str(heartbeat).replace('Z','+00:00'))
@@ -473,11 +489,18 @@ def controller_live(host_module, host, current):
     # Existing already-running children predate this diagnostic.
     from datetime import timedelta
     birth_floor = now - timedelta(days=30)
+    provider = current.get('market_provider', 'PPI')
     controller = host_module.classify_controller(result.get('controller'),
         source_sha=FROZEN_SOURCE_SHA, source_tree=FROZEN_TREE,
-        now=now, started=birth_floor)
+        now=now, started=birth_floor, provider=provider)
     demand(controller['status'] == 'READY' and
            len(controller.get('children', [])) == 8, 'CONTROLLER_EIGHT_ROLES_UNVERIFIED')
+    if provider == 'IOL_REST':
+        owner = result.get('iol_gateway') or {}
+        children = result['controller']['children']
+        demand(owner.get('owner_pid') == children['iol_gateway']['pid'] and
+               owner.get('registered') == {key: children[key]['pid'] for key in ('scanner','exit_reader')},
+               'COLD_IOL_GATEWAY_ROLES_UNVERIFIED')
     return controller
 
 
@@ -642,7 +665,8 @@ def stopped_admission(host_module, host, current, lock_held, *, expected_databas
     if not stopped:
         raise StopProofHold(evidence)
     book = flat_book(host.root / host_module.DB_RELATIVE,
-                     stopped=True, clean_exit=stopped, stopped_after=stopped_after)
+                     stopped=True, clean_exit=stopped, stopped_after=stopped_after,
+                     provider=current.get('market_provider', 'PPI'))
     if expected_database is not None:
         demand(book['identity'] == expected_database, 'PAPER_DATABASE_CHANGED')
     status = read_shadow_status(host.root)
@@ -762,10 +786,11 @@ def resume_only(host_module, host):
             demand(observer.get('ExitCode') == 0 and observer.get('Pid') == 0 and
                    observer.get('OOMKilled') is False, 'RUNTIME_UNSAFE_TO_RESUME')
             flat_book(host.root/host_module.DB_RELATIVE,stopped=True,clean_exit=True,
-                      stopped_after=datetime.fromtimestamp(stop_receipt['created_at'],timezone.utc))
+                      stopped_after=datetime.fromtimestamp(stop_receipt['created_at'],timezone.utc),
+                      provider=current.get('market_provider', 'PPI'))
         else:
             demand(observer.get('Running') is True, 'RUNTIME_UNSAFE_TO_RESUME')
-            flat_book(host.root/host_module.DB_RELATIVE)
+            flat_book(host.root/host_module.DB_RELATIVE, provider=current.get('market_provider', 'PPI'))
         ensure_pair_restored(host,current,started)
         host.check_inventory(current)
         new_roles = {role:host.check_role(current,role) for role in ('observer','dashboard')}
@@ -782,6 +807,13 @@ def resume_only(host_module, host):
             'temporary_stage_writes':True}
 
 
+def inspect_exact_failure(successor, root):
+    receipt = successor.inspect(root, hash_pack=True)
+    demand(all(receipt.get(key) == value for key, value in EXPECTED_COLD.items()),
+           'COLD_APPROVED_FAILURE_IDENTITY_CHANGED')
+    return receipt
+
+
 def operate(operation, root):
     """One-shot script staged under the rootless SSH account from Actions."""
     from scripts import porota_rootless_host as host_module
@@ -796,9 +828,9 @@ def operate(operation, root):
         probe_stage = 'CONTROLLER_LIVE'
         controller = controller_live(host_module, host, current)
         probe_stage = 'PAPER_BOOK'
-        book = flat_book(root / host_module.DB_RELATIVE)
+        book = flat_book(root / host_module.DB_RELATIVE, provider=current.get('market_provider', 'PPI'))
         probe_stage = 'ARCHIVE_INSPECT'
-        before = successor.inspect(root, hash_pack=True)
+        before = inspect_exact_failure(successor, root)
         names = before['source_names']
         probe_stage = 'OPERATOR_CUSTODY'
         custody = operator_custody(root, names)
@@ -836,6 +868,8 @@ def operate(operation, root):
                'controller_roles':8, 'runtime_validated':True, 'paper':book['state'],
                'session':book['session'], 'cold_queue_failed':before['queue_failed'],
                'archive_complete':before['archive_complete'],
+               'snapshot_id':before['snapshot_id'], 'manifest_sha256':before['manifest_sha256'],
+               'pack_sha256':before['pack_sha256'],
                'pack_content_hash_verified':True,
                'failure_code':before['failure_code'],
                'free_bytes':resources['free_bytes'],
@@ -868,9 +902,10 @@ def operate(operation, root):
         critical_broker_proof()
         legacy_writers_absent()
         controller_live(host_module, host, current)
-        demand(flat_book(root / host_module.DB_RELATIVE)['identity'] == book['identity'],
+        demand(flat_book(root / host_module.DB_RELATIVE,
+                         provider=current.get('market_provider', 'PPI'))['identity'] == book['identity'],
                'PAPER_DATABASE_CHANGED')
-        successor.inspect(root, hash_pack=True)
+        inspect_exact_failure(successor, root)
         # A restore from a separate Action is fenced to THIS incident.
         # Without a durable STOP witness, operator-paused containers MUST NOT
         # be restarted by the standalone cold_resume operation.
@@ -895,7 +930,7 @@ def operate(operation, root):
                     stop_window=stop_window),
                 dict(current['roles']))
             recovery_stage = 'COLD_VERIFY'
-            end = successor.inspect(root, hash_pack=True)
+            end = inspect_exact_failure(successor, root)
             demand(end['archive_complete'] is True and end['queue_failed'] is False,
                    'COLD_QUARANTINE_INCOMPLETE')
         except (OSError, KeyError, ValueError, RuntimeError) as exc:
