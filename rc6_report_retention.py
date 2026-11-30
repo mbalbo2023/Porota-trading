@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import json
 import os
+import tempfile
 from datetime import date, datetime
 from pathlib import Path
 
@@ -24,7 +25,9 @@ def _sha(path):
 def inventory(root):
     root = Path(root).resolve()
     rows = []
-    for path in sorted(root.glob("*.json")) + sorted(root.glob("*.html")) + sorted(root.glob("*.log")):
+    paths = sorted(path for pattern in ("*.json", "*.json.gz", "*.html", "*.log")
+                   for path in root.glob(pattern))
+    for path in paths:
         if path.is_file() and not path.is_symlink():
             stat = path.stat()
             rows.append({"path": str(path), "name": path.name,
@@ -71,6 +74,42 @@ def compress_verified(source, destination):
             "restored_sha256": restored_hash.hexdigest(),
             "verified": True,
             "compressed_bytes": destination.stat().st_size}
+
+
+def report_json_path(path):
+    """Resolve a registered AI report, including an archived byte-exact copy."""
+    path = Path(path)
+    if path.suffix == ".json" and not path.exists():
+        archived = path.with_suffix(".json.gz")
+        if archived.is_file() and not archived.is_symlink():
+            return archived
+    return path
+
+
+def write_report_json(path, story):
+    """Publish one complete AI report, preserving the serialized JSON bytes."""
+    path = Path(path)
+    payload = json.dumps(story, ensure_ascii=False, indent=2, default=str).encode("utf-8")
+    fd, staged_name = tempfile.mkstemp(prefix=".report-json-", suffix=".tmp", dir=path.parent)
+    staged = Path(staged_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            if path.name.endswith(".json.gz"):
+                with gzip.GzipFile(filename="", mode="wb", fileobj=stream, compresslevel=1, mtime=0) as zipped:
+                    zipped.write(payload)
+            else:
+                stream.write(payload)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o640)
+            os.fsync(stream.fileno())
+        staged.replace(path)
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def apply_plan(plan_data):

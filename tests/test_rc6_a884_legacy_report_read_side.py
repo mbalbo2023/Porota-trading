@@ -1,5 +1,6 @@
 """A884: no previously generated report without provenance may look certified."""
 
+import gzip
 from pathlib import Path
 import re
 import sqlite3
@@ -111,3 +112,20 @@ def test_financial_monthly_view_never_sums_around_unknown_closed_pnl(monkeypatch
     assert "2026-10</td>" in html
     assert re.search(r"2026-10</td>.*?NO_VERIFICADO ARS", html)
     assert re.search(r"2026-09</td>.*?2,00 ARS", html)
+
+
+
+def test_compressed_ai_report_keeps_the_legacy_download_contract(monkeypatch, tmp_path):
+    client, row, pdf = _report_client(
+        monkeypatch, tmp_path, detail="CONTENIDO_NO_VERIFICADO: ordenes_reales/FX",
+        state="AMARILLO")
+    original = pdf.parent / "lecciones_ia_diario_2026-10-30.json"
+    compressed = original.with_suffix(".json.gz")
+    body = '{"title": "evaluación"}'.encode("utf-8")
+    compressed.write_bytes(gzip.compress(body))
+    for stored in (original, compressed):
+        row["ai_path"] = str(stored)
+        response = client.get("/api/reports/17/ai")
+        assert response.status_code == 200
+        assert response.content == body
+        assert original.name in response.headers["content-disposition"]

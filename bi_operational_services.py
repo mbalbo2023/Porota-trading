@@ -32,6 +32,7 @@ from bt_caucion_paper import CaucionBook
 from cg_paper_workspace import artifact_root
 from co_market_sessions_hf6 import BYMA_PAPER_SPOT_CLOSE
 from rc6_backup_policy import backups_suspended
+from rc6_report_retention import report_json_path, write_report_json
 from rc6_iol_market_gateway import iol_primary_enabled
 
 
@@ -724,7 +725,8 @@ def generate_report(store, period_type, period_key, start, end):
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     safe_key = re.sub(r"[^0-9A-Za-z_-]", "-", period_key)
     pdf_path = REPORT_DIR / f"informe_{period_type.lower()}_{safe_key}.pdf"
-    ai_path = REPORT_DIR / f"lecciones_ia_{period_type.lower()}_{safe_key}.json"
+    legacy_json = REPORT_DIR / f"lecciones_ia_{period_type.lower()}_{safe_key}.json"
+    ai_path = legacy_json if legacy_json.is_file() else legacy_json.with_suffix(".json.gz")
     data = _period_data(store, start, end)
     if os.getenv("PAPER_NEWS_INGEST_ENABLED", "false").lower() not in {"1", "true", "yes"}:
         # Conservar evidencia ya persistida, pero no mezclarla con nuevas
@@ -736,8 +738,8 @@ def generate_report(store, period_type, period_key, start, end):
                           data, eod_source_status=eod_source)
     try:
         _pdf(story, pdf_path)
-        ai_path.write_text(json.dumps(story, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-        os.chmod(pdf_path, 0o640); os.chmod(ai_path, 0o640)
+        write_report_json(ai_path, story)
+        os.chmod(pdf_path, 0o640)
         with store.connect() as c:
             c.execute("""INSERT OR REPLACE INTO report_registry
               (period_type,period_key,created_at,pdf_path,ai_path,state,detail)
@@ -789,8 +791,8 @@ class ReportArtifactIncomplete(RuntimeError):
 def _report_files_present(pdf_path, ai_path):
     """Check nonempty local files only; this is NOT a digest/content attestation."""
     try:
-        return all(path and Path(path).is_file() and Path(path).stat().st_size > 0
-                   for path in (pdf_path, ai_path))
+        return bool(pdf_path and ai_path) and all(path.is_file() and path.stat().st_size > 0
+                                               for path in (Path(pdf_path), report_json_path(ai_path)))
     except OSError:
         return False  # Missing or unreadable evidence must fail closed, without crashing POSTCLOSE.
 
@@ -854,10 +856,10 @@ def ensure_reports(store, include_today=False):
             with store.connect() as c:
                 weekly = c.execute("""SELECT pdf_path,ai_path FROM report_registry
                   WHERE period_type='SEMANAL' AND period_key LIKE ?""", (month_key + "%",)).fetchall()
-                for row in weekly:
-                    for value in row:
-                        if value:
-                            Path(value).unlink(missing_ok=True)
+                for pdf, ai in weekly:
+                    for value in (Path(pdf) if pdf else None, report_json_path(ai) if ai else None):
+                        if value and value.resolve().is_relative_to(REPORT_DIR.resolve()):
+                            value.unlink(missing_ok=True)
                 c.execute("DELETE FROM report_registry WHERE period_type='SEMANAL' AND period_key LIKE ?",
                           (month_key + "%",))
     except ReportArtifactIncomplete as exc:

@@ -806,3 +806,25 @@ def test_native_capability_probe_uses_only_its_owned_fixture_directory(tmp_path,
     else:
         probe()
     assert observed
+
+
+
+def test_restarted_writer_reclaims_only_abandoned_computed_report_staging(tmp_path):
+    root = tmp_path / "shadow"
+    with p.EvidenceFiles(root):
+        staging = root / ".computed-report.abcd1234.tmp"
+        staging.write_bytes(b"interrupted staging")
+        staging.chmod(0o600)
+        committed = root / ("computed-" + "a" * 64 + ".json.gz")
+        committed.write_bytes(b"protected")
+        alias = root / ".computed-report.efgh5678.tmp"
+        alias.symlink_to(committed)
+        with pytest.raises(BlockingIOError):
+            with p.EvidenceFiles(root):
+                pass
+        assert staging.exists()
+
+    with p.EvidenceFiles(root):
+        assert not staging.exists()
+        assert alias.is_symlink()
+        assert committed.read_bytes() == b"protected"

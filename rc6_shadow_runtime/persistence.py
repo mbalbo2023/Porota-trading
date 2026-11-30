@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import time
 import zlib
@@ -456,6 +457,9 @@ class EvidencePayloadLimit(ValueError):
         self.limit_bytes = int(limit_bytes)
 
 
+_ABANDONED_COMPUTED_STAGE = re.compile(r"\.computed-report\.[a-z0-9_]{8}\.tmp\Z")
+
+
 class EvidenceFiles:
     def __init__(self, root, *, protected=(), maximum_bytes=128 * 1024**2,
                  payload_limit=64 * 1024**2):
@@ -470,6 +474,7 @@ class EvidenceFiles:
             raise ValueError("INVALID_EVIDENCE_BUDGET")
         self.maximum_bytes, self.payload_limit = maximum_bytes, payload_limit
         self.lock = None
+        self._checked_report_staging = False
 
     def __enter__(self):
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -480,6 +485,9 @@ class EvidenceFiles:
             if os.fstat(fd).st_nlink != 1:
                 raise ValueError("SHADOW_FILE_ALIAS_FORBIDDEN")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not self._checked_report_staging:
+                self._remove_abandoned_report_staging()
+                self._checked_report_staging = True
         except BaseException:
             self.lock.close()
             self.lock = None
@@ -490,6 +498,33 @@ class EvidenceFiles:
         if self.lock is not None:
             self.lock.close()
             self.lock = None
+
+    def _remove_abandoned_report_staging(self):
+        """Reclaim only the uncommitted report files of an earlier writer."""
+        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            owner = os.fstat(directory)
+            current = self.root.lstat()
+            if (owner.st_uid != os.geteuid() or owner.st_mode & 0o022
+                    or (owner.st_dev, owner.st_ino) != (current.st_dev, current.st_ino)):
+                return
+            removed = False
+            for name in os.listdir(directory):
+                if _ABANDONED_COMPUTED_STAGE.fullmatch(name) is None:
+                    continue
+                try:
+                    item = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if (stat.S_ISREG(item.st_mode) and item.st_uid == owner.st_uid
+                            and item.st_nlink == 1 and not item.st_mode & 0o077
+                            and self.root / name not in self.protected):
+                        os.unlink(name, dir_fd=directory)
+                        removed = True
+                except FileNotFoundError:
+                    continue
+            if removed:
+                os.fsync(directory)
+        finally:
+            os.close(directory)
 
     def path(self, name):
         if Path(name).name != name:
