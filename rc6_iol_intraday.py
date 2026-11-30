@@ -6,7 +6,7 @@ import re
 
 from bs_instrument_contracts import aware_datetime, decimal_value
 from co_market_sessions_hf6 import byma_paper_spot_open
-from rc6_signal_contracts import CONFIRMED_INTERVAL_VOLUME, SCALPING_TEMPORAL_CONTRACT
+from rc6_signal_contracts import CONFIRMED_INTERVAL_VOLUME, SCALPING_TEMPORAL_CONTRACT, spaced_event_indices
 
 
 SOURCE = "IOL_WS_TRADE_TS"
@@ -97,9 +97,22 @@ def read_windows(connection, at, *, identities=None):
 
 def inputs(window):
     """Expose the original nominal unit and refuse a stale or missing interval."""
-    points = (window or {}).get("points", [])[-30:]
+    available_points = (window or {}).get("points", [])
+    points = available_points[-30:]
     if not points:
         return [], {"state": "IOL_INTERVAL_VOLUME_UNVERIFIED"}
+    contract = SCALPING_TEMPORAL_CONTRACT
+    count = contract["minimum_samples"]
+    span = contract["minimum_observed_span_seconds"]
+    if (len(points) >= count and
+            (aware_datetime(points[-1]["event_at"]) - aware_datetime(points[-count]["event_at"])
+             ).total_seconds() < span):
+        # The scored vector itself must cover the existing time floor even
+        # when authenticated trades arrive faster than a minute apart.
+        selection = spaced_event_indices([aware_datetime(p["event_at"]) for p in available_points], count,
+            minimum_gap_seconds=span / (count - 1), maximum_gap_seconds=contract["maximum_gap_seconds"])
+        if selection:
+            points = [available_points[index] for index in selection]
     last = points[-1]
     return points, {"state": CONFIRMED_INTERVAL_VOLUME, "last_source_at": last["event_at"],
                     "checked_at": last["last_verified_at"],

@@ -71,9 +71,9 @@ def render(destination, tab, projection, content):
         market_gap = ("api_health no publicó un chequeo IOL_REST_MARKETDATA." if not row else
                       "Venció el chequeo IOL REST de mercado (180 s)." if check == "STALE" else
                       "El chequeo IOL REST carece de reloj válido." if check == UNKNOWN else
-                      "Falta una observación IOL REST vigente con reloj de mercado.")
+                      "El chequeo IOL REST aún no acredita la vigencia del dato de mercado.")
         if row.get("state") != "VERDE" or check != "FRESH":
-            market_clock, market_age, market_freshness = None, None, UNKNOWN
+            market_freshness = UNKNOWN
     def clock_value(label, timestamp, seconds, state, reason):
         if clock(timestamp) == UNKNOWN or seconds is None:
             return unverified(reason)
@@ -89,9 +89,9 @@ def render(destination, tab, projection, content):
         ("Órdenes reales", orders),
         ("Heartbeat", clock_value("Antigüedad del heartbeat", state.get("heartbeat_at"), state.get("heartbeat_age"),
                                   state["heartbeat_freshness"], "El observer no aporta un heartbeat utilizable para este corte.")),
-        ("Último dato de mercado", clock_value("Antigüedad del dato de mercado", market_clock, market_age, market_freshness,
+        ("Último reloj de mercado registrado", clock_value("Antigüedad del dato de mercado", market_clock, market_age, market_freshness,
                                                market_gap)),
-        ("Reloj operativo", e(clock(projection.now.isoformat()))),
+        ("Hora del corte", e(clock(projection.now.isoformat()))),
     )
     strip_parts = []
     for label, value in values:

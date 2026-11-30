@@ -75,8 +75,9 @@ def _configuration(cycle):
     batch_count = _wire_count(budget["batches_per_minute"])
     exit_calls = _wire_count(budget["planned_exit_calls"])
     auth_calls = _wire_count(budget.get("planned_auth_calls", 1))
+    collector_calls = _wire_count(budget.get("planned_collector_calls", 0))
     if not (cost == 3 and batch_count > 0 and exit_calls > 0 and auth_calls > 0
-            and 0 < limit and limit * cost * batch_count + exit_calls + auth_calls <= calls):
+            and 0 < limit and limit * cost * batch_count + exit_calls + auth_calls + collector_calls <= calls):
         raise ValueError("IOL_CAPACITY_BUDGET_UNVERIFIED")
     return {"schema": SCHEMA, "generation": generation, "budget": budget}
 
@@ -249,7 +250,7 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
         cold = tuple(request for request in symbols if request in cold_candidates)
         pinned = tuple(request for request in symbols if request in opened)
         reserved = set(pinned) | set(cold)
-        limit = plan["iol_rest_budget"]["scanner_batch_limit"]
+        limit = plan.get("iol_dispatch_limit", plan["iol_rest_budget"]["scanner_batch_limit"])
         free = min(capacity["safe_limit"] - len(pinned), limit - len(pinned) - len(cold))
         eligible = []
         for key in dict.fromkeys(map(tuple, engine["selected"])):

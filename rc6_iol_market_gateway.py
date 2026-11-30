@@ -15,6 +15,7 @@ from threading import Lock
 import time
 
 from bs_instrument_contracts import aware_datetime
+from co_market_sessions_hf6 import byma_paper_spot_open
 from iol_rest_readonly_rc6 import IOLRestError, IOLRestReadOnly, SOURCE, SYMBOL
 from iol_shadow_collector_rc6 import (
     COM19031_1800_FAMILIES, CircuitOpenError, RateGovernor, is_late_observation_window,
@@ -159,6 +160,13 @@ class _CatalogScope:
 
 
 @dataclass(frozen=True)
+class _ScannerWireReservation:
+    identity: tuple[str, ...]
+    pending_calls: int
+    expires_at: float
+
+
+@dataclass(frozen=True)
 class _ScannerAsset:
     payload: dict
     received_at: datetime
@@ -172,14 +180,18 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
     control_schema = CONTROL_SCHEMA
 
     def __init__(self, rest, *, allowed, socket_path, supervisor_pid, clock=None, trade_stream=None,
-                 opened=(), scheduled_references=False, reference_allowed=None):
+                 opened=(), scheduled_references=False, reference_allowed=None,
+                 collector_slots_per_minute=0):
         if (not isinstance(rest, IOLRestReadOnly) or not isinstance(rest.governor, RateGovernor)
                 or rest.governor.max_wait_seconds is None
                 or rest.governor.max_wait_seconds >= NATIVE_RPC_WAIT_SECONDS):
             raise ValueError("IOL_GATEWAY_BOUNDED_WIRE_BUDGET_REQUIRED")
         rest.governor.policy.validate()
+        if type(collector_slots_per_minute) is not int or collector_slots_per_minute < 0:
+            raise ValueError("IOL_GATEWAY_COLLECTOR_BUDGET_INVALID")
         self._rest = rest
         self._scheduled_references = scheduled_references
+        self._collector_slots_per_minute = collector_slots_per_minute if scheduled_references else 0
         self._reference_options = {}
         self._reference_repo_terms = {}
         self._scope = None
@@ -188,6 +200,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._last_scanner_books = {}
         self._scanner_assets = {}
         self._scanner_asset_reuses = 0
+        self._scanner_wire = None
         self.trade_stream = trade_stream
         self.refresh_scope(allowed, opened=opened, reference_allowed=reference_allowed)
         self._wire = deque(maxlen=rest.governor.policy.max_calls_per_minute * 2)
@@ -265,9 +278,30 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         capacity = self._rest.governor.policy.max_calls_per_minute
         return min(capacity - 1, scope.planned_exit_calls), int(capacity > 1)
 
+    def _shared_entry_reserves(self, exit_reserve, auth_reserve):
+        """Partition demand within the same moving window while the spot cycle runs."""
+        governor = self._rest.governor
+        entry_slots = max(0, governor.policy.max_calls_per_minute - exit_reserve - auth_reserve)
+        collector_slots = min(self._collector_slots_per_minute,
+                              max(0, entry_slots - len(ROLE_ENDPOINTS["scanner"])))
+        if not collector_slots or not byma_paper_spot_open(self._clock()):
+            return 0, 0, 0
+        now = governor.clock()
+        with self._wire_lock:
+            used = Counter(consumer if endpoint != "oauth" else "oauth"
+                           for started, _, consumer, endpoint, _, _ in self._wire if 0 <= now - started < 60)
+        used_outside_entries = sum(used.values()) - used["scanner"] - used["collector"]
+        return (collector_slots, max(0, collector_slots - used["collector"]),
+                max(0, entry_slots - collector_slots - used["scanner"] - used_outside_entries))
+
     def _status(self):
         scope = self._scope
         exit_reserve, auth_reserve = self._wire_reserves(scope)
+        budget = self._rest.governor.snapshot(reserved_exit=exit_reserve, reserved_auth=auth_reserve)
+        collector_slots, collector_left, _ = self._shared_entry_reserves(exit_reserve, auth_reserve)
+        if collector_slots:
+            budget.update(collector_slots_per_minute=collector_slots,
+                          available_scanner=max(0, budget["available_non_exit"] - collector_left))
         return {"state": "OPEN", "provider": "IOL_REST", "wire_budget_attached": True,
                 "owner_pid": os.getpid(), "session_generation": self._generation,
                 "authenticated": self._rest.session_current,
@@ -276,16 +310,15 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 "wire_attempts": self._rest.governor.calls_total,
                 "rate_limited_attempts": self._rest.governor.calls_429,
                 "catalog_scope_state": scope.state, "catalog_scope_revision": scope.revision,
-                "wire_budget": self._rest.governor.snapshot(reserved_exit=exit_reserve,
-                                                           reserved_auth=auth_reserve)}
+                "wire_budget": budget}
 
     def _record_wire(self, endpoint, started, ended, status, body_bytes):
         with self._wire_lock:
-            self._wire.append((started, ended - started, self._wire_consumer,
+            self._wire.append((self._rest.governor.last, ended - started, self._wire_consumer,
                                endpoint, status, body_bytes))
 
     def _wire_usage(self):
-        now = time.monotonic()
+        now = self._rest.governor.clock()
         with self._wire_lock:
             recent = [row for row in self._wire if 0 <= now - row[0] < 60]
         results = Counter(f"{consumer}/{endpoint}/{status}" for
@@ -395,6 +428,26 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 return entry
         return None
 
+    def _matched_quote_trade(self, key, payload, received, started, preceding):
+        latest, hold = self.trade_stream.observation(key)
+        if matched_trade(latest, payload, received):
+            return latest, ""
+        # A newer trade can reach the stream while this REST quote is in
+        # flight. Use the preceding exact match only within the same session.
+        prior_time = matched_trade(preceding, payload, received)
+        if prior_time and isinstance(latest, dict):
+            session = preceding.get("stream_session")
+            try:
+                if (session and session == latest.get("stream_session")
+                        and preceding.get("transport_key") == latest.get("transport_key") == list(key)
+                        and aware_datetime(prior_time) < aware_datetime(latest["trade_at"])
+                        and aware_datetime(preceding["received_at"]) <= started
+                        < aware_datetime(latest["received_at"]) <= received):
+                    return preceding, ""
+            except (KeyError, ValueError, TypeError):
+                pass
+        return None, hold or "IOL_TRADE_QUOTE_MISMATCH"
+
     def _capture(self, *, endpoint, identity, priority, consumer, peer_pid, arguments=None, allow_renew=True):
         reference = arguments is not None
         scope = self._scope
@@ -410,10 +463,22 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         before = governor.calls_total
         self._wire_consumer = consumer
         exit_reserve, auth_reserve = self._wire_reserves(self._scope)
+        _, collector_left, scanner_left = self._shared_entry_reserves(exit_reserve, auth_reserve)
         if priority == "EXIT_CRITICAL":
             exit_reserve = 0
         self._rest.wire_reserve = exit_reserve + auth_reserve
         self._rest.oauth_wire_reserve = exit_reserve
+        # All native reads run in the same owner thread. A scanner observation
+        # spans more than one RPC, so keep the budget for its remaining reads.
+        reservation = self._scanner_wire
+        if reservation is not None and (governor.clock() >= reservation.expires_at
+                                        or reservation.identity not in scope.allowed["scanner"]):
+            self._scanner_wire = reservation = None
+        if consumer == "scanner":
+            self._scanner_wire = None
+            self._rest.wire_reserve += collector_left
+        elif consumer == "collector":
+            self._rest.wire_reserve += max(scanner_left, reservation.pending_calls if reservation else 0)
         original_renew = self._rest.allow_renew
         captured_book_ns = None
         try:
@@ -432,14 +497,24 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             if fixed_income and endpoint == "asset":
                 self._fi_assets.pop(consumer, None)
             trade_key = None
+            preceding = None
+            quote_started = None
             if endpoint == "quote" and self.trade_stream is not None:
                 with self._scope_lock:
                     trade_key = self._scope.stream_keys.get(identity)
                     if trade_key is not None:
                         self.trade_stream.want(trade_key)
+                if trade_key is not None and identity[1] in EQUITY_FAMILIES:
+                    preceding, _ = self.trade_stream.observation(trade_key)
+                    quote_started = aware_datetime(self._clock())
             reusable = (consumer == "scanner" and endpoint == "asset"
                         and identity[1] in EQUITY_FAMILIES and scope.state == "CURRENT")
             asset = self._scanner_asset(identity, scope) if reusable else None
+            if consumer == "scanner" and endpoint == "asset":
+                needed = len(ROLE_ENDPOINTS["scanner"]) - int(asset is not None)
+                budget = governor.snapshot(reserved_exit=exit_reserve, reserved_auth=auth_reserve)
+                if budget["available_non_exit"] - collector_left < needed:
+                    return self._response("IOL_GATEWAY_RATE_HOLD")
             if asset is None:
                 payload = read_iol_market_payload(self._rest, endpoint, identity)
                 received = aware_datetime(self._clock()).astimezone(timezone.utc)
@@ -455,13 +530,14 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 if self.trade_stream is not None:
                     evidence, hold = None, "IOL_TRADE_STREAM_NOT_READY"
                     if trade_key is not None and self._scope.stream_keys.get(identity) == trade_key:
-                        evidence, hold = self.trade_stream.observation(trade_key)
-                    if matched_trade(evidence, payload, received):
+                        evidence, hold = self._matched_quote_trade(
+                            trade_key, payload, received, quote_started, preceding)
+                    if evidence is not None:
                         payload[TRADE_EVIDENCE] = {**evidence, "identity": list(identity),
                                                    "gateway_generation": self._generation,
                                                    "quote_received_at": received.isoformat()}
                     else:
-                        payload[TRADE_STATUS] = hold or "IOL_TRADE_QUOTE_MISMATCH"
+                        payload[TRADE_STATUS] = hold
             body = {"endpoint": endpoint, "identity": list(identity),
                     "received_at": received.isoformat(), "payload": payload}
             if asset is not None:
@@ -504,6 +580,13 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 captured_book_ns = received_ns
             if asset is not None:
                 self._scanner_asset_reuses += 1
+            if consumer == "scanner" and endpoint == "asset":
+                self._scanner_wire = _ScannerWireReservation(
+                    identity, len(ROLE_ENDPOINTS["scanner"]) - 1, governor.clock() + NATIVE_RPC_WAIT_SECONDS)
+            elif (consumer == "scanner" and endpoint == "quote" and reservation is not None
+                  and reservation.identity == identity):
+                self._scanner_wire = replace(
+                    reservation, pending_calls=1, expires_at=governor.clock() + NATIVE_RPC_WAIT_SECONDS)
             return self._response("OK", wire_calls=governor.calls_total-before,
                                   receipt_sha256=_sha(proof), **body, **fields)
         except CircuitOpenError:
@@ -511,6 +594,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         except IOLRestError as exc:
             state = str(exc)
             status = exc.status_code if type(exc.status_code) is int else None
+            if status == 404 and state == "IOL_REST_HTTP_ERROR":
+                state = "IOL_HTTP_404_" + endpoint.upper()
             retry = exc.retry_after if type(exc.retry_after) is int and exc.retry_after >= 0 else None
             return self._response(state if _REASON.fullmatch(state) else "IOL_GATEWAY_READ_FAILED",
                                   wire_calls=governor.calls_total-before, http_status=status,

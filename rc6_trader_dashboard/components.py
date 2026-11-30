@@ -198,8 +198,16 @@ def value_html(row, field):
     value = lookup(row, field.key)
     if field.kind == "status":
         return badge(value, reason=field_reason(row, field, value))
+    if field.key == "currency" and value == "UNKNOWN":
+        return unverified("Moneda sin acreditar para esta variante.")
+    if field.kind == "report_download":
+        if isinstance(value, str) and re.fullmatch(r"/api/reports/[1-9][0-9]{0,18}/pdf", value):
+            return f"<a class='button' href='{e(value)}'>Descargar PDF</a>"
+        return unverified("El registro no acredita una descarga PDF.")
     if value is None or value == "" or unknown_value(value):
         return unverified(field_reason(row, field, value))
+    if field.key == "settlement" and row.get("settlement_source") == "REQUEST_CANDIDATE":
+        return e(value) + " " + unverified("Plazo solicitado, pendiente de acreditar.", inline=True)
     if field.kind in {"time", "datetime"}:
         formatted = clock(value, include_year=field.kind == "datetime")
         if formatted == UNKNOWN:
@@ -272,12 +280,15 @@ def pager(page, path, filters, table_id):
     def link(offset, text):
         return f"<a class='button' aria-controls='{table_id}' href='{e(path)}?{e(urlencode({**params, 'offset': offset}))}'>{text}</a>"
     visible = len(page.rows)
-    total = value_html({"total": page.total, "total_reason": "La lectura no acredita el total de filas para este alcance."},
-                       Field("total", "Total de filas", "count"))
-    range_text = f"{page.offset + 1}–{page.offset + visible}" if visible else "0"
+    if page.total is None:
+        summary = (f"{visible} {'fila visible' if visible == 1 else 'filas visibles'} · " if visible else "")
+        summary += "Total de filas sin acreditar"
+    else:
+        range_text = f"{page.offset + 1}–{page.offset + visible}" if visible else "0"
+        summary = f"{range_text} de {number(page.total, 0)}"
     more = link(page.offset + 10, "Mostrar 10 más") if page.total is not None and page.offset + visible < page.total else ""
     less = link(max(0, page.offset - 10), "Mostrar menos") if page.offset else ""
-    return f"<nav class='pager' aria-label='Paginación de {e(table_id)}'><span>{range_text} de {total} · {visible} filas</span>{less}{more}</nav>"
+    return f"<nav class='pager' aria-label='Paginación de {e(table_id)}'><span>{e(summary)}</span>{less}{more}</nav>"
 
 
 def table(page, title, columns, extra=(), *, path="", filters=None, table_id="main-table", aggregate=False, identity=True, evidence=True):

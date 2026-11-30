@@ -153,11 +153,11 @@ TABLE_FIELDS = {
     "paper_supervisor_state": "id heartbeat_at state detail",
     "paper_exit_reader_state": "id heartbeat_at state detail",
     "paper_runtime_state": "id heartbeat_at state detail",
-    "intraday_scalping_worker_state": "id heartbeat_at state selected successful failed candidates real_orders_sent detail",
+    "intraday_scalping_worker_state": "id heartbeat_at state selected successful failed confirmed_identities candidates real_orders_sent detail",
     "paper_caucion_cash_sweep_state": "id heartbeat_at state last_attempt_at code paper_id real_orders_sent detail",
     "api_health": "component state detail checked_at last_success_at source",
     "source_sync": "source status last_attempt_at last_success_at items detail",
-    "financial_instrument_catalog": "ticker instrument_type market currency settlement description last_seen_at status capability metadata_json",
+    "financial_instrument_catalog": "ticker instrument_type market currency settlement settlement_source description last_seen_at status capability metadata_json",
     "candidate_identity_v2": "ticker instrument_type market currency settlement can_simulate status detail checked_at",
     "contract_evidence_v2_current": "family ticker market currency settlement source_class snapshot_id evidence_hash observed_at",
     "contract_evidence_v2_snapshots": "snapshot_id family ticker market currency settlement source_class observed_at evidence_hash evidence_json",
@@ -171,7 +171,7 @@ TABLE_FIELDS = {
     "production_history": "symbol instrument_type settlement date_from date_to downloaded_at row_count",
     "history_canonical_v2": "ticker symbol family instrument_type market currency settlement date price_basis adjustment_basis trading_date quality_state source_class source_ref source status row_count rows first_at last_at downloaded_at observed_at known_at",
     "paper_learning_samples": "paper_id source strategy_version feature_timestamp label_timestamp net_return_pct outcome duration_minutes features_json",
-    "report_registry": "id created_at generated_at report_type period_type period_key period_start period_end state pdf_path ai_path",
+    "report_registry": "id created_at generated_at report_type period_type period_key period_start period_end state pdf_path ai_path detail",
     "operational_jobs": "job_key job_name state started_at finished_at last_run_at next_run_at last_success_at detail",
     "paper_notification_worker": "id heartbeat_at state detail last_success_at last_error",
     "history_local_daily_v1": "series_id session known_at identity_json body_json body_hash",
@@ -475,15 +475,15 @@ class Projection:
         for row in rows:
             identity = tuple(row[c] for c in ("ticker", "instrument_type", "market", "currency", "settlement"))
             candidate = mapping.get(identity, {})
+            metadata = contract_labels(validated_metrics(json_object(row.pop("metadata_json", None)), self.now))
             row.update(family=row["instrument_type"], symbol=row["ticker"],
                        identity=json.dumps(identity, separators=(",", ":")),
                        readiness="RUNTIME_READY" if candidate.get("can_simulate") == 1 and candidate.get("status", "").upper() == "AVAILABLE" else "NO_READY" if candidate else UNKNOWN,
                        readiness_as_of=candidate.get("checked_at"), reason=candidate.get("detail"),
-                       source="financial_instrument_catalog · PPI identity; candidate_identity_v2 readiness",
+                       source="financial_instrument_catalog · candidate_identity_v2",
+                       identity_source=metadata.get("_discovery_source") or metadata.get("source"),
                        freshness=freshness(row.get("last_seen_at"), self.now, 14 * 86400),
-                       entry_authority=UNKNOWN)
-            row["metadata"] = contract_labels(validated_metrics(json_object(row.pop("metadata_json", None)), self.now))
-            row["strategy_route"] = row["metadata"].get("strategy_route")
+                       entry_authority=UNKNOWN, metadata=metadata, strategy_route=metadata.get("strategy_route"))
         if len(s.errors) != errors:
             return Page("financial_instrument_catalog + candidate_identity_v2", reason="CATALOG_READ_ERROR")
         return Page("financial_instrument_catalog + candidate_identity_v2", rows,
@@ -733,6 +733,21 @@ class Projection:
                        source="DailyRisk · paper_daily_risk")
         return page
 
+    def worker_status(self, table, label, budget=30):
+        row = self.store.one(table)
+        stamp = row.get("heartbeat_at")
+        grade = freshness(stamp, self.now, budget)
+        return {**row, "worker": label, "source": table, "as_of": stamp,
+                "age_seconds": age(stamp, self.now), "heartbeat_budget_seconds": budget,
+                "observed_state": row.get("state", UNKNOWN), "freshness": grade,
+                "state": row.get("state", UNKNOWN) if grade == "FRESH" else grade}
+
+    @cached_property
+    def scalping_worker(self):
+        # A heartbeat follows each bounded batch, including its evaluation time.
+        interval = max(60, min(3600, self.integer(os.getenv("PAPER_INTRADAY_SCAN_SECONDS"), 180)))
+        return self.worker_status("intraday_scalping_worker_state", "Scalping", interval + 120)
+
     def workers(self, critical=True):
         s = self.store
         rows = []
@@ -740,17 +755,8 @@ class Projection:
                     ("intraday_scalping_worker_state", "Scalping"),
                     ("paper_caucion_cash_sweep_state", "Cauciones · cash sweep"))
         for table, label in datasets:
-            row = s.one(table)
-            stamp = row.get("heartbeat_at")
-            # Scalping publishes once per bounded batch, then waits at least
-            # 180s by default. A 30s heartbeat TTL made a healthy batch stale.
-            budget = (max(60, min(3600, self.integer(os.getenv("PAPER_INTRADAY_SCAN_SECONDS"), 180))) + 120
-                      if table == "intraday_scalping_worker_state" else 30)
-            rows.append({**row, "worker": label, "source": table, "as_of": stamp,
-                         "age_seconds": age(stamp, self.now), "heartbeat_budget_seconds": budget,
-                         "observed_state": row.get("state", UNKNOWN),
-                         "freshness": freshness(stamp, self.now, budget),
-                         "state": row.get("state", UNKNOWN) if freshness(stamp, self.now, budget) == "FRESH" else freshness(stamp, self.now, budget)})
+            rows.append(self.scalping_worker if table == "intraday_scalping_worker_state"
+                        else self.worker_status(table, label))
         runtime = self.runtime
         rows.append({"worker": "Runtime PAPER factual", "source": "observer_state", "as_of": runtime.get("heartbeat_at"),
                      "age_seconds": runtime.get("heartbeat_age"), "freshness": runtime["heartbeat_freshness"],

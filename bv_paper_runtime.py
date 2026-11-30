@@ -222,9 +222,13 @@ def _make_iol_gateway_owner(store, socket_path):
         governor=RateGovernor(market_policy, max_wait_seconds=1.0), owner_managed_auth=True,
         **credentials)
     stream = IOLTradeStreamPool(rest.stream_bearer, active=byma_paper_spot_open)
+    # The 120/min profile budgets the 20 collector reads measured in a busy
+    # wheel minute. Legacy and explicitly reduced profiles retain their limits.
+    collector_slots = 20 if market_policy.max_calls_per_minute >= 120 else 0
     return IOLMarketGateway(rest, allowed=allowed, opened=opened, socket_path=socket_path,
                             supervisor_pid=os.getppid(), trade_stream=stream,
-                            scheduled_references=True, reference_allowed=references)
+                            scheduled_references=True, reference_allowed=references,
+                            collector_slots_per_minute=collector_slots)
 
 
 def run_iol_gateway_worker(store, stop):

@@ -425,10 +425,17 @@ def record_iol_trade_sample(store, observation, *, as_of):
                 counter["stream_session"] = trade["stream_session"]
         except (ValueError, TypeError, ArithmeticError):
             pass
-    return _record_sampled_trade(store, identity, source="IOL_REST_TRADE_SAMPLE", event=event,
-                                 received=received, price=price, receipt_id=evidence.data_sha256,
-                                 wire_sha256=evidence.data_sha256, day_counter=counter,
-                                 cash_multiplier=(str(q.contract.cash_multiplier) if q.contract else "UNKNOWN"))
+    sample = dict(source="IOL_REST_TRADE_SAMPLE", event=event, received=received, price=price,
+                  receipt_id=evidence.data_sha256, wire_sha256=evidence.data_sha256,
+                  day_counter=counter, cash_multiplier=str(q.contract.cash_multiplier) if q.contract else "UNKNOWN")
+    try:
+        return _record_sampled_trade(store, identity, **sample)
+    except sqlite3.OperationalError as exc:
+        if (getattr(exc, "sqlite_errorcode", 0) & 0xff) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            raise
+        # The attempt is atomic and receipt-keyed. A fresh transaction gets
+        # one bounded retry of contention using the same source/receipt clocks.
+        return _record_sampled_trade(store, identity, **sample)
 
 
 def _record_sampled_trade(store, key, *, source, event, received, price, receipt_id,
@@ -436,7 +443,7 @@ def _record_sampled_trade(store, key, *, source, event, received, price, receipt
     series_items = [Series(*key, resolution, source, "RAW", "OBSERVED_NOMINAL_PRICE",
                            "TRADE_SAMPLES", "UNKNOWN", cash_multiplier)
                     for resolution in ("1m", "5m")]
-    with store.connect() as c:
+    with closing(store.connect()) as c, c:
         c.execute("PRAGMA busy_timeout=250")
         c.execute("BEGIN IMMEDIATE")
         state = c.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()

@@ -49,7 +49,7 @@ def shadow_rows(p, kind):
     cut = p.shadow
     if not p.shadow_fresh:
         return Page("CURRENT.json → committed SHADOW generation", state=UNKNOWN,
-                    reason=cut.get("reason") or "SHADOW_CUT_NOT_FRESH")
+                    offset=p.offset, reason=cut.get("reason") or "SHADOW_CUT_NOT_FRESH")
     report = cut["report"]
     if not report:
         return Page("CURRENT.json → read_committed_generation (#466)", state=cut["state"], reason=cut["reason"])
@@ -148,10 +148,17 @@ def shadow_rows(p, kind):
                 "exits": "economic_exit_lab", "event-risk": "event_risk", "strategies": "family_routing"}[kind]
         payload = report.get(name)
         if isinstance(payload, dict):
-            payload = payload.get("rows") or payload.get("families") or payload.get("evaluations") or payload.get("registry")
-        if isinstance(payload, list):
-            rows = [{**row, "entry_authority": False, "as_of": row.get("as_of") or report.get("as_of"),
-                     "source": f"committed SHADOW · {name}", "mode": "SHADOW"} for row in payload if isinstance(row, dict)]
+            groups = [payload[key] for key in ("rows", "families", "evaluations", "registry")
+                      if isinstance(payload.get(key), list)]
+            payload = next((group for group in groups if group), groups[0] if groups else None)
+        if not isinstance(payload, list) or any(not isinstance(row, dict) for row in payload):
+            return Page("CURRENT.json · committed SHADOW generation", offset=p.offset,
+                        as_of=report.get("as_of"), reason="DATASET_NOT_PUBLISHED")
+        rows = [{**row, "entry_authority": False, "as_of": row.get("as_of") or report.get("as_of"),
+                 "source": f"committed SHADOW · {name}", "mode": "SHADOW"} for row in payload]
+        if not rows:
+            return Page("CURRENT.json · committed SHADOW generation", total=0, state="AVAILABLE",
+                        offset=p.offset, as_of=report.get("as_of"))
     return Page("CURRENT.json · committed SHADOW generation", rows[p.offset:p.offset + 10], len(rows),
                 "AVAILABLE" if rows or kind in {"opportunities", "events"} else UNKNOWN,
                 p.offset, report.get("as_of"), "SHADOW; entry_authority=false")
@@ -356,8 +363,6 @@ def family_summary(p):
     if len(s.errors) != errors:
         return Page("candidate_identity_v2", reason="FAMILY_SUMMARY_READ_ERROR")
     for row in rows:
-        row.update(source="candidate_identity_v2", status=UNKNOWN, entry_authority=UNKNOWN,
-                   strategy=UNKNOWN, lifecycle_owner=UNKNOWN, blocker="Routing de estrategia pendiente de reconciliación #466",
-                   scope="Agregado por familia; sin identidad exacta ni mercado, moneda o plazo únicos",
-                   reason="RUNTIME_READY agregado no certifica estrategia ni autoridad de entrada")
-    return Page("candidate_identity_v2 · readiness (not strategy permission)", rows, count[0]["n"] if count else None, "AVAILABLE", p.offset)
+        row.update(source="candidate_identity_v2", scope="Variantes de catálogo agrupadas por familia",
+                   reason="Aptitud registrada en candidate_identity_v2")
+    return Page("candidate_identity_v2", rows, count[0]["n"] if count else None, "AVAILABLE", p.offset)

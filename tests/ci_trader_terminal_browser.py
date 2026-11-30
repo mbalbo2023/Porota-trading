@@ -14,6 +14,7 @@ from pathlib import Path
 import sys
 import tempfile
 from threading import Thread
+from unittest.mock import patch
 from urllib.parse import urlsplit, parse_qs
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,13 +67,43 @@ def serve_fixture(database):
             thread.join()
 
 
+def require_strategy_reason_wrap(database, channel):
+    from playwright.sync_api import sync_playwright
+
+    now = datetime.now(timezone.utc).isoformat()
+    explanation = "RUNTIME_READY agregado no certifica estrategia ni autoridad de entrada en este corte."
+    cut = {"state": "COMMITTED_COHERENT_SHADOW", "reason": "", "status": {}, "report": {
+        "as_of": now, "family_routing": [{"family": "ACCIONES", "strategy": "Equity",
+            "status": "NO_VERIFICADO", "status_reason": explanation, "ready": 0}],
+    }}
+    with patch("rc6_trader_dashboard.projection.read_shadow", return_value=cut):
+        html, _ = build_page("/trading", {}, database)
+
+    with sync_playwright() as playwright, playwright.chromium.launch(channel=channel) as browser:
+        page = browser.new_page()
+        page.set_content(html)
+        reason = page.locator("td[data-label='Estado de estrategia']").get_by_text(explanation, exact=True)
+        for width in (1536, 1280):
+            page.set_viewport_size({"width": width, "height": 960})
+            overflows = reason.evaluate("""node => {
+                const cell = node.closest('td').getBoundingClientRect();
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                return Array.from(range.getClientRects()).some(rect => rect.right > cell.right);
+            }""")
+            assert not overflows, f"Trading strategy status crosses its column at {width}px"
+    return [1536, 1280]
+
+
 def run_exact(output, channel):
     output.mkdir(parents=True, exist_ok=True)
     result = {"schema": visual.SCHEMA, "state": "BLOQUEADO", "routes": [],
               "dataset": "SYNTHETIC_FIXTURE", "provider_requests": 0}
     try:
         with tempfile.TemporaryDirectory(prefix="porota-trader-ui-") as temporary:
-            with serve_fixture(fixture_database(temporary)) as base_url:
+            database = fixture_database(temporary)
+            result["strategy_reason_wrap_widths"] = require_strategy_reason_wrap(database, channel)
+            with serve_fixture(database) as base_url:
                 visual.navigate(base_url, result, channel=channel)
                 visual.require_full_coverage(result)
         result["state"] = "ARTEFACTO_VALIDADO"
