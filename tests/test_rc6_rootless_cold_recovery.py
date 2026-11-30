@@ -49,7 +49,13 @@ class FlatPaperTests(unittest.TestCase):
         with sqlite3.connect(self.db) as connection:
             connection.execute('UPDATE observer_state SET ppi_auth=?,heartbeat_at=?,last_market_data_at=?',
                                ('NOT_ATTEMPTED',now,now))
-        self.assertEqual(cold.flat_book(self.db, provider='IOL_REST')['state'], 'PAPER_FLAT')
+        # The Action stages the classifier from the frozen product, while CI
+        # also runs this control-plane unit on main's older PPI classifier.
+        from scripts import porota_rootless_host as frozen_host
+        with patch.object(frozen_host, 'classify_runtime', return_value={'status':'READY'}) as classifier:
+            self.assertEqual(cold.flat_book(self.db, provider='IOL_REST')['state'], 'PAPER_FLAT')
+        self.assertEqual(classifier.call_args.kwargs['provider'], 'IOL_REST')
+        self.assertEqual(classifier.call_args.args[0]['ppi_auth'], 'NOT_ATTEMPTED')
         with self.assertRaisesRegex(cold.ColdHold,'PAPER_PROCESS_NOT_QUIESCIBLE'):
             cold.flat_book(self.db)
 
