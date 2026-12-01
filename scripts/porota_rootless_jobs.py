@@ -23,7 +23,7 @@ import tempfile
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-from rc6_paper_admission_gate import iol_recovery_due
+from rc6_paper_admission_gate import IOL_T10_STATES, iol_recovery_due
 from rc6_validation_runtime import PROOF_SOURCE
 from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
 from rc6_scheduler_snapshot import instant
@@ -309,7 +309,22 @@ def read_release_revalidation(output, code):
             and (status != "GO_PAPER_SCALPING" or code == 0 and result.get("status") == "GREEN")
             and isinstance(reason, str) and re.fullmatch(r"[A-Z_]{1,96}", reason),
             "PAPER_RELEASE_REVALIDATION_CHILD_UNVERIFIED")
-    return {"source": "PAPER_RELEASE_REVALIDATION", "result": status, "reason": reason, "exit_code": code}
+    summary = {"source": "PAPER_RELEASE_REVALIDATION", "result": status, "reason": reason, "exit_code": code}
+    red = _preopen_red_summary(result)
+    if red is not None:
+        summary.update(red)
+    checked = instant(result.get("generated_at_ar"))
+    if checked is not None:
+        summary.update(checked_at_utc=checked.astimezone(timezone.utc).isoformat(),
+                       checked_at_ar=checked.astimezone(TZ).isoformat())
+    t10 = gate.get("t10_state")
+    if isinstance(t10, str) and t10 in IOL_T10_STATES:
+        summary["t10_state"] = t10
+    checks = result.get("checks")
+    timers = checks.get("required_rc6_timers") if isinstance(checks, dict) else None
+    if isinstance(timers, dict) and timers.get("reason") == "T10_TIMER_NOT_READY":
+        summary["t10_timer_state"] = "T10_TIMER_NOT_READY"
+    return summary
 
 
 def publish_validation(manager, current, root, identity):
@@ -415,7 +430,8 @@ def run_paper_revalidation(root, identity, current, run, *, timeout):
                              stderr=subprocess.DEVNULL, timeout=timeout)
                 receipt = read_release_revalidation(output, result.returncode)
             require(database_snapshot(db) == current.get("database"), "PAPER_RELEASE_DATABASE_IDENTITY_CHANGED")
-            return receipt
+            return {**receipt, "source_sha": current["source_sha"], "source_tree": current["source_tree"],
+                    "image_id": current["image_id"]}
     except Hold as error:
         if str(error) != "OWNER_BUSY":
             raise

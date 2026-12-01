@@ -71,6 +71,12 @@ def _evidence_fallback(root: Path | str | None = None, *, loader=None) -> dict[s
         candidates.extend((base / "decision_evidence_counterfactual_latest.json",
                            base / "decision_evidence_latest.json",
                            base.parent / "reports" / "decision_evidence_latest.json"))
+    else:
+        from cg_paper_workspace import artifact_root
+        try:
+            candidates.append(artifact_root() / "reports" / "decision_evidence_counterfactual_latest.json")
+        except (OSError, ValueError):
+            pass
     evidence_root = os.getenv("RC6_DECISION_EVIDENCE_ROOT", "").strip()
     if evidence_root:
         candidates.extend((Path(evidence_root) / "decision_evidence_counterfactual_latest.json",

@@ -1,8 +1,7 @@
-"""Durable, release-bound preopen interlock for live RC6 PAPER admissions.
+"""Durable, release-bound session interlock for live RC6 PAPER admissions.
 
-The preopen service publishes one small receipt after its read-only probes.
-Consumers fail closed on missing, stale or mismatched receipts. This module
-contains no order client and never authorizes a real broker route.
+The scheduled preopen and live revalidation publish separate receipts.
+Admission requires trusted proof of the current PAPER release and session.
 """
 from __future__ import annotations
 
@@ -36,6 +35,10 @@ RECOVERY_PHASE = "INTRADAY_T10_RECOVERY"
 TECHNICAL_T10_HOLD = "PREOPEN_OR_RELEASE_NOT_GREEN"
 IOL_PROVIDER = "IOL_REST"
 RECOVERY_PROBE_MAX_AGE_SECONDS = 120
+IOL_T10_STATES = frozenset({
+    "T10_CURRENT", "T10_ABSENT", "T10_PRIOR_SESSION", "T10_LATE",
+    "T10_OTHER_RELEASE", "T10_TECHNICAL_HOLD",
+})
 # An operational sampling preference is never an admission whitelist. Keep
 # diagnostics bounded independently of the configured sampling universe.
 CATALOG_DIAGNOSTIC_LIMIT = 64
@@ -226,18 +229,14 @@ def _technical_t10_hold(receipt, provider):
             and receipt.get("reason") == TECHNICAL_T10_HOLD)
 
 
-def _daily_gate_error(receipt, issued, now, *, provider, recover_technical_hold=False):
+def _daily_gate_error(receipt, issued, now, *, provider):
     expected_schema = ("RC6_PAPER_PREOPEN_GATE_V2" if
                        now.date().isoformat() >= NO_GO_UNTIL_EXPLICIT_REARM_FROM_AR
                        else "RC6_PAPER_PREOPEN_GATE_V1")
-    recovery = recover_technical_hold and _technical_t10_hold(receipt, provider)
     if (receipt.get("schema") != expected_schema or receipt.get("phase") != "T_MINUS_10"
-            or (receipt.get("status") != "GO_PAPER_SCALPING" and not recovery)):
+            or receipt.get("status") != "GO_PAPER_SCALPING"):
         return "NO_GO_PAPER_SCALPING"
-    # Legacy technical RED receipts can predate the provider field. A fresh
-    # recovery binds IOL independently. An explicit mismatch still vetoes.
-    recorded_provider = receipt.get("market_provider", provider if recovery else "PPI")
-    if recorded_provider != provider:
+    if receipt.get("market_provider", "PPI") != provider:
         return "PAPER_PREOPEN_PROVIDER_MISMATCH"
     if receipt.get("trade_day_ar") != now.date().isoformat() or issued.date() != now.date():
         return "PAPER_PREOPEN_TRADE_DAY_MISMATCH"
@@ -254,6 +253,50 @@ def _intraday_revalidation_window(at):
     return 10 * 60 + 30 <= at.hour * 60 + at.minute < 17 * 60
 
 
+def _iol_live_session(at):
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+
+    return _intraday_revalidation_window(at) and byma_paper_spot_phase(at) == "OPEN"
+
+
+def _iol_t10_state(path, read, *, now, candidate):
+    """Classify a trusted daily receipt without mistaking custody failure for absence."""
+    try:
+        daily, raw = read(path)
+    except FileNotFoundError:
+        return "T10_ABSENT", None
+    if (not isinstance(daily, dict) or daily.get("schema") != "RC6_PAPER_PREOPEN_GATE_V2"
+            or daily.get("phase") not in ("T_MINUS_10", "T_MINUS_45", "MANUAL_OR_OUTSIDE_SCHEDULE", None)):
+        raise ValueError("PAPER_PREOPEN_RECEIPT_INVALID")
+    issued = _gate_time(daily, now)
+    if daily.get("trade_day_ar") != issued.date().isoformat() or issued > now:
+        raise ValueError("PAPER_PREOPEN_TRADE_DAY_MISMATCH")
+    technical = _technical_t10_hold(daily, IOL_PROVIDER)
+    if daily.get("market_provider", IOL_PROVIDER if technical else "PPI") != IOL_PROVIDER:
+        raise ValueError("PAPER_PREOPEN_PROVIDER_MISMATCH")
+    sha = daily.get("candidate_sha")
+    if not (isinstance(sha, str) and (SHA.fullmatch(sha) or technical and sha == "")):
+        raise ValueError("PAPER_PREOPEN_RECEIPT_INVALID")
+    if not technical and (daily.get("status"), daily.get("reason")) != (
+            "GO_PAPER_SCALPING", "PREOPEN_GREEN_RELEASE_PAPER_ZERO"):
+        raise ValueError("NO_GO_PAPER_SCALPING")
+    digest = hashlib.sha256(raw).hexdigest()
+    if issued.date() != now.date():
+        return "T10_PRIOR_SESSION", digest
+    if daily["phase"] != "T_MINUS_10" or not (issued.hour == 10 and 20 <= issued.minute < 30):
+        return "T10_LATE", digest
+    if technical:
+        return "T10_TECHNICAL_HOLD", digest
+    return ("T10_CURRENT" if sha == candidate else "T10_OTHER_RELEASE"), digest
+
+
+def _read_private_t10(path):
+    from scripts.porota_operator_intent import private_read
+
+    raw = private_read(path)
+    return json.loads(raw), raw
+
+
 def _iol_recovery_proof(result, now):
     """Certify the installed IOL owner from the fresh, non-dry preopen probes."""
     observer = result.get("checks", {}).get("observer_db", {})
@@ -263,6 +306,8 @@ def _iol_recovery_proof(result, now):
     except (KeyError, TypeError, ValueError):
         return False
     return (result.get("schema") == "POROTA_RC6_PREOPEN_V3"
+            and result.get("phase") == REVALIDATION_PHASE
+            and result.get("status") == "GREEN"
             and result.get("red_checks") == []
             and result.get("dry_equivalent") is False
             and 0 <= (now - checked).total_seconds() <= RECOVERY_PROBE_MAX_AGE_SECONDS
@@ -276,7 +321,7 @@ def _iol_recovery_proof(result, now):
 
 
 def publish_release_revalidation(result, *, now, expected_source_sha):
-    """Bind current live preopen checks to the original T−10 and current PAPER release."""
+    """Publish a separate session proof for the current validated PAPER release."""
     now = now.astimezone(TZ)
     reject = {"status": "NO_GO_PAPER_SCALPING"}
     if not _intraday_revalidation_window(now):
@@ -292,38 +337,48 @@ def publish_release_revalidation(result, *, now, expected_source_sha):
     from scripts.porota_operator_intent import private_read
 
     provider = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
+    if provider == IOL_PROVIDER:
+        if not _iol_live_session(now):
+            return {**reject, "reason": "PAPER_RELEASE_REVALIDATION_OUTSIDE_SESSION"}
+        try:
+            t10, digest = _iol_t10_state(private / HOST_V2_RECEIPT.name, _read_private_t10,
+                                         now=now, candidate=expected_source_sha)
+        except (OSError, TypeError, KeyError, ValueError):
+            return {**reject, "reason": "PAPER_RELEASE_REVALIDATION_DAILY_GATE_INVALID"}
+        allowed = _iol_recovery_proof(result, now)
+        receipt = {
+            "schema": REVALIDATION_SCHEMA, "phase": RECOVERY_PHASE,
+            "status": "GO_PAPER_SCALPING" if allowed else "NO_GO_PAPER_SCALPING",
+            "reason": ("PAPER_INTRADAY_PREOPEN_RECOVERED" if allowed
+                       else "PAPER_INTRADAY_REVALIDATION_PROBE_FAILED"),
+            "candidate_sha": expected_source_sha, "candidate_tree_sha": intent["candidate_tree_sha"],
+            "image_id": intent["image_id"], "trade_day_ar": now.date().isoformat(),
+            "issued_at_ar": now.isoformat(timespec="seconds"), "market_provider": IOL_PROVIDER,
+            "daily_gate_sha256": digest, "t10_state": t10, "operator_run_id": intent["rearm_run_id"],
+        }
+        return _write_gate(private / REVALIDATION_NAME, receipt, private=True)
+
     try:
         daily_raw = private_read(private / HOST_V2_RECEIPT.name)
         daily = json.loads(daily_raw)
         issued = _gate_time(daily, now)
-        reason = _daily_gate_error(daily, issued, now, provider=provider, recover_technical_hold=True)
+        reason = _daily_gate_error(daily, issued, now, provider=provider)
     except (OSError, TypeError, KeyError, ValueError):
         return {**reject, "reason": "PAPER_RELEASE_REVALIDATION_DAILY_GATE_UNAVAILABLE"}
     if reason:
         return {**reject, "reason": reason}
 
-    recovery = _technical_t10_hold(daily, provider)
     allowed = result.get("status") == "GREEN" and result.get("phase") == REVALIDATION_PHASE
-    if provider == IOL_PROVIDER:
-        allowed = allowed and result.get("checks", {}).get("observer_db", {}).get("market_provider") == IOL_PROVIDER
-    if recovery:
-        allowed = allowed and _iol_recovery_proof(result, now)
-    elif daily["candidate_sha"] == expected_source_sha:
+    if daily["candidate_sha"] == expected_source_sha:
         return {"status": "GO_PAPER_SCALPING" if allowed else "NO_GO_PAPER_SCALPING",
                 "reason": "PAPER_DAILY_GO_ALREADY_CURRENT" if allowed else TECHNICAL_T10_HOLD}
-    receipt = {"schema": REVALIDATION_SCHEMA, "phase": RECOVERY_PHASE if recovery else REVALIDATION_PHASE,
+    receipt = {"schema": REVALIDATION_SCHEMA, "phase": REVALIDATION_PHASE,
                "status": "GO_PAPER_SCALPING" if allowed else "NO_GO_PAPER_SCALPING",
-               "reason": (("PAPER_INTRADAY_PREOPEN_RECOVERED" if recovery else "PAPER_CURRENT_RELEASE_REVALIDATED")
-                          if allowed else TECHNICAL_T10_HOLD),
+               "reason": "PAPER_CURRENT_RELEASE_REVALIDATED" if allowed else TECHNICAL_T10_HOLD,
                "candidate_sha": expected_source_sha, "trade_day_ar": now.date().isoformat(),
                "issued_at_ar": now.isoformat(timespec="seconds"),
                "daily_gate_sha256": hashlib.sha256(daily_raw).hexdigest(),
                "operator_run_id": intent["rearm_run_id"]}
-    if provider == IOL_PROVIDER:
-        receipt["market_provider"] = provider
-    if recovery:
-        receipt["candidate_tree_sha"] = intent["candidate_tree_sha"]
-        receipt["image_id"] = intent["image_id"]
     return _write_gate(private / REVALIDATION_NAME, receipt, private=True)
 
 
@@ -351,16 +406,14 @@ def _read_gate(path, *, root_owned):
     return receipt, raw
 
 
-def _valid_revalidation(redone, daily_raw, *, now, issued, provider, candidate, intent, recovery):
+def _valid_revalidation(redone, daily_raw, *, now, issued, provider, candidate, intent):
     revalidated_at = _gate_time(redone, now)
     return (intent["candidate_sha"] == candidate
             and redone.get("schema") == REVALIDATION_SCHEMA
-            and redone.get("phase") == (RECOVERY_PHASE if recovery else REVALIDATION_PHASE)
+            and redone.get("phase") == REVALIDATION_PHASE
             and redone.get("status") == "GO_PAPER_SCALPING"
             and redone.get("market_provider", "PPI") == provider
             and redone.get("candidate_sha") == candidate
-            and (not recovery or (redone.get("candidate_tree_sha"), redone.get("image_id")) ==
-                 (intent["candidate_tree_sha"], intent["image_id"]))
             and redone.get("trade_day_ar") == now.date().isoformat()
             and redone.get("daily_gate_sha256") == hashlib.sha256(daily_raw).hexdigest()
             and redone.get("operator_run_id") == intent["rearm_run_id"]
@@ -369,68 +422,112 @@ def _valid_revalidation(redone, daily_raw, *, now, issued, provider, candidate, 
             and issued < revalidated_at <= now)
 
 
-def iol_recovery_due(operator_directory, *, now):
-    """The existing health tick only retries a recoverable same-session RED."""
-    from scripts.porota_operator_intent import private_read
+def _valid_iol_revalidation(receipt, t10, digest, *, now, intent):
+    issued = _gate_time(receipt, now)
+    return (receipt.get("schema") == REVALIDATION_SCHEMA
+            and receipt.get("phase") == RECOVERY_PHASE
+            and receipt.get("status") == "GO_PAPER_SCALPING"
+            and receipt.get("reason") == "PAPER_INTRADAY_PREOPEN_RECOVERED"
+            and receipt.get("market_provider") == IOL_PROVIDER
+            and receipt.get("t10_state") == t10 and "daily_gate_sha256" in receipt
+            and receipt["daily_gate_sha256"] == digest
+            and all(receipt.get(k) == intent[k] for k in ("candidate_sha", "candidate_tree_sha", "image_id"))
+            and receipt.get("operator_run_id") == intent["rearm_run_id"]
+            and receipt.get("trade_day_ar") == now.date().isoformat()
+            and issued.date() == now.date() and issued <= now and _iol_live_session(issued))
 
+
+def iol_recovery_due(operator_directory, *, now):
+    """Retry missing or rejected session evidence on the existing IOL health tick."""
     now = now.astimezone(TZ)
-    if not _intraday_revalidation_window(now):
+    if not _iol_live_session(now):
         return False
     authorized, _, intent = evaluate_rearm(now=now, context="host")
     if not authorized:
         return False
     try:
-        raw = private_read(operator_directory / HOST_V2_RECEIPT.name)
-        daily = json.loads(raw)
-        issued = _gate_time(daily, now)
-        if (not _technical_t10_hold(daily, IOL_PROVIDER) or _daily_gate_error(
-                daily, issued, now, provider=IOL_PROVIDER, recover_technical_hold=True)):
-            return False
+        t10, digest = _iol_t10_state(operator_directory / HOST_V2_RECEIPT.name, _read_private_t10,
+                                    now=now, candidate=intent["candidate_sha"])
     except (OSError, TypeError, KeyError, ValueError):
         return False
+    if t10 == "T10_CURRENT":
+        return False
     try:
-        redone = json.loads(private_read(operator_directory / REVALIDATION_NAME))
+        redone, _ = _read_private_t10(operator_directory / REVALIDATION_NAME)
         if type(redone) is not dict:
             return True
-        return not _valid_revalidation(redone, raw, now=now, issued=issued, provider=IOL_PROVIDER,
-                                       candidate=intent["candidate_sha"], intent=intent, recovery=True)
+        return not _valid_iol_revalidation(redone, t10, digest, now=now, intent=intent)
     except (OSError, TypeError, KeyError, ValueError):
         return True
 
 
+def _iol_admission_status(path, *, now, candidate):
+    authorized, reason, intent = evaluate_rearm(now=now)
+    if not authorized:
+        return False, reason
+    if intent["candidate_sha"] != candidate:
+        return False, "PAPER_PREOPEN_RELEASE_MISMATCH"
+    if not _iol_live_session(now):
+        return False, "PAPER_RELEASE_REVALIDATION_OUTSIDE_SESSION"
+
+    def read_trusted(receipt):
+        return _read_gate(receipt, root_owned=True)
+
+    try:
+        t10, digest = _iol_t10_state(path, read_trusted, now=now, candidate=candidate)
+    except (OSError, TypeError, KeyError, ValueError) as error:
+        reason = str(error)
+        return False, reason if reason in {
+            "NO_GO_PAPER_SCALPING", "PAPER_PREOPEN_TRADE_DAY_MISMATCH", "PAPER_PREOPEN_PROVIDER_MISMATCH",
+            "PAPER_PREOPEN_RECEIPT_UNSAFE", "PAPER_V2_PREOPEN_ROOT_DIRECTORY_UNTRUSTED",
+        } else "PAPER_PREOPEN_RECEIPT_INVALID"
+    if t10 == "T10_CURRENT":
+        return True, ""
+    try:
+        receipt, _ = read_trusted(path.with_name(REVALIDATION_NAME))
+        if _valid_iol_revalidation(receipt, t10, digest, now=now, intent=intent):
+            return True, ""
+    except (OSError, TypeError, KeyError, ValueError):
+        pass
+    return False, "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID"
+
+
 def admission_status(*, now=None, candidate_sha=None, receipt_path=None):
     now = (now or datetime.now(TZ)).astimezone(TZ)
-    pause_reason = operator_pause_reason(now)
-    if pause_reason:
-        return False, pause_reason
     candidate_sha = candidate_sha if candidate_sha is not None else os.getenv("POROTA_BUILD_SHA", "")
     path = Path(receipt_path or (RUNTIME_V2_RECEIPT if
                 now.date().isoformat() >= NO_GO_UNTIL_EXPLICIT_REARM_FROM_AR
                 else RUNTIME_RECEIPT))
+    provider = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
+    root_owned = path == RUNTIME_V2_RECEIPT
+    live_iol = root_owned and provider == IOL_PROVIDER and now.date().isoformat() >= NO_GO_UNTIL_EXPLICIT_REARM_FROM_AR
+    if not live_iol:
+        pause_reason = operator_pause_reason(now)
+        if pause_reason:
+            return False, pause_reason
     if not isinstance(candidate_sha, str) or not SHA.fullmatch(candidate_sha):
         return False, "PAPER_PREOPEN_BUILD_IDENTITY_MISSING"
+    if live_iol:
+        return _iol_admission_status(path, now=now, candidate=candidate_sha)
     try:
-        root_owned = path == RUNTIME_V2_RECEIPT
-        provider = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
         receipt, raw = _read_gate(path, root_owned=root_owned)
         issued = _gate_time(receipt, now)
-        recovery = root_owned and _technical_t10_hold(receipt, provider)
-        reason = _daily_gate_error(receipt, issued, now, provider=provider, recover_technical_hold=recovery)
+        reason = _daily_gate_error(receipt, issued, now, provider=provider)
         if reason:
             return False, reason
-        if not recovery and receipt["candidate_sha"] == candidate_sha:
+        if receipt["candidate_sha"] == candidate_sha:
             return True, ""
         if not root_owned:
             return False, "PAPER_PREOPEN_RELEASE_MISMATCH"
         try:
             redone, _ = _read_gate(path.with_name(REVALIDATION_NAME), root_owned=True)
         except FileNotFoundError:
-            return False, "NO_GO_PAPER_SCALPING" if recovery else "PAPER_PREOPEN_RELEASE_MISMATCH"
+            return False, "PAPER_PREOPEN_RELEASE_MISMATCH"
         allowed, _, intent = evaluate_rearm(now=now)
         if allowed and _valid_revalidation(redone, raw, now=now, issued=issued, provider=provider,
-                                          candidate=candidate_sha, intent=intent, recovery=recovery):
+                                          candidate=candidate_sha, intent=intent):
             return True, ""
-        return False, "NO_GO_PAPER_SCALPING" if recovery else "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID"
+        return False, "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID"
     except FileNotFoundError:
         return False, "PAPER_PREOPEN_RECEIPT_UNSAFE"
     except ValueError as error:

@@ -28,7 +28,7 @@ class DispatcherTests(unittest.TestCase):
         host.private_dir(self.identity.state)
         with host.user_lock(self.identity.state / "deploy.lock"):
             pass
-        self.current = {"source_sha": "a" * 40, "image_id": "sha256:" + "c" * 64,
+        self.current = {"source_sha": "a" * 40, "source_tree": "e" * 40, "image_id": "sha256:" + "c" * 64,
                         "roles": {"observer": "1" * 64, "dashboard": "2" * 64}}
         self.calls = []
         self.manager = types.SimpleNamespace(
@@ -96,6 +96,7 @@ class DispatcherTests(unittest.TestCase):
                                   revalidate_paper_gate=True)
         self.assertEqual(result["source_sha"], self.current["source_sha"])
         self.assertEqual(result["commands"][0]["result"], "GO_PAPER_SCALPING")
+        self.assertEqual(result["commands"][0]["source_tree"], self.current["source_tree"])
         self.assertNotIn("PRIVATE_PAYLOAD", json.dumps(result))
 
     def test_iol_jobs_use_the_verified_observer_namespace_and_preserve_typed_receipt(self):
@@ -252,6 +253,25 @@ class DispatcherTests(unittest.TestCase):
                 self.assertEqual(result["preopen_red_checks"], ["byma_morning_watch"])
                 self.assertNotIn("preopen_red_reasons", result)
                 self.assertNotIn(private, json.dumps(result))
+
+    def test_intraday_receipt_preserves_typed_red_checks_and_both_clocks(self):
+        value = {"schema": "POROTA_RC6_PREOPEN_V3", "status": "RED",
+                 "generated_at_ar": "2026-11-30T16:56:00-03:00",
+                 "red_checks": ["byma_morning_watch"],
+                 "checks": {"byma_morning_watch": {"state": "RED", "reason": "BYMA_WATCH_NOT_TODAY",
+                                                  "errors": ["PRIVATE_PROVIDER_DETAIL"]}},
+                 "paper_admission_receipt": {
+                     "status": "NO_GO_PAPER_SCALPING", "reason": "PAPER_INTRADAY_REVALIDATION_PROBE_FAILED",
+                     "t10_state": "T10_OTHER_RELEASE"}}
+        output = io.BytesIO()
+        output.write(json.dumps(value).encode())
+        result = jobs.read_release_revalidation(output, 2)
+        self.assertEqual(result["preopen_red_checks"], ["byma_morning_watch"])
+        self.assertEqual(result["preopen_red_reasons"], {"byma_morning_watch": "BYMA_WATCH_NOT_TODAY"})
+        self.assertEqual(result["checked_at_ar"], "2026-11-30T16:56:00-03:00")
+        self.assertEqual(result["checked_at_utc"], "2026-11-30T19:56:00+00:00")
+        self.assertEqual(result["t10_state"], "T10_OTHER_RELEASE")
+        self.assertNotIn("PRIVATE_PROVIDER_DETAIL", json.dumps(result))
 
     def test_preopen_rejects_a_future_byma_receipt_dated_today(self):
         at = datetime(2026, 11, 24, 10, 20, tzinfo=preopen.TZ)

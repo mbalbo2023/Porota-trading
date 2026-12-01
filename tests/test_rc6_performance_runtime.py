@@ -141,6 +141,18 @@ def test_pre_signal_rejection_preserves_missing_signal_and_native_reason(tmp_pat
     assert store.open_positions() == []
 
 
+def test_native_hold_keeps_the_typed_reason_in_the_written_decision(tmp_path):
+    from dataclasses import replace
+    store = PaperStore(str(tmp_path/"paper.db"))
+    broker = PaperBroker(store, clock_fn=lambda: (AT+timedelta(seconds=1)).isoformat())
+    blocked = replace(quote(), opening_block_reason="PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID")
+    broker.on_quote(blocked)
+    data = snapshots(store)[0]
+    assert data["decision"]["action"] == "HOLD"
+    assert data["decision"]["reason_code"] == "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID"
+    assert store.open_positions() == []
+
+
 @pytest.mark.parametrize("family", ["ACCIONES", "CEDEARS", "ETFS", "BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES"])
 def test_factual_cost_rounding_matches_existing_authority(family):
     import au_fee_schedule as fees
