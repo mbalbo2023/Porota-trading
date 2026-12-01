@@ -80,7 +80,7 @@ class RootlessContracts(unittest.TestCase):
                 ("HostConfig", "NanoCpus", 1_000_000_000, "RUNTIME_RESOURCE_POLICY"),
                 ("HostConfig", "Memory", 1024**3, "RUNTIME_RESOURCE_POLICY"),
                 ("HostConfig", "CpuShares", 1024, "RUNTIME_RESOURCE_POLICY"),
-                ("Config", "Env", item["Config"]["Env"] + ["TELEGRAM_BOT_TOKEN=fixture"],
+                ("Config", "Env", item["Config"]["Env"] + ["TELEGRAM_BOT_TOKEN=ci-not-real"],
                  "SHADOW_CREDENTIAL_BOUNDARY")):
             with self.subTest(key=key), self.assertRaisesRegex(host.Hold, reason):
                 invalid = copy.deepcopy(item)
