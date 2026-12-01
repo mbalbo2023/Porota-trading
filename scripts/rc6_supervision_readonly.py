@@ -1870,7 +1870,7 @@ def host_capacity_diagnostic(product, tree, slot):
         capacity["host_process_allowed_cpus"] = sorted(os.sched_getaffinity(0))
         require(capacity["memory_bytes"].get("MemTotal", 0) > 0 and capacity["visible_logical_cpus"] > 0,
                 "HOST_CAPACITY_UNVERIFIED")
-        return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": stamp(),
+        return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": datetime.now(timezone.utc).isoformat(),
                 "product_sha": product, "requested_source_tree": tree, "source_sha": candidate,
                 "source_tree": current["source_tree"], "image_id": current["image_id"],
                 "release_attempt": current["attempt"], "runtime_state": current["state"],
