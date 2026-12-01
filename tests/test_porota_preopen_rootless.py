@@ -160,6 +160,25 @@ def test_exact_rootless_release_is_accepted_by_id_without_tags(runtime, role):
     assert result["container_id"] == runtime["current"]["roles"][role]
 
 
+def test_preopen_uses_critical_roles_of_the_isolated_shadow_release(runtime):
+    current = runtime["current"]
+    current["shadow_isolated"] = True
+    current["roles"]["shadow"] = "3" * 64
+    for role in ("observer", "dashboard"):
+        item = runtime["containers"][current["roles"][role]]
+        item["HostConfig"].update(Init=True, CpuShares=host.CPU_SHARES[role], Memory=0, NanoCpus=0)
+        if role == "observer":
+            item["Config"]["Env"].append(f"{host.SHADOW_ISOLATED_ENV}=1")
+    write_private(runtime["current_path"], current)
+    for role in ("observer", "dashboard"):
+        result = preopen.container("porota_production_" + role, role == "observer")
+        assert result["state"] == "GREEN", result
+    del current["roles"]["shadow"]
+    write_private(runtime["current_path"], current)
+    result = preopen.container("porota_production_observer", True)
+    assert result["reason"] == "PREOPEN_ROOTLESS_TOPOLOGY_INVALID"
+
+
 def test_private_current_selects_rootless_without_environment_or_public_marker(runtime, monkeypatch):
     monkeypatch.delenv("POROTA_RUNTIME_BACKEND")
     runtime["marker_path"].unlink()
