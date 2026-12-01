@@ -1891,7 +1891,7 @@ def test_iol_scalping_worker_uses_verified_shadow_lane(tmp_path, monkeypatch, sc
     import rc6_iol_market_gateway as gateway
     from bl_candle_engine import init_schema
     from rc6_dynamic_universe.iol_capacity import cycle_evidence, safe_iol_capacity
-    from rc6_trader_dashboard import generation
+    from rc6_shadow_runtime import persistence
 
     store = PaperStore(tmp_path / "scalping-shadow-priority.sqlite")
     init_schema(store)
@@ -1932,7 +1932,7 @@ def test_iol_scalping_worker_uses_verified_shadow_lane(tmp_path, monkeypatch, sc
                       {"identity": key, "state": "WARM" if key == warm or scenario == "no_hot" else "HOT",
                        "signal_result": "SAMPLES_READY", "pipeline": pipeline,
                        "strategy_source_at": report_at.isoformat(), "book_at": report_at.isoformat()} for key in keys]}}}
-    cut = {"state": "COMMITTED_COHERENT_SHADOW", "report": report}
+    cut = {"state": "LIVE_SELECTION", "report": report}
     if scenario == "owner_changed":
         metrics["session_generation"] = "c" * 64
     elif scenario == "budget_changed":
@@ -1940,8 +1940,8 @@ def test_iol_scalping_worker_uses_verified_shadow_lane(tmp_path, monkeypatch, sc
     elif scenario == "expired":
         report["as_of"] = (AT - timedelta(minutes=3)).isoformat()
     elif scenario == "missing":
-        cut = {"state": "NO_VERIFICADO", "reason": "COMMITTED_GENERATION_NOT_PUBLISHED"}
-    monkeypatch.setattr(generation, "read_shadow", lambda _: cut)
+        cut = {"state": "UNAVAILABLE", "reason": "IOL_LIVE_SELECTION_UNAVAILABLE"}
+    monkeypatch.setattr(persistence, "read_live_selection", lambda _, *, as_of: cut)
     monkeypatch.setattr(gateway, "IOLGatewayClient",
                         lambda **_: SimpleNamespace(owner_status=lambda: metrics))
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
@@ -2033,7 +2033,7 @@ def test_iol_dynamic_capacity_uses_completed_live_cycle_evidence(asset_reused):
 def test_iol_paper_scanner_consumes_current_shadow_hot_scope(tmp_path, monkeypatch, failure):
     import bf_production_paper_observer as scanner
     from rc6_dynamic_universe.iol_capacity import cycle_evidence, safe_iol_capacity
-    from rc6_trader_dashboard import generation
+    from rc6_shadow_runtime import persistence
 
     store = PaperStore(tmp_path / "dynamic-scanner.sqlite")
     keys = [(f"TEST{i}", *GGAL[1:]) for i in range(32)]
@@ -2088,7 +2088,7 @@ def test_iol_paper_scanner_consumes_current_shadow_hot_scope(tmp_path, monkeypat
         report["as_of"] = (AT - timedelta(minutes=6)).isoformat()
     elif failure == "wrong_capacity":
         report["engines"]["EQUITY_SPOT"]["capacity"]["evidence_digest"] = "d" * 64
-    monkeypatch.setattr(generation, "read_shadow", lambda _: {"report": report})
+    monkeypatch.setattr(persistence, "read_live_selection", lambda _, *, as_of: {"report": report})
 
     baseline, _, _, _, old_plan = scanner._cycle_plan(store, iol=True)
     selected, total, _, _, plan = scanner._cycle_plan(store, iol=True, iol_metrics=metrics)

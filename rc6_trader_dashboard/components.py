@@ -90,19 +90,22 @@ def badge(value, *, reason=None):
         return unverified(reason or "El productor del estado no publicó un resultado para este corte.",
                           value=text, status=True)
     key = text.upper()
+    catalog_labels = {"CATALOG_ELIGIBLE": "Apta en catálogo", "CATALOG_BLOCKED": "Sin aptitud de catálogo",
+                      "CATALOG_PENDING": "Evaluación pendiente", "CATALOG_AMBIGUOUS": "Identidad ambigua"}
     if key == "HOT":
         tone, icon = "hot", "◆"
     elif key in {"WARM", "AMARILLO"}:
         tone, icon = "warm", "◇"
     elif key == "DISCOVERY":
         tone, icon = "discovery", "⌕"
-    elif key in {"PASS", "HEALTHY", "FRESH", "RUNNING", "OK", "VERDE"}:
+    elif key in {"PASS", "HEALTHY", "FRESH", "RUNNING", "OK", "VERDE", "CATALOG_ELIGIBLE"}:
         tone, icon = "pass", "✓"
-    elif key in {"FAIL", "BLOCKED", "STALE", "ERROR", "HARD_STOP", "SOFT_STOP", "SERVICE_FAILED", "ROJO"}:
+    elif key in {"FAIL", "BLOCKED", "STALE", "ERROR", "HARD_STOP", "SOFT_STOP", "SERVICE_FAILED", "ROJO",
+                 "CATALOG_BLOCKED", "CATALOG_AMBIGUOUS"}:
         tone, icon = "blocked", "!"
     else:
         tone, icon = "unknown", "·"
-    return f"<span class='badge badge-{tone}' data-status='{e(key)}'><span aria-hidden='true'>{icon}</span> {e(operator_text(text))}</span>"
+    return f"<span class='badge badge-{tone}' data-status='{e(key)}'><span aria-hidden='true'>{icon}</span> {e(catalog_labels.get(key, operator_text(text)))}</span>"
 
 
 @dataclass(frozen=True)
@@ -366,10 +369,15 @@ def filters_form(path, values, *, catalog=False, positions=False):
             continue
         html += f"<label for='filter-{name}'>{label}<input id='filter-{name}' name='{name}' value='{e(values.get(name, ''))}' maxlength='80' autocomplete='off'></label>"
     if not positions:
-        states = ("", "RUNTIME_READY", "NO_READY") if catalog else ("", "HOT", "WARM", "DISCOVERY", "BLOCKED")
-        html += "<label for='filter-state'>Estado<select id='filter-state' name='state'>"
-        for state in states:
-            html += f"<option value='{state}' {'selected' if values.get('state', '') == state else ''}>{state or 'Todos'}</option>"
+        states = (("", "Todas"), ("CATALOG_ELIGIBLE", "Aptas en catálogo"),
+                  ("CATALOG_BLOCKED", "Sin aptitud de catálogo")) if catalog else tuple(
+                      (state, state or "Todos") for state in ("", "HOT", "WARM", "DISCOVERY", "BLOCKED"))
+        selected = values.get("state", "")
+        if catalog:
+            selected = {"RUNTIME_READY": "CATALOG_ELIGIBLE", "NO_READY": "CATALOG_BLOCKED"}.get(selected, selected)
+        html += f"<label for='filter-state'>{'Aptitud de catálogo' if catalog else 'Estado'}<select id='filter-state' name='state'>"
+        for state, label in states:
+            html += f"<option value='{state}' {'selected' if selected == state else ''}>{label}</option>"
         html += "</select></label>"
     html += f"<button class='button primary' type='submit'>Aplicar filtros</button><a class='button' href='{e(path)}'>Limpiar filtros</a></form>"
     return html

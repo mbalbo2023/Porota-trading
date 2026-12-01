@@ -226,7 +226,8 @@ def test_exact_identity_ignores_same_ticker_currency_and_history(database):
     with Store(database, now=NOW) as s:
         rows = Projection(s, {"q": "T000"}).catalog().rows
     assert len(rows) == 1 and rows[0]["currency"] == "ARS"
-    assert rows[0]["readiness"] == "NO_READY"
+    assert rows[0]["readiness"] == "CATALOG_BLOCKED"
+    assert rows[0]["catalog_reason"] != "other currency"
 
 
 def test_missing_candidate_contract_and_database_fail_closed(database, tmp_path):
@@ -234,7 +235,8 @@ def test_missing_candidate_contract_and_database_fail_closed(database, tmp_path)
         c.execute("DROP TABLE candidate_identity_v2")
     with Store(database, now=NOW) as s:
         p = Projection(s)
-        assert p.catalog().rows[0]["readiness"] == "NO_VERIFICADO"
+        assert p.catalog().rows[0]["readiness"] == "CATALOG_PENDING"
+        assert p.catalog().rows[0]["catalog_reason"] == "Falta publicar la evaluación de catálogo de esta variante."
         assert "READY" not in p.counts()
         assert p.shadow["state"] == generation.AWAITING
     missing = tmp_path / "never-create.db"

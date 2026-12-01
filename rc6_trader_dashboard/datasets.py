@@ -46,10 +46,17 @@ def open_capacity_gap(p, plan, capacity):
 
 
 def shadow_rows(p, kind):
-    cut = p.shadow
-    if not p.shadow_fresh:
+    live = None
+    if (getattr(p, "market_provider", None) == "IOL_REST"
+            and kind in {"opportunities", "discovery", "tradeability", "exclusions", "events", "capacity"}):
+        from rc6_shadow_runtime.persistence import read_live_selection
+        live = read_live_selection(p.shadow_root, as_of=p.now)
+    live_selection = live and live["state"] == "LIVE_SELECTION"
+    cut = live if live_selection else p.shadow
+    source_scope = "Selección SHADOW en rueda" if live_selection else "committed SHADOW"
+    if not live_selection and not p.shadow_fresh:
         return Page("CURRENT.json → committed SHADOW generation", state=UNKNOWN,
-                    offset=p.offset, reason=cut.get("reason") or "SHADOW_CUT_NOT_FRESH")
+                    offset=p.offset, reason=(live or {}).get("reason") or cut.get("reason") or "SHADOW_CUT_NOT_FRESH")
     report = cut["report"]
     if not report:
         return Page("CURRENT.json → read_committed_generation (#466)", state=cut["state"], reason=cut["reason"])
@@ -71,7 +78,7 @@ def shadow_rows(p, kind):
                 capacity_detail = (capacity if open_verified else {
                     key: capacity.get(key) for key in ("status", "reason_codes", "evidence_digest",
                                                    "validated_as_of", "expires_at") if key in capacity})
-                rows.append({**discovery, "engine": engine, "source": "committed SHADOW · engines.capacity",
+                rows.append({**discovery, "engine": engine, "source": source_scope + " · engines.capacity",
                              "state": "SHADOW_RECOMMENDATION" if open_verified else UNKNOWN, "as_of": report.get("as_of"),
                              "safe_capacity": capacity.get("safe_limit") if open_verified else None, "safe_capacity_reason": gap,
                              "baseline": report.get("capacity_policy", {}).get("baseline"),
@@ -159,7 +166,8 @@ def shadow_rows(p, kind):
         if not rows:
             return Page("CURRENT.json · committed SHADOW generation", total=0, state="AVAILABLE",
                         offset=p.offset, as_of=report.get("as_of"))
-    return Page("CURRENT.json · committed SHADOW generation", rows[p.offset:p.offset + 10], len(rows),
+    return Page("live-selection.json.gz · SHADOW en rueda" if live_selection else "CURRENT.json · committed SHADOW generation",
+                rows[p.offset:p.offset + 10], len(rows),
                 "AVAILABLE" if rows or kind in {"opportunities", "events"} else UNKNOWN,
                 p.offset, report.get("as_of"), "SHADOW; entry_authority=false")
 
@@ -215,6 +223,8 @@ def instrument_market(p):
         received_at = row.get("received_at") or row.get("observed_at")
         row.update(family=row.get("asset_class"), as_of=row.get("book_at") or row.get("observed_at"),
                    provider_clock=row.get("book_at"), receipt_clock=received_at,
+                   observation_purpose=("Libro para EXIT" if row.get("opening_block_reason") == "IOL_EXIT_OBSERVATION_ONLY"
+                                        else "Observación de mercado"),
                    freshness=freshness(row.get("book_at"), p.now, 120),
                    book_freshness=freshness(row.get("book_at"), p.now, 120),
                    trade_freshness=freshness(row.get("trade_at"), p.now, 120),
