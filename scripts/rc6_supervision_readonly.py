@@ -14,7 +14,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from time import monotonic
+from time import monotonic, sleep
 from zoneinfo import ZoneInfo
 
 
@@ -35,6 +35,7 @@ PREWHEEL_DB_DETAIL = "PREWHEEL_DB_RECEIPTS_20261201"
 LIVE_DETAIL = "LIVE_PATH_DIAGNOSTIC_20261201"
 EXIT_DETAIL = "LIVE_EXIT_CHAIN_20261201"
 ARCHITECTURE_DETAIL = "MARKET_LATENCY_PATH_20261201"
+DEPLOY_LOCK_DETAIL = "HOST_DEPLOY_LOCK_20261201"
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -1677,6 +1678,67 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
                 "timers": timers, "timer_gaps": timer_errors, "runtime": metrics}
 
 
+def deploy_lock_sample(product, tree, slot):
+    candidate, source = locate_installed_source()
+    sys.path.insert(0, str(source))
+    from scripts.porota_rootless_host import DB_RELATIVE, Identity, no_alias
+    from scripts.porota_rootless_jobs import ADAPTED_SERVICES, IOL_JOBS, verified_host
+
+    identity = Identity.current()
+    _, current, _ = verified_host(ROOT, identity)
+    require(current["source_sha"] == candidate and current["health"]["orders_guard"] == "BLOCKED",
+            "INSTALLED_PAPER_GUARD_REQUIRED")
+    with closing(sqlite3.connect((ROOT / DB_RELATIVE).as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+        db.execute("PRAGMA query_only=ON")
+        mode, orders, heartbeat = db.execute("SELECT mode,real_orders_sent,heartbeat_at FROM observer_state WHERE id=1").fetchone()
+    require(mode == "PRODUCTION_PAPER" and type(orders) is int and orders == 0, "INSTALLED_PAPER_DB_SAFETY_REQUIRED")
+    meta = no_alias(identity.state / "deploy.lock").lstat()
+    require(stat.S_ISREG(meta.st_mode) and meta.st_uid == identity.uid and meta.st_nlink == 1 and not meta.st_mode & 0o077,
+            "DEPLOY_LOCK_CUSTODY_REQUIRED")
+    match = (os.major(meta.st_dev), os.minor(meta.st_dev), meta.st_ino)
+    units = ADAPTED_SERVICES | IOL_JOBS | {"porota-runtime-evidence-rc6.service"}
+    power = []
+    for unit in sorted(units):
+        fields = ("Id", "ActiveState", "SubState", "ExecMainStartTimestamp", "ExecMainExitTimestamp")
+        age = subprocess.run(["/usr/bin/systemctl", "show", "--no-pager", "--property=" + ",".join(fields), "--", unit],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2, check=False,
+            env={**identity.environment(), "TZ": "UTC"})
+        values = dict(line.split("=", 1) for line in age.stdout.splitlines() if "=" in line)
+        power.append({key: values.get(key, "") for key in fields})
+    samples = []
+    for index in range(5):
+        owners = []
+        for line in Path("/proc/locks").read_text().splitlines():
+            parts = line.split()
+            if len(parts) < 8 or parts[1] != "FLOCK":
+                continue
+            major, minor, inode = parts[5].split(":")
+            if (int(major, 16), int(minor, 16), int(inode)) != match:
+                continue
+            pid = int(parts[4])
+            holder = {"mode": parts[3], "pid": pid}
+            try:
+                proc = Path("/proc", str(pid))
+                comm = (proc / "comm").read_text().strip()
+                holder["command"] = comm if re.fullmatch(r"[A-Za-z0-9._-]{1,24}", comm) else None
+                holder["unit"] = next((name for name in units if name in (proc / "cgroup").read_text()), None)
+                ticks = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+                uptime = float(Path("/proc/uptime").read_text().split()[0])
+                holder["age_seconds"] = round(max(0, uptime - int(ticks) / os.sysconf("SC_CLK_TCK")), 2)
+            except (OSError, ValueError, IndexError):
+                pass
+            owners.append(holder)
+        samples.append({"at": datetime.now(timezone.utc).isoformat(), "owners": owners})
+        if index < 4:
+            sleep(0.5)
+    return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "product_sha": product,
+            "requested_source_tree": tree, "source_sha": candidate, "source_tree": current["source_tree"],
+            "image_id": current["image_id"], "release_attempt": current["attempt"], "mode": mode,
+            "heartbeat_at": clock(heartbeat), "orders_guard": "BLOCKED", "real_orders_sent": orders,
+            "read_only": True, "ppi_watch_queried": False, "provider_requests_generated": 0,
+            "deploy_lock_samples": samples, "units": power}
+
+
 def request_slot(now):
     changed = subprocess.check_output(["git", "diff-tree", "--no-commit-id", "--name-status", "-r", "HEAD"], text=True)
     entries = changed.splitlines()
@@ -1696,12 +1758,14 @@ def request_slot(now):
                         {**standard, "detail": PREWHEEL_DB_DETAIL},
                         {**standard, "detail": LIVE_DETAIL},
                         {**standard, "detail": EXIT_DETAIL},
+                        {**standard, "detail": DEPLOY_LOCK_DETAIL},
                         {**standard, "detail": ARCHITECTURE_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
     return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2", SPECIALIZED_DETAIL: "3",
                   SOURCE_DETAIL: "4", INTEGRAL_DETAIL: "5", PREWHEEL_DB_DETAIL: "6",
-                  LIVE_DETAIL: "7", EXIT_DETAIL: "8", ARCHITECTURE_DETAIL: "9"}[request.get("detail")]
+                  LIVE_DETAIL: "7", EXIT_DETAIL: "8", ARCHITECTURE_DETAIL: "9",
+                  DEPLOY_LOCK_DETAIL: "10"}[request.get("detail")]
 
 
 def main():
@@ -1720,7 +1784,9 @@ def main():
         require(receipt.get("schema") == SCHEMA and receipt.get("slot") == slot, "SUPERVISION_RECEIPT_INVALID")
         if receipt.get("state") != "OBSERVED":
             raise ValueError(code(receipt.get("reason")) or "SUPERVISION_HOST_READ_UNAVAILABLE")
-        require(receipt.get("product_sha") == product and receipt.get("source_tree") == tree
+        verified_tree = (receipt.get("source_tree") == tree if profile != "10" else
+                         receipt.get("requested_source_tree") == tree and REVISION.fullmatch(receipt.get("source_tree", "")))
+        require(receipt.get("product_sha") == product and verified_tree
                 and receipt.get("read_only") is True and receipt.get("ppi_watch_queried") is False
                 and receipt.get("orders_guard") == "BLOCKED"
                 and type(receipt.get("real_orders_sent")) is int and receipt["real_orders_sent"] == 0
@@ -1738,11 +1804,12 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"}, "SUPERVISION_PROFILE_INVALID")
-            receipt = sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9"}, closed_session=profile == "2",
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"}, "SUPERVISION_PROFILE_INVALID")
+            receipt = (deploy_lock_sample(product, tree, slot) if profile == "10" else
+                       sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9"}, closed_session=profile == "2",
                              specialized=profile == "3", sources=profile == "4", integral=profile == "5",
                              db_receipts=profile == "6", live=profile == "7", exit_chain=profile == "8",
-                             architecture=profile == "9")
+                             architecture=profile == "9"))
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
