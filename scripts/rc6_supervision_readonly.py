@@ -1628,6 +1628,31 @@ def market_latency_path(manager, current, database, at):
             "scanner_cycles":cycle_summary,"local_control":control}
 
 
+def host_resource_controls(manager, current, role):
+    """Read the installed container's own and inherited cgroup controls."""
+    cgroups = Path("/sys/fs/cgroup")
+    pid = manager.check_role(current, role)["State"]["Pid"]
+    try:
+        paths = Path("/proc", str(pid), "cgroup").read_text(encoding="ascii").splitlines()
+        relative = next(path[4:] for path in paths if path.startswith("0::/"))
+        group = (cgroups / relative).resolve(strict=True)
+        require(group != cgroups and group.is_relative_to(cgroups), "CONTAINER_CGROUP_PATH_INVALID")
+        controls = []
+        while group != cgroups:
+            row = {}
+            for field in ("cpu.max", "memory.max", "memory.high", "cpuset.cpus.effective"):
+                try:
+                    row[field] = (group / field).read_text(encoding="ascii").strip()
+                except FileNotFoundError:
+                    row[field] = None
+            controls.append(row)
+            group = group.parent
+        require(manager.check_role(current, role)["State"]["Pid"] == pid, "CONTAINER_PID_CHANGED_DURING_SAMPLE")
+        return {"state": "OBSERVED", "allowed_cpus": sorted(os.sched_getaffinity(pid)), "leaf_to_parent": controls}
+    except (OSError, RuntimeError, StopIteration, ValueError) as exc:
+        return {"state": "NO_VERIFICADO", "reason": code(str(exc)) or "HOST_CGROUP_CONTROLS_UNAVAILABLE"}
+
+
 def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False, sources=False, integral=False,
            db_receipts=False, live=False, exit_chain=False, architecture=False):
     candidate, source = locate_installed_source()
@@ -1728,6 +1753,7 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
                         "sample_seconds": sample_window.get("duration_s"),
                         "cpu_cores_mean": sample_window.get("cpu_cores_mean"),
                         "cpu_delta": sample_window.get("cpu_delta", {}),
+                        "host_controls": host_resource_controls(manager, current, role),
                     }
                 metrics["isolated_resources"] = {"observed_at": observed["observed_at"], "groups": groups}
         require(database_snapshot(database) == before, "DATABASE_IDENTITY_CHANGED_DURING_SAMPLE")
