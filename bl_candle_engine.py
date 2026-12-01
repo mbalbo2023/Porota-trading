@@ -395,7 +395,7 @@ def record_guarded_current_sample(store, identity, capture, *, priority, as_of,
                                  wire_sha256=guard["raw_body_sha256"], cash_multiplier=cash_multiplier)
 
 
-def record_iol_trade_sample(store, observation, *, as_of):
+def record_iol_trade_sample(store, observation, *, as_of, connection=None):
     """Append IOL samples with their source identity; never revise prior series."""
     from rc6_iol_market_data import IOLObservation
 
@@ -428,6 +428,8 @@ def record_iol_trade_sample(store, observation, *, as_of):
     sample = dict(source="IOL_REST_TRADE_SAMPLE", event=event, received=received, price=price,
                   receipt_id=evidence.data_sha256, wire_sha256=evidence.data_sha256,
                   day_counter=counter, cash_multiplier=str(q.contract.cash_multiplier) if q.contract else "UNKNOWN")
+    if connection is not None:
+        return _insert_sampled_trade(connection, identity, **sample)
     try:
         return _record_sampled_trade(store, identity, **sample)
     except sqlite3.OperationalError as exc:
@@ -438,35 +440,39 @@ def record_iol_trade_sample(store, observation, *, as_of):
         return _record_sampled_trade(store, identity, **sample)
 
 
-def _record_sampled_trade(store, key, *, source, event, received, price, receipt_id,
+def _record_sampled_trade(store, key, **sample):
+    with closing(store.connect()) as c, c:
+        c.execute("PRAGMA busy_timeout=250")
+        c.execute("BEGIN IMMEDIATE")
+        return _insert_sampled_trade(c, key, **sample)
+
+
+def _insert_sampled_trade(c, key, *, source, event, received, price, receipt_id,
                           wire_sha256, cash_multiplier, day_counter=None):
     series_items = [Series(*key, resolution, source, "RAW", "OBSERVED_NOMINAL_PRICE",
                            "TRADE_SAMPLES", "UNKNOWN", cash_multiplier)
                     for resolution in ("1m", "5m")]
-    with closing(store.connect()) as c, c:
-        c.execute("PRAGMA busy_timeout=250")
-        c.execute("BEGIN IMMEDIATE")
-        state = c.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        if state is None or tuple(state) != ("PRODUCTION_PAPER", 0):
-            return False
-        missing = [series for series in series_items if not c.execute("""
-            SELECT 1 FROM candle_samples WHERE series_id=? AND event_at=? AND price=?""",
-            (series.key, event, price)).fetchone()]
-        if not missing and source != "IOL_REST_TRADE_SAMPLE":
-            return False
-        if not archive_raw(c, origin=source, row_key=receipt_id, recorded_at=received,
-                           quality="SAMPLED", payload={"identity": key, "trade_at": event,
-                           "price": price, "wire_sha256": wire_sha256,
-                           **({"iol_day_counter": day_counter} if day_counter is not None else {})}):
-            return False
-        sample_id = c.execute("SELECT last_insert_rowid()").fetchone()[0]
-        for series in missing:
-            start, end = bounds(event, series.resolution)
-            CandleArchive.register(c, series)
-            inserted = c.execute("INSERT OR IGNORE INTO candle_samples VALUES(?,?,?,?,?)",
-                                 (series.key, event, price, received, sample_id)).rowcount
-            if inserted:
-                c.execute("INSERT OR IGNORE INTO candle_dirty VALUES(?,?,?)", (series.key, start, end))
+    state = c.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+    if state is None or tuple(state) != ("PRODUCTION_PAPER", 0):
+        return False
+    missing = [series for series in series_items if not c.execute("""
+        SELECT 1 FROM candle_samples WHERE series_id=? AND event_at=? AND price=?""",
+        (series.key, event, price)).fetchone()]
+    if not missing and source != "IOL_REST_TRADE_SAMPLE":
+        return False
+    if not archive_raw(c, origin=source, row_key=receipt_id, recorded_at=received,
+                       quality="SAMPLED", payload={"identity": key, "trade_at": event,
+                       "price": price, "wire_sha256": wire_sha256,
+                       **({"iol_day_counter": day_counter} if day_counter is not None else {})}):
+        return False
+    sample_id = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+    for series in missing:
+        start, end = bounds(event, series.resolution)
+        CandleArchive.register(c, series)
+        inserted = c.execute("INSERT OR IGNORE INTO candle_samples VALUES(?,?,?,?,?)",
+                             (series.key, event, price, received, sample_id)).rowcount
+        if inserted:
+            c.execute("INSERT OR IGNORE INTO candle_dirty VALUES(?,?,?)", (series.key, start, end))
     return True
 
 

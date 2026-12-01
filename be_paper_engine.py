@@ -596,7 +596,7 @@ class PaperStore:
                 # absent or changed concurrently; the heartbeat rolls back.
                 raise RuntimeError("PAPER_REAL_ORDERS_COUNTER_REGRESSION")
 
-    def add_quote(self, q: Quote):
+    def add_quote(self, q: Quote, *, iol_candle_observation=None, iol_sample_as_of=None):
         # Invalid latest evidence remains a tombstone for its requested identity.
         # A validation error must not move it to UNKNOWN and revive an old book.
         currency, market = str(q.currency or "UNKNOWN"), str(q.market or "UNKNOWN")
@@ -614,6 +614,27 @@ class PaperStore:
                        json.dumps(q.ppi_native_rest_book, allow_nan=False) if q.ppi_native_rest_book else None,
                        json.dumps(q.iol_trade_evidence, allow_nan=False) if q.iol_trade_evidence else None,
                        json.dumps(q.iol_native_rest_book, allow_nan=False) if q.iol_native_rest_book else None))
+            if iol_candle_observation is not None:
+                from bl_candle_engine import record_iol_trade_sample
+
+                # The quote already owns SQLite's writer lock. A savepoint
+                # isolates rejected candle evidence from this same quote.
+                c.execute("SAVEPOINT iol_candle_sample")
+                try:
+                    sample_quote = iol_candle_observation.quote
+                    if replace(q, opening_block_reason=sample_quote.opening_block_reason) != sample_quote:
+                        raise ValueError("IOL_CANDLE_QUOTE_MISMATCH")
+                    record_iol_trade_sample(self, iol_candle_observation,
+                                            as_of=iol_sample_as_of, connection=c)
+                except (OSError, sqlite3.Error, ValueError, TypeError, ArithmeticError) as exc:
+                    if not c.in_transaction:
+                        raise
+                    c.execute("ROLLBACK TO iol_candle_sample")
+                    code = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
+                    c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
+                              (iol_sample_as_of or now_iso(), SOURCE, "IOL_CANDLE_TRADE_SAMPLE_HOLD",
+                               None, f"{q.symbol}: {code}"))
+                c.execute("RELEASE iol_candle_sample")
 
     @staticmethod
     def latest_quote_row(connection, position):

@@ -417,7 +417,8 @@ def _ppi_native_book_identity(store, symbol, asset_class, settlement, identity=N
     return exact
 
 
-def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catalog_read_error):
+def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catalog_read_error,
+                            persist_iol=False, observation_hold=None):
     from bl_candle_engine import record_iol_trade_sample
     from bs_instrument_contracts import aware_datetime
     from iol_rest_readonly_rc6 import IOLRestError
@@ -449,21 +450,25 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
             store.event("IOL_ETF_CATALOG_WRITE_HOLD", type(exc).__name__)
     if identity[1] not in EQUITY_FAMILIES and not (live_spot and metadata is not None):
         reason = reason or "IOL_SPECIALIZED_ENTRY_EVIDENCE_REQUIRED"
-    if reason:
-        return replace(observation.quote, opening_block_reason=reason)
-    if identity[1] in EQUITY_FAMILIES:
+    quote = replace(observation.quote, opening_block_reason=reason) if reason else observation.quote
+    candle_observation = observation if not reason and identity[1] in EQUITY_FAMILIES else None
+    if persist_iol:
+        if observation_hold:
+            quote = replace(quote, opening_block_reason=observation_hold)
+        store.add_quote(quote, iol_candle_observation=candle_observation, iol_sample_as_of=now_iso())
+    elif candle_observation is not None:
         try:
             record_iol_trade_sample(store, observation, as_of=now_iso())
         except (OSError, sqlite3.Error, ValueError, TypeError, ArithmeticError) as exc:
             with suppress(OSError, sqlite3.Error):
                 code = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
                 store.event("IOL_CANDLE_TRADE_SAMPLE_HOLD", f"{identity[0]}: {code}")
-    return observation.quote
+    return quote
 
 
 def _read_scanner_quote(reader, store, symbol, asset_class, settlement, *,
                         priority="DISCOVERY", identity=None, scanner_primary=None,
-                        catalog_read_error=False):
+                        catalog_read_error=False, persist_iol=False, observation_hold=None):
     """Reuse one Current+Book GET pair for an optional private native Book1.
 
     A missing/ambiguous five-key cannot bind the diagnostic hash; it does not
@@ -475,7 +480,8 @@ def _read_scanner_quote(reader, store, symbol, asset_class, settlement, *,
     if isinstance(reader, IOLGatewayMarketReader):
         return _read_iol_scanner_quote(reader, store, request=(symbol, asset_class, settlement),
                                        identity=identity, priority=priority,
-                                       catalog_read_error=catalog_read_error)
+                                       catalog_read_error=catalog_read_error, persist_iol=persist_iol,
+                                       observation_hold=observation_hold)
 
     scope = reader.read_scope(priority=priority, identity=identity) if hasattr(reader, "read_scope") else nullcontext()
     with scope:
@@ -3970,11 +3976,11 @@ def run():
                     cycle_requested += 1
                     q = _read_scanner_quote(reader, store, symbol, asset_class, settlement,
                         priority=priority, identity=scope_identity, scanner_primary=scanner_primary,
-                        catalog_read_error=catalog_read_error)
+                        catalog_read_error=catalog_read_error, persist_iol=iol, observation_hold=observation_hold)
                     if coverage and tuple(scope_identity) == coverage.get("rest_followed_trade"):
                         coverage["followed_book"] = book_followup(
                             coverage.get("followed_trade_received_at"), q.book_at, q.observed_at)
-                    if observation_hold:
+                    if observation_hold and not iol:
                         q = replace(q, opening_block_reason=observation_hold)
                     if scanner_primary is not None:
                         try:
@@ -3985,7 +3991,8 @@ def run():
                                   file=sys.stderr, flush=True)
                     # Stale Book never reaches the broker; stale trade with a
                     # fresh Book can supervise exits only, never new entry.
-                    store.add_quote(q)
+                    if not iol:
+                        store.add_quote(q)
                     quotes[(symbol, asset_class, settlement, q.currency, q.market)] = q
                     if _scanner_trade_temporal_rejection(
                             q, broker, store, checked_at=now_iso(), observe_only=bool(observation_hold)):
