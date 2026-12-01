@@ -29,6 +29,7 @@ TAIL = 256
 WHEEL_DETAIL = "WHEEL_INTROSPECTION"
 SESSION_DETAIL = "CLOSED_SESSION_20261130"
 SPECIALIZED_DETAIL = "SPECIALIZED_SESSION_20261130"
+SOURCE_DETAIL = "SOURCE_EVIDENCE_20261130"
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -392,7 +393,19 @@ def shadow_failure_metadata(database):
         with Directory(EvidenceFiles(root)) as folder:
             queue = mapping(folder.read("queue.json"))
             if queue.get("state") != "FAILED":
-                return {"state": code(queue.get("state")), "reason": "NO_FAILED_COLD_QUEUE_OBSERVED"}
+                summary = {"state": code(queue.get("state")), "reason": "NO_FAILED_COLD_QUEUE_OBSERVED"}
+                if queue.get("state") in {"PENDING", "COMPLETE"}:
+                    manifest = _manifest(folder, queue)
+                    summary.update(snapshot_id=manifest["snapshot_id"],
+                                   source_as_of=clock(manifest.get("source_as_of")),
+                                   pack_bytes=count(manifest.get("pack_bytes")))
+                    if queue["state"] == "COMPLETE":
+                        receipt = mapping(folder.read("receipt-" + manifest["snapshot_id"] + ".json"))
+                        require(receipt.get("state") == "COMPLETE"
+                                and receipt.get("manifest_sha256") == queue["manifest_sha256"],
+                                "SHADOW_COLD_COMPLETE_RECEIPT_MISMATCH")
+                        summary["completed_at"] = epoch_clock(receipt.get("completed_at"))
+                return summary
             snapshot = queue.get("snapshot_id")
             if not isinstance(snapshot, str) or not IDENT.fullmatch(snapshot):
                 raise ValueError("SHADOW_COLD_SNAPSHOT_ID")
@@ -913,7 +926,62 @@ def specialized_session_audit(database, at, installed):
             "published_profiles": profiles, "gaps": gaps}
 
 
-def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False):
+def source_wheel_audit(database, observer, operator):
+    """Only bounded flags and reason codes leave the audited host."""
+    from cg_paper_workspace import artifact_root
+
+    flags = ("A3_PRIMARY_USER", "A3_PRIMARY_PASSWORD", "POROTA_FI_EVIDENCE_MANIFEST_SHA256",
+             "POROTA_FI_IOL_MARKET_POLICY_SHA256", "POROTA_FCI_SETTLEMENT_SIGNER_SHA256",
+             "POROTA_FCI_SETTLEMENT_ACCOUNT_SHA256", "PAPER_CAUCION_SWEEP_MODE")
+    env = dict(item.split("=", 1) for item in observer["Config"]["Env"] if "=" in item)
+    directory = artifact_root(database)
+    result = {"observer_bindings_present": {flag: bool(env.get(flag)) for flag in flags},
+              "caucion_sweep_active": env.get("PAPER_CAUCION_SWEEP_MODE") == "ACTIVE_PAPER",
+              "source_files_present": {
+                  "caucion_authority": (operator / "paper-caucion-repo-book-authority-v1.json").is_file(),
+                  "caucion_receipt": (directory / "caucion-repo-book-v1.json").is_file(),
+                  "fixed_income_manifest_default": (database.parent / "fixed-income-evidence/manifest.json").is_file(),
+              }, "caucion_attempts": [], "candles_holds": {}, "gaps": {}}
+    bounds = ("2026-11-30T00:00:00-03:00", "2026-12-01T00:00:00-03:00")
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.25)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        until = monotonic() + 1.5
+        db.set_progress_handler(lambda: int(monotonic() > until), 1000)
+        rows = read_rows(db, result["gaps"], "caucion_attempts", """SELECT
+             evaluated_at,status,code,substr(result_json,1,16384)
+             FROM paper_caucion_cash_sweep_attempts
+             WHERE julianday(evaluated_at)>=julianday(?) AND julianday(evaluated_at)<julianday(?)
+             ORDER BY julianday(evaluated_at) LIMIT 129""", bounds)
+        if len(rows) > 128:
+            result["gaps"]["caucion_attempts"] = "CAUCION_ATTEMPT_LIMIT"
+        for at, state, reason, body in rows[:128]:
+            reasons = payload(body).get("offer_rejections")
+            result["caucion_attempts"].append({"at": clock(at), "status": code(state),
+                "code": code(reason), "offer_rejections": [code(item) for item in reasons[:32]]
+                if isinstance(reasons, list) else None})
+        until = monotonic() + 1.5
+        rows = read_rows(db, result["gaps"], "candle_holds", """SELECT substr(detail,1,1000)
+             FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+             WHERE event_type='IOL_CANDLE_TRADE_SAMPLE_HOLD'
+             AND julianday(event_at)>=julianday(?) AND julianday(event_at)<julianday(?)
+             LIMIT 4097""", bounds)
+        if len(rows) > 4096:
+            result["gaps"]["candle_holds"] = "CANDLE_HOLD_LIMIT"
+        result["candles_holds"] = dict(Counter(code(detail.rpartition(": ")[2]) or
+            ("SQLITE_ERROR_SUBTYPE_ABSENT" if detail.endswith(": OperationalError") else "UNTYPED")
+            for (detail,) in rows[:4096]))
+        until = monotonic() + 1.5
+        rows = read_rows(db, result["gaps"], "catalog", """SELECT instrument_type,status,COUNT(*)
+             FROM financial_instrument_catalog
+             WHERE instrument_type IN ('CAUCIONES','FCI','FUTUROS')
+             GROUP BY instrument_type,status LIMIT 64""")
+        result["catalog_counts"] = [[code(family), code(state), total] for family, state, total in rows]
+    result["cold_queue"] = shadow_failure_metadata(database)
+    return result
+
+
+def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False, sources=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -957,7 +1025,7 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             metrics["closed_session_audit"] = closed_session_audit(database, at, installed)
         elif specialized:
             metrics["specialized_session_audit"] = specialized_session_audit(database, at, installed)
-        else:
+        elif not sources:
             metrics["engine_audit"] = audit_engines(database, at)
         preopen, error = _show_unit(PREOPEN)
         t10 = _scheduled_t10(identity, current, {"service": _service(preopen, "PREOPEN") if not error else {}}, at)
@@ -967,6 +1035,8 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             state = inspect["State"]
             if role == "observer":
                 metrics["iol_configured_budget"] = read_budget_override(inspect)
+                if sources:
+                    metrics["source_wheel_audit"] = source_wheel_audit(database, inspect, identity.operator)
             health = state.get("Health", {}).get("Status")
             containers[role] = {"running": state.get("Running") is True, "oom_killed": state.get("OOMKilled") is True,
                                 "health": health if health in {"healthy", "unhealthy", "starting"} else None,
@@ -1005,10 +1075,12 @@ def request_slot(now):
     request = json.loads(raw)
     standard = {"schema": REQUEST, "slot": slot}
     require(request in (standard, {**standard, "detail": WHEEL_DETAIL},
-                        {**standard, "detail": SESSION_DETAIL}, {**standard, "detail": SPECIALIZED_DETAIL}), "SUPERVISION_REQUEST_INVALID")
+                        {**standard, "detail": SESSION_DETAIL}, {**standard, "detail": SPECIALIZED_DETAIL},
+                        {**standard, "detail": SOURCE_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
-    return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2", SPECIALIZED_DETAIL: "3"}[request.get("detail")]
+    return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2", SPECIALIZED_DETAIL: "3",
+                  SOURCE_DETAIL: "4"}[request.get("detail")]
 
 
 def main():
@@ -1045,8 +1117,9 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3"}, "SUPERVISION_PROFILE_INVALID")
-            receipt = sample(product, tree, slot, wheel=profile == "1", closed_session=profile == "2", specialized=profile == "3")
+            require(profile in {"0", "1", "2", "3", "4"}, "SUPERVISION_PROFILE_INVALID")
+            receipt = sample(product, tree, slot, wheel=profile == "1", closed_session=profile == "2",
+                             specialized=profile == "3", sources=profile == "4")
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
