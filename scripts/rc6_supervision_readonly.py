@@ -405,6 +405,11 @@ def shadow_failure_metadata(database):
                                 and receipt.get("manifest_sha256") == queue["manifest_sha256"],
                                 "SHADOW_COLD_COMPLETE_RECEIPT_MISMATCH")
                         summary["completed_at"] = epoch_clock(receipt.get("completed_at"))
+                        summary["sealed_at"] = epoch_clock(manifest.get("sealed_at"))
+                        for name in ("wall_seconds", "cpu_seconds"):
+                            value = receipt.get(name)
+                            if type(value) in (int, float) and 0 <= value <= 30:
+                                summary[name] = round(value, 4)
                 return summary
             snapshot = queue.get("snapshot_id")
             if not isinstance(snapshot, str) or not IDENT.fullmatch(snapshot):
@@ -929,6 +934,7 @@ def specialized_session_audit(database, at, installed):
 def source_wheel_audit(database, observer, operator):
     """Only bounded flags and reason codes leave the audited host."""
     from cg_paper_workspace import artifact_root
+    from scripts.porota_rootless_host import Hold, parse_env, read_regular
 
     flags = ("A3_PRIMARY_USER", "A3_PRIMARY_PASSWORD", "POROTA_FI_EVIDENCE_MANIFEST_SHA256",
              "POROTA_FI_IOL_MARKET_POLICY_SHA256", "POROTA_FCI_SETTLEMENT_SIGNER_SHA256",
@@ -942,6 +948,11 @@ def source_wheel_audit(database, observer, operator):
                   "caucion_receipt": (directory / "caucion-repo-book-v1.json").is_file(),
                   "fixed_income_manifest_default": (database.parent / "fixed-income-evidence/manifest.json").is_file(),
               }, "caucion_attempts": [], "candles_holds": {}, "gaps": {}}
+    try:
+        config = parse_env(read_regular(ROOT / ".env").decode("utf-8"))
+        result["host_settings_present"] = {flag: bool(config.get(flag)) for flag in flags}
+    except (Hold, OSError, ValueError):
+        result["gaps"]["host_settings"] = "HOST_SETTINGS_UNAVAILABLE"
     bounds = ("2026-11-30T00:00:00-03:00", "2026-12-01T00:00:00-03:00")
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.25)) as db:
         db.execute("PRAGMA query_only=ON")
@@ -961,16 +972,26 @@ def source_wheel_audit(database, observer, operator):
                 "code": code(reason), "offer_rejections": [code(item) for item in reasons[:32]]
                 if isinstance(reasons, list) else None})
         until = monotonic() + 1.5
-        rows = read_rows(db, result["gaps"], "candle_holds", """SELECT substr(detail,1,1000)
+        rows = read_rows(db, result["gaps"], "candle_holds", """SELECT event_at,substr(detail,1,1000)
              FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
              WHERE event_type='IOL_CANDLE_TRADE_SAMPLE_HOLD'
              AND julianday(event_at)>=julianday(?) AND julianday(event_at)<julianday(?)
              LIMIT 4097""", bounds)
         if len(rows) > 4096:
             result["gaps"]["candle_holds"] = "CANDLE_HOLD_LIMIT"
-        result["candles_holds"] = dict(Counter(code(detail.rpartition(": ")[2]) or
-            ("SQLITE_ERROR_SUBTYPE_ABSENT" if detail.endswith(": OperationalError") else "UNTYPED")
-            for (detail,) in rows[:4096]))
+        cut = datetime.fromisoformat("2026-11-30T19:51:06.110182+00:00")
+        classes = {"OperationalError", "IntegrityError", "DatabaseError", "ValueError",
+                   "TypeError", "OSError", "ArithmeticError", "InvalidOperation"}
+        candle_holds = {"before_227_installation": Counter(), "after_227_installation": Counter()}
+        for at, detail in rows[:4096]:
+            when = instant(at)
+            if when is None:
+                result["gaps"]["candle_event_clock"] = "CANDLE_HOLD_CLOCK_INVALID"
+                continue
+            tag = detail.rpartition(": ")[2] or detail
+            reason = code(tag) or (tag if tag in classes else "UNTYPED")
+            candle_holds["before_227_installation" if when < cut else "after_227_installation"][reason] += 1
+        result["candles_holds"] = candle_holds
         until = monotonic() + 1.5
         rows = read_rows(db, result["gaps"], "catalog", """SELECT instrument_type,status,COUNT(*)
              FROM financial_instrument_catalog
