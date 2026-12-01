@@ -41,6 +41,7 @@ ROLE_PRIORITIES = {
 }
 ROLE_ENDPOINTS = {"scanner": frozenset({"asset", "quote", "depth"}),
                   "exit_reader": frozenset({"asset", "depth"})}
+STREAM_PRIORITY_CONSUMERS = ("scanner", "scalping")
 REQUEST_FIELDS = {"op", "consumer", "endpoint", "identity", "priority", "session_generation"}
 SUBSCRIPTION_FIELDS = {"op", "consumer", "identities", "session_generation"}
 RECENT_TRADES_FIELDS = {"op", "consumer", "limit", "session_generation"}
@@ -656,10 +657,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         return self._response("IOL_FI_BOOK2_NOT_YET_CAPTURED" if found_book1
                               else "IOL_FI_BOOK1_NOT_RETAINED")
 
-    def _validate_trade_request(self, request, peer_pid, fields):
-        if set(request) != fields or request["consumer"] != "scanner":
+    def _validate_trade_request(self, request, peer_pid, fields, *, consumers=("scanner",)):
+        if set(request) != fields or request["consumer"] not in consumers:
             raise IOLRestError("IOL_GATEWAY_ROLE_SCOPE_DENIED")
-        if peer_pid is None or not self._role_permitted("scanner", peer_pid):
+        if peer_pid is None or not self._role_permitted(request["consumer"], peer_pid):
             raise IOLRestError("IOL_GATEWAY_UNREGISTERED_CLIENT")
         if request["session_generation"] != self._generation:
             raise IOLRestError("IOL_GATEWAY_OWNER_CHANGED")
@@ -710,7 +711,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         return self._response("OK", observations=observations, receipt_sha256=_sha(proof))
 
     def _recent_trades(self, request, peer_pid):
-        self._validate_trade_request(request, peer_pid, RECENT_TRADES_FIELDS)
+        self._validate_trade_request(request, peer_pid, RECENT_TRADES_FIELDS,
+                                     consumers=STREAM_PRIORITY_CONSUMERS)
         limit = request["limit"]
         if type(limit) is not int or not 0 < limit <= PREPARE_TRADES_LIMIT:
             raise IOLRestError("IOL_GATEWAY_SUBSCRIPTION_LIMIT")
@@ -718,11 +720,15 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         observations = {}
         with self._scope_lock:
             scope = self._scope
+            if scope.state != "CURRENT":
+                return self._response("IOL_GATEWAY_CATALOG_SCOPE_UNVERIFIED")
             samples = recent() if callable(recent) else ()
             checked_at = aware_datetime(self._clock())
             for key, sample in samples:
                 identity = scope.stream_identities.get(key)
                 if identity is None or not isinstance(sample, dict) or sample.get("transport_key") != list(key):
+                    continue
+                if request["consumer"] == "scalping" and identity[1] not in EQUITY_FAMILIES:
                     continue
                 try:
                     trade_at = aware_datetime(sample.get("trade_at")).astimezone(timezone.utc)
@@ -843,7 +849,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if operation == "iol_native_sale_book2":
             return self._first_sale_book2(request, peer_pid)
         if operation in ("register_client", "owner_status"):
-            if operation == "register_client" and request.get("consumer") not in ("scanner", "exit_reader"):
+            if operation == "register_client" and request.get("consumer") not in (*STREAM_PRIORITY_CONSUMERS, "exit_reader"):
                 return self._response("IOL_GATEWAY_ROLE_SCOPE_DENIED")
             result = super().dispatch(request, peer_pid=peer_pid)
             if operation == "owner_status" and result.get("provider") == "IOL_REST":
@@ -878,11 +884,11 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
         return (response.get("provider") == "IOL_REST" and
                 response.get("wire_budget_attached") is True)
 
-    def _scanner_trade_query(self, operation, **fields):
+    def _scanner_trade_query(self, operation, *, consumer="scanner", **fields):
         if self._pinned_owner is None:
             raise IOLRestError("IOL_GATEWAY_OWNER_NOT_PINNED")
         owner_pid, generation = self._pinned_owner
-        response = self._request({"op": operation, "consumer": "scanner",
+        response = self._request({"op": operation, "consumer": consumer,
             **fields, "session_generation": generation},
             require_owner_identity=True)
         if (response.get("schema") != DATA_SCHEMA or response.get("provider") != "IOL_REST"
@@ -960,10 +966,10 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
             raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED") from exc
         return cursor, rows
 
-    def recent_trades(self, limit=PREPARE_TRADES_LIMIT):
+    def recent_trades(self, limit=PREPARE_TRADES_LIMIT, *, consumer="scanner"):
         if type(limit) is not int or not 0 < limit <= PREPARE_TRADES_LIMIT:
             raise IOLRestError("IOL_GATEWAY_SUBSCRIPTION_LIMIT")
-        response = self._scanner_trade_query("iol_recent_trades", limit=limit)
+        response = self._scanner_trade_query("iol_recent_trades", consumer=consumer, limit=limit)
         rows = response.get("observations")
         try:
             if (not isinstance(rows, list) or len(rows) > limit or type(response.get("limit")) is not int
@@ -1057,7 +1063,7 @@ class IOLGatewayMarketReader:
     """Consumer adapter with zero provider credentials or HTTP client."""
 
     def __init__(self, client, *, consumer, trade_clock=None, clock=None):
-        if consumer not in ROLE_PRIORITIES:
+        if consumer not in (*ROLE_PRIORITIES, "scalping"):
             raise ValueError("IOL_GATEWAY_ROLE_SCOPE_REQUIRED")
         self.client, self.consumer = client, consumer
         self.trade_clock, self.clock = trade_clock, clock
@@ -1073,9 +1079,9 @@ class IOLGatewayMarketReader:
         return self.client.trade_coverage(identities)
 
     def recent_trades(self, limit=PREPARE_TRADES_LIMIT):
-        if self.consumer != "scanner":
+        if self.consumer not in STREAM_PRIORITY_CONSUMERS:
             raise IOLRestError("IOL_GATEWAY_ROLE_SCOPE_DENIED")
-        return self.client.recent_trades(limit)
+        return self.client.recent_trades(limit, consumer=self.consumer)
 
     def wait_trade_activity(self, identities, *, after, wait_ms):
         if self.consumer != "scanner":
@@ -1083,7 +1089,7 @@ class IOLGatewayMarketReader:
         return self.client.wait_trade_activity(identities, after=after, wait_ms=wait_ms)
 
     def observe(self, identity, *, contract=None, priority="DISCOVERY", exit_only=False):
-        if exit_only != (self.consumer == "exit_reader"):
+        if self.consumer not in ROLE_PRIORITIES or exit_only != (self.consumer == "exit_reader"):
             raise IOLRestError("IOL_GATEWAY_ROLE_SCOPE_DENIED")
         capture = partial(self.client.market_read, consumer=self.consumer, priority=priority)
         native_books = [] if identity[1] in FIXED_INCOME_FAMILIES else None
@@ -1112,7 +1118,7 @@ class IOLGatewayMarketReader:
 
 def connect_iol_gateway_reader(database, *, consumer, trade_clock=None):
     """Attach only after the runtime parent registers this PID and birth tick."""
-    if consumer not in ROLE_PRIORITIES:
+    if consumer not in (*ROLE_PRIORITIES, "scalping"):
         raise ValueError("IOL_GATEWAY_ROLE_SCOPE_REQUIRED")
     client = IOLGatewayClient(socket_path=iol_gateway_socket_path(database),
                               timeout_seconds=5)

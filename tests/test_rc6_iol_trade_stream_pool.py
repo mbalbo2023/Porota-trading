@@ -150,6 +150,30 @@ def running(pool):
         assert not worker.is_alive()
 
 
+def test_duplicate_trade_keeps_first_socket_observation():
+    market = Market()
+    clock = [RECEIVED]
+    sockets = []
+
+    @contextmanager
+    def connect(url, **kwargs):
+        with market.connect(url, **kwargs) as socket:
+            sockets.append(socket)
+            yield socket
+
+    pool = stream.IOLTradeStreamPool(lambda: "demo-oauth-receipt", clock=lambda: clock[0],
+                                    connect=connect, open_spacing_seconds=0.02)
+    key, = catalogue(1)
+    pool.sync_catalog((key,))
+    with running(pool):
+        wait_for(lambda: pool.evidence(key) is not None)
+        first = pool.evidence(key)
+        clock[0] += timedelta(seconds=5)
+        sockets[0].publish("|".join(key))
+        wait_for(lambda: pool.coverage_metrics()["accepted_trade_frames_total"] == 2)
+        assert pool.evidence(key)["received_at"] == first["received_at"] == RECEIVED.isoformat()
+
+
 def test_540_acknowledged_trades_are_simultaneous_with_stable_assignments_and_exact_bbo():
     market = Market(acknowledge=False)
     pool = stream.IOLTradeStreamPool(lambda: "demo-oauth-receipt", clock=lambda: RECEIVED,

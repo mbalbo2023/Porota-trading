@@ -18,6 +18,7 @@ TRADE_HOLDS = frozenset({"IOL_TRADE_STREAM_NOT_READY", "IOL_TRADE_SUBSCRIPTION_P
                          "IOL_TRADE_SAMPLE_ABSENT", "IOL_TRADE_QUOTE_MISMATCH"})
 MAX_TRADES = 50
 MAX_CONNECTIONS = 12
+TRADE_MARKER_FIELDS = ("trade_at", "day_nominals", "price", "shares")
 HEARTBEAT_SECONDS = 15
 RATE_LIMIT_SECONDS = 60
 
@@ -301,9 +302,12 @@ class IOLTradeStream:
                 previous = cache.get(key)
                 if (self._wanted.get(key) == active[key]
                         and (previous is None or evidence[field] >= previous[field])):
-                    cache[key] = evidence
                     self._accepted_frames[field] += 1
-                    accepted = True
+                    repeated_trade = field == "trade_at" and previous is not None and all(
+                        previous.get(name) == evidence.get(name) for name in TRADE_MARKER_FIELDS)
+                    if not repeated_trade:
+                        cache[key] = evidence
+                        accepted = True
             if (accepted and field == "trade_at" and pool is not None and arrived is not None
                     and token == self._bearer()):
                 pool.record_trade_activity(key, evidence, arrived, decoded_ms)

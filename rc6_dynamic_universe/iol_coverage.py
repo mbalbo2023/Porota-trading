@@ -2,10 +2,67 @@
 from bisect import bisect_left
 from collections import Counter, defaultdict
 
+from rc6_iol_intraday import FRESH_SECONDS
+
 from .common import stamp
 
 
 SCHEMA = "rc6.iol-stream-coverage.v1"
+
+
+def stream_priorities(rows, *, at, confirmed=None):
+    """Classify gateway receipts for observation. Only REST can confirm a pair."""
+    checked = stamp(at)
+    confirmed = confirmed or {}
+    priorities = {}
+    for row in rows:
+        try:
+            key = tuple(row["identity"])
+            if row["state"] != "TRADE_OBSERVED" or len(key) != 5 or key in priorities:
+                continue
+            trade, received = stamp(row["trade_at"]), stamp(row["received_at"])
+            if not trade <= received <= checked or (checked - trade).total_seconds() > FRESH_SECONDS:
+                continue
+            if key in confirmed and (trade, received) <= confirmed[key]:
+                continue
+            priority = "WARM"
+            if "quote_at" in row and 0 <= (checked - stamp(row["quote_at"])).total_seconds() <= FRESH_SECONDS:
+                spread = row.get("spread_bps")
+                if type(spread) in (int, float) and 0 <= spread < 20_000:
+                    priority = "HOT"
+            priorities[key] = priority
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    return priorities
+
+
+def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirmed=None):
+    """Spend existing scanner slots on fresh activity, preserving EXIT and discovery."""
+    priorities = stream_priorities(rows or (), at=at, confirmed=confirmed)
+    matched = {request: priorities[key] for request, key in identities.items() if key in priorities}
+    ordered = {key: i for i, key in enumerate(priorities)}
+    reserved = set(map(tuple, plan["pinned"])) | set(map(tuple, plan["cold"]))
+    pinned = [request for request in symbols if request in opened]
+    protected = [request for request in symbols if request in reserved and request not in pinned]
+    free = len(symbols) - len(pinned) - len(protected)
+    ranked = sorted((r for r in matched if r not in reserved),
+                    key=lambda r: (matched[r] != "HOT", ordered[identities[r]]))
+    chosen = tuple(dict.fromkeys((*pinned, *protected, *ranked[:free], *symbols)))[:len(symbols)]
+    # A ranking changes the read order only. In particular, a freshly
+    # discovered key cannot use this result as opening authority.
+    cold = set(map(tuple, plan["cold"]))
+    selected = {request: matched[request] for request in chosen if request in matched
+                and request not in cold and request not in pinned}
+    ordered_chosen = tuple(sorted(chosen, key=lambda r: (
+        r not in pinned, selected.get(r) != "HOT", selected.get(r) != "WARM")))
+    plan["read_scopes"] = [{"request": request, "identity": identities[request],
+        "priority": ("OPENED_CRITICAL" if request in pinned else selected.get(request, "DISCOVERY"))}
+        for request in ordered_chosen if request in identities]
+    plan["iol_dynamic_selection"] = {"status": "APPLIED" if selected else "BASELINE",
+        "source": "IOL_WEBSOCKET", "warm_slots": sum(p == "WARM" for p in selected.values()),
+        "hot_slots": sum(p == "HOT" for p in selected.values()), "promoted_slots": len(selected),
+        "reason_codes": [] if selected else ["IOL_WS_NO_FRESH_CONFIRMATION_SLOT"]}
+    return ordered_chosen
 
 
 def plan_stream_coverage(identities, priority, previous, *, slots, rest_budget):

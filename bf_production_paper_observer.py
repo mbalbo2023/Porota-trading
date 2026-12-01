@@ -418,7 +418,7 @@ def _ppi_native_book_identity(store, symbol, asset_class, settlement, identity=N
 
 
 def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catalog_read_error,
-                            persist_iol=False, observation_hold=None):
+                            persist_iol=False, observation_hold=None, timings=None):
     from bl_candle_engine import record_iol_trade_sample
     from bs_instrument_contracts import aware_datetime
     from iol_rest_readonly_rc6 import IOLRestError
@@ -429,6 +429,7 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
             or (identity[0], identity[1], identity[4]) != request):
         raise IOLRestError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED")
     checked = aware_datetime(now_iso())
+    lookup_started = time.perf_counter()
     # Test comparators and specialized observations can retain their legacy
     # catalog path. The installed IOL spot profile uses its exact venue terms.
     from rc6_iol_market_gateway import iol_primary_enabled
@@ -441,7 +442,13 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
         else:
             metadata = financial_catalog.lookup(store, *request, market=identity[2], currency=identity[3])
     terms = financial_catalog.quote_terms(metadata, now=checked, iol_live_settlement=live_spot)
+    rest_started = time.perf_counter()
+    if timings is not None:
+        timings["contract_lookup_ms"] = (rest_started - lookup_started) * 1000
     observation = reader.observe(identity, contract=terms.get("contract"), priority=priority)
+    receipt_started = time.perf_counter()
+    if timings is not None:
+        timings["rest_confirmation_ms"] = (receipt_started - rest_started) * 1000
     reason = ("CATALOG_READ_ERROR" if catalog_read_error else terms["opening_block_reason"])
     if metadata and metadata.get("raw", {}).get("iol_local_etf_reference") is True:
         try:
@@ -463,12 +470,14 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
             with suppress(OSError, sqlite3.Error):
                 code = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
                 store.event("IOL_CANDLE_TRADE_SAMPLE_HOLD", f"{identity[0]}: {code}")
+    if timings is not None:
+        timings["receipt_and_persistence_ms"] = (time.perf_counter() - receipt_started) * 1000
     return quote
 
 
 def _read_scanner_quote(reader, store, symbol, asset_class, settlement, *,
                         priority="DISCOVERY", identity=None, scanner_primary=None,
-                        catalog_read_error=False, persist_iol=False, observation_hold=None):
+                        catalog_read_error=False, persist_iol=False, observation_hold=None, timings=None):
     """Reuse one Current+Book GET pair for an optional private native Book1.
 
     A missing/ambiguous five-key cannot bind the diagnostic hash; it does not
@@ -481,7 +490,7 @@ def _read_scanner_quote(reader, store, symbol, asset_class, settlement, *,
         return _read_iol_scanner_quote(reader, store, request=(symbol, asset_class, settlement),
                                        identity=identity, priority=priority,
                                        catalog_read_error=catalog_read_error, persist_iol=persist_iol,
-                                       observation_hold=observation_hold)
+                                       observation_hold=observation_hold, timings=timings)
 
     scope = reader.read_scope(priority=priority, identity=identity) if hasattr(reader, "read_scope") else nullcontext()
     with scope:
@@ -2189,13 +2198,13 @@ def _focus_coverage(store):
     observed_by_ticker = {}
     ready = set()
     source = "PPI_FINANCIAL_CATALOG"
-    with store.connect() as c:
-        normalized_count = c.execute(
-            "SELECT COUNT(*) FROM financial_instrument_catalog"
+    with closing(store.connect()) as c:
+        has_catalog = c.execute(
+            "SELECT EXISTS(SELECT 1 FROM financial_instrument_catalog)"
         ).fetchone()[0]
         placeholders = ",".join("?" for _ in configured)
         tickers = tuple(value[0] for value in configured)
-        if normalized_count:
+        if has_catalog:
             rows = c.execute(f"""SELECT ticker,instrument_type,settlement,status,capability
               FROM financial_instrument_catalog WHERE ticker IN ({placeholders})""",
               tickers).fetchall()
@@ -2311,11 +2320,13 @@ def _publish_focus_health(store, coverage):
             "Catálogo PPI normalizado", success=coverage["state"] == "VERDE")
 
 
-def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, iol=False, iol_metrics=None):
+def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, iol=False, iol_metrics=None,
+                iol_trades=(), iol_confirmed=None):
     """Existing catalog/quote authority, with a durable feasible active basket."""
     from rc6_performance.scanner import sampling_plan
     catalog_error = None
     checked_at = now_iso()
+    catalog_started, catalog_cpu = time.perf_counter(), time.process_time()
     try:
         if iol:
             from bs_instrument_contracts import aware_datetime
@@ -2327,6 +2338,8 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     except sqlite3.Error as exc:
         identities = {}
         catalog_error = getattr(exc, "sqlite_errorname", type(exc).__name__)
+    catalog_ms = (time.perf_counter() - catalog_started) * 1000
+    catalog_cpu_ms = (time.process_time() - catalog_cpu) * 1000
     exact = {request: key for request, key in identities.items() if key is not None}
     legacy_catalog = bool(identities) and not exact
     universe = list(identities if include_legacy_summary and legacy_catalog else exact)
@@ -2339,16 +2352,8 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     positions = store.open_positions()
     opened = list(dict.fromkeys((p["symbol"], p["asset_class"], p["settlement"])
                                 for p in positions))
-    cycles = []
-    with store.connect() as c:
+    with closing(store.connect()) as c:
         row = c.execute("SELECT cursor_after,detail FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1").fetchone()
-        if iol and iol_metrics is not None and exact and not catalog_error:
-            from rc6_dynamic_universe.iol_capacity import read_cycles
-            try:
-                cycles = read_cycles(c)
-            except sqlite3.Error:
-                # Capacity evidence is optional to the existing baseline plan.
-                pass
     previous = None
     if row:
         try:
@@ -2432,6 +2437,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     else:
         plan["catalog_status"] = "ELIGIBLE_INSTRUMENTS" if exact else "NO_ELIGIBLE_INSTRUMENTS"
     if iol:
+        plan["iol_catalog_timings_ms"] = {"wall": round(catalog_ms, 3), "cpu": round(catalog_cpu_ms, 3)}
         plan["cadence_seconds"] = cadence
         if dispatch_limit is not None:
             plan["iol_dispatch_limit"] = dispatch_limit
@@ -2446,23 +2452,15 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
             plan["iol_rest_budget"]["planned_auth_calls"] = auth_calls
         if collector_slots:
             plan["iol_rest_budget"]["planned_collector_calls"] = collector_slots
-        if iol_metrics is not None and exact and not catalog_error:
-            from cg_paper_workspace import artifact_root
-            from rc6_dynamic_universe.iol_capacity import paper_capacity, prioritize_paper_equities
-            from rc6_shadow_runtime.persistence import read_live_selection
-
-            capacity = paper_capacity(cycles, iol_metrics, plan["iol_rest_budget"], as_of=checked_at)
-            report = {}
-            if capacity["status"] == "SHADOW_RECOMMENDATION":
-                report = read_live_selection(artifact_root(store.path) / "dynamic-shadow",
-                                             as_of=checked_at)["report"]
-            symbols, plan = prioritize_paper_equities(
-                symbols, plan, exact, opened, capacity, report, as_of=checked_at)
         if exact and not catalog_error:
+            from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
+
+            symbols = prioritize_ws_reads(symbols, plan, exact, opened, iol_trades,
+                                          at=checked_at, confirmed=iol_confirmed)
             next_symbols, _, _, _ = sampling_plan(
                 universe, opened, focus, **budget, now=checked_at, cursor=after, previous=plan)
             plan["next_iol_subscriptions"] = [exact[request] for request in next_symbols if request in exact]
-    if not plan.get("dynamic_selection"):
+    if "read_scopes" not in plan:
         plan["read_scopes"] = [
             {"request": request, "identity": exact[request], "priority": "DISCOVERY"}
             for request in symbols if request in exact and not catalog_error]
@@ -2485,7 +2483,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     return symbols, len(universe), before, after, plan
 
 
-def _advance_iol_discovery(reader, coverage, *, active_plan=None):
+def _advance_iol_discovery(reader, coverage, *, active_plan=None, recent_rows=None):
     """Read the preceding slice after its dwell, then queue the next slice."""
     from iol_rest_readonly_rc6 import IOLRestError
     from rc6_dynamic_universe.iol_coverage import current_trade_receipts, follow_fresh_discovery, stream_batches
@@ -2514,9 +2512,9 @@ def _advance_iol_discovery(reader, coverage, *, active_plan=None):
             coverage["observation_hold_reason"] = "IOL_GATEWAY_COVERAGE_UNVERIFIED"
     recent = getattr(reader, "recent_trades", None)
     recent_received_at = {}
-    if callable(recent):
+    if recent_rows is not None or callable(recent):
         try:
-            rows = recent(PREPARE_TRADES_LIMIT)
+            rows = recent_rows if recent_rows is not None else recent(PREPARE_TRADES_LIMIT)
             candidates, report = current_trade_receipts(rows, at=now_iso(), max_age_seconds=FRESH_SECONDS)
             recent_received_at = {tuple(row["identity"]): row.get("received_at") for row in rows}
             coverage["recent_stream_activity"] = {name: report[name] for name in ("observed_at", "by_family")}
@@ -2552,7 +2550,8 @@ def _iol_activity_order(symbols, plan, trades):
     hit = {request for request in symbols
            if tuple(scopes.get(request, {}).get("identity") or ()) in candidates}
     return tuple(sorted(symbols, key=lambda request: (
-        scopes.get(request, {}).get("priority") != "OPENED_CRITICAL", request not in hit))), len(hit)
+        scopes.get(request, {}).get("priority") != "OPENED_CRITICAL",
+        request not in hit, scopes.get(request, {}).get("priority") != "HOT"))), len(hit)
 
 
 def _wait_iol_activity(reader, plan, after, *, dispatch_started, metrics):
@@ -2718,7 +2717,7 @@ def _publish_economic_shadow_health(store):
     return summary
 
 
-def _runtime_readiness(store, *, record_event=False, iol_metrics=None):
+def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trades=(), iol_confirmed=None):
     """Distingue cobertura histórica, presupuesto de señales y PIT exacto."""
     focus = _focus_coverage(store)
     _publish_focus_health(store, focus)
@@ -2733,7 +2732,8 @@ def _runtime_readiness(store, *, record_event=False, iol_metrics=None):
          *pit_ready)))
     open_count = len(store.open_positions())
     symbols, eligible_total, cursor_before, cursor_after, active_plan = _cycle_plan(
-        store, focus_candidates=priority, iol=iol, iol_metrics=iol_metrics,
+        store, focus_candidates=priority, iol=iol, iol_metrics=iol_metrics, iol_trades=iol_trades,
+        iol_confirmed=iol_confirmed,
     )
     catalog_read_error = active_plan["catalog_status"] == "CATALOG_READ_ERROR"
     if iol:
@@ -3643,8 +3643,10 @@ def _write_scanner_metrics(store, stage, values):
             with c:
                 c.execute(statement, values)
                 if stage == "UNIVERSE":
-                    c.execute("DELETE FROM symbol_cycle_metrics WHERE id NOT IN (SELECT id FROM symbol_cycle_metrics ORDER BY id DESC LIMIT 10000)")
-                    c.execute("DELETE FROM universe_cycle_metrics WHERE id NOT IN (SELECT id FROM universe_cycle_metrics ORDER BY id DESC LIMIT 5000)")
+                    c.execute("""DELETE FROM symbol_cycle_metrics WHERE id <
+                        (SELECT id FROM symbol_cycle_metrics ORDER BY id DESC LIMIT 1 OFFSET 9999)""")
+                    c.execute("""DELETE FROM universe_cycle_metrics WHERE id <
+                        (SELECT id FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1 OFFSET 4999)""")
     except sqlite3.OperationalError as exc:
         code = getattr(exc, "sqlite_errorcode", None)
         # Extended BUSY/LOCKED codes retain the primary code in the low byte.
@@ -3950,15 +3952,35 @@ def run():
             dispatch_started = time.monotonic()
             if reader is not activity_reader:
                 activity_reader, activity_after, new_trades = reader, None, ()
+                confirmed_trades = {}
             iol_metrics = None
+            ws_rows = ()
+            ws_elapsed_ms = None
             if iol:
                 try:
                     iol_metrics = reader.metrics
                 except Exception as exc:
                     if not iol_gateway_reader_needs_reattach(exc):
                         raise
+                else:
+                    from iol_rest_readonly_rc6 import IOLRestError
+                    from rc6_ppi_shared_feed import SharedFeedUnavailable
+                    from rc6_iol_intraday import FRESH_SECONDS
+
+                    cutoff = datetime.now(timezone.utc) - timedelta(seconds=FRESH_SECONDS)
+                    confirmed_trades = {key: clocks for key, clocks in confirmed_trades.items()
+                                        if clocks[0] >= cutoff}
+                    ws_started = time.perf_counter()
+                    try:
+                        ws_rows = reader.recent_trades()
+                    except (IOLRestError, SharedFeedUnavailable):
+                        pass  # REST retains its existing guards and discovery cadence.
+                    ws_elapsed_ms = (time.perf_counter() - ws_started) * 1000
+            readiness_started = time.perf_counter()
             (focus, symbols, eligible_total, cursor_before, cursor_after,
-             feasibility) = _runtime_readiness(store, record_event=True, iol_metrics=iol_metrics)
+             feasibility) = _runtime_readiness(store, record_event=True, iol_metrics=iol_metrics,
+                                                 iol_trades=ws_rows, iol_confirmed=confirmed_trades if iol else None)
+            readiness_ms = (time.perf_counter() - readiness_started) * 1000
             active_plan = feasibility["active_plan"]
             catalog_read_error = active_plan.get("catalog_status") == "CATALOG_READ_ERROR"
             observation_hold = ("CAUCION_LEDGER_INVALID" if caucion_ledger_blocked else
@@ -3983,13 +4005,15 @@ def run():
             cycle_session_invalid = False
             latencies = []
             iol_pairs = []
+            iol_stages = {}
             if iol:
                 from rc6_dynamic_universe.iol_capacity import cycle_evidence, paired_sample
                 from rc6_dynamic_universe.iol_coverage import book_followup
             coverage = active_plan.get("iol_stream_coverage") if iol else None
             stream_states = {}
             if coverage:
-                stream_states, followed = _advance_iol_discovery(reader, coverage, active_plan=active_plan)
+                stream_states, followed = _advance_iol_discovery(
+                    reader, coverage, active_plan=active_plan, recent_rows=ws_rows)
                 if followed:
                     cold, probed = followed
                     symbols = tuple(probed if request == cold else request for request in symbols)
@@ -4001,6 +4025,7 @@ def run():
                 feasibility["iol_activity_dispatch"] = {"observed": len(new_trades), "scheduled": matched}
                 new_trades = ()
             scopes = {tuple(s["request"]): s for s in active_plan.get("read_scopes", [])}
+            ws_receipt_times = {tuple(row["identity"]): datetime.fromisoformat(row["received_at"]) for row in ws_rows}
             opened_identities = {}
             if iol or getattr(reader, "budget_enabled", False):
                 for p in store.open_positions():
@@ -4010,6 +4035,7 @@ def run():
                 if STOP:
                     break
                 symbol_clock = time.perf_counter()
+                symbol_timings = {} if iol else None
                 try:
                     request_key = (symbol, asset_class, settlement)
                     scope = scopes.get(request_key, {})
@@ -4034,9 +4060,14 @@ def run():
                         cycle_stream_wait += 1
                         continue
                     cycle_requested += 1
+                    if iol and priority in {"WARM", "HOT"} and tuple(scope_identity) in ws_receipt_times:
+                        elapsed = (datetime.now(timezone.utc) - ws_receipt_times[tuple(scope_identity)]).total_seconds()
+                        if elapsed >= 0:
+                            symbol_timings["ws_received_to_confirmation_ms"] = elapsed * 1000
                     q = _read_scanner_quote(reader, store, symbol, asset_class, settlement,
                         priority=priority, identity=scope_identity, scanner_primary=scanner_primary,
-                        catalog_read_error=catalog_read_error, persist_iol=iol, observation_hold=observation_hold)
+                        catalog_read_error=catalog_read_error, persist_iol=iol, observation_hold=observation_hold,
+                        timings=symbol_timings)
                     if coverage and tuple(scope_identity) == coverage.get("rest_followed_trade"):
                         coverage["followed_book"] = book_followup(
                             coverage.get("followed_trade_received_at"), q.book_at, q.observed_at)
@@ -4060,6 +4091,9 @@ def run():
                         continue
                     if iol and asset_class in PAPER_SPOT_FAMILIES and (pair := paired_sample(q, scope_identity)):
                         iol_pairs.append(pair)
+                        confirmed_trades[tuple(scope_identity)] = (
+                            datetime.fromisoformat(q.trade_at),
+                            datetime.fromisoformat(q.iol_trade_evidence["received_at"]))
                     # The independent EXIT supervisor can use the exact
                     # persisted Book without granting a new entry or cash.
                     if not observation_hold:
@@ -4098,6 +4132,8 @@ def run():
                         observation_hold = read_error
                         break
                 finally:
+                    for stage, elapsed in (symbol_timings or {}).items():
+                        iol_stages.setdefault(stage, []).append(elapsed)
                     latency = round((time.perf_counter() - symbol_clock) * 1000, 2)
                     latencies.append(latency)
                     _write_scanner_metrics(store, "SYMBOL",
@@ -4181,6 +4217,13 @@ def run():
                 store.event("IOL_GATEWAY_METRICS_UNVERIFIED" if iol else "PPI_GATEWAY_METRICS_UNVERIFIED",
                             type(exc).__name__)
             if iol:
+                feasibility["iol_scan_timings_ms"] = {
+                    "ws_priority_read": round(ws_elapsed_ms, 3) if ws_elapsed_ms is not None else None,
+                    "readiness": round(readiness_ms, 3),
+                    "stages": {name: {"n": len(values), "p95": round(
+                        sorted(values)[math.ceil(len(values) * .95) - 1], 3)}
+                        for name, values in iol_stages.items()},
+                }
                 feasibility["iol_capacity_cycle"] = cycle_evidence(
                     metrics, iol_pairs, active_plan.get("iol_rest_budget", {}),
                     complete=not (cycle_session_invalid or observation_hold or STOP))

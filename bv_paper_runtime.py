@@ -528,7 +528,7 @@ class ChildProcesses:
         captured parent PID. Failed registration leaves children denied; no
         consumer gains a provider credential or retries a local login.
         """
-        roles = {"scanner": "scanner", "exit_reader": "exit_reader"}
+        roles = {"scanner": "scanner", "exit_reader": "exit_reader", "intraday_scalping": "scalping"}
         try:
             from rc6_ppi_shared_feed import (ReadOnlyUnixFeedClient,
                                              ReadOnlyUnixFeedServer)
@@ -543,7 +543,6 @@ class ChildProcesses:
             else:
                 from rc6_ppi_gateway_reader_adapter import gateway_socket_path
 
-                roles["intraday_scalping"] = "scalping"
                 client = ReadOnlyUnixFeedClient(socket_path=gateway_socket_path(database_path()),
                                                 timeout_seconds=.4)
             status = client.owner_status()
