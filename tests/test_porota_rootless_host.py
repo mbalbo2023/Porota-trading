@@ -25,13 +25,13 @@ TREE = "b" * 40
 IMAGE = "sha256:" + "c" * 64
 
 
-def container_fixture(root, operator, role, *, attempt="next", image=IMAGE, cid=None):
+def container_fixture(root, operator, role, *, attempt="next", image=IMAGE, cid=None, shadow_isolated=False):
     mounts = [{"Type": "bind", "Destination": "/app/data", "Source": str(root / "data"), "RW": True},
               {"Type": "bind", "Destination": "/app/operator", "Source": str(operator), "RW": False}]
     if role == "observer":
         mounts.append({"Type": "bind", "Destination": "/run/secrets/ppi_production.json",
                        "Source": str(root / ".secrets/ppi_production.json"), "RW": False})
-    return {"Id": cid or ("1" if role == "observer" else "2") * 64,
+    item = {"Id": cid or {"observer": "1", "dashboard": "2", "shadow": "5"}[role] * 64,
             "Name": f"/porota-rc6-{role}-{attempt}", "Image": image,
             "Config": {"Image": image, "User": "0:0", "WorkingDir": "/app", "Entrypoint": None,
                 "Cmd": ["python", "o_dashboard.py" if role == "dashboard" else "bv_paper_runtime.py"],
@@ -46,6 +46,14 @@ def container_fixture(root, operator, role, *, attempt="next", image=IMAGE, cid=
                 "Tmpfs": {"/tmp": "rw,noexec,nosuid,size=128m", "/home/botuser/.cache": "rw,noexec,nosuid,size=64m",
                           "/home/botuser/.config": "rw,noexec,nosuid,size=16m"},
                 "PortBindings": {"8000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8000"}]} if role == "dashboard" else {}}}
+    if shadow_isolated:
+        item["HostConfig"].update(Init=True, Memory=0, NanoCpus=0, CpuShares=host.CPU_SHARES[role])
+        if role == "observer":
+            item["Config"]["Env"].append(f"{host.SHADOW_ISOLATED_ENV}=1")
+        if role == "shadow":
+            item["Config"]["Cmd"] = list(host.SHADOW_COMMAND)
+            item["HostConfig"]["NetworkMode"] = "none"
+    return item
 
 
 class RootlessContracts(unittest.TestCase):
@@ -60,6 +68,51 @@ class RootlessContracts(unittest.TestCase):
         self.assertNotIn("performance", host.CONTROLLER_CHILDREN)
         self.assertEqual(len(host.CONTROLLER_CHILDREN), 8)
         self.assertIn("ppi_gateway", host.CONTROLLER_CHILDREN)
+
+    def test_isolated_shadow_requires_no_network_or_credentials_and_relative_cpu(self):
+        operator = self.base / "operator"
+        item = container_fixture(self.base, operator, "shadow", shadow_isolated=True)
+        params = dict(role="shadow", image_id=IMAGE, source_sha=SHA, source_tree=TREE,
+                      attempt="next", root=self.base, operator=operator, shadow_isolated=True)
+        self.assertEqual(host.validate_container(item, **params), item["Id"])
+        for scope, key, value, reason in (
+                ("HostConfig", "NetworkMode", "private", "RUNTIME_ISOLATION"),
+                ("HostConfig", "NanoCpus", 1_000_000_000, "RUNTIME_RESOURCE_POLICY"),
+                ("HostConfig", "Memory", 1024**3, "RUNTIME_RESOURCE_POLICY"),
+                ("HostConfig", "CpuShares", 1024, "RUNTIME_RESOURCE_POLICY"),
+                ("Config", "Env", item["Config"]["Env"] + ["TELEGRAM_BOT_TOKEN=fixture"],
+                 "SHADOW_CREDENTIAL_BOUNDARY")):
+            with self.subTest(key=key), self.assertRaisesRegex(host.Hold, reason):
+                invalid = copy.deepcopy(item)
+                invalid[scope][key] = value
+                host.validate_container(invalid, **params)
+
+    def test_resource_observation_rejects_effective_caps_and_unproven_worker(self):
+        rows = {role: {"cpu_max": "max 100000", "memory_max": "max", "cpu_weight": weight}
+                for role, weight in (("observer", 40), ("dashboard", 20), ("shadow", 10))}
+        rows["shadow"]["worker"] = {"pid": 8, "pid_alive": True, "state": "RUNNING"}
+        host.validate_resource_evidence(rows)
+        with self.assertRaisesRegex(host.Hold, "RUNTIME_EFFECTIVE_RESOURCE_POLICY"):
+            host.validate_resource_evidence({**rows, "observer": {**rows["observer"], "cpu_max": "100000 100000"}})
+        with self.assertRaisesRegex(host.Hold, "RUNTIME_EFFECTIVE_CPU_WEIGHTS"):
+            host.validate_resource_evidence({**rows, "observer": {**rows["observer"], "cpu_weight": 10}})
+        with self.assertRaisesRegex(host.Hold, "SHADOW_WORKER_UNVERIFIED"):
+            host.validate_resource_evidence({**rows, "shadow": {**rows["shadow"], "worker": {}}})
+
+    def test_compose_offers_the_full_host_and_isolates_shadow_from_network(self):
+        import yaml
+
+        manifest = Path(host.__file__).resolve().parents[1] / "compose.rootless.yml"
+        services = yaml.safe_load(manifest.read_text())["services"]
+        self.assertEqual(set(services), set(host.runtime_roles({"shadow_isolated": True})))
+        for role, config in services.items():
+            self.assertEqual(config["cpu_shares"], host.CPU_SHARES[role])
+            self.assertFalse({"cpus", "cpu_quota", "cpuset", "mem_limit", "memswap_limit"} & config.keys())
+            self.assertEqual(config["image"], services["observer"]["image"])
+        self.assertEqual(services["shadow"]["command"], list(host.SHADOW_COMMAND))
+        self.assertEqual(services["shadow"]["network_mode"], "none")
+        self.assertFalse(any(volume["target"].startswith("/run/secrets/")
+                             for volume in services["shadow"]["volumes"]))
 
     def test_iol_preopen_observes_configured_pool_before_trading_and_preserves_registry(self):
         from rc6_iol_market_gateway import IOLGatewayClient
@@ -969,14 +1022,15 @@ class DeploymentFailureTests(unittest.TestCase):
                 return {"fake_test_mapping": True}
             def compose(self, release_dir, directory, *args):
                 if args[0] == "create":
-                    for role in host.ROLES:
-                        item = container_fixture(self.root, self.identity.operator, role, attempt=directory.name)
+                    for role in host.runtime_roles(self.receipt):
+                        item = container_fixture(self.root, self.identity.operator, role, attempt=directory.name,
+                                                 shadow_isolated=self.receipt["shadow_isolated"])
                         item["State"]["Running"] = False
                         docker.containers[item["Id"]] = item
-                        if failure == "partial_create":
+                        if failure == "partial_create" and role == "shadow":
                             raise host.Hold("FAKE_PARTIAL_CREATE")
                     return ""
-                return ("1" if args[-1] == "observer" else "2") * 64
+                return {"observer": "1", "dashboard": "2", "shadow": "5"}[args[-1]] * 64
             def postflight(self, document, started, **kwargs):
                 if failure == "postflight":
                     raise host.Hold("FAKE_RUNTIME_TIMEOUT")
@@ -1152,6 +1206,8 @@ class DeploymentFailureTests(unittest.TestCase):
         starts = [i for i, command in enumerate(manager.docker.calls) if command[:2] == ("container", "start")]
         stops = [i for i, command in enumerate(manager.docker.calls) if command[:2] == ("container", "stop")]
         self.assertTrue(starts and stops and max(stops) < min(starts))
+        self.assertTrue(result["shadow_isolated"])
+        self.assertEqual(set(result["roles"]), {"observer", "dashboard", "shadow"})
         self.assertEqual(set(manager.docker.containers), set(result["roles"].values()))
 
     def test_partial_initial_quiescence_can_retry_only_through_real_migration_producer(self):

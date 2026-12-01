@@ -1035,7 +1035,7 @@ def main(argv=None):
         signal.signal(sig, lambda *_: stop.set())
     if argv == ['--dynamic-shadow-worker']:
         # Local-only reader: no runtime_store/PaperBroker/schema/provider in
-        # this child. The existing supervisor owns periodic execution/restart.
+        # this worker. The rootless service owns its restart when isolated.
         from rc6_shadow_runtime.worker import run_worker
         run_worker(database_path(), stop, clock_fn=now_iso)
         return 0
@@ -1089,7 +1089,8 @@ def main(argv=None):
         children = ChildProcesses({
             gateway: [sys.executable, str(Path(__file__).resolve()), gateway_flag],
             "scanner": [sys.executable, str(ROOT / "bf_production_paper_observer.py")],
-            "dynamic_shadow": [sys.executable, str(Path(__file__).resolve()), "--dynamic-shadow-worker"],
+            **({"dynamic_shadow": [sys.executable, str(Path(__file__).resolve()), "--dynamic-shadow-worker"]}
+               if os.getenv("POROTA_RC6_SHADOW_ISOLATED") != "1" else {}),
             "exit_reader": [sys.executable, str(Path(__file__).resolve()), "--exit-reader"],
             "notifications": [sys.executable, str(Path(__file__).resolve()), "--notification-worker"],
             "candles": [sys.executable, str(Path(__file__).resolve()), "--candle-worker"],

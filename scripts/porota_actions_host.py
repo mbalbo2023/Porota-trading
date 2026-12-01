@@ -63,6 +63,8 @@ def validate_stage(path):
 
 
 def validate_runtime_receipt(receipt, release, returncode, *, download=None):
+    from scripts.porota_rootless_host import runtime_roles, validate_resource_evidence
+
     require(returncode == 0, 'HOST_COMMAND_FAILED')
     require(receipt.get('schema') == 'porota.rootless.deploy.v1'
             and receipt.get('state') == 'VALIDADO_RUNTIME' and receipt.get('phase') == 'COMPLETE',
@@ -79,12 +81,15 @@ def validate_runtime_receipt(receipt, release, returncode, *, download=None):
     require(receipt.get('ppi_watch_touched') is False and receipt.get('boca_touched') is False,
             'PROTECTED_SCOPE_UNVERIFIED')
     roles = receipt.get('roles', {})
-    require(set(roles) == {'observer', 'dashboard'} and all(
-        isinstance(cid, str) and re.fullmatch(r'[0-9a-f]{64}', cid) for cid in roles.values()),
+    require(isinstance(roles, dict) and set(roles) == set(runtime_roles(receipt)) and all(
+        isinstance(cid, str) and re.fullmatch(r'[0-9a-f]{64}', cid) for cid in roles.values()) and
+        len(set(roles.values())) == len(roles),
         'RUNTIME_CONTAINERS_UNVERIFIED')
     health = receipt.get('health', {})
     require(health.get('dashboard') == 'healthy' and health.get('observer') == 'running'
             and health.get('orders_guard') == 'BLOCKED', 'RUNTIME_HEALTH_UNVERIFIED')
+    if receipt.get('shadow_isolated'):
+        validate_resource_evidence(health.get('resources'))
     require(receipt.get('cleanup', {}).get('state') == 'COMPLETE', 'RUNTIME_CLEANUP_INCOMPLETE')
 
 

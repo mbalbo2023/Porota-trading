@@ -28,8 +28,8 @@ from rc6_validation_runtime import PROOF_SOURCE
 from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
 from rc6_scheduler_snapshot import instant
 from scripts.porota_rootless_host import (
-    Hold, Host, Identity, DB_RELATIVE, database_snapshot, no_alias,
-    read_regular, read_release_state, require, user_lock, write_json,
+    Hold, Host, Identity, DB_RELATIVE, ROLES, database_snapshot, no_alias,
+    read_regular, read_release_state, require, runtime_roles, user_lock, write_json,
 )
 
 POSTCLOSE = "porota-snapshot-postclose-rc6.service"
@@ -175,8 +175,10 @@ def verified_host(root, identity):
     current, release = read_release_state(identity)
     manager = Host(root, identity)
     require(manager.boundary() == current.get("daemon_id"), "SCHEDULER_DAEMON_CHANGED")
-    require(set(current.get("roles", {})) == {"observer", "dashboard"}, "SCHEDULER_PAIR_REQUIRED")
-    for role in current["roles"]:
+    require(set(current.get("roles", {})) == set(runtime_roles(current)), "SCHEDULER_PAIR_REQUIRED")
+    # Scheduled PAPER work requires the observer and dashboard. SHADOW has
+    # its own restart boundary and is independently observed by the inventory.
+    for role in ROLES:
         require(manager.check_role(current, role)["State"].get("Running") is True, "SCHEDULER_RUNTIME_STOPPED")
     database_snapshot(root / DB_RELATIVE)
     return manager, current, release

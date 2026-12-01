@@ -30,8 +30,8 @@ services:
       io.porota.project: rc6
       io.porota.role: observer
       io.porota.attempt: ${POROTA_ATTEMPT}
-    cpus: 1.0
-    mem_limit: 1g
+    # Relative weight during contention. Leave CPU bandwidth and RAM available.
+    cpu_shares: 1024
     pids_limit: 256
     healthcheck: {disable: true}
     volumes:
@@ -49,6 +49,31 @@ services:
         target: /app/operator
         read_only: true
         bind: {create_host_path: false}
+  shadow:
+    <<: *runtime
+    container_name: porota-rc6-shadow-${POROTA_ATTEMPT:?attempt_required}
+    command: [python, bv_paper_runtime.py, --dynamic-shadow-worker]
+    env_file:
+      - path: ${POROTA_ENV_DIR:?private_env_required}/shadow.env
+        format: raw
+    labels:
+      io.porota.project: rc6
+      io.porota.role: shadow
+      io.porota.attempt: ${POROTA_ATTEMPT}
+    network_mode: none
+    cpu_shares: 256
+    pids_limit: 128
+    healthcheck: {disable: true}
+    volumes:
+      - type: bind
+        source: ${POROTA_ROOT:?existing_root_required}/data
+        target: /app/data
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${POROTA_OPERATOR_DIR:?operator_custody_required}
+        target: /app/operator
+        read_only: true
+        bind: {create_host_path: false}
   dashboard:
     <<: *runtime
     container_name: porota-rc6-dashboard-${POROTA_ATTEMPT:?attempt_required}
@@ -60,8 +85,7 @@ services:
       io.porota.project: rc6
       io.porota.role: dashboard
       io.porota.attempt: ${POROTA_ATTEMPT}
-    cpus: 0.5
-    mem_limit: 512m
+    cpu_shares: 512
     pids_limit: 128
     ports: ["127.0.0.1:8000:8000"]
     volumes:

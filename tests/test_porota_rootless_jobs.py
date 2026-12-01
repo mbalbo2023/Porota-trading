@@ -35,6 +35,19 @@ class DispatcherTests(unittest.TestCase):
             docker=types.SimpleNamespace(call=lambda *args, **kwargs: self.calls.append(args)),
             check_role=lambda current, role: {"State": {"Running": True}})
 
+    def test_stopped_shadow_does_not_veto_scheduled_paper_work(self):
+        self.current.update(shadow_isolated=True, daemon_id="fixture")
+        self.current["roles"]["shadow"] = "3" * 64
+        self.manager.boundary = lambda: "fixture"
+        self.manager.check_role = lambda current, role: {"State": {"Running": role != "shadow"}}
+        with patch.object(jobs, "read_release_state", return_value=(self.current, {})), \
+             patch.object(jobs, "Host", return_value=self.manager), \
+             patch.object(jobs, "database_snapshot", return_value={"real_orders_sent": 0}):
+            self.assertEqual(jobs.verified_host(self.root, self.identity)[1], self.current)
+            del self.current["roles"]["shadow"]
+            with self.assertRaisesRegex(host.Hold, "SCHEDULER_PAIR_REQUIRED"):
+                jobs.verified_host(self.root, self.identity)
+
     def test_postclose_preserves_three_commands_and_publishes_campaign_on_dashboard(self):
         self.current.update(deployment_sha="d" * 40, source_tree="e" * 40,
                             health={"orders_guard": "BLOCKED"})
