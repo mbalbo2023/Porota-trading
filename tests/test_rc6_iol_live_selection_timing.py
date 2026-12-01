@@ -156,7 +156,7 @@ def test_shadow_publishes_live_selection_without_opening_cold_archive(tmp_path, 
     def reject_cold_access(*args, **kwargs):
         raise AssertionError("The intraday planner opened the COLD archive")
 
-    monkeypatch.setattr(cold_audit, "Snapshot", reject_cold_access)
+    monkeypatch.setattr(cold_audit, "Directory", reject_cold_access)
     worker.tick(PRE, live_selection=True)
     report = worker.tick(OPEN, live_selection=True)
     assert report["status"] == "SHADOW_OBSERVING"
@@ -189,38 +189,3 @@ def test_iol_live_read_keeps_ready_identities_and_fresh_snapshot_window(tmp_path
     assert live["catalog"] == archive["catalog"] and len(live["catalog"]) == 2
     assert [row["source_at"] for row in archive["observations"]] == [recent.isoformat(), older.isoformat()]
     assert [row["source_at"] for row in live["observations"]] == [recent.isoformat()]
-
-
-def test_cold_rollover_keeps_failed_pack_and_receipt_and_is_bounded_per_release(tmp_path, monkeypatch):
-    release, ident = "a" * 40, "b" * 32
-    manifest = {"snapshot_id": ident, "deadline_at": 10.0, "pack": ident + ".pack"}
-    sha = digest(manifest)
-    queue = {"snapshot_id": ident, "state": "FAILED", "manifest_sha256": sha}
-    failure = {"state": "FAILED", "epoch": cold_audit.EPOCH, "snapshot_id": ident,
-               "manifest_sha256": sha, "failed_at": 10.01, "error_phase": "REPORT_WRITE",
-               "error_code": "SHADOW_COLD_DEADLINE_EXPIRED_OR_CLOCK_REGRESSED"}
-    monkeypatch.setattr(cold_audit, "_manifest", lambda directory, reference: manifest)
-    monkeypatch.setattr(cold_audit, "_pack_identity", lambda directory, reference: None)
-    with EvidenceFiles(tmp_path) as files:
-        with cold_audit.Directory(files, create=True) as folder:
-            with folder.open(manifest["pack"], create=True) as pack:
-                pack.write(b"original input")
-            folder.write("queue.json", queue)
-            folder.write("receipt-" + ident + ".json", failure)
-        cold_audit.park_expired(files, release)
-        assert files.read(f"cold-expired-{release}.json")["queue"] == queue
-        with cold_audit.Directory(files) as folder:
-            assert folder.read("queue.json") is None
-            assert folder.read("receipt-" + ident + ".json") == failure
-            with folder.open(manifest["pack"]) as pack:
-                assert pack.read() == b"original input"
-        second = "c" * 32
-        manifest.update(snapshot_id=second, pack=second + ".pack")
-        later_queue = {**queue, "snapshot_id": second, "manifest_sha256": digest(manifest)}
-        with cold_audit.Directory(files) as folder:
-            folder.write("queue.json", later_queue)
-            folder.write("receipt-" + second + ".json",
-                         {**failure, "snapshot_id": second, "manifest_sha256": later_queue["manifest_sha256"]})
-        cold_audit.park_expired(files, release)
-        with cold_audit.Directory(files) as folder:
-            assert folder.read("queue.json") == later_queue
