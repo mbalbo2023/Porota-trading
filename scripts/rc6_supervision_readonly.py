@@ -1393,7 +1393,6 @@ pids = {key: child["pid"] for key,child in health.get("children", {}).items()
 baseline = {role: read_cpu(pid) for role,pid in pids.items()}
 before_throttle = throttles()
 owner = IOLGatewayClient(socket_path=iol_gateway_socket_path(hot), timeout_seconds=2)
-begin = time.monotonic()
 result = {"source_sha": sha, "source_tree": tree, "started_at": stamp(), "samples": [],
           "http_connection_close_in_stdlib": "Connection\"] = \"close\"" in inspect.getsource(AbstractHTTPHandler.do_open)}
 try:
@@ -1403,13 +1402,19 @@ except ImportError:
 else:
     cut = read_live_selection(artifact_root(hot) / "dynamic-shadow", as_of=datetime.now(timezone.utc))
     report = cut["report"]
+    engines = {}
+    for name, plan in report.get("engines", {}).items():
+        if name not in ("EQUITY_SPOT", "SCALPING") or not isinstance(plan, dict):
+            continue
+        capacity = plan.get("capacity") or {}
+        selected = plan.get("selected") or ()
+        engines[name] = {"selected": len(selected), "warm": plan.get("warm_count"), "hot": plan.get("hot_count"),
+                         "capacity_state": capacity.get("status") or "CAPACITY_NOT_PUBLISHED",
+                         "capacity_reasons": capacity.get("reason_codes", [])}
     result["shadow_live_selection"] = {"state": cut["state"], "reason": cut["reason"],
         "as_of": report.get("as_of"), "phase": report.get("phase"),
-        "engines": {name: {"selected": len(plan.get("selected", ())),
-            "warm": plan.get("warm_count"), "hot": plan.get("hot_count"),
-            "capacity_state": plan.get("capacity", {}).get("status"),
-            "capacity_reasons": plan.get("capacity", {}).get("reason_codes")}
-            for name, plan in report.get("engines", {}).items() if name in ("EQUITY_SPOT", "SCALPING")}}
+        "engines": engines}
+begin = time.monotonic()
 queue_samples = []
 for _ in range(6):
     if time.monotonic() - begin > 8:
@@ -1574,7 +1579,9 @@ def market_latency_path(manager, current, database, at):
             "--kill-after=1s","13s","python","-B","-c",ARCHITECTURE_CONTROL_PROBE,
             current["source_sha"],current["source_tree"],timeout=15)
         if proc.returncode != 0:
-            raise ValueError("IOL_LOCAL_TIMING_PROCESS_FAILED")
+            error = ("IOL_LOCAL_TIMING_PROCESS_TIMEOUT" if proc.returncode in {124, 137}
+                     else "IOL_LOCAL_TIMING_PROCESS_FAILED")
+            raise ValueError(error)
         control = decode(proc.stdout)
         require(all(control.get(k)==current[k] for k in ("source_sha","source_tree")),
                 "IOL_LOCAL_TIMING_RELEASE_MISMATCH")
