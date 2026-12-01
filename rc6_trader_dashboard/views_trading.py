@@ -59,6 +59,8 @@ def scalping_status(p):
             cut += ". " + PAGE_REASONS[cause]
     elif priority == "SHADOW_SCALPING":
         cut += " · Prioridad SHADOW"
+    elif priority == "IOL_WEBSOCKET":
+        cut += " · Prioridad WebSocket IOL"
     evaluated = detail.get("evaluated")
     if (not isinstance(evaluated, list) or len(evaluated) > 40 or
             not all(isinstance(key, list) and len(key) == 5 and

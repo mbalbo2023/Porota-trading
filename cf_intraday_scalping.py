@@ -1369,45 +1369,22 @@ def _heartbeat(store, *, at, state, cursor, selected=0, successful=0, failed=0,
 
 
 
-def _iol_scalping_priority(store, at, batch_limit):
-    from cg_paper_workspace import artifact_root
-    from rc6_dynamic_universe.iol_capacity import paper_capacity, paper_scalping_priority, read_cycles
-    from rc6_iol_market_gateway import IOLGatewayClient, iol_gateway_socket_path
-    from rc6_ppi_shared_feed import SharedFeedUnavailable
-    from rc6_shadow_runtime.persistence import read_live_selection
+def _iol_scalping_priority(rows, *, at, limit):
+    from rc6_dynamic_universe.iol_coverage import stream_priorities
 
-    cut = read_live_selection(artifact_root(store.path) / "dynamic-shadow", as_of=at)
-    if cut["state"] != "LIVE_SELECTION":
-        return None, cut["reason"]
-    try:
-        proof_at = aware_datetime(cut["report"]["engines"]["SCALPING"]["capacity"]["generated_at"])
-    except (KeyError, TypeError, ValueError):
-        return None, "IOL_SCALPING_SHADOW_CAPACITY_UNAVAILABLE"
-    # The scanner can finish a new cycle while SHADOW publishes the previous cut.
-    with closing(store.connect()) as connection:
-        cycles = read_cycles(connection, through=proof_at)
-    if not cycles:
-        return None, "IOL_CAPACITY_WARMING"
-    try:
-        metrics = IOLGatewayClient(socket_path=iol_gateway_socket_path(store.path),
-                                   timeout_seconds=1).owner_status()
-    except SharedFeedUnavailable:
-        return None, "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"
-    budget = cycles[-1].get("budget")
-    live_budget = metrics.get("wire_budget")
-    if (not isinstance(budget, dict) or not isinstance(live_budget, dict)
-            or live_budget.get("capacity_per_minute") != budget.get("calls_per_minute")
-            or live_budget.get("reserved_exit") != budget.get("planned_exit_calls")
-            or live_budget.get("reserved_auth") != budget.get("planned_auth_calls", 1)
-            or live_budget.get("collector_slots_per_minute", 0) != budget.get("planned_collector_calls", 0)):
-        return None, "IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED"
-    capacity = paper_capacity(cycles, metrics, budget, as_of=at)
-    return paper_scalping_priority(capacity, cut["report"], as_of=at, limit=batch_limit)
+    states = stream_priorities(rows, at=at)
+    if not states:
+        return None
+    return tuple(key for key, priority in states.items() if priority == "HOT")[:limit]
 
 
 def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
     from bu_instrument_catalog import iol_spot_catalog
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_iol_market_gateway import (connect_iol_gateway_reader, iol_gateway_reader_needs_reattach)
+    from rc6_ppi_shared_feed import SharedFeedUnavailable
 
+    reader = None
     try:
         while not stop.is_set():
             at = aware_datetime(clock_fn())
@@ -1417,7 +1394,19 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 stop.wait(20)
                 continue
             try:
-                priority, priority_reason = _iol_scalping_priority(store, at, batch_limit)
+                priority, priority_reason = None, "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"
+                try:
+                    if reader is None:
+                        reader = connect_iol_gateway_reader(store.path, consumer="scalping")
+                    rows = reader.recent_trades()
+                    at = aware_datetime(clock_fn())
+                    priority = _iol_scalping_priority(rows, at=at, limit=batch_limit)
+                    priority_reason = ("IOL_WS_PRIORITY" if priority else "IOL_WS_NO_HOT_CANDIDATES"
+                                       if priority is not None else "IOL_WS_NO_FRESH_CANDIDATES")
+                except (IOLRestError, SharedFeedUnavailable) as exc:
+                    if reader is not None and iol_gateway_reader_needs_reattach(exc):
+                        reader.close()
+                        reader = None
                 with closing(store.connect()) as connection:
                     windows = iol_intraday.read_windows(connection, at, identities=priority)
                 recent = [key for key in (windows if priority is None else priority) if key in windows
@@ -1444,7 +1433,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 _heartbeat(store, at=at, state="RUNNING" if confirmed else "OBSERVING_IOL", cursor=0,
                            selected=len(recent), successful=len(recent), confirmed=confirmed, candidates=candidates,
                            detail=json.dumps({"source": iol_intraday.SOURCE, "reason": reason,
-                               "priority_source": "BASELINE" if priority is None else "SHADOW_SCALPING",
+                               "priority_source": "BASELINE" if priority is None else "IOL_WEBSOCKET",
                                "priority_reason": priority_reason,
                                "observed": recent, "evaluated": evaluated}, sort_keys=True))
             except sqlite3.OperationalError:
@@ -1452,6 +1441,8 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                            detail="IOL_SCALPING_SAMPLE_READ_UNAVAILABLE")
             stop.wait(min(interval, 60))
     finally:
+        if reader is not None:
+            reader.close()
         _heartbeat(store, at=clock_fn(), state="STOPPED", cursor=0)
 
 

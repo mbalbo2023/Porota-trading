@@ -102,7 +102,11 @@ class SourceReportedImportTest(unittest.TestCase):
             load(self.archive, dict(capture, quoted_settlement="INMEDIATA"), self.destination)
         self.assertFalse(self.destination.exists())
         self.assertEqual(load(self.archive, capture, self.destination)["canonical_updates"], 1)
-        retried = load(self.archive, capture, self.destination)
+        # A retry uses the original capture. Repacking it changes its digest
+        # when the ZIP entry's modification time advances.
+        with self.archive.open("rb") as archive:
+            digest = file_digest(archive, "sha256").hexdigest()
+        retried = import_reference_export(self.archive, self.destination, digest, source=INTERVALORES)
         self.assertEqual((retried["versions_appended"], retried["canonical_updates"]), (0, 0))
         with HistoricalStore(str(self.destination)).connect() as connection:
             keys = dict(symbol="AAPL", instrument_type="CEDEARS", market="BCBA", currency="UNKNOWN",

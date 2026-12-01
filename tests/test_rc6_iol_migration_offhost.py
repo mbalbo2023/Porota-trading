@@ -1533,6 +1533,19 @@ def test_iol_gateway_429_blocks_opening_and_exit_until_the_shared_budget_recover
     assert observation.current is None and transport.calls[-2:] == ["GGAL", "depth"]
 
 
+def test_iol_scalping_reads_stream_ranking_with_zero_rest_permission(iol_gateway):
+    _, client, transport, _ = iol_gateway
+    with pytest.raises(IOLRestError, match="IOL_GATEWAY_UNREGISTERED_CLIENT"):
+        client.recent_trades(consumer="scalping")
+    register(client, "scalping")
+    assert client.recent_trades(consumer="scalping") == []
+    with pytest.raises(IOLRestError, match="IOL_GATEWAY_ROLE_SCOPE_DENIED"):
+        client.market_read("depth", GGAL, consumer="scalping", priority="HOT")
+    with pytest.raises(IOLRestError, match="IOL_GATEWAY_UNREGISTERED_CLIENT"):
+        client.prepare_trades([GGAL])
+    assert transport.calls == []
+
+
 def test_iol_gateway_rolling_budget_defers_without_waiting_or_requesting_book(iol_gateway):
     server, client, transport, advance = iol_gateway
     server._rest.governor.policy = CollectionPolicy(max_calls_per_minute=1)
@@ -1883,72 +1896,49 @@ def test_iol_scalping_reads_complete_window_for_selected_identity(tmp_path):
         assert read_windows(db, AT, identities=()) == {}
 
 
-@pytest.mark.parametrize("scenario", ["valid", "newer_cycle", "owner_changed", "budget_changed", "expired",
-                                      "missing", "no_hot"])
-def test_iol_scalping_worker_uses_verified_shadow_lane(tmp_path, monkeypatch, scenario):
+@pytest.mark.parametrize("scenario", ["valid", "owner_changed", "expired", "missing", "no_hot"])
+def test_iol_scalping_worker_prioritizes_stream_but_requires_rest_confirmed_window(tmp_path, monkeypatch, scenario):
     import bu_instrument_catalog as catalog
     import cf_intraday_scalping as scalping
     import rc6_iol_market_gateway as gateway
     from bl_candle_engine import init_schema
-    from rc6_dynamic_universe.iol_capacity import cycle_evidence, safe_iol_capacity
+    from rc6_ppi_shared_feed import SharedFeedUnavailable
     from rc6_shadow_runtime import persistence
 
-    store = PaperStore(tmp_path / "scalping-shadow-priority.sqlite")
+    store = PaperStore(tmp_path / "scalping-ws-priority.sqlite")
     init_schema(store)
     first, second, warm, unselected = ((ticker, *GGAL[1:]) for ticker in ("YPFD", "GGAL", "PAMP", "ALUA"))
-    keys = (first, second, warm, unselected)
-    budget = {"calls_per_minute": 40, "scanner_batch_limit": 6, "scanner_calls_per_instrument": 3,
-              "batches_per_minute": 1, "planned_exit_calls": 2}
-    metrics = {"provider": "IOL_REST", "authenticated": True, "trade_stream_state": "SUBSCRIBED",
-               "session_generation": "a" * 64, "rate_limited_attempts": 0,
-               "wire_budget": {"capacity_per_minute": 40, "reserved_exit": 2, "reserved_auth": 1}}
-    cycles = []
-    lag = timedelta(minutes=1) if scenario == "newer_cycle" else timedelta()
+    confirmed = (first, second, warm, unselected)
+    unconfirmed = ("NOBOOK", *GGAL[1:])
     with store.connect() as db:
-        db.execute("""CREATE TABLE universe_cycle_metrics(
-            id INTEGER PRIMARY KEY, detail, started_at, finished_at)""")
-        for index in range(4 if lag else 3):
-            start = AT - timedelta(seconds=130 - index * 60) - lag
-            finish = start + timedelta(seconds=6)
-            tick = finish.isoformat()
-            metrics["wire_attempts"] = len(keys) * 3 * (index + 1)
-            pairs = [[key, tick, tick, tick, metrics["session_generation"]] for key in keys]
-            cycle = cycle_evidence(metrics, pairs, budget, complete=True)
-            db.execute("INSERT INTO universe_cycle_metrics(detail,started_at,finished_at) VALUES(?,?,?)",
-                       (json.dumps({"iol_capacity_cycle": cycle}), start.isoformat(), tick))
-            cycles.append({**cycle, "started_at": start.isoformat(), "finished_at": tick})
-        for index, key in enumerate(keys):
+        for index, key in enumerate(confirmed):
             for number in range(16):
                 event = AT - timedelta(seconds=2, minutes=15 - number)
                 _archived_scalping_trade(db, key, 16 * index + number + 1, event, event)
-    report_at = AT - lag
-    capacity = safe_iol_capacity(cycles[:3], as_of=report_at)
-    assert capacity["safe_limit"] == 3
-    pipeline = {"STRATEGY_ELIGIBLE": True, "TRADEABLE": True, "SIGNAL_READY": True}
-    report = {"mode": "SHADOW", "status": "SHADOW_OBSERVING", "phase": "OPEN",
-              "real_orders_sent": 0, "real_routes": "NOT_CALLED", "as_of": report_at.isoformat(),
-              "engines": {"SCALPING": {"capacity": capacity, "preopen_digest": "b" * 64,
-                  "selected": [warm, first, second], "telemetry": [
-                      {"identity": key, "state": "WARM" if key == warm or scenario == "no_hot" else "HOT",
-                       "signal_result": "SAMPLES_READY", "pipeline": pipeline,
-                       "strategy_source_at": report_at.isoformat(), "book_at": report_at.isoformat()} for key in keys]}}}
-    cut = {"state": "LIVE_SELECTION", "report": report}
-    if scenario == "owner_changed":
-        metrics["session_generation"] = "c" * 64
-    elif scenario == "budget_changed":
-        metrics["wire_budget"]["capacity_per_minute"] = 41
-    elif scenario == "expired":
-        report["as_of"] = (AT - timedelta(minutes=3)).isoformat()
-    elif scenario == "missing":
-        cut = {"state": "UNAVAILABLE", "reason": "IOL_LIVE_SELECTION_UNAVAILABLE"}
-    monkeypatch.setattr(persistence, "read_live_selection", lambda _, *, as_of: cut)
-    monkeypatch.setattr(gateway, "IOLGatewayClient",
-                        lambda **_: SimpleNamespace(owner_status=lambda: metrics))
+
+    def latest():
+        if scenario == "owner_changed":
+            raise SharedFeedUnavailable("IOL_GATEWAY_OWNER_CHANGED")
+        if scenario == "missing":
+            return []
+        event = AT - timedelta(seconds=121 if scenario == "expired" else 3)
+        observations = [{"identity": key, "state": "TRADE_OBSERVED", "received_at": AT.isoformat(),
+                         "trade_at": event.isoformat()} for key in (unconfirmed, first, second, warm)]
+        if scenario != "no_hot":
+            for item in observations[:3]:
+                item.update(quote_at=AT.isoformat(), spread_bps=10)
+        return observations
+
+    monkeypatch.setattr(persistence, "read_live_selection",
+                        lambda *a, **k: pytest.fail("Scalping selection belongs to the Gateway"))
+    monkeypatch.setattr(gateway, "connect_iol_gateway_reader",
+                        lambda database, *, consumer: FakeScalpingStream(consumer, latest))
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
-    monkeypatch.setattr(catalog, "iol_spot_catalog", lambda *_, **__: {key: key for key in keys})
+    monkeypatch.setattr(catalog, "iol_spot_catalog",
+                        lambda *_, **__: {key: key for key in (*confirmed, unconfirmed)})
     evaluated, selections = [], []
 
-    def evaluate(store, key, *, at, iol_windows):
+    def evaluate(_store, key, *, at, iol_windows):
         evaluated.append(key)
         assert len(iol_windows[key]["points"]) == 15
         return "HOLD"
@@ -1959,17 +1949,27 @@ def test_iol_scalping_worker_uses_verified_shadow_lane(tmp_path, monkeypatch, sc
     stop = Event()
     monkeypatch.setattr(stop, "wait", lambda _: stop.set())
     scalping.run_worker(store, stop, clock_fn=lambda: AT)
-    if scenario in {"valid", "newer_cycle"}:
+    if scenario == "valid":
         assert evaluated == [first, second]
         assert selections[0]["observed"] == [list(first), list(second)]
+        assert selections[0]["priority_source"] == "IOL_WEBSOCKET"
     elif scenario == "no_hot":
         assert not evaluated
-        assert selections[0]["priority_reason"] == "IOL_SCALPING_SHADOW_NO_HOT_KEYS"
+        assert selections[0]["priority_reason"] == "IOL_WS_NO_HOT_CANDIDATES"
     else:
-        assert set(evaluated) == set(keys)
+        assert set(evaluated) == set(confirmed)
         assert selections[0]["priority_source"] == "BASELINE"
     with store.connect() as db:
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
+class FakeScalpingStream:
+    def __init__(self, consumer, recent_trades):
+        assert consumer == "scalping"
+        self.recent_trades = recent_trades
+
+    def close(self):
+        pass
 
 
 @pytest.mark.parametrize("asset_reused", (False, True))
@@ -2029,15 +2029,14 @@ def test_iol_dynamic_capacity_uses_completed_live_cycle_evidence(asset_reused):
         assert status["reason_codes"] == ["IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED"]
 
 
-@pytest.mark.parametrize("failure", [None, "owner", "429", "unsealed", "stale", "wrong_capacity"])
-def test_iol_paper_scanner_consumes_current_shadow_hot_scope(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize("failure", [None, "stale", "future", "duplicate", "wrong_currency"])
+def test_iol_scanner_prioritizes_websocket_without_shadow_publication(tmp_path, monkeypatch, failure):
     import bf_production_paper_observer as scanner
-    from rc6_dynamic_universe.iol_capacity import cycle_evidence, safe_iol_capacity
     from rc6_shadow_runtime import persistence
 
     store = PaperStore(tmp_path / "dynamic-scanner.sqlite")
     keys = [(f"TEST{i}", *GGAL[1:]) for i in range(32)]
-    opened, hot, warm, other = (keys[i] for i in (0, -1, -2, -3))
+    opened, hot, warm = (keys[i] for i in (0, -1, -2))
 
     def request(key):
         return key[0], key[1], key[4]
@@ -2046,67 +2045,41 @@ def test_iol_paper_scanner_consumes_current_shadow_hot_scope(tmp_path, monkeypat
         {"symbol": opened[0], "asset_class": opened[1], "settlement": opened[4]}])
     monkeypatch.setattr(scanner.financial_catalog, "iol_spot_catalog", lambda *_, **__: keys)
     monkeypatch.setattr(scanner, "INTERVAL", 60)
-    monkeypatch.setattr(scanner, "ACTIVE_SYMBOL_LIMIT", 6)
+    monkeypatch.setattr(scanner, "ACTIVE_SYMBOL_LIMIT", 8)
     monkeypatch.setattr(scanner, "now_iso", lambda: AT.isoformat())
-    budget = {"calls_per_minute": 40, "scanner_batch_limit": 6, "scanner_calls_per_instrument": 3,
-              "batches_per_minute": 1, "planned_exit_calls": 2}
-    metrics = {"provider": "IOL_REST", "authenticated": True, "trade_stream_state": "SUBSCRIBED",
-               "session_generation": "a" * 64, "rate_limited_attempts": 0}
-    cycles = []
+    monkeypatch.setattr(persistence, "read_live_selection",
+                        lambda *a, **k: pytest.fail("Publication is outside the hot path"))
     with store.connect() as db:
-        db.execute("""CREATE TABLE universe_cycle_metrics(
-            id INTEGER PRIMARY KEY, cursor_after, detail, started_at, finished_at)""")
-        for offset in range(3):
-            start = AT - timedelta(seconds=140 - offset * 60)
-            finish = start + timedelta(seconds=10)
-            tick = (start + timedelta(seconds=5)).isoformat()
-            metrics["wire_attempts"] = 18 * (offset + 1)
-            pairs = [[key, tick, tick, tick, metrics["session_generation"]]
-                     for key in (opened, hot, warm, other)]
-            cycle = cycle_evidence(metrics, pairs, budget, complete=True)
-            db.execute("""INSERT INTO universe_cycle_metrics(cursor_after,detail,started_at,finished_at)
-                VALUES(?,?,?,?)""", (0, json.dumps({"iol_capacity_cycle": cycle}),
-                                      start.isoformat(), finish.isoformat()))
-            cycles.append({**cycle, "started_at": start.isoformat(), "finished_at": finish.isoformat()})
-    cap = safe_iol_capacity(cycles, as_of=AT)
-    assert cap["safe_limit"] == 3
-    pipeline = {"STRATEGY_ELIGIBLE": True, "TRADEABLE": True, "SIGNAL_READY": True}
-    report = {"mode": "SHADOW", "status": "SHADOW_OBSERVING", "phase": "OPEN",
-              "real_orders_sent": 0, "real_routes": "NOT_CALLED", "as_of": AT.isoformat(),
-              "engines": {"EQUITY_SPOT": {"capacity": cap.copy(), "preopen_digest": "b" * 64,
-                  "selected": [warm, hot], "telemetry": [
-                      {"identity": warm, "state": "WARM", "pipeline": pipeline},
-                      {"identity": hot, "state": "HOT", "pipeline": pipeline, "signal_result": "SAMPLES_READY",
-                       "strategy_source_at": AT.isoformat(), "book_at": AT.isoformat()}]}}}
-    if failure == "owner":
-        metrics["session_generation"] = "c" * 64
-    elif failure == "429":
-        metrics["rate_limited_attempts"] = 1
-    elif failure == "unsealed":
-        report = {}
-    elif failure == "stale":
-        report["as_of"] = (AT - timedelta(minutes=6)).isoformat()
-    elif failure == "wrong_capacity":
-        report["engines"]["EQUITY_SPOT"]["capacity"]["evidence_digest"] = "d" * 64
-    monkeypatch.setattr(persistence, "read_live_selection", lambda _, *, as_of: {"report": report})
+        db.execute("CREATE TABLE universe_cycle_metrics(id INTEGER PRIMARY KEY, cursor_after, detail)")
+    trade_at = AT - timedelta(seconds=3)
+    received_at = AT - timedelta(seconds=2)
+    if failure == "stale":
+        trade_at = AT - timedelta(seconds=121)
+    elif failure == "future":
+        received_at = AT + timedelta(seconds=1)
+    rows = [{"identity": list(key), "state": "TRADE_OBSERVED", "trade_at": trade_at.isoformat(),
+             "received_at": received_at.isoformat()} for key in (warm, hot)]
+    rows[1].update(quote_at=AT.isoformat(), spread_bps=20)
+    if failure == "wrong_currency":
+        for row in rows:
+            row["identity"][3] = "USD" if GGAL[3] == "ARS" else "ARS"
+    already_confirmed = {key: (trade_at, received_at) for key in (hot, warm)} if failure == "duplicate" else None
+    live_budget = {"wire_budget": {"capacity_per_minute": 40, "available_scanner": 24, "reserved_exit": 4}}
+    baseline, _, _, _, base_plan = scanner._cycle_plan(store, iol=True, iol_metrics=live_budget)
+    selected, total, _, _, plan = scanner._cycle_plan(store, iol=True, iol_metrics=live_budget,
+        iol_trades=rows, iol_confirmed=already_confirmed)
 
-    baseline, _, _, _, old_plan = scanner._cycle_plan(store, iol=True)
-    selected, total, _, _, plan = scanner._cycle_plan(store, iol=True, iol_metrics=metrics)
     assert total == len(keys)
-    assert len(selected) <= plan["iol_rest_budget"]["scanner_batch_limit"] == 6
+    assert len(selected) == len(baseline) <= plan["iol_rest_budget"]["scanner_batch_limit"] == 8
     assert selected[0] == request(opened)
-    assert set(old_plan["cold"]) <= set(selected)
+    assert set(base_plan["cold"]) <= set(selected)
+    assert plan["opening_identities"] == base_plan["opening_identities"]
     if failure:
         assert selected == baseline
         assert plan["iol_dynamic_selection"]["status"] == "BASELINE"
-        assert plan["iol_dynamic_selection"]["reason_codes"]
-        assert not plan.get("dynamic_selection")
     else:
         assert plan["iol_dynamic_selection"]["status"] == "APPLIED"
         assert selected[:3] == (request(opened), request(hot), request(warm))
-        assert request(hot) not in baseline and request(hot) in plan["opening_identities"]
-        assert request(warm) not in plan["opening_identities"]
-        assert [row["priority"] for row in plan["read_scopes"][:3]] == [
-            "OPENED_CRITICAL", "STRATEGY_HOT", "WARM"]
-        with store.connect() as db:
-            assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+        assert [row["priority"] for row in plan["read_scopes"][:3]] == ["OPENED_CRITICAL", "HOT", "WARM"]
+    with store.connect() as db:
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
