@@ -1,4 +1,5 @@
 """Read-only bridge from existing runtime snapshots to SHADOW observation plans."""
+from datetime import timedelta
 import sqlite3
 import json
 from pathlib import Path
@@ -14,7 +15,7 @@ OBSERVATION_SOURCE_CAP = 3000
 
 
 def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
-                 diagnostics=None, market_provider="PPI"):
+                 diagnostics=None, market_provider="PPI", live_selection=False):
     """No schema/init/writer, history ingestion, provider calls or broker creation.
 
     Current revisions require last_verified_at at/before cutoff; older values
@@ -23,6 +24,8 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
     at = stamp(as_of)
     if not 1 <= row_limit <= 50000 or not 0 < query_budget_seconds <= 2:
         raise ValueError("INVALID_READ_BUDGET")
+    if type(live_selection) is not bool or (live_selection and market_provider != "IOL_REST"):
+        raise ValueError("LIVE_SELECTION_REQUIRES_IOL")
     observation_limit = min(row_limit, OBSERVATION_SOURCE_CAP)
     path = Path(database).resolve(strict=True)
     connection = sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.005)
@@ -89,12 +92,15 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
         state = connection.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
         if not state or state["mode"] != "PRODUCTION_PAPER" or state["real_orders_sent"] != 0:
             raise ValueError("PAPER_SAFETY_REQUIRED")
-        # Both views have the same ordered columns. Read the full bounded
-        # catalogue once and derive READY locally: a second SQLite scan can
-        # exceed the shared deadline when the observer is under IO contention.
+        # The live planner consumes the READY projection. Only the archive
+        # uses the full catalogue, so it derives READY from its single read.
         catalog_fields="ticker,instrument_type,market,currency,settlement,status,capability"
-        full_catalog_payload = packed_rows("CATALOG_FULL", catalog_fields, "SELECT "+catalog_fields+
-            " FROM financial_instrument_catalog ORDER BY instrument_type,market,currency,ticker,settlement LIMIT ?",
+        catalog_stage = "CATALOG_READY" if live_selection else "CATALOG_FULL"
+        catalog_filter = (" WHERE status='AVAILABLE' AND substr(upper(capability),1,11)='READY_PAPER'"
+                          if live_selection else "")
+        catalog_payload = packed_rows(catalog_stage, catalog_fields, "SELECT "+catalog_fields+
+            " FROM financial_instrument_catalog" + catalog_filter +
+            " ORDER BY instrument_type,market,currency,ticker,settlement LIMIT ?",
             (row_limit+1,),row_limit)
         opened_rows = read_rows("OPEN_POSITIONS", """SELECT symbol,asset_class,market,currency,settlement
             FROM paper_positions WHERE status='OPEN' ORDER BY paper_id LIMIT ?""", (row_limit+1,))
@@ -145,6 +151,8 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                 ORDER BY julianday(event_at) DESC LIMIT ?""", (at.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
                                                     at.isoformat(), at.isoformat(), at.isoformat(), observation_limit+1),observation_limit+1)
         if "market_snapshots" in tables:
+            day_start = at.replace(hour=0, minute=0, second=0, microsecond=0)
+            snapshot_start = max(day_start, at - timedelta(seconds=120)) if live_selection else day_start
             columns = {column["name"] for column in connection.execute("PRAGMA table_info(market_snapshots)")}
             metadata_source = "metadata_source" if "metadata_source" in columns else "NULL"
             snapshot_rows = read_rows("MARKET_SNAPSHOTS", f"""SELECT symbol,asset_class,market,currency,settlement,
@@ -156,9 +164,7 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                   AND julianday(observed_at)<=julianday(?)
                   AND julianday(observed_at)>=julianday(?)
                 ORDER BY id DESC LIMIT ?""", (at.isoformat(),
-                    at.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
-                    at.isoformat(),
-                    at.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
+                    snapshot_start.isoformat(), at.isoformat(), snapshot_start.isoformat(),
                     observation_limit+1))
         connection.rollback()
         if diagnostics is not None:
@@ -179,8 +185,8 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
         # layout, thousands of timestamp parses consumed the SQLite deadline
         # between queries and interrupted a later, otherwise indexed read.
         catalog_columns = catalog_fields.split(',')
-        full_catalog = [dict(zip(catalog_columns,r)) for r in json.loads(full_catalog_payload)]
-        del full_catalog_payload
+        catalog_rows = [dict(zip(catalog_columns,r)) for r in json.loads(catalog_payload)]
+        del catalog_payload
         if market_provider != "IOL_REST" and "ppi_intraday_points" in tables:
             intraday_columns = intraday_fields.split(',')
             intraday_rows=[dict(zip(intraday_columns,r)) for r in json.loads(intraday_payload)]
@@ -199,9 +205,10 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                 contracts_rows=[dict(zip(contract_columns,r)) for r in json.loads(contracts_payload)
                                 if tuple(r[:5]) in required_contracts]
             del contracts_payload
-        catalog = [row for row in full_catalog if row["status"] == "AVAILABLE"
-                   and row["capability"].upper().startswith("READY_PAPER")]
-        transform_guard("CATALOG_FULL")
+        catalog = (catalog_rows if live_selection else
+                   [row for row in catalog_rows if row["status"] == "AVAILABLE"
+                    and row["capability"].upper().startswith("READY_PAPER")])
+        transform_guard(catalog_stage)
         opened = [tuple(r) for r in opened_rows]
         observations = []
         if "ppi_intraday_points" in tables:
@@ -265,7 +272,8 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
         transform_guard("COMPLETE")
         if diagnostics is not None:
             diagnostics["transform_elapsed_ms"] = round((monotonic()-transform_started)*1000, 3)
-        return {"catalog": catalog, "full_catalog": full_catalog, "opened": opened, "observations": observations,
+        return {"catalog": catalog, "full_catalog": None if live_selection else catalog_rows,
+                "opened": opened, "observations": observations,
                 "iol_windows": iol_windows,
                 "catalog_view": "ALL_READY_PAPER_IDENTITIES; financial catalogue unchanged",
                 "observation_read_truncated": truncated,

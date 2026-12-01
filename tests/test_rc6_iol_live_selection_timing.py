@@ -165,6 +165,32 @@ def test_shadow_publishes_live_selection_without_opening_cold_archive(tmp_path, 
     assert not (worker.root / "CURRENT.json").exists()
 
 
+def test_iol_live_read_keeps_ready_identities_and_fresh_snapshot_window(tmp_path):
+    from dataclasses import replace
+    from rc6_dynamic_universe.runtime import read_runtime
+    from tests.test_rc6_shadow_runtime_wiring import make_store, quote
+
+    store, assets = make_store(tmp_path, count=2)
+    with store.connect() as connection:
+        connection.execute("UPDATE financial_instrument_catalog SET capability='ready_paper_spot' WHERE ticker='S0'")
+        for index in range(20):
+            connection.execute("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (f"COLD{index}", "ACCIONES", "BYMA", "ARS", "A-24HS", "FIXTURE", "fixture",
+                 NOW.isoformat(), "test", "AVAILABLE", "READYXPAPER_SPOT", "{}"))
+    older = NOW - timedelta(seconds=121)
+    recent = NOW - timedelta(seconds=12)
+    for at in (older, recent):
+        store.add_quote(replace(quote(assets[0], at), metadata_source="IOL_REST"))
+
+    archive = read_runtime(store.path, as_of=NOW, market_provider="IOL_REST")
+    live = read_runtime(store.path, as_of=NOW, row_limit=10,
+                        market_provider="IOL_REST", live_selection=True)
+    assert len(archive["full_catalog"]) == 22 and live["full_catalog"] is None
+    assert live["catalog"] == archive["catalog"] and len(live["catalog"]) == 2
+    assert [row["source_at"] for row in archive["observations"]] == [recent.isoformat(), older.isoformat()]
+    assert [row["source_at"] for row in live["observations"]] == [recent.isoformat()]
+
+
 def test_cold_rollover_keeps_failed_pack_and_receipt_and_is_bounded_per_release(tmp_path, monkeypatch):
     release, ident = "a" * 40, "b" * 32
     manifest = {"snapshot_id": ident, "deadline_at": 10.0, "pack": ident + ".pack"}

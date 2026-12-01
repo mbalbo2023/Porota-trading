@@ -320,7 +320,7 @@ def _runtime_sql_status(diagnostics):
     if not isinstance(diagnostics, dict):
         return None
     stages = diagnostics.get("stages", [])
-    allowed = {"CATALOG_FULL", "OPEN_POSITIONS", "SCHEMA_TABLES",
+    allowed = {"CATALOG_FULL", "CATALOG_READY", "OPEN_POSITIONS", "SCHEMA_TABLES",
                "INTRADAY_CONTRACTS", "INTRADAY_POINTS", "MARKET_SNAPSHOTS"}
     if not isinstance(stages, list):
         return None
@@ -821,7 +821,8 @@ class ShadowRuntime:
             self.last_sqlite_diagnostics = {}
             inputs = read_runtime(self.database, as_of=at, row_limit=self.row_limit, market_provider=self.market_provider,
                                   query_budget_seconds=2.0,
-                                  diagnostics=self.last_sqlite_diagnostics)
+                                  diagnostics=self.last_sqlite_diagnostics,
+                                  live_selection=live_selection)
             source_id, failures = self._metadata(at, previous.get("as_of", at.isoformat()))
             reuse = (previous.get("source_identity") == source_id and
                      previous.get("runtime_configuration") == configuration)
@@ -1215,7 +1216,7 @@ def run_worker(database, stop, *, clock_fn=None):
                         if isinstance(label, str) and label.startswith("SQLITE_"):
                             failure["sqlite_errorname"] = label[:48]
                     stage = getattr(exc, "rc6_stage", None)
-                    if stage in {"CATALOG_FULL", "OPEN_POSITIONS", "SCHEMA_TABLES",
+                    if stage in {"CATALOG_FULL", "CATALOG_READY", "OPEN_POSITIONS", "SCHEMA_TABLES",
                                  "INTRADAY_CONTRACTS", "INTRADAY_POINTS",
                                  "MARKET_SNAPSHOTS", "COMPLETE"}:
                         failure["runtime_read_stage"] = stage
