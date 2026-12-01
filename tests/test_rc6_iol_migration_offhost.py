@@ -59,7 +59,7 @@ FAMILIES = (
 )
 FAMILY_REASON = {
     "FUTUROS": "IOL_A3_MARKET_UNVERIFIED",
-    "CAUCIONES": "IOL_REPO_BOOK_CLOCK_UNVERIFIED",
+    "CAUCIONES": "CAUCION_REPO_BOOK_AUTHORITY_MISSING",
     "FCI": "IOL_FUND_TERMS_AND_NAV_UNVERIFIED",
 }
 
@@ -276,7 +276,7 @@ def test_iol_workers_observe_samples_and_hold_unqualified_cauciones(tmp_path, mo
     cutoff = cauciones.paper_schedule(AT)["order_cutoff_at"]
     cauciones.run_worker(store, sweep, clock_fn=lambda: cutoff - timedelta(minutes=1))
     assert (sweep.row["state"], sweep.row["code"], sweep.row["real_orders_sent"]) == (
-        "HOLD", "IOL_REPO_BOOK_CLOCK_UNVERIFIED", 0)
+        "HOLD", "CAUCION_REPO_BOOK_AUTHORITY_MISSING", 0)
     assert transport.calls == initial_calls
     cauciones.run_worker(store, ObserveOneCycle("paper_caucion_cash_sweep_state"),
                          clock_fn=lambda: cutoff - timedelta(seconds=30))
@@ -284,7 +284,7 @@ def test_iol_workers_observe_samples_and_hold_unqualified_cauciones(tmp_path, mo
                          clock_fn=lambda: cutoff)
     with store.connect() as conn:
         attempts = conn.execute("""SELECT status,code FROM paper_caucion_cash_sweep_attempts""").fetchall()
-        assert [tuple(row) for row in attempts] == [("HOLD", "IOL_REPO_BOOK_CLOCK_UNVERIFIED")]
+        assert [tuple(row) for row in attempts] == [("HOLD", "CAUCION_REPO_BOOK_AUTHORITY_MISSING")]
         assert conn.execute("SELECT count(*) FROM paper_fills").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM paper_cauciones").fetchone()[0] == 0
 
@@ -670,6 +670,74 @@ def test_iol_candle_receipt_survives_one_sqlite_writer_conflict(tmp_path, monkey
         assert db.execute("SELECT COUNT(*) FROM candle_samples").fetchone()[0] == 2
 
 
+def test_iol_quote_keeps_both_candle_samples_after_the_old_writer_wait(tmp_path, monkeypatch):
+    store = PaperStore(str(tmp_path / "sample.db"))
+    store.state(mode="PRODUCTION_PAPER", real_orders_sent=0)
+    market, _ = reader(tmp_path, GGAL)
+    observation = market.observe(GGAL)
+    insert_started = Event()
+    connect = store.connect
+
+    def traced_connect():
+        connection = connect()
+
+        def trace(statement):
+            if statement.lstrip().startswith("INSERT INTO market_snapshots"):
+                insert_started.set()
+
+        connection.set_trace_callback(trace)
+        return connection
+
+    with closing(sqlite3.connect(store.path, check_same_thread=False)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+
+        def release_writer():
+            if insert_started.wait(3):
+                # This exceeds the former independent sample's two 250 ms waits.
+                time.sleep(.65)
+            writer.rollback()
+
+        release = Thread(target=release_writer)
+        release.start()
+        try:
+            monkeypatch.setattr(store, "connect", traced_connect)
+            store.add_quote(observation.quote, iol_candle_observation=observation, iol_sample_as_of=AT)
+        finally:
+            insert_started.set()
+            release.join()
+
+    store.add_quote(observation.quote, iol_candle_observation=observation, iol_sample_as_of=AT)
+    with closing(store.connect()) as db:
+        assert db.execute("SELECT COUNT(*) FROM market_snapshots").fetchone()[0] == 2
+        assert db.execute("SELECT COUNT(*) FROM historical_raw_archive").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM candle_samples").fetchone()[0] == 2
+        assert db.execute("SELECT COUNT(*) FROM candle_dirty").fetchone()[0] == 2
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
+def test_iol_candle_failure_rolls_back_samples_and_keeps_quote(tmp_path, monkeypatch):
+    import bl_candle_engine as candles
+
+    store = PaperStore(str(tmp_path / "sample.db"))
+    store.state(mode="PRODUCTION_PAPER", real_orders_sent=0)
+    market, _ = reader(tmp_path, GGAL)
+    observation = market.observe(GGAL)
+    insert = candles._insert_sampled_trade
+
+    def reject_after_insert(*args, **kwargs):
+        assert insert(*args, **kwargs)
+        raise ValueError("IOL_CANDLE_FIXTURE_REJECTION")
+
+    monkeypatch.setattr(candles, "_insert_sampled_trade", reject_after_insert)
+    store.add_quote(observation.quote, iol_candle_observation=observation, iol_sample_as_of=AT.isoformat())
+    with closing(store.connect()) as db:
+        assert db.execute("SELECT COUNT(*) FROM market_snapshots").fetchone()[0] == 1
+        for table in ("historical_raw_archive", "candle_samples", "candle_dirty"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+        row = db.execute("SELECT detail FROM paper_events WHERE event_type='IOL_CANDLE_TRADE_SAMPLE_HOLD'").fetchone()
+        assert row[0] == "GGAL: ValueError"
+
+
 def test_iol_local_eod_archive_does_not_certify_postclose_provider(tmp_path, monkeypatch):
     from bf_production_paper_observer import _support_schema
     from cg_paper_workspace import artifact_root
@@ -830,13 +898,13 @@ def replay_iol_spot_paper(tmp_path, monkeypatch, gateway, identity, *, price_sca
         ReplayClock.value = transport.now
         transport.price = round(price * price_scale, 2)
         trade_at = (transport.now - timedelta(seconds=3)).isoformat()
-        observed = observer._read_scanner_quote(scanner, store, *request, identity=identity, priority="HOT")
+        observed = observer._read_scanner_quote(scanner, store, *request, identity=identity, priority="HOT",
+                                                persist_iol=True)
         assert observed.metadata_source == "IOL_REST" and not observed.opening_block_reason
         assert observed.trade_at == trade_at
         assert observed.iol_trade_evidence["identity"] == list(identity)
         assert observed.book_at == (transport.now - timedelta(seconds=1)).isoformat()
         assert paper_admission_guard(observed, store) == (True, "")
-        store.add_quote(observed)
         snapshots = read_runtime(store.path, as_of=transport.now)["observations"]
         funnel = planner.plan(at=transport.now, capacity=capacity, observations=snapshots, previous=funnel, **profile)
         assert not _scanner_trade_temporal_rejection(

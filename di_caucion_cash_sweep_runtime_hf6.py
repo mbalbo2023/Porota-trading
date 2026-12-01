@@ -557,9 +557,7 @@ def paper_sweep_enabled():
 def run_worker(store, stop, *, clock_fn):
     """Canonical PAPER child: local DB/evidence only, with no order route."""
     from bv_paper_runtime import broker_from_environment
-    from rc6_caucion_repo_book import (
-        AUTHORITY_MISSING, CLOCK_UNVERIFIED, RECEIPT_MISSING, iol_offers_from_store,
-    )
+    from rc6_caucion_repo_book import iol_offers_from_store
     from rc6_iol_market_gateway import iol_primary_enabled
     from rc6_paper_admission_gate import admission_status
 
@@ -597,8 +595,6 @@ def run_worker(store, stop, *, clock_fn):
                                           else offers_from_store(store, now=at))
                         if iol and not offers:
                             code = errors[0] if len(errors) == 1 else "CAUCION_NO_QUALIFIED_REPO_BOOK"
-                            if code in {AUTHORITY_MISSING, RECEIPT_MISSING}:
-                                code = CLOCK_UNVERIFIED
                             result = {"status": "HOLD", "code": code, "source": "IOL_REST",
                                       "offer_rejections": errors}
                         elif iol and not paper_sweep_enabled():

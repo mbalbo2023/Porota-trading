@@ -110,8 +110,8 @@ def _legacy_reserve(store, amount):
 
 
 def test_book_arrival_after_hold_places_once_and_settles_cash_once(runtime, publisher):
-    assert _read_tick(runtime)["code"] == repo_book.CLOCK_UNVERIFIED
-    assert _read_tick(runtime, AT + timedelta(seconds=1))["code"] == repo_book.CLOCK_UNVERIFIED
+    assert _read_tick(runtime)["code"] == repo_book.RECEIPT_MISSING
+    assert _read_tick(runtime, AT + timedelta(seconds=1))["code"] == repo_book.RECEIPT_MISSING
     _legacy_reserve(runtime, 1_800_000)
     publisher()
     placed = _read_tick(runtime, AT + timedelta(seconds=2))
