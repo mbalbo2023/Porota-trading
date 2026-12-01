@@ -157,6 +157,8 @@ def replay_native_family(tmp_path, monkeypatch, gateway_socket, ticker, family, 
     monkeypatch.setattr("bd_ppi_readonly_guard.datetime", ReplayClock)
     monkeypatch.setattr(catalog, "datetime", ReplayClock)
     monkeypatch.setattr(settlement_proof, "datetime", ReplayClock)
+    # The Current-only reference paths measure age with the observer clock.
+    monkeypatch.setattr(observer, "datetime", ReplayClock)
     monkeypatch.setattr(observer, "now_iso", lambda: ReplayClock.value.isoformat())
     monkeypatch.setattr(admission, "datetime", ReplayClock)
     _preopen(tmp_path, monkeypatch)
