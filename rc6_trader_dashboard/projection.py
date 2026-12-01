@@ -161,7 +161,7 @@ TABLE_FIELDS = {
     "candidate_identity_v2": "ticker instrument_type market currency settlement can_simulate status detail checked_at",
     "contract_evidence_v2_current": "family ticker market currency settlement source_class snapshot_id evidence_hash observed_at",
     "contract_evidence_v2_snapshots": "snapshot_id family ticker market currency settlement source_class observed_at evidence_hash evidence_json",
-    "market_snapshots": "id source observed_at symbol asset_class market currency settlement last bid ask bid_size ask_size book_at trade_at received_at",
+    "market_snapshots": "id source observed_at symbol asset_class market currency settlement last bid ask bid_size ask_size book_at trade_at received_at opening_block_reason",
     "ppi_intraday_contract_state": "symbol asset_class market currency settlement state observations stable_overlap changed_closed_points last_source_at checked_at detail",
     "scalping_candidates": "id evaluated_at symbol asset_class market currency settlement action score price volume points reason economics_json",
     "paper_family_lifecycle": "lifecycle_id family instrument currency state updated_at ledger_total metadata_json",

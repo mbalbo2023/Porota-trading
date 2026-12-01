@@ -659,10 +659,13 @@ def test_exact_quote_and_contract_do_not_cross_currencies(database):
             c.execute("INSERT INTO market_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (i,"PPI",STAMP,"T000","ACCIONES","BYMA",currency,"INMEDIATA","10",bid,"11","1","1",STAMP,STAMP,STAMP))
             c.execute("INSERT INTO contract_evidence_v2_current VALUES('ACCIONES','T000','BYMA',?,'INMEDIATA','PPI',?,?,?)", (currency,i,str(i),STAMP))
             c.execute("INSERT INTO contract_evidence_v2_snapshots VALUES(?,'ACCIONES','T000','BYMA',?,'INMEDIATA','PPI',?,?,'{}')", (i,currency,STAMP,str(i)))
+        c.execute("ALTER TABLE market_snapshots ADD COLUMN opening_block_reason TEXT")
+        c.execute("UPDATE market_snapshots SET opening_block_reason='IOL_EXIT_OBSERVATION_ONLY' WHERE currency='ARS'")
     key = json.dumps(["T000", "ACCIONES", "BYMA", "ARS", "INMEDIATA"])
     with Store(database, now=NOW) as s:
         p = Projection(s, {"identity": key})
         assert instrument_market(p).rows[0]["bid"] == "10"
+        assert instrument_market(p).rows[0]["observation_purpose"] == "Libro para EXIT"
         assert len(contracts(p).rows) == 1 and contracts(p).rows[0]["currency"] == "ARS"
 
 
