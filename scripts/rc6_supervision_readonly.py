@@ -34,6 +34,7 @@ INTEGRAL_DETAIL = "PREWHEEL_INTEGRAL_20261201"
 PREWHEEL_DB_DETAIL = "PREWHEEL_DB_RECEIPTS_20261201"
 LIVE_DETAIL = "LIVE_PATH_DIAGNOSTIC_20261201"
 EXIT_DETAIL = "LIVE_EXIT_CHAIN_20261201"
+ARCHITECTURE_DETAIL = "MARKET_LATENCY_PATH_20261201"
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -1321,8 +1322,251 @@ def exit_chain_diagnostic(database, at):
             "reader_heartbeat": clock(heartbeat), "reader_round": stats, "positions": positions, "gaps": gaps}
 
 
+ARCHITECTURE_CONTROL_PROBE = r'''
+from datetime import datetime, timezone
+import inspect
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from urllib.request import AbstractHTTPHandler
+from cg_paper_workspace import artifact_root
+from rc6_iol_market_gateway import IOLGatewayClient, iol_gateway_socket_path
+from scripts.porota_rootless_host import read_controller_health
+
+hot = Path("/app/data/paper_v17/observer_v17.db")
+sha, tree = os.getenv("POROTA_BUILD_SHA"), os.getenv("POROTA_CANDIDATE_TREE_SHA")
+if [sha, tree] != sys.argv[1:]:
+    raise SystemExit(2)
+
+def stamp():
+    return datetime.now(timezone.utc).isoformat()
+
+def read_cpu(pid):
+    try:
+        fields = Path("/proc", str(pid), "stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[11]) + int(fields[12]), int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+def transport_queues(pid):
+    matches = set()
+    try:
+        for file in Path("/proc", str(pid), "fd").iterdir():
+            try:
+                target = os.readlink(file)
+            except OSError:
+                continue
+            if target.startswith("socket:["):
+                matches.add(target[8:-1])
+        slots = {}
+        for name in ("tcp", "tcp6"):
+            for row in Path("/proc/net", name).read_text().splitlines()[1:]:
+                fields = row.split()
+                if fields[3] == "01" and fields[9] in matches and fields[2].endswith(":01BB"):
+                    slots[fields[9]] = int(fields[4].split(":")[1], 16)
+        return slots
+    except (OSError, ValueError, IndexError):
+        return None
+
+def pressure(resource):
+    try:
+        rows = Path("/proc/pressure", resource).read_text().splitlines()
+        return {line.split()[0]: float(line.split()[1].split("=")[1]) for line in rows}
+    except (OSError, ValueError, IndexError):
+        return None
+
+def throttles():
+    try:
+        fields = dict(line.split() for line in Path("/sys/fs/cgroup/cpu.stat").read_text().splitlines())
+        return {key: int(fields[key]) for key in ("nr_throttled", "throttled_usec") if key in fields}
+    except (OSError, ValueError):
+        return {}
+
+health = read_controller_health(artifact_root(hot) / "runtime-health.json", provider="IOL_REST") or {}
+roles = ("iol_gateway", "dynamic_shadow", "scanner", "candles", "exit_reader", "intraday_scalping")
+pids = {key: child["pid"] for key,child in health.get("children", {}).items()
+        if health.get("source_sha") == sha and key in roles and child.get("alive") is True
+        and type(child.get("pid")) is int and child["pid"] > 1}
+baseline = {role: read_cpu(pid) for role,pid in pids.items()}
+before_throttle = throttles()
+owner = IOLGatewayClient(socket_path=iol_gateway_socket_path(hot), timeout_seconds=2)
+begin = time.monotonic()
+result = {"source_sha": sha, "source_tree": tree, "started_at": stamp(), "samples": [],
+          "http_connection_close_in_stdlib": "Connection\"] = \"close\"" in inspect.getsource(AbstractHTTPHandler.do_open)}
+queue_samples = []
+for _ in range(6):
+    if time.monotonic() - begin > 8:
+        break
+    t0 = time.monotonic()
+    try:
+        status = owner.owner_status()
+    except (OSError, RuntimeError, ValueError) as exc:
+        result["samples"].append({"at": stamp(), "status": type(exc).__name__, "ipc_ms": round((time.monotonic()-t0)*1000,3)})
+    else:
+        row = {"at": stamp(), "ipc_ms": round((time.monotonic()-t0)*1000,3),
+               "wire_attempts": status.get("wire_attempts"), "authenticated": status.get("authenticated"),
+               "native_router": status.get("native_router"), "wire_budget": status.get("wire_budget"),
+               "wire_usage": status.get("wire_usage"), "trade_coverage": status.get("trade_coverage")}
+        result["samples"].append(row)
+        recvq = transport_queues(status["owner_pid"])
+        if recvq is not None:
+            queue_samples.append(recvq)
+    time.sleep(0.8)
+elapsed = time.monotonic()-begin
+factor = os.sysconf("SC_CLK_TCK") * elapsed
+result["elapsed_seconds"] = round(elapsed,3)
+result["cpu_pct_of_one_core"] = {}
+for role, pid in pids.items():
+    after = read_cpu(pid)
+    before = baseline[role]
+    if before and after and after[1] == before[1] and after[0] >= before[0]:
+        result["cpu_pct_of_one_core"][role] = round(100*(after[0]-before[0])/factor,2)
+result["host_pressure_avg10_pct"] = {key: pressure(key) for key in ("cpu", "io", "memory")}
+last_throttle = throttles()
+result["cgroup_throttling_delta"] = {key: value-before_throttle[key] for key,value in last_throttle.items() if key in before_throttle}
+if queue_samples:
+    stable = set(queue_samples[0]).intersection(*queue_samples[1:])
+    values = [q[i] for q in queue_samples for i in stable]
+    result["established_https_receive_queue"] = {"samples":len(queue_samples),"persistent_sockets":len(stable),
+        "nonempty":sum(value>0 for value in values), "max_bytes":max(values,default=None)}
+result["finished_at"] = stamp()
+print(json.dumps(result,sort_keys=True))
+'''
+
+
+def latency_summary(values):
+    from math import ceil
+    from statistics import median
+
+    if not values:
+        return {"n": 0}
+    ordered = sorted(values)
+    return {"n": len(ordered), "p50": round(median(ordered), 3),
+            "p95": round(ordered[ceil(len(ordered)*.95)-1], 3), "max": round(ordered[-1], 3)}
+
+
+def market_latency_path(manager, current, database, at):
+    from scripts.porota_rootless_host import decode
+
+    opening = at.astimezone(ART).replace(hour=10, minute=30, second=0, microsecond=0)
+    recent = max(opening, at - timedelta(minutes=15))
+    gaps, clocks, native_events, cycles, dynamic = {}, {}, {}, [], Counter()
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        cutoff = monotonic() + 2.5
+        db.set_progress_handler(lambda: int(monotonic() > cutoff), 2000)
+        quotes = read_rows(db,gaps,"market_clock_path","""SELECT observed_at,symbol,asset_class,market,
+            currency,settlement,trade_at,CASE WHEN length(iol_trade_evidence)<=4096 THEN iol_trade_evidence END
+            FROM (SELECT * FROM market_snapshots ORDER BY id DESC LIMIT 3073)
+            WHERE metadata_source='IOL_REST' AND source='PRODUCTION_PAPER' AND julianday(observed_at)
+              BETWEEN julianday(?) AND julianday(?) ORDER BY id""",(opening.isoformat(),at.isoformat()))
+        if len(quotes) > 3072:
+            gaps["market_clock_path"] = "MARKET_CLOCK_ROW_LIMIT"
+        matched, intervals = 0, {}
+        for raw, symbol, family, market, currency, term, event, body in quotes[-3072:]:
+            frame = payload(body)
+            trade, stream, rest, book = (instant(v) for v in (
+                event,frame.get("received_at"),frame.get("quote_received_at"),raw))
+            identity = exact_contract((symbol,family,market,currency,term))
+            if (identity is None or None in (trade,stream,rest,book) or
+                    not trade <= stream <= rest <= book or instant(frame.get("trade_at")) != trade):
+                continue
+            matched += 1
+            trade_age = (book-trade).total_seconds()
+            values = ((stream-trade).total_seconds(), (rest-stream).total_seconds(),
+                      (book-rest).total_seconds(), trade_age, 120-trade_age)
+            if not 0 <= trade_age <= 120:
+                continue
+            keys = (("open_first_15m",) if book < opening+timedelta(minutes=15) else ("open_after_15m",))
+            for window in ("session",*keys,*(("recent_15m",) if book >= recent else ())):
+                block = clocks.setdefault(window, [[] for _ in range(5)])
+                for bucket, seconds in zip(block,values):
+                    bucket.append(seconds)
+            event_key = (identity,trade,frame.get("day_nominals"),frame.get("price"),frame.get("shares"))
+            if not isinstance(frame.get("day_nominals"),str) or not all(isinstance(x,str) for x in event_key[3:]):
+                continue
+            prior = native_events.get(event_key)
+            if prior is None or stream < prior:
+                native_events[event_key] = stream
+            if book >= recent:
+                intervals.setdefault(identity,[]).append(trade_age)
+
+        cutoff = monotonic() + 2
+        records = read_rows(db,gaps,"universe_cycles","""SELECT started_at,finished_at,eligible_total,selected_count,
+            successful_count,failed_count,substr(detail,1,262144)
+            FROM (SELECT * FROM universe_cycle_metrics ORDER BY id DESC LIMIT 256)
+            WHERE julianday(finished_at) BETWEEN julianday(?) AND julianday(?) ORDER BY id""",
+            (recent.isoformat(),at.isoformat()))
+        for started,finished,eligible,selected,success,failed,body in records:
+            start,end = instant(started),instant(finished)
+            if start is None or end is None or end < start:
+                continue
+            data = payload(body)
+            receipt, plan = mapping(data.get("iol_capacity_cycle")), mapping(data.get("active_plan"))
+            dyn = mapping(plan.get("iol_dynamic_selection"))
+            for reason in dyn.get("reason_codes", ()):
+                if code(reason):
+                    dynamic[reason] += 1
+            coverage = mapping(plan.get("iol_stream_coverage"))
+            budget = mapping(plan.get("iol_rest_budget"))
+            wires = mapping(data.get("iol_wire_usage"))
+            by_consumer = Counter()
+            for key,total in mapping(wires.get("http_results")).items():
+                actor = key.partition("/")[0]
+                if actor in ("scanner","exit_reader","collector","health","None") and count(total) is not None:
+                    by_consumer[actor] += total
+            cycles.append({"start":start,"end":end,"selected":selected,
+                "eligible":eligible,"success":success,"failed":failed,
+                "pairs":len(receipt.get("pairs") or []),"complete":receipt.get("complete") is True,
+                "wire_limit":budget.get("calls_per_minute"),"batch_limit":budget.get("scanner_batch_limit"),
+                "planned_exit":budget.get("planned_exit_calls"),"planned_collector":budget.get("planned_collector_calls"),
+                "per_instrument":budget.get("scanner_calls_per_instrument"),"dispatch_batches":budget.get("batches_per_minute"),
+                "cadence":plan.get("cadence_seconds"),"rest_full_round_seconds":coverage.get("nominal_rest_round_seconds"),
+                "dispatch_limit":plan.get("iol_dispatch_limit"),"wire_by_consumer":dict(by_consumer),
+                "wire_reuses":wires.get("scanner_asset_reuses_total"),
+                "http_p95_ms":wires.get("latency_ms_p95"),"http_p50_ms":wires.get("latency_ms_p50"),
+                "dyn_status":code(dyn.get("status"))})
+
+    labels = ("trade_to_ws","ws_to_rest_current","rest_current_to_book_receipt","trade_age_at_book","remaining_120s_at_book")
+    samples = {period:{name:latency_summary(values) for name,values in zip(labels,buckets)}
+               for period,buckets in clocks.items()}
+    events = latency_summary([(seen-event[1]).total_seconds() for event,seen in native_events.items()])
+    if cycles:
+        last = {k:v for k,v in cycles[-1].items() if k not in ("start","end")}
+        last.update(start=cycles[-1]["start"].isoformat(),end=cycles[-1]["end"].isoformat())
+        raw_minutes = (cycles[-1]["end"]-cycles[0]["start"]).total_seconds()/60
+        trace_start = cycles[0]["start"].isoformat()
+    else:
+        last, raw_minutes, trace_start = {}, 0, None
+    cycle_durations = [(row["end"]-row["start"]).total_seconds() for row in cycles]
+    cycle_gaps = [(b["start"]-a["start"]).total_seconds() for a,b in zip(cycles,cycles[1:])]
+    cycle_summary = {"from":trace_start,"minutes":round(raw_minutes,3),"count":len(cycles),
+        "pinned_or_repeated_keys_counted_as_observations":True,"valid_pairs":sum(row["pairs"] for row in cycles),
+        "selected":sum(row["selected"] for row in cycles),"full_observations":sum(row["success"] for row in cycles),
+        "symbol_failures":sum(row["failed"] for row in cycles),"duration_seconds":latency_summary(cycle_durations),
+        "start_gap_seconds":latency_summary(cycle_gaps),"latest":last,"baseline_reasons":dynamic}
+    try:
+        proc = manager.docker.command_result("container","exec",current["roles"]["observer"],"timeout",
+            "--kill-after=1s","13s","python","-B","-c",ARCHITECTURE_CONTROL_PROBE,
+            current["source_sha"],current["source_tree"],timeout=15)
+        if proc.returncode != 0:
+            raise ValueError("IOL_LOCAL_TIMING_PROCESS_FAILED")
+        control = decode(proc.stdout)
+        require(all(control.get(k)==current[k] for k in ("source_sha","source_tree")),
+                "IOL_LOCAL_TIMING_RELEASE_MISMATCH")
+    except (OSError,RuntimeError,ValueError,TypeError) as exc:
+        control = {"state":"NO_VERIFICADO","reason":code(str(exc)) or "IOL_LOCAL_TIMING_UNAVAILABLE"}
+
+    return {"query_gaps":gaps,"matched_rows":matched,"clock_path_seconds":samples,
+            "deduplicated_trade_to_ws_seconds":events,"variants_in_recent_window":len(intervals),
+            "scanner_cycles":cycle_summary,"local_control":control}
+
+
 def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False, sources=False, integral=False,
-           db_receipts=False, live=False, exit_chain=False):
+           db_receipts=False, live=False, exit_chain=False, architecture=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -1366,7 +1610,7 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             metrics["closed_session_audit"] = closed_session_audit(database, at, installed)
         elif specialized:
             metrics["specialized_session_audit"] = specialized_session_audit(database, at, installed)
-        elif not sources:
+        elif not sources and not architecture:
             metrics["engine_audit"] = audit_engines(database, at)
         preopen, error = _show_unit(PREOPEN)
         t10 = _scheduled_t10(identity, current, {"service": _service(preopen, "PREOPEN") if not error else {}}, at)
@@ -1399,6 +1643,8 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             metrics["live_path_diagnostic"] = live_path_diagnostic(manager, current, database, at)
         if exit_chain:
             metrics["exit_chain_diagnostic"] = exit_chain_diagnostic(database, at)
+        if architecture:
+            metrics["market_latency_path"] = market_latency_path(manager, current, database, at)
         require(database_snapshot(database) == before, "DATABASE_IDENTITY_CHANGED_DURING_SAMPLE")
         return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": at.isoformat(),
                 "phase": byma_paper_spot_phase(at), "product_sha": product, "source_sha": candidate,
@@ -1429,12 +1675,13 @@ def request_slot(now):
                         {**standard, "detail": INTEGRAL_DETAIL},
                         {**standard, "detail": PREWHEEL_DB_DETAIL},
                         {**standard, "detail": LIVE_DETAIL},
-                        {**standard, "detail": EXIT_DETAIL}), "SUPERVISION_REQUEST_INVALID")
+                        {**standard, "detail": EXIT_DETAIL},
+                        {**standard, "detail": ARCHITECTURE_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
     return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2", SPECIALIZED_DETAIL: "3",
                   SOURCE_DETAIL: "4", INTEGRAL_DETAIL: "5", PREWHEEL_DB_DETAIL: "6",
-                  LIVE_DETAIL: "7", EXIT_DETAIL: "8"}[request.get("detail")]
+                  LIVE_DETAIL: "7", EXIT_DETAIL: "8", ARCHITECTURE_DETAIL: "9"}[request.get("detail")]
 
 
 def main():
@@ -1471,10 +1718,11 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8"}, "SUPERVISION_PROFILE_INVALID")
-            receipt = sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8"}, closed_session=profile == "2",
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"}, "SUPERVISION_PROFILE_INVALID")
+            receipt = sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9"}, closed_session=profile == "2",
                              specialized=profile == "3", sources=profile == "4", integral=profile == "5",
-                             db_receipts=profile == "6", live=profile == "7", exit_chain=profile == "8")
+                             db_receipts=profile == "6", live=profile == "7", exit_chain=profile == "8",
+                             architecture=profile == "9")
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
