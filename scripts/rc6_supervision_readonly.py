@@ -37,6 +37,7 @@ EXIT_DETAIL = "LIVE_EXIT_CHAIN_20261201"
 ARCHITECTURE_DETAIL = "MARKET_LATENCY_PATH_20261201"
 DEPLOY_LOCK_DETAIL = "HOST_DEPLOY_LOCK_20261201"
 CAPACITY_DETAIL = "HOST_CAPACITY_20261201"
+FULL_DB_DETAIL = "CLOSED_FULL_DB_INTEGRITY_20261201"
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -1514,15 +1515,27 @@ def market_latency_path(manager, current, database, at):
         db.execute("BEGIN")
         cutoff = monotonic() + 2.5
         db.set_progress_handler(lambda: int(monotonic() > cutoff), 2000)
-        quotes = read_rows(db,gaps,"market_clock_path","""SELECT observed_at,symbol,asset_class,market,
-            currency,settlement,trade_at,CASE WHEN length(iol_trade_evidence)<=4096 THEN iol_trade_evidence END
+        fields = """id,observed_at,symbol,asset_class,market,currency,settlement,trade_at,
+            CASE WHEN length(iol_trade_evidence)<=4096 THEN iol_trade_evidence END"""
+        quotes = read_rows(db,gaps,"market_clock_path",f"""SELECT {fields}
             FROM (SELECT * FROM market_snapshots ORDER BY id DESC LIMIT 3073)
             WHERE metadata_source='IOL_REST' AND source='PRODUCTION_PAPER' AND julianday(observed_at)
               BETWEEN julianday(?) AND julianday(?) ORDER BY id""",(opening.isoformat(),at.isoformat()))
         if len(quotes) > 3072:
             gaps["market_clock_path"] = "MARKET_CLOCK_ROW_LIMIT"
+        # Use the observation-clock index for the requested comparison window.
+        # Older intraday rows filling the session sample cannot truncate it.
+        cutoff = monotonic() + 2.5
+        recent_quotes = read_rows(db,gaps,"market_clock_recent_15m",f"""SELECT {fields}
+            FROM market_snapshots WHERE metadata_source='IOL_REST' AND source='PRODUCTION_PAPER'
+              AND julianday(observed_at)>=julianday(?) AND julianday(observed_at)<julianday(?)
+            ORDER BY julianday(observed_at) DESC,id DESC LIMIT 3073""",(recent.isoformat(),at.isoformat()))
+        if len(recent_quotes) > 3072:
+            gaps["market_clock_recent_15m"] = "MARKET_CLOCK_RECENT_ROW_LIMIT"
+        session_rows = {row[0]: row for row in quotes[-3072:]}
+        recent_rows = {row[0]: row for row in recent_quotes[:3072]}
         matched, intervals = 0, {}
-        for raw, symbol, family, market, currency, term, event, body in quotes[-3072:]:
+        for row_id, raw, symbol, family, market, currency, term, event, body in (session_rows | recent_rows).values():
             frame = payload(body)
             trade, stream, rest, book = (instant(v) for v in (
                 event,frame.get("received_at"),frame.get("quote_received_at"),raw))
@@ -1537,7 +1550,9 @@ def market_latency_path(manager, current, database, at):
             if not 0 <= trade_age <= 120:
                 continue
             keys = (("open_first_15m",) if book < opening+timedelta(minutes=15) else ("open_after_15m",))
-            for window in ("session",*keys,*(("recent_15m",) if book >= recent else ())):
+            windows = (("session", *keys) if row_id in session_rows else ())
+            windows += ("recent_15m",) if row_id in recent_rows else ()
+            for window in windows:
                 block = clocks.setdefault(window, [[] for _ in range(5)])
                 for bucket, seconds in zip(block,values):
                     bucket.append(seconds)
@@ -1547,7 +1562,7 @@ def market_latency_path(manager, current, database, at):
             prior = native_events.get(event_key)
             if prior is None or stream < prior:
                 native_events[event_key] = stream
-            if book >= recent:
+            if row_id in recent_rows:
                 intervals.setdefault(identity,[]).append(trade_age)
 
         cutoff = monotonic() + 2
@@ -1626,6 +1641,8 @@ def market_latency_path(manager, current, database, at):
 
     return {"query_gaps":gaps,"matched_rows":matched,"clock_path_seconds":samples,
             "deduplicated_trade_to_ws_seconds":events,"variants_in_recent_window":len(intervals),
+            "recent_window":{"start":recent.isoformat(),"end_exclusive":at.isoformat(),
+                             "clock_query_complete":"market_clock_recent_15m" not in gaps},
             "scanner_cycles":cycle_summary,"local_control":control}
 
 
@@ -1879,6 +1896,48 @@ def host_capacity_diagnostic(product, tree, slot):
                 "read_only": True, "ppi_watch_queried": False, "provider_requests_generated": 0}
 
 
+def full_database_diagnostic(product, tree, slot):
+    candidate, source = locate_installed_source()
+    sys.path.insert(0, str(source))
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+    from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot, decode, no_alias
+    from scripts.porota_rootless_jobs import scheduler_lock, verified_host
+    from scripts.rc6_iol_installed_inventory import HISTORY_TABLES
+
+    identity = Identity.current()
+    with scheduler_lock(identity):
+        manager, current, _ = verified_host(ROOT, identity)
+        require((current["deployment_sha"], current["source_tree"], current["source_sha"]) == (product, tree, candidate),
+                "INSTALLED_RELEASE_OR_PRODUCT_TREE_MISMATCH")
+        now = datetime.now(timezone.utc)
+        require(byma_paper_spot_phase(now) == "CLOSED", "FULL_DB_CHECK_REQUIRES_MARKET_CLOSED")
+        database = ROOT / DB_RELATIVE
+        before = database_snapshot(database)
+        require(before == current["database"] and current["health"]["orders_guard"] == "BLOCKED", "PAPER_DATABASE_SAFETY")
+        cold = no_alias(ROOT / "data/market_history.db")
+        with closing(sqlite3.connect(cold.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            counts = {}
+            for table in HISTORY_TABLES:
+                deadline = monotonic() + 12
+                connection.set_progress_handler(lambda: int(monotonic() >= deadline), 2000)
+                counts[table] = connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        process = manager.docker.command_result("container", "exec", current["roles"]["observer"],
+            "timeout", "--kill-after=2s", "900s", "python", "-B", "-m", "rc6_full_db_integrity", timeout=905)
+        require(process.returncode == 0, "FULL_DB_CHECK_PROCESS_FAILED")
+        hot = decode(process.stdout)
+        require(hot.get("schema") == "POROTA_RC6_FULL_DB_INTEGRITY_V1" and hot.get("read_only") is True
+                and hot.get("state") == "COMPLETED" and hot.get("status") == "GREEN" and hot.get("quick_check") == "ok"
+                and hot.get("observer_mode") == "PRODUCTION_PAPER" and type(hot.get("real_orders_sent")) is int
+                and hot["real_orders_sent"] == 0 and database_snapshot(database) == before, "FULL_DB_CHECK_UNVERIFIED")
+        return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": datetime.now(timezone.utc).isoformat(),
+                "product_sha": product, "source_tree": tree, "source_sha": candidate, "image_id": current["image_id"],
+                "release_attempt": current["attempt"], "phase": "CLOSED", "hot": hot, "history_table_counts": counts,
+                "read_only": True, "ppi_watch_queried": False, "provider_requests_generated": 0,
+                "orders_guard": "BLOCKED", "real_orders_sent": hot["real_orders_sent"]}
+
+
 def request_slot(now):
     changed = subprocess.check_output(["git", "diff-tree", "--no-commit-id", "--name-status", "-r", "HEAD"], text=True)
     entries = changed.splitlines()
@@ -1900,13 +1959,14 @@ def request_slot(now):
                         {**standard, "detail": EXIT_DETAIL},
                         {**standard, "detail": DEPLOY_LOCK_DETAIL},
                         {**standard, "detail": CAPACITY_DETAIL},
+                        {**standard, "detail": FULL_DB_DETAIL},
                         {**standard, "detail": ARCHITECTURE_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
     return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2", SPECIALIZED_DETAIL: "3",
                   SOURCE_DETAIL: "4", INTEGRAL_DETAIL: "5", PREWHEEL_DB_DETAIL: "6",
                   LIVE_DETAIL: "7", EXIT_DETAIL: "8", ARCHITECTURE_DETAIL: "9",
-                  DEPLOY_LOCK_DETAIL: "10", CAPACITY_DETAIL: "11"}[request.get("detail")]
+                  DEPLOY_LOCK_DETAIL: "10", CAPACITY_DETAIL: "11", FULL_DB_DETAIL: "12"}[request.get("detail")]
 
 
 def main():
@@ -1919,7 +1979,7 @@ def main():
         slot, profile = request_slot(datetime.now(ART))
         with connection(os.environ) as (ssh, _scp, _target):
             proc = ssh_run(ssh, ("/usr/bin/python3", "-I", "-B", "-", "--remote", product, tree, slot, profile),
-                           data=Path(__file__).read_bytes(), timeout=60)
+                           data=Path(__file__).read_bytes(), timeout=965 if profile == "12" else 60)
         require(proc.returncode == 0, "SUPERVISION_HOST_READ_FAILED")
         receipt = decode_receipt(proc.stdout)
         require(receipt.get("schema") == SCHEMA and receipt.get("slot") == slot, "SUPERVISION_RECEIPT_INVALID")
@@ -1945,8 +2005,9 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"}, "SUPERVISION_PROFILE_INVALID")
-            receipt = (host_capacity_diagnostic(product, tree, slot) if profile == "11" else
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"}, "SUPERVISION_PROFILE_INVALID")
+            receipt = (full_database_diagnostic(product, tree, slot) if profile == "12" else
+                       host_capacity_diagnostic(product, tree, slot) if profile == "11" else
                        deploy_lock_sample(product, tree, slot) if profile == "10" else
                        sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9"}, closed_session=profile == "2",
                              specialized=profile == "3", sources=profile == "4", integral=profile == "5",
