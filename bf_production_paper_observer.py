@@ -21,6 +21,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from itertools import zip_longest
 from pathlib import Path
+from time import perf_counter, process_time
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
@@ -429,7 +430,7 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
             or (identity[0], identity[1], identity[4]) != request):
         raise IOLRestError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED")
     checked = aware_datetime(now_iso())
-    lookup_started = time.perf_counter()
+    lookup_started = perf_counter()
     # Test comparators and specialized observations can retain their legacy
     # catalog path. The installed IOL spot profile uses its exact venue terms.
     from rc6_iol_market_gateway import iol_primary_enabled
@@ -442,11 +443,11 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
         else:
             metadata = financial_catalog.lookup(store, *request, market=identity[2], currency=identity[3])
     terms = financial_catalog.quote_terms(metadata, now=checked, iol_live_settlement=live_spot)
-    rest_started = time.perf_counter()
+    rest_started = perf_counter()
     if timings is not None:
         timings["contract_lookup_ms"] = (rest_started - lookup_started) * 1000
     observation = reader.observe(identity, contract=terms.get("contract"), priority=priority)
-    receipt_started = time.perf_counter()
+    receipt_started = perf_counter()
     if timings is not None:
         timings["rest_confirmation_ms"] = (receipt_started - rest_started) * 1000
     reason = ("CATALOG_READ_ERROR" if catalog_read_error else terms["opening_block_reason"])
@@ -471,7 +472,7 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
                 code = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
                 store.event("IOL_CANDLE_TRADE_SAMPLE_HOLD", f"{identity[0]}: {code}")
     if timings is not None:
-        timings["receipt_and_persistence_ms"] = (time.perf_counter() - receipt_started) * 1000
+        timings["receipt_and_persistence_ms"] = (perf_counter() - receipt_started) * 1000
     return quote
 
 
@@ -2326,7 +2327,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     from rc6_performance.scanner import sampling_plan
     catalog_error = None
     checked_at = now_iso()
-    catalog_started, catalog_cpu = time.perf_counter(), time.process_time()
+    catalog_started, catalog_cpu = perf_counter(), process_time()
     try:
         if iol:
             from bs_instrument_contracts import aware_datetime
@@ -2338,8 +2339,8 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     except sqlite3.Error as exc:
         identities = {}
         catalog_error = getattr(exc, "sqlite_errorname", type(exc).__name__)
-    catalog_ms = (time.perf_counter() - catalog_started) * 1000
-    catalog_cpu_ms = (time.process_time() - catalog_cpu) * 1000
+    catalog_ms = (perf_counter() - catalog_started) * 1000
+    catalog_cpu_ms = (process_time() - catalog_cpu) * 1000
     exact = {request: key for request, key in identities.items() if key is not None}
     legacy_catalog = bool(identities) and not exact
     universe = list(identities if include_legacy_summary and legacy_catalog else exact)
@@ -3970,17 +3971,17 @@ def run():
                     cutoff = datetime.now(timezone.utc) - timedelta(seconds=FRESH_SECONDS)
                     confirmed_trades = {key: clocks for key, clocks in confirmed_trades.items()
                                         if clocks[0] >= cutoff}
-                    ws_started = time.perf_counter()
+                    ws_started = perf_counter()
                     try:
                         ws_rows = reader.recent_trades()
                     except (IOLRestError, SharedFeedUnavailable):
                         pass  # REST retains its existing guards and discovery cadence.
-                    ws_elapsed_ms = (time.perf_counter() - ws_started) * 1000
-            readiness_started = time.perf_counter()
+                    ws_elapsed_ms = (perf_counter() - ws_started) * 1000
+            readiness_started = perf_counter()
             (focus, symbols, eligible_total, cursor_before, cursor_after,
              feasibility) = _runtime_readiness(store, record_event=True, iol_metrics=iol_metrics,
                                                  iol_trades=ws_rows, iol_confirmed=confirmed_trades if iol else None)
-            readiness_ms = (time.perf_counter() - readiness_started) * 1000
+            readiness_ms = (perf_counter() - readiness_started) * 1000
             active_plan = feasibility["active_plan"]
             catalog_read_error = active_plan.get("catalog_status") == "CATALOG_READ_ERROR"
             observation_hold = ("CAUCION_LEDGER_INVALID" if caucion_ledger_blocked else
