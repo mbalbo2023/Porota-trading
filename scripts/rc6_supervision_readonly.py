@@ -1395,6 +1395,20 @@ owner = IOLGatewayClient(socket_path=iol_gateway_socket_path(hot), timeout_secon
 begin = time.monotonic()
 result = {"source_sha": sha, "source_tree": tree, "started_at": stamp(), "samples": [],
           "http_connection_close_in_stdlib": "Connection\"] = \"close\"" in inspect.getsource(AbstractHTTPHandler.do_open)}
+try:
+    from rc6_shadow_runtime.persistence import read_live_selection
+except ImportError:
+    result["shadow_live_selection"] = {"state": "NOT_IN_INSTALLED_RELEASE"}
+else:
+    cut = read_live_selection(artifact_root(hot) / "dynamic-shadow", as_of=datetime.now(timezone.utc))
+    report = cut["report"]
+    result["shadow_live_selection"] = {"state": cut["state"], "reason": cut["reason"],
+        "as_of": report.get("as_of"), "phase": report.get("phase"),
+        "engines": {name: {"selected": len(plan.get("selected", ())),
+            "warm": plan.get("warm_count"), "hot": plan.get("hot_count"),
+            "capacity_state": plan.get("capacity", {}).get("status"),
+            "capacity_reasons": plan.get("capacity", {}).get("reason_codes")}
+            for name, plan in report.get("engines", {}).items() if name in ("EQUITY_SPOT", "SCALPING")}}
 queue_samples = []
 for _ in range(6):
     if time.monotonic() - begin > 8:
@@ -1506,6 +1520,7 @@ def market_latency_path(manager, current, database, at):
                 continue
             data = payload(body)
             receipt, plan = mapping(data.get("iol_capacity_cycle")), mapping(data.get("active_plan"))
+            dispatch = mapping(data.get("iol_activity_dispatch"))
             dyn = mapping(plan.get("iol_dynamic_selection"))
             for reason in dyn.get("reason_codes", ()):
                 if code(reason):
@@ -1525,6 +1540,8 @@ def market_latency_path(manager, current, database, at):
                 "planned_exit":budget.get("planned_exit_calls"),"planned_collector":budget.get("planned_collector_calls"),
                 "per_instrument":budget.get("scanner_calls_per_instrument"),"dispatch_batches":budget.get("batches_per_minute"),
                 "cadence":plan.get("cadence_seconds"),"rest_full_round_seconds":coverage.get("nominal_rest_round_seconds"),
+                "event_observations": count(dispatch.get("observed")) or 0,
+                "event_scheduled": count(dispatch.get("scheduled")) or 0,
                 "dispatch_limit":plan.get("iol_dispatch_limit"),"wire_by_consumer":dict(by_consumer),
                 "wire_reuses":wires.get("scanner_asset_reuses_total"),
                 "http_p95_ms":wires.get("latency_ms_p95"),"http_p50_ms":wires.get("latency_ms_p50"),
@@ -1545,6 +1562,9 @@ def market_latency_path(manager, current, database, at):
     cycle_gaps = [(b["start"]-a["start"]).total_seconds() for a,b in zip(cycles,cycles[1:])]
     cycle_summary = {"from":trace_start,"minutes":round(raw_minutes,3),"count":len(cycles),
         "pinned_or_repeated_keys_counted_as_observations":True,"valid_pairs":sum(row["pairs"] for row in cycles),
+        "event_cycles":sum(row["event_observations"]>0 for row in cycles),
+        "event_observations":sum(row["event_observations"] for row in cycles),
+        "event_scheduled":sum(row["event_scheduled"] for row in cycles),
         "selected":sum(row["selected"] for row in cycles),"full_observations":sum(row["success"] for row in cycles),
         "symbol_failures":sum(row["failed"] for row in cycles),"duration_seconds":latency_summary(cycle_durations),
         "start_gap_seconds":latency_summary(cycle_gaps),"latest":last,"baseline_reasons":dynamic}
