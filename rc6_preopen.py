@@ -243,9 +243,9 @@ def _rootless_identity():
 def _rootless_container(identity, name, deploy_scheduler_candidate):
     current, _release = rootless.read_release_state(identity)
     roles = current.get('roles')
-    rootless.require(isinstance(roles, dict) and set(roles) == {'observer', 'dashboard'} and
+    rootless.require(isinstance(roles, dict) and set(roles) == set(rootless.runtime_roles(current)) and
                      all(isinstance(cid, str) and rootless.CID.fullmatch(cid) for cid in roles.values()) and
-                     len(set(roles.values())) == 2, 'PREOPEN_ROOTLESS_PAIR_INVALID')
+                     len(set(roles.values())) == len(roles), 'PREOPEN_ROOTLESS_TOPOLOGY_INVALID')
     role = {'porota_production_observer': 'observer',
             'porota_production_dashboard': 'dashboard'}.get(name)
     rootless.require(role is not None, 'PREOPEN_ROOTLESS_ROLE_INVALID')

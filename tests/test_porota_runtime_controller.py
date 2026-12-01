@@ -34,7 +34,8 @@ def controller_snapshot():
                          for index, name in enumerate(CHILDREN)}}
 
 
-def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monkeypatch):
+@pytest.mark.parametrize("shadow_isolated", [False, True])
+def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monkeypatch, shadow_isolated):
     """Changing Compose to the scanner alone must fail even when it stays alive."""
     from be_paper_engine import PaperStore
 
@@ -46,6 +47,9 @@ def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monke
     environment, _ = host.runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "fixture-only"}, SHA, TREE)
     for key, value in environment.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.delenv(host.SHADOW_ISOLATED_ENV, raising=False)
+    if shadow_isolated:
+        monkeypatch.setenv(host.SHADOW_ISOLATED_ENV, "1")
     monkeypatch.setenv("PAPER_V17_DB_PATH", store.path)
     monkeypatch.setenv("POROTA_RUNTIME_SCHEMA_READY", "")
     monkeypatch.setattr(entry, "runtime_store", lambda: store)
@@ -55,7 +59,7 @@ def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monke
     assert entry.main([]) == 0
     assert len(clocks) == 1 and clocks[0][0] is store
     children = clocks[0][1]
-    assert children.commands == {
+    expected = {
         "ppi_gateway": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--ppi-gateway-worker"],
         "scanner": [sys.executable, str(ROOT / "bf_production_paper_observer.py")],
         "dynamic_shadow": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--dynamic-shadow-worker"],
@@ -65,6 +69,9 @@ def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monke
         "intraday_scalping": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--intraday-scalping-worker"],
         "caucion_cash_sweep": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--caucion-cash-sweep-worker"],
     }
+    if shadow_isolated:
+        del expected["dynamic_shadow"]
+    assert children.commands == expected
     assert not children.processes  # A plan test never claims actual child startup.
 
 
@@ -143,6 +150,14 @@ def test_controller_accepts_only_current_live_topology():
     assert result["children"] == sorted(CHILDREN)
     assert result["source_sha"] == SHA and result["source_tree"] == TREE
     assert "real_orders_sent" not in result  # The database remains the counter authority.
+
+
+def test_isolated_controller_rejects_a_second_shadow_inside_the_observer():
+    health = controller_snapshot()
+    params = dict(source_sha=SHA, source_tree=TREE, now=NOW, started=STARTED, shadow_isolated=True)
+    assert host.classify_controller(health, **params)["reason"] == "CONTROLLER_CHILD_ROLES_MISMATCH"
+    del health["children"]["dynamic_shadow"]
+    assert host.classify_controller(health, **params)["status"] == "READY"
 
 
 def test_controller_rejects_legacy_performance_child_even_when_reported_running():

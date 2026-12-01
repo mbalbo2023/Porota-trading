@@ -31,7 +31,9 @@ from rc6_scheduler_snapshot import instant
 from rc6_shadow_runtime.persistence import EvidenceFiles
 from rc6_shadow_runtime.timing import (PUBLICATION_COORDINATES, PUBLICATION_HISTORY_FILE,
     PUBLICATION_HISTORY_LIMIT, PUBLICATION_HISTORY_SCHEMA)
-from scripts.porota_rootless_host import IOL_CONTROLLER_CHILDREN, read_controller_health, observe_iol_owner
+from scripts.porota_rootless_host import (
+    SHADOW_ISOLATED_ENV, controller_roles, observe_iol_owner, observe_shadow_process, read_controller_health,
+)
 
 HOT = Path('/app/data/paper_v17/observer_v17.db')
 COLD = Path('/app/data/market_history.db')
@@ -83,12 +85,15 @@ def counters(name, allowed):
 def cgroup():
     cpu = read_small(CG / 'cpu.max').split()
     fields = ('memory.current', 'memory.max', 'pids.current', 'pids.max')
-    usage = {name.replace('.', '_'): integer(read_small(CG / name)) for name in fields}
+    raw = {name: read_small(CG / name) for name in fields}
+    usage = {name.replace('.', '_'): integer(value) for name, value in raw.items()}
     return {**usage, 'state': 'OBSERVED' if len(cpu) == 2 else 'NO_VERIFICADO',
             'reason': None if len(cpu) == 2 else 'CGROUP_V2_CPU_LIMIT_UNAVAILABLE',
             'cpu_quota_us': integer(cpu[0]) if len(cpu) == 2 else None,
             'cpu_period_us': integer(cpu[1]) if len(cpu) == 2 else None,
             'cpu_unlimited': cpu[0] == 'max' if len(cpu) == 2 else None,
+            'cpu_weight': integer(read_small(CG / 'cpu.weight')),
+            'memory_unlimited': raw['memory.max'] == 'max' if raw['memory.max'] else None,
             'cpu_stat': counters('cpu.stat', {'usage_usec', 'user_usec', 'system_usec', 'nr_periods', 'nr_throttled', 'throttled_usec'}),
             'memory_stat': counters('memory.stat', {'anon', 'file', 'kernel', 'inactive_file', 'active_file'}),
             'memory_events': counters('memory.events', {'low', 'high', 'max', 'oom', 'oom_kill', 'oom_group_kill'})}
@@ -151,12 +156,13 @@ def worker_pulse(value, checked_at):
 
 def controller_metrics(sha, tree):
     path = artifact_root(HOT) / 'runtime-health.json'
-    report = read_controller_health(path, provider='IOL_REST')
+    isolated = os.getenv(SHADOW_ISOLATED_ENV) == '1'
+    report = read_controller_health(path, provider='IOL_REST', shadow_isolated=isolated)
     if not report or report.get('source_sha') != sha or report.get('candidate_tree_sha') != tree or report.get('market_provider') != 'IOL_REST':
         return {'state': 'NO_VERIFICADO', 'reason': 'CONTROLLER_RECEIPT_MISSING_OR_RELEASE_MISMATCH'}
     children = report['children']
     workers = {}
-    for role in IOL_CONTROLLER_CHILDREN:
+    for role in controller_roles('IOL_REST', shadow_isolated=isolated):
         row = children.get(role, {})
         workers[role] = {'state': state(row.get('state')), 'pid_alive': row.get('alive') is True,
                          'started_at': timestamp(row.get('started_at')), 'pid': count(row.get('pid'))}
@@ -367,7 +373,7 @@ def cold_metrics():
 
 def main():
     role, = sys.argv[1:]
-    assert role in ('observer', 'dashboard') and os.getenv('POROTA_RC6_MARKET_PROVIDER') == 'IOL_REST'
+    assert role in ('observer', 'dashboard', 'shadow') and os.getenv('POROTA_RC6_MARKET_PROVIDER') == 'IOL_REST'
     sha, tree = os.getenv('POROTA_BUILD_SHA'), os.getenv('POROTA_CANDIDATE_TREE_SHA')
     started_at, sample_start = datetime.now(timezone.utc), time.monotonic()
     first = cgroup()
@@ -382,9 +388,13 @@ def main():
                                      'authenticated': owner.get('authenticated') is True if owner else None,
                                      'wire_attempts': count(owner.get('wire_attempts')) if owner else None, 'provider_probed': False}
         controller = controller_metrics(sha, tree)
-        worker = controller.get('workers', {}).get('dynamic_shadow', {}) if controller.get('fresh_within_120s') else {}
-        result.update({'controller': controller, 'dynamic_shadow': shadow_metrics(worker, sha, tree),
-                       'hot': hot_metrics(), 'cold': cold_metrics()})
+        result.update({'controller': controller, 'hot': hot_metrics(), 'cold': cold_metrics()})
+        if os.getenv(SHADOW_ISOLATED_ENV) != '1':
+            worker = controller.get('workers', {}).get('dynamic_shadow', {}) if controller.get('fresh_within_120s') else {}
+            result['dynamic_shadow'] = shadow_metrics(worker, sha, tree)
+    elif role == 'shadow':
+        worker = observe_shadow_process()
+        result.update({'worker': worker, 'dynamic_shadow': shadow_metrics(worker, sha, tree)})
     time.sleep(max(0.0, sample_start + 1 - time.monotonic()))
     last = cgroup()
     result['cgroup'] = last
@@ -430,6 +440,9 @@ def _host_capacity(manager):
 def _container_metrics(manager, current, role):
     started = time.perf_counter()
     try:
+        if role == "shadow":
+            state = manager.check_role(current, role)["State"]
+            require(state.get("Running") is True and not state.get("OOMKilled"), "SHADOW_PROCESS_STOPPED")
         raw = manager.docker.call("container", "exec", current["roles"][role], "timeout", "--kill-after=1s",
                                   "9s", "python", "-B", "-c", CONTAINER_PROBE, role, timeout=11)
         result = decode(raw)
@@ -445,18 +458,25 @@ def _container_metrics(manager, current, role):
 def observe_runtime_metrics(manager, current):
     """Use the caller's verified rootless manager and shared release lock."""
     from rc6_backup_policy import backups_suspended
+    from scripts.porota_rootless_host import runtime_roles
 
     require(current.get("state") == "VALIDADO_RUNTIME" and current.get("market_provider") == "IOL_REST",
             "INSTALLED_IOL_RELEASE_REQUIRED")
     before = database_snapshot(manager.root / DB_RELATIVE)
     require(before == current.get("database"), "METRICS_DATABASE_IDENTITY_CHANGED")
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        probes = {role: executor.submit(_container_metrics, manager, current, role) for role in ("observer", "dashboard")}
+    roles = runtime_roles(current)
+    with ThreadPoolExecutor(max_workers=len(roles)) as executor:
+        probes = {role: executor.submit(_container_metrics, manager, current, role) for role in roles}
         capacity = _host_capacity(manager)
         containers = {role: future.result() for role, future in probes.items()}
     after = database_snapshot(manager.root / DB_RELATIVE)
     require(after == before, "METRICS_DATABASE_IDENTITY_CHANGED")
     observer = containers["observer"]
+    if "shadow" in containers:
+        # Preserve the diagnostic field used by older readers. The actual
+        # worker identity and resource sample belong to the SHADOW container.
+        observer["dynamic_shadow"] = containers["shadow"].get("dynamic_shadow", {
+            "state": "NO_VERIFICADO", "reason": "SHADOW_CONTAINER_METRICS_UNAVAILABLE"})
     hot = observer.get("hot", {})
     require(hot.get("real_orders_sent") in (None, 0), "METRICS_REAL_ORDER_OBSERVED")
     return {"schema": SCHEMA, "state": "OBSERVED" if observer["state"] == "OBSERVED" else "NO_VERIFICADO",
