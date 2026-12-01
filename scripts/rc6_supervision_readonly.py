@@ -31,6 +31,7 @@ SESSION_DETAIL = "CLOSED_SESSION_20261130"
 SPECIALIZED_DETAIL = "SPECIALIZED_SESSION_20261130"
 SOURCE_DETAIL = "SOURCE_EVIDENCE_20261130"
 INTEGRAL_DETAIL = "PREWHEEL_INTEGRAL_20261201"
+PREWHEEL_DB_DETAIL = "PREWHEEL_DB_RECEIPTS_20261201"
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -1062,7 +1063,88 @@ def prewheel_integral(manager, current, database, phase):
             "recovery": runtime.get("recovery")}
 
 
-def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False, sources=False, integral=False):
+def scheduler_receipt(unit, current):
+    """Project only typed fields from this exact release's service journal."""
+    command = ("/usr/bin/journalctl", "--no-pager", "--unit", unit, "--lines=30", "--output=json",
+               "--output-fields=MESSAGE,__REALTIME_TIMESTAMP")
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=4, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return {"state": "JOURNAL_QUERY_UNAVAILABLE"}
+    if result.returncode != 0 or len(result.stdout) > 200000:
+        return {"state": "JOURNAL_QUERY_UNAVAILABLE"}
+    for line in reversed(result.stdout.splitlines()):
+        try:
+            entry = json.loads(line)
+            row = json.loads(entry.get("MESSAGE", ""))
+            at = datetime.fromtimestamp(int(entry["__REALTIME_TIMESTAMP"]) / 1000000, timezone.utc)
+        except (TypeError, KeyError, OSError, ValueError, OverflowError):
+            continue
+        if not isinstance(row, dict) or row.get("schema") != "porota.rootless.job.v1":
+            continue
+        if row.get("unit") != unit or row.get("source_sha") != current["source_sha"] or row.get("image_id") != current["image_id"]:
+            continue
+        return {"state": code(row.get("state")), "at": at.isoformat(), "exit_code": count(row.get("exit_code")),
+                "real_orders_sent": count(row.get("real_orders_sent")),
+                "commands": [{"result": code(r.get("result")), "exit_code": count(r.get("exit_code"))}
+                             for r in row.get("commands", []) if isinstance(r, dict)]}
+    return {"state": "RELEASE_RECEIPT_NOT_IN_JOURNAL"}
+
+
+def prewheel_db_receipts(database, current):
+    from scripts.porota_rootless_host import no_alias
+
+    history = no_alias(database.parent.parent / "market_history.db")
+    evidence = {}
+    queries = {
+        "observer": (database, {
+            "observer_state": "PRAGMA quick_check('observer_state')",
+            "worker_cursor": "PRAGMA quick_check('candle_worker_state')",
+            "candle_queue": "PRAGMA quick_check('candle_dirty')",
+            "paper_workspace": "PRAGMA quick_check('paper_workspace')",
+            "paper_orders": "SELECT mode,session_state,real_orders_sent FROM observer_state WHERE id=1",
+            "explicit_pauses": """SELECT instrument_type,upper(substr(detail,17,instr(detail||';',';')-17)),COUNT(*)
+                FROM candidate_identity_v2 WHERE status='PAUSED_EXPLICIT'
+                GROUP BY 1,2 ORDER BY 1,3 DESC LIMIT 32""",
+        }),
+        "history": (history, {
+            "local_eod_cursor": "PRAGMA quick_check('local_eod_cursor_v1')",
+            "local_eod_cursor_receipt": """SELECT c.as_of,c.state,c.cursor,r.published_at
+                FROM local_eod_cursor_v1 c JOIN local_eod_receipts_v1 r ON r.source_id=c.source_id
+                AND r.version_id=c.cursor LIMIT 4""",
+            "latest_daily": "SELECT session,known_at FROM history_local_daily_v1 ORDER BY session DESC,known_at DESC LIMIT 1",
+            "latest_version": "SELECT source,date,version_known_at FROM history_versions_v2 ORDER BY id DESC LIMIT 1",
+            "canonical_count": "SELECT COUNT(*) FROM history_canonical_v2",
+        }),
+    }
+    for role, (path, statements) in queries.items():
+        details = {"state": "OBSERVED", "checks": {}, "gaps": {}}
+        evidence[role] = details
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as connection:
+                connection.execute("PRAGMA query_only=ON")
+                details["query_only"] = connection.execute("PRAGMA query_only").fetchone() == (1,)
+                for label, sql in statements.items():
+                    until = monotonic() + 1.5
+                    connection.set_progress_handler(lambda: int(monotonic() > until), 500)
+                    try:
+                        rows = connection.execute(sql).fetchall()
+                        if label == "explicit_pauses":
+                            rows = [[code(family), code(reason), count(total)] for family, reason, total in rows]
+                        details["checks"][label] = rows == [("ok",)] if sql.startswith("PRAGMA") else rows
+                    except sqlite3.Error as exc:
+                        details["gaps"][label] = code(getattr(exc, "sqlite_errorname", None)) or "SQLITE_ERROR"
+        except (OSError, sqlite3.Error):
+            details["state"] = "NO_VERIFICADO"
+
+    units = ("porota-full-db-integrity-rc6.service", "porota-iol-oauth-health-rc6.service",
+             "porota-fast-functional-health-rc6.service", "porota-candle-integrity-rc6.service")
+    services = {unit: scheduler_receipt(unit, current) for unit in units}
+    return {"services": services, "databases": evidence}
+
+
+def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False, sources=False, integral=False,
+           db_receipts=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -1133,6 +1215,8 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             metrics["admission_gate"] = inspect_admission(manager, current, at)
         if integral:
             metrics["prewheel_integral"] = prewheel_integral(manager, current, database, byma_paper_spot_phase(at))
+        if db_receipts:
+            metrics["prewheel_db_receipts"] = prewheel_db_receipts(database, current)
         require(database_snapshot(database) == before, "DATABASE_IDENTITY_CHANGED_DURING_SAMPLE")
         return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": at.isoformat(),
                 "phase": byma_paper_spot_phase(at), "product_sha": product, "source_sha": candidate,
@@ -1160,11 +1244,12 @@ def request_slot(now):
     require(request in (standard, {**standard, "detail": WHEEL_DETAIL},
                         {**standard, "detail": SESSION_DETAIL}, {**standard, "detail": SPECIALIZED_DETAIL},
                         {**standard, "detail": SOURCE_DETAIL},
-                        {**standard, "detail": INTEGRAL_DETAIL}), "SUPERVISION_REQUEST_INVALID")
+                        {**standard, "detail": INTEGRAL_DETAIL},
+                        {**standard, "detail": PREWHEEL_DB_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
     return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2", SPECIALIZED_DETAIL: "3",
-                  SOURCE_DETAIL: "4", INTEGRAL_DETAIL: "5"}[request.get("detail")]
+                  SOURCE_DETAIL: "4", INTEGRAL_DETAIL: "5", PREWHEEL_DB_DETAIL: "6"}[request.get("detail")]
 
 
 def main():
@@ -1201,9 +1286,10 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5"}, "SUPERVISION_PROFILE_INVALID")
+            require(profile in {"0", "1", "2", "3", "4", "5", "6"}, "SUPERVISION_PROFILE_INVALID")
             receipt = sample(product, tree, slot, wheel=profile in {"1", "5"}, closed_session=profile == "2",
-                             specialized=profile == "3", sources=profile == "4", integral=profile == "5")
+                             specialized=profile == "3", sources=profile == "4", integral=profile == "5",
+                             db_receipts=profile == "6")
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
