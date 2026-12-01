@@ -1705,9 +1705,10 @@ def deploy_lock_sample(product, tree, slot):
             env={**identity.environment(), "TZ": "UTC"})
         values = dict(line.split("=", 1) for line in age.stdout.splitlines() if "=" in line)
         power.append({key: values.get(key, "") for key in fields})
-    samples = []
-    for index in range(5):
-        owners = []
+    samples, free = [], 0
+    deadline = monotonic() + 27
+    while True:
+        owners, seen = [], set()
         for line in Path("/proc/locks").read_text().splitlines():
             parts = line.split()
             if len(parts) < 8 or parts[1] != "FLOCK":
@@ -1716,6 +1717,10 @@ def deploy_lock_sample(product, tree, slot):
             if (int(major, 16), int(minor, 16), int(inode)) != match:
                 continue
             pid = int(parts[4])
+            holder_key = (pid, parts[3])
+            if holder_key in seen:
+                continue
+            seen.add(holder_key)
             holder = {"mode": parts[3], "pid": pid}
             try:
                 proc = Path("/proc", str(pid))
@@ -1729,8 +1734,10 @@ def deploy_lock_sample(product, tree, slot):
                 pass
             owners.append(holder)
         samples.append({"at": datetime.now(timezone.utc).isoformat(), "owners": owners})
-        if index < 4:
-            sleep(0.5)
+        free = free + 1 if not owners else 0
+        if free >= 5 or monotonic() >= deadline:
+            break
+        sleep(0.5)
     return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "product_sha": product,
             "requested_source_tree": tree, "source_sha": candidate, "source_tree": current["source_tree"],
             "image_id": current["image_id"], "release_attempt": current["attempt"], "mode": mode,
