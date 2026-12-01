@@ -1,11 +1,11 @@
 """Last-trade evidence from the authenticated, read-only IOL market stream."""
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
 from math import isfinite
 from secrets import token_hex
-from threading import Lock, Thread
+from threading import Condition, Lock, Thread
 import time
 
 from bs_instrument_contracts import aware_datetime, decimal_value
@@ -34,22 +34,27 @@ def _send(socket, action, **fields):
     socket.send(json.dumps({"action": action, **fields}, separators=(",", ":")))
 
 
-def _receive(socket, timeout):
-    message = json.loads(socket.recv(timeout=timeout), parse_float=Decimal)
+def _receive(socket, timeout, *, clock=None):
+    raw = socket.recv(timeout=timeout)
+    arrived = clock() if clock is not None else None
+    started = time.perf_counter()
+    message = json.loads(raw, parse_float=Decimal)
+    decoded_ms = (time.perf_counter() - started) * 1000
     if not isinstance(message, dict):
         raise StreamError(None)
     if message.get("type") == "Error":
         raise StreamError(message.get("code"))
-    return message
+    return (message, arrived, decoded_ms) if clock is not None else message
 
 
-def _ack(socket, label, on_trade):
+def _ack(socket, label, on_trade, *, clock=None):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        result = _receive(socket, max(0, deadline - time.monotonic()))
+        frame = _receive(socket, max(0, deadline - time.monotonic()), clock=clock)
+        result, *timing = frame if clock is not None else (frame,)
         if (result.get("type"), result.get("code"), result.get("msg")) == ("Success", 200, label):
             return
-        on_trade(result)
+        on_trade(result, *timing)
     raise TimeoutError("IOL_TRADE_STREAM_ACK_TIMEOUT")
 
 
@@ -279,7 +284,7 @@ class IOLTradeStream:
         active = {}
         stream_session = token_hex(32)
 
-        def record(message):
+        def record(message, arrived=None, decoded_ms=None):
             received = self._clock()
             if message.get("type") == "Q" and self._quotes_enabled:
                 sample, field = _best_quote(message, received), "quote_at"
@@ -290,6 +295,7 @@ class IOLTradeStream:
             key, evidence = sample
             if field == "trade_at":
                 evidence["stream_session"] = stream_session
+            accepted = False
             with self._lock:
                 cache = self._trades if field == "trade_at" else self._quotes
                 previous = cache.get(key)
@@ -297,12 +303,16 @@ class IOLTradeStream:
                         and (previous is None or evidence[field] >= previous[field])):
                     cache[key] = evidence
                     self._accepted_frames[field] += 1
+                    accepted = True
+            if (accepted and field == "trade_at" and pool is not None and arrived is not None
+                    and token == self._bearer()):
+                pool.record_trade_activity(key, evidence, arrived, decoded_ms)
 
         if token != self._bearer() or (pool is not None and not pool._session_allowed(token, authenticate=True)):
             return
 
         _send(socket, "auth_token", token=token)
-        _ack(socket, "Connected", record)
+        _ack(socket, "Connected", record, clock=self._clock)
         if pool is not None:
             pool._socket_authenticated(slot, token)
         ping_at = time.monotonic() + HEARTBEAT_SECONDS
@@ -327,7 +337,7 @@ class IOLTradeStream:
                         wires = ["|".join(key) for key in sorted(keys)]
                         _send(socket, action, trades=wires, quotes=wires if self._quotes_enabled else [], order_book=[])
                         try:
-                            _ack(socket, ack, record)
+                            _ack(socket, ack, record, clock=self._clock)
                         except StreamError as exc:
                             if action == "subscribe":
                                 exc.keys = tuple(keys)
@@ -340,7 +350,7 @@ class IOLTradeStream:
                         self._set_state("SUBSCRIBED" if active else "SUBSCRIBING", token, active)
                 sync_at = time.monotonic() + 2
             try:
-                record(_receive(socket, 1))
+                record(*_receive(socket, 1, clock=self._clock))
             except TimeoutError:
                 continue
         _send(socket, "disconnect")
@@ -376,6 +386,58 @@ class IOLTradeStreamPool:
         self._blocked = ""
         self._retry_at = 0.0
         self._next_open = 0.0
+        self._activity = Condition()
+        self._trade_cursor = 0
+        self._trade_arrivals = OrderedDict()
+        self._trade_timings = deque(maxlen=2048)
+
+    def record_trade_activity(self, key, evidence, arrived, decoded_ms):
+        """Measure native frame age before parsing and wake on distinct T events."""
+        trade = aware_datetime(evidence["trade_at"])
+        received = aware_datetime(evidence["received_at"])
+        if not trade <= arrived <= received:
+            return
+        marker = (trade, evidence.get("day_nominals"), evidence["price"], evidence["shares"])
+        with self._activity:
+            previous = self._trade_arrivals.get(key)
+            if previous is not None and (trade < previous[1][0] or marker == previous[1]):
+                return
+            age_ms = (arrived - trade).total_seconds() * 1000
+            self._trade_timings.append((age_ms, decoded_ms, (received - arrived).total_seconds() * 1000))
+            self._trade_cursor += 1
+            self._trade_arrivals[key] = (self._trade_cursor, marker, received)
+            self._trade_arrivals.move_to_end(key)
+            if len(self._trade_arrivals) > MAX_CONNECTIONS * MAX_TRADES:
+                self._trade_arrivals.popitem(last=False)
+            self._activity.notify_all()
+
+    def wait_trade_activity(self, keys, after, seconds):
+        """Coalesce each exact transport key to its latest event without using REST."""
+        with self._activity:
+            if after is None:
+                return self._trade_cursor, ()
+            self._activity.wait_for(lambda: any(
+                key in self._trade_arrivals and self._trade_arrivals[key][0] > after
+                for key in keys), timeout=seconds)
+            rows = []
+            for key in keys:
+                row = self._trade_arrivals.get(key)
+                if row is not None and row[0] > after:
+                    rows.append((key, row[1][0], row[2]))
+            return self._trade_cursor, rows
+
+    def trade_latency(self):
+        with self._activity:
+            samples = tuple(self._trade_timings)
+        if not samples:
+            return {"distinct_frames": 0}
+        result = {"distinct_frames": len(samples),
+                  "age_over_120_seconds": sum(row[0] > 120_000 for row in samples)}
+        for label, values in zip(("event_to_socket_ms", "json_decode_ms", "socket_to_callback_ms"), zip(*samples)):
+            ordered = sorted(values)
+            result[label] = {"p50": round(ordered[(len(ordered) - 1) // 2], 3),
+                             "p95": round(ordered[(95 * len(ordered) + 99) // 100 - 1], 3)}
+        return result
 
     @staticmethod
     def _wire_keys(keys):
@@ -450,6 +512,8 @@ class IOLTradeStreamPool:
         changed = bool(token and token != self._token)
         if changed:
             self._token = token
+            with self._activity:
+                self._trade_arrivals.clear()
             self._blocked = ""
             self._rotating_slot = self._reserved
             self._issues.clear()

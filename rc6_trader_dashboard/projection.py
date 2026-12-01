@@ -161,7 +161,7 @@ TABLE_FIELDS = {
     "candidate_identity_v2": "ticker instrument_type market currency settlement can_simulate status detail checked_at",
     "contract_evidence_v2_current": "family ticker market currency settlement source_class snapshot_id evidence_hash observed_at",
     "contract_evidence_v2_snapshots": "snapshot_id family ticker market currency settlement source_class observed_at evidence_hash evidence_json",
-    "market_snapshots": "id source observed_at symbol asset_class market currency settlement last bid ask bid_size ask_size book_at trade_at received_at",
+    "market_snapshots": "id source observed_at symbol asset_class market currency settlement last bid ask bid_size ask_size book_at trade_at received_at opening_block_reason",
     "ppi_intraday_contract_state": "symbol asset_class market currency settlement state observations stable_overlap changed_closed_points last_source_at checked_at detail",
     "scalping_candidates": "id evaluated_at symbol asset_class market currency settlement action score price volume points reason economics_json",
     "paper_family_lifecycle": "lifecycle_id family instrument currency state updated_at ledger_total metadata_json",
@@ -444,25 +444,26 @@ class Projection:
                 return Page("financial_instrument_catalog", reason="EXACT_IDENTITY_REQUIRED")
             where.extend(f"c.{column}=?" for column in ("ticker", "instrument_type", "market", "currency", "settlement"))
             params.extend(values)
-        readiness = self.filters.get("state")
+        readiness = {"RUNTIME_READY": "CATALOG_ELIGIBLE", "NO_READY": "CATALOG_BLOCKED"}.get(
+            self.filters.get("state"), self.filters.get("state"))
         exact_join = " AND ".join(f"r.{c}=c.{c}" for c in ("ticker", "instrument_type", "market", "currency", "settlement"))
         ready_expression = "r.can_simulate=1 AND upper(r.status)='AVAILABLE'"
-        if readiness in {"RUNTIME_READY", "NO_READY"}:
-            where.append(("" if readiness == "RUNTIME_READY" else "NOT ") +
+        if readiness in {"CATALOG_ELIGIBLE", "CATALOG_BLOCKED"}:
+            where.append(("" if readiness == "CATALOG_ELIGIBLE" else "NOT ") +
                          f"EXISTS(SELECT 1 FROM candidate_identity_v2 r WHERE {exact_join} AND {ready_expression})"
-                         if has_ready else "0" if readiness == "RUNTIME_READY" else "1")
+                         if has_ready else "0" if readiness == "CATALOG_ELIGIBLE" else "1")
         clause = " WHERE " + " AND ".join(where) if where else ""
         errors = len(s.errors)
         count = s.query("SELECT COUNT(*) n FROM financial_instrument_catalog c" + clause, params)
         page_sql = f"SELECT {s.select('financial_instrument_catalog','c')} FROM financial_instrument_catalog c{clause} ORDER BY c.ticker,c.instrument_type,c.market,c.currency,c.settlement LIMIT ? OFFSET ?"
         rows = s.query(page_sql, (*params, min(10, limit), self.offset))
         # At most ten exact keys are joined in one query, never ticker alone.
+        duplicates = set()
         if rows and has_ready:
             predicate = " OR ".join("(" + " AND ".join(f"{c}=?" for c in ("ticker", "instrument_type", "market", "currency", "settlement")) + ")" for _ in rows)
             args = tuple(r[c] for r in rows for c in ("ticker", "instrument_type", "market", "currency", "settlement"))
             candidates = s.query(f"SELECT {s.select('candidate_identity_v2')} FROM candidate_identity_v2 WHERE {predicate} LIMIT 20", args)
             mapping = {}
-            duplicates = set()
             for candidate in candidates:
                 exact_key = tuple(candidate[c] for c in ("ticker", "instrument_type", "market", "currency", "settlement"))
                 if exact_key in mapping:
@@ -475,11 +476,21 @@ class Projection:
         for row in rows:
             identity = tuple(row[c] for c in ("ticker", "instrument_type", "market", "currency", "settlement"))
             candidate = mapping.get(identity, {})
+            if not candidate:
+                catalog_state = "CATALOG_AMBIGUOUS" if identity in duplicates else "CATALOG_PENDING"
+                readiness_reason = ("La identidad tiene más de un candidato." if identity in duplicates else
+                                    "Falta publicar la evaluación de catálogo de esta variante.")
+            elif candidate.get("can_simulate") == 1 and str(candidate.get("status")).upper() == "AVAILABLE":
+                catalog_state = "CATALOG_ELIGIBLE"
+                readiness_reason = candidate.get("detail") or "Candidato disponible para simulación."
+            else:
+                catalog_state = "CATALOG_BLOCKED"
+                readiness_reason = candidate.get("detail") or str(candidate.get("status") or "Evaluación pendiente.")
             metadata = contract_labels(validated_metrics(json_object(row.pop("metadata_json", None)), self.now))
             row.update(family=row["instrument_type"], symbol=row["ticker"],
                        identity=json.dumps(identity, separators=(",", ":")),
-                       readiness="RUNTIME_READY" if candidate.get("can_simulate") == 1 and candidate.get("status", "").upper() == "AVAILABLE" else "NO_READY" if candidate else UNKNOWN,
-                       readiness_as_of=candidate.get("checked_at"), reason=candidate.get("detail"),
+                       readiness=catalog_state, catalog_reason=readiness_reason,
+                       readiness_as_of=candidate.get("checked_at"), reason=readiness_reason,
                        source="financial_instrument_catalog · candidate_identity_v2",
                        identity_source=metadata.get("_discovery_source") or metadata.get("source"),
                        freshness=freshness(row.get("last_seen_at"), self.now, 14 * 86400),

@@ -2449,12 +2449,13 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         if iol_metrics is not None and exact and not catalog_error:
             from cg_paper_workspace import artifact_root
             from rc6_dynamic_universe.iol_capacity import paper_capacity, prioritize_paper_equities
-            from rc6_trader_dashboard.generation import read_shadow
+            from rc6_shadow_runtime.persistence import read_live_selection
 
             capacity = paper_capacity(cycles, iol_metrics, plan["iol_rest_budget"], as_of=checked_at)
             report = {}
             if capacity["status"] == "SHADOW_RECOMMENDATION":
-                report = read_shadow(artifact_root(store.path) / "dynamic-shadow")["report"]
+                report = read_live_selection(artifact_root(store.path) / "dynamic-shadow",
+                                             as_of=checked_at)["report"]
             symbols, plan = prioritize_paper_equities(
                 symbols, plan, exact, opened, capacity, report, as_of=checked_at)
         if exact and not catalog_error:
@@ -2542,6 +2543,58 @@ def _advance_iol_discovery(reader, coverage, *, active_plan=None):
         coverage["prepared"] = bool(requested)
     coverage["scheduled_subscriptions"] = scheduled
     return states, followed
+
+
+def _iol_activity_order(symbols, plan, trades):
+    """A fresh trade may advance an existing slot, never authorize a new one."""
+    candidates = {tuple(row["identity"]) for row in trades}
+    scopes = {tuple(row["request"]): row for row in plan.get("read_scopes", ())}
+    hit = {request for request in symbols
+           if tuple(scopes.get(request, {}).get("identity") or ()) in candidates}
+    return tuple(sorted(symbols, key=lambda request: (
+        scopes.get(request, {}).get("priority") != "OPENED_CRITICAL", request not in hit))), len(hit)
+
+
+def _wait_iol_activity(reader, plan, after, *, dispatch_started, metrics):
+    """Wait locally for a new eligible business within the scheduled scan window."""
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_iol_market_gateway import PREPARE_TRADES_LIMIT, TRADE_ACTIVITY_WAIT_MS
+    from rc6_ppi_shared_feed import SharedFeedUnavailable
+
+    cadence = plan.get("cadence_seconds", INTERVAL)
+    deadline = dispatch_started + cadence
+    opening = set(map(tuple, plan.get("opening_identities", ())))
+    interests = tuple(dict.fromkeys(tuple(row["identity"]) for row in plan.get("read_scopes", ())
+        if row.get("identity") and (row.get("priority") in {"WARM", "HOT", "STRATEGY_HOT"}
+                                     or tuple(row["request"]) in opening)))[:PREPARE_TRADES_LIMIT]
+    waiter = getattr(reader, "wait_trade_activity", None)
+    budget = (metrics or {}).get("wire_budget", {})
+    spacing = budget.get("min_interval_seconds")
+    calls = plan.get("iol_rest_budget", {}).get("scanner_calls_per_instrument")
+    if not interests or not callable(waiter) or type(spacing) not in (int, float) or spacing <= 0 or not calls:
+        time.sleep(max(0, deadline - time.monotonic()))
+        return after, ()
+    # Advancing a batch does not spend its entire provider budget twice.
+    earliest = dispatch_started + spacing * calls * max(1, len(plan.get("read_scopes", ())))
+    pending = {}
+    try:
+        while not STOP:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if not pending:
+                    after, trades = waiter(interests, after=after, wait_ms=0)
+                    return after, tuple(trades)
+                break
+            if pending and time.monotonic() >= earliest:
+                return after, tuple(pending.values())
+            step = remaining if not pending else min(remaining, max(0, earliest - time.monotonic()))
+            after, trades = waiter(interests, after=after,
+                                   wait_ms=min(TRADE_ACTIVITY_WAIT_MS, max(1, int(step * 1000))))
+            pending.update((tuple(row["identity"]), row) for row in trades)
+    except (IOLRestError, SharedFeedUnavailable):
+        time.sleep(max(0, deadline - time.monotonic()))
+        return None, ()
+    return after, tuple(pending.values())
 
 
 def _approved_equity_selection(store, selected, baseline_plan, identities):
@@ -3712,6 +3765,7 @@ def run():
     next_caucion_ledger_recheck = 0.0
     next_login_at = 0.0
     last_phase = None  # Publicar BOOT_* antes de resolver el calendario.
+    activity_reader, activity_after, new_trades = None, None, ()
     startup_watchdog_armed = True
     try:
         while not STOP:
@@ -3894,6 +3948,8 @@ def run():
                 time.sleep(COMMAND_POLL_SECONDS)
                 continue
             dispatch_started = time.monotonic()
+            if reader is not activity_reader:
+                activity_reader, activity_after, new_trades = reader, None, ()
             iol_metrics = None
             if iol:
                 try:
@@ -3940,6 +3996,10 @@ def run():
                 feasibility["iol_stream_subscriptions"] = coverage["scheduled_subscriptions"]
                 if coverage.get("preparation_hold_reason"):
                     store.event("IOL_TRADE_PREPARE_HOLD", coverage["preparation_hold_reason"])
+            if new_trades:
+                symbols, matched = _iol_activity_order(symbols, active_plan, new_trades)
+                feasibility["iol_activity_dispatch"] = {"observed": len(new_trades), "scheduled": matched}
+                new_trades = ()
             scopes = {tuple(s["request"]): s for s in active_plan.get("read_scopes", [])}
             opened_identities = {}
             if iol or getattr(reader, "budget_enabled", False):
@@ -4165,7 +4225,11 @@ def run():
                 reader = None
                 next_login_at = time.time() + 60
             cadence = active_plan.get("cadence_seconds", INTERVAL)
-            time.sleep(max(0, cadence - (time.monotonic() - dispatch_started)) if iol else cadence)
+            if iol and reader is not None and not observation_hold:
+                activity_after, new_trades = _wait_iol_activity(
+                    reader, active_plan, activity_after, dispatch_started=dispatch_started, metrics=metrics)
+            else:
+                time.sleep(max(0, cadence - (time.monotonic() - dispatch_started)) if iol else cadence)
     finally:
         if reader:
             reader.close()

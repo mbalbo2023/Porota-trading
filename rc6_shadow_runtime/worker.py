@@ -427,6 +427,7 @@ def durable_report_view(report, *, catalog_ready_count, engine_views=None, famil
             raise ValueError("SHADOW_SELECTED_TELEMETRY_INCOMPLETE")
         view["engines"][engine] = {
             "capacity": plan["capacity"],
+            "phase": plan.get("phase", report.get("phase")),
             "preopen_digest": plan["preopen_digest"],
             "selected": plan["selected"],
             "opened_priority": plan.get("opened_priority", []),
@@ -434,6 +435,9 @@ def durable_report_view(report, *, catalog_ready_count, engine_views=None, famil
             "telemetry_total": len(plan["telemetry"]),
             "discovery": plan.get("discovery", {}),
         }
+        for name in ("hot_count", "warm_count", "discovery_count"):
+            if name in plan:
+                view["engines"][engine][name] = plan[name]
     if engine_views is not None:
         view['engines'] = engine_views
     if family_view is not None:
@@ -768,7 +772,7 @@ class ShadowRuntime:
             raise ValueError("SHADOW_RADAR_CAPACITY_REACHED")
         return {"points": list(points.values()), "counters": counters, "last_trade": last}
 
-    def tick(self, as_of):
+    def tick(self, as_of, *, live_selection=False):
         tick_started = time.monotonic()
         measured_at = tick_started
         tick_cpu_started = time.process_time()
@@ -798,7 +802,7 @@ class ShadowRuntime:
         at = stamp(as_of)
         with self.files as files, ExitStack() as stack:
             spool = (stack.enter_context(cold_audit.Snapshot(files, should_abort=self.shutdown_requested) if self.defer_audit else AuditSpool(files))
-                     if self.spool_audit else None)
+                     if self.spool_audit and not live_selection else None)
             parts = stack.enter_context(CheckpointParts(files, checkpoint_ascii_chunks)) if spool else None
             if spool:
                 spool.external_bytes = parts.temporary_bytes
@@ -808,7 +812,8 @@ class ShadowRuntime:
                 "capacity_policy": capacity_policy["fingerprint"],
                 "entry_signal_lab": "rc6.runtime-entry-signals.v1",
                 "operational_funnel": "rc6.prospective-operational-funnel.v1"})
-            previous = dict(parts.head) if parts else (files.read("checkpoint.json.gz") or {})
+            checkpoint_name = "live-selection-checkpoint.json.gz" if live_selection else "checkpoint.json.gz"
+            previous = dict(parts.head) if parts else (files.read(checkpoint_name) or {})
             if parts:
                 allocator_phases['checkpoint_verified'] = release_idle_heap()
             if previous and stamp(previous["as_of"]) > at:
@@ -927,6 +932,15 @@ class ShadowRuntime:
                 if not spool:
                     allocator_phases['planner_completed'] = release_idle_heap()
             measured("planner_pipeline")
+            if live_selection:
+                from .persistence import LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA
+
+                live = durable_report_view(report, catalog_ready_count=ready_count)
+                files.write(checkpoint_name, durable_checkpoint_view(checkpoint))
+                files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA,
+                    "report": live, "sha256": digest(live), "source_sha": os.getenv("POROTA_BUILD_SHA"),
+                    "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA")})
+                return live
             hot = report
             if spool:
                 engine_views = durable_report_view(report, catalog_ready_count=ready_count)['engines']
@@ -1095,6 +1109,7 @@ def run_worker(database, stop, *, clock_fn=None):
     bootstrap_cuts_remaining = 12
     while not stop.is_set():
         tick_failed = False
+        live_selection = False
         try:
             if worker is None:
                 from cg_paper_workspace import artifact_root
@@ -1102,9 +1117,22 @@ def run_worker(database, stop, *, clock_fn=None):
                 worker = ShadowRuntime(database,
                     evidence_root=artifact_root(database) / "dynamic-shadow",
                     history_database=history if history.exists() else None, spool_audit=True, defer_audit=True, shutdown_requested=stop.is_set)
+            as_of = clock_fn()
+            live_selection = (getattr(worker, "market_provider", None) == "IOL_REST"
+                              and session_context(as_of)["phase"] in {"PREOPEN", "OPEN"})
+            if live_selection:
+                tick_started = time.monotonic()
+                report = worker.tick(as_of, live_selection=True)
+                LOG.info("DYNAMIC_SHADOW_LIVE_SELECTION status=%s phase=%s real_orders_sent=0",
+                         report["status"], report["phase"])
+                del report
+                stop.wait(max(0, POLL_SECONDS - (time.monotonic() - tick_started)))
+                continue
             # Replay the original durable input before observing a new source.
             if getattr(worker, 'defer_audit', False):
                 with worker.files as files:
+                    if getattr(worker, "market_provider", None) == "IOL_REST":
+                        cold_audit.park_expired(files, os.getenv("POROTA_BUILD_SHA"))
                     cold_audit.drain(files)
             as_of = clock_fn()
             probe = (closed_input_signature(worker, as_of) if
@@ -1223,7 +1251,11 @@ def run_worker(database, stop, *, clock_fn=None):
                     failure["runtime_sql_diagnostics"] = _runtime_sql_status(
                         getattr(worker, "last_sqlite_diagnostics", None))
                     with worker.files as files:
-                        files.write("status.json", failure)
+                        if live_selection:
+                            from .persistence import LIVE_SELECTION_FILE
+                            files.write(LIVE_SELECTION_FILE, failure)
+                        else:
+                            files.write("status.json", failure)
                 except (OSError, ValueError):
                     LOG.warning("DYNAMIC_SHADOW_STATUS_UNAVAILABLE")
         remaining = POLL_SECONDS

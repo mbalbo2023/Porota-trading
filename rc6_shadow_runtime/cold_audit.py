@@ -765,6 +765,35 @@ def drain(files):
         raise
 
 
+def park_expired(files, release):
+    """Free one failed queue slot per release, preserving its pack and receipt."""
+    if not isinstance(release, str) or re.fullmatch(r"[0-9a-f]{40}", release) is None:
+        return
+    with Directory(files, create=True) as directory:
+        queue = directory.read("queue.json")
+        if not queue or queue.get("state") != "FAILED":
+            return
+        manifest = _manifest(directory, queue)
+        failed = directory.read("receipt-" + manifest["snapshot_id"] + ".json")
+        if (not failed or failed.get("state") != "FAILED" or failed.get("epoch") != EPOCH
+                or failed.get("snapshot_id") != manifest["snapshot_id"]
+                or failed.get("manifest_sha256") != p.digest(manifest)
+                or failed.get("error_code") != "SHADOW_COLD_DEADLINE_EXPIRED_OR_CLOCK_REGRESSED"
+                or failed.get("error_phase") not in {"REPORT_WRITE", "REPORT_VERIFY"}
+                or type(failed.get("failed_at")) not in (int, float)
+                or not manifest["deadline_at"] < failed["failed_at"]):
+            return
+        _pack_identity(directory, manifest)
+        name = "cold-expired-" + release + ".json"
+        record = {"schema": "rc6.cold-expired.v1", "queue": queue, "failure": failed}
+        saved = files.read(name)
+        if saved is None:
+            files.write(name, record, immutable=True)
+        elif saved != record:
+            return
+        directory.remove("queue.json")
+
+
 def resolve(files, reference):
     """Bounded reader validation; verified immutable file identities avoid a
     100MiB decompression on every dashboard request. Full bytes were read and

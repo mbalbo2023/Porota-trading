@@ -816,6 +816,39 @@ class EvidenceFiles:
                 "manifest_sha256": digest(manifest)}
 
 
+LIVE_SELECTION_FILE = "live-selection.json.gz"
+LIVE_SELECTION_SCHEMA = "rc6.live-selection.v1"
+
+
+def read_live_selection(root, *, as_of):
+    """Read current IOL selection, independent of the complete COLD archive."""
+    from bs_instrument_contracts import aware_datetime
+    from co_market_sessions_hf6 import byma_paper_spot_open, TZ
+
+    try:
+        envelope = EvidenceFiles(root, payload_limit=4 * 1024**2).read(LIVE_SELECTION_FILE)
+        now = aware_datetime(as_of)
+        report = envelope["report"]
+        cut = aware_datetime(report["as_of"])
+        release, tree = os.getenv("POROTA_BUILD_SHA", ""), os.getenv("POROTA_CANDIDATE_TREE_SHA", "")
+        if (envelope.get("schema") != LIVE_SELECTION_SCHEMA or envelope.get("sha256") != digest(report)
+                or report.get("status") != "SHADOW_OBSERVING" or report.get("phase") != "OPEN"
+                or report.get("mode") != "SHADOW" or report.get("source_database_effect") != "READ_ONLY"
+                or report.get("factual_execution") != "NOT_CALLED" or report.get("real_routes") != "NOT_CALLED"
+                or type(report.get("real_orders_sent")) is not int or report["real_orders_sent"] != 0
+                or type(report.get("provider_requests")) is not int or report["provider_requests"] != 0
+                or re.fullmatch("[0-9a-f]{40}", release) is None or re.fullmatch("[0-9a-f]{40}", tree) is None
+                or envelope.get("source_sha") != release or envelope.get("source_tree") != tree
+                or not 0 <= (now - cut).total_seconds() <= 120 or not byma_paper_spot_open(now)
+                or cut.astimezone(TZ).date() != now.astimezone(TZ).date()):
+            raise ValueError("IOL_LIVE_SELECTION_INVALID")
+        return {"state": "LIVE_SELECTION", "reason": "", "report": report,
+                "pointer": {"generation_id": envelope["sha256"]},
+                "manifest": {"configuration_fingerprint": report.get("runtime_configuration")}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"state": "UNAVAILABLE", "reason": "IOL_LIVE_SELECTION_UNAVAILABLE", "report": {}}
+
+
 def read_committed_generation(root, *, payload_limit=4 * 1024**2, require_current_status=True):
     """Read immutable bytes. Historical consumers may explicitly waive live health.
 

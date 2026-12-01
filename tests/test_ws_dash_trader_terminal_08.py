@@ -226,7 +226,8 @@ def test_exact_identity_ignores_same_ticker_currency_and_history(database):
     with Store(database, now=NOW) as s:
         rows = Projection(s, {"q": "T000"}).catalog().rows
     assert len(rows) == 1 and rows[0]["currency"] == "ARS"
-    assert rows[0]["readiness"] == "NO_READY"
+    assert rows[0]["readiness"] == "CATALOG_BLOCKED"
+    assert rows[0]["catalog_reason"] != "other currency"
 
 
 def test_missing_candidate_contract_and_database_fail_closed(database, tmp_path):
@@ -234,7 +235,8 @@ def test_missing_candidate_contract_and_database_fail_closed(database, tmp_path)
         c.execute("DROP TABLE candidate_identity_v2")
     with Store(database, now=NOW) as s:
         p = Projection(s)
-        assert p.catalog().rows[0]["readiness"] == "NO_VERIFICADO"
+        assert p.catalog().rows[0]["readiness"] == "CATALOG_PENDING"
+        assert p.catalog().rows[0]["catalog_reason"] == "Falta publicar la evaluación de catálogo de esta variante."
         assert "READY" not in p.counts()
         assert p.shadow["state"] == generation.AWAITING
     missing = tmp_path / "never-create.db"
@@ -657,10 +659,13 @@ def test_exact_quote_and_contract_do_not_cross_currencies(database):
             c.execute("INSERT INTO market_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (i,"PPI",STAMP,"T000","ACCIONES","BYMA",currency,"INMEDIATA","10",bid,"11","1","1",STAMP,STAMP,STAMP))
             c.execute("INSERT INTO contract_evidence_v2_current VALUES('ACCIONES','T000','BYMA',?,'INMEDIATA','PPI',?,?,?)", (currency,i,str(i),STAMP))
             c.execute("INSERT INTO contract_evidence_v2_snapshots VALUES(?,'ACCIONES','T000','BYMA',?,'INMEDIATA','PPI',?,?,'{}')", (i,currency,STAMP,str(i)))
+        c.execute("ALTER TABLE market_snapshots ADD COLUMN opening_block_reason TEXT")
+        c.execute("UPDATE market_snapshots SET opening_block_reason='IOL_EXIT_OBSERVATION_ONLY' WHERE currency='ARS'")
     key = json.dumps(["T000", "ACCIONES", "BYMA", "ARS", "INMEDIATA"])
     with Store(database, now=NOW) as s:
         p = Projection(s, {"identity": key})
         assert instrument_market(p).rows[0]["bid"] == "10"
+        assert instrument_market(p).rows[0]["observation_purpose"] == "Libro para EXIT"
         assert len(contracts(p).rows) == 1 and contracts(p).rows[0]["currency"] == "ARS"
 
 

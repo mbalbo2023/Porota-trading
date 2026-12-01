@@ -1374,10 +1374,10 @@ def _iol_scalping_priority(store, at, batch_limit):
     from rc6_dynamic_universe.iol_capacity import paper_capacity, paper_scalping_priority, read_cycles
     from rc6_iol_market_gateway import IOLGatewayClient, iol_gateway_socket_path
     from rc6_ppi_shared_feed import SharedFeedUnavailable
-    from rc6_trader_dashboard.generation import read_shadow
+    from rc6_shadow_runtime.persistence import read_live_selection
 
-    cut = read_shadow(artifact_root(store.path) / "dynamic-shadow")
-    if cut["state"] != "COMMITTED_COHERENT_SHADOW":
+    cut = read_live_selection(artifact_root(store.path) / "dynamic-shadow", as_of=at)
+    if cut["state"] != "LIVE_SELECTION":
         return None, cut["reason"]
     try:
         proof_at = aware_datetime(cut["report"]["engines"]["SCALPING"]["capacity"]["generated_at"])

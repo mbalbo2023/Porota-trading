@@ -472,6 +472,12 @@ def audit_selected_identity(page, base_url, deadline):
     if not button.count():
         return {"state": "BLOQUEADO", "reason": "CATALOG_NO_SELECTABLE_IDENTITY", "routes": []}
     button.click(timeout=2_000)
+    table_row = button.locator("xpath=ancestor::tr[1]")
+    cells = table_row.locator("td[data-label='Aptitud de catálogo']")
+    list_aptitude = cells.inner_text().strip() if cells.count() == 1 else None
+    list_reason = page.locator("dialog[open] dl.facts > div").filter(
+        has=page.locator("dt", has_text=re.compile(r"^Motivo de aptitud$")))
+    reason = list_reason.locator("dd").inner_text().strip() if list_reason.count() == 1 else None
     link = page.locator("dialog[open] a[href^='/instrumentos/ficha?identity=']").first
     if not link.count():
         return {"state": "BLOQUEADO", "reason": "CATALOG_ROW_WITHOUT_EXACT_IDENTITY", "routes": []}
@@ -482,6 +488,7 @@ def audit_selected_identity(page, base_url, deadline):
     require(selected.value and selected.value.ok and isinstance(keys, list) and len(keys) == 5
             and all(isinstance(key, str) and key for key in keys), "DASHBOARD_SELECTION_INVALID")
     routes, findings = [], []
+    catalog_detail = None
     for tab in ("ficha", "mercado", "contrato", "evidencia"):
         path = "/instrumentos/" + tab
         response = page.goto(base_url + path + "?" + query, wait_until="domcontentloaded", timeout=8_000)
@@ -491,6 +498,13 @@ def audit_selected_identity(page, base_url, deadline):
         if tab == "ficha":
             require(content.get_by_role("heading", name="Identidad canónica", exact=True).is_visible(),
                     "DASHBOARD_EXACT_IDENTITY_NOT_PROJECTED")
+            fields = content.locator(".panel > dl.facts > div")
+            aptitude = fields.filter(has=page.locator("dt", has_text=re.compile(r"^Aptitud de catálogo$")))
+            detail_reason = fields.filter(has=page.locator("dt", has_text=re.compile(r"^Motivo de aptitud$")))
+            catalog_detail = bool(list_aptitude and reason and aptitude.count() == 1
+                and detail_reason.count() == 1 and aptitude.locator("dd").inner_text().strip() == list_aptitude
+                and detail_reason.locator("dd").inner_text().strip() == reason)
+            require(catalog_detail, "DASHBOARD_CATALOG_STATE_OR_REASON_MISMATCH")
         findings.append(content.evaluate(UNKNOWN_AUDIT))
         rows = audit_row_details(page, deadline)
         findings.append(rows["unverified_labels"])
@@ -498,7 +512,8 @@ def audit_selected_identity(page, base_url, deadline):
         audit_controls(page, controls, deadline)
         findings.append(controls["controls_unverified_labels"])
         routes.append({"path": path, "details": rows, "controls": controls["controls"]})
-    return {"state": "CHECKED", "routes": routes, "unverified_labels": unknown_rollup(findings)}
+    return {"state": "CHECKED", "routes": routes, "catalog_state_and_reason_match": catalog_detail,
+            "unverified_labels": unknown_rollup(findings)}
 
 
 def audit_milestones(page, receipt):

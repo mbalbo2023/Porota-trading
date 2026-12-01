@@ -51,21 +51,22 @@ class FamilyUiContractTests(unittest.TestCase):
 
     def test_catalog_state_explains_its_limited_authority(self):
         readiness = next(f for f in view_common.CATALOG if f.key == "readiness")
-        self.assertIn("catálogo", readiness.label)
-        self.assertIn("no apertura PAPER", readiness.label)
-        self.assertEqual(components.value_html({"readiness": "RUNTIME_READY"}, readiness),
-                         components.badge("RUNTIME_READY"))
+        self.assertEqual(readiness.label, "Aptitud de catálogo")
+        self.assertIn("Apta en catálogo", components.value_html({"readiness": "CATALOG_ELIGIBLE"}, readiness))
         class Ficha:
             filters = {"identity": '["YPF","OBLIGACIONES","BYMA","ARS","A-24HS"]'}
 
             def catalog(self):
                 return Page("catalog", [{"symbol": "YPF", "family": "OBLIGACIONES",
-                                         "readiness": "RUNTIME_READY", "market": "BYMA",
+                                         "readiness": "CATALOG_BLOCKED", "market": "BYMA",
+                                         "catalog_reason": "Contrato de la ON pendiente",
                                          "currency": "ARS", "settlement": "A-24HS",
                                          "identity": self.filters["identity"]}], 1, "AVAILABLE")
 
         ficha = views_instruments.render(Ficha(), None, "ficha")
-        self.assertIn("No acredita contrato completo", ficha)
+        self.assertIn("La admisión PAPER se decide en rueda", ficha)
+        self.assertIn("Motivo de aptitud", ficha)
+        self.assertIn("Contrato de la ON pendiente", ficha)
         self.assertIn("Convención nominal", ficha)
 
     def test_market_requires_exact_identity_without_source_failure_message(self):

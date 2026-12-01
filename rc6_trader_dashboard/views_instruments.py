@@ -15,17 +15,17 @@ def render(p, destination, tab):
         page = p.catalog()
         if tab == "ficha" and p.filters.get("identity") and len(page.rows) == 1:
             row = page.rows[0]
-            return (notice("Aptitud de catálogo: RUNTIME_READY sólo significa can_simulate=1 y AVAILABLE para esta identidad. No acredita contrato completo, estrategia, riesgo, preopen ni apertura PAPER.")
-                    + "<section class='panel'><h2>Identidad canónica</h2>" + definition_list(row, CATALOG)
+            return (notice("La admisión PAPER se decide en rueda con los datos de mercado, el contrato, la estrategia, la sesión y el riesgo de esta identidad.")
+                    + "<section class='panel'><h2>Identidad canónica</h2>" + definition_list(row, (*CATALOG, *fields("catalog_reason|Motivo de aptitud")))
                     + detail(row, (*CATALOG_DETAIL, *family_fields(row["family"])), "instrumento-ficha", 1)
                     + "</section>")
         return render_table(p, destination, tab, page, "Identidades del catálogo", CATALOG, CATALOG_DETAIL,
-                            note="La identidad reúne ticker, familia, mercado, moneda y settlement. RUNTIME_READY sólo describe can_simulate y AVAILABLE del catálogo. Contrato, estrategia, riesgo, preopen y fills PAPER requieren su propia evidencia. " +
+                            note="La identidad reúne ticker, familia, mercado, moneda y plazo. La aptitud proviene de la evaluación de catálogo y su motivo aparece en el detalle. " +
                             ("Las identidades históricas conservan su fuente original." if iol_profile else "Complementos no reemplazan la identidad PPI."))
     if tab == "mercado":
         return render_table(p, destination, tab, instrument_market(p), "Mercado & Liquidez · identidad exacta",
                             fields("symbol|Ticker;last|Último|money;freshness|Freshness|status;bid|Bid|money;ask|Ask|money"),
-                            fields("bid_size|Bid depth|number;ask_size|Ask depth|number;spread|Spread;book_freshness|Frescura book (120s)|status;trade_freshness|Frescura trade (120s)|status;receipt_freshness|Frescura recepción (120s)|status;trade_at|Último negocio|time;provider_clock|Reloj provider|time;receipt_clock|Reloj captura|time;historical_activity|Actividad histórica;source|Fuente"),
+                            fields("observation_purpose|Uso de la observación;bid_size|Bid depth|number;ask_size|Ask depth|number;spread|Spread;book_freshness|Frescura book (120s)|status;trade_freshness|Frescura trade (120s)|status;receipt_freshness|Frescura recepción (120s)|status;trade_at|Último negocio|time;provider_clock|Reloj provider|time;receipt_clock|Reloj captura|time;historical_activity|Actividad histórica;source|Fuente"),
                             note="Seleccioná una identidad completa desde el listado. El reloj de captura no reemplaza el reloj del proveedor.")
     page = contracts(p)
     columns = fields("symbol|Ticker;source_class|Fuente contractual;state|Evidencia|status;observed_at|Observado|time")

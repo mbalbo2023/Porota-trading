@@ -44,6 +44,8 @@ ROLE_ENDPOINTS = {"scanner": frozenset({"asset", "quote", "depth"}),
 REQUEST_FIELDS = {"op", "consumer", "endpoint", "identity", "priority", "session_generation"}
 SUBSCRIPTION_FIELDS = {"op", "consumer", "identities", "session_generation"}
 RECENT_TRADES_FIELDS = {"op", "consumer", "limit", "session_generation"}
+TRADE_ACTIVITY_FIELDS = SUBSCRIPTION_FIELDS | {"after", "wait_ms"}
+TRADE_ACTIVITY_WAIT_MS = 3500
 REFERENCE_FIELDS = {"op", "consumer", "method", "arguments", "session_generation", "allow_renew"}
 REFERENCE_METHODS = {
     "collector": frozenset({"get_asset_info", "get_asset_quote", "get_asset_depth", "get_options_chain",
@@ -348,6 +350,9 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         for field, allowed in (("pool_state", TRADE_POOL_STATES), ("degradation_reason", TRADE_POOL_REASONS)):
             value = metrics.get(field)
             result[field] = value if type(value) is str and value in allowed else "NO_VERIFICADO"
+        timing = getattr(self.trade_stream, "trade_latency", None)
+        if callable(timing):
+            result["trade_latency"] = timing()
         return result
 
     def _reference_permitted(self, peer_pid):
@@ -744,6 +749,37 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                  "observations": rows}
         return self._response("OK", limit=limit, observations=rows, receipt_sha256=_sha(proof))
 
+    def _trade_activity(self, request, peer_pid):
+        self._validate_trade_request(request, peer_pid, TRADE_ACTIVITY_FIELDS)
+        items, after, wait_ms = request["identities"], request["after"], request["wait_ms"]
+        if (not isinstance(items, list) or not 0 < len(items) <= PREPARE_TRADES_LIMIT
+                or after is not None and (type(after) is not int or after < 0)
+                or type(wait_ms) is not int or not 0 <= wait_ms <= TRADE_ACTIVITY_WAIT_MS):
+            raise IOLRestError("IOL_GATEWAY_ACTIVITY_REQUEST_INVALID")
+        try:
+            identities = tuple(dict.fromkeys(map(_identity, items)))
+        except ValueError as exc:
+            raise IOLRestError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED") from exc
+        waiter = getattr(self.trade_stream, "wait_trade_activity", None)
+        if not callable(waiter):
+            return self._response("IOL_TRADE_STREAM_NOT_READY")
+        scope = self._scope
+        keys = {scope.stream_keys[key]: key for key in identities
+                if key in scope.allowed["scanner"] and key in scope.stream_keys}
+        if not keys:
+            return self._response("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
+        cursor, activity = waiter(tuple(keys), after, wait_ms / 1000)
+        if not self._role_permitted("scanner", peer_pid):
+            return self._response("IOL_GATEWAY_ACTIVITY_SCOPE_CHANGED")
+        current = self._scope
+        now = aware_datetime(self._clock())
+        rows = [{"identity": list(keys[key]), "trade_at": at.isoformat(), "received_at": received.isoformat()}
+                for key, at, received in activity if at <= received <= now
+                and (now - at).total_seconds() < RECENT_TRADE_SECONDS
+                and current.stream_keys.get(keys[key]) == key and keys[key] in current.allowed["scanner"]]
+        proof = {"provider": SOURCE, "session_generation": self._generation, "cursor": cursor, "trades": rows}
+        return self._response("OK", cursor=cursor, trades=rows, receipt_sha256=_sha(proof))
+
     @staticmethod
     def _bbo_ranking(sample, checked_at):
         spread = sample.get("spread_bps")
@@ -795,6 +831,11 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if operation == "iol_recent_trades":
             try:
                 return self._recent_trades(request, peer_pid)
+            except IOLRestError as exc:
+                return self._response(str(exc))
+        if operation == "iol_trade_activity":
+            try:
+                return self._trade_activity(request, peer_pid)
             except IOLRestError as exc:
                 return self._response(str(exc))
         if operation == "iol_scheduled_reference":
@@ -892,6 +933,32 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
         except (TypeError, ValueError, OverflowError) as exc:
             raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED") from exc
         return rows
+
+    def wait_trade_activity(self, identities, *, after, wait_ms):
+        identities = tuple(map(_identity, identities))
+        response = self._scanner_trade_query("iol_trade_activity", identities=[list(key) for key in identities],
+                                             after=after, wait_ms=wait_ms)
+        cursor, rows = response.get("cursor"), response.get("trades")
+        try:
+            if (type(cursor) is not int or cursor < (after or 0) or not isinstance(rows, list)
+                    or len(rows) > len(identities)):
+                raise ValueError
+            seen = set()
+            for row in rows:
+                if set(row) != {"identity", "trade_at", "received_at"}:
+                    raise ValueError
+                identity = _identity(row["identity"])
+                if (identity not in identities or identity in seen
+                        or aware_datetime(row["trade_at"]) > aware_datetime(row["received_at"])):
+                    raise ValueError
+                seen.add(identity)
+            proof = {"provider": SOURCE, "session_generation": self._pinned_owner[1],
+                     "cursor": cursor, "trades": rows}
+            if _sha(proof) != response.get("receipt_sha256"):
+                raise ValueError
+        except (TypeError, ValueError, KeyError, OverflowError) as exc:
+            raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED") from exc
+        return cursor, rows
 
     def recent_trades(self, limit=PREPARE_TRADES_LIMIT):
         if type(limit) is not int or not 0 < limit <= PREPARE_TRADES_LIMIT:
@@ -1009,6 +1076,11 @@ class IOLGatewayMarketReader:
         if self.consumer != "scanner":
             raise IOLRestError("IOL_GATEWAY_ROLE_SCOPE_DENIED")
         return self.client.recent_trades(limit)
+
+    def wait_trade_activity(self, identities, *, after, wait_ms):
+        if self.consumer != "scanner":
+            raise IOLRestError("IOL_GATEWAY_ROLE_SCOPE_DENIED")
+        return self.client.wait_trade_activity(identities, after=after, wait_ms=wait_ms)
 
     def observe(self, identity, *, contract=None, priority="DISCOVERY", exit_only=False):
         if exit_only != (self.consumer == "exit_reader"):
