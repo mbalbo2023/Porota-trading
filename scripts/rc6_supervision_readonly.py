@@ -33,6 +33,7 @@ SOURCE_DETAIL = "SOURCE_EVIDENCE_20261130"
 INTEGRAL_DETAIL = "PREWHEEL_INTEGRAL_20261201"
 PREWHEEL_DB_DETAIL = "PREWHEEL_DB_RECEIPTS_20261201"
 LIVE_DETAIL = "LIVE_PATH_DIAGNOSTIC_20261201"
+EXIT_DETAIL = "LIVE_EXIT_CHAIN_20261201"
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -1266,8 +1267,62 @@ def live_path_diagnostic(manager, current, database, at):
             "candle_queue": mapping(observer.get("hot")).get("candles")}
 
 
+def exit_chain_diagnostic(database, at):
+    """Observe the current session's PAPER positions and their subsequent EXIT books."""
+    opening = at.astimezone(ART).replace(hour=10, minute=30, second=0, microsecond=0)
+    gaps, positions = {}, []
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        until = monotonic() + 1.25
+        db.set_progress_handler(lambda: int(monotonic() > until), 500)
+        reader = read_rows(db, gaps, "exit_reader", """SELECT state,heartbeat_at,substr(detail,1,400)
+            FROM paper_exit_reader_state WHERE id=1""")
+        state, heartbeat, detail = reader[0] if reader else (None, None, "")
+        stats = dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z_0-9.]+)", detail or ""))
+        for k in ("round_seconds", "critical_cadence_seconds", "open_positions", "verified_books"):
+            if k in stats and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", stats[k]):
+                stats[k] = float(stats[k])
+        rows = read_rows(db, gaps, "exit_positions", """SELECT p.paper_id,p.symbol,p.asset_class,
+            p.market,p.currency,p.settlement,p.opened_at,p.closed_at,p.status,
+            x.state,x.cause,x.supervised_at,x.attempts,substr(x.blocked_reason,1,160)
+            FROM paper_positions p LEFT JOIN paper_exit_intents x USING(paper_id)
+            WHERE p.source='PRODUCTION_PAPER' AND julianday(p.opened_at) BETWEEN julianday(?) AND julianday(?)
+            ORDER BY p.opened_at LIMIT 31""", (opening.isoformat(), at.isoformat()))
+        if len(rows) > 30:
+            gaps["exit_positions"] = "EXIT_POSITION_TRACE_BUDGET"
+        for paper_id,symbol,family,market,currency,term,opened,closed,status,exit_state,cause,supervised,attempts,reason in rows[:30]:
+            identity = exact_contract((symbol,family,market,currency,term))
+            if not identity:
+                continue
+            until = monotonic() + 0.5
+            native = read_rows(db, gaps, "exit_books", """SELECT observed_at,book_at,
+                CASE WHEN json_valid(iol_native_rest_book) THEN json_extract(iol_native_rest_book,'$.consumer')='exit_reader' ELSE 0 END
+                FROM (SELECT * FROM market_snapshots ORDER BY id DESC LIMIT 1024)
+                WHERE source='PRODUCTION_PAPER' AND metadata_source='IOL_REST'
+                  AND opening_block_reason='IOL_EXIT_OBSERVATION_ONLY'
+                  AND symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?
+                  AND julianday(book_at)>=julianday(?) AND julianday(observed_at)<=julianday(?)
+                ORDER BY observed_at DESC LIMIT 1""", (*identity,opened,at.isoformat()))
+            until = monotonic() + 0.5
+            faults = read_rows(db, gaps, "exit_faults", """SELECT event_at,substr(detail,1,180)
+                FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                WHERE event_type='EXIT_BOOK_ERROR' AND paper_id=? AND julianday(event_at) BETWEEN julianday(?) AND julianday(?)
+                ORDER BY julianday(event_at) DESC LIMIT 8""", (paper_id,opened,at.isoformat()))
+            book = native[0] if native else None
+            fact = {"persistence_at": clock(book[0]), "venue_at": clock(book[1]),
+                    "receipt_for_exit_reader": bool(book[2])} if book else None
+            safe_reason = reason if isinstance(reason, str) and re.fullmatch(r"[\w .,:()%+\-/áéíóúÁÉÍÓÚñÑüÜ]+", reason) else None
+            positions.append({"identity": identity, "opened_at": clock(opened), "closed_at": clock(closed),
+                "position_state": code(status), "exit_state": code(exit_state), "exit_cause": code(cause),
+                "exit_supervised_at": clock(supervised), "exit_attempts": count(attempts), "exit_reason": safe_reason,
+                "post_entry_exit_book": fact, "exit_error_stages": [[clock(when), next(iter(re.findall(r"stage=([A-Z_]+)", note or "")), None)] for when,note in faults]})
+    return {"since": opening.isoformat(), "through": at.isoformat(), "reader_state": code(state),
+            "reader_heartbeat": clock(heartbeat), "reader_round": stats, "positions": positions, "gaps": gaps}
+
+
 def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False, sources=False, integral=False,
-           db_receipts=False, live=False):
+           db_receipts=False, live=False, exit_chain=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -1342,6 +1397,8 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             metrics["prewheel_db_receipts"] = prewheel_db_receipts(database, current)
         if live:
             metrics["live_path_diagnostic"] = live_path_diagnostic(manager, current, database, at)
+        if exit_chain:
+            metrics["exit_chain_diagnostic"] = exit_chain_diagnostic(database, at)
         require(database_snapshot(database) == before, "DATABASE_IDENTITY_CHANGED_DURING_SAMPLE")
         return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": at.isoformat(),
                 "phase": byma_paper_spot_phase(at), "product_sha": product, "source_sha": candidate,
@@ -1371,12 +1428,13 @@ def request_slot(now):
                         {**standard, "detail": SOURCE_DETAIL},
                         {**standard, "detail": INTEGRAL_DETAIL},
                         {**standard, "detail": PREWHEEL_DB_DETAIL},
-                        {**standard, "detail": LIVE_DETAIL}), "SUPERVISION_REQUEST_INVALID")
+                        {**standard, "detail": LIVE_DETAIL},
+                        {**standard, "detail": EXIT_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
     return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2", SPECIALIZED_DETAIL: "3",
                   SOURCE_DETAIL: "4", INTEGRAL_DETAIL: "5", PREWHEEL_DB_DETAIL: "6",
-                  LIVE_DETAIL: "7"}[request.get("detail")]
+                  LIVE_DETAIL: "7", EXIT_DETAIL: "8"}[request.get("detail")]
 
 
 def main():
@@ -1413,10 +1471,10 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7"}, "SUPERVISION_PROFILE_INVALID")
-            receipt = sample(product, tree, slot, wheel=profile in {"1", "5", "7"}, closed_session=profile == "2",
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8"}, "SUPERVISION_PROFILE_INVALID")
+            receipt = sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8"}, closed_session=profile == "2",
                              specialized=profile == "3", sources=profile == "4", integral=profile == "5",
-                             db_receipts=profile == "6", live=profile == "7")
+                             db_receipts=profile == "6", live=profile == "7", exit_chain=profile == "8")
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
