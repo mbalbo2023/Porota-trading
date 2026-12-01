@@ -13,7 +13,7 @@ from time import monotonic
 BASELINE_END = datetime.fromisoformat("2026-12-01T19:15:21.752056+00:00")
 MARKET_END = datetime.fromisoformat("2026-12-01T20:00:00+00:00")
 BASELINE_SOURCE = "b2ed1e19afeb42de523ff515122b99d68e0f35e6"
-EXPECTED_SOURCE = "1a02182c08844a5107dd7e233cb8d666a67f2ff2"
+EXPECTED_SOURCE = "b738b2128b4e16384899d99c4d2fe85219ad91ff"
 
 
 def market_instant(value):
