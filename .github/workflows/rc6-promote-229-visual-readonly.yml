@@ -1,4 +1,4 @@
-name: RC6 #229 dashboard follow-up READ_ONLY
+name: RC6 #229 Playwright live baseline READ_ONLY
 on:
   push:
     branches: [diagnostic/rc6-promote-229-visual-readonly]
@@ -79,7 +79,7 @@ jobs:
           "$directory/playwright-venv/bin/pip" install --disable-pip-version-check playwright==1.55.0
           command -v google-chrome >/dev/null
 
-      - name: Verify the installed dashboard with the canonical test
+      - name: Navigate the installed dashboard and inspect every first-page detail
         id: visual_check
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
