@@ -30,6 +30,7 @@ WHEEL_DETAIL = "WHEEL_INTROSPECTION"
 SESSION_DETAIL = "CLOSED_SESSION_20261130"
 SPECIALIZED_DETAIL = "SPECIALIZED_SESSION_20261130"
 SOURCE_DETAIL = "SOURCE_EVIDENCE_20261130"
+INTEGRAL_DETAIL = "PREWHEEL_INTEGRAL_20261201"
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -1002,7 +1003,66 @@ def source_wheel_audit(database, observer, operator):
     return result
 
 
-def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False, sources=False):
+def prewheel_integral(manager, current, database, phase):
+    """Reuse installed inventory, worker and database checks in one passive cut."""
+    from cg_paper_workspace import artifact_root
+    from scripts.porota_rootless_host import decode
+    from scripts.rc6_iol_installed_inventory import run_host_inventory
+    from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
+
+    inventory = run_host_inventory(manager, current)
+    runtime = observe_runtime_metrics(manager, current)
+    require(runtime["real_orders_sent"] == 0 and runtime["provider_traffic_generated"] == 0,
+            "PREWHEEL_RUNTIME_SAFETY_MISMATCH")
+    scheduler = inventory["scheduler"]
+    timers = scheduler.get("timers") or {}
+    t10 = scheduler.get("scheduled_t10") or {}
+    summary = {key: scheduler.get(key) for key in ("state", "requested_units", "observed_units",
+                                                    "critical_bindings", "unit_probe_failures")}
+    summary["timers"] = timers
+    summary["scheduled_t10"] = {key: t10.get(key) for key in ("state", "reason", "session_date_ar",
+                           "matches_release", "matches_session", "systemd_corroborated")}
+
+    observer = runtime["containers"]["observer"]
+    environment = manager.check_role(current, "observer")["Config"]["Env"]
+    flags = ("A3_PRIMARY_USER", "A3_PRIMARY_PASSWORD", "POROTA_IOL_REST_CONFIG",
+             "POROTA_FI_EVIDENCE_MANIFEST_SHA256", "POROTA_FI_IOL_MARKET_POLICY_SHA256",
+             "POROTA_FCI_SETTLEMENT_SIGNER_SHA256", "POROTA_FCI_SETTLEMENT_ACCOUNT_SHA256",
+             "PAPER_CAUCION_SWEEP_MODE")
+    bindings = dict(item.split("=", 1) for item in environment if "=" in item)
+    source_bindings = {key: bool(bindings.get(key)) for key in flags}
+    source_bindings.update({
+        "caucion_authority_file": (manager.identity.operator / "paper-caucion-repo-book-authority-v1.json").is_file(),
+        "caucion_book_receipt": (artifact_root(database) / "caucion-repo-book-v1.json").is_file(),
+        "fixed_income_default_manifest": (database.parent / "fixed-income-evidence/manifest.json").is_file(),
+    })
+
+    quick_check = {"state": "DEFERRED_MARKET_SESSION"}
+    if phase == "CLOSED":
+        try:
+            result = manager.docker.command_result("container", "exec", current["roles"]["observer"],
+                "timeout", "--kill-after=1s", "20s", "python", "-B", "-m", "rc6_full_db_integrity", timeout=23)
+            if result.returncode in (0, 2):
+                row = decode(result.stdout)
+                require(row.get("read_only") is True and row.get("schema") == "POROTA_RC6_FULL_DB_INTEGRITY_V1",
+                        "PREWHEEL_QUICK_CHECK_RECEIPT_INVALID")
+                quick_check = {"state": code(row.get("state")), "status": code(row.get("status")),
+                    "quick_check_ok": row.get("quick_check") == "ok", "elapsed_seconds": row.get("elapsed_seconds")}
+            else:
+                quick_check = {"state": "QUICK_CHECK_DEADLINE" if result.returncode in (124, 137)
+                               else "QUICK_CHECK_PROCESS_FAILED", "exit_status": result.returncode}
+        except (OSError, RuntimeError, ValueError, TypeError):
+            quick_check = {"state": "QUICK_CHECK_UNAVAILABLE"}
+
+    return {"dashboard": inventory.get("dashboard"), "scheduler": summary,
+            "databases": inventory.get("runtime"), "database_quick_check": quick_check,
+            "controller": observer.get("controller"), "gateway_control": observer.get("gateway_control"),
+            "hot": observer.get("hot"), "history": observer.get("cold"), "dynamic_funnel": observer.get("dynamic_shadow"),
+            "cold_queue": shadow_failure_metadata(database), "source_bindings": source_bindings,
+            "recovery": runtime.get("recovery")}
+
+
+def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False, sources=False, integral=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -1071,6 +1131,8 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
                 timer_errors[name] = code(error)
         if wheel:
             metrics["admission_gate"] = inspect_admission(manager, current, at)
+        if integral:
+            metrics["prewheel_integral"] = prewheel_integral(manager, current, database, byma_paper_spot_phase(at))
         require(database_snapshot(database) == before, "DATABASE_IDENTITY_CHANGED_DURING_SAMPLE")
         return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": at.isoformat(),
                 "phase": byma_paper_spot_phase(at), "product_sha": product, "source_sha": candidate,
@@ -1097,11 +1159,12 @@ def request_slot(now):
     standard = {"schema": REQUEST, "slot": slot}
     require(request in (standard, {**standard, "detail": WHEEL_DETAIL},
                         {**standard, "detail": SESSION_DETAIL}, {**standard, "detail": SPECIALIZED_DETAIL},
-                        {**standard, "detail": SOURCE_DETAIL}), "SUPERVISION_REQUEST_INVALID")
+                        {**standard, "detail": SOURCE_DETAIL},
+                        {**standard, "detail": INTEGRAL_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
     return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2", SPECIALIZED_DETAIL: "3",
-                  SOURCE_DETAIL: "4"}[request.get("detail")]
+                  SOURCE_DETAIL: "4", INTEGRAL_DETAIL: "5"}[request.get("detail")]
 
 
 def main():
@@ -1138,9 +1201,9 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4"}, "SUPERVISION_PROFILE_INVALID")
-            receipt = sample(product, tree, slot, wheel=profile == "1", closed_session=profile == "2",
-                             specialized=profile == "3", sources=profile == "4")
+            require(profile in {"0", "1", "2", "3", "4", "5"}, "SUPERVISION_PROFILE_INVALID")
+            receipt = sample(product, tree, slot, wheel=profile in {"1", "5"}, closed_session=profile == "2",
+                             specialized=profile == "3", sources=profile == "4", integral=profile == "5")
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
