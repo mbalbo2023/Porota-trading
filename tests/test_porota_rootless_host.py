@@ -640,6 +640,45 @@ class RootlessContracts(unittest.TestCase):
                                    clock=lambda: next(times))
         self.assertEqual(manager.receipt["state"], "NO_VERIFICADO")
 
+    def test_isolated_postflight_executes_the_bounded_resource_probes(self):
+        manager = host.Host(self.base, host.Identity(os.getuid(), os.getgid(), "test", self.base))
+        now = datetime.now(timezone.utc)
+        started = now - timedelta(seconds=2)
+        children = {role: {"state": "RUNNING", "pid": number + 10, "alive": True,
+                           "started_at": now.isoformat()}
+                    for number, role in enumerate(host.controller_roles("IOL_REST", shadow_isolated=True))}
+        row = {"mode": "PRODUCTION_PAPER", "real_orders_sent": 0, "ppi_auth": "NOT_ATTEMPTED",
+               "process_state": "WAITING_MARKET", "session_state": "MARKET_CLOSED", "heartbeat_at": now.isoformat(),
+               "controller": {"schema": "rc6.runtime-child-health.v1", "source_sha": SHA,
+                              "candidate_tree_sha": TREE, "market_provider": "IOL_REST",
+                              "recorded_at": now.isoformat(), "roles_match": True, "children": children},
+               "iol_gateway": {"owner_pid": children["iol_gateway"]["pid"], "reads_per_minute": 120,
+                               "registered": {role: children[role]["pid"] for role in ("scanner", "exit_reader")}}}
+        resources = {role: {"cpu_max": "max 100000", "memory_max": "max", "cpu_weight": weight}
+                     for role, weight in (("observer", 40), ("dashboard", 20), ("shadow", 10))}
+        resources["shadow"]["worker"] = {"pid": 8, "pid_alive": True, "state": "RUNNING"}
+        roles = {role: str(index) * 64 for index, role in enumerate(host.runtime_roles({"shadow_isolated": True}), 1)}
+        document = {"source_sha": SHA, "source_tree": TREE, "roles": roles, "market_provider": "IOL_REST",
+                    "shadow_isolated": True, "iol_reads_per_minute": 120}
+        observed = []
+
+        def run(command, *, timeout, **kwargs):
+            if command[-1] == host.RUNTIME_PROBE:
+                return subprocess.CompletedProcess(command, 0, json.dumps(row))
+            role = command[-1]
+            self.assertEqual(command[5], roles[role])
+            self.assertEqual(command[-2], host.RESOURCE_PROBE)
+            observed.append((role, timeout))
+            return subprocess.CompletedProcess(command, 0, json.dumps(resources[role]))
+
+        manager.docker.run = run
+        with patch.object(manager, "check_role", return_value={
+                "State": {"Running": True, "OOMKilled": False, "Health": {"Status": "healthy"}}}):
+            result = manager.postflight(document, started, budget=1)
+        self.assertEqual(observed, [(role, 10) for role in roles])
+        self.assertEqual(result["resources"], resources)
+        self.assertEqual(result["orders_guard"], "BLOCKED")
+
     def test_postflight_zero_eligible_waits_for_delayed_controller_children(self):
         """Regression: initial controller grace must not turn 0/0 into a fatal deploy.
 

@@ -232,7 +232,10 @@ def test_consistent_synthetic_material_keeps_existing_exit_and_lower_lease_contr
     clock, _requests_seen, _ = wire
     store = _store(tmp_path)
     environ, _authority = _signed_with_material(tmp_path, monkeypatch, clock)
-    state = static_shared_capacity_state(store.path, environ, as_of=clock.now())
+    # Keep a connection open while capturing SQLite's main and WAL files.
+    # Finalizing setup connections otherwise permits a last-close checkpoint mid-copy.
+    with closing(store.connect()):
+        state = static_shared_capacity_state(store.path, environ, as_of=clock.now())
     assert state["status"] == "APPROVED_STATIC_SHARED"
     assert exit_capacity_contract(state, opened_count=0)["status"] == "READY"
     # The existing A586 fake-wire suites separately prove that approved

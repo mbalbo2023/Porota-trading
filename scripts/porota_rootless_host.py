@@ -492,8 +492,8 @@ class Docker:
             raise docker_failure(args, "EXIT_NONZERO", result.returncode)
         return result.stdout.strip()
 
-    def json(self, *args):
-        return decode(self.call(*args))
+    def json(self, *args, timeout=60):
+        return decode(self.call(*args, timeout=timeout))
 
 
 def decode(raw):
