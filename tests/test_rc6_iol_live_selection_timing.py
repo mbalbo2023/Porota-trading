@@ -105,6 +105,26 @@ def test_same_trade_meets_freshness_when_woken_by_stream_event(monkeypatch):
     assert age_at_cycle_start + clock[0] + 2 < 120 < age_at_cycle_start + plan["cadence_seconds"] + 2
 
 
+def test_slow_scanner_cycle_reads_queued_trade_without_waiting(monkeypatch):
+    import bf_production_paper_observer as scanner
+
+    monkeypatch.setattr(scanner.time, "monotonic", lambda: 43.9)
+    identity = ("YPFD", "ACCIONES", "BYMA", "ARS", "A-24HS")
+    row = {"identity": list(identity)}
+
+    class Reader:
+        def wait_trade_activity(self, keys, *, after, wait_ms):
+            assert keys == (identity,) and after == 7 and wait_ms == 0
+            return 8, [row]
+
+    plan = {"cadence_seconds": 30, "read_scopes": [
+        {"request": (identity[0], identity[1], identity[-1]), "identity": identity, "priority": "WARM"}],
+        "iol_rest_budget": {"scanner_calls_per_instrument": 3}}
+    cursor, pending = scanner._wait_iol_activity(Reader(), plan, 7, dispatch_started=0,
+                                                 metrics={"wire_budget": {"min_interval_seconds": .5}})
+    assert cursor == 8 and pending == (row,)
+
+
 def test_live_selection_remains_bounded_and_independent_of_missing_archive(tmp_path, monkeypatch):
     sha, tree = "a" * 40, "b" * 40
     monkeypatch.setenv("POROTA_BUILD_SHA", sha)

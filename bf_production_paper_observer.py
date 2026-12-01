@@ -2581,6 +2581,9 @@ def _wait_iol_activity(reader, plan, after, *, dispatch_started, metrics):
         while not STOP:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if not pending:
+                    after, trades = waiter(interests, after=after, wait_ms=0)
+                    return after, tuple(trades)
                 break
             if pending and time.monotonic() >= earliest:
                 return after, tuple(pending.values())
