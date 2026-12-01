@@ -38,7 +38,6 @@ ARCHITECTURE_DETAIL = "MARKET_LATENCY_PATH_20261201"
 DEPLOY_LOCK_DETAIL = "HOST_DEPLOY_LOCK_20261201"
 CAPACITY_DETAIL = "HOST_CAPACITY_20261201"
 FULL_DB_DETAIL = "CLOSED_FULL_DB_INTEGRITY_20261201"
-COLD_RECONCILIATION_DETAIL = "COLD_EXPIRY_RECONCILIATION_20261201"
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -443,63 +442,6 @@ def shadow_failure_metadata(database):
         return {"state": "NO_VERIFICADO", "reason": "SHADOW_COLD_QUEUE_NOT_PUBLISHED"}
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return {"state": "NO_VERIFICADO", "reason": code(str(exc)) or "SHADOW_FIRST_FAILURE_UNAVAILABLE"}
-
-
-def cold_reconciliation_evidence(database):
-    """Compare the failed cut with the #234 incident and resolve its successor."""
-    from rc6_shadow_runtime.cold_audit import Directory, _hash, _manifest, _pack_identity, resolve
-    from rc6_shadow_runtime.persistence import EvidenceFiles
-    from scripts.porota_rootless_host import no_alias
-
-    ident = "dc0db302d1e74203bb1ae556d42ea36c"
-    reference = {"snapshot_id": ident,
-                 "manifest_sha256": "77ac4c49c1559e6b50abb70ca396b865e0ecb96c3f0fc659fd945ae3ad91e208"}
-    active = shadow_failure_metadata(database)
-    try:
-        root = no_alias(database.parent / "artifacts" / database.name / "dynamic-shadow")
-        files = EvidenceFiles(root)
-        with Directory(files) as folder:
-            manifest = _manifest(folder, reference)
-            name = "receipt-" + ident + ".json"
-            failure = folder.read(name)
-            require(isinstance(failure, dict) and failure.get("state") == "FAILED"
-                    and failure.get("snapshot_id") == ident
-                    and failure.get("manifest_sha256") == reference["manifest_sha256"]
-                    and type(failure.get("failed_at")) in (float, int)
-                    and failure["failed_at"] > manifest["deadline_at"]
-                    and failure.get("error_code") == "SHADOW_COLD_DEADLINE_EXPIRED_OR_CLOCK_REGRESSED"
-                    and failure.get("error_phase") == "REPORT_WRITE", "COLD_INCIDENT_BINDING_MISMATCH")
-            _pack_identity(folder, manifest)
-            evidence = {"state": "OBSERVED", **reference, "pack_bytes": manifest["pack_bytes"],
-                        "pack_sha256": manifest["pack_sha256"], "pack_identity_verified": True,
-                        "failure_phase": failure["error_phase"], "failure_code": failure["error_code"],
-                        "failure_at": datetime.fromtimestamp(failure["failed_at"], timezone.utc).isoformat()}
-            with folder.open(name) as stream:
-                evidence["failure_file_sha256"] = _hash(stream)
-            with folder.open("manifest-" + ident + ".json") as stream:
-                evidence["manifest_file_sha256"] = _hash(stream)
-            if active.get("state") == "COMPLETE" and active.get("snapshot_id") != ident:
-                queue = folder.read("queue.json")
-                require(queue and queue.get("state") == "COMPLETE"
-                        and queue.get("snapshot_id") == active["snapshot_id"], "COLD_QUEUE_CHANGED_DURING_SAMPLE")
-                completed = resolve(files, {**queue, "schema": "rc6.computed-audit-reference.v2",
-                                            "state": "PENDING"})
-                require(completed["state"] == "COMPLETE", "COLD_SUCCESSOR_RECEIPT_UNVERIFIED")
-                active["computed_sha256"] = completed["computed_report"]["sha256"]
-                deadline = monotonic() + 10
-
-                def check_deadline():
-                    require(monotonic() <= deadline, "COLD_PACK_HASH_SAMPLE_DEADLINE")
-
-                with folder.open(manifest["pack"]) as stream:
-                    require(_hash(stream, guard=check_deadline) == manifest["pack_sha256"],
-                            "COLD_INCIDENT_PACK_HASH_MISMATCH")
-                _pack_identity(folder, manifest)
-                evidence["pack_sha256_verified"] = True
-        return {"active": active, "retained_incident": evidence}
-    except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
-        return {"active": active, "retained_incident": {
-            "state": "NO_VERIFICADO", "reason": code(str(exc)) or "COLD_INCIDENT_EVIDENCE_UNAVAILABLE"}}
 
 
 def history_read_metadata(database):
@@ -1730,7 +1672,7 @@ def host_resource_controls(manager, current, role):
 
 
 def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False, sources=False, integral=False,
-           db_receipts=False, live=False, exit_chain=False, architecture=False, cold_reconciliation=False):
+           db_receipts=False, live=False, exit_chain=False, architecture=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -1774,7 +1716,7 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             metrics["closed_session_audit"] = closed_session_audit(database, at, installed)
         elif specialized:
             metrics["specialized_session_audit"] = specialized_session_audit(database, at, installed)
-        elif not sources and not architecture and not cold_reconciliation:
+        elif not sources and not architecture:
             metrics["engine_audit"] = audit_engines(database, at)
         preopen, error = _show_unit(PREOPEN)
         t10 = _scheduled_t10(identity, current, {"service": _service(preopen, "PREOPEN") if not error else {}}, at)
@@ -1807,8 +1749,6 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             metrics["live_path_diagnostic"] = live_path_diagnostic(manager, current, database, at)
         if exit_chain:
             metrics["exit_chain_diagnostic"] = exit_chain_diagnostic(database, at)
-        if cold_reconciliation:
-            metrics["cold_reconciliation"] = cold_reconciliation_evidence(database)
         if architecture:
             metrics["market_latency_path"] = market_latency_path(manager, current, database, at)
             if current.get("shadow_isolated") is True:
@@ -2020,15 +1960,13 @@ def request_slot(now):
                         {**standard, "detail": DEPLOY_LOCK_DETAIL},
                         {**standard, "detail": CAPACITY_DETAIL},
                         {**standard, "detail": FULL_DB_DETAIL},
-                        {**standard, "detail": COLD_RECONCILIATION_DETAIL},
                         {**standard, "detail": ARCHITECTURE_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
     return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2", SPECIALIZED_DETAIL: "3",
                   SOURCE_DETAIL: "4", INTEGRAL_DETAIL: "5", PREWHEEL_DB_DETAIL: "6",
                   LIVE_DETAIL: "7", EXIT_DETAIL: "8", ARCHITECTURE_DETAIL: "9",
-                  DEPLOY_LOCK_DETAIL: "10", CAPACITY_DETAIL: "11", FULL_DB_DETAIL: "12",
-                  COLD_RECONCILIATION_DETAIL: "13"}[request.get("detail")]
+                  DEPLOY_LOCK_DETAIL: "10", CAPACITY_DETAIL: "11", FULL_DB_DETAIL: "12"}[request.get("detail")]
 
 
 def main():
@@ -2067,15 +2005,14 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"},
-                    "SUPERVISION_PROFILE_INVALID")
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"}, "SUPERVISION_PROFILE_INVALID")
             receipt = (full_database_diagnostic(product, tree, slot) if profile == "12" else
                        host_capacity_diagnostic(product, tree, slot) if profile == "11" else
                        deploy_lock_sample(product, tree, slot) if profile == "10" else
                        sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9"}, closed_session=profile == "2",
                              specialized=profile == "3", sources=profile == "4", integral=profile == "5",
                              db_receipts=profile == "6", live=profile == "7", exit_chain=profile == "8",
-                             architecture=profile == "9", cold_reconciliation=profile == "13"))
+                             architecture=profile == "9"))
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
