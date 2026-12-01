@@ -1,0 +1,41 @@
+name: RC6 #231 capacity gate evidence READ_ONLY
+on:
+  push:
+    branches: [diagnostic/rc6-231-capacity-evidence]
+    paths: ['.github/workflows/rc6-231-capacity-evidence.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: c75e3e87662e5e962ddb7dd8b9110607b574e167
+          persist-credentials: false
+      - name: Resolve the first capacity gate from the installed receipt
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -B - <<'PY'
+          import json, os
+          from scripts.porota_actions_host import connection, ssh_run
+          remote = "import json, os, pwd, re, stat, subprocess, sys\nfrom datetime import datetime, timezone\nfrom pathlib import Path\n\nuid = os.getuid()\nassert uid == os.geteuid() and uid > 0\naccount = pwd.getpwuid(uid)\nassert not account.pw_name.startswith(\"boca\")\npath = Path(account.pw_dir) / \".local/state/porota-rc6/current.json\"\nassert not any(p.is_symlink() for p in (path,*path.parents))\nwith os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), \"rb\") as stream:\n    meta = os.fstat(stream.fileno())\n    assert stat.S_ISREG(meta.st_mode) and meta.st_uid == uid and not meta.st_mode & 0o077\n    content = stream.read(131073)\nassert len(content) <= 131072\nv = json.loads(content)\nexpected = \"b2ed1e19afeb42de523ff515122b99d68e0f35e6\"\nimage = \"sha256:3a761b94391c00a7875a7b772564721c4861e884b51ad3730a84d0df86a618b4\"\nassert v[\"state\"] == \"VALIDADO_RUNTIME\" and v[\"source_sha\"] == expected and v[\"image_id\"] == image\nassert v[\"real_orders_sent\"] == 0 and v[\"health\"][\"orders_guard\"] == \"BLOCKED\"\ncid = v[\"roles\"][\"observer\"]\nassert re.fullmatch(r\"[0-9a-f]{64}\", cid)\ndocker = [\"/usr/bin/docker\", \"-H\", f\"unix:///run/user/{uid}/porota-rc6-docker.sock\"]\np = subprocess.run([*docker, \"container\", \"inspect\", \"--format\", \"{{.Image}} {{.State.Running}}\", cid],\n                   check=True, capture_output=True, text=True, timeout=5)\nassert p.stdout.strip() == image+\" true\"\np = subprocess.run([*docker, \"container\", \"exec\", cid, \"python\", \"-B\", \"-c\", sys.argv[1]],\n                   check=True, capture_output=True, timeout=14)\nresult = json.loads(p.stdout)\nresult.update({\"observed_at\": datetime.now(timezone.utc).isoformat(), \"source_sha\": expected, \"image_id\": image})\nprint(json.dumps(result, sort_keys=True))\n"
+          inspection = "import json, sqlite3, time\nfrom contextlib import closing\nfrom datetime import datetime, timezone\nfrom pathlib import Path\nfrom rc6_dynamic_universe.iol_capacity import read_cycles, safe_iol_capacity\nfrom rc6_shadow_runtime.persistence import read_live_selection\n\nhot = Path(\"/app/data/paper_v17/observer_v17.db\")\ntarget = [\"2026-12-01T17:45:20.105022+00:00\", \"2026-12-01T18:09:04.905759+00:00\"]\nlive = read_live_selection(hot.parent / \"artifacts\" / hot.name / \"dynamic-shadow\",\n                           as_of=datetime.now(timezone.utc))\nreported = live.get(\"report\", {}).get(\"as_of\")\nif live.get(\"state\") == \"LIVE_SELECTION\" and reported and reported not in target:\n    target.append(reported)\ncases = []\nwith closing(sqlite3.connect(hot.as_uri()+\"?mode=ro\", uri=True, timeout=.25)) as db:\n    db.execute(\"PRAGMA query_only=ON\")\n    assert db.execute(\"PRAGMA query_only\").fetchone()[0] == 1\n    deadline = time.monotonic() + 3\n    db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 250)\n    mode, orders = db.execute(\"SELECT mode,real_orders_sent FROM observer_state WHERE id=1\").fetchone()\n    assert mode == \"PRODUCTION_PAPER\" and type(orders) is int and orders == 0\n    for at in target:\n        cycles = read_cycles(db, through=at)\n        verdict = safe_iol_capacity(cycles, as_of=at)\n        final = cycles[-1] if cycles else {}\n        final_budget = final.get(\"budget\", {})\n        projected = []\n        for row in cycles:\n            budget = row.get(\"budget\", {})\n            projected.append({\n                \"start\": row.get(\"started_at\"), \"end\": row.get(\"finished_at\"),\n                \"complete\": row.get(\"complete\"), \"authenticated\": row.get(\"authenticated\"),\n                \"subscribed\": row.get(\"subscribed\"), \"same_generation_as_latest\": row.get(\"generation\")==final.get(\"generation\"),\n                \"pairs\": len(row.get(\"pairs\", [])),\n                \"budget_deltas_to_latest\": {name: [budget.get(name), final_budget.get(name)] for name in (\n                    \"scanner_batch_limit\", \"calls_per_minute\", \"scanner_calls_per_instrument\",\n                    \"batches_per_minute\", \"planned_exit_calls\", \"planned_auth_calls\", \"planned_collector_calls\")\n                    if budget.get(name) != final_budget.get(name)}\n            })\n        cases.append({\"as_of\": at, \"status\": verdict[\"status\"], \"reasons\": verdict[\"reason_codes\"],\n                      \"safe_limit\": verdict[\"safe_limit\"], \"cycles\": projected})\nprint(json.dumps({\"frames\": cases, \"provider_calls\": 0, \"real_orders_sent\": orders, \"query_only\": True}, sort_keys=True))\n"
+          with connection(os.environ) as (ssh, _, __):
+              p = ssh_run(ssh, ["/usr/bin/python3", "-I", "-B", "-", inspection], data=remote.encode(), timeout=35)
+          if p.returncode:
+              raise SystemExit("CAPACITY_RECEIPT_READ_FAILED")
+          print("RC6_231_CAPACITY " + json.dumps(json.loads(p.stdout), sort_keys=True))
+          PY
