@@ -1,0 +1,119 @@
+name: RC6 #229 dashboard follow-up READ_ONLY
+on:
+  push:
+    branches: [diagnostic/rc6-promote-229-visual-readonly]
+    paths: ['.github/workflows/rc6-promote-229-visual-readonly.yml']
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+
+jobs:
+  visual:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/diagnostic/rc6-promote-229-visual-readonly' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Check out the runtime's exact source tree
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 61c8b123acc2704a43f7800e6789e720df769da4
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify the unchanged physical receipt of Promote #229
+        id: source_receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          directory="$RUNNER_TEMP/porota-visual-229"
+          mkdir -p "$directory"
+          test "$(git rev-parse HEAD)" = "61c8b123acc2704a43f7800e6789e720df769da4"
+          test "$(git rev-parse HEAD^{tree})" = "b9a47129da69110e99ede49915c2cb8823438da9"
+          gh api repos/"$GITHUB_REPOSITORY"/actions/runs/46558111085 | jq -e '
+            .run_attempt == 1 and .event == "workflow_dispatch" and .status == "completed"
+            and .head_sha == "61c8b123acc2704a43f7800e6789e720df769da4"
+            and (.path | split("@")[0]) == ".github/workflows/porota-deploy-v2-promote.yml"' >/dev/null
+          gh api repos/"$GITHUB_REPOSITORY"/actions/artifacts/15444508230/zip > "$directory/original.zip"
+          printf '%s  %s\n' 'a9b21e96f1f8429448754856f8e3850695c6c7259912f0bcd0e762bb25a45022' "$directory/original.zip" | sha256sum -c -
+          python3 -B - "$directory" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          from zipfile import ZipFile
+          directory = Path(sys.argv[1])
+          with ZipFile(directory / 'original.zip') as archive:
+              body = archive.read('runtime.json')
+              download = archive.read('download.json')
+          runtime = json.loads(body)
+          assert runtime['attempt'] == '46558111085-1'
+          assert runtime['deployment_sha'] == '61c8b123acc2704a43f7800e6789e720df769da4'
+          assert runtime['source_sha'] == '188fb7db00a5ff796df0bf810a66cf9358230d92'
+          assert runtime['source_tree'] == 'b9a47129da69110e99ede49915c2cb8823438da9'
+          assert runtime['image_id'] == 'sha256:559d9a142b99808620d5225bfba5aec947fac496a98818ae32dc9d2476c4fb53'
+          assert runtime['release_manifest_sha256'] == 'b60d45a593ed6e18432ffad3f1ad4a888e87158e73c6b0e29ce7fac5e53d93ef'
+          assert runtime['state'] == 'VALIDADO_RUNTIME'
+          assert runtime['health']['orders_guard'] == 'BLOCKED'
+          assert type(runtime['real_orders_sent']) is int and runtime['real_orders_sent'] == 0
+          (directory / 'runtime.json').write_bytes(body)
+          (directory / 'download.json').write_bytes(download)
+          PY
+
+      - name: Prepare the original Playwright version
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          directory="$RUNNER_TEMP/porota-visual-229"
+          python3 -m venv "$directory/playwright-venv"
+          "$directory/playwright-venv/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome >/dev/null
+
+      - name: Verify the installed dashboard with the canonical test
+        id: visual_check
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          directory="$RUNNER_TEMP/porota-visual-229"
+          "$directory/playwright-venv/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy \
+            --runtime-receipt "$directory/runtime.json" --receipt "$directory/dashboard-playwright.json" \
+            --require-explained
+
+      - name: Reconcile integral evidence on the downloaded receipt
+        if: ${{ always() && steps.source_receipt.outcome == 'success' }}
+        env:
+          DASHBOARD_OUTCOME: ${{ steps.visual_check.outcome }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          directory="$RUNNER_TEMP/porota-visual-229"
+          python3 -B -m scripts.porota_actions_host audit-promotion \
+            --receipt "$directory/runtime.json" --dashboard-receipt "$directory/dashboard-playwright.json" \
+            --promotion-operation deploy --host-outcome success --dashboard-outcome "$DASHBOARD_OUTCOME"
+
+      - name: Preserve the separate read-only evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-promote-229-readonly-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/porota-visual-229/download.json
+            ${{ runner.temp }}/porota-visual-229/runtime.json
+            ${{ runner.temp }}/porota-visual-229/dashboard-playwright.json
+          if-no-files-found: warn
+          retention-days: 30
