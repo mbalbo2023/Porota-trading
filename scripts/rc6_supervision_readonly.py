@@ -1708,6 +1708,28 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             metrics["exit_chain_diagnostic"] = exit_chain_diagnostic(database, at)
         if architecture:
             metrics["market_latency_path"] = market_latency_path(manager, current, database, at)
+            if current.get("shadow_isolated") is True:
+                from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
+
+                observed = observe_runtime_metrics(manager, current)
+                require(observed["real_orders_sent"] == 0 and observed["provider_traffic_generated"] == 0,
+                        "RESOURCE_COMPARISON_SAFETY_MISMATCH")
+                groups = {}
+                for role, row in observed["containers"].items():
+                    cgroup = row.get("cgroup", {})
+                    sample_window = row.get("sample_window", {})
+                    groups[role] = {
+                        "state": row["state"], "reason": row.get("reason"),
+                        "cpu_weight": cgroup.get("cpu_weight"),
+                        "cpu_unlimited": cgroup.get("cpu_unlimited"),
+                        "memory_unlimited": cgroup.get("memory_unlimited"),
+                        "memory_current": cgroup.get("memory_current"),
+                        "oom_kill": cgroup.get("memory_events", {}).get("oom_kill"),
+                        "sample_seconds": sample_window.get("duration_s"),
+                        "cpu_cores_mean": sample_window.get("cpu_cores_mean"),
+                        "cpu_delta": sample_window.get("cpu_delta", {}),
+                    }
+                metrics["isolated_resources"] = {"observed_at": observed["observed_at"], "groups": groups}
         require(database_snapshot(database) == before, "DATABASE_IDENTITY_CHANGED_DURING_SAMPLE")
         return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": at.isoformat(),
                 "phase": byma_paper_spot_phase(at), "product_sha": product, "source_sha": candidate,
