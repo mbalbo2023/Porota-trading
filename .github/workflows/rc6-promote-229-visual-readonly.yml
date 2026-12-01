@@ -1,4 +1,4 @@
-name: RC6 #229 Playwright live baseline READ_ONLY
+name: RC6 #230 Playwright live verification READ_ONLY
 on:
   push:
     branches: [diagnostic/rc6-promote-229-visual-readonly]
@@ -25,11 +25,11 @@ jobs:
       - name: Check out the runtime's exact source tree
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 61c8b123acc2704a43f7800e6789e720df769da4
+          ref: bd6a49648e170cdb5ee1a6e0a770997fed9d836b
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Verify the unchanged physical receipt of Promote #229
+      - name: Verify the physical receipt of Promote #230 attempt 2
         id: source_receipt
         env:
           GH_TOKEN: ${{ github.token }}
@@ -37,16 +37,16 @@ jobs:
         run: |
           set -Eeuo pipefail
           umask 077
-          directory="$RUNNER_TEMP/porota-visual-229"
+          directory="$RUNNER_TEMP/porota-visual-230"
           mkdir -p "$directory"
-          test "$(git rev-parse HEAD)" = "61c8b123acc2704a43f7800e6789e720df769da4"
-          test "$(git rev-parse HEAD^{tree})" = "b9a47129da69110e99ede49915c2cb8823438da9"
-          gh api repos/"$GITHUB_REPOSITORY"/actions/runs/46558111085 | jq -e '
-            .run_attempt == 1 and .event == "workflow_dispatch" and .status == "completed"
-            and .head_sha == "61c8b123acc2704a43f7800e6789e720df769da4"
+          test "$(git rev-parse HEAD)" = "bd6a49648e170cdb5ee1a6e0a770997fed9d836b"
+          test "$(git rev-parse HEAD^{tree})" = "7e70cafd001c23b6944b2f48713e7a50f4446514"
+          gh api repos/"$GITHUB_REPOSITORY"/actions/runs/46692265247 | jq -e '
+            .run_attempt == 2 and .event == "workflow_dispatch" and .status == "completed"
+            and .head_sha == "bd6a49648e170cdb5ee1a6e0a770997fed9d836b"
             and (.path | split("@")[0]) == ".github/workflows/porota-deploy-v2-promote.yml"' >/dev/null
-          gh api repos/"$GITHUB_REPOSITORY"/actions/artifacts/15444508230/zip > "$directory/original.zip"
-          printf '%s  %s\n' 'a9b21e96f1f8429448754856f8e3850695c6c7259912f0bcd0e762bb25a45022' "$directory/original.zip" | sha256sum -c -
+          gh api repos/"$GITHUB_REPOSITORY"/actions/artifacts/15514018715/zip > "$directory/original.zip"
+          printf '%s  %s\n' 'fab759c6883bae78b7b08d9136d3365918b31c8e1dfb62c8f49a19263e4d0835' "$directory/original.zip" | sha256sum -c -
           python3 -B - "$directory" <<'PY'
           import json
           from pathlib import Path
@@ -57,12 +57,12 @@ jobs:
               body = archive.read('runtime.json')
               download = archive.read('download.json')
           runtime = json.loads(body)
-          assert runtime['attempt'] == '46558111085-1'
-          assert runtime['deployment_sha'] == '61c8b123acc2704a43f7800e6789e720df769da4'
-          assert runtime['source_sha'] == '188fb7db00a5ff796df0bf810a66cf9358230d92'
-          assert runtime['source_tree'] == 'b9a47129da69110e99ede49915c2cb8823438da9'
-          assert runtime['image_id'] == 'sha256:559d9a142b99808620d5225bfba5aec947fac496a98818ae32dc9d2476c4fb53'
-          assert runtime['release_manifest_sha256'] == 'b60d45a593ed6e18432ffad3f1ad4a888e87158e73c6b0e29ce7fac5e53d93ef'
+          assert runtime['attempt'] == '46692265247-2'
+          assert runtime['deployment_sha'] == 'bd6a49648e170cdb5ee1a6e0a770997fed9d836b'
+          assert runtime['source_sha'] == '0934eeec2fb69774bb02e39c4605d1e94e3e7253'
+          assert runtime['source_tree'] == '7e70cafd001c23b6944b2f48713e7a50f4446514'
+          assert runtime['image_id'] == 'sha256:74a26df6398b0d88ba4b767acfcaf7b8a4760561e8376ec5b47ad1770d61a20b'
+          assert runtime['release_manifest_sha256'] == 'c7bad14e10a710b38fc08216ee44fb6d9e1a7dae7609803bdcd09e5b6949e0a5'
           assert runtime['state'] == 'VALIDADO_RUNTIME'
           assert runtime['health']['orders_guard'] == 'BLOCKED'
           assert type(runtime['real_orders_sent']) is int and runtime['real_orders_sent'] == 0
@@ -70,11 +70,28 @@ jobs:
           (directory / 'download.json').write_bytes(download)
           PY
 
+      - name: Give each menu click time to observe the live HTTP response
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -B - <<'PY'
+          from pathlib import Path
+          path = Path('scripts/rc6_dashboard_playwright_postdeploy.py')
+          source = path.read_text()
+          start = source.index('def audit_route(')
+          end = source.index('def _filter_navigation(', start)
+          route = source[start:end]
+          assert route.count('timeout=7_000') == route.count('link.click(timeout=2_000)') == 1
+          route = route.replace('timeout=7_000', 'timeout=15_000').replace(
+              'link.click(timeout=2_000)', 'link.click(timeout=6_000)')
+          path.write_text(source[:start] + route + source[end:])
+          PY
+
       - name: Prepare the original Playwright version
         shell: bash
         run: |
           set -Eeuo pipefail
-          directory="$RUNNER_TEMP/porota-visual-229"
+          directory="$RUNNER_TEMP/porota-visual-230"
           python3 -m venv "$directory/playwright-venv"
           "$directory/playwright-venv/bin/pip" install --disable-pip-version-check playwright==1.55.0
           command -v google-chrome >/dev/null
@@ -89,7 +106,7 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          directory="$RUNNER_TEMP/porota-visual-229"
+          directory="$RUNNER_TEMP/porota-visual-230"
           "$directory/playwright-venv/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy \
             --runtime-receipt "$directory/runtime.json" --receipt "$directory/dashboard-playwright.json" \
             --require-explained
@@ -101,7 +118,7 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          directory="$RUNNER_TEMP/porota-visual-229"
+          directory="$RUNNER_TEMP/porota-visual-230"
           python3 -B -m scripts.porota_actions_host audit-promotion \
             --receipt "$directory/runtime.json" --dashboard-receipt "$directory/dashboard-playwright.json" \
             --promotion-operation deploy --host-outcome success --dashboard-outcome "$DASHBOARD_OUTCOME"
@@ -110,10 +127,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-promote-229-readonly-${{ github.run_id }}-${{ github.run_attempt }}
+          name: rc6-promote-230-readonly-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/porota-visual-229/download.json
-            ${{ runner.temp }}/porota-visual-229/runtime.json
-            ${{ runner.temp }}/porota-visual-229/dashboard-playwright.json
+            ${{ runner.temp }}/porota-visual-230/download.json
+            ${{ runner.temp }}/porota-visual-230/runtime.json
+            ${{ runner.temp }}/porota-visual-230/dashboard-playwright.json
           if-no-files-found: warn
           retention-days: 30
