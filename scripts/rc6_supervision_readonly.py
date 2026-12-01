@@ -36,6 +36,7 @@ LIVE_DETAIL = "LIVE_PATH_DIAGNOSTIC_20261201"
 EXIT_DETAIL = "LIVE_EXIT_CHAIN_20261201"
 ARCHITECTURE_DETAIL = "MARKET_LATENCY_PATH_20261201"
 DEPLOY_LOCK_DETAIL = "HOST_DEPLOY_LOCK_20261201"
+CAPACITY_DETAIL = "HOST_CAPACITY_20261201"
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -1836,6 +1837,48 @@ def deploy_lock_sample(product, tree, slot):
             "deploy_lock_samples": samples, "units": power}
 
 
+def host_capacity_diagnostic(product, tree, slot):
+    candidate, source = locate_installed_source()
+    sys.path.insert(0, str(source))
+    from scripts.porota_rootless_host import DB_RELATIVE, Host, Identity, database_snapshot, decode, read_regular
+    from scripts.porota_rootless_jobs import scheduler_lock
+    from scripts.rc6_installed_runtime_metrics import _host_capacity
+
+    identity = Identity.current()
+    manager = Host(ROOT, identity)
+    with scheduler_lock(identity):
+        current = decode(read_regular(identity.state / "current.json"))
+        guard = current.get("health", {}).get("orders_guard")
+        require(current["source_sha"] == candidate and guard == "BLOCKED", "INSTALLED_PAPER_GUARD_REQUIRED")
+        require(manager.boundary() == current["daemon_id"], "HOST_DOCKER_IDENTITY_MISMATCH")
+        database = database_snapshot(ROOT / DB_RELATIVE)
+        require(database == current["database"], "DATABASE_IDENTITY_MISMATCH")
+        if current["state"] == "VALIDADO_RUNTIME":
+            require(current["source_tree"] == tree and current["deployment_sha"] == product,
+                    "INSTALLED_RELEASE_OR_PRODUCT_TREE_MISMATCH")
+        else:
+            failed = decode(read_regular(identity.state / "attempts/46749181424-1/receipt.json"))
+            require(current["state"] == "NO_VERIFICADO" and current.get("fix_forward_ready") is True
+                    and failed.get("cleanup", {}).get("state") == "COMPLETE"
+                    and failed.get("source_tree") == tree and failed.get("deployment_sha") == product
+                    and failed.get("database") == database, "FAILED_ATTEMPT_CLEANUP_UNVERIFIED")
+        manager.check_inventory(current)
+        started = {role: manager.check_role(current, role)["State"]["Running"] for role in current["roles"]}
+        require(current["state"] == "VALIDADO_RUNTIME" or not any(started.values()),
+                "PREVIOUS_RUNTIME_RESTARTED")
+        capacity = _host_capacity(manager)
+        capacity["host_process_allowed_cpus"] = sorted(os.sched_getaffinity(0))
+        require(capacity["memory_bytes"].get("MemTotal", 0) > 0 and capacity["visible_logical_cpus"] > 0,
+                "HOST_CAPACITY_UNVERIFIED")
+        return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": stamp(),
+                "product_sha": product, "requested_source_tree": tree, "source_sha": candidate,
+                "source_tree": current["source_tree"], "image_id": current["image_id"],
+                "release_attempt": current["attempt"], "runtime_state": current["state"],
+                "fix_forward_ready": current.get("fix_forward_ready") is True, "running_roles": started,
+                "host": capacity, "orders_guard": guard, "real_orders_sent": database["real_orders_sent"],
+                "read_only": True, "ppi_watch_queried": False, "provider_requests_generated": 0}
+
+
 def request_slot(now):
     changed = subprocess.check_output(["git", "diff-tree", "--no-commit-id", "--name-status", "-r", "HEAD"], text=True)
     entries = changed.splitlines()
@@ -1856,13 +1899,14 @@ def request_slot(now):
                         {**standard, "detail": LIVE_DETAIL},
                         {**standard, "detail": EXIT_DETAIL},
                         {**standard, "detail": DEPLOY_LOCK_DETAIL},
+                        {**standard, "detail": CAPACITY_DETAIL},
                         {**standard, "detail": ARCHITECTURE_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
     return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2", SPECIALIZED_DETAIL: "3",
                   SOURCE_DETAIL: "4", INTEGRAL_DETAIL: "5", PREWHEEL_DB_DETAIL: "6",
                   LIVE_DETAIL: "7", EXIT_DETAIL: "8", ARCHITECTURE_DETAIL: "9",
-                  DEPLOY_LOCK_DETAIL: "10"}[request.get("detail")]
+                  DEPLOY_LOCK_DETAIL: "10", CAPACITY_DETAIL: "11"}[request.get("detail")]
 
 
 def main():
@@ -1881,7 +1925,7 @@ def main():
         require(receipt.get("schema") == SCHEMA and receipt.get("slot") == slot, "SUPERVISION_RECEIPT_INVALID")
         if receipt.get("state") != "OBSERVED":
             raise ValueError(code(receipt.get("reason")) or "SUPERVISION_HOST_READ_UNAVAILABLE")
-        verified_tree = (receipt.get("source_tree") == tree if profile != "10" else
+        verified_tree = (receipt.get("source_tree") == tree if profile not in {"10", "11"} else
                          receipt.get("requested_source_tree") == tree and REVISION.fullmatch(receipt.get("source_tree", "")))
         require(receipt.get("product_sha") == product and verified_tree
                 and receipt.get("read_only") is True and receipt.get("ppi_watch_queried") is False
@@ -1901,8 +1945,9 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"}, "SUPERVISION_PROFILE_INVALID")
-            receipt = (deploy_lock_sample(product, tree, slot) if profile == "10" else
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"}, "SUPERVISION_PROFILE_INVALID")
+            receipt = (host_capacity_diagnostic(product, tree, slot) if profile == "11" else
+                       deploy_lock_sample(product, tree, slot) if profile == "10" else
                        sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9"}, closed_session=profile == "2",
                              specialized=profile == "3", sources=profile == "4", integral=profile == "5",
                              db_receipts=profile == "6", live=profile == "7", exit_chain=profile == "8",
