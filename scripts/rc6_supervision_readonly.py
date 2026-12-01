@@ -1329,6 +1329,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from urllib.request import AbstractHTTPHandler
@@ -1396,11 +1397,12 @@ owner = IOLGatewayClient(socket_path=iol_gateway_socket_path(hot), timeout_secon
 result = {"source_sha": sha, "source_tree": tree, "started_at": stamp(), "samples": [],
           "http_connection_close_in_stdlib": "Connection\"] = \"close\"" in inspect.getsource(AbstractHTTPHandler.do_open)}
 try:
-    from rc6_shadow_runtime.persistence import read_live_selection
+    from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, digest, read_live_selection
 except ImportError:
     result["shadow_live_selection"] = {"state": "NOT_IN_INSTALLED_RELEASE"}
 else:
-    cut = read_live_selection(artifact_root(hot) / "dynamic-shadow", as_of=datetime.now(timezone.utc))
+    shadow_root = artifact_root(hot) / "dynamic-shadow"
+    cut = read_live_selection(shadow_root, as_of=datetime.now(timezone.utc))
     report = cut["report"]
     engines = {}
     for name, plan in report.get("engines", {}).items():
@@ -1414,6 +1416,34 @@ else:
     result["shadow_live_selection"] = {"state": cut["state"], "reason": cut["reason"],
         "as_of": report.get("as_of"), "phase": report.get("phase"),
         "engines": engines}
+    if cut["state"] != "LIVE_SELECTION":
+        diagnostic = result["shadow_live_selection"]["publication"] = {}
+        try:
+            envelope = EvidenceFiles(shadow_root, payload_limit=4 * 1024**2).read(LIVE_SELECTION_FILE)
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            diagnostic["read_error"] = type(exc).__name__
+        else:
+            diagnostic["present"] = isinstance(envelope, dict)
+            if diagnostic["present"]:
+                body = envelope.get("report")
+                if isinstance(body, dict):
+                    diagnostic["release_match"] = (envelope.get("source_sha"), envelope.get("source_tree")) == (sha, tree)
+                    diagnostic["digest_match"] = envelope.get("sha256") == digest(body)
+                else:
+                    body = envelope
+                for field in ("status", "phase", "error_class", "error_module", "runtime_read_stage", "sqlite_errorname"):
+                    value = body.get(field)
+                    if isinstance(value, str) and re.fullmatch("[A-Za-z0-9_]{1,96}", value):
+                        diagnostic[field] = value
+                for field in ("error_line", "sqlite_errorcode", "evidence_measured_bytes", "evidence_limit_bytes"):
+                    if type(body.get(field)) is int:
+                        diagnostic[field] = body[field]
+                try:
+                    stamp_from_file = datetime.fromisoformat(body["as_of"])
+                    diagnostic["as_of"] = stamp_from_file.isoformat()
+                    diagnostic["age_seconds"] = round((datetime.now(timezone.utc) - stamp_from_file).total_seconds(), 3)
+                except (TypeError, ValueError, KeyError):
+                    pass
 begin = time.monotonic()
 queue_samples = []
 for _ in range(6):
