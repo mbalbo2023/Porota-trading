@@ -32,6 +32,7 @@ SPECIALIZED_DETAIL = "SPECIALIZED_SESSION_20261130"
 SOURCE_DETAIL = "SOURCE_EVIDENCE_20261130"
 INTEGRAL_DETAIL = "PREWHEEL_INTEGRAL_20261201"
 PREWHEEL_DB_DETAIL = "PREWHEEL_DB_RECEIPTS_20261201"
+LIVE_DETAIL = "LIVE_PATH_DIAGNOSTIC_20261201"
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -1143,8 +1144,130 @@ def prewheel_db_receipts(database, current):
     return {"services": services, "databases": evidence}
 
 
+def live_path_diagnostic(manager, current, database, at):
+    """Trace today's blocked gates and the clocks of persisted IOL samples."""
+    from contextlib import closing
+    from statistics import median
+    from rc6_iol_intraday import FRESH_SECONDS, read_windows
+    from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
+
+    opening = at.astimezone(ART).replace(hour=10, minute=30, second=0, microsecond=0)
+    bounds = opening.isoformat(), at.isoformat()
+    gaps, admissions, simulated_ledgers = {}, [], {}
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        until = monotonic() + 1.5
+        db.set_progress_handler(lambda: int(monotonic() > until), 500)
+        gates = read_rows(db, gaps, "admissions", """SELECT g.evaluated_at,g.decision_key,g.technical_gate,
+            g.ai_gate,g.patrimonial_gate,g.final_result,substr(g.reason,1,220),
+            CASE WHEN length(g.detail_json)<=131072 THEN g.detail_json END,
+            e.payload_sha256 IS NOT NULL,g.paper_id IS NOT NULL
+            FROM (SELECT * FROM trade_gate_evaluations ORDER BY id DESC LIMIT 1025) g
+            LEFT JOIN decision_evidence_snapshots e USING(decision_key)
+            WHERE julianday(g.evaluated_at) BETWEEN julianday(?) AND julianday(?)
+            ORDER BY g.id""", bounds)
+        if len(gates) > 1024:
+            gaps["admissions"] = "ADMISSION_TRACE_BUDGET"
+        for stamp, key, technical, ai, risk, final, reason, detail, pit_exists, paper_position in gates[-1024:]:
+            vector = payload(detail)
+            checked_reason = " ".join(reason.split()) if isinstance(reason, str) else ""
+            if not re.fullmatch(r"[\w .,:()%+\-=/áéíóúÁÉÍÓÚñÑüÜ]+", checked_reason):
+                checked_reason = code(vector.get("reason_code")) or "GATE_REASON_NOT_PROJECTED"
+            sizing = {k: float(vector[k]) for k in ("qty_by_risk", "qty_by_cash", "qty_by_liquidity",
+                      "qty_by_position_cap", "qty_by_total_cap")
+                      if isinstance(vector.get(k), str) and re.fullmatch(r"[0-9]{1,15}(?:\.[0-9]{1,12})?", vector[k])}
+            admissions.append({"at": clock(stamp), "identity": decision_identity(key),
+                "technical": code(technical), "ai": code(ai), "risk": code(risk), "result": code(final),
+                "reason": checked_reason, "reason_code": code(vector.get("reason_code")), "sizing": sizing,
+                "economics_passed": mapping(vector.get("economics")).get("passed") is True,
+                "economics_reason": code(mapping(vector.get("economics")).get("reason_code")),
+                "pit_snapshot": bool(pit_exists), "paper_position": bool(paper_position)})
+
+        until = monotonic() + 1.5
+        quotes = read_rows(db, gaps, "iol_clocks", """SELECT observed_at,symbol,asset_class,market,currency,
+            settlement,book_at,trade_at,CASE WHEN length(iol_trade_evidence)<=4096 THEN iol_trade_evidence END
+            FROM (SELECT * FROM market_snapshots ORDER BY id DESC LIMIT 2049)
+            WHERE metadata_source='IOL_REST' AND source='PRODUCTION_PAPER'
+              AND julianday(observed_at) BETWEEN julianday(?) AND julianday(?)
+            ORDER BY observed_at""", bounds)
+        if len(quotes) > 2048:
+            gaps["iol_clocks"] = "IOL_CLOCK_SAMPLE_BUDGET"
+        lags, measured_families, pairs_per_variant, latest_variants = {}, Counter(), Counter(), {}
+        counters, measured, trade_bands = 0, 0, Counter()
+        for observed_raw, symbol, family, market, currency, term, book_raw, trade_raw, body in quotes[-2048:]:
+            observed, book, trade = (instant(v) for v in (observed_raw, book_raw, trade_raw))
+            frame = payload(body)
+            received = instant(frame.get("received_at"))
+            if None in (observed, book, trade, received) or not trade <= received <= observed or book > observed:
+                continue
+            variant = exact_contract((symbol, family, market, currency, term))
+            if variant is None or instant(frame.get("trade_at")) != trade:
+                continue
+            measured += 1
+            measured_families[family] += 1
+            pairs_per_variant[variant] += 1
+            counters += int(frame.get("day_nominals") is not None)
+            clocks = {"trade_to_ws_seconds": (received - trade).total_seconds(),
+                      "ws_to_saved_quote_seconds": (observed - received).total_seconds(),
+                      "trade_to_saved_quote_seconds": (observed - trade).total_seconds(),
+                      "book_to_saved_quote_seconds": (observed - book).total_seconds()}
+            for latency, seconds in clocks.items():
+                lags.setdefault(latency, []).append(seconds)
+            transport = clocks["trade_to_ws_seconds"]
+            trade_bands["LT_5S" if transport < 5 else "LT_30S" if transport < 30 else
+                        "LT_90S" if transport < 90 else "GTE_90S"] += 1
+            latest_variants[variant] = {"identity": variant, "at": observed.isoformat(),
+                "clocks": {k: round(v, 3) for k, v in clocks.items()}}
+        latency = {k: {"min": round(min(v), 3), "median": round(median(v), 3),
+                       "max": round(max(v), 3)} for k, v in lags.items()}
+
+        until = monotonic() + 1.5
+        try:
+            windows = read_windows(db, at)
+            fresh = [w for w in windows.values() if 0 <= (at - w["fresh_trade_at"]).total_seconds() <= FRESH_SECONDS]
+            series = {"window_identities": len(windows), "fresh_identities": len(fresh),
+                      "fresh_with_interval_volume": sum(bool(w["points"]) for w in fresh),
+                      "fresh_max_age_seconds": FRESH_SECONDS}
+        except sqlite3.Error:
+            gaps["iol_windows"] = "SCALPING_WINDOW_READ_UNAVAILABLE"
+            series = {}
+
+        ledgers = {
+            "futures_entries": ("paper_future_positions", "opened_at"),
+            "futures_exits": ("paper_future_positions", "closed_at"),
+            "caucion_entries": ("paper_cauciones", "opened_at"),
+            "caucion_settlements": ("paper_cauciones", "settled_at"),
+            "family_lifecycle_events": ("paper_family_lifecycle_events", "occurred_at"),
+        }
+        for label, (table, stamp) in ledgers.items():
+            until = monotonic() + 0.5
+            rows = read_rows(db, gaps, label, f"SELECT COUNT(*) FROM {table} WHERE julianday({stamp}) "
+                             "BETWEEN julianday(?) AND julianday(?)", bounds)
+            if rows:
+                simulated_ledgers[label] = count(rows[0][0])
+
+    runtime = observe_runtime_metrics(manager, current)
+    require(runtime["real_orders_sent"] == 0 and runtime["provider_traffic_generated"] == 0,
+            "LIVE_PATH_SAFETY_MISMATCH")
+    observer = runtime["containers"]["observer"]
+    scheduler = {unit: scheduler_receipt(unit, current) for unit in (
+        "porota-rc6-candle-inmarket-verify.service", "porota-fast-functional-health-rc6.service",
+        "porota-iol-oauth-health-rc6.service")}
+    return {"admissions": admissions, "gaps": gaps, "simulated_ledgers": simulated_ledgers,
+            "since": opening.isoformat(), "through": at.isoformat(),
+            "iol_clock_sample": {"saved_rows": len(quotes), "with_all_clocks": measured,
+                "variants": len(pairs_per_variant), "by_family": measured_families,
+                "rows_with_ts_counter": counters, "trade_to_ws_bands": trade_bands,
+                "latency_seconds": latency,
+                "latest_variants": sorted(latest_variants.values(), key=lambda row: row["at"], reverse=True)[:10]},
+            "interval_windows": series, "scheduler": scheduler, "gateway_control": observer.get("gateway_control"),
+            "controller": observer.get("controller"), "dynamic_funnel": observer.get("dynamic_shadow"),
+            "candle_queue": mapping(observer.get("hot")).get("candles")}
+
+
 def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False, sources=False, integral=False,
-           db_receipts=False):
+           db_receipts=False, live=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -1217,6 +1340,8 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             metrics["prewheel_integral"] = prewheel_integral(manager, current, database, byma_paper_spot_phase(at))
         if db_receipts:
             metrics["prewheel_db_receipts"] = prewheel_db_receipts(database, current)
+        if live:
+            metrics["live_path_diagnostic"] = live_path_diagnostic(manager, current, database, at)
         require(database_snapshot(database) == before, "DATABASE_IDENTITY_CHANGED_DURING_SAMPLE")
         return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": at.isoformat(),
                 "phase": byma_paper_spot_phase(at), "product_sha": product, "source_sha": candidate,
@@ -1245,11 +1370,13 @@ def request_slot(now):
                         {**standard, "detail": SESSION_DETAIL}, {**standard, "detail": SPECIALIZED_DETAIL},
                         {**standard, "detail": SOURCE_DETAIL},
                         {**standard, "detail": INTEGRAL_DETAIL},
-                        {**standard, "detail": PREWHEEL_DB_DETAIL}), "SUPERVISION_REQUEST_INVALID")
+                        {**standard, "detail": PREWHEEL_DB_DETAIL},
+                        {**standard, "detail": LIVE_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
     return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2", SPECIALIZED_DETAIL: "3",
-                  SOURCE_DETAIL: "4", INTEGRAL_DETAIL: "5", PREWHEEL_DB_DETAIL: "6"}[request.get("detail")]
+                  SOURCE_DETAIL: "4", INTEGRAL_DETAIL: "5", PREWHEEL_DB_DETAIL: "6",
+                  LIVE_DETAIL: "7"}[request.get("detail")]
 
 
 def main():
@@ -1286,10 +1413,10 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6"}, "SUPERVISION_PROFILE_INVALID")
-            receipt = sample(product, tree, slot, wheel=profile in {"1", "5"}, closed_session=profile == "2",
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7"}, "SUPERVISION_PROFILE_INVALID")
+            receipt = sample(product, tree, slot, wheel=profile in {"1", "5", "7"}, closed_session=profile == "2",
                              specialized=profile == "3", sources=profile == "4", integral=profile == "5",
-                             db_receipts=profile == "6")
+                             db_receipts=profile == "6", live=profile == "7")
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
