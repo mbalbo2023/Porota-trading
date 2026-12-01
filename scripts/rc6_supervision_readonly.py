@@ -1438,6 +1438,11 @@ else:
                 for field in ("error_line", "sqlite_errorcode", "evidence_measured_bytes", "evidence_limit_bytes"):
                     if type(body.get(field)) is int:
                         diagnostic[field] = body[field]
+                if type(body.get("runtime_deadline_expired")) is bool:
+                    diagnostic["runtime_deadline_expired"] = body["runtime_deadline_expired"]
+                sql = body.get("runtime_sql_diagnostics")
+                if isinstance(sql, dict):
+                    diagnostic["sql"] = {name: sql.get(name) for name in ("budget_ms", "stages", "plans")}
                 try:
                     stamp_from_file = datetime.fromisoformat(body["as_of"])
                     diagnostic["as_of"] = stamp_from_file.isoformat()
