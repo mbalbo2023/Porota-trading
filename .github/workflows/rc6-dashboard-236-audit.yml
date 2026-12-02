@@ -87,7 +87,20 @@ jobs:
         run: |
           set -Eeuo pipefail
           PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/browser_audit_extra.py \
-            --source-root "$PWD" --runtime-receipt "$RUNNER_TEMP/installed.json" --receipt "$RUNNER_TEMP/evidence/semantic.json"
+            --source-root "$PWD" --runtime-receipt "$RUNNER_TEMP/installed.json" --receipt "$RUNNER_TEMP/evidence/semantic.json" \
+            --causal-receipt "$RUNNER_TEMP/evidence/causal.json"
+      - name: Reproduce code-level causes using synthetic data on the runner
+        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.extra == 'true'
+        working-directory: product
+        run: |
+          set -Eeuo pipefail
+          py="$RUNNER_TEMP/visual-python/bin/python"
+          grep -Ei '^(fastapi|reportlab)==' requirements.lock.txt > "$RUNNER_TEMP/fixture-requirements.txt"
+          "$py" -m pip install --disable-pip-version-check -r "$RUNNER_TEMP/fixture-requirements.txt"
+          for scope in ops universo riesgo analitica; do
+            PYTHONPATH="$PWD" "$py" -B "../audit/scripts/dashboard_audit_236/fixtures/fixture_$scope.py" > "$RUNNER_TEMP/evidence/synthetic-$scope.json"
+            "$py" -m json.tool "$RUNNER_TEMP/evidence/synthetic-$scope.json" >/dev/null
+          done
       - name: Retain sanitized audit receipts
         if: always()
         uses: actions/upload-artifact@v4
