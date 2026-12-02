@@ -19,10 +19,23 @@ PROFILE_REASONS = {
 }
 
 
+def _profile_page(p):
+    from rc6_counterfactual_learning import read_bounded
+    if not hasattr(p, "_counterfactual_page"):
+        p._counterfactual_page = read_bounded(
+            as_of=p.now, offset=max(0, min(2**63-1, p.integer(p.filters.get("offset"), p.offset))),
+            db_path=p.store.path, session=p.filters.get("rueda") or None)
+    return p._counterfactual_page
+
+
 def profile_decisions(p):
     """Three published profiles per factual decision; no replay on GET."""
     from cg_paper_workspace import artifact_root
 
+    cut = _profile_page(p)
+    if cut.get("close_store"):
+        return Page(cut["source"], cut["decision_rows"], cut["decision_total"], cut["state"], p.offset,
+                    cut.get("as_of"), cut["reason"])
     source = "decision_evidence_counterfactual_latest.json · committed SHADOW profiles"
     payload, state = p.bounded_file("reports/decision_evidence_counterfactual_latest.json",
                                     root=artifact_root(p.store.path))
@@ -74,16 +87,17 @@ def profile_decisions(p):
 
 
 def profiles(p):
-    from rc6_counterfactual_learning import read_bounded
-    result=read_bounded(as_of=p.now,offset=p.offset)
+    result = _profile_page(p)
     explanation = PROFILE_REASONS.get(result['reason'], result['reason'])
     code = result.get("source_error_code")
     if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", code):
         explanation += " Código del productor " + code + "."
     if result.get("sample_truncated"):
         explanation += " Los conteos corresponden al subconjunto publicado y leído."
-    page=Page(result['source'],result['rows'],result['total'],result['state'],p.offset,
+    offset = max(0, min(2**63-1, p.integer(p.filters.get("offset"), p.offset))) if result.get("close_store") else p.offset
+    page=Page(result['source'],result['rows'],result['total'],result['state'],offset,
               result.get('as_of'),explanation+' · '+result['scope'])
+    page.learning_session = result.get("session")
     return page,result['counts']
 
 

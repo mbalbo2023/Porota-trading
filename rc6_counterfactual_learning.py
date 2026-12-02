@@ -186,7 +186,7 @@ def _evidence_fallback(root: Path | str | None = None, *, loader=None) -> dict[s
     }
 
 
-def read_bounded(root=None, *, as_of, offset=0, limit=10):
+def read_bounded(root=None, *, as_of, offset=0, limit=10, db_path=None, session=None):
     """Web adapter to historical publications, independent of LIVE SHADOW.
 
     One MiB per fixed file, at most100 comparisons,10 rows per page. Existing
@@ -213,6 +213,10 @@ def read_bounded(root=None, *, as_of, offset=0, limit=10):
            'state':'NO_VERIFICADO','reason':'SIN_PUBLICACION','scope':'Muestra de hasta 100 comparaciones publicadas'}
     if type(offset) is not int or offset<0 or type(limit) is not int or not 1<=limit<=10:
         raise ValueError('COUNTERFACTUAL_PAGE_BUDGET')
+    from rc6_counterfactual_close import read_page
+    closed = read_page(as_of=as_of, offset=offset, limit=limit, db_path=db_path, root=root, session=session)
+    if closed is not None:
+        return closed
     try:
         raw=load(snapshot_path(root))
         source=SNAPSHOT_NAME
