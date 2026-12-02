@@ -11,7 +11,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Plai
 from starlette.concurrency import run_in_threadpool
 
 from . import SCHEMA
-from .navigation import CANONICAL_PATHS, LEGACY, resolve
+from .navigation import CANONICAL_PATHS, LEGACY, desk_query, resolve, view_path
 from .projection import Projection, Store
 from .shell import render as shell
 from . import views_home, views_live, views_trading, views_universe, views_instruments, views_risk, views_analytics, views_system
@@ -26,7 +26,15 @@ def build_page(path, params, database_path):
     destination, tab = resolve(path, params)
     if destination is None or tab is None:
         raise HTTPException(404, "Subview no disponible")
+    params = desk_query(view_path(destination, tab), params)
     filters = {k: str(v)[:(512 if k == "identity" else 80)] for k, v in params.items() if k in FILTERS}
+    if destination.key == "analitica" and tab in {"historico", "anual"}:
+        # PPI adjustment keys include the provider plus its complete request-family selector.
+        # Keep one excess character so an oversized key can be rejected without matching a prefix.
+        from .history import INPUT_LIMITS
+        for name, limit in INPUT_LIMITS.items():
+            if name in params:
+                filters[name] = str(params[name])[:limit + 1]
     # Counterfactual sub-tabs use "channel=exits". It is not a funnel channel;
     # carrying that query to another Analytics tab must not erase its cohort.
     if destination.key == "analitica" and tab != "contrafactuales" and filters.get("channel") in {"profiles", "gates", "exits"}:

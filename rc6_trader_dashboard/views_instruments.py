@@ -1,5 +1,5 @@
 """An exact identity drill-down; source evidence stays independently attributed."""
-from .components import fields, definition_list, detail, notice
+from .components import CHOOSE_INSTRUMENT, definition_list, detail, fields, instrument_search, notice
 from .datasets import contracts, instrument_market
 from .view_common import render_table, CATALOG, CATALOG_DETAIL, SOURCE_DETAIL
 from .views_trading import family_detail_fields
@@ -19,7 +19,8 @@ def render(p, destination, tab):
                     + "<section class='panel'><h2>Identidad canónica</h2>" + definition_list(row, (*CATALOG, *fields("catalog_reason|Motivo de aptitud")))
                     + detail(row, (*CATALOG_DETAIL, *family_fields(row["family"])), "instrumento-ficha", 1)
                     + "</section>")
-        return render_table(p, destination, tab, page, "Identidades del catálogo", CATALOG, CATALOG_DETAIL,
+        selector = instrument_search(p.filters.get("q", "")) if tab == "buscador" else CHOOSE_INSTRUMENT
+        return selector + render_table(p, destination, tab, page, "Identidades del catálogo", CATALOG, CATALOG_DETAIL,
                             note="La identidad reúne ticker, familia, mercado, moneda y plazo. La aptitud proviene de la evaluación de catálogo y su motivo aparece en el detalle. " +
                             ("Las identidades históricas conservan su fuente original." if iol_profile else "Complementos no reemplazan la identidad PPI."))
     if tab == "mercado":

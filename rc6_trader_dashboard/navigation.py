@@ -1,6 +1,8 @@
 """Eight destinations and explicit, deep-linkable subviews."""
 from dataclasses import dataclass
 
+from bs_instrument_contracts import CASH_CURRENCIES
+
 
 @dataclass(frozen=True)
 class Destination:
@@ -84,3 +86,22 @@ def resolve(path, query=None):
 
 
 CANONICAL_PATHS = {view_path(item, tab): (item.key, tab) for item in DESTINATIONS for tab, _ in item.tabs}
+
+# These desks render their full strategy or risk scope. Old query bookmarks must
+# not select a hidden subset after the special search controls were retired.
+UNFILTERED_DESKS = frozenset({
+    "/trading/equity-spot", "/trading/scalping", "/trading/renta-fija", "/trading/derivados", "/trading/tesoreria",
+    "/riesgo/exposicion", "/riesgo/posiciones", "/riesgo/liquidez",
+})
+RETIRED_SEARCH_FIELDS = frozenset({"q", "family", "market", "currency", "settlement", "strategy", "state"})
+
+
+def desk_query(path, params):
+    if path not in UNFILTERED_DESKS:
+        return params
+    scoped = {k: v for k, v in params.items() if k not in RETIRED_SEARCH_FIELDS}
+    if path == "/riesgo/exposicion":
+        currency = str(params.get("currency", "")).strip().upper()
+        if currency in CASH_CURRENCIES:
+            scoped["currency"] = currency
+    return scoped

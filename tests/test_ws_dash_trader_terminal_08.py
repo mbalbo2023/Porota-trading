@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 from time import perf_counter
+from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException
@@ -193,6 +194,51 @@ def test_pagination_is_server_side_and_filters_survive(client):
     assert not last.find("a", string="Mostrar 10 más")
     assert "1–10 de 25" in response.text
 
+
+
+def test_retired_desk_filters_do_not_survive_deep_links_or_pagination(client):
+    obsolete = {"q": "NO_SUCH_INSTRUMENT", "family": "NONE", "currency": "NONE", "state": "CATALOG_BLOCKED",
+                "settlement": "NONE", "market": "NONE", "strategy": "NONE"}
+    desks = ("/trading/equity-spot", "/trading/scalping", "/trading/renta-fija", "/trading/derivados",
+             "/trading/tesoreria", "/riesgo/exposicion", "/riesgo/posiciones", "/riesgo/liquidez", "/scalping")
+    for path in desks:
+        old = BeautifulSoup(client.get(path, params=obsolete).text, "html.parser")
+        full = BeautifulSoup(client.get(path).text, "html.parser")
+        assert not old.select("form.filters, #filter-q, [role=search]")
+        assert [r["id"] for r in old.select("tr[data-row]")] == [r["id"] for r in full.select("tr[data-row]")]
+        assert [n.get_text(strip=True) for n in old.select("nav.pager span")] == [n.get_text(strip=True) for n in full.select("nav.pager span")]
+        for link in old.select("nav.pager a, nav.subnav a"):
+            assert not set(parse_qs(urlsplit(link["href"]).query)) & obsolete.keys()
+    risk = BeautifulSoup(client.get("/riesgo", params={"currency": "USD"}).text, "html.parser")
+    assert risk.select_one(".subnav a[href='/riesgo/exposicion']")
+    live = BeautifulSoup(client.get("/en-vivo").text, "html.parser")
+    assert live.select_one("main a[href='/trading/scalping']")
+    cauciones = BeautifulSoup(client.get("/trading/cauciones").text, "html.parser")
+    for family in ("CAUCIONES", "CAUCION"):
+        assert cauciones.select_one(f"main a[href='/instrumentos?family={family}']")
+
+
+def test_instrument_search_and_cta_keep_distinct_settlement_variants(client, database):
+    with sqlite3.connect(database) as conn:
+        conn.execute("INSERT INTO financial_instrument_catalog SELECT ticker,instrument_type,market,currency,'A-24HS',"
+                     "description,last_seen_at,status,capability,metadata_json FROM financial_instrument_catalog WHERE ticker='T000'")
+        conn.execute("INSERT INTO financial_instrument_catalog SELECT ticker,instrument_type,market,currency,'',"
+                     "description,last_seen_at,status,capability,metadata_json FROM financial_instrument_catalog WHERE ticker='T001'")
+    for tab in ("ficha", "contrato", "mercado", "evidencia"):
+        unselected = BeautifulSoup(client.get("/instrumentos/" + tab).text, "html.parser")
+        assert any(a.get_text(strip=True) == "Elegir instrumento" for a in unselected.select("main a[href='/instrumentos']"))
+    selection = BeautifulSoup(client.get("/instrumentos", params={"q": "T000"}).text, "html.parser")
+    assert selection.select_one("form[role='search'][action='/instrumentos'] input[type=search][name=q]")
+    hrefs = [a["href"] for a in selection.select("tr[data-row] dialog a[href^='/instrumentos/ficha?identity=']")]
+    keys = [json.loads(parse_qs(urlsplit(href).query)["identity"][0]) for href in hrefs]
+    assert {tuple(k) for k in keys} == {("T000", "ACCIONES", "BYMA", "ARS", term) for term in ("A-24HS", "INMEDIATA")}
+    for href, key in zip(hrefs, keys):
+        ficha = BeautifulSoup(client.get(href).text, "html.parser")
+        for tab in ficha.select("nav.subnav a"):
+            assert json.loads(parse_qs(urlsplit(tab["href"]).query)["identity"][0]) == key
+    incomplete = BeautifulSoup(client.get("/instrumentos?q=T001").text, "html.parser")
+    assert len(incomplete.select("tr[data-row]")) == 2
+    assert len(incomplete.select("tr[data-row] dialog a[href^='/instrumentos/ficha?identity=']")) == 1
 
 def test_operator_lists_show_recorded_operation_dates(database):
     def page(path):

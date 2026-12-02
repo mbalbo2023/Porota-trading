@@ -722,6 +722,8 @@ def _pdf(story, path):
 
 def generate_report(store, period_type, period_key, start, end, *, compress_ai_json=False):
     """Generate a report; the scheduled close can store its JSON compressed."""
+    if str(period_type).strip().upper() == "IA_SEMANAL":
+        raise ValueError("REPORT_TYPE_RETIRED")
     init_schema(store)
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     safe_key = re.sub(r"[^0-9A-Za-z_-]", "-", period_key)
@@ -822,9 +824,6 @@ def ensure_reports(store, include_today=False):
         start = datetime.combine(target, datetime.min.time(), TZ).isoformat()
         end = datetime.combine(target + timedelta(days=1), datetime.min.time(), TZ).isoformat()
         checked_report("DIARIO", target.isoformat(), start, end)
-        rolling_start = target - timedelta(days=6)
-        checked_report("IA_SEMANAL", f"{rolling_start}_{target}",
-                       datetime.combine(rolling_start, datetime.min.time(), TZ).isoformat(), end)
         # Backfill de fechas observadas sin UNION DISTINCT ni reescritura de
         # evidencia histórica. Cada archivo previamente registrado debe existir.
         with store.connect() as c:

@@ -1,5 +1,20 @@
 # Porota RC6 · Matriz de migración a IOL para la rueda PAPER
 
+## Auditoría en rueda del 2 de diciembre de 2026
+
+El release #236 mostró un cierre SHADOW de las 09:50 ART mientras el motor publicaba `LIVE_SELECTION / OPEN` a las 13:55. Once decisiones HOLD conservaban moneda ARS en su recibo contemporáneo. La lectura histórica confirmó 254 libros válidos para SUPV y 162 para CEPU. El selector anual agotaba los 250 ms y el enlace GGAL ofrecía una sugerencia para una referencia cuya moneda, liquidación y ajuste estaban incompletos. [Auditoría, capturas y cuatro expedientes](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7352566619)
+
+| Componente | Defensa y prueba de regresión |
+| --- | --- |
+| Selección y capacidad | Cada vista identifica el plan, el corte y su hora. Un cierre anterior, una generación vencida y un informe vigente durante rueda producen estados distintos. La elegibilidad del catálogo, la prioridad del motor y el asiento PAPER llevan sus propios denominadores. |
+| Decisiones y cierres | El detalle concilia el recibo de la decisión, el primer libro que disparó la salida y la trayectoria hasta el cierre por identidad, fuente y hora. Las pruebas incluyen cambios de moneda, rebote posterior al stop y fills parciales. El historial conserva el alcance de lo que se registró en su momento. |
+| Analítica, riesgo y sistema | La serie anual conserva las siete partes de su clave y separa referencia de recomendación. Cierre y validación identifican rueda y release. Cachés, ventanas, límites y mediciones distinguen una muestra vacía de una lectura fallida. |
+| Navegación | Se comprueba el destino del clic y el detalle que abre cada fila. Los enlaces con identidad conservan sus cinco campos. Un enlace de exposición con moneda muestra su alcance y permite volver a todas las monedas. |
+
+La instalación, el resultado de Playwright autenticado y los casos que requieren otro evento de rueda se registran por separado en el [seguimiento de implementación y despliegue](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7353500134).
+
+## Línea base del comparador del 26 de noviembre de 2026
+
 La [revisión de release PAPER](MIGRACION_IOL_OFFHOST.md#revisión-de-release-paper-del-26112026) usa la rama `fix/rc6-iol-paper-release-20261126`. Las tablas de abajo preservan la línea base del comparador. El recorrido sintético y el estado de mercado tendrán recibos independientes del SHA, árbol e imagen instalados.
 
 Corte del 26/11/2026 ART. Rama aislada del [PR #1287](https://github.com/mbalbo2023/Porota-trading/pull/1287), base de código productiva `a6cc6e3ddcb18cde1e4aeb87752212c5bf925d36`. Actions #5 acreditó 9.263 regresiones, 347 focales, 16 disparos de verificación de timers y `real_orders_sent=0` en la imagen del comparador `1669b5c3f693eeb800290ea20bf7107a4be8faac`. El corte físico heredado es el release #212, fuente `414771d203cf1d0bff4e00c803ef722309dca064`. La última sonda #537 citada es de las 16:49 ART y observó el sistema PPI. Deploy V2 está bloqueado. [Artefacto del comparador](https://github.com/mbalbo2023/Porota-trading/actions/runs/45894680236/artifacts/15153208814) · [Evidencia física y RCA de PPI](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7202160360) · [Candidato auditado y recibos](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7203257656)

@@ -1080,7 +1080,7 @@ class PaperBroker:
     def execution_time(self, q):
         return self.clock_fn() if self.clock_fn else q.observed_at
 
-    def admission_error(self, q, at, *, connection=None):
+    def admission_error(self, q, at, *, connection=None, exit_evidence=None):
         error = q.time_error(at, require_trade=True,
                              max_age_seconds=self.quote_max_age_seconds,
                              max_trade_age_seconds=self.trade_max_age_seconds)
@@ -1103,7 +1103,7 @@ class PaperBroker:
                 return error
         if self.require_supervisor:
             from bm_exit_supervisor import admission_error
-            error = admission_error(self.store, at)
+            error = admission_error(self.store, at, evidence=exit_evidence)
             if error:
                 return error
         if self.daily_risk:
@@ -1836,9 +1836,14 @@ class PaperBroker:
         if q.opening_block_reason:
             return "HOLD", ZERO, q.opening_block_reason, {"samples": 0}
         at = self.execution_time(q)
-        error = self.admission_error(q, at)
+        exit_evidence = {}
+        error = (self.admission_error(q, at, exit_evidence=exit_evidence)
+                 if getattr(self, "require_supervisor", False) else self.admission_error(q, at))
         if error:
-            return "HOLD", ZERO, error, {"samples": 0}
+            features = {"samples": 0}
+            if exit_evidence and (error.startswith("EXIT_") or "NEEDS_SUPERVISION" in error):
+                features["exit_admission"] = {**exit_evidence, "reason": error}
+            return "HOLD", ZERO, error, features
         if family == "OPCIONES":
             return self._decide_option(q, at)
         if family in {"BONOS", "LETRAS", "OBLIGACIONES"}:
@@ -3193,10 +3198,21 @@ class PaperBroker:
             "stop_loss_price": str(stop),
             "take_profit_price": str(target),
             "max_hold_minutes": max_hold_minutes,
+            "book_max_age_seconds": self.quote_max_age_seconds,
             "end_of_day": bool(getattr(self.session_policy, "close_at_eod", False)),
             "execution": "SUPERVISED_EXIT_READER",
             "meaning": "Una salida requiere libro fresco y se registra; nunca envía una orden real.",
         }
+        from bq_exit_policy import PaperSessionPolicy
+        if (isinstance(self.session_policy, PaperSessionPolicy)
+                and self.session_policy.close_at_eod and self.session_policy.supports(q)):
+            _, session_close = self.session_policy.bounds(at, q)
+            deadline = session_close - timedelta(minutes=self.session_policy.exit_minutes)
+            if not (os.getenv("PAPER_EOD_POLICY", "FORCE_CLOSE").upper() == "CARRY_ELIGIBLE"
+                    and family_name(q.asset_class) in {"ACCIONES", "CEDEARS"}):
+                features["exit_policy"]["eod_at"] = deadline.isoformat()
+            else:
+                features["exit_policy"]["eod_disposition"] = "CARRY_ELIGIBLE"
         if maturity_entry:
             features["exit_policy"] = {
                 "mode": income_plan["mode"], "maturity_at": income_plan["exit_at"],

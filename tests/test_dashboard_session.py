@@ -123,7 +123,7 @@ def test_actividad_en_vivo_responde_con_sesion_valida(monkeypatch):
     assert "href='/en-vivo/decisiones'" in respuesta.text
     assert "<h2>4. Scalping" not in respuesta.text
     assert "<h2>5. Motores / workers" not in respuesta.text
-    assert "href='/scalping'" in respuesta.text
+    assert "href='/trading/scalping'" in respuesta.text
     assert "href='/sistema'" in respuesta.text
     assert "Embudo de rechazos — última hora" not in respuesta.text
     assert respuesta.text.count("id='porota-canonical-nav'") == 1
@@ -170,7 +170,7 @@ def test_vivo_es_alias_del_panel_consolidado(monkeypatch, tmp_path):
     assert "href='/en-vivo/decisiones'" in respuesta.text
     assert "<h2>4. Scalping" not in respuesta.text
     assert "<h2>5. Motores / workers" not in respuesta.text
-    assert "href='/scalping'" in respuesta.text
+    assert "href='/trading/scalping'" in respuesta.text
     assert "href='/sistema'" in respuesta.text
     assert "Embudo de rechazos — última hora" not in respuesta.text
     assert respuesta.text.count("id='porota-canonical-nav'") == 1

@@ -1,7 +1,7 @@
 """Shared shell; only eight primary links on every trader page."""
 from .components import PAGE_REASONS, Field, badge, clock, clock_text, e, operator_text, unverified, value_html
 from .design_system import CSS, SCRIPT
-from .navigation import DESTINATIONS, view_path
+from .navigation import DESTINATIONS, desk_query, view_path
 from .projection import UNKNOWN
 from urllib.parse import urlencode
 
@@ -30,7 +30,9 @@ def _real_order_receipt(state, release=None):
 
 def render(destination, tab, projection, content):
     state = projection.runtime
-    policy = projection.shadow["report"].get("capacity_policy", {})
+    live = getattr(projection, "live_selection", {"state": "UNAVAILABLE"})
+    active_report = live["report"] if live["state"] == "LIVE_SELECTION" else projection.shadow["report"]
+    policy = active_report.get("capacity_policy", {})
     selector = policy.get("status", UNKNOWN) if isinstance(policy, dict) else UNKNOWN
     if selector not in {"OFF", "OFF_BASELINE", "SHADOW", "SHADOW_BASELINE",
                         "APPROVED_DYNAMIC", "ACTIVATION_BLOCKED_EXIT_CAPACITY",
@@ -38,13 +40,20 @@ def render(destination, tab, projection, content):
         selector = UNKNOWN
     # The coherent generation has a measured liveness budget; a fixed 30 s
     # clock incorrectly hides a fresh selector during normal native cycles.
-    if not projection.shadow_fresh or not projection.shadow["report"].get("as_of"):
+    if live["state"] != "LIVE_SELECTION" and (getattr(projection, "selection_due", False) or not projection.shadow_fresh or not active_report.get("as_of")):
         selector = UNKNOWN
     def current(active):
         return "aria-current='page'" if active else ""
     links = "".join(f"<a href='{item.path}' {current(item.key == destination.key)}><span class='nav-icon' aria-hidden='true'>{item.icon}</span>{item.label}</a>" for item in DESTINATIONS)
-    retained = urlencode({k: v for k, v in projection.filters.items() if v and k != "offset"})
-    tabs = "".join(f"<a href='{view_path(destination, key)}{e('?' + retained) if retained else ''}' {current(key == tab)}>{label}</a>" for key, label in destination.tabs)
+    def tab_href(key):
+        params = {k: v for k, v in projection.filters.items() if v and k not in {"offset", "history_cursor"}}
+        path = view_path(destination, key)
+        if destination.key == "riesgo" and key != tab and "exposicion" in (key, tab):
+            params.pop("currency", None)
+        params = desk_query(path, params)
+        return path + ("?" + urlencode(params) if params else "")
+
+    tabs = "".join(f"<a href='{e(tab_href(key))}' {current(key == tab)}>{label}</a>" for key, label in destination.tabs)
     real_order_count = state.get("real_orders_sent")
     _, real_order_alert = _real_order_receipt(state)
     if type(real_order_count) is int and real_order_count >= 0:

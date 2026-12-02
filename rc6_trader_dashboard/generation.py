@@ -51,7 +51,8 @@ def read_shadow(root: Path, reader=None, *, historical=False):
             return {"state": AWAITING, "reason": "COMMITTED_GENERATION_NOT_PUBLISHED", "report": {}}
         if isinstance(exc, ValueError) and str(exc) == "GENERATION_IDLE_MARKET_CLOSED":
             return {"state": "SHADOW_IDLE_MARKET_CLOSED",
-                    "reason": "LAST_GENERATION_HISTORICAL_NOT_LIVE", "report": {}}
+                    "reason": "LAST_GENERATION_HISTORICAL_NOT_LIVE", "report": {},
+                    "idle": getattr(exc, "heartbeat", {})}
         # Never surface an arbitrary provider/path/exception message.
         return {"state": "NO_VERIFICADO", "reason": "COMMITTED_GENERATION_REJECTED",
                 "error_class": type(exc).__name__, "report": {}}

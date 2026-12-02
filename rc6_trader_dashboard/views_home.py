@@ -5,7 +5,7 @@ from .projection import UNKNOWN, freshness
 
 def preview(page, title, path, *, key="symbol", clocks=()):
     def short_reason(row):
-        reason = row.get("reason_summary") or row.get("reason") or row.get("exit_reason") or row.get("close_reason")
+        reason = row.get("reason_display") or row.get("reason_summary") or row.get("reason") or row.get("exit_reason") or row.get("close_reason")
         if not reason or reason == UNKNOWN:
             return unverified("El registro no publica el motivo de esta observación.")
         value = operator_text(str(reason))
@@ -70,7 +70,7 @@ def attention(p, positions, daily_risk=None):
 def render(p, destination, tab):
     from .datasets import shadow_rows
     counts = p.counts()
-    positions = p.positions(limit=5)
+    positions = p.positions(limit=5, detailed=False)
     daily_risk = p.risk(offset=0)
     alerts, count = attention(p, positions, daily_risk)
     balances = p.balances()

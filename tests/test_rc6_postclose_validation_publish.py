@@ -134,6 +134,11 @@ class Campaign(unittest.TestCase):
         shown = projection.read(self.root, now=self.now)
         self.assertEqual(shown["milestones"]["M4"]["claim_status"], "STALE")
         self.assertEqual(shown["summary"]["milestones_green"], 0)
+        self.assertEqual(shown["installed_deployment_sha"], "f" * 40)
+        self.assertTrue(any("deploy" in why for why in shown["freshness_reasons"]))
+        tomorrow = projection.read(self.root, now=self.now + timedelta(days=1))
+        self.assertIn("La campaña pertenece a otra rueda", tomorrow["freshness_reasons"])
+        self.assertEqual(tomorrow["milestones"]["M11"]["claim_status"], "BLOCKED_BY_POLICY")
 
 
 class Scheduler(unittest.TestCase):

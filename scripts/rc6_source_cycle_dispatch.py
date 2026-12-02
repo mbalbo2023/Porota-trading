@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing, contextmanager
-from datetime import date, datetime, time as clock_time, timezone
+from datetime import date, datetime, time as clock_time, timedelta, timezone
 import fcntl
 import json
 import os
@@ -67,6 +67,23 @@ class SourceCycleBlocked(ValueError):
     """An unproven clock, state, identity or safety condition fails closed."""
 
 
+def postclose_window(day):
+    # The global campaign follows the last regular PPT close under COM19031.
+    hour = 18 if day >= COM19031_EFFECTIVE else 17
+    return (datetime.combine(day, clock_time(hour, 8), ART),
+            datetime.combine(day, clock_time(hour, 30), ART))
+
+
+def next_postclose_window(now, completed_day=None):
+    day = now.astimezone(ART).date()
+    while day.year in calendar.ANIOS_AUDITADOS:
+        start, end = postclose_window(day)
+        if day.isoformat() != completed_day and now < end and phase_status(start, "business_day")[0]:
+            return start, end
+        day += timedelta(days=1)
+    return None
+
+
 def phase_status(instant: datetime, phase: str) -> tuple[bool, str]:
     """Check an audited Argentine trading day before scheduling external work.
 
@@ -96,8 +113,8 @@ def phase_status(instant: datetime, phase: str) -> tuple[bool, str]:
         # COM18782 closes regular PPT at 17 until 01-Nov. COM19031 retains
         # regular equities/options to 18 starting 02-Nov while caucions remain
         # 17. The single global snapshot belongs after the LAST verified close.
-        hour = 18 if local.date() >= COM19031_EFFECTIVE else 17
-        allowed = clock_time(hour, 8) <= local.time() < clock_time(hour, 30)
+        start, end = postclose_window(local.date())
+        allowed = start <= local < end
         return allowed, "VERIFIED_PPT_CLOSE" if allowed else "PPT_STILL_OPEN_OR_TOO_LATE"
     if phase == "open":
         allowed = OPEN <= local.time() < CLOSE

@@ -13,7 +13,8 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
+from time import sleep
 from unittest.mock import patch
 from urllib.parse import urlsplit, parse_qs
 
@@ -32,10 +33,17 @@ def fixture_database(temporary):
 
 
 @contextmanager
-def serve_fixture(database):
+def serve_fixture(database, *, slow_navigation=False):
+    delayed = Event()
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             parsed = urlsplit(self.path)
+            if slow_navigation and parsed.path == "/sistema/validacion" and not delayed.is_set():
+                # Reproduce an expensive document response after an immediate
+                # menu click, as seen on the installed validation dashboard.
+                delayed.set()
+                sleep(2.2)
             if parsed.path == "/health":
                 payload, headers = '{"status":"ok"}', {"Content-Type": "application/json"}
             elif parsed.path == "/favicon.ico":
@@ -103,7 +111,7 @@ def run_exact(output, channel):
         with tempfile.TemporaryDirectory(prefix="porota-trader-ui-") as temporary:
             database = fixture_database(temporary)
             result["strategy_reason_wrap_widths"] = require_strategy_reason_wrap(database, channel)
-            with serve_fixture(database) as base_url:
+            with serve_fixture(database, slow_navigation=True) as base_url:
                 visual.navigate(base_url, result, channel=channel)
                 visual.require_full_coverage(result)
         result["state"] = "ARTEFACTO_VALIDADO"
@@ -172,31 +180,31 @@ def run(output):
             assert abs(page.evaluate("window.scrollY") - y) < 2
             assert "/instrumentos?currency=ARS" in page.url
             print("BROWSER_INTERACTION_GREEN=manual", flush=True)
-            page.goto("http://terminal.test/trading/equity-spot")
-            page.locator("#filter-q").fill("pending-filter")
+            page.goto("http://terminal.test/instrumentos")
+            page.locator("#instrument-query").fill("pending-filter")
             page.locator("#refresh-data").click()
-            assert page.locator("#filter-q").input_value() == "pending-filter"
-            assert "Filtros pendientes" in page.locator("#refresh-status").inner_text()
+            assert page.locator("#instrument-query").input_value() == "pending-filter"
+            assert "Búsqueda pendiente" in page.locator("#refresh-status").inner_text()
             # If Voice Access starts a new interaction during an outstanding
             # read, the manual refresh must preserve that interaction too.
             print("BROWSER_INTERACTION_START=outstanding-read", flush=True)
-            page.goto("http://terminal.test/trading/equity-spot")
+            page.goto("http://terminal.test/instrumentos")
             page.evaluate("window.savedFetch=window.fetch; window.fetch=(...args)=>new Promise(resolve=>{window.resumeRefresh=()=>window.savedFetch(...args).then(resolve);}); void 0")
             page.locator("#refresh-data").click()
-            page.locator("#filter-q").fill("interaction-during-read")
+            page.locator("#instrument-query").fill("interaction-during-read")
             print("BROWSER_INTERACTION_START=resume-read", flush=True)
             # Let the sync driver dispatch its route callback before awaiting
             # the response through a separate browser assertion.
             page.evaluate("window.resumeRefresh(); void 0")
             page.wait_for_function("document.getElementById('refresh-status').textContent.includes('interacción en curso')")
-            assert page.locator("#filter-q").input_value() == "interaction-during-read"
-            assert page.evaluate("document.activeElement.id") == "filter-q"
+            assert page.locator("#instrument-query").input_value() == "interaction-during-read"
+            assert page.evaluate("document.activeElement.id") == "instrument-query"
             print("BROWSER_INTERACTION_GREEN=outstanding-read", flush=True)
             # Exercise the actual interval callback without a blocking sleep.
-            page.goto("http://terminal.test/trading/equity-spot")
+            page.goto("http://terminal.test/instrumentos")
             page.clock.install()
             page.locator("#auto-refresh").click()
-            page.locator("#filter-q").focus()
+            page.locator("#instrument-query").focus()
             before = len(requests)
             page.clock.fast_forward(60000)
             assert len(requests) == before, "automatic refresh while a control has focus"

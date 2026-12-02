@@ -216,7 +216,7 @@ def test_old_daily_and_multi_day_reports_remain_provisional(tmp_path, monkeypatc
     monkeypatch.setattr(reports, "_pdf", lambda _story, path: path.write_bytes(b"%PDF-synthetic"))
     for period_type, period_key, start, end in (
         ("DIARIO", "2026-11-01", "2026-11-01T00:00:00-03:00", "2026-11-02T00:00:00-03:00"),
-        ("IA_SEMANAL", "2026-10-27_2026-11-02", "2026-10-27T00:00:00-03:00", "2026-11-03T00:00:00-03:00"),
+        ("SEMANAL", "2026-10-27_2026-11-02", "2026-10-27T00:00:00-03:00", "2026-11-03T00:00:00-03:00"),
     ):
         _, ai_path = reports.generate_report(store, period_type, period_key, start, end)
         story = json.loads(Path(ai_path).read_text(encoding="utf-8"))

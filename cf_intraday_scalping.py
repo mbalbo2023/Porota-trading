@@ -558,6 +558,11 @@ def init_schema(store):
           points_inserted INTEGER NOT NULL, confirmed_identities INTEGER NOT NULL,
           candidates INTEGER NOT NULL, real_orders_sent INTEGER NOT NULL,
           detail TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS intraday_scalping_iol_cycles(
+          attempted_at TEXT PRIMARY KEY, completed_at TEXT NOT NULL,
+          evaluated_count INTEGER NOT NULL, detail TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_scalping_evaluated_cycle
+          ON intraday_scalping_iol_cycles(completed_at) WHERE evaluated_count > 0;
         """)
 
 
@@ -1337,7 +1342,7 @@ def promote_paper_candidate(store, record, *, at):
 
 
 def _heartbeat(store, *, at, state, cursor, selected=0, successful=0, failed=0,
-               inserted=0, confirmed=0, candidates=0, detail=""):
+               inserted=0, confirmed=0, candidates=0, detail="", iol_cycle=None):
     # A health write must not kill the independent scanner during a transient
     # SQLite writer lock. Its durable heartbeat will become stale and the
     # runtime audit will still fail closed if contention persists.
@@ -1357,6 +1362,14 @@ def _heartbeat(store, *, at, state, cursor, selected=0, successful=0, failed=0,
                       VALUES(1,?,?,?,?,?,?,?,?,?,?,?)""",
                       (_stamp(at),state,cursor,selected,successful,failed,inserted,confirmed,
                        candidates,real_orders,detail))
+                    if iol_cycle is not None:
+                        connection.execute("""INSERT OR REPLACE INTO intraday_scalping_iol_cycles
+                            (attempted_at,completed_at,evaluated_count,detail) VALUES(?,?,?,?)""",
+                            (iol_cycle["attempted_at"], _stamp(at), iol_cycle["evaluated_count"], detail))
+                        # Retain completed selection cycles across process restarts.
+                        connection.execute("""DELETE FROM intraday_scalping_iol_cycles
+                            WHERE attempted_at < (SELECT attempted_at FROM intraday_scalping_iol_cycles
+                            ORDER BY attempted_at DESC LIMIT 1 OFFSET 1023)""")
             return True
         except sqlite3.OperationalError as exc:
             code = str(getattr(exc, "sqlite_errorname", "") or "").upper()
@@ -1393,6 +1406,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                            detail="IOL REST · espera rueda PAPER")
                 stop.wait(20)
                 continue
+            attempted = at
             try:
                 priority, priority_reason = None, "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"
                 try:
@@ -1407,8 +1421,9 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                     if reader is not None and iol_gateway_reader_needs_reattach(exc):
                         reader.close()
                         reader = None
+                rejected = {}
                 with closing(store.connect()) as connection:
-                    windows = iol_intraday.read_windows(connection, at, identities=priority)
+                    windows = iol_intraday.read_windows(connection, at, identities=priority, rejections=rejected)
                 recent = [key for key in (windows if priority is None else priority) if key in windows
                           and 0 <= (at - windows[key]["fresh_trade_at"]).total_seconds() <= INTRADAY_SOURCE_MAX_AGE_SECONDS]
                 if priority is None:
@@ -1430,15 +1445,40 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 reason = ("IOL_SCALPING_EVALUATING" if confirmed else
                           "IOL_SCALPING_WINDOW_WARMING" if evaluated else
                           "IOL_INTERVAL_VOLUME_UNVERIFIED" if recent else "IOL_FRESH_TRADE_SAMPLE_UNAVAILABLE")
-                _heartbeat(store, at=at, state="RUNNING" if confirmed else "OBSERVING_IOL", cursor=0,
+                # Keep the actual prioritized identity, local clock and first unsuccessful
+                # stage. The receipt explains this selection without changing its inputs.
+                assessed = list(priority) if priority is not None else list(recent)
+                per_identity = []
+                for key in assessed:
+                    window = windows.get(key)
+                    clock = window["fresh_trade_at"] if window else None
+                    if not window:
+                        result = rejected.get(key, "NO_LOCAL_RECEIPT_FOR_EXACT_IDENTITY")
+                    elif key not in recent:
+                        result = "LOCAL_TRADE_OUTSIDE_120S"
+                    elif not window["points"]:
+                        result = "IOL_INTERVAL_VOLUME_UNVERIFIED"
+                    elif key not in evaluated:
+                        result = "IOL_CATALOG_IDENTITY_NOT_ELIGIBLE"
+                    else:
+                        result = "EVALUATED"
+                    per_identity.append({"identity": key, "result": result,
+                                         "local_trade_at": _stamp(clock) if clock else None})
+                cycle = {"source": iol_intraday.SOURCE, "reason": reason,
+                         "priority_source": "BASELINE" if priority is None else "IOL_WEBSOCKET",
+                         "priority_reason": priority_reason, "attempted_at": _stamp(attempted),
+                         "prioritized_count": len(priority) if priority is not None else None,
+                         "with_window_count": sum(key in windows for key in assessed),
+                         "fresh_count": len(recent), "evaluated_count": len(evaluated),
+                         "observed": recent, "evaluated": evaluated, "variant_results": per_identity}
+                _heartbeat(store, at=clock_fn(), state="RUNNING" if confirmed else "OBSERVING_IOL", cursor=0,
                            selected=len(recent), successful=len(recent), confirmed=confirmed, candidates=candidates,
-                           detail=json.dumps({"source": iol_intraday.SOURCE, "reason": reason,
-                               "priority_source": "BASELINE" if priority is None else "IOL_WEBSOCKET",
-                               "priority_reason": priority_reason,
-                               "observed": recent, "evaluated": evaluated}, sort_keys=True))
+                           detail=json.dumps(cycle, sort_keys=True), iol_cycle=cycle)
             except sqlite3.OperationalError:
-                _heartbeat(store, at=at, state="DEGRADED", cursor=0, failed=1,
-                           detail="IOL_SCALPING_SAMPLE_READ_UNAVAILABLE")
+                cycle = {"reason": "IOL_SCALPING_SAMPLE_READ_UNAVAILABLE",
+                         "attempted_at": _stamp(attempted), "evaluated_count": 0}
+                _heartbeat(store, at=clock_fn(), state="DEGRADED", cursor=0, failed=1,
+                           detail=json.dumps(cycle, sort_keys=True), iol_cycle=cycle)
             stop.wait(min(interval, 60))
     finally:
         if reader is not None:

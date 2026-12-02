@@ -1,0 +1,232 @@
+"""CLOSED→OPEN, two plans, exact denominators, source clocks and retained PAPER/0 evidence."""
+from datetime import datetime, timedelta, timezone
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from bs_instrument_contracts import FAMILIES
+from rc6_dynamic_universe.iol_capacity import cycle_evidence, safe_iol_capacity
+from rc6_dynamic_universe.promotion import DEFAULT_POLICY, resolve_capacity_policy
+from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest, read_live_selection
+from rc6_shadow_runtime.selection_measurements import DETAIL_ROWS, retain_live_receipt, selection_measurements
+from rc6_shadow_runtime.worker import durable_report_view, publish_closed_idle
+from rc6_trader_dashboard.datasets import open_capacity_gap, shadow_rows
+from rc6_trader_dashboard.navigation import BY_KEY
+from rc6_trader_dashboard.projection import Projection, Store
+from rc6_trader_dashboard.views_universe import render
+
+OPEN = datetime(2026, 12, 2, 15, 20, 6, tzinfo=timezone.utc)
+CLOSED = OPEN - timedelta(hours=18)
+SOURCE, TREE = "a" * 40, "b" * 40
+KEYS = [[ticker, "ACCIONES", "BYMA", "ARS", "A-24HS"] for ticker in ("HELD", "HOT", "EXCLUDED", "RESERVE")]
+
+
+def iol_capacity():
+    generation = "a" * 64
+    budget = {"calls_per_minute": 60, "scanner_batch_limit": 4, "scanner_calls_per_instrument": 3,
+              "batches_per_minute": 1, "planned_exit_calls": 2}
+    cycles = []
+    for number in range(3):
+        end = OPEN - timedelta(seconds=(2-number)*30)
+        start = end - timedelta(seconds=6)
+        metrics = {"provider": "IOL_REST", "authenticated": True, "trade_stream_state": "SUBSCRIBED",
+                   "session_generation": generation, "wire_attempts": 12*(number+1), "rate_limited_attempts": 0}
+        pairs = [[key, start.isoformat(), (start+timedelta(seconds=1)).isoformat(), end.isoformat(), generation]
+                 for key in KEYS]
+        cycles.append({**cycle_evidence(metrics, pairs, budget, complete=True),
+                       "started_at": start.isoformat(), "finished_at": end.isoformat()})
+    return safe_iol_capacity(cycles, as_of=OPEN)
+
+
+def make_live(capacity, extra_exclusions=0):
+    rows = [
+        {"identity": KEYS[0], "state": "HOT", "exit_priority": True, "prospective_hot": False,
+         "rejection_reason": ["DEPTH_NO_VERIFICADO"]},
+        {"identity": KEYS[1], "state": "HOT", "prospective_hot": True, "rejection_reason": []},
+        {"identity": KEYS[2], "state": "DISCOVERY", "rejection_reason": ["SCANNER_CAPACITY"],
+         "capacity_rejection": "SHARED_BUDGET_EXHAUSTED"},
+        {"identity": ["USD_SAMPLE", "ACCIONES", "BYMA", "USD", "A-24HS"], "state": "DISCOVERY", "rejection_reason": []},
+    ]
+    rows.extend({**rows[2], "identity": ["OTHER_"+str(i), *KEYS[2][1:]]} for i in range(extra_exclusions))
+    plans = {}
+    for engine in ("EQUITY_SPOT", "SCALPING"):
+        telemetry = [{**row, "strategy": engine, "pipeline": {"STRATEGY_ELIGIBLE": True}} for row in rows]
+        if engine == "SCALPING":
+            telemetry[1]["signal_shadow"] = {"status": "OBSERVED_NATIVE_SIGNAL", "action": "BUY_CANDIDATE"}
+            telemetry[3]["signal_shadow"] = {"status": "OBSERVED_NATIVE_SIGNAL", "action": "HOLD"}
+        plans[engine] = {"phase": "OPEN", "telemetry": telemetry, "selected": KEYS[:2], "opened_priority": KEYS[:1],
+                         "hot_count": 1, "warm_count": 0, "discovery_count": 2+extra_exclusions,
+                         "capacity": capacity, "preopen_digest": "c"*64}
+    report = {"as_of": OPEN.isoformat(), "engines": plans, "capacity_policy": resolve_capacity_policy(DEFAULT_POLICY, as_of=OPEN),
+              "status": "SHADOW_OBSERVING", "phase": "OPEN", "mode": "SHADOW", "source_database_effect": "READ_ONLY",
+              "factual_execution": "NOT_CALLED", "real_routes": "NOT_CALLED", "real_orders_sent": 0, "provider_requests": 0}
+    return durable_report_view(report, catalog_ready_count=len(rows)) | {"selection_measurements": selection_measurements(report)}
+
+
+def publish(root, live):
+    with EvidenceFiles(root) as files:
+        fingerprint = digest(live)
+        receipt = retain_live_receipt(files, live, fingerprint, SOURCE, TREE)
+        files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": live, "sha256": fingerprint,
+                    "source_sha": SOURCE, "source_tree": TREE, "retained_receipt": receipt})
+    return receipt
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    root = tmp_path / "shadow"
+    for key, value in {"POROTA_RC6_MARKET_PROVIDER": "IOL_REST", "POROTA_SHADOW_RUNTIME_ROOT": str(root),
+                       "POROTA_BUILD_SHA": SOURCE, "POROTA_CANDIDATE_TREE_SHA": TREE}.items():
+        monkeypatch.setenv(key, value)
+    database = tmp_path / "paper.db"
+    with sqlite3.connect(database) as db:
+        db.executescript("""CREATE TABLE financial_instrument_catalog(instrument_type, last_seen_at);
+            CREATE TABLE candidate_identity_v2(instrument_type, can_simulate, status, checked_at);""")
+        db.executemany("INSERT INTO financial_instrument_catalog VALUES(?,?)",
+                       [(family, OPEN.isoformat()) for family in FAMILIES])
+        db.execute("INSERT INTO candidate_identity_v2 VALUES('BONOS',1,'AVAILABLE',?)", (OPEN.isoformat(),))
+        db.execute("INSERT INTO candidate_identity_v2 VALUES('OPCIONES',0,'PAUSED_EXPLICIT',?)", (OPEN.isoformat(),))
+    report = {"as_of": CLOSED.isoformat(), "phase": "CLOSED", "status": "SHADOW_OBSERVING",
+              "mode": "SHADOW", "real_orders_sent": 0, "real_routes": "NOT_CALLED"}
+    status = {**report, "report_digest": digest(report), "configuration_fingerprint": "e"*64}
+    with EvidenceFiles(root) as files:
+        files.write("status.json", status)
+        pointer = files.publish_generation(report, status)
+    assert publish_closed_idle(SimpleNamespace(files=EvidenceFiles(root)), CLOSED, pointer["generation_id"])
+    return root, database
+
+
+def test_closed_archive_and_open_selection_share_one_verified_clock_per_request(workspace):
+    root, database = workspace
+    with Store(database, now=CLOSED) as store:
+        inactive = Projection(store).shadow_worker()
+        assert inactive["state"] == "SHADOW_IDLE_MARKET_CLOSED" and inactive["freshness"] == "FRESH"
+        assert inactive["as_of"] == inactive["last_success_at"] == CLOSED.isoformat()
+    live = make_live(iol_capacity(), DETAIL_ROWS)
+    receipt = publish(root, live)
+    assert publish(root, live) == receipt
+    with Store(database, now=OPEN) as store:
+        p = Projection(store)
+        worker = p.shadow_worker()
+        assert worker["state"] == "LIVE_SELECTION" and worker["real_orders_sent"] == 0
+        assert worker["as_of"] == worker["last_success_at"] == OPEN.isoformat()
+        assert worker["detail"]["hora_archivo"] == CLOSED.isoformat()
+        assert worker["detail"]["estado_publicación_integral"] == "SHADOW_IDLE_MARKET_CLOSED"
+        assert worker["detail"]["recibo_selección"] == receipt
+        cr = shadow_rows(p, "capacity").rows[0]
+        assert (cr["safe_capacity"], cr["baseline"], cr["hot"], cr["warm"]) == (
+            3, DEFAULT_POLICY["baseline_limits"][cr["engine"]], 1, 0)
+        assert cr["evaluated"] == DETAIL_ROWS+4 and cr["retained"] == 2 and cr["exit_priority_count"] == 1
+        counts = p.counts()
+        assert (counts["HOT"], counts["EXIT_PRIORITY"], counts["SIGNAL"]) == (1, 1, 1)
+        assert counts["EVALUATED"] == DETAIL_ROWS+3 and counts["SIGNAL_EVALUATED"] == 1
+        assert Projection(store, {"currency": "USD"}).counts()["SIGNAL"] == 0
+        assert Projection(store, {"currency": "USD_CCL"}).counts()["SIGNAL"] is None
+        families = {r["family"]: r for r in shadow_rows(p, "strategies").rows}
+        assert set(families) == FAMILIES and all(r["entry_authority"] is False for r in families.values())
+        assert families["ETFS"]["catalog_variants"] == 1 and families["ETFS"]["ledger_rows"] == 0
+        assert families["OPCIONES"]["paused"] == 1 and families["BONOS"]["ready"] == 1
+        assert families["ACCIONES"]["evaluated"] == DETAIL_ROWS+4
+        exclusions = shadow_rows(p, "exclusions")
+        assert exclusions.total == DETAIL_ROWS*2 and f"{(DETAIL_ROWS+2)*2} evaluaciones" in exclusions.reason
+        assert {r["symbol"] for r in exclusions.rows} - {r["symbol"] for r in shadow_rows(p, "opportunities").rows}
+        held = next(r for r in shadow_rows(p, "opportunities").rows if r["symbol"] == "HELD")
+        assert "posición abierta" in held["priority_kind"] and held["entry_authority"] is False
+        assert "evaluaciones con motivos" in render(p, BY_KEY["universo"], "excluidos")
+        with EvidenceFiles(root) as files:
+            # The current HTTP request retains a single cut even when the writer replaces the selector.
+            files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": live, "sha256": "0"*64,
+                                              "source_sha": SOURCE, "source_tree": TREE})
+        assert p.shadow_worker()["state"] == "LIVE_SELECTION"
+        other = Projection(store)
+        assert other.shadow_worker()["state"] == "LIVE_SELECTION_DIGEST_MISMATCH"
+        assert other.counts()["HOT"] is None
+    archived = EvidenceFiles(root/receipt["directory"]).read(receipt["file"])["entries"]
+    assert len(archived) == 1
+    item = archived[0]
+    assert item["selection_digest"] == digest(live)
+    assert item["receipt_sha256"] == digest({k:v for k,v in item.items() if k != "receipt_sha256"}) == receipt["sha256"]
+    assert item["plans"]["SCALPING"]["retained_total"] == 2
+
+
+def test_missing_archive_current_live_expiry_failure_and_last_success(workspace, monkeypatch):
+    root, database = workspace
+    live = make_live(iol_capacity())
+    publish(root, live)
+    assert read_live_selection(root, as_of=OPEN+timedelta(seconds=121))["reason"] == "LIVE_SELECTION_STALE"
+    assert read_live_selection(root, as_of=OPEN-timedelta(seconds=1))["reason"] == "LIVE_SELECTION_FUTURE_CLOCK"
+    from rc6_shadow_runtime import worker
+    from threading import Event
+
+    stop = Event()
+    class FailedSelector:
+        market_provider = "IOL_REST"
+        files = EvidenceFiles(root)
+        def tick(self, *args, **kwargs):
+            stop.set()
+            raise sqlite3.OperationalError("synthetic failure")
+
+    monkeypatch.setattr(worker, "ShadowRuntime", lambda *args, **kwargs: FailedSelector())
+    monkeypatch.setattr(worker.os, "nice", lambda n: None)
+    failed_at = OPEN+timedelta(seconds=30)
+    worker.run_worker(database, stop, clock_fn=failed_at.isoformat)
+    with Store(database, now=failed_at) as store:
+        row = Projection(store).shadow_worker()
+        assert row["state"] == "LIVE_SELECTION_ATTEMPT_FAILED" and row["freshness"] != "FRESH"
+        assert row["last_success_at"] == OPEN.isoformat() and row["last_attempt_at"] == failed_at.isoformat()
+        assert row["last_error"] == "OperationalError" and "synthetic failure" not in str(row)
+    live["as_of"] = (failed_at+timedelta(seconds=30)).isoformat()
+    publish(root, live)
+    with Store(database, now=failed_at+timedelta(seconds=30)) as store:
+        recovered = Projection(store).shadow_worker()
+        assert recovered["state"] == "LIVE_SELECTION" and recovered["last_success_at"] == live["as_of"]
+        assert recovered["last_error"] == "OperationalError" and recovered["detail"]["último_fallo"] == failed_at.isoformat()
+    monkeypatch.setenv("POROTA_BUILD_SHA", "f"*40)
+    assert read_live_selection(root, as_of=failed_at)["reason"] == "LIVE_SELECTION_RELEASE_MISMATCH"
+
+
+def test_measured_empty_exclusions_stale_rejected_and_future_capacity(workspace):
+    root, database = workspace
+    cap = iol_capacity()
+    p = SimpleNamespace(now=OPEN)
+    plan = {"phase": "OPEN"}
+    assert not open_capacity_gap(p, plan, cap)
+    assert open_capacity_gap(p, plan, {**cap, "generated_at": (OPEN+timedelta(seconds=1)).isoformat()})
+    assert open_capacity_gap(p, plan, {**cap, "expires_at": OPEN.isoformat()})
+    rejected = safe_iol_capacity([], as_of=OPEN)
+    assert "IOL_CAPACITY_WARMING" in open_capacity_gap(p, plan, rejected)
+    assert open_capacity_gap(p, plan, {**cap, "evidence_digest": "invalid"})
+    with Store(database, now=OPEN) as store:
+        assert shadow_rows(Projection(store), "exclusions").total is None
+        live = make_live(cap)
+        for item in live["engines"].values():
+            item["telemetry"] = []
+            item["selected"] = item["opened_priority"] = []
+        live["selection_measurements"] = selection_measurements(live)
+        publish(root, live)
+        result = shadow_rows(Projection(store), "exclusions")
+        assert result.total == 0 and result.state == "AVAILABLE" and "0 evaluaciones con motivos sobre 0" in result.reason
+
+
+def test_opened_position_preserves_exit_priority_without_consuming_a_second_hot_slot():
+    from rc6_dynamic_universe.common import identity
+    from tests.test_rc6_dynamic_orchestrator import OPEN as START, catalog, obs, plan
+
+    assets = catalog(8)
+    held = identity(assets[0])
+    previous = plan(assets, opened=[held])
+    for minute in (1, 2, 3):
+        at = START + timedelta(minutes=minute)
+        previous = plan(assets, at, previous=previous, opened=[held],
+                        observations=[obs(assets[0], at), obs(assets[1], at)])
+    assert previous["selected"].count(held) == 1
+    rows = previous["telemetry"]
+    held_row = next(row for row in rows if tuple(row["identity"]) == held)
+    assert held_row["state"] == "HOT" and held_row["exit_priority"] and not held_row["prospective_hot"]
+    assert previous["hot_count"] == sum(row["prospective_hot"] for row in rows)
+    no_capacity = plan(assets, at, opened=[held], cap={"status": "NO_VERIFICADO", "safe_limit": 0})
+    held_row = next(row for row in no_capacity["telemetry"] if tuple(row["identity"]) == held)
+    assert no_capacity["hot_count"] == 0 and no_capacity["selected"] == [held]
+    assert held_row["capacity_rejection"] == "NO_OPEN_RECOMMENDATION"
+    assert held_row["entry_authority"] is False
