@@ -119,6 +119,51 @@ def test_max_hold_sin_datos_persiste_y_se_ejecuta_despues_de_reiniciar(position)
         assert c.execute("SELECT COUNT(*) FROM paper_fills WHERE side='SELL_SIMULATED'").fetchone()[0] == 1
 
 
+@pytest.mark.parametrize("received_during_read", [True, False], ids=["fresh", "future"])
+def test_exit_uses_the_clock_after_reading_the_persisted_book(position, monkeypatch, received_during_read):
+    broker, opened, _ = position
+    started_at = datetime.fromisoformat("2026-08-28T11:01:00-03:00")
+    decision_at = started_at + timedelta(milliseconds=80)
+    received_at = started_at + timedelta(milliseconds=40 if received_during_read else 150)
+    q = replace(quote(price="90", at=started_at.isoformat()), observed_at=received_at.isoformat())
+    clock = [started_at]
+    reading_exit_book = False
+    positions_original = broker.store.exit_positions
+    read_original = broker.store.latest_quote
+
+    def arm_book_publication():
+        nonlocal reading_exit_book
+        positions = positions_original()
+        reading_exit_book = True
+        return positions
+
+    def read_with_concurrent_publication(position):
+        nonlocal reading_exit_book
+        if reading_exit_book:
+            reading_exit_book = False
+            assert position["paper_id"] == opened["paper_id"]
+            broker.store.add_quote(q)
+            clock[0] = decision_at
+        return read_original(position)
+
+    monkeypatch.setattr(broker.store, "exit_positions", arm_book_publication)
+    monkeypatch.setattr(broker.store, "latest_quote", read_with_concurrent_publication)
+    result = PositionExitSupervisor(broker, clock_fn=lambda: clock[0]).tick()[0]
+
+    with broker.store.connect() as db:
+        fills = db.execute(
+            "SELECT filled_at FROM paper_fills WHERE paper_id=? AND side='SELL_SIMULATED'",
+            (opened["paper_id"],),
+        ).fetchall()
+        assert db.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()[0] == 0
+    if received_during_read:
+        assert (result.state, result.cause) == ("CLOSED", "STOP_PAPER")
+        assert len(fills) == 1 and datetime.fromisoformat(fills[0][0]) == decision_at
+    else:
+        assert (result.state, result.reason) == ("WATCH_STALE_QUOTE", "RECEIPT_STALE_OR_FUTURE")
+        assert fills == []
+
+
 def test_stop_sin_profundidad_no_se_olvida_cuando_recupera_precio(position):
     broker,p,_ = position
     clock = ["2026-08-28T11:01:00-03:00"]

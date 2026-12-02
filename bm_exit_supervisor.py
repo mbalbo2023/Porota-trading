@@ -369,7 +369,10 @@ class PositionExitSupervisor:
             key = tuple(p[k] for k in ("symbol","asset_class","settlement","currency","market"))
             try:
                 q = quotes.get(key) if quotes is not None else self.store.latest_quote(p)
-                verdicts.append(self.supervise(p,q,at))
+                # El lector puede publicar un libro mientras corre el ciclo.
+                # La decisión usa un reloj tomado después de leer ese libro.
+                evaluated_at = aware_datetime(self.clock_fn()).isoformat()
+                verdicts.append(self.supervise(p, q, evaluated_at))
             except Exception as exc:
                 verdicts.append(self._persist(p,Verdict(p["paper_id"],"WATCH_ERROR",None,
                                                         type(exc).__name__),at))
