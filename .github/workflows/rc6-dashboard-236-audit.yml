@@ -47,6 +47,9 @@ jobs:
           if test -f audit/scripts/dashboard_audit_236/browser_audit_extra.py; then
             echo 'extra=true' >> "$GITHUB_OUTPUT"
           fi
+          if test -f audit/scripts/dashboard_audit_236/focused_runtime.py; then
+            echo 'focused=true' >> "$GITHUB_OUTPUT"
+          fi
           python3 -m venv "$RUNNER_TEMP/visual-python"
           "$RUNNER_TEMP/visual-python/bin/python" -m pip install --disable-pip-version-check playwright==1.55.0
           command -v google-chrome >/dev/null
@@ -65,7 +68,7 @@ jobs:
           "$RUNNER_TEMP/visual-python/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy \
             --runtime-receipt "$RUNNER_TEMP/installed.json" --receipt "$RUNNER_TEMP/evidence/dashboard-playwright.json" --require-explained
       - name: Reconcile persisted PAPER evidence
-        if: steps.scope.outputs.extra == 'true'
+        if: steps.scope.outputs.extra == 'true' && steps.scope.outputs.focused != 'true'
         working-directory: product
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -77,7 +80,7 @@ jobs:
           PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/causal_probe.py \
             --runtime-receipt "$RUNNER_TEMP/installed.json" --output "$RUNNER_TEMP/evidence/causal.json"
       - name: Reproduce the operator's findings with the tablet layout
-        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.extra == 'true'
+        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.extra == 'true' && steps.scope.outputs.focused != 'true'
         working-directory: product
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -90,7 +93,7 @@ jobs:
             --source-root "$PWD" --runtime-receipt "$RUNNER_TEMP/installed.json" --receipt "$RUNNER_TEMP/evidence/semantic.json" \
             --causal-receipt "$RUNNER_TEMP/evidence/causal.json"
       - name: Reproduce code-level causes using synthetic data on the runner
-        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.extra == 'true'
+        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.extra == 'true' && steps.scope.outputs.focused != 'true'
         working-directory: product
         run: |
           set -Eeuo pipefail
@@ -101,6 +104,31 @@ jobs:
             PYTHONPATH="$PWD" "$py" -B "../audit/scripts/dashboard_audit_236/fixtures/fixture_$scope.py" > "$RUNNER_TEMP/evidence/synthetic-$scope.json"
             "$py" -m json.tool "$RUNNER_TEMP/evidence/synthetic-$scope.json" >/dev/null
           done
+      - name: Read exact series, whole trade windows and family evidence
+        if: steps.scope.outputs.focused == 'true'
+        working-directory: product
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/focused_runtime.py \
+            --runtime-receipt "$RUNNER_TEMP/installed.json" --output "$RUNNER_TEMP/evidence/focused-data.json"
+      - name: Click Validation on tablet and open the stored annual series
+        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.focused == 'true'
+        working-directory: product
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/focused_browser.py \
+            --source-root "$PWD" --runtime-receipt "$RUNNER_TEMP/installed.json" \
+            --focus-data "$RUNNER_TEMP/evidence/focused-data.json" --receipt "$RUNNER_TEMP/evidence/focused-browser.json"
       - name: Retain sanitized audit receipts
         if: always()
         uses: actions/upload-artifact@v4
