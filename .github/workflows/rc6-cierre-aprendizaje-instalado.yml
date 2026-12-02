@@ -1,0 +1,109 @@
+name: "RC6 cierre de aprendizaje y dashboard instalado"
+on:
+  push:
+    branches: [audit/rc6-poscierre-contrafactual-20261202]
+    paths: [.github/workflows/rc6-cierre-aprendizaje-instalado.yml, scripts/dashboard_audit_236/resolve_promotion.py, scripts/dashboard_audit_236/learning_verify.py]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-dashboard-readonly-audit-1093
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'mbalbo2023/Porota-trading' && github.actor == 'mbalbo2023'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 53
+    steps:
+      - name: Check out the audit controls
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: audit
+          persist-credentials: false
+      - name: Test read-only report census and retirement comparator
+        run: python3 -I -B audit/scripts/dashboard_audit_236/fixtures/test_postdeploy_report_census.py
+      - name: Check out the exact integrated product revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 104f1572e9598a79a36c1cb7839a49bb7b078666
+          path: product
+          persist-credentials: false
+      - name: Validate the Promote V2 artifact, tree, roles and PAPER guard
+        id: physical
+        working-directory: product
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/evidence"
+          audit_dir=../audit/scripts/dashboard_audit_236
+          PYTHONPATH="$PWD" python3 -B "$audit_dir/resolve_promotion.py" "$RUNNER_TEMP" "$audit_dir/postdeploy_pin.json"
+          PYTHONPATH="$PWD" python3 -B "$audit_dir/postdeploy_guard.py" receipt --checkout "$PWD" --archive "$RUNNER_TEMP/physical.zip" --output "$RUNNER_TEMP/installed.json"
+          cp "$audit_dir/postdeploy_pin.json" "$RUNNER_TEMP/evidence/promote-pin.json"
+          python3 -m venv "$RUNNER_TEMP/visual-python"
+          "$RUNNER_TEMP/visual-python/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome >/dev/null
+      - name: Ejecutar el cierre instalado si falta y conciliar SQL con Playwright
+        id: learning
+        working-directory: product
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/learning_verify.py "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/evidence/learning.json"
+      - name: Read existing historical and current evidence
+        if: always() && steps.physical.outcome == 'success'
+        id: source
+        working-directory: product
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/postdeploy_source.py "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/evidence/source.json"
+      - name: Verify every canonical menu, first and later-page controls, exact identities and milestones
+        if: always() && steps.physical.outcome == 'success'
+        working-directory: product
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          "$RUNNER_TEMP/visual-python/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy --runtime-receipt "$RUNNER_TEMP/installed.json" --receipt "$RUNNER_TEMP/evidence/desktop.json" --require-explained
+      - name: Open all tablet routes and details and reproduce the photographed cases
+        if: always() && steps.physical.outcome == 'success'
+        working-directory: product
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/postdeploy_browser.py "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/evidence/source.json" "$RUNNER_TEMP/evidence/tablet.json" "$PWD"
+      - name: Read SHADOW, validation and the report ledger after browser checks
+        if: always() && steps.physical.outcome == 'success'
+        working-directory: product
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/postdeploy_source.py "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/evidence/source-tail.json" tail
+      - name: Compare physical evidence with authenticated views
+        if: always() && steps.physical.outcome == 'success'
+        run: python3 -I audit/scripts/dashboard_audit_236/postdeploy_compare.py "$RUNNER_TEMP/evidence"
+      - name: Retain masked screenshots and sanitized receipts
+        if: always() && steps.physical.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-dashboard-postdeploy-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence/
+          retention-days: 30
+          if-no-files-found: error
+
