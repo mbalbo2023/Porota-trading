@@ -2,6 +2,7 @@
 from em_validation_campaign_rc6 import MILESTONES
 import ez_iol_shadow_validation_view_rc6 as iol
 import rc6_validation_projection as projection
+from scripts.rc6_source_cycle_dispatch import next_postclose_window
 
 from .components import badge, clock_text, detail, e, fields, metric, notice, table, unknown_value
 from .projection import Page
@@ -20,11 +21,13 @@ DETAIL = fields(
     "objective|Objetivo;expected_evidence|Criterios de salida;criteria_status|Chequeos por criterio;"
     "observed_evidence|Evidencia observada;deviation|Brecha;blocker|Bloqueante;next_action|Próxima acción;"
     "implementation_status|Implementación;work_status|Trabajo;evidence_status|Estado de evidencia;"
-    "evidence_ref|Referencia;evidence_at|Fecha de la evidencia|time;evaluated_at|Evaluado|time;owner|Responsable"
+    "evidence_ref|Referencia;evidence_at|Fecha de la evidencia|time;evaluated_at|Evaluado|time;owner|Responsable;"
+    "campaign_session|Rueda de este recibo;campaign_release|Release del recibo;campaign_scope|Vigencia del recibo;"
+    "next_window|Siguiente ventana programada"
 )
 
 
-def _milestone_cards(rows):
+def _milestone_cards(rows, context=None):
     cards = []
     for index, milestone in enumerate(MILESTONES, start=1):
         row = rows.get(milestone.code, {})
@@ -35,7 +38,7 @@ def _milestone_cards(rows):
             f"{name} · {criteria[name]}" if criteria.get(name) not in (None, "") and not unknown_value(criteria[name])
             else f"{name} · El ledger de validación no publicó el resultado de este criterio"
             for name in milestone.exit_criteria)
-        facts = {**row, "objective": row.get("objective") or milestone.goal,
+        facts = {**row, **(context or {}), "objective": row.get("objective") or milestone.goal,
                  "expected_evidence": ", ".join(milestone.exit_criteria), "criteria_status": shown_criteria,
                  "_dataset": f"validation_milestones_rc6.json · {milestone.code}",
                  "blocker": row.get("blocker") or ("Política PAPER/SHADOW prohíbe órdenes reales." if milestone.code == "M11"
@@ -102,8 +105,25 @@ def render(p):
         title += ("<div class='metric-grid'>"
                   + metric("Hitos completos al corte", f"{summary['milestones_green']}/{len(MILESTONES)}")
                   + "</div>")
+    grade = snapshot.get("snapshot_status") == "CURRENT"
+    day = snapshot.get("session_date")
+    interval = next_postclose_window(p.now, completed_day=day if grade else None)
+    window = (f"{interval[0]:%d/%m/%Y %H:%M}–{interval[1]:%H:%M} ART" if interval
+              else "El calendario disponible no acredita la próxima sesión.")
+    receipt_release = snapshot.get("release")
+    receipt_release = receipt_release if isinstance(receipt_release, dict) else {}
+    gaps = snapshot.get("freshness_reasons") or []
+    scope = "Vigente para esta rueda y release" if grade else (
+        ". ".join(gaps) or "Falta una publicación válida de la campaña de poscierre.")
+    context = {"campaign_session": day or "Sin rueda publicada",
+               "campaign_release": receipt_release.get("deployment_sha") or "Sin release publicado",
+               "campaign_scope": scope, "next_window": window}
+    title += notice(f"Campaña de poscierre · {scope} · Siguiente ventana programada {window}")
+    if snapshot.get("installed_deployment_sha"):
+        title += notice("Release instalado vinculado al lector · " + snapshot["installed_deployment_sha"])
+    title += "<p><a href='/sistema/salud'>Consultar salud intrarrueda y reloj del observer</a></p>"
     rule = "<div class='metric-grid'>" + metric("Hito M11", "BLOCKED", "Dinero real bloqueado por política RC6", kind="status") + "</div>"
-    return (title + rule + _milestone_cards(snapshot.get("milestones", {}))
+    return (title + rule + _milestone_cards(snapshot.get("milestones", {}), context)
             + _action4_card(p)
             + _journeys(snapshot, campaign=p.filters.get("channel") == "campaign")
             + iol.render(terminal=True))

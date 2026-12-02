@@ -153,7 +153,7 @@ def test_vivo_esta_enrutado_al_panel_consolidado(tmp_path, monkeypatch):
         assert "Decisiones en vivo" in vivo.text
         assert "<h2>4. Scalping" not in vivo.text
         assert "<h2>5. Motores / workers" not in vivo.text
-        assert "href='/scalping'" in vivo.text
+        assert "href='/trading/scalping'" in vivo.text
         assert "href='/sistema'" in vivo.text
         assert vivo.text.count("id='porota-canonical-nav'") == 1
         assert vivo.text.count("id='porota-paper-mode'") == 1

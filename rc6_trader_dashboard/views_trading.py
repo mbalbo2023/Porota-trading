@@ -20,10 +20,10 @@ FAMILY_DETAILS = {
     "cauciones": fields("metadata.settled_free_cash|Caja libre liquidada|money;metadata.rate|Tasa;metadata.tenor|Plazo;metadata.minimum|Mínimo verificado;metadata.step|Incremento verificado;metadata.costs|Costos|money;metadata.maturity|Vencimiento|time;metadata.opportunity_cost|Costo de oportunidad|money;metadata.sweep_state|Estado allocation/sweep|status;metadata.strategy_status|Estado de estrategia|status"),
     "tesoreria": fields("metadata.nav_clock|NAV clock|time;metadata.subscription_state|Suscripción|status;metadata.redemption_state|Rescate|status;metadata.liquidity_horizon|Horizonte de liquidez;metadata.strategy_status|Estado de estrategia|status"),
 }
-STRATEGIES = fields("family|Familia;strategy|Estrategia;status|Estado de estrategia|status;entry_authority|Autoridad de entrada;ready|Aptas en catálogo|count")
-STRATEGY_DETAIL = fields("lifecycle_owner|Lifecycle owner;eligible|Eligible|number;tradeable|Tradeable|number;hot|HOT|number;cadence|Cadencia;as_of|Última evaluación|time;open_positions|Posiciones abiertas|number;trades_today|Operaciones hoy|number;net_pnl|PnL neto|money;blocker|Principal bloqueo;source_authority|Autoridad de fuente")
+STRATEGIES = fields("family|Familia;strategy|Estrategia;status|Estado de estrategia|status;entry_authority|Autoridad de entrada;ready|Aptas en catálogo|count;catalog_variants|Variantes en catálogo|count")
+STRATEGY_DETAIL = fields("ledger_rows|Variantes evaluadas por el registro de aptitud|count;paused|Variantes con pausa explícita|count;catalog_as_of|Inventario de catálogo|time;readiness_as_of|Registro de aptitud|time;evaluated|Variantes distintas en el planificador|count;exit_priority|Variantes priorizadas por posición|count;signal_evaluated|Señales nativas evaluadas en selección|count;lifecycle_owner|Lifecycle owner;eligible|Eligible|number;tradeable|Tradeable|number;hot|HOT|number;cadence|Cadencia;as_of|Última evaluación|time;open_positions|Posiciones abiertas|number;trades_today|Operaciones hoy|number;net_pnl|PnL neto|money;blocker|Principal bloqueo;source_authority|Autoridad de fuente")
 FAMILY_CATALOG = fields("family|Familia;candidates|Variantes en catálogo|count;ready|Aptas en catálogo|count")
-FAMILY_CATALOG_DETAIL = fields("as_of|Último chequeo de catálogo|time")
+FAMILY_CATALOG_DETAIL = fields("ledger_rows|Variantes en el registro de aptitud|count;paused|En pausa explícita|count;catalog_as_of|Último inventario de catálogo|time;readiness_as_of|Último chequeo de aptitud|time")
 
 SCALPING_REASONS = {
     "IOL_SCALPING_WINDOW_WARMING": "Las ventanas aún están reuniendo muestras.",
@@ -126,8 +126,8 @@ def render(p, destination, tab):
                 + cards + notice("Cauciones simuladas: caja liquidada, tasa/plazo, reserva y riesgo se evalúan antes de colocar. "
                        "Un registro PAPER no acredita una orden ni una tasa ejecutable actual.")
                 + f"<nav class='pager' aria-label='Vistas de cauciones'>{links}</nav>"
-                + "<p class='source-line'>Catálogo y contrato · <a href='/instrumentos/buscador?family=CAUCIONES'>CAUCIONES</a> "
-                  "· <a href='/instrumentos/buscador?family=CAUCION'>CAUCION</a>. " +
+                + "<p class='source-line'>Catálogo y contrato · <a href='/instrumentos?family=CAUCIONES'>CAUCIONES</a> "
+                  "· <a href='/instrumentos?family=CAUCION'>CAUCION</a>. " +
                   ("IOL REST es la fuente operativa. La decisión exige una tasa y un reloj de libro acreditados."
                    if getattr(p, "market_provider", "PPI") == "IOL_REST" else
                    "PPI es identidad primaria. IOL aporta referencia complementaria.") + "</p>")
@@ -156,6 +156,11 @@ def render(p, destination, tab):
             lead = scalping_status(p)
     elif tab == "renta-fija":
         columns = (Field("symbol", "Símbolo del catálogo"), *CATALOG[1:])
+    if p.market_provider == "IOL_REST":
+        from .variant_evidence import add_variant_evidence
+        add_variant_evidence(p, page, tab)
+    receipts = (fields("routing_evidence|Estrategia y alcance de selección;market_evidence|Lectura de mercado observada;admission_evidence|Admisión PAPER observada")
+                if p.market_provider == "IOL_REST" else ())
     return lead + render_table(p, destination, tab, page, title, columns,
-                        lambda row: (*family_detail_fields(row.get("family"), tab), *CATALOG_DETAIL),
-                        filters=True, catalog=True, note=note)
+                        lambda row: (*family_detail_fields(row.get("family"), tab), *CATALOG_DETAIL, *receipts),
+                        note=note)

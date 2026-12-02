@@ -1,67 +1,118 @@
-"""Bounded canonical adapter to the existing pure annual calculation."""
+"""Present exact annual series and distinguish provider references from comparable prices."""
 import json
-import os
-from pathlib import Path
-import time
 from urllib.parse import urlencode
 
+from bs_instrument_contracts import CASH_CURRENCIES
+from cp_history_ingest_policy_hf6 import LEGACY_HISTORY_FAMILIES, OPERATIONAL_HISTORY_FAMILIES
+from cu_history_store_v2_hf6 import IDENTITY, SOURCE_REPORTED
 from .components import e, fields, notice, sanitized
-from .projection import Store, TZ, age
+from .history import BASES, HistoryReadError, INPUT_LIMITS, SERIES_KEY, bars, source
+from .projection import TZ, age
 from .view_common import render_table
 
 
-def render(p,destination,tab):
-    heading='<h2>Análisis anual por instrumento</h2>'
-    scope=notice('Histórico canónico, identidad monetaria y bases exactas; hasta 520 barras. '
-                 'Sin autoridad de entrada ni llamadas al proveedor. La fecha de ingestión no acredita la última rueda.')
-    if not p.filters.get('identity'):
-        page=p.history()
-        links=[]
-        for row in page.rows:
-            names=('symbol','instrument_type','market','currency','settlement')
-            if not all(row.get(k) for k in names): continue
-            params={'identity':json.dumps([row[k] for k in names],separators=(',',':')),
-                    'price_basis':row.get('price_basis'),'adjustment_basis':row.get('adjustment_basis')}
-            if not params['price_basis'] or not params['adjustment_basis']: continue
-            links.append("<a class='button' href='/analitica/anual?"+e(urlencode(params))+"'>"+
-                         e(' / '.join(str(row[k]) for k in names))+"</a>")
-        selector_status = (notice('ANNUAL_NO_SELECTABLE_CANONICAL_SERIES · '
-                                  + (page.reason or page.source)
-                                  + ' · faltan identidad completa o bases de precio/ajuste verificadas.')
-                           if not links else '')
-        return heading+scope+selector_status+''.join(links)+render_table(p,destination,tab,page,'Seleccionar serie anual',
-            fields('symbol|Ticker;currency|Moneda;family|Familia;series_last_session|Última rueda;freshness|Frescura|status'),
-            fields('market|Mercado;settlement|Liquidación;price_basis|Base;adjustment_basis|Ajuste;last_ingest_at|Ingestión|time'),
-            note='Los enlaces antiguos sin moneda requieren seleccionar una identidad completa; no se combinan series ambiguas.')
+def _unknown(value):
+    value = value.strip().upper() if isinstance(value, str) else ""
+    return (value in {"", "N/A", "N/D", "NULL", "NONE", "UNVERIFIED", "SIN_DATO"}
+            or value.startswith(("UNKNOWN", "NO_VERIFICADO")))
+
+
+def _limits(key):
+    labels = ("ticker", "familia", "mercado", "moneda", "plazo")
+    missing = [label for label, value in zip(labels, key) if _unknown(value)]
+    if key[1] not in OPERATIONAL_HISTORY_FAMILIES | LEGACY_HISTORY_FAMILIES and "familia" not in missing:
+        missing.append("familia admitida por el contrato histórico")
+    if key[3] not in CASH_CURRENCIES and "moneda" not in missing:
+        missing.append("moneda contractual")
+    basis, adjustment = key[-2:]
+    if basis == SOURCE_REPORTED:
+        missing.append("base de precio publicada sólo como referencia del proveedor")
+    elif basis not in {"RAW", "SPLIT", "DIVIDEND", "TOTAL_RETURN"}:
+        missing.append("base de precio comparable")
+    if _unknown(adjustment) or (basis == "RAW" and adjustment != "RAW_NO_ADJUSTMENT"):
+        missing.append("ajuste acreditado")
+    return missing
+
+
+def _selector(p, destination, tab):
+    page = p.history()
+    links = []
+    for row in page.rows:
+        key = tuple(row.get(name) for name in SERIES_KEY)
+        if not all(isinstance(value, str) and value.strip() for value in key):
+            continue
+        ident = key[:len(IDENTITY)]
+        params = {"identity": json.dumps(ident, ensure_ascii=False, separators=(",", ":")), **dict(zip(BASES, key[-2:]))}
+        limits = _limits(key)
+        kind = "Referencia del proveedor" if limits else "Serie con identidad y bases acreditadas"
+        row["series_kind"] = kind
+        row["series_limit"] = ", ".join(limits) if limits else "Identidad y bases presentes en la fuente."
+        label = " / ".join(key) + " · " + kind
+        links.append(f"<a class='button' href='/analitica/anual?{e(urlencode(params))}'>{e(label)}</a>")
+    selector_status = ""
+    if not links:
+        if page.reason:
+            selector_status = notice("Lectura del selector · " + page.reason)
+        elif not page.rows:
+            selector_status = notice("ANNUAL_NO_CANONICAL_SERIES · La fuente " + page.source + " no publicó series.")
+        else:
+            selector_status = notice("ANNUAL_NO_SELECTABLE_CANONICAL_SERIES · " + page.source
+                                     + " · faltan la identidad completa o las bases en los registros.")
+    return selector_status + "".join(links) + render_table(
+        p, destination, tab, page, "Seleccionar serie anual",
+        fields("symbol|Ticker;currency|Moneda;family|Familia;series_kind|Alcance;series_last_session|Última rueda;freshness|Frescura|status"),
+        fields("market|Mercado;settlement|Liquidación;price_basis|Base;adjustment_basis|Ajuste;series_limit|Condición de la serie;last_ingest_at|Ingestión|time"),
+        note="Cada enlace conserva la identidad, la moneda, el plazo y las dos bases publicadas.")
+
+
+def render(p, destination, tab):
+    heading = "<h2>Análisis anual por instrumento</h2>"
+    scope = notice("Histórico canónico de sólo lectura. Hasta 520 barras por clave exacta, sin autoridad de entrada.")
+    if not p.filters.get("identity"):
+        return heading + scope + _selector(p, destination, tab)
     try:
-        key=json.loads(p.filters['identity'])
-        if not isinstance(key,list) or len(key)!=5 or not all(isinstance(k,str) and k for k in key):
+        for name in ("identity", *BASES):
+            if len(p.filters.get(name, "")) > INPUT_LIMITS[name]:
+                raise ValueError
+        ident = json.loads(p.filters["identity"])
+        if not isinstance(ident, list) or len(ident) != len(IDENTITY):
             raise ValueError
-        bases=[p.filters.get('price_basis'),p.filters.get('adjustment_basis')]
-        if not all(isinstance(k,str) and k for k in bases): raise ValueError
-    except (ValueError,TypeError):
-        return heading+scope+notice('ANNUAL_FULL_IDENTITY_AND_BASES_REQUIRED')
-    path=Path(os.getenv('HIST_DB_PATH','data/market_history.db'))
-    # Store uses mode=ro/query_only; it never creates/migrates the source.
-    rows=[];reason='ANNUAL_SOURCE_UNAVAILABLE';deadline=time.monotonic()+.25
-    with Store(path,now=p.now) as store:
-        if store.connection is not None:
-            store.connection.set_progress_handler(lambda:int(time.monotonic()>deadline),200)
-        names=('symbol','instrument_type','market','currency','settlement','price_basis','adjustment_basis')
-        required=set(names)|{'date','open','high','low','close','volume','source','adjusted','observed_at','version_known_at'}
-        if required<=store.columns('history_canonical_v2'):
-            rows=store.query('SELECT date,open,high,low,close,volume,source,adjusted,observed_at,version_known_at FROM history_canonical_v2 WHERE '+
-                ' AND '.join(k+'=?' for k in names)+' AND date<=? ORDER BY date DESC LIMIT 520',
-                (*key,*bases,p.now.astimezone(TZ).date().isoformat()))
-            reason='ANNUAL_NO_CANONICAL_BARS'
-        if store.errors or time.monotonic()>deadline:
-            rows=[];reason='ANNUAL_READ_BUDGET_OR_SCHEMA'
-        p.store.query_count+=store.query_count
-    if not rows: return heading+scope+notice(reason)
-    if any(age(row.get(k),p.now) is None for row in rows for k in ('observed_at','version_known_at')):
-        return heading+scope+notice('ANNUAL_PUBLICATION_CLOCK_UNVERIFIED')
-    # Reuse numerical/report logic only, never render_page() or its I/O.
+        key = (*ident, *(p.filters.get(name) for name in BASES))
+        if not all(isinstance(value, str) and value.strip() for value in key):
+            raise ValueError
+    except (ValueError, TypeError, RecursionError):
+        return heading + scope + notice("ANNUAL_FULL_IDENTITY_AND_BASES_REQUIRED")
+    local = p.now.astimezone(TZ)
+    try:
+        with source(p) as store:
+            if store is None:
+                return heading + scope + notice("ANNUAL_SOURCE_UNAVAILABLE · Falta la tabla history_canonical_v2.")
+            rows = bars(store, key, local.date().isoformat())
+    except HistoryReadError as exc:
+        return heading + scope + notice("Lectura de barras · " + str(exc))
+    if not rows:
+        return heading + scope + notice("ANNUAL_NO_CANONICAL_BARS · La clave exacta no contiene barras hasta la fecha consultada.")
+
+    limits = _limits(key)
+    if any(_unknown(row["source"]) for row in rows):
+        limits.append("procedencia de las barras")
+    if key[-2] == "RAW" and any(row["adjusted"] != 0 for row in rows):
+        limits.append("consistencia entre la base RAW y el ajuste guardado")
+    clocks_valid = all(age(row[k], p.now) is not None for row in rows for k in ("observed_at", "version_known_at"))
+    if not clocks_valid:
+        limits.append("ANNUAL_PUBLICATION_CLOCK_UNVERIFIED · reloj de observación o de publicación inválido")
+    if limits:
+        sources = ", ".join(sorted({str(sanitized(row["source"])) for row in rows if row["source"]}))
+        coverage = "1 barra consultada" if len(rows) == 1 else f"{len(rows)} barras consultadas"
+        return (heading + scope + "<section class='panel'><h2>Serie histórica de referencia</h2>"
+                + notice("ANNUAL_REFERENCE_ONLY · Falta acreditar " + ", ".join(limits) + ".")
+                + "<p>" + e(" / ".join(ident)) + "</p><p>" + e("Base " + key[-2] + " · ajuste " + key[-1])
+                + "</p><p>" + e(f"{coverage} · desde {rows[-1]['date']} hasta {rows[0]['date']}")
+                + "</p><p>" + e("Fuente " + (sources or "sin identificar")) + "</p></section>")
+
     from rc6_annual_instrument_analysis import _render_report
-    for row in rows: row['source']=sanitized(row.get('source'))
-    report=_render_report((key[1],key[0],key[2],key[4]),list(reversed(rows)),p.now.astimezone(TZ).year)
-    return heading+scope+notice('Moneda '+key[3]+' · '+bases[0]+' / '+bases[1]+' · Última rueda '+rows[0]['date'])+report
+    for row in rows:
+        row["source"] = sanitized(row["source"])
+    report = _render_report((key[1], key[0], key[2], key[4]), list(reversed(rows)), local.year)
+    return heading + scope + notice("Moneda " + key[3] + " · " + key[-2] + " / " + key[-1]
+                                   + " · Última rueda " + rows[0]["date"]) + report

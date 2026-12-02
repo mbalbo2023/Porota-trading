@@ -17,6 +17,11 @@ def init_schema(store):
           paper_id TEXT PRIMARY KEY REFERENCES paper_positions(paper_id),
           state TEXT NOT NULL, cause TEXT, due_at TEXT, blocked_reason TEXT NOT NULL,
           supervised_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS paper_exit_triggers(
+          paper_id TEXT PRIMARY KEY REFERENCES paper_positions(paper_id),
+          cause TEXT NOT NULL, evaluated_at TEXT NOT NULL, book_at TEXT NOT NULL,
+          received_at TEXT NOT NULL, threshold_price TEXT NOT NULL,
+          bid TEXT NOT NULL, bid_size TEXT NOT NULL, market_source TEXT);
         CREATE TABLE IF NOT EXISTS paper_future_exit_intents(
           lifecycle_id TEXT PRIMARY KEY REFERENCES paper_future_positions(lifecycle_id),
           state TEXT NOT NULL, cause TEXT, due_at TEXT, blocked_reason TEXT NOT NULL,
@@ -30,9 +35,14 @@ def init_schema(store):
         """)
 
 
-def admission_error(store, at, max_silence_seconds=20):
+def admission_error(store, at, max_silence_seconds=20, *, evidence=None):
     with store.connect() as c:
+        c.execute("BEGIN")
         health = c.execute("SELECT * FROM paper_supervisor_state WHERE id=1").fetchone()
+        if evidence is not None:
+            evidence.update(evaluated_at=at, max_silence_seconds=max_silence_seconds,
+                            supervisor_state=health["state"] if health else None,
+                            supervisor_heartbeat_at=health["heartbeat_at"] if health else None)
         if not health or health["state"] != "RUNNING":
             return "EXIT_SUPERVISOR_UNAVAILABLE"
         try:
@@ -42,6 +52,10 @@ def admission_error(store, at, max_silence_seconds=20):
         except (ValueError, TypeError):
             return "EXIT_SUPERVISOR_INVALID_CLOCK"
         reader = c.execute("SELECT * FROM paper_exit_reader_state WHERE id=1").fetchone()
+        if evidence is not None:
+            evidence.update(reader_state=reader["state"] if reader else None,
+                            reader_heartbeat_at=reader["heartbeat_at"] if reader else None,
+                            reader_detail=reader["detail"] if reader else "Sin fila del lector de salidas.")
         if not reader or reader["state"] != "READY":
             return "EXIT_READER_UNAVAILABLE"
         try:
@@ -93,7 +107,7 @@ class PositionExitSupervisor:
         with self.store.connect() as c:
             c.execute("INSERT OR REPLACE INTO paper_supervisor_state VALUES(1,?,?,?)", (at,state,detail))
 
-    def _persist(self, p, verdict, at, attempted=False):
+    def _persist(self, p, verdict, at, attempted=False, trigger=None):
         with self.store.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             actual = c.execute("SELECT status FROM paper_positions WHERE paper_id=?", (p["paper_id"],)).fetchone()
@@ -114,6 +128,16 @@ class PositionExitSupervisor:
               supervised_at=excluded.supervised_at,attempts=excluded.attempts""",
               (p["paper_id"],verdict.state,cause,due or (at if cause else None),verdict.reason,at,
                (previous["attempts"] if previous else 0) + int(attempted)))
+            first_trigger = trigger and verdict.cause == cause and not (previous and previous["cause"])
+            if first_trigger:
+                # A legacy FI decision could have committed before its generic
+                # exit-state write. Its later retry is not the original trigger.
+                earlier_fi = p.get("asset_class") in {"BONOS", "OBLIGACIONES"} and c.execute(
+                    "SELECT 1 FROM paper_fi_sale_witness_handoff WHERE paper_id=?", (p["paper_id"],)).fetchone()
+                if not earlier_fi:
+                    c.execute("""INSERT OR IGNORE INTO paper_exit_triggers
+                      (paper_id,cause,evaluated_at,book_at,received_at,threshold_price,bid,bid_size,market_source)
+                      VALUES(?,?,?,?,?,?,?,?,?)""", (p["paper_id"], cause, at, *trigger))
             if not previous or (previous["state"],previous["cause"]) != (verdict.state,cause):
                 c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
                           (at,"PRODUCTION_PAPER","PAPER_EXIT_STATE",p["paper_id"],
@@ -187,10 +211,11 @@ class PositionExitSupervisor:
         with self.store.connect() as c:
             previous = c.execute("SELECT * FROM paper_exit_intents WHERE paper_id=?", (p["paper_id"],)).fetchone()
         cause = previous["cause"] if previous else None
+        trigger = None
         def verdict(state, reason):
             if cause and not (previous and previous["cause"]):
                 self._probe(p["paper_id"], "CONDITION", self.clock_fn(), cause)
-            return self._persist(p, Verdict(p["paper_id"],state,cause,reason), at)
+            return self._persist(p, Verdict(p["paper_id"],state,cause,reason), at, trigger=trigger)
         try:
             age = (utc_microseconds(at) - utc_microseconds(p["opened_at"])) / 60_000_000
             if age < 0:
@@ -288,9 +313,27 @@ class PositionExitSupervisor:
                 self.store.event("TAKE_PROFIT_SHADOW_ERROR",
                                  f"{p['paper_id']}: {type(exc).__name__}")
         if not cause and bid <= Decimal(p["stop_price"]):
-            cause = "STOP_PAPER"
+            cause, threshold = "STOP_PAPER", p["stop_price"]
         elif not cause and bid >= Decimal(p["target_price"]):
-            cause = "TAKE_PROFIT_PAPER"
+            cause, threshold = "TAKE_PROFIT_PAPER", p["target_price"]
+        else:
+            threshold = None
+        if threshold is not None:
+            # IOL's depth normalizer marks its own Quote IOL_REST. A metadata
+            # catalog or a TEST_FIXTURE tag does not identify a market feed.
+            source = "IOL_REST" if q.metadata_source == "IOL_REST" else None
+            if source is None and isinstance(q.ppi_native_rest_book, dict) and q.ppi_native_rest_book.get("source") == "PPI":
+                from rc6_fixed_income_sale_authority import native_book_fields
+                try:
+                    observed = native_book_fields(q.ppi_native_rest_book,
+                        (q.symbol, q.asset_class, q.market, q.currency, q.settlement))
+                    if (all(getattr(q, k) == observed[k] for k in ("bid", "ask", "bid_size", "ask_size"))
+                            and utc_microseconds(observed["book_at"]) == utc_microseconds(q.book_at)
+                            and utc_microseconds(observed["observed_at"]) <= utc_microseconds(q.observed_at)):
+                        source = "PPI"
+                except (ValueError, TypeError, KeyError, ArithmeticError):
+                    pass
+            trigger = (q.book_at, q.observed_at, threshold, str(bid), str(size), source)
         if not cause:
             return verdict("OPEN", "Dentro de parámetros")
         if size * self.broker.participation <= 0:
@@ -304,6 +347,11 @@ class PositionExitSupervisor:
                 from rc6_fixed_income_sale_witness import read_witness, replan
 
                 key = None
+                if trigger:
+                    # The native SELL decision and fill may commit in this very
+                    # call. Commit its threshold first, including on a restart.
+                    verdict("EXIT_DUE", "Cruce registrado; venta nativa PAPER pendiente")
+                    trigger = None
                 try:
                     key = prepare_market_sale(self.store, p, q, cause, at)
                     witness = (self.market_sale_witness(key) if self.market_sale_witness

@@ -122,6 +122,16 @@ def fields(spec):
 RESULT_KEYS = {"net_pnl", "gross_pnl", "unrealized_pnl", "realized_pnl", "daily_pnl",
                "expectancy", "avg_win", "avg_loss"}
 PAGE_REASONS = {"SHADOW_CUT_NOT_FRESH": "El corte SHADOW está vencido. Revisá el worker y su hora de publicación.",
+                "LIVE_SELECTION_NOT_PUBLISHED": "El selector de rueda aún no publicó una selección.",
+                "LIVE_SELECTION_RELEASE_MISMATCH": "El SHA o el árbol de la selección difiere del release instalado.",
+                "LIVE_SELECTION_STALE": "La selección de rueda superó su vigencia de 120 s.",
+                "LIVE_SELECTION_ATTEMPT_FAILED": "Falló el último intento del selector. Workers conserva el motivo y su reloj.",
+                "LIVE_SELECTION_DIGEST_MISMATCH": "La huella de la selección no coincide con su contenido.",
+                "LIVE_SELECTION_SAFETY_UNVERIFIED": "La selección carece de evidencia de solo lectura y PAPER/0.",
+                "LIVE_SELECTION_FUTURE_CLOCK": "La selección contiene un reloj posterior al corte.",
+                "LIVE_SELECTION_PLAN_UNAVAILABLE": "El selector no dispone de un plan de observación válido.",
+                "LIVE_SELECTION_PHASE_NOT_OPEN": "La selección pertenece a otro tramo de la rueda.",
+                "LIVE_FAMILY_ROUTING_NOT_PUBLISHED": "El formato del corte no publicó la evaluación de familias.",
                 "COMMITTED_GENERATION_NOT_PUBLISHED": "El worker SHADOW aún no publicó una generación comprometida.",
                 "COMMITTED_GENERATION_REJECTED": "La lectura rechazó la generación SHADOW por integridad o publicación incompleta.",
                 "DATASET_NOT_PUBLISHED": "La fuente no publicó el conjunto de datos requerido.",
@@ -141,6 +151,10 @@ PAGE_REASONS = {"SHADOW_CUT_NOT_FRESH": "El corte SHADOW está vencido. Revisá 
                 "EVIDENCE_NOT_REGULAR": "La ruta de evidencia no apunta a un archivo regular."}
 EMBEDDED_UNKNOWN = re.compile(r"(?<![^\W_])NO[_\s-]+VERIFICAD[OA](?![^\W_])", re.IGNORECASE)
 DISPLAY_REASONS = {
+    "NOT_EVALUATED": "Sin evaluar",
+    "PENDING_QUANTITY": "Pendiente de verificar la cantidad",
+    "EXIT_READER_UNAVAILABLE": "Lector de salidas no disponible",
+    "SIGNAL_EVENT_SPAN_INSUFFICIENT": "La ventana de negocios fue insuficiente",
     "DEPTH_NO_VERIFICADO": "El libro no acredita profundidad utilizable",
     "MONEDA_NO_VERIFICADA": "El registro del importe no acredita moneda",
     "NO_VERIFICADO_AWAITING_RECONCILIATION": "El worker SHADOW aún no comprometió la reconciliación",
@@ -199,6 +213,42 @@ def field_reason(row, field, value):
 
 def value_html(row, field):
     value = lookup(row, field.key)
+    if field.kind == "variant_results" and isinstance(value, list):
+        descriptions = {"NO_LOCAL_RECEIPT_FOR_EXACT_IDENTITY": "Sin recibo local de la variante en la ventana",
+                        "LOCAL_TRADE_OUTSIDE_120S": "Negocio fuera de 120 segundos",
+                        "LOCAL_TRADE_ARCHIVE_MISSING": "No se publicó el archivo local de negocios",
+                        "LOCAL_RECEIPT_HASH_MISMATCH": "El hash local no identifica el negocio",
+                        "LOCAL_TRADE_IDENTITY_UNSUPPORTED": "Familia, mercado o clave no válidos para el carril",
+                        "LOCAL_TRADE_CLOCK_ORDER": "El reloj del negocio no concilia con el de captura",
+                        "LOCAL_TRADE_ARRIVED_AFTER_120S": "El negocio ya estaba vencido al recibirse",
+                        "LOCAL_TRADE_OUTSIDE_SESSION": "Negocio fuera de la sesión BYMA",
+                        "LOCAL_TRADE_FACT_INVALID": "Identidad, precio o reloj ausente o inválido",
+                        "IOL_INTERVAL_VOLUME_UNVERIFIED": "Falta un intervalo con volumen acreditado",
+                        "IOL_CATALOG_IDENTITY_NOT_ELIGIBLE": "Identidad fuera del catálogo elegible",
+                        "EVALUATED": "Evaluada"}
+        if not value:
+            return "Ninguna identidad en el alcance de este intento."
+        results = []
+        for item in value[:40]:
+            if not isinstance(item, dict) or not isinstance(item.get("identity"), (list, tuple)):
+                continue
+            identity = " · ".join(e(part) for part in item["identity"])
+            code = item.get("result")
+            trade_clock = clock_text(item.get("local_trade_at"), missing="sin negocio local acreditado")
+            results.append(f"<li>{identity} · {e(descriptions.get(code, code))} · {e(trade_clock)}</li>")
+        return "<ul>" + "".join(results) + "</ul>"
+    if field.kind == "iol_sections" and isinstance(value, dict):
+        if not value:
+            return "El archivo no publicó secciones de referencia."
+        parts = []
+        for key, section in value.items():
+            observed = clock_text(section.get("as_of"), missing="sin observación válida publicada")
+            attempted = clock_text(section.get("last_attempt_at"), missing="sin reloj de intento")
+            parts.append(f"<li><b>{e(key)}</b> · {e(section.get('raw_source_state'))}"
+                         f" · {e(section.get('transport') or 'transporte no publicado')} · sólo referencia"
+                         f" · intento {e(attempted)} · última observación {e(observed)}"
+                         " · la sección no publica un reloj nativo de libro</li>")
+        return "<ul>" + "".join(parts) + "</ul>"
     if field.kind == "status":
         return badge(value, reason=field_reason(row, field, value))
     if field.key == "currency" and value == "UNKNOWN":
@@ -279,19 +329,33 @@ def detail(row, columns, row_id, index, *, label=None):
 
 
 def pager(page, path, filters, table_id):
-    params = {k: v for k, v in filters.items() if v and k not in {"token", "offset", "limit"}}
-    def link(offset, text):
-        return f"<a class='button' aria-controls='{table_id}' href='{e(path)}?{e(urlencode({**params, 'offset': offset}))}'>{text}</a>"
+    params = {k: v for k, v in filters.items() if v and k not in {"token", "offset", "limit", "history_cursor"}}
+
+    def link(offset, text, cursor=""):
+        query = {**params, "offset": offset}
+        if cursor:
+            query["history_cursor"] = cursor
+        return f"<a class='button' aria-controls='{table_id}' href='{e(path)}?{e(urlencode(query))}'>{text}</a>"
+
     visible = len(page.rows)
-    if page.total is None:
+    range_text = f"{page.offset + 1}–{page.offset + visible}" if visible else "0"
+    if page.total is not None:
+        summary = f"{range_text} de {number(page.total, 0)}"
+    elif hasattr(page, "next_cursor"):
+        summary = f"Series {range_text} · total global sin contar"
+    else:
         summary = (f"{visible} {'fila visible' if visible == 1 else 'filas visibles'} · " if visible else "")
         summary += "Total de filas sin acreditar"
+    if hasattr(page, "next_cursor"):
+        more = link(page.offset + visible, "Mostrar 10 más", page.next_cursor) if page.next_cursor else ""
+        less = link(max(0, page.offset - 10), "Mostrar menos", page.previous_cursor) if page.previous_cursor else ""
     else:
-        range_text = f"{page.offset + 1}–{page.offset + visible}" if visible else "0"
-        summary = f"{range_text} de {number(page.total, 0)}"
-    more = link(page.offset + 10, "Mostrar 10 más") if page.total is not None and page.offset + visible < page.total else ""
-    less = link(max(0, page.offset - 10), "Mostrar menos") if page.offset else ""
+        more = link(page.offset + 10, "Mostrar 10 más") if page.total is not None and page.offset + visible < page.total else ""
+        less = link(max(0, page.offset - 10), "Mostrar menos") if page.offset else ""
     return f"<nav class='pager' aria-label='Paginación de {e(table_id)}'><span>{e(summary)}</span>{less}{more}</nav>"
+
+
+CHOOSE_INSTRUMENT = "<a class='button' href='/instrumentos'>Elegir instrumento</a>"
 
 
 def table(page, title, columns, extra=(), *, path="", filters=None, table_id="main-table", aggregate=False, identity=True, evidence=True):
@@ -320,6 +384,8 @@ def table(page, title, columns, extra=(), *, path="", filters=None, table_id="ma
         evidence_fields = (AGGREGATE_EVIDENCE if aggregate else EVIDENCE) if evidence else ()
         row_extra = extra(row) if callable(extra) else extra
         drawer_fields = tuple(dict.fromkeys((*(() if aggregate or not identity else IDENTITY), *columns, *row_extra, *evidence_fields)))
+        if not identity and row.get("grain") == "REFERENCE_CACHE":
+            drawer_fields = tuple(f for f in drawer_fields if f.key not in {"entry_authority", "provider_clock", "conflicts", "next_check", "last_success_at"})
         if not identity and row.get("grain") == "SERVICE_CHECK":
             # The internal PAPER checker publishes a check and a receipt, not
             # provider/event clocks or market-data quality for an instrument.
@@ -327,23 +393,25 @@ def table(page, title, columns, extra=(), *, path="", filters=None, table_id="ma
                             "entry_authority", "reason", "conflicts"}
             drawer_fields = tuple(f for f in drawer_fields if f.key not in inapplicable)
         body.append(f"<tr id='{row_id}' data-row='true'>{cells}<td data-label='Detalle'>{detail(row, drawer_fields, row_id, index + 1)}</td></tr>")
+    selection_required = page.reason in {"SELECT_EXACT_IDENTITY_FOR_MARKET", "SELECT_EXACT_IDENTITY_FOR_CONTRACT"}
     if not body:
-        if page.reason in {"SELECT_EXACT_IDENTITY_FOR_MARKET", "SELECT_EXACT_IDENTITY_FOR_CONTRACT"}:
-            message = "REQUIERE_IDENTIDAD · Seleccione ticker, familia, mercado, moneda y settlement en el buscador."
+        if selection_required:
+            message = "REQUIERE_IDENTIDAD · Elegí ticker, familia, mercado, moneda y plazo. " + CHOOSE_INSTRUMENT
         elif page.state == "AVAILABLE" and not page.reason:
-            message = "Sin registros en este scope."
+            message = e(getattr(page, "empty_message", "") or "Sin registros en este scope.")
         else:
             message = unverified(PAGE_REASONS.get(page.reason,
                 page.reason or "La fuente no aporta registros verificables para este alcance."), inline=True)
         body.append(f"<tr><td colspan='{len(columns) + 1}' class='empty'>{message}</td></tr>")
     heads = "".join(f"<th scope='col' class='{column_classes[i]}'>{e(f.label)}</th>" for i, f in enumerate(columns))
-    selection_required = page.reason in {"SELECT_EXACT_IDENTITY_FOR_MARKET", "SELECT_EXACT_IDENTITY_FOR_CONTRACT"}
     source_state = badge("REQUIERE_IDENTIDAD" if selection_required else page.state,
                          reason=PAGE_REASONS.get(page.reason, page.reason or "La lectura no acredita el estado de la fuente."))
     source_label = value_html({"source": page.source}, Field("source", "Fuente de la tabla"))
     provenance = f"<div class='source-line'>Fuente: {source_label} · {source_state}"
     if page.as_of:
         provenance += " · " + value_html({"as_of": page.as_of}, Field("as_of", "Hora del corte", "time"))
+    if selection_required and page.rows:
+        provenance += " · " + CHOOSE_INSTRUMENT
     provenance += "</div>"
     audit = detail({"reason": page.reason or "Consulta read-only; paginación en servidor."},
                    fields("reason|Estado de lectura"), f"{table_id}-reading", 1,
@@ -360,27 +428,12 @@ def metric(label, value, subtitle="", *, kind="text", currency=None, result=Fals
     return f"<article class='metric-card'><h2>{e(label)}</h2><div class='metric-value'>{shown}</div><p>{e(operator_text(subtitle))}</p></article>"
 
 
-def filters_form(path, values, *, catalog=False, positions=False):
-    entries = (("q", "Buscar ticker"), ("family", "Familia"), ("currency", "Moneda"), ("market", "Mercado"),
-               ("settlement", "Settlement"), ("strategy", "Estrategia"))
-    html = f"<form class='filters' method='get' action='{e(path)}' aria-label='Filtros de la mesa'>"
-    for name, label in entries:
-        if catalog and name == "strategy":
-            continue
-        html += f"<label for='filter-{name}'>{label}<input id='filter-{name}' name='{name}' value='{e(values.get(name, ''))}' maxlength='80' autocomplete='off'></label>"
-    if not positions:
-        states = (("", "Todas"), ("CATALOG_ELIGIBLE", "Aptas en catálogo"),
-                  ("CATALOG_BLOCKED", "Sin aptitud de catálogo")) if catalog else tuple(
-                      (state, state or "Todos") for state in ("", "HOT", "WARM", "DISCOVERY", "BLOCKED"))
-        selected = values.get("state", "")
-        if catalog:
-            selected = {"RUNTIME_READY": "CATALOG_ELIGIBLE", "NO_READY": "CATALOG_BLOCKED"}.get(selected, selected)
-        html += f"<label for='filter-state'>{'Aptitud de catálogo' if catalog else 'Estado'}<select id='filter-state' name='state'>"
-        for state, label in states:
-            html += f"<option value='{state}' {'selected' if selected == state else ''}>{label}</option>"
-        html += "</select></label>"
-    html += f"<button class='button primary' type='submit'>Aplicar filtros</button><a class='button' href='{e(path)}'>Limpiar filtros</a></form>"
-    return html
+def instrument_search(query):
+    return ("<form class='instrument-search header-actions' role='search' method='get' action='/instrumentos'>"
+            "<label for='instrument-query'>Ticker o nombre del instrumento</label>"
+            f"<input id='instrument-query' type='search' name='q' value='{e(query)}' maxlength='80'>"
+            "<button class='button primary' type='submit'>Buscar en el catálogo</button>"
+            "<a class='button' href='/instrumentos'>Ver catálogo completo</a></form>")
 
 
 def notice(text, critical=False):

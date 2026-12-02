@@ -58,6 +58,15 @@ def test_new_a877_unknown_report_download_remains_available(monkeypatch, tmp_pat
     assert response.content == pdf.read_bytes()
 
 
+def test_retired_rolling_ai_cannot_be_downloaded_even_with_valid_provenance(monkeypatch, tmp_path):
+    client, row, pdf = _report_client(monkeypatch, tmp_path, detail="2 operaciones; CONTENIDO_NO_VERIFICADO: FX",
+                                      state="AMARILLO")
+    row["period_type"] = "IA_SEMANAL"
+    assert client.get("/api/reports/17/pdf").status_code == 404
+    assert client.get("/api/reports/17/ai").status_code == 404
+    assert pdf.is_file()
+
+
 def test_analytics_report_registry_masks_legacy_green_and_direct_download(monkeypatch, tmp_path):
     row = {
         "id": 211, "period_type": "DIARIO", "state": "VERDE",

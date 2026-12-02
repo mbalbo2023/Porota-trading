@@ -1,7 +1,7 @@
 """Readiness, eligibility, tradeability and discovery remain separate."""
 from .components import PAGE_REASONS, fields, metric
 from .datasets import shadow_rows, family_summary
-from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, CAPACITY, CAPACITY_DETAIL, committed_funnel
+from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, CAPACITY, CAPACITY_DETAIL, committed_funnel, selection_scope
 from .views_trading import FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, STRATEGIES, STRATEGY_DETAIL, family_catalog_note
 
 
@@ -13,6 +13,7 @@ def render(p, destination, tab):
         counts = p.counts()
         group = p.funnel_group
         scope = f"{group['currency']} / {group['channel']} · corte SHADOW" if group else "Corte SHADOW"
+        scope = selection_scope(p) or scope
         gap = PAGE_REASONS.get(p.shadow.get("reason"), "El corte SHADOW no acredita esta cohorte.")
         cards = "".join(metric(label, counts.get(key), source, kind="count", reason=gap if key != "READY" else None)
                         for key, label, source in (
@@ -35,5 +36,10 @@ def render(p, destination, tab):
                             identity=False, evidence=False,
                             note="Untouched/late se informa sólo con evidencia causal. No se certifica detección completa ni capacidad por benchmark fuera de rueda.")
     kind = {"discovery": "discovery", "tradeability": "tradeability", "excluidos": "exclusions"}[tab]
-    return render_table(p, destination, tab, shadow_rows(p, kind), dict(destination.tabs)[tab], OPPORTUNITIES, OPPORTUNITY_DETAIL,
-                        note="Tradeability NO es señal direccional ni probabilidad. HOT ≠ BUY; DISCOVERY/WARM no tienen entry_authority.")
+    page = shadow_rows(p, kind)
+    note = "Cada fila identifica un contrato y una estrategia de observación. El detalle muestra la prioridad y los motivos."
+    if kind == "exclusions" or (page.state == "AVAILABLE" and page.reason.startswith("Detalle retenido")):
+        note = page.reason or note
+        if page.state == "AVAILABLE":
+            page.reason = ""
+    return render_table(p, destination, tab, page, dict(destination.tabs)[tab], OPPORTUNITIES, OPPORTUNITY_DETAIL, note=note)

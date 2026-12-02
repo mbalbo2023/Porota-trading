@@ -6,6 +6,7 @@ from rc6_action4_audit import published_audit_is_safe
 from .components import PAGE_REASONS, Field, fields, funnel, metric, notice, e, clock_text, badge, sanitized, unverified, value_html
 from .datasets import shadow_rows, artifact
 from .view_common import render_table, PERFORMANCE, PERFORMANCE_DETAIL, CLOSES, CLOSE_DETAIL, committed_funnel
+from .projection import TZ
 
 
 def _public_text(value):
@@ -15,10 +16,10 @@ def _public_text(value):
     ) else str(sanitized(text))
 
 
-def _action4_card(p):
+def _action4_card(p, *, publication=None):
     """Show the already published PAPER audit; page views never run the job."""
-    payload, state = p.bounded_file("reports/rc6_action4_auditoria_latest.json",
-                                    root=artifact_root(p.store.path))
+    payload, state = publication if publication is not None else p.bounded_file(
+        "reports/rc6_action4_auditoria_latest.json", root=artifact_root(p.store.path))
     if state != "AVAILABLE":
         return notice("Action 4 · " + PAGE_REASONS.get(state, state))
     if not published_audit_is_safe(payload):
@@ -109,11 +110,13 @@ def render(p, destination, tab):
         page,counts=cf.profiles(p)
         decisions=cf.profile_decisions(p) if p.offset == 0 else None
         decision_panel = _profile_decisions_panel(decisions) if decisions is not None else ''
-        cards="<div class='metric-grid'>"+''.join(metric(key,counts.get(key),'Muestra publicada, no ejecución ni rentabilidad',kind='number')
+        cards="<div class='metric-grid'>"+''.join(metric(key,counts[key] if key in counts else "Sin medición",
+            'Comparaciones en la muestra publicada' if counts else page.reason.split(" · ")[0],
+            kind='number' if counts else 'text')
             for key in ('WOULD_CONFIRM','WOULD_WARN','WOULD_REJECT','INSUFFICIENT_EVIDENCE'))+"</div>"
         return links+note+decision_panel+cards+render_table(p,destination,tab,page,'Aprendizaje contrafáctico histórico',
             fields('symbol|Ticker;profile|Perfil SHADOW;original_decision|Decisión factual;evidence_at|Fecha de evidencia|datetime;outcome|Comparación|status;currency|Moneda'),
-            fields('family|Familia;candidate_id|Evidence ID;compared_at|Comparación|time;reason|Límite / fundamento;entry_authority|Autoridad de entrada'),
+            fields('family|Familia;market|Mercado;settlement|Liquidación;candidate_id|Evidence ID;compared_at|Comparación|time;reason|Límite / fundamento;entry_authority|Autoridad de entrada'),
             note='WOULD_CONFIRM/WARN/REJECT exige publicación comparable y clocks válidos. Un reporte antiguo sigue visible como histórico; no acredita salud LIVE.')
     if tab == "performance":
         return render_table(p, destination, tab, p.performance(), "Performance por moneda / estrategia / familia", PERFORMANCE, PERFORMANCE_DETAIL,
@@ -150,12 +153,35 @@ def render(p, destination, tab):
                             fields("preregistered|Preregistro;economic_exit_lab|Economic/exit lab;observations|Observaciones;reason|Limitación;promotion|Promoción automática"),
                             note="Experimentos preregistrados. NO automatic promotion. OBSERVE_ONLY/SHADOW conservan entry_authority=false.")
     if tab == "cierre-diario":
-        counts = p.counts()
-        return _action4_card(p) + committed_funnel(p) + render_table(p, destination, tab, p.performance(today=True), "Journal de la rueda · ART", PERFORMANCE,
-                                           (*PERFORMANCE_DETAIL, *fields("exit_reasons|Motivos de salida;why_no_trade|Why no trade;late_missed|Late/missed discovery causal;no_trade_baseline|No-trade baseline;cash_opportunity_cost|Costo de oportunidad caja|money;caucion_opportunity_cost|Costo de oportunidad caución|money;alerts|Alertas / incidentes")),
-                                           aggregate=True,
-                                           note="No-trade baseline y late/missed requieren evidencia causal. Se conservan moneda y atribución; no se reconstruyen oportunidades perdidas por intuición.")
-    page = p.store.page("report_registry", order="id DESC" if "id" in p.store.columns("report_registry") else "", offset=p.offset)
+        from .daily import comparison_receipts, current_close, hold_reasons
+        publication = p.bounded_file("reports/rc6_action4_auditoria_latest.json", root=artifact_root(p.store.path))
+        day = p.now.astimezone(TZ).date().isoformat()
+        closed = current_close(p, publication)
+        heading = "Cierre certificado por Action 4" if closed else "Corte parcial · pendiente del recibo de cierre de esta rueda"
+        note = ("Por moneda, familia y estrategia. Cada posición cerrada cuenta una vez e incluye sus parciales. "
+                "El drawdown realizado sigue el PnL neto en orden de cierre. La valuación de cartera usa su serie patrimonial.")
+        detail = fields("family|Familia;gross_pnl|PnL bruto|money;wins|Cierres ganadores|count;losses|Cierres perdedores|count;"
+                        "win_rate|Win rate de la muestra|percent;expectancy|Expectancy|money;avg_win|Ganancia media de ganadoras|money;"
+                        "avg_loss|Pérdida media de perdedoras|money;drawdown|Drawdown realizado entre cierres|money;"
+                        "holding_time|Duración media de posición (s)|number;clock_coverage|Muestra de duración;"
+                        "exit_reasons|Motivos de salida;reason_coverage|Muestra de motivos;as_of|Último cierre|datetime")
+        causal = ("<section class='panel'><h2>Evidencia adicional de la rueda</h2>"
+                  "<p>" + e(hold_reasons(p)) + "</p><p>" + e(comparison_receipts(p)) + "</p>"
+                  "<p><a href='/en-vivo/decisiones'>Motivos de HOLD por decisión</a> · "
+                  "<a href='/universo/discovery'>Descubrimientos y hora de selección</a> · "
+                  "<a href='/analitica/experimentos'>Laboratorio y muestra OOS</a> · "
+                  "<a href='/sistema/salud'>Alertas y salud</a></p>"
+                  "<p>Para medir oportunidades tardías se necesitan la señal original, la hora de selección y la ventana. "
+                  "El baseline de caja o caución exige capital, tasa y plazo comparables. El edge requiere "
+                  "una muestra fuera del entrenamiento. El ledger de cierres no certifica estas comparaciones.</p></section>")
+        return (notice(heading + " · " + day + " · " + clock_text(p.now.isoformat()))
+                + _action4_card(p, publication=publication) + committed_funnel(p)
+                + render_table(p, destination, tab, p.performance(today=True), "Journal de la rueda · ART", PERFORMANCE,
+                               detail, aggregate=True, note=note) + causal)
+    columns = p.store.columns("report_registry")
+    visible = " AND ".join(f"COALESCE(UPPER(TRIM({name})), '') <> 'IA_SEMANAL'"
+                           for name in ("period_type", "report_type") if name in columns)
+    page = p.store.page("report_registry", where=visible, order="id DESC" if "id" in columns else "", offset=p.offset)
     for row in page.rows:
         row.update(public_report_row(row))
         row["download"] = f"/api/reports/{row['id']}/pdf" if row.get("pdf_path") and row.get("id") else None

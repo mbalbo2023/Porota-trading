@@ -244,7 +244,9 @@ class UniverseOrchestrator:
             return (not bool(s["event_at"]), -float(row.get("tradeability_score") or 0), s["identity"])
         tradeable = {k for k in eligible if ranks.get(k, {}).get("tradeable")}
         measured = set(map(tuple, capacity.get("measured_identities", []))) if iol else eligible
-        prospects = sorted([s for s in current.values() if tuple(s["identity"]) in measured
+        opened_keys = set(opened)
+        prospective_keys = measured - opened_keys
+        prospects = sorted([s for s in current.values() if tuple(s["identity"]) in prospective_keys
             and (tuple(s["identity"]) in tradeable or s["event_at"])], key=priority)
         free = max(0, safe_limit-len(opened))
         discovery_slots = int(free > int(iol))
@@ -260,7 +262,7 @@ class UniverseOrchestrator:
         for s in current.values():
             k = tuple(s["identity"])
             before = s["state"]
-            state = "HOT" if k in set(opened) | hot else "WARM" if k in warm else "DISCOVERY"
+            state = "HOT" if k in opened_keys or k in hot else "WARM" if k in warm else "DISCOVERY"
             if before != state:
                 s["state"] = state
                 if {"DISCOVERY": 0, "WARM": 1, "HOT": 2}[state] > {"DISCOVERY": 0, "WARM": 1, "HOT": 2}[before]:
@@ -297,6 +299,7 @@ class UniverseOrchestrator:
             attempts = s.get("attempts", [])
             useful_fraction = sum(bool(v[2]) for v in attempts)/len(attempts) if attempts else None
             receipts = sorted({stamp(v[0]) for v in attempts})
+            capacity_rejection = None
             reasons = list(route["reason_codes"])
             reasons.extend(v[2] for v in s.get("source_failures", []))
             if k not in ready:
@@ -306,6 +309,7 @@ class UniverseOrchestrator:
             elif not route["generic_equity"]:
                 pass
             elif not valid_capacity:
+                capacity_rejection = "NO_OPEN_RECOMMENDATION"
                 reasons.append("SCANNER_CAPACITY")
             elif state == "DISCOVERY":
                 reasons.append("DISCOVERY_ONLY")
@@ -316,6 +320,8 @@ class UniverseOrchestrator:
             signal_ready = bool(state == "HOT" and warmed(s) and valid_capacity)
             telemetry.append({"identity": k, "family": k[1], "engine": route["engine"], "strategy": route["strategy"],
                 "state": state, "rank": row.get("rank"), "rank_components": row.get("components", {}),
+                "exit_priority": k in opened_keys, "prospective_hot": k in hot,
+                "capacity_rejection": capacity_rejection,
                 "tradeability_score": row.get("tradeability_score"), "opportunity_score": "NO_VERIFICADO",
                 "score_is_probability": False, "source": s.get("source"), "provenance": row.get("provenance", []),
                 "selected_at": s.get("selected_at"), "promoted_at": s.get("promoted_at"), "demoted_at": s.get("demoted_at"),
@@ -441,6 +447,7 @@ def apply_shared_allocation(plans, allocation, previous=None):
             for row in plan["telemetry"]:
                 if tuple(row["identity"]) == k:
                     row["selected_at"] = old_state.get("selected_at")
+                    row["capacity_rejection"] = "SHARED_BUDGET_EXHAUSTED"
                     row["rejection_reason"] = list(dict.fromkeys(row["rejection_reason"]+["SCANNER_CAPACITY"]))
         plan["selected"] = [k for k in plan["selected"] if tuple(k) not in rejected]
         plan["aggregate_rejected"] = rejected

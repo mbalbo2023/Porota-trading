@@ -11,6 +11,85 @@ from rc6_scheduler_snapshot import freshness_budget, instant, scheduled_export_p
 from .projection import Page, UNKNOWN, age, freshness, json_object, contract_labels, validated_metrics
 
 
+SELECTION_REASONS = {
+    "DISCOVERY_ONLY": "La variante continúa en observación inicial.",
+    "WARMUP_INCOMPLETE": "Faltan muestras para completar la ventana.",
+    "DEPTH_NO_VERIFICADO": "El libro no acredita profundidad utilizable.",
+    "SPREAD_NO_VERIFICADO": "El libro no acredita la diferencia entre compra y venta.",
+    "NO_RECENT_TRADES": "No se publicaron negocios recientes para este corte.",
+    "CATALOG_NOT_READY": "La variante no acredita aptitud de catálogo.",
+    "SOURCE_UNAVAILABLE": "La fuente de la variante no está disponible.",
+    "FAMILY_IDENTITY_MISMATCH": "La familia del contrato difiere de la identidad evaluada.",
+    "SPECIALIZED_LIFECYCLE": "Esta familia se observa con su motor especializado.",
+    "ETF_OPERATOR_HOLD": "La política del operador mantiene la entrada en espera.",
+    "INSUFFICIENT_ACTIVITY_EVIDENCE": "Faltan ruedas observadas para medir actividad.",
+    "LOW_ACTIVITY": "La actividad observada queda por debajo del umbral.",
+    "LIQUIDITY_UNITS_NO_VERIFICADO": "Falta acreditar la unidad del volumen o del monto negociado.",
+    "LOW_LIQUIDITY": "La liquidez observada queda por debajo del mínimo.",
+    "SPREAD_TOO_WIDE": "La diferencia de compra y venta supera el máximo.",
+    "INSUFFICIENT_DEPTH": "La profundidad del libro no alcanza para el tamaño PAPER.",
+    "STALE_QUOTES": "Venció la última cotización utilizable.",
+    "INSUFFICIENT_USEFUL_OBSERVATIONS": "Faltan observaciones útiles para acreditar el mercado.",
+    "STRATEGY_NOT_VALIDATED": "La estrategia especializada requiere validación.",
+    "PPI_REQUEST_IDENTITY_AMBIGUOUS": "La clave de consulta identifica más de una variante.",
+}
+
+
+def family_catalog_counts(p):
+    """Return zero only for successfully read tables, preserving both inventory clocks."""
+    from bs_instrument_contracts import FAMILIES, family_name
+
+    counts = {f: {} for f in sorted(FAMILIES)}
+    for table, required, sql, fields in (
+        ("financial_instrument_catalog", {"instrument_type", "last_seen_at"},
+         """SELECT instrument_type family, COUNT(*) catalog_variants,
+                   strftime('%Y-%m-%dT%H:%M:%fZ', MAX(julianday(last_seen_at))) catalog_as_of
+            FROM financial_instrument_catalog GROUP BY instrument_type""", ("catalog_variants",)),
+        ("candidate_identity_v2", {"instrument_type", "can_simulate", "status", "checked_at"},
+         """SELECT instrument_type family, COUNT(*) ledger_rows,
+                   SUM(CASE WHEN can_simulate=1 AND upper(status)='AVAILABLE' THEN 1 ELSE 0 END) ready,
+                   SUM(CASE WHEN upper(status)='PAUSED_EXPLICIT' THEN 1 ELSE 0 END) paused,
+                   strftime('%Y-%m-%dT%H:%M:%fZ', MAX(julianday(checked_at))) readiness_as_of
+            FROM candidate_identity_v2 GROUP BY instrument_type""", ("ledger_rows", "ready", "paused")),
+    ):
+        if not required <= p.store.columns(table):
+            continue
+        before = len(p.store.errors)
+        rows = p.store.query(sql)
+        if len(p.store.errors) != before:
+            continue
+        for group in counts.values():
+            group.update(dict.fromkeys(fields, 0))
+        for row in rows:
+            try:
+                family = family_name("FCI" if row["family"] == "FCI_LOCAL" else row["family"])
+            except ValueError:
+                continue
+            group = counts[family]
+            for key in fields:
+                group[key] += row[key]
+            for key in ("catalog_as_of", "readiness_as_of"):
+                stamp = row.get(key)
+                if stamp and (not group.get(key) or stamp > group[key]):
+                    group[key] = stamp
+    return counts
+
+
+def capacity_baseline(policy, engine):
+    """Keep the recorded policy mode separate from the per-engine instrument limit."""
+    policy = policy if isinstance(policy, dict) else {}
+    limits = policy.get("baseline_limits")
+    limit = limits.get(engine) if isinstance(limits, dict) else None
+    limit = limit if type(limit) is int and limit >= 0 else None
+    legacy = policy.get("baseline")
+    legacy = legacy if isinstance(legacy, str) and legacy.strip() else None
+    mode = legacy or policy.get("mode")
+    mode = mode if isinstance(mode, str) and mode.strip() else None
+    return {"baseline_mode": mode, "baseline_limit": limit,
+            # Preserve the original projection for callers reading either generation.
+            "baseline": limit if limit is not None else legacy}
+
+
 def current_open_capacity(p, plan, capacity):
     """Display only an unexpired SHADOW recommendation from the live OPEN cut."""
     return not open_capacity_gap(p, plan, capacity)
@@ -20,10 +99,14 @@ def open_capacity_gap(p, plan, capacity):
     phase = byma_paper_spot_phase(p.now)
     if phase != "OPEN":
         return f"La fase spot PAPER es {phase}. La capacidad ejecutable se mide durante OPEN."
+    if getattr(p, "market_provider", None) == "IOL_REST" and capacity.get("source") != "IOL_REST":
+        return "La capacidad del plan carece de una medición de la fuente IOL activa."
     if plan.get("phase") != "OPEN":
         return "El plan SHADOW pertenece a otro tramo de la rueda."
     if capacity.get("status") != "SHADOW_RECOMMENDATION":
-        return "El motor SHADOW no publicó una recomendación OPEN para este plan."
+        causes = capacity.get("reason_codes") or []
+        why = ", ".join(str(code) for code in causes[:5]) if isinstance(causes, list) else ""
+        return "El motor SHADOW no publicó una recomendación OPEN para este plan." + (" Motivo: " + why if why else "")
     if (capacity.get("mode") != "SHADOW" or type(capacity.get("real_orders_sent")) is not int
             or capacity["real_orders_sent"] != 0
             or capacity.get("real_routes") != "NOT_CALLED"
@@ -35,10 +118,12 @@ def open_capacity_gap(p, plan, capacity):
     if any(not isinstance(capacity.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", capacity[key])
            for key in ("evidence_digest", "configuration_fingerprint")):
         return "La recomendación OPEN no aporta hash de evidencia o de configuración válido."
-    grade = freshness(capacity.get("validated_as_of"), p.now, 120)
-    if grade != "FRESH":
-        return ("La medición OPEN venció (120 s)." if grade == "STALE" else
-                "La medición OPEN carece de un reloj de validación utilizable.")
+    evidence_clock = capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of")
+    measured_at = instant(evidence_clock)
+    if measured_at is None or measured_at > p.now:
+        return "La medición OPEN carece de un reloj de validación utilizable."
+    if (p.now - measured_at).total_seconds() > 120:
+        return "La medición OPEN venció (120 s)."
     expires = instant(capacity.get("expires_at"))
     if expires is None:
         return "La recomendación OPEN carece de un reloj de expiración válido."
@@ -48,19 +133,34 @@ def open_capacity_gap(p, plan, capacity):
 def shadow_rows(p, kind):
     live = None
     if (getattr(p, "market_provider", None) == "IOL_REST"
-            and kind in {"opportunities", "discovery", "tradeability", "exclusions", "events", "capacity"}):
-        from rc6_shadow_runtime.persistence import read_live_selection
-        live = read_live_selection(p.shadow_root, as_of=p.now)
+            and kind in {"opportunities", "discovery", "tradeability", "exclusions", "events", "capacity", "families", "strategies"}):
+        live = p.live_selection
     live_selection = live and live["state"] == "LIVE_SELECTION"
     cut = live if live_selection else p.shadow
     source_scope = "Selección SHADOW en rueda" if live_selection else "committed SHADOW"
-    if not live_selection and not p.shadow_fresh:
+    if not live_selection and (not p.shadow_fresh or (live and getattr(p, "selection_due", False))):
         return Page("CURRENT.json → committed SHADOW generation", state=UNKNOWN,
                     offset=p.offset, reason=(live or {}).get("reason") or cut.get("reason") or "SHADOW_CUT_NOT_FRESH")
     report = cut["report"]
     if not report:
         return Page("CURRENT.json → read_committed_generation (#466)", state=cut["state"], reason=cut["reason"])
     rows = []
+    measures = report.get("selection_measurements") or {}
+    measured_plans = measures.get("plans") or {}
+    if live_selection and kind in {"families", "strategies"}:
+        routing = measures.get("families")
+        if not isinstance(routing, list):
+            return Page(source_scope, as_of=report.get("as_of"), reason="LIVE_FAMILY_ROUTING_NOT_PUBLISHED")
+        inventory = family_catalog_counts(p)
+        for item in routing:
+            family = item["family"]
+            rows.append({**item, **inventory.get(family, {}), "source": source_scope,
+                         "blocker": ("El registro mantiene variantes en pausa explícita." if inventory.get(family, {}).get("paused")
+                                     else "La admisión PAPER se comprueba por variante en su motor."),
+                         "cadence": item.get("cadence_class"),
+                         "reason": "Política por familia y medición del universo de selección.",
+                         "mode": "SHADOW"})
+        return Page(source_scope, rows[p.offset:p.offset+10], len(rows), "AVAILABLE", p.offset, report.get("as_of"))
     if kind in {"opportunities", "discovery", "tradeability", "exclusions", "events", "capacity"}:
         engines = report.get("engines", {})
         if not isinstance(engines, dict):
@@ -68,6 +168,7 @@ def shadow_rows(p, kind):
         for engine, plan in engines.items():
             if not isinstance(plan, dict):
                 continue
+            metrics = measured_plans.get(engine, {})
             if kind == "capacity":
                 discovery = json_object(plan.get("discovery", {}))
                 capacity = json_object(plan.get("capacity", {}))
@@ -77,20 +178,37 @@ def shadow_rows(p, kind):
                 # usable now merely because the committed report retains it.
                 capacity_detail = (capacity if open_verified else {
                     key: capacity.get(key) for key in ("status", "reason_codes", "evidence_digest",
-                                                   "validated_as_of", "expires_at") if key in capacity})
+                                                   "validated_as_of", "generated_at", "expires_at") if key in capacity})
                 rows.append({**discovery, "engine": engine, "source": source_scope + " · engines.capacity",
                              "state": "SHADOW_RECOMMENDATION" if open_verified else UNKNOWN, "as_of": report.get("as_of"),
                              "safe_capacity": capacity.get("safe_limit") if open_verified else None, "safe_capacity_reason": gap,
-                             "baseline": report.get("capacity_policy", {}).get("baseline"),
+                             **capacity_baseline(report.get("capacity_policy"), engine),
+                             "capacity_clock": capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of"),
+                             "capacity_pairs": len(capacity["measured_identities"]) if open_verified
+                                 and isinstance(capacity.get("measured_identities"), list) else None,
+                             "capacity_cycles": capacity.get("completed_cycles") if open_verified else None,
+                             "scanner_capacity_rejects": (metrics["reason_counts"].get("SCANNER_CAPACITY", 0)
+                                                         if isinstance(metrics.get("reason_counts"), dict) else None),
+                             "evaluated": metrics.get("evaluated", plan.get("telemetry_total")),
+                             "retained": metrics.get("retained", len(plan["telemetry"]) if isinstance(plan.get("telemetry"), list) else None),
+                             "exit_priority_count": len(plan["opened_priority"]) if isinstance(plan.get("opened_priority"), list) else None,
                              "endpoint_budgets": capacity.get("slots_by_endpoint") if open_verified else None,
                              "endpoint_budgets_reason": gap,
                              "opened_priority": plan.get("opened_priority"), "capacity": capacity_detail,
-                             "planned_revisit": None, "achieved_revisit": None,
+                             "planned_revisit": metrics.get("revisit_planned_range"), "achieved_revisit": metrics.get("revisit_measured_range"),
                              "hot": plan.get("hot_count"), "warm": plan.get("warm_count"), "discovery": plan.get("discovery_count"),
                              "reason": ("Recomendación SHADOW medida; política de admisión independiente" if open_verified
                                         else gap)})
                 continue
-            for raw in plan.get("telemetry", []):
+            capacity = json_object(plan.get("capacity", {}))
+            capacity_gap = open_capacity_gap(p, plan, capacity)
+            sample = plan.get("telemetry", [])
+            if kind == "exclusions" and isinstance(metrics.get("exclusion_examples"), list):
+                sample = metrics["exclusion_examples"]
+            if kind == "events" and isinstance(metrics.get("event_examples"), list):
+                sample = metrics["event_examples"]
+            opened_keys = {tuple(k) for k in plan.get("opened_priority", [])}
+            for raw in sample:
                 if not isinstance(raw, dict):
                     continue
                 identity = raw.get("identity")
@@ -109,8 +227,31 @@ def shadow_rows(p, kind):
                        "generation_id": cut["pointer"]["generation_id"], "configuration_fingerprint": cut["manifest"]["configuration_fingerprint"]}
                 reasons = [str(value) for value in raw.get("rejection_reason", []) if value] if isinstance(raw.get("rejection_reason"), list) else []
                 row["reason_summary"] = " · ".join(reasons[:2]) + (f" · +{len(reasons) - 2} motivos (ver detalle)" if len(reasons) > 2 else "")
-                if row["freshness"] != "FRESH":
-                    row["freshness"] = freshness(row["as_of"], p.now)
+                priority = raw.get("exit_priority", tuple(identity) in opened_keys)
+                row["priority_kind"] = ("Supervisión de salida de una posición abierta" if priority else
+                                        "Cupo prospectivo HOT" if raw.get("prospective_hot") else "Observación de estrategia")
+                row["capacity_effect"] = {"NO_OPEN_RECOMMENDATION": "Este plan carece de capacidad OPEN acreditada.",
+                    "SHARED_BUDGET_EXHAUSTED": "El presupuesto compartido se agotó antes de asignar este turno."}.get(
+                    raw.get("capacity_rejection"), "No se registró rechazo de capacidad." if "SCANNER_CAPACITY" not in reasons
+                    else "El formato anterior conserva SCANNER_CAPACITY sin su causa específica.")
+                explained = [row["capacity_effect"] if code == "SCANNER_CAPACITY" else
+                             SELECTION_REASONS.get(code, "La fuente registró el motivo " + code + ".") for code in reasons]
+                row["reason_detail"] = " ".join(explained) or row["priority_kind"]
+                row["reason_display"] = " · ".join(explained[:2]) + (
+                    f" · +{len(reasons)-2} motivos en detalle" if len(reasons) > 2 else "")
+                if not reasons:
+                    row["reason_display"] = row["priority_kind"]
+                row["preopen_digest"] = plan.get("preopen_digest")
+                row["capacity_open_limit"] = None if capacity_gap else capacity.get("safe_limit")
+                row["capacity_open_limit_reason"] = capacity_gap
+                components = raw.get("rank_components") or {}
+                depth = components.get("depth_paper_multiple") or {}
+                if depth.get("status") == "VERIFIED_INPUT":
+                    row["rank_depth"] = {k: depth[k] for k in ("p50", "p95", "unit", "samples") if k in depth}
+                row["rank_depth_reason"] = "El ranking previo a la apertura no publicó profundidad verificada."
+                row["capacity_clock"] = capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of")
+                row["tradeability_reason"] = "La evaluación previa de esta variante no publicó un puntaje de aptitud de mercado."
+                row["as_of"] = row["as_of"] or report.get("as_of")
                 if kind == "exclusions" and not raw.get("rejection_reason"):
                     continue
                 if kind == "events":
@@ -166,6 +307,30 @@ def shadow_rows(p, kind):
         if not rows:
             return Page("CURRENT.json · committed SHADOW generation", total=0, state="AVAILABLE",
                         offset=p.offset, as_of=report.get("as_of"))
+    if kind == "exclusions":
+        complete = bool(measured_plans) and not measures.get("missing_plans") and all(type(m.get("with_reasons")) is int for m in measured_plans.values())
+        if complete:
+            total = sum(m["with_reasons"] for m in measured_plans.values())
+            assessed = sum(m["evaluated"] for m in measured_plans.values())
+            reason = (f"{total} evaluaciones con motivos sobre {assessed} filas de plan; "
+                      f"{len(rows)} detalles accesibles en la muestra. Una variante puede figurar en dos planes.")
+        else:
+            missing = measures.get("missing_plans")
+            reason = ("Falta la telemetría de " + ", ".join(missing) + ". Los detalles pertenecen a los planes publicados."
+                      if missing else "El corte anterior sólo guardó la muestra seleccionada. Se desconoce el total de exclusiones.")
+        return Page(source_scope, rows[p.offset:p.offset+10], len(rows) if complete or rows else None,
+                    "AVAILABLE" if complete or rows else UNKNOWN, p.offset, report.get("as_of"), reason)
+    if live_selection and kind in {"opportunities", "discovery", "tradeability"} and measured_plans:
+        counts = ", ".join(f"{engine} {m['retained']}/{m['evaluated']}" for engine, m in measured_plans.items())
+        note = f"Detalle retenido / variantes evaluadas por plan · {counts}."
+        if measures.get("missing_plans"):
+            note += " Falta la telemetría de " + ", ".join(measures["missing_plans"]) + "."
+        return Page(source_scope, rows[p.offset:p.offset+10], len(rows), "AVAILABLE", p.offset, report.get("as_of"), note)
+    if live_selection and kind == "events" and not rows:
+        measured = bool(measured_plans) and not measures.get("missing_plans") and all(
+            isinstance(m.get("event_examples"), list) for m in measured_plans.values())
+        return Page(source_scope, total=0 if measured else None, state="AVAILABLE" if measured else UNKNOWN,
+                    as_of=report.get("as_of"), reason="" if measured else "La selección sólo conserva una muestra de eventos.")
     return Page("live-selection.json.gz · SHADOW en rueda" if live_selection else "CURRENT.json · committed SHADOW generation",
                 rows[p.offset:p.offset + 10], len(rows),
                 "AVAILABLE" if rows or kind in {"opportunities", "events"} else UNKNOWN,
@@ -361,18 +526,17 @@ def logs(p):
 
 
 def family_summary(p):
-    s = p.store
-    if not {"instrument_type", "status", "can_simulate", "checked_at"} <= s.columns("candidate_identity_v2"):
-        return Page("candidate_identity_v2", reason="CANONICAL_READINESS_NOT_PUBLISHED")
-    errors = len(s.errors)
-    count = s.query("SELECT COUNT(DISTINCT instrument_type) n FROM candidate_identity_v2")
-    rows = s.query("""SELECT instrument_type family,COUNT(*) candidates,
-        SUM(CASE WHEN can_simulate=1 AND upper(status)='AVAILABLE' THEN 1 ELSE 0 END) ready,
-        MAX(checked_at) as_of FROM candidate_identity_v2 GROUP BY instrument_type
-        ORDER BY instrument_type LIMIT 10 OFFSET ?""", (p.offset,))
-    if len(s.errors) != errors:
-        return Page("candidate_identity_v2", reason="FAMILY_SUMMARY_READ_ERROR")
-    for row in rows:
-        row.update(source="candidate_identity_v2", scope="Variantes de catálogo agrupadas por familia",
-                   reason="Aptitud registrada en candidate_identity_v2")
-    return Page("candidate_identity_v2", rows, count[0]["n"] if count else None, "AVAILABLE", p.offset)
+    before = len(p.store.errors)
+    inventory = family_catalog_counts(p)
+    if len(p.store.errors) != before:
+        return Page("catálogo y registro de aptitud", reason="FAMILY_SUMMARY_READ_ERROR")
+    if not any(group for group in inventory.values()):
+        return Page("catálogo y registro de aptitud", reason="CANONICAL_READINESS_NOT_PUBLISHED")
+    rows = [
+        {**group, "family": family, "candidates": group.get("catalog_variants"),
+         "as_of": group.get("readiness_as_of"), "source": "financial_instrument_catalog · candidate_identity_v2",
+         "scope": "Variantes de catálogo agrupadas por familia",
+         "reason": "Inventario físico y evaluación de aptitud por familia."}
+        for family, group in inventory.items()]
+    return Page("financial_instrument_catalog · candidate_identity_v2", rows[p.offset:p.offset+10],
+                len(rows), "AVAILABLE", p.offset)

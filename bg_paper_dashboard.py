@@ -2071,17 +2071,17 @@ def learning_page():
                 "green" if Decimal(item["net_total"])>0 else "red" if Decimal(item["net_total"])<0 else "gray")
           for item in expectancy),
     ))
-    counterfactual = counterfactual_learning.read()
+    counterfactual = counterfactual_learning.read_bounded(as_of=datetime.now(TZ))
     cf_counts = counterfactual["counts"]
     cf_cards = "".join((
         _card("Contrafácticos verificables", sum(cf_counts[key] for key in ("WOULD_CONFIRM", "WOULD_WARN", "WOULD_REJECT")),
-              "Sólo con decisión original y snapshot comparable", "green" if counterfactual["available"] else "gray"),
+              "Sólo con decisión original y snapshot comparable", "gray"),
         _card("Confirmaría", cf_counts["WOULD_CONFIRM"], "Evidencia observacional; no reescribe la decisión", "green" if cf_counts["WOULD_CONFIRM"] else "gray"),
         _card("Advertiría / rechazaría", cf_counts["WOULD_WARN"] + cf_counts["WOULD_REJECT"],
               "Señales que la capa nueva habría marcado", "yellow" if (cf_counts["WOULD_WARN"] + cf_counts["WOULD_REJECT"]) else "gray"),
         _card("No evaluables", cf_counts["INSUFFICIENT_EVIDENCE"],
               "Nunca se inventa un resultado sin evidencia contemporánea", "yellow" if cf_counts["INSUFFICIENT_EVIDENCE"] else "green"),
-    ))
+    )) if cf_counts else _card("Contrafácticos", "Sin medición", counterfactual["reason"], "gray")
     cf_rows = "".join(
         f"<tr><td>{_e(row['candidate_id'])}</td><td><b>{_e(row['symbol'])}</b></td>"
         f"<td>{_status(row['original_decision'])}</td><td>{_status(row['outcome'])}</td>"
@@ -2096,7 +2096,7 @@ def learning_page():
         "No cambia decisiones pasadas, parámetros, riesgo ni rutas de órdenes.</div>"
         "<table class='paper-table'><tr><th>Candidato</th><th>Instrumento</th><th>Decisión original</th><th>Contrafáctico</th>"
         "<th>Evidencia</th><th>Motivo</th></tr>" + cf_rows + "</table>"
-        f"<p class='paper-muted'>Fuente: {_e(counterfactual['source'])} · publicado: {_local_time(counterfactual['generated_at'])}</p></div>"
+        f"<p class='paper-muted'>Fuente: {_e(counterfactual['source'])} · publicado: {_local_time(counterfactual.get('as_of'))}</p></div>"
     )
     body=(f"<h1>Aprendizaje del sistema</h1><div class='paper-grid'>{cards}</div>"
           "<div class='paper-notice'><b>Aprendizaje event-driven.</b> Cada compra simulada conserva señal, economía, riesgo, liquidez, resultado y lección. "
@@ -2280,7 +2280,7 @@ def reports_page():
     today=datetime.now(TZ).date().isoformat()
     # IA intradía/paquetes IA: legado deprecado. No forman parte de la operación HF6-v2.
     recent_cutoff=(datetime.now(TZ).date()-timedelta(days=7)).isoformat()
-    reports=[r for r in reports if r.get('period_type')!='IA_SEMANAL'
+    reports=[r for r in reports if not any(str(r.get(key) or '').strip().upper() == 'IA_SEMANAL' for key in ('period_type', 'report_type'))
              and (r.get('period_type')!='DIARIO' or r.get('period_key','')>=recent_cutoff)]
     body=("<h1>Reportes</h1>"
           "<p class='paper-muted'>Reportes operativos PAPER. La experiencia principal usa tarjetas verticales para tablet/móvil.</p>"
@@ -3566,7 +3566,9 @@ def install(app,check_auth):
     def report_download(report_id:int,kind:str,request:Request,token:str=Query(default=""),authorization:str|None=Header(default=None)):
         auth(request,token,authorization)
         if kind not in {"pdf","ai"}: raise HTTPException(404,"Tipo no disponible")
-        rows=_rows("SELECT pdf_path,ai_path,state,detail FROM report_registry WHERE id=?",(report_id,))
+        rows=_rows("SELECT * FROM report_registry WHERE id=?",(report_id,))
+        if rows and any(str(rows[0].get(key) or "").strip().upper() == "IA_SEMANAL" for key in ("period_type", "report_type")):
+            raise HTTPException(404, "Informe retirado")
         if rows and not report_has_content_provenance(rows[0]):
             raise HTTPException(409,LEGACY_REPORT_PROVENANCE_MISSING)
         path=Path(rows[0]["pdf_path" if kind=="pdf" else "ai_path"]) if rows and rows[0].get("pdf_path" if kind=="pdf" else "ai_path") else None

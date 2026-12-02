@@ -416,6 +416,18 @@ def durable_report_view(report, *, catalog_ready_count, engine_views=None, famil
     # unknown source value stays unknown; it is never promoted to complete.
     view["input_quality"] = {"observation_read_truncated":
                              truncated if type(truncated) is bool else "NO_VERIFICADO"}
+    event_risk = report.get("event_risk")
+    if isinstance(event_risk, list):
+        event_risk = {"rows": event_risk}
+    if isinstance(event_risk, dict):
+        event_rows = event_risk.get("rows")
+        if isinstance(event_rows, list):
+            keys = ("symbol", "state", "reason", "as_of", "known_at", "published_at", "source")
+            view["event_risk"] = {k: event_risk[k] for k in ("source", "state", "as_of") if k in event_risk}
+            # A bounded page retains the producer's observed sample size.
+            view["event_risk"].update(total=event_risk.get("total", len(event_rows)),
+                                      rows=[{k: row[k] for k in keys if k in row} if isinstance(row, dict)
+                                            else None for row in event_rows[:100]])
     view["catalog_ready_count"] = catalog_ready_count
     view["engines"] = {}
     for engine, plan in (() if engine_views is not None else report["engines"].items()):
@@ -937,10 +949,20 @@ class ShadowRuntime:
                 from .persistence import LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA
 
                 live = durable_report_view(report, catalog_ready_count=ready_count)
+                from .selection_measurements import retain_live_receipt, selection_measurements
+                if live.get("status") == "SHADOW_OBSERVING":
+                    live["selection_measurements"] = selection_measurements(report)
+                fingerprint = digest(live)
+                source, tree = os.getenv("POROTA_BUILD_SHA"), os.getenv("POROTA_CANDIDATE_TREE_SHA")
+                try:
+                    receipt = retain_live_receipt(files, live, fingerprint, source, tree)
+                except (ValueError, OSError, TypeError):
+                    receipt = {"status": "RETENTION_UNAVAILABLE"}
+                    LOG.warning("SHADOW_LIVE_RECEIPT_RETENTION_UNAVAILABLE")
                 files.write(checkpoint_name, durable_checkpoint_view(checkpoint))
                 files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA,
-                    "report": live, "sha256": digest(live), "source_sha": os.getenv("POROTA_BUILD_SHA"),
-                    "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA")})
+                    "report": live, "sha256": fingerprint, "source_sha": source,
+                    "source_tree": tree, "retained_receipt": receipt})
                 return live
             hot = report
             if spool:
@@ -1000,8 +1022,9 @@ class ShadowRuntime:
             # Never call a signal, economics or risk result as an execution
             # callback. These reports cannot reach the factual broker.
             if spool:
-                for key in ('economic_exit_lab', 'entry_signal_lab', 'operational_funnel'):
-                    hot[key] = report[key]
+                for key in ('economic_exit_lab', 'entry_signal_lab', 'operational_funnel', 'event_risk'):
+                    if key in report:
+                        hot[key] = report[key]
                 # Restore all bounded dashboard metadata from the actual audit.
                 for key in ('preopen_immutable', 'preopen_file', 'preopen_quality',
                             'capacity_open_status', 'observation_execution', 'active_paper_scanner_authority'):
@@ -1253,8 +1276,14 @@ def run_worker(database, stop, *, clock_fn=None):
                         getattr(worker, "last_sqlite_diagnostics", None))
                     with worker.files as files:
                         if live_selection:
-                            from .persistence import LIVE_SELECTION_FILE
+                            from .persistence import LAST_SELECTION_FAILURE, LIVE_SELECTION_FILE, read_live_selection
+                            prior = read_live_selection(files.root, as_of=failure["as_of"])
+                            failure["last_success_at"] = prior.get("last_success_at")
+                            failure.update(source_sha=os.getenv("POROTA_BUILD_SHA"),
+                                           source_tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"))
+                            failure["failure_digest"] = digest(failure)
                             files.write(LIVE_SELECTION_FILE, failure)
+                            files.write(LAST_SELECTION_FAILURE, failure)
                         else:
                             files.write("status.json", failure)
                 except (OSError, ValueError):

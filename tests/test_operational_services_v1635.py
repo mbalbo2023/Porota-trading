@@ -231,7 +231,7 @@ def test_successful_report_artifact_does_not_turn_unattested_content_green(
           FROM operational_jobs WHERE job_key='REPORTS'""").fetchone()
         paths = connection.execute("""SELECT period_type,ai_path FROM report_registry
           WHERE period_type IN ('DIARIO', 'IA_SEMANAL')""").fetchall()
-    assert {period for period, _ in paths} == {"DIARIO", "IA_SEMANAL"}
+    assert {period for period, _ in paths} == {"DIARIO"}
     for _, stored in paths:
         assert stored.endswith(".json.gz")
         with gzip.open(stored, "rt", encoding="utf-8") as report:

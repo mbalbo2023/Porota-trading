@@ -1,20 +1,37 @@
 """Trader-oriented table contracts shared by pure views."""
-from .components import fields, notice, table, filters_form
+from .components import fields, notice, table
 
-OPPORTUNITIES = fields("rank|Prioridad|number;symbol|Ticker;state|Observación|status;strategy|Estrategia;tradeability|Tradeability · no direccional|score;reason_summary|Motivos principales")
-OPPORTUNITY_DETAIL = fields("family|Familia;warmup|Warmup;freshness|Freshness|status;signal|Señal|status;economics|Economics|status;risk|Risk|status;entry_authority|Autoridad de entrada;rank_components|Componentes del rank;selected_at|Seleccionado|time;promoted_at|Promoción|time;demoted_at|Democión|time;last_useful_observation_at|Última observación útil|time;usable_observation_fraction|Fracción útil;revisit_seconds|Revisit planificado (s)|number;achieved_revisit_seconds|Revisit logrado (s)|number;discovery_age|Discovery age (s)|number;book_at|Reloj del book|time;pipeline|Cadena signal/economics/risk;rejection_reason|Reason codes;preopen_digest|Preopen digest;configuration_fingerprint|Config fingerprint;generation_id|Generación comprometida;provenance|Provenance")
-POSITIONS = fields("symbol|Posición;opened_at|Apertura|datetime;strategy|Estrategia;unrealized_pnl|Ganancia/pérdida PAPER|money;quantity|Cantidad original|number;entry_price|Entrada|money;freshness|Mark freshness|status;exit_state|Supervisor de salida|status")
-POSITION_DETAIL = fields("side|Lado;unit|Unidad;remaining_quantity|Cantidad remanente verificada|number;mark|Mark · no ejecutable sin book verificado|money;executable_mark|Ejecutabilidad|status;unrealized_pnl|PnL no realizado medido|money;partial_sales|Realizado parcial (ledger);entry_cost|Costos de entrada|money;exit_cost|Costos de salida|money;time_in_position_seconds|Tiempo en posición (s)|number;stop_price|Stop|money;target_price|Target|money;stop_distance|Distancia al stop;target_distance|Distancia al target;maxhold_at|MaxHold hasta|time;maxhold_remaining|MaxHold restante (s)|number;eod_at|EOD hasta|time;eod_remaining|EOD restante (s)|number;mark_as_of|Reloj del mark|time;bid_depth|Liquidez / bid depth;supervised_at|Última supervisión|time;exit_due_at|Salida pendiente hasta|time;exit_reason|Bloqueo de salida;workers|Estado de lectores/supervisión;exit_reader_state|Lector de salidas|status;risk_contribution|Contribución al riesgo;lifecycle|Lifecycle especializado;mfe|MFE · trayectoria validada;mae|MAE · trayectoria validada")
-CLOSES = fields("symbol|Cierre;opened_at|Apertura|datetime;closed_at|Cierre|datetime;close_reason|Motivo de salida;net_pnl|PnL neto|money;strategy|Estrategia;currency|Moneda")
-CLOSE_DETAIL = fields("time_in_position_seconds|Duración (s)|number;gross_pnl|PnL bruto|money;entry_cost|Costo entrada|money;exit_cost|Costo salida|money;stop_price|Stop|money;target_price|Target|money;maxhold_at|MaxHold|time;eod_at|EOD|time;expected_economics|Resultado vs economics esperado;mfe|MFE · trayectoria validada;mae|MAE · trayectoria validada")
-DECISIONS = fields("decided_at|Decisión|datetime;symbol|Identidad;final|Resultado factual|status;strategy|Estrategia;economics|Economics|status;reason|Motivo principal")
-DECISION_DETAIL = fields("previous_state|Estado previo|status;signal|Señal|status;risk|Risk|status;score|Score · NO PROBABILIDAD|score;features|Variables causales;expected_cost|Costo esperado|money;provider_clock|Reloj provider|time;receipt_clock|Reloj recibido|time;liquidity|Liquidez / profundidad;risk_usage|Uso del riesgo;decision_key|Evidence ID;evidence|Evidencia inmutable;gates|Gate factual")
+OPPORTUNITIES = fields("rank|Prioridad|number;symbol|Ticker;state|Observación|status;strategy|Estrategia;tradeability|Tradeability · no direccional|score;reason_display|Motivos principales")
+OPPORTUNITY_DETAIL = fields("engine|Plan de observación;priority_kind|Prioridad por posición o estrategia;capacity_effect|Efecto de capacidad;capacity_open_limit|Capacidad OPEN verificada del plan|count;capacity_clock|Medición de capacidad del plan|datetime;rank_depth|Profundidad evaluada en el ranking previo a la apertura;family|Familia;warmup|Warmup;freshness|Freshness|status;signal|Señal|status;economics|Economics|status;risk|Risk|status;entry_authority|Autoridad de entrada;rank_components|Componentes del rank;selected_at|Seleccionado|time;promoted_at|Promoción|time;demoted_at|Democión|time;last_useful_observation_at|Última observación útil|time;usable_observation_fraction|Fracción útil;revisit_seconds|Revisit planificado (s)|number;achieved_revisit_seconds|Revisit logrado (s)|number;discovery_age|Discovery age (s)|number;book_at|Reloj del book|time;pipeline|Cadena signal/economics/risk;reason_detail|Motivos de observación;rejection_reason|Códigos del productor;preopen_digest|Preopen digest;configuration_fingerprint|Config fingerprint;generation_id|Generación comprometida;provenance|Provenance")
+POSITIONS = fields("symbol|Instrumento;opened_at|Apertura|datetime;strategy|Estrategia;unrealized_pnl|Ganancia/pérdida PAPER|money;quantity|Cantidad original|number;entry_price|Precio de entrada|money;freshness|Frescura de la marca|status;exit_state|Supervisor de salida|status")
+POSITION_DETAIL = fields("side|Lado de la posición;unit|Unidad contractual;remaining_quantity|Cantidad remanente verificada|number;mark|Marca indicativa|money;mark_as_of|Reloj de la marca|time;mark_recorded_at|Registro de la marca|time;executable_mark|Liquidez de salida observada|status;exit_quote_price|Precio de salida observado|money;bid_depth|Profundidad de salida|number;exit_quote_at|Reloj del libro de salida|time;unrealized_pnl|PnL no realizado medido|money;sale_summary|Ventas parciales;entry_cost|Costos de entrada pagados|money;paid_exit_cost|Costos de salida incurridos|money;estimated_exit_cost|Costo estimado de salida con tarifa PAPER de entrada, sin rebaja|money;time_in_position_seconds|Tiempo en posición (s)|number;stop_price|Stop|money;target_price|Objetivo|money;maxhold_at|Permanencia máxima hasta|time;maxhold_remaining|Permanencia restante (s)|number;eod_at|Salida de fin de rueda|time;eod_remaining|Fin de rueda restante (s)|number;supervised_at|Última supervisión|time;exit_due_at|Intención de salida desde|time;exit_reason|Estado de salida;trigger|Primer libro disparador;workers|Lectores y supervisión;mfe|MFE observada|percent;mae|MAE observada|percent;trajectory_coverage|Cobertura de libros;trajectory_reason|Alcance de la medición")
+CLOSES = fields("symbol|Instrumento;opened_at|Apertura|datetime;closed_at|Cierre|datetime;reason|Motivo de salida;net_pnl|PnL neto|money;strategy|Estrategia;currency|Moneda")
+CLOSE_DETAIL = fields("time_in_position_seconds|Duración (s)|number;close_reason|Código de salida;gross_pnl|PnL bruto|money;entry_cost|Costo de entrada|money;exit_cost|Costo de salida|money;stop_price|Stop|money;target_price|Objetivo|money;maxhold_at|Permanencia máxima hasta|time;eod_at|Salida de fin de rueda|time;trigger|Primer libro disparador;exit_due_at|Intención de salida desde|time;exit_fills|Ventas simuladas;admission_at|Admisión PAPER|time;entry_authority|Procedencia de la admisión;realized_net_return|Retorno neto realizado|percent;expected_economics|Economía prevista en la entrada;mfe|MFE observada|percent;mae|MAE observada|percent;trajectory_coverage|Cobertura de libros;trajectory_reason|Alcance de la medición")
+DECISIONS = fields("decided_at|Decisión|datetime;symbol|Instrumento;final|Resultado factual|status;strategy|Estrategia;economics|Economía|status;first_filter|Primer filtro o resultado")
+DECISION_DETAIL = fields("reason|Motivo registrado;identity_reason|Fuente de la identidad;signal|Señal|status;risk|Riesgo|status;score|Puntaje|score;economics_detail|Evaluación económica y costos;exit_admission|Lector EXIT al decidir;provider_clock|Reloj del libro|time;receipt_clock|Recepción de la cotización|time;liquidity|Puntas y profundidad;decision_key|ID de evidencia;evidence|Evidencia contemporánea;gates|Evaluación factual")
 CATALOG = fields("symbol|Ticker;family|Familia;readiness|Aptitud de catálogo|status;market|Mercado;currency|Moneda;settlement|Settlement")
 CATALOG_DETAIL = fields("catalog_reason|Motivo de aptitud;description|Descripción;identity_source|Origen de la identidad;settlement_source|Evidencia del plazo;status|Estado del catálogo|status;readiness_as_of|Evaluación de catálogo|time;last_seen_at|Catálogo as_of|time;strategy_route|Ruta de estrategia;universe_state|Estado del universo|status;tradeability|Tradeability · NO PROBABILIDAD|score;metadata|Contrato / evidencia de catálogo;active_position|Posición activa;candidate|Candidato observado")
-CAPACITY = fields("engine|Engine;state|Evidencia OPEN|status;safe_capacity|Capacidad demostrada|number;baseline|Baseline;hot|HOT|number;warm|WARM|number")
-CAPACITY_DETAIL = fields("discovery|DISCOVERY|number;p50_age_seconds|Discovery age p50 (s)|number;p95_age_seconds|Discovery age p95 (s)|number;max_discovery_age|Discovery age max (s)|number;touched_fraction_in_window|Touched fraction;fresh_useful_fraction|Useful observation fraction;distinct_observation_fraction|Distinct observation fraction;planned_revisit|Revisit planificado (s)|number;achieved_revisit|Revisit logrado (s)|number;scanner_capacity_rejects|Scanner capacity rejects|number;endpoint_budgets|Endpoint budgets;opened_priority|Prioridad OPENED / EXIT;latency_p50|Latencia p50 (ms)|number;latency_p95|Latencia p95 (ms)|number;capacity|Evidencia de capacidad;by_family_source|Coverage por familia/fuente;missed_late_discovery|Late/missed discovery causal")
+CAPACITY = fields("engine|Engine;state|Evidencia OPEN|status;safe_capacity|Capacidad demostrada|count;baseline_mode|Modo de la política de capacidad;baseline_limit|Cupo base configurado del motor|count;hot|HOT prospectivos|count;warm|WARM|count")
+CAPACITY_DETAIL = fields("evaluated|Variantes evaluadas en este plan|count;retained|Variantes con detalle en la selección|count;exit_priority_count|Posiciones con prioridad de salida|count;capacity_clock|Medición de capacidad|datetime;capacity_pairs|Pares de negocio y libro medidos por IOL|count;capacity_cycles|Ciclos completos de capacidad IOL|count;discovery|DISCOVERY|count;p50_age_seconds|Discovery age p50 (s)|number;p95_age_seconds|Discovery age p95 (s)|number;max_discovery_age|Discovery age max (s)|number;touched_fraction_in_window|Touched fraction;fresh_useful_fraction|Useful observation fraction;distinct_observation_fraction|Distinct observation fraction;planned_revisit|Revisita prevista mín./máx. (s);achieved_revisit|Revisita medida mín./máx. (s);scanner_capacity_rejects|Scanner capacity rejects|number;endpoint_budgets|Endpoint budgets;opened_priority|Prioridad OPENED / EXIT;latency_p50|Latencia p50 (ms)|number;latency_p95|Latencia p95 (ms)|number;capacity|Evidencia de capacidad;by_family_source|Coverage por familia/fuente;missed_late_discovery|Late/missed discovery causal")
 WORKERS = fields("worker|Worker;state|Estado|status;as_of|Heartbeat|time;age_seconds|Age (s)|number;freshness|Freshness|status")
 WORKER_DETAIL = fields("last_success_at|Último éxito|time;last_error|Último error;code|Motivo operativo;last_attempt_at|Último intento|time;real_orders_sent|Órdenes reales|number;supervised_positions|Posiciones supervisadas;coverage_exception|Excepción de coverage;detail|Detalle técnico")
+
+
+def worker_detail(row):
+    if row.get("worker") == "Scalping":
+        columns = fields("code|Motivo operativo;reason_code|Código del filtro;priority|Selección del Gateway;last_attempt_at|Último intento registrado|datetime;last_success_at|Última evaluación completada|datetime;heartbeat_budget_seconds|Vigencia del heartbeat (s)|number;failed|Fallos del lote|count;fresh_count|Variantes frescas|count;evaluated_count|Variantes evaluadas|count;confirmed_identities|Ventanas confirmadas|count;candidates|Candidatas|count;real_orders_sent|Órdenes reales|count")
+        if row.get("prioritized_count") is not None:
+            columns += fields("prioritized_count|Prioridades WebSocket|count;with_window_count|Prioridades con ventana|count")
+        if row.get("persisted_results") is not None:
+            columns += fields("persisted_attempt|Corte de los descartes guardados|datetime;persisted_results|Resultado por variante del último intento|variant_results")
+        elif row.get("variant_results") is not None:
+            columns += fields("variant_results|Resultado por variante del corte|variant_results")
+        return columns
+    if row.get("worker") == "Selector dinámico SHADOW":
+        return fields("source|Fuente de la medición;last_attempt_at|Último intento|datetime;last_success_at|Última publicación válida|datetime;code|Motivo;detail|Detalle")
+    return WORKER_DETAIL
+
+
 SOURCES = fields("component|Fuente / scope;state|Estado|status;role|Autoridad;freshness|Freshness|status;as_of|Chequeo|time")
 SOURCE_DETAIL = fields("observed_state|Último estado registrado|status;check_freshness|Frescura del chequeo|status;data_freshness|Frescura del dato|status;data_quality|Calidad de datos;decision_effect|Efecto en decisiones;checked_age_seconds|Edad del chequeo (s)|number;cadence|Cadencia / autoridad;provider_clock|Provider / event clock|time;receipt_clock|Receipt / capture clock|time;lkg|Last Known Good|time;scope|Campos/familias afectados;conflicts|Conflictos;detail|Diagnóstico scoped")
 BALANCES = fields("currency|Moneda;equity|Patrimonio PAPER|money;valuation_state|Calidad de valuación|status;cash|Caja disponible|money;exposure|Exposición|money;unrealized_pnl|PnL no realizado|money")
@@ -25,17 +42,38 @@ PERFORMANCE = fields("currency|Moneda;strategy|Estrategia;net_pnl|PnL neto|money
 PERFORMANCE_DETAIL = fields("family|Familia;gross_pnl|PnL bruto|money;win_rate|Win rate · con muestra|percent;expectancy|Expectancy|money;avg_win|Ganancia media|money;avg_loss|Pérdida media|money;drawdown|Drawdown|money;holding_time|Duración media|number;edge|Edge / OOS;as_of|Último cierre|datetime")
 
 
-def render_table(p, destination, tab, page, title, columns, detail=(), *, filters=False, catalog=False, note="", aggregate=False, identity=True, evidence=True):
+def render_table(p, destination, tab, page, title, columns, detail=(), *, note="", aggregate=False, identity=True, evidence=True):
     from .navigation import view_path
     path = view_path(destination, tab)
-    form = filters_form(path, p.filters, catalog=catalog, positions=page.source == "paper_positions") if filters else ""
-    return ((notice(note) if note else "") + form +
+    return ((notice(note) if note else "") +
             table(page, title, columns, detail, path=path, filters=p.filters, aggregate=aggregate, identity=identity, evidence=evidence))
+
+
+def selection_scope(p):
+    from .components import clock_text
+    data = getattr(p, "selection_measurements", {})
+    if not data:
+        return None
+    cohort = p.live_cohort
+    return (f"{p.filters.get('currency') or 'ARS'} · selección IOL en rueda · {clock_text(data.get('as_of'))} · "
+            + (f"{cohort['evaluated']} variantes distintas evaluadas" if 'evaluated' in cohort
+               else "la selección no publicó esta cohorte de moneda"))
 
 
 def committed_funnel(p):
     from .components import PAGE_REASONS, funnel, e, clock, unverified
     from urllib.parse import urlencode
+    scope_live = selection_scope(p)
+    if scope_live and p.filters.get("channel") in {None, "UNIVERSE_SHADOW"}:
+        from .components import metric
+        current = p.live_cohort
+        items = (("Elegibles por estrategia", "eligible"), ("Con filtros de mercado cumplidos", "tradeable"),
+                 ("WARM", "warm"), ("HOT prospectivos", "hot"), ("Con prioridad de salida", "exit_priority"))
+        cards = "".join(metric(label, current.get(key), kind="count",
+                               reason="La selección no midió esta cohorte.") for label, key in items)
+        return "<section class='panel'><h2>Embudo de observación en rueda</h2><p>" + e(scope_live) + "</p><div class='metric-grid'>" + cards + "</div></section>"
+    if getattr(p, "selection_due", False) and p.filters.get("channel") in {None, "UNIVERSE_SHADOW"}:
+        return notice("Embudo sin un corte verificable. " + PAGE_REASONS.get(p.live_selection.get("reason"), "La selección de rueda no publicó los conteos de esta moneda."))
     if not p.shadow_fresh:
         reason = PAGE_REASONS.get(p.shadow.get("reason") or "SHADOW_CUT_NOT_FRESH", "Falta un corte SHADOW vigente.")
         return notice("Embudo sin un corte verificable. " + reason)

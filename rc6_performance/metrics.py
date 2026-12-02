@@ -37,6 +37,16 @@ def distribution(values):
             "p95": percentile("0.95"), "min": values[0], "max": values[-1]}
 
 
+def realized_drawdown(ordered_net):
+    """Largest realized peak-to-trough loss, in ledger currency, starting at zero."""
+    cumulative = peak = drawdown = ZERO
+    for amount in ordered_net:
+        cumulative += number(amount)
+        peak = max(peak, cumulative)
+        drawdown = min(drawdown, cumulative - peak)
+    return drawdown
+
+
 def trade_metrics(trades):
     net = [number(t["net_pnl"]) for t in trades]
     gross = [number(t["gross_pnl"]) for t in trades]
@@ -52,11 +62,8 @@ def trade_metrics(trades):
             favorable.append(number(excursion["mfe_exec_return"]))
             adverse.append(number(excursion["mae_exec_return"]))
     scored = [t for t in trades if t.get("decision_score") is not None]
-    cumulative = peak = drawdown = ZERO
-    for trade in sorted(trades, key=lambda t: (stamp(t["closed_at"]), t["paper_id"])):
-        cumulative += number(trade["net_pnl"])
-        peak = max(peak, cumulative)
-        drawdown = min(drawdown, cumulative - peak)
+    ordered = sorted(trades, key=lambda t: (stamp(t["closed_at"]), t["paper_id"]))
+    drawdown = realized_drawdown(trade["net_pnl"] for trade in ordered)
     daily = defaultdict(lambda: ZERO)
     for trade in trades:
         daily[stamp(trade["closed_at"]).astimezone(ART).date()] += number(trade["net_pnl"])

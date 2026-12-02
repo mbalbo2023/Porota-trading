@@ -25,15 +25,19 @@ def _stamp(value):
     return aware_datetime(value).astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
-def read_windows(connection, at, *, identities=None):
+def read_windows(connection, at, *, identities=None, rejections=None):
     """Read a bounded window without creating, resampling or modifying data."""
     now = aware_datetime(at)
     if not byma_paper_spot_open(now) or not connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_raw_archive'"
     ).fetchone():
+        if rejections is not None and identities:
+            code = "MARKET_CLOSED" if not byma_paper_spot_open(now) else "LOCAL_TRADE_ARCHIVE_MISSING"
+            rejections.update((tuple(key), code) for key in identities)
         return {}
     cutoff = now - timedelta(seconds=SCALPING_TEMPORAL_CONTRACT["lookback_limit_seconds"])
     bounds = (_stamp(cutoff), _stamp(now))
+    requested_by_receipt = {}
     if identities is None:
         rows = connection.execute(f"{_TRADE_SAMPLE_ROWS} {_RECENT_SAMPLE_LIMIT}", bounds).fetchall()
     else:
@@ -42,23 +46,42 @@ def read_windows(connection, at, *, identities=None):
         for identity in dict.fromkeys(map(tuple, identities)):
             if len(identity) == 5 and all(isinstance(part, str) and part for part in identity):
                 value = json.dumps(identity, ensure_ascii=False, separators=(",", ":"))
-                rows.extend(connection.execute(sql, (*bounds, value)))
+                matched = connection.execute(sql, (*bounds, value)).fetchall()
+                if rejections is not None:
+                    requested_by_receipt.update((row[0], identity) for row in matched)
+                rows.extend(matched)
     windows = {}
     for receipt, body_hash, recorded_at, raw in reversed(rows):
+        requested = requested_by_receipt.get(receipt)
         if not _DIGEST.fullmatch(receipt) or hashlib.sha256(raw.encode()).hexdigest() != body_hash:
+            if requested is not None:
+                rejections[requested] = "LOCAL_RECEIPT_HASH_MISMATCH"
             continue
         try:
             body = json.loads(raw)
             key = tuple(body["identity"])
             trade_at, received = aware_datetime(body["trade_at"]), aware_datetime(recorded_at)
             if (len(key) != 5 or key[1] not in FAMILIES or key[2] != "BYMA"
-                    or not all(isinstance(part, str) and part for part in key)
-                    or body["wire_sha256"] != receipt or not cutoff <= trade_at <= received <= now
-                    or (received - trade_at).total_seconds() > FRESH_SECONDS
-                    or not byma_paper_spot_open(trade_at)):
+                    or not all(isinstance(part, str) and part for part in key)):
+                reason = "LOCAL_TRADE_IDENTITY_UNSUPPORTED"
+            elif body["wire_sha256"] != receipt:
+                reason = "LOCAL_RECEIPT_HASH_MISMATCH"
+            elif not cutoff <= trade_at <= received <= now:
+                reason = "LOCAL_TRADE_CLOCK_ORDER"
+            elif (received - trade_at).total_seconds() > FRESH_SECONDS:
+                reason = "LOCAL_TRADE_ARRIVED_AFTER_120S"
+            elif not byma_paper_spot_open(trade_at):
+                reason = "LOCAL_TRADE_OUTSIDE_SESSION"
+            else:
+                reason = ""
+            if reason:
+                if requested is not None:
+                    rejections[requested] = reason
                 continue
             price = decimal_value(body["price"], "IOL trade price", positive=True)
         except (KeyError, ValueError, TypeError, ArithmeticError):
+            if requested is not None:
+                rejections[requested] = "LOCAL_TRADE_FACT_INVALID"
             continue
         window = windows.setdefault(key, {"points": [], "last": None, "fresh_trade_at": None})
         window["fresh_trade_at"] = trade_at

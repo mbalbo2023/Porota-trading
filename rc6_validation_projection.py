@@ -214,11 +214,25 @@ def read(root=None, *, data=None, now=None):
     marker = bind_deploy(data, build=os.getenv("POROTA_BUILD_SHA"),
                          tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"), now=now)
     published = instant(value.get("generated_at"))
-    current = (published is not None and published <= now
-               and published.astimezone(TZ_AR).date() == now.astimezone(TZ_AR).date()
-               and value.get("session_date") == now.astimezone(TZ_AR).date().isoformat()
-               and isinstance(release, dict) and bool(marker)
-               and all(release.get(key) == marker[key] for key in IDENTITY))
+    day = now.astimezone(TZ_AR).date()
+    gaps = []
+    if published is None or published > now:
+        gaps.append("Reloj de publicación inválido o posterior al corte")
+    elif published.astimezone(TZ_AR).date() != day:
+        gaps.append("La publicación pertenece a otro día ART")
+    if value.get("session_date") != day.isoformat():
+        gaps.append("La campaña pertenece a otra rueda")
+    if not marker:
+        gaps.append("Falta un recibo instalado vinculado a esta fuente y árbol")
+    elif not isinstance(release, dict) or not release:
+        gaps.append("La publicación no identifica su release")
+    else:
+        labels = {"candidate_sha": "fuente", "candidate_tree_sha": "árbol", "deployment_sha": "deploy",
+                  "image_id": "imagen", "download_receipt_sha256": "digest del recibo"}
+        mismatch = [labels[key] for key in IDENTITY if release.get(key) != marker[key]]
+        if mismatch:
+            gaps.append("Difieren del release instalado " + ", ".join(mismatch))
+    current = not gaps
     rows = {code: dict(row) for code, row in value["milestones"].items()
             if isinstance(row, dict)}
     for row in rows.values():
@@ -231,4 +245,5 @@ def read(root=None, *, data=None, now=None):
                    "claim_status": "BLOCKED_BY_POLICY", "evidence_status": "POLICY_BLOCKED",
                    "work_status": "BLOCKED"}
     return {**value, "milestones": rows, "summary": dynamic.summary(rows),
-            "snapshot_status": "CURRENT" if current else "STALE", "real_money_state": "BLOCKED"}
+            "snapshot_status": "CURRENT" if current else "STALE", "freshness_reasons": gaps,
+            "installed_deployment_sha": marker.get("deployment_sha"), "real_money_state": "BLOCKED"}

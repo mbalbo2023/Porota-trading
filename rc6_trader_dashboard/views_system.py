@@ -5,9 +5,9 @@ from shutil import disk_usage
 
 from .components import clock_text, fields, definition_list, detail, e, notice, metric
 from .datasets import artifact, config, logs
-from .projection import Page
+from .projection import Page, age
 from .shell import _real_order_receipt
-from .view_common import render_table, WORKERS, WORKER_DETAIL, SOURCES, SOURCE_DETAIL
+from .view_common import render_table, WORKERS, worker_detail, SOURCES, SOURCE_DETAIL
 
 
 def render(p, destination, tab):
@@ -28,26 +28,29 @@ def render(p, destination, tab):
                                 f"SHA {release['deployment_sha']} · {clock_text(release['recorded_at'])}" if release else
                                 "data/deploy/CURRENT_STATE_V2.json", reason=release_gap)))
         return "<div class='metric-grid'>" + cards + "</div>" + render_table(
-            p, destination, tab, p.workers(), "Salud crítica", WORKERS, WORKER_DETAIL, identity=False, evidence=False)
+            p, destination, tab, p.workers(), "Salud crítica", WORKERS, worker_detail, identity=False, evidence=False)
     if tab == "salud":
         state = p.runtime
         cards = "".join((metric("Heartbeat del observer", state.get("heartbeat_freshness"),
                                 "observer_state · reloj de proceso", kind="status"),
                          metric("Seguridad de órdenes reales", state.get("real_orders_sent"),
                                 "Contador factual; desconocido no equivale a cero", kind="number"),
-                         metric("Generación SHADOW", p.shadow["state"],
-                                "Corte comprometido; revisar evidencia", kind="status")))
+                         metric("Selector dinámico SHADOW", next((r["state"] for r in p.workers().rows
+                                if r["worker"] == "Selector dinámico SHADOW"), None),
+                                "Estado del selector en el corte", kind="status")))
         return "<div class='metric-grid'>" + cards + "</div>" + render_table(
-            p, destination, tab, p.workers(), "Salud de runtime y workers", WORKERS, WORKER_DETAIL,
+            p, destination, tab, p.workers(), "Salud de runtime y workers", WORKERS, worker_detail,
             identity=False, evidence=False,
             note="Integraciones tiene su propia vista. Un heartbeat o un HTTP 200 no acreditan actividad PAPER ni fills.")
     if tab == "integraciones":
         return render_table(p, destination, tab, p.sources(), "Salud de integración · sin autoridad BUY", SOURCES,
+                            lambda row: (*SOURCE_DETAIL, *fields("reference_sections|Referencia por sección|iol_sections"))
+                            if row.get("grain") == "REFERENCE_CACHE" else
                             (*SOURCE_DETAIL, *fields("last_success_at|Último éxito|time;next_check|Próximo chequeo|time")),
                             identity=False)
     if tab == "workers":
         return render_table(p, destination, tab, p.workers(critical=False), "Workers & lag", WORKERS,
-                            (*WORKER_DETAIL, *fields("failures|Fallos|number;lag|Lag (s)|number")),
+                            worker_detail,
                             identity=False, evidence=False)
     if tab == "scheduler":
         return render_table(p, destination, tab, artifact(p, "scheduler"), "Scheduler · snapshot read-only",
@@ -57,29 +60,38 @@ def render(p, destination, tab):
                             note="El próximo disparo usa el primero de los relojes disponibles. Los tiempos de un snapshot vencido se conservan como evidencia histórica.")
     if tab == "evidencia":
         receipt, _ = _real_order_receipt(p.runtime, p.release_evidence)
-        cut = p.shadow
+        from rc6_shadow_runtime.persistence import DASHBOARD_GENERATIONS_RETAINED
+        live = p.shadow
+        cut = live if p.shadow_fresh else p.shadow_history
         pointer, manifest = cut.get("pointer", {}), cut.get("manifest", {})
-        quality = cut["report"].get("input_quality", {})
-        truncated = quality.get("observation_read_truncated") if isinstance(quality, dict) else None
-        row = {"state": cut["state"], "reason": cut["reason"], "generation_id": pointer.get("generation_id"),
-               "sequence": pointer.get("sequence"), "manifest_digest": pointer.get("manifest_sha256"),
-               "source_watermark": manifest.get("source_watermark"), "configuration_fingerprint": manifest.get("configuration_fingerprint"),
-               "members": manifest.get("files"), "retention": cut["report"].get("evidence_retention"),
-               "preopen_digest": cut["report"].get("preopen_file"), "as_of": cut["report"].get("as_of"),
-               "observation_coverage": ("COBERTURA_PARCIAL" if truncated is True else
-                                        "SCOPE_COMPLETO" if truncated is False else None),
-               "observation_coverage_reason": "El manifiesto SHADOW no aporta el indicador de truncamiento."}
+        report, status = cut.get("report", {}), cut.get("status", {})
+        selector = next((r for r in p.workers().rows if r["worker"] == "Selector dinámico SHADOW"), {})
+        if pointer and manifest and age(report.get("as_of"), p.now) is not None:
+            quality = report.get("input_quality")
+            truncated = quality.get("observation_read_truncated") if isinstance(quality, dict) else None
+            row = {"state": cut["state"], "generation_id": pointer["generation_id"],
+                   "sequence": pointer["sequence"], "manifest_digest": pointer["manifest_sha256"],
+                   "source_watermark": manifest.get("source_watermark"), "configuration_fingerprint": manifest.get("configuration_fingerprint"),
+                   "members": manifest.get("files"), "as_of": report.get("as_of"),
+                   "age_seconds": age(report.get("as_of"), p.now),
+                   "observation_coverage": ("Parcial" if truncated is True else "Completa en el universo leído" if truncated is False else
+                                            "El informe no acredita si se truncó la muestra."),
+                   "retention": f"Política de publicación de CURRENT.json: hasta {DASHBOARD_GENERATIONS_RETAINED} generaciones.",
+                   "ack": "El manifiesto de selección no publica pins ni acuses de lectura.",
+                   "preopen_file": report.get("preopen_file") or "Este corte no referencia un archivo de preapertura.",
+                   "preopen_digests": status.get("preopen_digests") or "El estado del corte no publica huellas por carril."}
+            integrity = definition_list(row, fields("state|Alcance del manifiesto|status;as_of|Reloj del corte|datetime;age_seconds|Edad del corte (s)|number"))
+            integrity += detail(row, fields("observation_coverage|Cobertura de observaciones;generation_id|Generation ID;sequence|Sequence|count;manifest_digest|Manifest digest;source_watermark|Source watermark;configuration_fingerprint|Configuration fingerprint;members|Hashes del informe y del estado;retention|Retención del escritor;ack|Pins y acuses;preopen_file|Archivo de preapertura;preopen_digests|Huellas de preapertura por carril"), "sistema-evidencia", 1)
+        else:
+            integrity = notice("No hay un manifiesto íntegro que acredite los metadatos de esta generación. "
+                               + str(cut.get("reason") or "Sin recibo del lector."))
         return (f"<section class='panel' id='evidencia-ordenes-reales'><h2>Evidencia de órdenes reales</h2>"
-                f"<p>{e(receipt)}</p></section>" +
-                notice("Sólo CURRENT.json y su generación comprometida/coherente. El adapter requiere el reader canónico de #466; latest/checkpoint/status independientes no son autoridad.") +
+                f"<p>{e(receipt)}</p></section>"
                 "<section class='panel'><h2>Validación — Camino a Producción</h2>"
-                "<p>Consultar el estado y las brechas de M0–M11, uno por uno. "
-                "El dinero real continúa bloqueado por política RC6.</p>"
-                "<a class='text-link' href='/sistema/validacion'>Ver hitos M0–M11</a></section>" +
-                "<section class='panel'><h2>Integridad de generación SHADOW</h2>" + definition_list(row, fields(
-                    "state|Estado de verificación|status;as_of|Watermark as_of|time;reason|Motivo"))
-                + detail(row, fields("observation_coverage|Cobertura de observaciones SHADOW|status;generation_id|Generation ID;sequence|Sequence|number;manifest_digest|Manifest digest;source_watermark|Source watermark;configuration_fingerprint|Configuration fingerprint;members|Report / status cross hashes;retention|Retención / pins / ACK;preopen_digest|Preopen freeze"), "sistema-evidencia", 1)
-                + "</section>")
+                "<a class='text-link' href='/sistema/validacion'>Ver hitos M0–M11</a></section>"
+                "<section class='panel'><h2>Integridad de generación SHADOW</h2>"
+                + definition_list(selector, fields("state|Selector vigente|status;source|Fuente del selector"))
+                + integrity + "</section>")
     if tab == "validacion":
         from .views_validation import render as render_validation
         return render_validation(p)

@@ -7,35 +7,58 @@ The exact Python/financial contract remains automatically discovered pytest.
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
+from time import sleep
 from unittest.mock import patch
 from urllib.parse import urlsplit, parse_qs
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from rc6_trader_dashboard.navigation import CANONICAL_PATHS, LEGACY
+from rc6_trader_dashboard.projection import Store
 from rc6_trader_dashboard.routes import build_page
 from scripts import rc6_dashboard_playwright_postdeploy as visual
 
-
-def fixture_database(temporary):
-    fixture = importlib.util.spec_from_file_location("ws08_browser_fixture", ROOT / "tests/test_ws_dash_trader_terminal_08.py")
-    module = importlib.util.module_from_spec(fixture)
-    fixture.loader.exec_module(module)
-    return module.database.__wrapped__(Path(temporary))
+RELEASE_PROVIDER = "IOL_REST"
+REASON_WIDTHS = (1536, 1280)
+STRATEGY_REASON = "RUNTIME_READY agregado no certifica estrategia ni autoridad de entrada en este corte."
 
 
 @contextmanager
-def serve_fixture(database):
+def release_fixture(temporary):
+    fixture = importlib.util.spec_from_file_location("ws08_browser_fixture", ROOT / "tests/test_ws_dash_trader_terminal_08.py")
+    module = importlib.util.module_from_spec(fixture)
+    fixture.loader.exec_module(module)
+    provider = os.environ.get("POROTA_RC6_MARKET_PROVIDER", RELEASE_PROVIDER)
+    if provider != RELEASE_PROVIDER:
+        raise ValueError(f"Release browser gate requires {RELEASE_PROVIDER}, received {provider!r}")
+    environment = {"POROTA_RC6_MARKET_PROVIDER": provider,
+                   "POROTA_SHADOW_RUNTIME_ROOT": str(Path(temporary) / "shadow")}
+    # SQLite, the SHADOW publisher and every request use the same weekday OPEN cut.
+    with patch.dict(os.environ, environment), patch("rc6_trader_dashboard.routes.Store", partial(Store, now=module.NOW)):
+        yield module.database.__wrapped__(Path(temporary)), module.NOW
+
+
+@contextmanager
+def serve_fixture(database, *, slow_navigation=False):
+    delayed = Event()
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             parsed = urlsplit(self.path)
+            if slow_navigation and parsed.path == "/sistema/validacion" and not delayed.is_set():
+                # Reproduce an expensive document response after an immediate
+                # menu click, as seen on the installed validation dashboard.
+                delayed.set()
+                sleep(2.2)
             if parsed.path == "/health":
                 payload, headers = '{"status":"ok"}', {"Content-Type": "application/json"}
             elif parsed.path == "/favicon.ico":
@@ -67,43 +90,100 @@ def serve_fixture(database):
             thread.join()
 
 
-def require_strategy_reason_wrap(database, channel):
-    from playwright.sync_api import sync_playwright
+def trading_case(page, database, provider, auth_status):
+    html, _ = build_page("/trading", {}, database)
+    page.set_content(html)
+    label = "Autenticación IOL REST" if provider == RELEASE_PROVIDER else "Autenticación PPI"
+    auth = page.locator("#operational-strip .strip-item").filter(has=page.get_by_text(label, exact=True))
+    assert auth.count() == 1 and auth.is_visible(), f"Trading did not display {label}"
+    status = auth.locator("[data-status]").get_attribute("data-status")
+    assert status == auth_status, f"{label}: {status!r} instead of {auth_status!r}"
+    return {"market_provider": provider, "authentication_label": label, "authentication_status": status}
 
-    now = datetime.now(timezone.utc).isoformat()
-    explanation = "RUNTIME_READY agregado no certifica estrategia ni autoridad de entrada en este corte."
-    cut = {"state": "COMMITTED_COHERENT_SHADOW", "reason": "", "status": {}, "report": {
-        "as_of": now, "family_routing": [{"family": "ACCIONES", "strategy": "Equity",
-            "status": "NO_VERIFICADO", "status_reason": explanation, "ready": 0}],
-    }}
-    with patch("rc6_trader_dashboard.projection.read_shadow", return_value=cut):
-        html, _ = build_page("/trading", {}, database)
 
-    with sync_playwright() as playwright, playwright.chromium.launch(channel=channel) as browser:
-        page = browser.new_page()
-        page.set_content(html)
-        reason = page.locator("td[data-label='Estado de estrategia']").get_by_text(explanation, exact=True)
-        for width in (1536, 1280):
-            page.set_viewport_size({"width": width, "height": 960})
-            overflows = reason.evaluate("""node => {
-                const cell = node.closest('td').getBoundingClientRect();
-                const range = document.createRange();
-                range.selectNodeContents(node);
-                return Array.from(range.getClientRects()).some(rect => rect.right > cell.right);
-            }""")
-            assert not overflows, f"Trading strategy status crosses its column at {width}px"
-    return [1536, 1280]
+def measure_strategy_reason(page, source):
+    assert page.locator(".source-line").filter(has_text=source).count() == 1, source
+    row = page.locator("tr[data-row]").filter(has=page.get_by_role("cell", name="ACCIONES", exact=True))
+    assert row.count() == 1 and row.locator("td[data-label='Autoridad de entrada']").inner_text() == "No"
+    cell = row.locator("td[data-label='Estado de estrategia'] [data-status='NO_VERIFICADO']")
+    reason = cell.get_by_text(STRATEGY_REASON, exact=True)
+    assert reason.count() == 1 and reason.is_visible(), f"Missing visible strategy reason in {source}"
+    geometry = []
+    for width in REASON_WIDTHS:
+        page.set_viewport_size({"width": width, "height": 960})
+        metrics = reason.evaluate("""node => {
+            const cell = node.closest('td').getBoundingClientRect();
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const rects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
+            return {lines: new Set(rects.map(r => r.top)).size, contained: rects.every(r =>
+                r.left >= cell.left && r.right <= cell.right && r.top >= cell.top && r.bottom <= cell.bottom)};
+        }""")
+        assert metrics["lines"] > 1 and metrics["contained"], f"{source}, {width}px: {metrics}"
+        geometry.append({"width": width, **metrics})
+    return {"source": source, "reason": STRATEGY_REASON, "entry_authority": False, "geometry": geometry}
+
+
+def require_strategy_reason_wrap(page, database, now):
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+    from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest
+    from rc6_shadow_runtime.selection_measurements import selection_measurements
+
+    assert byma_paper_spot_phase(now) == "OPEN"
+    report = {"as_of": now.isoformat(), "phase": "OPEN", "status": "SHADOW_OBSERVING", "mode": "SHADOW",
+              "source_database_effect": "READ_ONLY", "factual_execution": "NOT_CALLED",
+              "real_routes": "NOT_CALLED", "real_orders_sent": 0, "provider_requests": 0}
+    stress = {"status": "NO_VERIFICADO", "status_reason": STRATEGY_REASON}
+    archive = {**report, "family_routing": [{"family": "ACCIONES", "strategy": "Equity", **stress}]}
+    status = {**report, "configuration_fingerprint": "c"*64, "report_digest": digest(archive)}
+    root = database.parent / "strategy-proof"
+    env = {"POROTA_SHADOW_RUNTIME_ROOT": str(root), "POROTA_BUILD_SHA": "a"*40, "POROTA_CANDIDATE_TREE_SHA": "b"*40}
+    with patch.dict(os.environ, env), EvidenceFiles(root) as files:
+        files.write("status.json", status)
+        files.publish_generation(archive, status)
+        missing = trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO")
+        heading = "Aptitud del catálogo por familia"
+        note = "El selector de rueda aún no publicó una selección. Se muestra la aptitud del catálogo."
+        assert page.get_by_role("heading", name=heading, exact=True).is_visible()
+        assert page.get_by_text(note, exact=True).is_visible()
+        assert page.locator("td[data-label='Estado de estrategia']").count() == 0
+        missing.update(source=heading, reason=note, strategy_cells=0)
+
+        with patch.dict(os.environ, {"POROTA_RC6_MARKET_PROVIDER": "PPI"}):
+            ppi = trading_case(page, database, "PPI", "OK")
+            ppi.update(measure_strategy_reason(page, "CURRENT.json · committed SHADOW generation"))
+
+        live = {**report, "engines": {name: {"telemetry": []} for name in ("EQUITY_SPOT", "SCALPING")}}
+        live["selection_measurements"] = selection_measurements(live)
+        # One synthetic unverified strategy stresses the same real status cell as the archived case.
+        equity = next(item for item in live["selection_measurements"]["families"] if item["family"] == "ACCIONES")
+        equity.update(stress)
+        files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": live, "sha256": digest(live),
+                    "source_sha": env["POROTA_BUILD_SHA"], "source_tree": env["POROTA_CANDIDATE_TREE_SHA"]})
+        iol = trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO")
+        iol.update(measure_strategy_reason(page, "Selección SHADOW en rueda"))
+        bonds = page.locator("tr[data-row]").filter(has=page.get_by_role("cell", name="BONOS", exact=True))
+        status = bonds.locator("td[data-label='Estado de estrategia'] [data-status]")
+        assert status.count() == 1 and status.get_attribute("data-status") == "OBSERVE_ONLY"
+        assert bonds.locator("td[data-label='Autoridad de entrada']").inner_text() == "No"
+        iol["observed_family_control"] = {"family": "BONOS", "status": "OBSERVE_ONLY", "entry_authority": False}
+    return {"market_provider": RELEASE_PROVIDER, "phase": "OPEN", "as_of": now.isoformat(),
+            "iol_without_selection": missing, "iol_live_selection": iol, "ppi_committed_control": ppi}
 
 
 def run_exact(output, channel):
+    from playwright.sync_api import sync_playwright
+
     output.mkdir(parents=True, exist_ok=True)
     result = {"schema": visual.SCHEMA, "state": "BLOQUEADO", "routes": [],
-              "dataset": "SYNTHETIC_FIXTURE", "provider_requests": 0}
+              "dataset": "SYNTHETIC_FIXTURE", "provider_requests": 0,
+              "market_provider": os.environ.get("POROTA_RC6_MARKET_PROVIDER", RELEASE_PROVIDER)}
     try:
-        with tempfile.TemporaryDirectory(prefix="porota-trader-ui-") as temporary:
-            database = fixture_database(temporary)
-            result["strategy_reason_wrap_widths"] = require_strategy_reason_wrap(database, channel)
-            with serve_fixture(database) as base_url:
+        with tempfile.TemporaryDirectory(prefix="porota-trader-ui-") as temporary, release_fixture(temporary) as (database, now):
+            with sync_playwright() as playwright, playwright.chromium.launch(channel=channel) as browser:
+                result["strategy_profile"] = require_strategy_reason_wrap(browser.new_page(), database, now)
+                result["strategy_reason_wrap_widths"] = list(REASON_WIDTHS)
+            with serve_fixture(database, slow_navigation=True) as base_url:
                 visual.navigate(base_url, result, channel=channel)
                 visual.require_full_coverage(result)
         result["state"] = "ARTEFACTO_VALIDADO"
@@ -116,11 +196,11 @@ def run(output):
     from playwright.sync_api import sync_playwright
     output.mkdir(parents=True, exist_ok=True)
     findings, requests, renders = [], [], []
-    with tempfile.TemporaryDirectory(prefix="porota-ws08-browser-") as temporary:
-        database = fixture_database(temporary)
+    with tempfile.TemporaryDirectory(prefix="porota-ws08-browser-") as temporary, release_fixture(temporary) as (database, now):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
             page = browser.new_page(viewport={"width": 1440, "height": 980}, reduced_motion="reduce")
+            strategy_profile = require_strategy_reason_wrap(page, database, now)
             def serve(route):
                 request = route.request
                 requests.append(request.url)
@@ -172,31 +252,31 @@ def run(output):
             assert abs(page.evaluate("window.scrollY") - y) < 2
             assert "/instrumentos?currency=ARS" in page.url
             print("BROWSER_INTERACTION_GREEN=manual", flush=True)
-            page.goto("http://terminal.test/trading/equity-spot")
-            page.locator("#filter-q").fill("pending-filter")
+            page.goto("http://terminal.test/instrumentos")
+            page.locator("#instrument-query").fill("pending-filter")
             page.locator("#refresh-data").click()
-            assert page.locator("#filter-q").input_value() == "pending-filter"
-            assert "Filtros pendientes" in page.locator("#refresh-status").inner_text()
+            assert page.locator("#instrument-query").input_value() == "pending-filter"
+            assert "Búsqueda pendiente" in page.locator("#refresh-status").inner_text()
             # If Voice Access starts a new interaction during an outstanding
             # read, the manual refresh must preserve that interaction too.
             print("BROWSER_INTERACTION_START=outstanding-read", flush=True)
-            page.goto("http://terminal.test/trading/equity-spot")
+            page.goto("http://terminal.test/instrumentos")
             page.evaluate("window.savedFetch=window.fetch; window.fetch=(...args)=>new Promise(resolve=>{window.resumeRefresh=()=>window.savedFetch(...args).then(resolve);}); void 0")
             page.locator("#refresh-data").click()
-            page.locator("#filter-q").fill("interaction-during-read")
+            page.locator("#instrument-query").fill("interaction-during-read")
             print("BROWSER_INTERACTION_START=resume-read", flush=True)
             # Let the sync driver dispatch its route callback before awaiting
             # the response through a separate browser assertion.
             page.evaluate("window.resumeRefresh(); void 0")
             page.wait_for_function("document.getElementById('refresh-status').textContent.includes('interacción en curso')")
-            assert page.locator("#filter-q").input_value() == "interaction-during-read"
-            assert page.evaluate("document.activeElement.id") == "filter-q"
+            assert page.locator("#instrument-query").input_value() == "interaction-during-read"
+            assert page.evaluate("document.activeElement.id") == "instrument-query"
             print("BROWSER_INTERACTION_GREEN=outstanding-read", flush=True)
             # Exercise the actual interval callback without a blocking sleep.
-            page.goto("http://terminal.test/trading/equity-spot")
+            page.goto("http://terminal.test/instrumentos")
             page.clock.install()
             page.locator("#auto-refresh").click()
-            page.locator("#filter-q").focus()
+            page.locator("#instrument-query").focus()
             before = len(requests)
             page.clock.fast_forward(60000)
             assert len(requests) == before, "automatic refresh while a control has focus"
@@ -209,6 +289,8 @@ def run(output):
                 assert page.locator("#terminal-content").get_attribute("data-view") == "/".join(LEGACY[path])
             browser.close()
     result = {"schema": "rc6.trader-terminal-browser-gate.v1", "status": "GREEN" if not findings else "RED",
+              "market_provider": RELEASE_PROVIDER, "strategy_profile": strategy_profile,
+              "strategy_reason_wrap_widths": list(REASON_WIDTHS),
               "widths": [1440, 1280, 1024, 800, 600, 360], "canonical_viewport_checks": checks,
               "legacy_checks": len(LEGACY), "interaction_checks": ["manual focus", "scroll", "details", "filters", "deep link", "dirty inputs", "interaction during outstanding read", "auto refresh pause", "menu Escape"],
               "network": "all HTTP intercepted synthetic fixtures; provider_requests=0", "findings": findings, "renders": renders,

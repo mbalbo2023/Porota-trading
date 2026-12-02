@@ -1,0 +1,257 @@
+"""PAPER incident regressions for the six risk and system dashboard views."""
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from threading import Event
+import json
+import sqlite3
+
+import pytest
+from bs4 import BeautifulSoup
+
+import cf_intraday_scalping as scalping
+from be_paper_engine import PaperStore
+from bl_candle_engine import archive_raw, init_schema as init_candles
+from er_dashboard_truth_projection_rc6 import iol_truth
+from rc6_shadow_runtime.persistence import EvidenceFiles, digest
+from rc6_shadow_runtime.worker import durable_report_view
+from rc6_trader_dashboard import routes
+from rc6_trader_dashboard.projection import Page, Projection, Store
+
+
+AT = datetime(2026, 12, 2, 16, 11, 57, tzinfo=timezone.utc)
+STAMP = AT.isoformat()
+KEY = ("DEMO", "ACCIONES", "BYMA", "ARS", "A-24HS")
+
+
+@pytest.fixture
+def dashboard(tmp_path, monkeypatch):
+    path = tmp_path / "paper.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE paper_daily_risk(day,currency,baseline_equity,limit_pct,loss_budget,
+                last_equity,daily_pnl,state,latched_at,evaluated_at,detail);
+            CREATE TABLE paper_positions(paper_id,symbol,status,currency,market,asset_class,
+                settlement,opened_at,closed_at,entry_price,entry_cost,quantity,features_json,close_reason);
+            CREATE TABLE paper_fills(id,paper_id,side);
+            CREATE TABLE paper_position_marks(paper_id,mark_price,book_at,marked_at);
+            CREATE TABLE paper_equity_by_currency(id,currency,equity,measured_at);
+            CREATE TABLE paper_valuation_quality(currency,measured_at,state,stale_positions);
+            CREATE TABLE observer_state(id,mode,process_state,session_state,heartbeat_at,real_orders_sent);
+        """)
+        db.execute("INSERT INTO observer_state VALUES(1,'PRODUCTION_PAPER','RUNNING','MARKET_OPEN',?,0)", (STAMP,))
+    monkeypatch.setattr(routes, "Store", lambda path: Store(path, now=AT))
+    monkeypatch.setenv("POROTA_SHADOW_RUNTIME_ROOT", str(tmp_path / "shadow"))
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    return path
+
+
+def page(db, route, **params):
+    html, _ = routes.build_page(route, params, db)
+    return BeautifulSoup(html, "html.parser").select_one("#terminal-content").get_text(" ", strip=True)
+
+
+
+def test_exposure_currency_bookmark_is_visible_paginated_and_local(dashboard):
+    from urllib.parse import parse_qs, urlsplit
+
+    with sqlite3.connect(dashboard) as db:
+        for i, currency in enumerate(["USD"] * 12 + ["ARS"]):
+            db.execute("INSERT INTO paper_positions VALUES(?,?,'OPEN',?,'BYMA','ACCIONES','A-24HS',"
+                       "?,NULL,'5','0','2','{}',NULL)", (str(i), f"P{i}", currency, STAMP))
+    markup, _ = routes.build_page("/riesgo/exposicion", {"currency":"usd", "q":"obsolete"}, dashboard)
+    scoped = BeautifulSoup(markup, "html.parser")
+    assert scoped.select_one("main p.source-line strong").get_text(strip=True) == "USD"
+    assert scoped.select_one("form.filters") is None
+    assert {c.get_text(strip=True) for c in scoped.select('tr[data-row] td[data-label="Moneda"]')} == {"USD"}
+    pager = scoped.find("a", string="Mostrar 10 más")
+    assert parse_qs(urlsplit(pager['href']).query) == {"currency": ["USD"], "offset": ["10"]}
+    assert all("currency=" not in link['href'] for link in scoped.select("nav.subnav a:not([aria-current])"))
+    clear = scoped.select_one("main p.source-line a")
+    assert clear['href'] == "/riesgo/exposicion" and clear.get_text(strip=True) == "Ver todas las monedas"
+    full = page(dashboard, clear['href'])
+    assert "Exposición de todas las monedas" in full and "de 13" in full
+    assert "Exposición de todas las monedas" in page(dashboard, clear['href'], currency="INVALID", q="obsolete")
+    with sqlite3.connect(dashboard) as db:
+        db.execute("ALTER TABLE paper_positions RENAME COLUMN currency TO absent_currency")
+    broken = page(dashboard, clear['href'], currency="USD")
+    assert "El ledger no publica la moneda" in broken and "0 posiciones PAPER abiertas" not in broken
+
+def test_open_exposure_clock_scoped_currency_read_failure(dashboard):
+    assert "0 posiciones PAPER abiertas" in page(dashboard, "/riesgo/exposicion")
+    with sqlite3.connect(dashboard) as db:
+        db.execute("INSERT INTO paper_positions VALUES('demo','DEMO','OPEN','ARS','BYMA','ACCIONES',"
+                   "'A-24HS',?,NULL,'5','0','2',?,NULL)",
+                   ((AT-timedelta(minutes=1)).isoformat(), '{"contract_cash_multiplier":"2"}'))
+        db.execute("INSERT INTO paper_position_marks VALUES('demo','10',?,?)", (STAMP, STAMP))
+    result = page(dashboard, "/riesgo/exposicion")
+    assert "40,00 ARS" in result
+    assert "0 posiciones PAPER abiertas" in page(dashboard, "/riesgo/exposicion", currency="USD")
+    with sqlite3.connect(dashboard) as db:
+        db.execute("DROP TABLE paper_positions")
+    result = page(dashboard, "/riesgo/exposicion")
+    assert "0 posiciones PAPER abiertas" not in result
+    assert "Total de filas sin acreditar" in result
+
+
+def test_concentration_requires_same_currency_valuation_clock(dashboard, monkeypatch):
+    with Store(dashboard, now=AT) as store:
+        projection = Projection(store)
+        position = {"paper_id": "demo", "family": "ACCIONES", "currency": "ARS",
+                    "unrealized_pnl": "0", "mark": "5", "remaining_quantity": "2",
+                    "features": {"contract_cash_multiplier": "2"}, "mark_recorded_at": STAMP}
+        balance = {"currency": "ARS", "equity": "200", "measured_at": STAMP,
+                   "qualification_as_of": STAMP, "freshness": "FRESH", "valuation_state": "CURRENT"}
+        monkeypatch.setattr(projection, "positions", lambda: Page("paper_positions", [dict(position)], 1, "AVAILABLE"))
+        monkeypatch.setattr(projection, "balances", lambda: Page("balances", [balance], 1, "AVAILABLE"))
+        assert projection.exposure().rows[0]["equity_share"] == "10"
+        balance["qualification_as_of"] = (AT - timedelta(minutes=1)).isoformat()
+        assert "equity_share" not in projection.exposure().rows[0]
+        balance.update(qualification_as_of=STAMP, currency="USD")
+        assert "equity_share" not in projection.exposure().rows[0]
+
+
+def test_daily_risk_grain_latched_and_ready(dashboard):
+    with sqlite3.connect(dashboard) as db:
+        for currency, state, latch, pnl in (("ARS","READY",None,"5"),("USD","LATCHED",STAMP,"-7")):
+            db.execute("INSERT INTO paper_daily_risk VALUES('2026-12-02',?,'100','2.5','2.5','99',?,?,?,?,?)",
+                       (currency,pnl,state,latch,STAMP,"Base del ledger"))
+    result = page(dashboard, "/riesgo/limites")
+    assert "Corte diario sin activar" in result and "Corte diario activado" in result
+    assert "0,00 ARS" in result and "7,00 USD" in result
+    assert all(v not in result for v in ("no publicó Ticker", "Falta el reloj de Latched", "Riesgo por operación"))
+
+
+def publish(root, section=None):
+    safety = {"real_orders_sent": 0, "real_routes": "NOT_CALLED"}
+    raw = {"engines": {}, "phase": "OPEN", "input_quality": {"observation_read_truncated": False},
+           "as_of": STAMP, "status": "SHADOW_OBSERVING", **safety}
+    if section is not None:
+        raw["event_risk"] = section
+    report = durable_report_view(raw, catalog_ready_count=0)
+    status = {"phase": "OPEN", "as_of": STAMP, "status": "SHADOW_OBSERVING",
+              "report_digest": digest(report), "configuration_fingerprint": "a"*64,
+              "preopen_digests": {"SCALPING": "b"*64}, **safety}
+    with EvidenceFiles(root) as files:
+        result = files.publish_generation(report, status)
+        files.write("status.json", status)
+    return result
+
+
+@pytest.mark.parametrize("section,expected", [
+    ({"source":"fixture", "rows":[{"symbol":"DEMO","state":"OBSERVED","known_at":STAMP}]}, "DEMO"),
+    ({"source":"fixture", "rows":[]}, "0 eventos observados"),
+    (None, "no publicó un productor autorizado"),
+])
+def test_event_risk_publication_and_absence(dashboard, tmp_path, section, expected):
+    publish(tmp_path / "shadow", section)
+    rendered = page(dashboard, "/riesgo/event-risk")
+    assert expected in rendered
+    assert "Corte histórico" not in rendered
+
+
+def test_historical_current_pointer_keeps_verified_metadata_but_corrupt_hash_fails_closed(dashboard, tmp_path):
+    root = tmp_path / "shadow"
+    receipt = publish(root, {"source":"fixture","rows":[{"symbol":"DEMO","state":"OBSERVED","known_at":STAMP}]})
+    with EvidenceFiles(root) as files:
+        files.write("idle.json", {"last_generation_id": receipt["generation_id"]})
+    html = page(dashboard, "/sistema/evidencia")
+    assert receipt["generation_id"] in html and "HISTORICAL_COHERENT_SHADOW" in html
+    assert "2 generaciones" in html and "b"*64 in html
+    assert "histórico" in page(dashboard, "/riesgo/event-risk")
+    with EvidenceFiles(root) as files:
+        curr = files.read("CURRENT.json")
+        files.write("CURRENT.json", dict(curr, manifest_sha256="0"*64))
+    html = page(dashboard, "/sistema/evidencia")
+    assert "No hay un manifiesto íntegro" in html and receipt["generation_id"] not in html
+
+
+def test_reference_cache_transport_attempt_observation_and_replacement(dashboard, tmp_path, monkeypatch):
+    import er_dashboard_truth_projection_rc6 as module
+    quote_file, family_file = tmp_path/"quotes.json", tmp_path/"iol_family_reference_latest.json"
+    monkeypatch.setenv("POROTA_IOL_SHADOW_CACHE_PATH", str(quote_file))
+    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    previous = (AT-timedelta(days=4)).isoformat()
+    quote_file.write_text(json.dumps({"refreshed_at":STAMP,"symbols":[{"state":"LIVE"}]}))
+    raw = {"source":"IOL_REST","refreshed_at":STAMP,"last_known_good_at":previous, "cache_state":"CACHE_STALE",
+           "section_states":{"options:DEMO":"REST_CHAIN_REFERENCE_ONLY","caucion:ARS":"REST_BOOK_REFERENCE_ONLY",
+                             "caucion:USD":"LKG_FRESH_SOURCE_UNAVAILABLE","fci":"REST_CATALOGUE_UNVERIFIED"},
+           "section_observed_at":{"options:DEMO":STAMP,"caucion:ARS":STAMP,"caucion:USD":previous}}
+    family_file.write_text(json.dumps(raw))
+    info = module._mounted_summary.cache_info()
+    first = iol_truth()
+    assert iol_truth() == first
+    assert module._mounted_summary.cache_info().misses - info.misses == 2
+    sections = first["families"]["sections"]
+    assert [sections[k]["state"] for k in ("options:DEMO","caucion:ARS","caucion:USD","fci")] == [
+        "REFERENCE_ONLY","REFERENCE_ONLY","CACHE_FRESH","SCOPE_UNVERIFIED"]
+    assert sections["caucion:USD"]["as_of"] == previous and sections["fci"]["as_of"] is None
+    assert sections["caucion:ARS"]["last_attempt_at"] == STAMP
+    html = page(dashboard, "/sistema/integraciones")
+    assert "REST_CHAIN_REFERENCE_ONLY" in html and "LKG_FRESH_SOURCE_UNAVAILABLE" in html and "sólo referencia" in html
+    new = tmp_path/"replacement"
+    new.write_text(json.dumps({**raw,"section_states":{}}))
+    new.replace(family_file)
+    assert iol_truth()["families"]["sections"] == {}
+    assert module._mounted_summary.cache_info().misses - info.misses == 3
+
+
+@pytest.mark.parametrize("kind,age,expected", [
+    ("missing", None, "NO_LOCAL_RECEIPT_FOR_EXACT_IDENTITY"),
+    ("different", 1, "NO_LOCAL_RECEIPT_FOR_EXACT_IDENTITY"),
+    ("same", 121, "LOCAL_TRADE_OUTSIDE_120S"),
+    ("same", 120, "IOL_INTERVAL_VOLUME_UNVERIFIED"),
+    ("same", 3, "IOL_INTERVAL_VOLUME_UNVERIFIED"),
+])
+def test_scalping_persists_first_discard_by_exact_identity(tmp_path, monkeypatch, kind, age, expected):
+    from rc6_iol_market_gateway import __name__ as gateway_name
+    path = tmp_path/"paper.db"
+    store = PaperStore(path)
+    scalping.init_schema(store)
+    init_candles(store)
+    if age is not None:
+        key = KEY if kind == "same" else (KEY[0],KEY[1],KEY[2],"USD",KEY[4])
+        event = AT - timedelta(seconds=age)
+        receipt = "a"*64
+        with store.connect() as conn:
+            archive_raw(conn, origin="IOL_REST_TRADE_SAMPLE", row_key=receipt, quality="SAMPLED", recorded_at=event,
+                        payload={"identity":key, "trade_at":event.isoformat(), "wire_sha256":receipt, "price":"10"})
+    class Gateway:
+        def recent_trades(self):
+            return [{"identity":KEY,"state":"TRADE_OBSERVED","received_at":STAMP,"trade_at":STAMP,"quote_at":STAMP,"spread_bps":10}]
+        def close(self):
+            pass
+    monkeypatch.setattr(gateway_name + ".connect_iol_gateway_reader", lambda *args, **kwargs: Gateway())
+    stop = Event()
+    monkeypatch.setattr(stop,"wait",lambda _:stop.set())
+    scalping._run_iol_scalping(store, stop, clock_fn=lambda: AT, interval=60, batch_limit=8)
+    with store.connect() as conn:
+        saved = conn.execute("SELECT attempted_at,completed_at,detail FROM intraday_scalping_iol_cycles").fetchone()
+        result = json.loads(saved["detail"])
+        assert result["prioritized_count"] == 1 and result["evaluated_count"] == 0
+        assert result["variant_results"][0]["result"] == expected
+        assert result["variant_results"][0]["identity"] == list(KEY)
+        assert conn.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+    with Store(path, now=AT) as view:
+        row = next(r for r in Projection(view).workers(critical=False).rows if r["worker"] == "Scalping")
+        assert row["last_attempt_at"] == saved["attempted_at"] and row["last_success_at"] is None
+        assert row["persisted_results"][0]["result"] == expected
+
+
+def test_scalping_receipt_retention_and_success_clock(tmp_path):
+    store = PaperStore(tmp_path/"paper.db")
+    scalping.init_schema(store)
+    with store.connect() as db:
+        db.executemany(
+            "INSERT INTO intraday_scalping_iol_cycles VALUES(?,?,0,'{}')",
+            [(scalping._stamp(AT-timedelta(minutes=i)), scalping._stamp(AT-timedelta(minutes=i)))
+             for i in range(1, 1025)])
+    started = scalping._stamp(AT-timedelta(seconds=1))
+    cycle = {"attempted_at": started, "evaluated_count": 1, "variant_results": []}
+    assert scalping._heartbeat(store, at=AT, state="RUNNING", cursor=0,
+                               detail=json.dumps(cycle), iol_cycle=cycle)
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM intraday_scalping_iol_cycles").fetchone()[0] == 1024
+    with Store(store.path, now=AT) as view:
+        row = next(r for r in Projection(view).workers(critical=False).rows if r["worker"] == "Scalping")
+        assert row["last_attempt_at"] == started
+        assert row["last_success_at"] == scalping._stamp(AT)

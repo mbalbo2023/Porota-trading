@@ -2,8 +2,21 @@
 from datetime import datetime
 from decimal import Decimal
 import time
+import re
 
 from .projection import Page, UNKNOWN, age, decimal_amount, json_object
+
+PROFILE_REASONS = {
+    "SIN_PUBLICACION": "No se encontró el archivo de comparaciones ni una publicación de perfiles.",
+    "PUBLISHED_EMPTY_SAMPLE": "La lectura del productor acreditó cero decisiones en la muestra.",
+    "PUBLISHED_SAMPLE_SCOPE_UNVERIFIED": "Existe una publicación vacía. Su recibo no acredita cuántas decisiones se inspeccionaron.",
+    "PUBLICATION_SAMPLE_TRUNCATED": "El límite de tamaño de la publicación dejó fuera comparaciones. Falta su detalle.",
+    "NO_COMPARABLE_PROFILES_IN_SAMPLE": "El productor inspeccionó decisiones, pero no publicó pares comparables en este corte.",
+    "PAPER_PRIVATE_SOURCE_UNAVAILABLE": "El productor no pudo leer la fuente privada de decisiones PAPER.",
+    "PUBLICATION_CLOCK_UNVERIFIED": "El reloj de la publicación falta, carece de zona o es posterior al corte.",
+    "PUBLICATION_SHAPE": "El archivo de comparaciones no contiene una lista válida.",
+    "PUBLICATION_REJECTED": "El archivo no superó la validación de lectura, tamaño o formato.",
+}
 
 
 def profile_decisions(p):
@@ -49,17 +62,28 @@ def profile_decisions(p):
         for key in labels.values():
             row.setdefault(key + "_state", "NO_VERIFICADO")
         rows.append(row)
-    return Page(source, rows[p.offset:p.offset + 10], len(rows),
-                "HISTORICAL_OBSERVABLE" if rows else UNKNOWN, p.offset,
+    empty_measured = (payload.get("projection_status") == "VERIFIED_PRIVATE_SOURCE"
+                      and type(payload.get("inspected_decisions")) is int and payload["inspected_decisions"] == 0)
+    negative = ("PUBLISHED_EMPTY_SAMPLE" if empty_measured else "PAPER_PRIVATE_SOURCE_UNAVAILABLE"
+                if payload.get("projection_reason") == "PAPER_PRIVATE_SOURCE_UNAVAILABLE"
+                else "PUBLISHED_SAMPLE_SCOPE_UNVERIFIED")
+    return Page(source, rows[p.offset:p.offset + 10], len(rows) if rows or empty_measured else None,
+                "HISTORICAL_OBSERVABLE" if rows or empty_measured else UNKNOWN, p.offset,
                 payload["generated_at"],
-                "Máximo 100 decisiones publicadas; perfiles SHADOW descriptivos, sin fills ni autoridad de entrada")
+                "Muestra de hasta 100 decisiones publicadas" if rows else PROFILE_REASONS[negative])
 
 
 def profiles(p):
     from rc6_counterfactual_learning import read_bounded
     result=read_bounded(as_of=p.now,offset=p.offset)
+    explanation = PROFILE_REASONS.get(result['reason'], result['reason'])
+    code = result.get("source_error_code")
+    if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", code):
+        explanation += " Código del productor " + code + "."
+    if result.get("sample_truncated"):
+        explanation += " Los conteos corresponden al subconjunto publicado y leído."
     page=Page(result['source'],result['rows'],result['total'],result['state'],p.offset,
-              result.get('as_of'),result['reason']+' · '+result['scope'])
+              result.get('as_of'),explanation+' · '+result['scope'])
     return page,result['counts']
 
 

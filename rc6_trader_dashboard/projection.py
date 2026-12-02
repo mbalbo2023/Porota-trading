@@ -134,6 +134,7 @@ class Page:
     offset: int = 0
     as_of: str | None = None
     reason: str = ""
+    empty_message: str = ""
 
 
 # Column sets are explicit. Arbitrary table/column names never come from HTTP.
@@ -144,6 +145,8 @@ TABLE_FIELDS = {
     "trade_gate_evaluations": "id evaluated_at decision_key symbol technical_gate ai_gate patrimonial_gate final_result reason paper_id detail_json",
     "decision_evidence_snapshots": "decision_key captured_at schema_version payload_sha256 payload_json",
     "paper_position_marks": "paper_id mark_price book_at marked_at",
+    "paper_exit_triggers": "paper_id cause evaluated_at book_at received_at threshold_price bid bid_size market_source",
+    "paper_book_consumption": "fill_id book_at book_json",
     "paper_exit_intents": "paper_id state cause due_at blocked_reason supervised_at attempts",
     "paper_spot_sales": "fill_id paper_id entry_cost gross_pnl net_pnl net_proceeds available_at basis reason",
     "paper_fills": "id paper_id source side filled_at quantity price costs slippage",
@@ -153,6 +156,7 @@ TABLE_FIELDS = {
     "paper_supervisor_state": "id heartbeat_at state detail",
     "paper_exit_reader_state": "id heartbeat_at state detail",
     "paper_runtime_state": "id heartbeat_at state detail",
+    "intraday_scalping_iol_cycles": "attempted_at completed_at evaluated_count detail",
     "intraday_scalping_worker_state": "id heartbeat_at state selected successful failed confirmed_identities candidates real_orders_sent detail",
     "paper_caucion_cash_sweep_state": "id heartbeat_at state last_attempt_at code paper_id real_orders_sent detail",
     "api_health": "component state detail checked_at last_success_at source",
@@ -161,9 +165,10 @@ TABLE_FIELDS = {
     "candidate_identity_v2": "ticker instrument_type market currency settlement can_simulate status detail checked_at",
     "contract_evidence_v2_current": "family ticker market currency settlement source_class snapshot_id evidence_hash observed_at",
     "contract_evidence_v2_snapshots": "snapshot_id family ticker market currency settlement source_class observed_at evidence_hash evidence_json",
-    "market_snapshots": "id source observed_at symbol asset_class market currency settlement last bid ask bid_size ask_size book_at trade_at received_at opening_block_reason",
+    "market_snapshots": "id source observed_at symbol asset_class market currency settlement last bid ask bid_size ask_size book_at trade_at received_at metadata_source opening_block_reason",
     "ppi_intraday_contract_state": "symbol asset_class market currency settlement state observations stable_overlap changed_closed_points last_source_at checked_at detail",
     "scalping_candidates": "id evaluated_at symbol asset_class market currency settlement action score price volume points reason economics_json",
+    "paper_future_positions": "lifecycle_id symbol market currency settlement status opened_at closed_at",
     "paper_family_lifecycle": "lifecycle_id family instrument currency state updated_at ledger_total metadata_json",
     "paper_family_lifecycle_events": "event_id lifecycle_id family from_state to_state amount occurred_at detail_json",
     "paper_cauciones": "paper_id request_id request_fingerprint source instrument_id currency principal annual_rate_fraction interest_days day_count_basis opened_at maturity_at settled_at status total_fees gross_interest fee_payment terms_json",
@@ -352,6 +357,79 @@ class Projection:
         return read_shadow(self.shadow_root, self.generation_reader)
 
     @cached_property
+    def live_selection(self):
+        if self.market_provider != "IOL_REST":
+            return {"state": "UNAVAILABLE", "reason": "LIVE_SELECTION_NOT_APPLICABLE", "report": {}}
+        from rc6_shadow_runtime.persistence import read_live_selection
+        return read_live_selection(self.shadow_root, as_of=self.now)
+
+    @cached_property
+    def last_selection_failure(self):
+        from rc6_shadow_runtime.persistence import read_last_selection_failure
+        return read_last_selection_failure(self.shadow_root, as_of=self.now)
+
+    @cached_property
+    def selection_due(self):
+        from co_market_sessions_hf6 import byma_paper_spot_phase
+        return self.market_provider == "IOL_REST" and byma_paper_spot_phase(self.now) == "OPEN"
+
+    @property
+    def selection_measurements(self):
+        return self.live_selection.get("report", {}).get("selection_measurements") or {}
+
+    @property
+    def live_cohort(self):
+        data = self.selection_measurements
+        if data.get("missing_plans"):
+            return {}
+        return data.get("by_currency", {}).get(self.filters.get("currency") or "ARS", {})
+
+    def shadow_worker(self):
+        archived = self.shadow
+        if self.selection_due:
+            live = self.live_selection
+            fresh = live["state"] == "LIVE_SELECTION"
+            history = archived if archived.get("report") else self.shadow_history
+            success = live.get("last_success_at")
+            attempt = live.get("last_attempt_at")
+            failure = self.last_selection_failure if fresh else live
+            return {"worker": "Selector dinámico SHADOW", "source": "live-selection.json.gz · selector de rueda",
+                    "as_of": attempt, "last_success_at": success, "last_attempt_at": attempt,
+                    "age_seconds": age(attempt, self.now), "heartbeat_budget_seconds": 120,
+                    "freshness": "FRESH" if fresh else "STALE" if live["reason"] == "LIVE_SELECTION_STALE" else UNKNOWN,
+                    "state": "LIVE_SELECTION" if fresh else live["reason"], "code": live.get("reason") or "SHADOW_OBSERVING",
+                    "last_error": failure.get("last_error"), "real_orders_sent": 0 if fresh else None,
+                    "detail": {"selección": live.get("pointer", {}).get("generation_id"),
+                               "último_fallo": failure.get("last_attempt_at") if failure.get("last_error") else None,
+                               "causa_del_último_fallo": failure.get("error_details"),
+                               "archivo_integral": history.get("state"),
+                               "estado_publicación_integral": archived.get("state"),
+                               "generación_integral": history.get("pointer", {}).get("generation_id"),
+                               "hora_archivo": history.get("report", {}).get("as_of"),
+                               "recibo_selección": live.get("retained_receipt")}}
+        idle = archived.get("idle")
+        if archived["state"] == "SHADOW_IDLE_MARKET_CLOSED" and idle:
+            from rc6_shadow_runtime.timing import POLL_SECONDS
+            heartbeat = idle.get("heartbeat_at")
+            budget = 60 + POLL_SECONDS
+            grade = freshness(heartbeat, self.now, budget)
+            return {"worker": "Selector dinámico SHADOW", "source": "idle.json · referencia a CURRENT",
+                    "state": archived["state"] if grade != UNKNOWN else UNKNOWN, "as_of": heartbeat,
+                    "last_attempt_at": heartbeat, "last_success_at": idle.get("last_source_as_of"),
+                    "age_seconds": age(heartbeat, self.now), "heartbeat_budget_seconds": budget, "freshness": grade,
+                    "real_orders_sent": idle.get("real_orders_sent"),
+                    "detail": {"generación_integral": idle.get("last_generation_id"),
+                               "hora_archivo": idle.get("last_source_as_of")}}
+        status = archived.get("status") or {}
+        budget = self.shadow_liveness["budget_seconds"]
+        as_of = status.get("as_of")
+        return {"worker": "Selector dinámico SHADOW", "source": "CURRENT.json · committed generation",
+                "state": archived["state"], "as_of": as_of, "age_seconds": age(as_of, self.now),
+                "heartbeat_budget_seconds": budget, "freshness": ("FRESH" if self.shadow_fresh else
+                    freshness(archived.get("report", {}).get("as_of"), self.now, budget)
+                    if archived["state"] == "COMMITTED_COHERENT_SHADOW" else UNKNOWN)}
+
+    @cached_property
     def shadow_history(self):
         """Explicit retrospective evidence; never consumed by live cards."""
         return read_shadow(self.shadow_root,self.generation_reader,historical=True)
@@ -438,7 +516,7 @@ class Projection:
         if key:
             try:
                 values = json.loads(key)
-                if not isinstance(values, list) or len(values) != 5 or not all(isinstance(v, str) for v in values):
+                if not isinstance(values, list) or len(values) != 5 or not all(isinstance(v, str) and v.strip() for v in values):
                     raise ValueError
             except (ValueError, TypeError):
                 return Page("financial_instrument_catalog", reason="EXACT_IDENTITY_REQUIRED")
@@ -488,7 +566,8 @@ class Projection:
                 readiness_reason = candidate.get("detail") or str(candidate.get("status") or "Evaluación pendiente.")
             metadata = contract_labels(validated_metrics(json_object(row.pop("metadata_json", None)), self.now))
             row.update(family=row["instrument_type"], symbol=row["ticker"],
-                       identity=json.dumps(identity, separators=(",", ":")),
+                       identity=(json.dumps(identity, separators=(",", ":"))
+                                 if all(isinstance(value, str) and value.strip() for value in identity) else None),
                        readiness=catalog_state, catalog_reason=readiness_reason,
                        readiness_as_of=candidate.get("checked_at"), reason=readiness_reason,
                        source="financial_instrument_catalog · candidate_identity_v2",
@@ -539,9 +618,21 @@ class Projection:
                 signal = self.funnel_stage("SIGNAL_CANDIDATE", "SHADOW_ENTRY_EXPERIMENT")
                 if signal is not None:
                     result["SIGNAL"] = signal
+        # Live selection counts contractual identities once across the two plans.
+        live = self.live_cohort
+        observation_channel = self.filters.get("channel") in {None, "UNIVERSE_SHADOW"}
+        if self.selection_due and observation_channel:
+            for key, source in (("ELIGIBLE", "eligible"), ("TRADEABLE", "tradeable"), ("HOT", "hot"),
+                                ("WARM", "warm"), ("EXIT_PRIORITY", "exit_priority"),
+                                ("EVALUATED", "evaluated"), ("SIGNAL_EVALUATED", "signal_evaluated")):
+                result[key] = live.get(source)
+            result["SIGNAL"] = live.get("signals") if live.get("signal_evaluated", 0) > 0 else None
+        elif self.shadow_fresh and not self.filters.get("channel") and group:
+            measured_hot = self.funnel_stage("HOT", "UNIVERSE_SHADOW")
+            result["HOT"] = measured_hot if measured_hot is not None else group["stages"].get("HOT")
         return result
 
-    def positions(self, closed=False, limit=10, today=False):
+    def positions(self, closed=False, limit=10, today=False, *, detailed=True):
         s = self.store
         cols = s.columns("paper_positions")
         if not {"status", "paper_id", "opened_at"} <= cols:
@@ -564,14 +655,23 @@ class Projection:
         keys = [r["paper_id"] for r in page.rows]
         marks = {r["paper_id"]: r for r in s.by_keys("paper_position_marks", "paper_id", keys)}
         intents = {r["paper_id"]: r for r in s.by_keys("paper_exit_intents", "paper_id", keys)}
-        sales = s.by_keys("paper_spot_sales", "paper_id", keys)
+        prior_errors = len(s.errors)
+        sales = []
+        partial_schema = "paper_id" in s.columns("paper_spot_sales")
+        if keys and partial_schema:
+            slots = ",".join("?" for _ in keys)
+            sales = s.query(f"SELECT {s.select('paper_spot_sales')} FROM paper_spot_sales WHERE paper_id IN ({slots})", keys)
+        partial_source = partial_schema and len(s.errors) == prior_errors
+        from .paper_evidence import financial_rows, position_terms
+        fills, samples, receipts, triggers = financial_rows(s, page.rows)
+        window_deadline = time.monotonic() + 1
         supervisor = self.workers().rows if keys and not closed else []
         for row in page.rows:
             mark_record = marks.get(row["paper_id"], {})
             # Reuse the PAPER ledger's exact residual lot and allocated entry
             # cost. A partial sale must not value the original quantity again.
             unrealized = remaining = None
-            if not closed and s.connection is not None and row.get("features_json_oversize") is not True:
+            if not closed and s.connection is not None and not row.get("features_json_oversize"):
                 try:
                     from cd_spot_ledger import partition, entry_terms
                     residual, _ = partition(s.connection, row, self.now)
@@ -595,35 +695,22 @@ class Projection:
                        mark_as_of=mark_record.get("book_at"),
                        exit_state=intents.get(row["paper_id"], {}).get("state"),
                        exit_reason=intents.get(row["paper_id"], {}).get("blocked_reason"),
+                       exit_cause=intents.get(row["paper_id"], {}).get("cause"),
                        exit_due_at=intents.get(row["paper_id"], {}).get("due_at"),
                        supervised_at=intents.get(row["paper_id"], {}).get("supervised_at"),
                        source=row.get("source") or "paper_positions",
-                       side=row.get("side") or "NO_VERIFICADO", unit=features.get("quantity_unit"),
+                       mark_recorded_at=mark_record.get("marked_at"),
                        lifecycle=features.get("lifecycle_owner"), risk_contribution=features.get("risk_contribution"),
-                       bid_depth=features.get("exit_bid_depth"), eod_at=features.get("eod_deadline"),
-                       maxhold_at=features.get("max_hold_deadline"),
-                       executable_mark="NO_VERIFICADO", unrealized_pnl=unrealized,
-                       remaining_quantity=remaining,
+                       eod_at=features.get("eod_deadline"), maxhold_at=features.get("max_hold_deadline"),
+                       executable_mark=UNKNOWN, unrealized_pnl=unrealized, remaining_quantity=remaining,
                        mfe="NO_MEDIDO", mae="NO_MEDIDO", workers=supervisor)
-            # Only measured trajectory evidence may qualify MFE/MAE.
-            trajectory = features.get("trajectory_provenance")
-            if isinstance(trajectory, dict) and trajectory.get("validated") is True and trajectory.get("source") and trajectory.get("as_of"):
-                row.update(mfe=features.get("measured_mfe", "NO_MEDIDO"), mae=features.get("measured_mae", "NO_MEDIDO"))
-            row["freshness"] = freshness(row.get("mark_as_of"), self.now, 120)
-            row["time_in_position_seconds"] = age(row.get("opened_at"), self.now)
-            if closed and row.get("closed_at"):
-                try:
-                    end = datetime.fromisoformat(row["closed_at"].replace("Z", "+00:00"))
-                    row["time_in_position_seconds"] = age(row.get("opened_at"), end)
-                except (ValueError, TypeError):
-                    row["time_in_position_seconds"] = None
-            for prefix, deadline in (("maxhold", row.get("maxhold_at")), ("eod", row.get("eod_at"))):
-                try:
-                    end = datetime.fromisoformat(str(deadline).replace("Z", "+00:00"))
-                    row[prefix + "_remaining"] = max(0, (end - self.now).total_seconds()) if end.tzinfo else None
-                except (ValueError, TypeError):
-                    row[prefix + "_remaining"] = None
+            end = utc_clock(row.get("closed_at")) if closed else None
+            row["time_in_position_seconds"] = age(row.get("opened_at"), datetime.fromisoformat(end) if end else self.now)
             row["partial_sales"] = [r for r in sales if r["paper_id"] == row["paper_id"]]
+            pk = row["paper_id"]
+            position_terms(row, fills.get(pk, []), samples.get(pk, {}), receipts,
+                           triggers.get(pk, {}), s, self.now, detailed=detailed, deadline=window_deadline,
+                           closed=closed, partial_source=partial_source)
         return page
 
     def decisions(self):
@@ -634,13 +721,14 @@ class Projection:
         errors = len(s.errors)
         keys = [r.get("decision_key") for r in page.rows if r.get("decision_key")]
         gates = {r["decision_key"]: r for r in s.by_keys("trade_gate_evaluations", "decision_key", keys)}
-        evidence = {r["decision_key"]: r for r in s.by_keys("decision_evidence_snapshots", "decision_key", keys)}
+        from . import paper_evidence
+        evidence = paper_evidence.receipts_by_key(s, keys)
         if len(s.errors) != errors:
             return Page("paper_decisions + trade_gate_evaluations", reason="DECISION_EVIDENCE_READ_ERROR")
         for row in page.rows:
             features = json_object(row.pop("features_json", None))
             gate = gates.get(row.get("decision_key"), {})
-            payload = json_object(evidence.get(row.get("decision_key"), {}).get("payload_json"))
+            payload = paper_evidence.payload(evidence.get(row.get("decision_key"), {}), row.get("decision_key"))
             # HOLD never enters the BUY-only economic/patrimonial gates in the
             # factual engine. An absent gate is therefore a known skipped stage
             # for HOLD, whereas a BUY without its gate remains unverified.
@@ -655,10 +743,7 @@ class Projection:
                        final=gate.get("final_result") or row.get("action") or UNKNOWN,
                        reason=gate.get("reason") or row.get("reason"), score_is_probability=False)
             detail = json_object(gate.get("detail_json"))
-            economics = detail.get("economics", {})
-            if isinstance(economics, dict) and economics:
-                row["economics"] = economics.get("state") or UNKNOWN
-                row["expected_cost"] = economics.get("expected_cost")
+            paper_evidence.decision_terms(row, features, {**detail, "reason":row["reason"]}, payload)
             row["previous_state"] = features.get("previous_state")
         return page
 
@@ -674,6 +759,7 @@ class Projection:
         for row in rows:
             row.update(freshness=freshness(row["measured_at"], self.now),
                        valuation_state=quality.get(row["currency"], {}).get("state", UNKNOWN),
+                       qualification_as_of=quality.get(row["currency"], {}).get("measured_at"),
                        stale_positions=quality.get(row["currency"], {}).get("stale_positions"),
                        reserved=row.get("caucion_principal"), source="paper_equity_by_currency")
         return Page("paper_equity_by_currency + paper_valuation_quality", rows, len(rows), "AVAILABLE")
@@ -734,6 +820,56 @@ class Projection:
                        broker_account_fees_verified=row.get("broker_account_fees_verified") is True)
         return page
 
+    def exposure(self):
+        if self.filters.get("currency"):
+            columns = self.store.columns("paper_positions")
+            if columns and "currency" not in columns:
+                return Page("paper_positions", as_of=self.now.isoformat(),
+                            reason="El ledger no publica la moneda de las posiciones para este alcance.")
+        page = self.positions()
+        page.as_of = self.now.isoformat()
+        if page.state != "AVAILABLE":
+            return page
+        scope = ", ".join(f"{k}={self.filters[k]}" for k in
+                          ("currency", "family", "market", "strategy", "settlement", "q")
+                          if self.filters.get(k)) or "todas las monedas y variantes"
+        if page.total == 0:
+            page.empty_message = "0 posiciones PAPER abiertas en el corte · " + scope
+            return page
+        balances = {r["currency"]: r for r in self.balances().rows}
+        for row in page.rows:
+            mark = decimal_amount(row.get("mark"))
+            qty = decimal_amount(row.get("remaining_quantity"))
+            factor = decimal_amount(row["features"].get("contract_cash_multiplier", "1"))
+            if (row.get("unrealized_pnl") is None or mark is None or mark <= 0
+                    or qty is None or qty <= 0 or factor is None or factor <= 0):
+                row["exposure_reason"] = "Falta conciliar el remanente, el multiplicador o una marca vigente del lote."
+                continue
+            amount = mark * qty * factor
+            if row.get("family") in {"BONOS", "LETRAS", "OBLIGACIONES", "ON"}:
+                from rc6_fixed_income_portfolio_bridge import valuation_at
+                try:
+                    valuation = valuation_at(self.store.connection, row["paper_id"], self.now, mark)
+                except (ValueError, KeyError, TypeError, ArithmeticError, sqlite3.Error):
+                    row["exposure_reason"] = "El registro nominal de renta fija no acredita una valuación compatible."
+                    continue
+                if valuation is not None:
+                    amount = valuation.exposure
+            row["exposure"] = str(amount)
+            row["cash_multiplier"] = str(factor)
+            balance = balances.get(row.get("currency"), {})
+            equity = decimal_amount(balance.get("equity"))
+            same_clock = utc_clock(balance.get("measured_at"))
+            if (equity is not None and equity > 0 and balance.get("freshness") == "FRESH"
+                    and balance.get("valuation_state") == "CURRENT"
+                    and same_clock and same_clock == utc_clock(row.get("mark_recorded_at"))
+                    and same_clock == utc_clock(balance.get("qualification_as_of"))):
+                row["equity_share"] = str(100 * amount / equity)
+                row["equity_as_of"] = balance["measured_at"]
+            else:
+                row["equity_share_reason"] = "Falta un patrimonio positivo y vigente en la misma moneda y valuación."
+        return page
+
     def risk(self, *, offset=None):
         s = self.store
         day = self.now.astimezone(TZ).date().isoformat()
@@ -742,6 +878,13 @@ class Projection:
         for row in page.rows:
             row.update(as_of=row.get("evaluated_at"), freshness=freshness(row.get("evaluated_at"), self.now),
                        source="DailyRisk · paper_daily_risk")
+            pnl = decimal_amount(row.get("daily_pnl"))
+            if pnl is not None:
+                row["daily_loss"] = str(max(Decimal(0), -pnl))
+            else:
+                row["daily_loss_reason"] = "La valuación diaria de esta moneda no publicó un PnL medido."
+            row["latch_state"] = ("Corte diario activado" if row.get("latched_at") or row.get("state") == "LATCHED"
+                                  else "Corte diario sin activar")
         return page
 
     def worker_status(self, table, label, budget=30):
@@ -757,7 +900,22 @@ class Projection:
     def scalping_worker(self):
         # A heartbeat follows each bounded batch, including its evaluation time.
         interval = max(60, min(3600, self.integer(os.getenv("PAPER_INTRADAY_SCAN_SECONDS"), 180)))
-        return self.worker_status("intraday_scalping_worker_state", "Scalping", interval + 120)
+        row = self.worker_status("intraday_scalping_worker_state", "Scalping", interval + 120)
+        receipt = json_object(row.get("detail"))
+        reason = receipt.get("reason")
+        if reason:
+            from .views_trading import SCALPING_REASONS
+            row["code"] = SCALPING_REASONS.get(reason, reason)
+        row.update(last_attempt_at=receipt.get("attempted_at"), reason_code=reason,
+                   priority=receipt.get("priority_reason"))
+        for key in ("prioritized_count", "with_window_count", "fresh_count", "evaluated_count",
+                    "variant_results"):
+            row[key] = receipt.get(key)
+        if row.get("fresh_count") is None and isinstance(receipt.get("observed"), list):
+            row["fresh_count"] = len(receipt["observed"])
+        if isinstance(receipt.get("evaluated"), list):
+            row["evaluated_count"] = len(receipt["evaluated"])
+        return row
 
     def workers(self, critical=True):
         s = self.store
@@ -777,17 +935,20 @@ class Projection:
         rows.append({"worker": "Riesgo diario", "source": risk.source,
                      "state": " · ".join(str(r.get("currency")) + ":" + str(r.get("state", UNKNOWN)) for r in risk.rows) or UNKNOWN,
                      "as_of": max((r.get("evaluated_at", "") for r in risk.rows), default=None)})
-        status = self.shadow.get("status", {})
-        liveness = self.shadow_liveness
-        rows.append({"worker": "Selector dinámico SHADOW", "source": "CURRENT.json · committed generation",
-                     "state": self.shadow["state"], "as_of": status.get("as_of"),
-                     "age_seconds": age(status.get("as_of"), self.now),
-                     "heartbeat_budget_seconds": liveness["budget_seconds"],
-                     "freshness": ("NO_VERIFICADO" if self.shadow["state"] != "COMMITTED_COHERENT_SHADOW" else
-                                   "FRESH" if self.shadow_fresh else
-                                   freshness(self.shadow.get("report", {}).get("as_of"),
-                                             self.now, liveness["budget_seconds"]))})
+        rows.append(self.shadow_worker())
         if not critical:
+            scalp = next(r for r in rows if r.get("worker") == "Scalping")
+            if {"attempted_at", "completed_at", "evaluated_count", "detail"} <= s.columns("intraday_scalping_iol_cycles"):
+                last = s.query("SELECT attempted_at,completed_at,detail FROM intraday_scalping_iol_cycles "
+                               "ORDER BY attempted_at DESC LIMIT 1")
+                success = s.query("SELECT MAX(completed_at) AS at FROM intraday_scalping_iol_cycles WHERE evaluated_count>0")
+                if last:
+                    scalp["persisted_attempt"] = last[0]["attempted_at"]
+                    scalp["last_attempt_at"] = last[0]["attempted_at"]
+                    scalp["persisted_results"] = json_object(last[0]["detail"]).get("variant_results")
+                scalp["last_success_at"] = success[0]["at"] if success else None
+            scalp["last_success_at_reason"] = "Sin evaluación exitosa acreditada en los ciclos IOL conservados."
+            scalp["last_attempt_at_reason"] = "El heartbeat anterior al recibo de ciclos no publica reloj de intento."
             row = s.one("paper_notification_worker")
             rows.append({**row, "worker": "Notificaciones", "source": "paper_notification_worker"})
         return Page("canonical worker states", rows, len(rows), "AVAILABLE")
@@ -945,9 +1106,20 @@ class Projection:
             live = quote_states.get("LIVE", 0)
             unavailable = sum(section.get("state") == "SOURCE_UNAVAILABLE"
                               for section in sections.values())
-            state = ("SOURCE_UNAVAILABLE" if not quotes.get("total") and not sections else
-                     "STALE" if not current else
-                     "PARTIAL_LIVE" if (live < quotes.get("total", 0) or unavailable) else "LIVE")
+            if not quotes.get("total") and not sections:
+                state = "SOURCE_UNAVAILABLE"
+            elif not current:
+                state = "STALE"
+            else:
+                section_live = sum(v["state"] == "LIVE" for v in sections.values())
+                if live + section_live == 0:
+                    state = ("REFERENCE_ONLY" if any(v["state"] == "REFERENCE_ONLY" for v in sections.values())
+                             else "CACHE_ONLY" if any(v["state"] in {"CACHE_FRESH", "CACHE_STALE"} for v in sections.values())
+                             or any(quote_states.get(k) for k in ("CACHE_FRESH", "CACHE_STALE")) else "SOURCE_UNAVAILABLE")
+                elif live < quotes.get("total", 0) or section_live < len(sections):
+                    state = "PARTIAL_LIVE"
+                else:
+                    state = "LIVE"
             sync = self.store.page("source_sync", where="source LIKE ?", params=("IOL%",),
                                    order="last_attempt_at DESC", limit=1)
             observed = sync.rows[0] if sync.rows else {}
@@ -956,11 +1128,13 @@ class Projection:
                                  "role": "REFERENCE / OBSERVE_ONLY" if iol_profile else "COMPLEMENT / OBSERVE_ONLY",
                                  "state": state, "observed_state": quotes.get("state") or UNKNOWN,
                                  "freshness": "FRESH" if current else "STALE" if quote_clock or family_clock else UNKNOWN,
+                                 "check_freshness": ("FRESH" if current else "STALE" if quote_clock and family_clock else UNKNOWN),
                                  "data_freshness": freshness(quote_clock, self.now, 180),
                                  "data_quality": f"{quotes.get('total', 0)} cotizaciones: {breakdown}; {unavailable}/{len(sections)} secciones no disponibles",
                                  "as_of": quote_clock, "receipt_clock": quote_clock,
                                  "checked_age_seconds": age(quote_clock, self.now),
                                  "cadence": "MOUNTED_IOL_CACHE; max 180s; sin llamada al proveedor",
+                                 "reference_sections": sections, "grain": "REFERENCE_CACHE",
                                  "lkg": families.get("last_known_good_at"), "scope": "IOL quotes + families (por sección)",
                                  "source": iol["source"], "decision_effect": "OBSERVE_ONLY",
                                  "reason": "El Gateway IOL acredita la fuente operativa por separado." if iol_profile else None,
@@ -980,38 +1154,18 @@ class Projection:
         return page
 
     def history(self):
-        s = self.store
-        def canonical(history_store):
-            cols = history_store.columns("history_canonical_v2")
-            identity = ("symbol", "instrument_type", "market", "currency", "settlement", "price_basis", "adjustment_basis")
-            if not set(identity) | {"date", "observed_at", "source"} <= cols:
-                return None
-            grouped = ",".join(identity)
-            sources = "CASE WHEN COUNT(DISTINCT source)=1 THEN MIN(source) ELSE 'MULTIPLE_SOURCES' END"
-            quality = "SUM(CASE WHEN quality_state='FULL_OHLC' THEN 1 ELSE 0 END) full_ohlc," if "quality_state" in cols else ""
-            errors = len(history_store.errors)
-            deadline=time.monotonic()+.25
-            try:
-                if history_store.connection is not None:
-                    history_store.connection.set_progress_handler(lambda:int(time.monotonic()>deadline),200)
-                count = history_store.query(f"SELECT COUNT(*) n FROM (SELECT 1 FROM history_canonical_v2 GROUP BY {grouped})")
-                rows = history_store.query(f"SELECT {grouped},COUNT(*) row_count,MIN(date) date_from,MAX(date) date_to,MAX(observed_at) observed_at,{quality}{sources} source FROM history_canonical_v2 GROUP BY {grouped} ORDER BY {grouped} LIMIT 10 OFFSET ?", (self.offset,))
-            finally:
-                if history_store.connection is not None:
-                    history_store.connection.set_progress_handler(None,0)
-            if len(history_store.errors) != errors or time.monotonic()>deadline:
-                return Page("history_canonical_v2", reason="HISTORY_READ_ERROR")
-            return Page("history_canonical_v2 · historical identities / source clocks", rows,
-                        count[0]["n"] if count else None, "AVAILABLE", self.offset)
-        page = canonical(s)
-        if page is None:
-            history_path = Path(os.getenv("HIST_DB_PATH", "data/market_history.db"))
-            if history_path.is_file() and history_path.resolve() != s.path.resolve():
-                with Store(history_path, now=self.now) as h:
-                    page = canonical(h)
-                    s.query_count += h.query_count
-        if page is None:
-            page = s.page("production_history", offset=self.offset)
+        from .history import HistoryReadError, TABLE, catalog, source
+
+        try:
+            with source(self) as store:
+                if store is not None:
+                    page = catalog(store, self.offset, self.filters.get("history_cursor"))
+                else:
+                    page = self.store.page("production_history", offset=self.offset)
+                    if page.reason == "DATASET_NOT_PUBLISHED":
+                        page.reason = "HISTORY_SOURCE_UNAVAILABLE · Faltan history_canonical_v2 y el registro de descargas."
+        except HistoryReadError as exc:
+            return Page(TABLE, offset=self.offset, reason=str(exc))
         for row in page.rows:
             last_ingest=row.get("downloaded_at") or row.get("observed_at")
             series_day=row.get('date_to')
@@ -1065,7 +1219,8 @@ class Projection:
             if "closed_at" not in columns:
                 return Page("paper_positions", reason="PERFORMANCE_CLOSE_CLOCK_UNAVAILABLE")
             day, params = self.daily_where("closed_at")
-            condition += " AND " + day
+            condition += " AND " + day + " AND julianday(closed_at)<=julianday(?)"
+            params = (*params, self.now.isoformat())
         first_open = ("CASE WHEN COUNT(utc_clock(opened_at)) = COUNT(*) THEN MIN(utc_clock(opened_at)) END"
                       if "opened_at" in columns else "NULL")
         last_close = ("CASE WHEN COUNT(utc_clock(closed_at)) = COUNT(*) THEN MAX(utc_clock(closed_at)) END"
@@ -1101,6 +1256,13 @@ class Projection:
                 row["first_opened_at_reason"] = "El grupo incluye operaciones sin un reloj de apertura válido."
             if row["as_of"] is None:
                 row["as_of_reason"] = "El grupo incluye operaciones sin un reloj de cierre válido."
+            if valid and not row["wins"]:
+                row["avg_win_reason"] = f"No aplica. Esta cohorte tiene 0 ganadoras en {n} cierres."
+            if valid and not row["losses"]:
+                row["avg_loss_reason"] = f"No aplica. Esta cohorte tiene 0 perdedoras en {n} cierres."
+        if today:
+            from .daily import journal_details
+            journal_details(s, rows, condition, params)
         return Page("paper_positions · CLOSED ledger aggregates", rows, totals[0]["n"] if totals else None, "AVAILABLE", self.offset)
 
     def close_win_rate_today(self):

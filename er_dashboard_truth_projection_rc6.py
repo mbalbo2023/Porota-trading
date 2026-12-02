@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+from copy import deepcopy
+from functools import lru_cache
+from threading import Lock
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -67,14 +70,6 @@ def _json(value: Any) -> dict[str, Any]:
         return {}
 
 
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-        return parsed if isinstance(parsed, dict) else {}
-    except (OSError, ValueError, json.JSONDecodeError):
-        return {}
-
-
 def _max_stamp(*values: Any) -> str | None:
     clean = [str(value) for value in values if value]
     return max(clean) if clean else None
@@ -113,59 +108,92 @@ def normalize_iol_state(raw_state: Any, *, fallback_cache_state: Any = None) -> 
     return "SOURCE_UNAVAILABLE"
 
 
+def _quote_summary(payload):
+    states, source_states = defaultdict(int), defaultdict(int)
+    symbols = payload.get("symbols")
+    for row in symbols if isinstance(symbols, list) else ():
+        if not isinstance(row, dict):
+            continue
+        raw = str(row.get("source_state") or row.get("state") or "SOURCE_UNAVAILABLE").upper()
+        state = normalize_iol_state(row.get("state"), fallback_cache_state=raw)
+        if raw == "SOURCE_UNAVAILABLE" and state == "LIVE":
+            state = "SOURCE_UNAVAILABLE"
+        states[state] += 1
+        source_states[raw] += 1
+    total = sum(states.values())
+    return {"total": total, "states": dict(states), "source_states": dict(source_states),
+            "as_of": payload.get("refreshed_at"), "state": normalize_iol_state(
+                payload.get("cache_state") or ("LIVE" if total else "SOURCE_UNAVAILABLE"))}
+
+
+def _family_summary(payload):
+    cache_state = normalize_iol_state(payload.get("cache_state"))
+    sections = {}
+    attempted = payload.get("refreshed_at")
+    observed = payload.get("section_observed_at")
+    observed = observed if isinstance(observed, dict) else {}
+    states = payload.get("section_states")
+    for section, raw in sorted(states.items()) if isinstance(states, dict) else ():
+        native = str(raw or "SOURCE_UNAVAILABLE").upper()
+        if native in {"REST_CHAIN_REFERENCE_ONLY", "REST_BOOK_REFERENCE_ONLY"}:
+            state = "REFERENCE_ONLY"
+        elif native in {"REST_CATALOGUE_UNVERIFIED", "REST_ANALYTICS_UNVERIFIED"}:
+            state = "SCOPE_UNVERIFIED"
+        elif native in {"LKG_FRESH", "LKG_FRESH_SOURCE_UNAVAILABLE"}:
+            state = "CACHE_FRESH"
+        elif native in {"LKG_STALE", "LKG_STALE_SOURCE_UNAVAILABLE"}:
+            state = "CACHE_STALE"
+        else:
+            state = normalize_iol_state(raw, fallback_cache_state=cache_state)
+        sections[str(section)] = {"state": state, "raw_source_state": native,
+                                  "as_of": observed.get(section), "last_attempt_at": attempted,
+                                  "transport": payload.get("source"), "authority": "OBSERVE_ONLY"}
+    return {"state": cache_state, "sections": sections,
+            "as_of": attempted or payload.get("last_known_good_at"),
+            "last_known_good_at": payload.get("last_known_good_at")}
+
+
+_IOL_CACHE_LOCK = Lock()
+
+
+@lru_cache(maxsize=8)
+def _mounted_summary(path, version, kind):
+    # Each collector publishes by atomic replacement. Cache only aggregates,
+    # not the quote payload, and key an in-place update or replacement separately.
+    with path.open(encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        identity = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        if identity != version:
+            raise OSError("IOL_CACHE_REPLACED")
+        payload = json.load(stream)
+    if not isinstance(payload, dict):
+        raise ValueError("IOL_CACHE_SHAPE")
+    return (_quote_summary if kind == "quotes" else _family_summary)(payload)
+
+
+def _file_summary(path, kind):
+    reduce = _quote_summary if kind == "quotes" else _family_summary
+    with _IOL_CACHE_LOCK:
+        for _ in range(2):
+            try:
+                info = path.stat()
+                version = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+                return deepcopy(_mounted_summary(path, version, kind))
+            except FileNotFoundError:
+                break
+            except (OSError, ValueError, TypeError):
+                continue
+        return reduce({})
+
+
 def iol_truth(*, quote_payload: dict[str, Any] | None = None,
               family_payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    if quote_payload is None:
-        quote_path = Path(os.getenv(
-            "POROTA_IOL_SHADOW_CACHE_PATH", "/app/data/market/iol_shadow_latest.json"
-        ))
-        quote_payload = _read_json(quote_path)
-    if family_payload is None:
-        # This projection runs in the dashboard container, where host data is
-        # mounted at /app/data. The host-side collector intentionally keeps its
-        # separate /opt/porota-trading default.
-        root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", "/app/data/market"))
-        family_payload = _read_json(root / "iol_family_reference_latest.json")
-
-    quote_rows = [row for row in (quote_payload.get("symbols") or []) if isinstance(row, dict)]
-    quote_counts: dict[str, int] = defaultdict(int)
-    quote_source_counts: dict[str, int] = defaultdict(int)
-    for row in quote_rows:
-        source_state = str(row.get("source_state") or row.get("state") or "SOURCE_UNAVAILABLE")
-        state = normalize_iol_state(row.get("state"), fallback_cache_state=source_state)
-        if source_state.upper() == "SOURCE_UNAVAILABLE" and state == "LIVE":
-            state = "SOURCE_UNAVAILABLE"
-        quote_counts[state] += 1
-        quote_source_counts[source_state.upper()] += 1
-
-    cache_state = normalize_iol_state(family_payload.get("cache_state"))
-    section_states = {}
-    for section, raw in sorted((family_payload.get("section_states") or {}).items()):
-        section_states[str(section)] = {
-            "state": normalize_iol_state(raw, fallback_cache_state=cache_state),
-            "raw_source_state": str(raw or "SOURCE_UNAVAILABLE").upper(),
-            "as_of": (family_payload.get("section_observed_at") or {}).get(section),
-        }
-
-    return {
-        "source": "IOL cache by section",
-        "allowed_states": ["LIVE", "CACHE_FRESH", "CACHE_STALE", "SOURCE_UNAVAILABLE"],
-        "quotes": {
-            "total": len(quote_rows),
-            "states": dict(sorted(quote_counts.items())),
-            "source_states": dict(sorted(quote_source_counts.items())),
-            "as_of": quote_payload.get("refreshed_at"),
-            "state": ("SOURCE_UNAVAILABLE" if not quote_payload else
-                      normalize_iol_state(quote_payload.get("cache_state") or
-                                          ("LIVE" if quote_rows else "SOURCE_UNAVAILABLE"))),
-        },
-        "families": {
-            "state": cache_state if family_payload else "SOURCE_UNAVAILABLE",
-            "sections": section_states,
-            "as_of": family_payload.get("refreshed_at") or family_payload.get("last_known_good_at"),
-            "last_known_good_at": family_payload.get("last_known_good_at"),
-        },
-    }
+    quote_path = Path(os.getenv("POROTA_IOL_SHADOW_CACHE_PATH", "/app/data/market/iol_shadow_latest.json"))
+    family_path = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", "/app/data/market")) / "iol_family_reference_latest.json"
+    return {"source": "IOL cache by section",
+            "allowed_states": ["LIVE", "CACHE_FRESH", "CACHE_STALE", "SOURCE_UNAVAILABLE", "REFERENCE_ONLY", "SCOPE_UNVERIFIED"],
+            "quotes": _file_summary(quote_path, "quotes") if quote_payload is None else _quote_summary(quote_payload),
+            "families": _file_summary(family_path, "families") if family_payload is None else _family_summary(family_payload)}
 
 
 def build(query: Callable[..., list[dict[str, Any]]],
