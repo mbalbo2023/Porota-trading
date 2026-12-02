@@ -1,0 +1,99 @@
+name: RC6 verificación de M0 en el release instalado
+on:
+  push:
+    branches: [audit/rc6-dashboard-236-intrarrueda-20261202]
+    paths: [.github/workflows/rc6-237-m0-postdeploy.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-dashboard-readonly-audit-1093
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'mbalbo2023/Porota-trading' && github.actor == 'mbalbo2023'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Read the fixed physical receipt coordinates
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: audit
+          persist-credentials: false
+      - id: pin
+        run: python3 -I audit/scripts/dashboard_audit_236/postdeploy_guard.py pin >> "$GITHUB_OUTPUT"
+      - name: Read the installed product revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ steps.pin.outputs.deployment_sha }}
+          path: product
+          persist-credentials: false
+      - name: Read the exact runner revision from PR 1332
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 597c95c23a1117fb4bb2cec3741b1d0a4d9538f2
+          path: verifier
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the physical receipt and the two runner files
+        working-directory: product
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.pin.outputs.artifact_id }}
+          INSTALLED_SHA: ${{ steps.pin.outputs.deployment_sha }}
+        run: |
+          set -Eeuo pipefail
+          test "$(git -C ../verifier rev-parse HEAD^)" = "$INSTALLED_SHA"
+          git -C ../verifier diff --name-only HEAD^ HEAD > "$RUNNER_TEMP/changed"
+          diff - "$RUNNER_TEMP/changed" <<'FILES'
+          scripts/rc6_dashboard_playwright_postdeploy.py
+          tests/ci_trader_terminal_browser.py
+          FILES
+          gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/physical.zip"
+          PYTHONPATH="$PWD" python3 -B ../audit/scripts/dashboard_audit_236/postdeploy_guard.py receipt --checkout "$PWD" --archive "$RUNNER_TEMP/physical.zip" --output "$RUNNER_TEMP/installed.json"
+          python3 -m venv "$RUNNER_TEMP/visual"
+          "$RUNNER_TEMP/visual/bin/pip" install --disable-pip-version-check playwright==1.55.0
+      - name: Run the corrected Chromium verifier on the same physical dashboard
+        working-directory: verifier
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          "$RUNNER_TEMP/visual/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy --runtime-receipt "$RUNNER_TEMP/installed.json" --receipt "$RUNNER_TEMP/desktop.json" --require-explained
+      - name: Bind the navigation and the additive verdict to the physical receipt
+        working-directory: product
+        run: |
+          python3 -B - <<'PY'
+          from copy import deepcopy
+          import json
+          import os
+          from pathlib import Path
+          from scripts.porota_actions_host import audit_promotion
+          directory = Path(os.environ['RUNNER_TEMP'])
+          original = json.loads((directory / 'installed.json').read_text())
+          desktop = json.loads((directory / 'desktop.json').read_text())
+          navigation = desktop['milestone_navigation']
+          assert navigation['get_status'] == 200 and navigation['stage'] == 'VIEW'
+          assert len(desktop['milestone_details']) == 12
+          assessment = deepcopy(original)
+          assert audit_promotion(assessment, desktop, operation='deploy', host_succeeded=True, dashboard_succeeded=True)
+          verdict = assessment['deployment_phases']['integral_audit']
+          assert verdict['state'] == 'VALIDADO_RUNTIME' and all(verdict['checks'].values())
+          report = {'installed': {k: original[k] for k in ('deployment_sha','source_sha','source_tree','image_id','attempt')},
+                    'runtime_orders': original['real_orders_sent'], 'read_only': desktop['read_only'],
+                    'verifier': '597c95c23a1117fb4bb2cec3741b1d0a4d9538f2', 'navigation': navigation,
+                    'initial_audit': original['deployment_phases']['integral_audit'], 'additive_audit': verdict}
+          (directory / 'm0-verdict.json').write_text(json.dumps(report, indent=2) + '\n')
+          PY
+      - name: Keep the browser evidence and separate verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-237-m0-document-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/desktop.json
+            ${{ runner.temp }}/m0-verdict.json
+          retention-days: 30
+          if-no-files-found: warn
