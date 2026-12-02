@@ -1,5 +1,6 @@
 """CLOSED liveness is separate from a financial cut and native OPEN freshness."""
 from datetime import timedelta
+import json
 import sqlite3
 
 import pytest
@@ -187,9 +188,14 @@ def test_idle_marker_revokes_live_cut_and_preserves_historical_cut(tmp_path):
     old = read_committed_generation(worker.root)
     ident = old["pointer"]["generation_id"]
     assert publish_closed_idle(worker, CLOSED + timedelta(seconds=30), ident)
-    with pytest.raises(ValueError, match="GENERATION_IDLE_MARKET_CLOSED"):
+    with pytest.raises(ValueError, match="GENERATION_IDLE_MARKET_CLOSED") as failure:
         read_committed_generation(worker.root)
-    assert read_shadow(worker.root)["state"] == "SHADOW_IDLE_MARKET_CLOSED"
+    assert type(failure.value) is ValueError
+    assert failure.value.heartbeat == {
+        "heartbeat_at": (CLOSED + timedelta(seconds=30)).isoformat(), "last_generation_id": ident,
+        "last_source_as_of": old["status"]["as_of"], "real_orders_sent": 0}
+    dashboard = read_shadow(worker.root)
+    assert dashboard["state"] == "SHADOW_IDLE_MARKET_CLOSED" and dashboard["idle"] == failure.value.heartbeat
     history = read_committed_generation(worker.root, require_current_status=False)
     assert history["pointer"] == old["pointer"]
     assert history["status"]["as_of"] == old["status"]["as_of"]
@@ -201,6 +207,27 @@ def test_idle_marker_revokes_live_cut_and_preserves_historical_cut(tmp_path):
     # A genuinely new preopen cut invalidates the old idle marker by identity.
     worker.tick(NEXT_PREOPEN)
     assert read_committed_generation(worker.root)["pointer"]["generation_id"] != ident
+
+
+def test_idle_reader_withholds_heartbeat_when_safety_or_envelope_digest_fails(tmp_path):
+    store, _ = make_store(tmp_path, count=1)
+    worker = ShadowRuntime(store.path, evidence_root=tmp_path / "shadow", source_roots=[])
+    worker.tick(CLOSED)
+    generation = read_committed_generation(worker.root)["pointer"]["generation_id"]
+    assert publish_closed_idle(worker, CLOSED + timedelta(seconds=30), generation)
+    with worker.files as files:
+        files.write("idle.json", {**files.read("idle.json"), "real_orders_sent": 1})
+    with pytest.raises(ValueError, match="GENERATION_IDLE_EVIDENCE_UNVERIFIED") as unsafe:
+        read_committed_generation(worker.root)
+    assert not hasattr(unsafe.value, "heartbeat")
+    path = worker.root / "idle.json"
+    envelope = json.loads(path.read_text())
+    envelope["payload"]["real_orders_sent"] = 0
+    path.write_text(json.dumps(envelope))
+    with pytest.raises(ValueError, match="SHADOW_EVIDENCE_DIGEST_MISMATCH") as damaged:
+        read_committed_generation(worker.root)
+    assert not hasattr(damaged.value, "heartbeat")
+    assert "idle" not in read_shadow(worker.root)
 
 
 def test_idle_never_claims_safety_if_status_or_pointer_changes(tmp_path):

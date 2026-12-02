@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import sqlite3
 
 from rc6_trader_dashboard.datasets import artifact, shadow_rows
-from rc6_trader_dashboard.components import badge
+from rc6_trader_dashboard.components import badge, value_html
+from rc6_trader_dashboard.view_common import CAPACITY
 from rc6_trader_dashboard.navigation import DESTINATIONS
 from rc6_trader_dashboard.shell import render as render_shell
 from rc6_trader_dashboard.views_home import attention
@@ -75,7 +76,7 @@ def test_scheduler_explains_absent_run_and_identifies_own_live_publication():
     assert published.rows[0]["last_result"] == "unknown"
 
 
-def capacity_page(now, *, phase="OPEN", capacity_changes=None, fresh=True):
+def capacity_page(now, *, phase="OPEN", capacity_changes=None, capacity_policy=None, fresh=True):
     capacity = {"status": "SHADOW_RECOMMENDATION", "mode": "SHADOW", "safe_limit": 7,
                 "evidence_digest": "a" * 64, "configuration_fingerprint": "b" * 64,
                 "validated_as_of": "2026-10-21T14:00:00+00:00",
@@ -84,7 +85,7 @@ def capacity_page(now, *, phase="OPEN", capacity_changes=None, fresh=True):
                 "real_routes": "NOT_CALLED", "production_limit_modified": False}
     capacity.update(capacity_changes or {})
     report = {"as_of": "2026-10-21T14:00:00+00:00", "capacity_open_status": "OPEN_OBSERVATIONS_RECORDED",
-              "capacity_policy": {"baseline": "OFF_BASELINE", "status": "OFF"},
+              "capacity_policy": {"baseline": "OFF_BASELINE", "status": "OFF"} if capacity_policy is None else capacity_policy,
               "engines": {"SCALPING": {"phase": phase, "capacity": capacity, "discovery": {}}}}
     projection = SimpleNamespace(now=now, offset=0, shadow_fresh=fresh,
                                  shadow={"report": report, "state": "COMMITTED_COHERENT_SHADOW",
@@ -98,8 +99,30 @@ def test_open_capacity_uses_validated_engine_recommendation_not_worker_status():
     assert row["state"] == "SHADOW_RECOMMENDATION"
     assert row["safe_capacity"] == 7
     assert row["endpoint_budgets"] == {"current": 7}
-    assert row["baseline"] == "OFF_BASELINE"  # recommendation != admission approval
     assert "política de admisión independiente" in row["reason"]
+    assert row["baseline"] == "OFF_BASELINE"  # recommendation != admission approval
+    assert row["baseline_mode"] == "OFF_BASELINE" and row["baseline_limit"] is None
+    columns = {field.key: field for field in CAPACITY}
+    assert "baseline" not in columns
+    assert columns["baseline_mode"].kind == "text" and columns["baseline_limit"].kind == "count"
+    assert value_html(row, columns["baseline_mode"]) == "OFF_BASELINE"
+    assert "OFF_BASELINE" not in value_html(row, columns["baseline_limit"])
+
+
+def test_capacity_baseline_uses_only_the_selected_engines_typed_limit():
+    at = datetime(2026, 10, 21, 14, 0, 30, tzinfo=timezone.utc)
+    mode = {"mode": "SHADOW", "status": "SHADOW_BASELINE"}
+    for value, expected in ((0, 0), (40, 40), (True, None), ("40", None), (-1, None)):
+        row = capacity_page(at, capacity_policy={**mode, "baseline_limits": {"SCALPING": value}}).rows[0]
+        assert row["baseline_limit"] == row["baseline"] == expected
+        assert row["baseline_mode"] == "SHADOW"
+        if expected is not None:
+            limit_field = next(field for field in CAPACITY if field.key == "baseline_limit")
+            assert value_html(row, limit_field) == str(expected)
+    row = capacity_page(at, capacity_policy={"baseline_limits": {"EQUITY_SPOT": 20}}).rows[0]
+    assert row["baseline_limit"] is None and row["baseline_mode"] is None and row["baseline"] is None
+    row = capacity_page(at, capacity_policy={"baseline": "OFF_BASELINE", "baseline_limits": {"SCALPING": 40}}).rows[0]
+    assert row["baseline_mode"] == "OFF_BASELINE" and row["baseline_limit"] == row["baseline"] == 40
 
 
 def test_capacity_remains_unverified_outside_open_or_without_current_evidence():

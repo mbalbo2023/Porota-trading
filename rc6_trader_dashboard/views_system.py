@@ -67,7 +67,8 @@ def render(p, destination, tab):
         report, status = cut.get("report", {}), cut.get("status", {})
         selector = next((r for r in p.workers().rows if r["worker"] == "Selector dinámico SHADOW"), {})
         if pointer and manifest and age(report.get("as_of"), p.now) is not None:
-            truncated = (report.get("input_quality") or {}).get("observation_read_truncated")
+            quality = report.get("input_quality")
+            truncated = quality.get("observation_read_truncated") if isinstance(quality, dict) else None
             row = {"state": cut["state"], "generation_id": pointer["generation_id"],
                    "sequence": pointer["sequence"], "manifest_digest": pointer["manifest_sha256"],
                    "source_watermark": manifest.get("source_watermark"), "configuration_fingerprint": manifest.get("configuration_fingerprint"),

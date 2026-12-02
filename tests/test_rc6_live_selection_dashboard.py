@@ -117,6 +117,7 @@ def test_closed_archive_and_open_selection_share_one_verified_clock_per_request(
         cr = shadow_rows(p, "capacity").rows[0]
         assert (cr["safe_capacity"], cr["baseline"], cr["hot"], cr["warm"]) == (
             3, DEFAULT_POLICY["baseline_limits"][cr["engine"]], 1, 0)
+        assert cr["baseline_limit"] == cr["baseline"] and cr["baseline_mode"] == DEFAULT_POLICY["mode"]
         assert cr["evaluated"] == DETAIL_ROWS+4 and cr["retained"] == 2 and cr["exit_priority_count"] == 1
         counts = p.counts()
         assert (counts["HOT"], counts["EXIT_PRIORITY"], counts["SIGNAL"]) == (1, 1, 1)

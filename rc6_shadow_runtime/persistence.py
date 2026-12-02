@@ -463,14 +463,6 @@ class EvidencePayloadLimit(ValueError):
 _ABANDONED_COMPUTED_STAGE = re.compile(r"\.computed-report\.[a-z0-9_]{8}\.tmp\Z")
 
 
-class ClosedShadowIdle(ValueError):
-    """The clock of a verified idle heartbeat cannot refresh its financial cut."""
-    def __init__(self, idle):
-        super().__init__("GENERATION_IDLE_MARKET_CLOSED")
-        self.heartbeat = {key: idle[key] for key in
-                          ("heartbeat_at", "last_generation_id", "last_source_as_of", "real_orders_sent")}
-
-
 class EvidenceFiles:
     def __init__(self, root, *, protected=(), maximum_bytes=128 * 1024**2,
                  payload_limit=64 * 1024**2):
@@ -980,7 +972,12 @@ def read_committed_generation(root, *, payload_limit=4 * 1024**2, require_curren
                     or status.get("phase") != "CLOSED" or idle.get("last_source_as_of") != status.get("as_of")
                     or aware_datetime(idle.get("heartbeat_at")) < aware_datetime(status["as_of"])):
                 raise ValueError("GENERATION_IDLE_EVIDENCE_UNVERIFIED")
-            raise ClosedShadowIdle(idle)
+            # Deploy V2 exposes reviewed codes only on the exact ValueError type.
+            # The dashboard also reads the verified idle clock from this exception.
+            error = ValueError("GENERATION_IDLE_MARKET_CLOSED")
+            error.heartbeat = {key: idle[key] for key in
+                               ("heartbeat_at", "last_generation_id", "last_source_as_of", "real_orders_sent")}
+            raise error
     result = {"pointer": pointer, "live_status_required":require_current_status, **cut}
     reference = cut['report'].get('computed_report', {})
     contract = status.get('computed_audit_contract')

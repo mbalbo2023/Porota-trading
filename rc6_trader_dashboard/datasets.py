@@ -75,6 +75,21 @@ def family_catalog_counts(p):
     return counts
 
 
+def capacity_baseline(policy, engine):
+    """Keep the recorded policy mode separate from the per-engine instrument limit."""
+    policy = policy if isinstance(policy, dict) else {}
+    limits = policy.get("baseline_limits")
+    limit = limits.get(engine) if isinstance(limits, dict) else None
+    limit = limit if type(limit) is int and limit >= 0 else None
+    legacy = policy.get("baseline")
+    legacy = legacy if isinstance(legacy, str) and legacy.strip() else None
+    mode = legacy or policy.get("mode")
+    mode = mode if isinstance(mode, str) and mode.strip() else None
+    return {"baseline_mode": mode, "baseline_limit": limit,
+            # Preserve the original projection for callers reading either generation.
+            "baseline": limit if limit is not None else legacy}
+
+
 def current_open_capacity(p, plan, capacity):
     """Display only an unexpired SHADOW recommendation from the live OPEN cut."""
     return not open_capacity_gap(p, plan, capacity)
@@ -167,7 +182,7 @@ def shadow_rows(p, kind):
                 rows.append({**discovery, "engine": engine, "source": source_scope + " · engines.capacity",
                              "state": "SHADOW_RECOMMENDATION" if open_verified else UNKNOWN, "as_of": report.get("as_of"),
                              "safe_capacity": capacity.get("safe_limit") if open_verified else None, "safe_capacity_reason": gap,
-                             "baseline": (report.get("capacity_policy", {}).get("baseline_limits") or {}).get(engine),
+                             **capacity_baseline(report.get("capacity_policy"), engine),
                              "capacity_clock": capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of"),
                              "capacity_pairs": len(capacity["measured_identities"]) if open_verified
                                  and isinstance(capacity.get("measured_identities"), list) else None,
