@@ -390,7 +390,7 @@ def test_reader_fail_during_private_copy_verification_cannot_report_verified(tmp
     assert result["reason"] == "PPI_EOD_RECEIPT_READ_UNVERIFIED"
 
 
-def test_decision_projection_sqlite_also_uses_bounded_private_copy(tmp_path, monkeypatch):
+def test_decision_projection_reads_source_in_sqlite_readonly_mode_without_scratch(tmp_path, monkeypatch):
     database = tmp_path / "paper.db"
     _db(database, monkeypatch)
     _row(database)
@@ -404,7 +404,7 @@ def test_decision_projection_sqlite_also_uses_bounded_private_copy(tmp_path, mon
 
     def checked_connect(path, *args, **kwargs):
         opened.append(str(path))
-        assert str(database) not in str(path), "Decision report opened SOURCE SQLite"
+        assert str(path) == database.as_uri() + "?mode=ro" and kwargs["uri"] is True
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(sqlite3, "connect", checked_connect)

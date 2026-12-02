@@ -1,0 +1,392 @@
+"""Persist retrospective entry-rule evaluations at the RC6 PAPER session close."""
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
+import json
+import fcntl
+import os
+from pathlib import Path
+import sqlite3
+
+from ak_byma_calendar import es_dia_habil_operativo
+from cg_paper_workspace import artifact_root, checked_path, database_path, identity_from_connection
+from rc6_audit_evidence.sqlite_scratch import SnapshotError
+from rc6_postclose_source_contract import ART
+from rc6_shadow_profiles import PROFILE_ORDER
+from scripts.rc6_source_cycle_dispatch import postclose_window
+
+DB_NAME = "counterfactual_learning.sqlite"
+RULES = "rc6.entry-profile-comparison.v1"
+OUTCOMES = ("WOULD_CONFIRM", "WOULD_WARN", "WOULD_REJECT", "INSUFFICIENT_EVIDENCE")
+BATCH = 64
+SOURCE = "Cierre de aprendizaje PAPER · perfiles SHADOW"
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS closures(
+ id INTEGER PRIMARY KEY, dataset TEXT NOT NULL, session TEXT NOT NULL, rules TEXT NOT NULL,
+ source_dev INTEGER NOT NULL, source_inode INTEGER NOT NULL,
+ revision INTEGER NOT NULL DEFAULT 0, manifest TEXT, completed_at TEXT, release_sha TEXT,
+ inspected INTEGER, decisions INTEGER, auxiliary INTEGER, counts TEXT,
+ UNIQUE(dataset,session,rules));
+CREATE INDEX IF NOT EXISTS finished_closures ON closures(source_dev,source_inode,session DESC,completed_at DESC);
+CREATE TABLE IF NOT EXISTS evidence(
+ closure_id INTEGER NOT NULL REFERENCES closures(id), decision_key TEXT NOT NULL,
+ source_hash TEXT NOT NULL, captured_at TEXT NOT NULL, kind TEXT NOT NULL,
+ symbol TEXT, family TEXT, market TEXT, currency TEXT, settlement TEXT,
+ factual TEXT, factual_state TEXT, reason TEXT,
+ PRIMARY KEY(closure_id,decision_key)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS decision_order ON evidence(closure_id,kind,captured_at DESC,decision_key);
+CREATE TABLE IF NOT EXISTS comparisons(
+ closure_id INTEGER NOT NULL, decision_key TEXT NOT NULL, profile TEXT NOT NULL,
+ action TEXT, state TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL, evaluated_at TEXT NOT NULL,
+ PRIMARY KEY(closure_id,decision_key,profile),
+ FOREIGN KEY(closure_id,decision_key) REFERENCES evidence(closure_id,decision_key)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS close_revisions(
+ closure_id INTEGER NOT NULL REFERENCES closures(id), revision INTEGER NOT NULL, manifest TEXT NOT NULL,
+ completed_at TEXT NOT NULL, release_sha TEXT, inspected INTEGER NOT NULL, decisions INTEGER NOT NULL,
+ auxiliary INTEGER NOT NULL, counts TEXT NOT NULL, PRIMARY KEY(closure_id,revision)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS attempts(
+ id INTEGER PRIMARY KEY CHECK(id=1), session TEXT NOT NULL, attempted_at TEXT NOT NULL, error TEXT);
+"""
+
+
+def _clock(value):
+    result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if result.tzinfo is None or result.utcoffset() is None:
+        raise SnapshotError("DECISION_TIMEZONE_MISSING")
+    return result.astimezone(timezone.utc)
+
+
+def _reports(source, root):
+    return Path(root) if root is not None else artifact_root(source) / "reports"
+
+
+def _error(exc):
+    import re
+    code = str(exc)
+    return code if re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", code) else (
+        getattr(exc, "sqlite_errorname", None) or type(exc).__name__.upper())
+
+
+@contextmanager
+def source_reader(path=None):
+    source = database_path()
+    if path is not None and Path(path).absolute() != source:
+        raise SnapshotError("PAPER_SOURCE_DATABASE_UNVERIFIED")
+    # A populated WAL without its SHM belongs to the writer's recovery path.
+    # Never rebuild that index from the learning reader or ignore the live WAL.
+    wal, shm = Path(str(source) + "-wal"), Path(str(source) + "-shm")
+    if wal.exists() and wal.stat().st_size and not shm.exists():
+        raise SnapshotError("PAPER_WAL_INDEX_UNAVAILABLE")
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=.25)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        yield conn
+
+
+def _writer(path):
+    path = checked_path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(fd)
+    con = sqlite3.connect(checked_path(path).as_uri() + "?mode=rw", uri=True, timeout=2)
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute("PRAGMA journal_mode=WAL")
+        con.executescript(SCHEMA)
+        return con
+    except BaseException:
+        con.close()
+        raise
+
+
+def _manifest(read, output, day, at):
+    # The index narrows ISO text even for legacy mixed UTC offsets. Compare exact
+    # aware instants in Python (SQLite julianday rounds at millisecond boundaries).
+    low = (day - timedelta(days=1)).isoformat()
+    high = (day + timedelta(days=2)).isoformat()
+    output.execute("""CREATE TEMP TABLE input_cut(
+        k TEXT PRIMARY KEY, stamp TEXT NOT NULL, instant TEXT NOT NULL, h TEXT NOT NULL) WITHOUT ROWID""")
+    digest = sha256()
+    count = 0
+    columns = [r["name"] for r in read.execute("PRAGMA index_info(idx_decision_evidence_captured)")]
+    if columns[:2] != ["captured_at", "decision_key"]:
+        raise SnapshotError("DECISION_SESSION_INDEX_REQUIRED")
+    sql = """SELECT decision_key,captured_at,payload_sha256 FROM decision_evidence_snapshots
+             INDEXED BY idx_decision_evidence_captured WHERE captured_at>=? AND captured_at<?
+             ORDER BY captured_at,decision_key"""
+    with closing(read.execute(sql, (low, high))) as rows:
+        for key, raw_time, fingerprint in rows:
+            instant = _clock(raw_time)
+            if instant.astimezone(ART).date() != day:
+                continue
+            if instant > at:
+                raise SnapshotError("DECISION_CLOCK_AFTER_CLOSE_CUT")
+            if not isinstance(key, str) or not key:
+                raise SnapshotError("DECISION_KEY_MISSING")
+            output.execute("INSERT INTO input_cut VALUES(?,?,?,?)", (key, raw_time, instant.isoformat(), fingerprint))
+            digest.update(json.dumps([key, raw_time, fingerprint], separators=(",", ":")).encode() + b"\n")
+            count += 1
+    return count, digest.hexdigest()
+
+
+def _classify(payload, source_row):
+    from rc6_decision_evidence_report import _canonical_hash
+    from rc6_paper_family_lifecycle import FUTURE_QUOTE_PROOF_SCHEMA
+    if not payload or _canonical_hash(payload) != source_row["payload_sha256"]:
+        return "DECISION", "DECISION_HASH_MISMATCH"
+    if payload.get("schema") == FUTURE_QUOTE_PROOF_SCHEMA:
+        return "AUXILIARY", "FUTURE_QUOTE_PROOF"
+    from rc6_performance.common import decision_snapshot_phase
+    try:
+        phase = decision_snapshot_phase(payload)
+    except (ValueError, TypeError):
+        return "DECISION", "DECISION_PHASE_INVALID"
+    if phase == "ATOMIC_PAPER_ADMISSION":
+        # A post-fill receipt cannot supply inputs that were unknown at the signal.
+        return "AUXILIARY", "ATOMIC_ADMISSION_RECEIPT"
+    if payload.get("decision_key") != source_row["decision_key"]:
+        return "DECISION", "DECISION_KEY_MISMATCH"
+    try:
+        if _clock(payload.get("captured_at")) != _clock(source_row["captured_at"]):
+            return "DECISION", "DECISION_CLOCK_MISMATCH"
+    except ValueError:
+        return "DECISION", "DECISION_CLOCK_MISMATCH"
+    return "DECISION", ""
+
+
+def _insert_result(out, cid, raw, at):
+    from rc6_decision_evidence_report import _profile_rows, _safe_json
+    payload = _safe_json(raw["payload_json"])
+    kind, error = _classify(payload, raw)
+    key = raw["decision_key"]
+    decision = payload.get("decision") if isinstance(payload.get("decision"), dict) else {}
+    quote = payload.get("quote_used") if isinstance(payload.get("quote_used"), dict) else {}
+    from rc6_performance.common import identity
+    symbol = decision.get("symbol")
+    instrument = [quote.get(k) for k in ("asset_class", "market", "currency", "settlement")]
+    factual = str(decision.get("final_result") or "").strip().upper()
+    if kind == "DECISION" and not error:
+        try:
+            identity(quote)
+            if symbol != quote["symbol"]:
+                raise ValueError("CONTRACT_SYMBOL_MISMATCH")
+        except (KeyError, ValueError, TypeError):
+            error = "CONTRACT_IDENTITY_INCOMPLETE"
+        if not error and (not factual or factual in {"UNKNOWN", "NO_VERIFICADO"}):
+            error = "FACTUAL_DECISION_MISSING"
+        if not error:
+            try:
+                capture = _clock(raw["captured_at"])
+                if any(_clock(value) > capture for value in
+                       (quote.get("observed_at"), quote.get("book_at"), quote.get("trade_at"), payload.get("signal_at"))
+                       if value is not None):
+                    error = "DECISION_INPUT_AFTER_CAPTURE"
+            except ValueError:
+                error = "DECISION_INPUT_CLOCK_INVALID"
+    trusted = kind == "DECISION" and error not in {
+        "DECISION_HASH_MISMATCH", "DECISION_KEY_MISMATCH", "DECISION_CLOCK_MISMATCH", "DECISION_PHASE_INVALID"}
+    state = "VERIFIED" if trusted and factual and factual not in {"UNKNOWN", "NO_VERIFICADO"} else "INSUFFICIENT_EVIDENCE"
+    out.execute("INSERT INTO evidence VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+        cid, key, raw["payload_sha256"], _clock(raw["captured_at"]).isoformat(), kind,
+        symbol if trusted else None, *(instrument if trusted and error != "CONTRACT_IDENTITY_INCOMPLETE" else [None]*4),
+        factual if trusted else None, state, error or "FROZEN_FACTUAL_DECISION"))
+    if kind == "AUXILIARY":
+        return
+    profiles = {row["name"]: row for row in _profile_rows(payload)} if not error else {}
+    for name in PROFILE_ORDER[1:]:
+        p = profiles.get(name, {})
+        action = p.get("action")
+        outcome = "INSUFFICIENT_EVIDENCE"
+        if p.get("state") == "VERIFIED":
+            if action == "HOLD":
+                outcome = "WOULD_WARN" if factual in {"OPENED_SIMULATED", "OPEN_SIMULATED", "OPEN", "ENTER", "BUY"} else "WOULD_REJECT"
+            elif action in {"CANDIDATE_OPEN", "BUY", "OPEN"}:
+                outcome = "WOULD_CONFIRM"
+        out.execute("INSERT INTO comparisons VALUES(?,?,?,?,?,?,?,?)", (
+            cid, key, name, action, p.get("state", "INSUFFICIENT_EVIDENCE"), outcome,
+            error or p.get("reason") or "PROFILE_EVIDENCE_MISSING", at))
+
+
+def _run(source, out, at, day):
+    stat = source.stat()
+    with source_reader(source) as read:
+        read.execute("BEGIN")
+        try:
+            dataset = identity_from_connection(read)["dataset_id"]
+            guard = read.execute("SELECT mode,real_orders_sent,session_state FROM observer_state WHERE id=1").fetchone()
+            if (not guard or guard[0] != "PRODUCTION_PAPER" or type(guard[1]) is not int or guard[1] != 0
+                    or guard[2] not in {"CLOSED", "MARKET_CLOSED"}):
+                raise SnapshotError("POSTCLOSE_PAPER_STATE_UNVERIFIED")
+            expected, digest = _manifest(read, out, day, at)
+        finally:
+            read.rollback()
+        out.execute("""INSERT INTO closures(dataset,session,rules,source_dev,source_inode) VALUES(?,?,?,?,?)
+                    ON CONFLICT(dataset,session,rules) DO NOTHING""", (dataset, day.isoformat(), RULES, stat.st_dev, stat.st_ino))
+        cut = out.execute("SELECT * FROM closures WHERE dataset=? AND session=? AND rules=?",
+                          (dataset, day.isoformat(), RULES)).fetchone()
+        cid = cut["id"]
+        if (cut["source_dev"], cut["source_inode"]) != (stat.st_dev, stat.st_ino):
+            raise SnapshotError("PAPER_SOURCE_REPLACED")
+        if cut["manifest"] == digest:
+            return dict(cut)
+        changed = out.execute("""SELECT 1 FROM evidence e LEFT JOIN input_cut i ON e.decision_key=i.k
+                 WHERE e.closure_id=? AND (i.k IS NULL OR e.source_hash<>i.h OR e.captured_at<>i.instant) LIMIT 1""", (cid,)).fetchone()
+        if changed:
+            raise SnapshotError("IMMUTABLE_DECISION_DIVERGED")
+        pending = out.execute("""SELECT k,stamp,h FROM input_cut i WHERE NOT EXISTS(
+                 SELECT 1 FROM evidence WHERE closure_id=? AND decision_key=i.k) ORDER BY k""", (cid,))
+        while batch := pending.fetchmany(BATCH):
+            marks = ",".join("?" for _ in batch)
+            with closing(read.execute(f"""SELECT decision_key,captured_at,payload_sha256,payload_json
+                 FROM decision_evidence_snapshots WHERE decision_key IN ({marks})""", [r[0] for r in batch])) as cursor:
+                records = {r["decision_key"]: r for r in cursor}
+            # No source transaction is held during profile evaluation or result writes.
+            for key, stamp, fingerprint in batch:
+                r = records.get(key)
+                if not r or r["captured_at"] != stamp or r["payload_sha256"] != fingerprint:
+                    raise SnapshotError("IMMUTABLE_DECISION_DIVERGED")
+                _insert_result(out, cid, r, at.isoformat())
+        kinds = dict(out.execute("SELECT kind,count(*) FROM evidence WHERE closure_id=? GROUP BY kind", (cid,)))
+        counts = dict.fromkeys(OUTCOMES, 0)
+        counts.update(out.execute("SELECT outcome,count(*) FROM comparisons WHERE closure_id=? GROUP BY outcome", (cid,)))
+        n, aux = kinds.get("DECISION", 0), kinds.get("AUXILIARY", 0)
+        after = source.stat()
+        if ((after.st_dev, after.st_ino) != (stat.st_dev, stat.st_ino)
+                or identity_from_connection(read)["dataset_id"] != dataset):
+            raise SnapshotError("PAPER_SOURCE_REPLACED")
+        if n + aux != expected or sum(counts.values()) != n * (len(PROFILE_ORDER)-1):
+            raise SnapshotError("SESSION_COMPARISONS_DO_NOT_RECONCILE")
+        out.execute("""UPDATE closures SET revision=revision+1,manifest=?,completed_at=?,release_sha=?,
+                    inspected=?,decisions=?,auxiliary=?,counts=? WHERE id=?""", (
+                    digest, at.isoformat(), os.environ.get("POROTA_BUILD_SHA"), expected, n, aux, json.dumps(counts), cid))
+        out.execute("""INSERT INTO close_revisions SELECT id,revision,manifest,completed_at,release_sha,
+                    inspected,decisions,auxiliary,counts FROM closures WHERE id=?""", (cid,))
+        return dict(out.execute("SELECT * FROM closures WHERE id=?", (cid,)).fetchone())
+
+
+def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False):
+    at = _clock(at)
+    day = session or at.astimezone(ART).date()
+    if (not es_dia_habil_operativo(day) or at < postclose_window(day)[0]
+            or at < postclose_window(at.astimezone(ART).date())[0]):
+        raise SnapshotError("POSTCLOSE_SESSION_REQUIRED")
+    source = database_path()
+    if db_path is not None and Path(db_path).absolute() != source:
+        raise SnapshotError("PAPER_SOURCE_DATABASE_UNVERIFIED")
+    target = _reports(source, root) / DB_NAME
+    with closing(_writer(target)) as out, checked_path(target).open("rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SnapshotError("LEARNING_WRITER_BUSY") from None
+        def attempt(error):
+            out.execute("""INSERT INTO attempts VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                        session=excluded.session,attempted_at=excluded.attempted_at,error=excluded.error""",
+                        (day.isoformat(), at.isoformat(), error))
+        with out:
+            attempt("RUNNING_OR_INTERRUPTED")
+        try:
+            out.execute("BEGIN IMMEDIATE")
+            if (snapshot_red or os.getenv("ALLOW_REAL_ORDERS", "false").lower() not in {"false", "0", ""}
+                    or os.getenv("REAL_ORDER_CAPABILITY", "BLOCKED") != "BLOCKED"
+                    or os.getenv("EXECUTION_MODE", "SIMULATION") not in {"SIMULATION", "SIMULATED"}):
+                raise SnapshotError("POSTCLOSE_PAPER_SAFETY_CONTRADICTION")
+            cut = _run(source, out, at, day)
+            problem = None
+            if session is None:
+                previous = out.execute("""SELECT session FROM closures WHERE dataset=? AND rules=?
+                           AND revision>0 AND session<? ORDER BY session DESC LIMIT 1""",
+                           (cut["dataset"], RULES, day.isoformat())).fetchone()
+                if previous:
+                    out.execute("SAVEPOINT previous_close")
+                    try:
+                        out.execute("DROP TABLE temp.input_cut")
+                        reconciled = _run(source, out, at, date.fromisoformat(previous[0]))
+                        cut["previous_session"] = {"session": previous[0], "revision": reconciled["revision"]}
+                    except (OSError, ValueError, sqlite3.Error) as exc:
+                        out.execute("ROLLBACK TO previous_close")
+                        problem = f"RUEDA_{previous[0]}_{_error(exc)}"
+                    finally:
+                        out.execute("RELEASE previous_close")
+            attempt(problem)
+            cut["reconciliation_error"] = problem
+            out.commit()
+            return cut
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            out.rollback()
+            with out:
+                attempt(_error(exc))
+            raise
+
+
+def read_page(*, as_of, offset, limit=10, db_path=None, root=None, session=None):
+    """Return a single committed generation including the panel and all card totals."""
+    source = Path(db_path).absolute() if db_path is not None else database_path()
+    empty = dict(rows=[], decision_rows=[], counts={}, total=None, decision_total=None, source=SOURCE,
+                 scope="Rueda de aprendizaje PAPER", state="NO_VERIFICADO", reason="Cierre sin publicación completa",
+                 close_store=True)
+    try:
+        path = _reports(source, root) / DB_NAME
+        if not path.exists() and not path.is_symlink():
+            return empty | {"reason": "La rueda solicitada no tiene cierre publicado"} if session else None
+        if session and date.fromisoformat(session).isoformat() != session:
+            raise SnapshotError("INVALID_SESSION_DATE")
+        stat = checked_path(source).stat()
+        with closing(sqlite3.connect(checked_path(path).as_uri() + "?mode=ro", uri=True, timeout=.2)) as c:
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA query_only=ON")
+            c.execute("BEGIN")
+            cutoff = _clock(as_of).isoformat()
+            cut = c.execute("""SELECT h.id,h.session,v.* FROM closures h JOIN close_revisions v ON v.closure_id=h.id
+                         WHERE h.source_dev=? AND h.source_inode=? AND h.rules=?
+                         AND v.completed_at<=? AND (? IS NULL OR h.session=?)
+                         ORDER BY h.session DESC,v.revision DESC LIMIT 1""",
+                         (stat.st_dev, stat.st_ino, RULES, cutoff, session, session)).fetchone()
+            attempt = c.execute("SELECT * FROM attempts WHERE id=1 AND attempted_at<=?", (cutoff,)).fetchone()
+            issue = (f" · Intento de la rueda {attempt['session']} · {attempt['error']}"
+                     if attempt and attempt["error"] else "")
+            if not cut:
+                return empty | {"reason": empty["reason"] + issue}
+            cid = cut["id"]
+            counts = json.loads(cut["counts"])
+            selected = c.execute("""SELECT e.decision_key,e.captured_at AS evidence_at,e.symbol,e.family,
+                      e.market,e.currency,e.settlement,e.factual AS original_decision,e.source_hash,
+                      r.profile,r.action,r.outcome,r.reason,r.evaluated_at AS compared_at
+                   FROM comparisons r JOIN evidence e USING(closure_id,decision_key)
+                   WHERE r.closure_id=? AND r.evaluated_at<=? ORDER BY r.decision_key,r.profile LIMIT ? OFFSET ?""",
+                                 (cid, cut["completed_at"], limit, offset))
+            rows = [dict(r) | {"candidate_id": r["decision_key"] + ":" + r["profile"],
+                               "as_of": r["compared_at"], "entry_authority": False} for r in selected]
+            decision_rows = []
+            if offset == 0:
+                # Both panels and the four cards share this SQLite read transaction.
+                labels = dict(zip(PROFILE_ORDER[1:], ("balanced", "aggressive")))
+                decisions = c.execute("""SELECT decision_key,symbol,factual AS factual_decision,
+                         captured_at AS as_of,factual_state AS conservative_state,reason AS conservative_reason
+                         FROM evidence e WHERE e.closure_id=? AND kind='DECISION' AND EXISTS(
+                         SELECT 1 FROM comparisons r WHERE r.closure_id=e.closure_id AND r.decision_key=e.decision_key
+                         AND r.evaluated_at<=?) ORDER BY captured_at DESC,decision_key LIMIT ?""",
+                         (cid, cut["completed_at"], limit)).fetchall()
+                for decision in decisions:
+                    row = dict(decision) | {"conservative": decision["factual_decision"], "entry_authority": False}
+                    for name, action, state, reason in c.execute("""SELECT profile,action,state,reason FROM comparisons
+                            WHERE closure_id=? AND decision_key=?""", (cid, decision["decision_key"])):
+                        key = labels[name]
+                        row.update({key: action, key+"_state": state, key+"_reason": reason})
+                    decision_rows.append(row)
+            return empty | dict(rows=rows, decision_rows=decision_rows, counts=counts,
+                                total=sum(counts.values()), decision_total=cut["decisions"],
+                                state="HISTORICAL_OBSERVABLE", as_of=cut["completed_at"],
+                                reason=f"Rueda {cut['session']} · revisión {cut['revision']} · {cut['decisions']} decisiones"
+                                       f" · {cut['auxiliary']} recibos auxiliares" + issue,
+                                scope="Todas las decisiones registradas en la rueda al corte", session=cut["session"],
+                                revision=cut["revision"], manifest=cut["manifest"])
+    except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
+        return empty | {"reason": "Lectura del cierre de aprendizaje · " + _error(exc)}

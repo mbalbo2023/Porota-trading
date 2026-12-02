@@ -111,10 +111,14 @@ def render(p, destination, tab):
         decisions=cf.profile_decisions(p) if p.offset == 0 else None
         decision_panel = _profile_decisions_panel(decisions) if decisions is not None else ''
         cards="<div class='metric-grid'>"+''.join(metric(key,counts[key] if key in counts else "Sin medición",
-            'Comparaciones en la muestra publicada' if counts else page.reason.split(" · ")[0],
+            (page.reason if page.source.startswith("Cierre de aprendizaje") else 'Comparaciones en la muestra publicada')
+            if counts else page.reason.split(" · ")[0],
             kind='number' if counts else 'text')
             for key in ('WOULD_CONFIRM','WOULD_WARN','WOULD_REJECT','INSUFFICIENT_EVIDENCE'))+"</div>"
-        return links+note+decision_panel+cards+render_table(p,destination,tab,page,'Aprendizaje contrafáctico histórico',
+        selector = ("<form method='get'><label>Rueda de aprendizaje <input type='date' name='rueda' value='" +
+                    e(p.filters.get("rueda") or page.learning_session or "") +
+                    "'></label> <button type='submit'>Consultar rueda</button></form>") if page.source.startswith("Cierre de aprendizaje") else ""
+        return links+note+selector+decision_panel+cards+render_table(p,destination,tab,page,'Aprendizaje contrafáctico histórico',
             fields('symbol|Ticker;profile|Perfil SHADOW;original_decision|Decisión factual;evidence_at|Fecha de evidencia|datetime;outcome|Comparación|status;currency|Moneda'),
             fields('family|Familia;market|Mercado;settlement|Liquidación;candidate_id|Evidence ID;compared_at|Comparación|time;reason|Límite / fundamento;entry_authority|Autoridad de entrada'),
             note='WOULD_CONFIRM/WARN/REJECT exige publicación comparable y clocks válidos. Un reporte antiguo sigue visible como histórico; no acredita salud LIVE.')
