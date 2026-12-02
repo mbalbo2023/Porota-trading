@@ -35,6 +35,7 @@ PREWHEEL_DB_DETAIL = "PREWHEEL_DB_RECEIPTS_20261201"
 LIVE_DETAIL = "LIVE_PATH_DIAGNOSTIC_20261201"
 EXIT_DETAIL = "LIVE_EXIT_CHAIN_20261201"
 ARCHITECTURE_DETAIL = "MARKET_LATENCY_PATH_20261201"
+IOL_READ_LANES = ("WARM", "HOT")
 DEPLOY_LOCK_DETAIL = "HOST_DEPLOY_LOCK_20261201"
 CAPACITY_DETAIL = "HOST_CAPACITY_20261201"
 FULL_DB_DETAIL = "CLOSED_FULL_DB_INTEGRITY_20261201"
@@ -1504,12 +1505,52 @@ def latency_summary(values):
             "p95": round(ordered[ceil(len(ordered)*.95)-1], 3), "max": round(ordered[-1], 3)}
 
 
+def iol_websocket_lanes(plan, receipt, start, end):
+    """Link stored WS read priorities and fresh REST pairs within one scanner cycle."""
+    from rc6_iol_intraday import FRESH_SECONDS
+
+    if mapping(plan.get("iol_dynamic_selection")).get("source") != "IOL_WEBSOCKET":
+        return {}, []
+    scopes = plan.get("read_scopes")
+    priorities = {}
+    for row in scopes if isinstance(scopes, list) else ():
+        scope = mapping(row)
+        identity = exact_contract(scope.get("identity"))
+        lane = scope.get("priority")
+        if identity and lane in IOL_READ_LANES:
+            priorities[identity] = lane
+    pairs = receipt.get("pairs")
+    generation = receipt.get("generation")
+    if (not priorities or not isinstance(pairs, list) or receipt.get("provider") != "IOL_REST"
+            or not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{64}", generation)
+            or not all(receipt.get(key) is True for key in ("complete", "authenticated", "subscribed"))):
+        return priorities, []
+    witnessed = {}
+    for pair in pairs:
+        if not isinstance(pair, list) or len(pair) != 5 or pair[4] != generation:
+            continue
+        identity = exact_contract(pair[0])
+        if identity not in priorities:
+            continue
+        trade, book, observed = (instant(value) for value in pair[1:4])
+        if (None in (trade, book, observed) or not start <= observed <= end
+                or any(not 0 <= (observed - stamp).total_seconds() <= FRESH_SECONDS for stamp in (trade, book))):
+            continue
+        witnessed[identity] = {"identity": identity, "trade_at": trade.isoformat(),
+            "book_at": book.isoformat(), "observed_at": observed.isoformat(),
+            "trade_age_seconds": (observed - trade).total_seconds(),
+            "book_age_seconds": (observed - book).total_seconds()}
+    return priorities, list(witnessed.values())
+
+
 def market_latency_path(manager, current, database, at):
     from scripts.porota_rootless_host import decode
 
     opening = at.astimezone(ART).replace(hour=10, minute=30, second=0, microsecond=0)
     recent = max(opening, at - timedelta(minutes=15))
     gaps, clocks, native_events, cycles, dynamic = {}, {}, {}, [], Counter()
+    selections, requested_by_lane = Counter(), Counter()
+    paired_by_lane = {lane: [] for lane in IOL_READ_LANES}
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
@@ -1579,9 +1620,16 @@ def market_latency_path(manager, current, database, at):
             receipt, plan = mapping(data.get("iol_capacity_cycle")), mapping(data.get("active_plan"))
             dispatch = mapping(data.get("iol_activity_dispatch"))
             dyn = mapping(plan.get("iol_dynamic_selection"))
+            status = code(dyn.get("status"))
+            if status:
+                selections[status] += 1
             for reason in dyn.get("reason_codes", ()):
                 if code(reason):
                     dynamic[reason] += 1
+            priorities, lane_pairs = iol_websocket_lanes(plan, receipt, start, end)
+            requested_by_lane.update(priorities.values())
+            for pair in lane_pairs:
+                paired_by_lane[priorities[pair["identity"]]].append(pair)
             coverage = mapping(plan.get("iol_stream_coverage"))
             budget = mapping(plan.get("iol_rest_budget"))
             wires = mapping(data.get("iol_wire_usage"))
@@ -1602,7 +1650,7 @@ def market_latency_path(manager, current, database, at):
                 "dispatch_limit":plan.get("iol_dispatch_limit"),"wire_by_consumer":dict(by_consumer),
                 "wire_reuses":wires.get("scanner_asset_reuses_total"),
                 "http_p95_ms":wires.get("latency_ms_p95"),"http_p50_ms":wires.get("latency_ms_p50"),
-                "dyn_status":code(dyn.get("status"))})
+                "dyn_status":status})
 
     labels = ("trade_to_ws","ws_to_rest_current","rest_current_to_book_receipt","trade_age_at_book","remaining_120s_at_book")
     samples = {period:{name:latency_summary(values) for name,values in zip(labels,buckets)}
@@ -1624,7 +1672,14 @@ def market_latency_path(manager, current, database, at):
         "event_scheduled":sum(row["event_scheduled"] for row in cycles),
         "selected":sum(row["selected"] for row in cycles),"full_observations":sum(row["success"] for row in cycles),
         "symbol_failures":sum(row["failed"] for row in cycles),"duration_seconds":latency_summary(cycle_durations),
-        "start_gap_seconds":latency_summary(cycle_gaps),"latest":last,"baseline_reasons":dynamic}
+        "start_gap_seconds":latency_summary(cycle_gaps),"latest":last,"baseline_reasons":dynamic,
+        "selection_status_counts":selections}
+    lanes = {lane: {"slots": requested_by_lane[lane], "fresh_pairs": len(pairs),
+                    "variants_with_fresh_pairs": len({row["identity"] for row in pairs}),
+                    "trade_age_at_book": latency_summary([row["trade_age_seconds"] for row in pairs]),
+                    "book_age_at_receipt": latency_summary([row["book_age_seconds"] for row in pairs]),
+                    "examples": pairs[-3:]}
+             for lane, pairs in paired_by_lane.items()}
     try:
         proc = manager.docker.command_result("container","exec",current["roles"]["observer"],"timeout",
             "--kill-after=1s","13s","python","-B","-c",ARCHITECTURE_CONTROL_PROBE,
@@ -1643,7 +1698,19 @@ def market_latency_path(manager, current, database, at):
             "deduplicated_trade_to_ws_seconds":events,"variants_in_recent_window":len(intervals),
             "recent_window":{"start":recent.isoformat(),"end_exclusive":at.isoformat(),
                              "clock_query_complete":"market_clock_recent_15m" not in gaps},
-            "scanner_cycles":cycle_summary,"local_control":control}
+            "scanner_cycles":cycle_summary,"websocket_lanes":lanes,"local_control":control}
+
+
+def scheduled_t10_evidence(evidence):
+    summary = {key: evidence[key] for key in ("state", "reason", "session_date_ar", "matches_release",
+                                             "matches_session", "systemd_corroborated") if key in evidence}
+    receipt = mapping(evidence.get("last_receipt"))
+    if receipt:
+        fields = ("schema", "phase", "state", "session_date_ar", "started_at", "generated_at", "exit_code",
+                  "admission_result", "source_sha", "source_tree", "image_id", "attempt", "reason",
+                  "preopen_red_checks", "preopen_red_reasons")
+        summary["last_receipt"] = {key: receipt[key] for key in fields if key in receipt}
+    return summary
 
 
 def host_resource_controls(manager, current, role):
@@ -1781,8 +1848,7 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
                 "read_only": True, "provider_requests_generated": 0, "ppi_watch_queried": False,
                 "orders_guard": guard, "real_orders_sent": metrics["real_orders_sent"],
                 "host": _host_capacity(manager), "containers": containers,
-                "scheduled_t10": {k: t10[k] for k in ("state", "reason", "session_date_ar", "matches_release",
-                                                       "matches_session", "systemd_corroborated") if k in t10},
+                "scheduled_t10": scheduled_t10_evidence(t10),
                 "timers": timers, "timer_gaps": timer_errors, "runtime": metrics}
 
 
