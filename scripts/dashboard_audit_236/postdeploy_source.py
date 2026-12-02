@@ -164,10 +164,35 @@ def comparison_sample(data):
     reasons = {"SIN_PUBLICACION", "PUBLICATION_SHAPE", "PUBLICATION_REJECTED", "PUBLICATION_CLOCK_UNVERIFIED",
                "PUBLISHED_EMPTY_SAMPLE", "PUBLISHED_SAMPLE_SCOPE_UNVERIFIED", "PUBLICATION_SAMPLE_TRUNCATED",
                "NO_COMPARABLE_PROFILES_IN_SAMPLE", "PAPER_PRIVATE_SOURCE_UNAVAILABLE", "HISTORICAL_PUBLICATION_NOT_LIVE"}
+    from inspect import signature
+    from rc6_audit_evidence.sqlite_snapshot import readonly_copy
+    from scripts.porota_rootless_host import DB_RELATIVE
+    db = data.parent / DB_RELATIVE
+    if any(path.is_symlink() for path in (db, *db.parents)):
+        raise ValueError("DATA_FILE_ALIAS")
+    sizes = {}
+    for role, suffix in (("database", ""), ("wal", "-wal"), ("shm", "-shm")):
+        member = db.with_name(db.name + suffix)
+        if member.is_symlink():
+            raise ValueError("DATA_FILE_ALIAS")
+        try:
+            sizes[role] = member.stat().st_size
+        except FileNotFoundError:
+            sizes[role] = None
+    source_error = sample.get("source_error_code")
+    if not isinstance(source_error, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", source_error):
+        source_error = None
+    compact = audit.file_json(reports / "decision_evidence_counterfactual_latest.json")
+    same_publication = (audit.stamp(compact.get("generated_at")) == audit.stamp(sample.get("as_of"))
+                        and compact.get("source_error_code") == source_error)
     outcomes = ("WOULD_CONFIRM", "WOULD_WARN", "WOULD_REJECT", "INSUFFICIENT_EVIDENCE")
     counts = sample.get("counts") or {}
     return {
         "as_of": audit.stamp(sample.get("as_of")),
+        "source_error_code": source_error,
+        "compact_clock_and_code_match": same_publication,
+        "source_size_bytes_at_read": sizes,
+        "reader_default_source_budget_bytes": signature(readonly_copy).parameters["max_source_bytes"].default,
         "reason": sample["reason"] if sample.get("reason") in reasons else "OTHER",
         "total": sample.get("total") if type(sample.get("total")) is int else None,
         "inspected_decisions": sample.get("inspected_decisions") if type(sample.get("inspected_decisions")) is int else None,
