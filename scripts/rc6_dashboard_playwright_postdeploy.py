@@ -665,7 +665,10 @@ def navigate(base_url, receipt, *, channel="chrome"):
             receipt["selected_identity"] = audit_selected_identity(page, base_url, deadline - 12)
 
             page.goto(base_url + "/sistema/evidencia", wait_until="domcontentloaded", timeout=10_000)
-            page.locator("a[href='/sistema/validacion']").first.click()
+            link = page.locator("a[href='/sistema/validacion']").first
+            navigation = receipt["milestone_navigation"] = {}
+            response = click_document(page, link, base_url + "/sistema/validacion", navigation)
+            require(response.status == 200, "DASHBOARD_MILESTONE_NAVIGATION_FAILED")
             expect(page.locator("#terminal-content")).to_have_attribute("data-view", "sistema/validacion")
             audit_milestones(page, receipt)
 
