@@ -1,60 +1,53 @@
-name: "RC6 #236 dashboard audit"
+name: "RC6 authenticated postdeploy audit"
 on:
   push:
     branches: [audit/rc6-dashboard-236-intrarrueda-20261202]
-    paths:
-      - .github/workflows/rc6-dashboard-236-audit.yml
-      - scripts/dashboard_audit_236/**
+    paths: [scripts/dashboard_audit_236/postdeploy_pin.json]
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: rc6-unified-paper-deploy
+  group: rc6-dashboard-readonly-audit-1093
   cancel-in-progress: false
 jobs:
-  browser:
+  audit:
     if: github.repository == 'mbalbo2023/Porota-trading' && github.actor == 'mbalbo2023'
     runs-on: ubuntu-24.04
-    timeout-minutes: 38
+    timeout-minutes: 53
     steps:
-      - name: Check out the installed product
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: c35734077f885e2bb6e020f7a18f454663b410f0
-          path: product
-          persist-credentials: false
-      - name: Check out audit controls
+      - name: Check out the audit controls
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.sha }}
           path: audit
           persist-credentials: false
-      - name: Verify pinned physical receipt and set the scope of this pass
-        id: scope
+      - name: Test read-only report census and retirement comparator
+        run: python3 -I -B audit/scripts/dashboard_audit_236/fixtures/test_postdeploy_report_census.py
+      - name: Read pinned physical coordinates
+        id: pin
+        run: python3 -I audit/scripts/dashboard_audit_236/postdeploy_guard.py pin >> "$GITHUB_OUTPUT"
+      - name: Check out the pinned deployment commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ steps.pin.outputs.deployment_sha }}
+          path: product
+          persist-credentials: false
+      - name: Validate the Promote V2 artifact, tree, roles and PAPER guard
+        id: physical
+        working-directory: product
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.pin.outputs.artifact_id }}
         run: |
           set -Eeuo pipefail
           mkdir -p "$RUNNER_TEMP/evidence"
-          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/15602688344/zip > "$RUNNER_TEMP/installed.zip"
-          (cd "$RUNNER_TEMP" && echo '2e1df32ca6d6766820f78ad3f1b42665e2a588b5782815ea7615733ea2cd2362  installed.zip' | sha256sum -c -)
-          unzip -p "$RUNNER_TEMP/installed.zip" runtime.json > "$RUNNER_TEMP/installed.json"
-          jq -e '.deployment_sha == "c35734077f885e2bb6e020f7a18f454663b410f0"
-            and .source_sha == "5c0ef5e51f020bf48173656492a5c26c78e3a087"
-            and .attempt == "46880104032-1" and .shadow_isolated == true
-            and .health.orders_guard == "BLOCKED" and .real_orders_sent == 0' "$RUNNER_TEMP/installed.json" >/dev/null
-          test "$(git -C product rev-parse 'HEAD^{tree}')" = c594069b40f836966ffaf819abf7548d37cd4874
-          if test -f audit/scripts/dashboard_audit_236/browser_audit_extra.py; then
-            echo 'extra=true' >> "$GITHUB_OUTPUT"
-          fi
-          if test -f audit/scripts/dashboard_audit_236/focused_runtime.py; then
-            echo 'focused=true' >> "$GITHUB_OUTPUT"
-          fi
+          gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/physical.zip"
+          PYTHONPATH="$PWD" python3 -B ../audit/scripts/dashboard_audit_236/postdeploy_guard.py receipt --checkout "$PWD" --archive "$RUNNER_TEMP/physical.zip" --output "$RUNNER_TEMP/installed.json"
           python3 -m venv "$RUNNER_TEMP/visual-python"
-          "$RUNNER_TEMP/visual-python/bin/python" -m pip install --disable-pip-version-check playwright==1.55.0
+          "$RUNNER_TEMP/visual-python/bin/pip" install --disable-pip-version-check playwright==1.55.0
           command -v google-chrome >/dev/null
-      - name: Navigate all installed menus, controls and milestones
-        if: steps.scope.outputs.extra != 'true'
+      - name: Read existing historical and current evidence
+        id: source
         working-directory: product
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -62,13 +55,9 @@ jobs:
           DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
         run: |
-          set -Eeuo pipefail
-          date -u +%FT%TZ > "$RUNNER_TEMP/evidence/browser-start.txt"
-          trap 'date -u +%FT%TZ > "$RUNNER_TEMP/evidence/browser-end.txt"' EXIT
-          "$RUNNER_TEMP/visual-python/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy \
-            --runtime-receipt "$RUNNER_TEMP/installed.json" --receipt "$RUNNER_TEMP/evidence/dashboard-playwright.json" --require-explained
-      - name: Reconcile persisted PAPER evidence
-        if: steps.scope.outputs.extra == 'true' && steps.scope.outputs.focused != 'true'
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/postdeploy_source.py "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/evidence/source.json"
+      - name: Verify every canonical menu, first and later-page controls, exact identities and milestones
+        if: always() && steps.physical.outcome == 'success'
         working-directory: product
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -76,11 +65,9 @@ jobs:
           DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
         run: |
-          set -Eeuo pipefail
-          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/causal_probe.py \
-            --runtime-receipt "$RUNNER_TEMP/installed.json" --output "$RUNNER_TEMP/evidence/causal.json"
-      - name: Reproduce the operator's findings with the tablet layout
-        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.extra == 'true' && steps.scope.outputs.focused != 'true'
+          "$RUNNER_TEMP/visual-python/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy --runtime-receipt "$RUNNER_TEMP/installed.json" --receipt "$RUNNER_TEMP/evidence/desktop.json" --require-explained
+      - name: Open all tablet routes and details and reproduce the photographed cases
+        if: always() && steps.physical.outcome == 'success'
         working-directory: product
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -88,24 +75,9 @@ jobs:
           DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
         run: |
-          set -Eeuo pipefail
-          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/browser_audit_extra.py \
-            --source-root "$PWD" --runtime-receipt "$RUNNER_TEMP/installed.json" --receipt "$RUNNER_TEMP/evidence/semantic.json" \
-            --causal-receipt "$RUNNER_TEMP/evidence/causal.json"
-      - name: Reproduce code-level causes using synthetic data on the runner
-        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.extra == 'true' && steps.scope.outputs.focused != 'true'
-        working-directory: product
-        run: |
-          set -Eeuo pipefail
-          py="$RUNNER_TEMP/visual-python/bin/python"
-          grep -Ei '^(fastapi|reportlab)==' requirements.lock.txt > "$RUNNER_TEMP/fixture-requirements.txt"
-          "$py" -m pip install --disable-pip-version-check -r "$RUNNER_TEMP/fixture-requirements.txt"
-          for scope in ops universo riesgo analitica; do
-            PYTHONPATH="$PWD" "$py" -B "../audit/scripts/dashboard_audit_236/fixtures/fixture_$scope.py" > "$RUNNER_TEMP/evidence/synthetic-$scope.json"
-            "$py" -m json.tool "$RUNNER_TEMP/evidence/synthetic-$scope.json" >/dev/null
-          done
-      - name: Read qualified annual series on the installed release
-        if: steps.scope.outputs.focused == 'true'
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/postdeploy_browser.py "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/evidence/source.json" "$RUNNER_TEMP/evidence/tablet.json" "$PWD"
+      - name: Read SHADOW, validation and the report ledger after browser checks
+        if: always() && steps.physical.outcome == 'success'
         working-directory: product
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -113,27 +85,15 @@ jobs:
           DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
         run: |
-          set -Eeuo pipefail
-          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/focused_runtime.py \
-            --runtime-receipt "$RUNNER_TEMP/installed.json" --output "$RUNNER_TEMP/evidence/focused-data.json"
-      - name: Open the annual series and check incomplete identity handling
-        if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.focused == 'true'
-        working-directory: product
-        env:
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        run: |
-          set -Eeuo pipefail
-          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/focused_browser.py \
-            --source-root "$PWD" --runtime-receipt "$RUNNER_TEMP/installed.json" \
-            --focus-data "$RUNNER_TEMP/evidence/focused-data.json" --receipt "$RUNNER_TEMP/evidence/focused-browser.json"
-      - name: Retain sanitized audit receipts
-        if: always()
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/postdeploy_source.py "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/evidence/source-tail.json" tail
+      - name: Compare physical evidence with authenticated views
+        if: always() && steps.physical.outcome == 'success'
+        run: python3 -I audit/scripts/dashboard_audit_236/postdeploy_compare.py "$RUNNER_TEMP/evidence"
+      - name: Retain masked screenshots and sanitized receipts
+        if: always() && steps.physical.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-dashboard-236-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          name: rc6-dashboard-postdeploy-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/evidence/
           retention-days: 30
-          if-no-files-found: warn
+          if-no-files-found: error

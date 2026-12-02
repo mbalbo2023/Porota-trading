@@ -1,0 +1,9 @@
+{
+  "artifact_id": "15647228017",
+  "zip_sha256": "371f351085f7f74d2cba290de4d342b34472234d02b5e9d7e2f07bbe30b35933",
+  "deployment_sha": "455ec2c132d15127036e06af446a2ba632b02573",
+  "source_sha": "c37f8c66dfac9f3b86d8bfde554ddfdb6b7c5621",
+  "source_tree": "f83413816ef201aa2901f3f0a4821e63b8192ceb",
+  "image_id": "sha256:45b8281cb7beb6bd432d0d54c15cb68ee8f6e32adf4cd167ab15f066335e517d",
+  "attempt": "46952828685-3"
+}
