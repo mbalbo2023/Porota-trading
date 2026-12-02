@@ -104,6 +104,77 @@ def reports(db, since, budget_seconds=.24):
     return {**evidence, "entire_registry": True}
 
 
+
+def campaign_criteria(data):
+    import causal_probe as audit
+    document = audit.file_json(data / "validation/validation_milestones_rc6.json", 256 * 1024)
+    groups = {
+        "M0": ("disco", "Docker", "backups/restore", "timers", "restart behavior"),
+        "M1": ("PRODUCTION_PAPER", "SIMULATED", "real_orders_sent=0", "order routing blocked"),
+    }
+    states = {"VERIFICADO", "NO_VERIFICADO", "SUSPENDIDO_POR_OPERADOR", "STALE"}
+    result = {}
+    for milestone, keys in groups.items():
+        row = document["milestones"][milestone]
+        criteria = row["criteria_status"]
+        result[milestone] = {
+            "complete_key_set": set(criteria) == set(keys),
+            "criteria": {key: criteria[key] if criteria.get(key) in states else "UNKNOWN" for key in keys},
+            "evaluated_at": audit.stamp(row.get("evaluated_at")),
+        }
+    return result
+
+
+def selection_provenance(data):
+    import causal_probe as audit
+    from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, digest, read_live_selection
+    from rc6_trader_dashboard.generation import read_shadow
+
+    directory = data / "paper_v17/artifacts/observer_v17.db/dynamic-shadow"
+    if any(path.is_symlink() for path in (directory, *directory.parents)):
+        raise ValueError("DATA_FILE_ALIAS")
+    checked = read_live_selection(directory, as_of=datetime.now(timezone.utc))
+    files = EvidenceFiles(directory, payload_limit=4 * 1024**2)
+    envelope = files.read(LIVE_SELECTION_FILE) or {}
+    report = envelope.get("report") or {}
+    idle = read_shadow(directory).get("idle") or {}
+    reasons = {"LIVE_SELECTION_RELEASE_MISMATCH", "LIVE_SELECTION_PHASE_NOT_OPEN", "LIVE_SELECTION_STALE",
+               "LIVE_SELECTION_NOT_PUBLISHED", "LIVE_SELECTION_ATTEMPT_FAILED", "IOL_LIVE_SELECTION_UNAVAILABLE"}
+    result = {
+        "reason": checked.get("reason") if checked.get("reason") in reasons else "OTHER",
+        "latest_envelope_at": audit.stamp(report.get("as_of") or envelope.get("as_of")),
+        "phase": report.get("phase") if report.get("phase") in {"OPEN", "CLOSED"} else None,
+        "report_digest_matches": bool(report) and envelope.get("sha256") == digest(report),
+        "idle_heartbeat_at": audit.stamp(idle.get("heartbeat_at")),
+        "idle_generation_at": audit.stamp(idle.get("last_source_as_of")),
+    }
+    for field in ("source_sha", "source_tree"):
+        value = envelope.get(field)
+        result[field] = value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) else None
+    return result
+
+
+def comparison_sample(data):
+    import causal_probe as audit
+    from rc6_counterfactual_learning import read_bounded
+
+    reports = data / "paper_v17/artifacts/observer_v17.db/reports"
+    os.environ["RC6_DECISION_EVIDENCE_ROOT"] = str(reports)
+    sample = read_bounded(data / "validation", as_of=datetime.now(timezone.utc))
+    reasons = {"SIN_PUBLICACION", "PUBLICATION_SHAPE", "PUBLICATION_REJECTED", "PUBLICATION_CLOCK_UNVERIFIED",
+               "PUBLISHED_EMPTY_SAMPLE", "PUBLISHED_SAMPLE_SCOPE_UNVERIFIED", "PUBLICATION_SAMPLE_TRUNCATED",
+               "NO_COMPARABLE_PROFILES_IN_SAMPLE", "PAPER_PRIVATE_SOURCE_UNAVAILABLE", "HISTORICAL_PUBLICATION_NOT_LIVE"}
+    outcomes = ("WOULD_CONFIRM", "WOULD_WARN", "WOULD_REJECT", "INSUFFICIENT_EVIDENCE")
+    counts = sample.get("counts") or {}
+    return {
+        "as_of": audit.stamp(sample.get("as_of")),
+        "reason": sample["reason"] if sample.get("reason") in reasons else "OTHER",
+        "total": sample.get("total") if type(sample.get("total")) is int else None,
+        "inspected_decisions": sample.get("inspected_decisions") if type(sample.get("inspected_decisions")) is int else None,
+        "counts": {key: counts[key] for key in outcomes if type(counts.get(key)) is int},
+    }
+
+
 def host(pin, expected, since, phase):
     import causal_probe as old
     from deep_data import excursions
@@ -149,6 +220,12 @@ def host(pin, expected, since, phase):
             facts["report_registry"]=old.measure(reports,db,since)
         facts["shadow"]=old.measure(old.shadow,data)
         facts["validation"]=old.measure(old.validation,data)
+        if phase == "tail":
+            from deep_data import cache_details
+            facts["criteria"] = old.measure(campaign_criteria, data)
+            facts["selection_provenance"] = old.measure(selection_provenance, data)
+            facts["iol_cache_census"] = old.measure(cache_details, data)
+            facts["counterfactual_sample"] = old.measure(comparison_sample, data)
         if before!=database_snapshot(root/DB_RELATIVE) or any(not manager.check_role(current,r)["State"].get("Running")
                                                               for r in ("dashboard","observer","shadow")):
             raise ValueError("RELEASE_CHANGED")
@@ -188,3 +265,4 @@ if __name__=="__main__":
         except Exception: raise SystemExit(1)
     else:
         run(Path(sys.argv[1]),Path(sys.argv[2]),sys.argv[3] if len(sys.argv)>3 else "initial")
+

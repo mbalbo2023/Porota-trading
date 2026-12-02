@@ -1,0 +1,55 @@
+name: RC6 lecturas de poscierre del release 237
+on:
+  push:
+    branches: [audit/rc6-237-evidencia-poscierre-20261202]
+    paths: [.github/workflows/rc6-237-evidencia-poscierre.yml, scripts/dashboard_audit_236/postdeploy_source.py]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-dashboard-readonly-audit-1093
+  cancel-in-progress: false
+jobs:
+  read:
+    if: github.repository == 'mbalbo2023/Porota-trading' && github.actor == 'mbalbo2023'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: audit
+          persist-credentials: false
+      - name: Read the sealed coordinates from the existing probe
+        id: pin
+        run: python3 -I audit/scripts/dashboard_audit_236/postdeploy_guard.py pin >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: product
+          ref: ${{ steps.pin.outputs.deployment_sha }}
+          persist-credentials: false
+      - name: Bind the tested deployment to its installation receipt
+        working-directory: product
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.pin.outputs.artifact_id }}
+        run: |
+          set -Eeuo pipefail
+          gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/physical.zip"
+          PYTHONPATH="$PWD" python3 -B ../audit/scripts/dashboard_audit_236/postdeploy_guard.py receipt --checkout "$PWD" --archive "$RUNNER_TEMP/physical.zip" --output "$RUNNER_TEMP/installed.json"
+      - name: Read the published criteria, selection lineage, cache and evidence counts
+        working-directory: product
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          PYTHONPATH="$PWD" python3 -B ../audit/scripts/dashboard_audit_236/postdeploy_source.py "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/postclose.json" tail
+      - name: Retain sanitized readback
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-237-poscierre-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/postclose.json
+          retention-days: 30
+          if-no-files-found: error
+
