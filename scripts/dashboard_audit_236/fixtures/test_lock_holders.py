@@ -1,6 +1,9 @@
 """Synthetic kernel and procfs fixtures. No file lock or remote connection is acquired."""
+from contextlib import contextmanager
+import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -13,7 +16,76 @@ WRITE = "5: FLOCK ADVISORY WRITE 73 08:ff:100 0 EOF"
 WAIT = "5: -> FLOCK ADVISORY WRITE 77 08:ff:100 0 EOF"
 
 
+@contextmanager
+def account_workspace():
+    with tempfile.TemporaryDirectory() as temporary:
+        home = Path(temporary) / "fixture-account"
+        state = home / ".local" / "state" / "porota-rc6"
+        state.mkdir(parents=True, mode=0o700)
+        # Legitimate, traversable ancestors may grant the user's group write access.
+        for ancestor in (home, state.parent.parent, state.parent):
+            ancestor.chmod(0o775)
+        lock = state / "deploy.lock"
+        lock.touch(mode=0o600)
+        account = SimpleNamespace(pw_dir=str(home), pw_uid=os.getuid(), pw_name="fixture-account")
+        with patch.object(probe.pwd, "getpwuid", return_value=account):
+            yield state, lock
+
+
 class LockObservation(unittest.TestCase):
+    def test_canonical_private_state_and_lock_with_group_writable_ancestors(self):
+        with account_workspace() as (_, lock), patch.object(probe, "table_snapshot", return_value=([], 0)):
+            meta = lock.stat()
+            self.assertEqual(probe.lock_identity(), (os.major(meta.st_dev), os.minor(meta.st_dev), meta.st_ino))
+            sample = probe.sample()
+            self.assertEqual((sample["state"], sample["holder_count"]), ("OBSERVED", 0))
+
+    def test_terminal_and_ancestor_aliases_are_refused(self):
+        for alias, operation in (("lock", "DEPLOY_LOCK_OPEN"), ("state", "PRIVATE_STATE_OPEN"),
+                                 ("parent", "STATE_PARENT_OPEN")):
+            with self.subTest(alias=alias), account_workspace() as (state, lock):
+                entry = {"lock": lock, "state": state, "parent": state.parent}[alias]
+                other = entry.with_name("other")
+                entry.rename(other)
+                entry.symlink_to(other)
+                sample = probe.sample()
+                self.assertEqual(sample["stage"], operation)
+                self.assertIn(sample["reason"], ("ENOTDIR", "ELOOP"))
+                self.assertIsNone(sample["holder_count"])
+
+    def test_state_and_lock_still_require_private_modes(self):
+        for target, operation in (("state", "PRIVATE_STATE_METADATA"), ("lock", "DEPLOY_LOCK_DESCRIPTOR")):
+            with self.subTest(target=target), account_workspace() as (state, lock):
+                (state if target == "state" else lock).chmod(0o750 if target == "state" else 0o640)
+                sample = probe.sample()
+                self.assertEqual(sample["stage"], operation)
+                self.assertIsNone(sample["holder_count"])
+
+    def test_foreign_owner_and_replaced_named_file_are_independently_rejected(self):
+        with account_workspace() as (state, lock):
+            inode = lock.stat().st_ino
+            real_fstat = os.fstat
+            def foreign_lock(fd):
+                meta = real_fstat(fd)
+                if meta.st_ino == inode:
+                    return SimpleNamespace(st_mode=meta.st_mode, st_uid=os.getuid() + 1)
+                return meta
+            with patch.object(probe.os, "fstat", side_effect=foreign_lock):
+                failure = probe.sample()
+                self.assertEqual((failure["stage"], failure["reason"]), ("DEPLOY_LOCK_DESCRIPTOR", "FOREIGN_FILE_OWNER"))
+                self.assertIsNone(failure["holder_count"])
+            (state / "replacement").touch(mode=0o600)
+            real_stat = os.stat
+            def change_name(path, *args, **kwargs):
+                if path == "deploy.lock":
+                    fd = kwargs["dir_fd"]
+                    os.replace("replacement", "deploy.lock", src_dir_fd=fd, dst_dir_fd=fd)
+                return real_stat(path, *args, **kwargs)
+            with patch.object(probe.os, "stat", side_effect=change_name):
+                failure = probe.sample()
+                self.assertEqual((failure["stage"], failure["reason"]), ("DEPLOY_LOCK_NAME", "DESCRIPTOR_NAME_MISMATCH"))
+                self.assertIsNone(failure["holder_count"])
+
     def test_window_records_eleven_cuts_and_keeps_partial_status(self):
         cuts = [{"state": "OBSERVED", "holder_count": 0}] * 10 + [{"state": "NO_VERIFICADO", "holder_count": None}]
         with patch.object(probe, "sample", side_effect=cuts), patch.object(probe, "installed_marker", return_value={}), \
