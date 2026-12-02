@@ -86,28 +86,49 @@ def series(db):
     if not index:
         return {"public_series":None,"public_series_rows":[],"reason":"NO_SYMBOL_LEADING_HISTORY_INDEX"}
     indexed=table+' INDEXED BY "'+index+'"'
-    read="SELECT "+names+" FROM "+indexed+" WHERE symbol=? LIMIT 1"
-    hits=[];errors={}
-    for scope,symbols in (("OPERATOR_SCREENSHOTS",REQUESTED),("OTHER_KNOWN_PUBLIC_TICKER",OTHERS)):
-        for symbol in symbols:
-            try:
-                got=_query(db,read,(symbol,))
-            except sqlite3.Error as e:
-                errors[symbol]=_safe_error(e);continue
-            selected=_series_row(got[0],scope) if got else None
-            if selected:hits.append(selected)
-        if hits:break
-    if not hits:
+    # Reject unknown contracts in SQL before LIMIT. The first stored row of a ticker
+    # can have a legacy identity even when another variant has all seven fields.
+    placeholders = ("''", "'N/A'", "'N/D'", "'NONE'", "'NULL'", "'UNVERIFIED'", "'NO_VERIFICADO'", "'UNSPECIFIED'")
+    valid = " AND ".join("(length(trim(" + field + ")) > 0 AND upper(trim(" + field + ")) NOT IN (" +
+                         ",".join(placeholders) + ") AND upper(trim(" + field + ")) NOT LIKE 'UNKNOWN%')"
+                         for field in SERIES_COLS)
+    select = "SELECT " + names + " FROM " + indexed
+    eligible, errors = [], {}
+    rejected_example = None
+    for symbol in REQUESTED:
+        rows = _query(db, select + " WHERE symbol=? LIMIT 1", (symbol,))
+        if rows and not rejected_example:
+            first = _series_row(rows[0], 'OPERATOR_SCREENSHOTS')
+            if first and first['explicit_unknown']:
+                rejected_example = first
         try:
-            rows=_query(db,"SELECT "+names+" FROM "+indexed+" WHERE symbol>=? AND symbol<? ORDER BY symbol LIMIT 32",("A","["))
-            for row in rows:
-                selected=_series_row(row,"OTHER_PUBLISHED_HISTORY_TICKER")
-                if selected:
-                    hits.append(selected);break
-        except sqlite3.Error as e:
-            errors["fallback"]=_safe_error(e)
-    return {"requested_symbols":list(REQUESTED),"public_series_rows":hits,"public_series":hits[0] if hits else None,
-            "symbol_index_verified":True,"errors":errors,"reason":"AVAILABLE" if hits else "NO_PUBLIC_SERIES_IN_BOUNDED_LOOKUPS"}
+            rows = _query(db, select + " WHERE symbol=? AND " + valid + " LIMIT 1", (symbol,), seconds=0.65)
+        except sqlite3.Error as exc:
+            errors[symbol] = _safe_error(exc)
+            continue
+        if rows:
+            row = _series_row(rows[0], 'OPERATOR_SCREENSHOTS')
+            if row and not row['explicit_unknown']:
+                eligible.append(row)
+    full_search = 'NOT_NEEDED'
+    if not eligible:
+        # One covering-index read with a ceiling. An exception is distinguished from
+        # reaching the end of the index with no contractual series.
+        try:
+            rows = _query(db, select + " WHERE " + valid + " LIMIT 8", seconds=2.5)
+            full_search = 'EXHAUSTED_NO_MATCH' if not rows else 'MATCH_FOUND'
+            for record in rows:
+                row = _series_row(record, 'QUALIFIED_PUBLIC_HISTORY_SERIES')
+                if row and not row['explicit_unknown']:
+                    eligible = [row]
+                    break
+        except sqlite3.Error as exc:
+            full_search = _safe_error(exc)
+    return {"public_series_rows": eligible, "public_series": eligible[0] if eligible else None,
+            "requested_symbols": list(REQUESTED), "symbol_index_verified": True,
+            "full_index_outcome": full_search, "errors": errors, "negative_example": rejected_example,
+            "reason": None if eligible else "NO_QUALIFIED_HISTORY_KEY_IN_INSPECTED_SCOPE"}
+
 
 def _trade(db,symbol,open_string,close_string,fresh_seconds):
     from fc_mfe_mae_provenance_rc6 import Identity, TradeWindow, PriceObservation, measure

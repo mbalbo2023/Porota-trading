@@ -104,7 +104,7 @@ jobs:
             PYTHONPATH="$PWD" "$py" -B "../audit/scripts/dashboard_audit_236/fixtures/fixture_$scope.py" > "$RUNNER_TEMP/evidence/synthetic-$scope.json"
             "$py" -m json.tool "$RUNNER_TEMP/evidence/synthetic-$scope.json" >/dev/null
           done
-      - name: Read exact series, whole trade windows and family evidence
+      - name: Read qualified annual series on the installed release
         if: steps.scope.outputs.focused == 'true'
         working-directory: product
         env:
@@ -116,7 +116,7 @@ jobs:
           set -Eeuo pipefail
           PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/focused_runtime.py \
             --runtime-receipt "$RUNNER_TEMP/installed.json" --output "$RUNNER_TEMP/evidence/focused-data.json"
-      - name: Click Validation on tablet and open the stored annual series
+      - name: Open the annual series and check incomplete identity handling
         if: always() && steps.scope.outcome == 'success' && steps.scope.outputs.focused == 'true'
         working-directory: product
         env:

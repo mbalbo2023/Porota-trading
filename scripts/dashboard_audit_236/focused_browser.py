@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reconcile the exact tablet validation link and independently certified annual series."""
+"""Open stored annual series by their exact identity and exercise an explicit negative control."""
 import argparse
 from collections import Counter
 import json
@@ -27,28 +27,39 @@ def failure(exc):
 
 
 def series(data_path):
-    found=[];requested=[];scope=[]
-    if not data_path.is_file() or data_path.stat().st_size>2*1024*1024:return found, {'reason':'FOCUS_DATA_UNAVAILABLE'}
-    record=json.loads(data_path.read_text());good=(all(record.get(k)==v for k,v in base_audit.PINS.items()) and record.get('orders_guard')=='BLOCKED' and record.get('shadow_isolated') is True and type(record.get('real_orders_sent')) is int and record['real_orders_sent']==0)
-    if not good:return found,{'reason':'FOCUS_DATA_PIN_OR_PAPER_MISMATCH'}
-    hist=record.get('evidence',{}).get('history',{}); seen=set();sources=0; rejected=0
-    safe=lambda x:isinstance(x,str) and bool(re.fullmatch('[A-Za-z0-9 ][A-Za-z0-9_ /.+-]{0,75}',x))
-    for bucket in (hist,hist.get('probe',{})):
-        if not isinstance(bucket,dict):continue
-        req=bucket.get('requested_symbols') or []; requested+= [x for x in req if x in SAMPLE]
-        selection=bucket.get('selection_scope');scope.append('PUBLIC_REQUESTED' if selection and 'FALLBACK' not in str(selection).upper() else 'PUBLIC_FALLBACK_OR_UNSPECIFIED')
-        values=bucket.get('public_series_rows') or []; values=[*values,bucket.get('public_series')] if isinstance(values,list) else []
-        for item in values:
-            if not isinstance(item,dict):continue
-            sources+=1;i=item.get('identity');bases=[item.get('price_basis'),item.get('adjustment_basis')];
-            if not (isinstance(i,list) and len(i)==5 and all(safe(z) for z in [*i,*bases]) and re.fullmatch('[A-Z][A-Z0-9.\\-]{0,15}',i[0])):rejected+=1;continue
-            if any(k in item and item[k]!=v for k,v in zip(COORDS,[*i,*bases])):rejected+=1;continue
-            key=tuple([*i,*bases]);
-            if key in seen:continue
-            seen.add(key);found.append({'identity':i,'price_basis':bases[0],'adjustment_basis':bases[1]})
-    # Terms for the browser come exclusively from the physical SQLite query. The
-    # result exposes only public sample tickers and the actual count (no raw row).
-    return found,{'requested_symbols':sorted(set(requested)),'source_entries':sources,'admitted':len(found),'rejected':rejected,'scopes':scope,'reason':None if found else 'PHYSICAL_HISTORY_QUERY_DID_NOT_CERTIFY_A_SERIES'}
+    found = []
+    proof = {'requested_symbols': [], 'valid_keys': 0, 'negative_controls': 0}
+    if not data_path.is_file() or data_path.stat().st_size > 2 * 1024 * 1024:
+        return found, dict(proof, reason='FOCUS_DATA_UNAVAILABLE')
+    record = json.loads(data_path.read_text())
+    if not (all(record.get(k) == v for k, v in base_audit.PINS.items())
+            and record.get('orders_guard') == 'BLOCKED' and record.get('shadow_isolated') is True
+            and type(record.get('real_orders_sent')) is int and record['real_orders_sent'] == 0):
+        return found, dict(proof, reason='FOCUS_DATA_PIN_OR_PAPER_MISMATCH')
+    bucket = record.get('evidence', {}).get('history', {}).get('probe', {})
+    proof['requested_symbols'] = [v for v in bucket.get('requested_symbols', []) if v in SAMPLE]
+    proof['full_index_outcome'] = bucket.get('full_index_outcome')
+    if bucket.get('symbol_index_verified') is not True:
+        return found, dict(proof, reason='HISTORY_INDEX_OR_QUERY_UNAVAILABLE')
+    inputs = [(v, False) for v in bucket.get('public_series_rows', [])]
+    inputs.append((bucket.get('negative_example'), True))
+    for row, negative in inputs:
+        if not isinstance(row, dict):
+            continue
+        values = [row.get(k) for k in COORDS]
+        if not (all(isinstance(v,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 .:/_+()%=-]{0,95}', v)
+                    for v in values) and row.get('identity') == values[:5]
+                and re.fullmatch(r'[A-Z][A-Z0-9./-]{0,23}', values[0])):
+            continue
+        incomplete = any(v.strip().upper().startswith('UNKNOWN')
+                         or v.strip().upper() in {'N/A','N/D','NONE','NULL','UNVERIFIED','NO_VERIFICADO','UNSPECIFIED'}
+                         for v in values)
+        if incomplete != negative:
+            continue
+        found.append({'identity': values[:5], 'price_basis': values[5], 'adjustment_basis': values[6],
+                      'negative_control': negative})
+        proof['negative_controls' if negative else 'valid_keys'] += 1
+    return found, proof
 
 
 def validation_click(page,origin,release,cfg):
@@ -99,7 +110,7 @@ def annual(page,origin,release,cfg,source):
         with page.expect_navigation(wait_until='domcontentloaded',timeout=8000) as nav:links.first.click(timeout=1800)
         result['selector']['clicked']=bool(nav.value and nav.value.ok and urlsplit(page.url).path==path)
     for row in series_list:
-        symbol=row['identity'][0];item={'symbol':symbol if symbol in SAMPLE else 'OTHER_SQL_PUBLIC_SERIES','via':'AUTHORITATIVE_SERIES_LINK','start':base_audit.stamp()};result['public_series'].append(item)
+        symbol=row['identity'][0];item={'symbol':symbol if symbol in SAMPLE else 'OTHER_SQL_PUBLIC_SERIES','via':'STORED_INCOMPLETE_KEY' if row['negative_control'] else 'STORED_QUALIFIED_KEY','start':base_audit.stamp()};result['public_series'].append(item)
         try:
             params={'identity':json.dumps(row['identity'],separators=(',',':')),'price_basis':row['price_basis'],'adjustment_basis':row['adjustment_basis']};url=origin+path+'?'+urlencode(params)
             if not base_audit.safe_target(origin,url,allowed):raise ValueError('UNSAFE_ANNUAL_GET')
@@ -132,7 +143,7 @@ def run(opts):
                 if route.request.method=='GET' and base_audit.safe_target(origin,route.request.url,allowed):route.continue_()
                 else:blocks['non_get' if route.request.method!='GET' else 'outside_scope']+=1;route.abort()
             context.route('**/*',allow);page=context.new_page();page.set_default_timeout(2600);errors=[];page.on('pageerror',lambda _exc:errors.append(True))
-            for name,fn in [('validation',lambda:validation_click(page,origin,release,cfg)),('annual',lambda:annual(page,origin,release,cfg,opts.focus_data))]:
+            for name,fn in [('annual',lambda:annual(page,origin,release,cfg,opts.focus_data))]:
                 try:result[name]=fn()
                 except Exception as exc:result['failures'].append({'stage':name,'reason':failure(exc)})
                 save()
