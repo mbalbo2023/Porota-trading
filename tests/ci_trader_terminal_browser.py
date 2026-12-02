@@ -48,7 +48,7 @@ def release_fixture(temporary):
 
 
 @contextmanager
-def serve_fixture(database, *, slow_navigation=False):
+def serve_fixture(database, *, slow_navigation=False, validation_script_sent=None):
     delayed = Event()
 
     class Handler(BaseHTTPRequestHandler):
@@ -75,7 +75,17 @@ def serve_fixture(database, *, slow_navigation=False):
                 self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if validation_script_sent is not None and self.path == "/sistema/validacion":
+                # The M0 button can be painted before the trailing delegated click handler arrives.
+                controls, tag, script = body.rpartition(b"<script>")
+                assert tag and b"validation-M0-dialog" in controls
+                self.wfile.write(controls)
+                self.wfile.flush()
+                sleep(1.6)
+                self.wfile.write(tag + script)
+                validation_script_sent.set()
+            else:
+                self.wfile.write(body)
 
         def log_message(self, *_args):
             pass
@@ -183,9 +193,13 @@ def run_exact(output, channel):
             with sync_playwright() as playwright, playwright.chromium.launch(channel=channel) as browser:
                 result["strategy_profile"] = require_strategy_reason_wrap(browser.new_page(), database, now)
                 result["strategy_reason_wrap_widths"] = list(REASON_WIDTHS)
-            with serve_fixture(database, slow_navigation=True) as base_url:
+            validation_script_sent = Event()
+            with serve_fixture(database, slow_navigation=True, validation_script_sent=validation_script_sent) as base_url:
                 visual.navigate(base_url, result, channel=channel)
                 visual.require_full_coverage(result)
+                assert validation_script_sent.is_set(), "The partial validation document was never exercised"
+                navigation = result.get("milestone_navigation", {})
+                assert navigation.get("get_status") == 200 and navigation.get("stage") == "VIEW", navigation
         result["state"] = "ARTEFACTO_VALIDADO"
     finally:
         (output / "browser-gate.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
