@@ -83,7 +83,7 @@ def native_entry_snapshot(*, decision_key, quote, action, score, reason, strateg
         "captured_at": quote.get("observed_at"), "signal_at": signal_at, "decision_at": decision_at,
         "intent_at": None, "entry_fill_committed_at": None,
         "quote_used": quote,
-        "decision": {"action": action, "score": score, "reason": reason, "reason_code": reason,
+        "decision": {"symbol": quote.get("symbol"), "action": action, "score": score, "reason": reason, "reason_code": reason,
             "technical_gate": "APPROVE" if action in {"BUY", "BUY_CANDIDATE"} else "NOT_CANDIDATE",
             "patrimonial_gate": "NOT_EVALUATED", "final_result": "OBSERVED_NATIVE_SIGNAL", "paper_id": None},
         "runtime": {"strategy_id": strategy_id, "strategy_version": strategy_version, "clock_mode": "NATIVE",

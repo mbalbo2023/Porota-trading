@@ -173,3 +173,116 @@ def test_first_failure_cannot_expose_legacy_counts_as_current(source, monkeypatc
         close.materialize(at=NOW)
     first = read_bounded(as_of=NOW)
     assert first["total"] is None and first["counts"] == {} and "SAFETY_CONTRADICTION" in first["reason"]
+
+
+def native_spot_clock(data):
+    signal = (FIRST + timedelta(milliseconds=700)).isoformat()
+    decision = (FIRST + timedelta(seconds=1)).isoformat()
+    data.update(signal_at=signal, decision_at=decision, runtime={
+        "strategy_id": "SPOT_MOMENTUM_BASELINE", "clock_mode": "NATIVE",
+        "signal_at": signal, "decision_at": decision})
+
+
+def test_native_spot_uses_signal_and_decision_without_lookahead(source):
+    _, db = source
+    def change(key):
+        def mutate(p):
+            native_spot_clock(p)
+            if key == "late_book":
+                p["quote_used"]["book_at"] = (FIRST + timedelta(seconds=2)).isoformat()
+            elif key == "after_signal":
+                p["quote_used"]["trade_at"] = (FIRST + timedelta(milliseconds=800)).isoformat()
+            elif key == "future_sample":
+                p["inputs_used"]["entry_signal_inputs"] = {"price_samples": [{
+                    "price": "100", "source_at": FIRST.isoformat(), "received_at": FIRST.isoformat(),
+                    "known_at": (FIRST + timedelta(milliseconds=800)).isoformat()}]}
+            elif key == "contradiction":
+                p["runtime"]["decision_at"] = FIRST.isoformat()
+            elif key == "simulated_clock":
+                p["runtime"]["clock_mode"] = "EVENT_TIME_SIMULATION_UNVERIFIED"
+            elif key == "short_circuit":
+                p["inputs_used"] = {"reason_code": "SIGNAL_WARMUP"}
+        return mutate
+    keys = ("eligible", "late_book", "after_signal", "future_sample", "contradiction",
+            "simulated_clock", "short_circuit")
+    for key in keys:
+        add(db, key, change=change(key))
+    db.commit()
+    close.materialize(at=NOW)
+    rows = close.read_page(as_of=NOW, offset=0, limit=20)
+    assert rows["counts"]["WOULD_CONFIRM"] == 2
+    assert {r["decision_key"]:r["reason"] for r in rows["rows"]} == {
+        "eligible":"PROFILE_ENTRY_CRITERIA_MET", "late_book":"DECISION_INPUT_AFTER_DECISION",
+        "after_signal":"DECISION_INPUT_AFTER_SIGNAL", "contradiction":"DECISION_NATIVE_CLOCK_MISMATCH",
+        "future_sample":"DECISION_INPUT_AFTER_SIGNAL",
+        "simulated_clock":"DECISION_INPUT_AFTER_CAPTURE", "short_circuit":"ENTRY_PROFILE_INPUTS_NOT_RECORDED"}
+
+
+def test_previous_rules_remain_visible_and_next_closure_recomputes_last_session(source, monkeypatch):
+    _, db = source
+    add(db, "legacy", change=native_spot_clock)
+    db.commit()
+    with monkeypatch.context() as old:
+        old.setattr(close, "RULES", close.PREVIOUS_RULES)
+        old.setattr(close, "_input_clock_error", lambda *args: "DECISION_INPUT_AFTER_CAPTURE")
+        close.materialize(at=NOW)
+    assert read_bounded(as_of=NOW)["counts"]["INSUFFICIENT_EVIDENCE"] == 2
+    tomorrow = NOW + timedelta(days=1)
+    close.materialize(at=tomorrow)
+    original = close.read_page(as_of=NOW, session=NOW.date().isoformat(), offset=0)
+    revised = close.read_page(as_of=tomorrow, session=NOW.date().isoformat(), offset=0)
+    assert (original["rules"], original["counts"]["INSUFFICIENT_EVIDENCE"]) == (close.PREVIOUS_RULES, 2)
+    assert (revised["rules"], revised["counts"]["WOULD_CONFIRM"]) == (close.RULES, 2)
+    assert original["manifest"] == revised["manifest"]
+    assert close.materialize(at=tomorrow)["previous_session"]["revision"] == 1
+
+
+def test_new_rules_cannot_publish_a_changed_original_hash(source, monkeypatch):
+    _, db = source
+    add(db, "original", change=native_spot_clock)
+    db.commit()
+    with monkeypatch.context() as old:
+        old.setattr(close, "RULES", close.PREVIOUS_RULES)
+        close.materialize(at=NOW)
+    db.execute("DELETE FROM decision_evidence_snapshots WHERE decision_key='original'")
+    add(db, "original", change=lambda payload: payload["decision"].update(final_result="BLOCKED"))
+    db.commit()
+    with pytest.raises(ValueError, match="IMMUTABLE_DECISION_DIVERGED"):
+        close.materialize(at=NOW + timedelta(seconds=1))
+    current = close.read_page(as_of=NOW + timedelta(seconds=1), offset=0)
+    assert current["rules"] == close.PREVIOUS_RULES
+    assert current["counts"]["WOULD_CONFIRM"] == 2
+
+
+def test_scalping_identity_binds_the_exact_old_contract_and_preserves_future_quote_rejection(source):
+    from rc6_dynamic_universe.common import digest
+    from rc6_shadow_runtime.entry_signals import native_entry_snapshot
+    _, db = source
+    config = {"strategy_id": "SCALPING_BASELINE", "strategy_version":"V2", "configuration_fingerprint":"fixture"}
+    for symbol, variant in (("AAA","old"), ("BBB","wrong_key"), ("CCC","new"), ("DDD","future_quote"),
+                            ("EEE", "wrong_contract_with_symbol")):
+        signal=(FIRST+timedelta(seconds=1)).isoformat()
+        stamp=FIRST.isoformat() if variant!="future_quote" else (FIRST+timedelta(seconds=2)).isoformat()
+        five=(symbol,"ACCIONES","BYMA","ARS","A-24HS")
+        quote=dict(zip(("symbol","asset_class","market","currency","settlement"),five))
+        quote.update(observed_at=stamp,book_at=stamp)
+        key=f"scalping-native:{digest(five)}:{signal}:{stamp}"
+        if variant=="wrong_key":
+            key="scalping-native:unrelated"
+        data=native_entry_snapshot(decision_key=key,quote=quote,action="HOLD",score=".4",reason="LOW",
+            signal_at=signal,decision_at=signal,entry_signal_inputs={},**config)
+        assert data["decision"]["symbol"]==symbol
+        if variant in {"old","wrong_key"}:
+            del data["decision"]["symbol"]
+        if variant == "wrong_contract_with_symbol":
+            data["quote_used"]["settlement"] = "A-CI"
+        db.execute("INSERT INTO decision_evidence_snapshots VALUES(?,?,?,?)",
+                   (key,stamp,_canonical_hash(data),json.dumps(data)))
+    db.commit()
+    close.materialize(at=NOW)
+    rows=close.read_page(as_of=NOW,offset=0)
+    assert rows["counts"]["INSUFFICIENT_EVIDENCE"]==10
+    from collections import Counter
+    assert Counter(r["reason"] for r in rows["rows"])=={
+        "SCALPING_ENTRY_PROFILE_NOT_APPLICABLE":4, "CONTRACT_IDENTITY_INCOMPLETE":4,
+        "DECISION_INPUT_AFTER_DECISION":2}

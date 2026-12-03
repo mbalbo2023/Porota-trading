@@ -8,6 +8,7 @@ import json
 import fcntl
 import os
 from pathlib import Path
+import re
 import sqlite3
 
 from ak_byma_calendar import es_dia_habil_operativo
@@ -18,7 +19,8 @@ from rc6_shadow_profiles import PROFILE_ORDER
 from scripts.rc6_source_cycle_dispatch import postclose_window
 
 DB_NAME = "counterfactual_learning.sqlite"
-RULES = "rc6.entry-profile-comparison.v1"
+PREVIOUS_RULES = "rc6.entry-profile-comparison.v1"
+RULES = "rc6.entry-profile-comparison.v2"
 OUTCOMES = ("WOULD_CONFIRM", "WOULD_WARN", "WOULD_REJECT", "INSUFFICIENT_EVIDENCE")
 BATCH = 64
 SOURCE = "Cierre de aprendizaje PAPER · perfiles SHADOW"
@@ -63,7 +65,6 @@ def _reports(source, root):
 
 
 def _error(exc):
-    import re
     code = str(exc)
     return code if re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", code) else (
         getattr(exc, "sqlite_errorname", None) or type(exc).__name__.upper())
@@ -161,6 +162,65 @@ def _classify(payload, source_row):
     return "DECISION", ""
 
 
+def _input_clock_error(payload, quote, captured_at, cutoff):
+    """Use authenticated native signal/decision clocks only for their known schemas."""
+    runtime = payload.get("runtime") or {}
+    try:
+        captured = _clock(captured_at)
+        prices = [_clock(quote[k]) for k in ("observed_at", "book_at", "trade_at") if quote.get(k) is not None]
+        signal = _clock(payload["signal_at"]) if payload.get("signal_at") is not None else None
+        native = (payload.get("schema") == "rc6.decision-inputs.v1" and isinstance(runtime, dict)
+                  and runtime.get("clock_mode") == "NATIVE"
+                  and runtime.get("strategy_id") in {"SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE"})
+        if not native:
+            # Older producers have no independently recorded decision clock.
+            inputs = prices + ([signal] if signal is not None else [])
+            return "DECISION_INPUT_AFTER_CAPTURE" if any(t > captured for t in inputs) else ""
+        inputs = payload.get("inputs_used")
+        inputs = inputs if isinstance(inputs, dict) else {}
+        trace = inputs.get("entry_gate_trace")
+        pre_signal = (runtime.get("strategy_id") == "SPOT_MOMENTUM_BASELINE"
+                      and inputs.get("pre_signal_rejection") is True
+                      and isinstance(trace, dict) and trace.get("stage") == "PRE_SIGNAL"
+                      and signal is None and runtime.get("signal_at") is None)
+        if (not payload.get("decision_at") or not runtime.get("decision_at") or not quote.get("observed_at")
+                or (not pre_signal and (signal is None or not runtime.get("signal_at")))):
+            return "DECISION_NATIVE_CLOCK_MISMATCH"
+        decision = _clock(payload["decision_at"])
+        if (_clock(runtime["decision_at"]) != decision or _clock(quote["observed_at"]) != captured
+                or decision > cutoff or (not pre_signal and (_clock(runtime["signal_at"]) != signal or signal > decision))):
+            return "DECISION_NATIVE_CLOCK_MISMATCH"
+        native_inputs = inputs.get("entry_signal_inputs")
+        if isinstance(native_inputs, dict):
+            samples = native_inputs.get("price_samples", [])
+            if not isinstance(samples, list) or any(not isinstance(sample, dict) for sample in samples):
+                return "DECISION_INPUT_CLOCK_INVALID"
+            if native_inputs.get("available_at") is not None:
+                prices.append(_clock(native_inputs["available_at"]))
+            for sample in samples:
+                source_at = _clock(sample["source_at"])
+                received_at = _clock(sample["received_at"])
+                known_at = _clock(sample["known_at"]) if "known_at" in sample else received_at
+                if not source_at <= received_at <= known_at:
+                    return "DECISION_INPUT_CLOCK_INVALID"
+                prices.append(known_at)
+        if any(t > decision for t in prices):
+            return "DECISION_INPUT_AFTER_DECISION"
+        return "DECISION_INPUT_AFTER_SIGNAL" if signal is not None and any(t > signal for t in prices) else ""
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return "DECISION_INPUT_CLOCK_INVALID"
+
+
+def _scalping_contract_matches(payload, quote, key):
+    # The native writer hashed this five-part key in this order. The old
+    # decision object omitted symbol; a symbol alone cannot identify the row.
+    from rc6_dynamic_universe.common import digest
+    columns = ("symbol", "asset_class", "market", "currency", "settlement")
+    fingerprint = digest(tuple(quote.get(k) for k in columns))
+    expected = f"scalping-native:{fingerprint}:{payload.get('decision_at')}:{quote.get('book_at')}"
+    return key == expected
+
+
 def _insert_result(out, cid, raw, at):
     from rc6_decision_evidence_report import _profile_rows, _safe_json
     payload = _safe_json(raw["payload_json"])
@@ -172,9 +232,17 @@ def _insert_result(out, cid, raw, at):
     symbol = decision.get("symbol")
     instrument = [quote.get(k) for k in ("asset_class", "market", "currency", "settlement")]
     factual = str(decision.get("final_result") or "").strip().upper()
+    runtime = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else {}
+    strategy = runtime.get("strategy_id")
     if kind == "DECISION" and not error:
         try:
             identity(quote)
+            if (strategy == "SCALPING_BASELINE" and payload.get("schema") == "rc6.decision-inputs.v1"
+                    and factual == "OBSERVED_NATIVE_SIGNAL"):
+                if not _scalping_contract_matches(payload, quote, key):
+                    raise ValueError("SCALPING_CONTRACT_KEY_MISMATCH")
+                if symbol is None:
+                    symbol = quote["symbol"]
             if symbol != quote["symbol"]:
                 raise ValueError("CONTRACT_SYMBOL_MISMATCH")
         except (KeyError, ValueError, TypeError):
@@ -182,20 +250,25 @@ def _insert_result(out, cid, raw, at):
         if not error and (not factual or factual in {"UNKNOWN", "NO_VERIFICADO"}):
             error = "FACTUAL_DECISION_MISSING"
         if not error:
-            try:
-                capture = _clock(raw["captured_at"])
-                if any(_clock(value) > capture for value in
-                       (quote.get("observed_at"), quote.get("book_at"), quote.get("trade_at"), payload.get("signal_at"))
-                       if value is not None):
-                    error = "DECISION_INPUT_AFTER_CAPTURE"
-            except ValueError:
-                error = "DECISION_INPUT_CLOCK_INVALID"
+            error = _input_clock_error(payload, quote, raw["captured_at"], _clock(at))
+        if not error and strategy == "SCALPING_BASELINE":
+            error = "SCALPING_ENTRY_PROFILE_NOT_APPLICABLE"
+        if not error and strategy == "SPOT_MOMENTUM_BASELINE" and factual == "HOLD":
+            inputs = payload.get("inputs_used") or {}
+            if isinstance(inputs, dict) and not inputs.get("candidate") and not inputs.get("hard_safety"):
+                trace = inputs.get("entry_gate_trace")
+                veto = trace.get("first_veto") if isinstance(trace, dict) else None
+                if isinstance(veto, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", veto):
+                    error = "ENTRY_PROFILE_NOT_EVALUATED:" + veto
+                else:
+                    error = "ENTRY_PROFILE_INPUTS_NOT_RECORDED"
     trusted = kind == "DECISION" and error not in {
         "DECISION_HASH_MISMATCH", "DECISION_KEY_MISMATCH", "DECISION_CLOCK_MISMATCH", "DECISION_PHASE_INVALID"}
+    trusted_contract = trusted and error != "CONTRACT_IDENTITY_INCOMPLETE"
     state = "VERIFIED" if trusted and factual and factual not in {"UNKNOWN", "NO_VERIFICADO"} else "INSUFFICIENT_EVIDENCE"
     out.execute("INSERT INTO evidence VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (
         cid, key, raw["payload_sha256"], _clock(raw["captured_at"]).isoformat(), kind,
-        symbol if trusted else None, *(instrument if trusted and error != "CONTRACT_IDENTITY_INCOMPLETE" else [None]*4),
+        symbol if trusted_contract else None, *(instrument if trusted_contract else [None]*4),
         factual if trusted else None, state, error or "FROZEN_FACTUAL_DECISION"))
     if kind == "AUXILIARY":
         return
@@ -237,7 +310,9 @@ def _run(source, out, at, day):
         if cut["manifest"] == digest:
             return dict(cut)
         changed = out.execute("""SELECT 1 FROM evidence e LEFT JOIN input_cut i ON e.decision_key=i.k
-                 WHERE e.closure_id=? AND (i.k IS NULL OR e.source_hash<>i.h OR e.captured_at<>i.instant) LIMIT 1""", (cid,)).fetchone()
+                 WHERE e.closure_id IN (SELECT id FROM closures WHERE dataset=? AND session=? AND rules IN (?,?))
+                   AND (i.k IS NULL OR e.source_hash<>i.h OR e.captured_at<>i.instant) LIMIT 1""",
+                              (dataset, day.isoformat(), RULES, PREVIOUS_RULES)).fetchone()
         if changed:
             raise SnapshotError("IMMUTABLE_DECISION_DIVERGED")
         pending = out.execute("""SELECT k,stamp,h FROM input_cut i WHERE NOT EXISTS(
@@ -301,9 +376,9 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
             cut = _run(source, out, at, day)
             problem = None
             if session is None:
-                previous = out.execute("""SELECT session FROM closures WHERE dataset=? AND rules=?
+                previous = out.execute("""SELECT session FROM closures WHERE dataset=? AND rules IN (?,?)
                            AND revision>0 AND session<? ORDER BY session DESC LIMIT 1""",
-                           (cut["dataset"], RULES, day.isoformat())).fetchone()
+                           (cut["dataset"], RULES, PREVIOUS_RULES, day.isoformat())).fetchone()
                 if previous:
                     out.execute("SAVEPOINT previous_close")
                     try:
@@ -344,11 +419,11 @@ def read_page(*, as_of, offset, limit=10, db_path=None, root=None, session=None)
             c.execute("PRAGMA query_only=ON")
             c.execute("BEGIN")
             cutoff = _clock(as_of).isoformat()
-            cut = c.execute("""SELECT h.id,h.session,v.* FROM closures h JOIN close_revisions v ON v.closure_id=h.id
-                         WHERE h.source_dev=? AND h.source_inode=? AND h.rules=?
+            cut = c.execute("""SELECT h.id,h.session,h.rules,v.* FROM closures h JOIN close_revisions v ON v.closure_id=h.id
+                         WHERE h.source_dev=? AND h.source_inode=? AND h.rules IN (?,?)
                          AND v.completed_at<=? AND (? IS NULL OR h.session=?)
-                         ORDER BY h.session DESC,v.revision DESC LIMIT 1""",
-                         (stat.st_dev, stat.st_ino, RULES, cutoff, session, session)).fetchone()
+                         ORDER BY h.session DESC,(h.rules=?) DESC,v.revision DESC LIMIT 1""",
+                         (stat.st_dev, stat.st_ino, RULES, PREVIOUS_RULES, cutoff, session, session, RULES)).fetchone()
             attempt = c.execute("SELECT * FROM attempts WHERE id=1 AND attempted_at<=?", (cutoff,)).fetchone()
             issue = (f" · Intento de la rueda {attempt['session']} · {attempt['error']}"
                      if attempt and attempt["error"] else "")
@@ -384,9 +459,9 @@ def read_page(*, as_of, offset, limit=10, db_path=None, root=None, session=None)
             return empty | dict(rows=rows, decision_rows=decision_rows, counts=counts,
                                 total=sum(counts.values()), decision_total=cut["decisions"],
                                 state="HISTORICAL_OBSERVABLE", as_of=cut["completed_at"],
-                                reason=f"Rueda {cut['session']} · revisión {cut['revision']} · {cut['decisions']} decisiones"
+                                reason=f"Rueda {cut['session']} · revisión {cut['revision']} · {cut['rules']} · {cut['decisions']} decisiones"
                                        f" · {cut['auxiliary']} recibos auxiliares" + issue,
                                 scope="Todas las decisiones registradas en la rueda al corte", session=cut["session"],
-                                revision=cut["revision"], manifest=cut["manifest"])
+                                revision=cut["revision"], rules=cut["rules"], manifest=cut["manifest"])
     except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
         return empty | {"reason": "Lectura del cierre de aprendizaje · " + _error(exc)}

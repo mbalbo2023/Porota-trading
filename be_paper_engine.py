@@ -1141,7 +1141,12 @@ class PaperBroker:
                    "decision_at": native_clock(self), "signal_at": None,
                    "clock_mode": "NATIVE" if self.clock_fn else "EVENT_TIME_SIMULATION_UNVERIFIED"}
         features = {"performance_lineage": lineage, "pre_signal_rejection": True,
-                    "reason_code": reason_code}
+                    "reason_code": reason_code,
+                    "entry_gate_trace": {
+                        "stage": "PRE_SIGNAL", "first_veto": reason_code,
+                        "checks": [{"gate": "OPENING_AUTHORITY", "passed": False,
+                                    "inputs": {"opening_block_reason": reason_code}}],
+                    }}
         key = f"{STRATEGY_VERSION}:{q.symbol}:{q.asset_class}:{q.settlement}:{q.currency}:{q.market}:{q.observed_at[:16]}:OBSERVATION_REJECTED:{reason_code}"
         self.store.record_decision(key, q, "HOLD", ZERO, reason_code, features)
 
@@ -1800,85 +1805,102 @@ class PaperBroker:
 
     @trace_spot_signal
     def decide(self, q: Quote):
+        checks = []
+
+        def check(gate, passed, **inputs):
+            checks.append({"gate": gate, "passed": passed, "inputs": inputs})
+            return passed
+
+        def hold(stage, veto, reason, features=None, *, score=ZERO):
+            evidence = {"samples": 0} if features is None else features
+            evidence["entry_gate_trace"] = {
+                "stage": stage, "first_veto": veto, "checks": _evidence_safe(checks),
+            }
+            return "HOLD", score, reason, evidence
+
         try:
             currency, market = q.monetary_identity()
             family = family_name(q.asset_class)
         except ValueError as exc:
-            return "HOLD", ZERO, str(exc), {"samples": 0}
+            check("CONTRACT_IDENTITY", False)
+            return hold("PRE_SIGNAL", "CONTRACT_IDENTITY_INVALID", str(exc))
+        check("CONTRACT_IDENTITY", True, currency=currency, market=market, family=family)
         # Operator HOLD is independent of scope and READY. Keep observation/EXIT.
         operator_hold = paper_entry_hold_reason(family)
-        if operator_hold:
-            return "HOLD", ZERO, operator_hold, {
-                "samples": 0, "family": family,
-                "entry_authority": False, "operator_hold": True}
+        if not check("OPERATOR_INTENT", not operator_hold, family=family):
+            return hold("PRE_SIGNAL", operator_hold, operator_hold, {
+                "samples": 0, "family": family, "entry_authority": False, "operator_hold": True})
         if family == "FUTUROS":
-            return "HOLD", ZERO, "FUTURES_SPECIALIZED_SIGNAL_REQUIRED", {"samples": 0, "family": family}
-        if family not in PAPER_SIGNAL_FAMILIES:
-            return ("HOLD", ZERO,
-                    f"{family}: requiere su ciclo financiero específico",
-                    {"samples": 0, "family": family})
-        if not _family_operable(family):
-            return ("HOLD", ZERO,
-                    f"{family}: fuera del alcance PAPER/SHADOW RC6",
-                    {"samples": 0, "family": family, "operational_scope": "DISABLED_BY_SCOPE"})
+            check("STRATEGY_ROUTE", False, family=family)
+            reason = "FUTURES_SPECIALIZED_SIGNAL_REQUIRED"
+            return hold("PRE_SIGNAL", reason, reason, {"samples": 0, "family": family})
+        if not check("SIGNAL_FAMILY", family in PAPER_SIGNAL_FAMILIES, family=family):
+            return hold("PRE_SIGNAL", "SPECIALIZED_LIFECYCLE_REQUIRED",
+                        f"{family}: requiere su ciclo financiero específico", {"samples": 0, "family": family})
+        if not check("OPERATIONAL_SCOPE", _family_operable(family), family=family):
+            return hold("PRE_SIGNAL", "DISABLED_BY_SCOPE",
+                        f"{family}: fuera del alcance PAPER/SHADOW RC6",
+                        {"samples": 0, "family": family, "operational_scope": "DISABLED_BY_SCOPE"})
         if family == "OPCIONES":
-            if q.contract is None or q.contract.family != "OPCIONES":
-                return "HOLD", ZERO, "Opción sin contrato financiero explícito", {"samples": 0, "family": family}
-            if q.contract.option_right not in {"CALL","PUT"} or not q.contract.underlying:
-                return "HOLD", ZERO, "Opción sin subyacente/derecho confirmado", {"samples": 0, "family": family}
-        if family == "FUTUROS":
-            if (q.contract is None or q.contract.family != "FUTUROS"
-                    or q.contract.market != "A3"
-                    or q.contract.paper_margin_policy != "CONSERVATIVE_NOTIONAL_RATE"
-                    or q.contract.paper_margin_rate != D("1")
-                    or not q.contract.underlying):
-                return "HOLD", ZERO, "FUTURES_EXACT_PAPER_CONTRACT_REQUIRED", {"samples": 0, "family": family}
-        if q.opening_block_reason:
-            return "HOLD", ZERO, q.opening_block_reason, {"samples": 0}
+            if not check("OPTION_CONTRACT", q.contract is not None and q.contract.family == family):
+                return hold("PRE_SIGNAL", "OPTION_CONTRACT_REQUIRED", "Opción sin contrato financiero explícito",
+                            {"samples": 0, "family": family})
+            if not check("OPTION_TERMS", q.contract.option_right in {"CALL","PUT"} and bool(q.contract.underlying),
+                         option_right=q.contract.option_right, underlying=q.contract.underlying):
+                return hold("PRE_SIGNAL", "OPTION_TERMS_REQUIRED", "Opción sin subyacente/derecho confirmado",
+                            {"samples": 0, "family": family})
+        if not check("QUOTE_OPENING", not q.opening_block_reason, reason=q.opening_block_reason):
+            return hold("PRE_SIGNAL", q.opening_block_reason, q.opening_block_reason)
         at = self.execution_time(q)
         exit_evidence = {}
         error = (self.admission_error(q, at, exit_evidence=exit_evidence)
                  if getattr(self, "require_supervisor", False) else self.admission_error(q, at))
-        if error:
+        if not check("MARKET_ADMISSION", not error, at=at, reason=error,
+                     quote_max_age_seconds=getattr(self, "quote_max_age_seconds", None),
+                     trade_max_age_seconds=getattr(self, "trade_max_age_seconds", None), exit_evidence=exit_evidence):
             features = {"samples": 0}
             if exit_evidence and (error.startswith("EXIT_") or "NEEDS_SUPERVISION" in error):
                 features["exit_admission"] = {**exit_evidence, "reason": error}
-            return "HOLD", ZERO, error, features
-        if family == "OPCIONES":
-            return self._decide_option(q, at)
-        if family in {"BONOS", "LETRAS", "OBLIGACIONES"}:
-            return self._decide_fixed_income(q, at)
+            return hold("PRE_SIGNAL", error, error, features)
+        if family in {"OPCIONES", "BONOS", "LETRAS", "OBLIGACIONES"}:
+            decide_specialized = self._decide_option if family == "OPCIONES" else self._decide_fixed_income
+            action, score, reason, features = decide_specialized(q, at)
+            if action == "HOLD":
+                veto = features.get("reason_code") or reason
+                check("SPECIALIZED_SIGNAL", False, family=family, score=score, reason=veto)
+                return hold("SPECIALIZED_SIGNAL", veto, reason, features, score=score)
+            return action, score, reason, features
         # Contract readiness is not a validated directional strategy. Existing
         # specialized lifecycle and native contract/admission gaps take priority;
         # fixed income/options must never inherit equity momentum BUY authority.
         from rc6_dynamic_universe.routing import strategy_route
         route = strategy_route(family)
-        # Preserve #453's explicit signal allowlist + dedicated binding when
-        # reconciled, without adding that authority or modifying its lifecycle.
-        futures_owned_signal = (family == "FUTUROS" and
-            "FUTUROS" in globals().get("PAPER_SIGNAL_FAMILIES", ()) and
-            callable(getattr(self, "_on_future_quote", None)))
-        if not route["generic_equity"] and not futures_owned_signal:
-            return ("HOLD", ZERO, "STRATEGY_NOT_VALIDATED: " + route["engine"],
-                    {"samples": 0, "family": family, "strategy_route": route,
-                     "reason_codes": route["reason_codes"], "signal_ready": False})
-        if self.initial_balances[currency] <= 0:
-            return "HOLD", ZERO, f"Sin capital asignado en {currency}; no se usa otra moneda/plaza", {"samples": 0}
-        if D(q.bid) <= 0 or D(q.ask) < D(q.bid) or D(q.ask_size) <= 0:
-            return "HOLD", ZERO, "Puntas o profundidad invalidas", {"samples": 0}
+        if not check("STRATEGY_ROUTE", route["generic_equity"], engine=route["engine"]):
+            return hold("PRE_SIGNAL", "STRATEGY_NOT_VALIDATED", "STRATEGY_NOT_VALIDATED: " + route["engine"],
+                        {"samples": 0, "family": family, "strategy_route": route,
+                         "reason_codes": route["reason_codes"], "signal_ready": False})
+        allocated = self.initial_balances[currency]
+        if not check("ALLOCATED_CAPITAL", allocated > 0, currency=currency, allocated=allocated):
+            return hold("PRE_SIGNAL", "ALLOCATED_CAPITAL_MISSING",
+                        f"Sin capital asignado en {currency}; no se usa otra moneda/plaza")
+        if not check("BOOK_DEPTH", D(q.bid) > 0 and D(q.ask) >= D(q.bid) and D(q.ask_size) > 0,
+                     bid=q.bid, ask=q.ask, ask_size=q.ask_size):
+            return hold("PRE_SIGNAL", "BOOK_DEPTH_INVALID", "Puntas o profundidad invalidas")
         values = self.store.signal_prices(
             q, at, limit=max(20, self.signal_min_samples),
             window_minutes=self.signal_window_minutes)
-        if len(values) < self.signal_min_samples:
-            return "HOLD", D("0"), (f"Aprendiendo serie: {len(values)}/"
-                                      f"{self.signal_min_samples} muestras"), {
+        if not check("SIGNAL_WARMUP", len(values) >= self.signal_min_samples,
+                     samples=len(values), minimum=self.signal_min_samples, window_minutes=self.signal_window_minutes):
+            return hold("SIGNAL_INPUTS", "SIGNAL_WARMUP",
+                        f"Aprendiendo serie: {len(values)}/{self.signal_min_samples} muestras", {
                 "samples": len(values), "reason_code": "SIGNAL_WARMUP",
-                "entry_signal_inputs": self._entry_signal_inputs(values, q, at)}
+                "entry_signal_inputs": self._entry_signal_inputs(values, q, at)})
         values, temporal = self._signal_prices_for_scoring(values, q, at)
-        if not temporal['temporal_ready']:
-            return 'HOLD', ZERO, temporal['reason_code'], {
-                'samples':len(values),'reason_code':temporal['reason_code'],
-                'entry_signal_inputs':self._entry_signal_inputs(values,q,at)}
+        if not check("SIGNAL_TEMPORAL_CONTRACT", temporal["temporal_ready"], **temporal):
+            reason = temporal["reason_code"]
+            return hold("SIGNAL_INPUTS", reason, reason, {
+                "samples": len(values), "reason_code": reason,
+                "entry_signal_inputs": self._entry_signal_inputs(values, q, at)})
         short = sum(values[-3:], ZERO) / D(3)
         long_span = min(8, len(values))
         long = sum(values[-long_span:], ZERO) / D(long_span)
@@ -1928,14 +1950,16 @@ class PaperBroker:
                     "decision_effect": "OBSERVE_ONLY",
                     "error": f"{type(exc).__name__}:{str(exc)[:180]}",
                 }
-        if D(q.bid) <= 0 or D(q.ask) < D(q.bid) or D(q.ask_size) <= 0:
-            return "HOLD", score, "Puntas o profundidad insuficientes", features
-        if spread > D("0.02"):
+        if not check("BOOK_DEPTH_BEFORE_ENTRY", D(q.bid) > 0 and D(q.ask) >= D(q.bid) and D(q.ask_size) > 0,
+                     bid=q.bid, ask=q.ask, ask_size=q.ask_size):
+            return hold("ENTRY_CRITERIA", "BOOK_DEPTH_INVALID", "Puntas o profundidad insuficientes", features, score=score)
+        if not check("SPREAD_LIMIT", spread <= D("0.02"), spread=spread, maximum="0.02"):
             features["reason_code"] = "SPREAD_LIMIT"
-            return "HOLD", score, "Spread superior al 2%", features
-        if score < threshold:
+            return hold("ENTRY_CRITERIA", "SPREAD_LIMIT", "Spread superior al 2%", features, score=score)
+        if not check("BASELINE_SCORE_THRESHOLD", score >= threshold, score=score, minimum=threshold):
             features["reason_code"] = "BASELINE_SCORE_THRESHOLD"
-            return "HOLD", score, "Score paper debajo del umbral versionado", features
+            return hold("ENTRY_CRITERIA", "BASELINE_SCORE_THRESHOLD", "Score paper debajo del umbral versionado",
+                        features, score=score)
         # BCRA macro context retired by operator decision 2026-10-02.
         # Preserve a provenance marker only; no cache/network read and no decision effect.
         features["macro_risk_shadow"] = {
