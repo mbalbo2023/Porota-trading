@@ -133,6 +133,31 @@ def scalping_metrics(rows):
             "reason": code(fields.get("reason")), "real_orders_sent": count(real_orders)}
 
 
+def scalping_cycle_receipts(rows):
+    receipts = []
+    for attempt, completed, evaluated, raw in rows:
+        fields = payload(raw)
+        if not fields:
+            continue
+        cases = fields.get("variant_results")
+        evidence = []
+        if isinstance(cases, list):
+            for case in cases[:40]:
+                case = mapping(case)
+                identity = exact_contract(case.get("identity"))
+                result = code(case.get("result"))
+                if identity and result:
+                    evidence.append({"identity": identity, "result": result,
+                                     "local_trade_at": clock(case.get("local_trade_at"))})
+        receipts.append({"attempted_at": clock(attempt), "completed_at": clock(completed),
+                         "reason": code(fields.get("reason")), "priority": code(fields.get("priority_reason")),
+                         "prioritized": count(fields.get("prioritized_count")), "with_window": count(fields.get("with_window_count")),
+                         "fresh": count(fields.get("fresh_count")), "evaluated": count(evaluated),
+                         "outcomes": dict(Counter(case["result"] for case in evidence)),
+                         "examples": evidence[:5]})
+    return receipts
+
+
 def fills_metrics(rows, at, installed, gap):
     counters = Counter()
     for family, side, filled in rows:
@@ -550,6 +575,13 @@ def audit_engines(database, at):
                  THEN json_extract(g.detail_json,'$.reason_code') END
             FROM (SELECT * FROM paper_decisions WHERE source='PRODUCTION_PAPER' ORDER BY id DESC LIMIT ?) d
             LEFT JOIN trade_gate_evaluations g USING(decision_key) ORDER BY d.id DESC""", (limit,))
+        scalp_cycles = read_rows(db, gaps, "scalping_iol_cycle_receipts", """
+            SELECT attempted_at,completed_at,evaluated_count,
+                CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END
+            FROM intraday_scalping_iol_cycles WHERE attempted_at>=? AND attempted_at<=?
+            ORDER BY attempted_at DESC LIMIT 20""",
+            (audit_start.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+             at.isoformat(timespec="microseconds")))
         census = read_rows(db, gaps, "motor_catalog_counts", """SELECT instrument_type,status,can_simulate,COUNT(*)
             FROM candidate_identity_v2 GROUP BY instrument_type,status,can_simulate""")
         ready = read_rows(db, gaps, "motor_catalog_ready", """SELECT ticker,instrument_type,market,currency,settlement
@@ -694,6 +726,7 @@ def audit_engines(database, at):
             "observed_example_variants": catalog_rows,
             "iol_scanner_eligibility": dict(Counter(key[1] for key in catalog)) if catalog is not None else None,
             "latest_scanner_cycles": stages,
+            "scalping_iol_cycle_receipts": scalping_cycle_receipts(scalp_cycles),
             "cauciones": [{"state": code(state), "reason": code(reason), "heartbeat_at": clock(beat)}
                           for state, reason, beat in caucion],
             "session_events": {event: n for event, n in events if code(event)}, "gaps": gaps}
