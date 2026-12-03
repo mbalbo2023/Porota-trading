@@ -582,6 +582,20 @@ def audit_engines(database, at):
             ORDER BY attempted_at DESC LIMIT 20""",
             (audit_start.astimezone(timezone.utc).isoformat(timespec="microseconds"),
              at.isoformat(timespec="microseconds")))
+        cycle_bounds = (audit_start.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+                        at.isoformat(timespec="microseconds"))
+        scope_cycles = read_rows(db, gaps, "scalping_session_totals", """
+            SELECT COUNT(*), COALESCE(SUM(evaluated_count),0), MIN(attempted_at),
+                   MAX(completed_at), COALESCE(SUM(CASE WHEN length(CAST(detail AS BLOB))<=32768
+                       AND json_valid(detail) THEN json_type(detail,'$.variant_results')='array' ELSE 0 END),0)
+            FROM intraday_scalping_iol_cycles WHERE attempted_at>=? AND attempted_at<=?""", cycle_bounds)
+        scope_vetoes = read_rows(db, gaps, "scalping_session_outcomes", """
+            SELECT json_extract(v.value,'$.result'),COUNT(*)
+            FROM intraday_scalping_iol_cycles c,
+                 json_each(CASE WHEN length(CAST(c.detail AS BLOB))<=32768 AND json_valid(c.detail)
+                     THEN c.detail ELSE '{}' END,'$.variant_results') v
+            WHERE c.attempted_at>=? AND c.attempted_at<=? AND v.type='object'
+            GROUP BY 1""", cycle_bounds)
         census = read_rows(db, gaps, "motor_catalog_counts", """SELECT instrument_type,status,can_simulate,COUNT(*)
             FROM candidate_identity_v2 GROUP BY instrument_type,status,can_simulate""")
         ready = read_rows(db, gaps, "motor_catalog_ready", """SELECT ticker,instrument_type,market,currency,settlement
@@ -727,6 +741,11 @@ def audit_engines(database, at):
             "iol_scanner_eligibility": dict(Counter(key[1] for key in catalog)) if catalog is not None else None,
             "latest_scanner_cycles": stages,
             "scalping_iol_cycle_receipts": scalping_cycle_receipts(scalp_cycles),
+            "scalping_session_totals": ({"cycles": count(scope_cycles[0][0]),
+                "evaluated": count(scope_cycles[0][1]), "first_attempted_at": clock(scope_cycles[0][2]),
+                "last_completed_at": clock(scope_cycles[0][3]), "cycles_with_detail": count(scope_cycles[0][4]),
+                "outcomes": {code(reason) or "UNCLASSIFIED": total for reason,total in scope_vetoes}}
+                if scope_cycles else None),
             "cauciones": [{"state": code(state), "reason": code(reason), "heartbeat_at": clock(beat)}
                           for state, reason, beat in caucion],
             "session_events": {event: n for event, n in events if code(event)}, "gaps": gaps}
