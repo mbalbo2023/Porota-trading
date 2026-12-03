@@ -925,7 +925,7 @@ def specialized_session_audit(database, at, installed, *, session=None):
     since = datetime.combine(session, datetime.min.time(), ART) if session else datetime(2026, 11, 30, tzinfo=ART)
     until = min(at, since + timedelta(days=1))
     bounds = since.isoformat(), until.isoformat()
-    gaps, scalping, snap_groups, cauciones = {}, [], Counter(), Counter()
+    gaps, scalping, snap_groups, cauciones, attempts = {}, [], Counter(), Counter(), []
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
@@ -954,12 +954,15 @@ def specialized_session_audit(database, at, installed, *, session=None):
             prefix = key.partition(":")[0].upper().replace("-", "_")
             snap_groups[code(prefix) or "OTHER"] += 1
         deadline = monotonic() + 1
-        rows = read_rows(db, gaps, "caucion_attempts", """SELECT status,code,COUNT(*)
+        rows = read_rows(db, gaps, "caucion_attempts", """SELECT status,code,COUNT(*),MIN(evaluated_at),MAX(evaluated_at)
             FROM paper_caucion_cash_sweep_attempts
             WHERE julianday(evaluated_at)>=julianday(?) AND julianday(evaluated_at)<julianday(?)
             GROUP BY status,code""", bounds)
-        for status, reason, total in rows:
-            cauciones[(code(status) or "UNTYPED", code(reason) or "UNTYPED")] += total
+        for status, reason, total, first_at, last_at in rows:
+            key = code(status) or "UNTYPED", code(reason) or "UNTYPED"
+            cauciones[key] += total
+            attempts.append({"state": key[0], "reason": key[1], "count": total,
+                             "first_at": clock(first_at), "last_at": clock(last_at)})
 
     report = database.parent / "artifacts" / database.name / "reports" / "decision_evidence_counterfactual_latest.json"
     profiles = {}
@@ -990,7 +993,7 @@ def specialized_session_audit(database, at, installed, *, session=None):
             "scalping_trace": packed_trace(("at", "identity", "action", "points", "reason"), scalping),
             "snapshots_by_prefix": dict(snap_groups),
             "caucion_attempts": [[*key, n] for key, n in sorted(cauciones.items())],
-            "published_profiles": profiles, "gaps": gaps}
+            "caucion_attempt_clocks": attempts, "published_profiles": profiles, "gaps": gaps}
 
 
 def source_wheel_audit(database, observer, operator):
@@ -1136,6 +1139,55 @@ def learning_store_receipt(database, at):
     except (Hold, OSError, ValueError, TypeError, sqlite3.Error) as exc:
         return result | {"state": "NO_VERIFICADO", "reason": code(str(exc))
                          or code(getattr(exc, "sqlite_errorname", None)) or "LEARNING_READ_UNAVAILABLE"}
+
+
+def historical_funnel_receipt(database, at):
+    """Project the just-closed session from the verified generation used by the dashboard."""
+    from cg_paper_workspace import artifact_root
+    from rc6_trader_dashboard.generation import read_shadow
+
+    session = at.astimezone(ART).date().isoformat()
+    cut = read_shadow(artifact_root(database) / "dynamic-shadow", historical=True)
+    report = mapping(cut.get("report"))
+    funnel = mapping(report.get("operational_funnel"))
+    if session not in (funnel.get("sessions_retained") or []):
+        return {"state": "NO_VERIFICADO",
+                "reason": code(cut.get("reason")) or "FUNNEL_SESSION_NOT_SEALED"}
+    stages, chains, examples = {}, set(), []
+    reaches = funnel.get("state_reaches")
+    if not isinstance(reaches, list):
+        return {"state": "NO_VERIFICADO", "reason": "FUNNEL_EXACT_REACHES_NOT_PROJECTED"}
+    for row in reaches:
+        if not isinstance(row, dict) or row.get("session") != session:
+            continue
+        ident = row.get("identity")
+        if not isinstance(ident, list) or len(ident) != 5:
+            continue
+        ident = exact_contract((ident[0], ident[1], ident[4], ident[3], ident[2]))
+        channel = code(row.get("channel"))
+        if not ident or not channel:
+            continue
+        clocks = {stage: seen for stage, value in mapping(row.get("stages")).items()
+                  if code(stage) and (seen := clock(value))}
+        for stage in clocks:
+            stages.setdefault((ident[1], channel, stage), set()).add(tuple(ident))
+        if channel == "UNIVERSE_SHADOW" and all(k in clocks for k in ("DISCOVERY_TOUCHED", "WARM", "HOT")):
+            if clocks["DISCOVERY_TOUCHED"] <= clocks["WARM"] <= clocks["HOT"]:
+                chains.add(tuple(ident))
+        if ident[0] in FOCUS and len(examples) < 160:
+            examples.append([list(ident), channel, clocks,
+                             [reason for reason in row.get("reasons", []) if code(reason)]])
+    missed = mapping(funnel.get("late_missed_discovery"))
+    scope = mapping(funnel.get("detail_scope"))
+    return {"state": cut["state"], "session": session, "as_of": clock(report.get("as_of")),
+            "manifest_sha256": cut["pointer"]["manifest_sha256"],
+            "stage_distinct_identities": [[*key, len(identities)] for key, identities in sorted(stages.items())],
+            "prospective_discovery_warm_hot": sorted(chains),
+            "exact_identity_examples": packed_trace(("identity", "channel", "first_at_by_stage", "reasons"), examples),
+            "discovery_lateness": {"state": code(missed.get("status")), "measured": len(missed.get("measured") or []),
+                                   "unverified": len(missed.get("unverified") or [])},
+            "source_read_truncated": funnel.get("source_read_truncated") is True,
+            "details_truncated": scope.get("details_truncated") is True}
 
 
 def postclose_session_receipts(database, current, at):
@@ -1945,6 +1997,11 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             metrics["postclose_session_receipts"] = postclose_session_receipts(database, current, at)
             metrics["specialized_session_audit"] = specialized_session_audit(
                 database, at, installed, session=at.astimezone(ART).date())
+            try:
+                metrics["historical_funnel_receipt"] = historical_funnel_receipt(database, at)
+            except (ImportError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                metrics["historical_funnel_receipt"] = {"state": "NO_VERIFICADO",
+                    "reason": code(str(exc)) or "FUNNEL_READ_UNAVAILABLE"}
         elif specialized:
             metrics["specialized_session_audit"] = specialized_session_audit(database, at, installed)
         elif not sources and not architecture:
