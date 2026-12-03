@@ -1,9 +1,9 @@
-name: RC6 live engine and Gateway trace READ_ONLY
+name: RC6 rueda 03-12 READ_ONLY
 
 on:
   push:
-    branches: [diagnostic/rc6-engines-readonly-20261130]
-    paths: ['ops/supervision/requests/*.json']
+    branches: [audit/rc6-wheel-1334-20261203]
+    paths: ['ops/supervision/requests/2026-12-03T*.json']
 
 permissions:
   contents: read
