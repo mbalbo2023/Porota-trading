@@ -14,6 +14,7 @@ import stat
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 from scripts.rc6_operator_paper_rearm import (
     OPERATOR_DIR_HOST, OPERATOR_DIR_RUNTIME, evaluate_rearm,
@@ -48,6 +49,14 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 # deploy or a future T-10 receipt cannot silently turn PAPER admissions on.
 OPERATOR_PAUSED_TRADE_DAYS_AR = frozenset({"2026-10-27", "2026-10-28"})
 NO_GO_UNTIL_EXPLICIT_REARM_FROM_AR = "2026-10-29"
+
+
+class PaperAdmissionCheck(NamedTuple):
+    allowed: bool
+    reason: str
+    source: str | None = None
+    receipt_at: datetime | None = None
+    t10_state: str | None = None
 
 
 def operator_pause_reason(now, *, context="runtime"):
@@ -264,7 +273,7 @@ def _iol_t10_state(path, read, *, now, candidate):
     try:
         daily, raw = read(path)
     except FileNotFoundError:
-        return "T10_ABSENT", None
+        return "T10_ABSENT", None, None
     if (not isinstance(daily, dict) or daily.get("schema") != "RC6_PAPER_PREOPEN_GATE_V2"
             or daily.get("phase") not in ("T_MINUS_10", "T_MINUS_45", "MANUAL_OR_OUTSIDE_SCHEDULE", None)):
         raise ValueError("PAPER_PREOPEN_RECEIPT_INVALID")
@@ -282,12 +291,12 @@ def _iol_t10_state(path, read, *, now, candidate):
         raise ValueError("NO_GO_PAPER_SCALPING")
     digest = hashlib.sha256(raw).hexdigest()
     if issued.date() != now.date():
-        return "T10_PRIOR_SESSION", digest
+        return "T10_PRIOR_SESSION", digest, issued
     if daily["phase"] != "T_MINUS_10" or not (issued.hour == 10 and 20 <= issued.minute < 30):
-        return "T10_LATE", digest
+        return "T10_LATE", digest, issued
     if technical:
-        return "T10_TECHNICAL_HOLD", digest
-    return ("T10_CURRENT" if sha == candidate else "T10_OTHER_RELEASE"), digest
+        return "T10_TECHNICAL_HOLD", digest, issued
+    return ("T10_CURRENT" if sha == candidate else "T10_OTHER_RELEASE"), digest, issued
 
 
 def _read_private_t10(path):
@@ -341,7 +350,7 @@ def publish_release_revalidation(result, *, now, expected_source_sha):
         if not _iol_live_session(now):
             return {**reject, "reason": "PAPER_RELEASE_REVALIDATION_OUTSIDE_SESSION"}
         try:
-            t10, digest = _iol_t10_state(private / HOST_V2_RECEIPT.name, _read_private_t10,
+            t10, digest, _ = _iol_t10_state(private / HOST_V2_RECEIPT.name, _read_private_t10,
                                          now=now, candidate=expected_source_sha)
         except (OSError, TypeError, KeyError, ValueError):
             return {**reject, "reason": "PAPER_RELEASE_REVALIDATION_DAILY_GATE_INVALID"}
@@ -446,7 +455,7 @@ def iol_recovery_due(operator_directory, *, now):
     if not authorized:
         return False
     try:
-        t10, digest = _iol_t10_state(operator_directory / HOST_V2_RECEIPT.name, _read_private_t10,
+        t10, digest, _ = _iol_t10_state(operator_directory / HOST_V2_RECEIPT.name, _read_private_t10,
                                     now=now, candidate=intent["candidate_sha"])
     except (OSError, TypeError, KeyError, ValueError):
         return False
@@ -461,38 +470,40 @@ def iol_recovery_due(operator_directory, *, now):
         return True
 
 
-def _iol_admission_status(path, *, now, candidate):
+def _iol_admission_check(path, *, now, candidate):
     authorized, reason, intent = evaluate_rearm(now=now)
     if not authorized:
-        return False, reason
+        return PaperAdmissionCheck(False, reason)
     if intent["candidate_sha"] != candidate:
-        return False, "PAPER_PREOPEN_RELEASE_MISMATCH"
+        return PaperAdmissionCheck(False, "PAPER_PREOPEN_RELEASE_MISMATCH")
     if not _iol_live_session(now):
-        return False, "PAPER_RELEASE_REVALIDATION_OUTSIDE_SESSION"
+        return PaperAdmissionCheck(False, "PAPER_RELEASE_REVALIDATION_OUTSIDE_SESSION")
 
     def read_trusted(receipt):
         return _read_gate(receipt, root_owned=True)
 
     try:
-        t10, digest = _iol_t10_state(path, read_trusted, now=now, candidate=candidate)
+        t10, digest, issued = _iol_t10_state(path, read_trusted, now=now, candidate=candidate)
     except (OSError, TypeError, KeyError, ValueError) as error:
         reason = str(error)
-        return False, reason if reason in {
+        return PaperAdmissionCheck(False, reason if reason in {
             "NO_GO_PAPER_SCALPING", "PAPER_PREOPEN_TRADE_DAY_MISMATCH", "PAPER_PREOPEN_PROVIDER_MISMATCH",
             "PAPER_PREOPEN_RECEIPT_UNSAFE", "PAPER_V2_PREOPEN_ROOT_DIRECTORY_UNTRUSTED",
-        } else "PAPER_PREOPEN_RECEIPT_INVALID"
+        } else "PAPER_PREOPEN_RECEIPT_INVALID")
     if t10 == "T10_CURRENT":
-        return True, ""
+        return PaperAdmissionCheck(True, "PREOPEN_GREEN_RELEASE_PAPER_ZERO", "T_MINUS_10", issued, t10)
     try:
         receipt, _ = read_trusted(path.with_name(REVALIDATION_NAME))
         if _valid_iol_revalidation(receipt, t10, digest, now=now, intent=intent):
-            return True, ""
+            return PaperAdmissionCheck(True, "PAPER_INTRADAY_PREOPEN_RECOVERED", RECOVERY_PHASE,
+                                       _gate_time(receipt, now), t10)
     except (OSError, TypeError, KeyError, ValueError):
         pass
-    return False, "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID"
+    return PaperAdmissionCheck(False, "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID", t10_state=t10)
 
 
-def admission_status(*, now=None, candidate_sha=None, receipt_path=None):
+def paper_admission_check(*, now=None, candidate_sha=None, receipt_path=None):
+    """Evaluate PAPER session admission and report the authority behind a GO."""
     now = (now or datetime.now(TZ)).astimezone(TZ)
     candidate_sha = candidate_sha if candidate_sha is not None else os.getenv("POROTA_BUILD_SHA", "")
     path = Path(receipt_path or (RUNTIME_V2_RECEIPT if
@@ -504,40 +515,46 @@ def admission_status(*, now=None, candidate_sha=None, receipt_path=None):
     if not live_iol:
         pause_reason = operator_pause_reason(now)
         if pause_reason:
-            return False, pause_reason
+            return PaperAdmissionCheck(False, pause_reason)
     if not isinstance(candidate_sha, str) or not SHA.fullmatch(candidate_sha):
-        return False, "PAPER_PREOPEN_BUILD_IDENTITY_MISSING"
+        return PaperAdmissionCheck(False, "PAPER_PREOPEN_BUILD_IDENTITY_MISSING")
     if live_iol:
-        return _iol_admission_status(path, now=now, candidate=candidate_sha)
+        return _iol_admission_check(path, now=now, candidate=candidate_sha)
     try:
         receipt, raw = _read_gate(path, root_owned=root_owned)
         issued = _gate_time(receipt, now)
         reason = _daily_gate_error(receipt, issued, now, provider=provider)
         if reason:
-            return False, reason
+            return PaperAdmissionCheck(False, reason)
         if receipt["candidate_sha"] == candidate_sha:
-            return True, ""
+            return PaperAdmissionCheck(True, "PREOPEN_GREEN_RELEASE_PAPER_ZERO", "T_MINUS_10", issued)
         if not root_owned:
-            return False, "PAPER_PREOPEN_RELEASE_MISMATCH"
+            return PaperAdmissionCheck(False, "PAPER_PREOPEN_RELEASE_MISMATCH")
         try:
             redone, _ = _read_gate(path.with_name(REVALIDATION_NAME), root_owned=True)
         except FileNotFoundError:
-            return False, "PAPER_PREOPEN_RELEASE_MISMATCH"
+            return PaperAdmissionCheck(False, "PAPER_PREOPEN_RELEASE_MISMATCH")
         allowed, _, intent = evaluate_rearm(now=now)
         if allowed and _valid_revalidation(redone, raw, now=now, issued=issued, provider=provider,
                                           candidate=candidate_sha, intent=intent):
-            return True, ""
-        return False, "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID"
+            return PaperAdmissionCheck(True, "PAPER_RELEASE_REVALIDATION", REVALIDATION_PHASE,
+                                       _gate_time(redone, now))
+        return PaperAdmissionCheck(False, "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID")
     except FileNotFoundError:
-        return False, "PAPER_PREOPEN_RECEIPT_UNSAFE"
+        return PaperAdmissionCheck(False, "PAPER_PREOPEN_RECEIPT_UNSAFE")
     except ValueError as error:
         reason = str(error)
         if reason in {"PAPER_PREOPEN_RECEIPT_UNSAFE", "PAPER_PREOPEN_RECEIPT_CHANGED",
                       "PAPER_V2_PREOPEN_ROOT_DIRECTORY_UNTRUSTED"}:
-            return False, reason
-        return False, "PAPER_PREOPEN_RECEIPT_INVALID"
+            return PaperAdmissionCheck(False, reason)
+        return PaperAdmissionCheck(False, "PAPER_PREOPEN_RECEIPT_INVALID")
     except (OSError, KeyError, TypeError):
-        return False, "PAPER_PREOPEN_RECEIPT_INVALID"
+        return PaperAdmissionCheck(False, "PAPER_PREOPEN_RECEIPT_INVALID")
+
+
+def admission_status(*, now=None, candidate_sha=None, receipt_path=None):
+    check = paper_admission_check(now=now, candidate_sha=candidate_sha, receipt_path=receipt_path)
+    return check.allowed, "" if check.allowed else check.reason
 
 
 def _pending_identity_material_change(connection, identity):

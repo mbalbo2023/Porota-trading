@@ -701,7 +701,7 @@ def _exit_portfolio(store):
 
 def collect_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
                        pause=lambda: None, beat=lambda: None, sale_witness=None,
-                       portfolio=None, verified=None):
+                       portfolio=None, verified=None, book_expiries=None):
     """Un book por abierta; jamás depende de último negocio o de Gemini."""
     from bf_production_paper_observer import normalize_quote
     from dataclasses import replace
@@ -814,6 +814,12 @@ def collect_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
             q.monetary_identity()
             if verified is not None:
                 verified.add(p["paper_id"])
+            if book_expiries is not None:
+                from bs_instrument_contracts import utc_microseconds
+
+                max_age = min(120, int(os.getenv("PAPER_BOOK_MAX_AGE_SECONDS", "120")))
+                book_expiries.append(min(utc_microseconds(q.book_at), utc_microseconds(q.observed_at))
+                                     + max_age * 1_000_000)
         except Exception as exc:
             if session_invalid(exc) or (stage == "BROKER_BOOK" and (
                     gateway_reader_needs_reattach(exc) or isinstance(reader, IOLGatewayMarketReader)
@@ -832,14 +838,20 @@ def collect_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
 
 def _collect_iol_exit_round(reader, store, policy, at, stop, *, beat, deadline_seconds, sale_witness=None):
     """Bind an observed IOL traversal to a stable portfolio and Gateway owner."""
+    from bm_exit_supervisor import exit_scope_digest, iol_exit_proof_required, iol_exit_socket_digest
+    from bs_instrument_contracts import utc_microseconds
+
     portfolio = _exit_portfolio(store)
     positions, invalid = portfolio
     start = time.monotonic()
+    proof_required = iol_exit_proof_required()
+    owner_socket = iol_exit_socket_digest(store) if proof_required else None
     before = reader.metrics
     verified = set()
+    book_expiries = []
     failures = collect_exit_books(reader, store, policy, at, should_stop=stop.is_set,
                                   beat=beat, portfolio=portfolio, verified=verified,
-                                  sale_witness=sale_witness)
+                                  sale_witness=sale_witness, book_expiries=book_expiries)
     after = reader.metrics
     remaining, now_invalid = _exit_portfolio(store)
     elapsed = time.monotonic() - start
@@ -852,11 +864,15 @@ def _collect_iol_exit_round(reader, store, policy, at, stop, *, beat, deadline_s
              and isinstance(generation, str) and re.fullmatch(r"[0-9a-f]{64}", generation)
              and before.get("session_generation") == generation and after.get("provider") == "IOL_REST"
              and registration.get("pid") == os.getpid()
-             and after.get("authenticated") is True and after.get("wire_budget_attached") is True)
+             and after.get("authenticated") is True and after.get("wire_budget_attached") is True
+             and (not proof_required or owner_socket is not None and owner_socket == iol_exit_socket_digest(store)))
     outcome = ("COMPLETE" if scoped else "IDLE_NO_OPEN_POSITIONS") if ready else "NO_VERIFICADO"
     detail = (f"{failures} errores de lectura de abiertas; round_seconds={elapsed:.6f}; "
               f"critical_cadence_seconds={deadline_seconds}; provider=IOL_REST; "
               f"open_positions={len(positions)}; verified_books={len(verified)}; budget_round={outcome}")
+    if ready and proof_required:
+        expires = min(book_expiries, default=utc_microseconds(now_iso()) + 20 * 1_000_000)
+        detail += f"; iol_exit_proof={exit_scope_digest(positions)}:{owner_socket}:{expires}"
     return ("READY" if ready else "DEGRADED"), detail, elapsed
 
 
@@ -929,7 +945,7 @@ def run_reader(store, stop):
                     cadence = DEFAULT_POLICY["budget"]["critical_book_seconds"]
                     state, detail, elapsed = _collect_iol_exit_round(
                         reader, store, policy, now_iso(), stop,
-                        beat=lambda: status("VERIFYING", "Recorriendo posiciones abiertas"),
+                        beat=lambda: None,
                         deadline_seconds=cadence, sale_witness=sale_witness)
                     status(state, detail)
                     stop.wait(max(0.0, cadence-elapsed))

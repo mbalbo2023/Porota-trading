@@ -3340,7 +3340,8 @@ class PaperBroker:
                     features["entry_book_binding"] = binding
                     scalping_book_spread(q, at)
                     error = scalping_intraday_reason(c, (q.symbol, family, market, currency, q.settlement), at,
-                        quote=q, iol_window_end=features.get("iol_scalping_window_end"))
+                        quote=q, iol_window_end=features.get("iol_scalping_window_end"),
+                        iol_window_receipt=features.get("iol_scalping_window_receipt"))
                     if error:
                         return False, error, None
                 except sqlite3.Error:

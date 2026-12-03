@@ -161,6 +161,10 @@ def test_header_preserves_factual_off_baseline_for_measured_live_cut():
     stale = render_shell(destination, tab, p, "")
     assert "El corte SHADOW no publica una política de capacidad vigente." in stale
     assert "Selector / capacidad</b><span>NO_VERIFICADO</span>" not in stale
+    p.shadow_fresh = True
+    cut["report"]["capacity_policy"]["status"] = "BASELINE_FAIL_CLOSED"
+    fail_closed = render_shell(destination, tab, p, "")
+    assert "data-status='BASELINE_FAIL_CLOSED'>Cupo base · ampliación dinámica bloqueada" in fail_closed
 
 
 def test_home_attention_highlights_blocking_ars_daily_risk():

@@ -9,6 +9,7 @@ from threading import Condition, Lock, Thread
 import time
 
 from bs_instrument_contracts import aware_datetime, decimal_value
+from rc6_signal_contracts import SCALPING_TEMPORAL_CONTRACT
 
 
 URL = "wss://stream-marketdata.invertironline.com"
@@ -21,6 +22,11 @@ MAX_CONNECTIONS = 12
 TRADE_MARKER_FIELDS = ("trade_at", "day_nominals", "price", "shares")
 HEARTBEAT_SECONDS = 15
 RATE_LIMIT_SECONDS = 60
+# Keep an actual event from every half-minute with activity, plus the latest
+# event. The half-minute buckets retain two opportunities per minute of the
+# strategy's required event span without retaining the entire feed.
+WINDOW_BUCKET_SECONDS = 30
+WINDOW_BUCKETS = SCALPING_TEMPORAL_CONTRACT["lookback_limit_seconds"] // WINDOW_BUCKET_SECONDS + 2
 
 
 class StreamError(RuntimeError):
@@ -147,6 +153,7 @@ class IOLTradeStream:
         self._wanted = OrderedDict()
         self._wanted_revision = 0
         self._trades = {}
+        self._windows = {}
         self._quotes = {}
         self._quotes_enabled = quotes
         self._accepted_frames = {"trade_at": 0, "quote_at": 0}
@@ -166,6 +173,7 @@ class IOLTradeStream:
                 if len(self._wanted) > MAX_TRADES:
                     retired, _ = self._wanted.popitem(last=False)
                     self._trades.pop(retired, None)
+                    self._windows.pop(retired, None)
                     self._quotes.pop(retired, None)
 
     def retire(self, keys):
@@ -173,6 +181,7 @@ class IOLTradeStream:
             for key in keys:
                 self._wanted.pop(key, None)
                 self._trades.pop(key, None)
+                self._windows.pop(key, None)
                 self._quotes.pop(key, None)
 
     def _replace_wanted(self, keys):
@@ -183,6 +192,7 @@ class IOLTradeStream:
             self._wanted_revision += 1
             self._wanted = OrderedDict((key, self._wanted.get(key, self._wanted_revision)) for key in wanted)
             self._trades = {key: row for key, row in self._trades.items() if key in wanted}
+            self._windows = {key: rows for key, rows in self._windows.items() if key in wanted}
             self._quotes = {key: row for key, row in self._quotes.items() if key in wanted}
 
     def evidence(self, key):
@@ -208,9 +218,34 @@ class IOLTradeStream:
             if not include_trades:
                 return keys, {}
             return keys, {
-                key: {**self._trades[key], "transport_key": list(key), **self._quotes.get(key, {})}
+                key: {**self._trades[key], "transport_key": list(key), **self._quotes.get(key, {}),
+                      "scalping_span": self._has_span(key)}
                 for key in keys if key in self._trades
             }
+
+    def _has_span(self, key):
+        rows = self._windows.get(key)
+        if not rows or len(rows) <= SCALPING_TEMPORAL_CONTRACT["minimum_samples"]:
+            return False
+        span = (aware_datetime(self._trades[key]["trade_at"]) - aware_datetime(rows[0][1]["trade_at"])).total_seconds()
+        return span >= SCALPING_TEMPORAL_CONTRACT["minimum_observed_span_seconds"]
+
+    def trade_series(self, key, token):
+        with self._lock:
+            if (self._state != "SUBSCRIBED" or self._stream_token != token
+                    or key not in self._wanted or self._subscribed.get(key) != self._wanted[key]):
+                return ()
+            rows = [sample for _, sample in self._windows.get(key, ())]
+            last = self._trades.get(key)
+            if last and (not rows or rows[-1] is not last):
+                rows.append(last)
+            return tuple(dict(sample) for sample in rows)
+
+    def _remember_trade(self, key, sample):
+        bucket = int(aware_datetime(sample["trade_at"]).timestamp()) // WINDOW_BUCKET_SECONDS
+        rows = self._windows.setdefault(key, deque(maxlen=WINDOW_BUCKETS))
+        if not rows or bucket > rows[-1][0]:
+            rows.append((bucket, sample))
 
     def _keys(self):
         with self._lock:
@@ -231,6 +266,7 @@ class IOLTradeStream:
                                 {key: self._wanted[key] for key in subscribed if key in self._wanted})
             if token is None:
                 self._trades.clear()
+                self._windows.clear()
                 self._quotes.clear()
 
     @property
@@ -307,6 +343,8 @@ class IOLTradeStream:
                         previous.get(name) == evidence.get(name) for name in TRADE_MARKER_FIELDS)
                     if not repeated_trade:
                         cache[key] = evidence
+                        if field == "trade_at":
+                            self._remember_trade(key, evidence)
                         accepted = True
             if (accepted and field == "trade_at" and pool is not None and arrived is not None
                     and token == self._bearer()):
@@ -632,6 +670,16 @@ class IOLTradeStreamPool:
             token = self._bearer()
             self._refresh_locked(token)
             return tuple(sorted(self._read_streams_locked(token, self._active(), include_trades=True)[2].items()))
+
+    def trade_series(self, key):
+        with self._lock:
+            token = self._bearer()
+            self._refresh_locked(token)
+            if (not token or not self._active() or self._blocked == "IOL_WS_AUTH_REJECTED"
+                    or key not in self._catalog or key in self._rejected_keys):
+                return ()
+            slot = self._assigned.get(key, self._rotating_slot)
+            return self._streams[slot].trade_series(key, token)
 
     def coverage_receipt(self, key):
         """Return a transport qualification and cause, independent of trade freshness."""

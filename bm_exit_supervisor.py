@@ -1,13 +1,56 @@
 """Reloj de salidas PAPER sin red ni IA; intención persistente separada del fill."""
 import json
+import hashlib
 import os
+import re
 import sqlite3
+import stat
 from dataclasses import dataclass
 from decimal import Decimal
 
 from bs_instrument_contracts import aware_datetime, decimal_value, family_name, utc_microseconds
 
 EXIT_SUPERVISOR_HEALTHY_RUNTIME_STATES = frozenset({"RUNNING"})
+EXIT_SCOPE_FIELDS = ("paper_id", "symbol", "asset_class", "market", "currency", "settlement")
+IOL_EXIT_PROOF = re.compile(r"\biol_exit_proof=([a-f0-9]{64}):([a-f0-9]{64}):([0-9]+)(?:;|$)")
+
+
+def iol_exit_proof_required():
+    return (os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST"
+            and os.getenv("POROTA_RUNTIME_SCHEMA_READY") == "1")
+
+
+def exit_scope_digest(rows):
+    keys = sorted(tuple(row[field] for field in EXIT_SCOPE_FIELDS) for row in rows)
+    return hashlib.sha256(json.dumps(keys, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def iol_exit_socket_digest(store):
+    from rc6_iol_market_gateway import iol_gateway_socket_path
+
+    try:
+        entry = iol_gateway_socket_path(store.path).lstat()
+    except OSError:
+        return None
+    if not stat.S_ISSOCK(entry.st_mode):
+        return None
+    return hashlib.sha256(str((entry.st_dev, entry.st_ino, entry.st_ctime_ns)).encode()).hexdigest()
+
+
+def _iol_reader_proof_error(connection, store, detail, at):
+    proof = IOL_EXIT_PROOF.search(detail)
+    if not proof:
+        return "EXIT_READER_COVERAGE_UNVERIFIED"
+    portfolio, socket, expires = proof.groups()
+    if utc_microseconds(at) > int(expires):
+        return "EXIT_READER_COVERAGE_EXPIRED"
+    if socket != iol_exit_socket_digest(store):
+        return "EXIT_READER_GATEWAY_CHANGED"
+    active = connection.execute("""SELECT paper_id,symbol,asset_class,market,currency,settlement
+        FROM paper_positions WHERE status NOT IN ('CLOSED','CANCELLED_ADMIN')
+        UNION ALL SELECT lifecycle_id,symbol,'FUTUROS',market,currency,settlement
+        FROM paper_future_positions WHERE status='ACTIVE'""").fetchall()
+    return "EXIT_READER_PORTFOLIO_CHANGED" if portfolio != exit_scope_digest(active) else ""
 
 
 def init_schema(store):
@@ -64,6 +107,9 @@ def admission_error(store, at, max_silence_seconds=20, *, evidence=None):
                 return "EXIT_READER_STALE"
         except (ValueError, TypeError):
             return "EXIT_READER_INVALID_CLOCK"
+        if iol_exit_proof_required():
+            if why := _iol_reader_proof_error(c, store, reader["detail"], at):
+                return why
         if c.execute("""SELECT 1 FROM paper_positions p LEFT JOIN paper_exit_intents x USING(paper_id)
           WHERE p.status='OPEN' AND (x.state IS NULL OR x.state<>'OPEN') LIMIT 1""").fetchone():
             return "OPEN_POSITION_NEEDS_SUPERVISION_OR_EXIT"

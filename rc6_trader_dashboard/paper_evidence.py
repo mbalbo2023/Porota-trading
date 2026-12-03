@@ -24,6 +24,10 @@ HOLD_REASONS = {
     "EXIT_READER_UNAVAILABLE": "El lector de salidas no estaba disponible para admitir nuevas posiciones",
     "EXIT_READER_STALE": "Venció el latido del lector de salidas",
     "EXIT_READER_INVALID_CLOCK": "El reloj del lector de salidas no permitió acreditar el latido",
+    "EXIT_READER_COVERAGE_UNVERIFIED": "Falta el recibo de cobertura del lector de salidas",
+    "EXIT_READER_COVERAGE_EXPIRED": "Venció la cobertura acreditada de los libros de salida",
+    "EXIT_READER_GATEWAY_CHANGED": "El Gateway cambió desde la última ronda de salidas",
+    "EXIT_READER_PORTFOLIO_CHANGED": "La cartera cambió desde la última ronda de salidas",
     "SIGNAL_EVENT_SPAN_INSUFFICIENT": "Los negocios observados cubrieron menos tiempo del requerido",
     "BASELINE_SCORE_THRESHOLD": "El puntaje quedó debajo del umbral de la estrategia",
 }
@@ -74,8 +78,30 @@ def receipts_by_key(store, keys):
     return {r["decision_key"]: r for r in rows}
 
 
-def decision_terms(row, facts, gate, pit):
+def frozen_decision_quotes(store, rows):
+    """Read decision-time quotes for native BUY/SELL rows in the displayed page."""
+    from rc6_paper_causal_decision_receipt import read_verified_freeze
+
+    keys = [row["decision_key"] for row in rows if row.get("decision_key") and row.get("action") in {"BUY", "SELL"}]
+    if not keys or not {"decision_key", "freeze_payload_json", "freeze_sha256"} <= store.columns("paper_causal_decision_freezes"):
+        return {}
+    quotes = {}
+    for key in keys:
+        try:
+            frozen, _, _ = read_verified_freeze(store.connection, key)
+        except sqlite3.Error:
+            store.errors.append("QUERY_UNAVAILABLE")
+            return {}
+        if not frozen or not isinstance(frozen.get("identity"), list) or len(frozen["identity"]) != len(FIELDS):
+            continue
+        quotes[key] = {**object_terms(frozen.get("quote_used")), **dict(zip(FIELDS, frozen["identity"])),
+                       "observed_at": frozen.get("quote_observed_at"), "book_at": frozen.get("quote_native_book_at")}
+    return quotes
+
+
+def decision_terms(row, facts, gate, pit, *, frozen_quote=None):
     quote = object_terms(pit.get("quote_used"))
+    source = "paper_decisions + decision_evidence_snapshots"
     expected = {"symbol": row["symbol"], "asset_class": facts.get("asset_class") or facts.get("family"),
                 "market": facts.get("market"), "currency": facts.get("currency"), "settlement": facts.get("settlement")}
     actual, fallback = identity(quote), identity(expected)
@@ -85,6 +111,16 @@ def decision_terms(row, facts, gate, pit):
     # Native decision snapshots use q.observed_at for decided_at. A final BUY
     # receipt may bind the actual admission quote at a later clock.
     causal = bool(decision_at and source_at and source_at <= decision_at)
+    if frozen_quote and not conflict and (not exact or not causal):
+        frozen_identity = identity(frozen_quote)
+        frozen_at = clock(frozen_quote.get("observed_at"))
+        matched = all(b in ABSENT or a == b for a, b in zip(frozen_identity, fallback))
+        if exact:
+            matched = matched and frozen_identity == actual
+        if matched and not ABSENT.intersection(frozen_identity) and decision_at and frozen_at == decision_at:
+            quote, actual, source_at = frozen_quote, frozen_identity, frozen_at
+            book_at, exact, causal = clock(quote.get("book_at")), True, True
+            source = "paper_decisions + paper_causal_decision_freezes"
     trusted = exact and causal and not conflict
     identity_reason = ("Identidad acreditada por la cotización del recibo de esta decisión." if trusted else
                        "La identidad de la cotización contradice las variables de la decisión." if conflict else
@@ -92,7 +128,6 @@ def decision_terms(row, facts, gate, pit):
                        "El recibo de esta decisión carece de una identidad contractual completa.")
     if trusted:
         values = actual
-        source = "paper_decisions + decision_evidence_snapshots"
     elif conflict:
         # A contradictory receipt must not merge two contracts, even if one
         # field happens to match. The decision retains its native ticker.
@@ -122,6 +157,10 @@ def decision_terms(row, facts, gate, pit):
     row["exit_admission_reason"] = "El primer filtro de esta decisión fue otro."
     if isinstance(retained, dict) and retained.get("reason") == gate_reason:
         row["exit_admission"] = retained
+        if retained.get("reader_state") == "VERIFYING" and code == "EXIT_READER_UNAVAILABLE":
+            row["first_filter"] = "El lector recorría posiciones abiertas. Esa ronda aún no acreditaba nuevas entradas."
+        if row.get("action") == "HOLD" and row.get("signal") == "NO_VERIFICADO" and str(code).startswith("EXIT_"):
+            row["signal"] = "NOT_EVALUATED"
     elif str(gate_reason).startswith("EXIT_"):
         row["exit_admission_reason"] = "La decisión histórica conserva el motivo, sin el latido ni el detalle de esa ronda."
     detail = gate.get("economics")

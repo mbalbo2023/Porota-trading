@@ -75,6 +75,44 @@ def test_hold_reports_effective_filter_and_skipped_economics(ledger, cause):
     assert row["first_filter"] == paper_evidence.HOLD_REASONS[cause]
 
 
+def test_candidate_retains_decision_quote_before_and_after_later_gate(ledger):
+    q = event("CEPU")
+    later = event("CEPU", seconds=8)
+    ledger.record_decision("cepu", q, "BUY", Decimal(".7"), "ENTRY", {})
+    candidate = decision_rows(ledger)["CEPU"]
+    assert candidate["result_display"] == "BUY_CANDIDATE"
+    assert candidate["identity"] and candidate["settlement"] == "A-24HS"
+    assert candidate["receipt_clock"] == q.observed_at
+    assert candidate["source"].endswith("paper_causal_decision_freezes")
+
+    ledger.record_gates(later, "cepu", "APPROVE", "NOT_USED", "BLOCKED", "BLOCKED", "Límite de exposición",
+                        detail={"economics": {"passed": True}})
+    decided = decision_rows(ledger)["CEPU"]
+    assert decided["result_display"] == "BLOCKED"
+    assert decided["economics"] == "PASS" and decided["risk"] == "BLOCKED"
+    assert decided["receipt_clock"] == q.observed_at
+
+
+def test_verifying_exit_reports_the_reader_state_and_clock_at_decision(ledger):
+    from rc6_trader_dashboard.navigation import BY_KEY
+    from rc6_trader_dashboard.views_live import render
+
+    q = event("BBAR", seconds=4)
+    broker = PaperBroker(ledger, require_supervisor=True)
+    with ledger.connect() as db:
+        db.execute("INSERT OR REPLACE INTO paper_supervisor_state VALUES(1,?,'RUNNING','')", (at().isoformat(),))
+        db.execute("INSERT OR REPLACE INTO paper_exit_reader_state VALUES(1,?,'VERIFYING','Recorriendo posiciones abiertas')",
+                   (at().isoformat(),))
+    broker.on_quote(q)
+    row = decision_rows(ledger)["BBAR"]
+    assert row["reason"] == "EXIT_READER_UNAVAILABLE" and row["signal"] == "NOT_EVALUATED"
+    assert "ronda aún no acreditaba nuevas entradas" in row["first_filter"]
+    with Store(ledger.path, now=at(4)) as store:
+        html = render(Projection(store), BY_KEY["en-vivo"], "decisiones")
+    assert "Verificando posiciones abiertas" in html
+    assert "Último latido" in html and "02/12 12:13:00 ART" in html
+
+
 @pytest.mark.parametrize("detail,state", [({"passed":False,"reason_code":"TOO_EXPENSIVE"},"FAIL"),
                                            ({"passed":True,"entry_cost":"1.25"},"PASS"),
                                            ({"quantity_pending":True,"passed":None},"PENDING_QUANTITY")])

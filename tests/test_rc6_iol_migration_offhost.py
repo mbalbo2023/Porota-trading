@@ -1744,14 +1744,15 @@ def test_iol_archive_distinguishes_day_nominals_from_trade_matching_field(tmp_pa
         assert archived == {"nominals": expected, "gateway_generation": server._generation}
 
 
-@pytest.mark.parametrize("interval_seconds", [60, 30])
+@pytest.mark.parametrize("interval_seconds, native_only", [(60, False), (30, False), (30, True)])
 def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_reset(
-        tmp_path, monkeypatch, iol_gateway, interval_seconds):
+        tmp_path, monkeypatch, iol_gateway, interval_seconds, native_only):
     import bu_instrument_catalog as catalog
     import bv_paper_runtime as runtime
     import cf_intraday_scalping as scalping
     from rc6_dynamic_universe.runtime import read_runtime
-    from rc6_iol_intraday import read_windows
+    from rc6_iol_intraday import read_windows, stream_window
+    from rc6_iol_market_data import iol_trade_stream_key
     from rc6_iol_trade_stream import last_trade
     import rc6_paper_admission_gate as admission
     from tests.test_rc6_ppi_gateway_family_ready import ReplayClock, _preopen
@@ -1759,6 +1760,8 @@ def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_rese
     server, client, transport, advance = iol_gateway
     register(client, "scanner")
     register(client, "exit_reader")
+    if native_only:
+        register(client, "scalping")
     store = PaperStore(str(tmp_path / "scalping-volume.db"))
     scalping.init_schema(store)
     from bf_production_paper_observer import _support_schema
@@ -1778,6 +1781,7 @@ def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_rese
     record = catalog.iol_spot_catalog(store, now=AT)[GGAL]
     contract = catalog.contract_for(record)
     counter, stream_session = 1000, "a" * 64
+    series = []
 
     def trade_evidence(key):
         event = {"type": "T", "code": 200, "msg": {"S": GGAL[0], "M": "BCBA", "T": transport.term,
@@ -1788,28 +1792,47 @@ def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_rese
         return {**evidence, "stream_session": stream_session}
 
     server.trade_stream = SimpleNamespace(want=lambda key: None,
-                                          observation=lambda key: (trade_evidence(key), ""), state="SUBSCRIBED")
+                                          observation=lambda key: (trade_evidence(key), ""),
+                                          trade_series=lambda key: series if key == iol_trade_stream_key(GGAL) else [],
+                                          state="SUBSCRIBED")
     market = IOLGatewayMarketReader(client, consumer="scanner", clock=lambda: transport.now)
+    last_sample_index = 14 * 60 // interval_seconds + 1
 
     def sample(index):
         advance(60)
         transport.now = AT + timedelta(seconds=interval_seconds * index)
         ReplayClock.value = transport.now
         transport.price = 100 + index
+        if native_only:
+            series.append(trade_evidence(iol_trade_stream_key(GGAL)))
+            if index < last_sample_index:
+                series_rows, generation = client.scalping_trades(GGAL)
+                return {GGAL: stream_window(series_rows, generation, GGAL, transport.now)}
         observation = market.observe(GGAL, contract=contract)
-        assert record_iol_trade_sample(store, observation, as_of=transport.now)
         store.add_quote(observation.quote)
+        if native_only:
+            series_rows, generation = client.scalping_trades(GGAL)
+            return {GGAL: stream_window(series_rows, generation, GGAL, transport.now, quote=observation.quote)}
+        assert record_iol_trade_sample(store, observation, as_of=transport.now)
         with store.connect() as db:
             return read_windows(db, transport.now)
 
-    last_sample_index = 14 * 60 // interval_seconds + 1
+    initial_calls = len(transport.calls)
     for index in range(last_sample_index + 1):
         counter += 17
         windows = sample(index)
         assert len(windows[GGAL]["points"]) == index
+    if native_only:
+        calls = len(transport.calls)
+        reader = IOLGatewayMarketReader(client, consumer="scalping", clock=lambda: transport.now)
+        windows = {}
+        assert not scalping._merge_iol_stream_windows(reader, store, windows, (GGAL,), transport.now)
+        assert len(transport.calls) == calls
+        assert len([path for path in transport.calls[initial_calls:] if path != "token"]) == 3
+        assert windows[GGAL]["source"] == "IOL_GATEWAY_TRADE_SERIES"
     assert all(point["volume"] == Decimal(17) for point in windows[GGAL]["points"])
     assert scalping.evaluate_candidate(store, record, at=transport.now, iol_windows=windows) == "BUY_CANDIDATE"
-    assert GGAL in read_runtime(store.path, as_of=transport.now, market_provider="IOL_REST")["iol_windows"]
+    assert (GGAL in read_runtime(store.path, as_of=transport.now, market_provider="IOL_REST")["iol_windows"]) != native_only
     with store.connect() as db:
         payload, = db.execute("SELECT payload_json FROM decision_evidence_snapshots").fetchone()
         inputs = json.loads(payload)["inputs_used"]
@@ -1822,7 +1845,10 @@ def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_rese
         quote = PaperStore.quote_from_snapshot(PaperStore.latest_quote_row(db,
             dict(zip(("symbol", "asset_class", "market", "currency", "settlement"), GGAL))))
         end = windows[GGAL]["points"][-1]["event_at"]
-        assert not scalping.scalping_intraday_reason(db, GGAL, transport.now, quote=quote, iol_window_end=end)
+        window_receipt = inputs["economics"].get("iol_window_receipt")
+        assert bool(window_receipt) is native_only
+        assert not scalping.scalping_intraday_reason(db, GGAL, transport.now, quote=quote, iol_window_end=end,
+                                                     iol_window_receipt=window_receipt)
         assert db.execute("SELECT COUNT(*) FROM ppi_intraday_points").fetchone()[0] == 0
     monkeypatch.setenv("PAPER_SCALPING_MODE", "ACTIVE_PAPER")
     supervisor = PositionExitSupervisor(runtime.broker_from_environment(store),
@@ -1894,6 +1920,23 @@ def test_iol_scalping_reads_complete_window_for_selected_identity(tmp_path):
         assert len(windows[GGAL]["points"]) == 15
         assert all(point["volume"] == Decimal(1) for point in windows[GGAL]["points"])
         assert read_windows(db, AT, identities=()) == {}
+
+
+def test_discovery_rechecks_the_exact_trade_at_rest_dispatch():
+    from bf_production_paper_observer import _refresh_iol_trade_before_dispatch
+
+    received = []
+
+    def coverage(identities):
+        received.extend(identities)
+        return [{"identity": list(GGAL), "state": "TRADE_OBSERVED",
+                 "trade_at": (AT - timedelta(seconds=1)).isoformat()}]
+
+    reader = SimpleNamespace(trade_coverage=coverage)
+    assert _refresh_iol_trade_before_dispatch(reader, GGAL, "IOL_TRADE_SAMPLE_ABSENT", None, AT) == "TRADE_FRESH"
+    assert _refresh_iol_trade_before_dispatch(reader, GGAL, "TRADE_FRESH", AT - timedelta(seconds=121), AT) == "TRADE_FRESH"
+    assert _refresh_iol_trade_before_dispatch(reader, GGAL, "TRADE_FRESH", AT, AT) is None
+    assert received == [GGAL, GGAL]
 
 
 @pytest.mark.parametrize("scenario", ["valid", "owner_changed", "expired", "missing", "no_hot"])

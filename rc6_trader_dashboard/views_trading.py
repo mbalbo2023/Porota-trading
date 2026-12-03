@@ -1,5 +1,5 @@
 """Family-specific fields never fall back to an equity signal."""
-from .components import PAGE_REASONS, Field, clock_text, e, fields, metric, notice, unverified
+from .components import PAGE_REASONS, Field, clock_text, definition_list, e, fields, metric, notice, unverified
 from .projection import UNKNOWN, freshness, json_object
 from .datasets import shadow_rows, family_summary
 from .view_common import render_table, CATALOG, CATALOG_DETAIL, OPPORTUNITIES, OPPORTUNITY_DETAIL
@@ -28,7 +28,8 @@ FAMILY_CATALOG_DETAIL = fields("ledger_rows|Variantes en el registro de aptitud|
 SCALPING_REASONS = {
     "IOL_SCALPING_WINDOW_WARMING": "Las ventanas aún están reuniendo muestras.",
     "IOL_INTERVAL_VOLUME_UNVERIFIED": "Falta acreditar volumen en las ventanas observadas.",
-    "IOL_FRESH_TRADE_SAMPLE_UNAVAILABLE": "Faltan negocios recientes para iniciar la evaluación.",
+    "IOL_FRESH_TRADE_SAMPLE_UNAVAILABLE": "Las variantes priorizadas carecen de negocios recientes acreditados en este ciclo.",
+    "IOL_SCALPING_REST_CONFIRMATION_PENDING": "Hay ventanas WebSocket completas que esperan confirmación REST de Current y libro.",
     "IOL_SCALPING_EVALUATING": "El worker verificó ventanas intradía.",
 }
 
@@ -69,13 +70,17 @@ def scalping_status(p):
         evaluated = None
     cards = "".join((
         metric("Worker SCALPING", row.get("state"), kind="status"),
+        metric("Ventanas recientes del ciclo", row.get("fresh_count"), kind="count"),
         metric("Variantes evaluadas", len(evaluated) if evaluated is not None else None, kind="count",
                reason="El worker no publicó la lista de variantes evaluadas."),
         metric("Ventanas confirmadas", row.get("confirmed_identities"), kind="count"),
         metric("Candidatos de entrada", row.get("candidates"), kind="count"),
     ))
     exact = ""
-    if evaluated:
+    if isinstance(row.get("variant_results"), list):
+        exact = ("<details><summary class='button'>Ver diagnóstico por variante</summary>" +
+                 definition_list(row, fields("last_attempt_at|Hora del intento|time;prioritized_count|Priorizadas|count;with_window_count|Con ventana|count;native_window_count|Con ventana WebSocket|count;variant_results|Motivo por variante|variant_results")) + "</details>")
+    elif evaluated:
         exact = ("<details><summary class='button'>Ver variantes evaluadas</summary><ul class='preview-list'>" +
                  "".join(f"<li>{e(' · '.join(key))}</li>" for key in evaluated) + "</ul></details>")
     return ("<section class='panel' aria-label='Corte del worker SCALPING'>" +
@@ -143,7 +148,7 @@ def render(p, destination, tab):
             fields("paper_id|ID PAPER;request_id|Solicitud;instrument_id|Instrumento;source|Fuente de oferta;interest_days|Días de interés|number;day_count_basis|Base días|number;gross_interest|Interés bruto|money;total_fees|Costos|money;net_interest|Interés neto estimado|money;fee_payment|Pago de gastos;settled_at|Liquidación|time;terms|Términos conservados;freshness|Frescura de tasa actual|status"),
             note="TNA registrada en la colocación (fracción × 100); no representa cotización actual. Interés neto = bruto menos costos registrados.")
     note = {"equity-spot": "ACCIONES / CEDEARS / ETF: signal, economics y risk conservan autoridades independientes.",
-            "scalping": "Scalping: HOT/WARM/DISCOVERY observan; warmup no reemplaza economics/risk ni MaxHold/EOD.",
+            "scalping": "Inventario de referencia. El diagnóstico del ciclo de Scalping muestra las variantes que el worker priorizó y evaluó.",
             "renta-fija": "Renta fija usa convención nominal/precio y settlement propios. No hay fallback a momentum equity.",
             "derivados": "Opciones y futuros requieren el contrato exacto y un lifecycle especializado. Los datos derivados requieren un recibo propio vigente.",
             "tesoreria": "FCI usa NAV y plazos de suscripción/rescate; no se enruta por momentum scanner. Cauciones tiene su vista propia."}[tab]

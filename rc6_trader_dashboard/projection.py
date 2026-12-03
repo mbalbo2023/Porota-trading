@@ -144,6 +144,7 @@ TABLE_FIELDS = {
     "paper_decisions": "id source strategy_version decision_key decided_at symbol action score reason features_json",
     "trade_gate_evaluations": "id evaluated_at decision_key symbol technical_gate ai_gate patrimonial_gate final_result reason paper_id detail_json",
     "decision_evidence_snapshots": "decision_key captured_at schema_version payload_sha256 payload_json",
+    "paper_causal_decision_freezes": "decision_key freeze_payload_json freeze_sha256",
     "paper_position_marks": "paper_id mark_price book_at marked_at",
     "paper_exit_triggers": "paper_id cause evaluated_at book_at received_at threshold_price bid bid_size market_source",
     "paper_book_consumption": "fill_id book_at book_json",
@@ -723,6 +724,7 @@ class Projection:
         gates = {r["decision_key"]: r for r in s.by_keys("trade_gate_evaluations", "decision_key", keys)}
         from . import paper_evidence
         evidence = paper_evidence.receipts_by_key(s, keys)
+        frozen_quotes = paper_evidence.frozen_decision_quotes(s, page.rows)
         if len(s.errors) != errors:
             return Page("paper_decisions + trade_gate_evaluations", reason="DECISION_EVIDENCE_READ_ERROR")
         for row in page.rows:
@@ -733,6 +735,8 @@ class Projection:
             # factual engine. An absent gate is therefore a known skipped stage
             # for HOLD, whereas a BUY without its gate remains unverified.
             skipped_buy_gates = row.get("action") == "HOLD" and not gate
+            result = gate.get("final_result")
+            buy_without_result = row.get("action") == "BUY" and not result
             row.update(features=features, evidence=payload, gates=gate,
                        strategy=row.get("strategy_version"), as_of=row.get("decided_at"),
                        family=features.get("asset_class") or features.get("family"),
@@ -740,10 +744,14 @@ class Projection:
                        signal=gate.get("technical_gate") or UNKNOWN,
                        economics="NOT_EVALUATED" if skipped_buy_gates else UNKNOWN,
                        risk=gate.get("patrimonial_gate") or ("NOT_EVALUATED" if skipped_buy_gates else UNKNOWN),
-                       final=gate.get("final_result") or row.get("action") or UNKNOWN,
+                       final=result or row.get("action") or UNKNOWN,
+                       result_display="BUY_CANDIDATE" if buy_without_result else result or row.get("action") or UNKNOWN,
+                       economics_reason=("El corte contiene la señal BUY. Falta el recibo de evaluación de entrada."
+                                         if buy_without_result else None),
                        reason=gate.get("reason") or row.get("reason"), score_is_probability=False)
             detail = json_object(gate.get("detail_json"))
-            paper_evidence.decision_terms(row, features, {**detail, "reason":row["reason"]}, payload)
+            paper_evidence.decision_terms(row, features, {**detail, "reason":row["reason"]}, payload,
+                                          frozen_quote=frozen_quotes.get(row.get("decision_key")))
             row["previous_state"] = features.get("previous_state")
         return page
 
@@ -908,7 +916,7 @@ class Projection:
             row["code"] = SCALPING_REASONS.get(reason, reason)
         row.update(last_attempt_at=receipt.get("attempted_at"), reason_code=reason,
                    priority=receipt.get("priority_reason"))
-        for key in ("prioritized_count", "with_window_count", "fresh_count", "evaluated_count",
+        for key in ("prioritized_count", "with_window_count", "native_window_count", "fresh_count", "evaluated_count",
                     "variant_results"):
             row[key] = receipt.get(key)
         if row.get("fresh_count") is None and isinstance(receipt.get("observed"), list):

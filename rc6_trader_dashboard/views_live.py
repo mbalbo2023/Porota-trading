@@ -73,7 +73,7 @@ def render(p, destination, tab):
     if tab == "capacidad":
         return render_table(p, destination, tab, shadow_rows(p, "capacity"), "Capacidad & Coverage", CAPACITY, CAPACITY_DETAIL,
                             identity=False, evidence=False,
-                            note="La capacidad real exige evidencia OPEN. Un benchmark fuera de rueda no certifica capacidad operativa.")
+                            note="Mediciones OPEN por motor de selección SHADOW. Las decisiones y ejecuciones por instrumento se consultan en Decisiones y Posiciones.")
     if tab == "workers":
         return render_table(p, destination, tab, p.workers(), "Workers críticos de la rueda", WORKERS, worker_detail,
                             identity=False, evidence=False)

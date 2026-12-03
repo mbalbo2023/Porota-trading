@@ -187,11 +187,13 @@ def freeze_in_decision_transaction(connection: sqlite3.Connection, *,
     return digest
 
 
-def _read_verified_freeze(connection: sqlite3.Connection, decision_key: str
-                          ) -> tuple[dict[str, Any] | None, str | None, str]:
-    row = connection.execute("SELECT freeze_payload_json,freeze_sha256 "
+def read_verified_freeze(connection: sqlite3.Connection, decision_key: str
+                         ) -> tuple[dict[str, Any] | None, str | None, str]:
+    """Read the committed local decision with its original ledger link."""
+    row = connection.execute("SELECT CASE WHEN length(CAST(freeze_payload_json AS BLOB)) <= ? "
+                             "THEN freeze_payload_json END,freeze_sha256 "
                              "FROM paper_causal_decision_freezes WHERE decision_key=?",
-                             (decision_key,)).fetchone()
+                             (MAX_RECEIPT_BYTES, decision_key)).fetchone()
     if row is None:
         return None, None, "CAUSAL_FREEZE_ABSENT"
     raw, sha = row
@@ -266,7 +268,7 @@ def attest_after_commit(db_path: Path, *, decision_key: str,
         with closing(sqlite3.connect(str(db_path), timeout=5)) as connection:
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("BEGIN IMMEDIATE")
-            frozen, sha, error = _read_verified_freeze(connection, decision_key)
+            frozen, sha, error = read_verified_freeze(connection, decision_key)
             if error:
                 connection.rollback()
                 return {**failed, "reason": error}
@@ -363,7 +365,7 @@ def verify_signed_receipt(db_path: Path, *, decision_key: str,
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
         with closing(sqlite3.connect("file:" + urlquote(str(Path(db_path).absolute()), safe="/") + "?mode=ro",
                                      uri=True, timeout=5)) as connection:
-            frozen, freeze_sha, error = _read_verified_freeze(connection, decision_key)
+            frozen, freeze_sha, error = read_verified_freeze(connection, decision_key)
             if error:
                 return {**result, "state": "BLOQUEADO", "reason": error}
             row = connection.execute("SELECT sequence,payload_json,payload_sha256,"

@@ -19,9 +19,12 @@ def render(p, destination, tab):
                         for key, label, source in (
             ("READY", "Aptas en catálogo", "candidate_identity_v2"), ("ELIGIBLE", "Elegibles por estrategia", scope),
             ("TRADEABLE", "Cumplen filtros de mercado", scope), ("HOT", "HOT · prioridad de observación", scope)))
+        columns = (*FAMILY_CATALOG[:2], *fields("ledger_rows|Variantes con evaluación de catálogo|count"),
+                   FAMILY_CATALOG[2])
         return "<div class='metric-grid'>" + cards + "</div>" + committed_funnel(p) + render_table(
-            p, destination, tab, family_summary(p), "Distribución por familia", FAMILY_CATALOG,
-            FAMILY_CATALOG_DETAIL, aggregate=True)
+            p, destination, tab, family_summary(p), "Inventario y aptitud de catálogo por familia", columns,
+            FAMILY_CATALOG_DETAIL, aggregate=True,
+            note="El registro de aptitud cuenta variantes evaluadas en catálogo. Las decisiones y posiciones de la rueda se consultan en En Vivo.")
     if tab == "familias":
         page = shadow_rows(p, "families")
         if page.state != "AVAILABLE" or page.total == 0:
