@@ -90,22 +90,24 @@ def badge(value, *, reason=None):
         return unverified(reason or "El productor del estado no publicó un resultado para este corte.",
                           value=text, status=True)
     key = text.upper()
-    catalog_labels = {"CATALOG_ELIGIBLE": "Apta en catálogo", "CATALOG_BLOCKED": "Sin aptitud de catálogo",
-                      "CATALOG_PENDING": "Evaluación pendiente", "CATALOG_AMBIGUOUS": "Identidad ambigua"}
+    labels = {"CATALOG_ELIGIBLE": "Apta en catálogo", "CATALOG_BLOCKED": "Sin aptitud de catálogo",
+              "CATALOG_PENDING": "Evaluación pendiente", "CATALOG_AMBIGUOUS": "Identidad ambigua",
+              "SHADOW_RECOMMENDATION": "Medición SHADOW", "BUY_CANDIDATE": "Señal BUY · sin resultado final",
+              "OPENED_SIMULATED": "Apertura PAPER", "OBSERVING_IOL": "Observando IOL"}
     if key == "HOT":
         tone, icon = "hot", "◆"
     elif key in {"WARM", "AMARILLO"}:
         tone, icon = "warm", "◇"
     elif key == "DISCOVERY":
         tone, icon = "discovery", "⌕"
-    elif key in {"PASS", "HEALTHY", "FRESH", "RUNNING", "OK", "VERDE", "CATALOG_ELIGIBLE"}:
+    elif key in {"PASS", "HEALTHY", "FRESH", "RUNNING", "OK", "VERDE", "CATALOG_ELIGIBLE", "GO"}:
         tone, icon = "pass", "✓"
     elif key in {"FAIL", "BLOCKED", "STALE", "ERROR", "HARD_STOP", "SOFT_STOP", "SERVICE_FAILED", "ROJO",
                  "CATALOG_BLOCKED", "CATALOG_AMBIGUOUS"}:
         tone, icon = "blocked", "!"
     else:
         tone, icon = "unknown", "·"
-    return f"<span class='badge badge-{tone}' data-status='{e(key)}'><span aria-hidden='true'>{icon}</span> {e(catalog_labels.get(key, operator_text(text)))}</span>"
+    return f"<span class='badge badge-{tone}' data-status='{e(key)}'><span aria-hidden='true'>{icon}</span> {e(labels.get(key, operator_text(text)))}</span>"
 
 
 @dataclass(frozen=True)
@@ -251,6 +253,10 @@ def value_html(row, field):
         return "<ul>" + "".join(parts) + "</ul>"
     if field.kind == "status":
         return badge(value, reason=field_reason(row, field, value))
+    if field.kind == "exit_admission" and isinstance(value, dict):
+        if value.get("reader_state") == "VERIFYING":
+            value = {**value, "reader_state": "Verificando posiciones abiertas"}
+        return definition_list(value, fields("evaluated_at|Hora de evaluación|time;reader_state|Estado del lector;reader_heartbeat_at|Último latido|time;max_silence_seconds|Máximo sin latido (s)|count;reason|Motivo"))
     if field.key == "currency" and value == "UNKNOWN":
         return unverified("Moneda sin acreditar para esta variante.")
     if field.kind == "report_download":
@@ -449,6 +455,7 @@ def funnel(counts, scope="Falta un corte comprometido para este embudo"):
 
 def timeline(events, title="Promociones / demociones / descartes en vivo", *, verified_empty=False):
     def event(row):
+        row = {**row, "reason": row.get("reason_display") or row.get("reason")}
         when, symbol, state, reason = (value_html(row, field) for field in
             fields("as_of|Hora del evento|time;symbol|Ticker;state|Estado del evento|status;reason|Motivo del evento"))
         return f"<li><time>{when}</time><b>{symbol}</b>{state}<p>{reason}</p></li>"

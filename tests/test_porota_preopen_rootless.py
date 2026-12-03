@@ -578,6 +578,24 @@ def live_iol_preopen(at):
                                                           "real_orders_sent": 0}}}}
 
 
+def test_current_iol_t10_reports_the_issued_clock(operator, monkeypatch):
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    issued = AT.replace(second=24)
+    now = issued.replace(hour=11)
+    daily = operator["identity"].operator / gate.HOST_V2_RECEIPT.name
+    result = {**live_iol_preopen(issued), "phase": "T_MINUS_10"}
+    assert gate.publish_preopen(result, now=issued)["status"] == "GO_PAPER_SCALPING"
+
+    read_gate = gate._read_gate
+    monkeypatch.setattr(gate, "_read_gate", lambda path, **kwargs: read_gate(path, root_owned=False))
+    monkeypatch.setattr(gate, "RUNTIME_V2_RECEIPT", daily)
+    monkeypatch.setattr(gate, "evaluate_rearm", lambda now, **_: rearm.evaluate_rearm(now=now, context="host"))
+
+    check = gate.paper_admission_check(now=now, candidate_sha=SHA)
+    assert check == gate.PaperAdmissionCheck(True, "PREOPEN_GREEN_RELEASE_PAPER_ZERO", "T_MINUS_10", issued, "T10_CURRENT")
+    assert gate.admission_status(now=now, candidate_sha=SHA) == (True, "")
+
+
 @pytest.mark.parametrize("recorded_provider", ["IOL_REST", None])
 def test_iol_recovers_technical_t10_for_current_release_without_rewriting_daily(operator, monkeypatch, recorded_provider):
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
@@ -673,12 +691,16 @@ def test_iol_proof_restores_the_current_session_with_an_incomplete_t10(operator,
     monkeypatch.setattr(gate, "_read_gate", lambda path, **kwargs: read_gate(path, root_owned=False))
     monkeypatch.setattr(gate, "RUNTIME_V2_RECEIPT", daily)
     monkeypatch.setattr(gate, "evaluate_rearm", lambda now, **_: rearm.evaluate_rearm(now=now, context="host"))
-    assert not gate.admission_status(now=now, candidate_sha=SHA)[0]
+    check = gate.paper_admission_check(now=now, candidate_sha=SHA)
+    assert check == gate.PaperAdmissionCheck(False, "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID", t10_state=expected)
+    assert gate.admission_status(now=now, candidate_sha=SHA) == (False, check.reason)
     assert gate.iol_recovery_due(directory, now=now)
 
     receipt = gate.publish_release_revalidation(live_iol_preopen(now), now=now, expected_source_sha=SHA)
     assert receipt["t10_state"] == expected and receipt["status"] == "GO_PAPER_SCALPING"
     assert receipt["daily_gate_sha256"] == (hashlib.sha256(raw).hexdigest() if raw is not None else None)
+    assert gate.paper_admission_check(now=now, candidate_sha=SHA) == gate.PaperAdmissionCheck(
+        True, "PAPER_INTRADAY_PREOPEN_RECOVERED", gate.RECOVERY_PHASE, now, expected)
     assert gate.admission_status(now=now, candidate_sha=SHA) == (True, "")
     assert not gate.iol_recovery_due(directory, now=now)
     assert not gate.admission_status(now=now.replace(hour=17), candidate_sha=SHA)[0]

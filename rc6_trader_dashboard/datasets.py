@@ -230,10 +230,10 @@ def shadow_rows(p, kind):
                 priority = raw.get("exit_priority", tuple(identity) in opened_keys)
                 row["priority_kind"] = ("Supervisión de salida de una posición abierta" if priority else
                                         "Cupo prospectivo HOT" if raw.get("prospective_hot") else "Observación de estrategia")
-                row["capacity_effect"] = {"NO_OPEN_RECOMMENDATION": "Este plan carece de capacidad OPEN acreditada.",
+                row["capacity_effect"] = {"NO_OPEN_RECOMMENDATION": "El plan SHADOW carece de una medición OPEN para asignar nuevos cupos.",
                     "SHARED_BUDGET_EXHAUSTED": "El presupuesto compartido se agotó antes de asignar este turno."}.get(
                     raw.get("capacity_rejection"), "No se registró rechazo de capacidad." if "SCANNER_CAPACITY" not in reasons
-                    else "El formato anterior conserva SCANNER_CAPACITY sin su causa específica.")
+                    else "El plan registró un descarte por capacidad sin detallar el submotivo.")
                 explained = [row["capacity_effect"] if code == "SCANNER_CAPACITY" else
                              SELECTION_REASONS.get(code, "La fuente registró el motivo " + code + ".") for code in reasons]
                 row["reason_detail"] = " ".join(explained) or row["priority_kind"]
@@ -241,6 +241,8 @@ def shadow_rows(p, kind):
                     f" · +{len(reasons)-2} motivos en detalle" if len(reasons) > 2 else "")
                 if not reasons:
                     row["reason_display"] = row["priority_kind"]
+                elif priority:
+                    row["reason_display"] = row["priority_kind"] + " · " + row["reason_display"]
                 row["preopen_digest"] = plan.get("preopen_digest")
                 row["capacity_open_limit"] = None if capacity_gap else capacity.get("safe_limit")
                 row["capacity_open_limit_reason"] = capacity_gap

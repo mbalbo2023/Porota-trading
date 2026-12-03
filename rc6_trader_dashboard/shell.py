@@ -88,10 +88,12 @@ def render(destination, tab, projection, content):
             return unverified(reason)
         return (f"{e(clock(timestamp))} · {value_html({'age': seconds}, Field('age', label, 'number'))} s · " +
                 badge(state, reason=reason))
+    selector_label = ("Cupo base · ampliación dinámica bloqueada"
+                      if selector == "BASELINE_FAIL_CLOSED" else selector)
     values = (
         ("Modo runtime", value_html(state, Field("mode", "Modo runtime"))),
         ("Sesión", value_html(state, Field("session_state", "Fase de rueda"))),
-        ("Selector / capacidad", e(selector) if selector != UNKNOWN else unverified(
+        ("Selector / capacidad", f"<span data-status='{e(selector)}'>{e(selector_label)}</span>" if selector != UNKNOWN else unverified(
             PAGE_REASONS.get(projection.shadow.get("reason"),
                 "El corte SHADOW no publica una política de capacidad vigente."))),
         ("Autenticación IOL REST" if iol_profile else "Autenticación PPI", badge(auth["state"], reason=auth.get("reason"))),

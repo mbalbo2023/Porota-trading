@@ -914,6 +914,33 @@ def test_other_aggregates_fail_closed_on_interrupted_reads(database):
         assert projection.decisions().state == "NO_VERIFICADO"
 
 
+@pytest.mark.parametrize("allowed", [True, False])
+def test_home_reports_the_authoritative_paper_admission_clock_and_reason(client, monkeypatch, allowed):
+    import rc6_paper_admission_gate as gate
+
+    receipt = NOW.replace(hour=13, minute=20, second=24)
+
+    def check_admission(*, now):
+        if allowed:
+            return gate.PaperAdmissionCheck(True, "PREOPEN_GREEN_RELEASE_PAPER_ZERO", "T_MINUS_10", receipt)
+        return gate.PaperAdmissionCheck(False, "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID", t10_state="T10_ABSENT")
+
+    monkeypatch.setattr(gate, "paper_admission_check", check_admission)
+    response = client.get("/")
+    assert response.status_code == 200
+    cards = BeautifulSoup(response.text, "html.parser").select(".metric-card")
+    card = next(card for card in cards if card.h2.get_text() == "Admisión PAPER de rueda")
+    text = card.get_text(" ", strip=True)
+    assert card.select_one(".badge")["data-status"] == ("GO" if allowed else "HOLD")
+    if allowed:
+        assert "Recibo T−10 · 05/10 10:20:24 ART" in text
+        assert "Preapertura vigente para el release instalado" in text
+    else:
+        assert "Evaluado" in text and "ART" in text
+        assert "Falta el recibo T−10 de hoy" in text
+        assert "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID" in text
+
+
 def test_home_does_not_call_failed_performance_read_an_empty_day(client, monkeypatch):
     from rc6_trader_dashboard.views_home import preview
     from rc6_trader_dashboard.components import timeline

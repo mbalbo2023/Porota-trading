@@ -1,6 +1,46 @@
 """Home is state and attention, with five-item previews instead of inventories."""
-from .components import PAGE_REASONS, Field, badge, clock, e, metric, notice, number, fields, definition_list, operator_text, unverified, value_html
+from .components import PAGE_REASONS, Field, badge, clock, clock_text, e, metric, notice, number, fields, definition_list, operator_text, unverified, value_html
 from .projection import UNKNOWN, freshness
+
+
+ADMISSION_REASONS = {
+    "PREOPEN_GREEN_RELEASE_PAPER_ZERO": "Preapertura vigente para el release instalado",
+    "PAPER_INTRADAY_PREOPEN_RECOVERED": "Revalidación de rueda vigente para el release instalado",
+    "PAPER_RELEASE_REVALIDATION": "Revalidación vigente para el release instalado",
+    "NO_GO_PAPER_SCALPING": "El recibo de preapertura indica NO GO",
+    "PAPER_RELEASE_REVALIDATION_OUTSIDE_SESSION": "Fuera de la ventana de admisión PAPER",
+    "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID": "Falta una revalidación de rueda válida",
+    "PAPER_PREOPEN_RELEASE_MISMATCH": "El permiso PAPER corresponde a otro release",
+    "PAPER_PREOPEN_RECEIPT_INVALID": "El recibo de preapertura es inválido",
+    "PAPER_PREOPEN_BUILD_IDENTITY_MISSING": "El proceso carece de identidad de release",
+}
+ADMISSION_SOURCES = {"T_MINUS_10": "T−10", "POST_DEPLOY_REVALIDATION": "Revalidación",
+                      "INTRADAY_T10_RECOVERY": "Revalidación en rueda"}
+T10_HOLDS = {
+    "T10_ABSENT": "Falta el recibo T−10 de hoy",
+    "T10_PRIOR_SESSION": "El T−10 disponible corresponde a otra rueda",
+    "T10_LATE": "El recibo se emitió fuera de la ventana T−10",
+    "T10_OTHER_RELEASE": "El T−10 disponible corresponde a otro release",
+    "T10_TECHNICAL_HOLD": "El T−10 registró un bloqueo técnico",
+}
+
+
+def admission_card(now):
+    from rc6_paper_admission_gate import paper_admission_check
+
+    check = paper_admission_check(now=now)
+    status = "GO" if check.allowed else "HOLD"
+    reason = ADMISSION_REASONS.get(check.reason, check.reason)
+    if not check.allowed and reason != check.reason:
+        reason += f" ({check.reason})"
+    if check.receipt_at:
+        origin = ADMISSION_SOURCES[check.source]
+        when = f"Recibo {origin} · {clock_text(check.receipt_at)}"
+    else:
+        when = f"Evaluado {clock_text(now)}"
+        if check.t10_state:
+            reason = f"{T10_HOLDS[check.t10_state]} · {reason}"
+    return metric("Admisión PAPER de rueda", status, f"{when} · {reason}", kind="status")
 
 
 def preview(page, title, path, *, key="symbol", clocks=()):
@@ -74,7 +114,7 @@ def render(p, destination, tab):
     daily_risk = p.risk(offset=0)
     alerts, count = attention(p, positions, daily_risk)
     balances = p.balances()
-    cards = []
+    cards = [admission_card(p.now)]
     for row in balances.rows:
         currency = row["currency"]
         measured_at = clock(row.get("measured_at"))
@@ -82,7 +122,7 @@ def render(p, destination, tab):
         cards.extend((metric("Patrimonio PAPER · " + currency, row.get("equity"), "Medición " + measured_at if measured_at != UNKNOWN else "La fila no incluye una hora de medición válida.", kind="money", currency=currency),
                       metric("Caja disponible · " + currency, row.get("cash"), "Reservada · " + reserved if reserved != UNKNOWN else "La fila no acredita el importe reservado.", kind="money", currency=currency),
                       metric("Exposición · " + currency, row.get("exposure"), "Consultá el corte de límites en Riesgo.", kind="money", currency=currency)))
-    if not cards:
+    if not balances.rows:
         cards.append(metric("Patrimonio / caja por moneda", None, balances.reason or "Ledger por moneda no publicado"))
     cards.extend((metric("Operaciones abiertas", counts.get("open_positions"), "paper_positions · OPEN", kind="number"),
                   metric("HOT observados", counts.get("HOT"), "Alta prioridad de análisis · HOT ≠ BUY", kind="number"),
