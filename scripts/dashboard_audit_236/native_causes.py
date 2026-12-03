@@ -67,6 +67,31 @@ def inspect(counters, delays, reason, payload):
         delta=(max(times[k] for k in later)-frozen).total_seconds()
         delays[reason].append(delta)
     take("separate_decision_clock","missing" if decided is None else "after_capture" if decided>frozen else "at_capture" if decided==frozen else "before_capture")
+    # Independent replay of the already installed evaluator using only inputs
+    # frozen by the spot strategy before its native decision timestamp.
+    if (not missing and label(runtime.get("strategy_id"))=="SPOT_MOMENTUM_BASELINE"
+            and payload.get("capture_phase")=="NATIVE_DECISION" and signal and decided
+            and runtime.get("decision_at")==payload.get("decision_at") and runtime.get("signal_at")==payload.get("signal_at")
+            and frozen==times["observed_at"] and all(v<=decided for v in times.values() if v)
+            and candidate and not missing_model and bag(used.get("hard_safety"))):
+        from rc6_shadow_profiles import evaluate_profiles, PROFILE_ORDER
+        from rc6_decision_evidence_report import _profile_snapshot
+        report=evaluate_profiles(_profile_snapshot(payload))["profiles"]
+        for alt in PROFILE_ORDER[1:]:
+            row=report[alt]
+            gate=row.get("state")
+            action=row.get("action")
+            factual=decision.get("final_result")
+            outcome="INSUFFICIENT_EVIDENCE"
+            if gate in {"EVALUATED","HARD_SAFETY_BLOCKED"}:
+                if action=="HOLD":
+                    outcome="WOULD_WARN" if factual in {"OPENED_SIMULATED","OPEN_SIMULATED","OPEN","ENTER","BUY"} else "WOULD_REJECT"
+                elif action in {"CANDIDATE_OPEN","BUY","OPEN"}:
+                    outcome="WOULD_CONFIRM"
+            take("replay_outcomes",outcome)
+            take("replay_by_profile",alt+" "+outcome)
+            take("replay_by_factual",label(factual)+" "+outcome)
+        take("eligible_native_spot_decisions","yes")
 
 
 def dist(seq):
