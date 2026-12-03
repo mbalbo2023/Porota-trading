@@ -1,19 +1,29 @@
-name: "RC6 cierre de aprendizaje y dashboard instalado"
+name: "RC6 verificación SQL y Playwright de #1334"
+
 on:
   push:
     branches: [audit/rc6-poscierre-contrafactual-20261202]
-    paths: [.github/workflows/rc6-cierre-aprendizaje-instalado.yml, scripts/dashboard_audit_236/resolve_promotion.py, scripts/dashboard_audit_236/learning_verify.py]
+    paths: [.github/workflows/rc6-cierre-aprendizaje-instalado.yml, scripts/dashboard_audit_236/learning_verify.py]
+
 permissions:
   contents: read
   actions: read
+
 concurrency:
   group: rc6-dashboard-readonly-audit-1093
   cancel-in-progress: false
+
 jobs:
   audit:
-    if: github.repository == 'mbalbo2023/Porota-trading' && github.actor == 'mbalbo2023'
+    if: github.repository == 'mbalbo2023/Porota-trading' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'
     runs-on: ubuntu-24.04
-    timeout-minutes: 53
+    timeout-minutes: 15
+    env:
+      PROMOTE_RUN: '47100921205'
+      PRODUCT: '3bf02a482b4a2d217051c1b7c100de2090e44484'
+      SOURCE: '837b7b4ac4c73d9e2843d3046885678f11e923cb'
+      ARTIFACT_DIGEST: 'sha256:44dee6c5a5d93478fcf7c33a90dc38cc55e93909fd388823d3c7a112358e0276'
+
     steps:
       - name: Check out the audit controls
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -21,31 +31,46 @@ jobs:
           ref: ${{ github.sha }}
           path: audit
           persist-credentials: false
-      - name: Test read-only report census and retirement comparator
-        run: python3 -I -B audit/scripts/dashboard_audit_236/fixtures/test_postdeploy_report_census.py
-      - name: Check out the exact integrated product revision
+
+      - name: Check out the installed product tree
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 104f1572e9598a79a36c1cb7839a49bb7b078666
+          ref: '3bf02a482b4a2d217051c1b7c100de2090e44484'
           path: product
           persist-credentials: false
-      - name: Validate the Promote V2 artifact, tree, roles and PAPER guard
-        id: physical
+
+      - name: Authenticate the physical receipt for the single Promote V2
         working-directory: product
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          mkdir -p "$RUNNER_TEMP/evidence"
           audit_dir=../audit/scripts/dashboard_audit_236
-          PYTHONPATH="$PWD" python3 -B "$audit_dir/resolve_promotion.py" "$RUNNER_TEMP" "$audit_dir/postdeploy_pin.json"
-          PYTHONPATH="$PWD" python3 -B "$audit_dir/postdeploy_guard.py" receipt --checkout "$PWD" --archive "$RUNNER_TEMP/physical.zip" --output "$RUNNER_TEMP/installed.json"
-          cp "$audit_dir/postdeploy_pin.json" "$RUNNER_TEMP/evidence/promote-pin.json"
+          mkdir -p "$RUNNER_TEMP/evidence"
+          archive="$RUNNER_TEMP/physical.zip"
+          metadata="$RUNNER_TEMP/artifact.json"
+          pin="$RUNNER_TEMP/evidence/physical-pin.json"
+          [[ "$(git rev-parse HEAD)" == "$PRODUCT" ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PROMOTE_RUN" |
+            jq -e --arg product "$PRODUCT" '.head_sha==$product and .status=="completed" and .run_attempt==1 and
+              .event=="workflow_dispatch" and .path==".github/workflows/porota-deploy-v2-promote.yml" and
+              .head_branch=="deploy/rc6-pr69-isolated-20260915"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PROMOTE_RUN/artifacts" |
+            jq -e --arg name "porota-runtime-$PROMOTE_RUN-1" '[.artifacts[] | select(.name==$name and .expired==false)] |
+              select(length==1) | .[0]' > "$metadata"
+          artifact=$(jq -er '.id' "$metadata")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$archive"
+          unzip -p "$archive" download.json |
+            jq -e --arg digest "$ARTIFACT_DIGEST" --arg source "$SOURCE" --arg product "$PRODUCT" '
+              .artifact_id==15674253736 and .run_id==47012262266 and .artifact_digest==$digest and
+              .source_sha==$source and .deployment_sha==$product' >/dev/null
+          PYTHONPATH="$PWD" python3 -B "$audit_dir/postdeploy_guard.py" seal --archive "$archive" --metadata "$metadata" --pin "$pin"
+          PYTHONPATH="$PWD" python3 -B "$audit_dir/postdeploy_guard.py" receipt --checkout "$PWD" --archive "$archive"             --pin "$pin" --output "$RUNNER_TEMP/installed.json"
           python3 -m venv "$RUNNER_TEMP/visual-python"
           "$RUNNER_TEMP/visual-python/bin/pip" install --disable-pip-version-check playwright==1.55.0
           command -v google-chrome >/dev/null
-      - name: Ejecutar el cierre instalado si falta y conciliar SQL con Playwright
-        id: learning
+
+      - name: Conciliar decisiones congeladas, reproducción v2 y dashboard autenticado
         working-directory: product
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -53,57 +78,13 @@ jobs:
           DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
         run: |
-          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/learning_verify.py "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/evidence/learning.json"
-      - name: Read existing historical and current evidence
-        if: always() && steps.physical.outcome == 'success'
-        id: source
-        working-directory: product
-        env:
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        run: |
-          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/postdeploy_source.py "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/evidence/source.json"
-      - name: Verify every canonical menu, first and later-page controls, exact identities and milestones
-        if: always() && steps.physical.outcome == 'success'
-        working-directory: product
-        env:
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        run: |
-          "$RUNNER_TEMP/visual-python/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy --runtime-receipt "$RUNNER_TEMP/installed.json" --receipt "$RUNNER_TEMP/evidence/desktop.json" --require-explained
-      - name: Open all tablet routes and details and reproduce the photographed cases
-        if: always() && steps.physical.outcome == 'success'
-        working-directory: product
-        env:
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        run: |
-          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/postdeploy_browser.py "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/evidence/source.json" "$RUNNER_TEMP/evidence/tablet.json" "$PWD"
-      - name: Read SHADOW, validation and the report ledger after browser checks
-        if: always() && steps.physical.outcome == 'success'
-        working-directory: product
-        env:
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        run: |
-          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/postdeploy_source.py "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/evidence/source-tail.json" tail
-      - name: Compare physical evidence with authenticated views
-        if: always() && steps.physical.outcome == 'success'
-        run: python3 -I audit/scripts/dashboard_audit_236/postdeploy_compare.py "$RUNNER_TEMP/evidence"
-      - name: Retain masked screenshots and sanitized receipts
-        if: always() && steps.physical.outcome == 'success'
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/visual-python/bin/python" -B ../audit/scripts/dashboard_audit_236/learning_verify.py             "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/evidence/physical-pin.json" "$RUNNER_TEMP/evidence/learning.json"
+
+      - name: Preserve aggregate evidence
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-dashboard-postdeploy-${{ github.run_id }}-${{ github.run_attempt }}
+          name: rc6-learning-1334-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/evidence/
           retention-days: 30
           if-no-files-found: error
-
