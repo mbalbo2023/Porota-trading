@@ -30,6 +30,7 @@ WHEEL_DETAIL = "WHEEL_INTROSPECTION"
 SESSION_DETAIL = "CLOSED_SESSION_20261130"
 SPECIALIZED_DETAIL = "SPECIALIZED_SESSION_20261130"
 SOURCE_DETAIL = "SOURCE_EVIDENCE_20261130"
+POSTCLOSE_DETAIL = "POSTCLOSE_SESSION_RECEIPTS"
 INTEGRAL_DETAIL = "PREWHEEL_INTEGRAL_20261201"
 PREWHEEL_DB_DETAIL = "PREWHEEL_DB_RECEIPTS_20261201"
 LIVE_DETAIL = "LIVE_PATH_DIAGNOSTIC_20261201"
@@ -917,11 +918,11 @@ def closed_session_audit(database, at, installed):
             "session_ledgers": ledger, "retained_spacing_replay": dict(replay), "gaps": gaps}
 
 
-def specialized_session_audit(database, at, installed):
+def specialized_session_audit(database, at, installed, *, session=None):
     """Read the independent scalping and contract ledgers plus the report used by the UI."""
     from scripts.porota_rootless_host import Hold, no_alias, read_regular
 
-    since = datetime(2026, 11, 30, tzinfo=ART)
+    since = datetime.combine(session, datetime.min.time(), ART) if session else datetime(2026, 11, 30, tzinfo=ART)
     until = min(at, since + timedelta(days=1))
     bounds = since.isoformat(), until.isoformat()
     gaps, scalping, snap_groups, cauciones = {}, [], Counter(), Counter()
@@ -1061,6 +1062,112 @@ def source_wheel_audit(database, observer, operator):
         result["catalog_counts"] = [[code(family), code(state), total] for family, state, total in rows]
     result["cold_queue"] = shadow_failure_metadata(database)
     return result
+
+
+def learning_store_receipt(database, at):
+    """Reconcile the installed PAPER dataset with already-committed learning rows."""
+    from cg_paper_workspace import artifact_root
+    from rc6_counterfactual_close import DB_NAME, OUTCOMES, PREVIOUS_RULES, RULES
+    from scripts.porota_rootless_host import Hold, no_alias
+
+    session = at.astimezone(ART).date().isoformat()
+    result = {"session": session, "state": "NO_VERIFICADO"}
+    try:
+        path = no_alias(artifact_root(database) / "reports" / DB_NAME)
+        if not path.is_file():
+            return result | {"reason": "LEARNING_STORE_NOT_PUBLISHED"}
+        wal, shm = Path(str(path) + "-wal"), Path(str(path) + "-shm")
+        require(not (wal.exists() and wal.stat().st_size and not shm.is_file()), "LEARNING_WAL_INDEX_UNAVAILABLE")
+        meta = database.stat()
+        result["bytes"] = path.stat().st_size
+        deadline = monotonic() + 2
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            db.set_progress_handler(lambda: int(monotonic() > deadline), 500)
+            db.execute("BEGIN")
+            attempt = db.execute("""SELECT session,attempted_at,error FROM attempts
+                                    WHERE id=1 AND attempted_at<=?""", (at.isoformat(),)).fetchone()
+            if attempt:
+                result["attempt"] = {
+                    "session": attempt["session"] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", attempt["session"]) else None,
+                    "at": clock(attempt["attempted_at"]), "error": code(attempt["error"]),
+                    "error_recorded": attempt["error"] is not None,
+                }
+            rows = db.execute("""SELECT h.id,h.session,h.rules,v.revision,v.manifest,v.completed_at,
+                                        v.release_sha,v.inspected,v.decisions,v.auxiliary,v.counts
+                                 FROM closures h JOIN close_revisions v ON v.closure_id=h.id AND v.revision=h.revision
+                                 WHERE h.source_dev=? AND h.source_inode=? AND h.session<=?
+                                       AND h.rules IN (?,?) AND v.completed_at<=?
+                                 ORDER BY h.session DESC,h.rules DESC LIMIT 4""",
+                              (meta.st_dev, meta.st_ino, session, RULES, PREVIOUS_RULES, at.isoformat())).fetchall()
+            result["closures"] = []
+            result["reason"] = "LEARNING_V2_FOR_SESSION_NOT_COMMITTED"
+            for row in rows:
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", row["session"]):
+                    continue
+                recorded = mapping(json.loads(row["counts"]))
+                totals = {key: count(recorded.get(key)) for key in OUTCOMES}
+                manifest = row["manifest"] or ""
+                projected = {
+                    "session": row["session"], "rules": row["rules"], "revision": count(row["revision"]),
+                    "manifest": manifest if re.fullmatch(r"[0-9a-f]{64}", manifest) else None,
+                    "completed_at": clock(row["completed_at"]),
+                    "release_sha": row["release_sha"] if REVISION.fullmatch(row["release_sha"] or "") else None,
+                    "receipts": count(row["inspected"]), "decisions": count(row["decisions"]),
+                    "auxiliary": count(row["auxiliary"]), "comparison_counts": totals,
+                }
+                result["closures"].append(projected)
+                if row["session"] == session and row["rules"] == RULES:
+                    evidence = dict(db.execute("SELECT kind,count(*) FROM evidence WHERE closure_id=? GROUP BY kind",
+                                               (row["id"],)).fetchall())
+                    actual = dict.fromkeys(OUTCOMES, 0)
+                    actual.update(dict(db.execute("SELECT outcome,count(*) FROM comparisons WHERE closure_id=? GROUP BY outcome",
+                                                  (row["id"],)).fetchall()))
+                    projected["reconciled"] = (
+                        bool(projected["manifest"]) and actual == totals
+                        and evidence.get("DECISION", 0) == projected["decisions"]
+                        and evidence.get("AUXILIARY", 0) == projected["auxiliary"]
+                        and sum(evidence.values()) == projected["receipts"]
+                        and sum(actual.values()) == 2 * evidence.get("DECISION", 0))
+                    result["state"] = "OBSERVED" if projected["reconciled"] else "NO_VERIFICADO"
+                    result["reason"] = None if projected["reconciled"] else "LEARNING_COUNTS_DONT_RECONCILE"
+        return result
+    except (Hold, OSError, ValueError, TypeError, sqlite3.Error) as exc:
+        return result | {"state": "NO_VERIFICADO", "reason": code(str(exc))
+                         or code(getattr(exc, "sqlite_errorname", None)) or "LEARNING_READ_UNAVAILABLE"}
+
+
+def postclose_session_receipts(database, current, at):
+    from cg_paper_workspace import artifact_root
+    from scripts.porota_rootless_host import Hold, read_regular
+    from scripts.porota_rootless_jobs import POSTCLOSE
+    from scripts.rc6_iol_installed_inventory import _service, _show_unit
+    from scripts.rc6_source_cycle_dispatch import postclose_window
+
+    session = at.astimezone(ART).date()
+    floor = postclose_window(session)[0]
+    properties, error = _show_unit(POSTCLOSE)
+    service = _service(properties, "POSTCLOSE") if not error else {"reason": code(error)}
+    unit = {"status": service, "receipt": scheduler_receipt(POSTCLOSE, current)}
+    try:
+        path = artifact_root(database) / "reports" / "decision_evidence_counterfactual_latest.json"
+        raw = json.loads(read_regular(path, 1024 * 1024))
+        require(raw.get("compact_projection") is True and raw.get("read_only") is True
+                and raw.get("real_orders_authorized") is False, "POSTCLOSE_PROJECTION_INVALID")
+        eod = mapping(raw.get("postclose_eod_source"))
+        projection = {"generated_at": clock(raw.get("generated_at")),
+                      "report_status": code(raw.get("postclose_report_status")),
+                      "report_reason": code(raw.get("postclose_report_reason")),
+                      "projection_status": code(raw.get("projection_status")),
+                      "eod_source": {"state": code(eod.get("state")), "reason": code(eod.get("reason")),
+                                     "required_exact_keys": count(eod.get("required_exact_keys")),
+                                     "verified_exact_keys": count(eod.get("verified_exact_keys")),
+                                     "source_success_at": clock(eod.get("source_success_at"))}}
+    except (Hold, OSError, ValueError, TypeError, AttributeError) as exc:
+        projection = {"reason": code(str(exc)) or "POSTCLOSE_PROJECTION_UNAVAILABLE"}
+    return {"session": session.isoformat(), "window_floor": floor.isoformat(), "postclose_service": unit,
+            "published_projection": projection, "learning_store": learning_store_receipt(database, at)}
 
 
 def prewheel_integral(manager, current, database, phase):
@@ -1791,7 +1898,7 @@ def host_resource_controls(manager, current, role):
 
 
 def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False, sources=False, integral=False,
-           db_receipts=False, live=False, exit_chain=False, architecture=False):
+           db_receipts=False, live=False, exit_chain=False, architecture=False, postclose=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -1833,6 +1940,11 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
         metrics["local_history"] = history_read_metadata(database)
         if closed_session:
             metrics["closed_session_audit"] = closed_session_audit(database, at, installed)
+        elif postclose:
+            require(byma_paper_spot_phase(at) == "CLOSED", "PAPER_POSRUEDA_REQUIRED")
+            metrics["postclose_session_receipts"] = postclose_session_receipts(database, current, at)
+            metrics["specialized_session_audit"] = specialized_session_audit(
+                database, at, installed, session=at.astimezone(ART).date())
         elif specialized:
             metrics["specialized_session_audit"] = specialized_session_audit(database, at, installed)
         elif not sources and not architecture:
@@ -2078,13 +2190,15 @@ def request_slot(now):
                         {**standard, "detail": DEPLOY_LOCK_DETAIL},
                         {**standard, "detail": CAPACITY_DETAIL},
                         {**standard, "detail": FULL_DB_DETAIL},
+                        {**standard, "detail": POSTCLOSE_DETAIL},
                         {**standard, "detail": ARCHITECTURE_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
     return slot, {None: "0", WHEEL_DETAIL: "1", SESSION_DETAIL: "2", SPECIALIZED_DETAIL: "3",
                   SOURCE_DETAIL: "4", INTEGRAL_DETAIL: "5", PREWHEEL_DB_DETAIL: "6",
                   LIVE_DETAIL: "7", EXIT_DETAIL: "8", ARCHITECTURE_DETAIL: "9",
-                  DEPLOY_LOCK_DETAIL: "10", CAPACITY_DETAIL: "11", FULL_DB_DETAIL: "12"}[request.get("detail")]
+                  DEPLOY_LOCK_DETAIL: "10", CAPACITY_DETAIL: "11", FULL_DB_DETAIL: "12",
+                  POSTCLOSE_DETAIL: "13"}[request.get("detail")]
 
 
 def main():
@@ -2123,14 +2237,14 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"}, "SUPERVISION_PROFILE_INVALID")
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"}, "SUPERVISION_PROFILE_INVALID")
             receipt = (full_database_diagnostic(product, tree, slot) if profile == "12" else
                        host_capacity_diagnostic(product, tree, slot) if profile == "11" else
                        deploy_lock_sample(product, tree, slot) if profile == "10" else
                        sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9"}, closed_session=profile == "2",
                              specialized=profile == "3", sources=profile == "4", integral=profile == "5",
-                             db_receipts=profile == "6", live=profile == "7", exit_chain=profile == "8",
-                             architecture=profile == "9"))
+                             db_receipts=profile == "6", live=profile == "7", exit_chain=profile in {"8", "13"},
+                             architecture=profile == "9", postclose=profile == "13"))
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
