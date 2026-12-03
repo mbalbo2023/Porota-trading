@@ -1,0 +1,59 @@
+name: "RC6 RCA de evidencia nativa contrafactual en #238"
+on:
+  push:
+    branches: [audit/rc6-poscierre-contrafactual-20261202]
+    paths: [.github/workflows/rc6-rca-evidencia-contrafactual-238.yml, scripts/dashboard_audit_236/native_causes.py]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-dashboard-readonly-audit-1093
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'mbalbo2023/Porota-trading' && github.actor == 'mbalbo2023'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the audit controls
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: audit
+          persist-credentials: false
+      - name: Test read-only report census and retirement comparator
+        run: python3 -I -B audit/scripts/dashboard_audit_236/fixtures/test_postdeploy_report_census.py
+      - name: Check out the exact integrated product revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 104f1572e9598a79a36c1cb7839a49bb7b078666
+          path: product
+          persist-credentials: false
+      - name: Validate the Promote V2 artifact, tree, roles and PAPER guard
+        id: physical
+        working-directory: product
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/evidence"
+          audit_dir=../audit/scripts/dashboard_audit_236
+          PYTHONPATH="$PWD" python3 -B "$audit_dir/resolve_promotion.py" "$RUNNER_TEMP" "$audit_dir/postdeploy_pin.json"
+          PYTHONPATH="$PWD" python3 -B "$audit_dir/postdeploy_guard.py" receipt --checkout "$PWD" --archive "$RUNNER_TEMP/physical.zip" --output "$RUNNER_TEMP/installed.json"
+          cp "$audit_dir/postdeploy_pin.json" "$RUNNER_TEMP/evidence/promote-pin.json"
+      - name: Count original verified clocks, identities and hard gates on the installed release
+        working-directory: product
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: PYTHONPATH="$PWD" python3 -B ../audit/scripts/dashboard_audit_236/native_causes.py "$RUNNER_TEMP/installed.json" "$RUNNER_TEMP/evidence/native.json"
+      - name: Preserve aggregate evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-causas-nativas-238-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: warn
+          retention-days: 30
