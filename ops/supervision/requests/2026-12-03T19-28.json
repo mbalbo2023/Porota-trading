@@ -1,0 +1,8 @@
+{
+  "schema": "porota.rc6.supervision.request.v1",
+  "slot": "2026-12-03T19-28",
+  "detail": "COUNTERFACTUAL_VISUAL_RECHECK",
+  "product_sha": "756a1c14a1b2a41e0348067a4f4ad134b3126c2f",
+  "artifact_id": 15780152437,
+  "artifact_sha256": "19c0c74f11f0587364a282bd443b4af7ea2c8772e82c30adeab7f18c381daa74"
+}
