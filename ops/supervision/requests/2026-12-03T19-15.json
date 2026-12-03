@@ -1,0 +1,27 @@
+{
+  "schema": "porota.rc6.supervision.request.v1",
+  "slot": "2026-12-03T19-15",
+  "detail": "CLOSED_SESSION_CENSUS",
+  "session": "2026-12-03",
+  "product_sha": "756a1c14a1b2a41e0348067a4f4ad134b3126c2f",
+  "release_cuts": [
+    {
+      "number": 239,
+      "started_at": "2026-12-03T12:03:59.950829Z",
+      "observed_at": "2026-12-03T12:04:49.114363Z",
+      "artifact_id": 15716188290
+    },
+    {
+      "number": 240,
+      "started_at": "2026-12-03T15:33:08.609606Z",
+      "observed_at": "2026-12-03T15:34:24.204294Z",
+      "artifact_id": 15743137113
+    },
+    {
+      "number": 241,
+      "started_at": "2026-12-03T17:14:57.628535Z",
+      "observed_at": "2026-12-03T17:16:17.251673Z",
+      "artifact_id": 15753903710
+    }
+  ]
+}
