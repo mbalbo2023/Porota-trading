@@ -1,0 +1,46 @@
+name: "RC6 Chromium del reloj de Contrafácticos #1334"
+on:
+  push:
+    branches: [audit/rc6-poscierre-contrafactual-20261202]
+    paths: [.github/workflows/rc6-contrafactual-reloj-offhost-1334.yml, scripts/dashboard_audit_236/browser_offhost_1334.py]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout audit assertions
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: audit
+          persist-credentials: false
+      - name: Checkout candidate exactly
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: a88ee7094146bb9f004cfae1fd783ce416a802b0
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Test the four cards, navigation and details in actual Chromium
+        working-directory: product
+        env:
+          POROTA_RC6_MARKET_PROVIDER: IOL_REST
+          REAL_ORDER_CAPABILITY: BLOCKED
+          EXECUTION_MODE: SIMULATION
+          ALLOW_REAL_ORDERS: "false"
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD^{tree})" = 851164a8992723939d45ad057e1b720b3db65cdf
+          command -v google-chrome >/dev/null
+          python -m pip install --disable-pip-version-check -r requirements.lock.txt playwright==1.55.0
+          PYTHONPATH="$PWD:../audit/scripts/dashboard_audit_236" python -B ../audit/scripts/dashboard_audit_236/browser_offhost_1334.py
+      - name: Preserve synthetic measurements
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-contrafactual-browser-1334-${{ github.run_id }}-${{ github.run_attempt }}
+          path: product/chromium-counterfactual.json
+          if-no-files-found: error
