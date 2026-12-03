@@ -422,9 +422,9 @@ def test_iol_scanner_phases_use_only_iol_and_hold_unqualified_trade_clock(tmp_pa
 
 
 @pytest.mark.parametrize(("seconds", "opened_count", "owner_budget", "batch_limit", "selected_count"), [
-    (60, 0, None, 12, 12), (60, 2, None, 11, 11), (30, 0, None, 6, 6), (60, 21, None, 0, 0),
-    # All 64 identities fit the active basket, so the cold slot has no candidate.
-    (30, 2, 120, 19, 18),
+    (60, 0, None, 12, 12), (60, 2, None, 0, 0), (30, 0, None, 6, 6), (60, 21, None, 0, 0),
+    # This fixed fixture has no eligible candidate for the distinct cold slot.
+    (30, 1, 120, 15, 14), (30, 2, 120, 11, 10),
 ])
 def test_iol_scanner_plan_respects_wire_limit_and_leaves_room_for_exit(
         tmp_path, monkeypatch, seconds, opened_count, owner_budget, batch_limit, selected_count):
@@ -954,6 +954,14 @@ def replay_iol_spot_paper(tmp_path, monkeypatch, gateway, identity, *, price_sca
         fills = db.execute("SELECT paper_id,side FROM paper_fills ORDER BY id").fetchall()
         assert [tuple(row) for row in fills] == [(position["paper_id"], "BUY_SIMULATED"),
                                                 (position["paper_id"], "SELL_SIMULATED")]
+        event = db.execute("SELECT paper_id,detail FROM paper_events WHERE event_type='IOL_EXIT_BOOK_PERSISTED'").fetchone()
+        proof = json.loads(event["detail"])
+        snapshot = db.execute("SELECT book_at,observed_at FROM market_snapshots WHERE id=?",
+                              (proof["snapshot_id"],)).fetchone()
+        assert event["paper_id"] == position["paper_id"] and proof["reader"] == "exit_reader"
+        assert tuple(snapshot) == (proof["book_at"], proof["received_at"])
+        assert [read["endpoint"] for read in proof["reads"]] == ["asset", "depth"]
+        assert all(read["receipt_sha256"] and read["wire_calls"] >= 1 for read in proof["reads"])
         assert tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()) == (
             "PRODUCTION_PAPER", 0)
 
@@ -1066,6 +1074,78 @@ def test_iol_scanner_reuses_attested_asset_but_reads_each_quote_and_book(iol_gat
     assert exit_at == transport.now
     assert transport.calls == ["token", "GGAL", "quote", "depth", "quote", "depth", "GGAL"]
     assert client.owner_status()["wire_usage"]["scanner_asset_reuses_total"] == 3
+
+
+@pytest.mark.parametrize("count", (0, 1, 2))
+def test_iol_exit_budget_is_reserved_per_rolling_minute_and_entry_can_confirm(tmp_path, tmp_path_factory, count):
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, rate=120) as (server, client, transport, advance):
+        register(client, "scanner")
+        register(client, "exit_reader")
+        server.refresh_scope(server.allowed, opened=(GGAL,) * count)
+        initial = client.owner_status()["wire_budget"]["reserved_exit"]
+        assert initial == (2 if not count else 24 * count)
+        exit_reader = IOLGatewayMarketReader(client, consumer="exit_reader", clock=lambda: transport.now)
+        if count:
+            for step in range(12):
+                if step:
+                    advance(3)
+                    transport.now += timedelta(seconds=5)
+                for _ in range(count):
+                    observation = exit_reader.observe(GGAL, priority="EXIT_CRITICAL", exit_only=True)
+                    assert observation.reads[-1]["wire_calls"] == 1
+            assert transport.calls.count("GGAL") == 1 and transport.calls.count("depth") == 12 * count
+            assert client.owner_status()["wire_budget"]["reserved_exit"] < initial
+        scanner = IOLGatewayMarketReader(client, consumer="scanner", clock=lambda: transport.now,
+                                         trade_clock=lambda row: row["last_updated"])
+        assert scanner.observe(GGAL, priority="HOT").current is not None
+        assert client.owner_status()["wire_budget"]["used_last_minute"] <= 120
+
+
+def test_iol_exit_cache_invalidates_on_renewal_and_stale_book_stays_blocked(iol_gateway):
+    _, client, transport, advance = iol_gateway
+    register(client, "exit_reader")
+    market = IOLGatewayMarketReader(client, consumer="exit_reader", clock=lambda: transport.now)
+    first = market.observe(GGAL, priority="EXIT_CRITICAL", exit_only=True)
+    advance(5)
+    transport.now += timedelta(seconds=5)
+    second = market.observe(GGAL, priority="EXIT_CRITICAL", exit_only=True)
+    assert second.reads[0]["asset_reused"] and second.reads[0]["received_at"] == first.reads[0]["received_at"]
+    assert second.book.received_at != first.book.received_at
+    transport.now += timedelta(seconds=901)
+    advance(5)
+    third = market.observe(GGAL, priority="EXIT_CRITICAL", exit_only=True)
+    assert not third.reads[0]["asset_reused"] and transport.calls.count("GGAL") == 2
+    transport.overrides["depth"] = {"last_updated": (transport.now - timedelta(seconds=121)).isoformat()}
+    with pytest.raises(IOLRestError, match="(?i)book"):
+        market.observe(GGAL, priority="EXIT_CRITICAL", exit_only=True)
+
+
+def test_mature_ws_without_bbo_takes_only_a_normal_confirmation_slot(iol_gateway):
+    from cf_intraday_scalping import _iol_scalping_priority
+    from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
+
+    server, client, _, _ = iol_gateway
+    register(client, "scanner")
+    register(client, "scalping")
+    other = ("PAMP", *GGAL[1:])
+    server.refresh_scope({"scanner": (GGAL, other), "exit_reader": (GGAL,)})
+    def sample(key, *, matured):
+        trade = {"transport_key": list(iol_trade_stream_key(key)),
+                 "trade_at": (AT - timedelta(seconds=80 if matured else 3)).isoformat(),
+                 "received_at": (AT - timedelta(seconds=1)).isoformat(), "scalping_span": matured}
+        return trade if matured else {**trade, "quote_at": AT.isoformat(), "quote_received_at": AT.isoformat(), "spread_bps": 20}
+
+    server.trade_stream = SimpleNamespace(
+        state="SUBSCRIBED", recent_trades=lambda: [(iol_trade_stream_key(key), sample(key, matured=key == GGAL))
+                                                   for key in (other, GGAL)])
+    rows = client.recent_trades(2, consumer="scalping")
+    assert _iol_scalping_priority(rows, at=AT, limit=1) == (GGAL,)
+    identifiers = {(key[0], key[1], key[4]): key for key in (GGAL, other)}
+    plan = {"pinned": [], "cold": []}
+    chosen = prioritize_ws_reads((next(reversed(identifiers)),), plan, identifiers, (), rows, at=AT)
+    assert chosen == (next(iter(identifiers)),)
+    assert plan["read_scopes"][0]["priority"] == "WARM"
+    assert client.owner_status()["wire_attempts"] == 0
 
 
 @pytest.mark.parametrize("invalidated_by", ("age", "catalog", "unverified_catalog", "session", "other_term"))
@@ -2107,7 +2187,7 @@ def test_iol_scanner_prioritizes_websocket_without_shadow_publication(tmp_path, 
         for row in rows:
             row["identity"][3] = "USD" if GGAL[3] == "ARS" else "ARS"
     already_confirmed = {key: (trade_at, received_at) for key in (hot, warm)} if failure == "duplicate" else None
-    live_budget = {"wire_budget": {"capacity_per_minute": 40, "available_scanner": 24, "reserved_exit": 4}}
+    live_budget = {"wire_budget": {"capacity_per_minute": 120, "available_scanner": 24, "reserved_exit": 24}}
     baseline, _, _, _, base_plan = scanner._cycle_plan(store, iol=True, iol_metrics=live_budget)
     selected, total, _, _, plan = scanner._cycle_plan(store, iol=True, iol_metrics=live_budget,
         iol_trades=rows, iol_confirmed=already_confirmed)

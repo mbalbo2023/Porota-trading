@@ -38,15 +38,27 @@ def stream_priorities(rows, *, at, confirmed=None):
 
 def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirmed=None):
     """Spend existing scanner slots on fresh activity, preserving EXIT and discovery."""
-    priorities = stream_priorities(rows or (), at=at, confirmed=confirmed)
+    rows = tuple(rows or ())
+    priorities = stream_priorities(rows, at=at, confirmed=confirmed)
     matched = {request: priorities[key] for request, key in identities.items() if key in priorities}
     ordered = {key: i for i, key in enumerate(priorities)}
+    mature = {tuple(row["identity"]): stamp(row["trade_at"]) for row in rows if isinstance(row, dict)
+              and row.get("scalping_span") is True and isinstance(row.get("identity"), (list, tuple))
+              and all(isinstance(part, str) for part in row["identity"])
+              and tuple(row["identity"]) in ordered}
     reserved = set(map(tuple, plan["pinned"])) | set(map(tuple, plan["cold"]))
     pinned = [request for request in symbols if request in opened]
     protected = [request for request in symbols if request in reserved and request not in pinned]
     free = len(symbols) - len(pinned) - len(protected)
     ranked = sorted((r for r in matched if r not in reserved),
                     key=lambda r: (matched[r] != "HOT", ordered[identities[r]]))
+    # Use the existing normal slot for the mature window nearest its freshness
+    # deadline. Its WS receipt still has no authority to open a position.
+    preferred = min((r for r in ranked if identities[r] in mature),
+                    key=lambda r: (mature[identities[r]], ordered[identities[r]]), default=None)
+    if preferred is not None:
+        ranked.remove(preferred)
+        ranked.insert(0, preferred)
     chosen = tuple(dict.fromkeys((*pinned, *protected, *ranked[:free], *symbols)))[:len(symbols)]
     # A ranking changes the read order only. In particular, a freshly
     # discovered key cannot use this result as opening authority.
@@ -54,7 +66,7 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
     selected = {request: matched[request] for request in chosen if request in matched
                 and request not in cold and request not in pinned}
     ordered_chosen = tuple(sorted(chosen, key=lambda r: (
-        r not in pinned, selected.get(r) != "HOT", selected.get(r) != "WARM")))
+        r not in pinned, r != preferred, selected.get(r) != "HOT", selected.get(r) != "WARM")))
     plan["read_scopes"] = [{"request": request, "identity": identities[request],
         "priority": ("OPENED_CRITICAL" if request in pinned else selected.get(request, "DISCOVERY"))}
         for request in ordered_chosen if request in identities]

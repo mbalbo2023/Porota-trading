@@ -37,6 +37,7 @@ class IOLObservation:
     quote: Quote
     current: MarketCapture | None
     book: MarketCapture
+    reads: tuple[dict, ...] = ()
 
 
 def read_iol_market_payload(rest, endpoint, identity):

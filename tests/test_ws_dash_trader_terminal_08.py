@@ -1090,11 +1090,38 @@ def test_home_attention_keeps_shadow_and_primary_source_in_five_item_preview():
     positions = SimpleNamespace(rows=[{"symbol": f"T{i}", "freshness": "STALE", "exit_state": "BLOCKED"}
                                       for i in range(10)])
     html, count = attention(projection, positions)
-    assert count >= 20
+    assert count == 15
     assert html.index("SHADOW sin corte") < html.index("PPI market data")
     assert "Autenticación PPI sin estado OK" in html
     assert "Heartbeat runtime sin verificación fresca" in html
     assert "T9" not in html  # Detailed position alerts are below the first five.
+
+
+def test_home_groups_exit_reasons_by_position_when_two_positions_share_ticker():
+    from types import SimpleNamespace
+    from rc6_trader_dashboard.views_home import attention
+
+    projection = SimpleNamespace(
+        shadow_fresh=True, now=NOW,
+        store=SimpleNamespace(query=lambda *_args, **_kwargs: [{"state": "VERDE", "checked_at": NOW.isoformat()}]),
+        runtime={"ppi_auth": "OK", "heartbeat_freshness": "FRESH"},
+        risk=lambda *, offset=None: SimpleNamespace(rows=[{"state": "READY", "freshness": "FRESH"}]),
+    )
+    first = {"paper_id": "p1", "symbol": "CEPU", "freshness": "STALE", "exit_state": "BLOCKED",
+             "opened_at": "2026-12-03T14:27:00Z", "mark_as_of": "2026-12-03T14:29:00Z", "exit_reason": "BOOK_STALE"}
+    second = first | {"paper_id": "p2", "opened_at": "2026-12-03T15:11:00Z", "exit_reason": "READER_HOLD"}
+    html, count = attention(projection, SimpleNamespace(rows=[first, dict(first), second]))
+    assert count == 2
+    assert html.count("<b>CEPU</b>") == 2
+    assert "11:27" in html and "12:11" in html and "11:29" in html
+    assert html.count("BOOK_STALE") == html.count("READER_HOLD") == 1
+
+
+def test_counterfactual_first_veto_has_a_readable_prefix():
+    from rc6_trader_dashboard.components import operator_text
+
+    assert operator_text("ENTRY_PROFILE_NOT_EVALUATED:EXIT_READER_UNAVAILABLE") == (
+        "Perfil sin evaluar · Lector de salidas no disponible")
 
 
 def test_unverified_cells_and_modal_keep_reason_visible_and_strip_credentials():

@@ -596,12 +596,13 @@ class PaperStore:
                 # absent or changed concurrently; the heartbeat rolls back.
                 raise RuntimeError("PAPER_REAL_ORDERS_COUNTER_REGRESSION")
 
-    def add_quote(self, q: Quote, *, iol_candle_observation=None, iol_sample_as_of=None):
+    def add_quote(self, q: Quote, *, iol_candle_observation=None, iol_sample_as_of=None,
+                  iol_exit_observation=None):
         # Invalid latest evidence remains a tombstone for its requested identity.
         # A validation error must not move it to UNKNOWN and revive an old book.
         currency, market = str(q.currency or "UNKNOWN"), str(q.market or "UNKNOWN")
         with self.connect() as c:
-            c.execute("""INSERT INTO market_snapshots
+            snapshot = c.execute("""INSERT INTO market_snapshots
               (source,observed_at,symbol,asset_class,settlement,last,bid,ask,bid_size,ask_size,currency,market,
                book_at,trade_at,last_kind,contract_json,metadata_source,opening_block_reason,ppi_native_rest_book,
                iol_trade_evidence,iol_native_rest_book)
@@ -635,6 +636,19 @@ class PaperStore:
                               (iol_sample_as_of or now_iso(), SOURCE, "IOL_CANDLE_TRADE_SAMPLE_HOLD",
                                None, f"{q.symbol}: {code}"))
                 c.execute("RELEASE iol_candle_sample")
+            if iol_exit_observation is not None:
+                paper_id, observation = iol_exit_observation
+                if (not paper_id or observation.quote != q or q.metadata_source != "IOL_REST"
+                        or q.opening_block_reason != "IOL_EXIT_OBSERVATION_ONLY"
+                        or tuple(read["endpoint"] for read in observation.reads) != ("asset", "depth")
+                        or observation.book.received_at != q.observed_at):
+                    raise ValueError("IOL_EXIT_SNAPSHOT_RECEIPT_MISMATCH")
+                receipt = {"snapshot_id": snapshot.lastrowid, "reader": "exit_reader",
+                           "book_at": observation.book.provider_at, "received_at": observation.book.received_at,
+                           "book_sha256": observation.book.data_sha256, "reads": observation.reads}
+                c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
+                          (now_iso(), SOURCE, "IOL_EXIT_BOOK_PERSISTED", paper_id,
+                           json.dumps(receipt, separators=(",", ":"), allow_nan=False)))
 
     @staticmethod
     def latest_quote_row(connection, position):

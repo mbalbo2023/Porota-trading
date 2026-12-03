@@ -2368,7 +2368,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     dispatch_limit = None
     if iol:
         from iol_shadow_collector_rc6 import CollectionPolicy
-        from rc6_iol_market_gateway import ROLE_ENDPOINTS
+        from rc6_iol_market_gateway import ROLE_ENDPOINTS, exit_wire_demand
 
         policy = CollectionPolicy()
         reported = iol_metrics.get("wire_budget") if isinstance(iol_metrics, dict) else None
@@ -2380,12 +2380,12 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         if type(wire_spacing) not in (int, float) or not math.isfinite(wire_spacing) or wire_spacing <= 0:
             wire_spacing = policy.min_interval_seconds
         scanner_calls = len(ROLE_ENDPOINTS["scanner"])
-        # Leave space for a full EXIT pass and an OAuth request in each rolling
-        # window. A shorter polling interval can place several batches in it.
-        exit_calls = len(ROLE_ENDPOINTS["exit_reader"]) * max(1, len(opened))
-        exit_reserve = reported.get("reserved_exit")
-        if type(exit_reserve) is int and exit_reserve > exit_calls:
-            exit_calls = exit_reserve
+        # Size the minute's plan from all EXIT rounds. Live dispatch also
+        # checks the Gateway's remaining room in the current rolling window.
+        exit_calls = exit_wire_demand(len(positions))
+        owner_exit_calls = iol_metrics.get("planned_exit_calls_per_minute") if isinstance(iol_metrics, dict) else None
+        if type(owner_exit_calls) is int:
+            exit_calls = max(exit_calls, owner_exit_calls)
         auth_reserve = reported.get("reserved_auth")
         auth_calls = auth_reserve if type(auth_reserve) is int and auth_reserve >= 1 else 1
         stream_status = iol_metrics.get("trade_coverage") if isinstance(iol_metrics, dict) else None

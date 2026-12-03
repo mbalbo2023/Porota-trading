@@ -193,9 +193,10 @@ def _iol_gateway_scopes(store, *, now=None):
             FROM financial_instrument_catalog WHERE status IN ('AVAILABLE','STALE')""").fetchall()
     reference_keys = scan_keys | iol_gateway_identities(tuple(row) for row in rows)
     opened, _ = store.exit_positions()
-    exit_keys = iol_gateway_identities(
+    # A repeated exact key still consumes a traversal for each position.
+    exit_keys = tuple(key for position in opened for key in iol_gateway_identities((
         (position['symbol'], position['asset_class'], position['market'],
-         position['currency'], position['settlement']) for position in opened)
+         position['currency'], position['settlement']),)))
     return {"scanner": scan_keys, "exit_reader": scan_keys}, exit_keys, reference_keys
 
 
@@ -723,6 +724,8 @@ def collect_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
             break
         beat()
         stage = "EXECUTION_POLICY"
+        iol_observation = None
+        started = time.monotonic()
         try:
             is_future = p.get("asset_class") == "FUTUROS"
             if not is_future and policy.execution_error(p, at):
@@ -749,7 +752,8 @@ def collect_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
                         decision = sale_witness.acknowledge(p["paper_id"])
                     except (OSError, ValueError, sqlite3.Error) as exc:
                         LOG.warning("FI_EXIT_ACK_UNAVAILABLE:%s", type(exc).__name__)
-                q = reader.observe(identity, contract=held_contract, priority="EXIT_CRITICAL", exit_only=True).quote
+                iol_observation = reader.observe(identity, contract=held_contract, priority="EXIT_CRITICAL", exit_only=True)
+                q = iol_observation.quote
                 if decision:
                     try:
                         sale_witness.witness_first_later_book(decision)
@@ -807,7 +811,10 @@ def collect_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
                 error = q.time_error(q.observed_at)
                 if error or q.monetary_identity() != (p["currency"], p["market"]):
                     raise ValueError(error or "IOL_EXIT_BOOK_IDENTITY_MISMATCH")
-            store.add_quote(q)
+            if iol_observation is not None and getattr(iol_observation, "reads", ()):
+                store.add_quote(q, iol_exit_observation=(p["paper_id"], iol_observation))
+            else:
+                store.add_quote(q)
             stage = "VALIDATE_QUOTE"
             if q.time_error(q.observed_at):
                 failures += 1
@@ -828,6 +835,9 @@ def collect_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
             failures += 1
             sqlite_code = str(getattr(exc, "sqlite_errorname", "") or "")
             suffix = (";sqlite=" + sqlite_code) if sqlite_code else ""
+            if isinstance(exc, IOLRestError) and re.fullmatch(r"[A-Z0-9_]{1,96}", str(exc)):
+                suffix += f";iol_reason={exc}"
+            suffix += f";elapsed_ms={round((time.monotonic() - started) * 1000, 3)}"
             _best_effort_runtime_event(
                 store, "EXIT_BOOK_ERROR",
                 f"{p['symbol']}: {type(exc).__name__};stage={stage}{suffix}",
@@ -897,7 +907,7 @@ def run_reader(store, stop):
     from bd_ppi_readonly_guard import session_invalid
     from bf_production_paper_observer import _support_schema, _market_phase
     from rc6_iol_market_gateway import (
-        connect_iol_gateway_reader, iol_gateway_reader_needs_reattach, iol_primary_enabled,
+        EXIT_POLL_SECONDS, connect_iol_gateway_reader, iol_gateway_reader_needs_reattach, iol_primary_enabled,
     )
     from rc6_ppi_gateway_reader_adapter import (
         connect_paper_gateway_reader, gateway_reader_needs_reattach)
@@ -942,7 +952,7 @@ def run_reader(store, stop):
                     continue
             try:
                 if iol:
-                    cadence = DEFAULT_POLICY["budget"]["critical_book_seconds"]
+                    cadence = EXIT_POLL_SECONDS
                     state, detail, elapsed = _collect_iol_exit_round(
                         reader, store, policy, now_iso(), stop,
                         beat=lambda: None,

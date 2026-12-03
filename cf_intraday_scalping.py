@@ -1402,10 +1402,14 @@ def _heartbeat(store, *, at, state, cursor, selected=0, successful=0, failed=0,
 def _iol_scalping_priority(rows, *, at, limit):
     from rc6_dynamic_universe.iol_coverage import stream_priorities
 
+    rows = tuple(rows)
     states = stream_priorities(rows, at=at)
     if not states:
         return None
-    return tuple(key for key, priority in states.items() if priority == "HOT")[:limit]
+    mature = {tuple(row["identity"]) for row in rows if isinstance(row, dict) and row.get("scalping_span") is True
+              and isinstance(row.get("identity"), (list, tuple))
+              and all(isinstance(part, str) for part in row["identity"])}
+    return tuple(key for key, priority in states.items() if priority == "HOT" or key in mature)[:limit]
 
 
 def _merge_iol_stream_windows(reader, store, windows, priority, at):
