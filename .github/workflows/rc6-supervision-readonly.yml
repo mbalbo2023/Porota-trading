@@ -1,15 +1,15 @@
-name: RC6 rueda 03-12 READ_ONLY
+name: RC6 censo de sesión READ_ONLY
 
 on:
   push:
-    branches: [audit/rc6-wheel-1334-20261203]
-    paths: ['ops/supervision/requests/2026-12-03T*.json']
+    branches: [audit/rc6-session-census-20261203]
+    paths: ['ops/supervision/requests/*.json']
 
 permissions:
   contents: read
 
 concurrency:
-  group: rc6-supervision-readonly
+  group: rc6-unified-paper-deploy
   cancel-in-progress: false
 
 jobs:
@@ -49,6 +49,30 @@ jobs:
         with:
           name: rc6-engine-trace-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rc6-supervision.json
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Compare the authenticated dashboard with the SQL receipt
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -m venv "$RUNNER_TEMP/rc6-census-browser"
+          "$RUNNER_TEMP/rc6-census-browser/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome >/dev/null
+          "$RUNNER_TEMP/rc6-census-browser/bin/python" -B -m scripts.rc6_census_dashboard \
+            "$RUNNER_TEMP/rc6-supervision.json" "$RUNNER_TEMP/rc6-census-dashboard.json"
+
+      - name: Preserve the authenticated browser receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-census-dashboard-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-census-dashboard.json
           retention-days: 30
           if-no-files-found: warn
 
