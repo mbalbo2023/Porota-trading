@@ -28,6 +28,7 @@ CODE = re.compile(r"[A-Z0-9_]{1,96}")
 TAIL = 256
 WHEEL_DETAIL = "WHEEL_INTROSPECTION"
 SESSION_DETAIL = "CLOSED_SESSION_CENSUS"
+LEARNING_DETAIL = "COUNTERFACTUAL_EVIDENCE_AUDIT"
 SPECIALIZED_DETAIL = "SPECIALIZED_SESSION_20261130"
 SOURCE_DETAIL = "SOURCE_EVIDENCE_20261130"
 POSTCLOSE_DETAIL = "POSTCLOSE_SESSION_RECEIPTS"
@@ -70,6 +71,12 @@ def clock(value):
 
 def code(value):
     return value if isinstance(value, str) and CODE.fullmatch(value) else None
+
+
+def learning_reason(value):
+    if isinstance(value, str) and re.fullmatch(r"ENTRY_PROFILE_NOT_EVALUATED:[A-Z][A-Z0-9_]{1,95}", value):
+        return value
+    return code(value)
 
 
 def count(value):
@@ -810,7 +817,7 @@ def census_window(spec, requested_at, at):
     except ValueError as exc:
         raise ValueError("SESSION_AUDIT_DATE_INVALID") from exc
     require(since + timedelta(hours=17) <= requested_at <= at, "SESSION_AUDIT_NOT_CLOSED_AT_REQUEST")
-    through = min(at, since + timedelta(days=1))
+    through = min(at, since + timedelta(days=1)).astimezone(ART)
     return since, through
 
 
@@ -1204,7 +1211,7 @@ def learning_store_receipt(database, at, *, target_session=None):
                         and sum(evidence.values()) == projected["receipts"]
                         and sum(actual.values()) == 2 * evidence.get("DECISION", 0))
                     if target_session:
-                        projected["comparison_sample"] = [[symbol, profile, outcome, code(reason)]
+                        projected["comparison_sample"] = [[symbol, profile, outcome, learning_reason(reason)]
                                                           for symbol, profile, outcome, reason in db.execute("""
                             SELECT e.symbol,r.profile,r.outcome,substr(r.reason,1,120)
                             FROM comparisons r JOIN evidence e USING(closure_id,decision_key)
@@ -1212,11 +1219,12 @@ def learning_store_receipt(database, at, *, target_session=None):
                             ORDER BY r.decision_key,r.profile LIMIT 20""", (row["id"], row["completed_at"]))]
                         grouped_insufficient = Counter()
                         for producer, reason, amount in db.execute("""
-                            SELECT CASE WHEN decision_key LIKE 'SCALPING:%' THEN 'SCALPING' ELSE 'NATIVE' END,
+                            SELECT CASE WHEN decision_key LIKE 'scalping-native:%' OR decision_key LIKE 'SCALPING:%'
+                                        THEN 'SCALPING' ELSE 'NATIVE' END,
                                    substr(reason,1,120),COUNT(*)
                             FROM comparisons WHERE closure_id=? AND outcome='INSUFFICIENT_EVIDENCE'
                               AND evaluated_at<=? GROUP BY 1,2 ORDER BY 1,2""", (row["id"], row["completed_at"])):
-                            grouped_insufficient[(producer, code(reason) or "UNPUBLISHED_REASON_CODE")] += amount
+                            grouped_insufficient[(producer, learning_reason(reason) or "UNPUBLISHED_REASON_CODE")] += amount
                         projected["insufficient_by_producer_reason"] = [[*key, n] for key, n in sorted(grouped_insufficient.items())]
                     if row["session"] == session:
                         result["state"] = "OBSERVED" if projected["reconciled"] else "NO_VERIFICADO"
@@ -1361,6 +1369,42 @@ def native_campaign_receipt(database, current, product, session):
         return result
     except (Hold, OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
         return result | {"reason": code(str(exc)) or "NATIVE_CAMPAIGN_RECEIPT_UNAVAILABLE"}
+
+
+def retained_entry_inputs(database, at, requested_at, spec):
+    """Count the exact PIT fields available for causal replay without exporting private inputs."""
+    since, through = census_window(spec, requested_at, at)
+    gaps, totals = {}, {}
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        deadline = monotonic() + 2.5
+        db.set_progress_handler(lambda: int(monotonic() > deadline), 500)
+        rows = read_rows(db, gaps, "retained_decision_inputs", """SELECT decision_key,
+            CASE WHEN length(payload_json)<=262144 THEN payload_json END
+            FROM decision_evidence_snapshots INDEXED BY idx_decision_evidence_captured
+            WHERE captured_at>=? AND captured_at<? AND julianday(captured_at)>=julianday(?)
+              AND julianday(captured_at)<julianday(?) LIMIT 4097""",
+            ((since.date() - timedelta(days=1)).isoformat(), (through.date() + timedelta(days=2)).isoformat(),
+             since.isoformat(), through.isoformat()))
+    if len(rows) > 4096:
+        gaps["retained_decision_inputs"] = "RETAINED_DECISION_INPUT_LIMIT"
+    for key, raw in rows[:4096]:
+        snapshot = payload(raw)
+        inputs = mapping(snapshot.get("inputs_used"))
+        signal = mapping(inputs.get("entry_signal_inputs"))
+        runtime = mapping(snapshot.get("runtime"))
+        quote = mapping(snapshot.get("quote_used"))
+        strategy = code(runtime.get("strategy_id")) or "UNTYPED"
+        producer = "SCALPING" if key.lower().startswith(("scalping-native:", "scalping:")) else strategy
+        row = totals.setdefault(producer, Counter())
+        row["receipts"] += 1
+        row["with_first_veto"] += int(bool(code(mapping(inputs.get("entry_gate_trace")).get("first_veto"))))
+        row["with_price_samples"] += int(bool(signal.get("price_samples")))
+        row["with_interval_receipts"] += int(bool(signal.get("iol_interval_receipts")))
+        row["with_current_and_book_clocks"] += int(bool(instant(quote.get("trade_at")) and instant(quote.get("book_at"))))
+        row["with_economics"] += int(bool(mapping(snapshot.get("economics")) or mapping(inputs.get("economics"))))
+    return {"session": spec["session"], "source_rows": min(len(rows), 4096), "by_producer": totals, "gaps": gaps}
 
 
 def prewheel_integral(manager, current, database, phase):
@@ -2091,7 +2135,8 @@ def host_resource_controls(manager, current, role):
 
 
 def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False, sources=False, integral=False,
-           db_receipts=False, live=False, exit_chain=False, architecture=False, postclose=False, census=None):
+           db_receipts=False, live=False, exit_chain=False, architecture=False, postclose=False,
+           census=None, learning_followup=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -2131,17 +2176,29 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 metrics["shadow_archive_preflight"] = {"reason": code(str(exc)) or type(exc).__name__.upper()}
         metrics["local_history"] = history_read_metadata(database)
-        if closed_session:
+        if closed_session or learning_followup:
             require(census is not None and census["product_sha"] == product, "SESSION_AUDIT_PRODUCT_CHANGED")
             requested_at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
             if census.get("release_cuts"):
                 last = census_release_cuts(census, requested_at)[-1]
                 require(last[1] == installed and last[2] == instant(installation.get("observed_at")),
                         "SESSION_AUDIT_CURRENT_RELEASE_CUT_MISMATCH")
-            metrics["closed_session_audit"] = closed_session_audit(database, at, requested_at, census)
+            if closed_session:
+                metrics["closed_session_audit"] = closed_session_audit(database, at, requested_at, census)
+                metrics["native_campaign"] = native_campaign_receipt(database, current, product, census["session"])
+            else:
+                metrics["retained_entry_inputs"] = retained_entry_inputs(database, at, requested_at, census)
+                metrics["full_database_service_receipt"] = scheduler_receipt("porota-full-db-integrity-rc6.service", current)
+                try:
+                    funnel = historical_funnel_receipt(database, at)
+                    funnel.pop("exact_identity_examples", None)
+                    funnel["prospective_discovery_warm_hot_count"] = len(funnel.pop("prospective_discovery_warm_hot", []))
+                    metrics["historical_funnel_receipt"] = funnel
+                except (ImportError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                    metrics["historical_funnel_receipt"] = {"state": "NO_VERIFICADO",
+                        "reason": code(str(exc)) or "FUNNEL_READ_UNAVAILABLE"}
             metrics["postclose_session_receipts"] = postclose_session_receipts(
                 database, current, at, target_session=census["session"])
-            metrics["native_campaign"] = native_campaign_receipt(database, current, product, census["session"])
         elif postclose:
             require(byma_paper_spot_phase(at) == "CLOSED", "PAPER_POSRUEDA_REQUIRED")
             metrics["postclose_session_receipts"] = postclose_session_receipts(database, current, at)
@@ -2390,15 +2447,15 @@ def request_slot(now):
     standard = {"schema": REQUEST, "slot": slot}
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
-    if isinstance(request, dict) and request.get("detail") == SESSION_DETAIL:
-        required = {**standard, "detail": SESSION_DETAIL}
+    if isinstance(request, dict) and request.get("detail") in {SESSION_DETAIL, LEARNING_DETAIL}:
+        required = {**standard, "detail": request["detail"]}
         require(all(request.get(k) == v for k, v in required.items())
                 and request.keys() <= required.keys() | {"session", "product_sha", "release_cuts", "decision_ids"}
                 and REVISION.fullmatch(request.get("product_sha", "")), "SUPERVISION_REQUEST_INVALID")
         census_window(request, at, now)
         census_release_cuts(request, at)
         census_id_range(request)
-        return slot, "2", request
+        return slot, ("2" if request["detail"] == SESSION_DETAIL else "14"), request
     require(request in (standard, {**standard, "detail": WHEEL_DETAIL},
                         {**standard, "detail": SPECIALIZED_DETAIL},
                         {**standard, "detail": SOURCE_DETAIL},
@@ -2446,11 +2503,14 @@ def main():
                 and type(receipt.get("real_orders_sent")) is int and receipt["real_orders_sent"] == 0
                 and type(receipt.get("provider_requests_generated")) is int and receipt["provider_requests_generated"] == 0,
                 "SUPERVISION_RECEIPT_SAFETY_MISMATCH")
-        if census is not None:
+        if profile == "2":
             result = receipt["runtime"]["closed_session_audit"]
             start, end = census_window(census, instant(result["requested_at_utc"]), instant(receipt["observed_at"]))
             require(result["session"] == census["session"] and (result["from"], result["through_exclusive"])
                     == (start.isoformat(), end.isoformat()), "SESSION_AUDIT_RECEIPT_BOUNDS_MISMATCH")
+        if profile == "14":
+            require(receipt["runtime"]["retained_entry_inputs"]["session"] == census["session"],
+                    "SESSION_AUDIT_RECEIPT_BOUNDS_MISMATCH")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         receipt = {"schema": SCHEMA, "state": "NO_VERIFICADO", "slot": slot,
                    "checked_at": datetime.now(timezone.utc).isoformat(), "reason": code(str(exc)) or "SUPERVISION_SAMPLE_FAILED"}
@@ -2463,8 +2523,9 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile, *extra = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"}, "SUPERVISION_PROFILE_INVALID")
-            require(len(extra) == int(profile == "2"), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"},
+                    "SUPERVISION_PROFILE_INVALID")
+            require(len(extra) == int(profile in {"2", "14"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
             census = json.loads(base64.urlsafe_b64decode(extra[0])) if extra else None
             receipt = (full_database_diagnostic(product, tree, slot) if profile == "12" else
                        host_capacity_diagnostic(product, tree, slot) if profile == "11" else
@@ -2472,7 +2533,8 @@ if __name__ == "__main__":
                        sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9"}, closed_session=profile == "2",
                              specialized=profile == "3", sources=profile == "4", integral=profile == "5",
                              db_receipts=profile == "6", live=profile == "7", exit_chain=profile in {"8", "13"},
-                             architecture=profile == "9", postclose=profile == "13", census=census))
+                             architecture=profile == "9", postclose=profile == "13", census=census,
+                             learning_followup=profile == "14"))
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
