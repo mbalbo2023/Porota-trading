@@ -1079,12 +1079,15 @@ def learning_store_receipt(database, at):
         path = no_alias(artifact_root(database) / "reports" / DB_NAME)
         if not path.is_file():
             return result | {"reason": "LEARNING_STORE_NOT_PUBLISHED"}
-        wal, shm = Path(str(path) + "-wal"), Path(str(path) + "-shm")
-        require(not (wal.exists() and wal.stat().st_size and not shm.is_file()), "LEARNING_WAL_INDEX_UNAVAILABLE")
+        wal = no_alias(Path(str(path) + "-wal"))
+        file_before = path.stat()
+        require(not wal.exists() or wal.stat().st_size == 0, "LEARNING_WAL_UNCHECKPOINTED")
         meta = database.stat()
-        result["bytes"] = path.stat().st_size
+        result["bytes"] = file_before.st_size
         deadline = monotonic() + 2
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+        # A checkpointed, immutable read cannot create SQLite WAL sidecars.
+        # Discard the cut if the producer advanced or replaced the file while it was read.
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=.2)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA query_only=ON")
             db.set_progress_handler(lambda: int(monotonic() > deadline), 500)
@@ -1135,6 +1138,10 @@ def learning_store_receipt(database, at):
                         and sum(actual.values()) == 2 * evidence.get("DECISION", 0))
                     result["state"] = "OBSERVED" if projected["reconciled"] else "NO_VERIFICADO"
                     result["reason"] = None if projected["reconciled"] else "LEARNING_COUNTS_DONT_RECONCILE"
+        file_after = path.stat()
+        attributes = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        require(all(getattr(file_before, key) == getattr(file_after, key) for key in attributes)
+                and (not wal.exists() or wal.stat().st_size == 0), "LEARNING_FILE_CHANGED_DURING_READ")
         return result
     except (Hold, OSError, ValueError, TypeError, sqlite3.Error) as exc:
         return result | {"state": "NO_VERIFICADO", "reason": code(str(exc))
