@@ -29,6 +29,7 @@ SCALPING_REASONS = {
     "IOL_SCALPING_WINDOW_WARMING": "Las ventanas aún están reuniendo muestras.",
     "IOL_INTERVAL_VOLUME_UNVERIFIED": "Falta acreditar volumen en las ventanas observadas.",
     "IOL_FRESH_TRADE_SAMPLE_UNAVAILABLE": "Las variantes priorizadas carecen de negocios recientes acreditados en este ciclo.",
+    "IOL_SCALPING_REST_CONFIRMATION_PENDING": "Hay ventanas WebSocket completas que esperan confirmación REST de Current y libro.",
     "IOL_SCALPING_EVALUATING": "El worker verificó ventanas intradía.",
 }
 
@@ -78,7 +79,7 @@ def scalping_status(p):
     exact = ""
     if isinstance(row.get("variant_results"), list):
         exact = ("<details><summary class='button'>Ver diagnóstico por variante</summary>" +
-                 definition_list(row, fields("last_attempt_at|Hora del intento|time;prioritized_count|Priorizadas|count;with_window_count|Con ventana local|count;variant_results|Motivo por variante|variant_results")) + "</details>")
+                 definition_list(row, fields("last_attempt_at|Hora del intento|time;prioritized_count|Priorizadas|count;with_window_count|Con ventana|count;native_window_count|Con ventana WebSocket|count;variant_results|Motivo por variante|variant_results")) + "</details>")
     elif evaluated:
         exact = ("<details><summary class='button'>Ver variantes evaluadas</summary><ul class='preview-list'>" +
                  "".join(f"<li>{e(' · '.join(key))}</li>" for key in evaluated) + "</ul></details>")

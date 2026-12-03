@@ -26,7 +26,7 @@ from rc6_fixed_income_iol_evidence import create_iol_book, iol_quote_book_fields
 from rc6_iol_market_data import (
     IOLMarketReader, MARKETS, SPOT, TERMS, iol_trade_stream_key, read_iol_market_payload, validate_asset_identity,
 )
-from rc6_iol_trade_stream import MAX_TRADES, TRADE_EVIDENCE, TRADE_STATUS, matched_trade
+from rc6_iol_trade_stream import MAX_TRADES, TRADE_EVIDENCE, TRADE_STATUS, WINDOW_BUCKETS, matched_trade
 from rc6_ppi_shared_feed import (
     NATIVE_RPC_WAIT_SECONDS, ReadOnlyUnixFeedClient, ReadOnlyUnixFeedServer,
     SharedFeedUnavailable, _canonical_bytes, _sha,
@@ -45,6 +45,7 @@ STREAM_PRIORITY_CONSUMERS = ("scanner", "scalping")
 REQUEST_FIELDS = {"op", "consumer", "endpoint", "identity", "priority", "session_generation"}
 SUBSCRIPTION_FIELDS = {"op", "consumer", "identities", "session_generation"}
 RECENT_TRADES_FIELDS = {"op", "consumer", "limit", "session_generation"}
+SCALPING_TRADES_FIELDS = {"op", "consumer", "identity", "session_generation"}
 TRADE_ACTIVITY_FIELDS = SUBSCRIPTION_FIELDS | {"after", "wait_ms"}
 TRADE_ACTIVITY_WAIT_MS = 3500
 REFERENCE_FIELDS = {"op", "consumer", "method", "arguments", "session_generation", "allow_renew"}
@@ -714,10 +715,12 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._validate_trade_request(request, peer_pid, RECENT_TRADES_FIELDS,
                                      consumers=STREAM_PRIORITY_CONSUMERS)
         limit = request["limit"]
-        if type(limit) is not int or not 0 < limit <= PREPARE_TRADES_LIMIT:
+        ceiling = MAX_TRADES if request["consumer"] == "scalping" else PREPARE_TRADES_LIMIT
+        if type(limit) is not int or not 0 < limit <= ceiling:
             raise IOLRestError("IOL_GATEWAY_SUBSCRIPTION_LIMIT")
         recent = getattr(self.trade_stream, "recent_trades", None)
         observations = {}
+        native_spans = set()
         with self._scope_lock:
             scope = self._scope
             if scope.state != "CURRENT":
@@ -740,20 +743,51 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                     continue
                 if identity not in observations or trade_at > observations[identity][0]:
                     observations[identity] = (trade_at, received_at, self._bbo_ranking(sample, checked_at))
+                    if identity[1] in EQUITY_FAMILIES and sample.get("scalping_span") is True:
+                        native_spans.add(identity)
+            recent_book_floor = time.monotonic_ns() - RECENT_TRADE_SECONDS * 10**9
+            scalping = request["consumer"] == "scalping"
             ranking = {
-                identity: (self._last_scanner_books.get(identity, 0),
+                identity: (scalping and identity not in native_spans,
+                           scalping and self._last_scanner_books.get(identity, 0) < recent_book_floor,
+                           self._last_scanner_books.get(identity, 0),
                            self._last_scanner_attempts.get(identity, 0),
                            bbo.get("spread_bps", inf),
                            -trade_at.timestamp(), identity)
                 for identity, (trade_at, _, bbo) in observations.items()
             }
+            ordered = sorted(observations, key=ranking.get)
+            if not scalping and native_spans:
+                # Reuse one normal confirmation slot for a mature stream
+                # window. Keep the original ordering for the rest of the scan.
+                next_window = min(native_spans, key=ranking.get)
+                ordered.remove(next_window)
+                ordered.insert(0, next_window)
         rows = [{"identity": list(identity), "state": "TRADE_OBSERVED",
                  "trade_at": observations[identity][0].isoformat(),
                  "received_at": observations[identity][1].isoformat(), **observations[identity][2]}
-                for identity in sorted(observations, key=ranking.get)[:limit]]
+                for identity in ordered[:limit]]
         proof = {"provider": SOURCE, "session_generation": self._generation, "limit": limit,
                  "observations": rows}
         return self._response("OK", limit=limit, observations=rows, receipt_sha256=_sha(proof))
+
+    def _scalping_trades(self, request, peer_pid):
+        self._validate_trade_request(request, peer_pid, SCALPING_TRADES_FIELDS, consumers=("scalping",))
+        try:
+            identity = _identity(request["identity"])
+        except ValueError as exc:
+            raise IOLRestError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED") from exc
+        with self._scope_lock:
+            scope = self._scope
+            transport = scope.stream_keys.get(identity)
+            if (scope.state != "CURRENT" or identity[1] not in EQUITY_FAMILIES
+                    or transport is None or scope.stream_identities.get(transport) != identity):
+                return self._response("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
+            series = getattr(self.trade_stream, "trade_series", None)
+            trades = list(series(transport)) if callable(series) else []
+        proof = {"provider": SOURCE, "session_generation": self._generation,
+                 "identity": list(identity), "trades": trades}
+        return self._response("OK", **proof, receipt_sha256=_sha(proof))
 
     def _trade_activity(self, request, peer_pid):
         self._validate_trade_request(request, peer_pid, TRADE_ACTIVITY_FIELDS)
@@ -834,9 +868,11 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                     identities)
             except IOLRestError as exc:
                 return self._response(str(exc))
-        if operation == "iol_recent_trades":
+        if operation in {"iol_recent_trades", "iol_scalping_trades"}:
             try:
-                return self._recent_trades(request, peer_pid)
+                if operation == "iol_recent_trades":
+                    return self._recent_trades(request, peer_pid)
+                return self._scalping_trades(request, peer_pid)
             except IOLRestError as exc:
                 return self._response(str(exc))
         if operation == "iol_trade_activity":
@@ -967,7 +1003,8 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
         return cursor, rows
 
     def recent_trades(self, limit=PREPARE_TRADES_LIMIT, *, consumer="scanner"):
-        if type(limit) is not int or not 0 < limit <= PREPARE_TRADES_LIMIT:
+        ceiling = MAX_TRADES if consumer == "scalping" else PREPARE_TRADES_LIMIT
+        if type(limit) is not int or not 0 < limit <= ceiling:
             raise IOLRestError("IOL_GATEWAY_SUBSCRIPTION_LIMIT")
         response = self._scanner_trade_query("iol_recent_trades", consumer=consumer, limit=limit)
         rows = response.get("observations")
@@ -996,6 +1033,17 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
         except (TypeError, ValueError, OverflowError) as exc:
             raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED") from exc
         return rows
+
+    def scalping_trades(self, identity):
+        key = _identity(identity)
+        result = self._scanner_trade_query("iol_scalping_trades", consumer="scalping", identity=list(key))
+        generation = self._pinned_owner[1]
+        rows = result.get("trades")
+        proof = {"provider": SOURCE, "session_generation": generation, "identity": list(key), "trades": rows}
+        if (result.get("identity") != list(key) or not isinstance(rows, list) or len(rows) > WINDOW_BUCKETS + 1
+                or _sha(proof) != result.get("receipt_sha256")):
+            raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED")
+        return rows, generation
 
     def market_read(self, endpoint, identity, *, consumer, priority, native_books=None):
         if self._pinned_owner is None:
@@ -1082,6 +1130,11 @@ class IOLGatewayMarketReader:
         if self.consumer not in STREAM_PRIORITY_CONSUMERS:
             raise IOLRestError("IOL_GATEWAY_ROLE_SCOPE_DENIED")
         return self.client.recent_trades(limit, consumer=self.consumer)
+
+    def scalping_trades(self, identity):
+        if self.consumer != "scalping":
+            raise IOLRestError("IOL_GATEWAY_ROLE_SCOPE_DENIED")
+        return self.client.scalping_trades(identity)
 
     def wait_trade_activity(self, identities, *, after, wait_ms):
         if self.consumer != "scanner":

@@ -276,6 +276,30 @@ def test_supervisor_silencioso_o_posicion_pendiente_bloquea_nuevas_compras(posit
     assert admission_error(broker.store,q.observed_at) == "OPEN_POSITION_NEEDS_SUPERVISION_OR_EXIT"
 
 
+def test_iol_exit_coverage_is_bound_to_its_portfolio_gateway_and_book_clock(position, monkeypatch):
+    from bs_instrument_contracts import aware_datetime, utc_microseconds
+    import bm_exit_supervisor as exit_guard
+
+    broker, p, q = position
+    supervisor = PositionExitSupervisor(broker, clock_fn=lambda: q.observed_at)
+    supervisor.tick({key(p): q})
+    monkeypatch.setattr(exit_guard, "iol_exit_proof_required", lambda: True)
+    monkeypatch.setattr(exit_guard, "iol_exit_socket_digest", lambda store: "a" * 64)
+    scope = exit_guard.exit_scope_digest([p])
+    expiry = utc_microseconds(q.observed_at) + 5_000_000
+    with broker.store.connect() as connection:
+        connection.execute("INSERT INTO paper_exit_reader_state VALUES(1,?,'READY',?)",
+                           (q.observed_at, f"iol_exit_proof={scope}:{'a' * 64}:{expiry}"))
+    assert not admission_error(broker.store, q.observed_at)
+    assert admission_error(broker.store, aware_datetime(q.observed_at) + timedelta(seconds=6)) == "EXIT_READER_COVERAGE_EXPIRED"
+    with monkeypatch.context() as changed:
+        changed.setattr(exit_guard, "iol_exit_socket_digest", lambda store: "b" * 64)
+        assert admission_error(broker.store, q.observed_at) == "EXIT_READER_GATEWAY_CHANGED"
+    with broker.store.connect() as connection:
+        connection.execute("UPDATE paper_positions SET settlement='INMEDIATA' WHERE paper_id=?", (p["paper_id"],))
+    assert admission_error(broker.store, q.observed_at) == "EXIT_READER_PORTFOLIO_CHANGED"
+
+
 def test_lector_salidas_solo_pide_book_y_guarda_fecha_fuente(position,monkeypatch):
     broker,p,q = position
     observer._support_schema(broker.store)

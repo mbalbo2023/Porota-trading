@@ -917,10 +917,13 @@ def _intraday_freshness_reason(contract, *, at, latest_event_at):
     return ""
 
 
-def scalping_intraday_reason(connection, identity, at, *, quote=None, iol_window_end=None):
+def scalping_intraday_reason(connection, identity, at, *, quote=None, iol_window_end=None, iol_window_receipt=None):
     """Revalidate the same price source on the broker's write transaction."""
     if quote is not None and quote.metadata_source == "IOL_REST":
-        window = iol_intraday.read_windows(connection, at, identities=(identity,)).get(identity)
+        if iol_window_receipt is not None:
+            window = iol_intraday.read_frozen_stream_window(connection, iol_window_receipt, identity, at, quote)
+        else:
+            window = iol_intraday.read_windows(connection, at, identities=(identity,)).get(identity)
         points, contract = iol_intraday.inputs(window)
         latest = points[-1]["event_at"] if points else None
         return (_intraday_freshness_reason(contract, at=at, latest_event_at=latest)
@@ -1114,6 +1117,8 @@ def evaluate_candidate(store, record, *, at, iol_windows=None):
     evaluated = _stamp(at)
     with store.connect() as connection:
         register_exact_time(connection)
+        if action == "BUY_CANDIDATE" and window and window.get("proof"):
+            economics["iol_window_receipt"] = iol_intraday.freeze_stream_window(connection, window, evaluated)
         connection.execute("""INSERT OR IGNORE INTO scalping_candidates
           VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
           (evaluated,*identity,action,str(score),str(points[-1]["price"]) if points else None,
@@ -1219,8 +1224,17 @@ def promote_paper_candidate(store, record, *, at):
           WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?
           ORDER BY id DESC LIMIT 1""", identity).fetchone()
         iol = quote_row is not None and quote_row["metadata_source"] == "IOL_REST"
+        economics = json.loads(candidate["economics_json"] or "{}") if candidate is not None else {}
+        stream_receipt = economics.get("iol_window_receipt")
         if iol:
-            window = iol_intraday.read_windows(connection, at, identities=(identity,)).get(identity)
+            if stream_receipt is not None:
+                try:
+                    q = PaperStore.quote_from_snapshot(quote_row)
+                except (ValueError, TypeError):
+                    return "SCALPING_BOOK_CONTRACT_INVALID"
+                window = iol_intraday.read_frozen_stream_window(connection, stream_receipt, identity, at, q)
+            else:
+                window = iol_intraday.read_windows(connection, at, identities=(identity,)).get(identity)
             points, contract = iol_intraday.inputs(window)
             latest_event_at = points[-1]["event_at"] if points else None
         else:
@@ -1291,14 +1305,15 @@ def promote_paper_candidate(store, record, *, at):
                 or signal_inputs.get("iol_interval_receipts", [])[-1:] !=
                 [[points[-1]["interval_start"], points[-1]["start_receipt"], points[-1]["end_receipt"]]]):
             return "IOL_SCALPING_WINDOW_CHANGED"
-    economics = json.loads(candidate["economics_json"] or "{}")
     if iol:
         from rc6_performance.costs import paper_quote_cost_contract
 
         try:
-            frozen_costs = native["inputs_used"]["economics"]["cost_contract"]
+            frozen_economics = native["inputs_used"]["economics"]
+            frozen_costs = frozen_economics["cost_contract"]
             if (frozen_costs != economics.get("cost_contract")
-                    or frozen_costs != paper_quote_cost_contract(q, at).diagnostic()):
+                    or frozen_costs != paper_quote_cost_contract(q, at).diagnostic()
+                    or frozen_economics.get("iol_window_receipt") != stream_receipt):
                 return "PAPER_COST_POLICY_CHANGED_BEFORE_ADMISSION"
         except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError):
             return "PAPER_COST_POLICY_CHANGED_BEFORE_ADMISSION"
@@ -1320,6 +1335,8 @@ def promote_paper_candidate(store, record, *, at):
     features["native_decision_key"] = key
     if iol:
         features["iol_scalping_window_end"] = latest_event_at
+        if stream_receipt is not None:
+            features["iol_scalping_window_receipt"] = stream_receipt
     if not store.record_decision(key, q, "BUY", Decimal(candidate["score"]),
                                  "Candidato scalping validado", features):
         return "DUPLICATE_DECISION"
@@ -1391,6 +1408,42 @@ def _iol_scalping_priority(rows, *, at, limit):
     return tuple(key for key, priority in states.items() if priority == "HOT")[:limit]
 
 
+def _merge_iol_stream_windows(reader, store, windows, priority, at):
+    from be_paper_engine import PaperStore
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_ppi_shared_feed import SharedFeedUnavailable
+
+    receive = getattr(reader, "scalping_trades", None)
+    if not priority or not callable(receive):
+        return {}
+    with closing(store.connect()) as connection:
+        snapshots = {key: PaperStore.latest_quote_row(connection, dict(zip(
+            ("symbol", "asset_class", "market", "currency", "settlement"), key))) for key in priority}
+    vetoes = {}
+    for key in priority:
+        try:
+            rows, generation = receive(key)
+            snapshot = snapshots[key]
+            quote = PaperStore.quote_from_snapshot(snapshot) if snapshot else None
+            live = iol_intraday.stream_window(rows, generation, key, at, quote=quote)
+        except (IOLRestError, SharedFeedUnavailable, ValueError, TypeError, ArithmeticError):
+            live = None
+        if live is None:
+            continue
+        points, _ = iol_intraday.inputs(live)
+        temporal = event_window_contract(points, at)
+        if not temporal["passed"] and key in windows:
+            archived, _ = iol_intraday.inputs(windows[key])
+            if event_window_contract(archived, at)["passed"]:
+                continue
+        windows[key] = live
+        if not temporal["passed"]:
+            vetoes[key] = temporal["reason_code"]
+        elif not quote or not iol_intraday.quote_matches(quote, live) or _book_time_error(quote, at):
+            vetoes[key] = "IOL_SCALPING_REST_CONFIRMATION_PENDING"
+    return vetoes
+
+
 def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
     from bu_instrument_catalog import iol_spot_catalog
     from iol_rest_readonly_rc6 import IOLRestError
@@ -1412,7 +1465,10 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 try:
                     if reader is None:
                         reader = connect_iol_gateway_reader(store.path, consumer="scalping")
-                    rows = reader.recent_trades()
+                    if callable(getattr(reader, "scalping_trades", None)):
+                        rows = reader.recent_trades(limit=batch_limit)
+                    else:
+                        rows = reader.recent_trades()
                     at = aware_datetime(clock_fn())
                     priority = _iol_scalping_priority(rows, at=at, limit=batch_limit)
                     priority_reason = ("IOL_WS_PRIORITY" if priority else "IOL_WS_NO_HOT_CANDIDATES"
@@ -1424,15 +1480,17 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 rejected = {}
                 with closing(store.connect()) as connection:
                     windows = iol_intraday.read_windows(connection, at, identities=priority, rejections=rejected)
+                stream_vetoes = _merge_iol_stream_windows(reader, store, windows, priority, at)
                 recent = [key for key in (windows if priority is None else priority) if key in windows
                           and 0 <= (at - windows[key]["fresh_trade_at"]).total_seconds() <= INTRADAY_SOURCE_MAX_AGE_SECONDS]
                 if priority is None:
                     recent.sort(key=lambda key: (-len(windows[key]["points"]), key))
                     recent = recent[:batch_limit]
-                evaluated, confirmed, candidates = [], 0, 0
-                if any(windows[key]["points"] for key in recent):
+                evaluated, admitted, confirmed, candidates = [], {}, 0, 0
+                ready = [key for key in recent if windows[key]["points"] and key not in stream_vetoes]
+                if ready:
                     eligible = iol_spot_catalog(store, now=at)
-                    for key in recent:
+                    for key in ready:
                         if key not in eligible:
                             continue
                         action = evaluate_candidate(store, eligible[key], at=at, iol_windows=windows)
@@ -1441,9 +1499,10 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                         confirmed += int(event_window_contract(points, at)["passed"])
                         if action == "BUY_CANDIDATE":
                             candidates += 1
-                            promote_paper_candidate(store, eligible[key], at=at)
+                            admitted[key] = promote_paper_candidate(store, eligible[key], at=at)
                 reason = ("IOL_SCALPING_EVALUATING" if confirmed else
-                          "IOL_SCALPING_WINDOW_WARMING" if evaluated else
+                          "IOL_SCALPING_REST_CONFIRMATION_PENDING" if "IOL_SCALPING_REST_CONFIRMATION_PENDING" in stream_vetoes.values() else
+                          "IOL_SCALPING_WINDOW_WARMING" if evaluated or stream_vetoes else
                           "IOL_INTERVAL_VOLUME_UNVERIFIED" if recent else "IOL_FRESH_TRADE_SAMPLE_UNAVAILABLE")
                 # Keep the actual prioritized identity, local clock and first unsuccessful
                 # stage. The receipt explains this selection without changing its inputs.
@@ -1456,6 +1515,8 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                         result = rejected.get(key, "NO_LOCAL_RECEIPT_FOR_EXACT_IDENTITY")
                     elif key not in recent:
                         result = "LOCAL_TRADE_OUTSIDE_120S"
+                    elif key in stream_vetoes:
+                        result = stream_vetoes[key]
                     elif not window["points"]:
                         result = "IOL_INTERVAL_VOLUME_UNVERIFIED"
                     elif key not in evaluated:
@@ -1463,12 +1524,15 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                     else:
                         result = "EVALUATED"
                     per_identity.append({"identity": key, "result": result,
+                                         "source": window.get("source", "IOL_REST_TRADE_SAMPLE") if window else None,
+                                         "admission_result": admitted.get(key),
                                          "local_trade_at": _stamp(clock) if clock else None})
                 cycle = {"source": iol_intraday.SOURCE, "reason": reason,
                          "priority_source": "BASELINE" if priority is None else "IOL_WEBSOCKET",
                          "priority_reason": priority_reason, "attempted_at": _stamp(attempted),
                          "prioritized_count": len(priority) if priority is not None else None,
                          "with_window_count": sum(key in windows for key in assessed),
+                         "native_window_count": sum(windows.get(key, {}).get("source") == "IOL_GATEWAY_TRADE_SERIES" for key in assessed),
                          "fresh_count": len(recent), "evaluated_count": len(evaluated),
                          "observed": recent, "evaluated": evaluated, "variant_results": per_identity}
                 _heartbeat(store, at=clock_fn(), state="RUNNING" if confirmed else "OBSERVING_IOL", cursor=0,

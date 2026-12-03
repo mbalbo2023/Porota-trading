@@ -24,6 +24,10 @@ HOLD_REASONS = {
     "EXIT_READER_UNAVAILABLE": "El lector de salidas no estaba disponible para admitir nuevas posiciones",
     "EXIT_READER_STALE": "Venció el latido del lector de salidas",
     "EXIT_READER_INVALID_CLOCK": "El reloj del lector de salidas no permitió acreditar el latido",
+    "EXIT_READER_COVERAGE_UNVERIFIED": "Falta el recibo de cobertura del lector de salidas",
+    "EXIT_READER_COVERAGE_EXPIRED": "Venció la cobertura acreditada de los libros de salida",
+    "EXIT_READER_GATEWAY_CHANGED": "El Gateway cambió desde la última ronda de salidas",
+    "EXIT_READER_PORTFOLIO_CHANGED": "La cartera cambió desde la última ronda de salidas",
     "SIGNAL_EVENT_SPAN_INSUFFICIENT": "Los negocios observados cubrieron menos tiempo del requerido",
     "BASELINE_SCORE_THRESHOLD": "El puntaje quedó debajo del umbral de la estrategia",
 }

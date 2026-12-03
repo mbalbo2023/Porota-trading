@@ -2555,6 +2555,25 @@ def _iol_activity_order(symbols, plan, trades):
         request not in hit, scopes.get(request, {}).get("priority") != "HOT"))), len(hit)
 
 
+def _refresh_iol_trade_before_dispatch(reader, identity, state, trade_at, now):
+    """Recheck missing or aged stream evidence just before spending REST budget."""
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_dynamic_universe.iol_coverage import current_trade_receipts
+    from rc6_iol_intraday import FRESH_SECONDS
+    from rc6_ppi_shared_feed import SharedFeedUnavailable
+
+    if trade_at is not None and (now - trade_at).total_seconds() > FRESH_SECONDS:
+        state = "TRADE_OUTSIDE_WINDOW"
+    if state not in {"IOL_TRADE_SAMPLE_ABSENT", "TRADE_OUTSIDE_WINDOW"}:
+        return None
+    try:
+        statuses, _ = current_trade_receipts(reader.trade_coverage((identity,)), at=now,
+                                             max_age_seconds=FRESH_SECONDS)
+    except (IOLRestError, SharedFeedUnavailable, AttributeError, ValueError, TypeError, KeyError):
+        return state
+    return statuses.get(identity, state)
+
+
 def _wait_iol_activity(reader, plan, after, *, dispatch_started, metrics):
     """Wait locally for a new eligible business within the scheduled scan window."""
     from iol_rest_readonly_rc6 import IOLRestError
@@ -3592,15 +3611,21 @@ def _announce_phase(store, previous, current):
     from bn_telegram_bus import enqueue
     from rc6_iol_market_gateway import iol_primary_enabled
     title, detail = messages[current]
-    if iol_primary_enabled():
-        detail = {
-            "PREOPEN": "Preapertura IOL. La admisión PAPER requiere evidencia de rueda.",
-            "OPEN": "Rueda abierta. La admisión PAPER sigue en HOLD hasta calificar IOL.",
-            "CLOSED": "Rueda cerrada. Se conservan históricos y dashboard.",
-        }[current]
     at = now_iso()
-    local_day = datetime.now(TZ).date().isoformat()
+    local_at = datetime.fromisoformat(at).astimezone(TZ)
+    local_day = local_at.date().isoformat()
     try:
+        if iol_primary_enabled():
+            if current == "OPEN":
+                from rc6_paper_admission_gate import paper_admission_check
+
+                admission = paper_admission_check(now=local_at)
+                status = "GO" if admission.allowed else "HOLD"
+                clock = (admission.receipt_at or local_at).astimezone(TZ).strftime("%H:%M:%S ART")
+                detail = f"Rueda abierta. Admisión PAPER {status} · {admission.reason} · {clock}."
+            else:
+                detail = {"PREOPEN": "Preapertura IOL. La admisión PAPER requiere evidencia de rueda.",
+                          "CLOSED": "Rueda cerrada. Se conservan históricos y dashboard."}[current]
         with store.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             enqueue(c, f"session-phase:{current}:{local_day}", "SESSION_PHASE",
@@ -4001,6 +4026,8 @@ def run():
             cycle_failures = 0
             cycle_requested = 0
             cycle_stream_wait = 0
+            cycle_stream_expired = 0
+            cycle_stream_recovered = 0
             cycle_identity_rejections = 0
             cycle_temporal_rejections = 0
             cycle_session_invalid = False
@@ -4027,6 +4054,7 @@ def run():
                 new_trades = ()
             scopes = {tuple(s["request"]): s for s in active_plan.get("read_scopes", [])}
             ws_receipt_times = {tuple(row["identity"]): datetime.fromisoformat(row["received_at"]) for row in ws_rows}
+            ws_trade_times = {tuple(row["identity"]): datetime.fromisoformat(row["trade_at"]) for row in ws_rows}
             opened_identities = {}
             if iol or getattr(reader, "budget_enabled", False):
                 for p in store.open_positions():
@@ -4053,13 +4081,16 @@ def run():
                         reason = "IOL_GATEWAY_EXACT_IDENTITY_REQUIRED" if iol else "PPI_GATEWAY_EXACT_IDENTITY_REQUIRED"
                         store.event("DATA_REJECTED", f"{symbol}: {reason}")
                         continue
-                    if (iol and priority != "OPENED_CRITICAL" and stream_states.get(tuple(scope_identity))
-                            in {"IOL_TRADE_SAMPLE_ABSENT", "TRADE_OUTSIDE_WINDOW"}):
-                        # Leave the subscription active. A stale or missing
-                        # trade cannot qualify this opening read; exact EXIT
-                        # reads are scheduled separately.
-                        cycle_stream_wait += 1
-                        continue
+                    if iol and priority != "OPENED_CRITICAL":
+                        key = tuple(scope_identity)
+                        stream_result = _refresh_iol_trade_before_dispatch(
+                            reader, key, stream_states.get(key), ws_trade_times.get(key), datetime.now(timezone.utc))
+                        if stream_result == "TRADE_FRESH":
+                            cycle_stream_recovered += 1
+                        elif stream_result is not None:
+                            cycle_stream_wait += 1
+                            cycle_stream_expired += int(stream_result == "TRADE_OUTSIDE_WINDOW")
+                            continue
                     cycle_requested += 1
                     if iol and priority in {"WARM", "HOT"} and tuple(scope_identity) in ws_receipt_times:
                         elapsed = (datetime.now(timezone.utc) - ws_receipt_times[tuple(scope_identity)]).total_seconds()
@@ -4190,6 +4221,8 @@ def run():
             }
             if iol:
                 feasibility["observation_counts"]["waiting_for_discovery_trade"] = cycle_stream_wait
+                feasibility["observation_counts"]["stream_expired_before_rest"] = cycle_stream_expired
+                feasibility["observation_counts"]["stream_recovered_before_rest"] = cycle_stream_recovered
             if observation_hold:
                 feasibility["opening_hold_reason"] = observation_hold
             duration = round(time.perf_counter() - cycle_clock, 3)

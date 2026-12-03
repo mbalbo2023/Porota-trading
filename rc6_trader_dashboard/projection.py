@@ -916,7 +916,7 @@ class Projection:
             row["code"] = SCALPING_REASONS.get(reason, reason)
         row.update(last_attempt_at=receipt.get("attempted_at"), reason_code=reason,
                    priority=receipt.get("priority_reason"))
-        for key in ("prioritized_count", "with_window_count", "fresh_count", "evaluated_count",
+        for key in ("prioritized_count", "with_window_count", "native_window_count", "fresh_count", "evaluated_count",
                     "variant_results"):
             row[key] = receipt.get(key)
         if row.get("fresh_count") is None and isinstance(receipt.get("observed"), list):
