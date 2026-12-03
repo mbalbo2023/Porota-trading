@@ -37,7 +37,7 @@ DESTINATIONS = (
         ("pnl", "P&L / Drawdown"), ("event-risk", "Event Risk"))),
     Destination("analitica", "Analítica", "/analitica", "▥", "¿El sistema tiene edge y qué está aprendiendo?", (
         ("performance", "Performance"), ("senales", "Señales"), ("salidas", "Salidas"),
-        ("historico", "Histórico"), ("anual", "Análisis anual"), ("experimentos", "Experimentos"), ("contrafactuales", "Contrafácticos"),
+        ("historico", "Histórico"), ("anual", "Análisis anual"), ("experimentos", "Experimentos"), ("contrafactuales", "Aprendizaje"),
         ("cierre-diario", "Cierre diario"), ("reportes", "Reportes"))),
     Destination("sistema", "Sistema", "/sistema", "⚙", "¿La plataforma técnica está sana?", (
         ("resumen", "Resumen"), ("salud", "Salud"), ("workers", "Workers"),

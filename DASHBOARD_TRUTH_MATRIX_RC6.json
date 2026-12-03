@@ -199,7 +199,9 @@
       "accessibility": "ARIA + foco + texto además de color + Voice Access",
       "as_of_semantics": "Timestamp propio de la fuente; UNKNOWN/STALE nunca se reemplaza por generated_at",
       "canonical_concepts": [
-        "learning_history"
+        "learning_history",
+        "validation_campaign",
+        "safety"
       ],
       "canonical_view": "analitica/contrafactuales",
       "datasets": [
@@ -207,7 +209,9 @@
         "decision_evidence_latest.json",
         "trade_gate_evaluations",
         "paper_positions",
-        "committed historical economic_exit_lab"
+        "committed historical economic_exit_lab",
+        "validation_milestones_rc6.json",
+        "validation_campaign_rc6.jsonl (proyección)"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -219,12 +223,12 @@
       ],
       "mode_authority": "observer_state",
       "navigation": "Enlaces sin token; menú canónico y Arriba",
-      "pagination": "Máximo 10 filas visibles + Mostrar más",
+      "pagination": "Contrafácticos paginados; 12 hitos M0–M11 y hasta 10 jornadas",
       "path": "/analitica/contrafactuales",
       "presentation_endpoint": "rc6_trader_dashboard.routes.trader_terminal",
       "ready_counter_authority": "NOT_APPLICABLE",
       "stale_unknown_semantics": "VISIBLE_EXPLICIT; no se promueve a LIVE/READY",
-      "title_or_surface": "Analítica > Contrafácticos",
+      "title_or_surface": "Analítica > Aprendizaje",
       "write_route": false
     },
     {
@@ -1028,7 +1032,9 @@
       "accessibility": "ARIA + foco + texto además de color + Voice Access",
       "as_of_semantics": "Timestamp propio de la fuente; UNKNOWN/STALE nunca se reemplaza por generated_at",
       "canonical_concepts": [
-        "learning_history"
+        "learning_history",
+        "validation_campaign",
+        "safety"
       ],
       "canonical_view": "analitica/contrafactuales",
       "datasets": [
@@ -1036,7 +1042,9 @@
         "decision_evidence_latest.json",
         "trade_gate_evaluations",
         "paper_positions",
-        "committed historical economic_exit_lab"
+        "committed historical economic_exit_lab",
+        "validation_milestones_rc6.json",
+        "validation_campaign_rc6.jsonl (proyección)"
       ],
       "endpoint": "o_dashboard.blog_de_aprendizaje",
       "family_dimension": "NOT_APPLICABLE",
@@ -1048,12 +1056,12 @@
       ],
       "mode_authority": "observer_state",
       "navigation": "Enlaces sin token; menú canónico y Arriba",
-      "pagination": "Máximo 10 filas visibles + Mostrar más",
+      "pagination": "Contrafácticos paginados; 12 hitos M0–M11 y hasta 10 jornadas",
       "path": "/aprendizaje",
       "presentation_endpoint": "rc6_trader_dashboard.routes.trader_terminal",
       "ready_counter_authority": "NOT_APPLICABLE",
       "stale_unknown_semantics": "VISIBLE_EXPLICIT; no se promueve a LIVE/READY",
-      "title_or_surface": "Analítica > Contrafácticos",
+      "title_or_surface": "Analítica > Aprendizaje",
       "write_route": false
     },
     {

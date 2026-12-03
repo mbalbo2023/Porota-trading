@@ -54,7 +54,7 @@ def _milestone_cards(rows, context=None):
             + detail(facts, DETAIL, f"validation-{milestone.code}", index, label=f"Detalle {title}")
             + "</article>"
         )
-    return "<section aria-label='Hitos de validación'><h2>Objetivo, evidencia y brecha por hito</h2>" + "".join(cards) + "</section>"
+    return "<section aria-label='Hitos de validación'><h2>Recibos M0 a M11</h2>" + "".join(cards) + "</section>"
 
 
 def _published_table(snapshot, key, source, title, columns, extra=()):
@@ -68,26 +68,21 @@ def _published_table(snapshot, key, source, title, columns, extra=()):
 
 
 def _journeys(snapshot, *, campaign):
-    url = "/sistema/validacion"
-    current = " aria-current='page'"
-    nav = ("<nav class='header-actions' aria-label='Informes por rueda'>"
-           f"<a class='button' href='{url}'{'' if campaign else current}>Actividad PAPER</a>"
-           f"<a class='button' href='{url}?channel=campaign'{current if campaign else ''}>Avance por rueda</a>"
-           "</nav>")
     if campaign:
-        return nav + _published_table(
+        return _published_table(
             snapshot, "campaign_days", "Ledger encadenado · campaña RC6",
             "Historial de avances por rueda y versión",
             fields("session_date|Fecha de rueda;records|Hitos registrados|count;milestones_current|Hitos acreditados al corte|count;recorded_at|Registrado|time"),
             fields("candidate_sha|SHA candidato;deployment_sha|SHA deploy;evidence_ref|Referencia"))
-    return nav + _published_table(
+    return _published_table(
         snapshot, "activity", "Actividad PAPER · informe por rueda",
         "Actividad PAPER por jornada",
         fields("date_ar|Fecha de rueda;decisions|Decisiones|count;fills|Fills|count;opened|Aperturas|count;closed|Cierres|count"),
         fields("realized_by_currency|PnL por moneda;event_types|Eventos;cancelled_admin|Cancelaciones administrativas|count"))
 
 
-def render(p):
+def render_receipts(p, *, activity_url, campaign_url, campaign):
+    """Use the same release-bound publication for both dashboard entry points."""
     snapshot = projection.read(now=p.now)
     if snapshot is None:
         title = notice("Proyección de validación pendiente de publicación.")
@@ -123,7 +118,18 @@ def render(p):
         title += notice("Release instalado vinculado al lector · " + snapshot["installed_deployment_sha"])
     title += "<p><a href='/sistema/salud'>Consultar salud intrarrueda y reloj del observer</a></p>"
     rule = "<div class='metric-grid'>" + metric("Hito M11", "BLOCKED", "Dinero real bloqueado por política RC6", kind="status") + "</div>"
-    return (title + rule + _milestone_cards(snapshot.get("milestones", {}), context)
-            + _action4_card(p)
-            + _journeys(snapshot, campaign=p.filters.get("channel") == "campaign")
-            + iol.render(terminal=True))
+    current = " aria-current='page'"
+    nav = ("<nav class='header-actions' aria-label='Informes por rueda'>"
+           f"<a class='button' href='{activity_url}'{'' if campaign else current}>Estado por hito</a>"
+           f"<a class='button' href='{campaign_url}'{current if campaign else ''}>Avance por rueda</a>"
+           "</nav>")
+    cards = _milestone_cards(snapshot.get("milestones", {}), context)
+    journeys = _journeys(snapshot, campaign=campaign)
+    return title + rule + nav + (journeys + cards if campaign else cards + journeys)
+
+
+def render(p):
+    return (render_receipts(p, activity_url="/sistema/validacion",
+                            campaign_url="/sistema/validacion?channel=campaign",
+                            campaign=p.filters.get("channel") == "campaign")
+            + _action4_card(p) + iol.render(terminal=True))

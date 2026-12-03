@@ -89,10 +89,24 @@ def render(p, destination, tab):
         from .annual import render
         return render(p,destination,tab)
     if tab=='contrafactuales':
-        from . import counterfactuals as cf
         selected=p.filters.get('channel','profiles')
+        show_receipts = selected in {"receipts", "receipt-history"}
+        learning_url = "/analitica/contrafactuales"
+        receipts_url = learning_url + "?channel=receipts"
+        current = " aria-current='page'"
+        learning_nav = ("<nav class='header-actions' aria-label='Aprendizaje'>"
+                        f"<a class='button' href='{learning_url}'{'' if show_receipts else current}>Contrafácticos</a>"
+                        f"<a class='button' href='{receipts_url}'{current if show_receipts else ''}>Recibos M0 a M11</a>"
+                        "</nav>")
+        if show_receipts:
+            from .views_validation import render_receipts
+            return learning_nav + render_receipts(
+                p, activity_url=receipts_url, campaign_url=learning_url + "?channel=receipt-history",
+                campaign=selected == "receipt-history")
+
+        from . import counterfactuals as cf
         labels={'profiles':'Decisión factual vs perfiles','gates':'Gates SHADOW → BINDING','exits':'Salidas same-entry / replay'}
-        links="<nav class='section-nav' aria-label='Clases contrafácticas'>"+''.join(
+        links=learning_nav+"<nav class='section-nav' aria-label='Clases contrafácticas'>"+''.join(
             "<a href='/analitica/contrafactuales?channel="+key+"'>"+e(label)+"</a>" for key,label in labels.items())+"</nav>"
         note=notice('Evidencia histórica observable, independiente del estado LIVE. Comparaciones SHADOW, sin fills reales, sin cambiar decisiones ni promover parámetros. Fechas y alcance de muestra explícitos.')
         if selected=='gates':

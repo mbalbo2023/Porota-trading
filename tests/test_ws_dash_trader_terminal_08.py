@@ -163,6 +163,40 @@ def test_validation_milestones_are_native_and_keep_bookmarks(client, database):
         assert "Bloqueado por política" in soup.get_text()
 
 
+def test_learning_shows_release_bound_receipts_and_historical_progress(client, monkeypatch):
+    import rc6_validation_projection as projection
+
+    snapshot = {
+        "generated_at": STAMP, "session_date": "2026-10-05", "snapshot_status": "STALE",
+        "freshness_reasons": ["Difiere del release instalado"],
+        "release": {"deployment_sha": "a" * 40}, "installed_deployment_sha": "b" * 40,
+        "summary": {"milestones_green": 0},
+        "milestones": {"M1": {"claim_status": "STALE", "state": "YELLOW", "evidence_ref": "receipt-M1"}},
+        "campaign_days": [{"session_date": "2026-10-05", "records": 12,
+                           "milestones_current": 2, "recorded_at": STAMP}],
+    }
+    monkeypatch.setattr(projection, "read", lambda *, now: snapshot)
+    landing = BeautifulSoup(client.get("/aprendizaje").text, "html.parser")
+    assert landing.select_one("nav.subnav [aria-current='page']").get_text(strip=True) == "Aprendizaje"
+    link = landing.select_one("nav[aria-label='Aprendizaje'] a[href$='?channel=receipts']")
+    assert link.get_text(strip=True) == "Recibos M0 a M11"
+
+    page = BeautifulSoup(client.get(link["href"]).text, "html.parser")
+    assert len(page.select("dialog[id^='validation-M']")) == 12
+    assert "receipt-M1" in page.select_one("#validation-M1-dialog").get_text()
+    assert "Evidencia vencida" in page.select_one("#validation-M1-dialog").parent.get_text()
+    assert "Difiere del release instalado" in page.get_text()
+    assert "Bloqueado por política" in page.select_one("#validation-M11-dialog").parent.get_text()
+
+    progress_link = page.find("a", string="Avance por rueda")
+    assert progress_link["href"].startswith("/analitica/contrafactuales?")
+    history = BeautifulSoup(client.get(progress_link["href"]).text, "html.parser")
+    assert history.find("h2", string="Historial de avances por rueda y versión")
+    row = history.select_one(".terminal-table tr[data-row]")
+    assert row.select_one("td[data-label='Hitos registrados']").get_text(strip=True) == "12"
+    assert row.select_one("td[data-label='Hitos acreditados al corte']").get_text(strip=True) == "2"
+
+
 def test_no_auth_no_mutation_and_token_clean_redirect(client):
     import ay_dashboard_auth as auth
     client.headers.pop("Authorization")
