@@ -163,6 +163,40 @@ def test_validation_milestones_are_native_and_keep_bookmarks(client, database):
         assert "Bloqueado por política" in soup.get_text()
 
 
+def test_learning_shows_release_bound_receipts_and_historical_progress(client, monkeypatch):
+    import rc6_validation_projection as projection
+
+    snapshot = {
+        "generated_at": STAMP, "session_date": "2026-10-05", "snapshot_status": "STALE",
+        "freshness_reasons": ["Difiere del release instalado"],
+        "release": {"deployment_sha": "a" * 40}, "installed_deployment_sha": "b" * 40,
+        "summary": {"milestones_green": 0},
+        "milestones": {"M1": {"claim_status": "STALE", "state": "YELLOW", "evidence_ref": "receipt-M1"}},
+        "campaign_days": [{"session_date": "2026-10-05", "records": 12,
+                           "milestones_current": 2, "recorded_at": STAMP}],
+    }
+    monkeypatch.setattr(projection, "read", lambda *, now: snapshot)
+    landing = BeautifulSoup(client.get("/aprendizaje").text, "html.parser")
+    assert landing.select_one("nav.subnav [aria-current='page']").get_text(strip=True) == "Aprendizaje"
+    link = landing.select_one("nav[aria-label='Aprendizaje'] a[href$='?channel=receipts']")
+    assert link.get_text(strip=True) == "Recibos M0 a M11"
+
+    page = BeautifulSoup(client.get(link["href"]).text, "html.parser")
+    assert len(page.select("dialog[id^='validation-M']")) == 12
+    assert "receipt-M1" in page.select_one("#validation-M1-dialog").get_text()
+    assert "Evidencia vencida" in page.select_one("#validation-M1-dialog").parent.get_text()
+    assert "Difiere del release instalado" in page.get_text()
+    assert "Bloqueado por política" in page.select_one("#validation-M11-dialog").parent.get_text()
+
+    progress_link = page.find("a", string="Avance por rueda")
+    assert progress_link["href"].startswith("/analitica/contrafactuales?")
+    history = BeautifulSoup(client.get(progress_link["href"]).text, "html.parser")
+    assert history.find("h2", string="Historial de avances por rueda y versión")
+    row = history.select_one(".terminal-table tr[data-row]")
+    assert row.select_one("td[data-label='Hitos registrados']").get_text(strip=True) == "12"
+    assert row.select_one("td[data-label='Hitos acreditados al corte']").get_text(strip=True) == "2"
+
+
 def test_no_auth_no_mutation_and_token_clean_redirect(client):
     import ay_dashboard_auth as auth
     client.headers.pop("Authorization")
@@ -1090,11 +1124,38 @@ def test_home_attention_keeps_shadow_and_primary_source_in_five_item_preview():
     positions = SimpleNamespace(rows=[{"symbol": f"T{i}", "freshness": "STALE", "exit_state": "BLOCKED"}
                                       for i in range(10)])
     html, count = attention(projection, positions)
-    assert count >= 20
+    assert count == 15
     assert html.index("SHADOW sin corte") < html.index("PPI market data")
     assert "Autenticación PPI sin estado OK" in html
     assert "Heartbeat runtime sin verificación fresca" in html
     assert "T9" not in html  # Detailed position alerts are below the first five.
+
+
+def test_home_groups_exit_reasons_by_position_when_two_positions_share_ticker():
+    from types import SimpleNamespace
+    from rc6_trader_dashboard.views_home import attention
+
+    projection = SimpleNamespace(
+        shadow_fresh=True, now=NOW,
+        store=SimpleNamespace(query=lambda *_args, **_kwargs: [{"state": "VERDE", "checked_at": NOW.isoformat()}]),
+        runtime={"ppi_auth": "OK", "heartbeat_freshness": "FRESH"},
+        risk=lambda *, offset=None: SimpleNamespace(rows=[{"state": "READY", "freshness": "FRESH"}]),
+    )
+    first = {"paper_id": "p1", "symbol": "CEPU", "freshness": "STALE", "exit_state": "BLOCKED",
+             "opened_at": "2026-12-03T14:27:00Z", "mark_as_of": "2026-12-03T14:29:00Z", "exit_reason": "BOOK_STALE"}
+    second = first | {"paper_id": "p2", "opened_at": "2026-12-03T15:11:00Z", "exit_reason": "READER_HOLD"}
+    html, count = attention(projection, SimpleNamespace(rows=[first, dict(first), second]))
+    assert count == 2
+    assert html.count("<b>CEPU</b>") == 2
+    assert "11:27" in html and "12:11" in html and "11:29" in html
+    assert html.count("BOOK_STALE") == html.count("READER_HOLD") == 1
+
+
+def test_counterfactual_first_veto_has_a_readable_prefix():
+    from rc6_trader_dashboard.components import operator_text
+
+    assert operator_text("ENTRY_PROFILE_NOT_EVALUATED:EXIT_READER_UNAVAILABLE") == (
+        "Perfil sin evaluar · Lector de salidas no disponible")
 
 
 def test_unverified_cells_and_modal_keep_reason_visible_and_strip_credentials():

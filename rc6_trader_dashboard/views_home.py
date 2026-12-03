@@ -1,4 +1,6 @@
 """Home is state and attention, with five-item previews instead of inventories."""
+import os
+
 from .components import PAGE_REASONS, Field, badge, clock, clock_text, e, metric, notice, number, fields, definition_list, operator_text, unverified, value_html
 from .projection import UNKNOWN, freshness
 
@@ -26,7 +28,8 @@ T10_HOLDS = {
 
 
 def admission_card(now):
-    from rc6_paper_admission_gate import paper_admission_check
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+    from rc6_paper_admission_gate import SHA, paper_admission_check
 
     check = paper_admission_check(now=now)
     status = "GO" if check.allowed else "HOLD"
@@ -40,7 +43,10 @@ def admission_card(now):
         when = f"Evaluado {clock_text(now)}"
         if check.t10_state:
             reason = f"{T10_HOLDS[check.t10_state]} · {reason}"
-    return metric("Admisión PAPER de rueda", status, f"{when} · {reason}", kind="status")
+    phase = byma_paper_spot_phase(now)
+    release = os.getenv("POROTA_BUILD_SHA", "")
+    reference = f" · Release {release[:12]}" if SHA.fullmatch(release) else ""
+    return metric("Admisión PAPER de rueda", status, f"Sesión {phase}{reference} · {when} · {reason}", kind="status")
 
 
 def preview(page, title, path, *, key="symbol", clocks=()):
@@ -95,16 +101,32 @@ def attention(p, positions, daily_risk=None):
             alerts.append((f"Riesgo diario {currency}: {detail}", currency, "/riesgo/limites"))
         elif row.get("freshness") != "FRESH":
             alerts.append(("Riesgo diario sin corte fresco", currency, "/riesgo/limites"))
-    for row in positions.rows:
-        if row.get("freshness") != "FRESH":
-            alerts.append(("Book de salida sin frescura verificada", row.get("symbol", UNKNOWN), "/riesgo/liquidez"))
-        if row.get("exit_state") in {None, "BLOCKED", "STALE"}:
-            alerts.append(("Revisar supervisión de salida", row.get("symbol", UNKNOWN), "/en-vivo/workers"))
     def item(title, scope, path):
         scope = "Identidad de posición" if scope == UNKNOWN else scope
         return f"<li><b>{e(title)}</b><span>{e(scope)}</span><a href='{path}'>Revisar {e(scope)}</a></li>"
-    items = "".join(item(*alert) for alert in alerts[:5])
-    return f"<section class='panel'><h2>Atención ahora</h2><ul class='preview-list'>{items or '<li>Sin alertas en la evidencia disponible. Falta un recibo de cobertura completa.</li>'}</ul></section>", len(alerts)
+
+    by_position = {}
+    for index, row in enumerate(positions.rows):
+        _, issues = by_position.setdefault(row.get("paper_id") or index, (row, {}))
+        if row.get("freshness") != "FRESH":
+            book = clock_text(row.get("mark_as_of"), missing="libro sin hora acreditada")
+            issues["/riesgo/liquidez"] = ("Revisar liquidez", f"Book de salida sin frescura verificada · {book}")
+        if row.get("exit_state") in {None, "BLOCKED", "STALE"}:
+            checked = clock_text(row.get("supervised_at"), missing="supervisión sin hora acreditada")
+            reason = operator_text(row.get("exit_reason") or "Revisar supervisión de salida")
+            issues["/en-vivo/workers"] = ("Revisar lector de salida", f"{reason} · {checked}")
+
+    shown = [item(*alert) for alert in alerts]
+    for row, issues in by_position.values():
+        if not issues:
+            continue
+        opened = clock_text(row.get("opened_at"), missing="apertura sin hora acreditada")
+        title = e(row.get("symbol") or "Posición PAPER")
+        details = "".join(f"<small>{e(reason)} · <a href='{path}'>{e(label)}</a></small>"
+                          for path, (label, reason) in issues.items())
+        shown.append(f"<li><b>{title}</b><span>{e(opened)}</span>{details}</li>")
+    items = "".join(shown[:5])
+    return f"<section class='panel'><h2>Atención ahora</h2><ul class='preview-list'>{items or '<li>Sin alertas en la evidencia disponible. Falta un recibo de cobertura completa.</li>'}</ul></section>", len(shown)
 
 
 def render(p, destination, tab):

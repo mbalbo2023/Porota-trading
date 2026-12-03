@@ -153,6 +153,7 @@ PAGE_REASONS = {"SHADOW_CUT_NOT_FRESH": "El corte SHADOW está vencido. Revisá 
                 "EVIDENCE_NOT_REGULAR": "La ruta de evidencia no apunta a un archivo regular."}
 EMBEDDED_UNKNOWN = re.compile(r"(?<![^\W_])NO[_\s-]+VERIFICAD[OA](?![^\W_])", re.IGNORECASE)
 DISPLAY_REASONS = {
+    "ENTRY_PROFILE_NOT_EVALUATED:": "Perfil sin evaluar · ",
     "NOT_EVALUATED": "Sin evaluar",
     "PENDING_QUANTITY": "Pendiente de verificar la cantidad",
     "EXIT_READER_UNAVAILABLE": "Lector de salidas no disponible",

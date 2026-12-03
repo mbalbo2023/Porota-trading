@@ -594,8 +594,9 @@ def audit_milestones(page, receipt):
             phase = "VISIBLE_LABELS"
             findings.append(dialog.evaluate(UNKNOWN_AUDIT))
             phase = "DIALOG_CLOSE"
-            page.keyboard.press("Escape")
+            dialog.get_by_role("button", name="Cerrar detalle", exact=True).click()
             expect(dialog).to_be_hidden()
+            expect(button).to_be_focused()
             receipt["milestone_details"].append(code)
         except (AssertionError, Error, ValueError) as error:
             category = ("TIMEOUT" if isinstance(error, TimeoutError) else "ASSERTION" if
@@ -603,6 +604,28 @@ def audit_milestones(page, receipt):
             receipt["milestone_failure"] = {"code": code, "phase": phase, "category": category}
             raise ValueError("DASHBOARD_MILESTONE_UNVERIFIED") from None
     receipt["milestone_unverified_labels"] = unknown_rollup(findings)
+
+
+def audit_learning_receipts(page, base_url, receipt):
+    from playwright.sync_api import expect
+
+    learning = receipt["learning_receipts"] = {}
+    path = base_url + "/analitica/contrafactuales"
+    page.goto(base_url + "/analitica", wait_until="domcontentloaded", timeout=8_000)
+    tab = page.locator("nav.subnav").get_by_role("link", name="Aprendizaje", exact=True)
+    response = click_document(page, tab, path, learning.setdefault("menu_navigation", {}))
+    require(response.status == 200, "DASHBOARD_LEARNING_NAVIGATION_FAILED")
+    link = page.get_by_role("navigation", name="Aprendizaje", exact=True).get_by_role(
+        "link", name="Recibos M0 a M11", exact=True)
+    response = click_document(page, link, path + "?channel=receipts", learning.setdefault("receipt_navigation", {}))
+    require(response.status == 200, "DASHBOARD_LEARNING_RECEIPTS_NAVIGATION_FAILED")
+    audit_milestones(page, learning)
+
+    progress = page.get_by_role("link", name="Avance por rueda", exact=True)
+    response = click_document(page, progress, path + "?channel=receipt-history", learning.setdefault("history_navigation", {}))
+    require(response.status == 200, "DASHBOARD_LEARNING_HISTORY_NAVIGATION_FAILED")
+    expect(page.get_by_role("heading", name="Historial de avances por rueda y versión", exact=True)).to_be_visible()
+    learning["history_visible"] = True
 
 
 def navigate(base_url, receipt, *, channel="chrome"):
@@ -680,6 +703,7 @@ def navigate(base_url, receipt, *, channel="chrome"):
             page.locator("#refresh-data").click()
             expect(page.locator("#refresh-status")).to_contain_text("Datos actualizados")
             receipt["mobile_navigation_and_refresh"] = True
+            audit_learning_receipts(page, base_url, receipt)
             receipt["javascript_error_count"] = len(errors)
             require(all(secondary_results.values()) and not errors, "DASHBOARD_ROUTES_FAILED")
 
@@ -708,7 +732,9 @@ def require_full_coverage(receipt):
                 "DASHBOARD_CONTROL_COVERAGE_INCOMPLETE")
     require(sum(receipt[key]["total"] for key in ("unverified_labels", "milestone_unverified_labels",
                                                 "secondary_unverified_labels"))
-            + selection["unverified_labels"]["total"] == 0, "DASHBOARD_GENERIC_LABELS_VISIBLE")
+            + selection["unverified_labels"]["total"]
+            + receipt["learning_receipts"]["milestone_unverified_labels"]["total"] == 0,
+            "DASHBOARD_GENERIC_LABELS_VISIBLE")
 
 
 def main():

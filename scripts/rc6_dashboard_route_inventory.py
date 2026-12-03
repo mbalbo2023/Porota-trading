@@ -122,9 +122,10 @@ TERMINAL_VIEW_DATASETS = {
                              ['validation_milestones_rc6.json','validation_campaign_rc6.jsonl (proyección)',
                               'rc6_action4_auditoria_latest.json','iol_shadow_latest.json']),
     ('analitica','anual'): (['history'],['history_canonical_v2','production_history (selector only)']),
-    ('analitica','contrafactuales'): (['learning_history'],['counterfactual_learning_rc6.json',
+    ('analitica','contrafactuales'): (['learning_history','validation_campaign','safety'],['counterfactual_learning_rc6.json',
         'decision_evidence_latest.json','trade_gate_evaluations','paper_positions',
-        'committed historical economic_exit_lab']),
+        'committed historical economic_exit_lab','validation_milestones_rc6.json',
+        'validation_campaign_rc6.jsonl (proyección)']),
 }
 
 
@@ -152,6 +153,7 @@ def inventory() -> dict[str, Any]:
                                         if kind != "FRAMEWORK" else "NOT_APPLICABLE"),
             "navigation": "Enlaces sin token; menú canónico y Arriba" if kind == "VISIBLE_SURFACE" else "NOT_APPLICABLE",
             "pagination": ("12 hitos M0–M11 visibles; actividad diaria acotada a 10 jornadas" if route.path in {"/validacion", "/sistema/validacion"}
+                           else "Contrafácticos paginados; 12 hitos M0–M11 y hasta 10 jornadas" if route.path in {"/aprendizaje", "/analitica/contrafactuales"}
                            else "Máximo 10 filas visibles + Mostrar más" if kind == "VISIBLE_SURFACE"
                            else "Paginación/limit del contrato API"),
             "accessibility": "ARIA + foco + texto además de color + Voice Access" if kind == "VISIBLE_SURFACE" else "JSON/HTTP",
