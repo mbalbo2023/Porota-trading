@@ -18,7 +18,8 @@ from rc6_shadow_profiles import PROFILE_ORDER
 from scripts.rc6_source_cycle_dispatch import postclose_window
 
 DB_NAME = "counterfactual_learning.sqlite"
-RULES = "rc6.entry-profile-comparison.v1"
+PREVIOUS_RULES = "rc6.entry-profile-comparison.v1"
+RULES = "rc6.entry-profile-comparison.v2"
 OUTCOMES = ("WOULD_CONFIRM", "WOULD_WARN", "WOULD_REJECT", "INSUFFICIENT_EVIDENCE")
 BATCH = 64
 SOURCE = "Cierre de aprendizaje PAPER · perfiles SHADOW"
@@ -161,6 +162,46 @@ def _classify(payload, source_row):
     return "DECISION", ""
 
 
+def _input_clock_error(payload, quote, captured_at, cutoff):
+    """Use authenticated native signal/decision clocks only for their known schemas."""
+    runtime = payload.get("runtime") or {}
+    try:
+        captured = _clock(captured_at)
+        prices = [_clock(quote[k]) for k in ("observed_at", "book_at", "trade_at") if quote.get(k) is not None]
+        signal = _clock(payload["signal_at"]) if payload.get("signal_at") is not None else None
+        native = (payload.get("schema") == "rc6.decision-inputs.v1" and isinstance(runtime, dict)
+                  and runtime.get("clock_mode") == "NATIVE"
+                  and runtime.get("strategy_id") in {"SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE"})
+        if not native:
+            # Older producers have no independently recorded decision clock.
+            inputs = prices + ([signal] if signal is not None else [])
+            return "DECISION_INPUT_AFTER_CAPTURE" if any(t > captured for t in inputs) else ""
+        if (not signal or not payload.get("decision_at") or not runtime.get("signal_at")
+                or not runtime.get("decision_at") or not quote.get("observed_at")):
+            return "DECISION_NATIVE_CLOCK_MISMATCH"
+        decision = _clock(payload["decision_at"])
+        if (_clock(runtime["signal_at"]) != signal or _clock(runtime["decision_at"]) != decision
+                or _clock(quote["observed_at"]) != captured or signal > decision or decision > cutoff):
+            return "DECISION_NATIVE_CLOCK_MISMATCH"
+        if any(t > decision for t in prices):
+            return "DECISION_INPUT_AFTER_DECISION"
+        return "DECISION_INPUT_AFTER_SIGNAL" if any(t > signal for t in prices) else ""
+    except (TypeError, ValueError, OverflowError):
+        return "DECISION_INPUT_CLOCK_INVALID"
+
+
+def _legacy_scalping_symbol(payload, quote, key):
+    # The native writer hashed this five-part key in this order. The old
+    # decision object omitted symbol; a symbol alone cannot identify the row.
+    from rc6_dynamic_universe.common import digest
+    columns = ("symbol", "asset_class", "market", "currency", "settlement")
+    fingerprint = digest(tuple(quote.get(k) for k in columns))
+    expected = f"scalping-native:{fingerprint}:{payload.get('decision_at')}:{quote.get('book_at')}"
+    if key == expected:
+        return quote.get("symbol")
+    return None
+
+
 def _insert_result(out, cid, raw, at):
     from rc6_decision_evidence_report import _profile_rows, _safe_json
     payload = _safe_json(raw["payload_json"])
@@ -172,7 +213,12 @@ def _insert_result(out, cid, raw, at):
     symbol = decision.get("symbol")
     instrument = [quote.get(k) for k in ("asset_class", "market", "currency", "settlement")]
     factual = str(decision.get("final_result") or "").strip().upper()
+    runtime = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else {}
+    strategy = runtime.get("strategy_id")
     if kind == "DECISION" and not error:
+        if (symbol is None and strategy == "SCALPING_BASELINE" and payload.get("schema") == "rc6.decision-inputs.v1"
+                and factual == "OBSERVED_NATIVE_SIGNAL"):
+            symbol = _legacy_scalping_symbol(payload, quote, key)
         try:
             identity(quote)
             if symbol != quote["symbol"]:
@@ -182,14 +228,13 @@ def _insert_result(out, cid, raw, at):
         if not error and (not factual or factual in {"UNKNOWN", "NO_VERIFICADO"}):
             error = "FACTUAL_DECISION_MISSING"
         if not error:
-            try:
-                capture = _clock(raw["captured_at"])
-                if any(_clock(value) > capture for value in
-                       (quote.get("observed_at"), quote.get("book_at"), quote.get("trade_at"), payload.get("signal_at"))
-                       if value is not None):
-                    error = "DECISION_INPUT_AFTER_CAPTURE"
-            except ValueError:
-                error = "DECISION_INPUT_CLOCK_INVALID"
+            error = _input_clock_error(payload, quote, raw["captured_at"], _clock(at))
+        if not error and strategy == "SCALPING_BASELINE":
+            error = "SCALPING_ENTRY_PROFILE_NOT_APPLICABLE"
+        if not error and strategy == "SPOT_MOMENTUM_BASELINE" and factual == "HOLD":
+            inputs = payload.get("inputs_used") or {}
+            if isinstance(inputs, dict) and not inputs.get("candidate") and not inputs.get("hard_safety"):
+                error = "ENTRY_PROFILE_INPUTS_NOT_RECORDED"
     trusted = kind == "DECISION" and error not in {
         "DECISION_HASH_MISMATCH", "DECISION_KEY_MISMATCH", "DECISION_CLOCK_MISMATCH", "DECISION_PHASE_INVALID"}
     state = "VERIFIED" if trusted and factual and factual not in {"UNKNOWN", "NO_VERIFICADO"} else "INSUFFICIENT_EVIDENCE"
@@ -301,9 +346,9 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
             cut = _run(source, out, at, day)
             problem = None
             if session is None:
-                previous = out.execute("""SELECT session FROM closures WHERE dataset=? AND rules=?
+                previous = out.execute("""SELECT session FROM closures WHERE dataset=? AND rules IN (?,?)
                            AND revision>0 AND session<? ORDER BY session DESC LIMIT 1""",
-                           (cut["dataset"], RULES, day.isoformat())).fetchone()
+                           (cut["dataset"], RULES, PREVIOUS_RULES, day.isoformat())).fetchone()
                 if previous:
                     out.execute("SAVEPOINT previous_close")
                     try:
@@ -344,11 +389,11 @@ def read_page(*, as_of, offset, limit=10, db_path=None, root=None, session=None)
             c.execute("PRAGMA query_only=ON")
             c.execute("BEGIN")
             cutoff = _clock(as_of).isoformat()
-            cut = c.execute("""SELECT h.id,h.session,v.* FROM closures h JOIN close_revisions v ON v.closure_id=h.id
-                         WHERE h.source_dev=? AND h.source_inode=? AND h.rules=?
+            cut = c.execute("""SELECT h.id,h.session,h.rules,v.* FROM closures h JOIN close_revisions v ON v.closure_id=h.id
+                         WHERE h.source_dev=? AND h.source_inode=? AND h.rules IN (?,?)
                          AND v.completed_at<=? AND (? IS NULL OR h.session=?)
-                         ORDER BY h.session DESC,v.revision DESC LIMIT 1""",
-                         (stat.st_dev, stat.st_ino, RULES, cutoff, session, session)).fetchone()
+                         ORDER BY h.session DESC,(h.rules=?) DESC,v.revision DESC LIMIT 1""",
+                         (stat.st_dev, stat.st_ino, RULES, PREVIOUS_RULES, cutoff, session, session, RULES)).fetchone()
             attempt = c.execute("SELECT * FROM attempts WHERE id=1 AND attempted_at<=?", (cutoff,)).fetchone()
             issue = (f" · Intento de la rueda {attempt['session']} · {attempt['error']}"
                      if attempt and attempt["error"] else "")
@@ -384,9 +429,9 @@ def read_page(*, as_of, offset, limit=10, db_path=None, root=None, session=None)
             return empty | dict(rows=rows, decision_rows=decision_rows, counts=counts,
                                 total=sum(counts.values()), decision_total=cut["decisions"],
                                 state="HISTORICAL_OBSERVABLE", as_of=cut["completed_at"],
-                                reason=f"Rueda {cut['session']} · revisión {cut['revision']} · {cut['decisions']} decisiones"
+                                reason=f"Rueda {cut['session']} · revisión {cut['revision']} · {cut['rules']} · {cut['decisions']} decisiones"
                                        f" · {cut['auxiliary']} recibos auxiliares" + issue,
                                 scope="Todas las decisiones registradas en la rueda al corte", session=cut["session"],
-                                revision=cut["revision"], manifest=cut["manifest"])
+                                revision=cut["revision"], rules=cut["rules"], manifest=cut["manifest"])
     except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
         return empty | {"reason": "Lectura del cierre de aprendizaje · " + _error(exc)}
