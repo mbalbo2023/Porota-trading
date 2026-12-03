@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: rc6-unified-paper-deploy
@@ -28,9 +29,42 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      - name: Trace the installed PAPER motors and decisions
+      - name: Verify the request and pin the installed source
+        id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          changed=$(git diff-tree --no-commit-id --name-status -r HEAD)
+          [[ "$changed" =~ ^A$'\t'ops/supervision/requests/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}\.json$ ]]
+          request=${changed#*$'\t'}
+          product=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/deploy/rc6-pr69-isolated-20260915" --jq '.object.sha')
+          [[ "$product" =~ ^[0-9a-f]{40}$ ]]
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$product" --jq '.tree.sha')
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          echo "product=$product" >> "$GITHUB_OUTPUT"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          reuse=false
+          if [[ $(jq -r '.detail' "$request") == "COUNTERFACTUAL_VISUAL_RECHECK" ]]; then
+            artifact=$(jq -er '.artifact_id' "$request")
+            digest=$(jq -er '.artifact_sha256' "$request")
+            [[ "$artifact" =~ ^[1-9][0-9]*$ && "$digest" =~ ^[0-9a-f]{64}$ ]]
+            [[ $(jq -er '.product_sha' "$request") == "$product" ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$RUNNER_TEMP/rc6-sql.zip"
+            echo "$digest  $RUNNER_TEMP/rc6-sql.zip" | sha256sum --check --status
+            unzip -p "$RUNNER_TEMP/rc6-sql.zip" rc6-supervision.json > "$RUNNER_TEMP/rc6-supervision.json"
+            jq -e --arg product "$product" --arg tree "$tree" '.state=="OBSERVED" and .read_only==true and
+              .product_sha==$product and .source_tree==$tree' "$RUNNER_TEMP/rc6-supervision.json" >/dev/null
+            reuse=true
+          fi
+          echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
+
+      - name: Trace the installed PAPER motors and decisions
+        if: steps.plan.outputs.reuse == 'false'
+        env:
+          PRODUCT_SHA: ${{ steps.plan.outputs.product }}
+          PRODUCT_TREE: ${{ steps.plan.outputs.tree }}
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
           DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
@@ -38,19 +72,23 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          product=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/deploy/rc6-pr69-isolated-20260915" --jq '.object.sha')
-          [[ "$product" =~ ^[0-9a-f]{40}$ ]]
-          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$product" --jq '.tree.sha')
-          python3 -B -m scripts.rc6_supervision_readonly "$product" "$tree" "$RUNNER_TEMP/rc6-supervision.json"
+          python3 -B -m scripts.rc6_supervision_readonly "$PRODUCT_SHA" "$PRODUCT_TREE" "$RUNNER_TEMP/rc6-supervision.json"
 
       - name: Preserve the physical supervision receipt
-        if: always()
+        if: always() && steps.plan.outputs.reuse == 'false'
         uses: actions/upload-artifact@v4
         with:
           name: rc6-engine-trace-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rc6-supervision.json
           retention-days: 30
           if-no-files-found: warn
+
+      - name: Check out the product renderer at the audited SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ steps.plan.outputs.product }}
+          path: audited-product
+          persist-credentials: false
 
       - name: Compare the authenticated dashboard with the SQL receipt
         env:
@@ -64,7 +102,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/rc6-census-browser"
           "$RUNNER_TEMP/rc6-census-browser/bin/pip" install --disable-pip-version-check playwright==1.55.0
           command -v google-chrome >/dev/null
-          "$RUNNER_TEMP/rc6-census-browser/bin/python" -B -m scripts.rc6_census_dashboard \
+          PYTHONPATH="$GITHUB_WORKSPACE/audited-product:$GITHUB_WORKSPACE" \
+          "$RUNNER_TEMP/rc6-census-browser/bin/python" -B scripts/rc6_census_dashboard.py \
             "$RUNNER_TEMP/rc6-supervision.json" "$RUNNER_TEMP/rc6-census-dashboard.json"
 
       - name: Preserve the authenticated browser receipt
