@@ -174,6 +174,68 @@ def test_duplicate_trade_keeps_first_socket_observation():
         assert pool.evidence(key)["received_at"] == first["received_at"] == RECEIVED.isoformat()
 
 
+def test_scalping_window_continues_across_real_socket_oauth_renewal():
+    from rc6_iol_intraday import inputs, stream_window
+    from rc6_signal_contracts import event_window_contract
+
+    market = Market()
+    bearer = ["first-oauth-session"]
+    clock = [RECEIVED]
+    sockets = []
+    key, = catalogue(1)
+    identity = (key[0], "ACCIONES", "BYMA", "ARS", "A-24HS")
+
+    @contextmanager
+    def connect(url, **kwargs):
+        with market.connect(url, **kwargs) as socket:
+            socket.publish = lambda *_args: None
+            sockets.append(socket)
+            yield socket
+
+    def publish(index):
+        event_at = AT + timedelta(minutes=index)
+        clock[0] = event_at + timedelta(microseconds=1)
+        sockets[-1].incoming.put(json.dumps({"type": "T", "code": 200, "msg": {
+            "S": key[0], "M": key[1], "T": key[2], "D": event_at.isoformat(),
+            "P": WIRE_PRICE, "X": 15, "TS": 1000 + index * 15,
+        }}))
+        wait_for(lambda: (pool.evidence(key) or {}).get("trade_at") == event_at.isoformat())
+
+    pool = stream.IOLTradeStreamPool(lambda: bearer[0], clock=lambda: clock[0],
+                                    connect=connect, max_connections=2, open_spacing_seconds=0.02)
+    pool.sync_catalog((key,))
+    with running(pool):
+        wait_for(lambda: pool.coverage_receipt(key)["status"] == "ACKNOWLEDGED")
+        for index in range(14):
+            publish(index)
+        previous_session = pool.evidence(key)["stream_session"]
+        bearer[0] = None  # The owner's renewal margin closes the old socket.
+        wait_for(lambda: not market.open)
+        assert pool.trade_series(key) == ()
+        bearer[0] = "renewed-oauth-session"
+        wait_for(lambda: pool.coverage_receipt(key)["status"] == "ACKNOWLEDGED")
+        assert pool.trade_series(key) == ()  # A new ACK alone is insufficient.
+        publish(14)
+        publish(15)
+        series = pool.trade_series(key)
+        assert len(series) == 16
+        assert series[0]["stream_session"] == previous_session
+        assert series[-1]["stream_session"] != previous_session
+        points, _ = inputs(stream_window(series, "a" * 64, identity, clock[0]))
+        assert event_window_contract(points, clock[0])["passed"]
+
+        publish(19)
+        points, _ = inputs(stream_window(pool.trade_series(key), "a" * 64, identity, clock[0]))
+        assert not event_window_contract(points, clock[0])["passed"]
+
+        pool.retire((key,))
+        pool.sync_catalog((key,))
+        wait_for(lambda: pool.coverage_receipt(key)["status"] == "ACKNOWLEDGED")
+        assert pool.trade_series(key) == ()
+        publish(20)
+        assert len(pool.trade_series(key)) == 1
+
+
 def test_540_acknowledged_trades_are_simultaneous_with_stable_assignments_and_exact_bbo():
     market = Market(acknowledge=False)
     pool = stream.IOLTradeStreamPool(lambda: "demo-oauth-receipt", clock=lambda: RECEIVED,

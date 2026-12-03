@@ -235,9 +235,12 @@ class IOLTradeStream:
             if (self._state != "SUBSCRIBED" or self._stream_token != token
                     or key not in self._wanted or self._subscribed.get(key) != self._wanted[key]):
                 return ()
-            rows = [sample for _, sample in self._windows.get(key, ())]
             last = self._trades.get(key)
-            if last and (not rows or rows[-1] is not last):
+            history = self._windows.get(key)
+            if last is None or (history and last["trade_at"] < history[-1][1]["trade_at"]):
+                return ()
+            rows = [sample for _, sample in history] if history else []
+            if not rows or rows[-1] is not last:
                 rows.append(last)
             return tuple(dict(sample) for sample in rows)
 
@@ -266,8 +269,10 @@ class IOLTradeStream:
                                 {key: self._wanted[key] for key in subscribed if key in self._wanted})
             if token is None:
                 self._trades.clear()
-                self._windows.clear()
                 self._quotes.clear()
+                # Keep authenticated history for the same assigned instrument.
+                # A new socket must contribute its own trade before returning it.
+                # Strategy checks still reject gaps and cumulative counter resets.
 
     @property
     def state(self):
