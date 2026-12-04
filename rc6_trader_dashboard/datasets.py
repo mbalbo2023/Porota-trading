@@ -206,6 +206,41 @@ def current_open_capacity(p, plan, capacity):
     return not open_capacity_gap(p, plan, capacity)
 
 
+def capacity_observation(capacity, report_at, now):
+    """Project scanner receipts independently of their OPEN recommendation."""
+    from rc6_dynamic_universe.iol_capacity import CADENCE_SECONDS
+
+    raw = capacity.get("observation")
+    if not isinstance(raw, dict) or not raw:
+        return {"reason": "El recibo IOL del plan no contiene una medición de ciclos del scanner."}
+    end, cut = instant(raw.get("observed_at")), instant(report_at)
+    if end is None or cut is None or not end <= cut <= now:
+        return {"reason": "La medición del scanner carece de una hora válida para este corte."}
+    observed = {"observed_at": raw["observed_at"], "age_seconds": age(raw["observed_at"], now),
+                "freshness": "FRESH" if (now - end).total_seconds() <= CADENCE_SECONDS else "STALE"}
+    for key in ("completed_cycles", "latest_pair_count", "scanner_batch_limit", "planned_exit_calls",
+                "planned_collector_calls", "calls_per_minute", "capacity_per_minute", "rate_changes_total"):
+        value = raw.get(key)
+        if type(value) is int and value >= 0:
+            observed[key] = value
+    if raw.get("rate_mode") in ("AUTO", "FIXED"):
+        observed["rate_mode"] = "Adaptativo" if raw["rate_mode"] == "AUTO" else "Fijo configurado"
+        reasons = {"INITIAL_PROFILE": "Ritmo inicial del ensayo de la cuenta",
+                   "FIXED_CONFIGURATION": "Configuración explícita del operador",
+                   "MEASURED_SERVICE_LATENCY": "Tiempo medido de respuesta",
+                   "PENDING_WS_CONFIRMATIONS": "Negocios WebSocket pendientes de confirmación",
+                   "PACED_DEMAND_AND_SUCCESSFUL_SERVICE": "Lecturas en espera y respuestas válidas",
+                   "TRANSPORT_OR_SERVER_ERROR": "Error de transporte o del servidor", "HTTP_429": "Espera indicada por IOL"}
+        observed["rate_reason"] = reasons.get(raw.get("rate_reason"))
+    events = raw.get("sampled_ws_events")
+    if isinstance(events, dict):
+        observed["events"] = {key: events[key] for key in ("new_events", "confirmed", "expired_without_pair",
+            "mature_expired_without_pair", "pending", "overflow_samples", "untracked_on_reset")
+            if type(events.get(key)) is int and events[key] >= 0}
+        observed["events"]["status"] = events.get("status")
+    return observed
+
+
 def open_capacity_gap(p, plan, capacity):
     phase = byma_paper_spot_phase(p.now)
     if phase != "OPEN":
@@ -290,10 +325,22 @@ def shadow_rows(p, kind):
                 capacity_detail = (capacity if open_verified else {
                     key: capacity.get(key) for key in ("status", "reason_codes", "evidence_digest",
                                                    "validated_as_of", "generated_at", "expires_at") if key in capacity})
+                evidence = {}
+                if capacity.get("source") == "IOL_REST":
+                    evidence["scanner"] = capacity_observation(capacity, report.get("as_of"), p.now)
+                if live_selection and engine == "SCALPING":
+                    worker = getattr(p, "scalping_worker", {})
+                    evidence["paper_worker"] = {"state": worker.get("state", UNKNOWN),
+                        "state_reason": "El worker PAPER de scalping no publicó un latido válido."}
+                    if age(worker.get("as_of"), p.now) is not None:
+                        evidence["paper_worker"].update({key: worker[key] for key in
+                            ("as_of", "selected", "successful", "evaluated_count", "code") if worker.get(key) is not None})
                 rows.append({**discovery, "engine": engine, "source": source_scope + " · engines.capacity",
                              "state": "SHADOW_RECOMMENDATION" if open_verified else UNKNOWN, "as_of": report.get("as_of"),
-                             "safe_capacity": capacity.get("safe_limit") if open_verified else None, "safe_capacity_reason": gap,
+                             "safe_capacity": capacity.get("safe_limit") if open_verified else None,
+                             "safe_capacity_reason": "" if open_verified else "Sin cupo OPEN acreditado en este corte.",
                              **capacity_baseline(report.get("capacity_policy"), engine),
+                             **evidence,
                              "capacity_clock": capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of"),
                              "capacity_pairs": len(capacity["measured_identities"]) if open_verified
                                  and isinstance(capacity.get("measured_identities"), list) else None,

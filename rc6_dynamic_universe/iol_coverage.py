@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from rc6_iol_intraday import FRESH_SECONDS
 
 from .common import stamp
+from .routing import EQUITY_FAMILIES
 
 
 SCHEMA = "rc6.iol-stream-coverage.v1"
@@ -46,7 +47,8 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
               and row.get("scalping_span") is True and isinstance(row.get("identity"), (list, tuple))
               and all(isinstance(part, str) for part in row["identity"])
               and tuple(row["identity"]) in ordered}
-    reserved = set(map(tuple, plan["pinned"])) | set(map(tuple, plan["cold"]))
+    cold = set(map(tuple, plan["cold"]))
+    reserved = set(map(tuple, plan["pinned"])) | cold
     pinned = [request for request in symbols if request in opened]
     protected = [request for request in symbols if request in reserved and request not in pinned]
     free = len(symbols) - len(pinned) - len(protected)
@@ -59,10 +61,16 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
     if preferred is not None:
         ranked.remove(preferred)
         ranked.insert(0, preferred)
+        if not free:
+            # A static focus with no recent trade can yield once to a mature
+            # WS window. EXIT and the distinct discovery slot stay funded.
+            replaceable = next((r for r in reversed(protected) if r not in cold and r not in matched), None)
+            if replaceable is not None:
+                protected.remove(replaceable)
+                free = 1
     chosen = tuple(dict.fromkeys((*pinned, *protected, *ranked[:free], *symbols)))[:len(symbols)]
     # A ranking changes the read order only. In particular, a freshly
     # discovered key cannot use this result as opening authority.
-    cold = set(map(tuple, plan["cold"]))
     selected = {request: matched[request] for request in chosen if request in matched
                 and request not in cold and request not in pinned}
     ordered_chosen = tuple(sorted(chosen, key=lambda r: (
@@ -223,3 +231,91 @@ def book_followup(trade_received_at, book_at, captured_at):
         if latency >= 0:
             result["trade_to_capture_seconds"] = round(latency, 3)
     return result
+
+
+class SampledTradeCoverage:
+    """Follow the scanner's sampled equity trades to their exact fresh REST pair.
+
+    A scope starts at the first successful sample, including after restarts.
+    The event clock floor prevents counting an event carried over from an
+    earlier scope. Only compact per-cycle counters leave the process.
+    """
+
+    # Keep the same upper bound as the Gateway's in-memory latency sample.
+    MAX_EVENTS = 2048
+
+    def __init__(self):
+        self.generation = self.started = self.last_cut = None
+        self.sequence = 0
+        self.events = {}
+
+    def _expire(self, at, receipt):
+        for event, (mature, paired) in list(self.events.items()):
+            if (at - event[1]).total_seconds() > FRESH_SECONDS:
+                del self.events[event]
+                receipt["expired_without_pair"] += int(not paired)
+                receipt["mature_expired_without_pair"] += int(mature and not paired)
+
+    def update(self, rows, pairs, *, sampled_at, finished_at, generation, no_slot, prior_confirmed):
+        cut = stamp(finished_at)
+        sampled = stamp(sampled_at) if sampled_at is not None else None
+        continuous = (generation is not None and generation == self.generation and sampled is not None
+                      and self.last_cut is not None and self.last_cut <= sampled <= cut
+                      and (sampled - self.last_cut).total_seconds() <= FRESH_SECONDS)
+        discarded = 0
+        if not continuous:
+            discarded = sum(not paired for mature, paired in self.events.values())
+            self.events.clear()
+            self.generation, self.started = generation, sampled
+            self.sequence = 0
+        self.last_cut = cut
+        if generation is None or sampled is None or sampled > cut:
+            self.generation = None
+            return {"status": "UNAVAILABLE", "untracked_on_reset": discarded}
+
+        # A busy database may defer an optional cycle receipt. Gaps in this
+        # sequence distinguish missing evidence from zero observed events.
+        self.sequence += 1
+        receipt = {"status": "OBSERVED", "scope_started_at": self.started.isoformat(), "scope_cycle": self.sequence,
+                   "new_events": 0, "new_when_no_slot": 0, "confirmed": 0,
+                   "expired_without_pair": 0, "mature_expired_without_pair": 0,
+                   "untracked_on_reset": discarded, "overflow_samples": 0}
+        # A trade already stale before the batch cannot acquire a fresh pair
+        # in this batch. Release its slot before applying the memory bound.
+        self._expire(sampled, receipt)
+        # Use the same native-clock check as selection. A trade and book can
+        # confirm only the three equity families supported by paired_sample.
+        for row in rows:
+            if not stream_priorities((row,), at=sampled):
+                continue
+            identity, trade = tuple(row["identity"]), stamp(row["trade_at"])
+            if identity[1] not in EQUITY_FAMILIES or trade < self.started:
+                continue
+            event = identity, trade
+            mature = row.get("scalping_span") is True
+            if event in self.events:
+                old_mature, paired = self.events[event]
+                self.events[event] = old_mature or mature, paired
+            elif identity in prior_confirmed and trade <= prior_confirmed[identity][0]:
+                continue  # This sample preceded or matched a prior confirmation.
+            elif len(self.events) < self.MAX_EVENTS:
+                self.events[event] = mature, False
+                receipt["new_events"] += 1
+                receipt["new_when_no_slot"] += int(no_slot is True)
+            else:
+                receipt["overflow_samples"] += 1
+
+        # pairs have passed paired_sample's identity, event/book clock, depth
+        # and price checks. Match the exact native event, even if a newer one
+        # exists for the same instrument during this cycle.
+        for identity, trade, book, received, owner in pairs:
+            event = tuple(identity), stamp(trade)
+            if owner == generation and event in self.events and not self.events[event][1]:
+                self.events[event] = self.events[event][0], True
+                receipt["confirmed"] += 1
+        if cut > sampled:
+            self._expire(cut, receipt)
+        receipt["pending"] = sum(not paired for mature, paired in self.events.values())
+        if receipt["overflow_samples"]:
+            receipt["status"] = "PARTIAL"
+        return receipt

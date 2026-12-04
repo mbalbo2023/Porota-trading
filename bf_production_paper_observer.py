@@ -2369,7 +2369,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     dispatch_limit = None
     if iol:
         from iol_shadow_collector_rc6 import CollectionPolicy
-        from rc6_iol_market_gateway import ROLE_ENDPOINTS, exit_wire_demand
+        from rc6_iol_market_gateway import ROLE_ENDPOINTS, scanner_exit_budget
 
         policy = CollectionPolicy()
         reported = iol_metrics.get("wire_budget") if isinstance(iol_metrics, dict) else None
@@ -2383,10 +2383,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         scanner_calls = len(ROLE_ENDPOINTS["scanner"])
         # Size the minute's plan from all EXIT rounds. Live dispatch also
         # checks the Gateway's remaining room in the current rolling window.
-        exit_calls = exit_wire_demand(len(positions))
-        owner_exit_calls = iol_metrics.get("planned_exit_calls_per_minute") if isinstance(iol_metrics, dict) else None
-        if type(owner_exit_calls) is int:
-            exit_calls = max(exit_calls, owner_exit_calls)
+        exit_calls, exit_proof = scanner_exit_budget(positions, iol_metrics)
         auth_reserve = reported.get("reserved_auth")
         auth_calls = auth_reserve if type(auth_reserve) is int and auth_reserve >= 1 else 1
         stream_status = iol_metrics.get("trade_coverage") if isinstance(iol_metrics, dict) else None
@@ -2398,6 +2395,12 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         if type(collector_slots) is not int or not 0 <= collector_slots <= calls_per_minute:
             collector_slots = 0
         available_calls = max(0, calls_per_minute - exit_calls - auth_calls - collector_slots)
+        funded_reads = available_calls // scanner_calls
+        if 0 < funded_reads < batches_per_minute:
+            # One funded observation per minute must not round to zero in
+            # each half-minute. The owner still admits every physical call.
+            cadence = math.ceil(60 / funded_reads)
+            batches_per_minute = math.ceil(60 / cadence)
         limit = min(limit, available_calls // (scanner_calls * batches_per_minute))
         current_room = reported.get("available_scanner", reported.get("available_non_exit"))
         if type(current_room) is int and current_room >= 0:
@@ -2454,6 +2457,8 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
             plan["iol_rest_budget"]["planned_auth_calls"] = auth_calls
         if collector_slots:
             plan["iol_rest_budget"]["planned_collector_calls"] = collector_slots
+        if exit_proof:
+            plan["iol_rest_budget"].update(exit_proof)
         if exact and not catalog_error:
             from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
 
@@ -3734,12 +3739,14 @@ def _settle_cauciones_fail_closed(broker, blocked, next_retry, tick):
 
 
 def run():
+    from rc6_dynamic_universe.iol_coverage import SampledTradeCoverage
     from rc6_iol_market_gateway import (
         connect_iol_gateway_reader, iol_gateway_reader_needs_reattach, iol_primary_enabled,
     )
     from rc6_ppi_gateway_reader_adapter import connect_paper_gateway_reader
 
     iol = iol_primary_enabled()
+    sampled_coverage = SampledTradeCoverage() if iol else None
     source_label = "IOL REST" if iol else "PPI Producción"
     auth_component = "IOL_REST_AUTH" if iol else "PPI_PRODUCTION_AUTH"
     market_component = "IOL_REST_MARKETDATA" if iol else "PPI_PRODUCTION_MARKETDATA"
@@ -3983,6 +3990,8 @@ def run():
             iol_metrics = None
             ws_rows = ()
             ws_elapsed_ms = None
+            sampled_at = None
+            prior_confirmed = {}
             if iol:
                 try:
                     iol_metrics = reader.metrics
@@ -3997,9 +4006,11 @@ def run():
                     cutoff = datetime.now(timezone.utc) - timedelta(seconds=FRESH_SECONDS)
                     confirmed_trades = {key: clocks for key, clocks in confirmed_trades.items()
                                         if clocks[0] >= cutoff}
+                    prior_confirmed = confirmed_trades.copy()
                     ws_started = perf_counter()
                     try:
                         ws_rows = reader.recent_trades()
+                        sampled_at = datetime.now(timezone.utc)
                     except (IOLRestError, SharedFeedUnavailable):
                         pass  # REST retains its existing guards and discovery cadence.
                     ws_elapsed_ms = (perf_counter() - ws_started) * 1000
@@ -4271,6 +4282,14 @@ def run():
                 feasibility["iol_capacity_cycle"] = cycle_evidence(
                     metrics, iol_pairs, active_plan.get("iol_rest_budget", {}),
                     complete=not (cycle_session_invalid or observation_hold or STOP))
+                receipt = feasibility["iol_capacity_cycle"]
+                owner = receipt["generation"] if receipt["authenticated"] and receipt["subscribed"] else None
+                if not iol_metrics or iol_metrics.get("session_generation") != owner:
+                    owner = None
+                receipt["sampled_ws_events"] = sampled_coverage.update(
+                    ws_rows, iol_pairs, sampled_at=sampled_at, finished_at=cycle_finished,
+                    generation=owner, no_slot=active_plan.get("iol_dispatch_limit") == 0,
+                    prior_confirmed=prior_confirmed)
                 if metrics and isinstance(metrics.get("wire_usage"), dict):
                     feasibility["iol_wire_usage"] = metrics["wire_usage"]
                 if metrics and isinstance(metrics.get("wire_budget"), dict):
@@ -4303,6 +4322,8 @@ def run():
                 market_detail = "Par Current/Book nativo fresco en observación."
             if cycle_requested:
                 market_detail = f"{cycle_ok}/{len(symbols)} instrumentos con cotización útil."
+            if iol and observation_hold and not (cycle_ok or fresh_observation):
+                market_detail = f"{observation_hold}. {market_detail}"
             _health(store, market_component,
                     "VERDE" if cycle_ok or fresh_observation else "ROJO" if cycle_requested else "AMARILLO",
                     market_detail, source_label, success=bool(cycle_ok or fresh_observation))

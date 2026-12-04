@@ -583,8 +583,11 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
                    "EXECUTION_MODE": "SIMULATION", "REAL_ORDER_CAPABILITY": "BLOCKED"})
     require(provider in {"PPI", "IOL_REST"}, "RELEASE_MARKET_PROVIDER_INVALID")
     if provider == "IOL_REST":
+        from cf_intraday_scalping import DEFAULT_INTRADAY_BATCH_LIMIT
+
         common = {key: value for key, value in common.items() if not key.startswith("PPI_")}
         common.update(PPI_LOCAL_HISTORY)
+        common["PAPER_INTRADAY_BATCH_LIMIT"] = str(DEFAULT_INTRADAY_BATCH_LIMIT)
     observer = dict(common)
     observer.update({key: config.get(key, "") for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")})
     observer.update({"PAPER_T1_FULL_DATE_RELEASE": "true",
@@ -592,8 +595,9 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
     if provider == "IOL_REST":
         observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT,
                          CAPTURE_ENV: "1"})
-        reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE", "120")
-        require(isinstance(reads_per_minute, str) and re.fullmatch(r"[1-9][0-9]*", reads_per_minute),
+        reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE", "AUTO")
+        require(isinstance(reads_per_minute, str) and (reads_per_minute == "AUTO" or
+                re.fullmatch(r"[1-9][0-9]*", reads_per_minute)),
                 "IOL_MARKET_READ_BUDGET_INVALID")
         observer["POROTA_IOL_READS_PER_MINUTE"] = reads_per_minute
         for name in ("POROTA_FI_EVIDENCE_MANIFEST_SHA256", "POROTA_FI_IOL_MARKET_POLICY_SHA256"):
@@ -971,8 +975,27 @@ def observe_iol_owner(database):
     return {"owner_pid": owner["owner_pid"], "registered": registered,
             "authenticated": owner.get("authenticated") is True, "wire_attempts": owner.get("wire_attempts"),
             "trade_stream_configured": configured is True,
-            "reads_per_minute": budget.get("capacity_per_minute"),
+            "reads_per_minute": budget.get("capacity_per_minute"), "rate_mode": budget.get("rate_mode"),
+            "initial_reads_per_minute": budget.get("initial_calls_per_minute"),
+            "rate_reason": budget.get("rate_reason"), "rate_changes_total": budget.get("rate_changes_total"),
             "collector_slots_per_minute": budget.get("collector_slots_per_minute", 0)}
+
+
+def validate_iol_rate_receipt(document, owner):
+    effective = owner.get("reads_per_minute")
+    initial = owner.get("initial_reads_per_minute")
+    mode, configured = document.get("iol_read_rate_mode"), document.get("iol_reads_per_minute")
+    valid = type(effective) is int and effective > 0
+    if mode == "AUTO":
+        valid = (valid and owner.get("rate_mode") == mode and configured is None
+                 and type(initial) is int and initial > 0)
+    elif mode == "FIXED":
+        valid = (valid and owner.get("rate_mode") == mode and type(configured) is int
+                 and type(initial) is int and initial == configured == effective)
+    else:
+        # Pre-AUTO physical manifests used the numerical field as a fixed rate.
+        valid = valid and mode is None and type(configured) is int and effective == configured
+    require(valid, "IOL_RUNTIME_READ_BUDGET_MISMATCH")
 
 
 def observe_shadow_process():
@@ -1236,7 +1259,9 @@ class Host:
         self.receipt["market_provider"] = "IOL_REST"
         observer, dashboard = runtime_environments(config, dashboard, release["source_sha"], release["source_tree"],
                                                    provider=self.receipt["market_provider"])
-        self.receipt["iol_reads_per_minute"] = int(observer["POROTA_IOL_READS_PER_MINUTE"])
+        configured = observer["POROTA_IOL_READS_PER_MINUTE"]
+        self.receipt["iol_read_rate_mode"] = "AUTO" if configured == "AUTO" else "FIXED"
+        self.receipt["iol_reads_per_minute"] = None if configured == "AUTO" else int(configured)
         self.receipt["fixed_income_sale_requested"] = observer.get("POROTA_FI_HISTORICAL_PAPER_SALE") == "1"
         environments = {"observer": observer, "dashboard": dashboard}
         if self.receipt.get("shadow_isolated"):
@@ -1344,8 +1369,7 @@ class Host:
                             owner.get("registered") != {role: children[role]["pid"] for role in ("scanner", "exit_reader")}):
                         sleep(5)
                         continue
-                    require(owner.get("reads_per_minute") == document["iol_reads_per_minute"],
-                            "IOL_RUNTIME_READ_BUDGET_MISMATCH")
+                    validate_iol_rate_receipt(document, owner)
                     capture = row.get("performance_capture") or {}
                     try:
                         capture_at = datetime.fromisoformat(capture.get("observed_at", ""))

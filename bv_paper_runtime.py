@@ -210,22 +210,21 @@ def _make_iol_gateway_owner(store, socket_path):
     allowed, opened, references = _iol_gateway_scopes(store)
     config = os.getenv("POROTA_IOL_REST_CONFIG")
     credentials = {"config": config} if config else {}
-    market_policy = CollectionPolicy()
-    configured_reads = os.getenv("POROTA_IOL_READS_PER_MINUTE")
-    if configured_reads is not None:
-        reads_per_minute = int(configured_reads)
-        if reads_per_minute < 1:
-            raise ValueError("IOL_MARKET_READ_BUDGET_INVALID")
-        market_policy = CollectionPolicy(max_calls_per_minute=reads_per_minute,
-                                         min_interval_seconds=60 / reads_per_minute)
+    setting = os.getenv("POROTA_IOL_READS_PER_MINUTE", "AUTO")
+    adaptive = setting == "AUTO"
+    # Same-account capture #1305 offered 120 starts/min and saw 130 successful
+    # reads. It supplies a startup cadence, not a provider quota.
+    if not adaptive and (not setting.isascii() or not setting.isdecimal() or int(setting) < 1):
+        raise ValueError("IOL_MARKET_READ_BUDGET_INVALID")
+    initial_rate = 120 if adaptive else int(setting)
+    market_policy = CollectionPolicy(max_calls_per_minute=initial_rate, min_interval_seconds=60 / initial_rate)
     market_policy.validate()
     rest = IOLRestReadOnly(socket_path.parent / "rest-session",
-        governor=RateGovernor(market_policy, max_wait_seconds=1.0), owner_managed_auth=True,
+        governor=RateGovernor(market_policy, max_wait_seconds=1.0, adaptive=adaptive), owner_managed_auth=True,
         **credentials)
     stream = IOLTradeStreamPool(rest.stream_bearer, active=byma_paper_spot_open)
-    # The 120/min profile budgets the 20 collector reads measured in a busy
-    # wheel minute. Legacy and explicitly reduced profiles retain their limits.
-    collector_slots = 20 if market_policy.max_calls_per_minute >= 120 else 0
+    # Preserve the measured busy-minute reference share within the same budget.
+    collector_slots = 20 if initial_rate >= 120 else 0
     return IOLMarketGateway(rest, allowed=allowed, opened=opened, socket_path=socket_path,
                             supervisor_pid=os.getppid(), trade_stream=stream,
                             scheduled_references=True, reference_allowed=references,

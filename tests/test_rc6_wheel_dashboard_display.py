@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from rc6_trader_dashboard.components import Field, value_html
-from rc6_trader_dashboard.projection import Store
+from rc6_trader_dashboard.projection import Projection, Store
 from rc6_trader_dashboard.routes import build_page
 
 
@@ -81,6 +81,37 @@ class WheelDashboardTest(unittest.TestCase):
         signals = self.page("/analitica/senales")
         self.assertIn("Total de filas sin acreditar", signals)
         self.assertNotIn("0 de", signals)
+
+    def test_yellow_check_preserves_only_the_scanners_exact_iol_trade_and_book(self):
+        key = ["GGAL", "ACCIONES", "BYMA", "ARS", "A-24HS"]
+        captured = (NOW - timedelta(minutes=18)).isoformat()
+        trade = (NOW - timedelta(minutes=18, seconds=3)).isoformat()
+        book = (NOW - timedelta(minutes=18, seconds=1)).isoformat()
+        evidence = {"identity": key, "trade_at": trade, "received_at": book, "gateway_generation": "a" * 64}
+        with sqlite3.connect(self.database) as db:
+            db.execute("UPDATE observer_state SET last_market_data_at=?", (captured,))
+            db.execute("""CREATE TABLE market_snapshots(id INTEGER PRIMARY KEY,symbol,asset_class,market,currency,
+                settlement,trade_at,book_at,observed_at,source,metadata_source,last_kind,iol_trade_evidence)""")
+            db.execute("CREATE INDEX idx_shadow_snapshot_observed_jd ON market_snapshots(julianday(observed_at),id)")
+            db.execute("INSERT INTO market_snapshots VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (*key, trade, book, captured, "PRODUCTION_PAPER", "IOL_REST", "TRADE", json.dumps(evidence)))
+            # A later book from the exit reader and the current health check
+            # provide no fresh scanner trade for this receipt.
+            db.executemany("INSERT INTO market_snapshots(observed_at,last_kind) VALUES(?,'EXIT')",
+                           [(STAMP,)] * 503)
+        with Store(self.database, now=NOW) as store:
+            row = next(row for row in Projection(store).sources().rows if row["component"] == "IOL_REST_MARKETDATA")
+        self.assertEqual((row["state"], row["check_freshness"], row["data_freshness"]), ("AMARILLO", "FRESH", "STALE"))
+        self.assertEqual((row["provider_clock"], row["book_clock"], row["receipt_clock"]), (trade, book, captured))
+        self.assertIn("GGAL / ACCIONES / BYMA / ARS / A-24HS", row["data_quality"])
+        rendered = self.page("/en-vivo/fuentes")
+        self.assertIn("Reloj del libro del mismo recibo", rendered)
+        self.assertIn("Última recepción de mercado del scanner", rendered)
+        with sqlite3.connect(self.database) as db:
+            evidence["identity"] = ["CEPU", *key[1:]]
+            db.execute("UPDATE market_snapshots SET iol_trade_evidence=? WHERE id=1", (json.dumps(evidence),))
+        with Store(self.database, now=NOW) as store:
+            self.assertIsNone(Projection(store).iol_scanner_sample["provider_clock"])
 
     def test_scalping_and_fixed_income_keep_variant_evidence_exact(self):
         scalping = self.page("/trading/scalping")

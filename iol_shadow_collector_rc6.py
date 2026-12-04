@@ -6,17 +6,19 @@ signals, READY/HOLD, sizing, or orders.
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from datetime import date, datetime, time as clock_time, timezone
 from zoneinfo import ZoneInfo
 
 import ak_byma_calendar as byma
 import json
-from math import isfinite
+from math import floor, isfinite
 import os
 from pathlib import Path
 import random
 from tempfile import NamedTemporaryFile
+from threading import Lock
 import time
 from typing import Any, Callable, Iterable, Protocol
 from uuid import uuid4
@@ -162,67 +164,194 @@ class CircuitOpenError(RuntimeError):
     pass
 
 
+class _MinuteAttempts:
+    """Count every admitted request. A millisecond bucket expires with its last member."""
+
+    def __init__(self):
+        self.buckets = deque()
+        self.used = 0
+
+    def expire(self, now):
+        while self.buckets and now - self.buckets[0][0] >= 60:
+            self.used -= self.buckets.popleft()[1]
+
+    def record(self, now):
+        total = 1
+        if self.buckets and floor(self.buckets[-1][0] * 1000) == floor(now * 1000):
+            total += self.buckets.pop()[1]
+        self.buckets.append((now, total))
+        self.used += 1
+
+    def wait(self, now, capacity):
+        excess = self.used - capacity + 1
+        if excess > 0:
+            for at, count in self.buckets:
+                excess -= count
+                if excess <= 0:
+                    return max(0.0, at + 60 - now)
+        return 0.0
+
+
 class RateGovernor:
     """Single-process global cadence, bounded rolling window and 429 circuit breaker."""
 
     def __init__(self, policy: CollectionPolicy, *, clock: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], None] = time.sleep, jitter: Callable[[], float] = random.random,
-                 max_wait_seconds: float | None = None) -> None:
+                 max_wait_seconds: float | None = None, adaptive: bool = False) -> None:
         if max_wait_seconds is not None and (
                 type(max_wait_seconds) not in (int, float) or not isfinite(max_wait_seconds)
                 or max_wait_seconds < 0):
             raise ValueError("IOL_WIRE_WAIT_BUDGET_INVALID")
         self.policy, self.clock, self.sleep, self.jitter = policy, clock, sleep, jitter
         self.max_wait_seconds = max_wait_seconds
-        self.calls: list[float] = []
+        self._minute = _MinuteAttempts()
+        self._admission_lock = Lock()
+        self.adaptive = adaptive
+        self._rate = policy.max_calls_per_minute
+        self._window_started = clock()
+        self._successes = self._pressured = 0
+        self._service_seconds = 0.0
+        self._attempt_waited = False
+        self._last_feedback = None
+        self._last_backoff = None
+        self._rate_reason = "INITIAL_PROFILE" if adaptive else "FIXED_CONFIGURATION"
+        self._rate_changes = 0
+        self._last_window = None
+        self._unfunded_reads = 0
+        self._unfunded_at = None
         self.last: float | None = None
         self.open_until = 0.0
         self.calls_total = 0
         self.calls_429 = 0
 
+    @property
+    def capacity_per_minute(self):
+        return self._rate if self.adaptive else self.policy.max_calls_per_minute
+
+    @property
+    def min_interval_seconds(self):
+        return 60 / self._rate if self.adaptive else self.policy.min_interval_seconds
+
+    def _reset_window(self, now):
+        self._window_started = now
+        self._successes = self._pressured = 0
+        self._service_seconds = 0.0
+
+    def _backoff(self, now, reason):
+        if self._last_backoff is None or now - self._last_backoff >= 60 or reason == "HTTP_429":
+            reduced = max(1, self._rate // 2)
+            self._rate_changes += int(reduced != self._rate)
+            self._rate = reduced
+            self._last_backoff = now
+        self._rate_reason = reason
+        self._unfunded_reads = 0
+        self._reset_window(now)
+
+    def note_unfunded_reads(self, count):
+        """A repeated local poll cannot add demand to the same native observations."""
+        if self.adaptive and type(count) is int and count > 0:
+            with self._admission_lock:
+                now = self.clock()
+                if self._unfunded_at is None or now - self._unfunded_at >= 60:
+                    self._unfunded_reads = 0
+                self._unfunded_reads = max(self._unfunded_reads, count)
+                self._unfunded_at = now
+
+    def record_response(self, *, market_read, status, elapsed, valid):
+        """Only serialized, completed market reads can increase an AUTO budget."""
+        if not self.adaptive:
+            return
+        with self._admission_lock:
+            now = self.clock()
+            if status == "TRANSPORT_ERROR" or (status.isdecimal() and 500 <= int(status) < 600):
+                self._backoff(now, "TRANSPORT_OR_SERVER_ERROR")
+                return
+            if status in {"401", "403", "429"}:
+                self._unfunded_reads = 0
+                self._reset_window(now)
+                return
+            if not (market_read and valid and status.isdecimal() and 200 <= int(status) < 300
+                    and isfinite(elapsed) and elapsed > 0):
+                return
+            if self._last_feedback is None or now - self._last_feedback > max(60, 2 * self.min_interval_seconds):
+                self._reset_window(now)
+            self._last_feedback = now
+            self._successes += 1
+            self._pressured += int(self._attempt_waited)
+            self._service_seconds += elapsed
+            if now - self._window_started < 60:
+                return
+            before = self._rate
+            unfunded = self._unfunded_reads if self._unfunded_at is not None and now - self._unfunded_at <= 60 else 0
+            demand = max(self._pressured, min(unfunded, self._successes))
+            serial_rate = max(1, floor(60 * self._successes / self._service_seconds))
+            if serial_rate < self._rate:
+                self._rate = serial_rate
+                self._rate_reason = "MEASURED_SERVICE_LATENCY"
+            elif demand and serial_rate > self._rate:
+                self._rate = min(serial_rate, self._rate + demand)
+                self._rate_reason = ("PENDING_WS_CONFIRMATIONS" if unfunded > self._pressured
+                                     else "PACED_DEMAND_AND_SUCCESSFUL_SERVICE")
+            self._rate_changes += int(before != self._rate)
+            self._last_window = {"successful_reads": self._successes, "paced_successful_reads": self._pressured,
+                                 "mean_service_ms": round(1000 * self._service_seconds / self._successes, 3),
+                                 "unfunded_ws_read_demand": unfunded, "before_per_minute": before, "after_per_minute": self._rate}
+            self._unfunded_reads = 0
+            self._reset_window(now)
+
     def snapshot(self, *, reserved_exit: int = 0, reserved_auth: int = 0) -> dict:
-        now = self.clock()
-        capacity = self.policy.max_calls_per_minute
-        used = sum(now - at < 60.0 for at in self.calls)
-        cooldown = max(0.0, self.open_until - now)
-        return {
-            "capacity_per_minute": capacity, "used_last_minute": used,
-            "min_interval_seconds": self.policy.min_interval_seconds,
-            "reserved_exit": reserved_exit, "reserved_auth": reserved_auth,
-            "available_non_exit": 0 if cooldown else max(0, capacity - used - reserved_exit - reserved_auth),
-            "cooldown_seconds": cooldown,
-        }
+        with self._admission_lock:
+            now = self.clock()
+            capacity = self.capacity_per_minute
+            self._minute.expire(now)
+            used = self._minute.used
+            cooldown = max(0.0, self.open_until - now)
+            return {
+                "capacity_per_minute": capacity, "used_last_minute": used,
+                "min_interval_seconds": self.min_interval_seconds,
+                "rate_mode": "AUTO" if self.adaptive else "FIXED",
+                "initial_calls_per_minute": self.policy.max_calls_per_minute,
+                "rate_reason": self._rate_reason, "rate_changes_total": self._rate_changes,
+                "last_rate_window": self._last_window,
+                "reserved_exit": reserved_exit, "reserved_auth": reserved_auth,
+                "available_non_exit": 0 if cooldown else max(0, capacity - used - reserved_exit - reserved_auth),
+                "cooldown_seconds": cooldown,
+            }
 
     def acquire(self, *, reserve: int = 0) -> None:
         now = self.clock()
         if now < self.open_until:
             raise CircuitOpenError("IOL_SHADOW_CIRCUIT_OPEN")
-        capacity = self.policy.max_calls_per_minute - reserve
+        capacity = self.capacity_per_minute - reserve
         if capacity <= 0:
             raise CircuitOpenError("IOL_WIRE_BUDGET_HOLD")
-        self.calls = [at for at in self.calls if now - at < 60.0]
-        waits = []
+        with self._admission_lock:
+            self._minute.expire(now)
+            delay = self._minute.wait(now, capacity)
         if self.last is not None:
-            waits.append(self.policy.min_interval_seconds - (now - self.last))
-        if len(self.calls) >= capacity:
-            waits.append(60.0 - (now - self.calls[len(self.calls) - capacity]))
-        delay = max([0.0, *waits])
+            delay = max(delay, self.min_interval_seconds - (now - self.last))
         if self.max_wait_seconds is not None and delay > self.max_wait_seconds:
             raise CircuitOpenError("IOL_WIRE_BUDGET_HOLD")
         if delay:
             self.sleep(delay)
         now = self.clock()
-        self.calls = [at for at in self.calls if now - at < 60.0]
-        if len(self.calls) >= capacity:
-            raise CircuitOpenError("IOL_WIRE_BUDGET_HOLD")
-        self.calls.append(now)
-        self.last = now
-        self.calls_total += 1
+        with self._admission_lock:
+            self._minute.expire(now)
+            if now < self.open_until or self._minute.used >= self.capacity_per_minute - reserve:
+                raise CircuitOpenError("IOL_WIRE_BUDGET_HOLD")
+            self._minute.record(now)
+            self._attempt_waited = delay > 0
+            self.last = now
+            self.calls_total += 1
 
     def trip(self, retry_after: float | None = None) -> None:
-        self.calls_429 += 1
         delay = retry_after if retry_after is not None else self.policy.circuit_breaker_seconds
-        self.open_until = max(self.open_until, self.clock() + max(1.0, delay))
+        with self._admission_lock:
+            self.calls_429 += 1
+            now = self.clock()
+            self.open_until = max(self.open_until, now + max(1.0, delay))
+            if self.adaptive:
+                self._backoff(now, "HTTP_429")
 
     def retry_delay(self, attempt: int, retry_after: float | None = None) -> float:
         if retry_after is not None:
@@ -374,6 +503,7 @@ def run_batch(symbols: Iterable[str], client: ReadOnlyMarketData, *, root: Path 
     rate_governor = governor or RateGovernor(policy)
 
     errors_total = 0
+    fallback_rows = None
     for symbol in universe:
         if symbol in completed:
             continue
@@ -412,10 +542,12 @@ def run_batch(symbols: Iterable[str], client: ReadOnlyMarketData, *, root: Path 
                 "decision_effect": DECISION_EFFECT}
         except Exception as exc:
             errors_total += 1
-            prior_snapshot = _load_json(cache_path(root))
-            prior_row = next((row for row in (prior_snapshot.get("symbols") or [])
-                              if isinstance(row, dict) and str(row.get("symbol") or "").upper() == symbol
-                              and row.get("source", prior_snapshot.get("source", SOURCE)) == source), None)
+            if fallback_rows is None:
+                snapshot = _load_json(cache_path(root))
+                fallback_rows = {str(row.get("symbol") or "").upper(): row
+                                 for row in (snapshot.get("symbols") or [])
+                                 if isinstance(row, dict) and row.get("source", snapshot.get("source", SOURCE)) == source}
+            prior_row = fallback_rows.get(symbol)
             failure_state = ("EMPTY_UNEXPECTED" if "EMPTY_UNEXPECTED" in str(exc).upper()
                              else "SOURCE_UNAVAILABLE")
             failed_at = now()
@@ -448,6 +580,7 @@ def run_batch(symbols: Iterable[str], client: ReadOnlyMarketData, *, root: Path 
     payload = {"schema_version": CACHE_SCHEMA_VERSION, "source": source, "mode": MODE,
         "decision_effect": DECISION_EFFECT, "live_decision_authority": False, "real_money_authorized": False,
         "run_id": active_run_id, "market": market, "term": term, "refreshed_at": state["completed_at"],
+        "previous_publication_at": prior_cache.get("refreshed_at") if prior_cache.get("source") == source else None,
         "telemetry": {"batch_symbols": len(universe), "attempted_in_batch": len(universe), "ready_in_batch": sum(
             1 for symbol in universe if completed.get(symbol, {}).get("state") == "READY"),
             "unavailable_in_batch": sum(1 for symbol in universe if completed.get(symbol, {}).get("state") != "READY"),

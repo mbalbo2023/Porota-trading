@@ -46,8 +46,13 @@ def family_catalog_note(shadow):
 
 
 def render_paper_family_status(p, destination, tab):
+    path = view_path(destination, tab)
+    if p.filters.get("family_view") == "fuentes":
+        from .family_sources import render_references
+        return family_view_link(destination, tab, shadow=False) + render_references(p, path)
     page = paper_family_activity(p)
-    return family_view_link(destination, tab, shadow=True) + render_table(
+    sources = f"<p class='source-line'><a class='button' href='{e(path)}?family_view=fuentes'>Fuentes por familia</a></p>"
+    return family_view_link(destination, tab, shadow=True) + sources + render_table(
         p, destination, tab, page, "Seguimiento PAPER por familia", PAPER_FAMILY,
         PAPER_FAMILY_DETAIL, aggregate=True, identity=False, evidence=False, note=page.reason)
 
@@ -61,6 +66,9 @@ def family_view_link(destination, tab, *, shadow):
 
 
 def scalping_status(p):
+    from datetime import timezone
+    from .projection import TZ
+
     row = p.scalping_worker
     current = row["freshness"] == "FRESH"
     if not current:
@@ -81,6 +89,8 @@ def scalping_status(p):
         cut += " · Prioridad SHADOW"
     elif priority == "IOL_WEBSOCKET":
         cut += " · Prioridad WebSocket IOL"
+    if detail.get("cycle_trigger") == "REST_CONFIRMATION":
+        cut += " · Nueva confirmación REST"
     evaluated = detail.get("evaluated")
     if (not isinstance(evaluated, list) or len(evaluated) > 40 or
             not all(isinstance(key, list) and len(key) == 5 and
@@ -95,6 +105,16 @@ def scalping_status(p):
         metric("Ventanas confirmadas", row.get("confirmed_identities"), kind="count"),
         metric("Candidatos de entrada", row.get("candidates"), kind="count"),
     ))
+    if (getattr(p, "market_provider", None) == "IOL_REST" and
+            "attempted_at" in p.store.columns("intraday_scalping_iol_cycles")):
+        start = p.now.astimezone(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+        bounds = [stamp.astimezone(timezone.utc).isoformat(timespec="microseconds") for stamp in (start, p.now)]
+        counts = p.store.query("SELECT COUNT(*) AS n FROM intraday_scalping_iol_cycles "
+                               "WHERE attempted_at BETWEEN ? AND ?", bounds)
+        cards += metric("Ciclos registrados en la rueda", counts[0]["n"] if counts else None,
+                        kind="count", reason="El historial de ciclos no pudo leerse.")
+        if type(detail.get("batch_limit")) is int:
+            cards += metric("Cupo por selección completa", detail["batch_limit"], kind="count")
     exact = ""
     if isinstance(row.get("variant_results"), list):
         exact = ("<details><summary class='button'>Ver diagnóstico por variante</summary>" +

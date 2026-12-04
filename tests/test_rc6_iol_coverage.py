@@ -1,5 +1,5 @@
 from rc6_dynamic_universe.iol_coverage import (
-    book_followup, coverage_feasibility, current_trade_receipts, plan_stream_coverage, stream_batches,
+    SampledTradeCoverage, book_followup, coverage_feasibility, current_trade_receipts, plan_stream_coverage, stream_batches,
 )
 
 
@@ -8,6 +8,65 @@ def key(index, family="ACCIONES"):
 
 
 BUDGET = {"scanner_batch_limit": 12, "scanner_calls_per_instrument": 3, "batches_per_minute": 1}
+
+
+def test_sampled_trades_count_blocked_mature_events_and_only_their_exact_pairs():
+    from datetime import datetime, timedelta, timezone
+
+    start = datetime(2026, 12, 4, 18, tzinfo=timezone.utc)
+    owner = "a" * 64
+    coverage = SampledTradeCoverage()
+
+    def row(identity, second):
+        at = start + timedelta(seconds=second)
+        return {"state": "TRADE_OBSERVED", "identity": identity, "trade_at": at,
+                "received_at": at, "scalping_span": True}
+
+    def cut(second, rows=(), pairs=(), confirmed=None):
+        at = start + timedelta(seconds=second)
+        return coverage.update(rows, pairs, sampled_at=at, finished_at=at, generation=owner,
+                               no_slot=not pairs, prior_confirmed=confirmed or {})
+
+    first, later, other = row(key(1), 4), row(key(1), 11), row(key(2), 3)
+    assert cut(0, [row(key(1), -4)])["new_events"] == 0
+    held = cut(5, [first, other, first, row(key(3, "BONOS"), 4)])
+    assert held["scope_cycle"] == 2
+    assert (held["new_events"], held["new_when_no_slot"], held["pending"]) == (2, 2, 2)
+    ignored = row(key(3), 4)
+    prior = {key(3): (ignored["trade_at"], ignored["received_at"])}
+    pair = (key(1), later["trade_at"], later["received_at"], later["received_at"], owner)
+    wrong_owner = (key(2), other["trade_at"], other["received_at"], other["received_at"], "b" * 64)
+    scoped = cut(12, [later, other, ignored], [pair, pair, wrong_owner], prior)
+    assert (scoped["new_events"], scoped["new_when_no_slot"], scoped["confirmed"], scoped["pending"]) == (1, 0, 1, 2)
+    assert cut(65, [later], [pair])["confirmed"] == 0
+    expired = cut(125)
+    assert (expired["expired_without_pair"], expired["mature_expired_without_pair"], expired["pending"]) == (2, 2, 0)
+    assert cut(130, [first])["expired_without_pair"] == 0
+
+
+def test_sampled_trade_gap_or_owner_change_does_not_publish_expiry_and_memory_is_bounded():
+    from datetime import datetime, timedelta, timezone
+    import json
+
+    at = datetime(2026, 12, 4, 18, tzinfo=timezone.utc)
+    coverage = SampledTradeCoverage()
+    coverage.MAX_EVENTS = 2
+
+    def cut(at, owner, count=0, sampled=True):
+        rows = [{"state": "TRADE_OBSERVED", "identity": key(i), "trade_at": at,
+                 "received_at": at} for i in range(count)]
+        return coverage.update(rows, [], sampled_at=at if sampled else None, finished_at=at,
+                               generation=owner, no_slot=True, prior_confirmed={})
+
+    receipt = cut(at, "a" * 64, 3)
+    assert receipt["status"] == "PARTIAL" and receipt["overflow_samples"] == 1
+    assert len(coverage.events) == 2 and len(json.dumps(receipt)) < 400
+    reset = cut(at + timedelta(seconds=5), "b" * 64, 1)
+    assert reset["scope_cycle"] == 1 and reset["untracked_on_reset"] == 2 and reset["expired_without_pair"] == 0
+    gap = cut(at + timedelta(seconds=130), "b" * 64, 1)
+    assert gap["untracked_on_reset"] == 1 and gap["expired_without_pair"] == 0
+    failed = cut(at + timedelta(seconds=140), None, sampled=False)
+    assert failed == {"status": "UNAVAILABLE", "untracked_on_reset": 1}
 
 
 def test_one_stream_sweeps_540_exact_keys_without_consuming_deep_slots():
