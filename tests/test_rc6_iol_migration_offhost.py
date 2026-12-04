@@ -184,12 +184,12 @@ def iol_gateway(tmp_path, tmp_path_factory):
         yield gateway
 
 
-def test_iol_paper_deploy_sets_the_verified_rate_and_respects_an_explicit_override():
+def test_iol_paper_deploy_defaults_to_auto_and_respects_an_explicit_override():
     from scripts.porota_rootless_host import Hold, runtime_environments
 
     dashboard = {"DASHBOARD_ACCESS_TOKEN": "offhost-dashboard"}
     observer, dashboard_env = runtime_environments({}, dashboard, "a" * 40, "b" * 40, provider="IOL_REST")
-    assert observer["POROTA_IOL_READS_PER_MINUTE"] == "120"
+    assert observer["POROTA_IOL_READS_PER_MINUTE"] == "AUTO"
     assert observer["REAL_ORDER_CAPABILITY"] == "BLOCKED"
     assert "POROTA_IOL_READS_PER_MINUTE" not in dashboard_env
     override, _ = runtime_environments({"POROTA_IOL_READS_PER_MINUTE": "40"}, dashboard,
@@ -1262,7 +1262,9 @@ def test_iol_gateway_budget_counts_concurrent_scanner_collector_health_and_reser
     assert transport.calls.count("token") == 1
     assert status["wire_budget"] == {
         "capacity_per_minute": 40, "used_last_minute": 39, "available_non_exit": 0,
-        "min_interval_seconds": 1.0, "reserved_exit": 2, "reserved_auth": 1, "cooldown_seconds": 0}
+        "min_interval_seconds": 1.0, "reserved_exit": 2, "reserved_auth": 1, "cooldown_seconds": 0,
+        "rate_mode": "FIXED", "initial_calls_per_minute": 40, "rate_reason": "FIXED_CONFIGURATION",
+        "rate_changes_total": 0, "last_rate_window": None}
     assert status["wire_usage"]["http_results"] == {
         "health/oauth/200": 1, "collector/asset/200": 18, "scanner/quote/200": 18,
         "exit_reader/asset/200": 1, "exit_reader/depth/200": 1}

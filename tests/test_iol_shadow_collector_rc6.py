@@ -75,6 +75,56 @@ def test_rotating_batches_preserve_prior_symbols_in_latest_cache(tmp_path):
     assert result["telemetry"]["calls_total"] >= 1
 
 
+def test_failed_batch_loads_prior_quote_file_once_for_fallback_and_once_for_publication(tmp_path, monkeypatch):
+    cached = {"source": "IOL_REST", "refreshed_at": "2026-12-04T18:10:00Z", "symbols": [
+        {"symbol": symbol, "source": "IOL_REST", "quote": {"provider_observed_at": "2026-12-04T18:09:00Z"}}
+        for symbol in ("GGAL", "BMA", "CEPU")]}
+    path = collector.cache_path(tmp_path)
+    path.write_text(json.dumps(cached))
+    loads = []
+    read_json = collector._load_json
+
+    def read(path_read):
+        if path_read == path:
+            loads.append(path_read)
+        return read_json(path_read)
+
+    class Failed:
+        source = "IOL_REST"
+        uses_wire_budget = True
+
+        def call(self, method, args):
+            raise ValueError("quote unavailable")
+
+    monkeypatch.setattr(collector, "_load_json", read)
+    batch = collector.run_batch(["GGAL", "BMA", "CEPU"], Failed(), root=tmp_path,
+                                policy=collector.CollectionPolicy(retry_attempts=0))
+    assert len(loads) == 2
+    assert batch["previous_publication_at"] == cached["refreshed_at"]
+    assert all(row["source_state"] == "SOURCE_UNAVAILABLE" for row in batch["symbols"])
+
+
+def test_rotation_publication_does_not_renew_provider_quotes_or_lose_prior_publication():
+    from datetime import datetime, timedelta, timezone
+    from er_dashboard_truth_projection_rc6 import iol_truth
+
+    cut = datetime(2026, 12, 4, 18, 19, tzinfo=timezone.utc)
+    previous = cut - timedelta(seconds=80)
+
+    def quote(state, age, capture):
+        return {"state": "READY", "source_state": state, "captured_at": capture.isoformat(),
+                "quote": {"provider_observed_at": (cut - timedelta(seconds=age)).isoformat()}}
+
+    payload = {"source": "IOL_REST", "refreshed_at": cut.isoformat(), "previous_publication_at": previous.isoformat(),
+               "symbols": [quote("LIVE_FRESH", 1000, previous), quote("LIVE_FRESH", 81, previous),
+                           quote("LIVE_FRESH", 2, cut), quote("REFERENCE_ONLY", 1, cut),
+                           quote("CACHE_STALE", 1, cut), quote("LIVE_FRESH", -5, cut)]}
+    result = iol_truth(quote_payload=payload, family_payload={})["quotes"]
+    assert result["states"] == {"LIVE": 1, "CACHE_FRESH": 1, "CACHE_STALE": 2, "REFERENCE_ONLY": 2}
+    assert result["publication_interval_seconds"] == 80
+    assert result["provider_at"] == (cut - timedelta(seconds=2)).isoformat()
+
+
 def test_observation_parser_preserves_fixed_income_price_bases():
     parsed = observation._quote_summary({
         "unit_price": 841.3,

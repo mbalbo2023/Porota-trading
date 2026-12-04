@@ -1383,10 +1383,13 @@ def _heartbeat(store, *, at, state, cursor, selected=0, successful=0, failed=0,
                         connection.execute("""INSERT OR REPLACE INTO intraday_scalping_iol_cycles
                             (attempted_at,completed_at,evaluated_count,detail) VALUES(?,?,?,?)""",
                             (iol_cycle["attempted_at"], _stamp(at), iol_cycle["evaluated_count"], detail))
-                        # Retain completed selection cycles across process restarts.
+                        # Keep the whole ART session even on a busy confirmation feed.
+                        session_start = aware_datetime(at).astimezone(TZ).replace(
+                            hour=0, minute=0, second=0, microsecond=0)
                         connection.execute("""DELETE FROM intraday_scalping_iol_cycles
-                            WHERE attempted_at < (SELECT attempted_at FROM intraday_scalping_iol_cycles
-                            ORDER BY attempted_at DESC LIMIT 1 OFFSET 1023)""")
+                            WHERE attempted_at < ? AND attempted_at < (SELECT attempted_at
+                            FROM intraday_scalping_iol_cycles ORDER BY attempted_at DESC
+                            LIMIT 1 OFFSET 1023)""", (_stamp(session_start),))
             return True
         except sqlite3.OperationalError as exc:
             code = str(getattr(exc, "sqlite_errorname", "") or "").upper()
@@ -1412,7 +1415,7 @@ def _iol_scalping_priority(rows, *, at, limit):
     return tuple(key for key, priority in states.items() if priority == "HOT" or key in mature)[:limit]
 
 
-def _merge_iol_stream_windows(reader, store, windows, priority, at):
+def _merge_iol_stream_windows(reader, store, windows, priority, at, *, watch=None):
     from be_paper_engine import PaperStore
     from iol_rest_readonly_rc6 import IOLRestError
     from rc6_ppi_shared_feed import SharedFeedUnavailable
@@ -1436,6 +1439,15 @@ def _merge_iol_stream_windows(reader, store, windows, priority, at):
             continue
         points, _ = iol_intraday.inputs(live)
         temporal = event_window_contract(points, at)
+        if not temporal["passed"] and quote and len(rows) > temporal["minimum_samples"]:
+            # A still-fresh REST endpoint can predate maturity. Keep watching the
+            # later native window until the scanner confirms its actual endpoint.
+            native = iol_intraday.stream_window(rows, generation, key, at)
+            if native and native["fresh_trade_at"] > live["fresh_trade_at"]:
+                native_points, _ = iol_intraday.inputs(native)
+                native_contract = event_window_contract(native_points, at)
+                if native_contract["passed"]:
+                    live, temporal = native, native_contract
         if not temporal["passed"] and key in windows:
             archived, _ = iol_intraday.inputs(windows[key])
             if event_window_contract(archived, at)["passed"]:
@@ -1443,9 +1455,54 @@ def _merge_iol_stream_windows(reader, store, windows, priority, at):
         windows[key] = live
         if not temporal["passed"]:
             vetoes[key] = temporal["reason_code"]
-        elif not quote or not iol_intraday.quote_matches(quote, live) or _book_time_error(quote, at):
-            vetoes[key] = "IOL_SCALPING_REST_CONFIRMATION_PENDING"
+        else:
+            if watch is not None:
+                watch[key] = snapshot["id"] if snapshot else 0
+            if not quote or not iol_intraday.quote_matches(quote, live) or _book_time_error(quote, at):
+                vetoes[key] = "IOL_SCALPING_REST_CONFIRMATION_PENDING"
     return vetoes
+
+
+def _wait_iol_confirmations(store, stop, watched, deadline):
+    """Wake mature windows on a new persisted IOL pair without spending provider calls."""
+    from rc6_iol_market_gateway import EXIT_POLL_SECONDS
+
+    if not watched:
+        stop.wait(max(0, deadline - time.monotonic()))
+        return ()
+    # Each correlated lookup uses idx_snapshot_identity and reads only the latest
+    # receipt. An unverified newer observation must supersede an older valid one.
+    values = ",".join("(?,?,?,?,?,?)" for key in watched)
+    args = [value for key, seen in watched.items() for value in (*key, seen)]
+    sql = f"""WITH pending(symbol,asset_class,market,currency,settlement,seen) AS (VALUES {values})
+        SELECT q.symbol,q.asset_class,q.market,q.currency,q.settlement FROM pending p
+        JOIN market_snapshots q ON q.id=(
+            SELECT id FROM market_snapshots WHERE symbol=p.symbol AND asset_class=p.asset_class
+              AND settlement=p.settlement AND currency=p.currency AND market=p.market AND id>p.seen
+            ORDER BY id DESC LIMIT 1)
+        LEFT JOIN market_snapshots prior ON prior.id=p.seen
+        WHERE q.source='PRODUCTION_PAPER' AND q.metadata_source='IOL_REST'
+          AND q.iol_trade_evidence IS NOT NULL AND q.opening_block_reason=''
+          AND (q.source,q.metadata_source,q.opening_block_reason,q.trade_at,q.book_at,q.last,
+               q.bid,q.ask,q.bid_size,q.ask_size,q.iol_trade_evidence)
+              IS NOT (prior.source,prior.metadata_source,prior.opening_block_reason,prior.trade_at,prior.book_at,
+                      prior.last,prior.bid,prior.ask,prior.bid_size,prior.ask_size,prior.iol_trade_evidence)"""
+    try:
+        with closing(store.connect()) as connection:
+            while not stop.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                stop.wait(min(EXIT_POLL_SECONDS, remaining))
+                if stop.is_set() or time.monotonic() >= deadline:
+                    break
+                changed = tuple(tuple(row) for row in connection.execute(sql, args))
+                if changed:
+                    return changed
+    except sqlite3.OperationalError:
+        # A busy or migrating store still gets its normal full selection.
+        stop.wait(max(0, deadline - time.monotonic()))
+    return ()
 
 
 def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
@@ -1455,28 +1512,39 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
     from rc6_ppi_shared_feed import SharedFeedUnavailable
 
     reader = None
+    watched = {}
+    confirmations = ()
     try:
         while not stop.is_set():
             at = aware_datetime(clock_fn())
             if not _market_open(at):
+                watched.clear()
+                confirmations = ()
                 _heartbeat(store, at=at, state="WAITING_MARKET", cursor=0,
                            detail="IOL REST · espera rueda PAPER")
                 stop.wait(20)
                 continue
             attempted = at
+            if not confirmations:
+                watched.clear()
+                deadline = time.monotonic() + min(interval, 60)
             try:
                 priority, priority_reason = None, "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"
                 try:
                     if reader is None:
                         reader = connect_iol_gateway_reader(store.path, consumer="scalping")
-                    if callable(getattr(reader, "scalping_trades", None)):
-                        rows = reader.recent_trades(limit=batch_limit)
+                    if confirmations:
+                        priority = confirmations
+                        priority_reason = "IOL_NEW_REST_CONFIRMATION"
                     else:
-                        rows = reader.recent_trades()
-                    at = aware_datetime(clock_fn())
-                    priority = _iol_scalping_priority(rows, at=at, limit=batch_limit)
-                    priority_reason = ("IOL_WS_PRIORITY" if priority else "IOL_WS_NO_HOT_CANDIDATES"
-                                       if priority is not None else "IOL_WS_NO_FRESH_CANDIDATES")
+                        if callable(getattr(reader, "scalping_trades", None)):
+                            rows = reader.recent_trades(limit=batch_limit)
+                        else:
+                            rows = reader.recent_trades()
+                        at = aware_datetime(clock_fn())
+                        priority = _iol_scalping_priority(rows, at=at, limit=batch_limit)
+                        priority_reason = ("IOL_WS_PRIORITY" if priority else "IOL_WS_NO_HOT_CANDIDATES"
+                                           if priority is not None else "IOL_WS_NO_FRESH_CANDIDATES")
                 except (IOLRestError, SharedFeedUnavailable) as exc:
                     if reader is not None and iol_gateway_reader_needs_reattach(exc):
                         reader.close()
@@ -1484,7 +1552,9 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 rejected = {}
                 with closing(store.connect()) as connection:
                     windows = iol_intraday.read_windows(connection, at, identities=priority, rejections=rejected)
-                stream_vetoes = _merge_iol_stream_windows(reader, store, windows, priority, at)
+                for key in confirmations:
+                    watched.pop(key, None)
+                stream_vetoes = _merge_iol_stream_windows(reader, store, windows, priority, at, watch=watched)
                 recent = [key for key in (windows if priority is None else priority) if key in windows
                           and 0 <= (at - windows[key]["fresh_trade_at"]).total_seconds() <= INTRADAY_SOURCE_MAX_AGE_SECONDS]
                 if priority is None:
@@ -1534,6 +1604,8 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 cycle = {"source": iol_intraday.SOURCE, "reason": reason,
                          "priority_source": "BASELINE" if priority is None else "IOL_WEBSOCKET",
                          "priority_reason": priority_reason, "attempted_at": _stamp(attempted),
+                         "cycle_trigger": "REST_CONFIRMATION" if confirmations else "FULL_SELECTION",
+                         "batch_limit": batch_limit,
                          "prioritized_count": len(priority) if priority is not None else None,
                          "with_window_count": sum(key in windows for key in assessed),
                          "native_window_count": sum(windows.get(key, {}).get("source") == "IOL_GATEWAY_TRADE_SERIES" for key in assessed),
@@ -1541,13 +1613,14 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                          "observed": recent, "evaluated": evaluated, "variant_results": per_identity}
                 _heartbeat(store, at=clock_fn(), state="RUNNING" if confirmed else "OBSERVING_IOL", cursor=0,
                            selected=len(recent), successful=len(recent), confirmed=confirmed, candidates=candidates,
-                           detail=json.dumps(cycle, sort_keys=True), iol_cycle=cycle)
+                           detail=json.dumps(cycle, sort_keys=True, separators=(",", ":")), iol_cycle=cycle)
             except sqlite3.OperationalError:
+                watched.clear()
                 cycle = {"reason": "IOL_SCALPING_SAMPLE_READ_UNAVAILABLE",
                          "attempted_at": _stamp(attempted), "evaluated_count": 0}
                 _heartbeat(store, at=clock_fn(), state="DEGRADED", cursor=0, failed=1,
                            detail=json.dumps(cycle, sort_keys=True), iol_cycle=cycle)
-            stop.wait(min(interval, 60))
+            confirmations = _wait_iol_confirmations(store, stop, watched, deadline)
     finally:
         if reader is not None:
             reader.close()

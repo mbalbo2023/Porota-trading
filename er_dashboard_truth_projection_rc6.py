@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+from bs_instrument_contracts import aware_datetime
+from rc6_iol_intraday import FRESH_SECONDS
 from rc6_signal_contracts import CONFIRMED_INTRADAY_PRICE_STATES
 
 
@@ -99,6 +101,8 @@ def normalize_iol_state(raw_state: Any, *, fallback_cache_state: Any = None) -> 
         return "LIVE"
     if raw == "CACHE_FRESH":
         return "CACHE_FRESH"
+    if raw == "REFERENCE_ONLY":
+        return "REFERENCE_ONLY"
     if raw in {"CACHE_STALE", "STALE"}:
         return "CACHE_STALE"
     if raw in {"SOURCE_UNAVAILABLE", "UNAVAILABLE", "EMPTY_UNEXPECTED", "INSUFFICIENT_DATA", ""}:
@@ -110,20 +114,49 @@ def normalize_iol_state(raw_state: Any, *, fallback_cache_state: Any = None) -> 
 
 def _quote_summary(payload):
     states, source_states = defaultdict(int), defaultdict(int)
+    last_event = None
+    published = payload.get("refreshed_at")
+    previous = payload.get("previous_publication_at")
     symbols = payload.get("symbols")
     for row in symbols if isinstance(symbols, list) else ():
         if not isinstance(row, dict):
             continue
         raw = str(row.get("source_state") or row.get("state") or "SOURCE_UNAVAILABLE").upper()
         state = normalize_iol_state(row.get("state"), fallback_cache_state=raw)
-        if raw == "SOURCE_UNAVAILABLE" and state == "LIVE":
-            state = "SOURCE_UNAVAILABLE"
+        if state == "LIVE":
+            state = normalize_iol_state(raw)
+        if row.get("source", payload.get("source")) == "IOL_REST" and state in {"LIVE", "CACHE_FRESH", "CACHE_STALE"}:
+            # A new publication retains symbols from earlier rotations. Its
+            # mtime and READY transport flag do not renew their native prices.
+            try:
+                event = aware_datetime((row.get("quote") or {}).get("provider_observed_at"))
+                captured = aware_datetime(row.get("captured_at"))
+                cut = aware_datetime(published)
+                if not event <= captured <= cut:
+                    raise ValueError("IOL_QUOTE_CLOCK_ORDER")
+                old = (cut - event).total_seconds() > FRESH_SECONDS
+                if state != "CACHE_STALE" or old:
+                    last_event = max(event, last_event) if last_event is not None else event
+                if old:
+                    state = "CACHE_STALE"
+                elif state == "LIVE" and previous and captured <= aware_datetime(previous) <= cut:
+                    state = "CACHE_FRESH"
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                state = "REFERENCE_ONLY"
         states[state] += 1
         source_states[raw] += 1
     total = sum(states.values())
+    recorded = next((name for name in ("LIVE", "CACHE_FRESH", "CACHE_STALE", "REFERENCE_ONLY")
+                     if states.get(name)), "SOURCE_UNAVAILABLE")
+    try:
+        interval = (aware_datetime(published) - aware_datetime(previous)).total_seconds()
+        interval = round(interval, 1) if interval >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        interval = None
     return {"total": total, "states": dict(states), "source_states": dict(source_states),
-            "as_of": payload.get("refreshed_at"), "state": normalize_iol_state(
-                payload.get("cache_state") or ("LIVE" if total else "SOURCE_UNAVAILABLE"))}
+            "provider_at": last_event.isoformat() if last_event else None,
+            "publication_interval_seconds": interval, "as_of": published,
+            "state": normalize_iol_state(payload.get("cache_state") or recorded)}
 
 
 def _family_summary(payload):

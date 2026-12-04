@@ -37,6 +37,11 @@ def cycle_evidence(metrics, pairs, budget, *, complete):
     wire_usage = metrics.get("wire_usage")
     if isinstance(wire_usage, dict) and _ASSET_REUSE_COUNTER in wire_usage:
         receipt[_ASSET_REUSE_COUNTER] = wire_usage[_ASSET_REUSE_COUNTER]
+    wire_budget = metrics.get("wire_budget")
+    if isinstance(wire_budget, dict) and wire_budget.get("rate_mode") in ("AUTO", "FIXED"):
+        receipt["rate_control"] = {key: wire_budget[key] for key in (
+            "rate_mode", "rate_reason", "capacity_per_minute", "initial_calls_per_minute", "rate_changes_total")
+            if key in wire_budget}
     return receipt
 
 
@@ -63,11 +68,16 @@ def _wire_count(value):
     return value
 
 
-def _configuration(cycle):
+def _cycle_owner(cycle):
     generation = cycle["generation"]
     if (cycle["schema"] != SCHEMA or cycle["provider"] != "IOL_REST"
             or not isinstance(generation, str) or not fullmatch(r"[0-9a-f]{64}", generation)):
         raise ValueError("IOL_CAPACITY_GATEWAY_UNVERIFIED")
+    return generation
+
+
+def _configuration(cycle):
+    generation = _cycle_owner(cycle)
     budget = cycle["budget"]
     calls = _wire_count(budget["calls_per_minute"])
     limit = _wire_count(budget["scanner_batch_limit"])
@@ -76,10 +86,89 @@ def _configuration(cycle):
     exit_calls = _wire_count(budget["planned_exit_calls"])
     auth_calls = _wire_count(budget.get("planned_auth_calls", 1))
     collector_calls = _wire_count(budget.get("planned_collector_calls", 0))
-    if not (cost == 3 and batch_count > 0 and exit_calls > 0 and auth_calls > 0
-            and 0 < limit and limit * cost * batch_count + exit_calls + auth_calls + collector_calls <= calls):
+    if not (cost == 3 and batch_count > 0 and exit_calls > 0 and auth_calls > 0 and calls > 0):
         raise ValueError("IOL_CAPACITY_BUDGET_UNVERIFIED")
+    if not limit:
+        raise ValueError("IOL_CAPACITY_NO_SCANNER_SLOT")
+    if limit * cost * batch_count + exit_calls + auth_calls + collector_calls > calls:
+        raise ValueError("IOL_CAPACITY_BUDGET_UNVERIFIED")
+    if "exit_scope_sha256" in budget or "uncached_exit_calls" in budget:
+        if (not isinstance(budget.get("exit_scope_sha256"), str)
+                or not fullmatch(r"[0-9a-f]{64}", budget["exit_scope_sha256"])
+                or _wire_count(budget["uncached_exit_calls"]) < exit_calls):
+            raise ValueError("IOL_CAPACITY_BUDGET_UNVERIFIED")
     return {"schema": SCHEMA, "generation": generation, "budget": budget}
+
+
+def _policy_basis(config):
+    budget = config["budget"]
+    if "exit_scope_sha256" not in budget:
+        return config
+    # The owner's exact-key metadata leases age between cycles. Compare the
+    # portfolio and the fixed rules, while enforcing each cycle's own limit.
+    dynamic = {"planned_exit_calls", "scanner_batch_limit", "batches_per_minute"}
+    return {**config, "budget": {key: value for key, value in budget.items() if key not in dynamic}}
+
+
+def _pair_clocks(cycle, generation, start, end):
+    pairs = {}
+    for identity, trade, book, received, owner in cycle["pairs"]:
+        key = tuple(identity)
+        trade, book, received = stamp(trade), stamp(book), stamp(received)
+        if (len(key) != 5 or key[2] != "BYMA" or key in pairs or owner != generation
+                or not all(isinstance(part, str) and part for part in key)
+                or not start <= received <= end
+                or any(not 0 <= (received-clock).total_seconds() <= FRESH_SECONDS for clock in (trade, book))):
+            raise ValueError("IOL_CAPACITY_PAIR_UNVERIFIED")
+        pairs[key] = (trade, book, received)
+    return pairs
+
+
+def _observed_cycles(cycles, now):
+    """Describe the sampled physical cut even when it cannot authorize OPEN."""
+    observation = {}
+    try:
+        latest = cycles[-1]
+        generation = _cycle_owner(latest)
+        start, end = stamp(latest["started_at"]), stamp(latest["finished_at"])
+        if not start <= end <= now:
+            return observation
+        observation["observed_at"] = end.isoformat()
+        budget = latest.get("budget")
+        if isinstance(budget, dict):
+            for key in ("calls_per_minute", "scanner_batch_limit", "planned_exit_calls", "planned_collector_calls"):
+                value = budget.get(key)
+                if type(value) is int and value >= 0:
+                    observation[key] = value
+        control = latest.get("rate_control")
+        if isinstance(control, dict) and control.get("rate_mode") in ("AUTO", "FIXED"):
+            observation["rate_mode"] = control["rate_mode"]
+            reason = control.get("rate_reason")
+            if isinstance(reason, str) and fullmatch(r"[A-Z][A-Z0-9_]{1,63}", reason):
+                observation["rate_reason"] = reason
+            for key in ("capacity_per_minute", "initial_calls_per_minute", "rate_changes_total"):
+                value = control.get(key)
+                if type(value) is int and value >= 0:
+                    observation[key] = value
+        if latest.get("authenticated") is True and latest.get("subscribed") is True:
+            observation["latest_pair_count"] = len(_pair_clocks(latest, generation, start, end))
+        sampled_events = latest.get("sampled_ws_events")
+        if isinstance(sampled_events, dict):
+            counters = ("scope_cycle", "new_events", "new_when_no_slot", "confirmed", "expired_without_pair",
+                        "mature_expired_without_pair", "pending", "untracked_on_reset", "overflow_samples")
+            observation["sampled_ws_events"] = {key: sampled_events[key] for key in counters
+                if type(sampled_events.get(key)) is int and sampled_events[key] >= 0}
+            for key in ("scope_started_at", "status"):
+                value = sampled_events.get(key)
+                if isinstance(value, str) and len(value) <= 48:
+                    observation["sampled_ws_events"][key] = value
+        sampled = [c for c in cycles if _cycle_owner(c) == generation
+                   and stamp(c["started_at"]) <= stamp(c["finished_at"]) <= end]
+        observation["completed_cycles"] = sum(c.get("complete") is True and c.get("authenticated") is True
+                                              and c.get("subscribed") is True for c in sampled)
+    except (KeyError, TypeError, IndexError, ValueError, OverflowError):
+        pass
+    return observation
 
 
 def safe_iol_capacity(cycles, *, as_of):
@@ -89,6 +178,9 @@ def safe_iol_capacity(cycles, *, as_of):
               "slots_by_endpoint": {}, "shared_global_slots": 0, "mode": "SHADOW",
               "source": "IOL_REST", "configuration_fingerprint": digest({"schema": SCHEMA}),
               "production_limit_modified": False, "real_orders_sent": 0, "real_routes": "NOT_CALLED"}
+    observation = _observed_cycles(cycles, now)
+    if observation:
+        result["observation"] = observation
     try:
         if not byma_paper_spot_open(now):
             raise ValueError("IOL_CAPACITY_SESSION_NOT_OPEN")
@@ -96,13 +188,14 @@ def safe_iol_capacity(cycles, *, as_of):
             raise ValueError("IOL_CAPACITY_WARMING")
         config = _configuration(cycles[-1])
         generation = config["generation"]
-        limit = config["budget"]["scanner_batch_limit"]
+        policy = _policy_basis(config)
         previous_start, previous_end, previous_wire, previous_reuses = None, None, None, None
         no_rate_limits = _wire_count(cycles[0]["rate_limited_attempts"])
         tracked = None
         max_gap = 0
         for cycle in cycles:
-            if (_configuration(cycle) != config or cycle["complete"] is not True
+            current = _configuration(cycle)
+            if (_policy_basis(current) != policy or cycle["complete"] is not True
                     or cycle["authenticated"] is not True or cycle["subscribed"] is not True):
                 raise ValueError("IOL_CAPACITY_CYCLE_UNVERIFIED")
             start, end = stamp(cycle["started_at"]), stamp(cycle["finished_at"])
@@ -114,17 +207,8 @@ def safe_iol_capacity(cycles, *, as_of):
             reuses = _wire_count(cycle[_ASSET_REUSE_COUNTER]) if _ASSET_REUSE_COUNTER in cycle else None
             if _wire_count(cycle["rate_limited_attempts"]) != no_rate_limits:
                 raise ValueError("IOL_CAPACITY_RATE_LIMITED")
-            pairs = {}
-            for identity, trade, book, received, owner in cycle["pairs"]:
-                key = tuple(identity)
-                trade, book, received = stamp(trade), stamp(book), stamp(received)
-                if (len(key) != 5 or key[2] != "BYMA" or key in pairs or owner != generation
-                        or not all(isinstance(part, str) and part for part in key)
-                        or not start <= received <= end
-                        or any(not 0 <= (received-clock).total_seconds() <= FRESH_SECONDS for clock in (trade, book))):
-                    raise ValueError("IOL_CAPACITY_PAIR_UNVERIFIED")
-                pairs[key] = (trade, book, received)
-            if len(pairs) > limit:
+            pairs = _pair_clocks(cycle, generation, start, end)
+            if len(pairs) > current["budget"]["scanner_batch_limit"]:
                 raise ValueError("IOL_CAPACITY_BUDGET_UNVERIFIED")
             if tracked is None:
                 tracked = pairs
@@ -168,6 +252,14 @@ def paper_capacity(cycles, metrics, budget, *, as_of):
     if capacity["status"] != "SHADOW_RECOMMENDATION":
         return capacity
     latest = cycles[-1]
+    same_budget = latest["budget"] == budget
+    if not same_budget and isinstance(budget, dict) and "exit_scope_sha256" in budget:
+        try:
+            current = _configuration({**latest, "budget": budget})
+            same_budget = (_policy_basis(current) == _policy_basis(_configuration(latest))
+                           and budget["scanner_batch_limit"] >= capacity["safe_limit"])
+        except (KeyError, TypeError, ValueError):
+            same_budget = False
     wire_usage = metrics.get("wire_usage") if isinstance(metrics, dict) else None
     live_reuses = wire_usage.get(_ASSET_REUSE_COUNTER) if isinstance(wire_usage, dict) else None
     if (not isinstance(metrics, dict) or metrics.get("provider") != "IOL_REST"
@@ -180,8 +272,10 @@ def paper_capacity(cycles, metrics, budget, *, as_of):
             or metrics["rate_limited_attempts"] != latest["rate_limited_attempts"]
             or (_ASSET_REUSE_COUNTER in latest and
                 (type(live_reuses) is not int or live_reuses < latest[_ASSET_REUSE_COUNTER]))
-            or latest["budget"] != budget):
-        return {"status": "NO_VERIFICADO", "reason_codes": ["IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED"]}
+            or not same_budget):
+        return {"status": "NO_VERIFICADO", "safe_limit": 0, "source": "IOL_REST",
+                "observation": capacity.get("observation", {}),
+                "reason_codes": ["IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED"]}
     return capacity
 
 

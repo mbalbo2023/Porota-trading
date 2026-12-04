@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from email.utils import parsedate_to_datetime
 import json
 import math
 import os
@@ -40,6 +41,16 @@ class _NoRedirect(HTTPRedirectHandler):
 
 def _object(value):
     return value if isinstance(value, dict) else {}
+
+
+def _retry_after_seconds(value, now):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value.strip()):
+        return int(value.strip())
+    try:
+        at = parsedate_to_datetime(value)
+        return max(0, math.ceil(at.timestamp() - now)) if at.tzinfo is not None else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 def _positive(value):
@@ -121,37 +132,46 @@ class IOLRestReadOnly:
         started = time.monotonic()
         status = "TRANSPORT_ERROR"
         body_bytes = None
+        wire_ended = None
+        valid = False
         try:
-            with self.opener.open(request, timeout=8) as response:
-                code = getattr(response, "status", None)
-                status = str(code) if type(code) is int else "HTTP_STATUS_UNAVAILABLE"
-                raw = response.read(RESPONSE_LIMIT + 1)
-                body_bytes = len(raw)
-        except HTTPError as exc:
-            with exc:
-                status = str(exc.code)
-                retry = exc.headers.get("Retry-After", "")
-                retry_after = int(retry) if re.fullmatch(r"[0-9]{1,6}", retry) else None
-                if exc.code == 429 and self.governor is not None:
-                    self.governor.trip(retry_after)
-                raise IOLRestError("IOL_REST_HTTP_ERROR", status_code=exc.code,
-                                   retry_after=retry_after) from None
-        except (URLError, TimeoutError, OSError):
-            raise IOLRestError("IOL_REST_TRANSPORT_UNAVAILABLE", failure_class="TRANSPORT") from None
+            try:
+                with self.opener.open(request, timeout=8) as response:
+                    code = getattr(response, "status", None)
+                    status = str(code) if type(code) is int else "HTTP_STATUS_UNAVAILABLE"
+                    raw = response.read(RESPONSE_LIMIT + 1)
+                    body_bytes = len(raw)
+                wire_ended = time.monotonic()
+            except HTTPError as exc:
+                with exc:
+                    status = str(exc.code)
+                    retry_after = _retry_after_seconds(exc.headers.get("Retry-After", ""), self.clock())
+                    if exc.code == 429 and self.governor is not None:
+                        self.governor.trip(retry_after)
+                    raise IOLRestError("IOL_REST_HTTP_ERROR", status_code=exc.code,
+                                       retry_after=retry_after) from None
+            except (URLError, TimeoutError, OSError):
+                status = "TRANSPORT_ERROR"
+                raise IOLRestError("IOL_REST_TRANSPORT_UNAVAILABLE", failure_class="TRANSPORT") from None
+            try:
+                if len(raw) > RESPONSE_LIMIT:
+                    raise ValueError
+                payload = json.loads(raw)
+                if not isinstance(payload, dict) or payload.get("error") is not None or payload.get("data") is None:
+                    raise ValueError
+            except (UnicodeError, ValueError):
+                raise IOLRestError("IOL_REST_RESPONSE_UNVERIFIED") from None
+            valid = True
+            return payload["data"]
         finally:
+            ended = time.monotonic() if wire_ended is None else wire_ended
+            feedback = getattr(self.governor, "record_response", None)
+            if feedback is not None:
+                feedback(market_read=auth is None, status=status, elapsed=ended - started, valid=valid)
             if self.wire_observer is not None:
                 endpoint = "oauth" if auth is not None else (
                     "asset" if path.startswith("/broker/assets/") else path.rsplit("/", 1)[-1])
-                self.wire_observer(endpoint, started, time.monotonic(), status, body_bytes)
-        try:
-            if len(raw) > RESPONSE_LIMIT:
-                raise ValueError
-            payload = json.loads(raw)
-            if not isinstance(payload, dict) or payload.get("error") is not None or payload.get("data") is None:
-                raise ValueError
-            return payload["data"]
-        except (UnicodeError, ValueError):
-            raise IOLRestError("IOL_REST_RESPONSE_UNVERIFIED") from None
+                self.wire_observer(endpoint, started, ended, status, body_bytes)
 
     def _credentials(self):
         from scripts.porota_rootless_host import Hold, parse_env, read_regular

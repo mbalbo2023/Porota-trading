@@ -393,6 +393,13 @@ def table(page, title, columns, extra=(), *, path="", filters=None, table_id="ma
         drawer_fields = tuple(dict.fromkeys((*(() if aggregate or not identity else IDENTITY), *columns, *row_extra, *evidence_fields)))
         if not identity and row.get("grain") == "REFERENCE_CACHE":
             drawer_fields = tuple(f for f in drawer_fields if f.key not in {"entry_authority", "provider_clock", "conflicts", "next_check", "last_success_at"})
+            drawer_fields = tuple(dict.fromkeys((*drawer_fields, *fields(
+                "publication_interval|Intervalo entre publicaciones del colector (s)|number;"
+                "reference_sections|Referencia por sección|iol_sections"))))
+        if not identity and row.get("grain") == "IOL_MARKETDATA":
+            drawer_fields = tuple(f for f in drawer_fields
+                                  if f.key not in {"entry_authority", "conflicts", "next_check", "last_success_at"})
+            drawer_fields += fields("book_clock|Reloj del libro del mismo recibo|time")
         if not identity and row.get("grain") == "SERVICE_CHECK":
             # The internal PAPER checker publishes a check and a receipt, not
             # provider/event clocks or market-data quality for an instrument.

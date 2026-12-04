@@ -308,6 +308,55 @@ class Projection:
         return {"state": row["state"], "reason": row.get("detail")}
 
     @cached_property
+    def iol_scanner_sample(self):
+        """Bind the observer's receipt clock to the recorded IOL instrument and trade."""
+        from bs_instrument_contracts import aware_datetime
+        from rc6_iol_intraday import FRESH_SECONDS
+
+        receipt = self.runtime.get("last_market_data_at")
+        missing = "El último recibo del scanner carece de un negocio IOL con identidad y reloj conciliados."
+        receipt_age = age(receipt, self.now)
+        sample = {"receipt_clock": receipt if receipt_age is not None else None,
+                  "receipt_clock_reason": "El scanner carece de una recepción con reloj válido para el corte.",
+                  "provider_clock": None, "provider_clock_reason": missing, "data_freshness": UNKNOWN,
+                  "data_freshness_reason": missing, "book_clock": None, "book_clock_reason": missing,
+                  "data_quality": missing}
+        required = {"id", "symbol", "asset_class", "market", "currency", "settlement", "trade_at", "book_at",
+                    "observed_at", "source", "metadata_source", "last_kind", "iol_trade_evidence"}
+        if receipt_age is None or not required <= self.store.columns("market_snapshots"):
+            return sample
+        # The writer stores the very same ISO string in both tables. A release
+        # with the observed-at index can recover it even after a long run of EXIT
+        # books. Bound the legacy lookup when older schemas lack that index.
+        indexed = self.store.query("SELECT 1 FROM sqlite_master WHERE type='index' "
+                                   "AND name='idx_shadow_snapshot_observed_jd' AND tbl_name='market_snapshots'")
+        lookup = ("market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd WHERE "
+                  "julianday(observed_at)=julianday(:receipt)" if indexed else
+                  "market_snapshots WHERE id>(SELECT COALESCE(MAX(id),0)-500 FROM market_snapshots)")
+        rows = self.store.query(f"""SELECT symbol,asset_class,market,currency,settlement,trade_at,book_at,
+            CASE WHEN length(iol_trade_evidence)<=4096 THEN iol_trade_evidence END AS trade_receipt
+            FROM {lookup} AND observed_at=:receipt AND metadata_source='IOL_REST'
+            AND source='PRODUCTION_PAPER' AND last_kind='TRADE' LIMIT 2""", {"receipt": receipt})
+        if len(rows) != 1:
+            return sample
+        row = rows[0]
+        identity = [row[name] for name in ("symbol", "asset_class", "market", "currency", "settlement")]
+        event = json_object(row["trade_receipt"])
+        try:
+            trade, book, captured = map(aware_datetime, (row["trade_at"], row["book_at"], receipt))
+            if (not all(isinstance(value, str) and value.strip() and value != "UNKNOWN" for value in identity)
+                    or event.get("identity") != identity or aware_datetime(event.get("trade_at")) != trade
+                    or not re.fullmatch(r"[0-9a-f]{64}", str(event.get("gateway_generation")))
+                    or not trade <= aware_datetime(event.get("received_at")) <= captured or book > captured):
+                return sample
+        except (TypeError, ValueError, OverflowError):
+            return sample
+        sample.update(provider_clock=row["trade_at"], book_clock=row["book_at"],
+                      data_freshness=freshness(min(trade, book).isoformat(), self.now, FRESH_SECONDS),
+                      data_quality="Negocio y libro de " + " / ".join(identity))
+        return sample
+
+    @cached_property
     def runtime(self):
         state = self.store.one("observer_state")
         # The PAPER scanner deliberately sleeps for its configured interval
@@ -1072,8 +1121,11 @@ class Projection:
                            data_quality="HISTORICAL_CHECK_ONLY", cadence="NO_OPERATIONAL_ACCESS",
                            reason="La huella de PPI se conserva con su procedencia histórica. El perfil RC6 usa IOL REST.")
                 continue
-            if component in {"PPI_PRODUCTION_MARKETDATA", "IOL_REST_MARKETDATA"} and (
-                    not iol_profile or observed == "VERDE" and freshness(checked, self.now, budget) == "FRESH"):
+            if iol_profile and component == "IOL_REST_MARKETDATA":
+                row.update(self.iol_scanner_sample)
+                row.update(grain="IOL_MARKETDATA", reason=row.get("detail"),
+                           decision_effect="Entrada PAPER sujeta al negocio y al libro frescos de cada instrumento.")
+            elif component == "PPI_PRODUCTION_MARKETDATA" and not iol_profile:
                 row.update(provider_clock=self.runtime.get("last_market_data_at"),
                            data_freshness=self.runtime["market_freshness"],
                            data_quality="CURRENT_SAMPLES_ONLY")
@@ -1089,7 +1141,8 @@ class Projection:
                                   "ROJO" if runtime.get("ppi_auth") == "ERROR" else UNKNOWN) if current else UNKNOWN)
             elif iol_profile and component == "IOL_REST_AUTH":
                 auth = self.iol_authentication
-                row.update(cadence="GATEWAY_SESSION_OBSERVATION", freshness=freshness(checked, self.now, budget),
+                row.update(grain="SERVICE_CHECK", decision_effect="Vigencia de la sesión del Gateway.",
+                           cadence="GATEWAY_SESSION_OBSERVATION", freshness=freshness(checked, self.now, budget),
                            state=auth["state"], reason=auth["reason"])
             elif component == "GEMINI_DECISION":
                 # The AI check is event-driven; an old GREEN is historical.
@@ -1122,7 +1175,7 @@ class Projection:
             else:
                 section_live = sum(v["state"] == "LIVE" for v in sections.values())
                 if live + section_live == 0:
-                    state = ("REFERENCE_ONLY" if any(v["state"] == "REFERENCE_ONLY" for v in sections.values())
+                    state = ("REFERENCE_ONLY" if quote_states.get("REFERENCE_ONLY") or any(v["state"] == "REFERENCE_ONLY" for v in sections.values())
                              else "CACHE_ONLY" if any(v["state"] in {"CACHE_FRESH", "CACHE_STALE"} for v in sections.values())
                              or any(quote_states.get(k) for k in ("CACHE_FRESH", "CACHE_STALE")) else "SOURCE_UNAVAILABLE")
                 elif live < quotes.get("total", 0) or section_live < len(sections):
@@ -1138,11 +1191,14 @@ class Projection:
                                  "state": state, "observed_state": quotes.get("state") or UNKNOWN,
                                  "freshness": "FRESH" if current else "STALE" if quote_clock or family_clock else UNKNOWN,
                                  "check_freshness": ("FRESH" if current else "STALE" if quote_clock and family_clock else UNKNOWN),
-                                 "data_freshness": freshness(quote_clock, self.now, 180),
-                                 "data_quality": f"{quotes.get('total', 0)} cotizaciones: {breakdown}; {unavailable}/{len(sections)} secciones no disponibles",
+                                 "data_freshness": freshness(quotes.get("provider_at"), self.now, 120),
+                                 "data_freshness_reason": "El caché de cotizaciones carece de un reloj nativo IOL conciliado.",
+                                 "data_quality": f"{quotes.get('total', 0)} cotizaciones al publicarse ({breakdown}). {unavailable}/{len(sections)} secciones no disponibles.",
                                  "as_of": quote_clock, "receipt_clock": quote_clock,
                                  "checked_age_seconds": age(quote_clock, self.now),
-                                 "cadence": "MOUNTED_IOL_CACHE; max 180s; sin llamada al proveedor",
+                                 "cadence": "Timer de referencias cada minuto en su ventana. La publicación se considera vigente durante 180 s.",
+                                 "publication_interval": quotes.get("publication_interval_seconds"),
+                                 "publication_interval_reason": "Se necesitan dos publicaciones fechadas del mismo transporte.",
                                  "reference_sections": sections, "grain": "REFERENCE_CACHE",
                                  "lkg": families.get("last_known_good_at"), "scope": "IOL quotes + families (por sección)",
                                  "source": iol["source"], "decision_effect": "OBSERVE_ONLY",

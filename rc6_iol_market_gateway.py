@@ -162,6 +162,8 @@ class _CatalogScope:
     stream_identities: dict
     exit_round_calls: int
     planned_exit_calls: int
+    opened: tuple
+    opened_digest: str
     revision: str
     state: str = "CURRENT"
 
@@ -188,6 +190,38 @@ def exit_wire_demand(open_count):
     return read_count * max(1, open_count * ceil(60 / EXIT_POLL_SECONDS))
 
 
+def exit_scope_digest(opened):
+    """Bind the wire plan to every exit traversal, including duplicate positions."""
+    return _sha(sorted(opened))
+
+
+def scanner_exit_budget(positions, metrics):
+    """Accept the owner's cache allowance only for the exact current portfolio."""
+    full = exit_wire_demand(len(positions))
+    metrics = metrics if isinstance(metrics, dict) else {}
+    planned = metrics.get("planned_exit_calls_per_minute")
+    fallback = max(full, planned) if type(planned) is int else full
+    proof = metrics.get("exit_wire_plan")
+    if (not isinstance(proof, dict) or metrics.get("provider") != "IOL_REST"
+            or metrics.get("authenticated") is not True or metrics.get("catalog_scope_state") != "CURRENT"
+            or full != planned or proof.get("position_count") != len(positions)
+            or proof.get("uncached_calls") != full):
+        return fallback, None
+    protected = proof.get("protected_calls")
+    # Each position still requires every book plus at least one cold asset.
+    minimum = (1 + ceil(60 / EXIT_POLL_SECONDS)) * len(positions) if positions else full
+    if type(protected) is not int or not minimum <= protected <= full:
+        return fallback, None
+    fields = ("symbol", "asset_class", "market", "currency", "settlement")
+    try:
+        identity_digest = exit_scope_digest([_identity(tuple(p[field] for field in fields)) for p in positions])
+    except (KeyError, ValueError, TypeError, IndexError, IOLRestError):
+        return fallback, None
+    if proof.get("scope_sha256") != identity_digest:
+        return fallback, None
+    return protected, {"exit_scope_sha256": identity_digest, "uncached_exit_calls": full}
+
+
 class IOLMarketGateway(ReadOnlyUnixFeedServer):
     """Keep the REST session and budget in the owner, one endpoint per demand."""
 
@@ -212,13 +246,16 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._scope_lock = Lock()
         self._last_scanner_attempts = {}
         self._last_scanner_books = {}
+        self._last_unfunded_trade = {}
         self._assets = {}
         self._scanner_asset_reuses = 0
         self._exit_asset_reuses = 0
         self._scanner_wire = None
         self.trade_stream = trade_stream
         self.refresh_scope(allowed, opened=opened, reference_allowed=reference_allowed)
-        self._wire = deque(maxlen=rest.governor.policy.max_calls_per_minute * 2)
+        # The effective rate can change within the minute. Expire by native
+        # attempt time so a previous rate cannot evict still-active EXIT reads.
+        self._wire = deque()
         self._wire_lock = Lock()
         self._wire_consumer = None
         self._fi_assets = {}
@@ -238,7 +275,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if set(allowed) != set(ROLE_PRIORITIES):
             raise ValueError("IOL_GATEWAY_ROLE_SCOPE_REQUIRED")
         scoped = {role: frozenset(_identity(key) for key in keys) for role, keys in allowed.items()}
-        opened = tuple(_identity(key) for key in opened)
+        opened = tuple(sorted(_identity(key) for key in opened))
         scoped["exit_reader"] |= frozenset(opened)
         references = scoped["scanner"] if reference_allowed is None else frozenset(map(_identity, reference_allowed))
         exit_round_calls = len(ROLE_ENDPOINTS["exit_reader"]) * max(1, len(opened))
@@ -246,7 +283,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         previous = self._scope
         if (previous is not None and previous.allowed == scoped
                 and previous.reference_allowed == references
-                and previous.planned_exit_calls == planned_exit_calls):
+                and previous.opened == opened):
             with self._scope_lock:
                 if previous.state != "CURRENT":
                     self._scope = replace(previous, state="CURRENT")
@@ -263,12 +300,13 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             reference_symbols[(key[0], MARKETS[key[2]])].append(key)
         stream_identities = {transport: keys[0] for transport, keys in by_transport.items() if len(keys) == 1}
         stream_keys = {identity: transport for transport, identity in stream_identities.items()}
+        opened_digest = exit_scope_digest(opened)
         revision = _sha({"allowed": {role: sorted(keys) for role, keys in scoped.items()},
                          "references": sorted(references),
-                         "planned_exit_calls": planned_exit_calls})
+                         "planned_exit_calls": planned_exit_calls, "opened_digest": opened_digest})
         with self._scope_lock:
             self._scope = _CatalogScope(scoped, references, dict(reference_symbols), stream_keys, stream_identities,
-                                        exit_round_calls, planned_exit_calls, revision)
+                                        exit_round_calls, planned_exit_calls, opened, opened_digest, revision)
             self._assets.clear()
             if previous is not None and self.trade_stream is not None:
                 retired = {key for key, identity in previous.stream_identities.items()
@@ -278,6 +316,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 for identity in previous.stream_keys.keys() - stream_keys.keys():
                     self._last_scanner_attempts.pop(identity, None)
                     self._last_scanner_books.pop(identity, None)
+                    self._last_unfunded_trade.pop(identity, None)
             self._sync_trade_catalog()
 
     def _sync_trade_catalog(self):
@@ -290,20 +329,45 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             self._scope = replace(self._scope, state="LAST_VERIFIED")
             self._assets.clear()
 
-    def _wire_reserves(self, scope):
+    def _exit_wire_plan(self, scope):
+        """Fund every depth read and a full cold round. Credit only unexpired EXIT metadata."""
+        planned = scope.planned_exit_calls
+        bearer = self._rest.stream_bearer() if scope.opened and scope.state == "CURRENT" else None
+        if bearer is None:
+            return planned
         governor = self._rest.governor
-        capacity = governor.policy.max_calls_per_minute
+        now = governor.clock()
+        bearer_hash = sha256(bearer.encode()).digest()
+        renew_at = self._rest.active["renew_at"]
+        bearer_seconds = renew_at - self._rest.clock()
+        with self._scope_lock:
+            if scope is not self._scope or now < governor.open_until:
+                return planned
+            for key in scope.opened:
+                entry = self._assets.get(("exit_reader", key))
+                if (entry is None or entry.bearer_sha256 != bearer_hash
+                        or entry.bearer_renew_at != renew_at):
+                    continue
+                remaining = min(60, entry.expires_at - now, bearer_seconds)
+                # One cold asset call per traversal remains reserved even when
+                # its metadata covers all twelve books in the rolling minute.
+                planned -= max(0, ceil(remaining / EXIT_POLL_SECONDS) - 1)
+        return planned
+
+    def _wire_reserves(self, scope, planned):
+        governor = self._rest.governor
+        capacity = governor.capacity_per_minute
         now = governor.clock()
         with self._wire_lock:
             spent = sum(consumer == "exit_reader" and endpoint != "oauth" and 0 <= now - started < 60
                         for started, _, consumer, endpoint, _, _ in self._wire)
-        reserved = max(scope.exit_round_calls, scope.planned_exit_calls - spent)
+        reserved = max(scope.exit_round_calls, planned - spent)
         return min(capacity - 1, reserved), int(capacity > 1)
 
     def _shared_entry_reserves(self, exit_reserve, auth_reserve):
         """Partition demand within the same moving window while the spot cycle runs."""
         governor = self._rest.governor
-        entry_slots = max(0, governor.policy.max_calls_per_minute - exit_reserve - auth_reserve)
+        entry_slots = max(0, governor.capacity_per_minute - exit_reserve - auth_reserve)
         collector_slots = min(self._collector_slots_per_minute,
                               max(0, entry_slots - len(ROLE_ENDPOINTS["scanner"])))
         if not collector_slots or not byma_paper_spot_open(self._clock()):
@@ -318,7 +382,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
 
     def _status(self):
         scope = self._scope
-        exit_reserve, auth_reserve = self._wire_reserves(scope)
+        planned = self._exit_wire_plan(scope)
+        exit_reserve, auth_reserve = self._wire_reserves(scope, planned)
         budget = self._rest.governor.snapshot(reserved_exit=exit_reserve, reserved_auth=auth_reserve)
         collector_slots, collector_left, _ = self._shared_entry_reserves(exit_reserve, auth_reserve)
         if collector_slots:
@@ -333,11 +398,16 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 "rate_limited_attempts": self._rest.governor.calls_429,
                 "catalog_scope_state": scope.state, "catalog_scope_revision": scope.revision,
                 "planned_exit_calls_per_minute": scope.planned_exit_calls,
+                "exit_wire_plan": {"scope_sha256": scope.opened_digest, "position_count": len(scope.opened),
+                                   "uncached_calls": scope.planned_exit_calls, "protected_calls": planned},
                 "wire_budget": budget}
 
     def _record_wire(self, endpoint, started, ended, status, body_bytes):
         with self._wire_lock:
-            self._wire.append((self._rest.governor.last, ended - started, self._wire_consumer,
+            attempt_at = self._rest.governor.last
+            while self._wire and attempt_at - self._wire[0][0] >= 60:
+                self._wire.popleft()
+            self._wire.append((attempt_at, ended - started, self._wire_consumer,
                                endpoint, status, body_bytes))
 
     def _wire_usage(self):
@@ -346,12 +416,16 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             recent = [row for row in self._wire if 0 <= now - row[0] < 60]
         results = Counter(f"{consumer}/{endpoint}/{status}" for
                           _, _, consumer, endpoint, status, _ in recent)
-        latencies = sorted(row[1] for row in recent)
+        # Percentile work stays bounded even when the effective rate grows.
+        # HTTP counts, reserves and bytes above/below still use every attempt.
+        sample_size = min(1024, len(recent))
+        latencies = sorted(recent[((2*i + 1) * len(recent)) // (2*sample_size)][1] for i in range(sample_size))
         return {
             "attempts_last_second": sum(now - row[0] < 1 for row in recent),
             "attempts_last_minute": len(recent),
             "http_results": dict(results),
             "response_body_bytes_read": sum(row[5] or 0 for row in recent),
+            "latency_sample_count": sample_size,
             "scanner_asset_reuses_total": self._scanner_asset_reuses,
             "exit_asset_reuses_total": self._exit_asset_reuses,
             "latency_ms_p50": round(1000 * latencies[ceil(.5 * len(latencies)) - 1], 2) if latencies else None,
@@ -490,7 +564,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         governor = self._rest.governor
         before = governor.calls_total
         self._wire_consumer = consumer
-        exit_reserve, auth_reserve = self._wire_reserves(self._scope)
+        exit_reserve, auth_reserve = self._wire_reserves(scope, self._exit_wire_plan(scope))
         _, collector_left, scanner_left = self._shared_entry_reserves(exit_reserve, auth_reserve)
         if priority == "EXIT_CRITICAL":
             exit_reserve = 0
@@ -768,6 +842,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                     observations[identity] = (trade_at, received_at, self._bbo_ranking(sample, checked_at))
                     if identity[1] in EQUITY_FAMILIES and sample.get("scalping_span") is True:
                         native_spans.add(identity)
+                    else:
+                        native_spans.discard(identity)
             recent_book_floor = time.monotonic_ns() - RECENT_TRADE_SECONDS * 10**9
             scalping = request["consumer"] == "scalping"
             ranking = {
@@ -793,7 +869,36 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 for identity in ordered[:limit]]
         proof = {"provider": SOURCE, "session_generation": self._generation, "limit": limit,
                  "observations": rows}
-        return self._response("OK", limit=limit, observations=rows, receipt_sha256=_sha(proof))
+        result = self._response("OK", limit=limit, observations=rows, receipt_sha256=_sha(proof))
+        if (not scalping and self._rest.governor.adaptive and native_spans
+                and result["authenticated"] and result["trade_stream_state"] == "SUBSCRIBED"
+                and byma_paper_spot_open(checked_at)):
+            self._observe_unfunded_confirmations(scope, rows, recent_book_floor, result)
+        return result
+
+    def _observe_unfunded_confirmations(self, scope, rows, book_floor, status):
+        budget = status["wire_budget"]
+        if budget["cooldown_seconds"] > 0:
+            return
+        cost = len(ROLE_ENDPOINTS["scanner"])
+        nominal = max(0, budget["capacity_per_minute"] - status["planned_exit_calls_per_minute"]
+                      - budget["reserved_auth"] - budget.get("collector_slots_per_minute", 0))
+        available = budget.get("available_scanner", budget["available_non_exit"])
+        funded = min(nominal, available) // cost
+        with self._scope_lock:
+            if scope is not self._scope:
+                return
+            waiting = {tuple(row["identity"]): row["trade_at"] for row in rows if row.get("scalping_span") is True}
+            waiting = {key: trade for key, trade in waiting.items() if key not in scope.opened and
+                       (key not in self._last_scanner_books or self._last_scanner_books[key] < book_floor)}
+            missing = len(waiting) - funded
+            if missing <= 0:
+                return
+            # All trade clocks here are normalized UTC ISO strings. Keep at most
+            # one watermark per exact catalog identity across control windows.
+            new = {key: trade for key, trade in waiting.items() if trade > self._last_unfunded_trade.get(key, "")}
+            self._last_unfunded_trade.update(new)
+        self._rest.governor.note_unfunded_reads(min(missing, len(new)) * cost)
 
     def _scalping_trades(self, request, peer_pid):
         self._validate_trade_request(request, peer_pid, SCALPING_TRADES_FIELDS, consumers=("scalping",))

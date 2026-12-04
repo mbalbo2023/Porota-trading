@@ -32,6 +32,9 @@ docs/*
 !docs/evidence/
 docs/evidence/*
 !docs/evidence/rc6-fi-paper-sale-sources.json
+!docs/audit/
+docs/audit/*
+!docs/audit/RC6_FAMILY_SOURCES_2026-12-04.json
 *.pdf
 .secrets
 data/observer

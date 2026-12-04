@@ -1,5 +1,5 @@
 """Trader-oriented table contracts shared by pure views."""
-from .components import fields, notice, table
+from .components import fields, lookup, notice, table
 
 OPPORTUNITIES = fields("rank|Prioridad|number;symbol|Ticker;state|Observación|status;strategy|Estrategia;tradeability|Tradeability · no direccional|score;reason_display|Motivos principales")
 OPPORTUNITY_DETAIL = fields("engine|Plan de observación;priority_kind|Prioridad por posición o estrategia;capacity_effect|Efecto de capacidad;capacity_open_limit|Capacidad OPEN verificada del plan|count;capacity_clock|Medición de capacidad del plan|datetime;rank_depth|Profundidad evaluada en el ranking previo a la apertura;family|Familia;warmup|Warmup;freshness|Freshness|status;signal|Señal|status;economics|Economics|status;risk|Risk|status;entry_authority|Autoridad de entrada;rank_components|Componentes del rank;selected_at|Seleccionado|time;promoted_at|Promoción|time;demoted_at|Democión|time;last_useful_observation_at|Última observación útil|time;usable_observation_fraction|Fracción útil;revisit_seconds|Revisit planificado (s)|number;achieved_revisit_seconds|Revisit logrado (s)|number;discovery_age|Discovery age (s)|number;book_at|Reloj del book|time;pipeline|Cadena signal/economics/risk;reason_detail|Motivos de observación;rejection_reason|Códigos del productor;preopen_digest|Preopen digest;configuration_fingerprint|Config fingerprint;generation_id|Generación comprometida;provenance|Provenance")
@@ -11,8 +11,37 @@ DECISIONS = fields("decided_at|Decisión|datetime;symbol|Instrumento;result_disp
 DECISION_DETAIL = fields("reason|Motivo registrado;identity_reason|Fuente de la identidad;signal|Señal|status;risk|Riesgo|status;score|Puntaje|score;economics_detail|Evaluación económica y costos;exit_admission|Lector EXIT al decidir|exit_admission;provider_clock|Reloj del libro|time;receipt_clock|Cotización observada|time;liquidity|Puntas y profundidad;decision_key|ID de evidencia;evidence|Evidencia contemporánea;gates|Evaluación factual")
 CATALOG = fields("symbol|Ticker;family|Familia;readiness|Aptitud de catálogo|status;market|Mercado;currency|Moneda;settlement|Settlement")
 CATALOG_DETAIL = fields("catalog_reason|Motivo de aptitud;description|Descripción;identity_source|Origen de la identidad;settlement_source|Evidencia del plazo;status|Estado del catálogo|status;readiness_as_of|Evaluación de catálogo|time;last_seen_at|Catálogo as_of|time;strategy_route|Ruta de estrategia;universe_state|Estado del universo|status;tradeability|Tradeability · NO PROBABILIDAD|score;metadata|Contrato / evidencia de catálogo;active_position|Posición activa;candidate|Candidato observado")
-CAPACITY = fields("engine|Engine;state|Evidencia OPEN|status;safe_capacity|Capacidad demostrada|count;baseline_mode|Modo de la política de capacidad;baseline_limit|Cupo base configurado del motor|count;hot|HOT prospectivos|count;warm|WARM|count")
-CAPACITY_DETAIL = fields("evaluated|Variantes evaluadas en este plan|count;retained|Variantes con detalle en la selección|count;exit_priority_count|Posiciones con prioridad de salida|count;capacity_clock|Medición de capacidad|datetime;capacity_pairs|Pares de negocio y libro medidos por IOL|count;capacity_cycles|Ciclos completos de capacidad IOL|count;discovery|DISCOVERY|count;p50_age_seconds|Discovery age p50 (s)|number;p95_age_seconds|Discovery age p95 (s)|number;max_discovery_age|Discovery age max (s)|number;touched_fraction_in_window|Touched fraction;fresh_useful_fraction|Useful observation fraction;distinct_observation_fraction|Distinct observation fraction;planned_revisit|Revisita prevista mín./máx. (s);achieved_revisit|Revisita medida mín./máx. (s);scanner_capacity_rejects|Scanner capacity rejects|number;endpoint_budgets|Endpoint budgets;opened_priority|Prioridad OPENED / EXIT;latency_p50|Latencia p50 (ms)|number;latency_p95|Latencia p95 (ms)|number;capacity|Evidencia de capacidad;by_family_source|Coverage por familia/fuente;missed_late_discovery|Late/missed discovery causal")
+CAPACITY = fields("engine|Motor;state|Recomendación de apertura SHADOW|status;safe_capacity|Cupo OPEN demostrado (variantes)|count;baseline_mode|Ampliación automática del cupo base;baseline_limit|Cupo base configurado (variantes)|count;hot|HOT prospectivos|count;warm|WARM|count")
+_CAPACITY_PLAN = fields("as_of|Hora del plan SHADOW|datetime;evaluated|Variantes evaluadas en este plan|count;retained|Variantes con detalle en la selección|count;exit_priority_count|Posiciones con prioridad de salida|count;discovery|DISCOVERY|count;p50_age_seconds|Discovery age p50 (s)|number;p95_age_seconds|Discovery age p95 (s)|number;max_discovery_age|Discovery age max (s)|number;touched_fraction_in_window|Touched fraction;fresh_useful_fraction|Useful observation fraction;distinct_observation_fraction|Distinct observation fraction;planned_revisit|Revisita prevista mín./máx. (s);achieved_revisit|Revisita medida mín./máx. (s);scanner_capacity_rejects|Scanner capacity rejects|number;opened_priority|Prioridad OPENED / EXIT;latency_p50|Latencia p50 (ms)|number;latency_p95|Latencia p95 (ms)|number;capacity|Evidencia de capacidad;by_family_source|Coverage por familia/fuente;missed_late_discovery|Late/missed discovery causal")
+_CAPACITY_RECOMMENDATION = fields(
+    "capacity_clock|Hora de la recomendación OPEN|datetime;capacity_pairs|Identidades con pares sostenidos en la ventana IOL|count;"
+    "capacity_cycles|Ciclos que sustentan la recomendación IOL|count;endpoint_budgets|Cupos recomendados por endpoint")
+_CAPACITY_SAMPLE = fields(
+    "scanner.observed_at|Último ciclo observado del scanner IOL|datetime;scanner.age_seconds|Antigüedad de la medición (s)|number;"
+    "scanner.freshness|Vigencia del último ciclo observado|status;scanner.completed_cycles|Ciclos completos en la ventana observada|count;scanner.latest_pair_count|Pares de negocio y libro en el último ciclo|count;"
+    "scanner.scanner_batch_limit|Cupo de scanner por lote|count;scanner.planned_exit_calls|Llamadas planificadas para salidas por minuto|count;"
+    "scanner.planned_collector_calls|Llamadas asignadas al colector por minuto|count;scanner.calls_per_minute|Presupuesto REST usado para el plan por minuto|count;"
+    "scanner.rate_mode|Control de frecuencia REST;scanner.capacity_per_minute|Ritmo REST efectivo al cierre del ciclo por minuto|count;"
+    "scanner.rate_reason|Motivo del ritmo vigente;scanner.rate_changes_total|Ajustes de frecuencia en esta sesión del Gateway|count;"
+    "scanner.events.new_events|Nuevos negocios WS muestreados en el ciclo|count;scanner.events.confirmed|Negocios muestreados confirmados en el ciclo|count;"
+    "scanner.events.expired_without_pair|Negocios muestreados que vencieron sin confirmación en el ciclo|count;"
+    "scanner.events.mature_expired_without_pair|Negocios vencidos con ventana madura de scalping en el ciclo|count;"
+    "scanner.events.pending|Negocios muestreados aún pendientes|count;scanner.events.status|Continuidad de la muestra")
+_CAPACITY_WORKER = fields(
+    "paper_worker.state|Estado del worker PAPER de scalping|status;paper_worker.as_of|Último latido del worker PAPER|datetime;"
+    "paper_worker.selected|Variantes seleccionadas en su último ciclo|count;paper_worker.successful|Lecturas exitosas en ese ciclo|count;"
+    "paper_worker.evaluated_count|Variantes evaluadas en ese ciclo|count;paper_worker.code|Motivo del último ciclo PAPER")
+
+
+def CAPACITY_DETAIL(row):
+    columns = tuple(field for field in (*_CAPACITY_WORKER, *_CAPACITY_SAMPLE) if lookup(row, field.key) is not None)
+    if row.get("safe_capacity") is not None:
+        columns += tuple(field for field in _CAPACITY_RECOMMENDATION if row.get(field.key) is not None)
+    elif (row.get("scanner") or {}).get("reason"):
+        columns += fields("scanner.reason|Medición del scanner IOL")
+    return columns + _CAPACITY_PLAN
+
+
 WORKERS = fields("worker|Worker;state|Estado|status;as_of|Heartbeat|time;age_seconds|Age (s)|number;freshness|Freshness|status")
 WORKER_DETAIL = fields("last_success_at|Último éxito|time;last_error|Último error;code|Motivo operativo;last_attempt_at|Último intento|time;real_orders_sent|Órdenes reales|number;supervised_positions|Posiciones supervisadas;coverage_exception|Excepción de coverage;detail|Detalle técnico")
 
@@ -32,7 +61,7 @@ def worker_detail(row):
     return WORKER_DETAIL
 
 
-SOURCES = fields("component|Fuente / scope;state|Estado|status;role|Autoridad;freshness|Freshness|status;as_of|Chequeo|time")
+SOURCES = fields("component|Fuente / scope;state|Estado|status;role|Autoridad;check_freshness|Frescura del chequeo|status;as_of|Chequeo|time")
 SOURCE_DETAIL = fields("observed_state|Último estado registrado|status;check_freshness|Frescura del chequeo|status;data_freshness|Frescura del dato|status;data_quality|Calidad de datos;decision_effect|Efecto en decisiones;checked_age_seconds|Edad del chequeo (s)|number;cadence|Cadencia / autoridad;provider_clock|Provider / event clock|time;receipt_clock|Receipt / capture clock|time;lkg|Last Known Good|time;scope|Campos/familias afectados;conflicts|Conflictos;detail|Diagnóstico scoped")
 BALANCES = fields("currency|Moneda;equity|Patrimonio PAPER|money;valuation_state|Calidad de valuación|status;cash|Caja disponible|money;exposure|Exposición|money;unrealized_pnl|PnL no realizado|money")
 BALANCE_DETAIL = fields("reserved|Caja reservada|money;pending_proceeds|Cobros pendientes|money;caucion_principal|Principal caución|money;caucion_accrued|Caución devengada|money;realized_pnl|Realizado acumulado|money;measured_at|Valuación as_of|time;freshness|Freshness|status;stale_positions|Marks stale|number;exposure_limit|Límite de exposición|money;concentration|Concentración;drawdown|Drawdown|money")

@@ -1,5 +1,6 @@
 """CLOSED→OPEN, two plans, exact denominators, source clocks and retained PAPER/0 evidence."""
 from datetime import datetime, timedelta, timezone
+import json
 import sqlite3
 from types import SimpleNamespace
 
@@ -208,6 +209,60 @@ def test_measured_empty_exclusions_stale_rejected_and_future_capacity(workspace)
         publish(root, live)
         result = shadow_rows(Projection(store), "exclusions")
         assert result.total == 0 and result.state == "AVAILABLE" and "0 evaluaciones con motivos sobre 0" in result.reason
+
+
+def test_capacity_drawer_keeps_scanner_and_paper_worker_receipts_when_open_is_blocked(workspace):
+    from rc6_trader_dashboard.views_live import render as render_live
+
+    root, database = workspace
+    observed_at = (OPEN - timedelta(minutes=18)).isoformat()
+    heartbeat = (OPEN - timedelta(seconds=2)).isoformat()
+    rejected = {"source": "IOL_REST", "status": "NO_VERIFICADO", "safe_limit": 0,
+                "reason_codes": ["IOL_CAPACITY_BUDGET_UNVERIFIED"], "observation": {
+                    "observed_at": observed_at, "completed_cycles": 3, "latest_pair_count": 1,
+                    "scanner_batch_limit": 0, "calls_per_minute": 120, "planned_exit_calls": 96,
+                    "planned_collector_calls": True}}
+    publish(root, make_live(rejected))
+    with sqlite3.connect(database) as connection:
+        connection.execute("""CREATE TABLE intraday_scalping_worker_state
+            (id INTEGER PRIMARY KEY, heartbeat_at, state, selected, successful, detail)""")
+        connection.execute("INSERT INTO intraday_scalping_worker_state VALUES (1,?,?,?,?,?)",
+                           (heartbeat, "RUNNING", 24, 24, json.dumps({"evaluated": [KEYS[0]]})))
+    with Store(database, now=OPEN) as store:
+        p = Projection(store)
+        rows = {row["engine"]: row for row in shadow_rows(p, "capacity").rows}
+        equity, scalp = rows["EQUITY_SPOT"], rows["SCALPING"]
+        assert "paper_worker" not in equity
+        assert scalp["paper_worker"]["state"] == "RUNNING" and scalp["paper_worker"]["as_of"] == heartbeat
+        assert [scalp["paper_worker"][key] for key in ("selected", "successful", "evaluated_count")] == [24, 24, 1]
+        for row in rows.values():
+            assert row["safe_capacity"] is None and row["endpoint_budgets"] is None
+            assert row["scanner"] == {"observed_at": observed_at, "age_seconds": 1080, "freshness": "STALE",
+                                      "completed_cycles": 3,
+                                      "latest_pair_count": 1, "scanner_batch_limit": 0,
+                                      "calls_per_minute": 120, "planned_exit_calls": 96}
+        html = render_live(p, BY_KEY["en-vivo"], "capacidad")
+        assert "IOL_CAPACITY_BUDGET_UNVERIFIED" in html and "Ampliación automática del cupo base" in html
+        assert "Pares de negocio y libro en el último ciclo</dt><dd>1</dd>" in html
+        assert "Cupo de scanner por lote</dt><dd>0</dd>" in html and "1.080,00" in html
+        assert html.count("Estado del worker PAPER de scalping") == 1 and "RUNNING" in html
+        assert "Hora de la recomendación OPEN" not in html
+        assert "Falta el valor numérico de Pares" not in html
+
+
+@pytest.mark.parametrize("observation,reason", [
+    ({}, "no contiene una medición"),
+    ({"observed_at": (OPEN + timedelta(seconds=1)).isoformat(), "latest_pair_count": 7}, "hora válida"),
+])
+def test_capacity_drawer_omits_unbound_observations_and_legacy_limits(workspace, observation, reason):
+    root, database = workspace
+    capacity = {**iol_capacity(), "observation": observation, "expires_at": OPEN.isoformat()}
+    publish(root, make_live(capacity))
+    with Store(database, now=OPEN) as store:
+        row = shadow_rows(Projection(store), "capacity").rows[0]
+        assert reason in row["scanner"]["reason"]
+        assert "latest_pair_count" not in row["scanner"] and row["safe_capacity"] is None
+        assert row["capacity_pairs"] is None and row["capacity_cycles"] is None
 
 
 def test_opened_position_preserves_exit_priority_without_consuming_a_second_hot_slot():

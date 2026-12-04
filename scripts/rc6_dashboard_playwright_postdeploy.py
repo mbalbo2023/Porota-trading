@@ -629,6 +629,38 @@ def audit_learning_receipts(page, base_url, receipt):
     learning["history_visible"] = True
 
 
+def audit_family_sources(page, base_url):
+    from playwright.sync_api import expect
+
+    menu = page.get_by_role("link", name="Fuentes por familia", exact=True)
+    target = "/trading?family_view=fuentes"
+    expect(menu).to_have_attribute("href", target)
+    checks = {}
+    sample = page.context.new_page()
+    try:
+        response = sample.goto(base_url + target, wait_until="domcontentloaded", timeout=8_000)
+        require(response is not None and response.ok, "DASHBOARD_FAMILY_SOURCES_UNAVAILABLE")
+        choices = sample.get_by_role("navigation", name="Elegir familia", exact=True).get_by_role("link")
+        destinations = {link.inner_text(): link.get_attribute("href") for link in choices.all()}
+        require(len(destinations) == len(FAMILIES), "DASHBOARD_FAMILY_SOURCE_MENU_INCOMPLETE")
+        for label, family, query, key, fact, source in (
+            ("CEDEARs", "CEDEARS", "XLU", "XLU", "15:1 CEDEARs por subyacente", "Fuente del programa"),
+            ("Opciones", "OPCIONES", "GFGC2400DI", "GFGC2400DI", "ejercicio 2400", "Aviso BYMA 19046"),
+            ("FCI", "FCI", "3697", "IOL Cash Management - Clase A", "12.769453 ARS al 2026-12-03", "Clase CAFCI"),
+        ):
+            href = destinations.get(label)
+            require(href == target + "&family=" + family, "DASHBOARD_FAMILY_SOURCE_LINK_INVALID")
+            response = sample.goto(base_url + href + "&q=" + query, wait_until="domcontentloaded", timeout=8_000)
+            require(response is not None and response.ok, "DASHBOARD_FAMILY_SOURCE_SEARCH_FAILED")
+            row = sample.locator("tr").filter(has=sample.get_by_role("rowheader", name=key, exact=True))
+            expect(row).to_contain_text(fact)
+            expect(row.get_by_role("link", name=source, exact=True)).to_be_visible()
+            checks[family] = key
+    finally:
+        sample.close()
+    return checks
+
+
 def navigate(base_url, receipt, *, channel="chrome"):
     from playwright.sync_api import Error, expect, sync_playwright
 
@@ -669,6 +701,8 @@ def navigate(base_url, receipt, *, channel="chrome"):
                             shadow_link = page.get_by_role("link", name="Ver observación SHADOW", exact=True)
                             expect(shadow_link).to_have_attribute("href", path + "?family_view=shadow")
                             row["paper_family_coverage"] = sorted(labels)
+                            if path == "/trading":
+                                row["family_source_queries"] = audit_family_sources(page, base_url)
                         row["first_page_details"] = audit_row_details(page, deadline - 30)
                         audit_controls(page, row, deadline - 30)
                 except Error:
