@@ -253,7 +253,7 @@ def scanner_cycle_summary(started, finished, raw):
     coverage = mapping(record.get("iol_trade_coverage"))
     provenance = mapping(record.get("paper_family_scan"))
     events = mapping(cycle.get("sampled_ws_events"))
-    event_counts = {key: count(events[key]) for key in ("new_events", "new_when_no_slot", "confirmed",
+    event_counts = {key: count(events[key]) for key in ("scope_cycle", "new_events", "new_when_no_slot", "confirmed",
                     "expired_without_pair", "mature_expired_without_pair", "pending", "untracked_on_reset",
                     "overflow_samples") if key in events}
     return {"started_at": clock(started), "finished_at": clock(finished),
@@ -585,8 +585,8 @@ def packed_trace(columns, rows):
 
 def rate_snapshot(budget):
     """Fields from the physical Gateway snapshot; absent values have no defaults."""
-    reasons = {"INITIAL_PROFILE", "PACED_DEMAND_AND_SUCCESSFUL_SERVICE", "MEASURED_SERVICE_LATENCY",
-               "TRANSPORT_OR_SERVER_ERROR", "HTTP_429", "FIXED_CONFIGURATION"}
+    reasons = {"INITIAL_PROFILE", "PACED_DEMAND_AND_SUCCESSFUL_SERVICE", "PENDING_WS_CONFIRMATIONS",
+               "MEASURED_SERVICE_LATENCY", "TRANSPORT_OR_SERVER_ERROR", "HTTP_429", "FIXED_CONFIGURATION"}
     interval = budget.get("min_interval_seconds")
     window = mapping(budget.get("last_rate_window"))
     service_ms = window.get("mean_service_ms")
@@ -596,7 +596,7 @@ def rate_snapshot(budget):
             "capacity_per_minute": count(budget.get("capacity_per_minute")),
             "rate_changes_total": count(budget.get("rate_changes_total")),
             "last_rate_window": {**{k: count(window.get(k)) for k in ("successful_reads", "paced_successful_reads",
-                                "before_per_minute", "after_per_minute")}, "mean_service_ms":
+                                "unfunded_ws_read_demand", "before_per_minute", "after_per_minute")}, "mean_service_ms":
                                 service_ms if type(service_ms) in (int, float) and 0 <= service_ms < 3600000 else None} if window else None,
             "min_interval_seconds": interval if type(interval) in (int, float) and 0 < interval <= 3600 else None}
 
