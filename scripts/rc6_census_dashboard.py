@@ -139,7 +139,7 @@ def intraday_view(page, url, view, receipt):
                 "sql_observed_at": physical.isoformat(), "sql_heartbeat_at": sql_heartbeat.isoformat(), "rows": {}}
     columns = (*SOURCES, *SOURCE_DETAIL) if view == "fuentes" else CAPACITY
     fields = {field.key: field for field in columns}
-    expected = (("IOL_REST_MARKETDATA", "IOL_REST_AUTH") if view == "fuentes" else ("SCALPING",))
+    expected = (("IOL_REST_MARKETDATA", "IOL_REST_AUTH", "IOL · caché de referencia") if view == "fuentes" else ("SCALPING",))
     rows = page.locator("#main-table tbody tr[data-row]")
     for name in expected:
         row = rows.filter(has=page.locator("td:first-child", has_text=re.compile(r"^" + name + r"$")))
@@ -150,18 +150,38 @@ def intraday_view(page, url, view, receipt):
         expect(dialog).to_be_visible()
         keys = (("observed_state", "check_freshness", "data_freshness", "provider_clock", "receipt_clock", "lkg")
                 if view == "fuentes" else ("state", "safe_capacity"))
-        labels = {fields[key].label: key for key in keys}
+        if name == "IOL · caché de referencia":
+            keys = ("state", "check_freshness", "data_freshness", "receipt_clock", "role")
+        rendered_labels = dialog.locator("dt").all_text_contents()
+        labels = {}
+        omitted = []
+        for key in keys:
+            field = fields.get(key)
+            if key == "check_freshness" and (field is None or field.label not in rendered_labels):
+                field = fields["freshness"]
+            if name == "IOL_REST_AUTH" and key in {"provider_clock", "data_freshness"} and (
+                    field is None or field.label not in rendered_labels):
+                omitted.append(key)
+                continue
+            assert field is not None
+            labels[field.label] = key
+        if name == "IOL · caché de referencia":
+            for label in rendered_labels:
+                if label in {"Intervalo entre publicaciones del colector (s)", "Referencia por sección"}:
+                    labels[label] = label
         if view == "capacidad":
             # Capacity drawers vary by the observed SHADOW and PAPER receipts.
             # Preserve actual field labels so an observation cannot impersonate a recommendation.
-            for label in dialog.locator("dt").all_text_contents():
+            for label in rendered_labels:
                 if re.search(r"ciclo|scanner|medici[oó]n|recomendaci[oó]n|pares|worker|variantes le[ií]das|hora del plan", label, re.I):
                     labels.setdefault(label, label)
-        observed = {}
+        observed = {key: {"scope": "NOT_AN_AUTHENTICATION_MEASUREMENT"} for key in omitted}
         for label, key in labels.items():
             cell = dialog.locator("dt", has_text=re.compile(r"^" + re.escape(label) + r"$")).locator("xpath=following-sibling::dd[1]")
             expect(cell).to_be_visible()
             value = cell.inner_text().strip()
+            if key == "role":
+                assert "REFERENCE" in value and "OBSERVE_ONLY" in value
             clock = display_clock(value, cut)
             assert clock is None or clock <= cut + timedelta(seconds=1)
             badges = cell.locator("[data-status]")
@@ -172,6 +192,16 @@ def intraday_view(page, url, view, receipt):
                              "count": int(value.replace(".", "")) if re.fullmatch(r"[0-9]+(?:\.[0-9]{3})*", value) else None,
                              "codes": sorted(set(re.findall(r"\b(?:IOL|SCALPING)_[A-Z][A-Z0-9_]{1,95}\b", value)))[:6],
                              "has_explanation": bool(gaps.count() and gaps.first.inner_text().strip())}
+            if key == "Referencia por sección":
+                sections = []
+                for item in cell.locator("li").all()[:24]:
+                    parts = item.inner_text().split(" · ")
+                    if len(parts) >= 3 and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", parts[0]):
+                        times = [display_clock(text, cut) for text in parts[3:]]
+                        assert all(moment <= cut + timedelta(seconds=1) for moment in times if moment)
+                        sections.append({"section": parts[0], "state": parts[1] if re.fullmatch(r"[A-Z0-9_]{1,80}", parts[1]) else None,
+                                         "captured_clocks": [moment.isoformat() for moment in times if moment]})
+                observed[key]["sections"] = sections
             if key == "receipt_clock":
                 assert clock
         evidence["rows"][name] = observed
@@ -213,8 +243,9 @@ def main():
             assert store["state"] == "OBSERVED" and any(entry["session"] == store["session"] for entry in entries)
             result["profile"] = "POSTCLOSE_LEARNING"
         else:
-            assert receipt["phase"] == "OPEN"
+            assert receipt["phase"] in {"OPEN", "CLOSED", "PREOPEN"}
             result["profile"] = "INTRADAY_SOURCES_CAPACITY"
+            result["session_phase"] = receipt["phase"]
         expected = {key: receipt[key] for key in ("source_sha", "source_tree", "image_id", "dashboard_cid")}
         expected["attempt"] = receipt["release_attempt"]
         result["release"] = {key: value for key, value in expected.items() if key != "dashboard_cid"}

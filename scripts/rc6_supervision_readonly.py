@@ -250,11 +250,19 @@ def scanner_cycle_summary(started, finished, raw):
             pairs.append({"identity": exact_contract(pair[0]), "trade_at": clock(pair[1]),
                           "book_at": clock(pair[2]), "observed_at": clock(pair[3]),
                           "same_gateway_as_cycle": pair[4] == cycle.get("generation")})
+    coverage = mapping(record.get("iol_trade_coverage"))
+    provenance = mapping(record.get("paper_family_scan"))
     events = mapping(cycle.get("sampled_ws_events"))
     event_counts = {key: count(events[key]) for key in ("new_events", "new_when_no_slot", "confirmed",
                     "expired_without_pair", "mature_expired_without_pair", "pending", "untracked_on_reset",
                     "overflow_samples") if key in events}
     return {"started_at": clock(started), "finished_at": clock(finished),
+            "source_sha": provenance.get("source_sha") if REVISION.fullmatch(str(provenance.get("source_sha"))) else None,
+            "source_tree": provenance.get("source_tree") if REVISION.fullmatch(str(provenance.get("source_tree"))) else None,
+            "gateway_generation": cycle.get("generation") if re.fullmatch(r"[0-9a-f]{64}", str(cycle.get("generation"))) else None,
+            "ws_frames": {key: count(coverage.get(key)) for key in ("accepted_trade_frames_total", "accepted_quote_frames_total")
+                          if key in coverage},
+            "owner_rate_budget": rate_snapshot(budget),
             "sampled_ws_events": {"status": code(events.get("status")), "scope_started_at": clock(events.get("scope_started_at")),
                                   **event_counts} if events else None,
             "reason": code(record.get("opening_hold_reason")), "complete": cycle.get("complete") is True,
@@ -575,17 +583,54 @@ def packed_trace(columns, rows):
             "data": base64.b64encode(gzip.compress(raw, mtime=0)).decode("ascii")}
 
 
-def read_budget_override(inspect):
-    env = mapping(inspect.get("Config")).get("Env")
-    if not isinstance(env, list):
-        return {"state": "UNAVAILABLE"}
-    values = [entry.partition("=")[2] for entry in env
-              if isinstance(entry, str) and entry.startswith("POROTA_IOL_READS_PER_MINUTE=")]
+def rate_snapshot(budget):
+    """Fields from the physical Gateway snapshot; absent values have no defaults."""
+    reasons = {"INITIAL_PROFILE", "PACED_DEMAND_AND_SUCCESSFUL_SERVICE", "MEASURED_SERVICE_LATENCY",
+               "TRANSPORT_OR_SERVER_ERROR", "HTTP_429", "FIXED_CONFIGURATION"}
+    interval = budget.get("min_interval_seconds")
+    window = mapping(budget.get("last_rate_window"))
+    service_ms = window.get("mean_service_ms")
+    return {"rate_mode": budget.get("rate_mode") if budget.get("rate_mode") in ("AUTO", "FIXED") else None,
+            "rate_reason": budget.get("rate_reason") if budget.get("rate_reason") in reasons else None,
+            "initial_calls_per_minute": count(budget.get("initial_calls_per_minute")),
+            "capacity_per_minute": count(budget.get("capacity_per_minute")),
+            "rate_changes_total": count(budget.get("rate_changes_total")),
+            "last_rate_window": {**{k: count(window.get(k)) for k in ("successful_reads", "paced_successful_reads",
+                                "before_per_minute", "after_per_minute")}, "mean_service_ms":
+                                service_ms if type(service_ms) in (int, float) and 0 <= service_ms < 3600000 else None} if window else None,
+            "min_interval_seconds": interval if type(interval) in (int, float) and 0 < interval <= 3600 else None}
+
+
+def numeric_budget(values):
     if not values:
         return {"state": "UNSET"}
-    if len(values) == 1 and re.fullmatch(r"[1-9][0-9]{0,5}", values[0]):
+    if values == ["AUTO"]:
+        return {"state": "AUTO"}
+    if len(values) == 1 and isinstance(values[0], str) and re.fullmatch(r"[1-9][0-9]{0,5}", values[0]):
         return {"state": "EXPLICIT", "calls_per_minute": int(values[0])}
     return {"state": "INVALID_OR_AMBIGUOUS"}
+
+
+def read_budget_override(inspect):
+    from scripts.porota_rootless_host import Hold, no_alias, parse_env, read_regular
+
+    key = "POROTA_IOL_READS_PER_MINUTE"
+    env = mapping(inspect.get("Config")).get("Env")
+    runtime = (numeric_budget([entry.partition("=")[2] for entry in env
+                               if isinstance(entry, str) and entry.startswith(key + "=")])
+               if isinstance(env, list) else {"state": "UNAVAILABLE"})
+    # Use the same parser and no-alias file validation as the deployed host.
+    # Only the validated selector leaves the host. All other settings remain private.
+    try:
+        config = parse_env(read_regular(no_alias(ROOT / ".env")).decode("utf-8"))
+        host = numeric_budget([config[key]] if key in config else [])
+    except (Hold, OSError, UnicodeError, ValueError):
+        host = {"state": "UNAVAILABLE"}
+    origin = ("HOST_CONFIGURATION" if host == runtime and host["state"] in {"EXPLICIT", "AUTO"} else
+              "RELEASE_DEFAULT" if host["state"] == "UNSET" and runtime["state"] in {"EXPLICIT", "AUTO"} else
+              "UNVERIFIED")
+    return {**runtime, "host_override": host, "origin": origin}
+
 
 
 def audit_engines(database, at):
@@ -2201,7 +2246,7 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
     from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot
     from scripts.porota_rootless_jobs import PREOPEN, scheduler_lock, verified_host
     from scripts.rc6_installed_runtime_metrics import _host_capacity
-    from scripts.rc6_iol_installed_inventory import _scheduled_t10, _service, _show_unit
+    from scripts.rc6_iol_installed_inventory import _iso, _scheduled_t10, _service, _show_unit
 
     identity = Identity.current()
     with scheduler_lock(identity):
@@ -2290,6 +2335,19 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             properties, error = _show_unit(name)
             status = _service(properties, "TIMER")
             timers[name] = {k: status[k] for k in ("load", "active", "enabled")}
+            if name == "porota-iol-shadow-collector-rc6.timer" and not error:
+                trigger = _iso(properties.get("LastTriggerUSec"))
+                from rc6_scheduler_snapshot import monotonic_target
+                observed = datetime.now(timezone.utc)
+                next_wall = _iso(properties.get("NextElapseUSecRealtime"))
+                next_tick = monotonic_target(properties.get("NextElapseUSecMonotonic"), wall=observed, monotonic=monotonic())
+                timers[name].update(observed_at=observed.isoformat(), last_trigger_at=trigger,
+                                    next_realtime_at=next_wall, next_monotonic_at=next_tick.isoformat() if next_tick else None)
+                service_properties, service_error = _show_unit("porota-iol-shadow-collector-rc6.service")
+                service = _service(service_properties, "IOL_REFERENCE_COLLECTOR", properties.get("LastTriggerUSec"))
+                timers[name]["last_service"] = ({k: service[k] for k in ("execution", "started_at", "finished_at",
+                                                                         "last_result", "exit_status")}
+                                               if not service_error else {"error": code(service_error)})
             if error:
                 timer_errors[name] = code(error)
         if wheel:
