@@ -250,6 +250,50 @@ def test_capacity_drawer_keeps_scanner_and_paper_worker_receipts_when_open_is_bl
         assert "Falta el valor numérico de Pares" not in html
 
 
+@pytest.mark.parametrize("scenario", ["current", "partial", "legacy", "future_start", "stale", "disconnected"])
+def test_scalping_drawer_shows_only_current_ws_scope_totals_and_preserves_cycle(workspace, scenario):
+    from rc6_trader_dashboard.views_live import render as render_live
+
+    root, database = workspace
+    started = OPEN - timedelta(minutes=8)
+    events = {"scope_started_at": started.isoformat(), "status": "OBSERVED",
+              "new_events": 1, "confirmed": 0, "pending": 2,
+              "scope_totals": {"new_events": 15, "new_when_no_slot": 7, "confirmed": 9,
+                               "expired_without_pair": 4, "mature_expired_without_pair": 3, "overflow_samples": 0}}
+    if scenario == "partial":
+        events["status"] = "PARTIAL"
+        events["scope_totals"]["overflow_samples"] = 6
+    elif scenario == "legacy":
+        events.pop("scope_totals")
+    elif scenario == "future_start":
+        events["scope_started_at"] = (OPEN + timedelta(seconds=1)).isoformat()
+    elif scenario == "disconnected":
+        events["status"] = "UNAVAILABLE"
+    cut = OPEN - timedelta(minutes=3) if scenario == "stale" else OPEN
+    capacity = {**iol_capacity(), "observation": {"observed_at": cut.isoformat(), "sampled_ws_events": events}}
+    publish(root, make_live(capacity))
+    with Store(database, now=OPEN) as store:
+        p = Projection(store)
+        html = render_live(p, BY_KEY["en-vivo"], "capacidad")
+        scalp = next(row for row in shadow_rows(p, "capacity").rows if row["engine"] == "SCALPING")
+    assert "Nuevos negocios WS muestreados en el ciclo</dt><dd>1</dd>" in html
+    assert "Negocios muestreados pendientes al corte</dt><dd>2</dd>" in html
+    if scenario in ("current", "partial"):
+        assert scalp["scanner"]["events"]["scope_started_at"] == started.isoformat()
+        assert html.count("Inicio de la medición continua de negocios WS") == 1
+        assert "Negocios WS muestreados desde el inicio</dt><dd>15</dd>" in html
+        assert "Negocios muestreados sin cupo REST desde el inicio</dt><dd>7</dd>" in html
+        assert "Negocios confirmados desde el inicio</dt><dd>9</dd>" in html
+        assert "Negocios vencidos sin confirmación desde el inicio</dt><dd>4</dd>" in html
+        assert "Negocios vencidos con ventana madura desde el inicio</dt><dd>3</dd>" in html
+        overflow = 6 if scenario == "partial" else 0
+        assert f"Muestras descartadas por falta de espacio desde el inicio</dt><dd>{overflow}</dd>" in html
+    else:
+        assert "scope_totals" not in scalp["scanner"]["events"]
+        assert "Inicio de la medición continua de negocios WS" not in html
+        assert "Negocios confirmados desde el inicio" not in html
+
+
 @pytest.mark.parametrize("observation,reason", [
     ({}, "no contiene una medición"),
     ({"observed_at": (OPEN + timedelta(seconds=1)).isoformat(), "latest_pair_count": 7}, "hora válida"),

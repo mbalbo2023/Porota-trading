@@ -26,6 +26,22 @@ def paired_sample(quote, identity):
             evidence.get("gateway_generation")]
 
 
+_RATE_FIELDS = ("rate_mode", "rate_reason", "capacity_per_minute", "initial_calls_per_minute", "rate_changes_total")
+_GROWTH_REASONS = {"PACED_DEMAND_AND_SUCCESSFUL_SERVICE", "PENDING_WS_CONFIRMATIONS"}
+
+
+def _rate_receipt(wire):
+    if not isinstance(wire, dict) or "rate_mode" not in wire:
+        return None
+    receipt = {key: wire[key] for key in (*_RATE_FIELDS, "cooldown_seconds") if key in wire}
+    window = wire.get("last_rate_window")
+    if isinstance(window, dict):
+        receipt["last_rate_window"] = {key: window[key] for key in (
+            "before_per_minute", "after_per_minute", "successful_reads", "paced_successful_reads",
+            "unfunded_ws_read_demand") if key in window}
+    return receipt
+
+
 def cycle_evidence(metrics, pairs, budget, *, complete):
     metrics = metrics or {}
     receipt = {"schema": SCHEMA, "complete": complete,
@@ -37,11 +53,9 @@ def cycle_evidence(metrics, pairs, budget, *, complete):
     wire_usage = metrics.get("wire_usage")
     if isinstance(wire_usage, dict) and _ASSET_REUSE_COUNTER in wire_usage:
         receipt[_ASSET_REUSE_COUNTER] = wire_usage[_ASSET_REUSE_COUNTER]
-    wire_budget = metrics.get("wire_budget")
-    if isinstance(wire_budget, dict) and wire_budget.get("rate_mode") in ("AUTO", "FIXED"):
-        receipt["rate_control"] = {key: wire_budget[key] for key in (
-            "rate_mode", "rate_reason", "capacity_per_minute", "initial_calls_per_minute", "rate_changes_total")
-            if key in wire_budget}
+    rate = _rate_receipt(metrics.get("wire_budget"))
+    if rate is not None:
+        receipt["rate_control"] = rate
     return receipt
 
 
@@ -55,7 +69,17 @@ def read_cycles(connection, *, through=None):
     cycles = []
     for started, finished, detail in reversed(rows):
         try:
-            item = json.loads(detail[detail.index("{"):]).get("iol_capacity_cycle", {})
+            recorded = json.loads(detail[detail.index("{"):])
+            item = recorded.get("iol_capacity_cycle", {})
+            # Release #245 recorded the full rate transition in the same SQLite
+            # row as its compact end-of-cycle owner receipt.
+            rate = _rate_receipt(recorded.get("iol_wire_budget"))
+            if rate is not None and "rate_control" in item:
+                compact = item["rate_control"]
+                if (not isinstance(compact, dict) or not all(key in compact for key in _RATE_FIELDS)
+                        or any(rate.get(key) != value for key, value in compact.items())):
+                    raise ValueError("IOL_CAPACITY_RATE_CONTROL_UNVERIFIED")
+                item = {**item, "rate_control": rate}
             cycles.append({**item, "started_at": started, "finished_at": finished})
         except (ValueError, TypeError, AttributeError):
             cycles.append({})
@@ -97,17 +121,69 @@ def _configuration(cycle):
                 or not fullmatch(r"[0-9a-f]{64}", budget["exit_scope_sha256"])
                 or _wire_count(budget["uncached_exit_calls"]) < exit_calls):
             raise ValueError("IOL_CAPACITY_BUDGET_UNVERIFIED")
-    return {"schema": SCHEMA, "generation": generation, "budget": budget}
+    rate = cycle.get("rate_control")
+    if rate is not None:
+        effective = _wire_count(rate["capacity_per_minute"])
+        seed = _wire_count(rate["initial_calls_per_minute"])
+        revisions = _wire_count(rate["rate_changes_total"])
+        cooldown = rate.get("cooldown_seconds")
+        if not effective or not seed or (type(cooldown) not in (float, int)
+                or not math.isfinite(cooldown) or cooldown != 0):
+            raise ValueError("IOL_CAPACITY_RATE_CONTROL_UNVERIFIED")
+        if rate["rate_mode"] == "FIXED":
+            valid = effective == calls == seed and not revisions and rate["rate_reason"] == "FIXED_CONFIGURATION"
+        elif rate["rate_mode"] == "AUTO":
+            reason = rate.get("rate_reason")
+            valid = ((revisions == 0 and effective == seed and reason == "INITIAL_PROFILE") or
+                     (revisions > 0 and reason in _GROWTH_REASONS | {"MEASURED_SERVICE_LATENCY"}))
+            if effective != calls:
+                valid = valid and "exit_scope_sha256" in budget and _proven_increase(rate, calls)
+        else:
+            valid = False
+        if not valid:
+            raise ValueError("IOL_CAPACITY_RATE_CONTROL_UNVERIFIED")
+    return {"schema": SCHEMA, "generation": generation, "budget": budget, "rate_control": rate}
+
+
+def _proven_increase(rate, before):
+    window = rate.get("last_rate_window")
+    after = rate["capacity_per_minute"]
+    if rate.get("rate_reason") not in _GROWTH_REASONS or not isinstance(window, dict) or after <= before:
+        return False
+    success = _wire_count(window["successful_reads"])
+    paced = _wire_count(window["paced_successful_reads"])
+    unfunded = _wire_count(window.get("unfunded_ws_read_demand", 0))
+    expected_reason = "PENDING_WS_CONFIRMATIONS" if unfunded > paced else "PACED_DEMAND_AND_SUCCESSFUL_SERVICE"
+    return (rate["rate_reason"] == expected_reason and _wire_count(window["before_per_minute"]) == before
+            and _wire_count(window["after_per_minute"]) == after
+            and paced <= success and after - before <= max(paced, min(success, unfunded)))
+
+
+def _follows(previous, current):
+    rate = current["rate_control"]
+    if not rate or rate["rate_mode"] != "AUTO":
+        return True
+    prior = previous["rate_control"]
+    if not prior or current["budget"]["calls_per_minute"] < prior["capacity_per_minute"]:
+        return False
+    revision = rate["rate_changes_total"] - prior["rate_changes_total"]
+    if rate["capacity_per_minute"] == prior["capacity_per_minute"]:
+        return revision == 0 and rate["rate_reason"] == prior["rate_reason"]
+    return revision == 1 and _proven_increase(rate, prior["capacity_per_minute"])
 
 
 def _policy_basis(config):
     budget = config["budget"]
-    if "exit_scope_sha256" not in budget:
-        return config
-    # The owner's exact-key metadata leases age between cycles. Compare the
-    # portfolio and the fixed rules, while enforcing each cycle's own limit.
-    dynamic = {"planned_exit_calls", "scanner_batch_limit", "batches_per_minute"}
-    return {**config, "budget": {key: value for key, value in budget.items() if key not in dynamic}}
+    rate = config["rate_control"]
+    policy = {"schema": config["schema"], "generation": config["generation"], "budget": budget}
+    if rate:
+        policy["rate_authority"] = (rate["rate_mode"], rate["initial_calls_per_minute"])
+    if "exit_scope_sha256" in budget:
+        dynamic = {"planned_exit_calls", "scanner_batch_limit", "batches_per_minute"}
+        if rate and rate["rate_mode"] == "AUTO":
+            dynamic.add("calls_per_minute")
+        policy["budget"] = {key: value for key, value in budget.items() if key not in dynamic}
+    return policy
 
 
 def _pair_clocks(cycle, generation, start, end):
@@ -158,10 +234,23 @@ def _observed_cycles(cycles, now):
                         "mature_expired_without_pair", "pending", "untracked_on_reset", "overflow_samples")
             observation["sampled_ws_events"] = {key: sampled_events[key] for key in counters
                 if type(sampled_events.get(key)) is int and sampled_events[key] >= 0}
-            for key in ("scope_started_at", "status"):
-                value = sampled_events.get(key)
-                if isinstance(value, str) and len(value) <= 48:
-                    observation["sampled_ws_events"][key] = value
+            status = sampled_events.get("status")
+            if isinstance(status, str) and len(status) <= 48:
+                observation["sampled_ws_events"]["status"] = status
+            scope_at = sampled_events.get("scope_started_at")
+            if isinstance(scope_at, str) and len(scope_at) <= 48:
+                try:
+                    scope_started = stamp(scope_at)
+                except (TypeError, ValueError, OverflowError):
+                    scope_started = None
+                if scope_started is not None and scope_started <= end:
+                    observation["sampled_ws_events"]["scope_started_at"] = scope_at
+                    totals = sampled_events.get("scope_totals")
+                    if isinstance(totals, dict):
+                        observation["sampled_ws_events"]["scope_totals"] = {key: totals[key] for key in (
+                            "new_events", "new_when_no_slot", "confirmed", "expired_without_pair",
+                            "mature_expired_without_pair", "overflow_samples")
+                            if type(totals.get(key)) is int and totals[key] >= 0}
         sampled = [c for c in cycles if _cycle_owner(c) == generation
                    and stamp(c["started_at"]) <= stamp(c["finished_at"]) <= end]
         observation["completed_cycles"] = sum(c.get("complete") is True and c.get("authenticated") is True
@@ -192,12 +281,17 @@ def safe_iol_capacity(cycles, *, as_of):
         previous_start, previous_end, previous_wire, previous_reuses = None, None, None, None
         no_rate_limits = _wire_count(cycles[0]["rate_limited_attempts"])
         tracked = None
+        previous_config = None
+        common_limit = config["budget"]["scanner_batch_limit"]
         max_gap = 0
         for cycle in cycles:
             current = _configuration(cycle)
-            if (_policy_basis(current) != policy or cycle["complete"] is not True
+            if (_policy_basis(current) != policy or (previous_config is not None and not _follows(previous_config, current))
+                    or cycle["complete"] is not True
                     or cycle["authenticated"] is not True or cycle["subscribed"] is not True):
                 raise ValueError("IOL_CAPACITY_CYCLE_UNVERIFIED")
+            previous_config = current
+            common_limit = min(common_limit, current["budget"]["scanner_batch_limit"])
             start, end = stamp(cycle["started_at"]), stamp(cycle["finished_at"])
             if (not start <= end <= now or not byma_paper_spot_open(start)
                     or not byma_paper_spot_open(end) or (end-start).total_seconds() > CADENCE_SECONDS
@@ -230,12 +324,12 @@ def safe_iol_capacity(cycles, *, as_of):
         expires = previous_end + timedelta(seconds=CADENCE_SECONDS)
         if now > expires:
             raise ValueError("IOL_CAPACITY_STALE_OR_FUTURE")
-        safe = math.floor(len(tracked) * 0.75)
+        safe = min(common_limit, math.floor(len(tracked) * 0.75))
         if safe < 1:
             raise ValueError("IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS")
         result.update(status="SHADOW_RECOMMENDATION", safe_limit=safe,
                       slots_by_endpoint={name: safe for name in ("current", "book", "intraday")},
-                      shared_global_slots=safe, configuration_fingerprint=digest(config),
+                      shared_global_slots=safe, configuration_fingerprint=digest(policy),
                       evidence_digest=digest(cycles), generated_at=previous_end.isoformat(),
                       expires_at=expires.isoformat(), completed_cycles=len(cycles),
                       max_cycle_gap_seconds=max_gap, measured_identities=sorted(tracked))
@@ -252,14 +346,22 @@ def paper_capacity(cycles, metrics, budget, *, as_of):
     if capacity["status"] != "SHADOW_RECOMMENDATION":
         return capacity
     latest = cycles[-1]
-    same_budget = latest["budget"] == budget
-    if not same_budget and isinstance(budget, dict) and "exit_scope_sha256" in budget:
-        try:
-            current = _configuration({**latest, "budget": budget})
-            same_budget = (_policy_basis(current) == _policy_basis(_configuration(latest))
-                           and budget["scanner_batch_limit"] >= capacity["safe_limit"])
-        except (KeyError, TypeError, ValueError):
-            same_budget = False
+    same_budget = False
+    try:
+        measured = _configuration(latest)
+        live_rate = _rate_receipt(metrics.get("wire_budget")) if isinstance(metrics, dict) else None
+        live = _configuration({**latest, "budget": budget, "rate_control": live_rate})
+        same_budget = (_policy_basis(live) == _policy_basis(measured) and _follows(measured, live)
+                       and budget["scanner_batch_limit"] >= capacity["safe_limit"])
+        if live_rate and live_rate["rate_mode"] == "AUTO":
+            wire = metrics["wire_budget"]
+            room = wire.get("available_scanner") if budget.get("planned_collector_calls", 0) else wire.get(
+                "available_scanner", wire.get("available_non_exit"))
+            needed = budget["scanner_calls_per_instrument"] * capacity["safe_limit"]
+            same_budget = (same_budget and needed <= _wire_count(room) <= _wire_count(wire["available_non_exit"])
+                           <= live_rate["capacity_per_minute"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        same_budget = False
     wire_usage = metrics.get("wire_usage") if isinstance(metrics, dict) else None
     live_reuses = wire_usage.get(_ASSET_REUSE_COUNTER) if isinstance(wire_usage, dict) else None
     if (not isinstance(metrics, dict) or metrics.get("provider") != "IOL_REST"

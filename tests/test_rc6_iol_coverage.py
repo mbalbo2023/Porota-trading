@@ -60,13 +60,48 @@ def test_sampled_trade_gap_or_owner_change_does_not_publish_expiry_and_memory_is
 
     receipt = cut(at, "a" * 64, 3)
     assert receipt["status"] == "PARTIAL" and receipt["overflow_samples"] == 1
-    assert len(coverage.events) == 2 and len(json.dumps(receipt)) < 400
+    assert len(coverage.events) == 2 and len(json.dumps(receipt)) < 700
     reset = cut(at + timedelta(seconds=5), "b" * 64, 1)
     assert reset["scope_cycle"] == 1 and reset["untracked_on_reset"] == 2 and reset["expired_without_pair"] == 0
+    assert reset["scope_id"] != receipt["scope_id"] and reset["scope_generation"] == "b" * 64
+    assert reset["closed_scope"]["scope_id"] == receipt["scope_id"]
+    assert reset["closed_scope"]["scope_totals"] == receipt["scope_totals"]
+    assert reset["scope_totals"]["overflow_samples"] == 0 and receipt["scope_totals"]["overflow_samples"] == 1
     gap = cut(at + timedelta(seconds=130), "b" * 64, 1)
     assert gap["untracked_on_reset"] == 1 and gap["expired_without_pair"] == 0
     failed = cut(at + timedelta(seconds=140), None, sampled=False)
-    assert failed == {"status": "UNAVAILABLE", "untracked_on_reset": 1}
+    assert failed["status"] == "UNAVAILABLE" and failed["untracked_on_reset"] == 1
+    assert failed["closed_scope"]["scope_totals"] == gap["scope_totals"]
+    assert "scope_totals" not in failed
+
+
+def test_scope_totals_reconcile_a_missing_eighth_receipt_without_summing_pending():
+    from datetime import datetime, timedelta, timezone
+
+    start = datetime(2026, 12, 4, 18, tzinfo=timezone.utc)
+    owner = "a" * 64
+    tracker = SampledTradeCoverage()
+
+    def cut(second, ids=(), paired=None):
+        at = start + timedelta(seconds=second)
+        rows = [{"state": "TRADE_OBSERVED", "identity": key(i), "trade_at": at, "received_at": at,
+                 "scalping_span": i == 1} for i in ids]
+        pairs = [(key(paired), at, at, at, owner)] if paired is not None else []
+        return tracker.update(rows, pairs, sampled_at=at, finished_at=at, generation=owner,
+                              no_slot=paired is None, prior_confirmed={})
+
+    persisted = [cut(0, (1, 2)), *(cut(second) for second in (10, 30, 50, 70, 90, 110))]
+    cut(121, (3, 4), paired=3)  # SQLite BUSY: update ran but this row was not persisted.
+    persisted.append(cut(122))
+    previous, latest = persisted[-2:]
+    assert [row["scope_cycle"] for row in persisted] == [1, 2, 3, 4, 5, 6, 7, 9]
+    assert previous["scope_id"] == latest["scope_id"] and previous["scope_totals"]["new_events"] == 2
+    totals = latest["scope_totals"]
+    assert totals == {"new_events": 4, "new_when_no_slot": 2, "confirmed": 1,
+                      "expired_without_pair": 2, "mature_expired_without_pair": 1,
+                      "overflow_samples": 0, "pending": 1}
+    assert totals["new_events"] == totals["confirmed"] + totals["expired_without_pair"] + totals["pending"]
+    assert latest["confirmed"] == latest["new_events"] == latest["expired_without_pair"] == 0
 
 
 def test_one_stream_sweeps_540_exact_keys_without_consuming_deep_slots():

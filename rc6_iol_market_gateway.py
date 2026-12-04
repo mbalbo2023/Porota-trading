@@ -27,7 +27,7 @@ from rc6_fixed_income_iol_evidence import create_iol_book, iol_quote_book_fields
 from rc6_iol_market_data import (
     IOLMarketReader, MARKETS, SPOT, TERMS, iol_trade_stream_key, read_iol_market_payload, validate_asset_identity,
 )
-from rc6_iol_trade_stream import MAX_TRADES, TRADE_EVIDENCE, TRADE_STATUS, WINDOW_BUCKETS, matched_trade
+from rc6_iol_trade_stream import MAX_CONNECTIONS, MAX_TRADES, TRADE_EVIDENCE, TRADE_STATUS, WINDOW_BUCKETS, matched_trade
 from rc6_ppi_shared_feed import (
     NATIVE_RPC_WAIT_SECONDS, ReadOnlyUnixFeedClient, ReadOnlyUnixFeedServer,
     SharedFeedUnavailable, _canonical_bytes, _sha,
@@ -66,6 +66,7 @@ SALE_BOOK2_FIELDS = {"op", "consumer", "identity", "session_generation", "book1_
                      "cutoff_at", "cutoff_monotonic_ns"}
 SALE_BOOK_RETENTION = 256
 PREPARE_TRADES_LIMIT = MAX_TRADES // 2  # A full batch must fit the 4 KiB IPC request.
+RECENT_SCANNER_LIMIT = MAX_CONNECTIONS * MAX_TRADES  # Only a scalar is sent in the request.
 RECENT_TRADE_SECONDS = 120
 TRADE_POOL_COUNTS = ("catalog_transport_keys", "continuous_desired", "continuous_subscribed",
                      "rotating_desired", "rotating_subscribed", "open_connections",
@@ -812,7 +813,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._validate_trade_request(request, peer_pid, RECENT_TRADES_FIELDS,
                                      consumers=STREAM_PRIORITY_CONSUMERS)
         limit = request["limit"]
-        ceiling = MAX_TRADES if request["consumer"] == "scalping" else PREPARE_TRADES_LIMIT
+        ceiling = MAX_TRADES if request["consumer"] == "scalping" else RECENT_SCANNER_LIMIT
         if type(limit) is not int or not 0 < limit <= ceiling:
             raise IOLRestError("IOL_GATEWAY_SUBSCRIPTION_LIMIT")
         recent = getattr(self.trade_stream, "recent_trades", None)
@@ -867,9 +868,18 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                  "received_at": observations[identity][1].isoformat(), **observations[identity][2],
                  **({"scalping_span": True} if identity in native_spans else {})}
                 for identity in ordered[:limit]]
-        proof = {"provider": SOURCE, "session_generation": self._generation, "limit": limit,
-                 "observations": rows}
-        result = self._response("OK", limit=limit, observations=rows, receipt_sha256=_sha(proof))
+        result = self._response("OK", limit=limit, observations=[], receipt_sha256="0" * 64)
+        # IPC counts the terminating newline. Measure the actual envelope and
+        # complete rows, including the longest supported identities and clocks.
+        remaining = 131_072 - 1 - len(_canonical_bytes(result))
+        for index, row in enumerate(rows):
+            remaining -= len(_canonical_bytes(row)) + int(index > 0)
+            if remaining < 0:
+                rows = rows[:index]
+                break
+        result["observations"] = rows
+        result["receipt_sha256"] = _sha({"provider": SOURCE, "session_generation": self._generation,
+                                         "limit": limit, "observations": rows})
         if (not scalping and self._rest.governor.adaptive and native_spans
                 and result["authenticated"] and result["trade_stream_state"] == "SUBSCRIBED"
                 and byma_paper_spot_open(checked_at)):
@@ -1132,7 +1142,7 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
         return cursor, rows
 
     def recent_trades(self, limit=PREPARE_TRADES_LIMIT, *, consumer="scanner"):
-        ceiling = MAX_TRADES if consumer == "scalping" else PREPARE_TRADES_LIMIT
+        ceiling = MAX_TRADES if consumer == "scalping" else RECENT_SCANNER_LIMIT
         if type(limit) is not int or not 0 < limit <= ceiling:
             raise IOLRestError("IOL_GATEWAY_SUBSCRIPTION_LIMIT")
         response = self._scanner_trade_query("iol_recent_trades", consumer=consumer, limit=limit)

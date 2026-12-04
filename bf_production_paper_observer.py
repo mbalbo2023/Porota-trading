@@ -2322,6 +2322,30 @@ def _publish_focus_health(store, coverage):
             "Catálogo PPI normalizado", success=coverage["state"] == "VERDE")
 
 
+def _iol_batch_service(metrics, previous, checked_at, wire_seconds, calls, catalog_ms):
+    """Bound the next serial batch by measured provider and local service, in seconds."""
+    from rc6_iol_intraday import FRESH_SECONDS
+    from bs_instrument_contracts import aware_datetime
+
+    usage = metrics.get("wire_usage") or {}
+    http_ms = usage.get("latency_ms_p95")
+    if (type(usage.get("latency_sample_count")) is int and usage["latency_sample_count"] > 0
+            and type(http_ms) in (int, float) and math.isfinite(http_ms) and http_ms > 0):
+        wire_seconds = max(wire_seconds, http_ms / 1000)
+    per_key, setup = calls * wire_seconds, catalog_ms / 1000
+    try:
+        timing = previous["iol_scan_timings_ms"]
+        age = (aware_datetime(checked_at) - aware_datetime(timing["measured_at"])).total_seconds()
+        if (timing["generation"] == metrics["session_generation"] and 0 <= age <= FRESH_SECONDS):
+            observed = timing["stages"]["dispatched_key_ms"]["p95"] / 1000
+            readiness = timing["readiness"] / 1000
+            if math.isfinite(observed) and observed > 0 and math.isfinite(readiness) and readiness >= 0:
+                per_key, setup = max(per_key, observed), max(setup, readiness)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    return per_key, setup
+
+
 def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, iol=False, iol_metrics=None,
                 iol_trades=(), iol_confirmed=None):
     """Existing catalog/quote authority, with a durable feasible active basket."""
@@ -2356,17 +2380,19 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
                                 for p in positions))
     with closing(store.connect()) as c:
         row = c.execute("SELECT cursor_after,detail FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1").fetchone()
-    previous = None
+    previous, previous_receipt = None, {}
     if row:
         try:
             text = row[1] or ""
-            previous = json.loads(text[text.index("{"):]).get("active_plan")
-        except (ValueError, TypeError):
+            previous_receipt = json.loads(text[text.index("{"):])
+            previous = previous_receipt.get("active_plan")
+        except (ValueError, TypeError, AttributeError):
             pass
     limit = ACTIVE_SYMBOL_LIMIT
     cadence = INTERVAL
     seconds_per_key = 2 * PPI_CALL_BUDGET_SECONDS
     dispatch_limit = None
+    adaptive_batch = None
     if iol:
         from iol_shadow_collector_rc6 import CollectionPolicy
         from rc6_iol_market_gateway import ROLE_ENDPOINTS, scanner_exit_budget
@@ -2401,20 +2427,42 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
             # each half-minute. The owner still admits every physical call.
             cadence = math.ceil(60 / funded_reads)
             batches_per_minute = math.ceil(60 / cadence)
-        limit = min(limit, available_calls // (scanner_calls * batches_per_minute))
+        funded_limit = available_calls // (scanner_calls * batches_per_minute)
+        adaptive = reported.get("rate_mode") == "AUTO"
+        limit = min(len(universe), funded_limit) if adaptive else min(limit, funded_limit)
         current_room = reported.get("available_scanner", reported.get("available_non_exit"))
         if type(current_room) is int and current_room >= 0:
             dispatch_limit = min(limit, current_room // scanner_calls)
         seconds_per_key = scanner_calls * max(wire_spacing, 60 / calls_per_minute)
+        if adaptive:
+            from rc6_dynamic_universe.iol_coverage import stream_priorities
+
+            priorities = stream_priorities(iol_trades, at=checked_at, confirmed=iol_confirmed)
+            fresh = {request for request, key in exact.items() if key in priorities}
+            protected = set(opened)
+            demand = len(protected | fresh)
+            # One normal discovery slot is useful when the proven work leaves room.
+            requested = demand + int(len(exact) > demand)
+            seconds_per_key, setup = _iol_batch_service(iol_metrics, previous_receipt, checked_at,
+                seconds_per_key / scanner_calls, scanner_calls, catalog_ms)
+            window = max(0, math.floor((cadence - setup) / seconds_per_key))
+            dispatch_limit = min(dispatch_limit or 0, window, requested)
+            adaptive_batch = {"funded_per_batch": limit, "window_slots": window,
+                "fresh_candidates": len(fresh), "protected_positions": len(protected),
+                "candidate_demand": demand, "ranking_rows": len(iol_trades),
+                "service_ms_per_key": round(1000 * seconds_per_key, 3),
+                "setup_ms": round(1000 * setup, 3), "dispatch_limit": dispatch_limit}
         # The independent EXIT reader supervises the whole portfolio even when
         # existing positions exhaust the scanner's observation budget.
         opened = opened[:limit]
-    cycle_seconds = cadence + max(limit, len(opened)) * seconds_per_key
     # Preserve historical focus ordering when starting a new IOL sampling plan.
     if iol:
-        focus_candidates = tuple(dict.fromkeys((*FOCUS_SYMBOLS, *identities)))
+        focus_candidates = (() if adaptive_batch is not None
+                            else tuple(dict.fromkeys((*FOCUS_SYMBOLS, *identities))))
     focus = FOCUS_SYMBOLS if focus_candidates is None else focus_candidates
-    budget = dict(limit=limit, cycle_seconds=cycle_seconds, required_samples=SIGNAL_MIN_SAMPLES,
+    plan_limit = min(limit, adaptive_batch["window_slots"]) if adaptive_batch is not None else limit
+    cycle_seconds = cadence + max(plan_limit, len(opened)) * seconds_per_key
+    budget = dict(limit=plan_limit, cycle_seconds=cycle_seconds, required_samples=SIGNAL_MIN_SAMPLES,
                   window_seconds=SIGNAL_WINDOW_MINUTES * 60)
     symbols, before, after, plan = sampling_plan(
         universe, opened, focus, **budget, dispatch_limit=dispatch_limit,
@@ -2446,6 +2494,18 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         plan["cadence_seconds"] = cadence
         if dispatch_limit is not None:
             plan["iol_dispatch_limit"] = dispatch_limit
+        if adaptive_batch is not None:
+            plan["iol_adaptive_batch"] = adaptive_batch
+            if adaptive_batch["candidate_demand"] >= dispatch_limit:
+                # Release the rotation slot to the ranked fresh candidate. Cold
+                # discovery resumes when verified demand is smaller than room.
+                plan["cold"] = []
+            # The feasible warm basket can already contain every catalog key,
+            # leaving the model's reserved cold slot empty. Give unused room
+            # to a fresh ranked key before ending this batch.
+            lookup = {identity: request for request, identity in exact.items()}
+            live_requests = (lookup[key] for key in priorities if key in lookup)
+            symbols = tuple(dict.fromkeys((*symbols, *live_requests)))[:dispatch_limit]
         plan["iol_rest_budget"] = {
             "calls_per_minute": calls_per_minute,
             "scanner_batch_limit": limit,
@@ -2479,8 +2539,8 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         priority_keys = [scope["identity"] for scope in plan["read_scopes"]]
         priority_keys.extend(plan.get("next_iol_subscriptions", []))
         prior_coverage = previous.get("iol_stream_coverage") if isinstance(previous, dict) else None
-        coverage = plan_stream_coverage(
-            exact.values(), priority_keys, prior_coverage, slots=MAX_TRADES, rest_budget=plan["iol_rest_budget"])
+        coverage = plan_stream_coverage(exact.values(), priority_keys, prior_coverage, slots=MAX_TRADES,
+            rest_budget={**plan["iol_rest_budget"], "scanner_batch_limit": plan_limit})
         coverage["dispatch"] = coverage_feasibility(coverage, cadence_seconds=cadence,
             freshness_seconds=FRESH_SECONDS, window_minutes=SIGNAL_WINDOW_MINUTES,
             required_samples=SIGNAL_MIN_SAMPLES)
@@ -4009,7 +4069,11 @@ def run():
                     prior_confirmed = confirmed_trades.copy()
                     ws_started = perf_counter()
                     try:
-                        ws_rows = reader.recent_trades()
+                        if (iol_metrics.get("wire_budget") or {}).get("rate_mode") == "AUTO":
+                            from rc6_iol_market_gateway import RECENT_SCANNER_LIMIT
+                            ws_rows = reader.recent_trades(limit=RECENT_SCANNER_LIMIT)
+                        else:
+                            ws_rows = reader.recent_trades()
                         sampled_at = datetime.now(timezone.utc)
                     except (IOLRestError, SharedFeedUnavailable):
                         pass  # REST retains its existing guards and discovery cadence.
@@ -4030,7 +4094,9 @@ def run():
             # the heartbeat frozen at the previous cycle's completion.
             store.state(heartbeat_at=now_iso(), real_orders_sent=0)
             last_cycle_pulse = time.monotonic()
-            cycle_deadline = last_cycle_pulse + min(
+            batch_policy = active_plan.get("iol_adaptive_batch") if iol else None
+            cycle_origin = dispatch_started if batch_policy is not None else last_cycle_pulse
+            cycle_deadline = cycle_origin + min(
                 INTERVAL, active_plan.get("cadence_seconds", INTERVAL))
             cycle_started = now_iso()
             cycle_clock = time.perf_counter()
@@ -4040,6 +4106,7 @@ def run():
             cycle_stream_wait = 0
             cycle_stream_expired = 0
             cycle_stream_recovered = 0
+            cycle_window_deferred = 0
             cycle_identity_rejections = 0
             cycle_temporal_rejections = 0
             cycle_session_invalid = False
@@ -4075,8 +4142,13 @@ def run():
             for symbol, asset_class, settlement in symbols:
                 if STOP:
                     break
+                if (batch_policy is not None and (symbol, asset_class, settlement) not in opened_identities
+                        and time.monotonic() + batch_policy["service_ms_per_key"] / 1000 > cycle_deadline):
+                    cycle_window_deferred += 1
+                    continue
                 symbol_clock = time.perf_counter()
                 symbol_timings = {} if iol else None
+                requested_before = cycle_requested
                 try:
                     request_key = (symbol, asset_class, settlement)
                     scope = scopes.get(request_key, {})
@@ -4180,6 +4252,8 @@ def run():
                         iol_stages.setdefault(stage, []).append(elapsed)
                     latency = round((time.perf_counter() - symbol_clock) * 1000, 2)
                     latencies.append(latency)
+                    if iol and cycle_requested > requested_before:
+                        iol_stages.setdefault("dispatched_key_ms", []).append(latency)
                     _write_scanner_metrics(store, "SYMBOL",
                           (cycle_started, symbol, latency,
                            "VERDE" if latency < INTERVAL * 500 else "AMARILLO",
@@ -4232,6 +4306,7 @@ def run():
                 "temporal_rejections": cycle_temporal_rejections,
             }
             if iol:
+                feasibility["observation_counts"]["deferred_by_service_window"] = cycle_window_deferred
                 feasibility["observation_counts"]["waiting_for_discovery_trade"] = cycle_stream_wait
                 feasibility["observation_counts"]["stream_expired_before_rest"] = cycle_stream_expired
                 feasibility["observation_counts"]["stream_recovered_before_rest"] = cycle_stream_recovered
@@ -4273,6 +4348,7 @@ def run():
                     "hold_reason": observation_hold or None,
                 }
                 feasibility["iol_scan_timings_ms"] = {
+                    "generation": (metrics or {}).get("session_generation"), "measured_at": cycle_finished,
                     "ws_priority_read": round(ws_elapsed_ms, 3) if ws_elapsed_ms is not None else None,
                     "readiness": round(readiness_ms, 3),
                     "stages": {name: {"n": len(values), "p95": round(
@@ -4281,7 +4357,7 @@ def run():
                 }
                 feasibility["iol_capacity_cycle"] = cycle_evidence(
                     metrics, iol_pairs, active_plan.get("iol_rest_budget", {}),
-                    complete=not (cycle_session_invalid or observation_hold or STOP))
+                    complete=not (cycle_session_invalid or observation_hold or STOP or cycle_window_deferred))
                 receipt = feasibility["iol_capacity_cycle"]
                 owner = receipt["generation"] if receipt["authenticated"] and receipt["subscribed"] else None
                 if not iol_metrics or iol_metrics.get("session_generation") != owner:
