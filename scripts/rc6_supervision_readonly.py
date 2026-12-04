@@ -303,6 +303,59 @@ def historical_scanner_cycles(connection, gaps, cuts):
     return samples
 
 
+def release_cycle_coverage(database, installed, at, source, tree):
+    """Read bounded scalar evidence for the installed release and expose coverage gaps."""
+    limit = 128
+    counter_keys = ("new_events", "new_when_no_slot", "confirmed", "expired_without_pair", "mature_expired_without_pair",
+                    "untracked_on_reset", "overflow_samples")
+    result = {"source_sha": source, "source_tree": tree, "installed_at": installed.isoformat(),
+              "as_of": at.isoformat(), "row_limit": limit, "state": "OBSERVED", "cycles": [],
+              "unknown_or_other_source": 0, "window_reaches_install": False}
+    deadline = monotonic() + 2.0
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.15)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+            headers = db.execute("SELECT id,started_at,finished_at FROM universe_cycle_metrics ORDER BY id DESC LIMIT ?",
+                                 (limit + 1,)).fetchall()
+            result["window_reaches_install"] = (len(headers) <= limit or
+                bool(instant(headers[-1][2]) and instant(headers[-1][2]) <= installed))
+            for cycle_id, started, finished in reversed(headers[:limit]):
+                start, end = instant(started), instant(finished)
+                if not start or not end or not installed <= start <= end <= at:
+                    continue
+                if monotonic() >= deadline:
+                    raise TimeoutError
+                raw = db.execute("SELECT CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END "
+                                 "FROM universe_cycle_metrics WHERE id=?", (cycle_id,)).fetchone()
+                data = payload(raw[0])
+                ownership, cycle = mapping(data.get("paper_family_scan")), mapping(data.get("iol_capacity_cycle"))
+                if ownership.get("source_sha") != source or ownership.get("source_tree") != tree:
+                    result["unknown_or_other_source"] += 1
+                    continue
+                sampled = mapping(cycle.get("sampled_ws_events"))
+                generation = cycle.get("generation")
+                rate = rate_snapshot(mapping(data.get("iol_wire_budget")))
+                result["cycles"].append({"start": start.isoformat(), "end": end.isoformat(),
+                    "generation": generation if re.fullmatch(r"[0-9a-f]{64}", str(generation)) else None,
+                    "scope_started_at": clock(sampled.get("scope_started_at")), "seq": count(sampled.get("scope_cycle")),
+                    "status": code(sampled.get("status")), "counters": [count(sampled.get(key)) for key in counter_keys],
+                    "pending": count(sampled.get("pending")), "paired_observations": len(cycle["pairs"])
+                        if isinstance(cycle.get("pairs"), list) else None, "rate_mode": rate["rate_mode"],
+                    "rate_limit": rate["capacity_per_minute"], "rate_reason": rate["rate_reason"],
+                    "observed_ws_trades": count(mapping(data.get("iol_trade_coverage")).get("accepted_trade_frames_total"))})
+    except (sqlite3.Error, TimeoutError, OSError):
+        result.update(state="PARTIAL", reason="RELEASE_CYCLE_QUERY_BUDGET_OR_READ_UNAVAILABLE")
+    rows = result.pop("cycles")
+    columns = ("start", "end", "generation", "scope_started_at", "seq", "status", "counters", "pending",
+               "paired_observations", "rate_mode", "rate_limit", "rate_reason", "observed_ws_trades")
+    result["counter_columns"] = counter_keys
+    result["trace"] = packed_trace(columns, [[row[key] for key in columns] for row in rows])
+    result["range"] = [rows[0]["start"], rows[-1]["end"]] if rows else []
+    return result
+
+
 def wheel_metrics(connection, gaps, at, gateway, scalping, observer_detail, cycle_cuts):
     from rc6_iol_intraday import inputs, read_windows
     from rc6_signal_contracts import event_window_contract
@@ -2265,6 +2318,8 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
         before = database_snapshot(database)
         require(before == current["database"], "DATABASE_IDENTITY_MISMATCH")
         metrics = database_metrics(database, at, installed, wheel=wheel, cycle_cuts=(census or {}).get("cycle_cuts", ()))
+        if wheel and (census or {}).get("cycle_cuts"):
+            metrics["release_cycle_coverage"] = release_cycle_coverage(database, installed, at, candidate, tree)
         if metrics["scalping"].get("priority_reason") == "COMMITTED_GENERATION_REJECTED":
             metrics["shadow_first_failure"] = shadow_failure_metadata(database)
             from scripts.rc6_cold2_successor import inspect as inspect_cold
