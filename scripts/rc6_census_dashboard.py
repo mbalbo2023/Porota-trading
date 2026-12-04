@@ -132,15 +132,29 @@ def intraday_view(page, url, view, receipt):
     physical = datetime.fromisoformat(receipt["observed_at"])
     cut = display_clock(header("Hora del corte").inner_text(), physical)
     assert cut and physical - timedelta(seconds=1) <= cut <= datetime.now(timezone.utc) + timedelta(seconds=1)
+    phase = receipt["phase"]
     heartbeat = display_clock(header("Heartbeat").inner_text(), cut)
-    sql_heartbeat = datetime.fromisoformat(receipt["runtime"]["observer"]["heartbeat_at"])
-    assert heartbeat and sql_heartbeat.replace(microsecond=0) <= heartbeat <= cut
-    evidence = {"path": "/en-vivo/" + view, "ui_cut_at": cut.isoformat(), "ui_heartbeat_at": heartbeat.isoformat(),
-                "sql_observed_at": physical.isoformat(), "sql_heartbeat_at": sql_heartbeat.isoformat(), "rows": {}}
+    raw_heartbeat = receipt["runtime"]["observer"].get("heartbeat_at")
+    sql_heartbeat = datetime.fromisoformat(raw_heartbeat) if raw_heartbeat else None
+    if sql_heartbeat is not None:
+        assert heartbeat and sql_heartbeat.replace(microsecond=0) <= heartbeat <= cut
+    elif phase == "OPEN":
+        raise ValueError("OPEN_HEARTBEAT_NOT_MEASURED")
+    elif heartbeat is not None:
+        assert heartbeat <= cut
+    evidence = {"path": "/en-vivo/" + view, "ui_cut_at": cut.isoformat(), "session_phase": phase,
+                "ui_heartbeat_at": heartbeat.isoformat() if heartbeat else None, "sql_observed_at": physical.isoformat(),
+                "sql_heartbeat_at": sql_heartbeat.isoformat() if sql_heartbeat else None, "rows": {}}
     columns = (*SOURCES, *SOURCE_DETAIL) if view == "fuentes" else CAPACITY
     fields = {field.key: field for field in columns}
     expected = (("IOL_REST_MARKETDATA", "IOL_REST_AUTH", "IOL · caché de referencia") if view == "fuentes" else ("SCALPING",))
     rows = page.locator("#main-table tbody tr[data-row]")
+    if view == "capacidad" and phase != "OPEN" and not rows.count():
+        empty = page.locator("#main-table td.empty")
+        expect(empty).to_be_visible()
+        assert empty.inner_text().strip()
+        evidence["selection_display"] = "NO_PLANS_RENDERED_OUTSIDE_OPEN"
+        return evidence
     for name in expected:
         row = rows.filter(has=page.locator("td:first-child", has_text=re.compile(r"^" + name + r"$")))
         expect(row).to_have_count(1)
@@ -203,7 +217,9 @@ def intraday_view(page, url, view, receipt):
                                          "captured_clocks": [moment.isoformat() for moment in times if moment]})
                 observed[key]["sections"] = sections
             if key == "receipt_clock":
-                assert clock
+                assert clock or (phase != "OPEN" and observed[key]["has_explanation"])
+            if key == "safe_capacity" and phase != "OPEN":
+                assert observed[key]["count"] in (None, 0)
         evidence["rows"][name] = observed
         page.keyboard.press("Escape")
         expect(dialog).to_be_hidden()
@@ -243,7 +259,7 @@ def main():
             assert store["state"] == "OBSERVED" and any(entry["session"] == store["session"] for entry in entries)
             result["profile"] = "POSTCLOSE_LEARNING"
         else:
-            assert receipt["phase"] in {"OPEN", "CLOSED", "PREOPEN"}
+            assert receipt["phase"] in {"OPEN", "PRE_CLOSE", "POST", "POST_CLOSE", "CLOSED", "PREOPEN"}
             result["profile"] = "INTRADAY_SOURCES_CAPACITY"
             result["session_phase"] = receipt["phase"]
         expected = {key: receipt[key] for key in ("source_sha", "source_tree", "image_id", "dashboard_cid")}

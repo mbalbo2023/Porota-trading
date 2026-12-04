@@ -3,6 +3,7 @@
 import base64
 from collections import Counter
 import gzip
+from hashlib import sha256
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -226,6 +227,26 @@ def session_ledger(connection, gaps, at, installed):
     }
 
 
+SCOPE_COUNTERS = ("new_events", "new_when_no_slot", "confirmed", "expired_without_pair", "mature_expired_without_pair",
+                  "overflow_samples", "pending")
+
+
+def coverage_scope(record, expected_generation=None):
+    record = mapping(record)
+    scope_id, generation = record.get("scope_id"), record.get("scope_generation")
+    totals = mapping(record.get("scope_totals"))
+    started = clock(record.get("scope_started_at"))
+    sequence = count(record.get("scope_cycle"))
+    values = {key: count(totals.get(key)) for key in SCOPE_COUNTERS}
+    if (not isinstance(scope_id, str) or not re.fullmatch(r"[a-f0-9]{32}", scope_id)
+            or not isinstance(generation, str) or not re.fullmatch(r"[a-f0-9]{64}", generation)
+            or (expected_generation is not None and generation != expected_generation)
+            or not started or not sequence or any(v is None for v in values.values())):
+        return None
+    return {"scope_id": scope_id, "scope_generation": generation, "scope_started_at": started,
+            "scope_cycle": sequence, "scope_totals": values}
+
+
 def scanner_cycle_summary(started, finished, raw):
     record = payload(raw)
     cycle = mapping(record.get("iol_capacity_cycle"))
@@ -264,7 +285,8 @@ def scanner_cycle_summary(started, finished, raw):
                           if key in coverage},
             "owner_rate_budget": rate_snapshot(budget),
             "sampled_ws_events": {"status": code(events.get("status")), "scope_started_at": clock(events.get("scope_started_at")),
-                                  **event_counts} if events else None,
+                                  **event_counts, "cumulative_scope": coverage_scope(events, cycle.get("generation")),
+                                  "closed_scope": coverage_scope(events.get("closed_scope"))} if events else None,
             "reason": code(record.get("opening_hold_reason")), "complete": cycle.get("complete") is True,
             "pair_count": len(pair_rows), "pair_sample": pairs,
             "capacity_plan": {key: count(value) for key, value in mapping(cycle.get("budget")).items()
@@ -284,7 +306,7 @@ def scanner_cycle_summary(started, finished, raw):
 
 
 def historical_scanner_cycles(connection, gaps, cuts):
-    from rc6_dynamic_universe.iol_capacity import safe_iol_capacity
+    from rc6_dynamic_universe.iol_capacity import read_cycles, safe_iol_capacity
 
     samples = []
     for cut in cuts:
@@ -294,12 +316,24 @@ def historical_scanner_cycles(connection, gaps, cuts):
             FROM universe_cycle_metrics WHERE id IN (SELECT id FROM universe_cycle_metrics
                 WHERE id > (SELECT COALESCE(MAX(id),0)-2048 FROM universe_cycle_metrics)
                   AND julianday(finished_at)<=julianday(?) ORDER BY id DESC LIMIT 3) ORDER BY id""", (cut,))
-        receipts = [{**mapping(payload(raw).get("iol_capacity_cycle")), "started_at": started,
-                     "finished_at": finished} for started, finished, raw in rows]
-        decision = safe_iol_capacity(receipts, as_of=instant(cut))
-        samples.append({"as_of": cut, "state": code(decision.get("status")), "safe_limit": count(decision.get("safe_limit")),
-                        "reasons": [code(reason) for reason in decision.get("reason_codes", [])],
-                        "cycles": [item for row in rows if (item := scanner_cycle_summary(*row))]})
+        # The installed legacy decoder merges the rate-control window attached to
+        # each physical row before evaluating it. Both queries see the same transaction.
+        receipts = []
+        if len(rows) == 3:
+            try:
+                receipts = read_cycles(connection, through=instant(cut))
+            except sqlite3.Error:
+                gaps["scanner_cut_canonical_read"] = "SQLITE_SAMPLE_UNAVAILABLE"
+        bound = (len(rows) == len(receipts) == 3 and all((item.get("started_at"), item.get("finished_at")) == row[:2]
+                                                       for item, row in zip(receipts, rows)))
+        decision = (safe_iol_capacity(receipts, as_of=instant(cut)) if bound else
+                    {"status": "NO_VERIFICADO", "safe_limit": 0, "reason_codes": ["HISTORICAL_CUT_ROWS_UNAVAILABLE"]})
+        summaries = [item for row in rows if (item := scanner_cycle_summary(*row))]
+        samples.append({"as_of": cut, "evaluation": "HISTORICAL_REPLAY_AT_RECORDED_CUT", "canonical_rows_match": bound, "state": code(decision.get("status")),
+                        "safe_limit": count(decision.get("safe_limit")), "input_sha256": sha256(json.dumps(receipts,
+                            sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+                        "reasons": [code(reason) for reason in decision.get("reason_codes", [])], "cycles": summaries,
+                        "physical_sources": sorted({item["source_sha"] for item in summaries if item["source_sha"]})})
     return samples
 
 
@@ -311,16 +345,20 @@ def release_cycle_coverage(database, installed, at, source, tree):
     result = {"source_sha": source, "source_tree": tree, "installed_at": installed.isoformat(),
               "as_of": at.isoformat(), "row_limit": limit, "state": "OBSERVED", "cycles": [],
               "unknown_or_other_source": 0, "window_reaches_install": False}
+    from rc6_dynamic_universe.iol_capacity import read_cycles, safe_iol_capacity
+
     deadline = monotonic() + 2.0
+    cohort = []
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.15)) as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
             db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
-            headers = db.execute("SELECT id,started_at,finished_at FROM universe_cycle_metrics ORDER BY id DESC LIMIT ?",
-                                 (limit + 1,)).fetchall()
-            result["window_reaches_install"] = (len(headers) <= limit or
-                bool(instant(headers[-1][2]) and instant(headers[-1][2]) <= installed))
+            headers = db.execute("""SELECT id,started_at,finished_at FROM universe_cycle_metrics
+                WHERE id > (SELECT COALESCE(MAX(id),0)-2048 FROM universe_cycle_metrics)
+                  AND julianday(finished_at)<=julianday(?) ORDER BY id DESC LIMIT ?""", (at.isoformat(), limit + 1)).fetchall()
+            oldest = instant(headers[-1][2]) if headers else None
+            result["window_reaches_install"] = bool(oldest and oldest <= installed)
             for cycle_id, started, finished in reversed(headers[:limit]):
                 start, end = instant(started), instant(finished)
                 if not start or not end or not installed <= start <= end <= at:
@@ -333,7 +371,14 @@ def release_cycle_coverage(database, installed, at, source, tree):
                 ownership, cycle = mapping(data.get("paper_family_scan")), mapping(data.get("iol_capacity_cycle"))
                 if ownership.get("source_sha") != source or ownership.get("source_tree") != tree:
                     result["unknown_or_other_source"] += 1
+                    cohort.clear()
                     continue
+                cohort = [*cohort[-2:], (started, finished)]
+                decoded = read_cycles(db, through=end) if len(cohort) == 3 else []
+                verified_rows = [(item.get("started_at"), item.get("finished_at")) for item in decoded] == cohort
+                verdict = (safe_iol_capacity(decoded, as_of=end) if verified_rows else
+                           {"status": "NO_VERIFICADO", "safe_limit": 0, "reason_codes": ["RELEASE_COHORT_INCOMPLETE"]})
+                plan, counts = mapping(cycle.get("budget")), mapping(data.get("observation_counts"))
                 sampled = mapping(cycle.get("sampled_ws_events"))
                 generation = cycle.get("generation")
                 rate = rate_snapshot(mapping(data.get("iol_wire_budget")))
@@ -342,6 +387,11 @@ def release_cycle_coverage(database, installed, at, source, tree):
                 result["cycles"].append({"start": start.isoformat(), "end": end.isoformat(),
                     "generation": generation if re.fullmatch(r"[0-9a-f]{64}", str(generation)) else None,
                     "scope_started_at": clock(sampled.get("scope_started_at")), "seq": count(sampled.get("scope_cycle")),
+                    "cumulative_scope": coverage_scope(sampled, generation), "closed_scope": coverage_scope(sampled.get("closed_scope")),
+                    "selected": count(counts.get("selected")), "dispatched": count(counts.get("instruments_dispatched")),
+                    "scanner_batch_limit": count(plan.get("scanner_batch_limit")), "protected_exit": count(plan.get("planned_exit_calls")),
+                    "capacity_replay": {"state": code(verdict.get("status")), "limit": count(verdict.get("safe_limit")),
+                                        "reasons": [code(c) for c in verdict.get("reason_codes", [])]},
                     "status": code(sampled.get("status")), "counters": [count(sampled.get(key)) for key in counter_keys],
                     "pending": count(sampled.get("pending")), "paired_observations": len(cycle["pairs"])
                         if isinstance(cycle.get("pairs"), list) else None, "rate_mode": rate["rate_mode"],
@@ -353,11 +403,76 @@ def release_cycle_coverage(database, installed, at, source, tree):
         result.update(state="PARTIAL", reason="RELEASE_CYCLE_QUERY_BUDGET_OR_READ_UNAVAILABLE")
     rows = result.pop("cycles")
     columns = ("start", "end", "generation", "scope_started_at", "seq", "status", "counters", "pending",
-               "paired_observations", "rate_mode", "rate_limit", "rate_reason", "observed_ws_trades", "wire_http_p50_p95_ms")
+               "paired_observations", "rate_mode", "rate_limit", "rate_reason", "observed_ws_trades", "wire_http_p50_p95_ms",
+               "cumulative_scope", "closed_scope", "selected", "dispatched", "scanner_batch_limit", "protected_exit", "capacity_replay")
     result["counter_columns"] = counter_keys
     result["trace"] = packed_trace(columns, [[row[key] for key in columns] for row in rows])
     result["range"] = [rows[0]["start"], rows[-1]["end"]] if rows else []
     return result
+
+
+def retained_scalping_capacity(root, installed, through, source, tree, cuts):
+    """Project actual release-bound SHADOW publications from a bounded quarter-hour journal."""
+    from rc6_dynamic_universe.common import digest
+    from rc6_shadow_runtime.persistence import EvidenceFiles
+
+    def quarter(at):
+        return at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
+
+    # Read the explicit regression cuts first. The recent interval is capped so
+    # a later, out-of-session audit never walks the complete seven-day archive.
+    times = [value for cut in cuts if (value := instant(cut)) and installed <= value <= through]
+    end = quarter(through)
+    times.extend(end - timedelta(minutes=15 * offset) for offset in range(12)
+                 if end - timedelta(minutes=15 * (offset-1)) > installed)
+    paths, rows, gaps, invalid = set(), {}, [], 0
+    deadline = monotonic() + 2.0
+    for moment in times:
+        for zone in (timezone.utc, ART):
+            local = moment.astimezone(zone)
+            key = local.weekday(), local.hour * 4 + local.minute // 15
+            if key in paths:
+                continue
+            if monotonic() >= deadline:
+                gaps.append("SHADOW_RECEIPT_QUERY_BUDGET")
+                break
+            paths.add(key)
+            try:
+                store = EvidenceFiles(root / f"live-receipts-{key[0]}", payload_limit=2*1024**2)
+                envelope = store.read(f"quarter-{key[1]:02}.json.gz") or {}
+                if not envelope:
+                    continue
+                if envelope.get("schema") != "rc6.live-selection-receipts.v1" or not isinstance(envelope.get("entries"), list):
+                    raise ValueError
+                for item in envelope["entries"]:
+                    if not isinstance(item, dict) or (item.get("source_sha"), item.get("source_tree")) != (source, tree):
+                        continue
+                    observed = instant(item.get("as_of"))
+                    if not observed or not installed <= observed <= through:
+                        continue
+                    fingerprint = item.get("receipt_sha256")
+                    if fingerprint != digest({k: v for k, v in item.items() if k != "receipt_sha256"}):
+                        invalid += 1
+                        continue
+                    plan = mapping(mapping(item.get("plans")).get("SCALPING"))
+                    cap = mapping(plan.get("capacity"))
+                    if not isinstance(cap.get("reason_codes"), list):
+                        invalid += 1
+                        continue
+                    rows[fingerprint] = [clock(item["as_of"]), code(item.get("phase")), code(cap.get("status")),
+                        [code(reason) for reason in cap["reason_codes"]], count(cap.get("safe_limit")),
+                        count(plan.get("retained_total")), count(plan.get("evaluated")), fingerprint]
+            except (OSError, ValueError, TypeError, AttributeError):
+                gaps.append("SHADOW_RECEIPT_JOURNAL_UNAVAILABLE")
+        if "SHADOW_RECEIPT_QUERY_BUDGET" in gaps:
+            break
+    ordered = sorted(rows.values(), key=lambda row: instant(row[0]))
+    return {"source_sha": source, "source_tree": tree, "from": installed.isoformat(), "through": through.isoformat(),
+            "state": "PARTIAL" if gaps or invalid else "OBSERVED" if ordered else "NO_VERIFICADO",
+            "scope": "RETAINED_SCALPING_PUBLICATIONS", "quarter_files_checked": len(paths),
+            "invalid_receipts": invalid, "gaps": sorted(set(gaps)),
+            "trace": packed_trace(("as_of", "phase", "capacity_state", "reasons", "safe_limit",
+                                   "retained_plan_variants", "evaluated_plan_variants", "receipt_sha256"), ordered)}
 
 
 def wheel_metrics(connection, gaps, at, gateway, scalping, observer_detail, cycle_cuts):
@@ -638,6 +753,29 @@ def packed_trace(columns, rows):
     raw = json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode("ascii")
     return {"columns": columns, "count": len(rows), "encoding": "gzip+base64+json",
             "data": base64.b64encode(gzip.compress(raw, mtime=0)).decode("ascii")}
+
+
+def compact_comparison_details(runtime):
+    """Keep the complete ancillary evidence in the existing bounded physical receipt."""
+    engine = runtime.get("engine_audit") or {}
+    secondary = {key: engine.pop(key) for key in ("catalog_ready_variants", "observed_example_variants",
+                 "scalping_iol_cycle_receipts", "latest_scanner_cycles", "operational_faults", "spot_fill_trace")
+                 if key in engine}
+    probes = runtime.get("wheel_introspection") or {}
+    pairs = {}
+    for batch in [probes.get("scanner_cycles", []), *(cut.get("cycles", []) for cut in probes.get("cycle_cuts", []))]:
+        for row in batch:
+            if "pair_sample" in row:
+                pairs[row["finished_at"]] = row.pop("pair_sample")
+    fields = {"engine": secondary, "scanner_pair_samples_by_finished_at": pairs}
+    if len(json.dumps(runtime).encode()) > 105000:
+        control = runtime.get("market_latency_path", {}).get("local_control", {})
+        if "samples" in control:
+            fields["physical_owner_samples"] = control.pop("samples")
+    encoded = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+    runtime["ancillary_evidence"] = {"encoding": "gzip+base64+json", "decoded_bytes": len(encoded),
+              "decoded_sha256": sha256(encoded).hexdigest(),
+              "data": base64.b64encode(gzip.compress(encoded, mtime=0)).decode("ascii")}
 
 
 def rate_snapshot(budget):
@@ -2323,7 +2461,24 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
         require(before == current["database"], "DATABASE_IDENTITY_MISMATCH")
         metrics = database_metrics(database, at, installed, wheel=wheel, cycle_cuts=(census or {}).get("cycle_cuts", ()))
         if wheel and (census or {}).get("cycle_cuts"):
+            for cut in metrics["wheel_introspection"]["cycle_cuts"]:
+                cut.update(evaluator_source_sha=candidate, evaluator_tree=tree)
             metrics["release_cycle_coverage"] = release_cycle_coverage(database, installed, at, candidate, tree)
+            metrics["release_cycle_coverage"].update(evaluator_source_sha=candidate, evaluator_tree=tree)
+            prior = census.get("comparison_release")
+            if prior:
+                from cg_paper_workspace import artifact_root
+
+                since = instant(prior["installed_at"])
+                require(since and since < installed and prior["source_sha"] != candidate,
+                        "RELEASE_COMPARISON_INTERVAL_UNVERIFIED")
+                previous = release_cycle_coverage(database, since, installed, prior["source_sha"], prior["source_tree"])
+                previous.update(evaluator_source_sha=candidate, evaluator_tree=tree, previous_physical_run=prior["run_id"])
+                metrics["prior_release_cycle_coverage"] = previous
+                journal = artifact_root(database) / "dynamic-shadow"
+                metrics["scalping_published_capacity"] = [
+                    retained_scalping_capacity(journal, since, installed, prior["source_sha"], prior["source_tree"], census["cycle_cuts"]),
+                    retained_scalping_capacity(journal, installed, at, candidate, tree, ())]
         if metrics["scalping"].get("priority_reason") == "COMMITTED_GENERATION_REJECTED":
             metrics["shadow_first_failure"] = shadow_failure_metadata(database)
             from scripts.rc6_cold2_successor import inspect as inspect_cold
@@ -2449,6 +2604,8 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
                         "host_controls": host_resource_controls(manager, current, role),
                     }
                 metrics["isolated_resources"] = {"observed_at": observed["observed_at"], "groups": groups}
+        if (census or {}).get("comparison_release"):
+            compact_comparison_details(metrics)
         require(database_snapshot(database) == before, "DATABASE_IDENTITY_CHANGED_DURING_SAMPLE")
         return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": at.isoformat(),
                 "phase": byma_paper_spot_phase(at), "product_sha": product, "source_sha": candidate,
@@ -2628,13 +2785,20 @@ def request_slot(now):
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
     if isinstance(request, dict) and request.get("detail") == WHEEL_DETAIL and "cycle_cuts" in request:
-        require(set(request) == set(standard) | {"detail", "cycle_cuts", "product_sha"}
+        require(set(request) - {"comparison_release"} == set(standard) | {"detail", "cycle_cuts", "product_sha"}
                 and all(request[key] == value for key, value in standard.items())
                 and REVISION.fullmatch(request.get("product_sha", "")), "SUPERVISION_REQUEST_INVALID")
+        prior = request.get("comparison_release")
+        if prior is not None:
+            require(isinstance(prior, dict) and set(prior) == {"source_sha", "source_tree", "installed_at", "run_id"}
+                    and REVISION.fullmatch(str(prior["source_sha"])) and REVISION.fullmatch(str(prior["source_tree"]))
+                    and type(prior["run_id"]) is int and prior["run_id"] > 0
+                    and instant(prior["installed_at"]) and timedelta(0) <= at-instant(prior["installed_at"]) <= timedelta(days=7),
+                    "RELEASE_COMPARISON_SPEC_INVALID")
         cuts = request["cycle_cuts"]
         require(isinstance(cuts, list) and 1 <= len(cuts) <= 2, "SUPERVISION_CYCLE_CUTS_INVALID")
         parsed = [instant(cut) for cut in cuts]
-        require(all(moment and moment <= at and moment.astimezone(ART).date() == at.date() for moment in parsed)
+        require(all(moment and timedelta(0) <= at - moment <= timedelta(days=7) for moment in parsed)
                 and parsed == sorted(set(parsed)), "SUPERVISION_CYCLE_CUTS_INVALID")
         return slot, "15", {**request, "cycle_cuts": [moment.isoformat() for moment in parsed]}
     if isinstance(request, dict) and request.get("detail") in {SESSION_DETAIL, LEARNING_DETAIL}:
