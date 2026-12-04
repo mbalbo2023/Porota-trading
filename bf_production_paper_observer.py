@@ -1,6 +1,7 @@
 """Observador productivo con paper trading completo y cero capacidad operativa."""
 
 from __future__ import annotations
+from collections import Counter
 from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import replace
 
@@ -4251,6 +4252,15 @@ def run():
                 store.event("IOL_GATEWAY_METRICS_UNVERIFIED" if iol else "PPI_GATEWAY_METRICS_UNVERIFIED",
                             type(exc).__name__)
             if iol:
+                feasibility["paper_family_scan"] = {
+                    "source_sha": os.getenv("POROTA_BUILD_SHA"),
+                    "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA"),
+                    "eligible": (coverage or {}).get("eligible_by_family", {}) if not catalog_read_error else None,
+                    "selected": dict(Counter(request[1] for request in symbols)),
+                    "fresh_pairs": dict(Counter(pair[0][1] for pair in iol_pairs)),
+                    "complete": not (cycle_session_invalid or observation_hold or STOP),
+                    "hold_reason": observation_hold or None,
+                }
                 feasibility["iol_scan_timings_ms"] = {
                     "ws_priority_read": round(ws_elapsed_ms, 3) if ws_elapsed_ms is not None else None,
                     "readiness": round(readiness_ms, 3),

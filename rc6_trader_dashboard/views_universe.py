@@ -2,7 +2,8 @@
 from .components import PAGE_REASONS, fields, metric
 from .datasets import shadow_rows, family_summary
 from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, CAPACITY, CAPACITY_DETAIL, committed_funnel, selection_scope
-from .views_trading import FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, STRATEGIES, STRATEGY_DETAIL, family_catalog_note
+from .views_trading import (FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, STRATEGIES, STRATEGY_DETAIL,
+                            family_catalog_note, family_view_link, render_paper_family_status)
 
 
 def render(p, destination, tab):
@@ -26,11 +27,15 @@ def render(p, destination, tab):
             FAMILY_CATALOG_DETAIL, aggregate=True,
             note="El registro de aptitud cuenta variantes evaluadas en catálogo. Las decisiones y posiciones de la rueda se consultan en En Vivo.")
     if tab == "familias":
+        iol = getattr(p, "market_provider", None) == "IOL_REST"
+        if iol and p.filters.get("family_view") != "shadow":
+            return render_paper_family_status(p, destination, tab)
+        switch = family_view_link(destination, tab, shadow=False) if iol else ""
         page = shadow_rows(p, "families")
         if page.state != "AVAILABLE" or page.total == 0:
-            return render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
+            return switch + render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
                                 FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, aggregate=True, note=family_catalog_note(page))
-        return render_table(p, destination, tab, page, "Routing & policy por familia", STRATEGIES,
+        return switch + render_table(p, destination, tab, page, "Routing & policy por familia", STRATEGIES,
                             (*STRATEGY_DETAIL, *fields("cadence_class|Cadence class;deep_analysis_eligibility|Deep-analysis eligibility;reason|Por qué OBSERVE_ONLY")),
                             aggregate=True,
                             note="Canal SHADOW experimental de observación. Las decisiones y posiciones del observer PAPER están en En Vivo.")

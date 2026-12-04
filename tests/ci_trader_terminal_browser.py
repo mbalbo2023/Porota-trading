@@ -100,8 +100,8 @@ def serve_fixture(database, *, slow_navigation=False, validation_script_sent=Non
             thread.join()
 
 
-def trading_case(page, database, provider, auth_status):
-    html, _ = build_page("/trading", {}, database)
+def trading_case(page, database, provider, auth_status, *, shadow=False):
+    html, _ = build_page("/trading", {"family_view": "shadow"} if shadow else {}, database)
     page.set_content(html)
     label = "Autenticación IOL REST" if provider == RELEASE_PROVIDER else "Autenticación PPI"
     auth = page.locator("#operational-strip .strip-item").filter(has=page.get_by_text(label, exact=True))
@@ -151,7 +151,11 @@ def require_strategy_reason_wrap(page, database, now):
     with patch.dict(os.environ, env), EvidenceFiles(root) as files:
         files.write("status.json", status)
         files.publish_generation(archive, status)
-        missing = trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO")
+        paper = trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO")
+        table = page.get_by_role("table", name="Seguimiento PAPER por familia", exact=True)
+        assert table.is_visible() and table.locator("td[data-label='Familia']").count() == 10
+        assert page.get_by_role("link", name="Ver observación SHADOW", exact=True).get_attribute("href") == "/trading?family_view=shadow"
+        missing = trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO", shadow=True)
         heading = "Aptitud del catálogo por familia"
         note = "El selector de rueda aún no publicó una selección. Se muestra la aptitud del catálogo."
         assert page.get_by_role("heading", name=heading, exact=True).is_visible()
@@ -170,14 +174,14 @@ def require_strategy_reason_wrap(page, database, now):
         equity.update(stress)
         files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": live, "sha256": digest(live),
                     "source_sha": env["POROTA_BUILD_SHA"], "source_tree": env["POROTA_CANDIDATE_TREE_SHA"]})
-        iol = trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO")
+        iol = trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO", shadow=True)
         iol.update(measure_strategy_reason(page, "Selección SHADOW en rueda"))
         bonds = page.locator("tr[data-row]").filter(has=page.get_by_role("cell", name="BONOS", exact=True))
         status = bonds.locator("td[data-label='Estado de estrategia'] [data-status]")
         assert status.count() == 1 and status.get_attribute("data-status") == "OBSERVE_ONLY"
         assert bonds.locator("td[data-label='Autoridad de entrada']").inner_text() == "No"
         iol["observed_family_control"] = {"family": "BONOS", "status": "OBSERVE_ONLY", "entry_authority": False}
-    return {"market_provider": RELEASE_PROVIDER, "phase": "OPEN", "as_of": now.isoformat(),
+    return {"market_provider": RELEASE_PROVIDER, "phase": "OPEN", "as_of": now.isoformat(), "paper_family_default": paper,
             "iol_without_selection": missing, "iol_live_selection": iol, "ppi_committed_control": ppi}
 
 

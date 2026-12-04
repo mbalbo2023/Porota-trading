@@ -28,6 +28,7 @@ if str(SOURCE) not in sys.path:
 
 from rc6_trader_dashboard import SCHEMA as PROJECTION_SCHEMA
 from rc6_trader_dashboard.navigation import CANONICAL_PATHS, DESTINATIONS, UNFILTERED_DESKS, view_path
+from bs_instrument_contracts import FAMILIES
 from scripts.porota_actions_host import connection, decode_receipt, require, validate_runtime_receipt
 
 
@@ -659,6 +660,15 @@ def navigate(base_url, receipt, *, channel="chrome"):
                 try:
                     audit_route(page, base_url, path, view, row)
                     if row["verified"]:
+                        if path in {"/trading", "/universo/familias"}:
+                            families = page.get_by_role("table", name="Seguimiento PAPER por familia", exact=True)
+                            expect(families).to_be_visible()
+                            labels = families.locator("td[data-label='Familia']").all_text_contents()
+                            require(len(labels) == len(FAMILIES) and set(labels) == FAMILIES,
+                                    "DASHBOARD_PAPER_FAMILY_COVERAGE_INCOMPLETE")
+                            shadow_link = page.get_by_role("link", name="Ver observación SHADOW", exact=True)
+                            expect(shadow_link).to_have_attribute("href", path + "?family_view=shadow")
+                            row["paper_family_coverage"] = sorted(labels)
                         row["first_page_details"] = audit_row_details(page, deadline - 30)
                         audit_controls(page, row, deadline - 30)
                 except Error:

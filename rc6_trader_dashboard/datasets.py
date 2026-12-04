@@ -5,6 +5,7 @@ import re
 import stat
 from pathlib import Path
 import hashlib
+from bs_instrument_contracts import FAMILIES
 from co_market_sessions_hf6 import byma_paper_spot_phase
 from rc6_scheduler_snapshot import freshness_budget, instant, scheduled_export_published, systemd_clock
 
@@ -73,6 +74,116 @@ def family_catalog_counts(p):
                 if stamp and (not group.get(key) or stamp > group[key]):
                     group[key] = stamp
     return counts
+
+
+FAMILY_MOTORS = {
+    "CAUCIONES": "Colocación de caja en su ventana",
+    "FCI": "Suscripción, NAV y rescate por clase",
+    "FUTUROS": "Mercado A3 y margen por contrato",
+}
+PAPER_FAMILY_REASONS = {
+    "BASELINE_SCORE_THRESHOLD": "La señal quedó por debajo del umbral",
+    "CEDEAR_UNDERLYING_US_PREOPEN": "El subyacente todavía está en preapertura",
+    "FI_EVIDENCE_RELEASE_PIN_MISSING": "Falta el manifiesto aprobado de renta fija",
+    "FI_IOL_PRICE_AND_DEPTH_POLICY_PIN_MISSING": "Falta la política aprobada de precio y profundidad IOL",
+    "IOL_ETF_EXECUTION_TARIFF_UNVERIFIED": "Falta acreditar el arancel de ejecución del ETF",
+    "OPTION_CURRENT_IDENTITY_UNVERIFIED": "Falta acreditar el contrato vigente de la opción",
+    "SIGNAL_WARMUP": "La señal sigue reuniendo muestras",
+    "SWEEP_WINDOW_NOT_OPEN": "La ventana de colocación está cerrada",
+}
+
+
+def paper_family_activity(p):
+    """Use the latest finished IOL cycle for the running release, including partial cuts."""
+    phase = byma_paper_spot_phase(p.now)
+    inventory = family_catalog_counts(p)
+    cycle = {}
+    scan = {}
+    decisions = {}
+    note = "El escáner publica el próximo corte durante la rueda."
+    columns = {"id", "started_at", "finished_at", "detail"}
+    if phase == "OPEN" and columns <= p.store.columns("universe_cycle_metrics"):
+        cycle = next(iter(p.store.query("""SELECT started_at, finished_at,
+            CASE WHEN length(CAST(detail AS BLOB)) <= 262144 THEN detail END AS detail
+            FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1""")), {})
+        detail = cycle.get("detail") or ""
+        try:
+            payload = json.loads(detail[detail.index("{"):])
+            scan = payload.get("paper_family_scan", {}) if isinstance(payload, dict) else {}
+        except ValueError:
+            scan = {}
+        sha, tree = (os.getenv(name, "") for name in ("POROTA_BUILD_SHA", "POROTA_CANDIDATE_TREE_SHA"))
+        started, finished = (instant(cycle.get(key)) for key in ("started_at", "finished_at"))
+        if (not isinstance(scan, dict) or not all(re.fullmatch(r"[0-9a-f]{40}", x) for x in (sha, tree))
+                or (scan.get("source_sha"), scan.get("source_tree")) != (sha, tree)
+                or freshness(cycle.get("finished_at"), p.now) != "FRESH"
+                or not (started and finished and started <= finished and byma_paper_spot_phase(finished) == "OPEN")):
+            scan = {}
+        if scan:
+            note = ("Último ciclo completo del escáner IOL. Los pares acreditan negocio y libro de la misma variante."
+                    if scan.get("complete") is True else "Corte parcial del escáner IOL. Los conteos corresponden al tramo observado.")
+            decisions = _paper_family_decision_reasons(p, started, finished)
+        else:
+            note = "El release no publicó un corte vigente del escáner IOL."
+    sweep = p.store.one("paper_caucion_cash_sweep_state")
+    caucion_reason = (PAPER_FAMILY_REASONS.get(sweep.get("code"), sweep.get("code"))
+                      if type(sweep.get("real_orders_sent")) is int and sweep["real_orders_sent"] == 0
+                      and freshness(sweep.get("heartbeat_at"), p.now, 30) == "FRESH"
+                      else None)
+    rows = []
+    for family, group in inventory.items():
+        row = {**group, "family": family, "as_of": cycle.get("finished_at") if scan else None}
+        measurement_reason = ("La medición pertenece al circuito especializado." if family in FAMILY_MOTORS
+                              else "Falta un corte del escáner IOL con una medición vigente para este campo.")
+        for key in ("eligible", "selected", "fresh_pairs"):
+            counts = scan.get(key)
+            value = counts.get(family, 0) if isinstance(counts, dict) and family not in FAMILY_MOTORS else None
+            row[key] = value if type(value) is int and value >= 0 else None
+            row[f"{key}_reason"] = measurement_reason
+        row["as_of_reason"] = measurement_reason
+        if family in FAMILY_MOTORS:
+            row.update(state="Circuito especializado", reason=(caucion_reason if family == "CAUCIONES" else None)
+                       or FAMILY_MOTORS[family])
+        elif not scan:
+            row.update(state={"OPEN": "Sin corte vigente", "PREOPEN": "Preapertura"}.get(phase, "Fuera de rueda"),
+                       reason=note)
+        else:
+            count = row["eligible"]
+            row.update(state=("En el universo IOL" if count else "Sin variantes en el escáner" if count == 0
+                              else "Catálogo sin verificar"), reason=decisions.get(family) or scan.get("hold_reason")
+                       or "Sin decisión publicada para la familia en este corte")
+        rows.append(row)
+    return Page("Escáner PAPER IOL y catálogo", rows, len(rows), "AVAILABLE", reason=note)
+
+
+def _paper_family_decision_reasons(p, started, finished):
+    required = {"id", "source", "decision_key", "action", "decided_at", "features_json", "reason"}
+    if not required <= p.store.columns("paper_decisions"):
+        return {}
+    rows = p.store.query("""SELECT decision_key, action, decided_at,
+        substr(reason,1,96) AS reason,
+        CASE WHEN length(CAST(features_json AS BLOB)) <= 65536 THEN features_json END AS features_json
+        FROM (SELECT id, decision_key, action, decided_at, reason, features_json, source
+              FROM paper_decisions ORDER BY id DESC LIMIT 256)
+        WHERE source='PRODUCTION_PAPER' ORDER BY id DESC""")
+    observed = {}
+    for row in rows:
+        at = instant(row.get("decided_at"))
+        if at is None or not started <= at <= finished:
+            continue
+        parts = str(row.get("decision_key") or "").split(":")
+        if len(parts) < 7 or parts[0] == "SCALPING" or parts[2] not in FAMILIES or parts[2] in observed:
+            continue
+        features = json_object(row.get("features_json"))
+        trace = json_object(features.get("entry_gate_trace"))
+        code = trace.get("first_veto") or features.get("reason_code") or row.get("reason")
+        if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", code):
+            observed[parts[2]] = PAPER_FAMILY_REASONS.get(code, code)
+        elif row.get("action") == "BUY":
+            observed[parts[2]] = "Señal candidata de compra"
+        elif row.get("action") == "HOLD":
+            observed[parts[2]] = "HOLD sin motivo codificado en este corte"
+    return observed
 
 
 def capacity_baseline(policy, engine):

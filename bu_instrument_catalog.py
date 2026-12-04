@@ -1101,31 +1101,47 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
                            if identity is None or tuple(identity) == key)
     slots = ",".join("?" for _ in families)
     scope = ""
-    parameters = tuple(sorted(families))
+    wire_scope = ""
+    wire_parameters = tuple(sorted(families))
+    equity_slots = ",".join("?" for _ in EQUITY_FAMILIES)
+    parameters = (*wire_parameters, *sorted(EQUITY_FAMILIES))
     instrument = None
     if identity is not None:
         scope = "AND (f.ticker,f.instrument_type,f.market,f.currency,f.settlement)=(?,?,?,?,?)"
+        wire_scope = "AND (ticker,instrument_type)=(?,?)"
         parameters += tuple(identity)
         instrument = tuple(identity[:2])
+        wire_parameters += instrument
     with closing(store.connect()) as c:
         has_ledger = c.execute("""SELECT 1 FROM sqlite_master
             WHERE type='table' AND name='candidate_identity_v2'""").fetchone() is not None
-        rows = c.execute(f"""SELECT f.*, p.can_simulate AS ledger_allowed, p.status AS ledger_status,
+        # Resolve wire ambiguity once per instrument: a correlated lookup can
+        # rescan every row in a family for each outer key on the catalog index.
+        rows = c.execute(f"""WITH wire_identity AS (
+            SELECT ticker,instrument_type,MIN(market) AS market,MIN(currency) AS currency
+            FROM financial_instrument_catalog
+            WHERE instrument_type IN ({slots}) AND status IN ('AVAILABLE','STALE')
+              AND market NOT IN ('','UNKNOWN','NO_VERIFICADO')
+              AND currency NOT IN ('','UNKNOWN','NO_VERIFICADO')
+              {wire_scope}
+            GROUP BY ticker,instrument_type
+            HAVING MIN(market)=MAX(market) AND MIN(currency)=MAX(currency)
+        )
+            SELECT f.*, p.can_simulate AS ledger_allowed, p.status AS ledger_status,
             p.detail AS ledger_detail FROM financial_instrument_catalog f
             JOIN candidate_identity_v2 p USING(ticker,instrument_type,market,currency,settlement)
+            JOIN wire_identity w USING(ticker,instrument_type,market,currency)
             WHERE f.instrument_type IN ({slots}) AND f.status='AVAILABLE'
               AND ((f.instrument_type<>'OPCIONES' AND f.capability='READY_PAPER_SPOT') OR
                   (f.instrument_type='OPCIONES' AND f.capability='READY_PAPER_OPTION_LONG'
                    AND f.currency='ARS' AND f.settlement='INMEDIATA'))
               AND f.market='BYMA'
               AND f.currency IN ('ARS','USD') AND f.settlement IN ('INMEDIATA','A-24HS')
-              AND NOT EXISTS (SELECT 1 FROM financial_instrument_catalog other
-                WHERE other.ticker=f.ticker AND other.instrument_type=f.instrument_type
-                  AND other.status IN ('AVAILABLE','STALE')
-                  AND other.market NOT IN ('','UNKNOWN','NO_VERIFICADO')
-                  AND other.currency NOT IN ('','UNKNOWN','NO_VERIFICADO')
-                  AND (other.market!=f.market OR other.currency!=f.currency))
-              {scope} ORDER BY f.instrument_type,f.ticker,f.settlement""", parameters).fetchall() if has_ledger else ()
+              AND p.status='AVAILABLE'
+              AND (p.can_simulate=1 OR (p.can_simulate=0 AND f.instrument_type IN ({equity_slots})
+                   AND f.settlement_source IN ('PPI_FIELD','REQUEST_CANDIDATE')))
+              {scope} ORDER BY f.instrument_type,f.ticker,f.settlement""",
+            (*wire_parameters, *parameters)).fetchall() if has_ledger else ()
         ambiguities = _candidate_retry_ambiguities(c, instrument)
         if references and c.execute("""SELECT 1 FROM financial_instrument_catalog
                     WHERE ticker=? AND status IN ('AVAILABLE','STALE')
@@ -1151,12 +1167,9 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
             continue
         if not _iol_spot_primary(record):
             continue
-        ledger_proved = record["ledger_status"] == "AVAILABLE" and record["ledger_allowed"] == 1
+        ledger_proved = record["ledger_allowed"] == 1
         reasons = set(str(record["ledger_detail"] or "").split(";"))
-        awaiting_iol = (key[1] in EQUITY_FAMILIES and
-                        record["settlement_source"] in {"PPI_FIELD", "REQUEST_CANDIDATE"} and
-                        record["ledger_status"] == "AVAILABLE" and record["ledger_allowed"] == 0 and
-                        bool(reasons) and reasons <= replaceable)
+        awaiting_iol = record["ledger_allowed"] == 0 and bool(reasons) and reasons <= replaceable
         if ledger_proved or awaiting_iol:
             result[key] = record
     for key in references:
