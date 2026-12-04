@@ -337,6 +337,8 @@ def release_cycle_coverage(database, installed, at, source, tree):
                 sampled = mapping(cycle.get("sampled_ws_events"))
                 generation = cycle.get("generation")
                 rate = rate_snapshot(mapping(data.get("iol_wire_budget")))
+                wire = mapping(data.get("iol_wire_usage"))
+                latencies = [wire.get(key) for key in ("latency_ms_p50", "latency_ms_p95")]
                 result["cycles"].append({"start": start.isoformat(), "end": end.isoformat(),
                     "generation": generation if re.fullmatch(r"[0-9a-f]{64}", str(generation)) else None,
                     "scope_started_at": clock(sampled.get("scope_started_at")), "seq": count(sampled.get("scope_cycle")),
@@ -344,12 +346,14 @@ def release_cycle_coverage(database, installed, at, source, tree):
                     "pending": count(sampled.get("pending")), "paired_observations": len(cycle["pairs"])
                         if isinstance(cycle.get("pairs"), list) else None, "rate_mode": rate["rate_mode"],
                     "rate_limit": rate["capacity_per_minute"], "rate_reason": rate["rate_reason"],
+                    "wire_http_p50_p95_ms": [value if type(value) in (int, float) and 0 <= value < 3600000 else None
+                                             for value in latencies],
                     "observed_ws_trades": count(mapping(data.get("iol_trade_coverage")).get("accepted_trade_frames_total"))})
     except (sqlite3.Error, TimeoutError, OSError):
         result.update(state="PARTIAL", reason="RELEASE_CYCLE_QUERY_BUDGET_OR_READ_UNAVAILABLE")
     rows = result.pop("cycles")
     columns = ("start", "end", "generation", "scope_started_at", "seq", "status", "counters", "pending",
-               "paired_observations", "rate_mode", "rate_limit", "rate_reason", "observed_ws_trades")
+               "paired_observations", "rate_mode", "rate_limit", "rate_reason", "observed_ws_trades", "wire_http_p50_p95_ms")
     result["counter_columns"] = counter_keys
     result["trace"] = packed_trace(columns, [[row[key] for key in columns] for row in rows])
     result["range"] = [rows[0]["start"], rows[-1]["end"]] if rows else []
@@ -2415,8 +2419,13 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
             metrics["live_path_diagnostic"] = live_path_diagnostic(manager, current, database, at)
         if exit_chain:
             metrics["exit_chain_diagnostic"] = exit_chain_diagnostic(database, at)
-        if architecture:
-            metrics["market_latency_path"] = market_latency_path(manager, current, database, at)
+        if architecture or wheel and (census or {}).get("cycle_cuts"):
+            latency = market_latency_path(manager, current, database, at)
+            # The dedicated diagnostic retains all paths. A combined dashboard
+            # census needs only the bounded clock and process-control aggregates.
+            metrics["market_latency_path"] = (latency if architecture else {key: latency.get(key) for key in
+                ("query_gaps", "matched_rows", "clock_path_seconds", "deduplicated_trade_to_ws_seconds",
+                 "recent_window", "local_control")})
             if current.get("shadow_isolated") is True:
                 from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
 
