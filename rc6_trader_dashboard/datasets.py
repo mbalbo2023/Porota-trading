@@ -238,6 +238,15 @@ def capacity_observation(capacity, report_at, now):
             "mature_expired_without_pair", "pending", "overflow_samples", "untracked_on_reset")
             if type(events.get(key)) is int and events[key] >= 0}
         observed["events"]["status"] = events.get("status")
+        started = instant(events.get("scope_started_at"))
+        totals = events.get("scope_totals")
+        if (observed["freshness"] == "FRESH" and started is not None and started <= end
+                and events.get("status") in ("OBSERVED", "PARTIAL") and isinstance(totals, dict)):
+            counters = {key: totals[key] for key in ("new_events", "new_when_no_slot", "confirmed",
+                        "expired_without_pair", "mature_expired_without_pair", "overflow_samples")
+                        if type(totals.get(key)) is int and totals[key] >= 0}
+            if counters:
+                observed["events"].update(scope_started_at=events["scope_started_at"], scope_totals=counters)
     return observed
 
 

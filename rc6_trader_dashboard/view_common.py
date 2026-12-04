@@ -26,7 +26,15 @@ _CAPACITY_SAMPLE = fields(
     "scanner.events.new_events|Nuevos negocios WS muestreados en el ciclo|count;scanner.events.confirmed|Negocios muestreados confirmados en el ciclo|count;"
     "scanner.events.expired_without_pair|Negocios muestreados que vencieron sin confirmación en el ciclo|count;"
     "scanner.events.mature_expired_without_pair|Negocios vencidos con ventana madura de scalping en el ciclo|count;"
-    "scanner.events.pending|Negocios muestreados aún pendientes|count;scanner.events.status|Continuidad de la muestra")
+    "scanner.events.pending|Negocios muestreados pendientes al corte|count;scanner.events.status|Continuidad de la muestra")
+_CAPACITY_EVENT_TOTALS = fields(
+    "scanner.events.scope_started_at|Inicio de la medición continua de negocios WS|datetime;"
+    "scanner.events.scope_totals.new_events|Negocios WS muestreados desde el inicio|count;"
+    "scanner.events.scope_totals.new_when_no_slot|Negocios muestreados sin cupo REST desde el inicio|count;"
+    "scanner.events.scope_totals.confirmed|Negocios confirmados desde el inicio|count;"
+    "scanner.events.scope_totals.expired_without_pair|Negocios vencidos sin confirmación desde el inicio|count;"
+    "scanner.events.scope_totals.mature_expired_without_pair|Negocios vencidos con ventana madura desde el inicio|count;"
+    "scanner.events.scope_totals.overflow_samples|Muestras descartadas por falta de espacio desde el inicio|count")
 _CAPACITY_WORKER = fields(
     "paper_worker.state|Estado del worker PAPER de scalping|status;paper_worker.as_of|Último latido del worker PAPER|datetime;"
     "paper_worker.selected|Variantes seleccionadas en su último ciclo|count;paper_worker.successful|Lecturas exitosas en ese ciclo|count;"
@@ -35,6 +43,8 @@ _CAPACITY_WORKER = fields(
 
 def CAPACITY_DETAIL(row):
     columns = tuple(field for field in (*_CAPACITY_WORKER, *_CAPACITY_SAMPLE) if lookup(row, field.key) is not None)
+    if row.get("engine") == "SCALPING":
+        columns += tuple(field for field in _CAPACITY_EVENT_TOTALS if lookup(row, field.key) is not None)
     if row.get("safe_capacity") is not None:
         columns += tuple(field for field in _CAPACITY_RECOMMENDATION if row.get(field.key) is not None)
     elif (row.get("scanner") or {}).get("reason"):

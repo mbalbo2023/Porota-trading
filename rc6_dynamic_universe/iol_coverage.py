@@ -1,6 +1,7 @@
 """Auditable discovery rotation that does not consume an IOL REST slot."""
 from bisect import bisect_left
 from collections import Counter, defaultdict
+from uuid import uuid4
 
 from rc6_iol_intraday import FRESH_SECONDS
 
@@ -238,15 +239,19 @@ class SampledTradeCoverage:
 
     A scope starts at the first successful sample, including after restarts.
     The event clock floor prevents counting an event carried over from an
-    earlier scope. Only compact per-cycle counters leave the process.
+    earlier scope. Every receipt carries its cycle deltas and scope totals.
     """
 
     # Keep the same upper bound as the Gateway's in-memory latency sample.
     MAX_EVENTS = 2048
+    DELTAS = ("new_events", "new_when_no_slot", "confirmed", "expired_without_pair",
+              "mature_expired_without_pair", "overflow_samples")
 
     def __init__(self):
         self.generation = self.started = self.last_cut = None
         self.sequence = 0
+        self.scope_id = None
+        self.totals = dict.fromkeys(self.DELTAS, 0)
         self.events = {}
 
     def _expire(self, at, receipt):
@@ -263,23 +268,33 @@ class SampledTradeCoverage:
                       and self.last_cut is not None and self.last_cut <= sampled <= cut
                       and (sampled - self.last_cut).total_seconds() <= FRESH_SECONDS)
         discarded = 0
+        closed = {}
         if not continuous:
             discarded = sum(not paired for mature, paired in self.events.values())
+            if self.scope_id:
+                # A disconnect can be the last witness for the previous scope.
+                # Unresolved events belong to that scope, not the new series.
+                closed["closed_scope"] = {"scope_id": self.scope_id, "scope_generation": self.generation,
+                                          "scope_started_at": self.started.isoformat(), "scope_cycle": self.sequence,
+                                          "scope_totals": {**self.totals, "pending": discarded}}
             self.events.clear()
             self.generation, self.started = generation, sampled
+            self.scope_id = None
+            self.totals = dict.fromkeys(self.DELTAS, 0)
             self.sequence = 0
         self.last_cut = cut
         if generation is None or sampled is None or sampled > cut:
             self.generation = None
-            return {"status": "UNAVAILABLE", "untracked_on_reset": discarded}
+            return {"status": "UNAVAILABLE", "untracked_on_reset": discarded, **closed}
 
         # A busy database may defer an optional cycle receipt. Gaps in this
         # sequence distinguish missing evidence from zero observed events.
+        if self.scope_id is None:
+            self.scope_id = uuid4().hex
         self.sequence += 1
         receipt = {"status": "OBSERVED", "scope_started_at": self.started.isoformat(), "scope_cycle": self.sequence,
-                   "new_events": 0, "new_when_no_slot": 0, "confirmed": 0,
-                   "expired_without_pair": 0, "mature_expired_without_pair": 0,
-                   "untracked_on_reset": discarded, "overflow_samples": 0}
+                   "scope_id": self.scope_id, "scope_generation": self.generation,
+                   **dict.fromkeys(self.DELTAS, 0), "untracked_on_reset": discarded, **closed}
         # A trade already stale before the batch cannot acquire a fresh pair
         # in this batch. Release its slot before applying the memory bound.
         self._expire(sampled, receipt)
@@ -316,6 +331,11 @@ class SampledTradeCoverage:
         if cut > sampled:
             self._expire(cut, receipt)
         receipt["pending"] = sum(not paired for mature, paired in self.events.values())
+        for name in self.DELTAS:
+            self.totals[name] += receipt[name]
+        # This is a balance at the cut. Summing it would count pending events
+        # repeatedly whenever the corresponding pair is still outstanding.
+        receipt["scope_totals"] = {**self.totals, "pending": receipt["pending"]}
         if receipt["overflow_samples"]:
             receipt["status"] = "PARTIAL"
         return receipt

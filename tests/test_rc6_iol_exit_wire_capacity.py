@@ -1,9 +1,13 @@
 """Reproduce four positions, the shared collector and a half-minute scanner."""
 from datetime import timedelta
+import json
+import sqlite3
+
+import pytest
 
 from bf_production_paper_observer import _cycle_plan
 from be_paper_engine import PaperStore
-from rc6_dynamic_universe.iol_capacity import cycle_evidence, paper_capacity, safe_iol_capacity
+from rc6_dynamic_universe.iol_capacity import cycle_evidence, paper_capacity, read_cycles, safe_iol_capacity
 from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
 from rc6_iol_market_gateway import scanner_exit_budget
 from tests.test_rc6_iol_migration_offhost import AT, GGAL, open_fixture_iol_gateway, register
@@ -111,3 +115,125 @@ def test_receipt_publishes_effective_rate_and_measured_expirations_in_capacity_d
     assert displayed["scanner.capacity_per_minute"] == 139
     assert displayed["scanner.events.expired_without_pair"] == 3
     assert displayed["scanner.events.mature_expired_without_pair"] == 1
+
+
+def adaptive_window():
+    """Two public matched identities from #100. The portfolio binding is a fixture."""
+    generation = "a" * 64
+    observed = (
+        ("19:23:38.508746", "19:23:57.450418", 430, 39, 653, 80,
+         ("19:23:33", "19:23:43.751742", "19:23:44.259423"), ("19:23:35", "19:23:44.711665", "19:23:46.234798")),
+        ("19:23:59.247815", "19:24:21.929145", 546, 39, 705, 90,
+         ("19:24:01", "19:24:01.272988", "19:24:02.220958"), ("19:24:00", "19:24:03.341987", "19:24:07.294971")),
+        ("19:24:22.916727", "19:24:36.352785", 546, 54, 754, 101,
+         ("19:24:13", "19:24:25.458991", "19:24:26.036695"), ("19:24:12", "19:24:24.865589", "19:24:27.288084")),
+    )
+    def at(value):
+        return "2026-12-04T" + value + "+00:00"
+
+    cycles = []
+    wire = {"rate_mode": "AUTO", "rate_reason": "PACED_DEMAND_AND_SUCCESSFUL_SERVICE",
+            "initial_calls_per_minute": 120, "capacity_per_minute": 546, "rate_changes_total": 5,
+            "cooldown_seconds": 0.0, "available_scanner": 341, "available_non_exit": 352,
+            "last_rate_window": {"before_per_minute": 430, "after_per_minute": 546, "successful_reads": 174,
+                                 "paced_successful_reads": 116, "unfunded_ws_read_demand": 0}}
+    owner = {"provider": "IOL_REST", "authenticated": True, "trade_stream_state": "SUBSCRIBED",
+             "session_generation": generation, "rate_limited_attempts": 0, "wire_budget": wire}
+    for start, end, calls, exit_calls, attempts, reuses, supv, alua in observed:
+        budget = {"calls_per_minute": calls, "scanner_calls_per_instrument": 3, "scanner_batch_limit": 20,
+                  "batches_per_minute": 2, "planned_exit_calls": exit_calls, "planned_collector_calls": 20,
+                  "uncached_exit_calls": 72, "exit_scope_sha256": "c" * 64}
+        pairs = [[(symbol, *GGAL[1:]), *map(at, clocks), generation] for symbol, clocks in (("SUPV", supv), ("ALUA", alua))]
+        live = {**owner, "wire_attempts": attempts, "wire_usage": {"scanner_asset_reuses_total": reuses}}
+        cycles.append({**cycle_evidence(live, pairs, budget, complete=True), "started_at": at(start), "finished_at": at(end)})
+    return cycles, live
+
+
+def test_auto_plan_bridges_wire_rate_change_inside_first_cycle_and_before_live_paper():
+    cycles, owner = adaptive_window()
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE universe_cycle_metrics(id INTEGER PRIMARY KEY, started_at, finished_at, detail)")
+        for cycle in cycles:
+            compact = {k: v for k, v in cycle.items() if k not in {"started_at", "finished_at"}}
+            # #245 kept transition/cooldown in the physical wire snapshot beside the compact cycle.
+            compact["rate_control"] = {k: v for k, v in compact["rate_control"].items()
+                                       if k not in {"last_rate_window", "cooldown_seconds"}}
+            db.execute("INSERT INTO universe_cycle_metrics(started_at,finished_at,detail) VALUES(?,?,?)",
+                       (cycle["started_at"], cycle["finished_at"], "factibilidad=" + json.dumps({
+                           "iol_capacity_cycle": compact, "iol_wire_budget": owner["wire_budget"]})))
+        loaded = read_cycles(db)
+    at = loaded[-1]["finished_at"]
+    shadow = safe_iol_capacity(loaded, as_of=at)
+    assert shadow["safe_limit"] == 1 and shadow["completed_cycles"] == 3
+    assert {key[0] for key in shadow["measured_identities"]} == {"ALUA", "SUPV"}
+    live_budget = loaded[-1]["budget"]
+    assert paper_capacity(loaded, owner, live_budget, as_of=at) == shadow
+    growth = {**owner["wire_budget"], "capacity_per_minute": 560, "rate_changes_total": 6,
+              "last_rate_window": {"before_per_minute": 546, "after_per_minute": 560,
+                                   "successful_reads": 25, "paced_successful_reads": 14}}
+    assert paper_capacity(loaded, {**owner, "wire_budget": growth},
+                          {**live_budget, "calls_per_minute": 560}, as_of=at) == shadow
+
+
+@pytest.mark.parametrize("case", ["fixed", "legacy", "no_scope", "different_scope", "different_seed",
+                                  "generation", "lost_step", "counter_reset", "unproven_growth", "cooldown",
+                                  "latency_drop", "transport_backoff", "429", "overcommitted"])
+def test_auto_bridge_rejects_unfunded_or_unrelated_changes(case):
+    cycles, _ = adaptive_window()
+    first, middle, last = cycles
+    if case == "fixed":
+        for row in cycles:
+            row["rate_control"].update(rate_mode="FIXED", rate_reason="FIXED_CONFIGURATION",
+                                       initial_calls_per_minute=row["budget"]["calls_per_minute"],
+                                       capacity_per_minute=row["budget"]["calls_per_minute"], rate_changes_total=0)
+    elif case == "legacy":
+        for row in cycles:
+            del row["rate_control"]
+    elif case == "no_scope":
+        for row in cycles:
+            del row["budget"]["exit_scope_sha256"], row["budget"]["uncached_exit_calls"]
+    elif case == "different_scope":
+        middle["budget"]["exit_scope_sha256"] = "e" * 64
+    elif case == "different_seed":
+        middle["rate_control"]["initial_calls_per_minute"] = 90
+    elif case == "generation":
+        middle["generation"] = "b" * 64
+    elif case == "lost_step":
+        middle["rate_control"]["rate_changes_total"] += 2
+    elif case == "counter_reset":
+        middle["rate_control"]["rate_changes_total"] -= 1
+    elif case == "unproven_growth":
+        first["rate_control"]["last_rate_window"]["before_per_minute"] = 429
+    elif case == "cooldown":
+        last["rate_control"]["cooldown_seconds"] = 3.0
+    elif case == "latency_drop":
+        last["budget"]["calls_per_minute"] = 430
+        last["rate_control"].update(capacity_per_minute=430, rate_changes_total=6, rate_reason="MEASURED_SERVICE_LATENCY")
+    elif case == "transport_backoff":
+        middle["rate_control"]["rate_reason"] = "TRANSPORT_OR_SERVER_ERROR"
+    elif case == "429":
+        last["rate_limited_attempts"] += 1
+    else:
+        last["budget"]["scanner_batch_limit"] = 180
+    assert safe_iol_capacity(cycles, as_of=last["finished_at"])["safe_limit"] == 0
+
+
+def test_live_rate_room_and_source_counters_remain_independent_of_admission():
+    cycles, owner = adaptive_window()
+    latest = cycles[-1]
+    at, budget = latest["finished_at"], latest["budget"]
+    scope = {"scope_started_at": cycles[0]["started_at"], "scope_totals": {
+        "new_events": 4, "confirmed": 1, "expired_without_pair": 2, "mature_expired_without_pair": 1,
+        "new_when_no_slot": True, "overflow_samples": -1}}
+    latest["sampled_ws_events"] = scope
+    before = safe_iol_capacity(cycles, as_of=at)
+    assert before["observation"]["sampled_ws_events"]["scope_totals"] == {
+        "new_events": 4, "confirmed": 1, "expired_without_pair": 2, "mature_expired_without_pair": 1}
+    invalid = {**scope, "scope_started_at": "2030-01-01T00:00:00Z"}
+    latest["sampled_ws_events"] = invalid
+    assert "scope_totals" not in safe_iol_capacity(cycles, as_of=at)["observation"]["sampled_ws_events"]
+    assert before["safe_limit"] == 1
+    for change in ({"available_scanner": 2}, {"available_scanner": None}, {"available_non_exit": 1}, {"cooldown_seconds": 2},
+                   {"rate_reason": "HTTP_429"}, {"rate_changes_total": 7}):
+        limited = {**owner, "wire_budget": {**owner["wire_budget"], **change}}
+        assert paper_capacity(cycles, limited, budget, as_of=at)["safe_limit"] == 0
