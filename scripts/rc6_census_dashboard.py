@@ -1,14 +1,18 @@
-"""Compare rendered learning rows with the independently read SQLite census."""
+"""Compare rendered evidence with a release-bound SQLite census in its own session phase."""
 
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import Error, expect, sync_playwright
 
 from rc6_trader_dashboard.components import number, operator_text
+from rc6_trader_dashboard.view_common import CAPACITY, SOURCES, SOURCE_DETAIL
 from scripts.rc6_dashboard_playwright_postdeploy import dashboard_tunnel
 
 
@@ -95,6 +99,105 @@ def audit(url, entries, result):
     assert result["javascript_errors"] == 0
 
 
+ART = ZoneInfo("America/Argentina/Buenos_Aires")
+DISPLAY_CLOCK = re.compile(r"(\d{2}/\d{2})(?:/(\d{4}))? (\d{2}:\d{2}:\d{2}) ART")
+
+
+def display_clock(text, anchor):
+    match = DISPLAY_CLOCK.search(text)
+    if not match:
+        return None
+    local = anchor.astimezone(ART)
+    # The dashboard omits the year. Pick the nearest wall clock at year boundaries.
+    dates = []
+    for year in ([int(match[2])] if match[2] else range(local.year-1, local.year+2)):
+        try:
+            dates.append(datetime.strptime(f"{year}/{match[1]} {match[3]}", "%Y/%d/%m %H:%M:%S").replace(tzinfo=ART))
+        except ValueError:
+            continue
+    return min(dates, key=lambda value: abs(value-local)) if dates else None
+
+
+def intraday_view(page, url, view, receipt):
+    response = page.goto(url + "/en-vivo/" + view, wait_until="domcontentloaded")
+    assert response and response.ok
+    expect(page.locator("#terminal-content")).to_have_attribute("data-view", "en-vivo/" + view)
+    strip = page.locator("#operational-strip")
+
+    def header(label):
+        return strip.get_by_text(label, exact=True).locator("xpath=following-sibling::span")
+
+    expect(page.locator("#porota-paper-mode")).to_contain_text("PAPER / SHADOW ONLY")
+    expect(header("Órdenes reales").locator(".order-status > .badge")).to_have_text("0")
+    physical = datetime.fromisoformat(receipt["observed_at"])
+    cut = display_clock(header("Hora del corte").inner_text(), physical)
+    assert cut and physical - timedelta(seconds=1) <= cut <= datetime.now(timezone.utc) + timedelta(seconds=1)
+    heartbeat = display_clock(header("Heartbeat").inner_text(), cut)
+    sql_heartbeat = datetime.fromisoformat(receipt["runtime"]["observer"]["heartbeat_at"])
+    assert heartbeat and sql_heartbeat.replace(microsecond=0) <= heartbeat <= cut
+    evidence = {"path": "/en-vivo/" + view, "ui_cut_at": cut.isoformat(), "ui_heartbeat_at": heartbeat.isoformat(),
+                "sql_observed_at": physical.isoformat(), "sql_heartbeat_at": sql_heartbeat.isoformat(), "rows": {}}
+    columns = (*SOURCES, *SOURCE_DETAIL) if view == "fuentes" else CAPACITY
+    fields = {field.key: field for field in columns}
+    expected = (("IOL_REST_MARKETDATA", "IOL_REST_AUTH") if view == "fuentes" else ("SCALPING",))
+    rows = page.locator("#main-table tbody tr[data-row]")
+    for name in expected:
+        row = rows.filter(has=page.locator("td:first-child", has_text=re.compile(r"^" + name + r"$")))
+        expect(row).to_have_count(1)
+        button = row.locator("button[data-detail-dialog]")
+        button.click()
+        dialog = row.get_by_role("dialog")
+        expect(dialog).to_be_visible()
+        keys = (("observed_state", "check_freshness", "data_freshness", "provider_clock", "receipt_clock", "lkg")
+                if view == "fuentes" else ("state", "safe_capacity"))
+        labels = {fields[key].label: key for key in keys}
+        if view == "capacidad":
+            # Capacity drawers vary by the observed SHADOW and PAPER receipts.
+            # Preserve actual field labels so an observation cannot impersonate a recommendation.
+            for label in dialog.locator("dt").all_text_contents():
+                if re.search(r"ciclo|scanner|medici[oó]n|recomendaci[oó]n|pares|worker|variantes le[ií]das|hora del plan", label, re.I):
+                    labels.setdefault(label, label)
+        observed = {}
+        for label, key in labels.items():
+            cell = dialog.locator("dt", has_text=re.compile(r"^" + re.escape(label) + r"$")).locator("xpath=following-sibling::dd[1]")
+            expect(cell).to_be_visible()
+            value = cell.inner_text().strip()
+            clock = display_clock(value, cut)
+            assert clock is None or clock <= cut + timedelta(seconds=1)
+            badges = cell.locator("[data-status]")
+            status = badges.first.get_attribute("data-status") if badges.count() else None
+            gaps = cell.locator(".unverified-reason")
+            observed[key] = {"clock": clock.isoformat() if clock else None,
+                             "status": status if status and re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", status) else None,
+                             "count": int(value.replace(".", "")) if re.fullmatch(r"[0-9]+(?:\.[0-9]{3})*", value) else None,
+                             "codes": sorted(set(re.findall(r"\b(?:IOL|SCALPING)_[A-Z][A-Z0-9_]{1,95}\b", value)))[:6],
+                             "has_explanation": bool(gaps.count() and gaps.first.inner_text().strip())}
+            if key == "receipt_clock":
+                assert clock
+        evidence["rows"][name] = observed
+        page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+        expect(button).to_be_focused()
+    return evidence
+
+
+def audit_intraday(url, receipt, result):
+    assert receipt["runtime"]["query_only"] is True and receipt["runtime"]["mode"] == "PRODUCTION_PAPER"
+    with sync_playwright() as playwright, playwright.chromium.launch(channel="chrome") as browser:
+        for viewport in ({"width": 1440, "height": 900}, {"width": 800, "height": 1280}):
+            with browser.new_context(viewport=viewport, service_workers="block") as context:
+                context.route("**/*", lambda route: route.continue_() if route.request.method == "GET"
+                              and route.request.url.startswith(url + "/") else route.abort())
+                page = context.new_page()
+                page.set_default_timeout(8000)
+                page.on("pageerror", lambda _exc: result.__setitem__("javascript_errors", result["javascript_errors"] + 1))
+                for view in ("fuentes", "capacidad"):
+                    result["stage"] = f"INTRADAY_{view.upper()}_{viewport['width']}"
+                    evidence = intraday_view(page, url, view, receipt)
+                    result["checks"].append({"viewport_width": viewport["width"], **evidence})
+    assert result["javascript_errors"] == 0
+
+
 def main():
     source, output = (Path(arg) for arg in sys.argv[1:])
     result = {"state": "NO_VERIFICADO", "stage": "SQL_RECEIPT", "read_only": True,
@@ -104,15 +207,23 @@ def main():
         assert receipt["state"] == "OBSERVED" and receipt["read_only"] is True
         assert receipt["real_orders_sent"] == 0 and receipt["orders_guard"] == "BLOCKED"
         assert receipt["provider_requests_generated"] == 0
-        store = receipt["runtime"]["postclose_session_receipts"]["learning_store"]
-        entries = [entry for entry in store["closures"] if entry["rules"] == RULES and entry.get("reconciled")]
-        assert store["state"] == "OBSERVED" and any(entry["session"] == store["session"] for entry in entries)
+        if "postclose_session_receipts" in receipt["runtime"]:
+            store = receipt["runtime"]["postclose_session_receipts"]["learning_store"]
+            entries = [entry for entry in store["closures"] if entry["rules"] == RULES and entry.get("reconciled")]
+            assert store["state"] == "OBSERVED" and any(entry["session"] == store["session"] for entry in entries)
+            result["profile"] = "POSTCLOSE_LEARNING"
+        else:
+            assert receipt["phase"] == "OPEN"
+            result["profile"] = "INTRADAY_SOURCES_CAPACITY"
         expected = {key: receipt[key] for key in ("source_sha", "source_tree", "image_id", "dashboard_cid")}
         expected["attempt"] = receipt["release_attempt"]
         result["release"] = {key: value for key, value in expected.items() if key != "dashboard_cid"}
         result["stage"] = "AUTHENTICATED_TUNNEL"
         with dashboard_tunnel(expected, os.environ) as url:
-            audit(url, entries, result)
+            if result["profile"] == "POSTCLOSE_LEARNING":
+                audit(url, entries, result)
+            else:
+                audit_intraday(url, receipt, result)
         result.update(state="OBSERVED", stage="COMPLETE")
     except (OSError, AssertionError, ValueError, KeyError, TypeError, Error) as exc:
         result["error_type"] = type(exc).__name__

@@ -226,45 +226,80 @@ def session_ledger(connection, gaps, at, installed):
     }
 
 
-def wheel_metrics(connection, gaps, at, gateway, scalping, observer_detail):
+def scanner_cycle_summary(started, finished, raw):
+    record = payload(raw)
+    cycle = mapping(record.get("iol_capacity_cycle"))
+    if cycle.get("provider") != "IOL_REST":
+        return None
+    usage = mapping(record.get("iol_wire_usage"))
+    consumers, statuses, endpoints = Counter(), Counter(), Counter()
+    for key, total in mapping(usage.get("http_results")).items():
+        parts = key.split("/")
+        if len(parts) >= 3 and re.fullmatch(r"[a-zA-Z0-9_]{1,32}", parts[0]) and count(total) is not None:
+            consumers[parts[0].upper()] += total
+            if re.fullmatch(r"[1-5][0-9]{2}", parts[-1]):
+                statuses[parts[-1]] += total
+                if len(parts) == 3 and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", parts[1]):
+                    endpoints[f"{parts[0].upper()}/{parts[1]}/{parts[-1]}"] += total
+    budget = mapping(record.get("iol_wire_budget"))
+    pairs = []
+    pair_rows = cycle.get("pairs")
+    pair_rows = pair_rows if isinstance(pair_rows, list) else []
+    for pair in pair_rows[:8]:
+        if isinstance(pair, list) and len(pair) == 5 and exact_contract(pair[0]):
+            pairs.append({"identity": exact_contract(pair[0]), "trade_at": clock(pair[1]),
+                          "book_at": clock(pair[2]), "observed_at": clock(pair[3]),
+                          "same_gateway_as_cycle": pair[4] == cycle.get("generation")})
+    events = mapping(cycle.get("sampled_ws_events"))
+    event_counts = {key: count(events[key]) for key in ("new_events", "new_when_no_slot", "confirmed",
+                    "expired_without_pair", "mature_expired_without_pair", "pending", "untracked_on_reset",
+                    "overflow_samples") if key in events}
+    return {"started_at": clock(started), "finished_at": clock(finished),
+            "sampled_ws_events": {"status": code(events.get("status")), "scope_started_at": clock(events.get("scope_started_at")),
+                                  **event_counts} if events else None,
+            "reason": code(record.get("opening_hold_reason")), "complete": cycle.get("complete") is True,
+            "pair_count": len(pair_rows), "pair_sample": pairs,
+            "capacity_plan": {key: count(value) for key, value in mapping(cycle.get("budget")).items()
+                              if key in {"calls_per_minute", "scanner_batch_limit", "planned_exit_calls",
+                                         "planned_auth_calls", "planned_collector_calls", "batches_per_minute",
+                                         "scanner_calls_per_instrument"}},
+            "capacity_evidence": {key: count(cycle[key]) for key in
+                 ("wire_attempts", "rate_limited_attempts", "scanner_asset_reuses_total") if key in cycle},
+            "authenticated": cycle.get("authenticated") is True, "subscribed": cycle.get("subscribed") is True,
+            "counts": {key: value for key, value in mapping(record.get("observation_counts")).items()
+                       if re.fullmatch(r"[a-z_]{1,48}", key) and count(value) is not None},
+            "budget": {key: count(budget.get(key)) for key in ("capacity_per_minute", "used_last_minute",
+                       "reserved_exit", "reserved_auth", "available_non_exit", "available_scanner", "collector_slots_per_minute")},
+            "wire_consumers_last_minute": dict(consumers), "wire_statuses_last_minute": dict(statuses),
+            "wire_endpoints_last_minute": dict(endpoints),
+            "wire_last_second": count(usage.get("attempts_last_second"))}
+
+
+def historical_scanner_cycles(connection, gaps, cuts):
+    from rc6_dynamic_universe.iol_capacity import safe_iol_capacity
+
+    samples = []
+    for cut in cuts:
+        # The table is indexed by id. Scan only recent row headers; materialize
+        # raw detail only for the three selected ids. Receipt clocks stay in UTC.
+        rows = read_rows(connection, gaps, "scanner_cycle_cuts", """SELECT started_at,finished_at,detail
+            FROM universe_cycle_metrics WHERE id IN (SELECT id FROM universe_cycle_metrics
+                WHERE id > (SELECT COALESCE(MAX(id),0)-2048 FROM universe_cycle_metrics)
+                  AND julianday(finished_at)<=julianday(?) ORDER BY id DESC LIMIT 3) ORDER BY id""", (cut,))
+        receipts = [{**mapping(payload(raw).get("iol_capacity_cycle")), "started_at": started,
+                     "finished_at": finished} for started, finished, raw in rows]
+        decision = safe_iol_capacity(receipts, as_of=instant(cut))
+        samples.append({"as_of": cut, "state": code(decision.get("status")), "safe_limit": count(decision.get("safe_limit")),
+                        "reasons": [code(reason) for reason in decision.get("reason_codes", [])],
+                        "cycles": [item for row in rows if (item := scanner_cycle_summary(*row))]})
+    return samples
+
+
+def wheel_metrics(connection, gaps, at, gateway, scalping, observer_detail, cycle_cuts):
     from rc6_iol_intraday import inputs, read_windows
     from rc6_signal_contracts import event_window_contract
 
-    cycles = []
-    for started, finished, raw in gateway:
-        record = payload(raw)
-        cycle = mapping(record.get("iol_capacity_cycle"))
-        if cycle.get("provider") != "IOL_REST":
-            continue
-        usage = mapping(record.get("iol_wire_usage"))
-        consumers, statuses, endpoints = Counter(), Counter(), Counter()
-        for key, total in mapping(usage.get("http_results")).items():
-            parts = key.split("/")
-            if len(parts) >= 3 and re.fullmatch(r"[a-zA-Z0-9_]{1,32}", parts[0]) and count(total) is not None:
-                consumers[parts[0].upper()] += total
-                if re.fullmatch(r"[1-5][0-9]{2}", parts[-1]):
-                    statuses[parts[-1]] += total
-                    if len(parts) == 3 and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", parts[1]):
-                        endpoints[f"{parts[0].upper()}/{parts[1]}/{parts[-1]}"] += total
-        budget = mapping(record.get("iol_wire_budget"))
-        pairs = []
-        pair_rows = cycle.get("pairs")
-        pair_rows = pair_rows if isinstance(pair_rows, list) else []
-        for pair in pair_rows[:8]:
-            if isinstance(pair, list) and len(pair) == 5 and exact_contract(pair[0]):
-                pairs.append({"identity": exact_contract(pair[0]), "trade_at": clock(pair[1]),
-                              "book_at": clock(pair[2]), "observed_at": clock(pair[3]),
-                              "same_gateway_as_cycle": pair[4] == cycle.get("generation")})
-        cycles.append({"started_at": clock(started), "finished_at": clock(finished),
-                       "reason": code(record.get("opening_hold_reason")), "complete": cycle.get("complete") is True,
-                       "pair_count": len(pair_rows), "pair_sample": pairs,
-                       "counts": {key: value for key, value in mapping(record.get("observation_counts")).items()
-                                  if re.fullmatch(r"[a-z_]{1,48}", key) and count(value) is not None},
-                       "budget": {key: count(budget.get(key)) for key in ("capacity_per_minute", "used_last_minute",
-                                  "reserved_exit", "reserved_auth", "available_non_exit")},
-                       "wire_consumers_last_minute": dict(consumers), "wire_statuses_last_minute": dict(statuses),
-                       "wire_endpoints_last_minute": dict(endpoints),
-                       "wire_last_second": count(usage.get("attempts_last_second"))})
+    cycles = [item for row in gateway if (item := scanner_cycle_summary(*row))]
     detail = payload(scalping[0][7]) if scalping else {}
     observed = detail.get("evaluated")
     observed = observed if isinstance(observed, list) else []
@@ -310,7 +345,8 @@ def wheel_metrics(connection, gaps, at, gateway, scalping, observer_detail):
                             "sent_at": clock(sent), "mentions_verification": "verific" in body})
             if len(related) == 5:
                 break
-    return {"scanner_cycles": cycles, "observer_reason": code(str(observer_detail).split(":", 1)[0]),
+    return {"scanner_cycles": cycles, "cycle_cuts": historical_scanner_cycles(connection, gaps, cycle_cuts),
+            "observer_reason": code(str(observer_detail).split(":", 1)[0]),
             "scalping_exact_windows": windows, "scalping_heartbeat_cutoff": cut.isoformat() if cut else None,
             "scalping_identities_examined": len(identities), "latest_candle_by_resolution_in_tail": first,
             "iol_hold_notifications": related, "notification_rows_examined": len(notifications)}
@@ -347,7 +383,7 @@ def inspect_admission(manager, current, at):
     return {"state": "NO_VERIFICADO", "reason": "ADMISSION_PROBE_UNAVAILABLE"}
 
 
-def database_metrics(database, at, installed, *, wheel=False):
+def database_metrics(database, at, installed, *, wheel=False, cycle_cuts=()):
     gaps = {}
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.4)) as connection:
         connection.execute("PRAGMA query_only=ON")
@@ -378,7 +414,7 @@ def database_metrics(database, at, installed, *, wheel=False):
                   ORDER BY id DESC LIMIT {TAIL}) f
             LEFT JOIN paper_positions p ON p.paper_id=f.paper_id""")
         ledger = session_ledger(connection, gaps, at, installed)
-        introspection = wheel_metrics(connection, gaps, at, gateway, scalping, observer[6]) if wheel else None
+        introspection = wheel_metrics(connection, gaps, at, gateway, scalping, observer[6], cycle_cuts) if wheel else None
 
     return {"query_only": ready, "mode": observer[0], "real_orders_sent": observer[1],
             "observer": {"state": code(observer[2]), "session": code(observer[3]), "heartbeat_at": clock(observer[4]),
@@ -559,7 +595,8 @@ def audit_engines(database, at):
     audit_start = at.astimezone(ART).replace(hour=10, minute=30, second=0, microsecond=0)
     limit = 2048
     recent_start = max(audit_start, at - timedelta(minutes=15))
-    recent_bounds = (recent_start.isoformat(), at.isoformat())
+    recent_bounds = (recent_start.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+                     at.astimezone(timezone.utc).isoformat(timespec="microseconds"))
     deadline = monotonic() + 2.5
 
     class ReadOnlyStore:
@@ -584,20 +621,33 @@ def audit_engines(database, at):
                  THEN json_extract(g.detail_json,'$.reason_code') END
             FROM (SELECT * FROM paper_decisions WHERE source='PRODUCTION_PAPER' ORDER BY id DESC LIMIT ?) d
             LEFT JOIN trade_gate_evaluations g USING(decision_key) ORDER BY d.id DESC""", (limit,))
-        scalp_cycles = read_rows(db, gaps, "scalping_iol_cycle_receipts", """
-            SELECT attempted_at,completed_at,evaluated_count,
-                CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END
-            FROM intraday_scalping_iol_cycles WHERE attempted_at>=? AND attempted_at<=?
-            ORDER BY attempted_at DESC LIMIT 20""",
-            (audit_start.astimezone(timezone.utc).isoformat(timespec="microseconds"),
-             at.isoformat(timespec="microseconds")))
         cycle_bounds = (audit_start.astimezone(timezone.utc).isoformat(timespec="microseconds"),
                         at.isoformat(timespec="microseconds"))
         scope_cycles = read_rows(db, gaps, "scalping_session_totals", """
             SELECT COUNT(*), COALESCE(SUM(evaluated_count),0), MIN(attempted_at),
                    MAX(completed_at), COALESCE(SUM(CASE WHEN length(CAST(detail AS BLOB))<=32768
-                       AND json_valid(detail) THEN json_type(detail,'$.variant_results')='array' ELSE 0 END),0)
-            FROM intraday_scalping_iol_cycles WHERE attempted_at>=? AND attempted_at<=?""", cycle_bounds)
+                       AND json_valid(detail) THEN json_type(detail,'$.variant_results')='array' ELSE 0 END),0),
+                   COALESCE(SUM(attempted_at>=?),0)
+            FROM intraday_scalping_iol_cycles WHERE attempted_at>=? AND attempted_at<=?""", (recent_bounds[0], *cycle_bounds))
+        # When event-driven cadence creates many cycles, keep the entire day's
+        # counts in minute buckets. The physical JSON budget remains bounded.
+        bucketed = bool(scope_cycles and scope_cycles[0][0] > 1024)
+        if bucketed:
+            timeline_columns = ("minute_utc", "cycles", "evaluated")
+            cycle_timeline = read_rows(db, gaps, "scalping_cycle_timeline", """SELECT substr(attempted_at,1,16),
+                COUNT(*), COALESCE(SUM(evaluated_count),0) FROM intraday_scalping_iol_cycles
+                WHERE attempted_at>=? AND attempted_at<=? GROUP BY 1 ORDER BY 1""", cycle_bounds)
+            timeline_count = sum(n for _, n, _ in cycle_timeline)
+        else:
+            timeline_columns = ("attempted_at", "completed_at", "evaluated")
+            cycle_timeline = read_rows(db, gaps, "scalping_cycle_timeline", """SELECT attempted_at,completed_at,evaluated_count
+                FROM intraday_scalping_iol_cycles WHERE attempted_at>=? AND attempted_at<=? ORDER BY attempted_at""", cycle_bounds)
+            timeline_count = len(cycle_timeline)
+        scalp_cycles = read_rows(db, gaps, "scalping_iol_cycle_receipts", """
+            SELECT attempted_at,completed_at,evaluated_count,
+                CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END
+            FROM intraday_scalping_iol_cycles WHERE attempted_at>=? AND attempted_at<=?
+            ORDER BY attempted_at DESC LIMIT 24""", recent_bounds)
         scope_vetoes = read_rows(db, gaps, "scalping_session_outcomes", """
             SELECT json_extract(v.value,'$.result'),COUNT(*)
             FROM intraday_scalping_iol_cycles c,
@@ -749,6 +799,14 @@ def audit_engines(database, at):
             "observed_example_variants": catalog_rows,
             "iol_scanner_eligibility": dict(Counter(key[1] for key in catalog)) if catalog is not None else None,
             "latest_scanner_cycles": stages,
+            "scalping_cycle_timeline": {**packed_trace(timeline_columns, [tuple(row) for row in cycle_timeline]),
+                "resolution": "MINUTE" if bucketed else "CYCLE", "cycles_represented": timeline_count,
+                "from": cycle_bounds[0], "through": cycle_bounds[1],
+                "matches_session_count": bool(scope_cycles and "scalping_cycle_timeline" not in gaps
+                                              and timeline_count == scope_cycles[0][0])},
+            "scalping_recent_detail_scope": {"from": recent_bounds[0], "through": recent_bounds[1],
+                "limit": 24, "retained_in_window": count(scope_cycles[0][5]) if scope_cycles else None,
+                "rows_read": len(scalp_cycles)},
             "scalping_iol_cycle_receipts": scalping_cycle_receipts(scalp_cycles),
             "scalping_session_totals": ({"cycles": count(scope_cycles[0][0]),
                 "evaluated": count(scope_cycles[0][1]), "first_attempted_at": clock(scope_cycles[0][2]),
@@ -2161,7 +2219,7 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
         database = ROOT / DB_RELATIVE
         before = database_snapshot(database)
         require(before == current["database"], "DATABASE_IDENTITY_MISMATCH")
-        metrics = database_metrics(database, at, installed, wheel=wheel)
+        metrics = database_metrics(database, at, installed, wheel=wheel, cycle_cuts=(census or {}).get("cycle_cuts", ()))
         if metrics["scalping"].get("priority_reason") == "COMMITTED_GENERATION_REJECTED":
             metrics["shadow_first_failure"] = shadow_failure_metadata(database)
             from scripts.rc6_cold2_successor import inspect as inspect_cold
@@ -2447,6 +2505,16 @@ def request_slot(now):
     standard = {"schema": REQUEST, "slot": slot}
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
+    if isinstance(request, dict) and request.get("detail") == WHEEL_DETAIL and "cycle_cuts" in request:
+        require(set(request) == set(standard) | {"detail", "cycle_cuts", "product_sha"}
+                and all(request[key] == value for key, value in standard.items())
+                and REVISION.fullmatch(request.get("product_sha", "")), "SUPERVISION_REQUEST_INVALID")
+        cuts = request["cycle_cuts"]
+        require(isinstance(cuts, list) and 1 <= len(cuts) <= 2, "SUPERVISION_CYCLE_CUTS_INVALID")
+        parsed = [instant(cut) for cut in cuts]
+        require(all(moment and moment <= at and moment.astimezone(ART).date() == at.date() for moment in parsed)
+                and parsed == sorted(set(parsed)), "SUPERVISION_CYCLE_CUTS_INVALID")
+        return slot, "15", {**request, "cycle_cuts": [moment.isoformat() for moment in parsed]}
     if isinstance(request, dict) and request.get("detail") in {SESSION_DETAIL, LEARNING_DETAIL}:
         required = {**standard, "detail": request["detail"]}
         require(all(request.get(k) == v for k, v in required.items())
@@ -2523,14 +2591,14 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile, *extra = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"},
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"},
                     "SUPERVISION_PROFILE_INVALID")
-            require(len(extra) == int(profile in {"2", "14"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
+            require(len(extra) == int(profile in {"2", "14", "15"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
             census = json.loads(base64.urlsafe_b64decode(extra[0])) if extra else None
             receipt = (full_database_diagnostic(product, tree, slot) if profile == "12" else
                        host_capacity_diagnostic(product, tree, slot) if profile == "11" else
                        deploy_lock_sample(product, tree, slot) if profile == "10" else
-                       sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9"}, closed_session=profile == "2",
+                       sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9", "15"}, closed_session=profile == "2",
                              specialized=profile == "3", sources=profile == "4", integral=profile == "5",
                              db_receipts=profile == "6", live=profile == "7", exit_chain=profile in {"8", "13"},
                              architecture=profile == "9", postclose=profile == "13", census=census,
