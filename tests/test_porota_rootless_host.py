@@ -653,7 +653,9 @@ class RootlessContracts(unittest.TestCase):
                               "candidate_tree_sha": TREE, "market_provider": "IOL_REST",
                               "recorded_at": now.isoformat(), "roles_match": True, "children": children},
                "iol_gateway": {"owner_pid": children["iol_gateway"]["pid"], "reads_per_minute": 120,
-                               "registered": {role: children[role]["pid"] for role in ("scanner", "exit_reader")}}}
+                               "registered": {role: children[role]["pid"] for role in ("scanner", "exit_reader")}},
+               "performance_capture": {"source_sha": SHA, "source_tree": TREE, "observed_at": now.isoformat(),
+                                       "status": "CAPTURED", "report_bytes": 1024}}
         resources = {role: {"cpu_max": "max 100000", "memory_max": "max", "cpu_weight": weight}
                      for role, weight in (("observer", 40), ("dashboard", 20), ("shadow", 10))}
         resources["shadow"]["worker"] = {"pid": 8, "pid_alive": True, "state": "RUNNING"}
@@ -678,6 +680,7 @@ class RootlessContracts(unittest.TestCase):
         self.assertEqual(observed, [(role, 10) for role in roles])
         self.assertEqual(result["resources"], resources)
         self.assertEqual(result["orders_guard"], "BLOCKED")
+        self.assertEqual(manager.receipt["performance_capture"], row["performance_capture"])
 
     def test_postflight_zero_eligible_waits_for_delayed_controller_children(self):
         """Regression: initial controller grace must not turn 0/0 into a fatal deploy.

@@ -1047,12 +1047,14 @@ def run_reader(store, stop):
 
 def main(argv=None):
     from rc6_iol_market_gateway import iol_primary_enabled
+    from rc6_performance.capture import CAPTURE_ENV
 
     argv = sys.argv[1:] if argv is None else argv
     if argv not in ([], ['--ppi-gateway-worker'], ['--iol-gateway-worker'], ['--exit-reader'], ['--notification-worker'], ['--candle-worker'], ['--dynamic-shadow-worker'],
-                    ['--intraday-scalping-worker'], ['--caucion-cash-sweep-worker']):
+                    ['--intraday-scalping-worker'], ['--caucion-cash-sweep-worker'], ['--performance-worker']):
         raise ValueError("Argumentos desconocidos del runtime paper")
     iol = iol_primary_enabled()
+    performance = iol and os.getenv(CAPTURE_ENV) == "1"
     if (iol and argv == ['--ppi-gateway-worker'] or
             not iol and argv == ['--iol-gateway-worker']):
         raise ValueError("RC6_WORKER_MARKET_PROVIDER_MISMATCH")
@@ -1064,6 +1066,15 @@ def main(argv=None):
         # this worker. The rootless service owns its restart when isolated.
         from rc6_shadow_runtime.worker import run_worker
         run_worker(database_path(), stop, clock_fn=now_iso)
+        return 0
+    if argv == ['--performance-worker']:
+        if not performance:
+            raise ValueError("PERFORMANCE_SHADOW_CAPTURE_DISABLED")
+        # Local evidence only. Do not open the trading database through the
+        # writable runtime store or construct a broker for this child.
+        from rc6_performance.capture import run_worker
+        from rc6_performance.segments import SHADOW_DISK_RESERVE_BYTES
+        run_worker(database_path(), stop, minimum_free_bytes=SHADOW_DISK_RESERVE_BYTES)
         return 0
     # Sólo el proceso padre prepara el esquema. Los hijos heredan la marca
     # y deben abrir SQLite sin ejecutar DDL ni reconstruir índices: al borrar
@@ -1117,6 +1128,8 @@ def main(argv=None):
             "scanner": [sys.executable, str(ROOT / "bf_production_paper_observer.py")],
             **({"dynamic_shadow": [sys.executable, str(Path(__file__).resolve()), "--dynamic-shadow-worker"]}
                if os.getenv("POROTA_RC6_SHADOW_ISOLATED") != "1" else {}),
+            **({"performance": [sys.executable, str(Path(__file__).resolve()), "--performance-worker"]}
+               if performance else {}),
             "exit_reader": [sys.executable, str(Path(__file__).resolve()), "--exit-reader"],
             "notifications": [sys.executable, str(Path(__file__).resolve()), "--notification-worker"],
             "candles": [sys.executable, str(Path(__file__).resolve()), "--candle-worker"],

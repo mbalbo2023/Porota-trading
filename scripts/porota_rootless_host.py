@@ -54,13 +54,11 @@ PRESERVED_RELEASE_SOURCES = (
     "ops_runtime_evidence_rc6.py",
     PRESERVED_SOURCE_UNITS["porota-runtime-evidence-rc6.service"],
 )
-# Frozen PAPER settings include a dedicated PPI Gateway owner before three
-# independent consumers. Exact roles, not a raw count: Performance remains
-# operator-disabled and must never return as an expected/accepted child.
+# The managed IOL release has one read-only-source Performance capture child.
 CONTROLLER_CHILDREN = ("ppi_gateway", "scanner", "dynamic_shadow", "exit_reader", "notifications",
                        "candles", "intraday_scalping", "caucion_cash_sweep")
 IOL_CONTROLLER_CHILDREN = ("iol_gateway", "scanner", "dynamic_shadow", "exit_reader", "notifications",
-                           "candles", "intraday_scalping", "caucion_cash_sweep")
+                           "candles", "intraday_scalping", "caucion_cash_sweep", "performance")
 IOL_CREDENTIAL_MOUNT = "/run/secrets/rc6_iol_rest.env"
 IOL_CREDENTIALS_FILE = "iol-rest.env"
 MARKET_PROVIDER_ENV = "POROTA_RC6_MARKET_PROVIDER"
@@ -570,6 +568,7 @@ def parse_env(raw):
 
 def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
     from porota_mode_manager import paper_settings, ppi_budget_observer_selectors
+    from rc6_performance.capture import CAPTURE_ENV
     for values in (config, dashboard):
         require(str(values.get("ALLOW_REAL_ORDERS", "false")).lower() in ("false", "0", ""),
                 "REAL_ORDERS_CONFIG")
@@ -591,7 +590,8 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
     observer.update({"PAPER_T1_FULL_DATE_RELEASE": "true",
                      "POROTA_CONTRACT_EVIDENCE_MODE": config.get("POROTA_CONTRACT_EVIDENCE_MODE", "ENABLED")})
     if provider == "IOL_REST":
-        observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT})
+        observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT,
+                         CAPTURE_ENV: "1"})
         reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE", "120")
         require(isinstance(reads_per_minute, str) and re.fullmatch(r"[1-9][0-9]*", reads_per_minute),
                 "IOL_MARKET_READ_BUDGET_INVALID")
@@ -1029,9 +1029,45 @@ print(json.dumps(receipt))
 '''
 
 
+def read_performance_capture(path):
+    """Observe the installed writer's bounded file without exporting raw evidence."""
+    from rc6_performance.report import REPORT_FILE_LIMIT_BYTES
+    from rc6_performance.segments import MAX_SEGMENTS, SEGMENT_LIMIT_BYTES, SHADOW_DISK_RESERVE_BYTES
+
+    try:
+        raw = read_regular(path, REPORT_FILE_LIMIT_BYTES)
+        report = decode(raw)
+    except (OSError, Hold, ValueError):
+        return None
+    if (not isinstance(report, dict) or report.get("schema") != "rc6.performance-report.v1"
+            or report.get("mode") != "SHADOW" or report.get("decision_effect") != "NONE"
+            or report.get("real_order_routes") != []):
+        return None
+    publication, capture, storage = (report.get(key) for key in ("publication", "capture", "storage"))
+    if not all(isinstance(value, dict) for value in (publication, capture, storage)):
+        return None
+    if (publication.get("scope") != "ACTIVE_SEGMENT_SUMMARY" or publication.get("status") != "AVAILABLE"
+            or capture.get("status") not in ("CAPTURED", "EVIDENCE_DISK_RESERVE_REQUIRED",
+                                             "EVIDENCE_CAPACITY_REACHED")):
+        return None
+    fields = ("segments", "active_bytes", "retained_bytes", "segment_limit_bytes", "disk_reserve_bytes")
+    if (any(type(storage.get(key)) is not int for key in fields)
+            or not 1 <= storage["segments"] <= MAX_SEGMENTS
+            or not 0 < storage["active_bytes"] <= storage["retained_bytes"]
+            or storage["segment_limit_bytes"] != SEGMENT_LIMIT_BYTES
+            or storage["disk_reserve_bytes"] != SHADOW_DISK_RESERVE_BYTES):
+        return None
+    rows = capture.get("rows")
+    if type(rows) is not int or rows < 0:
+        return None
+    return {"status": capture["status"], "rows": rows, "report_bytes": len(raw),
+            "source_sha": publication.get("source_sha"), "source_tree": publication.get("source_tree"),
+            "observed_at": publication.get("observed_at"), **{key: storage[key] for key in fields}}
+
+
 RUNTIME_PROBE = '''import json,os,sqlite3
 from bd_ppi_readonly_guard import ReadOnlyTransportGuard,ReadOnlyPolicyViolation
-from scripts.porota_rootless_host import observe_iol_owner,read_controller_health
+from scripts.porota_rootless_host import observe_iol_owner,read_controller_health,read_performance_capture
 provider=os.getenv('POROTA_RC6_MARKET_PROVIDER','PPI')
 controller_options={'shadow_isolated':True} if os.getenv('POROTA_RC6_SHADOW_ISOLATED')=='1' else {}
 guard=ReadOnlyTransportGuard()
@@ -1053,6 +1089,7 @@ if provider=='IOL_REST':
     except IOLRestError as exc: assert str(exc)=='IOL_REST_CAPABILITY_UNVERIFIED'
     else: raise SystemExit(21)
     result['iol_gateway']=observe_iol_owner('/app/data/paper_v17/observer_v17.db')
+    result['performance_capture']=read_performance_capture('/app/data/paper_v17/observer_v17.db.performance.sqlite.latest.json')
 else:
     result['controller']=read_controller_health(health_path,**controller_options)
 if os.getenv('POROTA_FI_HISTORICAL_PAPER_SALE')=='1':
@@ -1309,6 +1346,20 @@ class Host:
                         continue
                     require(owner.get("reads_per_minute") == document["iol_reads_per_minute"],
                             "IOL_RUNTIME_READ_BUDGET_MISMATCH")
+                    capture = row.get("performance_capture") or {}
+                    try:
+                        capture_at = datetime.fromisoformat(capture.get("observed_at", ""))
+                    except (TypeError, ValueError):
+                        capture_at = None
+                    if (capture.get("source_sha") != document["source_sha"]
+                            or capture.get("source_tree") != document["source_tree"]
+                            or capture_at is None or capture_at.tzinfo is None
+                            or not started <= capture_at <= now):
+                        self.receipt["performance_capture"] = {
+                            "status": "PENDING", "reason": "PERFORMANCE_CAPTURE_RECEIPT_MISSING_OR_STALE"}
+                        sleep(5)
+                        continue
+                    self.receipt["performance_capture"] = capture
                     evidence.update({"iol_gateway": owner, "ppi_auth": row["ppi_auth"],
                                      "market_session": row["session_state"]})
                 if isolated:

@@ -208,11 +208,17 @@ def register(client, role, pid=None):
 
 def test_runtime_iol_profile_starts_local_workers_without_ppi(tmp_path, monkeypatch):
     import bv_paper_runtime as runtime
+    from rc6_performance.capture import CAPTURE_ENV
+    from scripts.porota_rootless_host import runtime_environments
 
     database = tmp_path / "paper.db"
     monkeypatch.setenv("POROTA_RUNTIME_SCHEMA_READY", "0")
     monkeypatch.setenv("PAPER_V17_DB_PATH", str(database))
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    observer, dashboard = runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "fixture"}, "a"*40, "b"*40,
+                                               provider="IOL_REST")
+    assert observer[CAPTURE_ENV] == "1" and CAPTURE_ENV not in dashboard
+    monkeypatch.setenv(CAPTURE_ENV, observer[CAPTURE_ENV])
     monkeypatch.setenv("POROTA_PPI_DIRECT_REST_RECOVERY", "1")
     monkeypatch.setenv("PAPER_SCALPING_MODE", "ACTIVE_PAPER")
     monkeypatch.setenv("PAPER_CAUCION_SWEEP_MODE", "ACTIVE_PAPER")
@@ -227,8 +233,9 @@ def test_runtime_iol_profile_starts_local_workers_without_ppi(tmp_path, monkeypa
     monkeypatch.setattr(runtime, "run_clock", inspect_clock)
     assert runtime.main([]) == 0
     assert set(controller) == {"iol_gateway", "scanner", "exit_reader", "dynamic_shadow",
-                               "candles", "notifications", "intraday_scalping", "caucion_cash_sweep"}
+                               "candles", "notifications", "intraday_scalping", "caucion_cash_sweep", "performance"}
     assert controller["iol_gateway"][-1] == "--iol-gateway-worker"
+    assert controller["performance"][-1] == "--performance-worker"
     with pytest.raises(ValueError, match="RC6_WORKER_MARKET_PROVIDER_MISMATCH"):
         runtime.main(["--ppi-gateway-worker"])
     with PaperStore(str(database)).connect() as connection:

@@ -1,5 +1,7 @@
+import hashlib
 import json
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -7,7 +9,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from be_paper_engine import PaperStore, PaperBroker, D
 from rc6_performance.capture import BoundedCapture, EvidenceStore, ExitTelemetry
-from rc6_performance.report import evidence_report
+from rc6_performance.common import canonical
+from rc6_performance.report import REPORT_FILE_LIMIT_BYTES, evidence_report, worker_report_bytes
+from rc6_performance.segments import SHADOW_DISK_RESERVE_BYTES
 from test_rc6_performance_capture import quote
 
 
@@ -28,6 +32,59 @@ def test_evidence_pipeline_has_immutable_rejections_without_inventing_clocks(tmp
     assert result["funnel"]["evidence_gaps"]["decision_at"] == 2
     assert result["shadow_gate"]["status"] == "NO_VERIFICADO"
     assert result["real_order_routes"] == []
+
+
+def test_worker_summary_fits_the_reader_and_keeps_a_detailed_archive(tmp_path, monkeypatch):
+    from scripts.porota_rootless_host import read_performance_capture
+
+    target = EvidenceStore(tmp_path/"evidence.db")
+    at = "2026-12-03T16:00:00Z"
+    reason = "Confirmación REST pendiente por falta de libro fresco y verificación del reloj del mercado. " * 2
+    records = []
+    for i in range(1000):
+        snapshot = {"decision_key": f"sample-{i}", "quote_used": {
+            "symbol": "GGAL", "asset_class": "ACCIONES", "market": "BYMA", "currency": "ARS", "settlement": "A-24HS",
+            "observed_at": at, "book_at": at}, "decision_at": at, "signal_at": at, "captured_at": at,
+            "decision": {"action": "HOLD", "reason_code": "BOOK_NOT_FRESH", "reason": reason, "final_result": "BLOCKED"},
+            "runtime": {"strategy_version": "RC6-fixture", "strategy_id": "EQUITY_SPOT",
+                        "git_sha": "a"*40, "configuration_fingerprint": "b"*64}}
+        payload = canonical({"payload_json": canonical(snapshot)})
+        records.append((f"fixture-{i}", "decision_evidence_snapshots", i, at,
+                        hashlib.sha256(payload.encode("utf-8")).hexdigest(), payload))
+    with closing(target.connect()) as connection, connection:
+        connection.executemany("INSERT INTO events VALUES(NULL,?,?,?,?,?,?)", records)
+    detailed = evidence_report(target.path)
+    assert len(detailed["funnel"]["lineage"]) == 1000
+    assert len((canonical(detailed)+"\n").encode("utf-8")) > REPORT_FILE_LIMIT_BYTES
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a"*40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b"*40)
+    payload = worker_report_bytes(target.path, {"status": "CAPTURED", "rows": 10},
+                                  segment_limit=target.maximum_bytes, disk_reserve=SHADOW_DISK_RESERVE_BYTES)
+    assert len(payload) <= REPORT_FILE_LIMIT_BYTES
+    report = json.loads(payload)
+    assert report["funnel"]["decisions"] == 1000
+    assert report["funnel"]["rejection_reasons"] == {"BOOK_NOT_FRESH": 1000}
+    assert "lineage" not in report["funnel"]
+    path = tmp_path / "latest.json"
+    path.write_bytes(payload)
+    observed = read_performance_capture(path)
+    assert observed["source_sha"] == "a"*40 and observed["source_tree"] == "b"*40
+    assert observed["report_bytes"] == len(payload) and observed["status"] == "CAPTURED"
+    assert observed["segments"] == 1 and observed["active_bytes"] == observed["retained_bytes"]
+
+
+def test_worker_byte_budget_fallback_discloses_the_failed_publication(tmp_path, monkeypatch):
+    target = EvidenceStore(tmp_path/"evidence.db")
+    report = evidence_report(target.path)
+    report["funnel"]["rejection_reasons"] = {"fixture": "x"*REPORT_FILE_LIMIT_BYTES}
+    monkeypatch.setattr("rc6_performance.report.evidence_report", lambda *_args, **_kwargs: report)
+    payload = worker_report_bytes(target.path, {"status": "CAPTURED", "rows": 0},
+                                  segment_limit=target.maximum_bytes, disk_reserve=SHADOW_DISK_RESERVE_BYTES)
+    result = json.loads(payload)
+    assert len(payload) <= REPORT_FILE_LIMIT_BYTES
+    assert result["generated_at"] is None
+    assert result["publication"]["status"] == "REPORT_BYTE_BUDGET_EXHAUSTED"
+    assert result["publication"]["attempted_bytes"] > REPORT_FILE_LIMIT_BYTES
 
 
 def test_financial_pipeline_reconciles_complete_trades_and_not_missing_entries(tmp_path, monkeypatch):

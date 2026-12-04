@@ -75,17 +75,37 @@ def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monke
     assert not children.processes  # A plan test never claims actual child startup.
 
 
-def test_performance_capture_cli_is_disabled_before_any_evidence_writer(tmp_path, monkeypatch):
-    """No legacy/manual argument may revive the dedicated SQLite copier."""
+@pytest.mark.parametrize(("provider", "enable"), [("IOL_REST", "0"), ("PPI", "1")])
+def test_performance_capture_cli_requires_managed_iol_activation(tmp_path, monkeypatch, provider, enable):
     from unittest.mock import patch
 
     entry = importlib.import_module("bv_paper_runtime")
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", provider)
+    monkeypatch.setenv("POROTA_RC6_PERFORMANCE_SHADOW_CAPTURE", enable)
     monkeypatch.setattr(entry, "database_path", lambda: tmp_path / "observer.db")
     monkeypatch.setattr(signal, "signal", lambda *_: None)
     with patch("rc6_performance.capture.run_worker", side_effect=AssertionError("writer was reached")):
-        with pytest.raises(ValueError, match="Argumentos desconocidos"):
+        with pytest.raises(ValueError, match="PERFORMANCE_SHADOW_CAPTURE_DISABLED"):
             entry.main(["--performance-worker"])
     assert not list(tmp_path.glob("*performance*"))
+
+
+def test_performance_worker_entry_uses_read_only_source_path(tmp_path, monkeypatch):
+    from rc6_performance.capture import CAPTURE_ENV
+    from rc6_performance.segments import SHADOW_DISK_RESERVE_BYTES
+
+    entry = importlib.import_module("bv_paper_runtime")
+    source = tmp_path / "observer.db"
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setenv(CAPTURE_ENV, "1")
+    monkeypatch.setattr(signal, "signal", lambda *_: None)
+    monkeypatch.setattr(entry, "database_path", lambda: source)
+    monkeypatch.setattr(entry, "runtime_store", lambda: pytest.fail("capture cannot open a runtime writer"))
+    observed = []
+    monkeypatch.setattr("rc6_performance.capture.run_worker",
+                        lambda path, stop, *, minimum_free_bytes: observed.append((path, minimum_free_bytes)))
+    assert entry.main(["--performance-worker"]) == 0
+    assert observed == [(source, SHADOW_DISK_RESERVE_BYTES)]
 
 
 def test_exit_clock_keeps_supervisor_but_never_opens_performance_telemetry(tmp_path, monkeypatch):
