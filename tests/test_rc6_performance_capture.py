@@ -46,6 +46,48 @@ def test_capture_is_read_only_incremental_atomic_and_does_not_backfill(tmp_path)
         assert not c.execute("SELECT 1 FROM sqlite_master WHERE name='events'").fetchone()
 
 
+def test_report_capture_starts_at_tail_then_records_only_report_inputs(tmp_path):
+    source = PaperStore(str(tmp_path/"source.db"))
+    evidence = EvidenceStore(tmp_path/"evidence.db")
+    legacy = BoundedCapture(source.path, evidence)
+    legacy.read_batch()
+    source.add_quote(quote(minute=1))
+    source.record_decision("during-pause", quote(minute=1), "HOLD", D(".1"), "test", {})
+
+    capture = BoundedCapture(source.path, evidence, report_only=True)
+    start = capture.read_batch()
+    assert start["rows"] == 0
+    assert start["started_at_tail"]["decision_evidence_snapshots"]["rowid"] == 1
+    assert "market_snapshots" not in start["started_at_tail"]
+    source.add_quote(quote(minute=2))
+    source.record_decision("after-enable", quote(minute=2), "HOLD", D(".1"), "test", {})
+    assert capture.read_batch()["rows"] == 1
+    assert BoundedCapture(source.path, evidence, report_only=True).read_batch()["rows"] == 0
+    with evidence.connect() as connection:
+        rows = connection.execute("SELECT source_table,source_rowid FROM events").fetchall()
+        assert [tuple(row) for row in rows] == [("decision_evidence_snapshots", 2)]
+
+
+def test_managed_capture_protects_disk_before_an_active_segment_is_full(tmp_path, monkeypatch):
+    from rc6_performance.segments import SHADOW_DISK_RESERVE_BYTES
+    from types import SimpleNamespace
+
+    source = PaperStore(str(tmp_path/"source.db"))
+    evidence = EvidenceStore(tmp_path/"evidence.db", minimum_free_bytes=SHADOW_DISK_RESERVE_BYTES)
+    capture = BoundedCapture(source.path, evidence)
+    monkeypatch.setattr("rc6_performance.segments.shutil.disk_usage",
+                        lambda _: SimpleNamespace(free=SHADOW_DISK_RESERVE_BYTES + evidence.maximum_bytes))
+    capture.read_batch()
+    source.add_quote(quote(minute=1))
+    monkeypatch.setattr("rc6_performance.segments.shutil.disk_usage",
+                        lambda _: SimpleNamespace(free=SHADOW_DISK_RESERVE_BYTES + evidence.maximum_bytes - 1))
+    assert not evidence.at_capacity()
+    assert capture.read_batch()["status"] == "EVIDENCE_DISK_RESERVE_REQUIRED"
+    with evidence.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+        assert connection.execute("SELECT MAX(last_rowid) FROM cursors").fetchone()[0] == 0
+
+
 def test_read_only_capture_survives_real_wal_writer_without_waiting_twenty_seconds(tmp_path):
     source = PaperStore(str(tmp_path/"source.db"))
     capture = BoundedCapture(source.path, EvidenceStore(tmp_path/"evidence.db"))

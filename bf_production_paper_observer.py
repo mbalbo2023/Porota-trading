@@ -1,7 +1,7 @@
 """Observador productivo con paper trading completo y cero capacidad operativa."""
 
 from __future__ import annotations
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import replace
 
 import faulthandler
@@ -10,6 +10,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import signal
 import sqlite3
 import statistics
@@ -18,7 +19,9 @@ import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from itertools import zip_longest
 from pathlib import Path
+from time import perf_counter, process_time
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
@@ -29,13 +32,19 @@ import bi_operational_services as operations
 import bu_instrument_catalog as financial_catalog
 from _version import VERSION
 from am_us_equity_calendar_rc6 import cedear_opening_gate
-from rc6_multisource_discovery import ppi_query_plan, complementary_discovery, canonical_family
+from rc6_multisource_discovery import (
+    ppi_query_plan, complementary_discovery, canonical_family, canonical_market,
+)
+from rc6_ppi_global_budget import (
+    PAPER_DIRECT_WIRE_BACKPRESSURE,
+    assert_native_ppi_response_identity, native_ppi_response_settlement,
+)
 from rc6_paper_admission_gate import paper_admission_guard
 from rc6_scanner_login_interlock import ScannerLoginInterlock
 from rc6_scanner_storage_guard import scanner_with_storage_quarantine
 from rc6_ppi_scanner_provenance import ScannerPrimaryRecorder, FILENAME as PPI_SCANNER_RECEIPT_FILENAME
-from rc6_ppi_global_budget import assert_native_ppi_response_identity
 from co_market_sessions_hf6 import byma_eod_publication_floor
+from scripts.rc6_history_cutoff_repair_once import CUTOFF as HISTORY_CUTOFF
 
 
 TZ = ZoneInfo(os.getenv("SERVER_TIMEZONE", "America/Argentina/Buenos_Aires"))
@@ -44,6 +53,7 @@ from cg_paper_workspace import database_path, runtime_store
 DB_PATH = str(database_path())
 SECRET_PATH = os.getenv("PPI_PRODUCTION_SECRET_FILE", "/run/secrets/ppi_production.json")
 INTERVAL = max(15, int(os.getenv("PAPER_OBSERVER_INTERVAL_SECONDS", "60")))
+IOL_CONTINUOUS_DISPATCH_SECONDS = 30
 COMMAND_POLL_SECONDS = max(3, int(os.getenv("PAPER_COMMAND_POLL_SECONDS", "5")))
 PUBLIC_CHECK_SECONDS = max(900, int(os.getenv("PUBLIC_SOURCE_CHECK_SECONDS", "21600")))
 PUBLIC_STRUCTURED_CAPTURE_SECONDS = max(900, int(os.getenv("PUBLIC_STRUCTURED_CAPTURE_SECONDS", "900")))
@@ -56,6 +66,7 @@ PUBLIC_CAPTURE_PATH = Path(os.getenv(
 PUBLIC_CAPTURE_MAX_BYTES = 16 * 1024 * 1024
 PUBLIC_CAPTURE_MAX_AGE_SECONDS = max(1800, 3 * PUBLIC_STRUCTURED_CAPTURE_SECONDS)
 LOGIN_COOLDOWN_SECONDS = max(300, int(os.getenv("PPI_LOGIN_COOLDOWN_SECONDS", "900")))
+GATEWAY_LOCAL_ATTACH_RETRY_SECONDS = 15  # socket IPC only, never another broker login
 BACKGROUND_INGEST_SECONDS = max(
     3600, int(os.getenv("PPI_BACKGROUND_INGEST_SECONDS", "21600"))
 )
@@ -82,6 +93,17 @@ SIGNAL_MIN_SAMPLES = max(3, int(os.getenv("PAPER_SIGNAL_MIN_SAMPLES", "6")))
 SIGNAL_WINDOW_MINUTES = max(15, int(os.getenv("PAPER_SIGNAL_WINDOW_MINUTES", "90")))
 HISTORY_BATCH_LIMIT = max(5, min(int(os.getenv("PPI_HISTORY_BATCH_LIMIT", "40")), 100))
 CATALOG_QUERY_SLEEP_SECONDS = max(0.0, float(os.getenv("PPI_CATALOG_QUERY_SLEEP_SECONDS", "0.05")))
+CATALOG_DEFERRED_STATUS = "DEFERRED_PROVIDER"
+CATALOG_GATEWAY_DEFERRED_STATUS = "DEFERRED_GATEWAY_REATTACH"
+CATALOG_PROVIDER_BACKPRESSURE = PAPER_DIRECT_WIRE_BACKPRESSURE | {
+    "PPI_AUX_HTTP_401",
+    "PPI_AUX_HTTP_429",
+    "PPI_AUX_PROVIDER_BACKOFF_ACTIVE",
+    "PPI_GATEWAY_SESSION_RECOVERY_PENDING",
+}
+NATIVE_PROVIDER_BACKPRESSURE = PAPER_DIRECT_WIRE_BACKPRESSURE | {
+    "PPI_HTTP_429", "PPI_NATIVE_HTTP_429", "PPI_NATIVE_PROVIDER_BACKOFF_ACTIVE",
+}
 MARKET_OPEN_HOUR = int(os.getenv("MARKET_OPEN_HOUR", "10"))
 MARKET_OPEN_MINUTE = int(os.getenv("MARKET_OPEN_MINUTE", "30"))
 MARKET_CLOSE_HOUR = int(os.getenv("MARKET_CLOSE_HOUR", "17"))
@@ -94,6 +116,26 @@ OPERATIONAL_FAMILIES = frozenset({
     "ACCIONES", "CEDEARS", "ETFS", "BONOS", "LETRAS", "OBLIGACIONES",
     "OPCIONES", "FUTUROS", "CAUCIONES", "FCI",
 })
+_PPI_REFERENCE_OBSERVED = {
+    "FCI": "FCI_CURRENT_REFERENCE_OBSERVED",
+    "CAUCIONES": "CAUCION_CURRENT_REFERENCE_OBSERVED",
+}
+
+# Only families that can produce the paired native settlement receipt use
+# these turns. The dedicated caucion book and fund class/NAV have their own
+# input contracts. Manual reference diagnostics remain available.
+PPI_DIAGNOSTIC_FAMILY_ROTATION = (
+    "ACCIONES", "CEDEARS", "BONOS", "LETRAS", "OBLIGACIONES",
+    "OPCIONES", "FUTUROS", "ETFS",
+)
+
+
+def _next_ppi_diagnostic_family(cursor):
+    """Keep discovering identities after the first READY key in a family."""
+    if type(cursor) is not int or cursor < 0:
+        raise ValueError("PPI_DIAGNOSTIC_CURSOR_INVALID")
+    size = len(PPI_DIAGNOSTIC_FAMILY_ROTATION)
+    return PPI_DIAGNOSTIC_FAMILY_ROTATION[cursor % size], (cursor + 1) % size
 CORE_SYMBOLS = (
     ("GGAL", "ACCIONES", "A-24HS"),
     ("AAPL", "CEDEARS", "A-24HS"),
@@ -159,6 +201,36 @@ def _secret():
     return key, secret
 
 
+def _scanner_gateway_reader_lost(error):
+    """Only a dead/rotated owner or auth loss needs a new local AF_UNIX pin."""
+    from rc6_ppi_gateway_reader_adapter import gateway_reader_needs_reattach
+    return gateway_reader_needs_reattach(error)
+
+
+def _scanner_ppi_error(error):
+    from rc6_ppi_gateway_reader_adapter import GatewayEvidenceRejected, SharedFeedUnavailable
+
+    if isinstance(error, (GatewayEvidenceRejected, SharedFeedUnavailable)):
+        reason = str(error)
+        if re.fullmatch(r"PPI_[A-Z0-9_]{1,100}", reason):
+            return reason
+    return classify_read_error(error)
+
+
+def _scanner_iol_error(error):
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_iol_market_gateway import iol_gateway_reader_needs_reattach
+
+    if isinstance(error, IOLRestError):
+        if str(error) == "IOL_REST_HTTP_ERROR" and error.status_code in (401, 403, 429):
+            return f"IOL_HTTP_{error.status_code}"
+        if re.fullmatch(r"IOL_[A-Z0-9_]{1,100}", str(error)):
+            return str(error)
+    if iol_gateway_reader_needs_reattach(error):
+        return "IOL_GATEWAY_UNAVAILABLE"
+    return "IOL_MARKET_OBSERVATION_FAILED"
+
+
 # Calendario BYMA RC6, fuente auditada: https://www.byma.com.ar/mercado/calendario-bursatil
 # Está deliberadamente embebido en el observer: el primer pulso no debe depender
 # de una importación diferida ni de I/O del filesystem del contenedor.
@@ -220,14 +292,15 @@ def _cooldown_session_state(phase, now=None):
     return "BOOT_CALENDAR"
 
 
-def _candidate_universe():
+def _candidate_universe(*, include_reference_indices=False):
     """Plan de discovery automático.
 
     No usa watchlist/tickers versionados como autoridad. Los prefijos se generan
     por código y rotan; PPI confirma existencia. IOL/BYMA se fusionan después
     como fuentes complementarias y nunca reemplazan un campo PPI presente.
     """
-    return ppi_query_plan(day=datetime.now(TZ).date())
+    return ppi_query_plan(day=datetime.now(TZ).date(),
+                          include_reference_indices=include_reference_indices)
 
 
 def _walk_numbers(value, keys):
@@ -312,6 +385,22 @@ def _ppi_native_book_identity(store, symbol, asset_class, settlement, identity=N
               WHERE ticker=? AND instrument_type=? AND settlement=?
                 AND settlement_source='PPI_FIELD'
               LIMIT 2""", (symbol, asset_class, settlement)).fetchall()
+            if not rows:
+                candidates = connection.execute("""SELECT ticker,instrument_type,market,currency,
+                    settlement,settlement_source,metadata_json
+                  FROM financial_instrument_catalog
+                  WHERE ticker=? AND instrument_type=? AND settlement=?
+                    AND status='AVAILABLE' AND settlement_source='REQUEST_CANDIDATE'
+                    AND market NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                    AND currency NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                  LIMIT 2""", (symbol, asset_class, settlement)).fetchall()
+                if len(candidates) == 1:
+                    record = dict(candidates[0])
+                    market, currency = record["market"], record["currency"]
+                    if (not financial_catalog.ppi_full_key_evidence_reason(record, database=store.path)
+                            and financial_catalog._unique_native_catalog_scope(
+                                connection, symbol, asset_class, market, currency)):
+                        rows = [(market, currency)]
     except (sqlite3.Error, OSError, ValueError, TypeError):
         raise ValueError("PPI_BOOK_PRIMARY_CATALOG_IDENTITY_UNVERIFIED") from None
     if len(rows) != 1:
@@ -329,21 +418,107 @@ def _ppi_native_book_identity(store, symbol, asset_class, settlement, identity=N
     return exact
 
 
+def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catalog_read_error,
+                            persist_iol=False, observation_hold=None, timings=None):
+    from bl_candle_engine import record_iol_trade_sample
+    from bs_instrument_contracts import aware_datetime
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_dynamic_universe.routing import EQUITY_FAMILIES
+    from rc6_fixed_income_paper_strategy import FAMILIES as FIXED_INCOME_FAMILIES
+
+    if (not identity or len(identity) != 5
+            or (identity[0], identity[1], identity[4]) != request):
+        raise IOLRestError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED")
+    checked = aware_datetime(now_iso())
+    lookup_started = perf_counter()
+    # Test comparators and specialized observations can retain their legacy
+    # catalog path. The installed IOL spot profile uses its exact venue terms.
+    from rc6_iol_market_gateway import iol_primary_enabled
+    live_spot = iol_primary_enabled() and identity[1] in EQUITY_FAMILIES | FIXED_INCOME_FAMILIES | {"OPCIONES"}
+    metadata = None
+    if not catalog_read_error:
+        if live_spot:
+            metadata = financial_catalog.iol_spot_catalog(
+                store, now=checked, identity=identity, include_contracts=True).get(tuple(identity))
+        else:
+            metadata = financial_catalog.lookup(store, *request, market=identity[2], currency=identity[3])
+    terms = financial_catalog.quote_terms(metadata, now=checked, iol_live_settlement=live_spot)
+    rest_started = perf_counter()
+    if timings is not None:
+        timings["contract_lookup_ms"] = (rest_started - lookup_started) * 1000
+    observation = reader.observe(identity, contract=terms.get("contract"), priority=priority)
+    receipt_started = perf_counter()
+    if timings is not None:
+        timings["rest_confirmation_ms"] = (receipt_started - rest_started) * 1000
+    reason = ("CATALOG_READ_ERROR" if catalog_read_error else terms["opening_block_reason"])
+    if metadata and metadata.get("raw", {}).get("iol_local_etf_reference") is True:
+        try:
+            financial_catalog.persist_iol_etf_observation(store, metadata, observation)
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            store.event("IOL_ETF_CATALOG_WRITE_HOLD", type(exc).__name__)
+    if identity[1] not in EQUITY_FAMILIES and not (live_spot and metadata is not None):
+        reason = reason or "IOL_SPECIALIZED_ENTRY_EVIDENCE_REQUIRED"
+    quote = replace(observation.quote, opening_block_reason=reason) if reason else observation.quote
+    candle_observation = observation if not reason and identity[1] in EQUITY_FAMILIES else None
+    if persist_iol:
+        if observation_hold:
+            quote = replace(quote, opening_block_reason=observation_hold)
+        store.add_quote(quote, iol_candle_observation=candle_observation, iol_sample_as_of=now_iso())
+    elif candle_observation is not None:
+        try:
+            record_iol_trade_sample(store, observation, as_of=now_iso())
+        except (OSError, sqlite3.Error, ValueError, TypeError, ArithmeticError) as exc:
+            with suppress(OSError, sqlite3.Error):
+                code = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
+                store.event("IOL_CANDLE_TRADE_SAMPLE_HOLD", f"{identity[0]}: {code}")
+    if timings is not None:
+        timings["receipt_and_persistence_ms"] = (perf_counter() - receipt_started) * 1000
+    return quote
+
+
 def _read_scanner_quote(reader, store, symbol, asset_class, settlement, *,
-                        priority="DISCOVERY", identity=None, scanner_primary=None):
+                        priority="DISCOVERY", identity=None, scanner_primary=None,
+                        catalog_read_error=False, persist_iol=False, observation_hold=None, timings=None):
     """Reuse one Current+Book GET pair for an optional private native Book1.
 
     A missing/ambiguous five-key cannot bind the diagnostic hash; it does not
     authorize retry, new provider requests, BUY or bypass PAPER holds.
     """
+    from rc6_iol_market_gateway import IOLGatewayMarketReader
+    from rc6_ppi_gateway_reader_adapter import SharedPPIReaderAdapter
+
+    if isinstance(reader, IOLGatewayMarketReader):
+        return _read_iol_scanner_quote(reader, store, request=(symbol, asset_class, settlement),
+                                       identity=identity, priority=priority,
+                                       catalog_read_error=catalog_read_error, persist_iol=persist_iol,
+                                       observation_hold=observation_hold, timings=timings)
+
     scope = reader.read_scope(priority=priority, identity=identity) if hasattr(reader, "read_scope") else nullcontext()
     with scope:
-        current = retry_read(lambda: reader.current(symbol, asset_class, settlement), retries=1)
-        book = retry_read(lambda: reader.book(symbol, asset_class, settlement), retries=1)
-    metadata = financial_catalog.lookup(store, symbol, asset_class, settlement,
-        market=identity[2], currency=identity[3]) if identity else financial_catalog.lookup(store, symbol, asset_class, settlement)
+        current_capture = None
+        if isinstance(reader, SharedPPIReaderAdapter) and identity and not catalog_read_error:
+            current_capture = retry_read(lambda: reader.current_with_optional_native_capture(
+                symbol, asset_class, settlement), retries=1)
+            current = current_capture["native_payload"]
+        else:
+            current = retry_read(lambda: reader.current(symbol, asset_class, settlement), retries=1)
+        try:
+            book = retry_read(lambda: reader.book(symbol, asset_class, settlement), retries=1)
+        except Exception:
+            if current_capture is not None and isinstance(current_capture.get("guard_wire_receipt"), dict):
+                _record_scanner_current_sample(store, identity, current_capture, priority)
+            raise
+    metadata = None
+    if not catalog_read_error:
+        metadata = financial_catalog.lookup(store, symbol, asset_class, settlement,
+            market=identity[2], currency=identity[3]) if identity else financial_catalog.lookup(store, symbol, asset_class, settlement)
     quote = normalize_quote(symbol, asset_class, settlement, current, book,
         metadata=metadata, identity=identity)
+    if catalog_read_error:
+        # A verified Gateway request for an opened position can still supply
+        # an EXIT book when PIT metadata is unreadable. It grants no entry.
+        quote = replace(quote, market=identity[2], currency=identity[3],
+                        opening_block_reason="CATALOG_READ_ERROR")
     if scanner_primary is None or (priority == "OPENED_CRITICAL" and identity is None):
         return quote
     try:
@@ -381,6 +556,29 @@ def _read_scanner_quote(reader, store, symbol, asset_class, settlement, *,
         except Exception:
             pass
     return quote
+
+
+def _record_scanner_current_sample(store, identity, capture, priority):
+    """Preserve a guarded Current for the existing sampled candle queue."""
+    from bl_candle_engine import record_guarded_current_sample
+
+    symbol, family, market, currency, settlement = identity
+    try:
+        _ppi_native_book_identity(store, symbol, family, settlement, identity)
+        record = financial_catalog.lookup(store, symbol, family, settlement,
+                                          market=market, currency=currency)
+        checked_at = now_iso()
+        if financial_catalog.ppi_full_key_evidence_reason(record, database=store.path, now=checked_at):
+            return
+        contract = financial_catalog.quote_terms(record).get("contract")
+        record_guarded_current_sample(store, identity, capture, priority=priority,
+                                      as_of=checked_at, cash_multiplier=str(
+                                          getattr(contract, "cash_multiplier", "UNKNOWN")))
+    except (OSError, sqlite3.Error, RuntimeError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
+        try:
+            store.event("PPI_CANDLE_CURRENT_OBSERVATION_HOLD", type(exc).__name__)
+        except (OSError, sqlite3.Error):
+            pass
 
 
 def _support_schema(store):
@@ -576,6 +774,10 @@ def _catalog_records(value):
     return found
 
 
+class _CatalogGatewayDisconnected(RuntimeError):
+    """Catalog reads lost their gateway pin before the first catalog write."""
+
+
 @contextmanager
 def _candidate_publication(store):
     """Mark discovery, policy and projection as one incomplete publication.
@@ -584,19 +786,33 @@ def _candidate_publication(store):
     A nested complementary pass finishes the last candidate write before the
     outer download records its health/source-sync receipts.
     """
+    started_at = now_iso()
     with store.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         connection.execute("""CREATE TABLE IF NOT EXISTS candidate_refresh_state(
             id INTEGER PRIMARY KEY CHECK(id=1),state TEXT NOT NULL,
             checked_at TEXT NOT NULL)""")
+        previous = connection.execute(
+            "SELECT state,checked_at FROM candidate_refresh_state WHERE id=1"
+        ).fetchone()
         connection.execute("""INSERT INTO candidate_refresh_state VALUES(1,'RUNNING',?)
             ON CONFLICT(id) DO UPDATE SET state=excluded.state,
-            checked_at=excluded.checked_at""", (now_iso(),))
+            checked_at=excluded.checked_at""", (started_at,))
     try:
         yield
     except BaseException as error:
         try:
             with store.connect() as connection:
-                connection.execute("UPDATE candidate_refresh_state SET state='FAILED' WHERE id=1")
+                if isinstance(error, _CatalogGatewayDisconnected):
+                    if previous is None:
+                        connection.execute("""DELETE FROM candidate_refresh_state
+                            WHERE id=1 AND state='RUNNING' AND checked_at=?""", (started_at,))
+                    else:
+                        connection.execute("""UPDATE candidate_refresh_state SET state=?,checked_at=?
+                            WHERE id=1 AND state='RUNNING' AND checked_at=?""",
+                            (*previous, started_at))
+                else:
+                    connection.execute("UPDATE candidate_refresh_state SET state='FAILED' WHERE id=1")
         except Exception as marker_error:
             error.add_note("CANDIDATE_REFRESH_FAILURE_MARKER:" + type(marker_error).__name__)
         raise
@@ -606,8 +822,15 @@ def _candidate_publication(store):
 
 
 def _download_catalog(reader, store):
-    with _candidate_publication(store):
-        return _download_catalog_generation(reader, store)
+    try:
+        with _candidate_publication(store):
+            return _download_catalog_generation(reader, store)
+    except _CatalogGatewayDisconnected as exc:
+        reason = str(exc)
+        _sync_state(store, "PPI_PRODUCTION_CATALOG", CATALOG_GATEWAY_DEFERRED_STATUS, 0, reason)
+        _health(store, "PPI_PRODUCTION_CATALOG", "AMARILLO", reason, "PPI Producción")
+        store.event("CATALOG_DISCOVERY_DEFERRED", reason)
+        raise
 
 
 def _download_catalog_generation(reader, store):
@@ -621,22 +844,49 @@ def _download_catalog_generation(reader, store):
     run_id = uuid.uuid4().hex
     found, query_results = {}, []
     configuration = None
+    types_by_family, markets_by_key = {}, {}
+    provider_queries = set()
+    deferred_reason = ""
     if hasattr(reader, "market_configuration"):
         try:
             configuration = financial_catalog.validate_configuration(reader.market_configuration())
         except Exception as exc:
-            store.event("CATALOG_CONFIGURATION_UNAVAILABLE", type(exc).__name__)
-    for ticker_query, provider_type, fallback_settlement, market_query, _, instrument_type in _candidate_universe():
+            reason = _scanner_ppi_error(exc)
+            store.event("CATALOG_CONFIGURATION_UNAVAILABLE", reason)
+            if reason in CATALOG_PROVIDER_BACKPRESSURE:
+                deferred_reason = reason
+            elif _scanner_gateway_reader_lost(exc):
+                raise _CatalogGatewayDisconnected(reason) from exc
+        else:
+            for literal in configuration["instrument_types"]:
+                types_by_family.setdefault(canonical_family(literal), []).append(literal)
+            for literal in configuration["markets"]:
+                markets_by_key.setdefault(canonical_market(literal), []).append(literal)
+    plan = (_candidate_universe(include_reference_indices=True)
+            if "INDICES" in types_by_family else _candidate_universe())
+    for ticker_query, provider_type, fallback_settlement, market_query, _, instrument_type in plan:
+        if deferred_reason:
+            break
         status, detail = "EMPTY_FILTER_RESULT", "Este filtro no devolvió coincidencias; no prueba indisponibilidad."
         count = 0
         name_query = ticker_query
         if configuration is not None:
+            declared_types = types_by_family.get(instrument_type, [])
+            if provider_type not in configuration["instrument_types"] and len(declared_types) == 1:
+                provider_type = declared_types[0]
+            declared_markets = markets_by_key.get(canonical_market(market_query), [])
+            if market_query not in configuration["markets"] and len(declared_markets) == 1:
+                market_query = declared_markets[0]
             missing = ('TYPE' if provider_type not in configuration['instrument_types'] else
                        'MARKET' if market_query not in configuration['markets'] else None)
             if missing:
                 query_results.append((run_id, ticker_query, name_query, instrument_type,
                     market_query, missing + '_NOT_ENUMERATED', 0, 'No se consultó: ausente de la configuración actual.'))
                 continue
+        query_key = (ticker_query, provider_type, market_query)
+        if query_key in provider_queries:
+            continue
+        provider_queries.add(query_key)
         try:
             payload = reader.search_instruments(
                 ticker_query, provider_type, name=name_query, market=market_query)
@@ -649,13 +899,13 @@ def _download_catalog_generation(reader, store):
                 except (ValueError, TypeError):
                     continue
                 if configuration is not None:
-                    declared_families = {canonical_family(value) for value in configuration['instrument_types']}
-                    if record['instrument_type'] not in declared_families:
+                    if record['instrument_type'] not in types_by_family:
                         record['capability'] = 'TYPE_NOT_ENUMERATED'
                     elif market_query not in configuration['markets']:
                         record['capability'] = 'MARKET_NOT_ENUMERATED'
                 key = tuple(record[k] for k in ("ticker", "instrument_type", "market", "currency", "settlement"))
-                found[key] = record
+                if not financial_catalog.retain_ppi_settlement_witness(found.get(key), record):
+                    found[key] = record
                 count += 1
             if count:
                 status, detail, available = "AVAILABLE", f"{count} coincidencia(s).", available + 1
@@ -663,11 +913,21 @@ def _download_catalog_generation(reader, store):
                 status, detail = "INVALID_METADATA", "Respuestas sin ticker/clase verificables."
         except Exception as exc:
             failures += 1
-            status = "ERROR"
-            detail = f"{type(exc).__name__}: {str(exc)[:260]}"
+            detail = _scanner_ppi_error(exc)
+            if detail in CATALOG_PROVIDER_BACKPRESSURE:
+                deferred_reason = detail
+            elif _scanner_gateway_reader_lost(exc):
+                raise _CatalogGatewayDisconnected(detail) from exc
+            status = CATALOG_DEFERRED_STATUS if deferred_reason else "ERROR"
         query_results.append((run_id, ticker_query, name_query, instrument_type, market_query, status, count, detail))
-        if CATALOG_QUERY_SLEEP_SECONDS:
+        if CATALOG_QUERY_SLEEP_SECONDS and not deferred_reason:
             time.sleep(CATALOG_QUERY_SLEEP_SECONDS)
+    if deferred_reason:
+        store.event("CATALOG_DISCOVERY_DEFERRED", deferred_reason)
+        if not found:
+            _sync_state(store, "PPI_PRODUCTION_CATALOG", CATALOG_DEFERRED_STATUS, 0, deferred_reason)
+            _health(store, "PPI_PRODUCTION_CATALOG", "AMARILLO", deferred_reason, "PPI Producción")
+            return 0
     # PPI keeps identity authority.  Fresh complementary evidence may complete
     # a missing financial contract on that exact identity; otherwise it can only
     # widen the observed SHADOW universe.
@@ -702,18 +962,20 @@ def _download_catalog_generation(reader, store):
           WHERE julianday(last_checked_at) < julianday(?, '-14 days')""", (downloaded,))
         for record in found.values():
             discovery_source = str((record.get("raw") or {}).get("_discovery_source") or "PPI_PRIMARY")
-            existing = c.execute("""SELECT metadata_json,last_seen_at FROM financial_instrument_catalog
+            existing = c.execute("""SELECT * FROM financial_instrument_catalog
               WHERE ticker=? AND instrument_type=? AND market=? AND currency=? AND settlement=?""",
               (record["ticker"],record["instrument_type"],record["market"],record["currency"],record["settlement"])).fetchone()
             if discovery_source != "PPI_PRIMARY" and existing:
                 try:
-                    prior_meta=json.loads(existing[0] or "{}")
+                    prior_meta=json.loads(existing["metadata_json"] or "{}")
                 except (TypeError,ValueError,json.JSONDecodeError):
                     prior_meta={}
                 if str(prior_meta.get("_discovery_source") or "").upper()=="PPI_PRIMARY":
                     # Complementary evidence may widen/fill elsewhere, but cannot
                     # replace a still-retained primary catalog identity.
                     continue
+            if existing and financial_catalog.retain_ppi_settlement_witness(dict(existing), record):
+                continue
             financial_catalog.persist(c, record)
             c.execute("INSERT OR REPLACE INTO instrument_catalog VALUES(?,?,?,?,?,?,?)",
                       (record["instrument_type"], record["ticker"], record["description"],
@@ -750,10 +1012,12 @@ def _download_catalog_generation(reader, store):
     detail = (f"{available} búsquedas con coincidencias; {total} identidades únicas; "
               f"{failures} búsquedas fallidas. Ticker y Name siempre no vacíos. "
               f"Configuración actual: {'verificada' if configuration is not None else 'no disponible'}.")
-    _sync_state(store, "PPI_PRODUCTION_CATALOG", state, total, detail,
-                success=bool(available))
+    if deferred_reason:
+        detail += f" Lote aplazado: {deferred_reason}."
+    _sync_state(store, "PPI_PRODUCTION_CATALOG", CATALOG_DEFERRED_STATUS if deferred_reason else state,
+                total, detail, success=bool(available) and not deferred_reason)
     _health(store, "PPI_PRODUCTION_CATALOG", state, detail, "PPI Producción",
-            success=bool(available))
+            success=bool(available) and not deferred_reason)
     rofex_state = "AMARILLO" if rofex_available else "GRIS"
     rofex_detail = (f"{rofex_available} contrato(s) visible(s); contexto únicamente. "
                     "No se simulan futuros sin multiplicador y margen atribuible."
@@ -794,7 +1058,7 @@ def _reconcile_complementary_catalog_generation(store):
         store.event("IOL_EVIDENCE_INGEST_UNAVAILABLE", type(exc).__name__)
     try:
         complementary = complementary_discovery(market_root)
-        from rc6_contract_bridge import complements_from_store
+        from rc6_contract_bridge import complements_from_store, is_static_caucion_policy
         complementary += complements_from_store(store)
     except Exception as exc:
         store.event("COMPLEMENTARY_RECONCILIATION_UNAVAILABLE", type(exc).__name__)
@@ -834,13 +1098,17 @@ def _reconcile_complementary_catalog_generation(store):
             for raw in complementary[offset:offset + 32]:
                 negative_bridge = (raw.get("source") == "CONTRACT_EVIDENCE_V2"
                                    and (raw.get("contract_bridge") or {}).get("status") == "BLOCKED")
-                static_v2_contract = (
+                normalized_bridge = (
                     raw.get("source") == "CONTRACT_EVIDENCE_V2"
                     and (raw.get("contract_bridge") or {}).get("status") == "NORMALIZED"
-                    and raw.get("instrument_type") != "CAUCIONES"
-                    and (raw.get("financial_contract_v17")
-                         or raw.get("paper_family_contract_v1"))
                 )
+                if raw.get("instrument_type") == "CAUCIONES":
+                    static_caucion_policy = normalized_bridge and is_static_caucion_policy(raw)
+                    static_v2_contract = static_caucion_policy
+                else:
+                    static_caucion_policy = False
+                    static_v2_contract = normalized_bridge and (
+                        raw.get("financial_contract_v17") or raw.get("paper_family_contract_v1"))
                 if not negative_bridge and not static_v2_contract and not financial_catalog.complementary_is_fresh(
                         raw, max_age_seconds=COMPLEMENTARY_CONTRACT_TTL_SECONDS):
                     continue
@@ -888,6 +1156,10 @@ def _reconcile_complementary_catalog_generation(store):
                     continue
 
                 if not matches:
+                    # A static PAPER policy can complete an existing PPI
+                    # identity only. The quote TTL remains in the sweep.
+                    if static_caucion_policy:
+                        continue
                     # A complement-only identity may enter only if that provider
                     # supplied a complete, internally consistent PAPER contract.
                     try:
@@ -915,6 +1187,9 @@ def _reconcile_complementary_catalog_generation(store):
                 try:
                     primary["raw"] = json.loads(primary.pop("metadata_json"))
                 except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                if static_caucion_policy and (primary.get("status") != "AVAILABLE"
+                                              or financial_catalog.ppi_full_key_evidence_reason(primary)):
                     continue
 
                 # A policy complement may satisfy a missing PAPER term, but it
@@ -1115,78 +1390,129 @@ def _release_idle_catalog_heap():
 
 
 def _eligible_symbols(store):
-    """Devuelve el universo completo de familias en rotación PAPER/SHADOW.
+    """Compatibilidad para consumidores de las solicitudes de tres campos."""
+    return tuple(_eligible_scanner_identities(store))
 
-    El catálogo puede contener más familias que el lote activo. La selección
-    posterior mantiene una ventana limitada y un cursor persistente; aquí no
-    se descartan familias por pertenecer a renta fija, cauciones o derivados.
-    """
-    core = []
+
+def _eligible_scanner_identities(store):
+    """Map scanner requests to their exact PIT identities in rotation order."""
     family_order = (
         "ACCIONES", "CEDEARS", "ETFS", "BONOS", "LETRAS",
-        "OBLIGACIONES", "OPCIONES", "FUTUROS", "CAUCIONES", "FCI",
+        "OBLIGACIONES", "OPCIONES", "FUTUROS",
     )
-    allowed_sql = ",".join(f"'{family}'" for family in family_order)
-    try:
-        with store.connect() as c:
-            gate = "candidate_identity_v2" if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_identity_v2'").fetchone() else "candidate_universe"
-            if gate == "candidate_identity_v2":
-                rows = c.execute(f"""SELECT ticker,instrument_type,settlement
-                  FROM candidate_identity_v2
-                  WHERE can_simulate=1 AND status='AVAILABLE'
-                    AND UPPER(instrument_type) IN ({allowed_sql})
-                  GROUP BY ticker,instrument_type,settlement
-                  HAVING COUNT(*)=1
-                  ORDER BY CASE WHEN ticker IN ('GGAL','AAPL') THEN 0 ELSE 1 END,
-                           instrument_type,ticker,settlement""").fetchall()
-            else:
-                rows = c.execute(f"""SELECT ticker,instrument_type,settlement
-                  FROM candidate_universe
-                  WHERE can_simulate=1 AND status='AVAILABLE'
-                    AND UPPER(instrument_type) IN ({allowed_sql})
-                  ORDER BY CASE WHEN ticker IN ('GGAL','AAPL') THEN 0 ELSE 1 END,
-                           instrument_type,ticker,settlement""").fetchall()
-        seen = set(core)
-        groups = {kind: [] for kind in family_order}
-        for ticker, kind, settlement in rows:
-            kind = str(kind or "").upper()
-            value = (str(ticker).strip().upper(), kind, settlement)
-            if value not in seen and kind in groups:
-                groups[kind].append(value)
-        # Round-robin por familia: evita que acciones/CEDEARs consuman todo
-        # el lote y garantiza que las familias nuevas entren en la rotación.
-        while any(groups.values()):
-            for kind in family_order:
-                if groups[kind]:
-                    value = groups[kind].pop(0)
-                    if value not in seen:
-                        core.append(value)
-                        seen.add(value)
-    except Exception:
-        pass
-    return tuple(core)
+    allowed_sql = ",".join("?" for _ in family_order)
+    with store.connect() as c:
+        full_keys = c.execute("""SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name='candidate_identity_v2'""").fetchone()
+        if full_keys:
+            # A held sibling with a real contract still makes the three-field
+            # request ambiguous. Retired diagnostic placeholders do not.
+            aliases = financial_catalog.scanner_diagnostic_aliases_sql(c)
+            rows = c.execute(f"""WITH diagnostic_aliases AS ({aliases})
+              SELECT p.ticker,p.instrument_type,p.market,p.currency,p.settlement
+              FROM candidate_identity_v2 p LEFT JOIN diagnostic_aliases h
+                USING(ticker,instrument_type,market,currency,settlement)
+              WHERE UPPER(TRIM(p.instrument_type)) IN ({allowed_sql}) AND h.ticker IS NULL
+              GROUP BY UPPER(TRIM(p.ticker)),UPPER(TRIM(p.instrument_type)),UPPER(TRIM(p.settlement))
+              HAVING COUNT(*)=1 AND MAX(p.can_simulate)=1 AND MAX(p.status)='AVAILABLE'
+              ORDER BY CASE WHEN p.ticker IN ('GGAL','AAPL') THEN 0 ELSE 1 END,
+                       p.instrument_type,p.ticker,p.settlement""", family_order).fetchall()
+        else:
+            rows = c.execute(f"""SELECT ticker,instrument_type,market,NULL,settlement
+              FROM candidate_universe
+              WHERE can_simulate=1 AND status='AVAILABLE'
+                AND UPPER(instrument_type) IN ({allowed_sql})
+              ORDER BY CASE WHEN ticker IN ('GGAL','AAPL') THEN 0 ELSE 1 END,
+                       instrument_type,ticker,settlement""", family_order).fetchall()
+    groups = {family: {} for family in family_order}
+    for row in rows:
+        key = tuple(str(part or "").strip().upper() for part in row)
+        ticker, family, _, _, settlement = key
+        # The old summary is preserved for diagnostics, without inventing CCY.
+        exact = key if all(v not in {"", "UNKNOWN", "NO_VERIFICADO"} for v in key) else None
+        groups[family][(ticker, family, settlement)] = exact
+    # Rotate all families in the existing order without repeatedly shifting lists.
+    return dict(item for turn in zip_longest(*(iter(group.items()) for group in groups.values()))
+                for item in turn if item is not None)
 
 
-def _ppi_direct_rest_probe_candidates(store, *, limit=1, family=None):
+def _ppi_direct_rest_probe_candidates(store, *, limit=1, family=None, after=None,
+                                      pending_settlement=False):
     """PPI-primary observation only, independent of simulation readiness.
 
     A zero-READY bootstrap must still be able to *observe* an unequivocal
     native PPI catalog identity. PPI's documented SearchInstrument response
-    can omit settlement: REQUEST_CANDIDATE may therefore be attempted only
-    as an untrusted native GET query, never promoted to PPI_FIELD or READY.
+    can omit settlement: REQUEST_CANDIDATE is a native GET hypothesis. A
+    verified receipt can later attest the requested term independently.
     An old STALE PPI-primary row is likewise eligible only for this probe.
-    This never inserts a candidate into the trading/scanner universe,
-    changes can_simulate or authorizes an opening.
+    Selection itself grants no trading or scanner authority.
     """
     if type(limit) is not int or not 1 <= limit <= 3:
         raise ValueError("PPI_DIRECT_PROBE_BATCH_INVALID")
     if family is not None and (type(family) is not str or family not in OPERATIONAL_FAMILIES):
         raise ValueError("PPI_DIRECT_PROBE_FAMILY_INVALID")
+    return _ppi_rest_probe_keys(store, limit=limit, family=family, after=after,
+                                pending_settlement=pending_settlement)
+
+
+def _ppi_rest_probe_keys(store, *, limit, family, after, pending_settlement):
+    pending = ""
+    contract_priority = ""
+    archived_priority = ""
+    if pending_settlement:
+        # Only identities whose venue and currency can be attested should
+        # consume discovery turns. A currency/venue sibling at another term
+        # would invalidate the proof when it is published.
+        pending = """AND f.status='AVAILABLE' AND f.settlement_source='REQUEST_CANDIDATE'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM financial_instrument_catalog other
+                    WHERE other.ticker=f.ticker AND other.instrument_type=f.instrument_type
+                      AND other.status IN ('AVAILABLE','STALE')
+                      AND other.market NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                      AND other.currency NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                      AND (other.market!=f.market OR other.currency!=f.currency)
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM candidate_identity_v2 p
+                    WHERE p.ticker=f.ticker AND p.instrument_type=f.instrument_type
+                      AND p.market=f.market AND p.currency=f.currency
+                      AND p.settlement=f.settlement
+                      AND p.status='AVAILABLE' AND p.can_simulate=1
+                  )"""
+        contract_priority = "CASE WHEN f.capability LIKE 'READY_PAPER_%' THEN 0 ELSE 1 END,"
+        # A stored TRADE and Book select the first key to revisit. They are
+        # insufficient for live freshness or settlement authority.
+        archived_priority = """EXISTS (
+                    SELECT 1 FROM market_snapshots q
+                    WHERE q.symbol=f.ticker AND q.asset_class=f.instrument_type
+                      AND q.settlement=f.settlement AND q.market=f.market
+                      AND q.currency=f.currency AND q.source='PRODUCTION_PAPER'
+                      AND q.last_kind='TRADE' AND q.trade_at IS NOT NULL
+                      AND q.book_at IS NOT NULL
+                  ) DESC,"""
+    if after is None:
+        order = f"""CASE WHEN f.status='AVAILABLE' THEN 0 ELSE 1 END,
+                   {contract_priority}
+                   {archived_priority}
+                   CASE WHEN f.ticker IN ('GGAL','AL30','AAPL') THEN 0 ELSE 1 END,
+                   f.last_seen_at DESC,f.instrument_type,f.ticker,f.settlement"""
+        position = ()
+    else:
+        ticker, _, market, currency, settlement = after
+        # Stable order within a family even if a catalog refresh changes last_seen_at.
+        order = """(f.ticker,f.market,f.currency,f.settlement) <= (?,?,?,?),
+                   f.ticker,f.market,f.currency,f.settlement"""
+        position = (ticker, market, currency, settlement)
     try:
         with store.connect() as c:
-            rows = c.execute("""WITH unique_identity AS (
+            rows = c.execute(f"""WITH unique_identity AS (
                   SELECT ticker,instrument_type,settlement
                   FROM financial_instrument_catalog
+                  WHERE status IN ('AVAILABLE','STALE')
+                    AND (? IS NULL OR instrument_type=?)
+                    AND settlement_source IN ('PPI_FIELD','REQUEST_CANDIDATE')
+                    AND json_valid(metadata_json)
+                    AND json_extract(metadata_json,'$._discovery_source')='PPI_PRIMARY'
                   GROUP BY ticker,instrument_type,settlement HAVING COUNT(*)=1
                 )
                 SELECT f.ticker,f.instrument_type,f.market,f.currency,f.settlement
@@ -1199,10 +1525,9 @@ def _ppi_direct_rest_probe_candidates(store, *, limit=1, family=None):
                   AND (? IS NULL OR f.instrument_type=?)
                   AND json_valid(f.metadata_json)
                   AND json_extract(f.metadata_json,'$._discovery_source')='PPI_PRIMARY'
-                ORDER BY CASE WHEN f.status='AVAILABLE' THEN 0 ELSE 1 END,
-                         CASE WHEN f.ticker IN ('GGAL','AL30','AAPL') THEN 0 ELSE 1 END,
-                         f.last_seen_at DESC,f.instrument_type,f.ticker,f.settlement
-                LIMIT ?""", (family, family, limit)).fetchall()
+                  {pending}
+                ORDER BY {order}
+                LIMIT ?""", (family, family, family, family, *position, limit)).fetchall()
         return [tuple(str(v).strip().upper() for v in row) for row in rows]
     except (sqlite3.Error, OSError, TypeError, ValueError):
         return []
@@ -1222,19 +1547,32 @@ def _safe_ppi_evidence_timestamp(value):
 
 
 def _ppi_direct_rest_observe_only(reader, store, *, family=None, command_id=None,
-                                  pre_wire=None):
-    """Try one genuine Current+Book pair without invoking the PAPER broker.
+                                  pre_wire=None, update_market_clock=False,
+                                  confirm_settlement=False, after=None):
+    """Read genuine native evidence without inventing provider-side fields.
 
-    OPEN zero-READY recovery and strictly gated postclose commands share the
-    existing reader and budget. Even a healthy quote has an opening block and
-    cannot change candidate readiness.
+    Spot/market-book families need Current+Book to claim a fresh executable
+    *diagnostic* quote. FCI NAV and CAUCIONES rates are class-specific: a
+    guarded Current is only a REFERENCE, never a PPI-signed NAV/TNA, Book,
+    economic terms, PAPER_READY or an order. No second reader/login.
     """
-    candidates = _ppi_direct_rest_probe_candidates(store, limit=1, family=family)
+    candidates = _ppi_direct_rest_probe_candidates(store, limit=1, family=family, after=after)
     if not candidates:
         return {"status": "CATALOG_IDENTITY_UNAVAILABLE", "paper_ready": False,
                 "native_receipts": []}
-    key = candidates[0]
+    return _observe_native_candidate(
+        reader, store, candidates[0], command_id=command_id, pre_wire=pre_wire,
+        update_market_clock=update_market_clock, confirm_settlement=confirm_settlement)
+
+
+def _observe_native_candidate(reader, store, key, *, command_id=None, pre_wire=None,
+                              update_market_clock=False, confirm_settlement=False):
     ticker, family, market, currency, settlement = key
+    observation = {"paper_ready": False}
+    if confirm_settlement:
+        # Rotation advances even when the attempted key has invalid market data.
+        observation["identity"] = list(key)
+        observation["settlement_attested"] = False
     witnessed = {}
     try:
         # Require the EXISTING native wire receipt contract. An SDK cache,
@@ -1243,7 +1581,9 @@ def _ppi_direct_rest_observe_only(reader, store, *, family=None, command_id=None
         capture = getattr(reader, "capture_guarded_native", None)
         if not callable(capture):
             raise ValueError("PPI_DIRECT_NATIVE_WIRE_WITNESS_REQUIRED")
-        for endpoint in ("current", "book"):
+        endpoints = (("current",) if family in _PPI_REFERENCE_OBSERVED
+                     else ("current", "book"))
+        for endpoint in endpoints:
             if pre_wire is not None:
                 pre_wire()
             witness = capture(endpoint, key, priority="DISCOVERY")
@@ -1268,13 +1608,63 @@ def _ppi_direct_rest_observe_only(reader, store, *, family=None, command_id=None
             payload = witness.get("native_payload")
             native_time = (payload.get("date") if isinstance(payload, dict)
                            else None)
+            settlement_status, settlement_literal = native_ppi_response_settlement(payload)
             store.event("PPI_DIRECT_REST_NATIVE_WIRE_WITNESS",
                         f"command_id={command_id or 0};{ticker}:{family}:{settlement};"
                         f"identity5={ticker}:{family}:{market}:{currency}:{settlement};"
                         f"endpoint={endpoint};http_status=200;"
                         f"wire_received_at_utc={_safe_ppi_evidence_timestamp(receipt.get('received_at_utc'))};"
                         f"market_timestamp_utc={_safe_ppi_evidence_timestamp(native_time)};"
+                        f"response_settlement_status={settlement_status};"
+                        f"response_settlement_literal={settlement_literal};"
                         f"wire_sha256={receipt['raw_body_sha256']};paper_ready=false")
+            if endpoint == "current" and confirm_settlement and len(endpoints) == 2:
+                from rc6_ppi_native_request_receipt import SETTLEMENT_PAIR_MAX_SECONDS
+
+                try:
+                    trade_at = datetime.fromisoformat(native_time.replace("Z", "+00:00"))
+                    age = (datetime.fromisoformat(now_iso()) - trade_at).total_seconds()
+                    valid = 0 <= age <= SETTLEMENT_PAIR_MAX_SECONDS and D(payload["price"]) > 0
+                except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+                    valid = False
+                if not valid:
+                    reason = "PPI_DISCOVERY_CURRENT_STALE_OR_INVALID"
+                    store.event("PPI_DIRECT_REST_PROBE_HOLD", reason)
+                    return {**observation, "status": "STALE_OR_INVALID", "reason": reason,
+                            "native_receipts": list(witnessed)}
+        if family in _PPI_REFERENCE_OBSERVED:
+            # PPI SearchInstrument does not promise settlement, and funds/
+            # money-market rates are not an equity two-sided order book.
+            # Preserve the *actual* native Current receipt but do not insert
+            # an executable Quote or infer NAV, TNA or a fund cutoff.
+            payload = witnessed["current"].get("native_payload")
+            try:
+                if not isinstance(payload, dict):
+                    raise ValueError("PPI_REFERENCE_CURRENT_PAYLOAD_INVALID")
+                raw_at = payload.get("date")
+                if not isinstance(raw_at, str) or not 10 <= len(raw_at) <= 60:
+                    raise ValueError("PPI_REFERENCE_SOURCE_CLOCK_MISSING")
+                mark_at = datetime.fromisoformat(raw_at.replace("Z", "+00:00"))
+                if mark_at.tzinfo is None or mark_at.utcoffset() is None:
+                    raise ValueError("PPI_REFERENCE_SOURCE_CLOCK_UNVERIFIED")
+                age = (datetime.now(timezone.utc) - mark_at.astimezone(
+                    timezone.utc)).total_seconds()
+                price = Decimal(str(payload.get("price")))
+                if (not 0 <= age <= 7 * 86400 or
+                        not price.is_finite() or price <= 0):
+                    raise ValueError("PPI_REFERENCE_SOURCE_STALE_OR_UNUSABLE")
+            except (ValueError, TypeError, KeyError, OverflowError, ArithmeticError):
+                store.event("PPI_DIRECT_REST_REFERENCE_HOLD",
+                            "family=" + family + ";reason=REFERENCE_UNUSABLE")
+                return {**observation, "status": "REFERENCE_UNUSABLE",
+                        "native_receipts": list(witnessed)}
+            status = _PPI_REFERENCE_OBSERVED[family]
+            store.event("PPI_DIRECT_REST_REFERENCE_OBSERVED",
+                        f"family={family};identity5={':'.join(key)};"
+                        f"wire_sha256={witnessed['current']['guard_wire_receipt']['raw_body_sha256']};"
+                        "basis=PPI_NATIVE_CURRENT_ONLY;paper_ready=false")
+            return {**observation, "status": status, "identity": list(key),
+                    "native_receipts": list(witnessed)}
         witnessed_current = witnessed["current"]
         witnessed_book = witnessed["book"]
         current = witnessed_current["native_payload"]
@@ -1297,33 +1687,117 @@ def _ppi_direct_rest_observe_only(reader, store, *, family=None, command_id=None
                 quote.bid_size <= 0 or quote.ask_size <= 0 or
                 quote.bid > quote.ask):
             store.event("PPI_DIRECT_REST_PROBE_HOLD", "NATIVE_CURRENT_OR_BOOK_STALE_OR_INVALID")
-            return {"status": "STALE_OR_INVALID", "paper_ready": False,
+            return {**observation, "status": "STALE_OR_INVALID",
                     "native_receipts": list(witnessed)}
         quote = replace(quote, opening_block_reason="PPI_DIRECT_REST_OBSERVE_ONLY")
         store.add_quote(quote)
+        proof = witnessed_book.get("settlement_proof")
+        if confirm_settlement and isinstance(proof, dict):
+            try:
+                same_pair = all(isinstance(proof.get(endpoint), dict)
+                                and witnessed[endpoint]["guard_wire_receipt"].get("guard_budget_receipt_sha256")
+                                and proof[endpoint].get("guard_sha256")
+                                == witnessed[endpoint]["guard_wire_receipt"].get("guard_budget_receipt_sha256")
+                                for endpoint in ("current", "book"))
+                # Both signed references must correspond to this capture,
+                # not another eligible Current/Book pair for the same key.
+                confirmed = same_pair and financial_catalog.publish_native_settlement_receipt(
+                    store, key, proof, now_iso())
+                if confirmed:
+                    observation["settlement_attested"] = True
+                    store.event("PPI_NATIVE_SETTLEMENT_ATTESTED",
+                                ":".join(key) + ";source=PPI_NATIVE_REQUEST_RECEIPT")
+                    _record_scanner_current_sample(store, key, witnessed_current, "DISCOVERY")
+            except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+                store.event("PPI_NATIVE_SETTLEMENT_PUBLISH_HOLD", type(exc).__name__)
+        if update_market_clock:
+            store.state(last_market_data_at=quote.observed_at)
         # Digest of the *actual* guarded GET body, never its raw JSON, URL
         # or broker credentials. Useful to reconcile with Deploy V2 evidence.
         store.event("PPI_DIRECT_REST_PROBE_OBSERVED",
                     f"{ticker}:{family}:{settlement}:read_only;"
                     f"current_wire_sha256={witnessed_current['guard_wire_receipt']['raw_body_sha256']};"
                     f"book_wire_sha256={witnessed_book['guard_wire_receipt']['raw_body_sha256']}")
-        return {"status": "FRESH_OBSERVED", "identity": list(key),
-                "paper_ready": False, "native_receipts": list(witnessed)}
+        return {**observation, "status": "FRESH_OBSERVED", "identity": list(key),
+                "native_receipts": list(witnessed)}
     except ValueError as error:
         if (str(error).startswith(("PPI_POSTCLOSE_", "PPI_OPEN_")) or
                 str(error) == "PPI_SINGLE_SESSION_GLOBAL_UNVERIFIED"):
             store.event("PPI_DIRECT_REST_PROBE_HOLD", str(error))
-            return {"status": "PRE_WIRE_GUARD_HOLD", "paper_ready": False,
+            return {**observation, "status": "PRE_WIRE_GUARD_HOLD",
                     "reason": str(error), "native_receipts": list(witnessed)}
-        store.event("PPI_DIRECT_REST_PROBE_HOLD", classify_read_error(error))
-        return {"status": "PROVIDER_OR_CONTRACT_HOLD", "paper_ready": False,
-                "reason": classify_read_error(error),
-                "native_receipts": list(witnessed)}
+        reason = _scanner_ppi_error(error)
     except Exception as error:
-        store.event("PPI_DIRECT_REST_PROBE_HOLD", classify_read_error(error))
-        return {"status": "PROVIDER_OR_CONTRACT_HOLD", "paper_ready": False,
-                "reason": classify_read_error(error),
-                "native_receipts": list(witnessed)}
+        reason = _scanner_ppi_error(error)
+    store.event("PPI_DIRECT_REST_PROBE_HOLD", reason)
+    return {**observation, "status": "PROVIDER_OR_CONTRACT_HOLD",
+            "reason": reason, "native_receipts": list(witnessed)}
+
+
+def _discover_native_settlements(reader, store, *, slots, deadline, cursor, after, last_pulse):
+    """Fill free scanner turns with guarded native reads during the same cycle."""
+    exhausted = set()
+    visited = set()
+    planned = {}
+    result = {"slots": slots, "attempted": 0, "fresh_pairs": 0, "attested": 0}
+
+    def pre_wire():
+        if STOP or time.monotonic() >= deadline or not _market_open():
+            raise ValueError("PPI_OPEN_DISCOVERY_WINDOW_ELAPSED")
+        if store.open_positions() or store.active_future_positions():
+            raise ValueError("PPI_OPEN_EXIT_EXPOSURE_PRESENT")
+
+    while (len(visited) < slots and len(exhausted) < len(PPI_DIAGNOSTIC_FAMILY_ROTATION)
+           and not STOP and time.monotonic() < deadline):
+        candidate_cursor = cursor
+        family, cursor = _next_ppi_diagnostic_family(cursor)
+        if family in exhausted:
+            continue
+        if family not in planned:
+            previous = after.get(family)
+            if previous is None:
+                first = _ppi_direct_rest_probe_candidates(
+                    store, family=family, after=previous, pending_settlement=True)
+                if first and slots > 1:
+                    follow = _ppi_rest_probe_keys(store, limit=slots - 1, family=family,
+                                                  after=first[0], pending_settlement=True)
+                    first.extend(key for key in follow if key != first[0])
+                planned[family] = iter(first)
+            else:
+                planned[family] = iter(_ppi_rest_probe_keys(
+                    store, limit=slots, family=family, after=previous, pending_settlement=True))
+        key = next(planned[family], None)
+        if key is None or key in visited:
+            exhausted.add(family)
+            continue
+        observed = _observe_native_candidate(
+            reader, store, key, pre_wire=pre_wire, update_market_clock=True,
+            confirm_settlement=True)
+        visited.add(key)
+        status, reason = observed["status"], observed.get("reason")
+        if reason in NATIVE_PROVIDER_BACKPRESSURE:
+            # A genuine 429 spent one attempt. Local backpressure did not,
+            # unless the Current half of this pair had already reached PPI.
+            result["attempted"] += (bool(observed["native_receipts"])
+                                    or reason in {"PPI_HTTP_429", "PPI_NATIVE_HTTP_429"})
+            result["reason"] = reason
+            return candidate_cursor, last_pulse, result
+        if status != "PRE_WIRE_GUARD_HOLD" or observed["native_receipts"]:
+            result["attempted"] += 1
+            after[family] = key
+            last_pulse = _pulse_observed_progress(store, last_pulse)
+        result["fresh_pairs"] += status == "FRESH_OBSERVED"
+        result["attested"] += observed.get("settlement_attested") is True
+        if reason == "PPI_NATIVE_DEMAND_IDENTITY_DENIED":
+            result.setdefault("identities_denied_by_gateway", []).append(list(key))
+            continue
+        if status == "PRE_WIRE_GUARD_HOLD" or (
+                status == "PROVIDER_OR_CONTRACT_HOLD" and reason not in {
+                    "PPI_INSTRUMENT_NOT_FOUND", "PPI_CATALOG_INDEPENDENT_AUTHORITY_UNVERIFIED",
+                    "PPI_RESPONSE_IDENTITY_MISMATCH", "PPI_NATIVE_RECEIPT_CLOCK_INVALID"}):
+            result["reason"] = reason or status
+            break
+    return cursor, last_pulse, result
 
 
 _PPI_POSTCLOSE_COMMAND_PREFIX = "PPI_DIRECT_REST_POSTCLOSE_ONCE:"
@@ -1409,12 +1883,14 @@ def _ppi_open_catalog_coverage(store):
 def _ppi_open_global_session_evidence_gate():
     """Fail closed until *physical* PPI single-session custody is integrated.
 
-    The runtime currently starts scanner and EXIT as distinct processes; each
-    constructs its own ProductionMarketReader and invokes login_once(). The
-    optional scalping process can authenticate a third reader. Scanner-local
-    `metrics`, an environment flag, a DB command, a process-local registry or
-    a shared GET budget lease cannot attest one authenticated PPI session
-    globally. No reliable cross-process owner proof is wired into this process.
+    In the proposed PAPER Gateway code path scanner, EXIT and scalping attach
+    to the single owner over AF_UNIX rather than creating their own reader.
+    This is local custody evidence ONLY: compose still shares UID0/bound
+    credentials and legacy entrypoints may authenticate independently.
+    Scanner-local `metrics`, socket owner PID/generation, an environment flag,
+    a DB command, or process-local budget lease cannot attest account-global
+    exclusivity without independent host/process inventory and a physical
+    owner-login witness. Neither is certified here.
 
     This deliberate hard HOLD is checked at OPEN admission and before every
     native Current/Book SEND. It may be replaced only alongside a separately
@@ -1543,16 +2019,21 @@ def _run_ppi_open_command(store, reader, command_id, name, *, now=None):
             status = result.get("status")
             if result.get("paper_ready") is not False:
                 raise ValueError("PPI_OPEN_UNEXPECTED_READINESS")
-            if status not in {"FRESH_OBSERVED", "STALE_OR_INVALID",
-                              "CATALOG_IDENTITY_UNAVAILABLE",
-                              "PROVIDER_OR_CONTRACT_HOLD", "PRE_WIRE_GUARD_HOLD"}:
+            outcome_receipts = (
+                {_PPI_REFERENCE_OBSERVED[family]: ["current"], "REFERENCE_UNUSABLE": ["current"]}
+                if family in _PPI_REFERENCE_OBSERVED else
+                {"FRESH_OBSERVED": ["current", "book"], "STALE_OR_INVALID": ["current", "book"]}
+            )
+            if status not in outcome_receipts and status not in {
+                "CATALOG_IDENTITY_UNAVAILABLE", "PROVIDER_OR_CONTRACT_HOLD", "PRE_WIRE_GUARD_HOLD"
+            }:
                 raise ValueError("PPI_OPEN_UNEXPECTED_PROBE_STATUS")
             receipts = result.get("native_receipts")
             if receipts not in ([], ["current"], ["current", "book"]):
                 raise ValueError("PPI_OPEN_NATIVE_WIRE_EVIDENCE_INVALID")
-            if status in {"FRESH_OBSERVED", "STALE_OR_INVALID"} and receipts != ["current", "book"]:
-                # An asserted provider outcome with no native SEND+HTTP200
-                # receipts is not a witnessed pair, even in a test adapter.
+            if status in outcome_receipts and receipts != outcome_receipts[status]:
+                # A reference proves one Current reading. Only the market-book
+                # families can prove a Current+Book pair.
                 status = "PROVIDER_OR_CONTRACT_HOLD"
             statuses[family] = status
             attempted = int("current" in receipts)
@@ -1560,7 +2041,7 @@ def _run_ppi_open_command(store, reader, command_id, name, *, now=None):
             coverage[family]["unattempted"] -= attempted
             if status == "FRESH_OBSERVED" and receipts == ["current", "book"]:
                 coverage[family]["native_pair_qa_pass"] = 1
-            if status in {"FRESH_OBSERVED", "STALE_OR_INVALID"}:
+            if status in outcome_receipts:
                 witnessed = True
             if status in {"PROVIDER_OR_CONTRACT_HOLD", "PRE_WIRE_GUARD_HOLD"}:
                 abort = True
@@ -1682,8 +2163,10 @@ def _run_ppi_postclose_command(store, reader, command_id, name, *, now=None):
             pre_wire=pre_wire)
         if result.get("paper_ready") is not False:
             raise ValueError("PPI_POSTCLOSE_UNEXPECTED_READINESS")
-        status = ("EVIDENCE" if result.get("status") in
-                  {"FRESH_OBSERVED", "STALE_OR_INVALID"} else "HOLD")
+        evidence_status = {"FRESH_OBSERVED", "STALE_OR_INVALID"}
+        if family in _PPI_REFERENCE_OBSERVED:
+            evidence_status.add(_PPI_REFERENCE_OBSERVED[family])
+        status = ("EVIDENCE" if result.get("status") in evidence_status else "HOLD")
         detail = json.dumps({"command_id": command_id, "family": family,
                              "provider_status": result.get("status"),
                              "reason": result.get("reason"),
@@ -1716,13 +2199,13 @@ def _focus_coverage(store):
     observed_by_ticker = {}
     ready = set()
     source = "PPI_FINANCIAL_CATALOG"
-    with store.connect() as c:
-        normalized_count = c.execute(
-            "SELECT COUNT(*) FROM financial_instrument_catalog"
+    with closing(store.connect()) as c:
+        has_catalog = c.execute(
+            "SELECT EXISTS(SELECT 1 FROM financial_instrument_catalog)"
         ).fetchone()[0]
         placeholders = ",".join("?" for _ in configured)
         tickers = tuple(value[0] for value in configured)
-        if normalized_count:
+        if has_catalog:
             rows = c.execute(f"""SELECT ticker,instrument_type,settlement,status,capability
               FROM financial_instrument_catalog WHERE ticker IN ({placeholders})""",
               tickers).fetchall()
@@ -1789,35 +2272,31 @@ def _exact_pit_ready_spot_requests(store):
     """
     try:
         with store.connect() as c:
-            rows = c.execute("""WITH
-                f_full AS (
-                  SELECT ticker,instrument_type,market,currency,settlement,
-                         COUNT(*) AS n
-                  FROM financial_instrument_catalog
-                  GROUP BY ticker,instrument_type,market,currency,settlement),
-                p_full AS (
-                  SELECT ticker,instrument_type,market,currency,settlement,
-                         COUNT(*) AS n
-                  FROM candidate_identity_v2
-                  GROUP BY ticker,instrument_type,market,currency,settlement),
+            aliases = financial_catalog.scanner_diagnostic_aliases_sql(c)
+            rows = c.execute(f"""WITH
+                diagnostic_aliases AS ({aliases}),
                 f_request AS (
-                  SELECT ticker,instrument_type,settlement,SUM(n) AS n
-                  FROM f_full GROUP BY ticker,instrument_type,settlement),
+                  SELECT f.ticker,f.instrument_type,f.settlement
+                  FROM financial_instrument_catalog f LEFT JOIN diagnostic_aliases h
+                    USING(ticker,instrument_type,market,currency,settlement)
+                  WHERE f.instrument_type IN ('ACCIONES','CEDEARS','ETFS') AND h.ticker IS NULL
+                  GROUP BY f.ticker,f.instrument_type,f.settlement
+                  HAVING COUNT(*)=1),
                 p_request AS (
-                  SELECT ticker,instrument_type,settlement,SUM(n) AS n
-                  FROM p_full GROUP BY ticker,instrument_type,settlement)
+                  SELECT p.ticker,p.instrument_type,p.settlement
+                  FROM candidate_identity_v2 p LEFT JOIN diagnostic_aliases h
+                    USING(ticker,instrument_type,market,currency,settlement)
+                  WHERE p.instrument_type IN ('ACCIONES','CEDEARS','ETFS') AND h.ticker IS NULL
+                  GROUP BY p.ticker,p.instrument_type,p.settlement
+                  HAVING COUNT(*)=1)
                 SELECT f.ticker,f.instrument_type,f.settlement
                 FROM financial_instrument_catalog f
                 JOIN candidate_identity_v2 p
                   USING(ticker,instrument_type,market,currency,settlement)
-                JOIN f_full fc USING(ticker,instrument_type,market,currency,settlement)
-                JOIN p_full pc USING(ticker,instrument_type,market,currency,settlement)
                 JOIN f_request fr USING(ticker,instrument_type,settlement)
                 JOIN p_request pr USING(ticker,instrument_type,settlement)
-                WHERE f.instrument_type IN ('ACCIONES','CEDEARS','ETFS')
-                  AND f.status='AVAILABLE' AND f.capability='READY_PAPER_SPOT'
+                WHERE f.status='AVAILABLE' AND f.capability='READY_PAPER_SPOT'
                   AND p.status='AVAILABLE' AND p.can_simulate=1
-                  AND fc.n=1 AND pc.n=1 AND fr.n=1 AND pr.n=1
                 ORDER BY f.instrument_type,f.ticker,f.settlement""").fetchall()
     except sqlite3.Error:
         # A missing/incomplete PIT ledger never falls back to ticker-only GO.
@@ -1842,13 +2321,39 @@ def _publish_focus_health(store, coverage):
             "Catálogo PPI normalizado", success=coverage["state"] == "VERDE")
 
 
-def _cycle_plan(store, focus_candidates=None):
+def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, iol=False, iol_metrics=None,
+                iol_trades=(), iol_confirmed=None):
     """Existing catalog/quote authority, with a durable feasible active basket."""
     from rc6_performance.scanner import sampling_plan
-    universe = list(_eligible_symbols(store))
+    catalog_error = None
+    checked_at = now_iso()
+    catalog_started, catalog_cpu = perf_counter(), process_time()
+    try:
+        if iol:
+            from bs_instrument_contracts import aware_datetime
+            iol_keys = financial_catalog.iol_spot_catalog(
+                store, now=aware_datetime(checked_at), include_contracts=True)
+            identities = {(key[0], key[1], key[4]): key for key in iol_keys}
+        else:
+            identities = _eligible_scanner_identities(store)
+    except sqlite3.Error as exc:
+        identities = {}
+        catalog_error = getattr(exc, "sqlite_errorname", type(exc).__name__)
+    catalog_ms = (perf_counter() - catalog_started) * 1000
+    catalog_cpu_ms = (process_time() - catalog_cpu) * 1000
+    exact = {request: key for request, key in identities.items() if key is not None}
+    legacy_catalog = bool(identities) and not exact
+    universe = list(identities if include_legacy_summary and legacy_catalog else exact)
+    if iol:
+        by_family = {}
+        for request in universe:
+            by_family.setdefault(request[1], []).append(request)
+        universe = [request for batch in zip_longest(*by_family.values())
+                    for request in batch if request is not None]
+    positions = store.open_positions()
     opened = list(dict.fromkeys((p["symbol"], p["asset_class"], p["settlement"])
-                                for p in store.open_positions()))
-    with store.connect() as c:
+                                for p in positions))
+    with closing(store.connect()) as c:
         row = c.execute("SELECT cursor_after,detail FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1").fetchone()
     previous = None
     if row:
@@ -1857,25 +2362,261 @@ def _cycle_plan(store, focus_candidates=None):
             previous = json.loads(text[text.index("{"):]).get("active_plan")
         except (ValueError, TypeError):
             pass
-    cycle_seconds = INTERVAL + max(ACTIVE_SYMBOL_LIMIT, len(opened)) * 2 * PPI_CALL_BUDGET_SECONDS
-    at = now_iso()
+    limit = ACTIVE_SYMBOL_LIMIT
+    cadence = INTERVAL
+    seconds_per_key = 2 * PPI_CALL_BUDGET_SECONDS
+    dispatch_limit = None
+    if iol:
+        from iol_shadow_collector_rc6 import CollectionPolicy
+        from rc6_iol_market_gateway import ROLE_ENDPOINTS, exit_wire_demand
+
+        policy = CollectionPolicy()
+        reported = iol_metrics.get("wire_budget") if isinstance(iol_metrics, dict) else None
+        reported = reported if isinstance(reported, dict) else {}
+        owner_budget = reported.get("capacity_per_minute")
+        calls_per_minute = (owner_budget if type(owner_budget) is int and owner_budget > 0
+                            else policy.max_calls_per_minute)
+        wire_spacing = reported.get("min_interval_seconds", policy.min_interval_seconds)
+        if type(wire_spacing) not in (int, float) or not math.isfinite(wire_spacing) or wire_spacing <= 0:
+            wire_spacing = policy.min_interval_seconds
+        scanner_calls = len(ROLE_ENDPOINTS["scanner"])
+        # Size the minute's plan from all EXIT rounds. Live dispatch also
+        # checks the Gateway's remaining room in the current rolling window.
+        exit_calls = exit_wire_demand(len(positions))
+        owner_exit_calls = iol_metrics.get("planned_exit_calls_per_minute") if isinstance(iol_metrics, dict) else None
+        if type(owner_exit_calls) is int:
+            exit_calls = max(exit_calls, owner_exit_calls)
+        auth_reserve = reported.get("reserved_auth")
+        auth_calls = auth_reserve if type(auth_reserve) is int and auth_reserve >= 1 else 1
+        stream_status = iol_metrics.get("trade_coverage") if isinstance(iol_metrics, dict) else None
+        subscribed = stream_status.get("continuous_subscribed") if isinstance(stream_status, dict) else None
+        if type(subscribed) is int and subscribed > 0:
+            cadence = min(cadence, IOL_CONTINUOUS_DISPATCH_SECONDS)
+        batches_per_minute = math.ceil(60 / cadence)
+        collector_slots = reported.get("collector_slots_per_minute", 0)
+        if type(collector_slots) is not int or not 0 <= collector_slots <= calls_per_minute:
+            collector_slots = 0
+        available_calls = max(0, calls_per_minute - exit_calls - auth_calls - collector_slots)
+        limit = min(limit, available_calls // (scanner_calls * batches_per_minute))
+        current_room = reported.get("available_scanner", reported.get("available_non_exit"))
+        if type(current_room) is int and current_room >= 0:
+            dispatch_limit = min(limit, current_room // scanner_calls)
+        seconds_per_key = scanner_calls * max(wire_spacing, 60 / calls_per_minute)
+        # The independent EXIT reader supervises the whole portfolio even when
+        # existing positions exhaust the scanner's observation budget.
+        opened = opened[:limit]
+    cycle_seconds = cadence + max(limit, len(opened)) * seconds_per_key
+    # Preserve historical focus ordering when starting a new IOL sampling plan.
+    if iol:
+        focus_candidates = tuple(dict.fromkeys((*FOCUS_SYMBOLS, *identities)))
+    focus = FOCUS_SYMBOLS if focus_candidates is None else focus_candidates
+    budget = dict(limit=limit, cycle_seconds=cycle_seconds, required_samples=SIGNAL_MIN_SAMPLES,
+                  window_seconds=SIGNAL_WINDOW_MINUTES * 60)
     symbols, before, after, plan = sampling_plan(
-        universe, opened, FOCUS_SYMBOLS if focus_candidates is None else focus_candidates,
-        limit=ACTIVE_SYMBOL_LIMIT, cycle_seconds=cycle_seconds,
-        required_samples=SIGNAL_MIN_SAMPLES, window_seconds=SIGNAL_WINDOW_MINUTES * 60,
-        now=at, cursor=row[0] if row else 0, previous=previous)
-    from rc6_dynamic_universe.promotion import capacity_controller_from_environment
-    controller = capacity_controller_from_environment(store.path)
-    if controller.state(at)["status"] == "APPROVED_DYNAMIC":
-        full_opened = [(p["symbol"], p["asset_class"], p["market"], p["currency"], p["settlement"])
-            for p in store.open_positions() if p["asset_class"] in {"ACCIONES", "CEDEARS", "ETFS"}]
-        selected = controller.selection("EQUITY_SPOT", symbols, opened=full_opened, as_of=at)
-        if selected["dynamic"]:
-            symbols, plan = _approved_equity_selection(store, selected, plan)
+        universe, opened, focus, **budget, dispatch_limit=dispatch_limit,
+        now=checked_at, cursor=row[0] if row else 0, previous=previous)
+    if not iol and not catalog_error and not legacy_catalog:
+        from rc6_dynamic_universe.promotion import capacity_controller_from_environment
+        controller = capacity_controller_from_environment(store.path)
+        if controller.state(checked_at)["status"] == "APPROVED_DYNAMIC":
+            full_opened = [(p["symbol"], p["asset_class"], p["market"], p["currency"], p["settlement"])
+                           for p in positions if p["asset_class"] in PAPER_SPOT_FAMILIES]
+            selected = controller.selection("EQUITY_SPOT", symbols, opened=full_opened, as_of=checked_at)
+            if selected["dynamic"]:
+                try:
+                    symbols, plan = _approved_equity_selection(store, selected, plan, exact)
+                except sqlite3.Error as exc:
+                    catalog_error = getattr(exc, "sqlite_errorname", type(exc).__name__)
+    if catalog_error:
+        symbols = tuple(opened)
+        universe = []
+        plan.update(catalog_status="CATALOG_READ_ERROR", catalog_error=catalog_error,
+                    feasible=False, focus_feasible=False, opening_identities=[])
+    elif legacy_catalog:
+        plan.update(catalog_status="CATALOG_IDENTITY_UNVERIFIED",
+                    feasible=False, focus_feasible=False, opening_identities=[])
+    else:
+        plan["catalog_status"] = "ELIGIBLE_INSTRUMENTS" if exact else "NO_ELIGIBLE_INSTRUMENTS"
+    if iol:
+        plan["iol_catalog_timings_ms"] = {"wall": round(catalog_ms, 3), "cpu": round(catalog_cpu_ms, 3)}
+        plan["cadence_seconds"] = cadence
+        if dispatch_limit is not None:
+            plan["iol_dispatch_limit"] = dispatch_limit
+        plan["iol_rest_budget"] = {
+            "calls_per_minute": calls_per_minute,
+            "scanner_batch_limit": limit,
+            "scanner_calls_per_instrument": scanner_calls,
+            "batches_per_minute": batches_per_minute,
+            "planned_exit_calls": exit_calls,
+        }
+        if auth_calls != 1:
+            plan["iol_rest_budget"]["planned_auth_calls"] = auth_calls
+        if collector_slots:
+            plan["iol_rest_budget"]["planned_collector_calls"] = collector_slots
+        if exact and not catalog_error:
+            from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
+
+            symbols = prioritize_ws_reads(symbols, plan, exact, opened, iol_trades,
+                                          at=checked_at, confirmed=iol_confirmed)
+            next_symbols, _, _, _ = sampling_plan(
+                universe, opened, focus, **budget, now=checked_at, cursor=after, previous=plan)
+            plan["next_iol_subscriptions"] = [exact[request] for request in next_symbols if request in exact]
+    if "read_scopes" not in plan:
+        plan["read_scopes"] = [
+            {"request": request, "identity": exact[request], "priority": "DISCOVERY"}
+            for request in symbols if request in exact and not catalog_error]
+    if iol and exact and not catalog_error:
+        from rc6_dynamic_universe.iol_coverage import coverage_feasibility, plan_stream_coverage
+        from rc6_iol_intraday import FRESH_SECONDS
+        from rc6_iol_trade_stream import MAX_TRADES
+
+        priority_keys = [scope["identity"] for scope in plan["read_scopes"]]
+        priority_keys.extend(plan.get("next_iol_subscriptions", []))
+        prior_coverage = previous.get("iol_stream_coverage") if isinstance(previous, dict) else None
+        coverage = plan_stream_coverage(
+            exact.values(), priority_keys, prior_coverage, slots=MAX_TRADES, rest_budget=plan["iol_rest_budget"])
+        coverage["dispatch"] = coverage_feasibility(coverage, cadence_seconds=cadence,
+            freshness_seconds=FRESH_SECONDS, window_minutes=SIGNAL_WINDOW_MINUTES,
+            required_samples=SIGNAL_MIN_SAMPLES)
+        if isinstance(stream_status, dict):
+            coverage["connection_status"] = stream_status
+        plan["iol_stream_coverage"] = coverage
     return symbols, len(universe), before, after, plan
 
 
-def _approved_equity_selection(store, selected, baseline_plan):
+def _advance_iol_discovery(reader, coverage, *, active_plan=None, recent_rows=None):
+    """Read the preceding slice after its dwell, then queue the next slice."""
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_dynamic_universe.iol_coverage import current_trade_receipts, follow_fresh_discovery, stream_batches
+    from rc6_iol_market_gateway import PREPARE_TRADES_LIMIT
+    from rc6_ppi_shared_feed import SharedFeedUnavailable
+    from rc6_iol_intraday import FRESH_SECONDS
+
+    states = {}
+    previous = coverage.pop("previous_targets", ())
+    if previous:
+        # The predecessor remains subscribed until a new prepare() replaces
+        # its slots. Capture after the dwell without a provider request.
+        try:
+            rows = []
+            read = getattr(reader, "trade_coverage", None)
+            if callable(read):
+                for offset in range(0, len(previous), PREPARE_TRADES_LIMIT):
+                    rows.extend(read(previous[offset:offset + PREPARE_TRADES_LIMIT]))
+                states, coverage["observed_previous_slice"] = current_trade_receipts(
+                    rows, at=now_iso(), max_age_seconds=FRESH_SECONDS)
+            else:
+                coverage["observation_hold_reason"] = "IOL_GATEWAY_COVERAGE_UNAVAILABLE"
+        except (IOLRestError, SharedFeedUnavailable) as exc:
+            coverage["observation_hold_reason"] = _scanner_iol_error(exc)
+        except (TypeError, KeyError, ValueError):
+            coverage["observation_hold_reason"] = "IOL_GATEWAY_COVERAGE_UNVERIFIED"
+    recent = getattr(reader, "recent_trades", None)
+    recent_received_at = {}
+    if recent_rows is not None or callable(recent):
+        try:
+            rows = recent_rows if recent_rows is not None else recent(PREPARE_TRADES_LIMIT)
+            candidates, report = current_trade_receipts(rows, at=now_iso(), max_age_seconds=FRESH_SECONDS)
+            recent_received_at = {tuple(row["identity"]): row.get("received_at") for row in rows}
+            coverage["recent_stream_activity"] = {name: report[name] for name in ("observed_at", "by_family")}
+            states = {**candidates, **{key: state for key, state in states.items() if key not in candidates}}
+        except (IOLRestError, SharedFeedUnavailable) as exc:
+            coverage["recent_stream_hold_reason"] = _scanner_iol_error(exc)
+        except (TypeError, KeyError, ValueError):
+            coverage["recent_stream_hold_reason"] = "IOL_GATEWAY_COVERAGE_UNVERIFIED"
+    followed = follow_fresh_discovery(active_plan, coverage, states)
+    if followed and (received_at := recent_received_at.get(coverage["rest_followed_trade"])):
+        coverage["followed_trade_received_at"] = received_at
+    requested = stream_batches(coverage, PREPARE_TRADES_LIMIT)
+    scheduled = 0
+    for items in requested:
+        try:
+            scheduled += reader.prepare_trades(items)
+        except (IOLRestError, SharedFeedUnavailable) as exc:
+            coverage["preparation_hold_reason"] = _scanner_iol_error(exc)
+            # A lost connection is retried at the same cursor. A rejected
+            # local scope is an explicit outcome for this slice.
+            if str(exc) != "IOL_GATEWAY_IDENTITY_SCOPE_DENIED":
+                break
+    else:
+        coverage["prepared"] = bool(requested)
+    coverage["scheduled_subscriptions"] = scheduled
+    return states, followed
+
+
+def _iol_activity_order(symbols, plan, trades):
+    """A fresh trade may advance an existing slot, never authorize a new one."""
+    candidates = {tuple(row["identity"]) for row in trades}
+    scopes = {tuple(row["request"]): row for row in plan.get("read_scopes", ())}
+    hit = {request for request in symbols
+           if tuple(scopes.get(request, {}).get("identity") or ()) in candidates}
+    return tuple(sorted(symbols, key=lambda request: (
+        scopes.get(request, {}).get("priority") != "OPENED_CRITICAL",
+        request not in hit, scopes.get(request, {}).get("priority") != "HOT"))), len(hit)
+
+
+def _refresh_iol_trade_before_dispatch(reader, identity, state, trade_at, now):
+    """Recheck missing or aged stream evidence just before spending REST budget."""
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_dynamic_universe.iol_coverage import current_trade_receipts
+    from rc6_iol_intraday import FRESH_SECONDS
+    from rc6_ppi_shared_feed import SharedFeedUnavailable
+
+    if trade_at is not None and (now - trade_at).total_seconds() > FRESH_SECONDS:
+        state = "TRADE_OUTSIDE_WINDOW"
+    if state not in {"IOL_TRADE_SAMPLE_ABSENT", "TRADE_OUTSIDE_WINDOW"}:
+        return None
+    try:
+        statuses, _ = current_trade_receipts(reader.trade_coverage((identity,)), at=now,
+                                             max_age_seconds=FRESH_SECONDS)
+    except (IOLRestError, SharedFeedUnavailable, AttributeError, ValueError, TypeError, KeyError):
+        return state
+    return statuses.get(identity, state)
+
+
+def _wait_iol_activity(reader, plan, after, *, dispatch_started, metrics):
+    """Wait locally for a new eligible business within the scheduled scan window."""
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_iol_market_gateway import PREPARE_TRADES_LIMIT, TRADE_ACTIVITY_WAIT_MS
+    from rc6_ppi_shared_feed import SharedFeedUnavailable
+
+    cadence = plan.get("cadence_seconds", INTERVAL)
+    deadline = dispatch_started + cadence
+    opening = set(map(tuple, plan.get("opening_identities", ())))
+    interests = tuple(dict.fromkeys(tuple(row["identity"]) for row in plan.get("read_scopes", ())
+        if row.get("identity") and (row.get("priority") in {"WARM", "HOT", "STRATEGY_HOT"}
+                                     or tuple(row["request"]) in opening)))[:PREPARE_TRADES_LIMIT]
+    waiter = getattr(reader, "wait_trade_activity", None)
+    budget = (metrics or {}).get("wire_budget", {})
+    spacing = budget.get("min_interval_seconds")
+    calls = plan.get("iol_rest_budget", {}).get("scanner_calls_per_instrument")
+    if not interests or not callable(waiter) or type(spacing) not in (int, float) or spacing <= 0 or not calls:
+        time.sleep(max(0, deadline - time.monotonic()))
+        return after, ()
+    # Advancing a batch does not spend its entire provider budget twice.
+    earliest = dispatch_started + spacing * calls * max(1, len(plan.get("read_scopes", ())))
+    pending = {}
+    try:
+        while not STOP:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if not pending:
+                    after, trades = waiter(interests, after=after, wait_ms=0)
+                    return after, tuple(trades)
+                break
+            if pending and time.monotonic() >= earliest:
+                return after, tuple(pending.values())
+            step = remaining if not pending else min(remaining, max(0, earliest - time.monotonic()))
+            after, trades = waiter(interests, after=after,
+                                   wait_ms=min(TRADE_ACTIVITY_WAIT_MS, max(1, int(step * 1000))))
+            pending.update((tuple(row["identity"]), row) for row in trades)
+    except (IOLRestError, SharedFeedUnavailable):
+        time.sleep(max(0, deadline - time.monotonic()))
+        return None, ()
+    return after, tuple(pending.values())
+
+
+def _approved_equity_selection(store, selected, baseline_plan, identities):
     """Reuse full-key readiness; financial ranking never becomes a BUY gate."""
     with store.connect() as c:
         rows = c.execute("""SELECT c.ticker,c.instrument_type,c.market,c.currency,c.settlement
@@ -1883,15 +2624,11 @@ def _approved_equity_selection(store, selected, baseline_plan):
             USING(ticker,instrument_type,market,currency,settlement)
             WHERE c.status='AVAILABLE' AND r.status='AVAILABLE' AND r.can_simulate=1
               AND c.capability LIKE 'READY_PAPER%' AND c.instrument_type IN ('ACCIONES','CEDEARS','ETFS')""").fetchall()
-    aliases = {}
-    for row in rows:
-        key = tuple(row)
-        aliases.setdefault((key[0], key[1], key[4]), []).append(key)
-    ready = {values[0] for values in aliases.values() if len(values) == 1}
+    ready = set(map(tuple, rows)).intersection(identities.values())
     opened = set(selected["opened_priority"])
     keys = [tuple(k) for k in selected["selected"] if tuple(k) in ready or tuple(k) in opened]
     request = lambda k: (k[0], k[1], k[4])
-    entry = [request(k) for k in keys if k in selected["entry_identities"]]
+    entry = [request(k) for k in keys if k in ready and k in selected["entry_identities"]]
     scope = []
     for k in keys:
         row = selected["rows"][k]
@@ -1901,14 +2638,15 @@ def _approved_equity_selection(store, selected, baseline_plan):
         configuration_fingerprint=selected["policy_state"]["fingerprint"],
         opening_identities=entry, feasible=True, focus_feasible=True,
         active_budget={"status": "FEASIBLE", "authority": "VERIFIED_OPEN_CAPACITY"},
-        dynamic_selection=True, dynamic_scopes=scope, cadence_seconds=selected["cadence_seconds"],
+        dynamic_selection=True, read_scopes=scope, cadence_seconds=selected["cadence_seconds"],
         approved_limit=selected["limit"], family_quota=False,
         deep_priority_authority="STRATEGY_TRADEABILITY_CAPACITY", catalog_effect="NONE")
-    return tuple(map(request, keys)), plan
+    return tuple(dict.fromkeys(map(request, keys))), plan
 
 
 def _cycle_symbols(store, focus_candidates=None):
-    return _cycle_plan(store, focus_candidates)[:4]
+    """Return the historical rotation summary, including legacy triples."""
+    return _cycle_plan(store, focus_candidates, include_legacy_summary=True)[:4]
 
 
 def _sampling_feasibility(selected_count, *, eligible_total=None, focus_count=None,
@@ -1999,11 +2737,13 @@ def _publish_economic_shadow_health(store):
     return summary
 
 
-def _runtime_readiness(store, *, record_event=False):
+def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trades=(), iol_confirmed=None):
     """Distingue cobertura histórica, presupuesto de señales y PIT exacto."""
     focus = _focus_coverage(store)
     _publish_focus_health(store, focus)
-    pit_ready = _exact_pit_ready_spot_requests(store)
+    from rc6_iol_market_gateway import iol_primary_enabled
+    iol = iol_primary_enabled()
+    pit_ready = () if iol else _exact_pit_ready_spot_requests(store)
     ready_set = set(pit_ready)
     # El foco antiguo sólo influye el orden de lectura cuando también prueba
     # PIT/capacidad. No exige 4/8 ni vetará otro ticker exacto READY_PAPER.
@@ -2012,9 +2752,19 @@ def _runtime_readiness(store, *, record_event=False):
          *pit_ready)))
     open_count = len(store.open_positions())
     symbols, eligible_total, cursor_before, cursor_after, active_plan = _cycle_plan(
-        store, focus_candidates=priority
+        store, focus_candidates=priority, iol=iol, iol_metrics=iol_metrics, iol_trades=iol_trades,
+        iol_confirmed=iol_confirmed,
     )
-    if active_plan.get("dynamic_selection"):
+    catalog_read_error = active_plan["catalog_status"] == "CATALOG_READ_ERROR"
+    if iol:
+        # Static candidates may accumulate signals. Their exact market proof
+        # and session GO still belong to the final broker admission.
+        candidates = [tuple(key) for key in active_plan["opening_identities"]]
+        focus = dict(focus, source="IOL_EXACT_CATALOG_AWAITING_LIVE_EVIDENCE",
+                     matched=candidates, matched_count=len(candidates),
+                     configured_count=len(symbols), allow_new_openings=False, state="AMARILLO",
+                     missing=[])
+    elif active_plan.get("dynamic_selection"):
         native_ready = list(active_plan["opening_identities"])
         focus = dict(focus, source="POINT_IN_TIME_TRADEABILITY_APPROVED_CAPACITY",
             matched=native_ready, matched_count=len(native_ready),
@@ -2027,21 +2777,22 @@ def _runtime_readiness(store, *, record_event=False):
         # Sólo la capacidad exacta de cada identidad seleccionada puede abrir
         # una señal Spot en fallback. El diagnóstico 4/8 ya no decide GO.
         selected_spot = [key for key in symbols if key[1] in PAPER_SPOT_FAMILIES]
-        native_ready = [key for key in selected_spot if key in ready_set]
+        native_ready = [key for key in selected_spot if not catalog_read_error and key in ready_set]
         focus = dict(focus, source="POINT_IN_TIME_EXACT_SPOT_FALLBACK",
             matched=native_ready, matched_count=len(native_ready),
             configured_count=len(selected_spot), minimum_for_openings=1,
             allow_new_openings=bool(native_ready),
             state="VERDE" if native_ready else "AMARILLO",
-            missing=[{"identity": key, "reason": "PIT_SPOT_EXACT_NOT_READY"}
-                for key in selected_spot if key not in ready_set])
+            missing=[{"identity": key,
+                      "reason": "CATALOG_READ_ERROR" if catalog_read_error else "PIT_SPOT_EXACT_NOT_READY"}
+                     for key in selected_spot if key not in native_ready])
     # La métrica existe tanto en fallback como en capacidad PIT dinámica;
     # nunca muestra NO_DATA permanente por usar el modo aprobado.
     _health(store, "PAPER_SPOT_PIT_READINESS", focus["state"],
-            f"Identidades Spot PIT/READY en lote: {focus['matched_count']}/{focus['configured_count']}; "
+            f"Identidades Spot candidatas en lote: {focus['matched_count']}/{focus['configured_count']}; "
             f"fuente {focus['source']}; cobertura histórica 4/8 sin veto; "
             "sesión, fuente, contrato y riesgo siguen por instrumento.",
-            "Catálogo y candidate_identity_v2", success=bool(focus["matched"]))
+            "Catálogo y candidate_identity_v2", success=not iol and bool(focus["matched"]))
     matched_set = set(focus["matched"])
     selected_focus = sum(symbol in matched_set for symbol in symbols)
     feasibility = _sampling_feasibility(
@@ -2052,13 +2803,19 @@ def _runtime_readiness(store, *, record_event=False):
     feasibility["active_plan"] = active_plan
     feasibility["feasible"] = active_plan["feasible"]
     feasibility["focus_feasible"] = active_plan["focus_feasible"]
-    feasibility["rotation_feasible"] = active_plan["active_budget"]["status"] == "FEASIBLE"
+    feasibility["rotation_feasible"] = (not catalog_read_error and
+                                        active_plan["active_budget"]["status"] == "FEASIBLE")
+    if iol:
+        dispatch = active_plan.get("iol_stream_coverage", {}).get("dispatch", {})
+        feasibility["full_catalog_feasible"] = dispatch.get("rest_full_signal_window_possible", False)
+        feasibility["rotation_feasible"] = (feasibility["full_catalog_feasible"] and
+                                            dispatch.get("rotation_within_freshness", False))
     if not feasibility["feasible"]:
+        reason = "CATALOG_READ_ERROR" if catalog_read_error else "SAMPLING_INFEASIBLE"
         if record_event:
-            store.event("SAMPLING_INFEASIBLE", json.dumps(feasibility, sort_keys=True))
+            store.event(reason, json.dumps(feasibility, sort_keys=True))
         _health(store, "PAPER_SIGNAL_SAMPLING", "ROJO",
-                "La canasta activa no puede reunir la ventana mínima: " +
-                json.dumps(feasibility, sort_keys=True), "Runtime PAPER")
+                reason + " " + json.dumps(feasibility, sort_keys=True), "Runtime PAPER")
     else:
         _health(store, "PAPER_SIGNAL_SAMPLING", "VERDE",
                 "Canasta activa con capacidad teórica suficiente; catálogo completo separado: " +
@@ -2078,6 +2835,8 @@ def _scanner_opening_capacity(request, *, focus, feasibility):
     READY. El broker mantiene sus gates por identidad, sesión, riesgo y PAPER/0.
     """
     plan = feasibility["active_plan"]
+    if plan.get("catalog_status") == "CATALOG_READ_ERROR":
+        return False, "CATALOG_READ_ERROR"
     if not feasibility["feasible"]:
         return False, "SCANNER_INFEASIBLE"
     if request not in {tuple(key) for key in plan["opening_identities"]}:
@@ -2249,7 +3008,8 @@ def _history_cutoff_repair_complete() -> bool:
             if not exists:
                 return False
             row = c.execute(
-                "SELECT state FROM rc6_history_cutoff_repair_runs WHERE cutoff='2026-09-21'"
+                "SELECT state FROM rc6_history_cutoff_repair_runs WHERE cutoff=?",
+                (HISTORY_CUTOFF.isoformat(),),
             ).fetchone()
             return bool(row and str(row[0]).upper() == "COMPLETE")
     except (sqlite3.Error, OSError):
@@ -2270,6 +3030,13 @@ def _history_end_date(now=None):
     return day if day.year == BYMA_CALENDAR_AUDITED_YEAR else None
 
 
+def _history_daily_session(now):
+    day = _history_end_date(now)
+    if day is not None and day > HISTORY_CUTOFF and day == now.astimezone(TZ).date():
+        return day
+    return None
+
+
 def _history_repair_lock_path(history_store):
     return Path(history_store.path).parent / ".rc6-history-cutoff-repair.lock"
 
@@ -2283,11 +3050,9 @@ def _history_migration_blocked(store, reason):
     return 0
 
 
-def _download_histories(reader, store, *, incremental_only=False):
-    # The one-time cutoff repair must finish before scheduled PPI history writes.
-    # This prevents startup/manual sync from repeating an annual request or racing
-    # the resumable importer.
-    if not _history_cutoff_repair_complete():
+def _download_histories(reader, store, *, incremental_only=False, session_only=False):
+    """Keep date-range recovery behind the annual cutoff and share its write lock."""
+    if not session_only and not _history_cutoff_repair_complete():
         return 0
     from cv_history_store_adapter_hf6 import default_history_store
     history_store = default_history_store()
@@ -2309,7 +3074,8 @@ def _download_histories(reader, store, *, incremental_only=False):
             # limit for smaller sources; fail closed on the actual schema.
             try:
                 return _download_histories_locked(reader, store, history_store,
-                                                  incremental_only=incremental_only)
+                                                  incremental_only=incremental_only,
+                                                  session_only=session_only)
             except ValueError as exc:
                 if str(exc) in {"HISTORY_COPY_MIGRATION_REQUIRED",
                                 "HISTORY_CLOSE_COPY_MIGRATION_REQUIRED",
@@ -2368,55 +3134,74 @@ def _history_covered_target_count(connection, targets):
 
 
 def _verified_ppi_eod_keys(history_store, exact_keys, session, at):
-    """Count only genuine same-session, five-key PPI RAW EOD publications.
+    """Find genuine same-session, five-key PPI RAW EOD publications.
 
     Request dates and historical coverage cannot substitute for the actual
     stored source, RAW basis and postclose version-known timestamp.
     """
     if at.tzinfo is None or at.utcoffset() is None:
-        return 0
+        return set()
     now = at.astimezone(TZ)
     if now.date() != session:
-        return 0
+        return set()
     floor = byma_eod_publication_floor(now)
     if now < floor:
-        return 0
-    verified = 0
+        return set()
+    from ct_ppi_history_salvage_hf6 import VERIFIED_PPI_HISTORY_CONTRACTS
+
+    verified = set()
     with history_store.connect() as conn:
         for identity in dict.fromkeys(exact_keys):
             if len(identity) != 5:
                 continue
-            rows = conn.execute("""SELECT source,version_known_at
+            rows = conn.execute("""SELECT source,version_known_at,metadata_json
               FROM history_canonical_v2 WHERE symbol=? AND instrument_type=?
                 AND market=? AND currency=? AND settlement=? AND date=?
-                AND price_basis='RAW' AND adjustment_basis='RAW_NO_ADJUSTMENT'""",
+                AND price_basis='RAW' AND adjustment_basis='RAW_NO_ADJUSTMENT' AND adjusted=0""",
                 (*identity, session.isoformat())).fetchall()
             # Canonical full-key+date RAW identity is unique in the actual
             # schema. Any duplicate or missing record means no source proof.
             if len(rows) != 1 or rows[0][0] != "PPI_PRODUCTION_HISTORY":
                 continue
             try:
+                metadata = json.loads(rows[0][2])
+                if (not isinstance(metadata, dict)
+                        or metadata.get("history_quality") not in {"FULL_OHLC", "FULL_OHLCV"}
+                        or metadata.get("provider_contract_id") not in VERIFIED_PPI_HISTORY_CONTRACTS):
+                    continue
                 known = datetime.fromisoformat(str(rows[0][1]).replace("Z", "+00:00"))
                 if known.tzinfo and known.utcoffset() is not None and floor <= known <= now:
-                    verified += 1
+                    verified.add(identity)
             except (TypeError, ValueError):
                 continue
     return verified
 
 
-def _download_histories_locked(reader, store, history_store, *, incremental_only=False):
-    end = _history_end_date()
+def _download_histories_locked(reader, store, history_store, *,
+                               incremental_only=False, session_only=False):
+    retention_now = datetime.now(TZ)
+    end = _history_daily_session(retention_now) if session_only else _history_end_date()
     if end is None:
         return 0
-    from rc6_data_retention import bounded_daily_start
-    retention_now = datetime.now(TZ)
-    import cu_history_store_v2_hf6 as history_v2
     import ct_ppi_history_salvage_hf6 as history_salvage
+
+    archive_without_contract = session_only and not history_salvage.VERIFIED_PPI_HISTORY_CONTRACTS
+    if session_only:
+        # The shared cutoff lock is held here. Persist the existing per-day
+        # attempt before a GET so a restarted scanner cannot repeat the batch.
+        if not _source_sync_due(store, "PPI_PRODUCTION_HISTORY", retention_now):
+            return 0
+        _sync_state(store, "PPI_PRODUCTION_HISTORY", "AMARILLO", 0,
+                    f"session_requested={end.isoformat()}; HISTORY_SESSION_ATTEMPT_STARTED")
+    from rc6_data_retention import bounded_daily_start
+    import cu_history_store_v2_hf6 as history_v2
     import cq_history_attempt_ledger_hf6 as history_ledger
     history_v2.init_schema(history_store)
     history_ledger.init_schema(store)
     total, batch_statuses = 0, []
+    archived_ohlcv = 0
     exact_targets, requests = [], []
+    already_verified = 0
     for target in _historical_targets(store):
         resolved=_exact_history_target(store,target)
         if resolved is None:
@@ -2427,6 +3212,11 @@ def _download_histories_locked(reader, store, history_store, *, incremental_only
         if identity in exact_targets:
             continue
         exact_targets.append(identity)
+        if session_only:
+            requests.append((identity, end, end, metadata))
+            if archive_without_contract and len(requests) >= HISTORY_BATCH_LIMIT:
+                break
+            continue
         symbol,family,market,currency,settlement=identity
         with history_store.connect() as c:
             row=c.execute("""SELECT MAX(date) FROM history_canonical_v2
@@ -2444,6 +3234,11 @@ def _download_histories_locked(reader, store, history_store, *, incremental_only
         if start<=end:
             request_end=min(end,start+timedelta(days=29)) if incremental_only else end
             requests.append((identity,start,request_end,metadata))
+    if session_only and not archive_without_contract:
+        verified = _verified_ppi_eod_keys(history_store, exact_targets, end, retention_now)
+        requests = [request for request in requests if request[0] not in verified]
+        already_verified = len(verified)
+
     from bl_candle_engine import canonical
     from fb_raw_evidence_exact_v1 import enabled as exact_enabled, archive_wrapper as archive_exact
     for identity,start,request_end,metadata in requests[:HISTORY_BATCH_LIMIT]:
@@ -2475,6 +3270,10 @@ def _download_histories_locked(reader, store, history_store, *, incremental_only
             result=history_salvage.ingest_ppi_payload(store,symbol=symbol,instrument_type=family,
                 market=market,currency=currency,settlement=settlement,payload=payload,
                 requested_from=start,requested_to=request_end,attempted_at=attempted,history_store=history_store)
+            if archive_without_contract:
+                # The archive and rejection ledger retain the evidence. The
+                # ingest still requires a verified contract for canonical rows.
+                archived_ohlcv += _history_count(payload,as_of=attempted,date_from=start,date_to=request_end)
             count=int(result['full_ohlc_rows'])
             status=result['storage_quality']
             total+=count
@@ -2507,30 +3306,37 @@ def _download_histories_locked(reader, store, history_store, *, incremental_only
                 metadata={'market':market,'currency':currency,'identity':list(identity),
                           'guard_reason':reason,'readiness_implication':'NONE'}))
             store.event('HISTORY_V2_ERROR',f'{symbol}: {reason}')
-    with history_store.connect() as c:
-        coverage=history_v2.coverage_inventory(c,exact_targets,as_of=now_iso(),
-            consumer='PPI_HISTORY_INGEST_MONITOR',session=end.isoformat(),minimum_rows=30)
     # Certify only the bounded exact-key batch requested in this cycle.
     # Neither a requested end date nor global historical coverage proves EOD.
     batch_keys=[identity for identity,_,_,_ in requests[:HISTORY_BATCH_LIMIT]]
-    exact_eod=_verified_ppi_eod_keys(history_store,batch_keys,end,datetime.now(TZ))
+    with history_store.connect() as c:
+        coverage=history_v2.coverage_inventory(
+            c, batch_keys if session_only else exact_targets, as_of=now_iso(),
+            consumer='PPI_HISTORY_INGEST_MONITOR',session=end.isoformat(),minimum_rows=30)
+    exact_eod = 0
+    if not archive_without_contract:
+        exact_eod = len(_verified_ppi_eod_keys(history_store, batch_keys, end, datetime.now(TZ)))
     exact_required=len(batch_keys)
     current_session_verified=bool(exact_required and exact_eod==exact_required)
     semantics=_history_batch_semantics(batch_statuses)
     state=semantics['state']
-    if not batch_statuses:
+    if not batch_statuses or archived_ohlcv:
         state='AMARILLO'
     if state=='VERDE' and not current_session_verified:
         state='AMARILLO'
+    provenance = (f"HISTORY_PROVENANCE_UNVERIFIED; ohlcv_archivado_sin_certificar={archived_ohlcv}; "
+                  if archive_without_contract else
+                  "source_raw_provenance=OBSERVER_PPI_HISTORY_CANONICAL_V2_RAW_FULL_KEY; ")
     detail=(f"session={end.isoformat()}; "
         f"source_session_verified={end.isoformat()}:{exact_eod}/{exact_required}; "
-        "source_raw_provenance=OBSERVER_PPI_HISTORY_CANONICAL_V2_RAW_FULL_KEY; "
+        f"{provenance}"
         f"Lote aceptado={semantics['full_valid']}/{min(len(requests),HISTORY_BATCH_LIMIT)}; "
         f"parciales={semantics['partial_with_valid_evidence']}; errores={semantics['hard_failures']}; "
         f"cobertura exacta {coverage['covered']}/{coverage['denominator']}; "
         f"suficientes30={coverage['sufficient']}; faltantes={coverage['missing']}; "
         f"cohort={coverage['cohort_sha256']}; consumer={coverage['consumer']}; "
         f"cut={coverage['as_of']}; session_requested={coverage['session']}; readiness=NONE; "
+        f"same_session_already_verified={already_verified}; "
         f"by_currency={json.dumps(coverage['by_currency'],sort_keys=True)}; "
         f"{total} filas FULL_OHLC válidas hasta {end.isoformat()}.")
     usable=bool(semantics['usable'] and current_session_verified and state=='VERDE')
@@ -2551,13 +3357,14 @@ def _source_sync_due(store, source, now=None):
         now = now.replace(tzinfo=TZ)
     today = now.astimezone(TZ).date()
     with store.connect() as connection:
-        row = connection.execute(
-            "SELECT last_attempt_at FROM source_sync WHERE source=?", (source,)
-        ).fetchone()
-    if not row or not row[0]:
+        cursor = connection.execute("SELECT * FROM source_sync WHERE source=?", (source,))
+        row = cursor.fetchone()
+        receipt = dict(zip((column[0] for column in cursor.description), row)) if row else {}
+    last_attempt = receipt.get("last_attempt_at")
+    if not last_attempt:
         return True
     try:
-        raw = str(row[0]).strip()
+        raw = str(last_attempt).strip()
         if len(raw) == 10:
             # Older local-day receipts predate the UTC timestamp format.
             attempted_date = date.fromisoformat(raw)
@@ -2567,7 +3374,22 @@ def _source_sync_due(store, source, now=None):
             # possibly different OS timezone.
             if attempt.tzinfo is None:
                 attempt = attempt.replace(tzinfo=TZ)
-            attempted_date = attempt.astimezone(TZ).date()
+            attempted_local = attempt.astimezone(TZ)
+            attempted_date = attempted_local.date()
+            status = receipt.get("status")
+            if status and source == "PPI_PRODUCTION_CATALOG" and attempted_date == today:
+                if status == CATALOG_DEFERRED_STATUS:
+                    # Any longer provider hold still applies at the gateway.
+                    return (now - attempt).total_seconds() >= LOGIN_COOLDOWN_SECONDS
+                if status == CATALOG_GATEWAY_DEFERRED_STATUS:
+                    return (now - attempt).total_seconds() >= GATEWAY_LOCAL_ATTACH_RETRY_SECONDS
+                if status == "ROJO":
+                    # Unclassified failures, including older releases, can be
+                    # revisited once after the same session closes.
+                    close = now.astimezone(TZ).replace(
+                        hour=MARKET_CLOSE_HOUR, minute=MARKET_CLOSE_MINUTE,
+                        second=0, microsecond=0)
+                    return attempted_local < close <= now
         # A future receipt or clock skew does not authorize a provider storm.
         return attempted_date < today
     except (ValueError, TypeError):
@@ -2576,17 +3398,10 @@ def _source_sync_due(store, source, now=None):
 
 
 def _history_daily_sync_due(store, now=None):
-    """History is due only when it is actually eligible to advance.
-
-    Before market close (or while the one-time cutoff repair is incomplete),
-    stale history metadata must not force another full PPI catalog download.
-    """
+    """The current session can advance independently of prior data gaps."""
     now = now or datetime.now(TZ)
-    if _history_end_date(now) is None:
-        return False
-    if not _history_cutoff_repair_complete():
-        return False
-    return _source_sync_due(store, "PPI_PRODUCTION_HISTORY", now)
+    return (_history_daily_session(now) is not None
+            and _source_sync_due(store, "PPI_PRODUCTION_HISTORY", now))
 
 
 def _daily_sync_needed(store, now=None):
@@ -2603,6 +3418,7 @@ def _daily_sync_needed(store, now=None):
 
 
 def _daily_sync(reader, store, now=None):
+    """Return true when the scanner must drop its obsolete local reader."""
     now = now or datetime.now(TZ)
     if now.tzinfo is None:
         now = now.replace(tzinfo=TZ)
@@ -2619,12 +3435,16 @@ def _daily_sync(reader, store, now=None):
         return
     try:
         catalog = _download_catalog(reader, store) if catalog_due else 0
-        histories = _download_histories(reader, store) if history_due else 0
+        histories = _download_histories(reader, store, session_only=True) if history_due else 0
         store.event(
             "DAILY_READONLY_SYNC",
             f"{catalog} instrumentos; {histories} filas históricas; "
             f"catalog_due={catalog_due}; history_due={history_due}.",
         )
+    except _CatalogGatewayDisconnected as exc:
+        reader.close()
+        store.event("PPI_GATEWAY_REATTACH_REQUIRED", str(exc))
+        return True
     except Exception as exc:
         detail = f"{type(exc).__name__}: {str(exc)[:500]}"
         _sync_state(store, "PPI_PRODUCTION_DAILY_SYNC", "ROJO", 0, detail)
@@ -2667,7 +3487,7 @@ def _background_ingest(reader, store, *, force=False):
     if not _background_ingest_due(store):
         return None
     try:
-        rows = _download_histories(reader, store)
+        rows = _download_histories(reader, store, session_only=True)
         with store.connect() as connection:
             source = connection.execute("""SELECT status,detail FROM source_sync
               WHERE source='PPI_PRODUCTION_HISTORY'""").fetchone()
@@ -2691,7 +3511,13 @@ def _background_ingest(reader, store, *, force=False):
 
 
 def _run_command(store, reader, command, gemini_gate=None, login_interlock=None):
+    from rc6_iol_market_gateway import iol_primary_enabled
+
     command_id, name = command
+    if iol_primary_enabled() and (name == "LOGIN_AND_SYNC" or name.startswith(
+            (_PPI_OPEN_COMMAND_PREFIX, _PPI_POSTCLOSE_COMMAND_PREFIX))):
+        _finish_command(store, command_id, "NOT_APPLICABLE", "IOL_REST_PROFILE_PPI_COMMAND_RETIRED")
+        return reader
     if name.startswith(_PPI_OPEN_COMMAND_PREFIX):
         return _run_ppi_open_command(store, reader, command_id, name)
     if name.startswith(_PPI_POSTCLOSE_COMMAND_PREFIX):
@@ -2707,23 +3533,24 @@ def _run_command(store, reader, command, gemini_gate=None, login_interlock=None)
     if name != "LOGIN_AND_SYNC":
         _finish_command(store, command_id, "ERROR", "Comando no permitido.")
         return reader
-    if reader is None:
-        gate = login_interlock or ScannerLoginInterlock(store.path, LOGIN_COOLDOWN_SECONDS)
-        decision = gate.reserve()
+    if reader is None and login_interlock is not None:
+        # A caller-supplied manual interlock still gates diagnostic commands.
+        # Normal scanner startup delegates the actual login reservation to
+        # the gateway owner and passes no second scanner-local reservation.
+        decision = login_interlock.reserve()
         if decision != "ALLOWED":
             _finish_command(store, command_id,
                             "COOLDOWN" if decision == "COOLDOWN" else "ERROR",
                             "PPI_LOGIN_INTERLOCK_" + decision)
             store.state(process_state="DEGRADED",
                         ppi_auth="COOLDOWN" if decision == "COOLDOWN" else "ERROR",
-                        real_orders_sent=0, detail="Login local bloqueado por interlock.")
+                        real_orders_sent=0, detail="Comando manual bloqueado por interlock.")
             return None
     try:
         if reader is None:
-            key, secret = _secret()
-            reader = ProductionMarketReader(key, secret, audit=store.audit_http, consumer="SCANNER")
-            reader.login_once()
-            store.event("PPI_LOGIN", "owner=scanner_manual")
+            from rc6_ppi_gateway_reader_adapter import connect_paper_gateway_reader
+            reader = connect_paper_gateway_reader(store.path, consumer="scanner")
+            store.event("PPI_GATEWAY_ATTACHED", "consumer=scanner_manual;no_sdk_login")
     except Exception as exc:
         detail = f"{type(exc).__name__}: {str(exc)[:500]}"
         _health(store, "PPI_PRODUCTION_AUTH", "ROJO", detail, "PPI Producción")
@@ -2742,6 +3569,13 @@ def _run_command(store, reader, command, gemini_gate=None, login_interlock=None)
             problems.append("Gemini: " + gemini_detail[:120])
     try:
         catalog = _download_catalog(reader, store)
+    except _CatalogGatewayDisconnected as exc:
+        reader.close()
+        reason = str(exc)
+        store.event("PPI_GATEWAY_REATTACH_REQUIRED", reason)
+        _finish_command(store, command_id, "PARTIAL", reason)
+        store.state(ppi_auth="ERROR", detail=reason)
+        return None
     except Exception as exc:
         catalog = 0
         problems.append(f"catálogo: {type(exc).__name__}")
@@ -2775,10 +3609,23 @@ def _announce_phase(store, previous, current):
     if current not in messages:
         return
     from bn_telegram_bus import enqueue
+    from rc6_iol_market_gateway import iol_primary_enabled
     title, detail = messages[current]
     at = now_iso()
-    local_day = datetime.now(TZ).date().isoformat()
+    local_at = datetime.fromisoformat(at).astimezone(TZ)
+    local_day = local_at.date().isoformat()
     try:
+        if iol_primary_enabled():
+            if current == "OPEN":
+                from rc6_paper_admission_gate import paper_admission_check
+
+                admission = paper_admission_check(now=local_at)
+                status = "GO" if admission.allowed else "HOLD"
+                clock = (admission.receipt_at or local_at).astimezone(TZ).strftime("%H:%M:%S ART")
+                detail = f"Rueda abierta. Admisión PAPER {status} · {admission.reason} · {clock}."
+            else:
+                detail = {"PREOPEN": "Preapertura IOL. La admisión PAPER requiere evidencia de rueda.",
+                          "CLOSED": "Rueda cerrada. Se conservan históricos y dashboard."}[current]
         with store.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             enqueue(c, f"session-phase:{current}:{local_day}", "SESSION_PHASE",
@@ -2822,8 +3669,10 @@ def _write_scanner_metrics(store, stage, values):
             with c:
                 c.execute(statement, values)
                 if stage == "UNIVERSE":
-                    c.execute("DELETE FROM symbol_cycle_metrics WHERE id NOT IN (SELECT id FROM symbol_cycle_metrics ORDER BY id DESC LIMIT 10000)")
-                    c.execute("DELETE FROM universe_cycle_metrics WHERE id NOT IN (SELECT id FROM universe_cycle_metrics ORDER BY id DESC LIMIT 5000)")
+                    c.execute("""DELETE FROM symbol_cycle_metrics WHERE id <
+                        (SELECT id FROM symbol_cycle_metrics ORDER BY id DESC LIMIT 1 OFFSET 9999)""")
+                    c.execute("""DELETE FROM universe_cycle_metrics WHERE id <
+                        (SELECT id FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1 OFFSET 4999)""")
     except sqlite3.OperationalError as exc:
         code = getattr(exc, "sqlite_errorcode", None)
         # Extended BUSY/LOCKED codes retain the primary code in the low byte.
@@ -2841,7 +3690,7 @@ def _write_scanner_metrics(store, stage, values):
 CAUCION_LEDGER_RECHECK_SECONDS = 3600
 
 
-def _scanner_trade_temporal_rejection(q, broker, store, *, checked_at):
+def _scanner_trade_temporal_rejection(q, broker, store, *, checked_at, observe_only=False):
     """Reject stale trade for entry while preserving independent fresh-Book EXIT.
 
     A stale Book remains fully rejected. No entry path sees a rejected trade.
@@ -2852,13 +3701,14 @@ def _scanner_trade_temporal_rejection(q, broker, store, *, checked_at):
         max_trade_age_seconds=broker.trade_max_age_seconds)
     if not data_error:
         return ""
-    if q.time_error(checked_at, max_age_seconds=broker.quote_max_age_seconds):
-        broker.record_observation_rejection(q, data_error)
-    else:
-        broker.on_quote(
-            q, allow_new_openings=False,
-            opening_block_reason=data_error,
-            evaluate_when_blocked=False)
+    if not observe_only:
+        if q.time_error(checked_at, max_age_seconds=broker.quote_max_age_seconds):
+            broker.record_observation_rejection(q, data_error)
+        else:
+            broker.on_quote(
+                q, allow_new_openings=False,
+                opening_block_reason=data_error,
+                evaluate_when_blocked=False)
     store.event("DATA_REJECTED", f"{q.symbol}: {data_error}")
     return data_error
 
@@ -2883,6 +3733,16 @@ def _settle_cauciones_fail_closed(broker, blocked, next_retry, tick):
 
 
 def run():
+    from rc6_iol_market_gateway import (
+        connect_iol_gateway_reader, iol_gateway_reader_needs_reattach, iol_primary_enabled,
+    )
+    from rc6_ppi_gateway_reader_adapter import connect_paper_gateway_reader
+
+    iol = iol_primary_enabled()
+    source_label = "IOL REST" if iol else "PPI Producción"
+    auth_component = "IOL_REST_AUTH" if iol else "PPI_PRODUCTION_AUTH"
+    market_component = "IOL_REST_MARKETDATA" if iol else "PPI_PRODUCTION_MARKETDATA"
+    read_error_code = _scanner_iol_error if iol else _scanner_ppi_error
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     # Sólo ante un arranque anormalmente lento se vuelca la pila Python para
@@ -2910,19 +3770,21 @@ def run():
     broker = None
     store.state(process_state="STARTING", session_state="CHECKING",
                 ppi_auth="NOT_ATTEMPTED", real_orders_sent=0,
-                detail="Iniciando sesión PPI de solo lectura antes del motor PAPER.")
+                detail=f"Inicializando Gateway de sólo lectura {source_label} antes del motor PAPER.")
     # La fase de mercado se resuelve dentro del ciclo, después de publicar
     # BOOT_COMMAND/BOOT_CALENDAR. Así un calendario lento nunca deja al
     # operador con STARTING/CHECKING sin evidencia del punto de arranque.
     reader = None
-    login_interlock = ScannerLoginInterlock(store.path, LOGIN_COOLDOWN_SECONDS)
+    login_interlock = None  # only gateway reserves the physical PPI login
     quotes = {}
     # Diagnostic evidence only: reuse the scanner's existing current+book
     # result. PRODUCTION_PAPER remains an execution mode, not PPI provenance.
-    scanner_primary = ScannerPrimaryRecorder(
+    scanner_primary = None if iol else ScannerPrimaryRecorder(
         Path(os.getenv("DATA_DIR", "/app/data")) / "market" / PPI_SCANNER_RECEIPT_FILENAME)
     last_public_check = 0.0
     last_direct_rest_probe = 0.0
+    direct_probe_family_cursor = 0
+    direct_probe_after = {}
     last_structured_capture = 0.0
     last_readiness_check = 0.0
     last_complementary_reconcile = 0.0
@@ -2931,6 +3793,7 @@ def run():
     next_caucion_ledger_recheck = 0.0
     next_login_at = 0.0
     last_phase = None  # Publicar BOOT_* antes de resolver el calendario.
+    activity_reader, activity_after, new_trades = None, None, ()
     startup_watchdog_armed = True
     try:
         while not STOP:
@@ -2969,141 +3832,231 @@ def run():
                             heartbeat_at=now_iso(), real_orders_sent=0,
                             detail="CAUCION_LEDGER_INVALID: PAPER admission blocked; "
                                    "cost evidence requires reconciliation.")
-                last_complementary_reconcile = _caucion_blocked_closed_catalog_tick(
-                    store, phase, last_complementary_reconcile)
-                time.sleep(max(30, COMMAND_POLL_SECONDS))
-                continue
+                if not iol:
+                    last_complementary_reconcile = _caucion_blocked_closed_catalog_tick(
+                        store, phase, last_complementary_reconcile)
+                if phase != "OPEN":
+                    time.sleep(max(30, COMMAND_POLL_SECONDS))
+                    continue
             # Autenticación, catálogo e históricos son útiles también durante
             # noches, fines de semana y feriados. Sólo current/book y la
             # estrategia quedan condicionados a rueda abierta.
-            if reader is None:
+            attached = reader is None
+            if attached:
                 if time.time() < next_login_at:
-                    store.state(process_state="DEGRADED", ppi_auth="COOLDOWN",
+                    store.state(process_state="DEGRADED", ppi_auth="NOT_ATTEMPTED" if iol else "COOLDOWN",
                                 session_state=_cooldown_session_state(phase),
                                 heartbeat_at=now_iso(), real_orders_sent=0,
-                                detail="PPI en espera de reintento; no se abre una tormenta de logins.")
+                                detail=f"Gateway {source_label} en espera de reconexión local.")
                     time.sleep(COMMAND_POLL_SECONDS)
                     continue
-                decision = login_interlock.reserve()
-                if decision != "ALLOWED":
-                    store.state(process_state="DEGRADED",
-                                ppi_auth="COOLDOWN" if decision == "COOLDOWN" else "ERROR",
-                                session_state=_cooldown_session_state(phase),
-                                heartbeat_at=now_iso(), real_orders_sent=0,
-                                detail="Login local bloqueado por interlock persistente.")
-                    time.sleep(COMMAND_POLL_SECONDS)
-                    continue
-                store.state(session_state="BOOT_PPI_SECRET", ppi_auth="NOT_ATTEMPTED",
-                            heartbeat_at=now_iso(), real_orders_sent=0,
-                            detail="Arranque: leyendo secreto PPI local.")
-                key, secret = _secret()
-                store.state(session_state="BOOT_PPI_CLIENT", ppi_auth="NOT_ATTEMPTED",
-                            heartbeat_at=now_iso(), real_orders_sent=0,
-                            detail="Arranque: creando cliente PPI de solo lectura.")
-                reader = ProductionMarketReader(key, secret, audit=store.audit_http, consumer="SCANNER")
+                store.state(session_state="BOOT_IOL_GATEWAY" if iol else "BOOT_PPI_GATEWAY",
+                            ppi_auth="NOT_ATTEMPTED", heartbeat_at=now_iso(), real_orders_sent=0,
+                            detail=f"Arranque: conectando al Gateway {source_label}.")
                 try:
-                    store.state(session_state="BOOT_PPI_LOGIN", ppi_auth="NOT_ATTEMPTED",
+                    store.state(session_state="BOOT_IOL_GATEWAY_IDENTITY" if iol else "BOOT_PPI_GATEWAY_IDENTITY",
+                                ppi_auth="NOT_ATTEMPTED",
                                 heartbeat_at=now_iso(), real_orders_sent=0,
-                                detail="Arranque: autenticando PPI de solo lectura.")
-                    reader.login_once()
-                    store.event("PPI_LOGIN", "owner=scanner")
-                    _health(store, "PPI_PRODUCTION_AUTH", "VERDE",
-                            "Login automático de solo lectura correcto.",
-                            "PPI Producción", success=True)
+                                detail="Arranque: comprobando PID/generación del propietario.")
+                    if iol:
+                        reader = connect_iol_gateway_reader(store.path, consumer="scanner")
+                    else:
+                        reader = connect_paper_gateway_reader(store.path, consumer="scanner")
+                    store.event("IOL_GATEWAY_ATTACHED" if iol else "PPI_GATEWAY_ATTACHED",
+                                "consumer=scanner;no_sdk_login")
+                    _health(store, auth_component, "AMARILLO" if iol else "VERDE",
+                            "Gateway local verificado; sesión IOL se comprueba al leer." if iol else
+                            "Gateway local autenticado; identidad del productor comprobada.",
+                            source_label, success=not iol)
                     # A successful login can follow a 900s interlock hold.
                     # Clear its DEGRADED process state atomically with auth;
                     # readiness remains STARTING until the PAPER engine and
                     # closed-session services finish initialization.
-                    store.state(process_state="STARTING", ppi_auth="OK",
+                    store.state(process_state="STARTING", ppi_auth="NOT_ATTEMPTED" if iol else "OK",
                                 session_state=phase, heartbeat_at=now_iso(),
                                 real_orders_sent=0,
-                                detail="Login de solo lectura correcto; inicializando motor PAPER.")
-                    # La IA continúa OFF; este paso no envía órdenes ni llama
-                    # rutas operativas. Sólo prepara decisiones simuladas.
-                    broker = broker_from_environment(store, ai_gate=None, require_ai=False,
-                                                     ai_mode="OFF", context_fn=None,
-                                                     admission_guard=paper_admission_guard)
-                    _daily_sync(reader, store)
+                                detail="Gateway único conectado; inicializando motor PAPER.")
                 except Exception as exc:
-                    _health(store, "PPI_PRODUCTION_AUTH", "ROJO",
-                            f"{type(exc).__name__}: {str(exc)[:300]}", "PPI Producción")
-                    store.state(process_state="DEGRADED", ppi_auth="ERROR",
-                                heartbeat_at=now_iso(), detail=f"Login fallo: {type(exc).__name__}")
-                    reader.close()
+                    reason = read_error_code(exc)
+                    _health(store, auth_component, "ROJO", f"{type(exc).__name__}: {reason}", source_label)
+                    store.state(process_state="DEGRADED", ppi_auth="NOT_ATTEMPTED" if iol else "ERROR",
+                                heartbeat_at=now_iso(), detail=f"Gateway {source_label}: {reason}")
+                    local_attach_failure = iol or reader is None or _scanner_gateway_reader_lost(exc)
+                    if reader is not None:
+                        reader.close()
                     reader = None
-                    next_login_at = time.time() + LOGIN_COOLDOWN_SECONDS
+                    next_login_at = time.time() + (
+                        GATEWAY_LOCAL_ATTACH_RETRY_SECONDS if local_attach_failure
+                        else LOGIN_COOLDOWN_SECONDS)
                     time.sleep(COMMAND_POLL_SECONDS)
                     continue
-            # Login listo: recién ahora corren servicios no críticos por TTL.
-            operations.service_tick(store, phase)
-            if phase == "OPEN" and time.time() - last_caucion_live_refresh >= CAUCION_LIVE_REFRESH_SECONDS:
+            if broker is None:
+                # The inherited PPI receipt cannot authorize opens in the IOL
+                # profile. A live IOL receipt and exact authority still have to
+                # be qualified before this testing profile can admit entries.
+                broker = broker_from_environment(store, ai_gate=None, require_ai=False,
+                                                 ai_mode="OFF", context_fn=None,
+                                                 admission_guard=paper_admission_guard)
+                # Validate before the first strategy tick, including startup
+                # during OPEN with an already invalid historical ledger.
+                caucion_ledger_blocked, next_caucion_ledger_recheck = (
+                    _settle_cauciones_fail_closed(
+                        broker, caucion_ledger_blocked, next_caucion_ledger_recheck,
+                        time.monotonic()))
+                if caucion_ledger_blocked and phase != "OPEN":
+                    continue
+            if phase == "PREOPEN" and not iol:
+                # Verify the scanner's pin even when preopen issues no market GET.
                 try:
-                    import dj_caucion_live_ppi_rc6 as caucion_live
-                    if caucion_live.collection_window(datetime.now(TZ)):
-                        result=caucion_live.refresh(reader,store,now=datetime.now(TZ))
-                        store.event("CAUCION_LIVE_BOOK_REFRESH", json.dumps(result,sort_keys=True))
-                        last_caucion_live_refresh=time.time()
+                    reason = ("" if reader.metrics.get("authenticated") is True
+                              else "PPI_GATEWAY_SESSION_RECOVERY_PENDING")
                 except Exception as exc:
-                    store.event("CAUCION_LIVE_BOOK_REFRESH_ERROR", type(exc).__name__)
-            if time.time() - last_public_check >= PUBLIC_CHECK_SECONDS:
-                _public_probe(store)
-                last_public_check = time.time()
-            should_capture = phase == "OPEN" and time.time() - last_structured_capture >= PUBLIC_STRUCTURED_CAPTURE_SECONDS
-            closing_snapshot = previous_phase == "OPEN" and phase == "CLOSED"
-            if should_capture or closing_snapshot:
-                _public_probe(store, structured=True)
-                last_structured_capture = time.time()
-            last_complementary_reconcile = _periodic_complementary_reconcile(
-                store, phase, last_complementary_reconcile)
+                    if not _scanner_gateway_reader_lost(exc):
+                        raise
+                    reason = _scanner_ppi_error(exc)
+                if reason:
+                    reader.close()
+                    reader = None
+                    next_login_at = time.time() + GATEWAY_LOCAL_ATTACH_RETRY_SECONDS
+                    _health(store, "PPI_PRODUCTION_AUTH", "ROJO", reason, "PPI Producción")
+                    store.event("PPI_GATEWAY_REATTACH_REQUIRED", reason)
+                    store.state(process_state="DEGRADED", ppi_auth="ERROR", session_state=phase,
+                                heartbeat_at=now_iso(), real_orders_sent=0, detail=reason)
+                    continue
+            # Login listo: recién ahora corren servicios no críticos por TTL.
+            if not caucion_ledger_blocked:
+                if not iol and attached and phase != "OPEN" and _daily_sync(reader, store):
+                    reader = None
+                    next_login_at = time.time() + GATEWAY_LOCAL_ATTACH_RETRY_SECONDS
+                    continue
+                operations.service_tick(store, phase)
+                if not iol and phase == "OPEN" and time.time() - last_caucion_live_refresh >= CAUCION_LIVE_REFRESH_SECONDS:
+                    try:
+                        import dj_caucion_live_ppi_rc6 as caucion_live
+                        if caucion_live.collection_window(datetime.now(TZ)):
+                            result=caucion_live.refresh(reader,store,now=datetime.now(TZ))
+                            store.event("CAUCION_LIVE_BOOK_REFRESH", json.dumps(result,sort_keys=True))
+                            last_caucion_live_refresh=time.time()
+                    except Exception as exc:
+                        store.event("CAUCION_LIVE_BOOK_REFRESH_ERROR", type(exc).__name__)
+                if time.time() - last_public_check >= PUBLIC_CHECK_SECONDS:
+                    _public_probe(store)
+                    last_public_check = time.time()
+                should_capture = phase == "OPEN" and time.time() - last_structured_capture >= PUBLIC_STRUCTURED_CAPTURE_SECONDS
+                closing_snapshot = previous_phase == "OPEN" and phase == "CLOSED"
+                if should_capture or closing_snapshot:
+                    _public_probe(store, structured=True)
+                    last_structured_capture = time.time()
+                if not iol:
+                    last_complementary_reconcile = _periodic_complementary_reconcile(
+                        store, phase, last_complementary_reconcile)
             if phase == "CLOSED":
                 # El catálogo se renueva una vez por fecha local. Los históricos
                 # avanzan en lotes con TTL aunque sea noche, fin de semana o feriado.
-                _daily_sync(reader, store)
-                _background_ingest(reader, store)
+                if not iol and _daily_sync(reader, store):
+                    reader = None
+                    next_login_at = time.time() + GATEWAY_LOCAL_ATTACH_RETRY_SECONDS
+                    continue
+                if not iol:
+                    _background_ingest(reader, store)
                 if time.time() - last_readiness_check >= READINESS_CHECK_SECONDS:
                     _runtime_readiness(store)
                     _publish_economic_shadow_health(store)
                     last_readiness_check = time.time()
                 store.state(process_state="WAITING_MARKET", session_state="MARKET_CLOSED",
                             heartbeat_at=now_iso(), real_orders_sent=0,
-                            detail="PPI de solo lectura activo; ingesta histórica disponible. "
-                                   "Estrategia y market data vivo detenidos por mercado cerrado.")
+                            detail=f"Gateway {source_label} conectado. Estrategia y market data vivo detenidos por mercado cerrado.")
                 time.sleep(COMMAND_POLL_SECONDS)
                 continue
             if phase == "PREOPEN":
                 store.state(process_state="READY_PREOPEN", session_state="PREOPEN",
                             heartbeat_at=now_iso(), real_orders_sent=0,
-                            detail="Preapertura: login e ingesta activos; cero evaluaciones y cero operaciones.")
+                            detail="Preapertura: Gateway conectado; cero evaluaciones y cero operaciones.")
             if phase != "OPEN":
                 time.sleep(COMMAND_POLL_SECONDS)
                 continue
+            dispatch_started = time.monotonic()
+            if reader is not activity_reader:
+                activity_reader, activity_after, new_trades = reader, None, ()
+                confirmed_trades = {}
+            iol_metrics = None
+            ws_rows = ()
+            ws_elapsed_ms = None
+            if iol:
+                try:
+                    iol_metrics = reader.metrics
+                except Exception as exc:
+                    if not iol_gateway_reader_needs_reattach(exc):
+                        raise
+                else:
+                    from iol_rest_readonly_rc6 import IOLRestError
+                    from rc6_ppi_shared_feed import SharedFeedUnavailable
+                    from rc6_iol_intraday import FRESH_SECONDS
+
+                    cutoff = datetime.now(timezone.utc) - timedelta(seconds=FRESH_SECONDS)
+                    confirmed_trades = {key: clocks for key, clocks in confirmed_trades.items()
+                                        if clocks[0] >= cutoff}
+                    ws_started = perf_counter()
+                    try:
+                        ws_rows = reader.recent_trades()
+                    except (IOLRestError, SharedFeedUnavailable):
+                        pass  # REST retains its existing guards and discovery cadence.
+                    ws_elapsed_ms = (perf_counter() - ws_started) * 1000
+            readiness_started = perf_counter()
             (focus, symbols, eligible_total, cursor_before, cursor_after,
-             feasibility) = _runtime_readiness(store, record_event=True)
-            if (not symbols and
-                    os.getenv("POROTA_PPI_DIRECT_REST_RECOVERY") == "1" and
-                    time.monotonic() - last_direct_rest_probe >= 60):
-                # The existing READY-only basket can be empty even when PPI
-                # catalog identities exist. A separately fenced REST probe
-                # tests one exact native pair; it never calls broker.on_quote,
-                # changes eligibility or asserts PAPER_READY.
-                last_direct_rest_probe = time.monotonic()
-                probe = _ppi_direct_rest_observe_only(reader, store)
-                _health(store, "PPI_DIRECT_REST_RECOVERY",
-                        "VERDE" if probe["status"] == "FRESH_OBSERVED" else "AMARILLO",
-                        "Native REST observe-only: " + probe["status"],
-                        "PPI Producción", success=probe["status"] == "FRESH_OBSERVED")
+             feasibility) = _runtime_readiness(store, record_event=True, iol_metrics=iol_metrics,
+                                                 iol_trades=ws_rows, iol_confirmed=confirmed_trades if iol else None)
+            readiness_ms = (perf_counter() - readiness_started) * 1000
+            active_plan = feasibility["active_plan"]
+            catalog_read_error = active_plan.get("catalog_status") == "CATALOG_READ_ERROR"
+            observation_hold = ("CAUCION_LEDGER_INVALID" if caucion_ledger_blocked else
+                                "CATALOG_READ_ERROR" if catalog_read_error else "")
+            if not observation_hold and active_plan.get("iol_dispatch_limit") == 0:
+                observation_hold = "IOL_GATEWAY_RATE_HOLD"
+            fresh_observation = False
             # Readiness completed; a long current/book round must not leave
             # the heartbeat frozen at the previous cycle's completion.
             store.state(heartbeat_at=now_iso(), real_orders_sent=0)
             last_cycle_pulse = time.monotonic()
+            cycle_deadline = last_cycle_pulse + min(
+                INTERVAL, active_plan.get("cadence_seconds", INTERVAL))
             cycle_started = now_iso()
             cycle_clock = time.perf_counter()
             cycle_ok = 0
             cycle_failures = 0
+            cycle_requested = 0
+            cycle_stream_wait = 0
+            cycle_stream_expired = 0
+            cycle_stream_recovered = 0
+            cycle_identity_rejections = 0
+            cycle_temporal_rejections = 0
             cycle_session_invalid = False
             latencies = []
+            iol_pairs = []
+            iol_stages = {}
+            if iol:
+                from rc6_dynamic_universe.iol_capacity import cycle_evidence, paired_sample
+                from rc6_dynamic_universe.iol_coverage import book_followup
+            coverage = active_plan.get("iol_stream_coverage") if iol else None
+            stream_states = {}
+            if coverage:
+                stream_states, followed = _advance_iol_discovery(
+                    reader, coverage, active_plan=active_plan, recent_rows=ws_rows)
+                if followed:
+                    cold, probed = followed
+                    symbols = tuple(probed if request == cold else request for request in symbols)
+                feasibility["iol_stream_subscriptions"] = coverage["scheduled_subscriptions"]
+                if coverage.get("preparation_hold_reason"):
+                    store.event("IOL_TRADE_PREPARE_HOLD", coverage["preparation_hold_reason"])
+            if new_trades:
+                symbols, matched = _iol_activity_order(symbols, active_plan, new_trades)
+                feasibility["iol_activity_dispatch"] = {"observed": len(new_trades), "scheduled": matched}
+                new_trades = ()
+            scopes = {tuple(s["request"]): s for s in active_plan.get("read_scopes", [])}
+            ws_receipt_times = {tuple(row["identity"]): datetime.fromisoformat(row["received_at"]) for row in ws_rows}
+            ws_trade_times = {tuple(row["identity"]): datetime.fromisoformat(row["trade_at"]) for row in ws_rows}
             opened_identities = {}
-            if getattr(reader, "budget_enabled", False):
+            if iol or getattr(reader, "budget_enabled", False):
                 for p in store.open_positions():
                     opened_identities.setdefault((p["symbol"], p["asset_class"], p["settlement"]), set()).add(
                         (p["symbol"], p["asset_class"], p["market"], p["currency"], p["settlement"]))
@@ -3111,45 +4064,85 @@ def run():
                 if STOP:
                     break
                 symbol_clock = time.perf_counter()
+                symbol_timings = {} if iol else None
                 try:
                     request_key = (symbol, asset_class, settlement)
-                    dynamic_scope = next((s for s in feasibility["active_plan"].get("dynamic_scopes", [])
-                        if tuple(s["request"]) == request_key), {})
-                    priority = "OPENED_CRITICAL" if request_key in opened_identities else dynamic_scope.get("priority", "DISCOVERY")
+                    scope = scopes.get(request_key, {})
                     exact_opened = opened_identities.get(request_key, set())
-                    scope_identity = next(iter(exact_opened)) if len(exact_opened) == 1 else dynamic_scope.get("identity") if not exact_opened else None
+                    priority, scope_identity = scope.get("priority", "DISCOVERY"), scope.get("identity")
+                    if exact_opened:
+                        priority = "OPENED_CRITICAL"
+                        scope_identity = next(iter(exact_opened)) if len(exact_opened) == 1 else None
+                    elif priority == "OPENED_CRITICAL":
+                        priority = "DISCOVERY"
+                    if scope_identity is None:
+                        cycle_identity_rejections += 1
+                        cycle_failures += 1
+                        reason = "IOL_GATEWAY_EXACT_IDENTITY_REQUIRED" if iol else "PPI_GATEWAY_EXACT_IDENTITY_REQUIRED"
+                        store.event("DATA_REJECTED", f"{symbol}: {reason}")
+                        continue
+                    if iol and priority != "OPENED_CRITICAL":
+                        key = tuple(scope_identity)
+                        stream_result = _refresh_iol_trade_before_dispatch(
+                            reader, key, stream_states.get(key), ws_trade_times.get(key), datetime.now(timezone.utc))
+                        if stream_result == "TRADE_FRESH":
+                            cycle_stream_recovered += 1
+                        elif stream_result is not None:
+                            cycle_stream_wait += 1
+                            cycle_stream_expired += int(stream_result == "TRADE_OUTSIDE_WINDOW")
+                            continue
+                    cycle_requested += 1
+                    if iol and priority in {"WARM", "HOT"} and tuple(scope_identity) in ws_receipt_times:
+                        elapsed = (datetime.now(timezone.utc) - ws_receipt_times[tuple(scope_identity)]).total_seconds()
+                        if elapsed >= 0:
+                            symbol_timings["ws_received_to_confirmation_ms"] = elapsed * 1000
                     q = _read_scanner_quote(reader, store, symbol, asset_class, settlement,
-                        priority=priority, identity=scope_identity, scanner_primary=scanner_primary)
-                    try:
-                        scanner_primary.capture(q, request=request_key)
-                    except Exception as origin_error:
-                        # A receipt failure cannot interrupt PAPER quote/EXIT
-                        # processing or create an additional provider request.
-                        print("PPI_SCANNER_PRIMARY_CAPTURE_ERROR=" + type(origin_error).__name__,
-                              file=sys.stderr, flush=True)
+                        priority=priority, identity=scope_identity, scanner_primary=scanner_primary,
+                        catalog_read_error=catalog_read_error, persist_iol=iol, observation_hold=observation_hold,
+                        timings=symbol_timings)
+                    if coverage and tuple(scope_identity) == coverage.get("rest_followed_trade"):
+                        coverage["followed_book"] = book_followup(
+                            coverage.get("followed_trade_received_at"), q.book_at, q.observed_at)
+                    if observation_hold and not iol:
+                        q = replace(q, opening_block_reason=observation_hold)
+                    if scanner_primary is not None:
+                        try:
+                            scanner_primary.capture(q, request=request_key)
+                        except Exception as origin_error:
+                            # A receipt failure cannot interrupt PAPER quote/EXIT.
+                            print("PPI_SCANNER_PRIMARY_CAPTURE_ERROR=" + type(origin_error).__name__,
+                                  file=sys.stderr, flush=True)
                     # Stale Book never reaches the broker; stale trade with a
                     # fresh Book can supervise exits only, never new entry.
-                    store.add_quote(q)
+                    if not iol:
+                        store.add_quote(q)
                     quotes[(symbol, asset_class, settlement, q.currency, q.market)] = q
                     if _scanner_trade_temporal_rejection(
-                            q, broker, store, checked_at=now_iso()):
+                            q, broker, store, checked_at=now_iso(), observe_only=bool(observation_hold)):
+                        cycle_temporal_rejections += 1
                         continue
-                    allow_openings, opening_reason = _scanner_opening_capacity(
-                        request_key, focus=focus, feasibility=feasibility)
-                    # Para CEDEARs se conserva la observación BYMA, pero la
-                    # apertura requiere también rueda regular del subyacente US.
-                    cedear_allowed, cedear_reason = cedear_opening_gate(asset_class, datetime.now(TZ))
-                    if not cedear_allowed:
-                        allow_openings = False
-                        opening_reason = cedear_reason
-                    broker.on_quote(
-                        q, allow_new_openings=allow_openings,
-                        opening_block_reason=opening_reason,
-                        evaluate_when_blocked=(
-                            not allow_openings and
-                            (symbol, asset_class, settlement) in set(map(tuple, focus["matched"]))
-                        ),
-                    )
+                    if iol and asset_class in PAPER_SPOT_FAMILIES and (pair := paired_sample(q, scope_identity)):
+                        iol_pairs.append(pair)
+                        confirmed_trades[tuple(scope_identity)] = (
+                            datetime.fromisoformat(q.trade_at),
+                            datetime.fromisoformat(q.iol_trade_evidence["received_at"]))
+                    # The independent EXIT supervisor can use the exact
+                    # persisted Book without granting a new entry or cash.
+                    if not observation_hold:
+                        allow_openings, opening_reason = _scanner_opening_capacity(
+                            request_key, focus=focus, feasibility=feasibility)
+                        # La apertura de CEDEAR exige rueda regular de su subyacente.
+                        cedear_allowed, cedear_reason = cedear_opening_gate(asset_class, datetime.now(TZ))
+                        if not cedear_allowed:
+                            allow_openings = False
+                            opening_reason = cedear_reason
+                        broker.on_quote(
+                            q, allow_new_openings=allow_openings,
+                            opening_block_reason=opening_reason,
+                            evaluate_when_blocked=(
+                                not allow_openings and request_key in set(map(tuple, focus["matched"]))
+                            ),
+                        )
                     cycle_ok += 1
                     store.state(last_market_data_at=q.observed_at)
                 except ReadOnlyPolicyViolation as exc:
@@ -3157,56 +4150,163 @@ def run():
                     store.state(process_state="DEGRADED", detail="La barrera bloqueo una ruta no permitida.")
                 except Exception as exc:
                     cycle_failures += 1
-                    store.event("DATA_ERROR", f"{symbol}: {classify_read_error(exc)}")
-                    if session_invalid(exc):
+                    read_error = read_error_code(exc)
+                    store.event("DATA_ERROR", f"{symbol}: {read_error}")
+                    if (session_invalid(exc) or _scanner_gateway_reader_lost(exc)
+                            or iol and iol_gateway_reader_needs_reattach(exc)):
                         cycle_session_invalid = True
-                        store.event("PPI_SESSION_INVALID",
-                                    "Sesión de market data expirada; ciclo interrumpido y relogin controlado")
+                        store.event("IOL_GATEWAY_REATTACH_REQUIRED" if iol else "PPI_GATEWAY_REATTACH_REQUIRED",
+                                    "Gateway cambió/no responde o auth inválida; reconexión local")
+                        break
+                    if read_error in NATIVE_PROVIDER_BACKPRESSURE or iol and (
+                            getattr(exc, "status_code", None) in (401, 429)
+                            or read_error == "IOL_GATEWAY_RATE_HOLD"):
+                        observation_hold = read_error
                         break
                 finally:
+                    for stage, elapsed in (symbol_timings or {}).items():
+                        iol_stages.setdefault(stage, []).append(elapsed)
                     latency = round((time.perf_counter() - symbol_clock) * 1000, 2)
                     latencies.append(latency)
                     _write_scanner_metrics(store, "SYMBOL",
                           (cycle_started, symbol, latency,
                            "VERDE" if latency < INTERVAL * 500 else "AMARILLO",
-                           "current + book; PPI Producción solo lectura"))
+                           f"current + book; {source_label} sólo lectura"))
                     last_cycle_pulse = _pulse_observed_progress(store, last_cycle_pulse)
-            try:
-                primary_receipt = scanner_primary.publish()
-                print("PPI_SCANNER_PRIMARY_RECEIPT=" + json.dumps(primary_receipt, sort_keys=True),
-                      file=sys.stderr, flush=True)
-            except Exception as origin_error:
-                print("PPI_SCANNER_PRIMARY_PUBLISH_ERROR=" + type(origin_error).__name__,
-                      file=sys.stderr, flush=True)
-            broker.mark_equity(quotes)
+            if (not iol and not observation_hold and not cycle_session_invalid
+                    and os.getenv("POROTA_PPI_DIRECT_REST_RECOVERY") == "1"
+                    and last_direct_rest_probe + 60 <= time.monotonic() < cycle_deadline
+                    and not store.open_positions() and not store.active_future_positions()):
+                # Retain the existing diagnostic turn with a full basket.
+                # An empty basket can use its ordinary scanner turns here.
+                slots = max(1, ACTIVE_SYMBOL_LIMIT - len(symbols))
+                last_direct_rest_probe = time.monotonic()
+                direct_probe_family_cursor, last_cycle_pulse, discovery = _discover_native_settlements(
+                    reader, store, slots=slots, deadline=cycle_deadline,
+                    cursor=direct_probe_family_cursor, after=direct_probe_after,
+                    last_pulse=last_cycle_pulse)
+                fresh_observation = discovery["fresh_pairs"] > 0
+                feasibility["native_settlement_discovery"] = discovery
+                detail = (f"turnos={slots};intentos={discovery['attempted']};"
+                          f"pares_frescos={discovery['fresh_pairs']};plazos={discovery['attested']}")
+                if discovery.get("reason"):
+                    detail += ";reason=" + discovery["reason"]
+                _health(store, "PPI_DIRECT_REST_RECOVERY",
+                        "VERDE" if fresh_observation else "AMARILLO",
+                        detail, "PPI Producción", success=fresh_observation)
+            if scanner_primary is not None:
+                try:
+                    primary_receipt = scanner_primary.publish()
+                    print("PPI_SCANNER_PRIMARY_RECEIPT=" + json.dumps(primary_receipt, sort_keys=True),
+                          file=sys.stderr, flush=True)
+                except Exception as origin_error:
+                    print("PPI_SCANNER_PRIMARY_PUBLISH_ERROR=" + type(origin_error).__name__,
+                          file=sys.stderr, flush=True)
+            if not observation_hold:
+                try:
+                    broker.mark_equity(quotes)
+                except ValueError as exc:
+                    if not str(exc).startswith("CAUCION_LEDGER_INVALID:"):
+                        raise
+                    # Another service can change the ledger during this cycle.
+                    # An invalid valuation must also enter the hourly hold.
+                    caucion_ledger_blocked = True
+                    next_caucion_ledger_recheck = time.monotonic() + CAUCION_LEDGER_RECHECK_SECONDS
+                    observation_hold = "CAUCION_LEDGER_INVALID"
+                    store.event(observation_hold, "Valuación PAPER suspendida hasta validar el ledger.")
+            feasibility["observation_counts"] = {
+                "selected": len(symbols), "instruments_dispatched": cycle_requested,
+                "identity_rejections": cycle_identity_rejections,
+                "temporal_rejections": cycle_temporal_rejections,
+            }
+            if iol:
+                feasibility["observation_counts"]["waiting_for_discovery_trade"] = cycle_stream_wait
+                feasibility["observation_counts"]["stream_expired_before_rest"] = cycle_stream_expired
+                feasibility["observation_counts"]["stream_recovered_before_rest"] = cycle_stream_recovered
+            if observation_hold:
+                feasibility["opening_hold_reason"] = observation_hold
             duration = round(time.perf_counter() - cycle_clock, 3)
             avg_seconds = (statistics.fmean(latencies) / 1000) if latencies else INTERVAL
             budget = max(1.0, INTERVAL * 0.75)
             recommended = max(5, min(60, int(budget / max(avg_seconds, .05))))
             if cycle_failures / max(1, len(symbols)) > .10:
                 recommended = min(recommended, max(5, ACTIVE_SYMBOL_LIMIT - 5))
+            scanner_limit = active_plan.get("iol_rest_budget", {}).get("scanner_batch_limit", ACTIVE_SYMBOL_LIMIT)
+            recommended = min(recommended, scanner_limit) if iol else recommended
+            cycle_finished = now_iso()
+            try:
+                metrics = reader.metrics
+                if iol:
+                    authenticated = metrics.get("authenticated") is True
+                    _health(store, auth_component, "VERDE" if authenticated else "AMARILLO",
+                            "Sesión IOL vigente." if authenticated else "Sesión IOL sin vigencia acreditada.",
+                            source_label, success=authenticated)
+                elif metrics.get("authenticated") is False:
+                    cycle_session_invalid = True
+            except Exception as exc:
+                if not (_scanner_gateway_reader_lost(exc) or iol and iol_gateway_reader_needs_reattach(exc)):
+                    raise
+                cycle_session_invalid = True
+                metrics = None  # keep last physical owner HTTP counts, never false zeros
+                store.event("IOL_GATEWAY_METRICS_UNVERIFIED" if iol else "PPI_GATEWAY_METRICS_UNVERIFIED",
+                            type(exc).__name__)
+            if iol:
+                feasibility["iol_scan_timings_ms"] = {
+                    "ws_priority_read": round(ws_elapsed_ms, 3) if ws_elapsed_ms is not None else None,
+                    "readiness": round(readiness_ms, 3),
+                    "stages": {name: {"n": len(values), "p95": round(
+                        sorted(values)[math.ceil(len(values) * .95) - 1], 3)}
+                        for name, values in iol_stages.items()},
+                }
+                feasibility["iol_capacity_cycle"] = cycle_evidence(
+                    metrics, iol_pairs, active_plan.get("iol_rest_budget", {}),
+                    complete=not (cycle_session_invalid or observation_hold or STOP))
+                if metrics and isinstance(metrics.get("wire_usage"), dict):
+                    feasibility["iol_wire_usage"] = metrics["wire_usage"]
+                if metrics and isinstance(metrics.get("wire_budget"), dict):
+                    feasibility["iol_wire_budget"] = metrics["wire_budget"]
+                if metrics and isinstance(metrics.get("trade_coverage"), dict):
+                    feasibility["iol_trade_coverage"] = metrics["trade_coverage"]
             _write_scanner_metrics(store, "UNIVERSE",
-                  (cycle_started, now_iso(), eligible_total, len(symbols), cycle_ok,
+                  (cycle_started, cycle_finished, eligible_total, len(symbols), cycle_ok,
                    cycle_failures, duration, cursor_before, cursor_after, recommended,
-                   f"Límite={ACTIVE_SYMBOL_LIMIT}; foco+rotación; factibilidad={json.dumps(feasibility,sort_keys=True)}"))
-            metrics = reader.metrics
-            store.state(process_state="DEGRADED" if cycle_session_invalid or not cycle_ok else "RUNNING",
+                   f"Límite={scanner_limit}; foco+rotación; factibilidad={json.dumps(feasibility,sort_keys=True)}"))
+            if cycle_session_invalid:
+                _health(store, auth_component, "ROJO",
+                        "Sesión del gateway pendiente de recuperación o de nueva conexión local.",
+                        source_label)
+            cycle_detail = (f"{cycle_ok}/{len(symbols)} instrumentos actualizados de "
+                            f"{eligible_total} elegibles; rotación activa; operaciones solo simuladas.")
+            if observation_hold:
+                cycle_detail = f"{observation_hold}: observación sin nuevas aperturas PAPER. " + cycle_detail
+            if cycle_session_invalid:
+                cycle_detail = "Login fallo: sesión del gateway pendiente o desconectada. " + cycle_detail
+            store.state(process_state="DEGRADED" if observation_hold or cycle_session_invalid or not cycle_ok else "RUNNING",
                         session_state="MARKET_OPEN", heartbeat_at=now_iso(),
-                        ppi_auth="ERROR" if cycle_session_invalid else "OK",
-                        http_allowed=metrics["http_allowed"],
-                        http_blocked=metrics["http_blocked"], real_orders_sent=0,
-                        detail=(f"{cycle_ok}/{len(symbols)} instrumentos actualizados de "
-                                f"{eligible_total} elegibles; rotación activa; operaciones solo simuladas."))
-            _health(store, "PPI_PRODUCTION_MARKETDATA",
-                    "VERDE" if cycle_ok else "ROJO",
-                    f"{cycle_ok}/{len(symbols)} instrumentos con cotización útil.",
-                    "PPI Producción", success=bool(cycle_ok))
+                        ppi_auth="NOT_ATTEMPTED" if iol else "ERROR" if cycle_session_invalid else "OK",
+                        **({"http_allowed": metrics["http_allowed"],
+                            "http_blocked": metrics["http_blocked"]} if metrics and not iol else {}),
+                        real_orders_sent=0,
+                        detail=cycle_detail)
+            market_detail = f"{active_plan['catalog_status']} sin consultas de cotización en el ciclo."
+            if fresh_observation:
+                market_detail = "Par Current/Book nativo fresco en observación."
+            if cycle_requested:
+                market_detail = f"{cycle_ok}/{len(symbols)} instrumentos con cotización útil."
+            _health(store, market_component,
+                    "VERDE" if cycle_ok or fresh_observation else "ROJO" if cycle_requested else "AMARILLO",
+                    market_detail, source_label, success=bool(cycle_ok or fresh_observation))
             _publish_economic_shadow_health(store)
             if cycle_session_invalid:
                 reader.close()
                 reader = None
                 next_login_at = time.time() + 60
-            time.sleep(feasibility["active_plan"].get("cadence_seconds", INTERVAL))
+            cadence = active_plan.get("cadence_seconds", INTERVAL)
+            if iol and reader is not None and not observation_hold:
+                activity_after, new_trades = _wait_iol_activity(
+                    reader, active_plan, activity_after, dispatch_started=dispatch_started, metrics=metrics)
+            else:
+                time.sleep(max(0, cadence - (time.monotonic() - dispatch_started)) if iol else cadence)
     finally:
         if reader:
             reader.close()

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 from time import perf_counter
+from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException
@@ -148,23 +149,52 @@ def test_legacy_urls_keep_shell_and_corresponding_subview(client, path):
     assert len(soup.select(".primary-nav > a")) == 8
 
 
-def test_validation_milestones_retain_their_own_route_and_visible_link(client, database):
-    # The canonical dispatcher must pass through to the existing validation
-    # middleware, which renders the M0–M11 campaign from its own projection.
-    assert "/validacion" not in LEGACY
-    assert resolve("/validacion") == (None, None)
-    page = BeautifulSoup(client.get("/sistema/evidencia").text, "html.parser")
-    assert page.select_one("a[href='/validacion']").get_text(strip=True) == "Ver hitos M0–M11"
-    app = FastAPI()
-    @app.get("/validacion")
-    def existing_validation_view():
-        return {"view": "M0–M11"}
-    def authorize(token, header, cookie):
-        return None
-    install(app, authorize, lambda: str(database))
-    with TestClient(app) as routed:
-        result = routed.get("/validacion")
-    assert result.status_code == 200 and result.json() == {"view": "M0–M11"}
+def test_validation_milestones_are_native_and_keep_bookmarks(client, database):
+    assert LEGACY["/validacion"] == ("sistema", "validacion")
+    evidence = BeautifulSoup(client.get("/sistema/evidencia").text, "html.parser")
+    assert evidence.select_one("a.text-link[href='/sistema/validacion']").get_text(strip=True) == "Ver hitos M0–M11"
+    for path in ("/validacion", "/sistema/validacion"):
+        result = client.get(path)
+        assert result.status_code == 200
+        soup = BeautifulSoup(result.text, "html.parser")
+        assert soup.select_one("#terminal-content")["data-view"] == "sistema/validacion"
+        assert len(soup.select("dialog[id^='validation-M']")) == 12
+        assert soup.select_one("button[data-detail-dialog='validation-M1-dialog']").get_text(strip=True).startswith("Detalle M1")
+        assert "Bloqueado por política" in soup.get_text()
+
+
+def test_learning_shows_release_bound_receipts_and_historical_progress(client, monkeypatch):
+    import rc6_validation_projection as projection
+
+    snapshot = {
+        "generated_at": STAMP, "session_date": "2026-10-05", "snapshot_status": "STALE",
+        "freshness_reasons": ["Difiere del release instalado"],
+        "release": {"deployment_sha": "a" * 40}, "installed_deployment_sha": "b" * 40,
+        "summary": {"milestones_green": 0},
+        "milestones": {"M1": {"claim_status": "STALE", "state": "YELLOW", "evidence_ref": "receipt-M1"}},
+        "campaign_days": [{"session_date": "2026-10-05", "records": 12,
+                           "milestones_current": 2, "recorded_at": STAMP}],
+    }
+    monkeypatch.setattr(projection, "read", lambda *, now: snapshot)
+    landing = BeautifulSoup(client.get("/aprendizaje").text, "html.parser")
+    assert landing.select_one("nav.subnav [aria-current='page']").get_text(strip=True) == "Aprendizaje"
+    link = landing.select_one("nav[aria-label='Aprendizaje'] a[href$='?channel=receipts']")
+    assert link.get_text(strip=True) == "Recibos M0 a M11"
+
+    page = BeautifulSoup(client.get(link["href"]).text, "html.parser")
+    assert len(page.select("dialog[id^='validation-M']")) == 12
+    assert "receipt-M1" in page.select_one("#validation-M1-dialog").get_text()
+    assert "Evidencia vencida" in page.select_one("#validation-M1-dialog").parent.get_text()
+    assert "Difiere del release instalado" in page.get_text()
+    assert "Bloqueado por política" in page.select_one("#validation-M11-dialog").parent.get_text()
+
+    progress_link = page.find("a", string="Avance por rueda")
+    assert progress_link["href"].startswith("/analitica/contrafactuales?")
+    history = BeautifulSoup(client.get(progress_link["href"]).text, "html.parser")
+    assert history.find("h2", string="Historial de avances por rueda y versión")
+    row = history.select_one(".terminal-table tr[data-row]")
+    assert row.select_one("td[data-label='Hitos registrados']").get_text(strip=True) == "12"
+    assert row.select_one("td[data-label='Hitos acreditados al corte']").get_text(strip=True) == "2"
 
 
 def test_no_auth_no_mutation_and_token_clean_redirect(client):
@@ -186,6 +216,7 @@ def test_no_auth_no_mutation_and_token_clean_redirect(client):
 def test_pagination_is_server_side_and_filters_survive(client):
     response = client.get("/instrumentos?currency=ARS&market=BYMA")
     soup = BeautifulSoup(response.text, "html.parser")
+    assert soup.select_one("form.filters") is None
     assert len(soup.select("tr[data-row]")) == 10
     more = soup.find("a", string="Mostrar 10 más")
     assert "offset=10" in more["href"] and "currency=ARS" in more["href"]
@@ -198,6 +229,74 @@ def test_pagination_is_server_side_and_filters_survive(client):
     assert "1–10 de 25" in response.text
 
 
+
+def test_retired_desk_filters_do_not_survive_deep_links_or_pagination(client):
+    obsolete = {"q": "NO_SUCH_INSTRUMENT", "family": "NONE", "currency": "NONE", "state": "CATALOG_BLOCKED",
+                "settlement": "NONE", "market": "NONE", "strategy": "NONE"}
+    desks = ("/trading/equity-spot", "/trading/scalping", "/trading/renta-fija", "/trading/derivados",
+             "/trading/tesoreria", "/riesgo/exposicion", "/riesgo/posiciones", "/riesgo/liquidez", "/scalping")
+    for path in desks:
+        old = BeautifulSoup(client.get(path, params=obsolete).text, "html.parser")
+        full = BeautifulSoup(client.get(path).text, "html.parser")
+        assert not old.select("form.filters, #filter-q, [role=search]")
+        assert [r["id"] for r in old.select("tr[data-row]")] == [r["id"] for r in full.select("tr[data-row]")]
+        assert [n.get_text(strip=True) for n in old.select("nav.pager span")] == [n.get_text(strip=True) for n in full.select("nav.pager span")]
+        for link in old.select("nav.pager a, nav.subnav a"):
+            assert not set(parse_qs(urlsplit(link["href"]).query)) & obsolete.keys()
+    risk = BeautifulSoup(client.get("/riesgo", params={"currency": "USD"}).text, "html.parser")
+    assert risk.select_one(".subnav a[href='/riesgo/exposicion']")
+    live = BeautifulSoup(client.get("/en-vivo").text, "html.parser")
+    assert live.select_one("main a[href='/trading/scalping']")
+    cauciones = BeautifulSoup(client.get("/trading/cauciones").text, "html.parser")
+    for family in ("CAUCIONES", "CAUCION"):
+        assert cauciones.select_one(f"main a[href='/instrumentos?family={family}']")
+
+
+def test_instrument_search_and_cta_keep_distinct_settlement_variants(client, database):
+    with sqlite3.connect(database) as conn:
+        conn.execute("INSERT INTO financial_instrument_catalog SELECT ticker,instrument_type,market,currency,'A-24HS',"
+                     "description,last_seen_at,status,capability,metadata_json FROM financial_instrument_catalog WHERE ticker='T000'")
+        conn.execute("INSERT INTO financial_instrument_catalog SELECT ticker,instrument_type,market,currency,'',"
+                     "description,last_seen_at,status,capability,metadata_json FROM financial_instrument_catalog WHERE ticker='T001'")
+    for tab in ("ficha", "contrato", "mercado", "evidencia"):
+        unselected = BeautifulSoup(client.get("/instrumentos/" + tab).text, "html.parser")
+        assert any(a.get_text(strip=True) == "Elegir instrumento" for a in unselected.select("main a[href='/instrumentos']"))
+    selection = BeautifulSoup(client.get("/instrumentos", params={"q": "T000"}).text, "html.parser")
+    assert selection.select_one("form[role='search'][action='/instrumentos'] input[type=search][name=q]")
+    hrefs = [a["href"] for a in selection.select("tr[data-row] dialog a[href^='/instrumentos/ficha?identity=']")]
+    keys = [json.loads(parse_qs(urlsplit(href).query)["identity"][0]) for href in hrefs]
+    assert {tuple(k) for k in keys} == {("T000", "ACCIONES", "BYMA", "ARS", term) for term in ("A-24HS", "INMEDIATA")}
+    for href, key in zip(hrefs, keys):
+        ficha = BeautifulSoup(client.get(href).text, "html.parser")
+        for tab in ficha.select("nav.subnav a"):
+            assert json.loads(parse_qs(urlsplit(tab["href"]).query)["identity"][0]) == key
+    incomplete = BeautifulSoup(client.get("/instrumentos?q=T001").text, "html.parser")
+    assert len(incomplete.select("tr[data-row]")) == 2
+    assert len(incomplete.select("tr[data-row] dialog a[href^='/instrumentos/ficha?identity=']")) == 1
+
+def test_operator_lists_show_recorded_operation_dates(database):
+    def page(path):
+        rendered, _ = build_page(path, {}, database)
+        return BeautifulSoup(rendered, "html.parser")
+
+    for path in ("/en-vivo/oportunidades", "/en-vivo/posiciones", "/en-vivo/cierres",
+                 "/instrumentos", "/instrumentos/ficha", "/universo/discovery",
+                 "/universo/tradeability", "/universo/excluidos"):
+        assert page(path).select_one("form.filters") is None, path
+    for path, label, timestamp in (
+            ("/en-vivo/decisiones", "Decisión", "05/10/2026 13:00:00 ART"),
+            ("/en-vivo/posiciones", "Apertura", "05/10/2026 13:00:00 ART"),
+            ("/analitica", "Primera apertura", "05/10/2026 12:50:00 ART"),
+            ("/analitica/salidas", "Cierre", "05/10/2026 13:00:00 ART")):
+        by_column = f"td[data-label='{label}']:not(.secondary) time"
+        assert page(path).select_one(by_column).get_text(strip=True) == timestamp
+    assert page("/en-vivo").select_one(".preview-list time").get_text(strip=True) == "05/10/2026 13:00:00 ART"
+    strip = page("/en-vivo").select_one("#operational-strip")
+    assert strip.select_one(".order-status .badge").get_text(strip=True) == "0"
+    assert "Deploy V2 acreditó" not in strip.get_text(" ", strip=True)
+    assert page("/sistema/evidencia").select_one("#evidencia-ordenes-reales") is not None
+
+
 def test_exact_identity_ignores_same_ticker_currency_and_history(database):
     with sqlite3.connect(database) as c:
         c.execute("UPDATE candidate_identity_v2 SET can_simulate=0,status='BLOCKED' WHERE ticker='T000'")
@@ -207,7 +306,8 @@ def test_exact_identity_ignores_same_ticker_currency_and_history(database):
     with Store(database, now=NOW) as s:
         rows = Projection(s, {"q": "T000"}).catalog().rows
     assert len(rows) == 1 and rows[0]["currency"] == "ARS"
-    assert rows[0]["readiness"] == "NO_READY"
+    assert rows[0]["readiness"] == "CATALOG_BLOCKED"
+    assert rows[0]["catalog_reason"] != "other currency"
 
 
 def test_missing_candidate_contract_and_database_fail_closed(database, tmp_path):
@@ -215,14 +315,16 @@ def test_missing_candidate_contract_and_database_fail_closed(database, tmp_path)
         c.execute("DROP TABLE candidate_identity_v2")
     with Store(database, now=NOW) as s:
         p = Projection(s)
-        assert p.catalog().rows[0]["readiness"] == "NO_VERIFICADO"
+        assert p.catalog().rows[0]["readiness"] == "CATALOG_PENDING"
+        assert p.catalog().rows[0]["catalog_reason"] == "Falta publicar la evaluación de catálogo de esta variante."
         assert "READY" not in p.counts()
         assert p.shadow["state"] == generation.AWAITING
     missing = tmp_path / "never-create.db"
     html, _ = build_page("/", {}, missing)
     assert not missing.exists()
-    assert "NO_VERIFICADO" in html
-    assert "real_orders_sent=NO_VERIFICADO" in html
+    visible = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
+    assert "NO_VERIFICADO" not in visible
+    assert "SQLite observer_state no publicó real_orders_sent" in visible
 
 
 def test_currencies_are_separate_and_money_is_decimal(database):
@@ -333,12 +435,12 @@ def test_canonical_reports_exposes_only_published_paper_action4(database):
     target.write_text(json.dumps(payload))
     with Store(database, now=NOW) as s:
         rejected = _action4_card(Projection(s))
-    assert "NO_VERIFICADO" in rejected and "/api/reports/action4" not in rejected
+    assert "no cumple el contrato de seguridad PAPER" in rejected and "/api/reports/action4" not in rejected
     payload["safety"]["real_orders_sent"] = False
     target.write_text(json.dumps(payload))
     with Store(database, now=NOW) as s:
         rejected_boolean = _action4_card(Projection(s))
-    assert "NO_VERIFICADO" in rejected_boolean and "/api/reports/action4" not in rejected_boolean
+    assert "no cumple el contrato de seguridad PAPER" in rejected_boolean and "/api/reports/action4" not in rejected_boolean
 
 
 def test_counterfactual_profiles_show_three_verified_lanes_without_extra_table(database):
@@ -596,7 +698,7 @@ def test_universe_cards_read_the_actual_cohort_stage_schema(database):
         assert p.counts()["ELIGIBLE"] == 1070 and p.counts()["TRADEABLE"] == 0
         assert "1.070" in html and "ARS / UNIVERSE_SHADOW" in html
         assert "<b>0</b>" in html and "<b>NO_VERIFICADO</b>" not in html
-        assert "Agregado por familia; sin identidad exacta" in html
+        assert "Variantes de catálogo agrupadas por familia" in html
         assert "<dt>Ticker</dt>" not in html and "<dt>Settlement</dt>" not in html
         unknown = Projection(store, {"currency": "USD", "channel": "NATIVE_FACTUAL"},
                              generation_reader=lambda *args, **kwargs: cut)
@@ -637,10 +739,13 @@ def test_exact_quote_and_contract_do_not_cross_currencies(database):
             c.execute("INSERT INTO market_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (i,"PPI",STAMP,"T000","ACCIONES","BYMA",currency,"INMEDIATA","10",bid,"11","1","1",STAMP,STAMP,STAMP))
             c.execute("INSERT INTO contract_evidence_v2_current VALUES('ACCIONES','T000','BYMA',?,'INMEDIATA','PPI',?,?,?)", (currency,i,str(i),STAMP))
             c.execute("INSERT INTO contract_evidence_v2_snapshots VALUES(?,'ACCIONES','T000','BYMA',?,'INMEDIATA','PPI',?,?,'{}')", (i,currency,STAMP,str(i)))
+        c.execute("ALTER TABLE market_snapshots ADD COLUMN opening_block_reason TEXT")
+        c.execute("UPDATE market_snapshots SET opening_block_reason='IOL_EXIT_OBSERVATION_ONLY' WHERE currency='ARS'")
     key = json.dumps(["T000", "ACCIONES", "BYMA", "ARS", "INMEDIATA"])
     with Store(database, now=NOW) as s:
         p = Projection(s, {"identity": key})
         assert instrument_market(p).rows[0]["bid"] == "10"
+        assert instrument_market(p).rows[0]["observation_purpose"] == "Libro para EXIT"
         assert len(contracts(p).rows) == 1 and contracts(p).rows[0]["currency"] == "ARS"
 
 
@@ -757,7 +862,7 @@ def test_scalar_diagnostic_secrets_and_invalid_amounts_do_not_leak():
     html = table(sample, "Reader", fields("component|Fuente;amount|Monto|money"), fields("detail|Diagnóstico"))
     assert "example-private-value" not in html
     assert "[REDACTED] sensitive detail" in html
-    assert "not-a-number" not in html and "NO_VERIFICADO" in html
+    assert "not-a-number" not in html and "no es un número finito válido" in html
 
 
 def test_cauciones_have_visible_navigation_and_separate_paper_decisions(client, database):
@@ -843,12 +948,39 @@ def test_other_aggregates_fail_closed_on_interrupted_reads(database):
         assert projection.decisions().state == "NO_VERIFICADO"
 
 
+@pytest.mark.parametrize("allowed", [True, False])
+def test_home_reports_the_authoritative_paper_admission_clock_and_reason(client, monkeypatch, allowed):
+    import rc6_paper_admission_gate as gate
+
+    receipt = NOW.replace(hour=13, minute=20, second=24)
+
+    def check_admission(*, now):
+        if allowed:
+            return gate.PaperAdmissionCheck(True, "PREOPEN_GREEN_RELEASE_PAPER_ZERO", "T_MINUS_10", receipt)
+        return gate.PaperAdmissionCheck(False, "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID", t10_state="T10_ABSENT")
+
+    monkeypatch.setattr(gate, "paper_admission_check", check_admission)
+    response = client.get("/")
+    assert response.status_code == 200
+    cards = BeautifulSoup(response.text, "html.parser").select(".metric-card")
+    card = next(card for card in cards if card.h2.get_text() == "Admisión PAPER de rueda")
+    text = card.get_text(" ", strip=True)
+    assert card.select_one(".badge")["data-status"] == ("GO" if allowed else "HOLD")
+    if allowed:
+        assert "Recibo T−10 · 05/10 10:20:24 ART" in text
+        assert "Preapertura vigente para el release instalado" in text
+    else:
+        assert "Evaluado" in text and "ART" in text
+        assert "Falta el recibo T−10 de hoy" in text
+        assert "PAPER_PREOPEN_RELEASE_REVALIDATION_INVALID" in text
+
+
 def test_home_does_not_call_failed_performance_read_an_empty_day(client, monkeypatch):
     from rc6_trader_dashboard.views_home import preview
     from rc6_trader_dashboard.components import timeline
     assert "Sin registros en este scope (0)" in preview(Page("paper_positions", [], 0, "AVAILABLE"), "Posiciones", "/en-vivo/posiciones")
     assert "NO_VERIFICADO" not in timeline([], verified_empty=True)
-    assert "NO_VERIFICADO" in timeline([])
+    assert "Falta una generación SHADOW comprometida" in timeline([])
     failed = Page("paper_positions", reason="PERFORMANCE_READ_ERROR")
     assert "PERFORMANCE_READ_ERROR" in preview(failed, "Posiciones", "/en-vivo/posiciones")
     monkeypatch.setattr(Projection, "performance", lambda self, today=False: failed)
@@ -992,8 +1124,106 @@ def test_home_attention_keeps_shadow_and_primary_source_in_five_item_preview():
     positions = SimpleNamespace(rows=[{"symbol": f"T{i}", "freshness": "STALE", "exit_state": "BLOCKED"}
                                       for i in range(10)])
     html, count = attention(projection, positions)
-    assert count >= 20
+    assert count == 15
     assert html.index("SHADOW sin corte") < html.index("PPI market data")
     assert "Autenticación PPI sin estado OK" in html
     assert "Heartbeat runtime sin verificación fresca" in html
     assert "T9" not in html  # Detailed position alerts are below the first five.
+
+
+def test_home_groups_exit_reasons_by_position_when_two_positions_share_ticker():
+    from types import SimpleNamespace
+    from rc6_trader_dashboard.views_home import attention
+
+    projection = SimpleNamespace(
+        shadow_fresh=True, now=NOW,
+        store=SimpleNamespace(query=lambda *_args, **_kwargs: [{"state": "VERDE", "checked_at": NOW.isoformat()}]),
+        runtime={"ppi_auth": "OK", "heartbeat_freshness": "FRESH"},
+        risk=lambda *, offset=None: SimpleNamespace(rows=[{"state": "READY", "freshness": "FRESH"}]),
+    )
+    first = {"paper_id": "p1", "symbol": "CEPU", "freshness": "STALE", "exit_state": "BLOCKED",
+             "opened_at": "2026-12-03T14:27:00Z", "mark_as_of": "2026-12-03T14:29:00Z", "exit_reason": "BOOK_STALE"}
+    second = first | {"paper_id": "p2", "opened_at": "2026-12-03T15:11:00Z", "exit_reason": "READER_HOLD"}
+    html, count = attention(projection, SimpleNamespace(rows=[first, dict(first), second]))
+    assert count == 2
+    assert html.count("<b>CEPU</b>") == 2
+    assert "11:27" in html and "12:11" in html and "11:29" in html
+    assert html.count("BOOK_STALE") == html.count("READER_HOLD") == 1
+
+
+def test_counterfactual_first_veto_has_a_readable_prefix():
+    from rc6_trader_dashboard.components import operator_text
+
+    assert operator_text("ENTRY_PROFILE_NOT_EVALUATED:EXIT_READER_UNAVAILABLE") == (
+        "Perfil sin evaluar · Lector de salidas no disponible")
+
+
+def test_unverified_cells_and_modal_keep_reason_visible_and_strip_credentials():
+    row = {"symbol": "GGAL", "state": "NO_VERIFICADO", "state_reason": "Falta la publicación de entrada PAPER.",
+           "as_of": "2026-10-05 16:00:00", "score": "garbage", "score_reason": "api_token=private",
+           "workers": [{"worker": "Lector", "state": "NO_VERIFICADO"}]}
+    html = table(Page("fixture", [row], 1, "AVAILABLE"), "Estado",
+                 fields("state|Estado|status;as_of|Reloj del proveedor|time;score|Puntaje|number"),
+                 fields("workers|Salud de los lectores"), identity=False)
+    doc = BeautifulSoup(html, "html.parser")
+    reasons = [item.get_text(" ", strip=True) for item in doc.select(".unverified-reason")]
+    assert any("publicación de entrada PAPER" in reason for reason in reasons)
+    assert any("fecha con zona horaria" in reason for reason in reasons)
+    assert any("motivo sensible" in reason for reason in reasons)
+    assert any("lectores o supervisores" in reason for reason in reasons)
+    assert "api_token=private" not in html
+    assert all(item.select_one(".unverified-reason") for item in doc.select(".unverified-value"))
+    assert "NO_VERIFICADO" not in doc.get_text(" ", strip=True)
+
+
+@pytest.mark.parametrize("recorded_at,count,sha,expected", [
+    (STAMP, 0, "a" * 40, "Deploy V2 acreditó PAPER/0 al instalar"),
+    (STAMP, False, "a" * 40, "no cumple la atestación PAPER/0"),
+    (STAMP, 1, "a" * 40, "no cumple la atestación PAPER/0"),
+    (STAMP, 0, "b" * 40, "corresponde a otro SHA o árbol"),
+    ((NOW + timedelta(seconds=1)).isoformat(), 0, "a" * 40, "posterior al corte"),
+])
+def test_shell_binds_deploy_cut_without_claiming_a_live_attestation(tmp_path, monkeypatch, recorded_at, count, sha, expected):
+    from rc6_trader_dashboard.shell import _real_order_receipt
+
+    db = tmp_path / "data" / "paper_v17" / "observer.db"
+    folder = db.parent.parent / "deploy"
+    folder.mkdir(parents=True)
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "f" * 40)
+    (folder / "CURRENT_STATE_V2.json").write_text(json.dumps({
+        "candidate_sha": sha, "candidate_tree_sha": "f" * 40, "image_id": "sha256:" + "a" * 64,
+        "deployment_sha": "e" * 40, "download_receipt_sha256": "0" * 64, "recorded_at": recorded_at,
+        "validation_status": "VALIDATED_RUNTIME", "mode": "PRODUCTION_PAPER",
+        "real_order_capability": "BLOCKED", "real_order_routes": "NOT_CALLED", "real_orders_sent": count,
+    }))
+    state = {"real_orders_sent": 0, "heartbeat_at": STAMP}
+    message, alert = _real_order_receipt(state, Projection(Store(db, now=NOW)).release_evidence)
+    assert expected in message and "Falta un recibo independiente para el corte actual." in message and not alert
+    assert _real_order_receipt({**state, "real_orders_sent": 1}, ({}, ""))[1]
+    assert "estado local de SQLite" in _real_order_receipt(state)[0]
+
+
+def test_iol_profile_displays_live_authority_and_ppi_historical_provenance(database, monkeypatch):
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    with sqlite3.connect(database) as connection:
+        connection.executemany("INSERT OR REPLACE INTO api_health VALUES(?,?,?,?,?,?)", [
+            ("PPI_PRODUCTION_MARKETDATA", "VERDE", "captura previa", STAMP, STAMP, "PPI"),
+            ("IOL_REST_MARKETDATA", "AMARILLO", "falta reloj", STAMP, None, "IOL REST"),
+            ("IOL_REST_AUTH", "AMARILLO", "sesión no observada", STAMP, None, "IOL REST"),
+        ])
+    with Store(database, now=NOW) as store:
+        projection = Projection(store)
+        sources = {row["component"]: row for row in projection.sources().rows}
+        assert sources["IOL_REST_MARKETDATA"]["role"] == "PRIMARY"
+        assert sources["IOL_REST_MARKETDATA"]["provider_clock"] is None
+        assert sources["PPI_PRODUCTION_MARKETDATA"]["role"] == "HISTORICAL_CONTEXT"
+        assert sources["PPI_PRODUCTION_MARKETDATA"]["state"] == "OPERATIONAL_ACCESS_DISABLED"
+        assert projection.iol_authentication["state"] == "NO_VERIFICADO"
+    html, _ = build_page("/sistema/integraciones", {}, database)
+    doc = BeautifulSoup(html, "html.parser")
+    strip = doc.select_one("#operational-strip")
+    assert "Autenticación IOL REST" in strip.get_text(" ", strip=True)
+    assert "Autenticación PPI" not in strip.get_text(" ", strip=True)
+    assert any("IOL REST" in reason.get_text(" ", strip=True) and "mercado" in reason.get_text(" ", strip=True)
+               for reason in strip.select(".unverified-reason"))

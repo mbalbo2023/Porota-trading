@@ -2,12 +2,15 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
+from pathlib import Path
 import sqlite3
+import stat
 from types import SimpleNamespace
 
 import pytest
 
 from bl_candle_engine import Bar, CandleArchive, Series, init_schema
+from co_market_sessions_hf6 import byma_paper_spot_phase
 from cv_history_store_adapter_hf6 import HistoricalStore
 from rc6_local_eod_history import consolidate, RESERVE
 from rc6_shadow_runtime.persistence import EvidenceFiles, read_committed_generation
@@ -56,6 +59,39 @@ def test_local_eod_independent_idempotent_and_monetary(source,tmp_path):
         assert c.execute("SELECT count(*) FROM sqlite_master WHERE name='history_canonical_v2'").fetchone()[0]==0
     with source.connect() as c:
         assert c.execute("SELECT count(*) FROM sqlite_master WHERE name='local_eod_cursor_v1'").fetchone()[0]==0
+
+
+def test_local_eod_byma_t1_keeps_source_close_with_separate_ci_and_paper(source, tmp_path):
+    as_of = datetime.fromisoformat('2026-11-24T18:15:00-03:00')
+    with source.connect() as connection:
+        connection.execute('UPDATE observer_state SET heartbeat_at=?', (as_of.isoformat(),))
+    archive = CandleArchive(source)
+    for settlement in ('A-24HS', 'CI'):
+        series = Series('GGAL', 'ACCIONES', 'BYMA', 'ARS', settlement, '1m',
+                        'PRODUCTION_PAPER_SNAPSHOTS', 'RAW', 'OBSERVED_NOMINAL_PRICE',
+                        'TRADE_SAMPLES', 'UNKNOWN')
+        for clock, price in [('16:59', '100'), ('17:35', '101'), ('17:59', '102'), ('18:00', '103')]:
+            start = datetime.fromisoformat(f'2026-11-24T{clock}:00-03:00')
+            bar = Bar(start, *[Decimal(price)] * 4, samples=1, quality='SAMPLED')
+            archive.put(series, bar, known_at=start + timedelta(minutes=1))
+
+    cold = tmp_path / 'history.db'
+    result = consolidate(source.path, cold, as_of=as_of, free_bytes=RESERVE)
+    assert result['state'] == 'LOCAL_EOD_READY'
+    assert (result['imported'], result['rejected'], result['daily_groups']) == (4, 4, 2)
+    assert result['real_orders_sent'] == result['provider_requests'] == 0
+    assert byma_paper_spot_phase(as_of.replace(hour=17, minute=35)) == 'CLOSED'
+
+    with sqlite3.connect(cold) as connection:
+        rows = connection.execute('SELECT identity_json,body_json FROM history_local_daily_v1')
+        daily = {json.loads(identity)['settlement']: json.loads(body) for identity, body in rows}
+        assert connection.execute('SELECT COUNT(*) FROM local_eod_receipts_v1').fetchone()[0] == 8
+
+    t1, ci = daily['A-24HS'], daily['CI']
+    assert (t1['expected_minutes'], t1['captured_minutes'], t1['missing_minutes']) == (450, 3, 447)
+    assert (ci['expected_minutes'], ci['captured_minutes'], ci['missing_minutes']) == (390, 1, 389)
+    assert t1['close'] == '102' and ci['close'] == '100'
+    assert t1['coverage_state'] == ci['coverage_state'] == 'PARTIAL'
 
 
 def test_crash_does_not_publish_cursor_or_daily(source,tmp_path):
@@ -179,15 +215,36 @@ def test_late_revision_appends_at_real_publication_time(source,tmp_path):
     assert json.loads(rows[0][1])['close']=='100' and json.loads(rows[1][1])['close']=='101'
 
 
-def test_local_disk_and_market_admission_do_not_write(source,tmp_path):
+def test_local_disk_and_market_admission_do_not_write(source,tmp_path,monkeypatch):
+    import rc6_local_eod_history as local
+
     cold=tmp_path/'history.db'
-    assert consolidate(source.path,cold,as_of=NOW,free_bytes=RESERVE-1)['state']=='DEFERRED_DISK'
+    monkeypatch.setattr(local.shutil, 'disk_usage', lambda _: SimpleNamespace(free=RESERVE-1))
+    result = consolidate(source.path, cold, as_of=NOW)
+    assert (result['state'], result['reason']) == ('DEFERRED_DISK', 'HOST_RESERVE_REQUIRED')
     assert not cold.exists()
     assert consolidate(source.path,cold,as_of=NOW-timedelta(hours=1))['state']=='NOT_DUE'
     assert not cold.exists()
     with source.connect() as c: c.execute("UPDATE observer_state SET session_state='MARKET_OPEN'")
     assert consolidate(source.path,cold,as_of=NOW,free_bytes=RESERVE)['state']=='BLOCKED'
     assert not cold.exists()
+
+
+def test_local_disk_reserve_drop_rolls_back_receipt_and_cursor(source,tmp_path,monkeypatch):
+    import rc6_local_eod_history as local
+
+    sample(source)
+    cold = tmp_path/'history.db'
+    with monkeypatch.context() as patch:
+        free = iter((RESERVE, local.DISK_RESERVE-1))
+        patch.setattr(local.shutil, 'disk_usage', lambda _: SimpleNamespace(free=next(free)))
+        result = consolidate(source.path, cold, as_of=NOW)
+    assert (result['state'], result['reason']) == ('DEFERRED_DISK', 'HOST_RESERVE_REQUIRED')
+    with sqlite3.connect(cold) as connection:
+        assert connection.execute('SELECT COUNT(*) FROM local_eod_cursor_v1').fetchone() == (0,)
+        assert connection.execute('SELECT COUNT(*) FROM local_eod_receipts_v1').fetchone() == (0,)
+        assert connection.execute('SELECT COUNT(*) FROM local_eod_provenance_v1').fetchone() == (0,)
+    assert consolidate(source.path, cold, as_of=NOW, free_bytes=RESERVE)['imported'] == 1
 
 
 def test_local_no_samples_is_not_a_zero_candle_and_corruption_is_atomic(source,tmp_path):
@@ -204,26 +261,85 @@ def test_local_no_samples_is_not_a_zero_candle_and_corruption_is_atomic(source,t
         assert c.execute('SELECT cursor FROM local_eod_cursor_v1').fetchone()[0]==0
 
 
-def test_local_rejects_future_revision_and_excess_cold_file(source,tmp_path):
+def test_local_rejects_future_revision(source,tmp_path):
     sample(source,known=NOW+timedelta(minutes=1))
     with pytest.raises(ValueError,match='FUTURE_VERSION'):
         consolidate(source.path,tmp_path/'history.db',as_of=NOW,free_bytes=RESERVE)
-    huge=tmp_path/'large-history.db'
-    with huge.open('wb') as f: f.truncate(2*1024**3+1)
-    assert consolidate(source.path,huge,as_of=NOW,free_bytes=RESERVE)['reason']=='COLD_ARCHIVE_PHYSICAL_BUDGET'
 
 
-def test_repair_never_unions_currency_or_price_basis(tmp_path):
-    store=HistoricalStore(str(tmp_path/'history.db'))
+def test_local_archives_above_old_cold_cap_without_rewriting_provenance(source,tmp_path,monkeypatch):
+    import rc6_local_eod_history as local
+
+    cold = tmp_path/'history.db'
+    sample(source)
+    assert consolidate(source.path, cold, as_of=NOW, free_bytes=RESERVE)['imported'] == 1
+    with sqlite3.connect(cold) as connection:
+        first_receipt = connection.execute('SELECT * FROM local_eod_receipts_v1').fetchone()
+        first_provenance = connection.execute('SELECT * FROM local_eod_provenance_v1').fetchone()
+        connection.execute('CREATE TABLE history_canonical_v2(record TEXT, source TEXT)')
+        connection.execute('INSERT INTO history_canonical_v2 VALUES(?,?)', ('retained', 'PPI_PRODUCTION_HISTORY_REPORTED'))
+
+    original_stat = Path.stat
+    def cold_stat(path, *args, **kwargs):
+        info = original_stat(path, *args, **kwargs)
+        if path != cold:
+            return info
+        values = list(info)
+        values[stat.ST_SIZE] = 2*1024**3+1
+        return type(info)(values)
+
+    statements = []
+    original_connect = local._ColdStore.connect
+    def traced_connect(store):
+        connection = original_connect(store)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(Path, 'stat', cold_stat)
+    monkeypatch.setattr(local._ColdStore, 'connect', traced_connect)
+    sample(source, price='101', known=NOW+timedelta(seconds=1))
+    result = consolidate(source.path, cold, as_of=NOW+timedelta(minutes=1), free_bytes=RESERVE)
+    assert (result['state'], result['imported'], result['cursor']) == ('LOCAL_EOD_READY', 1, 2)
+    assert result['provider_requests'] == result['real_orders_sent'] == 0
+    assert not any('max_page_count' in sql.lower() for sql in statements)
+    with sqlite3.connect(cold) as connection:
+        receipts = connection.execute('SELECT * FROM local_eod_receipts_v1 ORDER BY version_id').fetchall()
+        provenance = connection.execute('SELECT * FROM local_eod_provenance_v1 ORDER BY version_id').fetchall()
+        assert len(receipts) == len(provenance) == 2
+        assert receipts[0] == first_receipt and provenance[0] == first_provenance
+        assert connection.execute('SELECT * FROM history_canonical_v2').fetchall() == [
+            ('retained', 'PPI_PRODUCTION_HISTORY_REPORTED')]
+
+
+def test_repair_never_unions_currency_or_price_basis(tmp_path, monkeypatch):
+    import ct_ppi_history_salvage_hf6 as salvage
+
+    # A short, audited window isolates identity from the annual coverage guard.
+    monkeypatch.setattr(repair, "BOOTSTRAP_START", repair.CUTOFF - timedelta(days=4))
+    contract_id = "issue600-synthetic"
+    monkeypatch.setattr(salvage, "VERIFIED_PPI_HISTORY_CONTRACTS", frozenset({contract_id}))
+    metadata = json.dumps({"history_quality": "FULL_OHLC", "provider_contract_id": contract_id})
+    store = HistoricalStore(str(tmp_path / "history.db"))
     with store.connect() as c:
-        c.execute('CREATE TABLE history_canonical_v2(symbol TEXT,instrument_type TEXT,market TEXT,settlement TEXT,currency TEXT,price_basis TEXT,adjustment_basis TEXT,date TEXT)')
-        rows=[('ARS','RAW','RAW_NO_ADJUSTMENT','2026-09-17'),('ARS','RAW','RAW_NO_ADJUSTMENT','2026-09-21'),
-              ('USD','RAW','RAW_NO_ADJUSTMENT','2026-09-18'),('ARS','SPLIT','SPLIT_SOURCE','2026-09-18')]
-        c.executemany('INSERT INTO history_canonical_v2 VALUES(?,?,?,?,?,?,?,?)',
-            [('GGAL','ACCIONES','BYMA','CI',*r) for r in rows])
+        c.execute("""CREATE TABLE history_canonical_v2(
+            symbol TEXT, instrument_type TEXT, market TEXT, settlement TEXT,
+            currency TEXT, price_basis TEXT, adjustment_basis TEXT, date TEXT,
+            adjusted INTEGER, source TEXT, metadata_json TEXT)""")
+        rows = [
+            ("ARS", "RAW", "RAW_NO_ADJUSTMENT", "2026-09-17", 0),
+            ("ARS", "RAW", "RAW_NO_ADJUSTMENT", "2026-09-21", 0),
+            ("USD", "RAW", "RAW_NO_ADJUSTMENT", "2026-09-18", 0),
+            ("ARS", "SPLIT", "SPLIT_SOURCE", "2026-09-18", 1),
+        ]
+        c.executemany(
+            "INSERT INTO history_canonical_v2 VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            [("GGAL", "ACCIONES", "BYMA", "CI", *row, "PPI_PRODUCTION_HISTORY", metadata)
+             for row in rows],
+        )
     key=('GGAL','ACCIONES','BYMA','CI','ARS','RAW','RAW_NO_ADJUSTMENT')
     result=repair._coverage(store,key)
     assert not result['complete'] and result['missing']==1
+    assert result["first_missing"] == "2026-09-18"
     with pytest.raises(ValueError,match='FULL_SERIES'):
         repair._latest(store,key[:4])
     assert repair._live_identity_unambiguous([key],key)

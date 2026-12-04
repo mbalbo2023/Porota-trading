@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import sqlite3
 
 from rc6_trader_dashboard.datasets import artifact, shadow_rows
-from rc6_trader_dashboard.components import badge
+from rc6_trader_dashboard.components import badge, value_html
+from rc6_trader_dashboard.view_common import CAPACITY
 from rc6_trader_dashboard.navigation import DESTINATIONS
 from rc6_trader_dashboard.shell import render as render_shell
 from rc6_trader_dashboard.views_home import attention
@@ -15,13 +16,13 @@ from rc6_trader_dashboard.projection import Projection, Store
 NOW = datetime(2026, 10, 21, 20, 30, tzinfo=timezone.utc)
 
 
-def page(recorded_at, result="success", *, payload_state="OK"):
+def page(recorded_at, result="success", *, payload_state="OK", **row):
     payload = {"state": payload_state, "recorded_at": recorded_at,
                "timers": [{"unit": "porota-scheduler-export-rc6.timer",
                            "enabled_state": "enabled", "active_state": "active",
                            "last_result": result, "exec_main_status": "203" if result != "success" else "0",
                            "last_trigger": "Wed 2026-10-21 20:25:49 UTC",
-                           "next_elapse": "Wed 2026-10-21 20:50:08 UTC"}]}
+                           "next_elapse": "Wed 2026-10-21 20:50:08 UTC", **row}]}
     projection = SimpleNamespace(now=NOW, offset=0,
                                  bounded_file=lambda name, root=None: (payload, "AVAILABLE"))
     return artifact(projection, "scheduler")
@@ -42,7 +43,11 @@ def test_active_timer_does_not_hide_failed_service_or_stale_snapshot():
     assert failed.rows[0]["state"] == "SERVICE_FAILED"
     assert failed.rows[0]["reason"] == "Service result: exit-code"
     assert "badge-blocked" in badge(failed.rows[0]["state"])
-    stale = page((NOW - timedelta(minutes=4)).isoformat(), "success")
+    within_cadence = page((NOW - timedelta(minutes=4)).isoformat())
+    assert within_cadence.state == "FRESH"
+    assert within_cadence.rows[0]["state"] == "TIMER_ACTIVE"
+    # The deployed timer runs every five minutes with 15 seconds of accuracy.
+    stale = page((NOW - timedelta(minutes=5, seconds=16)).isoformat(), "success")
     assert stale.state == "STALE"
     assert stale.rows[0]["state"] == "NO_VERIFICADO"
     assert stale.rows[0]["freshness"] == "STALE"
@@ -58,7 +63,20 @@ def test_scheduler_service_uses_explicit_interpreter_for_readable_nonexecutables
     assert "ExecStart=/opt/porota-trading/scripts/porota_export_scheduler_state_rc6.sh" not in unit
 
 
-def capacity_page(now, *, phase="OPEN", capacity_changes=None, fresh=True):
+def test_scheduler_explains_absent_run_and_identifies_own_live_publication():
+    recent = (NOW - timedelta(minutes=2)).isoformat()
+    no_run = page(recent, "unknown", execution_state="NO_EXECUTION_OBSERVED")
+    assert no_run.rows[0]["execution_label"] == "Sin ejecución observada"
+    assert no_run.rows[0]["state"] == "NO_VERIFICADO"
+
+    published = page(recent, "unknown", execution_state="RUNNING",
+                     service_sub_state="start", service_started_at="Wed 2026-10-21 20:25:49 UTC",
+                     service="porota-scheduler-export-rc6.service")
+    assert published.rows[0]["state"] == "Instantánea publicada"
+    assert published.rows[0]["last_result"] == "unknown"
+
+
+def capacity_page(now, *, phase="OPEN", capacity_changes=None, capacity_policy=None, fresh=True):
     capacity = {"status": "SHADOW_RECOMMENDATION", "mode": "SHADOW", "safe_limit": 7,
                 "evidence_digest": "a" * 64, "configuration_fingerprint": "b" * 64,
                 "validated_as_of": "2026-10-21T14:00:00+00:00",
@@ -67,7 +85,7 @@ def capacity_page(now, *, phase="OPEN", capacity_changes=None, fresh=True):
                 "real_routes": "NOT_CALLED", "production_limit_modified": False}
     capacity.update(capacity_changes or {})
     report = {"as_of": "2026-10-21T14:00:00+00:00", "capacity_open_status": "OPEN_OBSERVATIONS_RECORDED",
-              "capacity_policy": {"baseline": "OFF_BASELINE", "status": "OFF"},
+              "capacity_policy": {"baseline": "OFF_BASELINE", "status": "OFF"} if capacity_policy is None else capacity_policy,
               "engines": {"SCALPING": {"phase": phase, "capacity": capacity, "discovery": {}}}}
     projection = SimpleNamespace(now=now, offset=0, shadow_fresh=fresh,
                                  shadow={"report": report, "state": "COMMITTED_COHERENT_SHADOW",
@@ -81,8 +99,30 @@ def test_open_capacity_uses_validated_engine_recommendation_not_worker_status():
     assert row["state"] == "SHADOW_RECOMMENDATION"
     assert row["safe_capacity"] == 7
     assert row["endpoint_budgets"] == {"current": 7}
-    assert row["baseline"] == "OFF_BASELINE"  # recommendation != admission approval
     assert "política de admisión independiente" in row["reason"]
+    assert row["baseline"] == "OFF_BASELINE"  # recommendation != admission approval
+    assert row["baseline_mode"] == "OFF_BASELINE" and row["baseline_limit"] is None
+    columns = {field.key: field for field in CAPACITY}
+    assert "baseline" not in columns
+    assert columns["baseline_mode"].kind == "text" and columns["baseline_limit"].kind == "count"
+    assert value_html(row, columns["baseline_mode"]) == "OFF_BASELINE"
+    assert "OFF_BASELINE" not in value_html(row, columns["baseline_limit"])
+
+
+def test_capacity_baseline_uses_only_the_selected_engines_typed_limit():
+    at = datetime(2026, 10, 21, 14, 0, 30, tzinfo=timezone.utc)
+    mode = {"mode": "SHADOW", "status": "SHADOW_BASELINE"}
+    for value, expected in ((0, 0), (40, 40), (True, None), ("40", None), (-1, None)):
+        row = capacity_page(at, capacity_policy={**mode, "baseline_limits": {"SCALPING": value}}).rows[0]
+        assert row["baseline_limit"] == row["baseline"] == expected
+        assert row["baseline_mode"] == "SHADOW"
+        if expected is not None:
+            limit_field = next(field for field in CAPACITY if field.key == "baseline_limit")
+            assert value_html(row, limit_field) == str(expected)
+    row = capacity_page(at, capacity_policy={"baseline_limits": {"EQUITY_SPOT": 20}}).rows[0]
+    assert row["baseline_limit"] is None and row["baseline_mode"] is None and row["baseline"] is None
+    row = capacity_page(at, capacity_policy={"baseline": "OFF_BASELINE", "baseline_limits": {"SCALPING": 40}}).rows[0]
+    assert row["baseline_mode"] == "OFF_BASELINE" and row["baseline_limit"] == row["baseline"] == 40
 
 
 def test_capacity_remains_unverified_outside_open_or_without_current_evidence():
@@ -112,13 +152,19 @@ def test_header_preserves_factual_off_baseline_for_measured_live_cut():
                "heartbeat_freshness": "FRESH", "market_freshness": "STALE"}
     cut = {"report": {"as_of": (NOW - timedelta(seconds=65)).isoformat(),
                       "capacity_policy": {"status": "OFF_BASELINE"}}}
-    p = SimpleNamespace(now=NOW, runtime=runtime, filters={}, shadow=cut, shadow_fresh=True)
+    p = SimpleNamespace(now=NOW, runtime=runtime, filters={}, shadow=cut, shadow_fresh=True,
+                        release_evidence=({}, "El fixture no publicó un marcador de Deploy."))
     tab = destination.tabs[0][0]
     fresh = render_shell(destination, tab, p, "")
     assert "Selector / capacidad</b><span>OFF_BASELINE</span>" in fresh
     p.shadow_fresh = False
     stale = render_shell(destination, tab, p, "")
-    assert "Selector / capacidad</b><span>NO_VERIFICADO</span>" in stale
+    assert "El corte SHADOW no publica una política de capacidad vigente." in stale
+    assert "Selector / capacidad</b><span>NO_VERIFICADO</span>" not in stale
+    p.shadow_fresh = True
+    cut["report"]["capacity_policy"]["status"] = "BASELINE_FAIL_CLOSED"
+    fail_closed = render_shell(destination, tab, p, "")
+    assert "data-status='BASELINE_FAIL_CLOSED'>Cupo base · ampliación dinámica bloqueada" in fail_closed
 
 
 def test_home_attention_highlights_blocking_ars_daily_risk():

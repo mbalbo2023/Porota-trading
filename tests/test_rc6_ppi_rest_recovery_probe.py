@@ -117,6 +117,8 @@ def test_probe_uses_exact_current_and_book_but_never_simulates(
                for _, detail in native_receipts)
     assert all("http_status=200" in detail and "market_timestamp_utc=" in detail
                and "wire_received_at_utc=" in detail for _, detail in native_receipts)
+    assert all("response_settlement_status=ABSENT;response_settlement_literal=;"
+               in detail for _, detail in native_receipts)
 
 
 @pytest.mark.parametrize("defect", [
@@ -881,3 +883,319 @@ def test_open_partial_current_receipt_never_claims_book_or_ready(
     assert report["coverage"]["BONOS"] == {
         "enumerated_exact": 1, "attempted": 1, "native_pair_qa_pass": 0,
         "ready": 0, "hold": 1, "unattempted": 0}
+
+
+def test_ppi_diagnostic_rotation_keeps_visiting_every_paired_receipt_family():
+    assert set(observer.PPI_DIAGNOSTIC_FAMILY_ROTATION) == (
+        observer.OPERATIONAL_FAMILIES - {"CAUCIONES", "FCI"}
+    )
+    assert observer.PPI_DIAGNOSTIC_FAMILY_ROTATION[-1] == "ETFS"
+    cursor, observed = 0, []
+    for _ in observer.PPI_DIAGNOSTIC_FAMILY_ROTATION:
+        family, cursor = observer._next_ppi_diagnostic_family(cursor)
+        observed.append(family)
+    assert observed == list(observer.PPI_DIAGNOSTIC_FAMILY_ROTATION)
+    assert cursor == 0
+    with pytest.raises(ValueError, match="PPI_DIAGNOSTIC_CURSOR_INVALID"):
+        observer._next_ppi_diagnostic_family(-1)
+
+
+def test_ppi_diagnostic_rotation_advances_on_provider_error_and_wraps(catalog_store):
+    first = ("AL30", "BONOS", "BYMA", "ARS", "INMEDIATA")
+    second = ("AL31", "BONOS", "BYMA", "ARS", "INMEDIATA")
+    with catalog_store.connect() as c:
+        c.execute("""INSERT INTO financial_instrument_catalog
+            SELECT ?,instrument_type,market,currency,settlement,'REQUEST_CANDIDATE',
+                   description,last_seen_at,run_id,status,capability,
+                   json_set(json_remove(metadata_json, '$.settlement'), '$.ticker', ?)
+            FROM financial_instrument_catalog WHERE ticker='AL30'""", (second[0], second[0]))
+
+    class MissingMarketData:
+        def capture_guarded_native(self, endpoint, key, *, priority):
+            assert (endpoint, key, priority) == ("current", first, "DISCOVERY")
+            raise ValueError("PPI_NATIVE_CURRENT_UNAVAILABLE")
+
+    result = _ppi_direct_rest_observe_only(
+        MissingMarketData(), catalog_store, family="BONOS", confirm_settlement=True)
+    assert result["status"] == "PROVIDER_OR_CONTRACT_HOLD"
+    assert tuple(result["identity"]) == first
+    assert _ppi_direct_rest_probe_candidates(catalog_store, family="BONOS", after=first) == [second]
+    assert _ppi_direct_rest_probe_candidates(catalog_store, family="BONOS", after=second) == [first]
+
+
+def test_native_discovery_prioritizes_recorded_trades_for_pending_exact_keys(catalog_store):
+    key = ("AL99", "BONOS", "BYMA", "ARS", "INMEDIATA")
+    _support_schema(catalog_store)
+    with catalog_store.connect() as c:
+        c.execute("""UPDATE financial_instrument_catalog
+          SET settlement_source='REQUEST_CANDIDATE',
+              metadata_json=json_remove(metadata_json, '$.settlement') WHERE ticker='AL30'""")
+        c.execute("""INSERT INTO financial_instrument_catalog
+          SELECT 'AL99',instrument_type,market,currency,settlement,settlement_source,
+                 description,last_seen_at,run_id,status,capability,
+                 json_set(metadata_json,'$.ticker','AL99')
+          FROM financial_instrument_catalog WHERE ticker='AL30'""")
+        observer.financial_catalog.sync_candidate_universe(c, "2026-11-24T16:00:00Z")
+        c.execute("""INSERT INTO market_snapshots
+          (source,observed_at,symbol,asset_class,settlement,last,bid,ask,bid_size,ask_size,
+           currency,market,book_at,trade_at,last_kind)
+          VALUES ('PRODUCTION_PAPER','2026-11-24T15:00:00+00:00','AL99','BONOS',
+                  'INMEDIATA','100','99','101','5','5','ARS','BYMA',
+                  '2026-11-24T15:00:00+00:00','2026-11-24T15:00:00+00:00','TRADE')""")
+
+    assert _ppi_direct_rest_probe_candidates(
+        catalog_store, family="BONOS", pending_settlement=True) == [key]
+    assert _ppi_direct_rest_probe_candidates(
+        catalog_store, family="BONOS", after=key, pending_settlement=True) == [
+            ("AL30", "BONOS", "BYMA", "ARS", "INMEDIATA")]
+    with catalog_store.connect() as c:
+        assert c.execute("""SELECT can_simulate FROM candidate_identity_v2
+                             WHERE ticker='AL99' AND instrument_type='BONOS'""").fetchone()[0] == 0
+
+
+def test_native_discovery_uses_spare_turns_and_keeps_exact_cursor(catalog_store, monkeypatch):
+    families = observer.PPI_DIAGNOSTIC_FAMILY_ROTATION
+    monkeypatch.setattr(observer, "_market_open", lambda: True)
+    monkeypatch.setattr(observer, "_ppi_direct_rest_probe_candidates",
+                        lambda store, *, family, after, pending_settlement:
+                        [(family, family, "BYMA", "ARS", "INMEDIATA")] if after is None else [])
+    observed = []
+
+    def capture(reader, store, key, *, pre_wire, **_):
+        pre_wire()
+        observed.append(key)
+        return {"status": "FRESH_OBSERVED", "native_receipts": ["current", "book"],
+                "settlement_attested": key[1] == families[0]}
+
+    monkeypatch.setattr(observer, "_observe_native_candidate", capture)
+    after = {}
+    pulse = observer.time.monotonic()
+    cursor, _, result = observer._discover_native_settlements(
+        object(), catalog_store, slots=2, deadline=pulse + 20, cursor=0, after=after,
+        last_pulse=pulse)
+    assert [key[1] for key in observed] == list(families[:2])
+    assert after == dict(zip(families, observed))
+    assert cursor == 2
+    assert result == {"slots": 2, "attempted": 2, "fresh_pairs": 2, "attested": 1}
+
+
+def test_open_rotation_materializes_one_bounded_plan_for_multiple_same_family_keys(
+        catalog_store, monkeypatch):
+    family = "BONOS"
+    keys = [(f"AL{i}", family, "BYMA", "ARS", "INMEDIATA") for i in range(30, 33)]
+    reads = []
+
+    def batch(_store, *, limit, family, after, pending_settlement):
+        reads.append((limit, family, after, pending_settlement))
+        return keys[1:]
+
+    monkeypatch.setattr(observer, "PPI_DIAGNOSTIC_FAMILY_ROTATION", (family,))
+    monkeypatch.setattr(observer, "_market_open", lambda: True)
+    monkeypatch.setattr(observer, "_ppi_direct_rest_probe_candidates", lambda *_a, **_kw: keys[:1])
+    monkeypatch.setattr(observer, "_ppi_rest_probe_keys", batch)
+    monkeypatch.setattr(observer, "_observe_native_candidate", lambda *_a, **_kw: {
+        "status": "FRESH_OBSERVED", "native_receipts": ["current", "book"], "settlement_attested": True})
+    pulse = observer.time.monotonic()
+    after = {}
+    _, _, result = observer._discover_native_settlements(
+        object(), catalog_store, slots=3, deadline=pulse + 10, cursor=0, after=after, last_pulse=pulse)
+    assert reads == [(2, family, keys[0], True)]
+    assert after == {family: keys[-1]} and result["attested"] == 3
+
+
+@pytest.mark.parametrize(("second_read", "reason"), [
+    ("429", "PPI_NATIVE_HTTP_429"),
+    ("exit", "PPI_OPEN_EXIT_EXPOSURE_PRESENT"),
+])
+def test_native_discovery_stops_on_wire_backoff_and_new_exit(
+        catalog_store, monkeypatch, second_read, reason):
+    from rc6_ppi_gateway_reader_adapter import GatewayEvidenceRejected
+
+    key = ("AL30", "BONOS", "BYMA", "ARS", "INMEDIATA")
+    monkeypatch.setattr(observer, "_market_open", lambda: True)
+    monkeypatch.setattr(observer, "_ppi_direct_rest_probe_candidates",
+                        lambda *_args, **kw: [key] if kw["family"] == "BONOS" else [])
+    sent = []
+    monkeypatch.setattr(catalog_store, "open_positions",
+                        lambda: [object()] if sent and second_read == "exit" else [])
+
+    class Reader:
+        def capture_guarded_native(self, endpoint, identity, *, priority):
+            sent.append(endpoint)
+            if endpoint == "book":
+                raise GatewayEvidenceRejected("PPI_NATIVE_HTTP_429")
+            data = {"date": observer.now_iso(), "price": 100}
+            return {"native_payload": data, "guard_wire_receipt": {
+                "schema": "RC6_PPI_NATIVE_WIRE_RECEIPT_V1", "endpoint": endpoint,
+                "http_method": "GET", "http_status_code": 200, "adapter_send_invoked": True,
+                "adapter_response_completed": True,
+                "request_identity_3key": [identity[0], identity[1], identity[4]],
+                "claimed_five_key": list(identity), "raw_body_sha256": "a" * 64}}
+
+    pulse = observer.time.monotonic()
+    after = {}
+    _, _, result = observer._discover_native_settlements(
+        Reader(), catalog_store, slots=10, deadline=pulse + 20, cursor=0,
+        after=after, last_pulse=pulse)
+    assert sent == (["current", "book"] if second_read == "429" else ["current"])
+    assert after == ({} if second_read == "429" else {"BONOS": key})
+    assert result == {"slots": 10, "attempted": 1, "fresh_pairs": 0,
+                      "attested": 0, "reason": reason}
+
+
+def test_complementary_duplicate_does_not_suppress_unique_primary_ppi_probe(catalog_store):
+    # Same native request 3-key but only ONE PPI-primary identity. An IOL
+    # complementary alias is not an independently authenticated PPI collision.
+    with catalog_store.connect() as c:
+        c.execute("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                  ("AL30", "BONOS", "BYMA", "USD", "INMEDIATA",
+                   "IOL_COMPLEMENTARY", "OFFHOST", "2026-11-20T15:00:00Z",
+                   "RUN_TEST", "AVAILABLE", "NOT_READY",
+                   json.dumps({"_discovery_source": "IOL_COMPLEMENTARY"})))
+    assert _ppi_direct_rest_probe_candidates(catalog_store, limit=3) == [
+        ("AL30", "BONOS", "BYMA", "ARS", "INMEDIATA")]
+    # Two genuinely distinct PPI-PRIMARY keys sharing the request would be
+    # blocked by the existing GGAL/ARS versus GGAL/USD fixture.
+
+
+@pytest.mark.parametrize("payload,expected", [
+    ({"settlement": "a-24hs", "instrument": {"settlement": "T1"}}, ("EXPLICIT", "a-24hs")),
+    ({"Settlement": "CI", "identity": {"term": "INMEDIATA"}}, ("EXPLICIT", "CI")),
+    ({"settlement": "CI", "instrument": {"settlement": "T1"}}, ("UNVERIFIED", "")),
+    ({"settlement": "CI\n"}, ("UNVERIFIED", "")),
+    ({"date": "2026-11-20T14:00:00Z", "price": 123.4}, ("ABSENT", "")),
+])
+def test_native_settlement_preserves_literal_and_compares_alias_meaning(payload, expected):
+    assert observer.native_ppi_response_settlement(payload) == expected
+
+
+@pytest.mark.parametrize("family,ticker,expected", [
+    ("FCI", "FUNDX", "FCI_CURRENT_REFERENCE_OBSERVED"),
+    ("CAUCIONES", "PESOS1", "CAUCION_CURRENT_REFERENCE_OBSERVED"),
+])
+def test_native_reference_family_never_requires_spot_book_or_marks_ready(
+        tmp_path, family, ticker, expected):
+    store = PaperStore(str(tmp_path / "paper.sqlite"))
+    init_schema(store)
+    key = (ticker, family, "BYMA", "ARS", "INMEDIATA")
+    with store.connect() as c:
+        c.execute("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (*key, "REQUEST_CANDIDATE", "OFFHOST",
+                   datetime.now(timezone.utc).isoformat(), "RUN_TEST",
+                   "STALE", "NOT_READY", json.dumps({
+                       "_discovery_source": "PPI_PRIMARY", "ticker": ticker,
+                       "type": family, "market": "BYMA", "currency": "ARS"})))
+    stamp = datetime.now(timezone.utc).isoformat()
+
+    class NativeReferenceReader:
+        def __init__(self):
+            self.methods = []
+
+        def capture_guarded_native(self, endpoint, five_key, *, priority):
+            self.methods.append(endpoint)
+            assert endpoint == "current" and priority == "DISCOVERY"
+            assert tuple(five_key) == key
+            return {"native_payload": {"date": stamp, "price": 123.4, "settlement": "CI"},
+                    "guard_wire_receipt": {
+                        "schema": "RC6_PPI_NATIVE_WIRE_RECEIPT_V1",
+                        "endpoint": "current", "http_status_code": 200,
+                        "http_method": "GET", "adapter_send_invoked": True,
+                        "adapter_response_completed": True,
+                        "request_identity_3key": [ticker, family, "INMEDIATA"],
+                        "claimed_five_key": list(key), "received_at_utc": stamp,
+                        "raw_body_sha256": "a" * 64}}
+
+    reader = NativeReferenceReader()
+    result = observer._ppi_direct_rest_observe_only(reader, store, family=family)
+    assert reader.methods == ["current"]
+    assert result["status"] == expected and result["paper_ready"] is False
+    assert result["native_receipts"] == ["current"]
+    with store.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM market_snapshots").fetchone()[0] == 0
+        assert c.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM paper_events WHERE event_type='PPI_DIRECT_REST_REFERENCE_OBSERVED'").fetchone()[0] == 1
+        witness = c.execute("SELECT detail FROM paper_events WHERE event_type='PPI_DIRECT_REST_NATIVE_WIRE_WITNESS'").fetchone()[0]
+        assert "response_settlement_status=EXPLICIT;response_settlement_literal=CI;" in witness
+
+
+@pytest.mark.parametrize("bad_reference", [False, True])
+def test_open_receipts_distinguish_fci_and_caucion_references_from_book(
+        catalog_store, monkeypatch, bad_reference):
+    with catalog_store.connect() as c:
+        for ticker, family in (("FUNDX", "FCI"), ("PESOS1", "CAUCIONES")):
+            raw = {"_discovery_source": "PPI_PRIMARY", "ticker": ticker,
+                   "type": family, "market": "BYMA", "currency": "ARS"}
+            c.execute("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (ticker, family, "BYMA", "ARS", "INMEDIATA", "REQUEST_CANDIDATE",
+                       "OFFHOST", ART_OPEN.isoformat(), "OFFHOST", "AVAILABLE",
+                       "NOT_READY", json.dumps(raw)))
+    reader = _ready_open_scanner(catalog_store, monkeypatch)
+    command_id = _queued_command(catalog_store, OPEN_BATCH, created_at=ART_OPEN)
+    stamp = datetime.now(timezone.utc).isoformat()
+    calls = []
+
+    def capture(endpoint, key, *, priority):
+        calls.append((key[0], endpoint))
+        if endpoint == "current":
+            payload = {"date": stamp, "price": None if bad_reference and key[1] == "FCI" else 101}
+        else:
+            payload = {"date": stamp,
+                       "bids": [{"position": 1, "price": 100, "quantity": 1}],
+                       "offers": [{"position": 1, "price": 102, "quantity": 1}]}
+        return {"native_payload": payload, "guard_wire_receipt": {
+            "schema": "RC6_PPI_NATIVE_WIRE_RECEIPT_V1", "endpoint": endpoint,
+            "adapter_send_invoked": True, "adapter_response_completed": True,
+            "http_status_code": 200, "http_method": "GET",
+            "request_identity_3key": [key[0], key[1], key[4]], "claimed_five_key": list(key),
+            "received_at_utc": stamp, "raw_body_sha256": "a" * 64}}
+
+    reader.capture_guarded_native = capture
+    observer._run_ppi_open_command(catalog_store, reader, command_id, OPEN_BATCH, now=ART_OPEN)
+    status, raw = _command_receipt(catalog_store, command_id)
+    assert status == "EVIDENCE"
+    report = json.loads(raw)
+    assert report["statuses"]["CAUCIONES"] == "CAUCION_CURRENT_REFERENCE_OBSERVED"
+    assert report["statuses"]["FCI"] == (
+        "REFERENCE_UNUSABLE" if bad_reference else "FCI_CURRENT_REFERENCE_OBSERVED")
+    assert report["paper_ready"] is report["order_authority"] is False
+    for family in ("CAUCIONES", "FCI"):
+        assert report["coverage"][family] == {
+            "enumerated_exact": 0, "attempted": 1, "native_pair_qa_pass": 0,
+            "ready": 0, "hold": 1, "unattempted": 0}
+    assert calls == [("AL30", "current"), ("AL30", "book"),
+                     ("PESOS1", "current"), ("FUNDX", "current")]
+    with catalog_store.connect() as c:
+        assert [row[0] for row in c.execute("SELECT symbol FROM market_snapshots")] == ["AL30"]
+
+
+@pytest.mark.parametrize("bad_price", [0, -1, None])
+def test_native_reference_unusable_never_becomes_fresh_or_ready(tmp_path, bad_price):
+    store = PaperStore(str(tmp_path / "paper.sqlite"))
+    init_schema(store)
+    key = ("FUNDX", "FCI", "BYMA", "ARS", "INMEDIATA")
+    with store.connect() as c:
+        c.execute("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (*key, "REQUEST_CANDIDATE", "OFFHOST",
+                   datetime.now(timezone.utc).isoformat(), "RUN_TEST",
+                   "STALE", "NOT_READY", json.dumps({
+                       "_discovery_source": "PPI_PRIMARY", "ticker": key[0],
+                       "type": "FCI", "market": "BYMA", "currency": "ARS"})))
+    stamp = datetime.now(timezone.utc).isoformat()
+
+    class Ref:
+        def capture_guarded_native(self, endpoint, five_key, *, priority):
+            assert endpoint == "current"
+            return {"native_payload": {"date": stamp, "price": bad_price},
+                    "guard_wire_receipt": {
+                        "schema": "RC6_PPI_NATIVE_WIRE_RECEIPT_V1",
+                        "endpoint": "current", "http_status_code": 200,
+                        "http_method": "GET", "adapter_send_invoked": True,
+                        "adapter_response_completed": True,
+                        "request_identity_3key": [key[0], key[1], key[4]],
+                        "claimed_five_key": list(key),
+                        "raw_body_sha256": "f" * 64}}
+    observed = observer._ppi_direct_rest_observe_only(Ref(), store, family="FCI")
+    assert observed["status"] == "REFERENCE_UNUSABLE"
+    assert observed["paper_ready"] is False
+    with store.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM market_snapshots").fetchone()[0] == 0

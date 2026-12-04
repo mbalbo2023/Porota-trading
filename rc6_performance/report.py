@@ -1,6 +1,8 @@
 """Read-only evidence reports. Detailed output belongs in private/runtime artifacts."""
 import hashlib
 import json
+import os
+import re
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
@@ -8,11 +10,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .common import stamp
+from .common import canonical, stamp
 from .metrics import decision_funnel, exit_latencies, trade_metrics
 from .costs import realized_round_trip_cost
 from .scanner import ScanBudget
-from .segments import evidence_paths
+from .segments import evidence_bytes, evidence_paths
+
+
+REPORT_FILE_LIMIT_BYTES = 1024**2  # Market Watch's bounded JSON reader.
 
 
 def evidence_report(path, *, event_limit=10000):
@@ -150,3 +155,40 @@ def evidence_report(path, *, event_limit=10000):
             "forward_signal_evaluation": {"status": "NO_VERIFICADO",
                                           "reason": "requires exact decision clock and frozen out-of-sample labels"},
             "shadow_gate": {"status": "NO_VERIFICADO", "reason": "expected_move_not_calibrated"}}
+
+
+def worker_report_bytes(path, cycle, *, segment_limit, disk_reserve):
+    """Publish one compact current-segment summary. The CLI reads the archive."""
+    shards = evidence_paths(path)
+    report = evidence_report(shards[-1], event_limit=1000)
+    sizes = [evidence_bytes(shard) for shard in shards]
+    if evidence_paths(path) != shards:
+        raise ValueError("EVIDENCE_SEGMENTS_CHANGED_DURING_REPORT")
+    report["publication"] = {
+        "scope": "ACTIVE_SEGMENT_SUMMARY", "status": "AVAILABLE",
+        "observed_at": report["generated_at"],
+    }
+    for field, key in (("source_sha", "POROTA_BUILD_SHA"), ("source_tree", "POROTA_CANDIDATE_TREE_SHA")):
+        value = os.getenv(key, "")
+        report["publication"][field] = value if re.fullmatch(r"[0-9a-f]{40}", value) else None
+    report["capture"] = {"status": cycle["status"], "rows": cycle["rows"]}
+    report["storage"] = {
+        "segments": len(shards), "active_bytes": sizes[-1], "retained_bytes": sum(sizes),
+        "segment_limit_bytes": segment_limit, "disk_reserve_bytes": disk_reserve,
+    }
+    report["funnel"].pop("lineage")
+    report["economic_cohorts_count"] = len(report.pop("economic_cohorts"))
+    report["unverified_positions_count"] = len(report.pop("unverified_positions"))
+    payload = (canonical(report) + "\n").encode("utf-8")
+    if len(payload) <= REPORT_FILE_LIMIT_BYTES:
+        return payload
+
+    # The reader can still surface the reason and disk receipt. Withhold the
+    # report clock so a diagnostics file cannot certify fresh measurements.
+    report["publication"].update(status="REPORT_BYTE_BUDGET_EXHAUSTED", attempted_bytes=len(payload))
+    diagnostic = {key: report[key] for key in (
+        "schema", "mode", "decision_effect", "real_order_routes", "publication", "capture", "storage",
+        "economic_edge_validated",
+    )}
+    diagnostic["generated_at"] = None
+    return (canonical(diagnostic) + "\n").encode("utf-8")

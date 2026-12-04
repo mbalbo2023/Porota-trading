@@ -23,13 +23,15 @@ from bs_instrument_contracts import (aware_datetime, cash_currency,
                                      contract_from_metadata, decimal_value,
                                      family_name)
 from cf_sale_settlement import conservative_unconfirmed_availability
-from rc6_fixed_income_event_reducer import EconomicEvent, PositionSeed, reduce_events
+from rc6_fixed_income_event_reducer import EconomicEvent, PositionSeed, reduce_events, sale_entitlement_time
 from rc6_fixed_income_runtime import _json, _digest
+from rc6_lelink_paper_maturity import is_lelink_lot, validate_lelink_event
 
 PAPER_ONLY = True
 ENTRY_AUTHORITY = False
 REAL_ROUTES_USED = ()
 RECEIPT_SCHEMA = "rc6.fixed-income-economic-receipt.v1"
+NATIVE_MATURITY_MODE = "FI_NATIVE_MATURITY_EVENT_LEDGER_V1"
 MAX_RECEIPT_BYTES = 256 * 1024
 MAX_SOURCE_BYTES = 16 * 1024 * 1024
 MAX_LOT_EVENTS = 4096
@@ -85,6 +87,8 @@ def _seed(db, paper_id):
             or not paper_id.startswith("PAPER-")):
         raise ValueError("FI_LEDGER_PAPER_FIXED_INCOME_REQUIRED")
     fills = db.execute("SELECT * FROM paper_fills WHERE paper_id=? ORDER BY id", (paper_id,)).fetchall()
+    buys = [fill for fill in fills if fill["side"] == "BUY_SIMULATED"]
+    sells = [fill for fill in fills if fill["side"] == "SELL_SIMULATED"]
     terminal = False
     if (family == "LETRAS" and root["status"] == "CLOSED"
             and root["close_reason"] == "FI_NATIVE_MATURITY_REVIEWED"):
@@ -94,11 +98,20 @@ def _seed(db, paper_id):
                               (paper_id,)).fetchone() if present else None)
         terminal = (receipt is not None and root["closed_at"] is not None
                     and aware_datetime(receipt[0]) == aware_datetime(root["closed_at"]))
-    if (len(fills) != 1 or fills[0]["side"] != "BUY_SIMULATED"
-            or fills[0]["source"] != "PRODUCTION_PAPER"
+    if sells and family in {"BONOS", "OBLIGACIONES"}:
+        from rc6_fixed_income_paper_market_sale import REASON, sale_rows_checked
+        allocated = sale_rows_checked(db, paper_id)
+        if {row["fill_id"] for row in allocated} != {fill["id"] for fill in sells}:
+            raise ValueError("FI_LEDGER_INTACT_BUY_LOT_REQUIRED: NATIVE_SALE_RECEIPT_MISSING")
+        terminal = (root["status"] == "CLOSED" and root["close_reason"] == REASON
+                    and aware_datetime(root["closed_at"]) == aware_datetime(sells[-1]["filled_at"]))
+    elif sells:
+        raise ValueError("FI_LEDGER_INTACT_BUY_LOT_REQUIRED")
+    if (len(buys) != 1 or len(fills) != 1 + len(sells)
+            or buys[0]["source"] != "PRODUCTION_PAPER"
             or (root["status"] != "OPEN" and not terminal)):
         raise ValueError("FI_LEDGER_INTACT_BUY_LOT_REQUIRED")
-    buy = dict(fills[0])
+    buy = dict(buys[0])
     quantity = decimal_value(root["quantity"], "nominal", positive=True)
     if (decimal_value(buy["quantity"], "buy nominal", positive=True) != quantity
             or aware_datetime(buy["filled_at"]) != aware_datetime(root["opened_at"])
@@ -117,11 +130,39 @@ def _seed(db, paper_id):
     immutable = {key: root[key] for key in ("paper_id", "source", "symbol", "asset_class",
                  "market", "currency", "settlement", "quantity", "entry_price", "entry_cost", "opened_at")}
     immutable.update(contract=asdict(contract), buy=buy)
+    maturity_plan = features.get("fixed_income_exit_plan")
+    if family == "LETRAS" and isinstance(maturity_plan, dict) and "reviewed_obligation_id" in maturity_plan:
+        immutable["reviewed_maturity_plan"] = {
+            key: value for key, value in maturity_plan.items() if key != "revoked"}
     digest = _hash(_canonical(immutable).encode())
     seed = PositionSeed(paper_id, root["symbol"], family, root["market"], root["settlement"],
                         root["currency"], str(quantity), "VN", root["opened_at"],
                         "paper-fill:" + str(buy["id"]), digest)
     return seed
+
+
+def record_opening_lot(connection, paper_id):
+    """Attach the existing FI projection to the new BUY in its transaction."""
+    if not connection.in_transaction:
+        raise ValueError("FI_LEDGER_OPENING_TRANSACTION_REQUIRED")
+    safety = connection.execute(
+        "SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+    if not safety or safety[0] != "PRODUCTION_PAPER" or type(safety[1]) is not int or safety[1] != 0:
+        raise ValueError("FI_LEDGER_PAPER_SAFETY_REQUIRED")
+    seed = _seed(connection, paper_id)
+    connection.execute("INSERT INTO paper_fi_lots VALUES(?,?,?)",
+                       (paper_id, _canonical(asdict(seed)), seed.position_sha256))
+
+
+def paper_entitlement_settlement(term, opened_at, *, family, market, currency):
+    term = term.upper()
+    if term in {"INMEDIATA", "CI", "T+0"}:
+        return aware_datetime(opened_at), "PAPER_CI_AT_TRADE"
+    if term in {"A-24HS", "24HS", "T+1"}:
+        return conservative_unconfirmed_availability(
+            term, opened_at, family=family, market=market, currency=currency
+        ), "PAPER_CONSERVATIVE_FULL_SETTLEMENT_DATE"
+    return None, ""
 
 
 def _entitlement(seed, event, receipt, at, prior_events):
@@ -143,16 +184,9 @@ def _entitlement(seed, event, receipt, at, prior_events):
             and opened <= settled <= record_at
             and known <= aware_datetime(event.recorded_at) <= at):
         raise ValueError("FI_LEDGER_NOT_ENTITLED_OR_CLOCK_INVALID")
-    term = seed.settlement.upper()
-    if term in {"INMEDIATA", "CI", "T+0"}:
-        expected, basis = opened, "PAPER_CI_AT_TRADE"
-    elif term in {"A-24HS", "24HS", "T+1"}:
-        expected = conservative_unconfirmed_availability(
-            term, seed.opened_at, family=seed.family, market=seed.market,
-            currency=seed.trading_currency)
-        basis = "PAPER_CONSERVATIVE_FULL_SETTLEMENT_DATE"
-    else:
-        expected, basis = None, ""
+    expected, basis = paper_entitlement_settlement(
+        seed.settlement, seed.opened_at, family=seed.family, market=seed.market,
+        currency=seed.trading_currency)
     if expected is None or settled != expected or proof.get("settlement_basis") != basis:
         raise ValueError("FI_LEDGER_SETTLEMENT_MODEL_UNVERIFIED")
     entitled_nominal = decimal_value(seed.initial_nominal, "initial nominal", positive=True)
@@ -160,6 +194,8 @@ def _entitlement(seed, event, receipt, at, prior_events):
         if (prior.event_id != event.event_id and prior.kind == "AMORTIZATION"
                 and aware_datetime(prior.effective_at) <= record_at):
             entitled_nominal -= decimal_value(prior.nominal_redeemed, "redeemed nominal", positive=True)
+        if prior.kind == "MARKET_SALE" and sale_entitlement_time(seed, prior) <= record_at:
+            entitled_nominal -= decimal_value(prior.nominal_redeemed, "sold nominal", positive=True)
     if entitled_nominal != decimal_value(event.nominal_base, "entitled nominal", positive=True):
         raise ValueError("FI_LEDGER_RECORD_DATE_NOMINAL_MISMATCH")
     # The source-confirmed amount is scaled from an explicit unit convention;
@@ -170,6 +206,39 @@ def _entitlement(seed, event, receipt, at, prior_events):
             decimal_value(event.nominal_base, "coupon nominal", positive=True))
     if decimal_value(event.cash_amount, "cash", nonnegative=True) != base * per_vn:
         raise ValueError("FI_LEDGER_PAYMENT_UNIT_MISMATCH")
+
+
+def _opening_maturity_obligation(db, seed, event, receipt):
+    if seed.family != "LETRAS":
+        return
+    root = db.execute("SELECT features_json FROM paper_positions WHERE paper_id=?",
+                      (seed.paper_id,)).fetchone()
+    plan = json.loads(root[0]).get("fixed_income_exit_plan")
+    # Older PAPER positions predate frozen obligation economics. Their existing
+    # independently reviewed receipt contract remains readable and replayable.
+    if not isinstance(plan, dict) or "reviewed_obligation_id" not in plan:
+        return
+    if (plan.get("mode") != NATIVE_MATURITY_MODE
+            or event.obligation_id != plan["reviewed_obligation_id"]):
+        raise ValueError("FI_LEDGER_OPENING_OBLIGATION_MISMATCH")
+    lelink = is_lelink_lot(seed)
+    if lelink and event.kind == "FIXING":
+        return
+    # D30N6's cash was validated against the fixing, even if the opening
+    # plan could only freeze the obligation and entitlement dates.
+    has_frozen_cash = not lelink or "redemption_cash" in plan
+    proof = receipt.get("entitlement") or {}
+    if (event.kind != "AMORTIZATION"
+            or event.payment_currency != seed.trading_currency
+            or aware_datetime(event.effective_at) != aware_datetime(plan["exit_at"])
+            or aware_datetime(proof["ex_at"]) != aware_datetime(plan["ex_at"])
+            or aware_datetime(proof["record_at"]) != aware_datetime(plan["record_at"])
+            or decimal_value(event.nominal_redeemed, "redemption VN", positive=True) !=
+               decimal_value(seed.initial_nominal, "entry VN", positive=True)
+            or (has_frozen_cash and
+                decimal_value(event.cash_amount, "redemption cash", positive=True) !=
+                decimal_value(plan["redemption_cash"], "plan cash", positive=True))):
+        raise ValueError("FI_LEDGER_OPENING_OBLIGATION_MISMATCH")
 
 
 def apply_verified_receipt(store, *, receipt_bytes, approved_sha256, source_bytes, applied_at):
@@ -191,6 +260,8 @@ def apply_verified_receipt(store, *, receipt_bytes, approved_sha256, source_byte
             or receipt.get("review_authority") != "RELEASE_REVIEWED_ECONOMIC_EVENT"):
         raise ValueError("FI_LEDGER_REVIEW_ATTESTATION_INVALID")
     event = EconomicEvent(**receipt["event"])
+    if event.kind == "MARKET_SALE":
+        raise ValueError("FI_LEDGER_MARKET_SALE_SEPARATE_ATOMIC_ROUTE_REQUIRED")
     if _hash(source_bytes) != _digest(event.source_sha256):
         raise ValueError("FI_LEDGER_SOURCE_HASH_MISMATCH")
     at, booked_at = aware_datetime(applied_at), _time(applied_at)
@@ -210,7 +281,12 @@ def apply_verified_receipt(store, *, receipt_bytes, approved_sha256, source_byte
         rows = db.execute("SELECT * FROM paper_fi_economic_events WHERE paper_id=? ORDER BY id",
                           (seed.paper_id,)).fetchall()
         prior_events = tuple(EconomicEvent(**json.loads(row["event_json"])) for row in rows)
+        entitlement_records = {row["event_id"]: row["entitlement_record_at"]
+                               for row in rows if row["entitlement_record_at"]}
         _entitlement(seed, event, receipt, at, prior_events)
+        if is_lelink_lot(seed):
+            validate_lelink_event(seed, event, prior_events, as_of=at)
+        _opening_maturity_obligation(db, seed, event, receipt)
         prior = next((row for row in rows if row["event_id"] == event.event_id), None)
         if prior:
             if prior["receipt_sha256"] != approved_sha256:
@@ -218,12 +294,14 @@ def apply_verified_receipt(store, *, receipt_bytes, approved_sha256, source_byte
             # A repeated read does not roll ingestion time backwards or revise cash.
             if at < max(aware_datetime(row["booked_at"]) for row in rows):
                 raise ValueError("FI_LEDGER_BOOKING_CLOCK_ROLLBACK")
-            return reduce_events(seed, tuple(EconomicEvent(**json.loads(row["event_json"]))
-                                             for row in rows), as_of=applied_at)
+            return reduce_events(seed, prior_events, as_of=applied_at,
+                                 entitlement_records=entitlement_records)
         # Closed terminal seeds remain readable for PIT/replay, not writable.
         # Even a cash-free fixing would invalidate the approved terminal DAG.
-        if db.execute("SELECT status FROM paper_positions WHERE paper_id=?",
-                      (seed.paper_id,)).fetchone()[0] != "OPEN":
+        status = db.execute("SELECT status,close_reason FROM paper_positions WHERE paper_id=?",
+                            (seed.paper_id,)).fetchone()
+        from rc6_fixed_income_paper_market_sale import REASON
+        if status[0] != "OPEN" and not (status[1] == REASON and event.kind == "COUPON"):
             raise ValueError("FI_LEDGER_TERMINAL_CLOSED")
         # Capacity limits new events, never an exact replay already committed.
         if len(rows) >= MAX_LOT_EVENTS:
@@ -238,12 +316,20 @@ def apply_verified_receipt(store, *, receipt_bytes, approved_sha256, source_byte
             for row in rows:
                 if row["kind"] == "FIXING":
                     continue
+                if row["kind"] == "MARKET_SALE":
+                    sold = EconomicEvent(**json.loads(row["event_json"]))
+                    if aware_datetime(event.effective_at) <= aware_datetime(sold.recorded_at):
+                        raise ValueError("FI_LEDGER_RETROACTIVE_AMORTIZATION_CHANGES_SOLD_BASIS")
+                    continue
                 if row["entitlement_record_at"] is None:
                     raise ValueError("FI_LEDGER_PRIOR_ENTITLEMENT_UNVERIFIED")
                 if aware_datetime(event.effective_at) <= aware_datetime(row["entitlement_record_at"]):
                     raise ValueError("FI_LEDGER_RETROACTIVE_AMORTIZATION_CHANGES_ENTITLEMENT")
         events = prior_events + (event,)
-        snapshot = reduce_events(seed, events, as_of=applied_at)
+        if event.kind != "FIXING":
+            entitlement_records[event.event_id] = receipt["entitlement"]["record_at"]
+        snapshot = reduce_events(seed, events, as_of=applied_at,
+                                 entitlement_records=entitlement_records)
         db.execute("INSERT OR IGNORE INTO paper_fi_lots VALUES(?,?,?)",
                    (seed.paper_id, seed_json, seed.position_sha256))
         inserted = db.execute("""INSERT INTO paper_fi_economic_events
@@ -281,7 +367,8 @@ def snapshot_at(connection, paper_id, as_of):
         return None
     seed = PositionSeed(**json.loads(row[0]))
     at = aware_datetime(as_of)
-    events = [EconomicEvent(**json.loads(row[0])) for row in connection.execute(
-        "SELECT event_json,booked_at FROM paper_fi_economic_events WHERE paper_id=? ORDER BY id", (paper_id,))
-        if aware_datetime(row[1]) <= at]
-    return reduce_events(seed, events, as_of=as_of)
+    rows = [row for row in connection.execute("""SELECT event_id,event_json,booked_at,entitlement_record_at
+         FROM paper_fi_economic_events WHERE paper_id=? ORDER BY id""", (paper_id,)) if aware_datetime(row[2]) <= at]
+    events = [EconomicEvent(**json.loads(row[1])) for row in rows]
+    return reduce_events(seed, events, as_of=as_of,
+                         entitlement_records={row[0]: row[3] for row in rows if row[3]})

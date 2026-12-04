@@ -133,7 +133,13 @@ def trace_spot_signal(function):
         context["signal_at"] = native_clock(broker)
         context["clock_mode"] = "NATIVE" if broker.clock_fn else "EVENT_TIME_SIMULATION_UNVERIFIED"
         features["performance_lineage"] = context
-        features.setdefault("reason_code", "BASELINE_BUY" if action == "BUY" else "PRE_SIGNAL_OR_DATA_HOLD_UNMAPPED")
+        if action == "BUY":
+            reason_code = "BASELINE_BUY"
+        elif isinstance(reason, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{2,95}", reason):
+            reason_code = reason
+        else:
+            reason_code = "PRE_SIGNAL_OR_DATA_HOLD_UNMAPPED"
+        features.setdefault("reason_code", reason_code)
         return action, score, reason, features
     return traced
 

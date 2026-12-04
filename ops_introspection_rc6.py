@@ -14,13 +14,16 @@ import os
 import shutil
 import sqlite3
 import tempfile
+from contextlib import nullcontext
 from decimal import Decimal, DecimalException
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import ak_byma_calendar as calendar
 from co_market_sessions_hf6 import byma_paper_spot_phase
+from rc6_iol_market_gateway import iol_primary_enabled
 from ch_empirical_learning import empirical_expectancy
 from ci_operational_context import breadth_observation, sector_observation
 from rc6_trader_dashboard.projection import decimal_amount
@@ -30,6 +33,8 @@ TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 DB = os.getenv("PAPER_V17_DB_PATH", "/app/data/paper_v17/observer_v17.db")
 OUT = Path(os.getenv("INTROSPECTION_DIR", "/app/data/introspection"))
 MAX_HOLD = int(os.getenv("PAPER_MAX_HOLD_MINUTES", "360"))
+# Same operational freshness window used by the Deploy V2 observer postflight.
+MARKET_DATA_FRESHNESS_SECONDS = 300
 HOTFIX_TAG = VERSION.rsplit("-", 1)[-1].upper()
 FILE_TAG = HOTFIX_TAG.lower()
 
@@ -73,10 +78,40 @@ def should_warn_no_usd_operations(session_state: str | None, currencies: list[di
     )
 
 
+def open_market_findings(observer, *, now, decisions, rate_limited=False, iol_health=None):
+    # Use the audited calendar even during BOOT_CALENDAR or gateway recovery.
+    if byma_paper_spot_phase(now) != "OPEN":
+        return [], []
+    data_age = strict_age_seconds(now, observer.get("last_market_data_at"))
+    fresh = data_age is not None and data_age <= MARKET_DATA_FRESHNESS_SECONDS
+    if iol_health is not None:
+        auth = iol_health.get("IOL_REST_AUTH", {})
+        auth_age = strict_age_seconds(now, auth.get("checked_at"))
+        if auth_age is None or auth_age > MARKET_DATA_FRESHNESS_SECONDS:
+            return ["iol_auth_unverified_during_open_market"], []
+        if auth.get("state") == "ROJO":
+            return ["iol_auth_unavailable_during_open_market"], []
+        if auth.get("state") != "VERDE":
+            return ["iol_auth_unverified_during_open_market"], []
+        market = iol_health.get("IOL_REST_MARKETDATA", {})
+        market_age = strict_age_seconds(now, market.get("last_success_at"))
+        if not fresh or market_age is None or market_age > MARKET_DATA_FRESHNESS_SECONDS:
+            reason = "iol_current_book_rate_limited" if rate_limited else "iol_current_book_stale"
+            return [reason], []
+    elif observer.get("ppi_auth") != "OK":
+        return ["ppi_auth_unavailable_during_open_market"], []
+    elif not fresh:
+        reason = "ppi_current_book_rate_limited" if rate_limited else "ppi_current_book_stale"
+        return [reason], []
+    return [], ["no_decisions_during_open_market"] if decisions == 0 else []
+
+
 def connect(readonly=True):
     target = f"file:{DB}?mode=ro" if readonly else DB
     c = sqlite3.connect(target, uri=readonly, timeout=10)
     c.row_factory = sqlite3.Row
+    if readonly:
+        c.execute("PRAGMA query_only=ON")
     return c
 
 
@@ -91,6 +126,23 @@ def one(c, sql, params=(), default=0):
 
 def rows(c, sql, params=()):
     return [dict(r) for r in c.execute(sql, params)]
+
+
+def _caucion_offer_evidence(connection, now):
+    from di_caucion_cash_sweep_runtime_hf6 import offers_from_store
+
+    # The allocator only needs a connection for this read. Do not create a
+    # PaperStore or run any cash-sweep admission or execution path here.
+    snapshot = SimpleNamespace(connect=lambda: nullcontext(connection))
+    evidence = {"offer_checked_at": now.isoformat(), "complete_offers": None}
+    try:
+        offers, errors = offers_from_store(snapshot, now=now)
+    except sqlite3.Error:
+        return dict(evidence, state="NO_VERIFICADO")
+    if errors == ["CAUCION_LIVE_BOOK_MISSING"]:
+        return dict(evidence, state="CAUCION_LIVE_BOOK_MISSING")
+    return dict(evidence, complete_offers=len(offers), offer_rejections=errors, state=(
+        "CURRENT_OFFERS_OBSERVED" if offers else "NO_CURRENT_VALID_OFFER"))
 
 
 def _strict_pnl_sum(values):
@@ -217,6 +269,8 @@ def atomic_text(path, content):
 
 def collect():
     now = datetime.now(TZ)
+    market_open = byma_paper_spot_phase(now) == "OPEN"
+    iol = iol_primary_enabled()
     hour = (now-timedelta(hours=1)).isoformat()
     day = datetime.combine(now.date(), datetime.min.time(), TZ).isoformat()
     result = {"version": VERSION, "hotfix": HOTFIX_TAG,
@@ -224,10 +278,33 @@ def collect():
               "quick_check": "DELEGATED_TO_RC6_FULL_DB_INTEGRITY",
               "quick_check_executed": False}
     with connect() as c:
+        c.execute("BEGIN")
         observer = dict(c.execute("SELECT * FROM observer_state WHERE id=1").fetchone() or {})
         result["observer"] = {k: observer.get(k) for k in (
             "mode", "process_state", "session_state", "ppi_auth", "heartbeat_at",
             "last_market_data_at", "real_orders_sent", "http_allowed", "http_blocked")}
+        result["observer"]["market_provider"] = "IOL_REST" if iol else "PPI"
+        iol_health = {} if iol else None
+        rate_limited = False
+        if iol and market_open:
+            if table(c, "api_health"):
+                iol_health = {row["component"]: row for row in rows(c, """
+                    SELECT component,state,checked_at,last_success_at FROM api_health
+                    WHERE component IN ('IOL_REST_AUTH','IOL_REST_MARKETDATA') AND source='IOL REST'
+                    """)}
+            recent = (now - timedelta(seconds=MARKET_DATA_FRESHNESS_SECONDS)).isoformat()
+            rate_limited = bool(one(c, """SELECT 1 FROM paper_events
+                WHERE event_type='DATA_ERROR' AND detail GLOB '*: IOL_HTTP_429'
+                  AND julianday(event_at) BETWEEN julianday(?) AND julianday(?) LIMIT 1
+                """, (recent, now.isoformat())))
+        elif market_open and table(c, "api_health"):
+            probe = c.execute("""SELECT checked_at,detail FROM api_health
+                WHERE component='PPI_DIRECT_REST_RECOVERY'""").fetchone()
+            if probe:
+                age = strict_age_seconds(now, probe[0])
+                rate_limited = (age is not None and age <= MARKET_DATA_FRESHNESS_SECONDS
+                    and str(probe[1]).rsplit(";reason=", 1)[-1] in {
+                        "PPI_NATIVE_HTTP_429", "PPI_DIRECT_PROVIDER_429_BREAKER"})
         manifest_path=Path(DB).parents[1]/"operation_mode.json"
         try: result["manifest"]=json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError,ValueError,TypeError): result["manifest"]={}
@@ -286,6 +363,9 @@ def collect():
             if table(c, source):
                 row = dict(c.execute(f"SELECT * FROM {source} WHERE id=1").fetchone() or {})
                 selected={k: row.get(k) for k in ("state","heartbeat_at","detail")}
+                if name == "caucion_cash_sweep":
+                    selected["code"] = row.get("code")
+                    selected["last_attempt_at"] = row.get("last_attempt_at")
                 selected["heartbeat_age_seconds"] = non_negative_age_seconds(
                     now, row.get("heartbeat_at")
                 )
@@ -372,7 +452,7 @@ def collect():
                    position.get("currency"), position.get("settlement"))
             sector_positions.append(dict(position, sector=sector_by_identity.get(key)))
         result["sector_concentration"] = sector_observation(sector_positions)
-        result["ppi_errors_1h"] = rows(c, """SELECT event_type,detail,COUNT(*) count FROM paper_events
+        result["ppi_errors_1h"] = [] if iol else rows(c, """SELECT event_type,detail,COUNT(*) count FROM paper_events
           WHERE julianday(event_at)>=julianday(?) AND event_type IN ('DATA_ERROR','EXIT_BOOK_ERROR',
           'EXIT_READER_LOGIN_ERROR','EXIT_READER_SESSION_INVALID','PPI_SESSION_INVALID')
           GROUP BY event_type,detail ORDER BY count DESC LIMIT 20""", (hour,))
@@ -391,24 +471,8 @@ def collect():
             "declared": coverage.get("declared"),
             "queries": coverage.get("queries", 0),
             "observed_contracts": observed_cauciones,
-            # SearchInstrument no contiene la oferta ejecutable completa. Hasta
-            # incorporar y validar una fuente de libro/términos, no hay una
-            # CaucionOffer apta que pueda entregarse al asignador.
-            "complete_offers": 0,
             "placed_today": placed_today,
-            "state": "MISSING_CURRENT_CONTRACT_TERMS" if (observed_cauciones or placed_today) else (
-                str(coverage.get("discovery_status") or "NOT_OBSERVED")),
-            "missing_offer_requirements": [
-                "instrument_id", "currency", "annual_rate_fraction", "start_date",
-                "maturity_at", "quoted_at", "available_principal", "minimum_principal",
-                "principal_step", "day_count_basis", "fee_payment", "metadata_source",
-            ],
-            "missing_policy_requirements": [
-                "frozen_at", "reserve_cash", "maximum_cash_fraction",
-                "maximum_principal", "liquidity_deadline", "maximum_quote_age_seconds",
-                "participation", "minimum_net_profit", "ranking",
-                "session_open_at", "session_close_at", "session_source",
-            ],
+            **_caucion_offer_evidence(c, now),
         }
         coverage_rows = rows(c, """SELECT instrument_type,declared,queries,observed_count,
           ready_paper_count,discovery_status,checked_at FROM catalog_family_coverage
@@ -422,6 +486,7 @@ def collect():
                 {"capability": item["capability"], "count": item["count"]})
         result["family_readiness"] = [
             dict(item, capabilities=capabilities.get(item["instrument_type"], []),
+                 ready_paper_count_scope="CATALOG_CENSUS_AT_CHECKED_AT",
                  excluded_by_default=False)
             for item in coverage_rows
         ]
@@ -455,9 +520,10 @@ def collect():
         result["anomalies"].append("real_orders_sent_unverified")
     elif counter != 0:
         result["anomalies"].append("real_orders_sent_nonzero")
-    market_open = str(result["observer"].get("session_state") or "").upper() == "MARKET_OPEN"
-    if market_open and result["trading"]["decisions_1h"] == 0:
-        result["anomalies"].append("no_decisions_during_open_market")
+    anomalies, warnings = open_market_findings(result["observer"], now=now,
+        decisions=result["trading"]["decisions_1h"], rate_limited=rate_limited, iol_health=iol_health)
+    result["anomalies"].extend(anomalies)
+    result["warnings"].extend(warnings)
     if result["ppi_errors_1h"]:
         result["warnings"].append("ppi_errors_last_hour")
     if result["market_regime_observation"]["state"] == "BEARISH_BREADTH":
@@ -507,7 +573,17 @@ def verdict(result):
 def enqueue_critical(result, stamp):
     if result["verdict"] != "CRITICAL":
         return False
-    body = "🔴 POROTA — INTROSPECCIÓN CRÍTICA\n" + "\n".join(result["anomalies"][:8])
+    labels = {
+        "ppi_auth_unavailable_during_open_market": "PPI perdió la sesión durante la rueda.",
+        "ppi_current_book_rate_limited": "PPI devolvió HTTP 429 y falta un par Current/Book fresco.",
+        "ppi_current_book_stale": "Falta un par Current/Book fresco de PPI durante la rueda.",
+        "iol_auth_unverified_during_open_market": "Falta evidencia reciente de la sesión IOL REST durante la rueda.",
+        "iol_auth_unavailable_during_open_market": "El Gateway de IOL REST informó un problema de sesión o conexión durante la rueda.",
+        "iol_current_book_rate_limited": "IOL REST devolvió HTTP 429 y falta un par Current/Book fresco.",
+        "iol_current_book_stale": "Falta un par Current/Book fresco de IOL REST durante la rueda.",
+    }
+    body = "🔴 POROTA — INTROSPECCIÓN CRÍTICA\n" + "\n".join(
+        labels.get(code, code) for code in result["anomalies"][:8])
     with connect(readonly=False) as c:
         if not table(c, "paper_notification_outbox"):
             return False

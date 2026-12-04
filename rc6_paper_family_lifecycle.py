@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from itertools import groupby
+from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import (InstrumentContract, aware_datetime, cash_currency,
                                      decimal_value, register_exact_time_sql,
@@ -21,6 +23,8 @@ from bs_instrument_contracts import (InstrumentContract, aware_datetime, cash_cu
 
 PAPER_ONLY = True
 REAL_ROUTES_USED = ()
+FCI_CALENDAR_AUTHORITY_ERROR = "FCI_RUNTIME_SOURCE_CALENDAR_NOT_AUTHENTICATED"
+FCI_WRITER_AUTHORITY_ERROR = "FCI_RUNTIME_NAV_OR_REDEMPTION_WRITER_UNVERIFIED"
 
 
 def _number_text(value):
@@ -61,7 +65,7 @@ def _runtime_fund_session_error(at):
         # A future explicit adapter must add independently checked class
         # schedule, fee/NAV and cash authority before this executor can open.
         return "FCI_RUNTIME_AUTHENTICATED_ADAPTER_REVIEW_REQUIRED"
-    return "FCI_RUNTIME_SOURCE_CALENDAR_NOT_AUTHENTICATED"
+    return FCI_CALENDAR_AUTHORITY_ERROR
 
 
 def _json_default(value):
@@ -141,9 +145,10 @@ TRANSITIONS = {
 
 # An initial FCI commitment in the effective runtime book must pass the
 # executor's locked catalog, cash and preopen checks. The generic lifecycle
-# primitive remains available for offline fixtures; runtime settlement has no
-# authenticated NAV/redemption writer and therefore cannot mint buying power.
+# primitive remains available for offline fixtures. Runtime settlement is
+# restricted to the executor's signed evidence transaction.
 _FCI_LOCKED_SUBSCRIPTION = object()
+_FCI_LOCKED_SETTLEMENT = object()
 # Money-bearing futures transitions require an executor-owned transaction;
 # the runtime opening/mark/exit writer additionally requires the broker's
 # private validated-quote handoff. Neither is public generic event authority.
@@ -224,7 +229,7 @@ def _verify_runtime_future_fill_snapshot(connection, *, detail, lifecycle_id,
                 or quote["asset_class"] != "FUTUROS"
                 or (quote["symbol"], quote["market"], quote["currency"], quote["settlement"])
                    != (contract.symbol, contract.market, contract.currency, contract.settlement)
-                or quote["financial_contract"] != json.loads(_canonical_json(asdict(contract)))
+                or quote["financial_contract"] != _contract_snapshot(contract)
                 or not str(quote["metadata_source"]).startswith("PPI_CATALOG:")
                 or utc_microseconds(quote["book_at"]) != utc_microseconds(book_at)
                 or not _within_mark_age(at, quote["observed_at"], 120)):
@@ -260,7 +265,7 @@ def _verify_runtime_future_quote_proof(connection, *, event_id, lifecycle_id,
                 or quoted["asset_class"] != "FUTUROS"
                 or (quoted["symbol"], quoted["market"], quoted["currency"], quoted["settlement"])
                    != (contract.symbol, contract.market, contract.currency, contract.settlement)
-                or quoted["financial_contract"] != json.loads(_canonical_json(asdict(contract)))
+                or quoted["financial_contract"] != _contract_snapshot(contract)
                 or not str(quoted["metadata_source"]).startswith("PPI_CATALOG:")
                 or utc_microseconds(proof["recorded_at"]) != utc_microseconds(at)
                 or utc_microseconds(quoted["book_at"]) != utc_microseconds(book_at)
@@ -343,6 +348,41 @@ def fund_terms_from_metadata(symbol, metadata):
         raise ValueError("PAPER_FUND_TERMS_INCOMPLETE") from exc
 
 
+def fund_subscription_detail(terms: PaperFundTerms, amount: Decimal):
+    """Canonical FCI subscription detail shared by the ledger and its replay."""
+    return {"mode": "PRODUCTION_PAPER", "execution": "SIMULATION",
+            "subscription_amount": _number_text(amount),
+            "metadata_source": terms.metadata_source,
+            "fund_terms": json.loads(_canonical_json(asdict(terms)))}
+
+
+def _verified_prior_fund_receipt(event, *, identity, class_evidence_sha256):
+    from rc6_fund_paper_reconciler import FundReceipt, fund_evidence_digest
+    from rc6_fund_source_quarantine import verify_settlement_attestation
+
+    detail = event["detail"]
+    if "fci_receipt_v1" not in detail:
+        raise ValueError("FCI_SETTLEMENT_PRIOR_RECEIPT_REQUIRED")
+    try:
+        receipt = FundReceipt(**detail["fci_receipt_v1"])
+        proof = detail.get("fci_receipt_attestation", detail.get("fci_cash_attestation"))
+        proof_digest = hashlib.sha256(_canonical_json(proof).encode("utf-8")).hexdigest()
+        if proof_digest != detail["fci_attestation_sha256"]:
+            raise ValueError("FCI_SETTLEMENT_PRIOR_ATTESTATION_MISMATCH")
+        claims = verify_settlement_attestation(proof, at=event["occurred_at"])
+        event_id = event["event_id"]
+        receipt_hash = fund_evidence_digest(receipt)
+        if (claims["lifecycle_id"] != event["lifecycle_id"] or claims["identity"] != identity
+                or claims["class_evidence_sha256"] != class_evidence_sha256
+                or [event_id, event["to_state"]] not in claims["transitions"]
+                or receipt_hash != claims["receipt_hashes"][event_id]
+                or receipt_hash != detail["fci_receipt_sha256"]):
+            raise ValueError("FCI_SETTLEMENT_PRIOR_RECEIPT_MISMATCH")
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("FCI_SETTLEMENT_PRIOR_RECEIPT_UNVERIFIED") from exc
+    return receipt
+
+
 class FamilyPaperExecutor:
     """Motor durable de FCI/futuros, exclusivamente simulado y sin broker."""
 
@@ -358,10 +398,7 @@ class FamilyPaperExecutor:
         if not isinstance(terms, PaperFundTerms):
             raise ValueError("FCI_TERMS_REQUIRED")
         subscribed = terms.subscription_amount(amount)
-        detail = {"mode": "PRODUCTION_PAPER", "execution": "SIMULATION",
-                  "subscription_amount": _number_text(subscribed),
-                  "metadata_source": terms.metadata_source,
-                  "fund_terms": json.loads(_canonical_json(asdict(terms)))}
+        detail = fund_subscription_detail(terms, subscribed)
         with self.store.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             # A retry is checked against the immutable original intent; it
@@ -422,6 +459,121 @@ class FamilyPaperExecutor:
                 to_state="SUBSCRIBE_REQUESTED", amount=-subscribed, occurred_at=occurred_at,
                 detail=detail, connection=connection,
                 _subscription_authority=_FCI_LOCKED_SUBSCRIPTION)
+
+    def record_fund_settlement(self, evidence, *, lifecycle_id, receipts, proof):
+        """Advance an existing runtime PAPER commitment under signed source evidence.
+
+        Later batches can omit receipts whose signed documents are already in
+        the ledger. Older events with only hashes still need their receipts.
+        """
+        from rc6_fund_paper_reconciler import (
+            FundReceipt, fund_evidence_digest, fund_evidence_json, read_locked_fund_events,
+            reconcile_fund_events, validate_fund_event_ledger,
+        )
+        from rc6_fund_source_quarantine import verify_settlement_attestation
+        from rc6_paper_runtime_safety import runtime_admission_context
+
+        if (not isinstance(receipts, (list, tuple)) or len(receipts) > 3
+                or any(not isinstance(receipt, FundReceipt) or not isinstance(receipt.event_id, str)
+                       for receipt in receipts)):
+            raise ValueError("FCI_SETTLEMENT_RECEIPTS_INVALID")
+        receipt_by_event = {receipt.event_id: receipt for receipt in receipts}
+        if len(receipt_by_event) != len(receipts):
+            raise ValueError("FCI_RECEIPT_DUPLICATE_OR_INVALID")
+        raw_proof = _canonical_json(proof).encode("utf-8")
+        if len(raw_proof) > 10_000:
+            raise ValueError("FCI_SETTLEMENT_ATTESTATION_CAPACITY")
+        proof = json.loads(raw_proof)
+        claims = proof.get("claims") if isinstance(proof, dict) else None
+        transitions = claims.get("transitions") if isinstance(claims, dict) else None
+        if (not isinstance(transitions, list) or not 1 <= len(transitions) <= 3
+                or any(not isinstance(row, list) or len(row) != 2
+                       or not all(isinstance(v, str) and 0 < len(v) <= 128 for v in row)
+                       or row[1] in {"SUBSCRIBE", "SUBSCRIBE_REQUESTED"} for row in transitions)
+                or len({row[0] for row in transitions}) != len(transitions)):
+            raise ValueError("FCI_SETTLEMENT_TRANSITIONS_INVALID")
+        digest = hashlib.sha256(raw_proof).hexdigest()
+        with self.store.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            runtime, error = runtime_admission_context(self.store, connection=connection)
+            if not runtime or error:
+                raise ValueError(error or "FCI_SETTLEMENT_RUNTIME_DATASET_REQUIRED")
+            root, prior_events = read_locked_fund_events(connection, lifecycle_id, evidence)
+            validate_fund_event_ledger(root, prior_events)
+            positions = {event["event_id"]: index for index, event in enumerate(prior_events)}
+            already_recorded = [positions[event_id] for event_id, _ in transitions if event_id in positions]
+            if already_recorded:
+                if (len(already_recorded) != len(transitions)
+                        or already_recorded != list(range(already_recorded[0], already_recorded[-1] + 1))
+                        or any(prior_events[index]["detail"].get("fci_attestation_sha256") != digest
+                               for index in already_recorded)):
+                    raise ValueError("FCI_SETTLEMENT_EVENT_COLLISION")
+                prior_events = prior_events[:already_recorded[-1] + 1]
+            stamp = prior_events[-1]["occurred_at"] if already_recorded else _now()
+            claims = verify_settlement_attestation(proof, at=stamp)
+            known_at = aware_datetime(claims["known_at"])
+            terms = evidence.terms
+            identity = [terms.symbol, "FCI", terms.market, terms.currency, terms.settlement]
+            class_digest = fund_evidence_digest(evidence)
+            receipt_hashes = {event_id: fund_evidence_digest(receipt)
+                              for event_id, receipt in receipt_by_event.items()}
+            if (claims["identity"] != identity
+                    or claims["lifecycle_id"] != lifecycle_id
+                    or claims["class_evidence_sha256"] != class_digest
+                    or claims["receipt_hashes"] != receipt_hashes):
+                raise ValueError("FCI_SETTLEMENT_EVIDENCE_MISMATCH")
+            for event in prior_events:
+                event_id = event["event_id"]
+                if event_id in receipt_hashes:
+                    if event["detail"].get("fci_receipt_sha256") != receipt_hashes[event_id]:
+                        raise ValueError("FCI_SETTLEMENT_PRIOR_RECEIPT_MISMATCH")
+                elif event["to_state"] in {"NAV_APPLIED", "SETTLED", "REDEEMED"}:
+                    receipt_by_event[event_id] = _verified_prior_fund_receipt(
+                        event, identity=identity, class_evidence_sha256=class_digest)
+            receipts = tuple(receipt_by_event.values())
+            if any(aware_datetime(receipt.recorded_at) > known_at for receipt in receipts):
+                raise ValueError("FCI_SETTLEMENT_ATTESTED_BEFORE_RECEIPT")
+            if already_recorded:
+                return reconcile_fund_events(lifecycle_id, prior_events, receipts, evidence, as_of=stamp)
+
+            proposed = []
+            prior_state = prior_events[-1]["to_state"]
+            if transitions[-1][1] == "REDEEMED" and prior_state != "REDEEM_REQUESTED":
+                raise ValueError("FCI_SETTLEMENT_REDEMPTION_REQUEST_REQUIRED")
+            for event_id, state in transitions:
+                amount = Decimal("0")
+                detail = {"fci_attestation_sha256": digest}
+                if event_id in receipt_hashes:
+                    detail["fci_receipt_sha256"] = receipt_hashes[event_id]
+                    detail["fci_receipt_v1"] = json.loads(fund_evidence_json(receipt_by_event[event_id]))
+                    if state != "REDEEMED":
+                        detail["fci_receipt_attestation"] = proof
+                if state == "REDEEM_REQUESTED":
+                    allocation = next((receipt for receipt in receipts if receipt.kind == "SETTLED"), None)
+                    if allocation is None:
+                        raise ValueError("FCI_SETTLEMENT_PRIOR_ALLOCATION_REQUIRED")
+                    detail["units"] = allocation.units
+                if state == "REDEEMED":
+                    payment = receipt_by_event.get(event_id)
+                    if payment is None:
+                        raise ValueError("FCI_SETTLEMENT_PAYMENT_REQUIRED")
+                    amount = decimal_value(payment.cash_amount, "FCI_SETTLEMENT_PAYOUT", positive=True)
+                    detail["fci_cash_attestation"] = proof
+                proposed.append(dict(
+                    lifecycle_id=lifecycle_id, event_id=event_id, family="FCI", from_state=prior_state,
+                    to_state=state, amount=amount, occurred_at=stamp, detail=detail))
+                prior_state = state
+            payout = decimal_value(claims["payout_ars"], "FCI_SETTLEMENT_PAYOUT", nonnegative=True)
+            if payout != proposed[-1]["amount"]:
+                raise ValueError("FCI_SETTLEMENT_PAYOUT_MISMATCH")
+            result = reconcile_fund_events(
+                lifecycle_id, prior_events + proposed, receipts, evidence, as_of=stamp)
+            for event in proposed:
+                apply_paper_event(
+                    self.store, connection=connection, instrument=terms.symbol, currency=terms.currency,
+                    _financial_authority=_FCI_LOCKED_SETTLEMENT,
+                    **{key: value for key, value in event.items() if key != "from_state"})
+            return result
 
     def future_event(self, contract, *, lifecycle_id, event_id, to_state,
                      amount="0", occurred_at=None, detail=None, connection=None,
@@ -615,7 +767,7 @@ class FamilyPaperExecutor:
                     book_at, occurred_at=None, settlement=False, detail=None,
                     max_mark_age_seconds=120, price_kind=None, price_source=None,
                     price_rule=None, _runtime_broker_authority=None,
-                    commit_evidence=None):
+                    commit_evidence=None, cash_guard=None):
         """Persist a fresh mark; settlement=True applies explicit daily variation."""
         _validate_future_contract(contract)
         stamp = aware_datetime(occurred_at or _now())
@@ -694,6 +846,22 @@ class FamilyPaperExecutor:
             if settlement:
                 variation = unrealized
                 realized += variation
+                collateral_before = decimal_value(
+                    _future_position_at(row, stamp, connection=connection)["collateral"],
+                    "garantía reservada", positive=True)
+                required = contract.cash_required(price, qty)
+                delta = required - collateral_before
+                available = None
+                if delta > 0 and cash_guard is not None:
+                    try:
+                        available = decimal_value(cash_guard(connection), "caja PAPER libre") + variation
+                    except ValueError:
+                        # Missing buying-power evidence does not discard the
+                        # variation or prevent a PAPER position from exiting.
+                        available = None
+                funded = available is not None and available >= delta
+                collateral = required if delta <= 0 or funded else collateral_before
+                deficit = required - collateral
                 self.future_event(
                     contract, lifecycle_id=lifecycle_id, event_id=event_id,
                     to_state="DAILY_VARIATION", amount=str(variation),
@@ -707,15 +875,20 @@ class FamilyPaperExecutor:
                             "real_routes_used": []},
                     connection=connection,
                     _financial_authority=_FUTURE_LOCKED_FINANCIAL_EVENT)
-                collateral = decimal_value(row["margin_reserved"], "garantía", positive=True) + realized
-                deficit = contract.margin_deficit(collateral, qty, price=price)
                 margin_state = "MARGIN_DEFICIT" if deficit > 0 else "MARGIN_OK"
                 self.future_event(
                     contract, lifecycle_id=lifecycle_id,
                     event_id=f"{event_id}:MARGIN", to_state=margin_state,
+                    amount=str(collateral_before - collateral),
                     occurred_at=stamp.isoformat(),
                     detail={"margin_deficit": str(deficit),
                             "collateral_after_variation": str(collateral),
+                            "margin_accounting_v1": {
+                                "variation_event_id": str(event_id),
+                                "collateral_before": str(collateral_before),
+                                "required": str(required),
+                                "cash_available_after_variation": (None if available is None else str(available)),
+                            },
                             "real_routes_used": []},
                     connection=connection,
                     _financial_authority=_FUTURE_LOCKED_FINANCIAL_EVENT)
@@ -769,6 +942,7 @@ class FamilyPaperExecutor:
         cost = decimal_value(exit_cost, "costo salida", nonnegative=True)
         with self.store.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            register_exact_time_sql(connection)
             prior = connection.execute(
                 "SELECT * FROM paper_family_lifecycle_events WHERE event_id=?",
                 (str(event_id),)).fetchone()
@@ -836,7 +1010,9 @@ class FamilyPaperExecutor:
             net_realized = (gross_realized
                             - decimal_value(row["entry_cost"], "costo entrada", nonnegative=True)
                             - cost)
-            reserve = decimal_value(row["margin_reserved"], "garantía", positive=True)
+            reserve = decimal_value(
+                _future_position_at(row, stamp, connection=connection)["collateral"],
+                "garantía reservada", positive=True)
             terminal = "EXPIRY" if expiry else "CLOSE"
             self.future_event(
                 contract, lifecycle_id=lifecycle_id, event_id=event_id,
@@ -1023,10 +1199,8 @@ def apply_paper_event(store, *, lifecycle_id, event_id, family, instrument,
                 if to_state in {"SUBSCRIBE", "SUBSCRIBE_REQUESTED"}:
                     if _subscription_authority is not _FCI_LOCKED_SUBSCRIPTION:
                         raise ValueError("FCI_DIRECT_RUNTIME_SUBSCRIPTION_BLOCKED")
-                else:
-                    # No source-authenticated NAV/clearing/units writer exists
-                    # in runtime: never let generic transitions mint cash.
-                    raise ValueError("FCI_RUNTIME_NAV_OR_REDEMPTION_WRITER_UNVERIFIED")
+                elif _financial_authority is not _FCI_LOCKED_SETTLEMENT:
+                    raise ValueError(FCI_WRITER_AUTHORITY_ERROR)
             elif _financial_authority is not _FUTURE_LOCKED_FINANCIAL_EVENT:
                 raise ValueError("FUTURES_DIRECT_RUNTIME_FINANCIAL_EVENT_FORBIDDEN")
     # Retrying an implicitly timestamped request reuses its original instant.
@@ -1037,6 +1211,10 @@ def apply_paper_event(store, *, lifecycle_id, event_id, family, instrument,
     delta = decimal_value(amount, "PAPER_LIFECYCLE_AMOUNT_INVALID")
     if detail is not None and not isinstance(detail, dict):
         raise ValueError("PAPER_LIFECYCLE_DETAIL_INVALID")
+    if (family == "FUTUROS" and to_state in {"MARGIN_OK", "MARGIN_DEFICIT"}
+            and (delta or "margin_accounting_v1" in (detail or {}))
+            and _financial_authority is not _FUTURE_LOCKED_FINANCIAL_EVENT):
+        raise ValueError("FUTURES_MARGIN_TRANSFER_REQUIRES_LOCKED_EXECUTOR")
     payload = _canonical_json(detail or {})
     current = connection.execute(
         "SELECT * FROM paper_family_lifecycle WHERE lifecycle_id=?",
@@ -1131,6 +1309,7 @@ def _validate_future_contract(contract):
 
 
 def _contract_snapshot(contract):
+    """Preserve the exact decimal strings used by the quote receipt writer."""
     return {key: str(value) if isinstance(value, Decimal) else value
             for key, value in asdict(contract).items()}
 
@@ -1211,7 +1390,42 @@ def _projection_runtime_context(store, connection):
     return runtime_admission_context(store)
 
 
-def _validate_runtime_future_cash_event(connection, row, amount):
+def _future_margin_transfer(connection, event, amount, collateral, variation, contract, quantity):
+    detail = _projection_json(event["detail_json"])
+    accounting = detail.get("margin_accounting_v1")
+    if accounting is None:
+        # Legacy signals carried no cash and did not change the opening reserve.
+        if amount:
+            raise ValueError("FUTURES_RUNTIME_MARGIN_STATE_CASH_INVALID")
+        return collateral
+    if not isinstance(accounting, dict) or variation is None or contract is None or collateral is None:
+        raise ValueError("FUTURES_MARGIN_TRANSFER_UNRECONCILED")
+    variation_id = variation["event_id"]
+    mark = connection.execute("""SELECT mark_price,observed_at FROM paper_future_marks
+        WHERE event_id=? AND lifecycle_id=? AND is_settlement=1""",
+        (variation_id, event["lifecycle_id"])).fetchone()
+    if (not mark or event["event_id"] != f"{variation_id}:MARGIN"
+            or accounting.get("variation_event_id") != variation_id
+            or utc_microseconds(event["occurred_at"]) != utc_microseconds(variation["occurred_at"])
+            or utc_microseconds(event["occurred_at"]) != utc_microseconds(mark[1])):
+        raise ValueError("FUTURES_MARGIN_TRANSFER_UNRECONCILED")
+    required = contract.cash_required(mark[0], quantity)
+    delta = required - collateral
+    available = accounting.get("cash_available_after_variation")
+    available = decimal_value(available, "caja PAPER libre") if available is not None else None
+    expected = required if delta <= 0 or (available is not None and available >= delta) else collateral
+    deficit = required - expected
+    if (decimal_value(accounting.get("collateral_before"), "garantía previa") != collateral
+            or decimal_value(accounting.get("required"), "garantía requerida") != required
+            or decimal_value(detail.get("collateral_after_variation"), "garantía posterior") != expected
+            or decimal_value(detail.get("margin_deficit"), "déficit de garantía") != deficit
+            or event["to_state"] != ("MARGIN_DEFICIT" if deficit else "MARGIN_OK")
+            or amount != collateral - expected):
+        raise ValueError("FUTURES_MARGIN_TRANSFER_UNRECONCILED")
+    return expected
+
+
+def _validate_runtime_future_cash_event(connection, row, amount, *, collateral=None):
     """Refuse historical runtime buying power without matching financial rows.
 
     Every monetary amount is derived from the immutable OPEN reserve, posted
@@ -1238,8 +1452,7 @@ def _validate_runtime_future_cash_event(connection, row, amount):
             raise ValueError("FUTURES_RUNTIME_MARGIN_CASH_MISMATCH")
         return
     if state in {"MARGIN_OK", "MARGIN_DEFICIT"}:
-        if amount:
-            raise ValueError("FUTURES_RUNTIME_MARGIN_STATE_CASH_INVALID")
+        # The ordered cash projection reconciles the linked transfer.
         return
     try:
         detail = json.loads(row["detail_json"])
@@ -1290,15 +1503,16 @@ def _validate_runtime_future_cash_event(connection, row, amount):
     qty = contract.quantity(row["quantity"])
     if state == "DAILY_VARIATION":
         mark = connection.execute("""SELECT lifecycle_id,mark_price,book_at,observed_at,
-            is_settlement FROM paper_future_marks WHERE event_id=?""",
+            is_settlement,rowid FROM paper_future_marks WHERE event_id=?""",
             (row["event_id"],)).fetchone()
         if not mark or mark[0] != row["lifecycle_id"] or mark[4] != 1:
             raise ValueError("FUTURES_RUNTIME_VARIATION_MARK_MISSING")
         previous = connection.execute("""SELECT mark_price FROM paper_future_marks
             WHERE lifecycle_id=? AND is_settlement=1 AND
-                  rc6_instant_us(observed_at)<rc6_instant_us(?)
-            ORDER BY rc6_instant_us(observed_at) DESC LIMIT 1""",
-            (row["lifecycle_id"], mark[3])).fetchone()
+                (rc6_instant_us(observed_at)<rc6_instant_us(?) OR
+                 (rc6_instant_us(observed_at)=rc6_instant_us(?) AND rowid<?))
+            ORDER BY rc6_instant_us(observed_at) DESC,rowid DESC LIMIT 1""",
+            (row["lifecycle_id"], mark[3], mark[3], mark[5])).fetchone()
         base = previous[0] if previous else row["entry_price"]
         expected = contract.pnl(base, mark[1], qty)
         if (amount != expected
@@ -1316,6 +1530,8 @@ def _validate_runtime_future_cash_event(connection, row, amount):
     # CLOSE/EXPIRY: a real terminal row, explicit fill and same-book mark are
     # required. Exit cash is exactly reserved collateral + PnL - exit cost;
     # never use a caller-provided positive ledger amount as its own proof.
+    if collateral is not None:
+        reserve = collateral
     metadata = json.loads(row["metadata_json"] or "{}")
     try:
         exit_price = decimal_value(detail.get("exit_price"), "precio salida", positive=True)
@@ -1377,16 +1593,34 @@ def future_cash_effect(store, currency, at, *, connection=None, exclusive=False)
       JOIN paper_family_lifecycle l ON l.lifecycle_id=e.lifecycle_id
       LEFT JOIN paper_future_positions p ON p.lifecycle_id=e.lifecycle_id
       WHERE e.family='FUTUROS' AND l.family='FUTUROS' AND l.currency=?
-        AND rc6_instant_us(e.occurred_at)""" + operator + "?",
+        AND rc6_instant_us(e.occurred_at)""" + operator + """?
+      ORDER BY e.lifecycle_id,rc6_instant_us(e.occurred_at),e.rowid""",
       (cash_currency(currency), utc_microseconds(point)))
     names = [column[0] for column in rows.description]
     total = Decimal("0")
-    for values in rows:
-        record = dict(zip(names, values))
-        cash = decimal_value(record["amount"], "flujo futuro")
-        if runtime_book:
-            _validate_runtime_future_cash_event(connection, record, cash)
-        total += cash
+    records = (dict(zip(names, values)) for values in rows)
+    for _, history in groupby(records, key=lambda values: values["lifecycle_id"]):
+        collateral = variation = contract = None
+        opened = False
+        for record in history:
+            cash = decimal_value(record["amount"], "flujo futuro")
+            state = record["to_state"]
+            if runtime_book:
+                _validate_runtime_future_cash_event(connection, record, cash, collateral=collateral)
+            if state == "OPEN":
+                opened = True
+            elif state == "MARGIN_RESERVED" and record["position_id"] is not None:
+                collateral = decimal_value(record["margin_reserved"], "garantía inicial", positive=True)
+            elif state == "DAILY_VARIATION":
+                variation = record
+            elif state in {"MARGIN_OK", "MARGIN_DEFICIT"}:
+                if contract is None and record["position_id"] is not None:
+                    contract = future_position_contract(record)
+                collateral = _future_margin_transfer(
+                    connection, record, cash, collateral, variation, contract, record["quantity"])
+            total += cash
+        if runtime_book and (not opened or collateral is None):
+            raise ValueError("FUTURES_RUNTIME_RESERVE_EVENT_REQUIRED")
     return total
 
 
@@ -1509,6 +1743,31 @@ def cancel_open_future_admin(connection, lifecycle_id, at, authority):
             'cash_reversal': str(-booked), 'real_routes_used': []}
 
 
+def _verify_fund_redemption_cash(connection, row, amount):
+    from rc6_fund_source_quarantine import verify_settlement_attestation
+
+    try:
+        detail = json.loads(row["detail_json"])
+        proof = detail.get("fci_cash_attestation")
+        claims = verify_settlement_attestation(proof,
+                                               at=row["occurred_at"])
+        opening = connection.execute("""SELECT detail_json FROM paper_family_lifecycle_events
+            WHERE lifecycle_id=? AND to_state='SUBSCRIBE_REQUESTED'""",
+            (row["lifecycle_id"],)).fetchone()
+        terms = json.loads(opening["detail_json"])["fund_terms"]
+        identity = [row["instrument"], "FCI", terms["market"], row["currency"], terms["settlement"]]
+        receipt_hash = claims["receipt_hashes"][row["event_id"]]
+        if (claims["lifecycle_id"] != row["lifecycle_id"] or claims["identity"] != identity
+                or claims["transitions"][-1] != [row["event_id"], "REDEEMED"]
+                or receipt_hash != detail.get("fci_receipt_sha256")
+                or hashlib.sha256(_canonical_json(proof).encode("utf-8")).hexdigest()
+                   != detail.get("fci_attestation_sha256")
+                or decimal_value(claims["payout_ars"], "FCI_SETTLEMENT_PAYOUT", positive=True) != amount):
+            raise ValueError("FCI_SETTLEMENT_PAYOUT_MISMATCH")
+    except (IndexError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ValueError("FCI_RUNTIME_REDEMPTION_SOURCE_UNVERIFIED") from exc
+
+
 def fund_cash_effect(store, currency, at, *, connection=None, exclusive=False):
     """FCI cash committed on request and released only on recorded redemption.
 
@@ -1528,22 +1787,117 @@ def fund_cash_effect(store, currency, at, *, connection=None, exclusive=False):
     runtime_book, safety_error = _projection_runtime_context(store, connection)
     if safety_error:
         raise ValueError(safety_error)
-    rows = connection.execute("""SELECT e.to_state,e.amount FROM paper_family_lifecycle_events e
+    rows = connection.execute("""SELECT e.*,l.instrument,l.currency FROM paper_family_lifecycle_events e
       JOIN paper_family_lifecycle l ON l.lifecycle_id=e.lifecycle_id
       WHERE e.family='FCI' AND l.family='FCI' AND l.currency=?
         AND e.to_state IN ('SUBSCRIBE_REQUESTED','SUBSCRIBE','REDEEMED')
         AND rc6_instant_us(e.occurred_at)""" + operator + "?",
       (cash_currency(currency), utc_microseconds(point)))
     total = Decimal("0")
-    for state, raw_amount in rows:
-        amount = decimal_value(raw_amount, "flujo FCI")
+    for row in rows:
+        state = row["to_state"]
+        amount = decimal_value(row["amount"], "flujo FCI")
         if ((state in {"SUBSCRIBE_REQUESTED", "SUBSCRIBE"} and amount > 0)
                 or (state == "REDEEMED" and amount < 0)):
             raise ValueError("FCI_CASH_EVENT_DIRECTION_INVALID")
         if runtime_book and state == "REDEEMED" and amount > 0:
-            raise ValueError("FCI_RUNTIME_REDEMPTION_SOURCE_UNVERIFIED")
+            _verify_fund_redemption_cash(connection, row, amount)
         total += amount
     return total
+
+
+def _fund_allocation_value(opening, nav_event, allocation_event, paid):
+    """Read only the exact NAV and units certified in the allocation history."""
+    nav_detail = json.loads(nav_event["detail_json"])
+    allocation_detail = json.loads(allocation_event["detail_json"])
+    if not all("fci_receipt_v1" in detail for detail in (nav_detail, allocation_detail)):
+        return None
+    terms = json.loads(opening["detail_json"])["fund_terms"]
+    identity = [opening["instrument"], "FCI", terms["market"],
+                opening["currency"], terms["settlement"]]
+    class_digest = nav_detail["fci_receipt_attestation"]["claims"]["class_evidence_sha256"]
+    nav, allocation = (
+        _verified_prior_fund_receipt({**dict(event), "detail": detail},
+                                     identity=identity, class_evidence_sha256=class_digest)
+        for event, detail in ((nav_event, nav_detail), (allocation_event, allocation_detail))
+    )
+    nav_at = aware_datetime(nav.nav_effective_at)
+    for event, receipt, source in (
+        (nav_event, nav, "FUND_ADMINISTRATOR_NAV"),
+        (allocation_event, allocation, "BROKER_FUND_ALLOCATION"),
+    ):
+        if (receipt.event_id != event["event_id"] or receipt.kind != event["to_state"]
+                or receipt.currency != opening["currency"]
+                or receipt.class_key != opening["instrument"] or receipt.source_kind != source
+                or not aware_datetime(opening["occurred_at"]) <= nav_at <= aware_datetime(receipt.source_at)
+                <= aware_datetime(receipt.recorded_at) <= aware_datetime(event["occurred_at"])):
+            raise ValueError("FCI_ALLOCATION_RECEIPT_MISMATCH")
+    units = decimal_value(allocation.units, "FCI cuotas", positive=True)
+    price = decimal_value(nav.nav_per_unit, "FCI NAV", positive=True)
+    value = units * price
+    if (allocation.nav_reference != nav.source_reference
+            or aware_datetime(allocation.nav_effective_at) != nav_at
+            or decimal_value(allocation.nav_per_unit, "FCI NAV asignado", positive=True) != price
+            or decimal_value(allocation.cash_amount, "FCI suscripción", positive=True) != paid
+            or value + decimal_value(allocation.explicit_fee, "FCI comisión", nonnegative=True) != paid):
+        raise ValueError("FCI_ALLOCATION_VALUE_MISMATCH")
+    return value, nav_at
+
+
+def fund_risk_snapshot(store, currency, at, *, connection=None, exclusive=False):
+    """FCI assets and PnL as known at the cutoff, without re-crediting cash."""
+    point = aware_datetime(at)
+    if connection is None:
+        ensure_initialized(store)
+        with store.connect() as owned:
+            return fund_risk_snapshot(store, currency, point, connection=owned, exclusive=exclusive)
+    register_exact_time_sql(connection)
+    runtime_book, safety_error = _projection_runtime_context(store, connection)
+    if safety_error:
+        raise ValueError(safety_error)
+    comparison = "<" if exclusive else "<="
+    rows = connection.execute("""SELECT e.*,l.instrument,l.currency
+        FROM paper_family_lifecycle_events e
+        JOIN paper_family_lifecycle l ON l.lifecycle_id=e.lifecycle_id
+        WHERE e.family='FCI' AND l.family='FCI' AND l.currency=?
+          AND rc6_instant_us(e.occurred_at)""" + comparison + """?
+        ORDER BY e.lifecycle_id,rc6_instant_us(e.occurred_at),e.rowid""",
+        (cash_currency(currency), utc_microseconds(point)))
+    amounts = dict.fromkeys(("cash_effect", "committed", "exposure", "redeeming", "realized", "unrealized"),
+                            Decimal("0"))
+    stale = unpriced = False
+    for _, history in groupby(rows, key=lambda row: row["lifecycle_id"]):
+        events = list(history)
+        opening, latest = events[0], events[-1]
+        paid = -decimal_value(opening["amount"], "FCI importe comprometido")
+        state = latest["to_state"]
+        if opening["to_state"] not in {"SUBSCRIBE_REQUESTED", "SUBSCRIBE"} or paid < 0:
+            raise ValueError("FCI_RISK_OPENING_INVALID")
+        amounts["cash_effect"] -= paid
+        if state == "REDEEMED":
+            payout = decimal_value(latest["amount"], "FCI rescate", nonnegative=True)
+            if runtime_book:
+                _verify_fund_redemption_cash(connection, latest, payout)
+            amounts["cash_effect"] += payout
+            amounts["realized"] += payout - paid
+        elif state in {"SETTLED", "REDEEM_REQUESTED"}:
+            by_state = {event["to_state"]: event for event in events}
+            try:
+                allocation = _fund_allocation_value(opening, by_state["NAV_APPLIED"],
+                                                    by_state["SETTLED"], paid)
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                allocation = None
+            if allocation is None:
+                value, unpriced, stale = paid, True, True
+            else:
+                value, nav_at = allocation
+                tz = ZoneInfo("America/Argentina/Buenos_Aires")
+                stale |= nav_at.astimezone(tz).date() != point.astimezone(tz).date()
+            amounts["redeeming" if state == "REDEEM_REQUESTED" else "exposure"] += value
+            amounts["unrealized"] += value - paid
+        else:
+            amounts["committed"] += paid
+    return {**amounts, "stale": stale, "unpriced": unpriced}
 
 
 FUTURE_PROJECTION_FIELDS = (
@@ -1637,21 +1991,32 @@ def _future_position_at(row, point, *, connection, exclusive=False):
         "AND rc6_instant_us(occurred_at)" + operator + "? "
         "ORDER BY rc6_instant_us(occurred_at),event_sequence,event_id",
         (row["lifecycle_id"], cutoff))
-    opening = terminal = None
+    opening = terminal = reservation = None
     metadata = None
     variation = cash_effect = Decimal("0")
+    collateral = decimal_value(row["margin_reserved"], "garantía inicial", positive=True)
+    last_variation = None
     base_price = row["entry_price"]
     for event in events:
         detail = _projection_json(event["detail_json"])
         native = detail.get("book_at", detail.get("opening_book_at"))
         if native is not None and utc_microseconds(native) > utc_microseconds(event["occurred_at"]):
             raise ValueError("FUTURES_EVENT_SOURCE_CLOCK_INVALID")
-        cash_effect += decimal_value(event["amount"], "flujo futuro")
+        cash = decimal_value(event["amount"], "flujo futuro")
+        cash_effect += cash
         if event["to_state"] == "OPEN" and opening is None:
             opening, metadata = event, detail
+        elif event["to_state"] == "MARGIN_RESERVED":
+            if reservation is not None:
+                raise ValueError("FUTURES_MARGIN_DUPLICATE")
+            reservation = event
         elif event["to_state"] == "DAILY_VARIATION":
-            variation += decimal_value(event["amount"], "variación futura")
+            variation += cash
             base_price = detail["settlement_price"]
+            last_variation = event
+        elif event["to_state"] in {"MARGIN_OK", "MARGIN_DEFICIT"}:
+            collateral = _future_margin_transfer(
+                connection, event, cash, collateral, last_variation, contract, row["quantity"])
         elif event["to_state"] in {"CLOSE", "EXPIRY", "ADMIN_CANCEL"}:
             terminal = (event, detail)
     if not opening:
@@ -1672,6 +2037,11 @@ def _future_position_at(row, point, *, connection, exclusive=False):
         (row["lifecycle_id"], cutoff)).fetchone()
     entry = decimal_value(row["entry_price"], "entrada futura", positive=True)
     entry_cost = decimal_value(row["entry_cost"], "costo entrada", nonnegative=True)
+    initial_margin = decimal_value(row["margin_reserved"], "garantía inicial", positive=True)
+    if (reservation is None
+            or utc_microseconds(reservation["occurred_at"]) != utc_microseconds(opening["occurred_at"])
+            or decimal_value(reservation["amount"], "flujo de garantía") != -(initial_margin + entry_cost)):
+        raise ValueError("FUTURES_MARGIN_RESERVATION_UNRECONCILED")
     qty = contract.quantity(row["quantity"])
     mark_price = decimal_value(marks["mark_price"], "mark futuro", positive=True) if marks else entry
     book_at = marks["book_at"] if marks else metadata.get("opening_book_at")
@@ -1697,7 +2067,8 @@ def _future_position_at(row, point, *, connection, exclusive=False):
               "last_book_at": book_at, "last_mark_at": observed_at,
               "unrealized_pnl": str(contract.pnl(entry, mark_price, qty) - variation),
               "realized_pnl": str(variation - entry_cost),
-              "collateral": row["margin_reserved"],
+              "collateral": str(collateral),
+              "margin_deficit": str(max(Decimal("0"), contract.cash_required(base_price, qty) - collateral)),
               "exposure": str(contract.notional(mark_price, qty)),
               "as_of": point.isoformat(), "exclusive": bool(exclusive),
               "reserve_kind": "CONSERVATIVE_PAPER_RESERVE_NOT_BROKER_MARGIN"}
@@ -1715,13 +2086,16 @@ def _future_position_at(row, point, *, connection, exclusive=False):
                           close_reason=FUTURE_ADMIN_CANCEL_REASON,
                           exit_cost='0', variation_realized='0',
                           gross_realized_pnl='0', close_variation_cash='0',
-                          realized_pnl='0', unrealized_pnl='0', collateral='0',
+                          realized_pnl='0', unrealized_pnl='0', collateral='0', margin_deficit='0',
                           exposure='0', admin_reversal_cash=detail['cash_reversal'])
             result['cash_effect'] = str(cash_effect)
             result['metadata_json'] = _canonical_json(metadata)
             return result
         final_variation = decimal_value(detail["final_variation"], "variación cierre")
         exit_cost = decimal_value(detail["exit_cost"], "costo salida", nonnegative=True)
+        if (decimal_value(detail["margin_released"], "garantía devuelta") != collateral
+                or decimal_value(terminal_event["amount"], "flujo cierre") != collateral + final_variation - exit_cost):
+            raise ValueError("FUTURES_TERMINAL_MARGIN_UNRECONCILED")
         gross = variation + final_variation
         net = gross - entry_cost - exit_cost
         metadata.update(realized_pnl=str(net), terminal_state=terminal_event["to_state"])
@@ -1729,7 +2103,7 @@ def _future_position_at(row, point, *, connection, exclusive=False):
                       close_reason=detail["reason"], exit_cost=str(exit_cost),
                       variation_realized=str(gross), gross_realized_pnl=str(gross),
                       close_variation_cash=str(final_variation), realized_pnl=str(net),
-                      unrealized_pnl="0", collateral="0", exposure="0",
+                      unrealized_pnl="0", collateral="0", margin_deficit="0", exposure="0",
                       last_mark_price=detail["exit_price"], last_mark_at=terminal_event["occurred_at"],
                       last_book_at=detail["book_at"])
     result["cash_effect"] = str(cash_effect)
@@ -1750,7 +2124,7 @@ def future_risk_snapshot(store, currency, at, *, connection=None,
                 max_mark_age_seconds=max_mark_age_seconds, exclusive=exclusive)
     local_day = point.astimezone(__import__("zoneinfo").ZoneInfo(
         "America/Argentina/Buenos_Aires")).date()
-    realized = unrealized = collateral = exposure = Decimal("0")
+    realized = unrealized = collateral = exposure = margin_deficit = Decimal("0")
     stale = carry = False
     active_count, mark_timestamps = 0, []
     for row in future_positions(store, currency, connection=connection, as_of=point, exclusive=exclusive):
@@ -1767,7 +2141,8 @@ def future_risk_snapshot(store, currency, at, *, connection=None,
         if row["status"] == "CLOSED":
             continue
         active_count += 1
-        collateral += decimal_value(row["margin_reserved"], "garantía", positive=True)
+        collateral += decimal_value(row["collateral"], "garantía reservada", positive=True)
+        margin_deficit += decimal_value(row["margin_deficit"], "déficit de garantía", nonnegative=True)
         mark_at = aware_datetime(row["last_book_at"], "book futuro") if row["last_book_at"] else None
         marked_at = aware_datetime(row["last_mark_at"])
         if (mark_at is None or utc_microseconds(mark_at) > utc_microseconds(marked_at)
@@ -1780,6 +2155,7 @@ def future_risk_snapshot(store, currency, at, *, connection=None,
         "realized": realized,
         "unrealized": unrealized,
         "collateral": collateral,
+        "margin_deficit": margin_deficit,
         "stale": stale,
         "carry": carry,
         "active_count": active_count,

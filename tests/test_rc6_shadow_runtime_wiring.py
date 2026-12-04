@@ -13,6 +13,7 @@ from bf_production_paper_observer import _support_schema
 from cf_intraday_scalping import init_schema
 from rc6_dynamic_universe.common import digest, identity
 from rc6_shadow_runtime.persistence import EvidenceFiles
+from rc6_shadow_runtime.timing import PUBLICATION_HISTORY_FILE
 from rc6_shadow_runtime.worker import (ShadowRuntime, session_context, run_worker,
     durable_report_view, durable_checkpoint_view)
 
@@ -37,7 +38,7 @@ def make_store(tmp_path, count=25):
 def quote(asset, at, bid="100", ask="100.2"):
     return Quote(asset["ticker"], asset["instrument_type"], asset["settlement"],
         D(bid), D(bid), D(ask), D(1000), D(1000), at.isoformat(),
-        currency="ARS", market="BYMA", metadata_source="TEST_FIXTURE",
+        currency="ARS", market="BYMA", metadata_source=f"PPI_CATALOG:{PRE.isoformat()}",
         book_at=at.isoformat(), trade_at=at.isoformat(), last_kind="TRADE")
 
 
@@ -74,7 +75,34 @@ def test_worker_real_runtime_calls_framework_freezes_and_restarts_without_source
     restarted = ShadowRuntime(store.path, evidence_root=tmp_path / "shadow", source_roots=[])
     again = restarted.tick(PRE + timedelta(seconds=30))
     assert again["checkpoint_reused"] and snapshot(restarted)[1] == frozen
+    with restarted.files as files:
+        samples = files.read(PUBLICATION_HISTORY_FILE)['observations']
+        assert len(samples) == 1
+        assert samples[0]['generation_id'] == files.read('CURRENT.json')['generation_id']
+        assert samples[0]['source_as_of'] == (PRE + timedelta(seconds=30)).isoformat()
+        assert 'events_recorded' in samples[0]['funnel']['counts']
     assert not list((tmp_path / "shadow").glob("*.tmp"))
+
+
+def test_iol_worker_keeps_native_samples_without_using_ppi_capacity(tmp_path, monkeypatch):
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    store, assets = make_store(tmp_path, count=1)
+    old_report = tmp_path / "rc6_ppi_capacity_latest.json"
+    old_report.write_text('{"status":"OLD_PPI_OBSERVATION"}', encoding="utf-8")
+    worker = ShadowRuntime(store.path, evidence_root=tmp_path / "shadow", source_roots=[tmp_path])
+    worker.tick(PRE)
+    at = OPEN + timedelta(minutes=1)
+    store.add_quote(replace(quote(assets[0], at), metadata_source="IOL_REST"))
+
+    report = worker.tick(at)
+
+    assert report["observation_execution"] == "LOCAL_REUSE_ONLY; IOL REST"
+    assert report["capacity_policy"]["reason_codes"] == ["IOL_DYNAMIC_CAPACITY_UNVERIFIED"]
+    equity = report["engines"]["EQUITY_SPOT"]
+    assert equity["capacity"]["status"] == "NO_VERIFICADO"
+    row, = equity["telemetry"]
+    assert row["warmup_progress"]["distinct_samples"] == 1 and row["state"] == "DISCOVERY"
+    assert not row["entry_authority"] and report["real_orders_sent"] == 0
 
 
 def test_outside_preopen_native_discovery_promotes_warm_then_hot_never_opens(tmp_path, monkeypatch):

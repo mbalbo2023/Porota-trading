@@ -3,6 +3,7 @@
 No market-data client, trading writer, broker, fill, network transport or manual
 bundle. A missing preopen/OPEN capacity remains an explicit closed gate.
 """
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from contextlib import ExitStack, closing
 import gc
@@ -29,7 +30,8 @@ from .persistence import (EvidenceFiles, EvidencePayloadLimit, canonical_ascii_c
 from .audit_spool import AuditSpool
 from . import cold_audit
 from .checkpoint_parts import CheckpointParts
-from .timing import POLL_SECONDS
+from .timing import (POLL_SECONDS, PUBLICATION_COORDINATES, PUBLICATION_HISTORY_FILE,
+                     PUBLICATION_HISTORY_LIMIT, PUBLICATION_HISTORY_SCHEMA)
 
 LOG = logging.getLogger("dynamic_shadow")
 VERSION = "WS-CLOSE-PROGRAMMING-05-RUNTIME-v2"
@@ -318,7 +320,7 @@ def _runtime_sql_status(diagnostics):
     if not isinstance(diagnostics, dict):
         return None
     stages = diagnostics.get("stages", [])
-    allowed = {"CATALOG_FULL", "OPEN_POSITIONS", "SCHEMA_TABLES",
+    allowed = {"CATALOG_FULL", "CATALOG_READY", "OPEN_POSITIONS", "SCHEMA_TABLES",
                "INTRADAY_CONTRACTS", "INTRADAY_POINTS", "MARKET_SNAPSHOTS"}
     if not isinstance(stages, list):
         return None
@@ -337,6 +339,14 @@ def _runtime_sql_status(diagnostics):
             "plans": {name: [item[:120] for item in values[:3] if isinstance(item, str)]
                       for name, values in plans.items() if name in allowed
                       and isinstance(values, list)}}
+
+
+def _generation_funnel(report):
+    counts = report.get('denominators', {})
+    return {'status': report.get('status'), 'read_truncated': report.get('source_read_truncated'),
+            'retained_sessions': report.get('sessions_retained', []),
+            'counts': {key: counts[key] for key in ('native_evaluations', 'distinct_frozen_native_inputs',
+                       'stage_identity_reaches', 'events_recorded') if type(counts.get(key)) is int}}
 
 
 def _durable_family_routing(report):
@@ -406,6 +416,18 @@ def durable_report_view(report, *, catalog_ready_count, engine_views=None, famil
     # unknown source value stays unknown; it is never promoted to complete.
     view["input_quality"] = {"observation_read_truncated":
                              truncated if type(truncated) is bool else "NO_VERIFICADO"}
+    event_risk = report.get("event_risk")
+    if isinstance(event_risk, list):
+        event_risk = {"rows": event_risk}
+    if isinstance(event_risk, dict):
+        event_rows = event_risk.get("rows")
+        if isinstance(event_rows, list):
+            keys = ("symbol", "state", "reason", "as_of", "known_at", "published_at", "source")
+            view["event_risk"] = {k: event_risk[k] for k in ("source", "state", "as_of") if k in event_risk}
+            # A bounded page retains the producer's observed sample size.
+            view["event_risk"].update(total=event_risk.get("total", len(event_rows)),
+                                      rows=[{k: row[k] for k in keys if k in row} if isinstance(row, dict)
+                                            else None for row in event_rows[:100]])
     view["catalog_ready_count"] = catalog_ready_count
     view["engines"] = {}
     for engine, plan in (() if engine_views is not None else report["engines"].items()):
@@ -417,6 +439,7 @@ def durable_report_view(report, *, catalog_ready_count, engine_views=None, famil
             raise ValueError("SHADOW_SELECTED_TELEMETRY_INCOMPLETE")
         view["engines"][engine] = {
             "capacity": plan["capacity"],
+            "phase": plan.get("phase", report.get("phase")),
             "preopen_digest": plan["preopen_digest"],
             "selected": plan["selected"],
             "opened_priority": plan.get("opened_priority", []),
@@ -424,6 +447,9 @@ def durable_report_view(report, *, catalog_ready_count, engine_views=None, famil
             "telemetry_total": len(plan["telemetry"]),
             "discovery": plan.get("discovery", {}),
         }
+        for name in ("hot_count", "warm_count", "discovery_count"):
+            if name in plan:
+                view["engines"][engine][name] = plan[name]
     if engine_views is not None:
         view['engines'] = engine_views
     if family_view is not None:
@@ -610,6 +636,7 @@ class ShadowRuntime:
         self.shutdown_requested = shutdown_requested
         self.defer_audit = defer_audit
         self.pointer_committed_monotonic = None
+        self.publication_history = deque(maxlen=PUBLICATION_HISTORY_LIMIT)
         if type(spool_audit) is not bool:
             raise ValueError('SHADOW_SPOOL_MODE_INVALID')
         self.spool_audit = spool_audit
@@ -625,6 +652,7 @@ class ShadowRuntime:
         self.policies = policies or {}
         from rc6_dynamic_universe.promotion import capacity_controller_from_environment
         self.capacity_controller = capacity_controller_from_environment(self.database)
+        self.market_provider = self.capacity_controller.environ.get("POROTA_RC6_MARKET_PROVIDER", "PPI")
         self.maximum_bytes, self.row_limit = maximum_bytes, row_limit
         self.source_paths = {source: [root / name for root in self.source_roots]
                              for source, name in SOURCE_FILES.items()}
@@ -706,6 +734,11 @@ class ShadowRuntime:
         return reports, errors
 
     def _capacity(self, *, as_of=None, capacity_policy=None):
+        if self.market_provider == "IOL_REST":
+            from contextlib import closing
+            from rc6_dynamic_universe.iol_capacity import read_cycles
+            with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True, timeout=.05)) as connection:
+                return read_cycles(connection)
         if (capacity_policy or {}).get("status") == "APPROVED_DYNAMIC":
             return self.capacity_controller.validated_report(
                 as_of, expected_fingerprint=capacity_policy["fingerprint"])
@@ -751,7 +784,7 @@ class ShadowRuntime:
             raise ValueError("SHADOW_RADAR_CAPACITY_REACHED")
         return {"points": list(points.values()), "counters": counters, "last_trade": last}
 
-    def tick(self, as_of):
+    def tick(self, as_of, *, live_selection=False):
         tick_started = time.monotonic()
         measured_at = tick_started
         tick_cpu_started = time.process_time()
@@ -781,7 +814,7 @@ class ShadowRuntime:
         at = stamp(as_of)
         with self.files as files, ExitStack() as stack:
             spool = (stack.enter_context(cold_audit.Snapshot(files, should_abort=self.shutdown_requested) if self.defer_audit else AuditSpool(files))
-                     if self.spool_audit else None)
+                     if self.spool_audit and not live_selection else None)
             parts = stack.enter_context(CheckpointParts(files, checkpoint_ascii_chunks)) if spool else None
             if spool:
                 spool.external_bytes = parts.temporary_bytes
@@ -791,15 +824,17 @@ class ShadowRuntime:
                 "capacity_policy": capacity_policy["fingerprint"],
                 "entry_signal_lab": "rc6.runtime-entry-signals.v1",
                 "operational_funnel": "rc6.prospective-operational-funnel.v1"})
-            previous = dict(parts.head) if parts else (files.read("checkpoint.json.gz") or {})
+            checkpoint_name = "live-selection-checkpoint.json.gz" if live_selection else "checkpoint.json.gz"
+            previous = dict(parts.head) if parts else (files.read(checkpoint_name) or {})
             if parts:
                 allocator_phases['checkpoint_verified'] = release_idle_heap()
             if previous and stamp(previous["as_of"]) > at:
                 raise ValueError("SHADOW_CHECKPOINT_FROM_FUTURE")
             self.last_sqlite_diagnostics = {}
-            inputs = read_runtime(self.database, as_of=at, row_limit=self.row_limit,
+            inputs = read_runtime(self.database, as_of=at, row_limit=self.row_limit, market_provider=self.market_provider,
                                   query_budget_seconds=2.0,
-                                  diagnostics=self.last_sqlite_diagnostics)
+                                  diagnostics=self.last_sqlite_diagnostics,
+                                  live_selection=live_selection)
             source_id, failures = self._metadata(at, previous.get("as_of", at.isoformat()))
             reuse = (previous.get("source_identity") == source_id and
                      previous.get("runtime_configuration") == configuration)
@@ -826,7 +861,7 @@ class ShadowRuntime:
                     "session_open": context["opening"].isoformat(),
                     "preopen_cutoff": context["cutoff"].isoformat(), "frozen_at": at.isoformat(),
                     "capacity_report": capacity, "capacity_policy": capacity_policy,
-                    "policies": self.policies, "observations": []}
+                    "policies": self.policies, "observations": [], "market_provider": self.market_provider}
                 pre_report = run_shadow(bundle, frozen_only=True, owned_frozen=True)
                 frozen = {"schema": VERSION, "source_identity": source_id,
                     "frozen": pre_report["frozen"], "quality": pre["quality"],
@@ -880,7 +915,7 @@ class ShadowRuntime:
                     "rankings": frozen["frozen"]["SCALPING"]["payload"],
                     "frozen": frozen["frozen"], "intraday_history": frozen["intraday_history"],
                     "capacity_report": capacity, "capacity_policy": capacity_policy,
-                    "policies": self.policies,
+                    "policies": self.policies, "market_provider": self.market_provider,
                     "observations": observations,
                     "source_observation_reports": source_reports,
                     "observation_not_before": started,
@@ -892,8 +927,12 @@ class ShadowRuntime:
                 report = {**result, **base, "status": "SHADOW_OBSERVING",
                     "preopen_quality": frozen["quality"],
                     "preopen_immutable": True, "preopen_file": freeze_name,
-                    "capacity_open_status": "NO_VERIFICADO" if not capacity else capacity.get("status"),
-                    "observation_execution": "LOCAL_REUSE_ONLY; native PPI Intraday preserved",
+                    "capacity_open_status": (result["engines"]["EQUITY_SPOT"]["capacity"]["status"]
+                        if self.market_provider == "IOL_REST" else
+                        "NO_VERIFICADO" if not capacity else capacity.get("status")),
+                    "observation_execution": ("LOCAL_REUSE_ONLY; IOL REST"
+                                              if self.market_provider == "IOL_REST" else
+                                              "LOCAL_REUSE_ONLY; native PPI Intraday preserved"),
                     "active_paper_scanner_authority": "FACTUAL_SIGNAL_AND_ADMISSION_UNCHANGED; sampling_policy="
                         + capacity_policy["status"] + "; shadow fills NOT_CALLED"}
                 checkpoint["engines"] = result["engines"]
@@ -906,6 +945,25 @@ class ShadowRuntime:
                 if not spool:
                     allocator_phases['planner_completed'] = release_idle_heap()
             measured("planner_pipeline")
+            if live_selection:
+                from .persistence import LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA
+
+                live = durable_report_view(report, catalog_ready_count=ready_count)
+                from .selection_measurements import retain_live_receipt, selection_measurements
+                if live.get("status") == "SHADOW_OBSERVING":
+                    live["selection_measurements"] = selection_measurements(report)
+                fingerprint = digest(live)
+                source, tree = os.getenv("POROTA_BUILD_SHA"), os.getenv("POROTA_CANDIDATE_TREE_SHA")
+                try:
+                    receipt = retain_live_receipt(files, live, fingerprint, source, tree)
+                except (ValueError, OSError, TypeError):
+                    receipt = {"status": "RETENTION_UNAVAILABLE"}
+                    LOG.warning("SHADOW_LIVE_RECEIPT_RETENTION_UNAVAILABLE")
+                files.write(checkpoint_name, durable_checkpoint_view(checkpoint))
+                files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA,
+                    "report": live, "sha256": fingerprint, "source_sha": source,
+                    "source_tree": tree, "retained_receipt": receipt})
+                return live
             hot = report
             if spool:
                 engine_views = durable_report_view(report, catalog_ready_count=ready_count)['engines']
@@ -964,8 +1022,9 @@ class ShadowRuntime:
             # Never call a signal, economics or risk result as an execution
             # callback. These reports cannot reach the factual broker.
             if spool:
-                for key in ('economic_exit_lab', 'entry_signal_lab', 'operational_funnel'):
-                    hot[key] = report[key]
+                for key in ('economic_exit_lab', 'entry_signal_lab', 'operational_funnel', 'event_risk'):
+                    if key in report:
+                        hot[key] = report[key]
                 # Restore all bounded dashboard metadata from the actual audit.
                 for key in ('preopen_immutable', 'preopen_file', 'preopen_quality',
                             'capacity_open_status', 'observation_execution', 'active_paper_scanner_authority'):
@@ -1028,7 +1087,7 @@ class ShadowRuntime:
                 files.prune_computed_reports(keep=audit["file"])
             # Separate receipt avoids a circular hash: the immutable cut is
             # already committed. These clocks never replace the source as_of.
-            files.write("publication.json", {"schema":"rc6.publication-cost.v1",
+            publication = {"schema":"rc6.publication-cost.v1",
                 **committed, "source_as_of":at.isoformat(),
                 "publish_completed_at":datetime.now(timezone.utc).isoformat(),
                 "start_compute_monotonic":tick_started,
@@ -1037,7 +1096,22 @@ class ShadowRuntime:
                 "total_cpu_seconds":round(time.process_time()-tick_cpu_started,6),
                 "publish_seconds":round(publish_completed-publish_started,6),
                 "prune_seconds":round(time.monotonic()-publish_completed,6),
-                "poll_seconds":POLL_SECONDS})
+                "poll_seconds":POLL_SECONDS}
+            files.write("publication.json", publication)
+            observation = {key: publication[key] for key in (*PUBLICATION_COORDINATES, 'source_as_of',
+                           'publish_completed_at', 'total_seconds', 'total_cpu_seconds')}
+            observation.update(phase=status['phase'], tick_seconds=status['generation_timing']['tick_seconds'],
+                               funnel=_generation_funnel(report['operational_funnel']),
+                               cold_snapshot_id=audit.get('snapshot_id'))
+            if self.publication_history and self.publication_history[-1]['sequence'] == observation['sequence']:
+                self.publication_history.pop()
+            self.publication_history.append(observation)
+            try:
+                files.write(PUBLICATION_HISTORY_FILE, {'schema': PUBLICATION_HISTORY_SCHEMA,
+                    'worker_pid': os.getpid(), 'source_sha': os.getenv('POROTA_BUILD_SHA'),
+                    'source_tree': os.getenv('POROTA_CANDIDATE_TREE_SHA'), 'observations': list(self.publication_history)})
+            except (OSError, ValueError) as exc:
+                LOG.warning('DYNAMIC_SHADOW_PUBLICATION_HISTORY_UNAVAILABLE:%s', type(exc).__name__)
             return hot
 
 
@@ -1059,6 +1133,7 @@ def run_worker(database, stop, *, clock_fn=None):
     bootstrap_cuts_remaining = 12
     while not stop.is_set():
         tick_failed = False
+        live_selection = False
         try:
             if worker is None:
                 from cg_paper_workspace import artifact_root
@@ -1066,9 +1141,22 @@ def run_worker(database, stop, *, clock_fn=None):
                 worker = ShadowRuntime(database,
                     evidence_root=artifact_root(database) / "dynamic-shadow",
                     history_database=history if history.exists() else None, spool_audit=True, defer_audit=True, shutdown_requested=stop.is_set)
+            as_of = clock_fn()
+            live_selection = (getattr(worker, "market_provider", None) == "IOL_REST"
+                              and session_context(as_of)["phase"] in {"PREOPEN", "OPEN"})
+            if live_selection:
+                tick_started = time.monotonic()
+                report = worker.tick(as_of, live_selection=True)
+                LOG.info("DYNAMIC_SHADOW_LIVE_SELECTION status=%s phase=%s real_orders_sent=0",
+                         report["status"], report["phase"])
+                del report
+                stop.wait(max(0, POLL_SECONDS - (time.monotonic() - tick_started)))
+                continue
             # Replay the original durable input before observing a new source.
             if getattr(worker, 'defer_audit', False):
                 with worker.files as files:
+                    if getattr(worker, "market_provider", None) == "IOL_REST":
+                        cold_audit.park_expired(files, os.getenv("POROTA_BUILD_SHA"))
                     cold_audit.drain(files)
             as_of = clock_fn()
             probe = (closed_input_signature(worker, as_of) if
@@ -1151,7 +1239,7 @@ def run_worker(database, stop, *, clock_fn=None):
                         if isinstance(label, str) and label.startswith("SQLITE_"):
                             failure["sqlite_errorname"] = label[:48]
                     stage = getattr(exc, "rc6_stage", None)
-                    if stage in {"CATALOG_FULL", "OPEN_POSITIONS", "SCHEMA_TABLES",
+                    if stage in {"CATALOG_FULL", "CATALOG_READY", "OPEN_POSITIONS", "SCHEMA_TABLES",
                                  "INTRADAY_CONTRACTS", "INTRADAY_POINTS",
                                  "MARKET_SNAPSHOTS", "COMPLETE"}:
                         failure["runtime_read_stage"] = stage
@@ -1187,7 +1275,17 @@ def run_worker(database, stop, *, clock_fn=None):
                     failure["runtime_sql_diagnostics"] = _runtime_sql_status(
                         getattr(worker, "last_sqlite_diagnostics", None))
                     with worker.files as files:
-                        files.write("status.json", failure)
+                        if live_selection:
+                            from .persistence import LAST_SELECTION_FAILURE, LIVE_SELECTION_FILE, read_live_selection
+                            prior = read_live_selection(files.root, as_of=failure["as_of"])
+                            failure["last_success_at"] = prior.get("last_success_at")
+                            failure.update(source_sha=os.getenv("POROTA_BUILD_SHA"),
+                                           source_tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"))
+                            failure["failure_digest"] = digest(failure)
+                            files.write(LIVE_SELECTION_FILE, failure)
+                            files.write(LAST_SELECTION_FAILURE, failure)
+                        else:
+                            files.write("status.json", failure)
                 except (OSError, ValueError):
                     LOG.warning("DYNAMIC_SHADOW_STATUS_UNAVAILABLE")
         remaining = POLL_SECONDS

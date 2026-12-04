@@ -7,13 +7,13 @@ metadata and can never populate History Store `settlement` automatically.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, time, timedelta, timezone
 from typing import Any
 
-from bs_instrument_contracts import cash_currency
-from cu_history_store_v2_hf6 import Candle,instant,ART
+from bs_instrument_contracts import aware_datetime, cash_currency
+from cu_history_store_v2_hf6 import A3_REPORTED, Candle, instant, ART
 
-CEM_HISTORY_SOURCE = "A3_CEM_CLOSING"
+CEM_HISTORY_SOURCE = A3_REPORTED
 CEM_EXECUTION_ALLOWED = False
 
 
@@ -81,6 +81,22 @@ def normalize_symbols(payload: dict[str, Any]) -> list[CEMSymbol]:
     return result
 
 
+def closing_session_date(value):
+    """CEM midnight UTC labels the exchange session, while intraday times do not."""
+    point = aware_datetime(value)
+    if point.utcoffset() == timedelta(0) and point.time() == time.min:
+        return point.date()
+    return point.astimezone(ART).date()
+
+
+def closing_session_bounds(start, end):
+    """Include both economic-session labels at the UTC boundaries used by CEM."""
+    return (
+        datetime.combine(start, time.min, timezone.utc).isoformat(),
+        datetime.combine(end, time.max, timezone.utc).isoformat(),
+    )
+
+
 def closing_to_candle(row: dict[str, Any], *, instrument_type: str,
                       market: str, settlement_identity: str,currency=None,observed_at=None) -> Candle:
     """Convert CEM official EOD OHLC to History Store v2.
@@ -118,7 +134,9 @@ def closing_to_candle(row: dict[str, Any], *, instrument_type: str,
     if not symbol or not date_time:
         raise ValueError("CEM_CLOSING_IDENTITY_INCOMPLETE")
     try:
-        day = instant(date_time).astimezone(ART).date().isoformat()
+        provider_at = datetime.fromisoformat(date_time.replace("Z", "+00:00"))
+        session_label = provider_at.utcoffset() == timedelta(0) and provider_at.time() == time.min
+        day = closing_session_date(provider_at).isoformat()
     except ValueError as exc:
         raise ValueError("CEM_CLOSING_DATE_INVALID") from exc
     close = row.get("close")
@@ -144,6 +162,8 @@ def closing_to_candle(row: dict[str, Any], *, instrument_type: str,
         "cem_reference_currency":row.get('currency'),
         "currency":currency,
     }
+    if session_label:
+        metadata["cem_session_label"] = date_time
     return Candle(
         symbol=symbol,
         instrument_type=str(instrument_type or "").upper(),
@@ -157,7 +177,7 @@ def closing_to_candle(row: dict[str, Any], *, instrument_type: str,
         volume=None if row.get("volume") is None else float(row.get("volume")),
         source=CEM_HISTORY_SOURCE,
         adjusted=False,
-        currency=currency,price_basis='RAW',provider_at=date_time,
+        currency=currency,price_basis='RAW',provider_at=None if session_label else date_time,
         volume_kind=str(row.get('volumeKind') or 'UNKNOWN').upper(),
         observed_at=observed_at,
         metadata=metadata,

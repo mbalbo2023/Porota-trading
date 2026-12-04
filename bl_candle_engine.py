@@ -4,11 +4,13 @@ Una lectura de Current no informa todos los negocios ni su volumen individual.
 Las barras muestreadas nunca se rotulan OHLCV completo, ni generan VWAP/dollar
 bars. Correcciones se anexan con su disponibilidad real; no reescriben el pasado.
 """
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
+import re
 from pathlib import Path
 import sqlite3
 from zoneinfo import ZoneInfo
@@ -129,8 +131,10 @@ class Bar:
 
 
 def init_schema(store):
+    from rc6_iol_intraday import TRADE_SAMPLE_IDENTITY_SQL
+
     with store.connect() as c:
-        c.executescript('''
+        c.executescript(f'''
         CREATE TABLE IF NOT EXISTS candle_series(
           series_id TEXT PRIMARY KEY, identity_json TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS candle_versions(
@@ -155,6 +159,12 @@ def init_schema(store):
           id INTEGER PRIMARY KEY AUTOINCREMENT, origin TEXT NOT NULL, row_key TEXT NOT NULL,
           body_hash TEXT NOT NULL, recorded_at TEXT NOT NULL, quality TEXT NOT NULL,
           body_json TEXT NOT NULL, UNIQUE(origin,row_key,body_hash));
+        CREATE INDEX IF NOT EXISTS idx_iol_trade_sample_time
+          ON historical_raw_archive(recorded_at,id)
+          WHERE origin='IOL_REST_TRADE_SAMPLE' AND quality='SAMPLED';
+        CREATE INDEX IF NOT EXISTS idx_iol_trade_sample_identity_time
+          ON historical_raw_archive({TRADE_SAMPLE_IDENTITY_SQL},recorded_at,id)
+          WHERE origin='IOL_REST_TRADE_SAMPLE' AND quality='SAMPLED';
         ''')
 
 
@@ -229,6 +239,7 @@ class CandleArchive:
 class SampleMaterializer:
     """Checkpoint y agregados en una transacción acotada; nunca consulta PPI."""
     CLOSED_HEARTBEAT_SECONDS = 60
+    CLOSED_IDLE_POLL_SECONDS = 15
     def __init__(self,store,resolutions=('1m','5m')):
         if not resolutions or len(set(resolutions))!=len(resolutions) or any(r not in RESOLUTIONS for r in resolutions):
             raise ValueError('Resoluciones inválidas')
@@ -244,8 +255,9 @@ class SampleMaterializer:
         """Skip an empty write only when the closed-market proof is complete.
 
         A new snapshot or overdue dirty bar goes through the original writer
-        on this tick. A racing insertion is consumed on the next two-second
-        tick. Unknown calendar, SQL errors, or missing state use the old path.
+        on this tick. After an empty read, the next poll may wait up to
+        CLOSED_IDLE_POLL_SECONDS. Unknown calendar, SQL errors, or missing
+        state use the normal writer and its short interval.
         """
         try:
             if byma_paper_spot_phase(aware_datetime(at)) != 'CLOSED':
@@ -253,8 +265,8 @@ class SampleMaterializer:
         except (OSError, TypeError, ValueError):
             return None
         try:
-            with sqlite3.connect(Path(self.store.path).as_uri()+'?mode=ro',
-                                 uri=True,timeout=.05) as c:
+            with closing(sqlite3.connect(Path(self.store.path).as_uri()+'?mode=ro',
+                                         uri=True,timeout=.05)) as c:
                 c.row_factory=sqlite3.Row
                 c.execute('PRAGMA query_only=ON')
                 c.execute('PRAGMA busy_timeout=50')
@@ -271,7 +283,8 @@ class SampleMaterializer:
                     return None
                 if c.execute('SELECT 1 FROM candle_dirty WHERE bar_end<=? LIMIT 1',(now,)).fetchone():
                     return None
-                return {'cursor':cursor,'accepted':0,'rejected':0,'versions':0,'state':'RUNNING'}
+                return {'cursor':cursor,'accepted':0,'rejected':0,'versions':0,'state':'RUNNING',
+                        'next_poll_seconds': min(self.CLOSED_IDLE_POLL_SECONDS, self.CLOSED_HEARTBEAT_SECONDS-age)}
         except (sqlite3.Error, TypeError, ValueError):
             return None
 
@@ -357,6 +370,112 @@ def archive_raw(c,*,origin,row_key,payload,recorded_at,quality='UNVERIFIED'):
         (origin,row_key,fingerprint(payload),stamp(recorded_at),quality,body)).rowcount==1
 
 
+def record_guarded_current_sample(store, identity, capture, *, priority, as_of,
+                                  cash_multiplier="UNKNOWN"):
+    """Feed the existing dirty-bar queue from an independent Current receipt."""
+    from rc6_ppi_global_budget import assert_native_ppi_response_identity
+    from rc6_ppi_shared_feed import _five, _sha
+    from rc6_ppi_shared_rest_producer import _validate_guard_witness
+
+    key = _five(identity)
+    if key[1] in {"CAUCIONES", "FCI", "INDICES"}:
+        return False
+    payload = capture["native_payload"]
+    guard = capture["guard_wire_receipt"]
+    digest, received_at, _ = _validate_guard_witness(
+        guard, method="current", priority=priority, five_key=key, raw_sha256=_sha(payload))
+    assert_native_ppi_response_identity(payload, key)
+    event, received, checked = (stamp(value) for value in (payload["date"], received_at, as_of))
+    age = (aware_datetime(checked) - aware_datetime(event)).total_seconds()
+    if not event <= received <= checked or not 0 <= age <= 120:
+        return False
+    price = format(decimal_value(payload["price"], "precio", positive=True).normalize(), "f")
+    return _record_sampled_trade(store, key, source="PPI_GUARDED_CURRENT", event=event,
+                                 received=received, price=price, receipt_id=digest,
+                                 wire_sha256=guard["raw_body_sha256"], cash_multiplier=cash_multiplier)
+
+
+def record_iol_trade_sample(store, observation, *, as_of, connection=None):
+    """Append IOL samples with their source identity; never revise prior series."""
+    from rc6_iol_market_data import IOLObservation
+
+    if not isinstance(observation, IOLObservation) or observation.current is None:
+        return False
+    q, evidence = observation.quote, observation.current
+    if (q.metadata_source != "IOL_REST" or q.last_kind != "TRADE"
+            or q.trade_at != evidence.provider_at
+            or q.time_error(as_of, require_trade=True)):
+        return False
+    event, received = stamp(evidence.provider_at), stamp(evidence.received_at)
+    if not event <= received <= stamp(as_of):
+        return False
+    currency, market = q.monetary_identity()
+    identity = (q.symbol, q.asset_class, market, currency, q.settlement)
+    price = format(decimal_value(q.last, "precio", positive=True).normalize(), "f")
+    counter = None
+    trade = q.iol_trade_evidence
+    if (isinstance(trade, dict) and trade.get("identity") == list(identity)
+            and trade.get("trade_at") == q.trade_at
+            and isinstance(trade.get("gateway_generation"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", trade["gateway_generation"])):
+        try:
+            count = decimal_value(trade.get("day_nominals"), "IOL TS", nonnegative=True)
+            counter = {"nominals": str(count), "gateway_generation": trade["gateway_generation"]}
+            if re.fullmatch(r"[0-9a-f]{64}", str(trade.get("stream_session", ""))):
+                counter["stream_session"] = trade["stream_session"]
+        except (ValueError, TypeError, ArithmeticError):
+            pass
+    sample = dict(source="IOL_REST_TRADE_SAMPLE", event=event, received=received, price=price,
+                  receipt_id=evidence.data_sha256, wire_sha256=evidence.data_sha256,
+                  day_counter=counter, cash_multiplier=str(q.contract.cash_multiplier) if q.contract else "UNKNOWN")
+    if connection is not None:
+        return _insert_sampled_trade(connection, identity, **sample)
+    try:
+        return _record_sampled_trade(store, identity, **sample)
+    except sqlite3.OperationalError as exc:
+        if (getattr(exc, "sqlite_errorcode", 0) & 0xff) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            raise
+        # The attempt is atomic and receipt-keyed. A fresh transaction gets
+        # one bounded retry of contention using the same source/receipt clocks.
+        return _record_sampled_trade(store, identity, **sample)
+
+
+def _record_sampled_trade(store, key, **sample):
+    with closing(store.connect()) as c, c:
+        c.execute("PRAGMA busy_timeout=250")
+        c.execute("BEGIN IMMEDIATE")
+        return _insert_sampled_trade(c, key, **sample)
+
+
+def _insert_sampled_trade(c, key, *, source, event, received, price, receipt_id,
+                          wire_sha256, cash_multiplier, day_counter=None):
+    series_items = [Series(*key, resolution, source, "RAW", "OBSERVED_NOMINAL_PRICE",
+                           "TRADE_SAMPLES", "UNKNOWN", cash_multiplier)
+                    for resolution in ("1m", "5m")]
+    state = c.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+    if state is None or tuple(state) != ("PRODUCTION_PAPER", 0):
+        return False
+    missing = [series for series in series_items if not c.execute("""
+        SELECT 1 FROM candle_samples WHERE series_id=? AND event_at=? AND price=?""",
+        (series.key, event, price)).fetchone()]
+    if not missing and source != "IOL_REST_TRADE_SAMPLE":
+        return False
+    if not archive_raw(c, origin=source, row_key=receipt_id, recorded_at=received,
+                       quality="SAMPLED", payload={"identity": key, "trade_at": event,
+                       "price": price, "wire_sha256": wire_sha256,
+                       **({"iol_day_counter": day_counter} if day_counter is not None else {})}):
+        return False
+    sample_id = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+    for series in missing:
+        start, end = bounds(event, series.resolution)
+        CandleArchive.register(c, series)
+        inserted = c.execute("INSERT OR IGNORE INTO candle_samples VALUES(?,?,?,?,?)",
+                             (series.key, event, price, received, sample_id)).rowcount
+        if inserted:
+            c.execute("INSERT OR IGNORE INTO candle_dirty VALUES(?,?,?)", (series.key, start, end))
+    return True
+
+
 def migrate_legacy(source_path,store,*,recorded_at,batch_size=500):
     """Copia en cuarentena, no convierte datos desconocidos en OHLCV válido.
 
@@ -394,10 +513,12 @@ def run_worker(store,stop,*,clock_fn):
     worker=SampleMaterializer(store)
     try:
         while not stop.is_set():
+            wait_seconds = 2
             try:
-                worker.tick(clock_fn())
+                result = worker.tick(clock_fn())
+                wait_seconds = result.get('next_poll_seconds', wait_seconds)
             except Exception as exc:
                 worker.status(clock_fn(),'ERROR',type(exc).__name__)
-            stop.wait(2)
+            stop.wait(wait_seconds)
     finally:
         worker.status(clock_fn(),'STOPPED')

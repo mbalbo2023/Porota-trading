@@ -1,6 +1,8 @@
 """Eight destinations and explicit, deep-linkable subviews."""
 from dataclasses import dataclass
 
+from bs_instrument_contracts import CASH_CURRENCIES
+
 
 @dataclass(frozen=True)
 class Destination:
@@ -35,12 +37,13 @@ DESTINATIONS = (
         ("pnl", "P&L / Drawdown"), ("event-risk", "Event Risk"))),
     Destination("analitica", "Analítica", "/analitica", "▥", "¿El sistema tiene edge y qué está aprendiendo?", (
         ("performance", "Performance"), ("senales", "Señales"), ("salidas", "Salidas"),
-        ("historico", "Histórico"), ("anual", "Análisis anual"), ("experimentos", "Experimentos"), ("contrafactuales", "Contrafácticos"),
+        ("historico", "Histórico"), ("anual", "Análisis anual"), ("experimentos", "Experimentos"), ("contrafactuales", "Aprendizaje"),
         ("cierre-diario", "Cierre diario"), ("reportes", "Reportes"))),
     Destination("sistema", "Sistema", "/sistema", "⚙", "¿La plataforma técnica está sana?", (
         ("resumen", "Resumen"), ("salud", "Salud"), ("workers", "Workers"),
         ("integraciones", "Integraciones"), ("scheduler", "Scheduler"), ("evidencia", "Evidencia"),
-        ("backups", "Backups"), ("logs", "Logs"), ("configuracion", "Configuración"))),
+        ("backups", "Backups"), ("logs", "Logs"), ("configuracion", "Configuración"),
+        ("validacion", "Validación"))),
 )
 BY_KEY = {item.key: item for item in DESTINATIONS}
 
@@ -53,7 +56,7 @@ LEGACY = {
     "/aprendizaje": ("analitica", "contrafactuales"), "/reportes": ("analitica", "reportes"),
     "/postcierre": ("analitica", "cierre-diario"), "/salud": ("sistema", "salud"),
     "/sre": ("sistema", "salud"), "/infra": ("sistema", "resumen"),
-    "/scheduler": ("sistema", "scheduler"), "/dashboard/logs": ("sistema", "logs"),
+    "/validacion": ("sistema", "validacion"), "/scheduler": ("sistema", "scheduler"), "/dashboard/logs": ("sistema", "logs"),
     "/config": ("sistema", "configuracion"), "/testing": ("sistema", "evidencia"),
     "/observacion": ("universo", "discovery"), "/telegram": ("sistema", "workers"),
     "/informacion-financiera": ("instrumentos", "evidencia"),
@@ -83,3 +86,22 @@ def resolve(path, query=None):
 
 
 CANONICAL_PATHS = {view_path(item, tab): (item.key, tab) for item in DESTINATIONS for tab, _ in item.tabs}
+
+# These desks render their full strategy or risk scope. Old query bookmarks must
+# not select a hidden subset after the special search controls were retired.
+UNFILTERED_DESKS = frozenset({
+    "/trading/equity-spot", "/trading/scalping", "/trading/renta-fija", "/trading/derivados", "/trading/tesoreria",
+    "/riesgo/exposicion", "/riesgo/posiciones", "/riesgo/liquidez",
+})
+RETIRED_SEARCH_FIELDS = frozenset({"q", "family", "market", "currency", "settlement", "strategy", "state"})
+
+
+def desk_query(path, params):
+    if path not in UNFILTERED_DESKS:
+        return params
+    scoped = {k: v for k, v in params.items() if k not in RETIRED_SEARCH_FIELDS}
+    if path == "/riesgo/exposicion":
+        currency = str(params.get("currency", "")).strip().upper()
+        if currency in CASH_CURRENCIES:
+            scoped["currency"] = currency
+    return scoped

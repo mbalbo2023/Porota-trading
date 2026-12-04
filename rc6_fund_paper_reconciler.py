@@ -13,12 +13,13 @@ import hashlib
 import json
 import re
 import sqlite3
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from typing import Mapping, Sequence
 
 from bs_instrument_contracts import aware_datetime, cash_currency, decimal_value
-from rc6_paper_family_lifecycle import PaperFundTerms
+from rc6_paper_family_lifecycle import PaperFundTerms, _canonical_json, fund_subscription_detail
 
 
 PAPER_ONLY = True
@@ -40,6 +41,8 @@ class FundClassEvidence:
 
 @dataclass(frozen=True)
 class FundReceipt:
+    """The reconciler reads financial values as decimals from decoded JSON."""
+
     event_id: str
     kind: str
     class_key: str
@@ -51,10 +54,10 @@ class FundReceipt:
     recorded_at: str
     nav_effective_at: str | None = None
     nav_reference: str | None = None
-    nav_per_unit: Decimal | None = None
-    units: Decimal | None = None
-    explicit_fee: Decimal | None = None
-    cash_amount: Decimal | None = None
+    nav_per_unit: Decimal | str | int | float | None = None
+    units: Decimal | str | int | float | None = None
+    explicit_fee: Decimal | str | int | float | None = None
+    cash_amount: Decimal | str | int | float | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,40 @@ class FundSnapshot:
     status: str = "PAPER_INPUT_RECONCILIATION_ONLY"
     entry_authority: bool = False
     real_routes_used: tuple = ()
+
+
+def fund_evidence_json(evidence: FundClassEvidence | FundReceipt) -> str:
+    """Canonical document used for both receipt storage and signed digests."""
+    values = asdict(evidence)
+    if isinstance(evidence, FundReceipt):
+        for field in ("nav_per_unit", "units", "explicit_fee", "cash_amount"):
+            if values[field] is not None:
+                values[field] = decimal_value(values[field], field)
+        fields = ("source_at", "recorded_at", "nav_effective_at")
+    else:
+        fields = ("known_at",)
+    for field in fields:
+        if values[field] is not None:
+            values[field] = aware_datetime(values[field])
+    return _canonical_json(values)
+
+
+def fund_evidence_digest(evidence: FundClassEvidence | FundReceipt) -> str:
+    return hashlib.sha256(fund_evidence_json(evidence).encode("utf-8")).hexdigest()
+
+
+def read_locked_fund_events(connection, lifecycle_id, evidence):
+    """Read the fund root and its immutable events using the caller's snapshot."""
+    if not isinstance(evidence, FundClassEvidence):
+        raise ValueError("FCI_CLASS_TERMS_REQUIRED")
+    root = connection.execute(
+        "SELECT * FROM paper_family_lifecycle WHERE lifecycle_id=?", (lifecycle_id,)).fetchone()
+    if not root or (root["family"], root["instrument"], root["currency"]) != (
+            "FCI", evidence.terms.symbol, evidence.terms.currency):
+        raise ValueError("FCI_DURABLE_IDENTITY_MISMATCH")
+    rows = connection.execute("""SELECT * FROM paper_family_lifecycle_events WHERE lifecycle_id=?
+                                ORDER BY rowid""", (lifecycle_id,)).fetchall()
+    return root, [{**dict(row), "detail": json.loads(row["detail_json"])} for row in rows]
 
 
 def _required(value, code):
@@ -98,13 +135,6 @@ def _time(value, code):
         return aware_datetime(value)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(code) from exc
-
-
-def _fund_terms_digest(snapshot):
-    if not isinstance(snapshot, dict):
-        raise ValueError("FCI_TERMS_SNAPSHOT_REQUIRED")
-    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=False).encode()).hexdigest()
 
 
 def _receipt(receipt, *, event, evidence, as_of, expected_kind, expected_source):
@@ -170,8 +200,10 @@ def reconcile_fund_events(
         if event_id in seen_events or event.get("lifecycle_id") != lifecycle_id:
             raise ValueError("FCI_EVENT_IDENTITY_OR_REPLAY_CONFLICT")
         seen_events.add(event_id)
+        prior_state = state if index else None
         state = event.get("to_state")
-        if state != _STATES[index] or event.get("family") != "FCI":
+        if (state != _STATES[index] or event.get("family") != "FCI"
+                or event.get("from_state") != prior_state):
             raise ValueError("FCI_EVENT_SEQUENCE_INVALID")
         at = _time(event.get("occurred_at"), "FCI_EVENT_TIME_INVALID")
         if (last_at is not None and at < last_at) or at > cutoff:
@@ -186,12 +218,8 @@ def reconcile_fund_events(
             amount = decimal_value(event.get("amount"), "FCI_EVENT_AMOUNT_INVALID")
             paid = -amount
             _amount(paid, "FCI_SUBSCRIPTION_AMOUNT_INVALID", positive=True)
-            expected = json.loads(json.dumps(asdict(terms), default=str))
-            if (detail.get("mode") != "PRODUCTION_PAPER"
-                    or detail.get("execution") != "SIMULATION"
-                    or detail.get("fund_terms") != expected
-                    or detail.get("metadata_source") != terms.metadata_source
-                    or detail.get("subscription_amount") != str(paid)):
+            expected = fund_subscription_detail(terms, paid)
+            if any(detail.get(key) != value for key, value in expected.items()):
                 raise ValueError("FCI_SUBSCRIPTION_TERMS_OR_AMOUNT_MISMATCH")
             if _time(evidence.known_at, "FCI_REGULATION_TIME_INVALID") > at:
                 raise ValueError("FCI_REGULATION_NOT_KNOWN_BEFORE_SUBSCRIPTION")
@@ -216,7 +244,11 @@ def reconcile_fund_events(
                                         expected_source="BROKER_FUND_ALLOCATION"))
             units = _amount(receipt.units, "FCI_UNITS_INVALID", positive=True)
             fee = _amount(receipt.explicit_fee, "FCI_SUBSCRIPTION_FEE_UNKNOWN")
-            if (receipt.nav_per_unit != nav or receipt.cash_amount != paid
+            allocation_nav = _amount(receipt.nav_per_unit, "FCI_ALLOCATION_NAV_OR_CASH_MISMATCH",
+                                     positive=True)
+            allocation_cash = _amount(receipt.cash_amount, "FCI_ALLOCATION_NAV_OR_CASH_MISMATCH",
+                                      positive=True)
+            if (allocation_nav != nav or allocation_cash != paid
                     or receipt.nav_reference != nav_reference
                     or _time(receipt.nav_effective_at, "FCI_ALLOCATION_NAV_DATE_REQUIRED") != nav_effective_at):
                 raise ValueError("FCI_ALLOCATION_NAV_OR_CASH_MISMATCH")
@@ -257,25 +289,22 @@ def reconcile_fund_store(path, lifecycle_id, receipts, evidence, *, as_of):
     resolved = checked_path(path)
     if not resolved.is_file():
         raise ValueError("FCI_DURABLE_DATABASE_UNVERIFIED")
-    with sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, timeout=2) as db:
+    with closing(sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")  # The root and its events must share a read snapshot.
         identity_from_connection(db)
-        root = db.execute("SELECT * FROM paper_family_lifecycle WHERE lifecycle_id=?",
-                          (lifecycle_id,)).fetchone()
-        if not root or (root["family"], root["instrument"], root["currency"]) != (
-            "FCI", evidence.terms.symbol, evidence.terms.currency
-        ):
-            raise ValueError("FCI_DURABLE_IDENTITY_MISMATCH")
-        rows = db.execute("""SELECT * FROM paper_family_lifecycle_events WHERE lifecycle_id=?
-                         ORDER BY rowid""", (lifecycle_id,)).fetchall()
-    events = [{**dict(row), "detail": json.loads(row["detail_json"])} for row in rows]
+        root, events = read_locked_fund_events(db, lifecycle_id, evidence)
     result = reconcile_fund_events(lifecycle_id, events, receipts, evidence, as_of=as_of)
-    if root["state"] != result.state:
-        raise ValueError("FCI_DURABLE_STATE_MISMATCH")
-    if (not rows or _time(root["updated_at"], "FCI_DURABLE_CLOCK_INVALID") !=
-            _time(rows[-1]["occurred_at"], "FCI_DURABLE_CLOCK_INVALID")
-            or decimal_value(root["ledger_total"], "FCI_DURABLE_TOTAL_INVALID") !=
-            sum((decimal_value(row["amount"], "FCI_DURABLE_AMOUNT_INVALID") for row in rows), Decimal(0))):
-        raise ValueError("FCI_DURABLE_TOTAL_OR_CLOCK_MISMATCH")
+    validate_fund_event_ledger(root, events)
     return result
+
+
+def validate_fund_event_ledger(root, events):
+    if not events or root["state"] != events[-1]["to_state"]:
+        raise ValueError("FCI_DURABLE_STATE_MISMATCH")
+    if (_time(root["updated_at"], "FCI_DURABLE_CLOCK_INVALID") !=
+            _time(events[-1]["occurred_at"], "FCI_DURABLE_CLOCK_INVALID")
+            or decimal_value(root["ledger_total"], "FCI_DURABLE_TOTAL_INVALID") !=
+            sum((decimal_value(row["amount"], "FCI_DURABLE_AMOUNT_INVALID") for row in events), Decimal(0))):
+        raise ValueError("FCI_DURABLE_TOTAL_OR_CLOCK_MISMATCH")

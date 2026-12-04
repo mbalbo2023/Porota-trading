@@ -1,0 +1,512 @@
+"""Read PAPER evidence at its decision, fill and order-book clocks."""
+import hashlib
+import json
+import sqlite3
+import time
+from collections import defaultdict
+from contextlib import closing
+from datetime import timedelta
+from decimal import Decimal, InvalidOperation
+
+from bs_instrument_contracts import aware_datetime
+from fc_mfe_mae_provenance_rc6 import Identity, PriceObservation, TradeWindow, measure
+
+FIELDS = ("symbol", "asset_class", "market", "currency", "settlement")
+ABSENT = {"", "UNKNOWN", "NO_VERIFICADO", "UNAVAILABLE"}
+EXIT_REASONS = {
+    "STOP_PAPER": "El bid alcanzó o atravesó el stop de la posición",
+    "TAKE_PROFIT_PAPER": "El bid alcanzó el objetivo de ganancia",
+    "EOD_PAPER": "Llegó el horario de salida de la sesión",
+    "MAX_HOLD_PAPER": "Se cumplió el plazo máximo de permanencia",
+    "SCALPING_MAX_HOLD_PAPER": "Se cumplió el plazo máximo de scalping",
+}
+HOLD_REASONS = {
+    "EXIT_READER_UNAVAILABLE": "El lector de salidas no estaba disponible para admitir nuevas posiciones",
+    "EXIT_READER_STALE": "Venció el latido del lector de salidas",
+    "EXIT_READER_INVALID_CLOCK": "El reloj del lector de salidas no permitió acreditar el latido",
+    "EXIT_READER_COVERAGE_UNVERIFIED": "Falta el recibo de cobertura del lector de salidas",
+    "EXIT_READER_COVERAGE_EXPIRED": "Venció la cobertura acreditada de los libros de salida",
+    "EXIT_READER_GATEWAY_CHANGED": "El Gateway cambió desde la última ronda de salidas",
+    "EXIT_READER_PORTFOLIO_CHANGED": "La cartera cambió desde la última ronda de salidas",
+    "SIGNAL_EVENT_SPAN_INSUFFICIENT": "Los negocios observados cubrieron menos tiempo del requerido",
+    "BASELINE_SCORE_THRESHOLD": "El puntaje quedó debajo del umbral de la estrategia",
+}
+
+
+def object_terms(value):
+    return value if isinstance(value, dict) else {}
+
+
+def number(value):
+    try:
+        parsed = Decimal(str(value))
+        return parsed if parsed.is_finite() else None
+    except (ValueError, InvalidOperation):
+        return None
+
+
+def clock(value):
+    try:
+        return aware_datetime(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def identity(row):
+    return tuple(str(row.get(k) or "").strip().upper() for k in FIELDS)
+
+
+def payload(receipt, key):
+    raw = receipt.get("payload_json")
+    if not isinstance(raw, str) or hashlib.sha256(raw.encode()).hexdigest() != receipt.get("payload_sha256"):
+        return {}
+    try:
+        item = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    return item if isinstance(item, dict) and item.get("decision_key") == key else {}
+
+
+def receipts_by_key(store, keys):
+    required = {"decision_key", "payload_json", "payload_sha256"}
+    if not keys or not required <= store.columns("decision_evidence_snapshots"):
+        return {}
+    slots = ",".join("?" for _ in keys)
+    rows = store.query(f"""SELECT decision_key, payload_sha256,
+        CASE WHEN length(CAST(payload_json AS BLOB)) <= 131072 THEN payload_json END AS payload_json
+        FROM decision_evidence_snapshots WHERE decision_key IN ({slots})""", keys)
+    return {r["decision_key"]: r for r in rows}
+
+
+def frozen_decision_quotes(store, rows):
+    """Read decision-time quotes for native BUY/SELL rows in the displayed page."""
+    from rc6_paper_causal_decision_receipt import read_verified_freeze
+
+    keys = [row["decision_key"] for row in rows if row.get("decision_key") and row.get("action") in {"BUY", "SELL"}]
+    if not keys or not {"decision_key", "freeze_payload_json", "freeze_sha256"} <= store.columns("paper_causal_decision_freezes"):
+        return {}
+    quotes = {}
+    for key in keys:
+        try:
+            frozen, _, _ = read_verified_freeze(store.connection, key)
+        except sqlite3.Error:
+            store.errors.append("QUERY_UNAVAILABLE")
+            return {}
+        if not frozen or not isinstance(frozen.get("identity"), list) or len(frozen["identity"]) != len(FIELDS):
+            continue
+        quotes[key] = {**object_terms(frozen.get("quote_used")), **dict(zip(FIELDS, frozen["identity"])),
+                       "observed_at": frozen.get("quote_observed_at"), "book_at": frozen.get("quote_native_book_at")}
+    return quotes
+
+
+def decision_terms(row, facts, gate, pit, *, frozen_quote=None):
+    quote = object_terms(pit.get("quote_used"))
+    source = "paper_decisions + decision_evidence_snapshots"
+    expected = {"symbol": row["symbol"], "asset_class": facts.get("asset_class") or facts.get("family"),
+                "market": facts.get("market"), "currency": facts.get("currency"), "settlement": facts.get("settlement")}
+    actual, fallback = identity(quote), identity(expected)
+    exact = not ABSENT.intersection(actual)
+    conflict = any(a not in ABSENT and b not in ABSENT and a != b for a, b in zip(actual, fallback))
+    decision_at, source_at, book_at = clock(row.get("decided_at")), clock(quote.get("observed_at")), clock(quote.get("book_at"))
+    # Native decision snapshots use q.observed_at for decided_at. A final BUY
+    # receipt may bind the actual admission quote at a later clock.
+    causal = bool(decision_at and source_at and source_at <= decision_at)
+    if frozen_quote and not conflict and (not exact or not causal):
+        frozen_identity = identity(frozen_quote)
+        frozen_at = clock(frozen_quote.get("observed_at"))
+        matched = all(b in ABSENT or a == b for a, b in zip(frozen_identity, fallback))
+        if exact:
+            matched = matched and frozen_identity == actual
+        if matched and not ABSENT.intersection(frozen_identity) and decision_at and frozen_at == decision_at:
+            quote, actual, source_at = frozen_quote, frozen_identity, frozen_at
+            book_at, exact, causal = clock(quote.get("book_at")), True, True
+            source = "paper_decisions + paper_causal_decision_freezes"
+    trusted = exact and causal and not conflict
+    identity_reason = ("Identidad acreditada por la cotización del recibo de esta decisión." if trusted else
+                       "La identidad de la cotización contradice las variables de la decisión." if conflict else
+                       "El reloj de la cotización es posterior a la decisión o no está acreditado." if exact else
+                       "El recibo de esta decisión carece de una identidad contractual completa.")
+    if trusted:
+        values = actual
+    elif conflict:
+        # A contradictory receipt must not merge two contracts, even if one
+        # field happens to match. The decision retains its native ticker.
+        values = (fallback[0], "", "", "", "")
+        source = "paper_decisions (recibo en conflicto)"
+    else:
+        values = tuple(value if value not in ABSENT else "" for value in fallback)
+        source = "paper_decisions"
+        if any(values[1:]):
+            identity_reason += " Los campos visibles provienen de las variables originales de la decisión."
+
+    row.update(family=values[1] or None, market=values[2] or None, currency=values[3] or None,
+               settlement=values[4] or None, identity_reason=identity_reason,
+               currency_reason=identity_reason, market_reason=identity_reason,
+               family_reason=identity_reason, settlement_reason=identity_reason,
+               provider_clock=quote.get("book_at") if trusted and book_at and book_at <= source_at else None,
+               receipt_clock=quote.get("observed_at") if trusted else None,
+               source=source)
+    if trusted:
+        row["identity"] = json.dumps(actual, separators=(",", ":"))
+    if trusted and row["provider_clock"]:
+        row["liquidity"] = {k: quote[k] for k in ("bid", "ask", "bid_size", "ask_size") if quote.get(k) is not None}
+    gate_reason = (gate.get("reason") or row.get("reason") or "")
+    code = facts.get("reason_code") or gate_reason
+    row["first_filter"] = HOLD_REASONS.get(code, HOLD_REASONS.get(gate_reason, gate_reason))
+    retained = facts.get("exit_admission") or object_terms(pit.get("inputs_used")).get("exit_admission")
+    row["exit_admission_reason"] = "El primer filtro de esta decisión fue otro."
+    if isinstance(retained, dict) and retained.get("reason") == gate_reason:
+        row["exit_admission"] = retained
+        if retained.get("reader_state") == "VERIFYING" and code == "EXIT_READER_UNAVAILABLE":
+            row["first_filter"] = "El lector recorría posiciones abiertas. Esa ronda aún no acreditaba nuevas entradas."
+        if row.get("action") == "HOLD" and row.get("signal") == "NO_VERIFICADO" and str(code).startswith("EXIT_"):
+            row["signal"] = "NOT_EVALUATED"
+    elif str(gate_reason).startswith("EXIT_"):
+        row["exit_admission_reason"] = "La decisión histórica conserva el motivo, sin el latido ni el detalle de esa ronda."
+    detail = gate.get("economics")
+    if not isinstance(detail, dict) or not detail:
+        row["economics_detail_reason"] = ("Sin evaluación económica tras el filtro registrado."
+            if row.get("economics") == "NOT_EVALUATED" else "No hay un recibo de evaluación económica.")
+        return
+    if detail.get("quantity_pending") is True:
+        state = "PENDING_QUANTITY"
+    elif type(detail.get("passed")) is bool:
+        state = "PASS" if detail["passed"] else "FAIL"
+    else:
+        state = detail.get("state") or "NO_VERIFICADO"
+    row.update(economics=state, economics_detail={k: detail[k] for k in (
+        "reason_code", "state", "passed", "quantity_pending", "expected_cost", "entry_cost", "stop_exit_cost",
+        "target_exit_cost", "full_leg_rate", "rebated_leg_rate", "net_reward_risk", "minimum_net_reward_risk",
+        "modeled_tariff", "error") if detail.get(k) is not None})
+    if gate.get("economics_mode"):
+        row["economics_detail"]["modo"] = gate["economics_mode"]
+    row["expected_cost"] = detail.get("expected_cost")
+
+
+def entry_side(row, fills):
+    buys = [f for f in fills if f.get("side") == "BUY_SIMULATED"]
+    if len(buys) != 1:
+        return None
+    fill = buys[0]
+    if (fill.get("source") != row.get("source") or not clock(row["opened_at"])
+            or clock(fill.get("filled_at")) != clock(row["opened_at"])):
+        return None
+    for key, position_key in (("price", "entry_price"), ("quantity", "quantity")):
+        value = number(fill.get(key))
+        if value is None or value <= 0 or value != number(row.get(position_key)):
+            return None
+    return "LONG"
+
+
+def financial_terms(row, features, learning, receipt):
+    key = learning.get("financial_admission_snapshot_key") or features.get("financial_admission_snapshot_key")
+    expected_digest = learning.get("financial_admission_snapshot_sha256") or features.get("financial_admission_snapshot_sha256")
+    pit = payload(receipt, key) if key and expected_digest and expected_digest == receipt.get("payload_sha256") else {}
+    good = (bool(pit) and pit.get("capture_phase") == "ATOMIC_PAPER_ADMISSION"
+            and object_terms(pit.get("decision")).get("paper_id") == row.get("paper_id")
+            and identity(object_terms(pit.get("quote_used"))) == identity(row)
+            and clock(pit.get("admission_at")) == clock(row.get("opened_at")) and bool(clock(row.get("opened_at"))))
+    row["entry_authority"] = "Admisión PAPER registrada junto al fill" if good else None
+    row["entry_authority_reason"] = "No se encontró el recibo atómico de admisión de esta posición con hash, identidad y hora coincidentes."
+    row["admission_at"] = pit.get("admission_at") if good else None
+    if good:
+        economics = object_terms(pit.get("inputs_used")).get("economics") or {}
+        row["expected_economics"] = {k: economics[k] for k in (
+            "passed","reason_code","net_reward_risk","net_reward_per_unit","net_loss_per_unit",
+            "entry_cost","stop_exit_cost","target_exit_cost") if economics.get(k) is not None} or None
+    row["expected_economics_reason"] = "No existe un pronóstico económico vinculado a este fill."
+    unit = features.get("quantity_unit")
+    contract = object_terms(features.get("financial_contract"))
+    spec = {**contract, "asset_class": contract.get("family")}
+    if not unit and good and (not contract or identity(spec) == identity(row)):
+        family = row.get("asset_class")
+        # Quantity is expressed in countable securities for these native spot
+        # contracts. Fixed-income nominal units require their own contract.
+        unit = {"ACCIONES": "acciones", "CEDEARS": "certificados", "ETFS": "participaciones",
+                "OPCIONES": "contratos"}.get(family)
+        if not unit and object_terms(features.get("fixed_income_exit_plan")).get("quantity_unit") == "VN":
+            unit = "valor nominal"
+    row["unit"] = unit
+    row["unit_reason"] = "El contrato de esta apertura no acredita la unidad de cantidad."
+
+
+def deadlines(row, features, now):
+    policy = object_terms(features.get("exit_policy"))
+    opened = clock(row.get("opened_at"))
+    minutes = number(policy.get("max_hold_minutes"))
+    if features.get("execution_style") == "SCALPING_PAPER":
+        scalping = number(features.get("scalping_max_hold_minutes"))
+        minutes = min(minutes, scalping) if minutes and scalping and scalping > 0 else None
+    if opened and minutes and minutes > 0:
+        try:
+            row["maxhold_at"] = (opened + timedelta(minutes=float(minutes))).isoformat()
+        except (OverflowError, ValueError):
+            pass
+    row["eod_at"] = policy.get("eod_at") or features.get("eod_deadline")
+    row["maxhold_reason"] = "El recibo de apertura no conserva un plazo de permanencia aplicable."
+    row["maxhold_at_reason"] = row["maxhold_reason"]
+    row["eod_at_reason"] = ("La política capturada permite mantener esta posición al fin de rueda."
+                            if policy.get("eod_disposition") == "CARRY_ELIGIBLE" else
+                            "La política capturada no exige salida de fin de rueda." if policy.get("end_of_day") is False else
+                            "La política histórica no conservó la hora límite de esa sesión.")
+    at = clock(row.get("closed_at")) or now
+    for prefix in ("maxhold", "eod"):
+        end = clock(row.get(prefix + "_at"))
+        row[prefix + "_remaining"] = max(0, (end - at).total_seconds()) if end else None
+
+
+def book_source(record, contract_identity):
+    if record["metadata_source"] == "IOL_REST":
+        return "IOL_REST"
+    # A catalog identifies a security, not a book. A PPI native receipt
+    # identifies its provider only if it also matches these exact prices/clocks.
+    raw = record["native_book"]
+    if raw:
+        from rc6_fixed_income_sale_authority import native_book_fields
+        try:
+            receipt = json.loads(raw)
+            if receipt.get("source") != "PPI":
+                return None
+            verified = native_book_fields(receipt, contract_identity)
+            if (all(number(record[k]) == verified[k] for k in ("bid", "ask", "bid_size", "ask_size"))
+                    and clock(record["book_at"]) == clock(verified["book_at"])
+                    and clock(verified["observed_at"]) <= clock(record["observed_at"])):
+                return "PPI"
+        except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError):
+            pass
+    return None
+
+
+def book_window(store, row, side, as_of, budget, deadline):
+    """Measure valid, unique source books across the position's own holding window."""
+    from rc6_trader_dashboard.projection import UNKNOWN
+    identity_fields = identity(row)
+    opening = clock(row.get("opened_at"))
+    result = {"mfe": "NO_MEDIDO", "mae": "NO_MEDIDO", "executable_mark": UNKNOWN}
+    def absent(reason):
+        result.update(trajectory_reason=reason, executable_mark_reason=reason)
+        return result
+    if side not in {"LONG", "SHORT"} or not opening or not as_of or as_of < opening or ABSENT.intersection(identity_fields):
+        return absent("Faltan el fill de entrada conciliado, la identidad exacta o la ventana de la posición.")
+    need = set(FIELDS) | {"id", "book_at", "observed_at", "bid", "ask", "bid_size", "ask_size", "source", "metadata_source"}
+    if not need <= store.columns("market_snapshots") or store.connection is None:
+        return absent("El historial local no publica identidad, relojes, origen y profundidad de los libros.")
+    raw_column = ("CASE WHEN length(ppi_native_rest_book)<=65536 THEN ppi_native_rest_book END"
+                  if "ppi_native_rest_book" in store.columns("market_snapshots") else "NULL")
+    # Bound the identity index by the full receipt-time range. MIN/MAX does
+    # not assume insertion order: every matching receipt must lie inside it.
+    # This reuses both installed indexes without creating an index on a live ledger.
+    sql = f"""WITH bounds AS MATERIALIZED (
+      SELECT min(id) lo,max(id) hi FROM market_snapshots
+      WHERE julianday(observed_at) BETWEEN julianday(?) AND julianday(?))
+      SELECT book_at,observed_at,bid,ask,bid_size,ask_size,source,metadata_source,{raw_column} AS native_book
+      FROM market_snapshots WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?
+      AND id BETWEEN (SELECT lo FROM bounds) AND (SELECT hi FROM bounds)
+      AND julianday(observed_at) BETWEEN julianday(?) AND julianday(?)"""
+    start = opening
+    identities = defaultdict(dict)
+    scanned = rejected = repeated = conflicted = 0
+    db = store.connection
+    db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 500)
+    try:
+        interval = ((start-timedelta(milliseconds=2)).isoformat(), (as_of+timedelta(milliseconds=2)).isoformat())
+        store.query_count += 1
+        with closing(db.execute(sql, (*interval, *identity_fields, *interval))) as cursor:
+            for record in cursor:
+                if time.monotonic() >= deadline:
+                    return absent("La lectura de la ventana excedió el presupuesto de la petición; la trayectoria quedó incompleta.")
+                read_at, event = clock(record["observed_at"]), clock(record["book_at"])
+                if not read_at or not start <= read_at <= as_of:
+                    continue
+                scanned += 1
+                source = book_source(record, identity_fields)
+                if (record["source"] != "PRODUCTION_PAPER" or not source
+                    or not event or not opening <= event <= read_at or (read_at-event).total_seconds() > budget):
+                    rejected += 1
+                    continue
+                values = tuple(number(record[name]) for name in ("bid", "ask", "bid_size", "ask_size"))
+                versions = identities[event]
+                if values in versions:
+                    previous, sources = versions[values]
+                    if source in sources:
+                        repeated += 1
+                    sources.add(source)
+                    versions[values] = (min(previous, read_at), sources)
+                else:
+                    versions[values] = (read_at, {source})
+    except sqlite3.Error:
+        reason = ("Se agotó el tiempo de consulta antes de completar la trayectoria."
+                  if time.monotonic() >= deadline else "SQLite no pudo completar la lectura de libros del período.")
+        return absent(reason)
+    finally:
+        db.set_progress_handler(None, 0)
+    evidence = []
+    contract = Identity(identity_fields[0], identity_fields[1], identity_fields[2], identity_fields[4], identity_fields[3])
+    current = None
+    max_event = max(identities, default=None)
+    for event, versions in sorted(identities.items()):
+        if len(versions) != 1:
+            conflicted += 1
+            continue
+        values, (arrival, sources) = next(iter(versions.items()))
+        source = " + ".join(sorted(sources))
+        if None in values:
+            rejected += 1
+            continue
+        bid, ask, demand, offer = values
+        if bid <= 0 or ask < bid or demand < 0 or offer < 0:
+            rejected += 1
+            continue
+        price, depth, kind = (bid,demand,"BID") if side == "LONG" else (ask,offer,"ASK")
+        if depth <= 0:
+            rejected += 1
+            continue
+        evidence.append(PriceObservation(contract,arrival.isoformat(),price,kind,source,event.isoformat()))
+        if event == max_event and (as_of-event).total_seconds() <= budget:
+            current = (event, arrival, price, depth)
+    if current:
+        event, arrival, price, depth = current
+        result.update(bid_depth=str(depth), executable_mark="Libro fresco con profundidad observada",
+                      exit_quote_at=event.isoformat(), exit_quote_received_at=arrival.isoformat(), exit_quote_price=str(price))
+    else:
+        result["executable_mark_reason"] = "El último libro exacto no acredita precio, profundidad y frescura al reloj mostrado."
+    trade = TradeWindow(row["paper_id"],contract,side,row["entry_price"],opening.isoformat(),as_of.isoformat())
+    calculation = measure(trade,evidence)
+    times = sorted({clock(point.source_event_at) for point in evidence})
+    result["trajectory_coverage"] = {"registros":scanned, "libros válidos":len(evidence),
+                                      "lado observado":"BID" if side == "LONG" else "ASK",
+                                      "fuentes de mercado":sorted({observation.source for observation in evidence}),
+                                      "frescura máxima al recibir (s)":budget,
+                                      "recapturas idénticas":repeated, "relojes contradictorios":conflicted,
+                                      "descartados":rejected, "alcance":"Precios observados con profundidad positiva; sin garantía de continuidad o tamaño total."}
+    if times:
+        result["trajectory_coverage"].update({"primer libro":times[0].isoformat(),"último libro":times[-1].isoformat(),
+                                              "desde apertura hasta primer libro (s)":(times[0] - opening).total_seconds(),
+                                              "último libro hasta corte (s)":(as_of - times[-1]).total_seconds(),
+                                              "máximo hueco interior (s)":max(((b-a).total_seconds() for a,b in zip(times,times[1:])),default=None)})
+    if calculation["status"] == "MEDIDO":
+        result.update(mfe=str(calculation["mfe_exec_return"]*100), mae=str(calculation["mae_exec_return"]*100),
+                      trajectory_reason="Extremos porcentuales de los libros observados de esta posición.")
+    else:
+        result["trajectory_reason"] = "Sin observaciones ejecutables del lado e identidad requeridos dentro de la posición."
+    return result
+
+
+def financial_rows(store, rows):
+    """Batch related ledger reads for the visible positions, including all their fills."""
+    from rc6_trader_dashboard.projection import json_object
+    keys = [r["paper_id"] for r in rows]
+    if not keys:
+        return {}, {}, {}, {}
+    fills = {}
+    if {"id", "side", "quantity", "price", "costs", "paper_id", "source", "filled_at"} <= store.columns("paper_fills"):
+        book = {"fill_id", "book_at", "book_json"} <= store.columns("paper_book_consumption")
+        extra = ",b.book_at,CASE WHEN length(b.book_json)<=4096 THEN b.book_json END AS book_json" if book else ""
+        join = " LEFT JOIN paper_book_consumption b ON b.fill_id=f.id" if book else ""
+        sql = ("SELECT f.id,f.paper_id,f.side,f.quantity,f.price,f.costs,f.source,f.filled_at" + extra +
+               " FROM paper_fills f" + join + " WHERE f.paper_id IN (" + ",".join("?" for _ in keys) + ") ORDER BY f.id")
+        for fill in store.query(sql, keys):
+            fills.setdefault(fill["paper_id"], []).append(fill)
+    samples = {}
+    slots = ",".join("?" for _ in keys)
+    columns = store.columns("paper_learning_samples")
+    if {"paper_id", "features_json"} <= columns:
+        measured = ("source, label_timestamp, net_return_pct," if {"source", "label_timestamp", "net_return_pct"} <= columns else "")
+        entries = store.query(f"""SELECT paper_id, {measured}
+            CASE WHEN json_valid(features_json) THEN json_extract(features_json, '$.financial_admission_snapshot_key') END AS financial_admission_snapshot_key,
+            CASE WHEN json_valid(features_json) THEN json_extract(features_json, '$.financial_admission_snapshot_sha256') END AS financial_admission_snapshot_sha256
+            FROM paper_learning_samples WHERE paper_id IN ({slots})""", keys)
+        samples = {r["paper_id"]:r for r in entries}
+    lookup = []
+    for row in rows:
+        sample = samples.get(row["paper_id"], {})
+        key = sample.get("financial_admission_snapshot_key") or json_object(row.get("features_json")).get("financial_admission_snapshot_key")
+        if key:
+            lookup.append(key)
+    receipts = receipts_by_key(store, lookup)
+    triggers = {r["paper_id"]:r for r in store.by_keys("paper_exit_triggers","paper_id",keys)}
+    return fills, samples, receipts, triggers
+
+
+def position_terms(row, fills, sample, receipts, trigger, store, now, *, detailed, deadline, closed, partial_source):
+    from rc6_trader_dashboard.projection import json_object, freshness, UNKNOWN
+    features = row["features"]
+    side = entry_side(row, fills)
+    policy = object_terms(features.get("exit_policy"))
+    budget = number(policy.get("book_max_age_seconds", 120))
+    budget = float(budget) if budget and budget > 0 else 120
+    key = sample.get("financial_admission_snapshot_key") or features.get("financial_admission_snapshot_key")
+    financial_terms(row,features,sample,receipts.get(key, {}))
+    deadlines(row,features,now)
+    row["side"] = side
+    row["side_reason"] = "Falta un fill de apertura PAPER que coincida en origen, precio, cantidad y reloj."
+    cause = row.get("close_reason")
+    # The native FI ledger stores its settlement model as close_reason. The
+    # generic supervisor records the actual stop/target in the linked intent.
+    if cause is None or cause == "FI_PAPER_MARKET_SALE_MODELED_SETTLEMENT":
+        cause = row.get("exit_cause") or cause
+    row["reason"] = EXIT_REASONS.get(cause) or cause or row.get("exit_reason") or row.get("exit_state")
+    row["as_of"] = row.get("closed_at") if closed else row.get("mark_as_of") or row.get("supervised_at") or row.get("opened_at")
+    if closed:
+        row["freshness"] = "Cierre histórico a la hora del asiento" if clock(row["as_of"]) else UNKNOWN
+    elif row.get("mark_as_of"):
+        mark_states = {freshness(row.get(field), now, budget) for field in ("mark_as_of", "mark_recorded_at")}
+        row["freshness"] = UNKNOWN if UNKNOWN in mark_states else "STALE" if "STALE" in mark_states else "FRESH"
+    sellers = [fill for fill in fills if fill["side"] == "SELL_SIMULATED" and fill["source"] == row.get("source")]
+    final_at = clock(row.get("closed_at"))
+    final = sellers[-1] if closed and sellers and final_at and clock(sellers[-1].get("filled_at")) == final_at else None
+    partial_count = len(sellers) - int(final is not None)
+    if partial_count:
+        row["sale_summary"] = (f"{partial_count} ventas parciales acreditadas" if partial_count > 1
+                               else "Una venta parcial acreditada")
+    elif side and partial_source:
+        row["sale_summary"] = "Sin ventas parciales"
+    else:
+        row["sale_summary"] = "El ledger no pudo conciliar las ventas de esta posición."
+    row["exit_fills"] = [{"asiento":f["id"],"hora":f["filled_at"],"cantidad":f["quantity"],"precio":f["price"],
+                          "costo":f["costs"],"reloj del libro":f.get("book_at"),
+                          "bid de ejecución":json_object(f.get("book_json")).get("bid")} for f in sellers]
+    if not closed:
+        fees = [number(f.get("costs")) for f in sellers]
+        if side and all(v is not None for v in fees):
+            row["paid_exit_cost"] = str(sum(fees))
+        row["paid_exit_cost_reason"] = ("No hubo ventas que generasen costos de salida." if not sellers and side else
+                                       "No se pudo conciliar el costo de los fills de salida.")
+    else:
+        row["paid_exit_cost"] = row.get("exit_cost")
+        if (final and sample.get("source") == row.get("source")
+                and final_at == clock(sample.get("label_timestamp"))):
+            realized = number(sample.get("net_return_pct"))
+            row["realized_net_return"] = str(realized) if realized is not None else None
+        row["realized_net_return_reason"] = "El cierre carece de una etiqueta de retorno neto al reloj del último fill."
+    row["trigger"] = ({k:trigger[k] for k in ("cause","evaluated_at","book_at","received_at","threshold_price","bid","bid_size","market_source")
+                       if trigger.get(k) is not None} if trigger and trigger.get("cause") == cause else None)
+    row["trigger_reason"] = ("La intención histórica conserva la causa; falta el libro del primer cruce."
+                             if cause in {"STOP_PAPER","TAKE_PROFIT_PAPER"} else
+                             "La regla de salida registrada no depende de un cruce de precio.")
+    if not detailed:
+        return
+    end = final_at if closed else now
+    if closed and (not end or final is None):
+        row["trajectory_reason"] = "Falta conciliar el asiento final de la posición con su hora de cierre."
+    else:
+        row.update(book_window(store,row,side,end,budget,deadline))
+    row["mfe_reason"] = row["mae_reason"] = row.get("trajectory_reason")
+    row["exit_fills_reason"] = "No se encontraron ventas simuladas para esta posición."
+    row["bid_depth_reason"] = row.get("executable_mark_reason")
+    row["estimated_exit_cost_reason"] = "Sin libro fresco y contrato de costos validado para estimar la salida."
+    book_price = number(row.get("exit_quote_price"))
+    qty = number(row.get("remaining_quantity"))
+    if not closed and book_price and qty and qty > 0:
+        costs = object_terms(features.get("economics")).get("cost_contract")
+        if isinstance(costs,dict):
+            from rc6_performance.costs import VersionedPaperCostContract
+            try:
+                pact = VersionedPaperCostContract.from_diagnostic(costs)
+                factor = number(features.get("contract_cash_multiplier"))
+                if (row["entry_authority"] and factor and factor > 0 and pact.currency == row["currency"]
+                        and (pact.market_data_identity == identity(row) if pact.market_data_identity
+                             else pact.family == row["asset_class"]) and not pact.binding_error(now)):
+                    row["estimated_exit_cost"] = str(pact.leg_cost(book_price*qty*factor, decision_at=now))
+            except (KeyError, ValueError, TypeError, ArithmeticError):
+                pass

@@ -43,9 +43,17 @@ def _db(path, payload, digest, monkeypatch):
 
 def test_report_verifies_hash_and_writes_bounded_projection(tmp_path, monkeypatch):
     payload = _payload()
+    variant = {"asset_class": "ACCIONES", "market": "BYMA", "currency": "ARS", "settlement": "A-24HS"}
+    payload["quote_used"].update(variant)
     database = tmp_path / "paper.db"
     _db(database, payload, report._canonical_hash(payload), monkeypatch)
     result = report.build(db_path=database)
+    assert all(result["decisions"][0][k] == v for k, v in variant.items())
+    result["generated_at"] = "2026-09-19T20:00:00+00:00"
+    report.write_counterfactual(result, root=tmp_path)
+    projected = read_bounded(tmp_path, as_of=datetime(2026, 9, 20, tzinfo=timezone.utc))
+    assert {(r["symbol"], r["family"], r["market"], r["currency"], r["settlement"]) for r in projected["rows"]} == {
+        ("GGAL", "ACCIONES", "BYMA", "ARS", "A-24HS")}
     assert result["read_only"] is True
     assert result["decisions"][0]["state"] == "VERIFIED"
     assert result["decisions"][0]["outcome"] == "CLOSED:12.5"
@@ -63,6 +71,21 @@ def test_bad_hash_is_insufficient_evidence(tmp_path, monkeypatch):
     result = report.build(db_path=database)
     assert result["decisions"][0]["state"] == "INSUFFICIENT_EVIDENCE"
     assert result["decisions"][0]["profiles"] == []
+
+
+def test_hard_block_is_an_observed_hold_and_bad_factual_is_insufficient(tmp_path):
+    payload = _payload()
+    payload["inputs_used"]["hard_safety"]["market_admission"] = False
+    decision = {"decision_key": "d1", "state": "VERIFIED", "evidence_at": payload["captured_at"],
+                "factual_decision": "HOLD", "profiles": report._profile_rows(payload)}
+    cut = {"generated_at": payload["captured_at"], "decisions": [decision],
+           "projection_status": "VERIFIED_PRIVATE_SOURCE"}
+    for factual, expected in (("HOLD", "WOULD_REJECT"), ("OPENED_SIMULATED", "WOULD_WARN"),
+                              (None, "INSUFFICIENT_EVIDENCE")):
+        decision["factual_decision"] = factual
+        report.write_counterfactual(cut, root=tmp_path)
+        read = read_bounded(tmp_path, as_of=datetime(2026, 9, 20, tzinfo=timezone.utc))
+        assert read["counts"][expected] == 2 and read["total"] == 2
 
 
 def test_compact_verified_publication_survives_oversized_full_report(tmp_path, monkeypatch):
@@ -92,3 +115,24 @@ def test_compact_does_not_promote_bad_hash_or_future_publication(tmp_path, monke
     view = read_bounded(tmp_path, as_of=datetime(2026, 9, 20, tzinfo=timezone.utc))
     assert view["state"] == "NO_VERIFICADO"
     assert view["total"] is None
+
+
+def test_default_compact_publication_reaches_both_dashboard_readers(tmp_path, monkeypatch):
+    from cg_paper_workspace import artifact_root
+    from rc6_trader_dashboard.counterfactuals import profile_decisions
+    from rc6_trader_dashboard.projection import Projection, Store
+
+    payload = _payload()
+    database = tmp_path / "paper.db"
+    _db(database, payload, report._canonical_hash(payload), monkeypatch)
+    result = report.build(db_path=database)
+    result["generated_at"] = "2026-09-19T20:00:00+00:00"
+    compact = report.write_counterfactual(result)
+    assert compact == artifact_root(database) / "reports" / report.COUNTERFACTUAL_NAME
+    now = datetime(2026, 9, 20, tzinfo=timezone.utc)
+    with Store(database, now=now) as store:
+        page = profile_decisions(Projection(store))
+    assert page.total == 1
+    view = read_bounded(as_of=now)
+    assert view["state"] == "HISTORICAL_OBSERVABLE"
+    assert view["counts"]["WOULD_CONFIRM"] > 0

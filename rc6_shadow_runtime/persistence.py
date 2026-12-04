@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import time
 import zlib
@@ -14,6 +15,9 @@ import tempfile
 
 from rc6_dynamic_universe.common import digest
 from .audit_spool import CanonicalJSONStream
+
+
+DASHBOARD_GENERATIONS_RETAINED = 2
 
 
 class _FrozenEmptyList(list):
@@ -456,6 +460,9 @@ class EvidencePayloadLimit(ValueError):
         self.limit_bytes = int(limit_bytes)
 
 
+_ABANDONED_COMPUTED_STAGE = re.compile(r"\.computed-report\.[a-z0-9_]{8}\.tmp\Z")
+
+
 class EvidenceFiles:
     def __init__(self, root, *, protected=(), maximum_bytes=128 * 1024**2,
                  payload_limit=64 * 1024**2):
@@ -470,6 +477,7 @@ class EvidenceFiles:
             raise ValueError("INVALID_EVIDENCE_BUDGET")
         self.maximum_bytes, self.payload_limit = maximum_bytes, payload_limit
         self.lock = None
+        self._checked_report_staging = False
 
     def __enter__(self):
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -480,6 +488,9 @@ class EvidenceFiles:
             if os.fstat(fd).st_nlink != 1:
                 raise ValueError("SHADOW_FILE_ALIAS_FORBIDDEN")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not self._checked_report_staging:
+                self._remove_abandoned_report_staging()
+                self._checked_report_staging = True
         except BaseException:
             self.lock.close()
             self.lock = None
@@ -490,6 +501,33 @@ class EvidenceFiles:
         if self.lock is not None:
             self.lock.close()
             self.lock = None
+
+    def _remove_abandoned_report_staging(self):
+        """Reclaim only the uncommitted report files of an earlier writer."""
+        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            owner = os.fstat(directory)
+            current = self.root.lstat()
+            if (owner.st_uid != os.geteuid() or owner.st_mode & 0o022
+                    or (owner.st_dev, owner.st_ino) != (current.st_dev, current.st_ino)):
+                return
+            removed = False
+            for name in os.listdir(directory):
+                if _ABANDONED_COMPUTED_STAGE.fullmatch(name) is None:
+                    continue
+                try:
+                    item = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if (stat.S_ISREG(item.st_mode) and item.st_uid == owner.st_uid
+                            and item.st_nlink == 1 and not item.st_mode & 0o077
+                            and self.root / name not in self.protected):
+                        os.unlink(name, dir_fd=directory)
+                        removed = True
+                except FileNotFoundError:
+                    continue
+            if removed:
+                os.fsync(directory)
+        finally:
+            os.close(directory)
 
     def path(self, name):
         if Path(name).name != name:
@@ -774,11 +812,111 @@ class EvidenceFiles:
         # Keep the previous generation for a concurrent reader. A reader of a
         # much older pointer fails closed if it loses a race with bounded GC.
         cuts = sorted(self.root.glob("cut-*.json.gz"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
-        for old in cuts[2:]:
+        for old in cuts[DASHBOARD_GENERATIONS_RETAINED:]:
             if re.fullmatch(r"cut-[a-f0-9]{64}\.json\.gz", old.name):
                 self.path(old.name).unlink()
         return {"generation_id": ident, "sequence": sequence,
                 "manifest_sha256": digest(manifest)}
+
+
+LIVE_SELECTION_FILE = "live-selection.json.gz"
+LIVE_SELECTION_SCHEMA = "rc6.live-selection.v1"
+LAST_SELECTION_FAILURE = "live-selection-last-failure.json.gz"
+
+
+def _selection_failure(envelope, now):
+    from bs_instrument_contracts import aware_datetime
+
+    if envelope.get("failure_digest") != digest({k: v for k, v in envelope.items() if k != "failure_digest"}):
+        return {"reason": "LIVE_SELECTION_DIGEST_MISMATCH"}
+    if (type(envelope.get("real_orders_sent")) is not int or envelope["real_orders_sent"] != 0
+            or envelope.get("real_routes") != "NOT_CALLED" or type(envelope.get("provider_requests")) is not int
+            or envelope["provider_requests"] != 0):
+        return {"reason": "LIVE_SELECTION_SAFETY_UNVERIFIED"}
+    attempt = aware_datetime(envelope["as_of"])
+    success = envelope.get("last_success_at")
+    if attempt > now or (success and aware_datetime(success) > attempt):
+        return {"reason": "LIVE_SELECTION_FUTURE_CLOCK"}
+    problem = envelope.get("sqlite_errorname") or envelope.get("error_class")
+    details = {k: value for k in ("error_module", "runtime_read_stage", "sqlite_errorname")
+               if isinstance((value := envelope.get(k)), str) and re.fullmatch("[A-Za-z_]{1,48}", value)}
+    line = envelope.get("error_line")
+    if type(line) is int and 0 < line < 100000:
+        details["error_line"] = line
+    return {"reason": "LIVE_SELECTION_ATTEMPT_FAILED", "last_attempt_at": envelope["as_of"],
+            "last_success_at": success, "error_details": details,
+            "last_error": problem if isinstance(problem, str) and re.fullmatch("[A-Za-z_]{1,48}", problem) else "FAIL_CLOSED"}
+
+
+def read_last_selection_failure(root, *, as_of):
+    """One bounded, release-bound diagnostic for a worker that recovered."""
+    from bs_instrument_contracts import aware_datetime
+    try:
+        receipt = EvidenceFiles(root, payload_limit=65536).read(LAST_SELECTION_FAILURE)
+        release, tree = os.getenv("POROTA_BUILD_SHA", ""), os.getenv("POROTA_CANDIDATE_TREE_SHA", "")
+        if (not isinstance(receipt, dict) or receipt.get("status") != "FAIL_CLOSED"
+                or not re.fullmatch("[0-9a-f]{40}", release) or not re.fullmatch("[0-9a-f]{40}", tree)
+                or receipt.get("source_sha") != release or receipt.get("source_tree") != tree):
+            return {}
+        failure = _selection_failure(receipt, aware_datetime(as_of))
+        return failure if failure["reason"] == "LIVE_SELECTION_ATTEMPT_FAILED" else {}
+    except (EOFError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+
+
+def read_live_selection(root, *, as_of):
+    """Read current IOL selection, independent of the complete COLD archive."""
+    from bs_instrument_contracts import aware_datetime
+    from co_market_sessions_hf6 import byma_paper_spot_open, TZ
+
+    unavailable = {"state": "UNAVAILABLE", "reason": "IOL_LIVE_SELECTION_UNAVAILABLE", "report": {}}
+    try:
+        envelope = EvidenceFiles(root, payload_limit=4 * 1024**2).read(LIVE_SELECTION_FILE)
+        if not isinstance(envelope, dict):
+            return {**unavailable, "reason": "LIVE_SELECTION_NOT_PUBLISHED"}
+        now = aware_datetime(as_of)
+        release, tree = os.getenv("POROTA_BUILD_SHA", ""), os.getenv("POROTA_CANDIDATE_TREE_SHA", "")
+        if (re.fullmatch("[0-9a-f]{40}", release) is None or re.fullmatch("[0-9a-f]{40}", tree) is None
+                or envelope.get("source_sha") != release or envelope.get("source_tree") != tree):
+            return {**unavailable, "reason": "LIVE_SELECTION_RELEASE_MISMATCH"}
+        if envelope.get("status") == "FAIL_CLOSED":
+            return {**unavailable, **_selection_failure(envelope, now)}
+        report = envelope["report"]
+        if envelope.get("schema") != LIVE_SELECTION_SCHEMA or envelope.get("sha256") != digest(report):
+            return {**unavailable, "reason": "LIVE_SELECTION_DIGEST_MISMATCH"}
+        if (report.get("mode") != "SHADOW" or report.get("source_database_effect") != "READ_ONLY"
+                or report.get("factual_execution") != "NOT_CALLED" or report.get("real_routes") != "NOT_CALLED"
+                or type(report.get("real_orders_sent")) is not int or report["real_orders_sent"] != 0
+                or type(report.get("provider_requests")) is not int or report["provider_requests"] != 0):
+            return {**unavailable, "reason": "LIVE_SELECTION_SAFETY_UNVERIFIED"}
+        cut = aware_datetime(report["as_of"])
+        if cut > now:
+            return {**unavailable, "reason": "LIVE_SELECTION_FUTURE_CLOCK"}
+        observed = {"last_attempt_at": report["as_of"], "last_success_at": report["as_of"]}
+        if report.get("status") != "SHADOW_OBSERVING":
+            return {**unavailable, "reason": "LIVE_SELECTION_PLAN_UNAVAILABLE", "last_attempt_at": report["as_of"]}
+        if report.get("phase") != "OPEN" or not byma_paper_spot_open(now):
+            return {**unavailable, **observed, "reason": "LIVE_SELECTION_PHASE_NOT_OPEN"}
+        if (now-cut).total_seconds() > 120 or cut.astimezone(TZ).date() != now.astimezone(TZ).date():
+            return {**unavailable, **observed, "reason": "LIVE_SELECTION_STALE"}
+        # EvidenceFiles verifies the complete envelope; expose only fixed retention slots.
+        receipt = envelope.get("retained_receipt")
+        if isinstance(receipt, dict) and receipt.get("status") == "RETENTION_UNAVAILABLE":
+            receipt = {"status": "RETENTION_UNAVAILABLE"}
+        elif not (isinstance(receipt, dict) and receipt.get("as_of") == report["as_of"] and
+                  re.fullmatch(r"live-receipts-[0-6]", str(receipt.get("directory"))) and
+                  re.fullmatch(r"quarter-(?:[0-8][0-9]|9[0-5])\.json\.gz", str(receipt.get("file"))) and
+                  re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("sha256")))):
+            receipt = None
+        return {"state": "LIVE_SELECTION", "reason": "", "report": report, **observed,
+                "pointer": {"generation_id": envelope["sha256"]}, "retained_receipt": receipt,
+                "manifest": {"configuration_fingerprint": report.get("runtime_configuration")}}
+    except ValueError as exc:
+        if str(exc) == "SHADOW_EVIDENCE_DIGEST_MISMATCH":
+            return {**unavailable, "reason": "LIVE_SELECTION_DIGEST_MISMATCH"}
+        return unavailable
+    except (EOFError, OSError, TypeError, KeyError, AttributeError):
+        return unavailable
 
 
 def read_committed_generation(root, *, payload_limit=4 * 1024**2, require_current_status=True):
@@ -815,6 +953,10 @@ def read_committed_generation(root, *, payload_limit=4 * 1024**2, require_curren
     # A new failure revokes a previously good cut, even if CURRENT was not
     # advanced. An incomplete publication also cannot resurrect old health.
     status = cut["status"]
+    for member in (cut["report"], status):
+        if (type(member.get("real_orders_sent")) is not int or member["real_orders_sent"] != 0 or
+                member.get("real_routes") != "NOT_CALLED"):
+            raise ValueError("GENERATION_SAFETY_UNVERIFIED")
     if require_current_status:
         live = files.read("status.json")
         if (not isinstance(live, dict) or live.get("as_of") != status.get("as_of") or
@@ -823,12 +965,19 @@ def read_committed_generation(root, *, payload_limit=4 * 1024**2, require_curren
             raise ValueError("GENERATION_REVOKED_OR_PUBLICATION_IN_PROGRESS")
         idle = files.read("idle.json")
         if isinstance(idle, dict) and idle.get("last_generation_id") == pointer["generation_id"]:
-            # Worker liveness is never a fresh financial generation.
-            raise ValueError("GENERATION_IDLE_MARKET_CLOSED")
-    for member in (cut["report"], status):
-        if (type(member.get("real_orders_sent")) is not int or member["real_orders_sent"] != 0 or
-                member.get("real_routes") != "NOT_CALLED"):
-            raise ValueError("GENERATION_SAFETY_UNVERIFIED")
+            from bs_instrument_contracts import aware_datetime
+            if (idle.get("schema") != "rc6.shadow-closed-idle.v1" or idle.get("state") != "SHADOW_IDLE_MARKET_CLOSED"
+                    or idle.get("source_freshness_renewed") is not False or idle.get("real_routes") != "NOT_CALLED"
+                    or type(idle.get("real_orders_sent")) is not int or idle["real_orders_sent"] != 0
+                    or status.get("phase") != "CLOSED" or idle.get("last_source_as_of") != status.get("as_of")
+                    or aware_datetime(idle.get("heartbeat_at")) < aware_datetime(status["as_of"])):
+                raise ValueError("GENERATION_IDLE_EVIDENCE_UNVERIFIED")
+            # Deploy V2 exposes reviewed codes only on the exact ValueError type.
+            # The dashboard also reads the verified idle clock from this exception.
+            error = ValueError("GENERATION_IDLE_MARKET_CLOSED")
+            error.heartbeat = {key: idle[key] for key in
+                               ("heartbeat_at", "last_generation_id", "last_source_as_of", "real_orders_sent")}
+            raise error
     result = {"pointer": pointer, "live_status_required":require_current_status, **cut}
     reference = cut['report'].get('computed_report', {})
     contract = status.get('computed_audit_contract')

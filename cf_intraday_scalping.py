@@ -1,31 +1,41 @@
 """Colector intradiario y scanner de scalping PAPER v17 HF3.
 
-Usa exclusivamente ``MarketData/Intraday`` mediante la fachada PPI de solo
-lectura. No expone métodos de órdenes ni convierte datos incompletos en fills.
-El volumen requiere un contrato explícito de unidad y acumulación de PPI.
-Continuidad y solapamiento no demuestran la unidad ni la cadencia del proveedor.
+El perfil PPI calcula señales con su serie intradiaria y libro ejecutable.
+El perfil IOL verifica intervalos del contador de operaciones autenticado
+y evalúa con el libro del mismo instrumento que dejó el Gateway.
 """
 from __future__ import annotations
 
 from contextlib import closing, nullcontext
 from collections import OrderedDict
+from dataclasses import asdict, replace
 
 import hashlib
 import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
-from bs_instrument_contracts import aware_datetime, family_name
+from bs_instrument_contracts import aware_datetime, decimal_value, family_name, utc_microseconds
 from rc6_operator_family_hold import paper_entry_hold_reason
-from rc6_signal_contracts import register_exact_time
+from rc6_signal_contracts import (
+    CONFIRMED_INTRADAY_PRICE_STATES,
+    CONFIRMED_INTERVAL_VOLUME,
+    CONFIRMED_PRICE_EVENTS,
+    event_window_contract,
+    quantity_activity,
+    register_exact_time,
+    volume_contract,
+)
 from co_market_sessions_hf6 import byma_paper_spot_open
 from fg_intraday_contract_policy_rc6 import classify_revision, previous_for_session
+import rc6_iol_intraday as iol_intraday
 
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -65,6 +75,19 @@ INTRADAY_CAPABILITY_REJECTED_STATE = "INTRADAY_CAPABILITY_WARMUP_REJECTED_CLOSED
 INTRADAY_CAPABILITY_CLOSED_STATES = frozenset({"PPI_INSTRUMENT_NOT_FOUND",
     "INTRADAY_CAPABILITY_REPROBE_PENDING", "INTRADAY_CAPABILITY_REPROBE_FAILED",
     INTRADAY_CAPABILITY_WARMUP_STATE, INTRADAY_CAPABILITY_REJECTED_STATE})
+SCALPING_PROVIDER_BACKPRESSURE = frozenset({
+    "PPI_HTTP_429", "PPI_NATIVE_HTTP_429", "PPI_NATIVE_PROVIDER_BACKOFF_ACTIVE",
+    "PPI_DIRECT_PROVIDER_429_BREAKER",
+})
+SCALPING_GATEWAY_REQUEST_HOLDS = frozenset({
+    "PPI_BUDGET_BACKPRESSURE", "PPI_NATIVE_ROUTER_CAPACITY_HOLD",
+    "PPI_NATIVE_GATEWAY_DEADLINE_UNVERIFIED", "PPI_DIRECT_SINGLE_WIRE_BUSY",
+})
+SCALPING_REQUEST_DENIALS = frozenset({
+    "PPI_NATIVE_DEMAND_DENIED", "PPI_NATIVE_DEMAND_METHOD_DENIED",
+    "PPI_NATIVE_DEMAND_ROLE_DENIED", "PPI_NATIVE_DEMAND_IDENTITY_DENIED",
+    "PPI_GATEWAY_UNREGISTERED_CLIENT",
+})
 
 
 def _unique_capability_keys(pairs):
@@ -323,13 +346,20 @@ def _intraday_read_error_code(reader, error, classify_read_error):
     vendor body says Instrument not found. Other exact native classifications,
     including a legitimate 404 capability gap, remain request-scoped.
     """
+    from rc6_ppi_gateway_reader_adapter import gateway_reader_needs_reattach
+    if gateway_reader_needs_reattach(error):
+        return "PPI_GATEWAY_REATTACH_REQUIRED"
     native = classify_read_error(error)
     transport = getattr(reader, "last_read_error_code", None)
     transport = transport if isinstance(transport, str) else None
     if transport in {"PPI_HTTP_401", "PPI_HTTP_403", "PPI_SESSION_INVALID"}:
         return "PPI_SESSION_INVALID"
-    if transport == "PPI_HTTP_429":
+    if (transport in SCALPING_PROVIDER_BACKPRESSURE
+            or transport in SCALPING_GATEWAY_REQUEST_HOLDS
+            or transport in SCALPING_REQUEST_DENIALS):
         return transport
+    if native in SCALPING_PROVIDER_BACKPRESSURE or str(error) in SCALPING_PROVIDER_BACKPRESSURE:
+        return native if native in SCALPING_PROVIDER_BACKPRESSURE else str(error)
     if native == "PPI_EXCEPTION" and transport in {
             "PPI_HTTP_408", "PPI_HTTP_500", "PPI_HTTP_502", "PPI_HTTP_503", "PPI_HTTP_504"}:
         return transport
@@ -338,7 +368,7 @@ def _intraday_read_error_code(reader, error, classify_read_error):
 
 def shadow_sampling_plan(catalog, *, at, session_open, frozen, capacity,
                          observations=(), events=(), opened=(), previous=None,
-                         phase="OPEN", policy=None):
+                         phase="OPEN", policy=None, market_provider="PPI", iol_windows=None):
     """Separate dense SHADOW scheduler; no change to the productive 40 policy.
 
     Uses the existing exact equity-family contract. Caller supplies empirical
@@ -354,7 +384,7 @@ def shadow_sampling_plan(catalog, *, at, session_open, frozen, capacity,
     return UniverseOrchestrator(catalog, policy=selected_policy).plan(
         at=at, session_open=session_open, frozen=frozen, capacity=capacity,
         observations=observations, events=events, opened=opened,
-        previous=previous, phase=phase)
+        previous=previous, phase=phase, market_provider=market_provider, iol_windows=iol_windows)
 
 
 def _stamp(value):
@@ -528,12 +558,21 @@ def init_schema(store):
           points_inserted INTEGER NOT NULL, confirmed_identities INTEGER NOT NULL,
           candidates INTEGER NOT NULL, real_orders_sent INTEGER NOT NULL,
           detail TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS intraday_scalping_iol_cycles(
+          attempted_at TEXT PRIMARY KEY, completed_at TEXT NOT NULL,
+          evaluated_count INTEGER NOT NULL, detail TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_scalping_evaluated_cycle
+          ON intraday_scalping_iol_cycles(completed_at) WHERE evaluated_count > 0;
         """)
 
 
 def _identity(record):
     return tuple(record[key] for key in
                  ("ticker", "instrument_type", "market", "currency", "settlement"))
+
+
+def _quote_identity(record):
+    return dict(zip(("symbol", "asset_class", "market", "currency", "settlement"), _identity(record)))
 
 
 def _market_open(at):
@@ -575,8 +614,9 @@ def select_batch(store, *, limit, cursor=0):
             AND c.currency<>'UNKNOWN' AND c.market<>'UNKNOWN'
           ORDER BY c.instrument_type,c.market,c.currency,c.ticker,c.settlement
         """, tuple(sorted(SCALPING_STRATEGY_FAMILIES))).fetchall()]
-        opened = {row[0] for row in connection.execute(
-            "SELECT DISTINCT symbol FROM paper_positions WHERE status='OPEN'").fetchall()}
+        opened = {tuple(row) for row in connection.execute("""
+            SELECT symbol,asset_class,market,currency,settlement
+            FROM paper_positions WHERE status='OPEN'""")}
     unique = {}
     for row in rows:
         try:
@@ -591,9 +631,16 @@ def select_batch(store, *, limit, cursor=0):
         request_key = (row["ticker"], row["instrument_type"], row["settlement"])
         unique.setdefault(request_key, []).append(row)
     rows = [values[0] for values in unique.values() if len(values) == 1]
-    priority = [row for row in rows if row["ticker"] in opened or row["ticker"] in FOCUS]
+    held = [row for row in rows if _identity(row) in opened]
+    unheld = [row for row in rows if _identity(row) not in opened]
+    focus = [row for row in unheld if row["ticker"] in FOCUS]
+    # An eight-instrument focus list must not consume an entire supported
+    # eight-instrument batch. Positions retain precedence over both groups.
+    has_nonfocus = len(unheld) > len(focus)
+    focus_limit = max(0, limit - len(held) - int(has_nonfocus))
+    priority = held + focus[:focus_limit]
     priority_keys = {_identity(row) for row in priority}
-    rotation = [row for row in rows if _identity(row) not in priority_keys]
+    rotation = [row for row in unheld if _identity(row) not in priority_keys]
     slots = max(0, limit - len(priority))
     if rotation and slots:
         start = cursor % len(rotation)
@@ -633,11 +680,21 @@ def select_runtime_batch(store, *, limit, cursor=0, at, controller=None):
 
 def _state(store, identity):
     with store.connect() as connection:
-        register_exact_time(connection)
-        row = connection.execute("""SELECT * FROM ppi_intraday_contract_state
-          WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?""",
-          identity).fetchone()
+        return _read_intraday_state(connection, identity)
+
+
+def _read_intraday_state(connection, identity):
+    row = connection.execute("""SELECT * FROM ppi_intraday_contract_state
+      WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?""",
+      identity).fetchone()
     return dict(row) if row else None
+
+
+def _latest_intraday_event_at(connection, identity):
+    row = connection.execute("""SELECT event_at FROM ppi_intraday_points
+      WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?
+      ORDER BY event_at DESC LIMIT 1""", identity).fetchone()
+    return row["event_at"] if row else None
 
 
 def _request_capability_state(store, record):
@@ -715,14 +772,9 @@ def persist_payload(store, record, points, *, received_at, capability_recovery=N
             raise ValueError("INTRADAY_CAPABILITY_CLOCK_ROLLBACK")
         points = [point for point in points if aware_datetime(point[0]) > epoch]
     stable = changed = inserted = refreshed = sampled = capped = 0
+    closed_volume_revised = False
     down_steps = sum(1 for left, right in zip(points, points[1:]) if right[2] < left[2])
-    from rc6_signal_contracts import volume_contract, quantity_activity
-    volume_evidence, volume_reason = None, ""
-    try:
-        volume_evidence = volume_contract(record, received_at)
-        quantity_activity([p[2] for p in points], volume_evidence)
-    except ValueError as exc:
-        volume_reason = str(exc)
+    volume_evidence, volume_reason = _volume_diagnostics(record, [p[2] for p in points], received_at)
     with store.connect() as connection:
         register_exact_time(connection)
         connection.execute("BEGIN IMMEDIATE")
@@ -736,13 +788,19 @@ def persist_payload(store, record, points, *, received_at, capability_recovery=N
                     event_at=event_at, received_at=received_at,
                     old_price=existing[0], old_volume=existing[1],
                     new_price=values[0], new_volume=values[1])
-                if decision["action"] == "SAME":
-                    if decision["age_seconds"] > 120:
-                        stable += 1
-                    connection.execute("""UPDATE ppi_intraday_points SET last_verified_at=?
-                      WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=? AND event_at=?""",
-                      (received_at, *identity, event_at))
-                elif decision["action"] == "REFRESH_MUTABLE":
+                if decision["closed_revision"]:
+                    forensic = _sample_closed_revision(connection, identity,
+                        event_at, received_at, existing, values,
+                        age_seconds=decision["age_seconds"])
+                    sampled += int(forensic == "SAMPLED")
+                    capped += int(forensic == "BUDGET_CAPPED")
+                    # A closed price revision invalidates the signal. Volume-only
+                    # revisions are audited against the original stored point.
+                    if _decimal(existing[0]) != price:
+                        changed += 1
+                        continue
+                    closed_volume_revised = True
+                if decision["refresh"]:
                     # PPI may finalize the still-forming recent minute. Persist
                     # the newest baseline now so it is not falsely rejected once
                     # the point ages beyond the mutable window.
@@ -752,13 +810,11 @@ def persist_payload(store, record, points, *, received_at, capability_recovery=N
                       (*values, received_at, *identity, event_at))
                     refreshed += 1
                 else:
-                    # A genuine revision to a closed minute remains fail-closed.
-                    changed += 1
-                    forensic = _sample_closed_revision(connection, identity,
-                        event_at, received_at, existing, values,
-                        age_seconds=decision["age_seconds"])
-                    sampled += int(forensic == "SAMPLED")
-                    capped += int(forensic == "BUDGET_CAPPED")
+                    if decision["age_seconds"] > 120:
+                        stable += 1
+                    connection.execute("""UPDATE ppi_intraday_points SET last_verified_at=?
+                      WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=? AND event_at=?""",
+                      (received_at, *identity, event_at))
                 continue
             connection.execute("""INSERT INTO ppi_intraday_points VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
               (*identity, event_at, *values, received_at, received_at, "PPI_MARKETDATA_INTRADAY"))
@@ -769,15 +825,16 @@ def persist_payload(store, record, points, *, received_at, capability_recovery=N
         prior_stable = (previous or {}).get("stable_overlap", 0)
         prior_changed = (previous or {}).get("changed_closed_points", 0)
         confirmed_now = (observations >= 2 and stable >= 5 and inserted >= 1
-                         and not volume_reason and changed == 0 and prior_changed == 0)
+                         and changed == 0 and prior_changed == 0)
+        if closed_volume_revised and not volume_reason:
+            volume_reason = "PPI_CLOSED_VOLUME_REVISED"
+        confirmed_state = CONFIRMED_PRICE_EVENTS if volume_reason else CONFIRMED_INTERVAL_VOLUME
         state = ("REJECTED_MUTABLE_CLOSED_POINTS" if changed or prior_changed
                  else "EMPTY_INTRADAY_PAYLOAD" if not payload_present
-                 else volume_reason if volume_reason
-                 else "CONFIRMED_INTERVAL_VOLUME" if confirmed_now or (
-                    (previous or {}).get("state") == "CONFIRMED_INTERVAL_VOLUME"
-                    and changed == 0 and prior_changed == 0)
+                 else confirmed_state if confirmed_now or (
+                    (previous or {}).get("state") in CONFIRMED_INTRADAY_PRICE_STATES)
                  else "PENDING_LIVE_CONFIRMATION")
-        volume_contract_state = state
+        volume_contract_state = volume_reason if payload_present and volume_reason else state
         if warmup_after:
             # Recovery is a distinct durable state until the *whole* native
             # warmup is satisfied. Even replacing metadata with valid legacy
@@ -786,7 +843,7 @@ def persist_payload(store, record, points, *, received_at, capability_recovery=N
             # closed-minute rejection remains stronger than an ordinary warmup.
             if state == "REJECTED_MUTABLE_CLOSED_POINTS":
                 state = INTRADAY_CAPABILITY_REJECTED_STATE
-            elif state != "CONFIRMED_INTERVAL_VOLUME":
+            elif state not in CONFIRMED_INTRADAY_PRICE_STATES:
                 state = INTRADAY_CAPABILITY_WARMUP_STATE
             else:
                 post_epoch_samples = connection.execute("""SELECT COUNT(*) FROM (
@@ -801,7 +858,7 @@ def persist_payload(store, record, points, *, received_at, capability_recovery=N
                   f"cerrados_modificados={changed}; nuevos={inserted}; "
                    f"mutables_refrescados={refreshed}; descensos_volumen={down_steps}; "
                    f"forense_muestras={sampled}; forense_cupo_agotado={capped}")
-        if capability or volume_evidence:
+        if capability or volume_evidence or volume_reason:
             detail = json.dumps({"schema": INTRADAY_CAPABILITY_SCHEMA if capability else "rc6.intraday-source-contract.v1",
                 **({"capability": capability} if capability else {}),
                 "volume_contract": volume_evidence, "volume_contract_state": volume_contract_state,
@@ -822,12 +879,22 @@ SCALPING_PAPER_CAPABILITIES = frozenset({
 })
 
 
+def _volume_diagnostics(record, volumes, at):
+    evidence = None
+    try:
+        evidence = volume_contract(record, at)
+        quantity_activity(volumes, evidence)
+    except ValueError as exc:
+        return evidence, str(exc)
+    return evidence, ""
+
+
 def _intraday_freshness_reason(contract, *, at, latest_event_at):
     """Fail closed unless the current source and indicator tail agree and age safely."""
     capability = _capability_detail(contract)
     if capability and capability.get("warmup_reset_required"):
         return contract.get("state") or "INTRADAY_CAPABILITY_REPROBE_REQUIRED"
-    if contract.get("state") != "CONFIRMED_INTERVAL_VOLUME":
+    if contract.get("state") not in CONFIRMED_INTRADAY_PRICE_STATES:
         return contract.get("state") or "PENDING_LIVE_CONFIRMATION"
     source_at = contract.get("last_source_at")
     checked_at = contract.get("checked_at")
@@ -850,33 +917,124 @@ def _intraday_freshness_reason(contract, *, at, latest_event_at):
     return ""
 
 
-def evaluate_candidate(store, record, *, at):
+def scalping_intraday_reason(connection, identity, at, *, quote=None, iol_window_end=None, iol_window_receipt=None):
+    """Revalidate the same price source on the broker's write transaction."""
+    if quote is not None and quote.metadata_source == "IOL_REST":
+        if iol_window_receipt is not None:
+            window = iol_intraday.read_frozen_stream_window(connection, iol_window_receipt, identity, at, quote)
+        else:
+            window = iol_intraday.read_windows(connection, at, identities=(identity,)).get(identity)
+        points, contract = iol_intraday.inputs(window)
+        latest = points[-1]["event_at"] if points else None
+        return (_intraday_freshness_reason(contract, at=at, latest_event_at=latest)
+                or event_window_contract(points, at)["reason_code"]
+                or ("IOL_SCALPING_CURRENT_MISMATCH" if not iol_intraday.quote_matches(quote, window) else "")
+                or ("IOL_SCALPING_WINDOW_CHANGED" if latest != iol_window_end else ""))
+    return _intraday_freshness_reason(_read_intraday_state(connection, identity) or {},
+        at=at, latest_event_at=_latest_intraday_event_at(connection, identity))
+
+
+def _book_time_error(quote, at):
+    reason = quote.time_error(at)
+    if reason in {"BOOK_STALE", "BOOK_TIME_FUTURE"}:
+        return "STALE_BOOK"
+    if reason == "RECEIPT_STALE_OR_FUTURE" and utc_microseconds(quote.observed_at) <= utc_microseconds(at):
+        return "STALE_BOOK"
+    if reason in {"BOOK_TIME_MISSING", "INVALID_OR_NAIVE_TIMESTAMP"}:
+        return "INVALID_BOOK_TIMESTAMP"
+    if reason:
+        return reason
+    try:
+        if quote.trade_at and utc_microseconds(quote.trade_at) > utc_microseconds(quote.observed_at):
+            return "TRADE_TIME_FUTURE"
+    except (ValueError, TypeError):
+        return "INVALID_BOOK_TIMESTAMP"
+    return ""
+
+
+def scalping_book_spread(quote, at):
+    """Validate the current executable book and return its spread fraction."""
+    reason = _book_time_error(quote, at) or quote.opening_block_reason
+    if reason:
+        raise ValueError(reason)
+    currency, market = quote.monetary_identity()
+    if quote.contract and quote.contract.key != (quote.symbol, family_name(quote.asset_class),
+                                                market, currency, quote.settlement):
+        raise ValueError("SCALPING_BOOK_CONTRACT_IDENTITY_MISMATCH")
+    if quote.bid <= 0 or quote.ask <= 0:
+        raise ValueError("INVALID_SCALPING_BOOK")
+    if quote.ask < quote.bid:
+        raise ValueError("CROSSED_BOOK")
+    if quote.bid_size <= 0 or quote.ask_size <= 0:
+        raise ValueError("SCALPING_BOOK_DEPTH_UNAVAILABLE")
+    spread = quote.ask / quote.bid - 1
+    max_spread = _decimal(os.getenv("PAPER_SCALPING_MAX_SPREAD", "0.005"), nonnegative=True)
+    if spread > max_spread:
+        raise ValueError("SPREAD_TOO_WIDE")
+    return spread
+
+
+def _contract_digest(quote):
+    from rc6_dynamic_universe.common import digest
+    return digest(asdict(quote.contract)) if quote.contract else None
+
+
+def sized_etf_range(connection, quote, policy, entry_notional, *, features, at):
+    """Apply the frozen scalping range at the executable ETF notional."""
+    from rc6_performance.common import identity
+    key = features.get("signal_snapshot_key")
+    frozen = connection.execute("SELECT payload_sha256,payload_json FROM decision_evidence_snapshots "
+                                "WHERE decision_key=?", (key,)).fetchone()
+    if (not frozen or frozen[0] != features.get("signal_snapshot_sha256")
+            or hashlib.sha256(frozen[1].encode()).hexdigest() != frozen[0]):
+        raise ValueError("SCALPING_ETF_RANGE_EVIDENCE_MISSING")
+    snapshot = json.loads(frozen[1])
+    screen = snapshot["inputs_used"]["economics"]
+    age = (aware_datetime(at) - aware_datetime(snapshot["signal_at"])).total_seconds()
+    if (snapshot["decision_key"] != key or snapshot["decision"]["action"] != "BUY_CANDIDATE"
+            or not 0 <= age <= INTRADAY_SOURCE_MAX_AGE_SECONDS
+            or identity(snapshot["quote_used"]) != identity(vars(quote))
+            or screen.get("quantity_pending") is not True
+            or screen["cost_contract"] != policy.diagnostic()):
+        raise ValueError("SCALPING_ETF_RANGE_EVIDENCE_MISMATCH")
+    observed_range = _decimal(screen["observed_event_window_range_fraction"], nonnegative=True)
+    net_margin = _decimal(screen["minimum_net_margin_fraction"], nonnegative=True)
+    fees = (policy.leg_cost(entry_notional, decision_at=at)
+            + policy.leg_cost(entry_notional * (1 + observed_range), decision_at=at))
+    roundtrip = fees / entry_notional + scalping_book_spread(quote, at) + Decimal("0.0004")
+    required = roundtrip + net_margin
+    return {**screen, "passed": observed_range > required, "quantity_pending": False,
+            "modeled_roundtrip_fraction": str(roundtrip), "required_move_fraction": str(required),
+            "entry_notional": str(entry_notional)}
+
+
+def evaluate_candidate(store, record, *, at, iol_windows=None):
     identity = _identity(record)
-    contract = _state(store, identity) or {}
-    capability = _capability_detail(contract)
-    warmup_after = (capability or {}).get("warmup_after")
     reason = ""
     action = "HOLD"
     score = Decimal("0")
     economics = {"binding": True, "execution_enabled": False, "passed": False}
-    from rc6_signal_contracts import event_window_contract, volume_contract, quantity_activity
+    from be_paper_engine import PaperStore
+    iol = iol_windows is not None
+    window = iol_windows.get(identity) if iol else None
     with store.connect() as connection:
-        register_exact_time(connection)
-        points = connection.execute("""SELECT event_at,price,volume,first_received_at,last_verified_at,source FROM ppi_intraday_points
+        if iol:
+            points, contract = iol_intraday.inputs(window)
+        else:
+            contract = _read_intraday_state(connection, identity) or {}
+            warmup_after = (_capability_detail(contract) or {}).get("warmup_after")
+            register_exact_time(connection)
+            points = connection.execute("""SELECT event_at,price,volume,first_received_at,last_verified_at,source FROM ppi_intraday_points
           WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?
             AND rc6_instant_us(event_at)>=rc6_instant_us(?) AND rc6_instant_us(event_at)<=rc6_instant_us(?)
             AND rc6_instant_us(first_received_at)<=rc6_instant_us(?)
             AND rc6_instant_us(last_verified_at)<=rc6_instant_us(?)
             AND (? IS NULL OR rc6_instant_us(event_at)>rc6_instant_us(?))
           ORDER BY event_at DESC LIMIT 30""",
-          (*identity, _stamp(aware_datetime(at)-timedelta(minutes=45)), _stamp(at), _stamp(at), _stamp(at),
-           warmup_after, warmup_after)).fetchall()
-        quote = connection.execute("""SELECT * FROM market_snapshots
-          WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=?
-          ORDER BY id DESC LIMIT 1""",
-          (record["ticker"],record["instrument_type"],record["settlement"],
-           record["currency"],record["market"])).fetchone()
-    points = list(reversed(points))
+              (*identity, _stamp(aware_datetime(at)-timedelta(minutes=45)), _stamp(at), _stamp(at), _stamp(at),
+               warmup_after, warmup_after)).fetchall()
+            points = list(reversed(points))
+        quote = PaperStore.latest_quote_row(connection, _quote_identity(record))
     temporal = event_window_contract(points, at)
     economics["temporal_contract"] = temporal
     freshness_reason = _intraday_freshness_reason(
@@ -901,50 +1059,66 @@ def evaluate_candidate(store, record, *, at):
         reason = "NO_CURRENT_BOOK"
     else:
         try:
+            executable_quote = PaperStore.quote_from_snapshot(quote)
+            if iol:
+                from am_us_equity_calendar_rc6 import cedear_opening_gate
+                allowed, calendar_reason = cedear_opening_gate(record["instrument_type"], aware_datetime(at))
+                if not allowed:
+                    raise ValueError(calendar_reason)
+                if not iol_intraday.quote_matches(executable_quote, window):
+                    raise ValueError("IOL_SCALPING_CURRENT_MISMATCH")
+            spread = scalping_book_spread(executable_quote, at)
             prices = [_decimal(row["price"], positive=True) for row in points]
-            explicit_volume = volume_contract(record, at)
-            volumes = quantity_activity([row["volume"] for row in points], explicit_volume)
-            economics["volume_contract"] = explicit_volume
-            bid, ask = _decimal(quote["bid"], positive=True), _decimal(quote["ask"], positive=True)
-            if ask < bid:
-                raise ValueError("CROSSED_BOOK")
-            quote_age = (aware_datetime(at)-aware_datetime(quote["book_at"])).total_seconds()
-            if not 0 <= quote_age <= 120:
-                raise ValueError("STALE_BOOK")
+            if iol:
+                volume_evidence, volume_reason = contract["volume"], ""
+            else:
+                volume_evidence, volume_reason = _volume_diagnostics(record, [row["volume"] for row in points], at)
+            economics["volume_contract"] = volume_evidence
+            if volume_reason:
+                economics["volume_diagnostic"] = volume_reason
             short = sum(prices[-3:]) / 3
             long = sum(prices[-15:]) / 15
             momentum = short / long - 1
-            spread = ask / bid - 1
             observed_range = max(prices[-15:]) / min(prices[-15:]) - 1
-            import au_fee_schedule
-            one_leg = Decimal(str(au_fee_schedule.costo_por_tramo(
-                family_name(record["instrument_type"]), currency=record["currency"])))
-            modeled_roundtrip = one_leg * 2 + spread + Decimal("0.0004")
-            required_move = modeled_roundtrip + Decimal(os.getenv("PAPER_SCALPING_MIN_NET_MARGIN", "0.005"))
+            from rc6_performance.costs import ledger_leg_rate, paper_quote_cost_contract
+            costs = paper_quote_cost_contract(executable_quote, at)
+            exact_etf = costs.family == "ETFS"
+            net_margin = Decimal(os.getenv("PAPER_SCALPING_MIN_NET_MARGIN", "0.005"))
+            modeled_roundtrip = spread + Decimal("0.0004")
+            if exact_etf or iol:
+                economics["cost_contract"] = costs.diagnostic()
+                if cost_error := costs.binding_error(at):
+                    raise ValueError(cost_error)
+            if exact_etf:
+                economics.update(quantity_pending=True, minimum_net_margin_fraction=str(net_margin))
+            else:
+                one_leg = (costs.linear_leg_rate(decision_at=at) if iol else
+                           ledger_leg_rate(family_name(record["instrument_type"]), currency=record["currency"]))
+                modeled_roundtrip = one_leg * 2 + spread + Decimal("0.0004")
+                economics["modeled_roundtrip_fraction"] = str(modeled_roundtrip)
+            required_move = modeled_roundtrip + net_margin
             score = max(Decimal(0), min(Decimal(1), Decimal("0.5") + momentum*40 - spread*10))
             economics.update({
-                "modeled_roundtrip_fraction": str(modeled_roundtrip),
-                "required_move_fraction": str(required_move),
+                "required_move_before_fees_fraction" if exact_etf else "required_move_fraction": str(required_move),
                 "observed_event_window_range_fraction": str(observed_range),
                 "observed_event_span_seconds": temporal["observed_span_seconds"],
                 "spread_fraction": str(spread), "momentum": str(momentum),
             })
-            if sum(volumes[-5:]) <= 0:
-                reason = "NO_RECENT_VOLUME"
-            elif spread > Decimal(os.getenv("PAPER_SCALPING_MAX_SPREAD", "0.005")):
-                reason = "SPREAD_TOO_WIDE"
-            elif observed_range <= required_move:
+            if observed_range <= required_move:
                 reason = "ECONOMICS_BINDING_RANGE_BELOW_COST"
             elif score < Decimal(os.getenv("PAPER_SCALPING_SCORE_THRESHOLD", "0.68")):
                 reason = "SCALPING_SCORE_BELOW_THRESHOLD"
             else:
-                action, reason = "BUY_CANDIDATE", "VALIDATED_SCALPING_CANDIDATE"
-                economics["passed"] = True
+                action = "BUY_CANDIDATE"
+                reason = "SCALPING_ETF_RANGE_PENDING_SIZE" if exact_etf else "VALIDATED_SCALPING_CANDIDATE"
+                economics["passed"] = None if exact_etf else True
         except (ValueError, TypeError, InvalidOperation) as exc:
             reason = str(exc) or type(exc).__name__
     evaluated = _stamp(at)
     with store.connect() as connection:
         register_exact_time(connection)
+        if action == "BUY_CANDIDATE" and window and window.get("proof"):
+            economics["iol_window_receipt"] = iol_intraday.freeze_stream_window(connection, window, evaluated)
         connection.execute("""INSERT OR IGNORE INTO scalping_candidates
           VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
           (evaluated,*identity,action,str(score),str(points[-1]["price"]) if points else None,
@@ -955,6 +1129,9 @@ def evaluate_candidate(store, record, *, at):
             "market": record["market"], "currency": record["currency"],
             "settlement": record["settlement"], "observed_at": evaluated,
             "metadata_source": "NO_CURRENT_BOOK; IDENTITY_ONLY"}
+        if action == "BUY_CANDIDATE":
+            quote_evidence["market_snapshot_id"] = quote["id"]
+            quote_evidence["financial_contract_sha256"] = _contract_digest(executable_quote)
         _record_native_entry_snapshot(connection, record, points, quote_evidence, contract,
             action=action, score=score, reason=reason, economics=economics, evaluated=evaluated)
     return action
@@ -963,11 +1140,10 @@ def evaluate_candidate(store, record, *, at):
 def _record_native_entry_snapshot(connection, record, points, quote, contract, *,
                                   action, score, reason, economics, evaluated):
     """Same native writer/input vector; telemetry has no execution callback."""
-    import hashlib
     from rc6_dynamic_universe.common import digest
     from rc6_shadow_runtime.entry_signals import native_entry_snapshot, NATIVE_INPUT_SCHEMA
     key = "scalping-native:" + digest(_identity(record)) + ":" + evaluated + ":" + str(quote.get("book_at"))
-    config = {"version": "SCALPING_HF3_NATIVE_V1", "samples": 15, "window_minutes": 45,
+    config = {"version": "SCALPING_HF3_NATIVE_V2", "samples": 15, "window_minutes": 45,
         "min_net_margin": os.getenv("PAPER_SCALPING_MIN_NET_MARGIN", "0.005"),
         "max_spread": os.getenv("PAPER_SCALPING_MAX_SPREAD", "0.005"),
         "score_threshold": os.getenv("PAPER_SCALPING_SCORE_THRESHOLD", "0.68"),
@@ -981,11 +1157,18 @@ def _record_native_entry_snapshot(connection, record, points, quote, contract, *
         "temporal_contract": economics.get("temporal_contract"),
         "raw_volume_samples": [str(p["volume"]) for p in points],
         "volume_contract": economics.get("volume_contract"),
-        "activity": {"interval_volume_contract": contract.get("state", "NO_VERIFICADO"),
+        "activity": {"intraday_price_state": contract.get("state", "NO_VERIFICADO"),
+            "interval_volume_contract": economics.get("volume_diagnostic")
+                or (CONFIRMED_INTERVAL_VOLUME if contract.get("state") == CONFIRMED_INTERVAL_VOLUME
+                    and economics.get("volume_contract") else "NO_VERIFICADO"),
             "volume_unit": (economics.get("volume_contract") or {}).get("unit", "NO_VERIFICADO"),
             "volume_contract": economics.get("volume_contract"), "rvol_status": "NO_VERIFICADO"}}
+    if points and points[-1]["source"] == iol_intraday.SOURCE:
+        inputs["iol_interval_receipts"] = [[p["interval_start"], p["start_receipt"], p["end_receipt"]]
+                                          for p in points]
     exact_quote = {name: quote.get(name) for name in ("symbol", "asset_class", "settlement", "currency", "market",
-        "bid", "ask", "bid_size", "ask_size", "last", "book_at", "trade_at", "observed_at")}
+        "bid", "ask", "bid_size", "ask_size", "last", "book_at", "trade_at", "observed_at",
+        "market_snapshot_id", "financial_contract_sha256")}
     exact_quote["metadata_source"] = quote.get("metadata_source") or quote.get("source")
     from bq_exit_policy import PaperSessionPolicy
     policy = PaperSessionPolicy()
@@ -1024,7 +1207,8 @@ def promote_paper_candidate(store, record, *, at):
     # weekend/holiday/after-close caller tries to promote that evidence.
     if not _market_open(at):
         return "OUTSIDE_SCALPING_PAPER_SESSION"
-    contract = _state(store, _identity(record)) or {}
+    from be_paper_engine import PaperStore
+    identity = _identity(record)
     with store.connect() as connection:
         register_exact_time(connection)
         scalp_open = 0
@@ -1035,19 +1219,28 @@ def promote_paper_candidate(store, record, *, at):
                 continue
         if scalp_open >= int(os.getenv("PAPER_SCALPING_MAX_OPEN_POSITIONS", "1")):
             return "SCALPING_POSITION_LIMIT"
-        quote_row = connection.execute("""SELECT * FROM market_snapshots
-          WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=?
-          ORDER BY id DESC LIMIT 1""",
-          (record["ticker"],record["instrument_type"],record["settlement"],
-           record["currency"],record["market"])).fetchone()
+        quote_row = PaperStore.latest_quote_row(connection, _quote_identity(record))
         candidate = connection.execute("""SELECT * FROM scalping_candidates
           WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?
-          ORDER BY id DESC LIMIT 1""", _identity(record)).fetchone()
-        latest = connection.execute("""SELECT event_at FROM ppi_intraday_points
-          WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?
-          ORDER BY event_at DESC LIMIT 1""", _identity(record)).fetchone()
-    freshness_reason = _intraday_freshness_reason(
-        contract, at=at, latest_event_at=latest["event_at"] if latest else None)
+          ORDER BY id DESC LIMIT 1""", identity).fetchone()
+        iol = quote_row is not None and quote_row["metadata_source"] == "IOL_REST"
+        economics = json.loads(candidate["economics_json"] or "{}") if candidate is not None else {}
+        stream_receipt = economics.get("iol_window_receipt")
+        if iol:
+            if stream_receipt is not None:
+                try:
+                    q = PaperStore.quote_from_snapshot(quote_row)
+                except (ValueError, TypeError):
+                    return "SCALPING_BOOK_CONTRACT_INVALID"
+                window = iol_intraday.read_frozen_stream_window(connection, stream_receipt, identity, at, q)
+            else:
+                window = iol_intraday.read_windows(connection, at, identities=(identity,)).get(identity)
+            points, contract = iol_intraday.inputs(window)
+            latest_event_at = points[-1]["event_at"] if points else None
+        else:
+            contract = _read_intraday_state(connection, identity) or {}
+            latest_event_at = _latest_intraday_event_at(connection, identity)
+    freshness_reason = _intraday_freshness_reason(contract, at=at, latest_event_at=latest_event_at)
     if freshness_reason:
         return freshness_reason
     if not quote_row or not candidate or candidate["action"] != "BUY_CANDIDATE":
@@ -1066,24 +1259,13 @@ def promote_paper_candidate(store, record, *, at):
     if not 0 <= candidate_age <= INTRADAY_SOURCE_MAX_AGE_SECONDS:
         return "STALE_SCALPING_CANDIDATE"
     try:
-        quote_age = (aware_datetime(at)-aware_datetime(quote_row["book_at"])).total_seconds()
+        q = PaperStore.quote_from_snapshot(quote_row)
     except (ValueError, TypeError):
-        return "INVALID_BOOK_TIMESTAMP"
-    if not 0 <= quote_age <= 120:
-        return "STALE_BOOK"
-    from be_paper_engine import Quote
-    from bv_paper_runtime import broker_from_environment
-    from rc6_paper_admission_gate import paper_admission_guard
-    q = Quote(
-        symbol=quote_row["symbol"], asset_class=quote_row["asset_class"],
-        settlement=quote_row["settlement"], last=_decimal(quote_row["last"],nonnegative=True),
-        bid=_decimal(quote_row["bid"],positive=True), ask=_decimal(quote_row["ask"],positive=True),
-        bid_size=_decimal(quote_row["bid_size"],nonnegative=True),
-        ask_size=_decimal(quote_row["ask_size"],nonnegative=True),
-        observed_at=quote_row["observed_at"], currency=quote_row["currency"],
-        market=quote_row["market"], metadata_source=quote_row["metadata_source"],
-        opening_block_reason=quote_row["opening_block_reason"], book_at=quote_row["book_at"],
-        trade_at=quote_row["trade_at"], last_kind=quote_row["last_kind"])
+        return "SCALPING_BOOK_CONTRACT_INVALID"
+    try:
+        spread = scalping_book_spread(q, at)
+    except (ValueError, TypeError, InvalidOperation) as exc:
+        return str(exc)
     from rc6_dynamic_universe.common import digest
     prefix = "scalping-native:" + digest(_identity(record)) + ":" + str(candidate["evaluated_at"]) + ":"
     with store.connect() as connection:
@@ -1094,8 +1276,47 @@ def promote_paper_candidate(store, record, *, at):
     frozen = dict(frozen_rows[0])
     if hashlib.sha256(frozen["payload_json"].encode()).hexdigest() != frozen["payload_sha256"]:
         return "SCALPING_NATIVE_EVIDENCE_HASH_INVALID"
-    native = json.loads(frozen["payload_json"])
-    economics = json.loads(candidate["economics_json"] or "{}")
+    try:
+        native = json.loads(frozen["payload_json"])
+        signal_quote = native["quote_used"]
+        signal_inputs = native["inputs_used"]["entry_signal_inputs"]
+        if (not isinstance(signal_quote, dict) or not isinstance(signal_inputs, dict)
+                or native["decision_key"] != frozen["decision_key"]
+                or native["decision"]["action"] != "BUY_CANDIDATE"
+                or native["decision"]["score"] != candidate["score"]):
+            return "SCALPING_NATIVE_EVIDENCE_MISMATCH"
+    except (KeyError, TypeError, ValueError):
+        return "SCALPING_NATIVE_EVIDENCE_MISMATCH"
+    if any(signal_quote.get(name) != value for name, value in _quote_identity(record).items()):
+        return "SCALPING_NATIVE_EVIDENCE_IDENTITY_MISMATCH"
+    if _book_time_error(replace(q, observed_at=signal_quote.get("observed_at"),
+                                book_at=signal_quote.get("book_at"), trade_at=signal_quote.get("trade_at")),
+                        candidate_at):
+        return "SCALPING_NATIVE_EVIDENCE_CLOCK_INVALID"
+    contract_sha = _contract_digest(q)
+    if signal_quote.get("financial_contract_sha256") != contract_sha:
+        return "SCALPING_BOOK_CONTRACT_CHANGED"
+    if iol:
+        from am_us_equity_calendar_rc6 import cedear_opening_gate
+        allowed, calendar_reason = cedear_opening_gate(record["instrument_type"], aware_datetime(at))
+        if not allowed:
+            return calendar_reason
+        if (not iol_intraday.quote_matches(q, window)
+                or signal_inputs.get("iol_interval_receipts", [])[-1:] !=
+                [[points[-1]["interval_start"], points[-1]["start_receipt"], points[-1]["end_receipt"]]]):
+            return "IOL_SCALPING_WINDOW_CHANGED"
+    if iol:
+        from rc6_performance.costs import paper_quote_cost_contract
+
+        try:
+            frozen_economics = native["inputs_used"]["economics"]
+            frozen_costs = frozen_economics["cost_contract"]
+            if (frozen_costs != economics.get("cost_contract")
+                    or frozen_costs != paper_quote_cost_contract(q, at).diagnostic()
+                    or frozen_economics.get("iol_window_receipt") != stream_receipt):
+                return "PAPER_COST_POLICY_CHANGED_BEFORE_ADMISSION"
+        except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError):
+            return "PAPER_COST_POLICY_CHANGED_BEFORE_ADMISSION"
     # Range screening is retrospective; the shared broker recomputes actual
     # net reward/risk for its Stop/TP and complete PAPER cost contract.
     economics.update(binding=True, execution_enabled=False, model="SCALPING_EVENT_RANGE_SCREEN_V1")
@@ -1106,13 +1327,21 @@ def promote_paper_candidate(store, record, *, at):
         "candidate_reason": candidate["reason"], "economics": economics,
         "scalping_range_screen": dict(economics),
         "signal_snapshot_key": frozen["decision_key"], "signal_snapshot_sha256": frozen["payload_sha256"],
-        "entry_signal_inputs": native["inputs_used"]["entry_signal_inputs"],
+        "scalping_book_snapshot_id": quote_row["id"], "scalping_book_contract_sha256": contract_sha,
+        "scalping_book_spread_fraction": str(spread),
+        "entry_signal_inputs": signal_inputs,
     }
     key = "SCALPING:" + ":".join(_identity(record)) + ":" + str(candidate["evaluated_at"])
     features["native_decision_key"] = key
+    if iol:
+        features["iol_scalping_window_end"] = latest_event_at
+        if stream_receipt is not None:
+            features["iol_scalping_window_receipt"] = stream_receipt
     if not store.record_decision(key, q, "BUY", Decimal(candidate["score"]),
                                  "Candidato scalping validado", features):
         return "DUPLICATE_DECISION"
+    from bv_paper_runtime import broker_from_environment
+    from rc6_paper_admission_gate import paper_admission_guard
     broker = broker_from_environment(
         store, risk_pct=os.getenv("PAPER_SCALPING_RISK_PER_TRADE", "0.001"),
         stop_loss_pct=os.getenv("PAPER_SCALPING_STOP_LOSS_PCT", "0.008"),
@@ -1130,7 +1359,7 @@ def promote_paper_candidate(store, record, *, at):
 
 
 def _heartbeat(store, *, at, state, cursor, selected=0, successful=0, failed=0,
-               inserted=0, confirmed=0, candidates=0, detail=""):
+               inserted=0, confirmed=0, candidates=0, detail="", iol_cycle=None):
     # A health write must not kill the independent scanner during a transient
     # SQLite writer lock. Its durable heartbeat will become stale and the
     # runtime audit will still fail closed if contention persists.
@@ -1150,6 +1379,14 @@ def _heartbeat(store, *, at, state, cursor, selected=0, successful=0, failed=0,
                       VALUES(1,?,?,?,?,?,?,?,?,?,?,?)""",
                       (_stamp(at),state,cursor,selected,successful,failed,inserted,confirmed,
                        candidates,real_orders,detail))
+                    if iol_cycle is not None:
+                        connection.execute("""INSERT OR REPLACE INTO intraday_scalping_iol_cycles
+                            (attempted_at,completed_at,evaluated_count,detail) VALUES(?,?,?,?)""",
+                            (iol_cycle["attempted_at"], _stamp(at), iol_cycle["evaluated_count"], detail))
+                        # Retain completed selection cycles across process restarts.
+                        connection.execute("""DELETE FROM intraday_scalping_iol_cycles
+                            WHERE attempted_at < (SELECT attempted_at FROM intraday_scalping_iol_cycles
+                            ORDER BY attempted_at DESC LIMIT 1 OFFSET 1023)""")
             return True
         except sqlite3.OperationalError as exc:
             code = str(getattr(exc, "sqlite_errorname", "") or "").upper()
@@ -1162,21 +1399,182 @@ def _heartbeat(store, *, at, state, cursor, selected=0, successful=0, failed=0,
 
 
 
+def _iol_scalping_priority(rows, *, at, limit):
+    from rc6_dynamic_universe.iol_coverage import stream_priorities
+
+    rows = tuple(rows)
+    states = stream_priorities(rows, at=at)
+    if not states:
+        return None
+    mature = {tuple(row["identity"]) for row in rows if isinstance(row, dict) and row.get("scalping_span") is True
+              and isinstance(row.get("identity"), (list, tuple))
+              and all(isinstance(part, str) for part in row["identity"])}
+    return tuple(key for key, priority in states.items() if priority == "HOT" or key in mature)[:limit]
+
+
+def _merge_iol_stream_windows(reader, store, windows, priority, at):
+    from be_paper_engine import PaperStore
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_ppi_shared_feed import SharedFeedUnavailable
+
+    receive = getattr(reader, "scalping_trades", None)
+    if not priority or not callable(receive):
+        return {}
+    with closing(store.connect()) as connection:
+        snapshots = {key: PaperStore.latest_quote_row(connection, dict(zip(
+            ("symbol", "asset_class", "market", "currency", "settlement"), key))) for key in priority}
+    vetoes = {}
+    for key in priority:
+        try:
+            rows, generation = receive(key)
+            snapshot = snapshots[key]
+            quote = PaperStore.quote_from_snapshot(snapshot) if snapshot else None
+            live = iol_intraday.stream_window(rows, generation, key, at, quote=quote)
+        except (IOLRestError, SharedFeedUnavailable, ValueError, TypeError, ArithmeticError):
+            live = None
+        if live is None:
+            continue
+        points, _ = iol_intraday.inputs(live)
+        temporal = event_window_contract(points, at)
+        if not temporal["passed"] and key in windows:
+            archived, _ = iol_intraday.inputs(windows[key])
+            if event_window_contract(archived, at)["passed"]:
+                continue
+        windows[key] = live
+        if not temporal["passed"]:
+            vetoes[key] = temporal["reason_code"]
+        elif not quote or not iol_intraday.quote_matches(quote, live) or _book_time_error(quote, at):
+            vetoes[key] = "IOL_SCALPING_REST_CONFIRMATION_PENDING"
+    return vetoes
+
+
+def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
+    from bu_instrument_catalog import iol_spot_catalog
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_iol_market_gateway import (connect_iol_gateway_reader, iol_gateway_reader_needs_reattach)
+    from rc6_ppi_shared_feed import SharedFeedUnavailable
+
+    reader = None
+    try:
+        while not stop.is_set():
+            at = aware_datetime(clock_fn())
+            if not _market_open(at):
+                _heartbeat(store, at=at, state="WAITING_MARKET", cursor=0,
+                           detail="IOL REST · espera rueda PAPER")
+                stop.wait(20)
+                continue
+            attempted = at
+            try:
+                priority, priority_reason = None, "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"
+                try:
+                    if reader is None:
+                        reader = connect_iol_gateway_reader(store.path, consumer="scalping")
+                    if callable(getattr(reader, "scalping_trades", None)):
+                        rows = reader.recent_trades(limit=batch_limit)
+                    else:
+                        rows = reader.recent_trades()
+                    at = aware_datetime(clock_fn())
+                    priority = _iol_scalping_priority(rows, at=at, limit=batch_limit)
+                    priority_reason = ("IOL_WS_PRIORITY" if priority else "IOL_WS_NO_HOT_CANDIDATES"
+                                       if priority is not None else "IOL_WS_NO_FRESH_CANDIDATES")
+                except (IOLRestError, SharedFeedUnavailable) as exc:
+                    if reader is not None and iol_gateway_reader_needs_reattach(exc):
+                        reader.close()
+                        reader = None
+                rejected = {}
+                with closing(store.connect()) as connection:
+                    windows = iol_intraday.read_windows(connection, at, identities=priority, rejections=rejected)
+                stream_vetoes = _merge_iol_stream_windows(reader, store, windows, priority, at)
+                recent = [key for key in (windows if priority is None else priority) if key in windows
+                          and 0 <= (at - windows[key]["fresh_trade_at"]).total_seconds() <= INTRADAY_SOURCE_MAX_AGE_SECONDS]
+                if priority is None:
+                    recent.sort(key=lambda key: (-len(windows[key]["points"]), key))
+                    recent = recent[:batch_limit]
+                evaluated, admitted, confirmed, candidates = [], {}, 0, 0
+                ready = [key for key in recent if windows[key]["points"] and key not in stream_vetoes]
+                if ready:
+                    eligible = iol_spot_catalog(store, now=at)
+                    for key in ready:
+                        if key not in eligible:
+                            continue
+                        action = evaluate_candidate(store, eligible[key], at=at, iol_windows=windows)
+                        evaluated.append(key)
+                        points, _ = iol_intraday.inputs(windows[key])
+                        confirmed += int(event_window_contract(points, at)["passed"])
+                        if action == "BUY_CANDIDATE":
+                            candidates += 1
+                            admitted[key] = promote_paper_candidate(store, eligible[key], at=at)
+                reason = ("IOL_SCALPING_EVALUATING" if confirmed else
+                          "IOL_SCALPING_REST_CONFIRMATION_PENDING" if "IOL_SCALPING_REST_CONFIRMATION_PENDING" in stream_vetoes.values() else
+                          "IOL_SCALPING_WINDOW_WARMING" if evaluated or stream_vetoes else
+                          "IOL_INTERVAL_VOLUME_UNVERIFIED" if recent else "IOL_FRESH_TRADE_SAMPLE_UNAVAILABLE")
+                # Keep the actual prioritized identity, local clock and first unsuccessful
+                # stage. The receipt explains this selection without changing its inputs.
+                assessed = list(priority) if priority is not None else list(recent)
+                per_identity = []
+                for key in assessed:
+                    window = windows.get(key)
+                    clock = window["fresh_trade_at"] if window else None
+                    if not window:
+                        result = rejected.get(key, "NO_LOCAL_RECEIPT_FOR_EXACT_IDENTITY")
+                    elif key not in recent:
+                        result = "LOCAL_TRADE_OUTSIDE_120S"
+                    elif key in stream_vetoes:
+                        result = stream_vetoes[key]
+                    elif not window["points"]:
+                        result = "IOL_INTERVAL_VOLUME_UNVERIFIED"
+                    elif key not in evaluated:
+                        result = "IOL_CATALOG_IDENTITY_NOT_ELIGIBLE"
+                    else:
+                        result = "EVALUATED"
+                    per_identity.append({"identity": key, "result": result,
+                                         "source": window.get("source", "IOL_REST_TRADE_SAMPLE") if window else None,
+                                         "admission_result": admitted.get(key),
+                                         "local_trade_at": _stamp(clock) if clock else None})
+                cycle = {"source": iol_intraday.SOURCE, "reason": reason,
+                         "priority_source": "BASELINE" if priority is None else "IOL_WEBSOCKET",
+                         "priority_reason": priority_reason, "attempted_at": _stamp(attempted),
+                         "prioritized_count": len(priority) if priority is not None else None,
+                         "with_window_count": sum(key in windows for key in assessed),
+                         "native_window_count": sum(windows.get(key, {}).get("source") == "IOL_GATEWAY_TRADE_SERIES" for key in assessed),
+                         "fresh_count": len(recent), "evaluated_count": len(evaluated),
+                         "observed": recent, "evaluated": evaluated, "variant_results": per_identity}
+                _heartbeat(store, at=clock_fn(), state="RUNNING" if confirmed else "OBSERVING_IOL", cursor=0,
+                           selected=len(recent), successful=len(recent), confirmed=confirmed, candidates=candidates,
+                           detail=json.dumps(cycle, sort_keys=True), iol_cycle=cycle)
+            except sqlite3.OperationalError:
+                cycle = {"reason": "IOL_SCALPING_SAMPLE_READ_UNAVAILABLE",
+                         "attempted_at": _stamp(attempted), "evaluated_count": 0}
+                _heartbeat(store, at=clock_fn(), state="DEGRADED", cursor=0, failed=1,
+                           detail=json.dumps(cycle, sort_keys=True), iol_cycle=cycle)
+            stop.wait(min(interval, 60))
+    finally:
+        if reader is not None:
+            reader.close()
+        _heartbeat(store, at=clock_fn(), state="STOPPED", cursor=0)
+
+
 def run_worker(store, stop, *, clock_fn):
     """Proceso independiente; un error de PPI nunca detiene reloj ni salidas."""
-    from bd_ppi_readonly_guard import (ProductionMarketReader, retry_read,
-                                       classify_read_error,
-                                       instrument_not_found)
-    from bf_production_paper_observer import _secret
+    from rc6_iol_market_gateway import iol_primary_enabled
+
     init_schema(store)
-    cursor = 0
-    reader = None
-    next_login = 0.0
-    capability_cache = IntradayCapabilityCache()
     interval = max(60, int(os.getenv(
         "PAPER_INTRADAY_SCAN_SECONDS", str(DEFAULT_INTRADAY_SCAN_SECONDS))))
     batch_limit = max(8, min(40, int(os.getenv(
         "PAPER_INTRADAY_BATCH_LIMIT", str(DEFAULT_INTRADAY_BATCH_LIMIT)))))
+    if iol_primary_enabled():
+        return _run_iol_scalping(store, stop, clock_fn=clock_fn,
+                                     interval=interval, batch_limit=batch_limit)
+
+    from bd_ppi_readonly_guard import classify_read_error, instrument_not_found
+    from rc6_ppi_gateway_reader_adapter import connect_paper_gateway_reader
+    cursor = 0
+    reader = None
+    next_login = 0.0
+    resume_reads_at = 0.0
+    last_backpressure = None
+    capability_cache = IntradayCapabilityCache()
     # Each rotating batch gets a second, fresh DB-selected pass on the next
     # cycle before the cursor advances. This makes PENDING_LIVE_CONFIRMATION a
     # bounded warm-up state instead of waiting for a full-universe rotation.
@@ -1192,20 +1590,25 @@ def run_worker(store, stop, *, clock_fn):
                            detail="Scanner activo; espera ventana intradiaria 10:30-17:00 Argentina")
                 stop.wait(20)
                 continue
+            wait_seconds = resume_reads_at - time.monotonic()
+            if wait_seconds > 0:
+                _heartbeat(store, at=at, state="PROVIDER_BACKOFF", cursor=cursor,
+                           detail=f"provider_hold={last_backpressure}")
+                stop.wait(min(20, wait_seconds))
+                continue
             if reader is None:
                 if time.monotonic() < next_login:
-                    _heartbeat(store,at=at,state="LOGIN_COOLDOWN",cursor=cursor)
+                    _heartbeat(store,at=at,state="GATEWAY_ATTACH_RETRY",cursor=cursor)
                     stop.wait(20)
                     continue
                 try:
-                    reader = ProductionMarketReader(*_secret(), audit=store.audit_http, consumer="SCALPING")
-                    reader.login_once()
-                    store.event("PPI_LOGIN", "owner=scalping")
+                    reader = connect_paper_gateway_reader(store.path, consumer="scalping")
+                    store.event("PPI_GATEWAY_ATTACHED", "consumer=scalping;no_sdk_login")
                 except Exception as exc:
                     if reader:
                         reader.close()
                     reader = None
-                    next_login = time.monotonic() + 900
+                    next_login = time.monotonic() + 15  # local AF_UNIX only; owner controls PPI login
                     _heartbeat(store,at=at,state="LOGIN_ERROR",cursor=cursor,failed=1,
                                detail=type(exc).__name__)
                     stop.wait(20)
@@ -1215,6 +1618,7 @@ def run_worker(store, stop, *, clock_fn):
             # of replaying stale record dictionaries from memory.
             selected, next_cursor, universe, dynamic_selection = select_runtime_batch(
                 store, limit=batch_limit, cursor=cursor, at=at)
+            rotation = (cursor, paired_recheck, paired_next_cursor)
             phase = "RECHECK" if paired_recheck else "BASELINE"
             if dynamic_selection["dynamic"]:
                 phase = "APPROVED_DYNAMIC"
@@ -1234,6 +1638,7 @@ def run_worker(store, stop, *, clock_fn):
             unsupported_this_batch = 0
             cooldown_skipped = reprobes = recovered = 0
             invalid_session = False
+            provider_hold, security_block = None, False
             for record in selected:
                 if stop.is_set():
                     break
@@ -1266,9 +1671,8 @@ def run_worker(store, stop, *, clock_fn):
                         if getattr(reader, "budget_enabled", False) is True and hasattr(reader, "read_scope") else nullcontext())
                     with scope:
                         try:
-                            payload = retry_read(lambda: reader.intraday(
-                                record["ticker"],record["instrument_type"],record["settlement"]),
-                                retries=0 if reprobe else 1)
+                            payload = reader.intraday(
+                                record["ticker"], record["instrument_type"], record["settlement"])
                         except Exception as read_error:
                             # Authentication/HTTP diagnostics belong only to
                             # the actual read. Local persistence/decoder errors
@@ -1293,7 +1697,7 @@ def run_worker(store, stop, *, clock_fn):
                     else:
                         result = persist_payload(store,record,points,received_at=received)
                     inserted += result["inserted"]
-                    confirmed += int(result["state"] == "CONFIRMED_INTERVAL_VOLUME")
+                    confirmed += int(result["state"] in CONFIRMED_INTRADAY_PRICE_STATES)
                     candidate_action = "HOLD" if reprobe else evaluate_candidate(store,record,at=received)
                     if candidate_action == "BUY_CANDIDATE":
                         candidates += 1
@@ -1330,16 +1734,39 @@ def run_worker(store, stop, *, clock_fn):
                             _invalidate_intraday_capability(store, record, negative, at=retry_at)
                             _capability_event(store, "INTRADAY_SCALPING_CAPABILITY_REPROBE_FAILED", record, negative)
                         failed += 1
+                        if error_code in SCALPING_PROVIDER_BACKPRESSURE:
+                            provider_hold = error_code
+                            cursor, paired_recheck, paired_next_cursor = rotation
+                            store.event("INTRADAY_SCALPING_BACKPRESSURE",
+                                        f"{record['ticker']}: {error_code};shadow_identity=" +
+                                        json.dumps(_identity(record), separators=(",", ":")))
+                            break
                         store.event("INTRADAY_SCALPING_ERROR",
                                     f"{record['ticker']}: {error_code};shadow_identity=" +
                                     json.dumps(_identity(record), separators=(",", ":")))
-                        if error_code == "PPI_SESSION_INVALID":
+                        if error_code in SCALPING_REQUEST_DENIALS:
+                            security_block = True
+                            break
+                        if error_code in SCALPING_GATEWAY_REQUEST_HOLDS:
+                            cursor, paired_recheck, paired_next_cursor = rotation
+                            break
+                        if error_code in {"PPI_SESSION_INVALID", "PPI_GATEWAY_REATTACH_REQUIRED"}:
                             invalid_session = True
                             break
                 stop.wait(0.75)
-            metrics = reader.metrics if reader else {"http_blocked": 0}
-            state = "SECURITY_BLOCK" if metrics.get("http_blocked") or False else \
-                    "DEGRADED" if failed and successful else "ERROR" if failed else "RUNNING"
+            metrics = {}
+            try:
+                if reader:
+                    # Guard counters are cumulative. Use the current owner's backoff only.
+                    metrics = reader.metrics
+            except Exception as exc:
+                from rc6_ppi_gateway_reader_adapter import gateway_reader_needs_reattach
+                if not gateway_reader_needs_reattach(exc):
+                    raise
+                invalid_session = True
+            state = ("SECURITY_BLOCK" if security_block else "PROVIDER_BACKOFF" if provider_hold
+                     else "DEGRADED" if invalid_session or (failed and successful)
+                     else "ERROR" if failed else "RUNNING")
             _heartbeat(store,at=clock_fn(),state=state,cursor=cursor,selected=len(selected),
                        successful=successful,failed=failed,inserted=inserted,
                        confirmed=confirmed,candidates=candidates,
@@ -1352,6 +1779,7 @@ def run_worker(store, stop, *, clock_fn):
                                f"capability_cache_evictions={capability_cache.evictions}; "
                                f"capability_cooldown_skipped={cooldown_skipped}; "
                                f"capability_reprobes={reprobes}; capability_recovered={recovered}; "
+                               f"provider_hold={provider_hold or 'NONE'}; "
                                f"modo={os.getenv('PAPER_SCALPING_MODE','ACTIVE_OBSERVE')}; "
                                "fills exclusivamente PAPER; órdenes reales bloqueadas"))
             if invalid_session:
@@ -1360,7 +1788,16 @@ def run_worker(store, stop, *, clock_fn):
                 reader.close()
                 reader = None
                 next_login = time.monotonic() + 60
-            stop.wait(dynamic_selection.get("cadence_seconds", interval))
+            cadence = dynamic_selection.get("cadence_seconds", interval)
+            if provider_hold:
+                observed_wait = metrics.get("native_backoff_remaining_seconds")
+                if type(observed_wait) is not int or not 0 < observed_wait <= 86400:
+                    observed_wait = min(cadence, 30)
+                resume_reads_at = time.monotonic() + observed_wait
+                last_backpressure = provider_hold
+                stop.wait(min(20, observed_wait))
+            else:
+                stop.wait(cadence)
     finally:
         if reader:
             reader.close()

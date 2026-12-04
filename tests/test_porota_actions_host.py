@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 from contextlib import nullcontext
 from pathlib import Path
@@ -35,6 +36,156 @@ class HostTransportTests(unittest.TestCase):
     def test_nonzero_ssh_exit_is_failure_even_with_green_json(self):
         with self.assertRaises(ValueError):
             host.validate_runtime_receipt(self.receipt, self.release, 79)
+
+    def test_promote_sends_only_the_verified_download_receipt(self):
+        release = {**self.release, 'build_run_id': 70, 'build_run_attempt': 1, 'image_size_bytes': 1,
+                   'members': {'porota-predeploy-image.tar.gz': {'bytes': 1},
+                               'porota-deploy-bundle-v2.tgz': {'bytes': 1}}}
+        download = {**self.release, 'schema': 'porota.release.download.v1',
+                    'deployment_sha': 'd'*40, 'run_id': 70, 'run_attempt': 1,
+                    'artifact_id': 88, 'artifact_digest': 'sha256:'+'e'*64}
+        raw = json.dumps(download).encode()
+        runtime = {**self.receipt, 'deployment_sha': download['deployment_sha'],
+                   'download_receipt_sha256': hashlib.sha256(raw).hexdigest()}
+        calls = []
+
+        def remote(_connection, command, **_kwargs):
+            calls.append(command)
+            if host.STAGE_CREATE in command:
+                return subprocess.CompletedProcess(command, 0,
+                    b'/home/porotaadmin/.local/state/porota-rc6/stage.A12bc\n', b'')
+            if host.SCHEDULER_UNIT_PROBE in command:
+                self.assertEqual(command[-1], 'paper_opening')
+                return subprocess.CompletedProcess(command, 0, json.dumps({
+                    **self.release, 'schema': 'porota.rootless.job.v1',
+                    'state': 'EXECUTED', 'real_orders_sent': 0, 'commands': [
+                        {'source': 'PAPER_RELEASE_REVALIDATION', 'exit_code': 0,
+                         'result': 'GO_PAPER_SCALPING', 'reason': 'PAPER_CURRENT_RELEASE_REVALIDATED'}],
+                }).encode(), b'')
+            return subprocess.CompletedProcess(command, 0, json.dumps(runtime).encode(), b'')
+
+        def transfer(command, **_kwargs):
+            self.assertEqual(Path(command[-2]).name, 'download.json')
+            self.assertEqual(Path(command[-2]).read_bytes(), raw)
+            return subprocess.CompletedProcess(command, 0, b'', b'')
+
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            (repo/'source').mkdir()
+            release_dir = repo/'release'
+            release_dir.mkdir()
+            (release_dir/'release.json').write_text(json.dumps(release))
+            (repo/'download.json').write_bytes(raw)
+            env = {'GITHUB_RUN_ID': '99', 'GITHUB_RUN_ATTEMPT': '1'}
+            with patch.object(host, 'connection', return_value=nullcontext((['ssh'], ['scp'], 'user@host'))), \
+                 patch.object(host, 'ssh_run', side_effect=remote), \
+                 patch.object(host.subprocess, 'run', side_effect=transfer), \
+                 patch('scripts.porota_release.verify_release', return_value=release), \
+                 patch('scripts.porota_actions_release.promotion_source',
+                       return_value=(release['source_sha'], release['source_tree'])), \
+                 patch('scripts.porota_actions_release.git', return_value='f'*40) as head:
+                with self.assertRaisesRegex(ValueError, 'DOWNLOAD_DEPLOYMENT_CHECKOUT_MISMATCH'):
+                    host.execute('deploy', repo, release_dir, env=env)
+                self.assertEqual(calls, [])
+                head.return_value = download['deployment_sha']
+                observed = host.execute('deploy', repo, release_dir, env=env)
+                opening = observed.pop('paper_opening')
+                self.assertEqual(opening['result'], 'GO_PAPER_SCALPING')
+                phases = observed.pop('deployment_phases')
+                self.assertEqual(phases['physical_installation']['state'], 'DESPLEGADO')
+                self.assertEqual(phases['initial_health']['state'], 'VALIDADO_RUNTIME')
+                self.assertEqual(observed, {**runtime, 'transfer_cleanup': 'COMPLETE'})
+                runtime.pop('download_receipt_sha256')
+                with self.assertRaisesRegex(host.HostFailure, 'RUNTIME_DEPLOYMENT_PROVENANCE_MISMATCH'):
+                    host.execute('deploy', repo, release_dir, env=env)
+
+    def promotion_evidence(self):
+        coordinates = {**self.release, 'attempt': '99-1'}
+        runtime = {**self.receipt, **coordinates, 'market_provider': 'IOL_REST',
+                   'paper_opening': {'state': 'OBSERVED', 'reason': 'BYMA_NON_OPERATIONAL_DAY'},
+                   'installed_inventory': {**coordinates, 'scheduler': {'state': 'OBSERVED', 'requested_units': 5,
+                       'observed_units': 5, 'operational_ppi_units': {}, 'scheduled_t10': {'state': 'NOT_DUE'},
+                       'critical_bindings': {'state': 'VALIDADO_RUNTIME'}},
+                       'runtime_metrics': {**coordinates, 'state': 'OBSERVED', 'real_orders_sent': 0}},
+                   'synthetic_replay': {**coordinates, 'status': 'PASS', 'multi_instrument_replay': {'status': 'PASS'},
+                       'network': 'NONE', 'operational_mounts': 0, 'real_orders_sent': 0}}
+        dashboard = {**coordinates, 'state': 'VERIFICADO', 'schema': 'porota.dashboard.playwright.v1',
+                     'dashboard_cid': runtime['roles']['dashboard'], 'read_only': True, 'real_orders_sent': 0}
+        host.deployment_phases(runtime, host_verified=True)
+        return runtime, dashboard
+
+    def test_closed_market_keeps_technical_audit_valid_with_complete_evidence(self):
+        runtime, dashboard = self.promotion_evidence()
+        self.assertTrue(host.audit_promotion(runtime, dashboard, operation='deploy', host_succeeded=True,
+                                            dashboard_succeeded=True))
+        phases = runtime['deployment_phases']
+        self.assertEqual(phases['integral_audit']['state'], 'VALIDADO_RUNTIME')
+        self.assertTrue(all(phases['integral_audit']['checks'].values()))
+        self.assertEqual(runtime['installed_inventory']['scheduler']['scheduled_t10']['state'], 'NOT_DUE')
+
+    def test_late_failures_retain_physical_receipt_and_block_the_integral_audit(self):
+        runtime, dashboard = self.promotion_evidence()
+        physical = copy.deepcopy(runtime['deployment_phases']['physical_installation'])
+        self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy', host_succeeded=True,
+                                             dashboard_succeeded=False))
+        phases = runtime['deployment_phases']
+        self.assertEqual(runtime['source_sha'], self.release['source_sha'])
+        self.assertEqual(runtime['state'], 'VALIDADO_RUNTIME')
+        self.assertEqual(phases['physical_installation'], physical)
+        self.assertEqual(phases['integral_audit']['state'], 'BLOQUEADO')
+        self.assertFalse(phases['integral_audit']['checks']['dashboard_playwright'])
+        runtime['installed_inventory']['scheduler']['critical_bindings']['state'] = 'BLOQUEADO'
+        self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy', host_succeeded=True,
+                                             dashboard_succeeded=True))
+        self.assertTrue(phases['integral_audit']['checks']['dashboard_playwright'])
+        self.assertFalse(phases['integral_audit']['checks']['critical_scheduler_bindings'])
+
+    def test_audit_command_persists_verdict_before_returning_failure(self):
+        runtime, _ = self.promotion_evidence()
+        with tempfile.TemporaryDirectory() as temporary:
+            receipt = Path(temporary) / 'runtime.json'
+            receipt.write_text(json.dumps(runtime))
+            argv = ['actions_host', 'audit-promotion', '--receipt', str(receipt),
+                    '--dashboard-receipt', str(Path(temporary) / 'dashboard.json'),
+                    '--promotion-operation', 'deploy', '--host-outcome', 'success', '--dashboard-outcome', 'failure']
+            with patch('sys.argv', argv), self.assertRaises(SystemExit) as exc:
+                host.main()
+            self.assertEqual(exc.exception.code, 1)
+            output = json.loads(receipt.read_text())
+        self.assertEqual(output['deployment_phases']['integral_audit']['state'], 'BLOQUEADO')
+        self.assertEqual(output['deployment_phases']['physical_installation']['state'], 'DESPLEGADO')
+        self.assertEqual(output['source_sha'], self.release['source_sha'])
+
+    def test_missing_iol_probe_is_advisory_but_explicit_wrong_runtime_blocks(self):
+        with patch.object(host, 'ssh_run', return_value=subprocess.CompletedProcess([], 1, b'', b'private')):
+            outcome = host.scheduler_postflight([], self.release, 'health', 'IOL_REST')
+        self.assertEqual(outcome['state'], 'NO_VERIFICADO')
+        self.assertEqual(outcome['reason'], 'SCHEDULER_PROBE_RECEIPT_INVALID')
+        for changed, reason in (({'source_sha': 'd' * 40}, 'RUNTIME_RELEASE_MISMATCH'),
+                                ({'real_orders_sent': 1}, 'RUNTIME_PAPER_ZERO_UNVERIFIED'),
+                                ({'failure_signature': 'PAPER_DATABASE_SAFETY'}, 'PAPER_DATABASE_SAFETY')):
+            data = {**self.release, 'state': 'BLOQUEADO', 'real_orders_sent': 0, **changed}
+            with patch.object(host, 'ssh_run', return_value=subprocess.CompletedProcess([], 1, json.dumps(data).encode(), b'')):
+                with self.assertRaisesRegex(ValueError, reason):
+                    host.scheduler_postflight([], self.release, 'health', 'IOL_REST')
+
+    def test_promotion_preserves_sanitized_intraday_checks_bound_to_release(self):
+        command = {**self.release, 'source': 'PAPER_RELEASE_REVALIDATION', 'exit_code': 2,
+                   'result': 'NO_GO_PAPER_SCALPING', 'reason': 'PAPER_INTRADAY_REVALIDATION_PROBE_FAILED',
+                   't10_state': 'T10_OTHER_RELEASE', 'preopen_red_checks': ['observer_db'],
+                   'preopen_red_reasons': {'observer_db': 'IOL_OWNER_STATUS_UNAVAILABLE'},
+                   'checked_at_utc': '2026-11-30T19:56:00+00:00', 'checked_at_ar': '2026-11-30T16:56:00-03:00',
+                   'detail': 'SENSITIVE_PROVIDER_RESPONSE'}
+        data = {**self.release, 'schema': 'porota.rootless.job.v1', 'state': 'EXECUTED',
+                'real_orders_sent': 0, 'commands': [command]}
+        with patch.object(host, 'ssh_run', return_value=subprocess.CompletedProcess(
+                [], 2, json.dumps(data).encode(), b'')):
+            outcome = host.scheduler_postflight([], self.release, 'paper_opening', 'PAPER_RELEASE_REVALIDATION')
+        self.assertEqual(outcome['t10_state'], 'T10_OTHER_RELEASE')
+        self.assertEqual(outcome['preopen_red_reasons'], {'observer_db': 'IOL_OWNER_STATUS_UNAVAILABLE'})
+        self.assertEqual(outcome['source_tree'], self.release['source_tree'])
+        self.assertEqual(outcome['checked_at_ar'], '2026-11-30T16:56:00-03:00')
+        self.assertNotIn('SENSITIVE_PROVIDER_RESPONSE', json.dumps(outcome))
 
     def test_credentials_validate_without_echoing_their_values(self):
         env = {'DO_HOST': 'host.example.com', 'DO_USER': 'porotaadmin',

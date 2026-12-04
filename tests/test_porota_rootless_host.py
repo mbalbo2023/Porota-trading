@@ -25,13 +25,13 @@ TREE = "b" * 40
 IMAGE = "sha256:" + "c" * 64
 
 
-def container_fixture(root, operator, role, *, attempt="next", image=IMAGE, cid=None):
+def container_fixture(root, operator, role, *, attempt="next", image=IMAGE, cid=None, shadow_isolated=False):
     mounts = [{"Type": "bind", "Destination": "/app/data", "Source": str(root / "data"), "RW": True},
               {"Type": "bind", "Destination": "/app/operator", "Source": str(operator), "RW": False}]
     if role == "observer":
         mounts.append({"Type": "bind", "Destination": "/run/secrets/ppi_production.json",
                        "Source": str(root / ".secrets/ppi_production.json"), "RW": False})
-    return {"Id": cid or ("1" if role == "observer" else "2") * 64,
+    item = {"Id": cid or {"observer": "1", "dashboard": "2", "shadow": "5"}[role] * 64,
             "Name": f"/porota-rc6-{role}-{attempt}", "Image": image,
             "Config": {"Image": image, "User": "0:0", "WorkingDir": "/app", "Entrypoint": None,
                 "Cmd": ["python", "o_dashboard.py" if role == "dashboard" else "bv_paper_runtime.py"],
@@ -46,6 +46,14 @@ def container_fixture(root, operator, role, *, attempt="next", image=IMAGE, cid=
                 "Tmpfs": {"/tmp": "rw,noexec,nosuid,size=128m", "/home/botuser/.cache": "rw,noexec,nosuid,size=64m",
                           "/home/botuser/.config": "rw,noexec,nosuid,size=16m"},
                 "PortBindings": {"8000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8000"}]} if role == "dashboard" else {}}}
+    if shadow_isolated:
+        item["HostConfig"].update(Init=True, Memory=0, NanoCpus=0, CpuShares=host.CPU_SHARES[role])
+        if role == "observer":
+            item["Config"]["Env"].append(f"{host.SHADOW_ISOLATED_ENV}=1")
+        if role == "shadow":
+            item["Config"]["Cmd"] = list(host.SHADOW_COMMAND)
+            item["HostConfig"]["NetworkMode"] = "none"
+    return item
 
 
 class RootlessContracts(unittest.TestCase):
@@ -54,6 +62,77 @@ class RootlessContracts(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
+
+    def test_performance_ingestion_is_not_an_expected_running_child(self):
+        """Exact eight include singleton Gateway, never re-arm Performance."""
+        self.assertNotIn("performance", host.CONTROLLER_CHILDREN)
+        self.assertEqual(len(host.CONTROLLER_CHILDREN), 8)
+        self.assertIn("ppi_gateway", host.CONTROLLER_CHILDREN)
+
+    def test_isolated_shadow_requires_no_network_or_credentials_and_relative_cpu(self):
+        operator = self.base / "operator"
+        item = container_fixture(self.base, operator, "shadow", shadow_isolated=True)
+        params = dict(role="shadow", image_id=IMAGE, source_sha=SHA, source_tree=TREE,
+                      attempt="next", root=self.base, operator=operator, shadow_isolated=True)
+        self.assertEqual(host.validate_container(item, **params), item["Id"])
+        for scope, key, value, reason in (
+                ("HostConfig", "NetworkMode", "private", "RUNTIME_ISOLATION"),
+                ("HostConfig", "NanoCpus", 1_000_000_000, "RUNTIME_RESOURCE_POLICY"),
+                ("HostConfig", "Memory", 1024**3, "RUNTIME_RESOURCE_POLICY"),
+                ("HostConfig", "CpuShares", 1024, "RUNTIME_RESOURCE_POLICY"),
+                ("Config", "Env", item["Config"]["Env"] + ["TELEGRAM_BOT_TOKEN=ci-not-real"],
+                 "SHADOW_CREDENTIAL_BOUNDARY")):
+            with self.subTest(key=key), self.assertRaisesRegex(host.Hold, reason):
+                invalid = copy.deepcopy(item)
+                invalid[scope][key] = value
+                host.validate_container(invalid, **params)
+
+    def test_resource_observation_rejects_effective_caps_and_unproven_worker(self):
+        rows = {role: {"cpu_max": "max 100000", "memory_max": "max", "cpu_weight": weight}
+                for role, weight in (("observer", 40), ("dashboard", 20), ("shadow", 10))}
+        rows["shadow"]["worker"] = {"pid": 8, "pid_alive": True, "state": "RUNNING"}
+        host.validate_resource_evidence(rows)
+        with self.assertRaisesRegex(host.Hold, "RUNTIME_EFFECTIVE_RESOURCE_POLICY"):
+            host.validate_resource_evidence({**rows, "observer": {**rows["observer"], "cpu_max": "100000 100000"}})
+        with self.assertRaisesRegex(host.Hold, "RUNTIME_EFFECTIVE_CPU_WEIGHTS"):
+            host.validate_resource_evidence({**rows, "observer": {**rows["observer"], "cpu_weight": 10}})
+        with self.assertRaisesRegex(host.Hold, "SHADOW_WORKER_UNVERIFIED"):
+            host.validate_resource_evidence({**rows, "shadow": {**rows["shadow"], "worker": {}}})
+
+    def test_compose_offers_the_full_host_and_isolates_shadow_from_network(self):
+        import yaml
+
+        manifest = Path(host.__file__).resolve().parents[1] / "compose.rootless.yml"
+        services = yaml.safe_load(manifest.read_text())["services"]
+        self.assertEqual(set(services), set(host.runtime_roles({"shadow_isolated": True})))
+        for role, config in services.items():
+            self.assertEqual(config["cpu_shares"], host.CPU_SHARES[role])
+            self.assertFalse({"cpus", "cpu_quota", "cpuset", "mem_limit", "memswap_limit"} & config.keys())
+            self.assertEqual(config["image"], services["observer"]["image"])
+        self.assertEqual(services["shadow"]["command"], list(host.SHADOW_COMMAND))
+        self.assertEqual(services["shadow"]["network_mode"], "none")
+        self.assertFalse(any(volume["target"].startswith("/run/secrets/")
+                             for volume in services["shadow"]["volumes"]))
+
+    def test_iol_preopen_observes_configured_pool_before_trading_and_preserves_registry(self):
+        from rc6_iol_market_gateway import IOLGatewayClient
+        from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer
+
+        current = {"owner_pid": 120, "authenticated": False, "wire_attempts": 0,
+                   "registered_clients": {"scanner": {"pid": 121, "proc_starttime": "1000"},
+                                          "exit_reader": {"pid": 122, "proc_starttime": "1000"}}}
+        for stream_state, flag, expected in (
+                ("WAITING_FOR_SESSION", {"trade_stream_configured": True}, True),
+                ("SUBSCRIBED", {"trade_stream_configured": False}, False),
+                ("WAITING_FOR_SCANNER", {}, True)):
+            with self.subTest(stream_state=stream_state), \
+                 patch.object(IOLGatewayClient, "owner_status",
+                              return_value={**current, **flag, "trade_stream_state": stream_state}), \
+                 patch.object(ReadOnlyUnixFeedServer, "process_starttime", return_value="1000"):
+                result = host.observe_iol_owner(self.base / "paper.db")
+                self.assertIs(result["trade_stream_configured"], expected)
+                self.assertEqual(result["registered"], {"scanner": 121, "exit_reader": 122})
+                self.assertIs(result["authenticated"], False)
 
     def test_cli_custody_failure_returns_one_and_its_existing_reason(self):
         stream = io.StringIO()
@@ -132,11 +211,89 @@ class RootlessContracts(unittest.TestCase):
         self.assertEqual(observer["PAPER_MAX_OPEN_POSITIONS"], "5")
         self.assertEqual(observer["PAPER_V17_DB_PATH"], "/app/data/paper_v17/observer_v17.db")
         self.assertEqual(observer["REAL_ORDER_CAPABILITY"], "BLOCKED")
+        self.assertEqual(observer["POROTA_FI_HISTORICAL_PAPER_SALE"], "1")
         self.assertEqual(dashboard["DASHBOARD_OPERATION_MODE"], "PRODUCTION_PAPER")
         self.assertEqual(dashboard["DASHBOARD_ACCESS_TOKEN"], "auth")
         self.assertNotIn("PPI_TOKEN", dashboard)
         self.assertNotIn("TELEGRAM_BOT_TOKEN", dashboard)
         self.assertNotIn("PYTHONPATH", dashboard)
+        self.assertNotIn("POROTA_FI_HISTORICAL_PAPER_SALE", dashboard)
+
+    def test_iol_release_mounts_only_its_minimal_readonly_secret(self):
+        config = {"PPI_API_KEY": "legacy", "IOL_PASSWORD": "literal$()!", "IOL_USERNAME": "fixture",
+                  "IOL_ENABLED": "true"}
+        observer, dashboard = host.runtime_environments(config, {"DASHBOARD_ACCESS_TOKEN": "auth"}, SHA, TREE,
+                                                         provider="IOL_REST")
+        self.assertEqual(observer.get("POROTA_IOL_REST_CONFIG"), host.IOL_CREDENTIAL_MOUNT)
+        self.assertNotIn("POROTA_IOL_REST_CONFIG", dashboard)
+        for env in (observer, dashboard):
+            self.assertEqual(env["POROTA_RC6_MARKET_PROVIDER"], "IOL_REST")
+            self.assertTrue(config.keys().isdisjoint(env))
+        attempts = self.base / "attempts"
+        (attempts / "next").mkdir(parents=True, mode=0o700)
+        secret = attempts / "next" / host.IOL_CREDENTIALS_FILE
+        host.write_iol_credentials(secret, config)
+        self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(host.parse_env(secret.read_text()), {k: v for k, v in config.items() if k.startswith("IOL_")})
+
+        operator = self.base / "operator"
+        item = container_fixture(self.base, operator, "observer")
+        item["Config"]["Env"] = [f"{key}={value}" for key, value in observer.items()]
+        def validate():
+            return host.validate_container(item, role="observer", image_id=IMAGE, source_sha=SHA, source_tree=TREE,
+                attempt="next", root=self.base, operator=operator, market_provider="IOL_REST", attempts=attempts)
+        with self.assertRaisesRegex(host.Hold, "RUNTIME_STORAGE_MISMATCH"):
+            validate()
+        item["Mounts"][-1].update(Destination=host.IOL_CREDENTIAL_MOUNT, Source=str(secret))
+        self.assertEqual(validate(), "1" * 64)
+        item["Config"]["Env"].append("POROTA_PPI_DIRECT_REST_RECOVERY=1")
+        with self.assertRaisesRegex(host.Hold, "RUNTIME_PROVIDER_CREDENTIALS_BOUNDARY"):
+            validate()
+
+    def test_iol_nominal_market_policy_pins_reach_only_the_observer(self):
+        values = {"POROTA_FI_EVIDENCE_MANIFEST_SHA256": "a" * 64,
+                  "POROTA_FI_IOL_MARKET_POLICY_SHA256": "b" * 64,
+                  "POROTA_FI_EVIDENCE_DIRECTORY": "/unsupported/mount"}
+        observer, dashboard = host.runtime_environments(
+            values, {"DASHBOARD_ACCESS_TOKEN": "auth"}, SHA, TREE, provider="IOL_REST")
+        self.assertEqual(observer["POROTA_FI_EVIDENCE_MANIFEST_SHA256"], "a" * 64)
+        self.assertEqual(observer["POROTA_FI_IOL_MARKET_POLICY_SHA256"], "b" * 64)
+        self.assertNotIn("POROTA_FI_EVIDENCE_DIRECTORY", observer)
+        self.assertTrue(values.keys().isdisjoint(dashboard))
+
+    def test_iol_closed_market_health_does_not_accept_ppi_session(self):
+        now = datetime.now(timezone.utc)
+        row = {"mode": "PRODUCTION_PAPER", "real_orders_sent": 0, "ppi_auth": "NOT_ATTEMPTED",
+               "process_state": "WAITING_MARKET", "session_state": "MARKET_CLOSED", "heartbeat_at": now.isoformat()}
+        self.assertEqual(host.classify_runtime(row, now=now, started=now, provider="IOL_REST")["status"], "READY")
+        with self.assertRaisesRegex(host.Hold, "IOL_RELEASE_PPI_ACCESS_DETECTED"):
+            host.classify_runtime(dict(row, ppi_auth="OK"), now=now, started=now, provider="IOL_REST")
+
+    def test_iol_open_rate_hold_keeps_runtime_available_and_other_degradation_blocking(self):
+        now = datetime.now(timezone.utc)
+        row = {"mode": "PRODUCTION_PAPER", "real_orders_sent": 0, "ppi_auth": "NOT_ATTEMPTED",
+               "process_state": "DEGRADED", "session_state": "MARKET_OPEN", "heartbeat_at": now.isoformat()}
+        cycle = " instrumentos actualizados de 540 elegibles; rotación activa; operaciones solo simuladas."
+        hold = ": observación sin nuevas aperturas PAPER. "
+        for reason in ("IOL_GATEWAY_RATE_HOLD", "IOL_HTTP_429"):
+            for counts in ("0/20", "4/20"):
+                with self.subTest(reason=reason, counts=counts):
+                    observed = dict(row, detail=reason + hold + counts + cycle)
+                    self.assertEqual(host.classify_runtime(observed, now=now, started=now, provider="IOL_REST"),
+                                     {"status": "READY", "source_alert": "AMBER_IOL_READ_LIMIT"})
+        for detail in (
+            "CAUCION_LEDGER_INVALID" + hold + "0/20" + cycle,
+            "IOL_HTTP_401" + hold + "0/20" + cycle,
+            "IOL_GATEWAY_RATE_HOLD" + hold + "0/0" + cycle,
+            "IOL_GATEWAY_RATE_HOLD" + hold + "21/20" + cycle,
+            "IOL_GATEWAY_RATE_HOLD",
+        ):
+            with self.subTest(detail=detail), self.assertRaisesRegex(host.Hold, "IOL_RUNTIME_UNCLASSIFIED_DEGRADED"):
+                host.classify_runtime(dict(row, detail=detail), now=now, started=now, provider="IOL_REST")
+        with self.assertRaisesRegex(host.Hold, "PAPER_RUNTIME_SAFETY"):
+            host.classify_runtime(dict(row, real_orders_sent=1,
+                                       detail="IOL_GATEWAY_RATE_HOLD" + hold + "0/20" + cycle),
+                                  now=now, started=now, provider="IOL_REST")
 
     def test_real_configuration_is_refused_before_any_command(self):
         for values in ({"ALLOW_REAL_ORDERS": "true"}, {"REAL_ORDER_CAPABILITY": "ENABLED"},
@@ -196,6 +353,32 @@ class RootlessContracts(unittest.TestCase):
         with self.assertRaises(host.Hold):
             with host.user_lock(alias):
                 self.fail("symlink lock entered")
+
+    def test_promotion_lock_waits_for_a_shared_scheduler_reader(self):
+        path = self.base / "deploy.lock"
+        path.touch(mode=0o600)
+        with path.open("rb") as scheduler:
+            host.fcntl.flock(scheduler, host.fcntl.LOCK_SH)
+
+            def finish_scheduler(_seconds):
+                host.fcntl.flock(scheduler, host.fcntl.LOCK_UN)
+
+            with patch.object(host.time, "sleep", side_effect=finish_scheduler) as pause:
+                with host.user_lock(path, wait_seconds=1):
+                    with self.assertRaises(BlockingIOError):
+                        host.fcntl.flock(scheduler, host.fcntl.LOCK_SH | host.fcntl.LOCK_NB)
+                pause.assert_called_once()
+            host.fcntl.flock(scheduler, host.fcntl.LOCK_SH | host.fcntl.LOCK_NB)
+
+    def test_promotion_lock_wait_expires_without_entering_transaction(self):
+        path = self.base / "deploy.lock"
+        path.touch(mode=0o600)
+        with path.open("rb") as scheduler:
+            host.fcntl.flock(scheduler, host.fcntl.LOCK_SH)
+            with patch.object(host.time, "monotonic", side_effect=[100, 101]):
+                with self.assertRaisesRegex(host.Hold, "OWNER_BUSY"):
+                    with host.user_lock(path, wait_seconds=1):
+                        self.fail("promotion entered while the scheduler still held the lock")
 
     def test_docker_calls_always_pin_private_socket_without_ambient_context(self):
         calls = []
@@ -418,6 +601,30 @@ class RootlessContracts(unittest.TestCase):
         with self.assertRaisesRegex(host.Hold, "RUNTIME_COMMAND_MISMATCH"):
             host.validate_container(value, **kwargs)
 
+    def test_requested_fi_activation_requires_live_exit_reader_and_exact_policy(self):
+        now = datetime.now(timezone.utc)
+        started = now - timedelta(seconds=10)
+        children = {name: {"state": "RUNNING", "pid": number + 10,
+                           "alive": True, "started_at": started.isoformat()}
+                    for number, name in enumerate(host.CONTROLLER_CHILDREN)}
+        health = {"schema": "rc6.runtime-child-health.v1", "source_sha": SHA,
+                  "candidate_tree_sha": TREE, "recorded_at": now.isoformat(),
+                  "roles_match": True, "children": children}
+        expected = {"release_sha256": "a" * 64, "policy_sha256": "b" * 64, "variants": 6}
+        kwargs = dict(source_sha=SHA, source_tree=TREE, now=now, started=started, expected_sale=expected)
+        self.assertEqual(host.classify_controller(health, **kwargs)["reason"],
+                         "FI_PAPER_SALE_ACTIVATION_PENDING")
+        proved = dict(expected, state="ACTIVE_PAPER", model="NORMALIZED_HISTORICAL_PPI_VN",
+                      signer_pid=children["exit_reader"]["pid"], signer_key_sha256="c" * 64)
+        health["fixed_income_sale"] = proved
+        result = host.classify_controller(health, **kwargs)
+        self.assertEqual((result["status"], result["fixed_income_sale"]), ("READY", proved))
+        for change in ({"signer_pid": children["scanner"]["pid"]}, {"policy_sha256": "d" * 64},
+                       {"signer_key_sha256": None}):
+            health["fixed_income_sale"] = dict(proved, **change)
+            self.assertEqual(host.classify_controller(health, **kwargs)["reason"],
+                             "FI_PAPER_SALE_ACTIVATION_PENDING")
+
     def test_postflight_starting_is_bounded_and_timeout_never_becomes_validated(self):
         identity = host.Identity(os.getuid(), os.getgid(), "test", self.base)
         manager = host.Host(self.base, identity)
@@ -432,6 +639,48 @@ class RootlessContracts(unittest.TestCase):
                 manager.postflight(document, started, budget=10, sleep=lambda seconds: None,
                                    clock=lambda: next(times))
         self.assertEqual(manager.receipt["state"], "NO_VERIFICADO")
+
+    def test_isolated_postflight_executes_the_bounded_resource_probes(self):
+        manager = host.Host(self.base, host.Identity(os.getuid(), os.getgid(), "test", self.base))
+        now = datetime.now(timezone.utc)
+        started = now - timedelta(seconds=2)
+        children = {role: {"state": "RUNNING", "pid": number + 10, "alive": True,
+                           "started_at": now.isoformat()}
+                    for number, role in enumerate(host.controller_roles("IOL_REST", shadow_isolated=True))}
+        row = {"mode": "PRODUCTION_PAPER", "real_orders_sent": 0, "ppi_auth": "NOT_ATTEMPTED",
+               "process_state": "WAITING_MARKET", "session_state": "MARKET_CLOSED", "heartbeat_at": now.isoformat(),
+               "controller": {"schema": "rc6.runtime-child-health.v1", "source_sha": SHA,
+                              "candidate_tree_sha": TREE, "market_provider": "IOL_REST",
+                              "recorded_at": now.isoformat(), "roles_match": True, "children": children},
+               "iol_gateway": {"owner_pid": children["iol_gateway"]["pid"], "reads_per_minute": 120,
+                               "registered": {role: children[role]["pid"] for role in ("scanner", "exit_reader")}},
+               "performance_capture": {"source_sha": SHA, "source_tree": TREE, "observed_at": now.isoformat(),
+                                       "status": "CAPTURED", "report_bytes": 1024}}
+        resources = {role: {"cpu_max": "max 100000", "memory_max": "max", "cpu_weight": weight}
+                     for role, weight in (("observer", 40), ("dashboard", 20), ("shadow", 10))}
+        resources["shadow"]["worker"] = {"pid": 8, "pid_alive": True, "state": "RUNNING"}
+        roles = {role: str(index) * 64 for index, role in enumerate(host.runtime_roles({"shadow_isolated": True}), 1)}
+        document = {"source_sha": SHA, "source_tree": TREE, "roles": roles, "market_provider": "IOL_REST",
+                    "shadow_isolated": True, "iol_reads_per_minute": 120}
+        observed = []
+
+        def run(command, *, timeout, **kwargs):
+            if command[-1] == host.RUNTIME_PROBE:
+                return subprocess.CompletedProcess(command, 0, json.dumps(row))
+            role = command[-1]
+            self.assertEqual(command[5], roles[role])
+            self.assertEqual(command[-2], host.RESOURCE_PROBE)
+            observed.append((role, timeout))
+            return subprocess.CompletedProcess(command, 0, json.dumps(resources[role]))
+
+        manager.docker.run = run
+        with patch.object(manager, "check_role", return_value={
+                "State": {"Running": True, "OOMKilled": False, "Health": {"Status": "healthy"}}}):
+            result = manager.postflight(document, started, budget=1)
+        self.assertEqual(observed, [(role, 10) for role in roles])
+        self.assertEqual(result["resources"], resources)
+        self.assertEqual(result["orders_guard"], "BLOCKED")
+        self.assertEqual(manager.receipt["performance_capture"], row["performance_capture"])
 
     def test_postflight_zero_eligible_waits_for_delayed_controller_children(self):
         """Regression: initial controller grace must not turn 0/0 into a fatal deploy.
@@ -573,6 +822,63 @@ class RootlessContracts(unittest.TestCase):
             host.persist_release(identity, stage, release, manifest)
 
 
+class PreservedSourcesTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        home = Path(temporary.name)
+        self.identity = host.Identity(os.getuid(), os.getgid(), "deploy-user", home)
+        self.root = home / "project"
+        self.source = self.identity.state / "releases" / SHA / "source"
+        (self.root / "scripts").mkdir(parents=True)
+        (self.source / "scripts").mkdir(parents=True)
+        files = []
+        for name in host.PRESERVED_RELEASE_SOURCES:
+            data = f"verified {name}\n".encode()
+            (self.source / name).write_bytes(data)
+            files.append({"path": name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)})
+        self.manifest = json.dumps({"files": files}).encode()
+        self.exporter = self.root / host.PRESERVED_RELEASE_SOURCES[1]
+        self.publisher = self.root / host.PRESERVED_RELEASE_SOURCES[2]
+        self.exporter.write_bytes(b"old exporter")
+        self.publisher.write_bytes(b"old evidence publisher")
+        self.unit_user = self.identity.name
+
+    def unit_properties(self, arguments, **kwargs):
+        wrapper = host.PRESERVED_SOURCE_UNITS[arguments[-1]]
+        return types.SimpleNamespace(returncode=0, stdout=(
+            f"User={self.unit_user}\nExecStart={{ argv[]=/bin/sh {self.root / wrapper} ; }}\n"
+        ))
+
+    def plan(self):
+        with patch.object(host.subprocess, "run", side_effect=self.unit_properties):
+            return host.preserved_source_plan(self.root, self.identity, {"source_sha": SHA}, self.manifest)
+
+    def test_existing_units_use_exact_promoted_host_sources(self):
+        plan = self.plan()
+        self.assertEqual(self.exporter.read_bytes(), b"old exporter")
+        result = host.install_preserved_sources(plan)
+        self.assertEqual(tuple(result), host.PRESERVED_RELEASE_SOURCES)
+        for name, facts in result.items():
+            installed = self.root / name
+            self.assertTrue(facts["updated"])
+            self.assertEqual(installed.read_bytes(), (self.source / name).read_bytes())
+            self.assertEqual(installed.stat().st_mode & 0o777, 0o644)
+        self.assertFalse(any(x["updated"] for x in host.install_preserved_sources(self.plan()).values()))
+
+    def test_privileged_unit_or_source_drift_blocks_source_replacement(self):
+        self.unit_user = "root"
+        with self.assertRaisesRegex(host.Hold, "HOST_SOURCE_UNIT_UNVERIFIED"):
+            self.plan()
+        self.unit_user = self.identity.name
+        plan = self.plan()
+        self.publisher.write_bytes(b"unrelated change")
+        with self.assertRaisesRegex(host.Hold, "HOST_SOURCE_CHANGED_DURING_DEPLOY"):
+            host.install_preserved_sources(plan)
+        self.assertEqual(self.exporter.read_bytes(), b"old exporter")
+        self.assertFalse((self.root / host.PRESERVED_RELEASE_SOURCES[0]).exists())
+
+
 class AttemptsDirectoryTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -673,6 +979,8 @@ class AttemptsDirectoryTests(unittest.TestCase):
 class DeploymentFailureTests(unittest.TestCase):
     """Explicit fake Docker commands exercise host journaling, not real runtime."""
     def setUp(self):
+        from scripts.porota_release import _json
+
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "root"
@@ -694,7 +1002,7 @@ class DeploymentFailureTests(unittest.TestCase):
                         "porota-deploy-bundle-v2.tgz": {"bytes": 1},
                         "porota-deploy-bundle-v2-manifest.json": {"sha256": hashlib.sha256(manifest).hexdigest()}}}
         self.verifier = patch.dict(sys.modules, {"scripts.porota_release": types.SimpleNamespace(
-            verify_release=lambda *args, **kwargs: copy.deepcopy(self.release))})
+            verify_release=lambda *args, **kwargs: copy.deepcopy(self.release), _json=_json)})
         self.verifier.start()
         self.addCleanup(self.verifier.stop)
         self.disk = patch.object(host.shutil, "disk_usage", return_value=types.SimpleNamespace(free=20 * 1024**3))
@@ -756,14 +1064,15 @@ class DeploymentFailureTests(unittest.TestCase):
                 return {"fake_test_mapping": True}
             def compose(self, release_dir, directory, *args):
                 if args[0] == "create":
-                    for role in host.ROLES:
-                        item = container_fixture(self.root, self.identity.operator, role, attempt=directory.name)
+                    for role in host.runtime_roles(self.receipt):
+                        item = container_fixture(self.root, self.identity.operator, role, attempt=directory.name,
+                                                 shadow_isolated=self.receipt["shadow_isolated"])
                         item["State"]["Running"] = False
                         docker.containers[item["Id"]] = item
-                        if failure == "partial_create":
+                        if failure == "partial_create" and role == "shadow":
                             raise host.Hold("FAKE_PARTIAL_CREATE")
                     return ""
-                return ("1" if args[-1] == "observer" else "2") * 64
+                return {"observer": "1", "dashboard": "2", "shadow": "5"}[args[-1]] * 64
             def postflight(self, document, started, **kwargs):
                 if failure == "postflight":
                     raise host.Hold("FAKE_RUNTIME_TIMEOUT")
@@ -779,6 +1088,28 @@ class DeploymentFailureTests(unittest.TestCase):
             docker.images.add(old["image_id"])
             host.write_json(self.identity.state / "current.json", old)
         return manager
+
+    def test_validated_host_projects_distinct_deployment_sha_from_download_receipt(self):
+        self.release.update(build_run_id=91, build_run_attempt=1)
+        download = {"schema": "porota.release.download.v1", "source_sha": SHA, "source_tree": TREE,
+                    "image_id": IMAGE, "deployment_sha": "f" * 40, "run_id": 91, "run_attempt": 1,
+                    "artifact_id": 500, "artifact_digest": "sha256:" + "e" * 64}
+        sidecar = self.root.parent / "download.json"
+        sidecar.write_text(json.dumps({**download, "run_id": 92}))
+        manager = self.manager(previous=True)
+        with self.assertRaisesRegex(host.Hold, "DOWNLOAD_RECEIPT_MISMATCH"):
+            manager.deploy(self.root, SHA, TREE, "next")
+        self.assertFalse(manager.docker.calls)
+        raw = json.dumps(download).encode()
+        sidecar.write_bytes(raw)
+        result = manager.deploy(self.root, SHA, TREE, "next")
+        marker = json.loads((self.root / "data/deploy/CURRENT_STATE_V2.json").read_text())
+        self.assertEqual(marker["candidate_sha"], SHA)
+        self.assertEqual(result["source_sha"], SHA)
+        self.assertEqual(marker["validation_status"], "VALIDATED_RUNTIME")
+        for record in (result, marker):
+            self.assertEqual(record["deployment_sha"], download["deployment_sha"])
+            self.assertEqual(record["download_receipt_sha256"], hashlib.sha256(raw).hexdigest())
 
     def test_partial_creation_is_cleaned_without_touching_legacy_runtime(self):
         manager = self.manager(failure="partial_create")
@@ -917,6 +1248,8 @@ class DeploymentFailureTests(unittest.TestCase):
         starts = [i for i, command in enumerate(manager.docker.calls) if command[:2] == ("container", "start")]
         stops = [i for i, command in enumerate(manager.docker.calls) if command[:2] == ("container", "stop")]
         self.assertTrue(starts and stops and max(stops) < min(starts))
+        self.assertTrue(result["shadow_isolated"])
+        self.assertEqual(set(result["roles"]), {"observer", "dashboard", "shadow"})
         self.assertEqual(set(manager.docker.containers), set(result["roles"].values()))
 
     def test_partial_initial_quiescence_can_retry_only_through_real_migration_producer(self):
@@ -951,6 +1284,9 @@ class DeploymentFailureTests(unittest.TestCase):
         self.assertEqual(marker["validation_status"], "NO_VERIFICADO")
         started = [x[-1] for x in manager.docker.calls if x[:2] == ("container", "start")]
         self.assertNotIn("3" * 64, started)
+        phases = manager.receipt["deployment_phases"]
+        self.assertEqual(phases["physical_installation"]["state"], "BLOQUEADO")
+        self.assertEqual(phases["initial_health"]["state"], "BLOQUEADO")
 
     def test_cleanup_failure_preserves_validated_replacement_and_evidence(self):
         manager = self.manager(failure="cleanup", previous=True)
@@ -961,6 +1297,13 @@ class DeploymentFailureTests(unittest.TestCase):
         self.assertEqual(current["cleanup"]["state"], "INCOMPLETE")
         self.assertTrue(all(manager.docker.containers[cid]["State"]["Running"] for cid in current["roles"].values()))
         self.assertEqual(current["cleanup_pending"]["attempt"], "old")
+        self.assertEqual(current["source_sha"], SHA)
+        phases = current["deployment_phases"]
+        self.assertEqual(phases["physical_installation"]["state"], "DESPLEGADO")
+        self.assertEqual(phases["initial_health"]["state"], "VALIDADO_RUNTIME")
+        self.assertEqual(phases["integral_audit"]["state"], "NO_VERIFICADO")
+        self.assertLessEqual(phases["physical_installation"]["containers_started_at"],
+                             phases["initial_health"]["observed_at"])
 
 
 if __name__ == "__main__":

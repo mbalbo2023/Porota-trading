@@ -16,7 +16,9 @@ import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from json import JSONDecodeError
+from math import ceil
 from typing import Callable, Optional
 from urllib.parse import parse_qsl, urlsplit
 
@@ -24,10 +26,22 @@ import requests
 
 
 PRODUCTION_HOST = "clientapi.portfoliopersonal.com"
+_REFRESH_PATH = "/api/1.0/account/refreshtoken"
+
+_MARKET_CONFIGURATION_GETTERS = {
+    "instrument_types": "get_instrument_types",
+    "markets": "get_markets",
+    "settlements": "get_settlements",
+    "quantity_types": "get_quantity_types",
+    "operation_terms": "get_operation_terms",
+    "operation_types": "get_operation_types",
+    "operations": "get_operations",
+}
+MARKET_CONFIGURATION_FIELDS = tuple(_MARKET_CONFIGURATION_GETTERS)
 
 _POST_PATHS = {
     "/api/1.0/account/loginapi",
-    "/api/1.0/account/refreshtoken",
+    _REFRESH_PATH,
 }
 
 _GET_PATHS = {
@@ -48,15 +62,64 @@ _GET_PATHS = {
     "/api/1.0/marketdata/bonds/estimate",
 }
 
-# Current/Book/Intraday retain their existing global-rate-budget wire lease.
-# Historical/Configuration/Discovery GETs are existing read-only SDK routes;
-# they do not borrow a Current/Book/Intraday lease. The observer's business-
-# day sync and PPI login interlock regulate their scheduling separately.
+# Keep the three native Current/Book/Intraday endpoint aliases stable for
+# signed shared quotas and native wire receipts. All other allowlisted PPI GETs
+# must use the SAME observed per-wire lease when the direct PAPER budget is in
+# use, never an independent SDK bypass or an invented hourly provider quota.
 _BUDGETED_MARKET_GET_PATHS = frozenset({
     "/api/1.0/marketdata/current",
     "/api/1.0/marketdata/book",
     "/api/1.0/marketdata/intraday",
 })
+
+
+def _ppi_get_budget_endpoint(checked_method: str, checked_path: str):
+    """Map every whitelisted PPI GET to one shared wire lease endpoint.
+
+    The original three names remain unchanged for the historical budget
+    contract; auxiliary endpoints are namespaced to prevent collisions.
+    This is a route classifier, not quota authorization or broker provenance.
+    """
+    if checked_method != "GET" or checked_path not in _GET_PATHS:
+        return None
+    if checked_path in _BUDGETED_MARKET_GET_PATHS:
+        return checked_path.rsplit("/", 1)[-1]
+    return checked_path[len("/api/1.0/"):]
+
+
+def ppi_retry_after_seconds(headers):
+    """Keep a bounded provider delay even when the SDK discards the response."""
+    raw = headers.get("Retry-After")
+    if not isinstance(raw, str) or not 1 <= len(raw) <= 64:
+        return None
+    if raw.isascii() and raw.isdigit():
+        seconds = int(raw)
+    else:
+        try:
+            until = parsedate_to_datetime(raw)
+            if until.tzinfo is None:
+                return None
+            seconds = max(0, ceil((until - datetime.now(timezone.utc)).total_seconds()))
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return seconds if 0 <= seconds <= 86400 else None
+
+
+def ppi_rate_limit_headers(headers):
+    """Return a bounded response observation, with no account-quota authority."""
+    fields = {}
+    for field, suffix in (("limit", "Limit"), ("remaining", "Remaining")):
+        values = [headers[name] for name in (f"RateLimit-{suffix}", f"X-RateLimit-{suffix}")
+                  if name in headers]
+        if not values or any(not isinstance(item, str) or not re.fullmatch(r"[0-9]{1,9}", item)
+                             for item in values):
+            return None
+        numbers = {int(item) for item in values}
+        if len(numbers) != 1:
+            return None
+        fields[field], = numbers
+    return fields if 0 <= fields["remaining"] <= fields["limit"] and fields["limit"] > 0 else None
+
 
 # Optional per-read native wire witness. Keep this independent of budget
 # admission: it *observes* a completed, guarded GET, never grants a lease.
@@ -287,6 +350,8 @@ class ReadOnlyTransportGuard:
     budget: object = None
     consumer: str = "UNSCOPED"
     priority: str = "DISCOVERY"
+    owner_managed_refresh: bool = False
+    last_rate_limit_observation: Optional[dict] = None
     _scope: threading.local = field(default_factory=threading.local)
 
     @contextmanager
@@ -342,6 +407,26 @@ class ReadOnlyTransportGuard:
             if _native_wire_request_identity(url) != expected:
                 raise ReadOnlyPolicyViolation("PPI_NATIVE_WIRE_RECEIPT_REQUEST_IDENTITY_MISMATCH")
 
+    @contextmanager
+    def owner_refresh_scope(self):
+        if (not self.owner_managed_refresh or getattr(self._scope, "owner_refresh", None) is not None
+                or getattr(self._scope, "native_wire_receipts", None) is not None):
+            raise ReadOnlyPolicyViolation("PPI_OWNER_REFRESH_SCOPE_INVALID")
+        attempt = {"sent": False, "status": None, "retry_after_seconds": None}
+        self._scope.owner_refresh = attempt
+        try:
+            yield attempt
+        finally:
+            self._scope.owner_refresh = None
+
+    def _require_refresh_scope(self, method, path):
+        refresh = getattr(self._scope, "owner_refresh", None)
+        if refresh is not None:
+            if method != "POST" or path != _REFRESH_PATH or refresh["sent"]:
+                raise ReadOnlyPolicyViolation("PPI_OWNER_REFRESH_SINGLE_POST_REQUIRED")
+        elif self.owner_managed_refresh and path == _REFRESH_PATH:
+            raise ReadOnlyPolicyViolation("PPI_OWNER_REFRESH_OUTSIDE_SCOPE")
+
     def _record(self, method: str, path: str, result: str) -> None:
         if self.audit:
             self.audit(method, path, result)
@@ -354,6 +439,8 @@ class ReadOnlyTransportGuard:
             self._scope.read_error_code = code
 
     def check(self, method: str, url: str, *, count_login: bool = False) -> tuple[str, str]:
+        if os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST":
+            raise ReadOnlyPolicyViolation("RC6_PPI_OPERATIONAL_ACCESS_DISABLED")
         parsed = urlsplit(str(url))
         method = str(method or "").upper()
         path = _normal_path(url)
@@ -433,6 +520,7 @@ class ReadOnlyTransportGuard:
             try:
                 checked_method, checked_path = guard.check(method, url)
                 guard._require_native_scope(checked_method, url)
+                guard._require_refresh_scope(checked_method, checked_path)
                 if kwargs.get("stream"):
                     raise ReadOnlyPolicyViolation("PPI_STREAMING_READ_NOT_OWNED")
             except ReadOnlyPolicyViolation:
@@ -460,6 +548,7 @@ class ReadOnlyTransportGuard:
                 # a slot; this evidence scope owns only its named market GET.
                 guard._require_native_scope(wire_request.method, wire_request.url,
                                              prepared=True)
+                guard._require_refresh_scope(wire_request.method, _normal_path(wire_request.url))
                 # Count login at the actual adapter boundary: Session.send()
                 # and a direct prepared send cannot bypass the same cooldown.
                 checked_method, checked_path = guard.check(
@@ -472,9 +561,11 @@ class ReadOnlyTransportGuard:
                 )
                 raise
             endpoint = checked_path.rsplit("/", 1)[-1] if checked_path.startswith("/api/1.0/marketdata/") else None
-            budget = guard.budget if endpoint in {"current", "book", "intraday"} else None
+            budget_endpoint = _ppi_get_budget_endpoint(checked_method, checked_path)
+            budget = guard.budget if budget_endpoint is not None else None
             lease = None
             observed = getattr(guard._scope, "native_wire_receipts", None)
+            refresh = getattr(guard._scope, "owner_refresh", None)
             attempt_id = secrets.token_hex(16) if observed is not None else None
             if (observed is not None and endpoint in {"current", "book", "intraday"}
                     and guard._scope.native_wire_send_count >= 1):
@@ -486,14 +577,14 @@ class ReadOnlyTransportGuard:
                 # Never attribute a later SDK JSON parse failure to an older
                 # login response from the same thread.
                 guard._scope.login_http_metadata = None
-            if endpoint in {"current", "book", "intraday"}:
+            if budget_endpoint is not None:
                 from rc6_ppi_global_budget import BudgetBackpressure
                 if budget is None:
                     guard._read_error("PPI_SHARED_BUDGET_UNAVAILABLE")
                     guard._record(checked_method, checked_path, "BACKPRESSURE")
                     raise BudgetBackpressure("PPI_SHARED_BUDGET_UNAVAILABLE")
                 try:
-                    admitted = budget.acquire(endpoint, consumer=guard.consumer,
+                    admitted = budget.acquire(budget_endpoint, consumer=guard.consumer,
                         priority=getattr(guard._scope, "priority", None) or guard.priority)
                 except BudgetBackpressure as error:
                     guard._read_error(str(error))
@@ -515,6 +606,7 @@ class ReadOnlyTransportGuard:
             # native non-streaming read includes body completion and errors.
             with ownership:
                 response = None
+                retry_after = None
                 try:
                     if budget is not None:
                         budget.start(lease)
@@ -536,9 +628,24 @@ class ReadOnlyTransportGuard:
                         # Consume the one-wire allowance immediately BEFORE
                         # HTTPAdapter.send, even if it raises or returns 401.
                         guard._scope.native_wire_send_count += 1
+                    if refresh is not None:
+                        refresh["sent"] = True
+                    guard._scope.last_provider_response = None
                     response = original_send(adapter, wire_request, **kwargs)
+                    if checked_method == "GET":
+                        limits = ppi_rate_limit_headers(getattr(response, "headers", None) or {})
+                        if limits is not None:
+                            guard.last_rate_limit_observation = {
+                                **limits, "endpoint": _ppi_get_budget_endpoint(checked_method, checked_path),
+                                "http_status": response.status_code,
+                                "observed_at": datetime.now(timezone.utc).isoformat(),
+                            }
                     if response.status_code >= 400:
+                        retry_after = ppi_retry_after_seconds(response.headers)
+                        guard._scope.last_provider_response = (response.status_code, retry_after)
                         guard._read_error(f"PPI_HTTP_{response.status_code}")
+                    if refresh is not None:
+                        refresh.update(status=response.status_code, retry_after_seconds=retry_after)
                     body = response.content
                     # The receive clock is captured before budget.finish()
                     # (which can take time), never fabricated from SDK cache.
@@ -559,10 +666,10 @@ class ReadOnlyTransportGuard:
                             response.close()
                     finally:
                         if budget is not None:
-                            budget.finish(lease, status_code=status, error_code=code)
+                            _finish_ppi_budget(budget, lease, status, retry_after, error_code=code)
                     raise
                 if budget is not None:
-                    budget.finish(lease, status_code=response.status_code)
+                    _finish_ppi_budget(budget, lease, response.status_code, retry_after)
                 # The single native wire attempt is observed *after* the
                 # existing guarded send/body/lease-finish sequence. A 429,
                 # retry, missing body or SDK cache cannot mint a valid witness.
@@ -623,6 +730,17 @@ class ReadOnlyTransportGuard:
             ReadOnlyTransportGuard._active_guard = None
 
 
+def _finish_ppi_budget(budget, lease, status, retry_after, *, error_code=None):
+    from rc6_ppi_global_budget import PaperDirectReadBudget
+
+    outcome = {"status_code": status}
+    if error_code is not None:
+        outcome["error_code"] = error_code
+    if status == 429 and retry_after is not None and isinstance(budget, PaperDirectReadBudget):
+        outcome["retry_after_seconds"] = retry_after
+    budget.finish(lease, **outcome)
+
+
 class _ReaderSDKFacet:
     """Narrow SDK calls bound to the owner's existing HTTP guard custody."""
 
@@ -654,7 +772,7 @@ class ProductionMarketReader:
 
     def __init__(self, api_key: str, api_secret: str,
                  audit: Optional[Callable[[str, str, str], None]] = None, *,
-                 budget=None, consumer="UNSCOPED", priority="DISCOVERY"):
+                 budget=None, consumer="UNSCOPED", priority="DISCOVERY", owner_managed_refresh=False):
         if not api_key or not api_secret:
             raise ValueError("Faltan credenciales productivas.")
         self.__api_key = api_key
@@ -663,7 +781,7 @@ class ProductionMarketReader:
             from rc6_ppi_global_budget import budget_from_environment
             budget = budget_from_environment()
         self.__guard = ReadOnlyTransportGuard(audit=audit, budget=budget,
-            consumer=consumer, priority=priority).install()
+            consumer=consumer, priority=priority, owner_managed_refresh=owner_managed_refresh).install()
         self.__client = None
         self.__authenticated = False
         self.__closed = False
@@ -717,6 +835,41 @@ class ProductionMarketReader:
     def last_read_error_code(self):
         """Sanitized current-read diagnosis; no response body or global LKG."""
         return getattr(self.__guard._scope, "read_error_code", None)
+
+    @property
+    def last_provider_response(self):
+        return getattr(self.__guard._scope, "last_provider_response", None)
+
+    @property
+    def last_rate_limit_observation(self):
+        observation = self.__guard.last_rate_limit_observation
+        return dict(observation) if observation is not None else None
+
+    @property
+    def wire_backoff_remaining_seconds(self):
+        return getattr(self.__guard.budget, "wire_backoff_remaining_seconds", 0)
+
+    def refresh_market_session_once(self):
+        """Ask the pinned SDK to renew the existing session with one guarded POST."""
+        with self._sdk_scope():
+            self._market()
+            if self.__stream_invoked:
+                raise ReadOnlyPolicyViolation("PPI_OWNER_REFRESH_STREAM_ACTIVE")
+            # PPI 1.3.0 exposes renew_token on the instance shared by its facets.
+            client = getattr(self.__client, "_PPI__apiClient", None)
+            renew = getattr(client, "renew_token", None)
+            token = getattr(client, "token", None)
+            if not callable(renew) or not token or not getattr(client, "refreshToken", None):
+                return False, None, None
+            with self.__guard.owner_refresh_scope() as attempt:
+                try:
+                    renew()
+                    updated = getattr(client, "token", None)
+                    renewed = (attempt["status"] == 200 and isinstance(updated, str)
+                               and bool(updated) and updated != token and bool(client.refreshToken))
+                except Exception:
+                    renewed = False
+            return renewed, attempt["status"], attempt["retry_after_seconds"]
 
     def login_once(self) -> None:
         with self._sdk_scope():
@@ -893,21 +1046,19 @@ class ProductionMarketReader:
             raise TypeError("PPI_ESTIMATE_PARAMETERS_REQUIRED")
         return self._market().estimate_bonds(parameters)
 
-    def market_configuration(self):
+    def market_configuration(self, field=None):
         """Enums públicos documentados; misma sesión y ninguna cuenta/orden."""
         self._market()  # exige la misma sesión; no intenta otro login
         configuration = self.__client.configuration
-        values = {"instrument_types": configuration.get_instrument_types(),
-                "markets": configuration.get_markets(),
-                "settlements": configuration.get_settlements(),
-                "quantity_types": configuration.get_quantity_types(),
-                "operation_terms": configuration.get_operation_terms(),
-                "operation_types": configuration.get_operation_types(),
-                "operations": configuration.get_operations()}
+        if field is not None and field not in MARKET_CONFIGURATION_FIELDS:
+            raise ValueError("PPI_CONFIGURATION_FIELD_INVALID")
+        fields = MARKET_CONFIGURATION_FIELDS if field is None else (field,)
+        values = {name: getattr(configuration, _MARKET_CONFIGURATION_GETTERS[name])()
+                  for name in fields}
         if any(not isinstance(items,list) or any(not isinstance(item,str) or not item.strip() for item in items)
                for items in values.values()):
             raise ValueError('PPI_CONFIGURATION_INVALID_SHAPE')
-        return values
+        return values if field is None else values[field]
 
     def _search_cauciones_official(self, market: str = "BYMA"):
         """Expande el alias legado CAUCION al contrato oficial PPI.
@@ -916,6 +1067,8 @@ class ProductionMarketReader:
         únicamente plazos configurados/probados y se devuelve una lista directa
         compatible con el catálogo existente. No consulta cuentas ni Order/Budget.
         """
+        from rc6_cauciones_contract import search_evidence_key
+
         records = []
         seen = set()
         for days in caucion_discovery_days():
@@ -930,12 +1083,7 @@ class ProductionMarketReader:
                 for raw in payload:
                     if not isinstance(raw, dict):
                         raise ValueError("PPI_CAUCION_SEARCH_INVALID_ROW")
-                    key = (
-                        str(raw.get("ticker") or "").upper(),
-                        str(raw.get("type") or "").upper(),
-                        str(raw.get("market") or "").upper(),
-                        str(raw.get("currency") or "").upper(),
-                    )
+                    key = search_evidence_key(raw)
                     if key not in seen:
                         seen.add(key)
                         records.append(raw)

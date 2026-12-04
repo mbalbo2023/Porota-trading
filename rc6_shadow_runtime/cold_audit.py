@@ -27,6 +27,8 @@ RESERVE, DEADLINE = 2 * 1024**3, 30.0
 ENCODER = json.JSONEncoder(sort_keys=True, separators=(',', ':'), default=str, allow_nan=False)
 NAME = re.compile(r'(?:queue\.json|(?:manifest|receipt)-[a-f0-9]{32}\.json|[a-f0-9]{32}\.pack|\.capture-[a-f0-9]{32}\.tmp|\.write-[a-f0-9]{32}\.tmp)')
 IDENT = re.compile('[a-f0-9]{32}')
+PARKING_RECORD = re.compile(r'cold-expired-[a-f0-9]{40}\.json')
+PARKING_SCHEMA = 'rc6.cold-expired.v1'
 
 
 def _native():
@@ -561,17 +563,76 @@ def _verified_report(files, record, check):
     return before
 
 
+class _ParkingEvidenceError(ValueError):
+    """A parking inconsistency cannot attest failure of another queued cut."""
+
+
+def _expired_report(manifest, failure):
+    return (isinstance(failure, dict) and failure.get('state') == 'FAILED'
+            and failure.get('epoch') == EPOCH
+            and failure.get('snapshot_id') == manifest['snapshot_id']
+            and failure.get('manifest_sha256') == p.digest(manifest)
+            and failure.get('error_code') == 'SHADOW_COLD_DEADLINE_EXPIRED_OR_CLOCK_REGRESSED'
+            and failure.get('error_phase') in ('REPORT_WRITE', 'REPORT_VERIFY')
+            and type(failure.get('failed_at')) in (int, float)
+            and manifest['deadline_at'] < failure['failed_at'])
+
+
+def _parked_queues(directory):
+    files = directory.files
+    parked = {}
+    for path in files.root.glob('cold-expired-*.json'):
+        if PARKING_RECORD.fullmatch(path.name) is None:
+            continue
+        try:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != directory.owner_uid or stat.S_IMODE(info.st_mode) & 0o077):
+                raise ValueError('SHADOW_COLD_PRIVATE_FILE_REQUIRED')
+            record = files.read(path.name)
+            queue = record.get('queue') if isinstance(record, dict) else None
+            if (not isinstance(queue, dict) or queue.get('state') != 'FAILED'
+                    or record.get('schema') != PARKING_SCHEMA
+                    or set(record) != {'schema', 'queue', 'failure'}):
+                raise ValueError('SHADOW_COLD_PARKING_RECORD_CONTRACT')
+            manifest = _manifest(directory, queue)
+            ident = manifest['snapshot_id']
+            failure = directory.read('receipt-' + ident + '.json')
+            if (not _expired_report(manifest, failure) or p.digest(record.get('failure')) != p.digest(failure)
+                    or (ident in parked and p.digest(parked[ident]) != p.digest(queue))):
+                raise ValueError('SHADOW_COLD_PARKING_RECORD_BINDING')
+            # REPORT_WRITE and REPORT_VERIFY follow the full pack hash check.
+            # Recheck the sealed file identity without rereading the retained pack.
+            _pack_identity(directory, manifest)
+            parked[ident] = queue
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise _ParkingEvidenceError('SHADOW_COLD_PARKING_EVIDENCE_INVALID') from exc
+    return parked
+
+
+def _release_parked_queue(directory, queue, parked):
+    if queue and queue.get('snapshot_id') in parked:
+        if p.digest(queue) != p.digest(parked[queue['snapshot_id']]):
+            raise _ParkingEvidenceError('SHADOW_COLD_PARKING_EVIDENCE_INVALID')
+        directory.remove('queue.json')
+        return None
+    return queue
+
+
 def ensure_idle(files, *, directory=None):
     """Recover sealed-but-not-queued input, never silently discard a backlog."""
     if directory is None:
         with Directory(files, create=True) as own:
             return ensure_idle(files, directory=own)
-    queue = directory.read('queue.json')
+    parked = _parked_queues(directory)
+    queue = _release_parked_queue(directory, directory.read('queue.json'), parked)
     entries = directory.entries()
     # Sealing manifest is durable before queue.json. Recover that crash gap.
     pending, failed = [], []
     for name, info in entries:
         if name.startswith('receipt-'):
+            if name[8:-5] in parked:
+                continue
             receipt = directory.read(name)
             if receipt.get('state') == 'FAILED':
                 failed.append(receipt)
@@ -744,6 +805,8 @@ def drain(files):
     phase = ['ENTRY']
     try:
         return _drain(files, phase)
+    except _ParkingEvidenceError:
+        raise
     except Exception as exc:
         with Directory(files, create=True) as directory:
             queue = directory.read('queue.json')
@@ -763,6 +826,29 @@ def drain(files):
                 if queue.get('state') != 'FAILED':
                     directory.write('queue.json', {**queue, 'state': 'FAILED'})
         raise
+
+
+def park_expired(files, release):
+    """Free one failed queue slot per release, preserving its pack and receipt."""
+    if not isinstance(release, str) or re.fullmatch(r"[0-9a-f]{40}", release) is None:
+        return
+    with Directory(files, create=True) as directory:
+        queue = directory.read("queue.json")
+        if not queue or queue.get("state") != "FAILED":
+            return
+        if _release_parked_queue(directory, queue, _parked_queues(directory)) is None:
+            return
+        manifest = _manifest(directory, queue)
+        failed = directory.read("receipt-" + manifest["snapshot_id"] + ".json")
+        if not _expired_report(manifest, failed):
+            return
+        _pack_identity(directory, manifest)
+        name = "cold-expired-" + release + ".json"
+        if files.read(name) is not None:
+            return
+        record = {"schema": PARKING_SCHEMA, "queue": queue, "failure": failed}
+        files.write(name, record, immutable=True)
+        directory.remove("queue.json")
 
 
 def resolve(files, reference):

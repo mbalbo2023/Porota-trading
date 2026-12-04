@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
+from shutil import disk_usage
 import stat
 import subprocess
 import sys
@@ -21,10 +23,16 @@ import tempfile
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+from rc6_paper_admission_gate import IOL_T10_STATES, iol_recovery_due
+from rc6_validation_runtime import PROOF_SOURCE
+from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
+from rc6_scheduler_snapshot import instant
 from scripts.porota_rootless_host import (
-    Hold, Host, Identity, DB_RELATIVE, database_snapshot, no_alias,
-    read_regular, read_release_state, require,
+    Hold, Host, Identity, DB_RELATIVE, ROLES, database_snapshot, no_alias,
+    read_regular, read_release_state, require, runtime_roles, user_lock, write_json,
 )
+
+POSTCLOSE = "porota-snapshot-postclose-rc6.service"
 
 DOCKER_JOBS = {
     "porota-candle-integrity-rc6.service": ("observer", (("python", "/app/rc6_candle_integrity.py"),)),
@@ -32,7 +40,7 @@ DOCKER_JOBS = {
     "porota-market-watch-silence-rc6.service": ("observer", (("python", "-B", "/app/rc6_market_watch_silence.py"),)),
     "porota-full-db-integrity-rc6.service": ("observer", (("python", "/app/rc6_full_db_integrity.py"),)),
     "porota-snapshot-preopen-rc6.service": ("dashboard", (("python", "/app/rc6_snapshot.py", "--phase", "preopen"),)),
-    "porota-snapshot-postclose-rc6.service": ("dashboard", (
+    POSTCLOSE: ("dashboard", (
         ("python", "/app/rc6_snapshot.py", "--phase", "postclose"),
         ("python", "/app/rc6_postclose_review.py"), ("python", "/app/rc6_decision_evidence_report.py"))),
     "porota-local-eod-history-rc6.service": ("observer", (
@@ -43,6 +51,9 @@ PREOPEN = "porota-preopen-rc6.service"
 PUBLISH = "porota-introspection-publish-rc6.service"
 INMARKET = "porota-rc6-candle-inmarket-verify.service"
 INTROSPECTION = "porota-introspection-rc6.service"
+IOL_COLLECTOR = "porota-iol-shadow-collector-rc6.service"
+IOL_HEALTH = "porota-iol-oauth-health-rc6.service"
+IOL_JOBS = frozenset({IOL_COLLECTOR, IOL_HEALTH})
 ADAPTED_SERVICES = frozenset((*DOCKER_JOBS, PREOPEN, PUBLISH, INMARKET))
 PRESERVED_SERVICES = frozenset({
     "porota-runtime-evidence-rc6.service", "porota-iol-shadow-collector-rc6.service",
@@ -53,15 +64,30 @@ PRESERVED_COMPANIONS = frozenset({
     "porota-critical-approval-rc6.service", "porota-critical-github-proxy-rc6.service",
 })
 
-# Only these fixed check names can leave the private preopen child. The nested
-# receipt may contain runtime/provider details and is never sent to journald.
+# Relay only fixed check names and reason codes. The child receipt may
+# contain runtime or provider details that must stay out of journald.
 PREOPEN_RED_KEYS = frozenset((
     "release_identity", "observer_container", "dashboard_container",
     "observer_db", "disk", "required_rc6_timers", "byma_morning_watch",
     "iol_reference_fallback", "history_quarantine", "foreign_market_policy",
     "paper_admission_receipt",
 ))
+PREOPEN_BYMA_RED_REASONS = frozenset((
+    "BYMA_WATCH_TIMESTAMP_NAIVE", "BYMA_WATCH_TIMESTAMP_FUTURE",
+    "BYMA_PENDING_REVIEW_INVALID", "BYMA_AUTHORITY_CHANGE_REVIEW_REQUIRED",
+    "BYMA_WATCH_NOT_TODAY", "BYMA_DRY_VALIDATION_LATEST_NOT_SAFE",
+    "BYMA_WATCH_DEGRADED", "BYMA_WATCH_STATE_UNKNOWN", "BYMA_WATCH_UNAVAILABLE",
+))
 PREOPEN_CAPTURE_LIMIT = 1024 * 1024
+PREOPEN_T10_FILE = "preopen-last-t10.json"
+PREOPEN_T10_SCHEMA = "porota.rc6.scheduled-t10.v1"
+PREOPEN_T10_COORDINATES = ("source_sha", "source_tree", "image_id", "attempt")
+
+
+def _closed_report_receipt(unit, current, phase):
+    return {"schema": "porota.rootless.job.v1", "unit": unit, "state": "SKIPPED",
+            "source_sha": current["source_sha"], "image_id": current["image_id"],
+            "reason": "REPORT_OUTSIDE_PAPER_WHEEL", "phase": phase, "exit_code": 0}
 
 # A stable bootstrap-installed launcher selects source by the validated private
 # release SHA. It never evaluates a path supplied by a caller or JSON field.
@@ -128,12 +154,31 @@ def source_directory(identity, current):
     return source
 
 
+def publish_runtime_evidence(identity, *, root=Path("/opt/porota-trading"), run=subprocess.run):
+    """Run the existing read-only publisher from the verified release source."""
+    with scheduler_lock(identity):
+        current, _ = read_release_state(identity)
+        phase = byma_paper_spot_phase(datetime.now(timezone.utc))
+        if phase != "OPEN":
+            return _closed_report_receipt("porota-runtime-evidence-rc6.service", current, phase)
+        source = source_directory(identity, current)
+        script = source / "scripts/porota_publish_runtime_evidence_github_rc6.sh"
+        environment = identity.environment()
+        environment.update(POROTA_BUILD_SHA=current["source_sha"],
+                           POROTA_CANDIDATE_TREE_SHA=current["source_tree"])
+        result = run(("/bin/sh", str(script), "--verified-release"),
+                     cwd=root, env=environment, timeout=150, check=False)
+        require(result.returncode == 0, "RUNTIME_EVIDENCE_PUBLISH_FAILED")
+
+
 def verified_host(root, identity):
     current, release = read_release_state(identity)
     manager = Host(root, identity)
     require(manager.boundary() == current.get("daemon_id"), "SCHEDULER_DAEMON_CHANGED")
-    require(set(current.get("roles", {})) == {"observer", "dashboard"}, "SCHEDULER_PAIR_REQUIRED")
-    for role in current["roles"]:
+    require(set(current.get("roles", {})) == set(runtime_roles(current)), "SCHEDULER_PAIR_REQUIRED")
+    # Scheduled PAPER work requires the observer and dashboard. SHADOW has
+    # its own restart boundary and is independently observed by the inventory.
+    for role in ROLES:
         require(manager.check_role(current, role)["State"].get("Running") is True, "SCHEDULER_RUNTIME_STOPPED")
     database_snapshot(root / DB_RELATIVE)
     return manager, current, release
@@ -182,8 +227,7 @@ def publisher_command(arguments):
     return tuple(arguments[2:])
 
 
-def read_preopen_red_checks(output):
-    """Decode only bounded enum names; never publish raw stdout or traceback."""
+def _read_preopen_child(output):
     try:
         output.flush()
         size = output.tell()
@@ -191,28 +235,245 @@ def read_preopen_red_checks(output):
             return None
         output.seek(0)
         receipt = json.loads(output.read(PREOPEN_CAPTURE_LIMIT))
-        if type(receipt) is not dict or receipt.get("schema") != "POROTA_RC6_PREOPEN_V3" or receipt.get("status") != "RED":
-            return None
+        return receipt if type(receipt) is dict and receipt.get("schema") == "POROTA_RC6_PREOPEN_V3" else None
+    except (OSError, ValueError, TypeError, UnicodeDecodeError):
+        return None
+
+
+def _preopen_red_summary(receipt):
+    """Project the allowlisted portion of a bounded RED child receipt."""
+    from rc6_preopen import IOL_PREOPEN_RED_REASONS
+
+    if receipt is None or receipt.get("status") != "RED":
+        return None
+    try:
         names = receipt.get("red_checks")
         if (type(names) is not list or not 1 <= len(names) <= len(PREOPEN_RED_KEYS) or
                 any(type(name) is not str or name not in PREOPEN_RED_KEYS for name in names) or
                 len(set(names)) != len(names)):
             return None
-        return names
+        summary = {"preopen_red_checks": names}
+        checks = receipt.get("checks")
+        for name, allowlist in (("byma_morning_watch", PREOPEN_BYMA_RED_REASONS),
+                                ("observer_db", IOL_PREOPEN_RED_REASONS)):
+            check = checks.get(name) if type(checks) is dict else None
+            if name in names and type(check) is dict and check.get("state") == "RED":
+                reason = check.get("reason")
+                if type(reason) is str and reason in allowlist:
+                    summary.setdefault("preopen_red_reasons", {})[name] = reason
+        return summary
     except (OSError, ValueError, TypeError, UnicodeDecodeError):
         return None
 
 
-def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, run=subprocess.run):
+def persist_scheduled_t10(identity, current, started, child, exit_code):
+    """Record the actual scheduled invocation separately from revalidation."""
+    from ak_byma_calendar import es_dia_habil_operativo
+    from rc6_preopen import preopen_phase
+
+    local = started.astimezone(TZ)
+    if (current.get("market_provider") != "IOL_REST" or preopen_phase(local) != "T_MINUS_10"
+            or not es_dia_habil_operativo(local.date())):
+        return
+    receipt = {"schema": PREOPEN_T10_SCHEMA, "phase": "T_MINUS_10", "state": "NO_VERIFICADO",
+               "session_date_ar": local.date().isoformat(), "started_at": started.isoformat(),
+               "exit_code": exit_code if type(exit_code) is int and -255 <= exit_code <= 255 else None,
+               "reason": "PREOPEN_CHILD_RECEIPT_UNVERIFIED",
+               **{key: current[key] for key in PREOPEN_T10_COORDINATES}}
+    generated = instant(child.get("generated_at_ar")) if child else None
+    if (generated is not None and preopen_phase(generated) == "T_MINUS_10"
+            and generated.astimezone(TZ).date() == local.date()
+            and -1 <= (generated - started).total_seconds() <= 60
+            and child.get("dry_equivalent") is False and child.get("read_only") is False
+            and child.get("network_order_test_performed") is False and child.get("phase") == "T_MINUS_10"):
+        status = child.get("status")
+        red = _preopen_red_summary(child)
+        if (status in ("GREEN", "PAUSED_NO_GO") and exit_code == 0) or (red is not None and exit_code == 2):
+            gate = child.get("paper_admission_receipt")
+            result = gate.get("status") if isinstance(gate, dict) else None
+            go = (result == "GO_PAPER_SCALPING" and status == "GREEN"
+                  and gate.get("candidate_sha") == current["source_sha"]
+                  and gate.get("trade_day_ar") == local.date().isoformat())
+            if result == "NO_GO_PAPER_SCALPING" or go:
+                receipt["admission_result"] = result
+            receipt.update(red or {}, state=status, generated_at=generated.isoformat())
+            receipt.pop("reason")
+    write_json(identity.state / PREOPEN_T10_FILE, receipt)
+
+
+def read_release_revalidation(output, code):
+    result = _read_preopen_child(output)
+    require(result is not None and code in {0, 2}, "PAPER_RELEASE_REVALIDATION_CHILD_UNVERIFIED")
+    gate = result.get("paper_admission_receipt")
+    require(type(gate) is dict, "PAPER_RELEASE_REVALIDATION_CHILD_UNVERIFIED")
+    status, reason = gate.get("status"), gate.get("reason")
+    require(status in ("GO_PAPER_SCALPING", "NO_GO_PAPER_SCALPING")
+            and (status != "GO_PAPER_SCALPING" or code == 0 and result.get("status") == "GREEN")
+            and isinstance(reason, str) and re.fullmatch(r"[A-Z_]{1,96}", reason),
+            "PAPER_RELEASE_REVALIDATION_CHILD_UNVERIFIED")
+    summary = {"source": "PAPER_RELEASE_REVALIDATION", "result": status, "reason": reason, "exit_code": code}
+    red = _preopen_red_summary(result)
+    if red is not None:
+        summary.update(red)
+    checked = instant(result.get("generated_at_ar"))
+    if checked is not None:
+        summary.update(checked_at_utc=checked.astimezone(timezone.utc).isoformat(),
+                       checked_at_ar=checked.astimezone(TZ).isoformat())
+    t10 = gate.get("t10_state")
+    if isinstance(t10, str) and t10 in IOL_T10_STATES:
+        summary["t10_state"] = t10
+    checks = result.get("checks")
+    timers = checks.get("required_rc6_timers") if isinstance(checks, dict) else None
+    if isinstance(timers, dict) and timers.get("reason") == "T10_TIMER_NOT_READY":
+        summary["t10_timer_state"] = "T10_TIMER_NOT_READY"
+    return summary
+
+
+def publish_validation(manager, current, root, identity):
+    """Pass the already verified rootless identity to the fixed container command."""
+    health = current.get("health") or {}
+    controller = current.get("controller") or {}
+    proof = {
+        "source": PROOF_SOURCE, "observed_at": datetime.now(timezone.utc).isoformat(),
+        "candidate_sha": current.get("source_sha"), "candidate_tree_sha": current.get("source_tree"),
+        "deployment_sha": current.get("deployment_sha"), "image_id": current.get("image_id"),
+        "download_receipt_sha256": current.get("download_receipt_sha256"),
+        "orders_guard": health.get("orders_guard"), "rootless_pair": True,
+        "startup_verified": (health.get("observer") == "running" and health.get("dashboard") == "healthy"
+                             and controller.get("status") == "READY"
+                             and controller.get("source_sha") == current.get("source_sha")
+                             and controller.get("source_tree") == current.get("source_tree")),
+        "data_free_bytes": disk_usage(root / "data").free,
+        "docker_free_bytes": disk_usage(identity.store).free,
+    }
+    cid = current["roles"]["dashboard"]
+    raw = manager.docker.call("container", "exec", cid, "python", "-B", "/app/rc6_validation_publish.py",
+                              "--runtime-proof", json.dumps(proof, separators=(",", ":")), timeout=60)
+    receipt = json.loads(raw)
+    state = receipt.get("state")
+    require(state in {"PUBLISHED", "UNCHANGED", "NOT_DUE"}, "VALIDATION_PUBLICATION_UNVERIFIED")
+    entry = {"role": "dashboard", "cid": cid, "command": "validation_publish", "exit_code": 0,
+             "result": state}
+    if state != "NOT_DUE":
+        day, records = receipt.get("session_date"), receipt.get("records")
+        require(isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day)
+                and type(records) is int and records > 0, "VALIDATION_PUBLICATION_UNVERIFIED")
+        entry.update(session_date=day, records=records)
+    return entry
+
+
+def _observer_iol_job(manager, current, arguments, *, timeout):
+    require(manager.check_role(current, "observer")["State"].get("Running") is True,
+            "SCHEDULER_RUNTIME_STOPPED")
+    return manager.docker.command_result("container", "exec",
+        "--env", "POROTA_IOL_SHADOW_MODE=OBSERVE_ONLY",
+        "--env", "POROTA_IOL_SHADOW_SCOPE=AUDIT_ALL",
+        "--env", "POROTA_IOL_SHADOW_ROOT=/app/data/market",
+        "--env", "POROTA_IOL_OPERATIONAL_DB=/app/data/paper_v17/observer_v17.db",
+        current["roles"]["observer"], "python", "-B", "-m", "scripts.rc6_iol_shadow_collect",
+        *arguments, timeout=timeout)
+
+
+def run_iol_job(unit, root, identity, current, *, manager, verify_rest=False, run=subprocess.run):
+    from iol_rest_readonly_rc6 import SOURCE
+    from scripts.rc6_source_cycle_dispatch import run_cycle
+
+    db = root / DB_RELATIVE
+    sealed_db = current.get("database")
+    require(sealed_db == database_snapshot(db), "IOL_RELEASE_DATABASE_IDENTITY_UNVERIFIED")
+    if unit == IOL_COLLECTOR:
+        env = {**identity.environment(), "POROTA_IOL_SHADOW_MODE": "OBSERVE_ONLY",
+               "POROTA_IOL_SHADOW_SCOPE": "AUDIT_ALL", "PYTHONDONTWRITEBYTECODE": "1",
+               "PYTHONPATH": str(source_directory(identity, current))}
+        cycle = run_cycle(db=db, market_root=root / "data/market", lock=identity.state / "iol-source-cycle.lock",
+                          release_database=sealed_db, environment=env, runner=run,
+                          iol_runner=lambda *, timeout: _observer_iol_job(manager, current, (), timeout=timeout))
+        code = 0 if cycle["status"] in {"NOT_DUE", "COMPLETE"} else 2
+        return {"source": SOURCE, "source_cycle": cycle, "exit_code": code}
+
+    args = ("--oauth-health", "--verify-rest") if verify_rest else ("--oauth-health",)
+    child = _observer_iol_job(manager, current, args, timeout=15)
+    try:
+        payload = json.loads(child.stdout)
+    except (ValueError, TypeError):
+        payload = None
+    expected = "REFERENCE_GD30_VERIFIED" if verify_rest else "AUTHENTICATED"
+    if isinstance(payload, dict) and child.returncode == 0 and payload == {"result": expected}:
+        return {"source": SOURCE, "result": expected, "exit_code": 0}
+    reason = payload.get("result") if isinstance(payload, dict) else None
+    status = payload.get("http_status") if isinstance(payload, dict) else None
+    if child.returncode == 2 and isinstance(reason, str) and re.fullmatch(r"IOL_[A-Z0-9_]{1,100}", reason):
+        return {"source": SOURCE, "result": reason,
+                "http_status": status if type(status) is int and 100 <= status <= 599 else None, "exit_code": 2}
+    return {"source": SOURCE, "result": "IOL_GATEWAY_HEALTH_RECEIPT_UNVERIFIED", "exit_code": 2}
+
+
+def host_job_environment(root, identity, current, source):
+    env = identity.environment()
+    env.update({"POROTA_RUNTIME_BACKEND": "ROOTLESS", "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": str(source), "PAPER_V17_DB_PATH": str(root / DB_RELATIVE),
+                "DOCKER_HOST": f"unix://{identity.socket}"})
+    if current.get("market_provider") == "IOL_REST":
+        env["POROTA_RC6_MARKET_PROVIDER"] = "IOL_REST"
+    return env
+
+
+def run_paper_revalidation(root, identity, current, run, *, timeout):
+    db = root / DB_RELATIVE
+    require(database_snapshot(db) == current.get("database"), "PAPER_RELEASE_DATABASE_IDENTITY_UNVERIFIED")
+    source = source_directory(identity, current)
+    env = host_job_environment(root, identity, current, source)
+    command = ("/usr/bin/python3", "-B", str(source / "rc6_preopen.py"),
+               "--revalidate-release", current["source_sha"])
+    try:
+        with user_lock(identity.state / "paper-preopen-revalidation.lock"):
+            with tempfile.TemporaryFile(dir=identity.state) as output:
+                result = run(command, cwd=root, env=env, check=False, stdout=output,
+                             stderr=subprocess.DEVNULL, timeout=timeout)
+                receipt = read_release_revalidation(output, result.returncode)
+            require(database_snapshot(db) == current.get("database"), "PAPER_RELEASE_DATABASE_IDENTITY_CHANGED")
+            return {**receipt, "source_sha": current["source_sha"], "source_tree": current["source_tree"],
+                    "image_id": current["image_id"]}
+    except Hold as error:
+        if str(error) != "OWNER_BUSY":
+            raise
+        return {"source": "PAPER_RELEASE_REVALIDATION", "result": "NO_GO_PAPER_SCALPING",
+                "reason": "PAPER_RELEASE_REVALIDATION_IN_PROGRESS", "exit_code": 2}
+
+
+def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_rest=False,
+            revalidate_paper_gate=False, run=subprocess.run):
     identity = identity or Identity.current()
-    require(unit in ADAPTED_SERVICES, "SCHEDULER_UNIT_SCOPE")
+    require(unit in ADAPTED_SERVICES | IOL_JOBS and (not verify_rest or unit == IOL_HEALTH)
+            and (not revalidate_paper_gate or unit == PREOPEN), "SCHEDULER_UNIT_SCOPE")
     with scheduler_lock(identity):
+        if unit in {INTROSPECTION, PUBLISH}:
+            phase = byma_paper_spot_phase(datetime.now(timezone.utc))
+            if phase != "OPEN":
+                current, _ = read_release_state(identity)
+                return _closed_report_receipt(unit, current, phase)
         manager, current, _ = verified_host(root, identity)
-        if unit in DOCKER_JOBS:
+        preopen_failure = None
+        paper_recovery = None
+        if revalidate_paper_gate:
+            commands_result = [run_paper_revalidation(root, identity, current, run, timeout=120)]
+        elif unit in DOCKER_JOBS:
             role, commands = DOCKER_JOBS[unit]
             commands_result = execute_commands(manager, current, role, commands,
                 timeout=900 if unit == "porota-full-db-integrity-rc6.service" else 600,
                 classified_critical=unit == INTROSPECTION)
+            if unit == POSTCLOSE:
+                commands_result.append(publish_validation(manager, current, root, identity))
+        elif unit in IOL_JOBS:
+            result = run_iol_job(unit, root, identity, current, manager=manager, verify_rest=verify_rest, run=run)
+            commands_result = [result]
+            if (unit == IOL_HEALTH and not verify_rest and current.get("market_provider") == "IOL_REST"
+                    and result["exit_code"] == 0 and iol_recovery_due(identity.operator, now=datetime.now(timezone.utc))):
+                try:
+                    paper_recovery = run_paper_revalidation(root, identity, current, run, timeout=45)
+                except subprocess.TimeoutExpired:
+                    paper_recovery = {"source": "PAPER_RELEASE_REVALIDATION", "result": "NO_GO_PAPER_SCALPING",
+                                      "reason": "PAPER_INTRADAY_REVALIDATION_TIMEOUT", "exit_code": 2}
         elif unit == INMARKET:
             baseline_path = identity.state / "inmarket-baseline-20260917"
             if not baseline_path.exists():
@@ -224,26 +485,36 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, run=subpro
                 "--summary-path", "/app/data/validation/candle_inmarket_latest.json"),))
         else:
             source = source_directory(identity, current)
-            env = identity.environment()
-            env.update({"POROTA_RUNTIME_BACKEND": "ROOTLESS", "PYTHONDONTWRITEBYTECODE": "1",
-                        "PYTHONPATH": str(source), "PAPER_V17_DB_PATH": str(root / DB_RELATIVE),
-                        "DOCKER_HOST": f"unix://{identity.socket}"})
+            env = host_job_environment(root, identity, current, source)
             if unit == PREOPEN:
                 command = ("/usr/bin/python3", "-B", str(source / "rc6_preopen.py"), "--publish-paper-gate")
                 # The child already emits a typed JSON receipt and exit 2 for RED.
-                # Keep its complete output private; journal only allowlisted keys.
+                # Keep its complete output private; journal only allowlisted metadata.
                 with tempfile.TemporaryFile(dir=identity.state) as output:
-                    result = run(command, cwd=root, env=env, check=False, stdout=output,
-                                 stderr=subprocess.DEVNULL, timeout=600)
+                    started = datetime.now(timezone.utc)
+                    try:
+                        result = run(command, cwd=root, env=env, check=False, stdout=output,
+                                     stderr=subprocess.DEVNULL, timeout=600)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            persist_scheduled_t10(identity, current, started, None, 124)
+                        except (OSError, Hold):
+                            pass  # The diagnostic cannot change the admission result.
+                        raise
+                    child = _read_preopen_child(output)
+                    try:
+                        persist_scheduled_t10(identity, current, started, child, result.returncode)
+                    except (OSError, Hold):
+                        pass
                     if result.returncode != 0:
-                        names = read_preopen_red_checks(output) if result.returncode == 2 else None
-                        signature = ("PREOPEN_RED_CHECKS" if names is not None else
+                        receipt = _preopen_red_summary(child) if result.returncode == 2 else None
+                        signature = ("PREOPEN_RED_CHECKS" if receipt is not None else
                                      "PREOPEN_CHILD_RECEIPT_UNVERIFIED" if result.returncode == 2 else
                                      "PREOPEN_CHILD_EXIT_" + str(result.returncode)
                                      if type(result.returncode) is int and 1 <= result.returncode <= 255 else
                                      "PREOPEN_CHILD_EXIT_UNVERIFIED")
                         preopen_failure = {"failure_signature": signature,
-                                           "preopen_red_checks": names or [],
+                                           **(receipt or {"preopen_red_checks": []}),
                                            "child_exit_code": result.returncode if type(result.returncode) is int else None,
                                            "exit_code": 2 if result.returncode == 2 else 1}
                     else:
@@ -257,8 +528,11 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, run=subpro
                              stderr=subprocess.DEVNULL, timeout=600)
                 require(result.returncode == 0, "SCHEDULER_HOST_JOB_FAILED")
                 preopen_failure = None
-            commands_result = [{"executor": "HOST_SSH_UID", "result": "EXIT_ZERO" if preopen_failure is None else "PREOPEN_FAILED"}]
-        database_snapshot(root / DB_RELATIVE)
+            commands_result = [{"executor": "HOST_SSH_UID",
+                                "result": "EXIT_ZERO" if preopen_failure is None else "PREOPEN_FAILED"}]
+        observed_database = database_snapshot(root / DB_RELATIVE)
+        if unit in IOL_JOBS:
+            require(observed_database == current.get("database"), "IOL_RELEASE_DATABASE_IDENTITY_CHANGED")
         if unit == PREOPEN and preopen_failure is not None:
             return {"schema": "porota.rootless.job.v1", "unit": unit, "state": "BLOQUEADO",
                     "source_sha": current["source_sha"], "image_id": current["image_id"],
@@ -266,24 +540,38 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, run=subpro
         return {"schema": "porota.rootless.job.v1", "unit": unit, "state": "EXECUTED",
                 "source_sha": current["source_sha"], "image_id": current["image_id"],
                 "real_orders_sent": 0, "commands": commands_result,
+                **({"paper_recovery": paper_recovery} if paper_recovery is not None else {}),
                 "exit_code": 2 if any(row.get("exit_code") == 2 for row in commands_result) else 0}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--unit", choices=sorted(ADAPTED_SERVICES))
+    parser.add_argument("--unit", choices=sorted(ADAPTED_SERVICES | IOL_JOBS))
+    parser.add_argument("--verify-iol-rest", action="store_true")
+    parser.add_argument("--revalidate-paper-gate", action="store_true")
     parser.add_argument("--docker-bridge", nargs=argparse.REMAINDER)
+    parser.add_argument("--publish-runtime-evidence", action="store_true")
     args = parser.parse_args(argv)
     try:
         identity = Identity.current()
+        if args.publish_runtime_evidence:
+            require(args.unit is None and not args.verify_iol_rest and not args.revalidate_paper_gate
+                    and args.docker_bridge is None,
+                    "SCHEDULER_UNIT_SCOPE")
+            receipt = publish_runtime_evidence(identity)
+            if receipt is not None:
+                print(json.dumps(receipt, sort_keys=True))
+            return 0
         if args.docker_bridge is not None:
+            require(not args.revalidate_paper_gate, "SCHEDULER_UNIT_SCOPE")
             command = publisher_command(args.docker_bridge)
             with scheduler_lock(identity):
                 manager, current, _ = verified_host(Path("/opt/porota-trading"), identity)
                 execute_commands(manager, current, "observer", (command,))
             return 0
         require(args.unit is not None, "SCHEDULER_UNIT_REQUIRED")
-        result = run_job(args.unit, identity=identity)
+        result = run_job(args.unit, identity=identity, verify_rest=args.verify_iol_rest,
+                         revalidate_paper_gate=args.revalidate_paper_gate)
         print(json.dumps(result, sort_keys=True))
         return result["exit_code"]
     except Exception as exc:

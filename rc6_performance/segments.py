@@ -21,6 +21,9 @@ SCHEMA = "rc6.performance-segments.v1"
 MAX_MANIFEST_BYTES = 16384
 MAX_SEGMENTS = 128
 MAX_SEGMENT_NAME_CHARS = 128
+SEGMENT_LIMIT_BYTES = 256 * 1024**2
+# Market Watch's existing host disk target. Only the optional capture pauses.
+SHADOW_DISK_RESERVE_BYTES = 8 * 1024**3
 TABLES = frozenset({"events", "cursors", "state", "exit_probes"})
 CREATE_TABLES = """
 CREATE TABLE IF NOT EXISTS events(
@@ -142,13 +145,20 @@ def capture_write_guard(base):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def rollover_when_full(base, maximum_bytes):
+def require_disk_room(directory, maximum_bytes, minimum_free_bytes):
+    if shutil.disk_usage(directory).free < minimum_free_bytes + maximum_bytes:
+        raise ValueError("EVIDENCE_DISK_RESERVE_REQUIRED")
+
+
+def rollover_when_full(base, maximum_bytes, *, minimum_free_bytes=0):
     """Switch the active segment only after its successor is durable.
 
     A failed or interrupted creation leaves the previous manifest unchanged;
     abandoned empty successor files are never reused or deleted implicitly.
     """
     base = Path(base).resolve()
+    if minimum_free_bytes:
+        require_disk_room(base.parent, maximum_bytes, minimum_free_bytes)
     current = evidence_paths(base)[-1]
     if evidence_bytes(current) < maximum_bytes:
         return True
@@ -173,11 +183,7 @@ def rollover_when_full(base, maximum_bytes):
             configured = os.environ.get("RC6_PERFORMANCE_DISK_RESERVE_MIB", "512")
             if not configured.isdecimal() or int(configured) < 512:
                 raise ValueError("EVIDENCE_DISK_RESERVE_CONFIG_INVALID")
-            reserve = int(configured) * 1024 * 1024
-            # Leave this *additional* headroom after one whole shard.  The
-            # operational >8-GiB target is a monitor, not a hard deploy gate.
-            if shutil.disk_usage(base.parent).free < reserve + maximum_bytes:
-                raise ValueError("EVIDENCE_DISK_RESERVE_REQUIRED")
+            require_disk_room(base.parent, maximum_bytes, max(minimum_free_bytes, int(configured) * 1024**2))
             # An orphan from a previous failed publication is not overwritten.
             ordinal = len(segments)
             while True:
@@ -197,10 +203,13 @@ def rollover_when_full(base, maximum_bytes):
                 return False
             staging = manifest.with_name(manifest.name + "." + uuid.uuid4().hex + ".tmp")
             with open(staging, "x", encoding="utf-8") as out:
-                out.write(payload)
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(staging, manifest)
+                try:
+                    out.write(payload)
+                    out.flush()
+                    os.fsync(out.fileno())
+                    os.replace(staging, manifest)
+                finally:
+                    staging.unlink(missing_ok=True)
             directory = os.open(base.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
                 os.fsync(directory)

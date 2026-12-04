@@ -19,7 +19,7 @@ import shutil
 import sqlite3
 import statistics
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as wall_time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlencode
@@ -30,7 +30,10 @@ import cd_spot_ledger as spot_ledger
 from bs_instrument_contracts import aware_datetime
 from bt_caucion_paper import CaucionBook
 from cg_paper_workspace import artifact_root
+from co_market_sessions_hf6 import BYMA_PAPER_SPOT_CLOSE
 from rc6_backup_policy import backups_suspended
+from rc6_report_retention import report_json_path, write_report_json
+from rc6_iol_market_gateway import iol_primary_enabled
 
 
 TZ = ZoneInfo(os.getenv("SERVER_TIMEZONE", "America/Argentina/Buenos_Aires"))
@@ -164,16 +167,17 @@ def _postclose_daily_due(store, key):
             # ledger) needs at most one routine POSTCLOSE attempt per local
             # trading day. A morning/noon report is not today's closing
             # report and MUST be rebuilt once the wheel actually closes.
-            # COM18782 closes the regular PPT at 17:00 through 01-Nov-2026;
-            # COM19024 extends it to 18:00 beginning 02-Nov-2026.
+            # IOL runs in the PAPER spot window. Legacy PPI reports track
+            # the extended market-data session since 02-Nov-2026.
             # Forced operator rechecks remain available.
             attempted = datetime.fromisoformat(row[2])
             if attempted.tzinfo is None:
                 raise ValueError("POSTCLOSE_REPORT_CLOCK_NAIVE")
             current = datetime.now(TZ)
             previous = attempted.astimezone(TZ)
-            cutoff_hour = 18 if current.date() >= date(2026, 11, 2) else 17
-            if previous.date() == current.date() and previous.hour >= cutoff_hour:
+            cutoff = (BYMA_PAPER_SPOT_CLOSE if iol_primary_enabled()
+                      else wall_time(18 if current.date() >= date(2026, 11, 2) else 17))
+            if previous.date() == current.date() and previous.time() >= cutoff:
                 return False
         except (TypeError, ValueError):
             pass
@@ -716,12 +720,18 @@ def _pdf(story, path):
     doc.build(blocks)
 
 
-def generate_report(store, period_type, period_key, start, end):
+def generate_report(store, period_type, period_key, start, end, *, compress_ai_json=False):
+    """Generate a report; the scheduled close can store its JSON compressed."""
+    if str(period_type).strip().upper() == "IA_SEMANAL":
+        raise ValueError("REPORT_TYPE_RETIRED")
     init_schema(store)
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     safe_key = re.sub(r"[^0-9A-Za-z_-]", "-", period_key)
     pdf_path = REPORT_DIR / f"informe_{period_type.lower()}_{safe_key}.pdf"
-    ai_path = REPORT_DIR / f"lecciones_ia_{period_type.lower()}_{safe_key}.json"
+    legacy_json = REPORT_DIR / f"lecciones_ia_{period_type.lower()}_{safe_key}.json"
+    ai_path = legacy_json
+    if compress_ai_json and not legacy_json.is_file():
+        ai_path = legacy_json.with_suffix(".json.gz")
     data = _period_data(store, start, end)
     if os.getenv("PAPER_NEWS_INGEST_ENABLED", "false").lower() not in {"1", "true", "yes"}:
         # Conservar evidencia ya persistida, pero no mezclarla con nuevas
@@ -733,8 +743,8 @@ def generate_report(store, period_type, period_key, start, end):
                           data, eod_source_status=eod_source)
     try:
         _pdf(story, pdf_path)
-        ai_path.write_text(json.dumps(story, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-        os.chmod(pdf_path, 0o640); os.chmod(ai_path, 0o640)
+        write_report_json(ai_path, story)
+        os.chmod(pdf_path, 0o640)
         with store.connect() as c:
             c.execute("""INSERT OR REPLACE INTO report_registry
               (period_type,period_key,created_at,pdf_path,ai_path,state,detail)
@@ -786,8 +796,8 @@ class ReportArtifactIncomplete(RuntimeError):
 def _report_files_present(pdf_path, ai_path):
     """Check nonempty local files only; this is NOT a digest/content attestation."""
     try:
-        return all(path and Path(path).is_file() and Path(path).stat().st_size > 0
-                   for path in (pdf_path, ai_path))
+        return bool(pdf_path and ai_path) and all(path.is_file() and path.stat().st_size > 0
+                                               for path in (Path(pdf_path), report_json_path(ai_path)))
     except OSError:
         return False  # Missing or unreadable evidence must fail closed, without crashing POSTCLOSE.
 
@@ -802,7 +812,8 @@ def ensure_reports(store, include_today=False):
     init_schema(store)
 
     def checked_report(period_type, period_key, start, end):
-        pdf, ai = generate_report(store, period_type, period_key, start, end)
+        pdf, ai = generate_report(store, period_type, period_key, start, end,
+                                  compress_ai_json=True)
         if not _report_files_present(pdf, ai):
             raise ReportArtifactIncomplete(f"{period_type}:{period_key}")
         return pdf, ai
@@ -813,9 +824,6 @@ def ensure_reports(store, include_today=False):
         start = datetime.combine(target, datetime.min.time(), TZ).isoformat()
         end = datetime.combine(target + timedelta(days=1), datetime.min.time(), TZ).isoformat()
         checked_report("DIARIO", target.isoformat(), start, end)
-        rolling_start = target - timedelta(days=6)
-        checked_report("IA_SEMANAL", f"{rolling_start}_{target}",
-                       datetime.combine(rolling_start, datetime.min.time(), TZ).isoformat(), end)
         # Backfill de fechas observadas sin UNION DISTINCT ni reescritura de
         # evidencia histórica. Cada archivo previamente registrado debe existir.
         with store.connect() as c:
@@ -851,10 +859,10 @@ def ensure_reports(store, include_today=False):
             with store.connect() as c:
                 weekly = c.execute("""SELECT pdf_path,ai_path FROM report_registry
                   WHERE period_type='SEMANAL' AND period_key LIKE ?""", (month_key + "%",)).fetchall()
-                for row in weekly:
-                    for value in row:
-                        if value:
-                            Path(value).unlink(missing_ok=True)
+                for pdf, ai in weekly:
+                    for value in (Path(pdf) if pdf else None, report_json_path(ai) if ai else None):
+                        if value and value.resolve().is_relative_to(REPORT_DIR.resolve()):
+                            value.unlink(missing_ok=True)
                 c.execute("DELETE FROM report_registry WHERE period_type='SEMANAL' AND period_key LIKE ?",
                           (month_key + "%",))
     except ReportArtifactIncomplete as exc:
@@ -888,15 +896,19 @@ def send_closing_summary(store):
     win = "s/d" if data["win_rate"] is None else f"{data['win_rate']:.1f}%"
     pnl_text = ("NO_VERIFICADO" if data["pnl"] is None
                 else f"$ {data['pnl']:,.2f}")
-    eod_source = (PPI_EOD_SOURCE_VERIFIED if _postclose_history_source_ready(
-        store, datetime.now(TZ)) else PPI_EOD_SOURCE_PROVISIONAL)
+    if iol_primary_enabled():
+        eod_line = "Histórico EOD IOL REST: consolidación local de velas muestreadas después del cierre."
+    else:
+        eod_source = (PPI_EOD_SOURCE_VERIFIED if _postclose_history_source_ready(
+            store, datetime.now(TZ)) else PPI_EOD_SOURCE_PROVISIONAL)
+        eod_line = f"Fuente histórica EOD PPI: {eod_source}"
     text = ("📊 POROTA — CIERRE SIMULACIÓN PRODUCTIVA\n"
             f"Fecha: {today.isoformat()}\nOperaciones cerradas: {len(data['closed'])}\n"
             f"Win rate: {win}\nPnL paper neto ARS: {pnl_text}\n"
             f"Por moneda/plaza: {json.dumps(data.get('pnl_by_currency', {}), ensure_ascii=False)}\n"
             f"Cauciones vencidas: {len(data.get('cauciones_matured', []))}\n"
             f"Decisiones evaluadas: {len(data['decisions'])}\n"
-            f"Fuente histórica EOD PPI: {eod_source}\n"
+            f"{eod_line}\n"
             f"Órdenes reales: {REPORT_REAL_ORDERS_UNVERIFIED}\n"
             "Dashboard: disponible 24x7. Informe diario: menú Reportes.")
     at = now_iso()

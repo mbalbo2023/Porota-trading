@@ -1,0 +1,774 @@
+#!/usr/bin/env python3
+"""Navigate the installed dashboard in Chromium through a private Actions tunnel."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from contextlib import contextmanager
+from http.client import HTTPConnection, HTTPException
+from http.server import BaseHTTPRequestHandler
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import shlex
+import socket
+from socketserver import UnixStreamServer
+import subprocess
+import sys
+import time
+from urllib.parse import parse_qs, urljoin, urlsplit
+from uuid import uuid4
+
+
+SOURCE = Path(__file__).resolve().parents[1]
+if str(SOURCE) not in sys.path:
+    sys.path.insert(0, str(SOURCE))
+
+from rc6_trader_dashboard import SCHEMA as PROJECTION_SCHEMA
+from rc6_trader_dashboard.navigation import CANONICAL_PATHS, DESTINATIONS, UNFILTERED_DESKS, view_path
+from scripts.porota_actions_host import connection, decode_receipt, require, validate_runtime_receipt
+
+
+SCHEMA = "porota.dashboard.playwright.v1"
+BODY_LIMIT = 2 * 1024**2
+PROXY_SECONDS = 420
+PRIMARY_ROUTES = tuple(item.path for item in DESTINATIONS)
+NAVIGATION_LABELS = {item.path: item.label for item in DESTINATIONS} | {
+    view_path(item, tab): label for item in DESTINATIONS for tab, label in item.tabs if view_path(item, tab) != item.path}
+SUBROUTES = {item.key: tuple(view_path(item, tab) for tab, _ in item.tabs) for item in DESTINATIONS}
+DETAIL_LIMIT = 60
+SECONDARY_ROUTES = {"/validacion": "sistema/validacion", "/sistema/validacion?channel=campaign": "sistema/validacion",
+                    "/sistema/scheduler?offset=20": "sistema/scheduler",
+                    "/trading/cauciones?caucion_view=decisiones": "trading/cauciones",
+                    "/analitica/contrafactuales?channel=gates": "analitica/contrafactuales",
+                    "/analitica/contrafactuales?channel=exits": "analitica/contrafactuales"}
+UNKNOWN_AUDIT = r"""root => {
+    const normalize = value => (value || '').normalize('NFD').replace(/\p{Diacritic}/gu, '').trim().toLowerCase();
+    const textPattern = /(?:^|[^\p{L}\p{N}])(NO[_\s-]+VERIFICAD[OA])(?=$|[^\p{L}\p{N}])/giu;
+    const hasVisibleText = element => element && element.getClientRects().length &&
+        getComputedStyle(element).visibility === 'visible' && element.textContent.trim().length > 0;
+    const legacyReason = /(?:\bfalta(?:n)?\b|\brequiere\b|\brevisar\b|\bsin (?:reloj|registros|eventos|datos|recibo|evidencia|publicaci[oó]n|consulta)\b|\bausente\b|\bvencid[oa]\b|\bno (?:disponible|publicad[oa]|acreditad[oa])\b|\bfuera del l[ií]mite\b)/iu;
+    const typedReason = /(?:\bSHADOW_CUT_NOT_FRESH\b|\bCOMMITTED_GENERATION_(?:NOT_PUBLISHED|REJECTED)\b|\bSELECT_EXACT_IDENTITY_FOR_(?:MARKET|CONTRACT)\b)/u;
+    function field(element) {
+        const cell = element.closest('td[data-label]');
+        const definition = element.closest('dd');
+        const card = element.closest('.metric-card');
+        const header = element.closest('.strip-item');
+        const label = normalize(definition?.previousElementSibling?.textContent || cell?.dataset.label ||
+            card?.querySelector('h2')?.textContent || header?.querySelector('b')?.textContent);
+        if (/reloj|heartbeat|hora|fecha|ejecucion|cadencia/.test(label)) return 'CLOCK';
+        if (/proveedor|fuente|autoridad|procedencia/.test(label)) return 'SOURCE';
+        if (/motivo|bloqueo|alcance|cobertura/.test(label)) return 'REASON_OR_SCOPE';
+        if (/frescu|vigenc|calidad/.test(label)) return 'FRESHNESS_OR_QUALITY';
+        if (/riesgo|estado|readiness|selector|sesion|modo|autenticacion|capacidad/.test(label)) return 'STATE';
+        if (/costo|precio|tasa|volumen|pnl|libro|caja|patrimonio|limite|score|muestra/.test(label)) return 'MARKET_OR_METRIC';
+        if (/ticker|nombre|mercado|familia|moneda|settlement|contrato|instrumento/.test(label)) return 'IDENTITY';
+        if (element.closest('nav')) return 'NAVIGATION';
+        return cell || definition ? 'OTHER_FIELD' : 'PAGE_TEXT';
+    }
+    function currentOpenCapacityReason(element) {
+        if (normalize(element.textContent) !== 'capacidad open vigente no verificada') return false;
+        const view = element.closest('#terminal-content')?.dataset.view;
+        if (view === 'en-vivo/resumen' && element.matches('.preview-list > li > small')) {
+            return normalize(element.closest('section')?.querySelector(':scope > h2')?.textContent) === 'capacidad & coverage';
+        }
+        return ['en-vivo/capacidad', 'universo/coverage'].includes(view) &&
+            element.matches('dialog.row-dialog dl.facts > div > dd') &&
+            normalize(element.previousElementSibling?.textContent) === 'motivo';
+    }
+    const tally = {total: 0, explained: 0, unexplained: 0, reason_types: {}, unexplained_fields: {}};
+    const bump = (map, key, count) => { map[key] = (map[key] || 0) + count; };
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const el = node.parentElement;
+        if (!el || el.closest('script,style,template,noscript,.sr-only,[hidden],[aria-hidden="true"],dialog:not([open])') ||
+                !hasVisibleText(el)) continue;
+        const count = [...node.nodeValue.matchAll(textPattern)].length;
+        if (!count) continue;
+        tally.total += count;
+        const wrapper = el.closest('.unverified-value');
+        const explanation = wrapper?.querySelector('.unverified-reason');
+        if (hasVisibleText(explanation) && normalize(explanation.textContent).replace(textPattern, '').length > 10) {
+            tally.explained += count;
+            bump(tally.reason_types, 'VISIBLE_REASON', count);
+            continue;
+        }
+        if (currentOpenCapacityReason(el)) {
+            tally.explained += count;
+            bump(tally.reason_types, 'VISIBLE_OPEN_CAPACITY_REASON', count);
+            continue;
+        }
+        const sameField = el.closest('dd,td,.strip-item,.metric-card,li,.notice,.source-line,p') || el;
+        const phrase = (sameField.textContent || '').trim();
+        if (phrase.length <= 480 && (legacyReason.test(phrase) || typedReason.test(phrase))) {
+            tally.explained += count;
+            bump(tally.reason_types, 'INLINE_REASON', count);
+        } else {
+            tally.unexplained += count;
+            bump(tally.unexplained_fields, field(el), count);
+        }
+    }
+    return tally;
+}"""
+REMOTE_INIT = """import os, pathlib, re, runpy, sys
+sha = sys.argv[1]
+assert re.fullmatch('[0-9a-f]{40}', sha) and os.getuid() == os.geteuid() > 0
+script = pathlib.Path.home() / '.local/state/porota-rc6/releases' / sha / 'source/scripts/rc6_dashboard_playwright_postdeploy.py'
+assert all(not p.is_symlink() for p in (script, *script.parents))
+sys.argv = [str(script), '--serve', *sys.argv[2:]]
+runpy.run_path(str(script), run_name='__main__')
+"""
+
+
+def coordinates(receipt):
+    result = {key: receipt[key] for key in ("source_sha", "source_tree", "image_id", "attempt")}
+    result["dashboard_cid"] = receipt["roles"]["dashboard"]
+    patterns = {"source_sha": r"[0-9a-f]{40}", "source_tree": r"[0-9a-f]{40}",
+                "image_id": r"sha256:[0-9a-f]{64}", "attempt": r"[1-9][0-9]*-[1-9][0-9]*",
+                "dashboard_cid": r"[0-9a-f]{64}"}
+    require(all(isinstance(result[key], str) and re.fullmatch(pattern, result[key])
+                for key, pattern in patterns.items()), "DASHBOARD_RELEASE_IDENTITY_INVALID")
+    return result
+
+
+def serve(expected, socket_path):
+    from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot, parse_env
+    from scripts.porota_rootless_jobs import scheduler_lock, verified_host
+
+    root = Path("/opt/porota-trading")
+    identity = Identity.current()
+    directory = socket_path.parent
+    require(re.fullmatch(r"porota-rc6-visual-[0-9a-f]{32}", directory.name) and
+            directory.parent == Path("/tmp") and socket_path.name == "dashboard.sock", "DASHBOARD_SOCKET_SCOPE")
+    with scheduler_lock(identity):
+        manager, current, _ = verified_host(root, identity)
+        require(coordinates(current) == expected, "DASHBOARD_RUNTIME_MISMATCH")
+        item = manager.check_role(current, "dashboard")
+        environment = parse_env("\n".join(item["Config"]["Env"]))
+        token = environment.get("DASHBOARD_ACCESS_TOKEN", "")
+        require(bool(token) and "\n" not in token and "\r" not in token, "DASHBOARD_AUTH_UNAVAILABLE")
+
+        class Proxy(BaseHTTPRequestHandler):
+            def setup(self):
+                self.request.settimeout(5)
+                super().setup()
+
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                target = urlsplit(self.path)
+                if (target.netloc or target.scheme or "token" in parse_qs(target.query, keep_blank_values=True) or
+                        target.path not in CANONICAL_PATHS.keys() | {"/health", "/validacion", "/favicon.ico"}):
+                    self.send_error(404)
+                    return
+                upstream = HTTPConnection("127.0.0.1", 8000, timeout=8)
+                try:
+                    upstream.request("GET", self.path, headers={"Authorization": f"Bearer {token}",
+                                                               "Cache-Control": "no-cache"})
+                    reply = upstream.getresponse()
+                    body = reply.read(BODY_LIMIT + 1)
+                    if len(body) > BODY_LIMIT:
+                        self.send_error(502)
+                        return
+                    self.send_response(reply.status)
+                    for name in ("Content-Type", "X-Porota-Projection", "Cache-Control", "Server-Timing"):
+                        value = reply.getheader(name)
+                        if value is not None:
+                            self.send_header(name, value)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (OSError, ValueError, HTTPException):
+                    self.close_connection = True
+                finally:
+                    upstream.close()
+
+        directory.mkdir(mode=0o700)
+        try:
+            with UnixStreamServer(str(socket_path), Proxy) as server, selectors.DefaultSelector() as selector:
+                selector.register(sys.stdin, selectors.EVENT_READ, "control")
+                selector.register(server, selectors.EVENT_READ, "dashboard")
+                print("DASHBOARD_PROXY_READY", flush=True)
+                deadline = time.monotonic() + PROXY_SECONDS
+                while time.monotonic() < deadline:
+                    for key, _mask in selector.select(max(0, deadline - time.monotonic())):
+                        if key.data == "control":
+                            require(sys.stdin.readline() == "finish\n", "DASHBOARD_PROXY_INTERRUPTED")
+                            require(manager.check_role(current, "dashboard")["State"].get("Running") is True,
+                                    "DASHBOARD_RUNTIME_CHANGED")
+                            require(database_snapshot(root / DB_RELATIVE) == current["database"],
+                                    "DASHBOARD_DATABASE_IDENTITY_CHANGED")
+                            print("DASHBOARD_PROXY_VERIFIED", flush=True)
+                            return
+                        server.handle_request()
+                raise ValueError("DASHBOARD_PROXY_TIMEOUT")
+        finally:
+            socket_path.unlink(missing_ok=True)
+            directory.rmdir()
+
+
+def read_signal(stream, expected):
+    with selectors.DefaultSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        require(bool(selector.select(25)) and stream.readline(64) == expected + b"\n", "DASHBOARD_TUNNEL_UNVERIFIED")
+
+
+@contextmanager
+def dashboard_tunnel(expected, env):
+    with connection(env) as (ssh, _, target):
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        remote_socket = f"/tmp/porota-rc6-visual-{uuid4().hex}/dashboard.sock"
+        forward = f"127.0.0.1:{port}:{remote_socket}"
+        command = shlex.join(["/usr/bin/python3", "-I", "-B", "-c", REMOTE_INIT,
+                             expected["source_sha"], json.dumps(expected), remote_socket])
+        with subprocess.Popen([*ssh[:-1], "-o", "ExitOnForwardFailure=yes", "-L", forward, target, command],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            try:
+                read_signal(process.stdout, b"DASHBOARD_PROXY_READY")
+                yield f"http://127.0.0.1:{port}"
+                process.stdin.write(b"finish\n")
+                process.stdin.flush()
+                read_signal(process.stdout, b"DASHBOARD_PROXY_VERIFIED")
+                require(process.wait(timeout=10) == 0, "DASHBOARD_TUNNEL_UNVERIFIED")
+            finally:
+                process.stdin.close()
+                if process.poll() is None:
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+
+
+def unknown_rollup(checks):
+    result = {key: sum(row[key] for row in checks) for key in ("total", "explained", "unexplained")}
+    for name in ("reason_types", "unexplained_fields"):
+        combined = Counter()
+        for row in checks:
+            combined.update(row[name])
+        result[name] = dict(sorted(combined.items()))
+    return result
+
+
+def audit_menus(page, view):
+    primary = page.locator("#porota-canonical-nav a")
+    secondary = page.locator(".subnav a")
+    destinations = "links => links.map(link => new URL(link.href).pathname)"
+    primary_active = page.locator("#porota-canonical-nav a[aria-current='page']")
+    subview_active = page.locator(".subnav a[aria-current='page']")
+    active_subviews = subview_active.evaluate_all(destinations)
+    return {"primary_links": primary.count(), "subview_links": secondary.count(),
+            "primary_destinations_match": tuple(primary.evaluate_all(destinations)) == PRIMARY_ROUTES,
+            "subview_destinations_match": tuple(secondary.evaluate_all(destinations)) == SUBROUTES[view[0]],
+            "active_primary": tuple(primary_active.evaluate_all(destinations)) == (SUBROUTES[view[0]][0],),
+            "active_subview": len(active_subviews) == 1 and CANONICAL_PATHS.get(active_subviews[0]) == view}
+
+
+def audit_row_details(page, deadline):
+    from playwright.sync_api import Error
+
+    buttons = page.locator("#terminal-content tr[data-row='true'] button[data-detail-dialog]")
+    observed = {"available": buttons.count(), "attempted": 0, "opened": 0, "labels_match": 0,
+                "fields_match": 0, "focus_restored": 0}
+    findings = []
+    for button in buttons.all()[:DETAIL_LIMIT]:
+        if time.monotonic() >= deadline:
+            break
+        observed["attempted"] += 1
+        target = button.get_attribute("aria-controls")
+        if not target or not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", target):
+            continue
+        dialog = page.locator("dialog[id=" + json.dumps(target) + "]")
+        try:
+            button.click(timeout=1_200)
+            if dialog.count() != 1 or not dialog.evaluate("d => d.open && d.matches(':modal')"):
+                continue
+            observed["opened"] += 1
+            parity = button.evaluate(r"""button => {
+                const dialog = document.getElementById(button.getAttribute('aria-controls'));
+                const normalize = text => (text || '').replace(/\s+/g, ' ').trim();
+                const title = document.getElementById(dialog.getAttribute('aria-labelledby'));
+                const facts = [...dialog.querySelectorAll('dl.facts > div')].map(d => [
+                    normalize(d.querySelector('dt')?.textContent), normalize(d.querySelector('dd')?.textContent)]);
+                const rows = [...button.closest('tr').querySelectorAll('td[data-label]:not([data-label="Detalle"])')];
+                return {label: !!title && normalize(button.textContent) === normalize(title.textContent),
+                    fields: facts.length > 0 && rows.every(cell => facts.some(([field, value]) =>
+                        field === normalize(cell.dataset.label) && value === normalize(cell.textContent)))};
+            }""")
+            observed["labels_match"] += int(parity["label"])
+            observed["fields_match"] += int(parity["fields"])
+            findings.append(dialog.evaluate(UNKNOWN_AUDIT))
+        except Error:
+            pass
+        finally:
+            page.keyboard.press("Escape")
+            observed["focus_restored"] += int(button.evaluate("b => document.activeElement === b"))
+    observed["unverified_labels"] = unknown_rollup(findings)
+    return observed
+
+
+
+def click_document(page, link, target, proof):
+    # A slow projection must not consume the pointer-action timeout. Listen to
+    # the main-frame GET before clicking, then wait for that document to load.
+    start = time.monotonic()
+    proof["stage"] = "CLICK"
+    with page.expect_event("framenavigated", predicate=lambda frame: frame == page.main_frame and frame.url == target,
+                           timeout=10_000):
+        with page.expect_response(lambda r: r.url == target and r.request.method == "GET"
+                                  and r.request.is_navigation_request() and r.request.frame == page.main_frame,
+                                  timeout=10_000) as observed:
+            link.evaluate("a => a.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'})")
+            link.click(timeout=3_000, no_wait_after=True)
+            proof["click_ms"] = round((time.monotonic() - start) * 1000)
+            proof["stage"] = "GET_RESPONSE"
+        response = observed.value
+        proof["get_status"] = response.status
+        proof["response_ms"] = round((time.monotonic() - start) * 1000)
+        proof["stage"] = "DOCUMENT_COMMIT"
+    # An href may reload the current URL. Only the new main-frame commit is
+    # allowed to satisfy this load-state check.
+    proof["stage"] = "DOCUMENT"
+    page.wait_for_load_state("domcontentloaded", timeout=8_000)
+    proof["document_ms"] = round((time.monotonic() - start) * 1000)
+    proof["stage"] = "VIEW"
+    return response
+
+def audit_route(page, base_url, path, view, row):
+    from playwright.sync_api import Error
+
+    target = base_url + path
+    selector = "#porota-canonical-nav" if path in PRIMARY_ROUTES else ".subnav"
+    link = page.locator(selector).get_by_role("link", name=NAVIGATION_LABELS[path], exact=True)
+    response = None
+    expected_url = target
+    row["menu_click_verified"] = False
+    matches = link.count()
+    if matches == 1 and link.is_visible():
+        href = link.get_attribute("href")
+        clicked_url = urljoin(page.url, href) if href else ""
+        clicked = urlsplit(clicked_url)
+        if clicked._replace(query="") == urlsplit(target):
+            row["retained_filter_count"] = len(parse_qs(clicked.query, keep_blank_values=True))
+            proof = row["menu_event"] = {}
+            try:
+                response = click_document(page, link, clicked_url, proof)
+                expected_url = clicked_url
+                row["navigation"] = "PRIMARY_MENU" if path in PRIMARY_ROUTES else "SUBMENU"
+            except Error:
+                row["menu_navigation_failure"] = "MENU_" + proof["stage"] + "_UNVERIFIED"
+        else:
+            row["menu_navigation_failure"] = "MENU_LINK_TARGET_OR_VISIBILITY_UNVERIFIED"
+    else:
+        row["menu_navigation_failure"] = ("MENU_LINK_MISSING" if matches == 0 else
+            "MENU_LINK_AMBIGUOUS" if matches > 1 else "MENU_LINK_TARGET_OR_VISIBILITY_UNVERIFIED")
+    if response is None:
+        row["navigation"] = "DIRECT_FALLBACK"
+        response = page.goto(target, wait_until="domcontentloaded", timeout=8_000)
+    row["http_status"] = response.status if response is not None else None
+    content = page.locator("#terminal-content")
+    checks = {"HTTP": response is not None and response.status == 200,
+              "URL": response is not None and response.url == expected_url and page.url == expected_url,
+              "PROJECTION": response is not None and response.headers.get("x-porota-projection") == PROJECTION_SCHEMA,
+              "VIEW": content.is_visible() and content.get_attribute("data-view") == "/".join(view),
+              "PAPER": page.locator("#porota-paper-mode").get_attribute("aria-label") == "MODO SIMULACIÓN PRODUCTIVA"}
+    row["verified"] = all(checks.values())
+    if not row["verified"]:
+        row["failed_checks"] = [key for key, passed in checks.items() if not passed]
+    row["menu_click_verified"] = row["verified"] and row["navigation"] in {"PRIMARY_MENU", "SUBMENU"}
+    if row["verified"]:
+        row["menus"] = audit_menus(page, view)
+        row["horizontal_overflow_px"] = page.evaluate("() => Math.max(0, document.documentElement.scrollWidth - innerWidth)")
+        row["unverified_labels"] = page.locator("body").evaluate(UNKNOWN_AUDIT)
+
+
+def _filter_navigation(page, control, path, *, search, deadline):
+    expires_at = min(deadline, time.monotonic() + 8)
+
+    def timeout_ms():
+        return max(1, int((expires_at - time.monotonic()) * 1_000))
+
+    def matches(url):
+        location = urlsplit(url)
+        values = parse_qs(location.query)
+        return location.path == path and (values.get("q") == [search] if search else "q" not in values)
+
+    with page.expect_response(
+        lambda response: response.request.is_navigation_request() and response.request.method == "GET"
+        and matches(response.url), timeout=timeout_ms(),
+    ) as navigated:
+        control.click(timeout=timeout_ms(), no_wait_after=True)
+    page.wait_for_url(matches, wait_until="domcontentloaded", timeout=timeout_ms())
+    return navigated.value.ok
+
+
+def audit_controls(page, row, deadline):
+    from playwright.sync_api import Error
+
+    scope = page.locator("#terminal-content")
+    original_url = page.url
+    buttons = scope.locator("button[data-detail-dialog]:visible:not(tr[data-row] button)")
+    disclosures = scope.locator("details > summary:visible")
+    forms = scope.locator("form.filters[method='get']:visible")
+    counts = {"non_row_dialogs": buttons.count(), "dialogs_closed_by_button": 0,
+              "disclosures": disclosures.count(), "disclosures_checked": 0,
+              "filters": forms.count(), "filters_checked": 0, "pagination": "NO_NEXT_PAGE"}
+    row["controls"] = counts
+    findings = []
+    for button in buttons.all():
+        if time.monotonic() >= deadline:
+            break
+        target = button.get_attribute("aria-controls")
+        if not target or not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", target):
+            continue
+        dialog = scope.locator("dialog[id=" + json.dumps(target) + "]")
+        try:
+            button.click(timeout=1_200)
+            if dialog.count() == 1 and dialog.evaluate("d => d.open && d.matches(':modal')"):
+                findings.append(dialog.evaluate(UNKNOWN_AUDIT))
+                dialog.get_by_role("button", name="Cerrar detalle", exact=True).click(timeout=1_200)
+                counts["dialogs_closed_by_button"] += int(not dialog.evaluate("d => d.open"))
+        except Error:
+            page.keyboard.press("Escape")
+    for summary in disclosures.all():
+        if time.monotonic() >= deadline:
+            break
+        parent = summary.locator("xpath=..")
+        opened = parent.evaluate("d => d.open")
+        try:
+            summary.click(timeout=1_200)
+            if parent.evaluate("d => d.open") != opened:
+                if not opened:
+                    findings.append(parent.evaluate(UNKNOWN_AUDIT))
+                summary.click(timeout=1_200)
+                counts["disclosures_checked"] += int(parent.evaluate("d => d.open") == opened)
+        except Error:
+            continue
+    path = row["path"]
+    for form in forms.all():
+        if time.monotonic() >= deadline:
+            break
+        row["filter_stage"] = "APPLY"
+        search = "RC6_AUDIT_FILTER"
+        form.locator("#filter-q").fill(search)
+        began = time.monotonic()
+        apply = form.get_by_role("button", name="Aplicar filtros", exact=True)
+        if (not _filter_navigation(page, apply, path, search=search, deadline=deadline)
+                or scope.get_attribute("data-view") != "/".join(CANONICAL_PATHS[path])):
+            continue
+        applied_ms = round((time.monotonic() - began) * 1_000)
+        findings.append(scope.evaluate(UNKNOWN_AUDIT))
+        row["filter_stage"] = "CLEAR"
+        began = time.monotonic()
+        clear = scope.get_by_role("link", name="Limpiar filtros", exact=True)
+        if _filter_navigation(page, clear, path, search=None, deadline=deadline):
+            counts["filters_checked"] += 1
+            row.pop("filter_stage")
+        row.setdefault("filter_timing", []).append(
+            {"apply_ms": applied_ms, "clear_ms": round((time.monotonic() - began) * 1_000)})
+    next_page = scope.get_by_role("link", name="Mostrar 10 más", exact=True).first
+    if next_page.count():
+        counts["pagination"] = "BLOQUEADO"
+        with page.expect_navigation(wait_until="domcontentloaded", timeout=6_000) as advanced:
+            next_page.click(timeout=1_500)
+        if advanced.value and advanced.value.ok and parse_qs(urlsplit(page.url).query).get("offset") == ["10"]:
+            findings.append(scope.evaluate(UNKNOWN_AUDIT))
+            later_rows = audit_row_details(page, deadline)
+            row["later_page_details"] = later_rows
+            findings.append(later_rows["unverified_labels"])
+            counts["pagination"] = "CHECKED"
+        page.goto(original_url, wait_until="domcontentloaded", timeout=8_000)
+    row["controls_unverified_labels"] = unknown_rollup(findings)
+
+
+def audit_selected_identity(page, base_url, deadline):
+    page.goto(base_url + "/instrumentos/mercado", wait_until="domcontentloaded", timeout=8_000)
+    content = page.locator("#terminal-content")
+    selector = content.get_by_role("link", name="Elegir instrumento", exact=True)
+    catalog = base_url + "/instrumentos"
+    entry = click_document(page, selector, catalog, {})
+    require(entry.status == 200 and content.get_attribute("data-view") == "instrumentos/buscador",
+            "DASHBOARD_CATALOG_CTA_UNVERIFIED")
+    search = content.get_by_role("search")
+    search.get_by_role("searchbox").fill("RC6_AUDIT_FILTER")
+    require(_filter_navigation(page, search.get_by_role("button", name="Buscar en el catálogo"),
+                               "/instrumentos", search="RC6_AUDIT_FILTER", deadline=deadline), "DASHBOARD_CATALOG_SEARCH_FAILED")
+    require(_filter_navigation(page, search.get_by_role("link", name="Ver catálogo completo"),
+                               "/instrumentos", search=None, deadline=deadline), "DASHBOARD_CATALOG_CLEAR_FAILED")
+    button = page.locator("#terminal-content tr[data-row]").filter(
+        has=page.locator("dialog a[href^='/instrumentos/ficha?identity=']")).locator("button[data-detail-dialog]").first
+    if not button.count():
+        return {"state": "BLOQUEADO", "reason": "CATALOG_NO_SELECTABLE_IDENTITY", "routes": []}
+    button.click(timeout=2_000)
+    table_row = button.locator("xpath=ancestor::tr[1]")
+    cells = table_row.locator("td[data-label='Aptitud de catálogo']")
+    list_aptitude = cells.inner_text().strip() if cells.count() == 1 else None
+    list_reason = page.locator("dialog[open] dl.facts > div").filter(
+        has=page.locator("dt", has_text=re.compile(r"^Motivo de aptitud$")))
+    reason = list_reason.locator("dd").inner_text().strip() if list_reason.count() == 1 else None
+    link = page.locator("dialog[open] a[href^='/instrumentos/ficha?identity=']").first
+    if not link.count():
+        return {"state": "BLOQUEADO", "reason": "CATALOG_ROW_WITHOUT_EXACT_IDENTITY", "routes": []}
+    selected_url = urljoin(page.url, link.get_attribute("href"))
+    require(urlsplit(selected_url)._replace(query="") == urlsplit(catalog + "/ficha"), "DASHBOARD_SELECTION_LINK_INVALID")
+    selected = click_document(page, link, selected_url, {})
+    identity = parse_qs(urlsplit(page.url).query).get("identity", [])
+    keys = json.loads(identity[0]) if len(identity) == 1 else None
+    require(selected.status == 200 and isinstance(keys, list) and len(keys) == 5
+            and all(isinstance(key, str) and key for key in keys), "DASHBOARD_SELECTION_INVALID")
+    routes, findings = [], []
+    catalog_detail = None
+    for tab in ("ficha", "mercado", "contrato", "evidencia"):
+        path = "/instrumentos/" + tab
+        link = page.locator(".subnav").get_by_role("link", name=NAVIGATION_LABELS[path], exact=True)
+        target = urljoin(page.url, link.get_attribute("href"))
+        target_parts = urlsplit(target)
+        require(target_parts._replace(query="") == urlsplit(base_url + path)
+                and parse_qs(target_parts.query).get("identity") == identity, "DASHBOARD_SELECTED_LINK_LOST_IDENTITY")
+        response = click_document(page, link, target, {})
+        require(response.status == 200 and response.headers.get("x-porota-projection") == PROJECTION_SCHEMA
+                and content.get_attribute("data-view") == "instrumentos/" + tab,
+                "DASHBOARD_SELECTED_ROUTE_FAILED")
+        if tab == "ficha":
+            require(content.get_by_role("heading", name="Identidad canónica", exact=True).is_visible(),
+                    "DASHBOARD_EXACT_IDENTITY_NOT_PROJECTED")
+            fields = content.locator(".panel > dl.facts > div")
+            aptitude = fields.filter(has=page.locator("dt", has_text=re.compile(r"^Aptitud de catálogo$")))
+            detail_reason = fields.filter(has=page.locator("dt", has_text=re.compile(r"^Motivo de aptitud$")))
+            catalog_detail = bool(list_aptitude and reason and aptitude.count() == 1
+                and detail_reason.count() == 1 and aptitude.locator("dd").inner_text().strip() == list_aptitude
+                and detail_reason.locator("dd").inner_text().strip() == reason)
+            require(catalog_detail, "DASHBOARD_CATALOG_STATE_OR_REASON_MISMATCH")
+        findings.append(content.evaluate(UNKNOWN_AUDIT))
+        rows = audit_row_details(page, deadline)
+        findings.append(rows["unverified_labels"])
+        controls = {"path": path}
+        audit_controls(page, controls, deadline)
+        findings.append(controls["controls_unverified_labels"])
+        routes.append({"path": path, "details": rows, "controls": controls["controls"]})
+    back = page.locator(".subnav").get_by_role("link", name="Buscador", exact=True)
+    target = urljoin(page.url, back.get_attribute("href"))
+    require(urlsplit(target)._replace(query="") == urlsplit(catalog)
+            and parse_qs(urlsplit(target).query).get("identity") == identity
+            and click_document(page, back, target, {}).status == 200, "DASHBOARD_CATALOG_RETURN_LOST_IDENTITY")
+    cleared = click_document(page, search.get_by_role("link", name="Ver catálogo completo"), catalog, {})
+    require(cleared.status == 200 and page.url == catalog and content.get_attribute("data-view") == "instrumentos/buscador",
+            "DASHBOARD_CATALOG_FULL_SCOPE_FAILED")
+    return {"state": "CHECKED", "routes": routes, "catalog_search_and_return": True,
+            "catalog_state_and_reason_match": catalog_detail,
+            "unverified_labels": unknown_rollup(findings)}
+
+
+def audit_milestones(page, receipt):
+    from playwright.sync_api import Error, TimeoutError, expect
+
+    scope = page.locator("#terminal-content section[aria-label='Hitos de validación']")
+    receipt["milestone_details"] = []
+    findings = []
+    for code in ("M" + str(index) for index in range(12)):
+        phase = "SECTION"
+        try:
+            expect(scope).to_be_visible()
+            phase = "HEADING"
+            heading = scope.get_by_role("heading", level=3, name=re.compile(r"^" + code + r" · "))
+            expect(heading).to_be_visible()
+            panel = heading.locator("xpath=..")
+            dialog_id = "validation-" + code + "-dialog"
+            button = panel.locator("button[data-detail-dialog='" + dialog_id + "']")
+            dialog = panel.locator("dialog[id='" + dialog_id + "']")
+            phase = "BUTTON_SCROLL"
+            button.evaluate("element => element.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'})")
+            phase = "BUTTON_CLICK"
+            button.click()
+            phase = "DIALOG_OPEN"
+            expect(dialog).to_be_visible()
+            require(dialog.evaluate("element => element.open && element.matches(':modal')"), "DASHBOARD_MILESTONE_NOT_MODAL")
+            phase = "VISIBLE_LABELS"
+            findings.append(dialog.evaluate(UNKNOWN_AUDIT))
+            phase = "DIALOG_CLOSE"
+            dialog.get_by_role("button", name="Cerrar detalle", exact=True).click()
+            expect(dialog).to_be_hidden()
+            expect(button).to_be_focused()
+            receipt["milestone_details"].append(code)
+        except (AssertionError, Error, ValueError) as error:
+            category = ("TIMEOUT" if isinstance(error, TimeoutError) else "ASSERTION" if
+                        isinstance(error, AssertionError) else "BROWSER_ERROR" if isinstance(error, Error) else "PROOF_FAILED")
+            receipt["milestone_failure"] = {"code": code, "phase": phase, "category": category}
+            raise ValueError("DASHBOARD_MILESTONE_UNVERIFIED") from None
+    receipt["milestone_unverified_labels"] = unknown_rollup(findings)
+
+
+def audit_learning_receipts(page, base_url, receipt):
+    from playwright.sync_api import expect
+
+    learning = receipt["learning_receipts"] = {}
+    path = base_url + "/analitica/contrafactuales"
+    page.goto(base_url + "/analitica", wait_until="domcontentloaded", timeout=8_000)
+    tab = page.locator("nav.subnav").get_by_role("link", name="Aprendizaje", exact=True)
+    response = click_document(page, tab, path, learning.setdefault("menu_navigation", {}))
+    require(response.status == 200, "DASHBOARD_LEARNING_NAVIGATION_FAILED")
+    link = page.get_by_role("navigation", name="Aprendizaje", exact=True).get_by_role(
+        "link", name="Recibos M0 a M11", exact=True)
+    response = click_document(page, link, path + "?channel=receipts", learning.setdefault("receipt_navigation", {}))
+    require(response.status == 200, "DASHBOARD_LEARNING_RECEIPTS_NAVIGATION_FAILED")
+    audit_milestones(page, learning)
+
+    progress = page.get_by_role("link", name="Avance por rueda", exact=True)
+    response = click_document(page, progress, path + "?channel=receipt-history", learning.setdefault("history_navigation", {}))
+    require(response.status == 200, "DASHBOARD_LEARNING_HISTORY_NAVIGATION_FAILED")
+    expect(page.get_by_role("heading", name="Historial de avances por rueda y versión", exact=True)).to_be_visible()
+    learning["history_visible"] = True
+
+
+def navigate(base_url, receipt, *, channel="chrome"):
+    from playwright.sync_api import Error, expect, sync_playwright
+
+    def restrict(route):
+        if route.request.method == "GET" and route.request.url.startswith(base_url + "/"):
+            route.continue_()
+        else:
+            route.abort()
+
+    deadline = time.monotonic() + PROXY_SECONDS - 25
+    with sync_playwright() as playwright:
+        with playwright.chromium.launch(channel=channel) as browser:
+            context = browser.new_context(viewport={"width": 1440, "height": 900}, service_workers="block")
+            context.route("**/*", restrict)
+            page = context.new_page()
+            page.set_default_timeout(5_000)
+            errors = []
+            page.on("pageerror", lambda _error: errors.append(True))
+            health = page.goto(base_url + "/health", timeout=10_000)
+            require(health is not None and health.ok and health.json().get("status") == "ok", "DASHBOARD_HEALTH_FAILED")
+            page.goto(base_url + "/", wait_until="domcontentloaded", timeout=8_000)
+            for path, view in CANONICAL_PATHS.items():
+                started = time.monotonic()
+                row = {"path": path, "http_status": None, "verified": False, "navigation": "NO_VERIFICADO"}
+                receipt["routes"].append(row)
+                if started >= deadline - 30:
+                    row["reason"] = "DASHBOARD_NAVIGATION_TIMEOUT"
+                    continue
+                try:
+                    audit_route(page, base_url, path, view, row)
+                    if row["verified"]:
+                        row["first_page_details"] = audit_row_details(page, deadline - 30)
+                        audit_controls(page, row, deadline - 30)
+                except Error:
+                    row.update(verified=False, reason="DASHBOARD_VIEW_UNVERIFIED")
+                row["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+
+            details = [row["first_page_details"] for row in receipt["routes"] if "first_page_details" in row]
+            receipt["first_page_details"] = {key: sum(row[key] for row in details)
+                                             for key in ("available", "attempted", "opened", "labels_match",
+                                                         "fields_match", "focus_restored")}
+            checks = [row["unverified_labels"] for row in receipt["routes"] if "unverified_labels" in row]
+            checks += [row["controls_unverified_labels"] for row in receipt["routes"]
+                       if "controls_unverified_labels" in row]
+            receipt["unverified_labels"] = unknown_rollup(checks + [row["unverified_labels"] for row in details])
+            receipt["menu_navigation_count"] = sum(row.get("menu_click_verified", False) for row in receipt["routes"])
+            receipt["javascript_error_count"] = len(errors)
+            require(all(row["verified"] for row in receipt["routes"]), "DASHBOARD_ROUTES_FAILED")
+            secondary_results = {}
+            secondary_checks = []
+            for path, view in SECONDARY_ROUTES.items():
+                response = page.goto(base_url + path, wait_until="domcontentloaded", timeout=6_000)
+                secondary_results[path] = bool(response and response.status == 200 and
+                    page.locator("#terminal-content").get_attribute("data-view") == view)
+                secondary_checks.append(page.locator("body").evaluate(UNKNOWN_AUDIT))
+            receipt["secondary_routes"] = secondary_results
+            receipt["secondary_unverified_labels"] = unknown_rollup(secondary_checks)
+            receipt["selected_identity"] = audit_selected_identity(page, base_url, deadline - 12)
+
+            page.goto(base_url + "/sistema/evidencia", wait_until="domcontentloaded", timeout=10_000)
+            link = page.locator("a[href='/sistema/validacion']").first
+            navigation = receipt["milestone_navigation"] = {}
+            response = click_document(page, link, base_url + "/sistema/validacion", navigation)
+            require(response.status == 200, "DASHBOARD_MILESTONE_NAVIGATION_FAILED")
+            expect(page.locator("#terminal-content")).to_have_attribute("data-view", "sistema/validacion")
+            audit_milestones(page, receipt)
+
+            page.set_viewport_size({"width": 800, "height": 1100})
+            page.locator("#terminal-menu").click()
+            expect(page.locator("#porota-canonical-nav")).to_be_visible()
+            page.locator("#porota-canonical-nav a[href='/']").click()
+            expect(page.locator("#terminal-content")).to_have_attribute("data-view", "inicio/resumen")
+            page.locator("#refresh-data").click()
+            expect(page.locator("#refresh-status")).to_contain_text("Datos actualizados")
+            receipt["mobile_navigation_and_refresh"] = True
+            audit_learning_receipts(page, base_url, receipt)
+            receipt["javascript_error_count"] = len(errors)
+            require(all(secondary_results.values()) and not errors, "DASHBOARD_ROUTES_FAILED")
+
+
+def require_full_coverage(receipt):
+    require(receipt["menu_navigation_count"] == len(CANONICAL_PATHS) and all(
+        row["menus"][key] for row in receipt["routes"] for key in
+        ("primary_destinations_match", "subview_destinations_match", "active_primary", "active_subview")),
+        "DASHBOARD_MENU_COVERAGE_INCOMPLETE")
+    detail_counts = receipt["first_page_details"]
+    later = [row["later_page_details"] for row in receipt["routes"] if "later_page_details" in row]
+    selection = receipt["selected_identity"]
+    require(selection["state"] == "CHECKED" and len(selection["routes"]) == 4,
+            "DASHBOARD_EXACT_IDENTITY_UNVERIFIED")
+    for counts in (detail_counts, *later, *(row["details"] for row in selection["routes"])):
+        require(all(counts[key] == counts["available"] for key in
+                    ("attempted", "opened", "labels_match", "fields_match", "focus_restored")),
+                "DASHBOARD_DETAIL_COVERAGE_INCOMPLETE")
+    require(all(row["controls"]["filters"] == 0 for row in receipt["routes"] if row["path"] in UNFILTERED_DESKS),
+            "DASHBOARD_RETIRED_SEARCH_CONTROLS_VISIBLE")
+    for item in (*receipt["routes"], *selection["routes"]):
+        controls = item["controls"]
+        require(controls["non_row_dialogs"] == controls["dialogs_closed_by_button"]
+                and controls["disclosures"] == controls["disclosures_checked"]
+                and controls["filters"] == controls["filters_checked"] and controls["pagination"] != "BLOQUEADO",
+                "DASHBOARD_CONTROL_COVERAGE_INCOMPLETE")
+    require(sum(receipt[key]["total"] for key in ("unverified_labels", "milestone_unverified_labels",
+                                                "secondary_unverified_labels"))
+            + selection["unverified_labels"]["total"]
+            + receipt["learning_receipts"]["milestone_unverified_labels"]["total"] == 0,
+            "DASHBOARD_GENERIC_LABELS_VISIBLE")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime-receipt", type=Path)
+    parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--require-explained", action="store_true", help="Require full coverage and zero visible generic labels.")
+    parser.add_argument("--serve", nargs=2, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.serve:
+        try:
+            serve(json.loads(args.serve[0]), Path(args.serve[1]))
+        except Exception:
+            return 1
+        return 0
+    if args.receipt is None or args.runtime_receipt is None:
+        parser.error("--receipt and --runtime-receipt are required")
+    receipt = {"schema": SCHEMA, "state": "NO_VERIFICADO", "routes": []}
+    try:
+        runtime = decode_receipt(args.runtime_receipt.read_bytes())
+        expected = coordinates(runtime)
+        validate_runtime_receipt(runtime, expected, 0)
+        receipt.update(expected)
+        with dashboard_tunnel(expected, os.environ) as base_url:
+            navigate(base_url, receipt)
+        if args.require_explained:
+            require_full_coverage(receipt)
+        receipt.update(state="VERIFICADO", real_orders_sent=0, browser="chromium", read_only=True)
+    except Exception as error:
+        receipt["reason"] = (str(error) if isinstance(error, ValueError) and
+                             re.fullmatch(r"[A-Z0-9_]{1,80}", str(error)) else "DASHBOARD_PLAYWRIGHT_UNVERIFIED")
+    args.receipt.write_text(json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8")
+    return 0 if receipt["state"] == "VERIFICADO" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

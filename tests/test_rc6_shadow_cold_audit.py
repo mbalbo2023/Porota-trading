@@ -25,6 +25,118 @@ def seal(files, value=None):
     with c.Snapshot(files) as snapshot:
         return snapshot.seal(value,source_as_of='2026-10-05T13:20:00+00:00',configuration='fixed')
 
+
+def expire_during_report(files, monkeypatch):
+    ref = seal(files)
+    write_report = files.write_streamed_report
+    with monkeypatch.context() as patch:
+        def write_after_deadline(value):
+            patch.setattr(c.time, 'time', lambda: ref['deadline_at'] + 1)
+            return write_report(value)
+
+        patch.setattr(files, 'write_streamed_report', write_after_deadline)
+        with pytest.raises(ValueError, match='DEADLINE'):
+            c.drain(files)
+    with c.Directory(files) as directory:
+        queue = directory.read('queue.json')
+        receipt = directory.read('receipt-' + ref['snapshot_id'] + '.json')
+    assert queue['state'] == receipt['state'] == 'FAILED'
+    assert receipt['error_phase'] == 'REPORT_WRITE'
+    return ref, queue, receipt
+
+
+@pytest.mark.parametrize('restart', ['parked', 'interrupted', 'legacy_requeued'])
+def test_parked_expiry_survives_restart_and_allows_a_new_audit(tmp_path, monkeypatch, restart):
+    old_release, new_release = 'a' * 40, 'b' * 40
+    marker = f'cold-expired-{old_release}.json'
+    with p.EvidenceFiles(tmp_path) as files:
+        ref, queue, failed = expire_during_report(files, monkeypatch)
+        ident = ref['snapshot_id']
+        evidence = [tmp_path / 'cold-audit' / name for name in (
+            ident + '.pack', 'manifest-' + ident + '.json', 'receipt-' + ident + '.json')]
+        hashes = [hashlib.sha256(path.read_bytes()).hexdigest() for path in evidence]
+        if restart == 'interrupted':
+            with monkeypatch.context() as patch:
+                def interrupt_removal(directory, name):
+                    assert name == 'queue.json'
+                    raise OSError('interrupted after parking record fsync')
+
+                patch.setattr(c.Directory, 'remove', interrupt_removal)
+                with pytest.raises(OSError, match='after parking'):
+                    c.park_expired(files, old_release)
+        else:
+            c.park_expired(files, old_release)
+        assert files.read(marker) == {'schema': 'rc6.cold-expired.v1', 'queue': queue, 'failure': failed}
+        with c.Directory(files) as directory:
+            if restart == 'legacy_requeued':
+                # An older release could write the same marker and recreate its queue.
+                files.write(f'cold-expired-{"c" * 40}.json', files.read(marker), immutable=True)
+                directory.write('queue.json', queue)
+            else:
+                assert directory.read('queue.json') == (queue if restart == 'interrupted' else None)
+
+    monkeypatch.setenv('POROTA_BUILD_SHA', new_release)
+    with p.EvidenceFiles(tmp_path) as files:
+        if restart == 'legacy_requeued':
+            c.park_expired(files, os.environ['POROTA_BUILD_SHA'])
+            assert files.read(f'cold-expired-{new_release}.json') is None
+        assert c.drain(files) is None
+        with pytest.raises(ValueError, match='REVOKED'):
+            c.resolve(files, ref)
+        fresh = seal(files, {'fresh_audit': True})
+        completed = c.drain(files)
+        assert completed['snapshot_id'] == fresh['snapshot_id'] != ident
+        assert completed['state'] == 'COMPLETE'
+        assert gzip.open(files.root / completed['computed_report']['file'], 'rb').read() == b'{"fresh_audit":true}'
+        assert c.drain(files) == completed
+    assert [hashlib.sha256(path.read_bytes()).hexdigest() for path in evidence] == hashes
+
+
+def test_parking_keeps_the_one_new_expiry_per_release_limit(tmp_path, monkeypatch):
+    first_release, second_release = 'a' * 40, 'b' * 40
+    with p.EvidenceFiles(tmp_path) as files:
+        first, _, _ = expire_during_report(files, monkeypatch)
+        c.park_expired(files, first_release)
+        second, queue, _ = expire_during_report(files, monkeypatch)
+        assert first['snapshot_id'] != second['snapshot_id']
+        c.park_expired(files, first_release)
+        with pytest.raises(ValueError, match='FAILED_BACKLOG_REQUIRES_FIX_FORWARD'):
+            c.drain(files)
+        with c.Directory(files) as directory:
+            assert directory.read('queue.json') == queue
+        c.park_expired(files, second_release)
+        assert c.drain(files) is None
+
+
+@pytest.mark.parametrize('defect', ['pack', 'manifest', 'missing_receipt', 'conflicting_record'])
+def test_invalid_parking_evidence_blocks_without_rewriting_the_successor(tmp_path, monkeypatch, defect):
+    release = 'a' * 40
+    with p.EvidenceFiles(tmp_path) as files:
+        old, _, _ = expire_during_report(files, monkeypatch)
+        c.park_expired(files, release)
+        successor = seal(files, {'fresh_audit': True})
+        old_id = old['snapshot_id']
+        successor_receipt = 'receipt-' + successor['snapshot_id'] + '.json'
+        with c.Directory(files) as directory:
+            queue = directory.read('queue.json')
+            if defect == 'pack':
+                with (directory.root / (old_id + '.pack')).open('r+b') as pack:
+                    pack.write(b'X')
+            elif defect == 'manifest':
+                name = 'manifest-' + old_id + '.json'
+                directory.write(name, {**directory.read(name), 'source_as_of': 'changed'})
+            elif defect == 'missing_receipt':
+                directory.remove('receipt-' + old_id + '.json')
+            else:
+                record = files.read(f'cold-expired-{release}.json')
+                record['failure']['failed_at'] += 1
+                files.write(f'cold-expired-{"b" * 40}.json', record, immutable=True)
+        with pytest.raises(ValueError, match='SHADOW_COLD_PARKING_EVIDENCE_INVALID'):
+            c.drain(files)
+        with c.Directory(files) as directory:
+            assert directory.read('queue.json') == queue
+            assert directory.read(successor_receipt) is None
+
 def test_snapshot_original_values_and_backward_roles_survive_source_changes(tmp_path,monkeypatch):
     import sqlite3
     value = {'rows':[{'key':str(i),'amount':'0.00001'} for i in range(500)]}
@@ -806,3 +918,25 @@ def test_native_capability_probe_uses_only_its_owned_fixture_directory(tmp_path,
     else:
         probe()
     assert observed
+
+
+
+def test_restarted_writer_reclaims_only_abandoned_computed_report_staging(tmp_path):
+    root = tmp_path / "shadow"
+    with p.EvidenceFiles(root):
+        staging = root / ".computed-report.abcd1234.tmp"
+        staging.write_bytes(b"interrupted staging")
+        staging.chmod(0o600)
+        committed = root / ("computed-" + "a" * 64 + ".json.gz")
+        committed.write_bytes(b"protected")
+        alias = root / ".computed-report.efgh5678.tmp"
+        alias.symlink_to(committed)
+        with pytest.raises(BlockingIOError):
+            with p.EvidenceFiles(root):
+                pass
+        assert staging.exists()
+
+    with p.EvidenceFiles(root):
+        assert not staging.exists()
+        assert alias.is_symlink()
+        assert committed.read_bytes() == b"protected"

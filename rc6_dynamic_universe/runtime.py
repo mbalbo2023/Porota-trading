@@ -1,8 +1,10 @@
 """Read-only bridge from existing runtime snapshots to SHADOW observation plans."""
+from datetime import timedelta
 import sqlite3
 import json
 from pathlib import Path
 from time import monotonic
+from rc6_signal_contracts import CONFIRMED_INTRADAY_PRICE_STATES, CONFIRMED_INTERVAL_VOLUME
 from .common import identity, stamp
 
 
@@ -13,7 +15,7 @@ OBSERVATION_SOURCE_CAP = 3000
 
 
 def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
-                 diagnostics=None):
+                 diagnostics=None, market_provider="PPI", live_selection=False):
     """No schema/init/writer, history ingestion, provider calls or broker creation.
 
     Current revisions require last_verified_at at/before cutoff; older values
@@ -22,6 +24,8 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
     at = stamp(as_of)
     if not 1 <= row_limit <= 50000 or not 0 < query_budget_seconds <= 2:
         raise ValueError("INVALID_READ_BUDGET")
+    if type(live_selection) is not bool or (live_selection and market_provider != "IOL_REST"):
+        raise ValueError("LIVE_SELECTION_REQUIRES_IOL")
     observation_limit = min(row_limit, OBSERVATION_SOURCE_CAP)
     path = Path(database).resolve(strict=True)
     connection = sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.005)
@@ -88,12 +92,15 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
         state = connection.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
         if not state or state["mode"] != "PRODUCTION_PAPER" or state["real_orders_sent"] != 0:
             raise ValueError("PAPER_SAFETY_REQUIRED")
-        # Both views have the same ordered columns. Read the full bounded
-        # catalogue once and derive READY locally: a second SQLite scan can
-        # exceed the shared deadline when the observer is under IO contention.
+        # The live planner consumes the READY projection. Only the archive
+        # uses the full catalogue, so it derives READY from its single read.
         catalog_fields="ticker,instrument_type,market,currency,settlement,status,capability"
-        full_catalog_payload = packed_rows("CATALOG_FULL", catalog_fields, "SELECT "+catalog_fields+
-            " FROM financial_instrument_catalog ORDER BY instrument_type,market,currency,ticker,settlement LIMIT ?",
+        catalog_stage = "CATALOG_READY" if live_selection else "CATALOG_FULL"
+        catalog_filter = (" WHERE status='AVAILABLE' AND substr(upper(capability),1,11)='READY_PAPER'"
+                          if live_selection else "")
+        catalog_payload = packed_rows(catalog_stage, catalog_fields, "SELECT "+catalog_fields+
+            " FROM financial_instrument_catalog" + catalog_filter +
+            " ORDER BY instrument_type,market,currency,ticker,settlement LIMIT ?",
             (row_limit+1,),row_limit)
         opened_rows = read_rows("OPEN_POSITIONS", """SELECT symbol,asset_class,market,currency,settlement
             FROM paper_positions WHERE status='OPEN' ORDER BY paper_id LIMIT ?""", (row_limit+1,))
@@ -104,7 +111,32 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
         contracts_payload = None
         intraday_rows = []
         snapshot_rows = []
-        if "ppi_intraday_points" in tables:
+        iol_windows = {}
+        if market_provider == "IOL_REST" and "market_snapshots" in tables:
+            from be_paper_engine import PaperStore
+            from rc6_iol_intraday import FRESH_SECONDS, inputs, quote_matches, read_windows
+            from rc6_signal_contracts import event_window_contract
+            from .iol_capacity import read_cycles, safe_iol_capacity
+
+            capacity = safe_iol_capacity(read_cycles(connection, through=at), as_of=at)
+            identities = (capacity["measured_identities"]
+                          if capacity["status"] == "SHADOW_RECOMMENDATION" else None)
+            for key, window in read_windows(connection, at, identities=identities).items():
+                points, _ = inputs(window)
+                if not event_window_contract(points, at)["passed"]:
+                    continue
+                if (at - stamp(points[-1]["event_at"])).total_seconds() > FRESH_SECONDS:
+                    continue
+                row = PaperStore.latest_quote_row(connection,
+                    dict(zip(("symbol", "asset_class", "market", "currency", "settlement"), key)))
+                if row:
+                    quote = PaperStore.quote_from_snapshot(row)
+                    if (quote_matches(quote, window) and not quote.opening_block_reason
+                            and not quote.time_error(at.isoformat(), require_trade=True)
+                            and 0 < quote.bid <= quote.ask and min(quote.bid_size, quote.ask_size) > 0):
+                        iol_windows[key] = {"samples": [p["event_at"] for p in points],
+                            "book_at": quote.book_at, "received_at": quote.observed_at}
+        if market_provider != "IOL_REST" and "ppi_intraday_points" in tables:
             if "ppi_intraday_contract_state" in tables:
                 contract_fields="symbol,asset_class,market,currency,settlement,state,last_source_at,checked_at"
                 contracts_payload = packed_rows("INTRADAY_CONTRACTS",contract_fields,
@@ -119,17 +151,20 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                 ORDER BY julianday(event_at) DESC LIMIT ?""", (at.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
                                                     at.isoformat(), at.isoformat(), at.isoformat(), observation_limit+1),observation_limit+1)
         if "market_snapshots" in tables:
-            snapshot_rows = read_rows("MARKET_SNAPSHOTS", """SELECT symbol,asset_class,market,currency,settlement,
-                last,trade_at,book_at,observed_at,bid,ask,bid_size,ask_size,last_kind FROM market_snapshots NOT INDEXED
+            day_start = at.replace(hour=0, minute=0, second=0, microsecond=0)
+            snapshot_start = max(day_start, at - timedelta(seconds=120)) if live_selection else day_start
+            columns = {column["name"] for column in connection.execute("PRAGMA table_info(market_snapshots)")}
+            metadata_source = "metadata_source" if "metadata_source" in columns else "NULL"
+            snapshot_rows = read_rows("MARKET_SNAPSHOTS", f"""SELECT symbol,asset_class,market,currency,settlement,
+                last,trade_at,book_at,observed_at,bid,ask,bid_size,ask_size,last_kind,
+                {metadata_source} AS metadata_source FROM market_snapshots NOT INDEXED
                 WHERE id >= (SELECT MIN(id) FROM market_snapshots
                     WHERE julianday(observed_at)<=julianday(?)
                       AND julianday(observed_at)>=julianday(?))
                   AND julianday(observed_at)<=julianday(?)
                   AND julianday(observed_at)>=julianday(?)
                 ORDER BY id DESC LIMIT ?""", (at.isoformat(),
-                    at.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
-                    at.isoformat(),
-                    at.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
+                    snapshot_start.isoformat(), at.isoformat(), snapshot_start.isoformat(),
                     observation_limit+1))
         connection.rollback()
         if diagnostics is not None:
@@ -150,9 +185,9 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
         # layout, thousands of timestamp parses consumed the SQLite deadline
         # between queries and interrupted a later, otherwise indexed read.
         catalog_columns = catalog_fields.split(',')
-        full_catalog = [dict(zip(catalog_columns,r)) for r in json.loads(full_catalog_payload)]
-        del full_catalog_payload
-        if "ppi_intraday_points" in tables:
+        catalog_rows = [dict(zip(catalog_columns,r)) for r in json.loads(catalog_payload)]
+        del catalog_payload
+        if market_provider != "IOL_REST" and "ppi_intraday_points" in tables:
             intraday_columns = intraday_fields.split(',')
             intraday_rows=[dict(zip(intraday_columns,r)) for r in json.loads(intraday_payload)]
             del intraday_payload
@@ -170,9 +205,10 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                 contracts_rows=[dict(zip(contract_columns,r)) for r in json.loads(contracts_payload)
                                 if tuple(r[:5]) in required_contracts]
             del contracts_payload
-        catalog = [row for row in full_catalog if row["status"] == "AVAILABLE"
-                   and row["capability"].upper().startswith("READY_PAPER")]
-        transform_guard("CATALOG_FULL")
+        catalog = (catalog_rows if live_selection else
+                   [row for row in catalog_rows if row["status"] == "AVAILABLE"
+                    and row["capability"].upper().startswith("READY_PAPER")])
+        transform_guard(catalog_stage)
         opened = [tuple(r) for r in opened_rows]
         observations = []
         if "ppi_intraday_points" in tables:
@@ -182,20 +218,21 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                 try:
                     source_at = stamp(r["last_source_at"])
                     checked_at = stamp(r["checked_at"])
-                    confirmed = (r["state"] == "CONFIRMED_INTERVAL_VOLUME" and
+                    confirmed = (r["state"] in CONFIRMED_INTRADAY_PRICE_STATES and
                         0 <= (at-source_at).total_seconds() <= 120 and
                         0 <= (at-checked_at).total_seconds() <= 120 and source_at <= checked_at)
                 except (ValueError, TypeError):
                     confirmed = False
-                contracts[k] = confirmed
+                contracts[k] = (confirmed, r["state"] == CONFIRMED_INTERVAL_VOLUME)
                 transform_guard("INTRADAY_CONTRACTS")
             for r in intraday_rows[:observation_limit]:
                 key = tuple(r[k] for k in ("symbol", "asset_class", "market", "currency", "settlement"))
+                confirmed, interval_volume = contracts.get(key, (False, False))
                 observations.append({"identity": key, "source_at": r["event_at"],
                     "received_at": r["last_verified_at"], "source": r["source"], "useful": True,
-                    "endpoint": "intraday", "intraday_confirmed": contracts.get(key, False),
+                    "endpoint": "intraday", "intraday_confirmed": confirmed,
                     "fields": {"price": r["price"]},
-                    "volume_semantics": "INTERVAL_VOLUME" if contracts.get(key, False) else "NO_VERIFICADO",
+                    "volume_semantics": "INTERVAL_VOLUME" if confirmed and interval_volume else "NO_VERIFICADO",
                     "volume_unit": "NO_VERIFICADO", "entry_authority": False})
                 transform_guard("INTRADAY_POINTS")
             truncated = len(intraday_rows) > observation_limit
@@ -213,11 +250,20 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                         min(float(r["bid_size"]), float(r["ask_size"])) > 0)
                 except (ValueError, TypeError):
                     continue
+                metadata_source = r["metadata_source"] or ""
+                if metadata_source == "IOL_REST":
+                    source = "IOL_REST"
+                elif metadata_source.startswith("PPI_CATALOG:"):
+                    source = "PPI_MARKETDATA_CURRENT"
+                else:
+                    source = "NO_VERIFICADO"
+                is_trade = r["last_kind"] == "TRADE"
+                known_origin = source != "NO_VERIFICADO"
                 key = tuple(r[k] for k in ("symbol", "asset_class", "market", "currency", "settlement"))
                 observations.append({"identity": key, "source_at": r["trade_at"], "received_at": r["observed_at"],
-                    "source": "PPI_MARKETDATA_CURRENT", "endpoint": "current", "useful": current_fresh,
-                    "book_at": r["book_at"], "book_useful": book_fresh,
-                    "is_trade": r["last_kind"] == "TRADE",
+                    "source": source, "endpoint": "current", "useful": current_fresh and known_origin and is_trade,
+                    "book_at": r["book_at"], "book_useful": book_fresh and known_origin,
+                    "is_trade": is_trade,
                     "fields": {"price": r["last"], **({"spread_bps":
                         (float(r["ask"])/float(r["bid"])-1)*10000} if book_fresh else {})},
                     "entry_authority": False})
@@ -226,7 +272,9 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
         transform_guard("COMPLETE")
         if diagnostics is not None:
             diagnostics["transform_elapsed_ms"] = round((monotonic()-transform_started)*1000, 3)
-        return {"catalog": catalog, "full_catalog": full_catalog, "opened": opened, "observations": observations,
+        return {"catalog": catalog, "full_catalog": None if live_selection else catalog_rows,
+                "opened": opened, "observations": observations,
+                "iol_windows": iol_windows,
                 "catalog_view": "ALL_READY_PAPER_IDENTITIES; financial catalogue unchanged",
                 "observation_read_truncated": truncated,
                 "safety": {"mode": "PRODUCTION_PAPER", "real_orders_sent": 0,

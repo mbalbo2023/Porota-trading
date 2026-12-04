@@ -1,5 +1,6 @@
 import gzip
 import inspect
+import gzip
 import json
 import os
 import sqlite3
@@ -228,6 +229,13 @@ def test_successful_report_artifact_does_not_turn_unattested_content_green(
     with store.connect() as connection:
         job = connection.execute("""SELECT state,detail,last_success_at
           FROM operational_jobs WHERE job_key='REPORTS'""").fetchone()
+        paths = connection.execute("""SELECT period_type,ai_path FROM report_registry
+          WHERE period_type IN ('DIARIO', 'IA_SEMANAL')""").fetchall()
+    assert {period for period, _ in paths} == {"DIARIO"}
+    for _, stored in paths:
+        assert stored.endswith(".json.gz")
+        with gzip.open(stored, "rt", encoding="utf-8") as report:
+            assert json.load(report)["ordenes_reales"] == "NO_VERIFICADO"
     assert job["state"] == "AMARILLO"
     assert "CONTENIDO_NO_VERIFICADO" in job["detail"]
     assert job["last_success_at"] is not None  # Artifact generated; content still unknown.
@@ -275,7 +283,7 @@ def test_missing_report_artifact_fails_closed_and_preserves_prior_success(
           (str(prior_pdf), str(prior_ai)))
 
     # Deliberately simulate a generator that falsely returns plausible paths.
-    monkeypatch.setattr(services, "generate_report", lambda *_args: (
+    monkeypatch.setattr(services, "generate_report", lambda *_args, **_kwargs: (
         str(tmp_path / "missing_new.pdf"), str(tmp_path / "missing_new.json")))
     services.ensure_reports(store)
 
@@ -330,7 +338,7 @@ def test_report_file_stat_permission_error_marks_reports_red_without_crashing_ob
     ai_path = tmp_path / "report.json"
     pdf_path.write_bytes(b"%PDF-1.4 mock")
     ai_path.write_text('{"ordenes_reales":"NO_VERIFICADO"}', encoding="utf-8")
-    monkeypatch.setattr(services, "generate_report", lambda *_args: (
+    monkeypatch.setattr(services, "generate_report", lambda *_args, **_kwargs: (
         str(pdf_path), str(ai_path)))
 
     original_stat = services.Path.stat

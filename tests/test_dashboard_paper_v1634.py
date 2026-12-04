@@ -148,19 +148,19 @@ def test_vivo_esta_enrutado_al_panel_consolidado(tmp_path, monkeypatch):
         assert "HttpOnly" in entrada.headers["set-cookie"]
         vivo = cliente.get("/vivo")
         assert vivo.status_code == 200
-        assert "Operaciones abiertas ahora" in vivo.text
+        assert "Operaciones abiertas" in vivo.text
         assert "Operaciones cerradas hoy" in vivo.text
-        assert "3. Decisiones en vivo — BUY / HOLD / abstenciones" in vivo.text
+        assert "Decisiones en vivo" in vivo.text
         assert "<h2>4. Scalping" not in vivo.text
         assert "<h2>5. Motores / workers" not in vivo.text
-        assert "href='/scalping'" in vivo.text
+        assert "href='/trading/scalping'" in vivo.text
         assert "href='/sistema'" in vivo.text
         assert vivo.text.count("id='porota-canonical-nav'") == 1
         assert vivo.text.count("id='porota-paper-mode'") == 1
         assert "MODO SIMULACIÓN PRODUCTIVA" in vivo.text
-        # DB local zero without observer heartbeat is not a runtime receipt.
-        assert "real_orders_sent=0 (último valor almacenado)" in vivo.text
-        assert "estado actual NO_VERIFICADO" in vivo.text
+        assert "href='/sistema/evidencia#evidencia-ordenes-reales'" in vivo.text
+        assert "Falta un recibo independiente para el corte actual." not in vivo.text
+        assert "estado actual NO_VERIFICADO" not in vivo.text
         assert "órdenes reales: NINGUNA" not in vivo.text
         assert "R" * 40 not in vivo.text
         for path in ("/observacion", "/testing"):
@@ -170,11 +170,17 @@ def test_vivo_esta_enrutado_al_panel_consolidado(tmp_path, monkeypatch):
             assert respuesta.text.count("id='porota-canonical-nav'") == 1
             assert respuesta.text.count("id='porota-paper-mode'") == 1
             assert "MODO SIMULACIÓN PRODUCTIVA" in respuesta.text
-            assert "real_orders_sent=0 (último valor almacenado)" in respuesta.text
-            assert "estado actual NO_VERIFICADO" in respuesta.text
+            assert "href='/sistema/evidencia#evidencia-ordenes-reales'" in respuesta.text
+            assert "estado actual NO_VERIFICADO" not in respuesta.text
             assert "órdenes reales: NINGUNA" not in respuesta.text
             assert "R" * 40 not in respuesta.text
             assert "Esperando tu autorización" not in respuesta.text
+        # The compact header links to the complete SQLite and receipt context.
+        evidencia = cliente.get("/sistema/evidencia")
+        assert evidencia.status_code == 200
+        assert "id='evidencia-ordenes-reales'" in evidencia.text
+        assert "real_orders_sent=0 en SQLite" in evidencia.text
+        assert "Falta un recibo independiente para el corte actual." in evidencia.text
         history = cliente.get('/api/paper/caucion-allocations')
         assert history.status_code == 200
         assert history.json()['state'] == 'EMPTY'

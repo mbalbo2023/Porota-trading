@@ -26,10 +26,32 @@ import uuid
 
 from rc6_dynamic_universe.common import digest, stamp
 from bs_instrument_contracts import cash_currency
-from rc6_multisource_discovery import canonical_family, canonical_market, canonical_settlement
+from rc6_multisource_discovery import TERM_ALIAS, canonical_family, canonical_market, canonical_settlement
 
 SCHEMA = "RC6_GLOBAL_PPI_BUDGET_V1"
 ENDPOINTS = ("current", "book", "intraday")
+# Keep signed/shared GlobalPPIBudget authority limited to its established
+# three endpoints. PAPER direct read-only recovery serializes ALL allowlisted
+# HTTP GETs through the same cross-process flock and observed 429 breaker.
+# This list is matched against ReadOnlyTransportGuard._GET_PATHS by regression.
+PAPER_DIRECT_GET_ENDPOINTS = frozenset(ENDPOINTS) | frozenset({
+    "marketdata/searchinstrument",
+    "marketdata/search",
+    "marketdata/bonds/estimate",
+    "configuration/instrumenttypes",
+    "configuration/markets",
+    "configuration/settlements",
+    "configuration/quantitytypes",
+    "configuration/operationterms",
+    "configuration/operationtypes",
+    "configuration/operations",
+    "configuration/holidays",
+    "configuration/islocalholiday",
+})
+PAPER_DIRECT_WIRE_BACKPRESSURE = frozenset({
+    "PPI_DIRECT_PROVIDER_429_BREAKER",
+    "PPI_DIRECT_SINGLE_WIRE_BUSY",
+})
 PRIORITIES = ("EXIT_CRITICAL", "OPENED_CRITICAL", "SCALPING_HOT", "STRATEGY_HOT", "WARM", "DISCOVERY")
 CONSUMERS = ("SCANNER", "SCALPING", "EXIT_READER", "TREASURY", "UNSCOPED")
 WINDOW_FIELDS = ("requested", "admitted", "used", "dropped", "borrowed_in", "borrowed_out", "coalesced")
@@ -58,6 +80,39 @@ _PPI_RESPONSE_IDENTITY_FIELDS = {
     "currency": 3, "currencycode": 3, "moneda": 3,
     "settlement": 4, "settlementtype": 4, "settlementused": 4, "term": 4,
 }
+NATIVE_PPI_SETTLEMENT_LITERALS = frozenset(TERM_ALIAS) | {"A-48HS", "A-72HS"}
+
+
+def _native_ppi_response_identity_items(payload):
+    if not isinstance(payload, dict):
+        return
+    for container in (payload, payload.get("instrument"), payload.get("identity")):
+        if isinstance(container, dict):
+            for raw_field, value in container.items():
+                field = str(raw_field).strip().lower().replace("_", "")
+                index = _PPI_RESPONSE_IDENTITY_FIELDS.get(field)
+                if index is not None:
+                    yield index, value
+
+
+def native_ppi_response_settlement(payload):
+    """Return an allowlisted literal observed in a native body, never the query term."""
+    if not isinstance(payload, dict):
+        return "UNVERIFIED", ""
+    values = [value for index, value in _native_ppi_response_identity_items(payload) if index == 4]
+    if not values:
+        return "ABSENT", ""
+    meanings = set()
+    for value in values:
+        if type(value) is not str or not value.isascii() or len(value) > 24:
+            return "UNVERIFIED", ""
+        term = value.strip(" ").upper()
+        if term not in NATIVE_PPI_SETTLEMENT_LITERALS:
+            return "UNVERIFIED", ""
+        meanings.add(TERM_ALIAS.get(term, term))
+    if len(meanings) == 1:
+        return "EXPLICIT", values[0]
+    return "UNVERIFIED", ""
 
 
 def assert_native_ppi_response_identity(payload, expected):
@@ -68,36 +123,29 @@ def assert_native_ppi_response_identity(payload, expected):
     """
     if not isinstance(expected, (tuple, list)) or len(expected) != 5:
         raise ValueError("PPI_RESPONSE_IDENTITY_EXPECTATION_INVALID")
-    if not isinstance(payload, dict):
-        return
-    for container in (payload, payload.get("instrument"), payload.get("identity")):
-        if not isinstance(container, dict):
+    for index, value in _native_ppi_response_identity_items(payload):
+        if value in (None, "") or expected[index] is None:
             continue
-        for raw_field, value in container.items():
-            field = str(raw_field).strip().lower().replace("_", "")
-            index = _PPI_RESPONSE_IDENTITY_FIELDS.get(field)
-            if index is None or value in (None, "") or expected[index] is None:
-                continue
-            try:
-                if index == 1:
-                    actual = canonical_family(value)
-                    wanted = canonical_family(expected[index])
-                elif index == 2:
-                    actual = canonical_market(value)
-                    wanted = canonical_market(expected[index])
-                elif index == 3:
-                    actual = cash_currency(value)
-                    wanted = cash_currency(expected[index])
-                elif index == 4:
-                    actual = canonical_settlement(value, expected[1])
-                    wanted = canonical_settlement(expected[index], expected[1])
-                else:
-                    actual = str(value).strip().upper()
-                    wanted = str(expected[index]).strip().upper()
-                if not actual or actual != wanted:
-                    raise ValueError("PPI_RESPONSE_IDENTITY_MISMATCH")
-            except (TypeError, ValueError) as exc:
-                raise ValueError("PPI_RESPONSE_IDENTITY_MISMATCH") from exc
+        try:
+            if index == 1:
+                actual = canonical_family(value)
+                wanted = canonical_family(expected[index])
+            elif index == 2:
+                actual = canonical_market(value)
+                wanted = canonical_market(expected[index])
+            elif index == 3:
+                actual = cash_currency(value)
+                wanted = cash_currency(expected[index])
+            elif index == 4:
+                actual = canonical_settlement(value, expected[1])
+                wanted = canonical_settlement(expected[index], expected[1])
+            else:
+                actual = str(value).strip().upper()
+                wanted = str(expected[index]).strip().upper()
+            if not actual or actual != wanted:
+                raise ValueError("PPI_RESPONSE_IDENTITY_MISMATCH")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("PPI_RESPONSE_IDENTITY_MISMATCH") from exc
 
 # Review pin is deliberately unset until an independent Ed25519 *reviewer*
 # public key is approved. The signer key is not a runtime secret, never made
@@ -2691,6 +2739,11 @@ class PaperDirectReadBudget:
         self._pending = {}
         self._scope = threading.local()
         self._dataset_id = None
+        self._observed_hold_until = 0.0
+
+    @property
+    def wire_backoff_remaining_seconds(self):
+        return max(0, ceil(self._observed_hold_until - self.clock()))
 
     def _require_paper(self):
         from cg_paper_workspace import checked_path, identity_from_connection
@@ -2717,7 +2770,7 @@ class PaperDirectReadBudget:
         raise BudgetBackpressure("PPI_DIRECT_PAPER_STATE_UNVERIFIED")
 
     def acquire(self, endpoint, *, consumer="UNSCOPED", priority="DISCOVERY"):
-        if endpoint not in ENDPOINTS or consumer not in CONSUMERS or priority not in PRIORITIES:
+        if endpoint not in PAPER_DIRECT_GET_ENDPOINTS or consumer not in CONSUMERS or priority not in PRIORITIES:
             raise BudgetBackpressure("PPI_DIRECT_READ_SCOPE_INVALID")
         self._require_paper()
         lease = uuid.uuid4().hex
@@ -2794,6 +2847,7 @@ class PaperDirectReadBudget:
                 self._write_breaker(fd, {
                     "schema": self.SCHEMA, "consecutive_429": 0, "hold_until": 0})
             breaker = self._load_breaker(fd)
+            self._observed_hold_until = breaker["hold_until"]
             if self.clock() < breaker["hold_until"]:
                 raise BudgetBackpressure("PPI_DIRECT_PROVIDER_429_BREAKER")
             self._require_paper()
@@ -2826,7 +2880,7 @@ class PaperDirectReadBudget:
         self._require_paper()
         scope["started"] = True
 
-    def finish(self, lease, *, status_code=None, error_code=None):
+    def finish(self, lease, *, status_code=None, error_code=None, retry_after_seconds=None):
         scope = self._active(lease)
         if not scope["started"] or scope["finished"]:
             raise BudgetBackpressure("PPI_DIRECT_WIRE_FINISH_UNVERIFIED")
@@ -2834,7 +2888,10 @@ class PaperDirectReadBudget:
         now = self.clock()
         if status_code == 429:
             state["consecutive_429"] = min(5, state["consecutive_429"] + 1)
-            state["hold_until"] = now + min(900, 30 * 2**state["consecutive_429"])
+            minimum = min(900, 30 * 2**state["consecutive_429"])
+            provider_delay = (retry_after_seconds if type(retry_after_seconds) is int
+                              and 0 <= retry_after_seconds <= 86400 else 0)
+            state["hold_until"] = now + max(minimum, provider_delay)
         elif status_code == 200:
             state["consecutive_429"] = 0
             state["hold_until"] = 0
@@ -2843,6 +2900,7 @@ class PaperDirectReadBudget:
             # a successful data read. Short conservative retry suppression.
             state["hold_until"] = now + 10
         self._write_breaker(scope["fd"], state)
+        self._observed_hold_until = state["hold_until"]
         scope["finished"] = True
 
     def report_error(self, endpoint, code):

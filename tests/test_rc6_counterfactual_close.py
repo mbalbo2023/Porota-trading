@@ -1,0 +1,288 @@
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import json
+import sqlite3
+
+import pytest
+
+from cg_paper_workspace import mark_new_database
+import rc6_counterfactual_close as close
+from rc6_decision_evidence_report import _canonical_hash, publish
+from rc6_counterfactual_learning import read_bounded
+from rc6_trader_dashboard.counterfactuals import profile_decisions, profiles
+from rc6_trader_dashboard.projection import Projection, Store
+
+UTC = timezone.utc
+NOW = datetime(2026, 12, 2, 21, 10, tzinfo=UTC)
+FIRST = NOW.replace(hour=14, minute=0)
+
+
+@pytest.fixture
+def source(tmp_path, monkeypatch):
+    path = tmp_path / "paper.db"
+    monkeypatch.setenv("PAPER_V17_DB_PATH", str(path))
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        mark_new_database(writer)
+        writer.executescript("""
+            CREATE TABLE observer_state(id INTEGER PRIMARY KEY,mode TEXT,real_orders_sent INTEGER,session_state TEXT);
+            INSERT INTO observer_state VALUES(1,'PRODUCTION_PAPER',0,'MARKET_CLOSED');
+            CREATE TABLE decision_evidence_snapshots(decision_key TEXT PRIMARY KEY,captured_at TEXT,
+                payload_sha256 TEXT,payload_json TEXT);
+            CREATE INDEX idx_decision_evidence_captured ON decision_evidence_snapshots(captured_at,decision_key);
+            CREATE TABLE paper_positions(paper_id TEXT PRIMARY KEY,status TEXT,net_pnl TEXT,closed_at TEXT);
+        """)
+        yield path, writer
+
+
+def add(writer, key, at=FIRST, *, change=None, wrong_hash=False):
+    stamp = at.isoformat() if isinstance(at, datetime) else at
+    data = {"schema": "rc6.decision-inputs.v1", "capture_phase": "NATIVE_DECISION",
+            "decision_key": str(key), "captured_at": stamp,
+            "decision": {"final_result": "HOLD", "symbol": "GGAL"},
+            "quote_used": {"symbol": "GGAL", "currency": "ARS", "asset_class": "ACCIONES",
+                           "market": "BYMA", "settlement": "A-24HS", "observed_at": stamp},
+            "inputs_used": {"hard_safety": {"real_orders_blocked": True, "market_admission": True},
+                            "candidate": {"action": "BUY", "score": ".7", "score_threshold": ".65",
+                                          "spread_bps": 90, "max_spread_bps": 200,
+                                          "confirmation_count": 8, "required_confirmations": 8}}}
+    if change:
+        change(data)
+    writer.execute("INSERT INTO decision_evidence_snapshots VALUES(?,?,?,?)",
+                   (str(key), stamp, "bad" if wrong_hash else _canonical_hash(data), json.dumps(data)))
+
+
+def test_full_session_uses_existing_job_and_both_dashboard_panels(source, monkeypatch):
+    path, db = source
+    import rc6_decision_evidence_report as compatibility_report
+    monkeypatch.setattr(compatibility_report, "DEFAULT_ROOT", path.parent / "compatibility")
+    for k in range(510):
+        add(db, k, FIRST + timedelta(seconds=k))
+    add(db, "older", "2026-12-02T02:59:59.999999+00:00")
+    add(db, "boundary", "2026-12-02T00:00:00-03:00")
+    add(db, "aux", change=lambda d: d.update(schema="RC6_FUTURE_ATOMIC_PPI_QUOTE_V1"))
+    db.commit()
+    from rc6_audit_evidence import sqlite_snapshot
+    def unexpected(*args, **kwargs):
+        pytest.fail("the IOL decision producer attempted a full database copy")
+    monkeypatch.setattr(sqlite_snapshot, "readonly_copy", unexpected)
+    before = path.read_bytes(), path.with_name(path.name+"-wal").read_bytes()
+    report = publish(db_path=path, postclose=True, source_at=NOW, snapshot_path=path.with_name("missing.json"))
+    assert report["counterfactual_closure"]["state"] == "COMPLETE"
+    assert report["counterfactual_closure"]["inspected"] == 512
+    assert report["counterfactual_closure"]["decisions"] == 511
+    assert report["counterfactual_closure"]["auxiliary"] == 1
+    assert report["counterfactual_closure"]["release_sha"] == "a"*40
+    assert (path.read_bytes(), path.with_name(path.name+"-wal").read_bytes()) == before
+    assert not (path.parent / "artifacts" / path.name / "sqlite-read-scratch").exists()
+    rows = read_bounded(as_of=NOW, offset=1020)
+    assert len(rows["rows"]) == 2 and rows["total"] == rows["counts"]["WOULD_CONFIRM"] == 1022
+    assert all(row["original_decision"] == "HOLD" and row["entry_authority"] is False for row in rows["rows"])
+    with Store(path, now=NOW) as store:
+        p = Projection(store)
+        main, counts = profiles(p)
+        first = profile_decisions(p)
+        assert main.total == sum(counts.values()) == 1022 and first.total == 511
+        assert first.rows and all(r["balanced"] == "CANDIDATE_OPEN" for r in first.rows)
+
+
+def test_manifest_late_input_failure_retry_and_hash_divergence(source, monkeypatch):
+    _, db = source
+    for i in range(75):
+        add(db, f"{i:03d}")
+    db.commit()
+    original = close._insert_result
+    def concurrent(out, cid, r, at):
+        if r["decision_key"] == "001":
+            add(db, "late")
+            db.commit()
+        original(out, cid, r, at)
+    monkeypatch.setattr(close, "_insert_result", concurrent)
+    assert close.materialize(at=NOW)["decisions"] == 75
+    def interrupted(out, cid, r, at):
+        original(out, cid, r, at)
+        raise sqlite3.OperationalError("INTERRUPTED_TEST")
+    monkeypatch.setattr(close, "_insert_result", interrupted)
+    with pytest.raises(sqlite3.OperationalError):
+        close.materialize(at=NOW+timedelta(seconds=1))
+    after = read_bounded(as_of=NOW+timedelta(seconds=1))
+    assert after["total"] == 150 and "INTERRUPTED_TEST" in after["reason"]
+    monkeypatch.setattr(close, "_insert_result", original)
+    retry = close.materialize(at=NOW+timedelta(seconds=2))
+    assert (retry["decisions"], retry["revision"]) == (76, 2)
+    assert close.materialize(at=NOW+timedelta(seconds=3))["revision"] == 2
+    assert read_bounded(as_of=NOW+timedelta(seconds=3))["total"] == 152
+    assert read_bounded(as_of=NOW)["total"] == 150
+    db.execute("UPDATE decision_evidence_snapshots SET payload_sha256='different' WHERE decision_key='002'")
+    db.commit()
+    with pytest.raises(ValueError, match="IMMUTABLE_DECISION_DIVERGED"):
+        close.materialize(at=NOW+timedelta(seconds=4))
+    assert read_bounded(as_of=NOW+timedelta(seconds=4))["total"] == 152
+
+
+def test_empty_session_is_measured_and_bad_inputs_have_reasons(source):
+    _, db = source
+    assert close.materialize(at=NOW)["decisions"] == 0
+    zero = read_bounded(as_of=NOW)
+    assert zero["total"] == 0 and set(zero["counts"].values()) == {0}
+    add(db, "bad-hash", wrong_hash=True)
+    add(db, "unknown-identity", change=lambda d: d["quote_used"].update(settlement=""))
+    add(db, "future-quote", change=lambda d: d["quote_used"].update(book_at=NOW.isoformat()))
+    add(db, "hard-gate", change=lambda d: d["inputs_used"]["hard_safety"].update(market_admission=False))
+    db.commit()
+    when = NOW+timedelta(seconds=1)
+    close.materialize(at=when)
+    page = read_bounded(as_of=when)
+    assert page["total"] == 8 and page["counts"]["INSUFFICIENT_EVIDENCE"] == 6
+    assert page["counts"]["WOULD_REJECT"] == 2
+    assert {r["reason"] for r in page["rows"] if r["outcome"] == "INSUFFICIENT_EVIDENCE"} == {
+        "DECISION_HASH_MISMATCH", "CONTRACT_IDENTITY_INCOMPLETE", "DECISION_INPUT_AFTER_CAPTURE"}
+    with pytest.raises(ValueError, match="POSTCLOSE_SESSION_REQUIRED"):
+        close.materialize(at=FIRST)
+    db.execute("UPDATE observer_state SET real_orders_sent=1")
+    db.commit()
+    with pytest.raises(ValueError, match="POSTCLOSE_PAPER_STATE_UNVERIFIED"):
+        close.materialize(at=when)
+    assert "POSTCLOSE_PAPER_STATE_UNVERIFIED" in read_bounded(as_of=when)["reason"]
+
+def test_previous_close_reconciles_late_decision_without_mixing_next_day(source):
+    _, db = source
+    add(db, "early")
+    db.commit()
+    first = close.materialize(at=NOW)
+    add(db, "late")
+    add(db, "today", FIRST + timedelta(days=1))
+    db.commit()
+    tomorrow = NOW + timedelta(days=1)
+    second = close.materialize(at=tomorrow)
+    previous = read_bounded(as_of=tomorrow, session=first["session"])
+    assert second["decisions"] == 1 and second["previous_session"]["revision"] == 2
+    assert previous["decision_total"] == 2 and previous["total"] == 4
+    assert read_bounded(as_of=tomorrow)["total"] == 2
+    assert read_bounded(as_of=tomorrow, session="2026-11-26")["total"] is None
+
+
+def test_first_failure_cannot_expose_legacy_counts_as_current(source, monkeypatch):
+    _, db = source
+    add(db, "closed")
+    db.commit()
+    monkeypatch.setenv("ALLOW_REAL_ORDERS", "true")
+    with pytest.raises(ValueError, match="POSTCLOSE_PAPER_SAFETY_CONTRADICTION"):
+        close.materialize(at=NOW)
+    first = read_bounded(as_of=NOW)
+    assert first["total"] is None and first["counts"] == {} and "SAFETY_CONTRADICTION" in first["reason"]
+
+
+def native_spot_clock(data):
+    signal = (FIRST + timedelta(milliseconds=700)).isoformat()
+    decision = (FIRST + timedelta(seconds=1)).isoformat()
+    data.update(signal_at=signal, decision_at=decision, runtime={
+        "strategy_id": "SPOT_MOMENTUM_BASELINE", "clock_mode": "NATIVE",
+        "signal_at": signal, "decision_at": decision})
+
+
+def test_native_spot_uses_signal_and_decision_without_lookahead(source):
+    _, db = source
+    def change(key):
+        def mutate(p):
+            native_spot_clock(p)
+            if key == "late_book":
+                p["quote_used"]["book_at"] = (FIRST + timedelta(seconds=2)).isoformat()
+            elif key == "after_signal":
+                p["quote_used"]["trade_at"] = (FIRST + timedelta(milliseconds=800)).isoformat()
+            elif key == "future_sample":
+                p["inputs_used"]["entry_signal_inputs"] = {"price_samples": [{
+                    "price": "100", "source_at": FIRST.isoformat(), "received_at": FIRST.isoformat(),
+                    "known_at": (FIRST + timedelta(milliseconds=800)).isoformat()}]}
+            elif key == "contradiction":
+                p["runtime"]["decision_at"] = FIRST.isoformat()
+            elif key == "simulated_clock":
+                p["runtime"]["clock_mode"] = "EVENT_TIME_SIMULATION_UNVERIFIED"
+            elif key == "short_circuit":
+                p["inputs_used"] = {"reason_code": "SIGNAL_WARMUP"}
+        return mutate
+    keys = ("eligible", "late_book", "after_signal", "future_sample", "contradiction",
+            "simulated_clock", "short_circuit")
+    for key in keys:
+        add(db, key, change=change(key))
+    db.commit()
+    close.materialize(at=NOW)
+    rows = close.read_page(as_of=NOW, offset=0, limit=20)
+    assert rows["counts"]["WOULD_CONFIRM"] == 2
+    assert {r["decision_key"]:r["reason"] for r in rows["rows"]} == {
+        "eligible":"PROFILE_ENTRY_CRITERIA_MET", "late_book":"DECISION_INPUT_AFTER_DECISION",
+        "after_signal":"DECISION_INPUT_AFTER_SIGNAL", "contradiction":"DECISION_NATIVE_CLOCK_MISMATCH",
+        "future_sample":"DECISION_INPUT_AFTER_SIGNAL",
+        "simulated_clock":"DECISION_INPUT_AFTER_CAPTURE", "short_circuit":"ENTRY_PROFILE_INPUTS_NOT_RECORDED"}
+
+
+def test_previous_rules_remain_visible_and_next_closure_recomputes_last_session(source, monkeypatch):
+    _, db = source
+    add(db, "legacy", change=native_spot_clock)
+    db.commit()
+    with monkeypatch.context() as old:
+        old.setattr(close, "RULES", close.PREVIOUS_RULES)
+        old.setattr(close, "_input_clock_error", lambda *args: "DECISION_INPUT_AFTER_CAPTURE")
+        close.materialize(at=NOW)
+    assert read_bounded(as_of=NOW)["counts"]["INSUFFICIENT_EVIDENCE"] == 2
+    tomorrow = NOW + timedelta(days=1)
+    close.materialize(at=tomorrow)
+    original = close.read_page(as_of=NOW, session=NOW.date().isoformat(), offset=0)
+    revised = close.read_page(as_of=tomorrow, session=NOW.date().isoformat(), offset=0)
+    assert (original["rules"], original["counts"]["INSUFFICIENT_EVIDENCE"]) == (close.PREVIOUS_RULES, 2)
+    assert (revised["rules"], revised["counts"]["WOULD_CONFIRM"]) == (close.RULES, 2)
+    assert original["manifest"] == revised["manifest"]
+    assert close.materialize(at=tomorrow)["previous_session"]["revision"] == 1
+
+
+def test_new_rules_cannot_publish_a_changed_original_hash(source, monkeypatch):
+    _, db = source
+    add(db, "original", change=native_spot_clock)
+    db.commit()
+    with monkeypatch.context() as old:
+        old.setattr(close, "RULES", close.PREVIOUS_RULES)
+        close.materialize(at=NOW)
+    db.execute("DELETE FROM decision_evidence_snapshots WHERE decision_key='original'")
+    add(db, "original", change=lambda payload: payload["decision"].update(final_result="BLOCKED"))
+    db.commit()
+    with pytest.raises(ValueError, match="IMMUTABLE_DECISION_DIVERGED"):
+        close.materialize(at=NOW + timedelta(seconds=1))
+    current = close.read_page(as_of=NOW + timedelta(seconds=1), offset=0)
+    assert current["rules"] == close.PREVIOUS_RULES
+    assert current["counts"]["WOULD_CONFIRM"] == 2
+
+
+def test_scalping_identity_binds_the_exact_old_contract_and_preserves_future_quote_rejection(source):
+    from rc6_dynamic_universe.common import digest
+    from rc6_shadow_runtime.entry_signals import native_entry_snapshot
+    _, db = source
+    config = {"strategy_id": "SCALPING_BASELINE", "strategy_version":"V2", "configuration_fingerprint":"fixture"}
+    for symbol, variant in (("AAA","old"), ("BBB","wrong_key"), ("CCC","new"), ("DDD","future_quote"),
+                            ("EEE", "wrong_contract_with_symbol")):
+        signal=(FIRST+timedelta(seconds=1)).isoformat()
+        stamp=FIRST.isoformat() if variant!="future_quote" else (FIRST+timedelta(seconds=2)).isoformat()
+        five=(symbol,"ACCIONES","BYMA","ARS","A-24HS")
+        quote=dict(zip(("symbol","asset_class","market","currency","settlement"),five))
+        quote.update(observed_at=stamp,book_at=stamp)
+        key=f"scalping-native:{digest(five)}:{signal}:{stamp}"
+        if variant=="wrong_key":
+            key="scalping-native:unrelated"
+        data=native_entry_snapshot(decision_key=key,quote=quote,action="HOLD",score=".4",reason="LOW",
+            signal_at=signal,decision_at=signal,entry_signal_inputs={},**config)
+        assert data["decision"]["symbol"]==symbol
+        if variant in {"old","wrong_key"}:
+            del data["decision"]["symbol"]
+        if variant == "wrong_contract_with_symbol":
+            data["quote_used"]["settlement"] = "A-CI"
+        db.execute("INSERT INTO decision_evidence_snapshots VALUES(?,?,?,?)",
+                   (key,stamp,_canonical_hash(data),json.dumps(data)))
+    db.commit()
+    close.materialize(at=NOW)
+    rows=close.read_page(as_of=NOW,offset=0)
+    assert rows["counts"]["INSUFFICIENT_EVIDENCE"]==10
+    from collections import Counter
+    assert Counter(r["reason"] for r in rows["rows"])=={
+        "SCALPING_ENTRY_PROFILE_NOT_APPLICABLE":4, "CONTRACT_IDENTITY_INCOMPLETE":4,
+        "DECISION_INPUT_AFTER_DECISION":2}

@@ -19,7 +19,7 @@ from scripts import porota_rootless_host as host
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA, TREE = "a" * 40, "b" * 40
-CHILDREN = ("scanner", "performance", "dynamic_shadow", "exit_reader", "notifications",
+CHILDREN = ("ppi_gateway", "scanner", "dynamic_shadow", "exit_reader", "notifications",
             "candles", "intraday_scalping", "caucion_cash_sweep")
 NOW = datetime(2026, 11, 15, 18, 0, tzinfo=timezone.utc)
 STARTED = NOW - timedelta(seconds=30)
@@ -34,7 +34,8 @@ def controller_snapshot():
                          for index, name in enumerate(CHILDREN)}}
 
 
-def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monkeypatch):
+@pytest.mark.parametrize("shadow_isolated", [False, True])
+def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monkeypatch, shadow_isolated):
     """Changing Compose to the scanner alone must fail even when it stays alive."""
     from be_paper_engine import PaperStore
 
@@ -46,6 +47,9 @@ def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monke
     environment, _ = host.runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "fixture-only"}, SHA, TREE)
     for key, value in environment.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.delenv(host.SHADOW_ISOLATED_ENV, raising=False)
+    if shadow_isolated:
+        monkeypatch.setenv(host.SHADOW_ISOLATED_ENV, "1")
     monkeypatch.setenv("PAPER_V17_DB_PATH", store.path)
     monkeypatch.setenv("POROTA_RUNTIME_SCHEMA_READY", "")
     monkeypatch.setattr(entry, "runtime_store", lambda: store)
@@ -55,9 +59,9 @@ def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monke
     assert entry.main([]) == 0
     assert len(clocks) == 1 and clocks[0][0] is store
     children = clocks[0][1]
-    assert children.commands == {
+    expected = {
+        "ppi_gateway": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--ppi-gateway-worker"],
         "scanner": [sys.executable, str(ROOT / "bf_production_paper_observer.py")],
-        "performance": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--performance-worker"],
         "dynamic_shadow": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--dynamic-shadow-worker"],
         "exit_reader": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--exit-reader"],
         "notifications": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--notification-worker"],
@@ -65,7 +69,92 @@ def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monke
         "intraday_scalping": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--intraday-scalping-worker"],
         "caucion_cash_sweep": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--caucion-cash-sweep-worker"],
     }
+    if shadow_isolated:
+        del expected["dynamic_shadow"]
+    assert children.commands == expected
     assert not children.processes  # A plan test never claims actual child startup.
+
+
+@pytest.mark.parametrize(("provider", "enable"), [("IOL_REST", "0"), ("PPI", "1")])
+def test_performance_capture_cli_requires_managed_iol_activation(tmp_path, monkeypatch, provider, enable):
+    from unittest.mock import patch
+
+    entry = importlib.import_module("bv_paper_runtime")
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", provider)
+    monkeypatch.setenv("POROTA_RC6_PERFORMANCE_SHADOW_CAPTURE", enable)
+    monkeypatch.setattr(entry, "database_path", lambda: tmp_path / "observer.db")
+    monkeypatch.setattr(signal, "signal", lambda *_: None)
+    with patch("rc6_performance.capture.run_worker", side_effect=AssertionError("writer was reached")):
+        with pytest.raises(ValueError, match="PERFORMANCE_SHADOW_CAPTURE_DISABLED"):
+            entry.main(["--performance-worker"])
+    assert not list(tmp_path.glob("*performance*"))
+
+
+def test_performance_worker_entry_uses_read_only_source_path(tmp_path, monkeypatch):
+    from rc6_performance.capture import CAPTURE_ENV
+    from rc6_performance.segments import SHADOW_DISK_RESERVE_BYTES
+
+    entry = importlib.import_module("bv_paper_runtime")
+    source = tmp_path / "observer.db"
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setenv(CAPTURE_ENV, "1")
+    monkeypatch.setattr(signal, "signal", lambda *_: None)
+    monkeypatch.setattr(entry, "database_path", lambda: source)
+    monkeypatch.setattr(entry, "runtime_store", lambda: pytest.fail("capture cannot open a runtime writer"))
+    observed = []
+    monkeypatch.setattr("rc6_performance.capture.run_worker",
+                        lambda path, stop, *, minimum_free_bytes: observed.append((path, minimum_free_bytes)))
+    assert entry.main(["--performance-worker"]) == 0
+    assert observed == [(source, SHADOW_DISK_RESERVE_BYTES)]
+
+
+def test_exit_clock_keeps_supervisor_but_never_opens_performance_telemetry(tmp_path, monkeypatch):
+    """Optional exit_probes are OFF; EXIT heartbeat and child lifecycle remain ON."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    entry = importlib.import_module("bv_paper_runtime")
+    observed = {"heartbeat": [], "closed": False, "ticks": 0, "child_polls": 0,
+                "future_rounds": 0, "health_rounds": 0}
+    broker = SimpleNamespace(session_policy=object(),
+        supervise_futures=lambda *_: observed.update(future_rounds=observed["future_rounds"] + 1),
+        mark_equity=lambda *_args, **_kw: None)
+    monkeypatch.setattr(entry, "broker_from_environment", lambda *_args, **_kw: broker)
+
+    class Supervisor:
+        def heartbeat(self, *args):
+            observed["heartbeat"].append(args)
+
+        def tick(self):
+            observed["ticks"] += 1
+
+    def make_supervisor(*_args, **kwargs):
+        assert kwargs["telemetry"] is None
+        return Supervisor()
+
+    monkeypatch.setattr(entry, "PositionExitSupervisor", make_supervisor)
+    monkeypatch.setattr(entry, "publish_child_health", lambda *_args, **_kw:
+                        observed.update(health_rounds=observed["health_rounds"] + 1))
+    children = SimpleNamespace(
+        poll=lambda: observed.update(child_polls=observed["child_polls"] + 1),
+        close=lambda: observed.update(closed=True))
+
+    class OneTickStop:
+        done = False
+
+        def is_set(self):
+            return self.done
+
+        def wait(self, _interval):
+            self.done = True
+
+    with patch("rc6_performance.capture.ExitTelemetry", side_effect=AssertionError("telemetry writer was reached")):
+        entry.run_clock(SimpleNamespace(path=str(tmp_path / "observer.db")), children, OneTickStop(),
+                        clock_fn=lambda: NOW.isoformat())
+    assert observed["closed"] is True
+    assert observed["ticks"] == observed["child_polls"] == observed["future_rounds"] == observed["health_rounds"] == 1
+    assert observed["heartbeat"] and observed["heartbeat"][-1][1] == "STOPPED"
+    assert not list(tmp_path.glob("*performance*"))
 
 
 def classify(health):
@@ -81,6 +170,31 @@ def test_controller_accepts_only_current_live_topology():
     assert result["children"] == sorted(CHILDREN)
     assert result["source_sha"] == SHA and result["source_tree"] == TREE
     assert "real_orders_sent" not in result  # The database remains the counter authority.
+
+
+def test_isolated_controller_rejects_a_second_shadow_inside_the_observer():
+    health = controller_snapshot()
+    params = dict(source_sha=SHA, source_tree=TREE, now=NOW, started=STARTED, shadow_isolated=True)
+    assert host.classify_controller(health, **params)["reason"] == "CONTROLLER_CHILD_ROLES_MISMATCH"
+    del health["children"]["dynamic_shadow"]
+    assert host.classify_controller(health, **params)["status"] == "READY"
+
+
+def test_controller_rejects_legacy_performance_child_even_when_reported_running():
+    old = controller_snapshot()
+    old["children"]["performance"] = {"state": "RUNNING", "pid": 909,
+        "started_at": (STARTED + timedelta(seconds=1)).isoformat(), "alive": True}
+    result = classify(old)
+    assert result["status"] == "PENDING"
+    assert result["reason"] == "CONTROLLER_CHILD_ROLES_MISMATCH"
+
+
+def test_controller_blocks_missing_single_ppi_gateway_child():
+    without_owner = controller_snapshot()
+    without_owner["children"].pop("ppi_gateway", None)
+    result = classify(without_owner)
+    assert result["status"] == "PENDING"
+    assert result["reason"] == "CONTROLLER_CHILD_ROLES_MISMATCH"
 
 
 @pytest.mark.parametrize("change", [

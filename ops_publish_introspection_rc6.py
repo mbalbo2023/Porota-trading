@@ -61,7 +61,10 @@ def sanitize(report):
     observer = _pick(report.get("observer"), (
         "mode", "process_state", "session_state", "ppi_auth", "heartbeat_at",
         "last_market_data_at", "real_orders_sent", "http_allowed", "http_blocked",
+        "market_provider",
     ))
+    if observer["market_provider"] not in {"IOL_REST", "PPI"}:
+        observer.pop("market_provider")
     workers = {}
     for name, value in (report.get("workers") or {}).items():
         if EVENT_NAME.fullmatch(str(name).upper()):
@@ -82,7 +85,7 @@ def sanitize(report):
             })
     cauciones = _pick(report.get("caucion_readiness"), (
         "declared", "queries", "observed_contracts", "complete_offers",
-        "placed_today", "state",
+        "placed_today", "state", "offer_checked_at",
     ))
     for field in ("missing_offer_requirements", "missing_policy_requirements"):
         cauciones[field] = [
@@ -140,7 +143,7 @@ def sanitize(report):
             {
                 **_pick(item, ("instrument_type", "declared", "queries", "observed_count",
                                "ready_paper_count", "discovery_status", "checked_at",
-                               "excluded_by_default")),
+                               "ready_paper_count_scope", "excluded_by_default")),
                 "capabilities": _named_counts(item.get("capabilities"), "capability", "count"),
             }
             for item in (report.get("family_readiness") or [])[:30]

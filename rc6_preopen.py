@@ -19,12 +19,16 @@ import json
 import shutil
 import sqlite3
 import subprocess
+from contextlib import closing
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import ak_byma_calendar as byma
 from bu_instrument_catalog import rc6_underlying_opening_block
-from rc6_paper_admission_gate import focus_contracts, operator_pause_reason, publish_preopen
+from rc6_paper_admission_gate import (
+    REVALIDATION_PHASE, focus_contracts, operator_pause_reason, publish_preopen,
+    publish_release_revalidation,
+)
 from scripts import porota_rootless_host as rootless
 from scripts.rc6_operator_paper_rearm import evaluate_rearm, trusted_operator_pause
 
@@ -48,6 +52,12 @@ REQUIRED_TIMERS = (
     'porota-candle-integrity-rc6.timer',
     'porota-byma-morning-watch-rc6.timer',
 )
+IOL_PREOPEN_RED_REASONS = frozenset({
+    'IOL_OBSERVER_DB_READ_FAILED', 'IOL_OBSERVER_STATE_MISSING', 'IOL_PAPER_MODE_UNVERIFIED',
+    'IOL_PAPER_ORDER_COUNT_UNVERIFIED', 'IOL_REAL_ORDER_OBSERVED', 'IOL_LEGACY_AUTH_STATE_UNSAFE',
+    'IOL_OBSERVER_PROCESS_NOT_READY', 'IOL_OBSERVER_HEARTBEAT_INVALID', 'IOL_OBSERVER_HEARTBEAT_STALE',
+    'IOL_OWNER_STATUS_UNAVAILABLE', 'IOL_OWNER_REGISTRATION_INCOMPLETE', 'IOL_TRADE_STREAM_UNVERIFIED',
+})
 
 # A186: an upstream session/freshness failure must not veto a frozen Deploy V2
 # artifact. This is deliberately narrower than the normal PAPER preopen gate:
@@ -233,9 +243,9 @@ def _rootless_identity():
 def _rootless_container(identity, name, deploy_scheduler_candidate):
     current, _release = rootless.read_release_state(identity)
     roles = current.get('roles')
-    rootless.require(isinstance(roles, dict) and set(roles) == {'observer', 'dashboard'} and
+    rootless.require(isinstance(roles, dict) and set(roles) == set(rootless.runtime_roles(current)) and
                      all(isinstance(cid, str) and rootless.CID.fullmatch(cid) for cid in roles.values()) and
-                     len(set(roles.values())) == 2, 'PREOPEN_ROOTLESS_PAIR_INVALID')
+                     len(set(roles.values())) == len(roles), 'PREOPEN_ROOTLESS_TOPOLOGY_INVALID')
     role = {'porota_production_observer': 'observer',
             'porota_production_dashboard': 'dashboard'}.get(name)
     rootless.require(role is not None, 'PREOPEN_ROOTLESS_ROLE_INVALID')
@@ -299,7 +309,27 @@ def container(name, require_readonly=False, deploy_scheduler_candidate=None):
             'reason':reason}
 
 
+def _iol_owner_status():
+    from scripts.porota_rootless_jobs import verified_host
+
+    identity = _rootless_identity()
+    if identity is None:
+        return {}
+    manager, current, _ = verified_host(ROOT, identity)
+    if current.get("market_provider") != "IOL_REST":
+        return {}
+    probe = (
+        "import json; from scripts.porota_rootless_host import observe_iol_owner; "
+        "print(json.dumps(observe_iol_owner('/app/data/paper_v17/observer_v17.db')))"
+    )
+    result = rootless.decode(manager.docker.call("container", "exec", current["roles"]["observer"],
+                                               "python", "-B", "-c", probe, timeout=6))
+    return result if isinstance(result, dict) else {}
+
+
 def observer_db():
+    if os.getenv('POROTA_RC6_MARKET_PROVIDER') == 'IOL_REST':
+        return _iol_observer_db()
     try:
         c = sqlite3.connect(f'file:{DB}?mode=ro', uri=True, timeout=20)
         c.row_factory = sqlite3.Row
@@ -348,6 +378,63 @@ def observer_db():
         return {'state':'RED','detail':f'{type(exc).__name__}:{exc}'}
 
 
+def _iol_paper_state_reason(state):
+    if not state:
+        return 'IOL_OBSERVER_STATE_MISSING'
+    if state.get('mode') != 'PRODUCTION_PAPER':
+        return 'IOL_PAPER_MODE_UNVERIFIED'
+    orders = state.get('real_orders_sent')
+    if type(orders) is not int or orders < 0:
+        return 'IOL_PAPER_ORDER_COUNT_UNVERIFIED'
+    if orders:
+        return 'IOL_REAL_ORDER_OBSERVED'
+    if str(state.get('ppi_auth') or '').upper() != 'NOT_ATTEMPTED':
+        return 'IOL_LEGACY_AUTH_STATE_UNSAFE'
+    if state.get('process_state') not in {'WAITING_MARKET', 'READY_PREOPEN', 'RUNNING'}:
+        return 'IOL_OBSERVER_PROCESS_NOT_READY'
+    try:
+        pulse = datetime.fromisoformat(state.get('heartbeat_at') or '')
+        if pulse.utcoffset() is None:
+            return 'IOL_OBSERVER_HEARTBEAT_INVALID'
+        if not 0 <= (datetime.now(TZ) - pulse).total_seconds() <= 120:
+            return 'IOL_OBSERVER_HEARTBEAT_STALE'
+    except (ValueError, TypeError):
+        return 'IOL_OBSERVER_HEARTBEAT_INVALID'
+    return None
+
+
+def _iol_observer_db():
+    result = {'state': 'RED', 'bounded_readonly_probe': 'RED', 'market_provider': 'IOL_REST'}
+    try:
+        with closing(sqlite3.connect(DB.as_uri() + '?mode=ro', uri=True, timeout=1)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute('PRAGMA query_only=ON')
+            connection.execute('BEGIN')
+            schema = int(connection.execute('PRAGMA schema_version').fetchone()[0])
+            row = connection.execute('SELECT mode,process_state,session_state,ppi_auth,real_orders_sent,'
+                                     'heartbeat_at FROM observer_state WHERE id=1').fetchone()
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return {**result, 'reason': 'IOL_OBSERVER_DB_READ_FAILED'}
+    state = dict(row) if row else {}
+    result.update(bounded_readonly_probe='GREEN', schema_version=schema, observer_state=state)
+    reason = _iol_paper_state_reason(state)
+    if reason:
+        return {**result, 'reason': reason}
+    try:
+        owner = _iol_owner_status()
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        owner = {}
+    registrations = owner.get('registered') if isinstance(owner, dict) else None
+    if not owner:
+        return {**result, 'reason': 'IOL_OWNER_STATUS_UNAVAILABLE'}
+    if not isinstance(registrations, dict) or set(registrations) != {'scanner', 'exit_reader'}:
+        return {**result, 'reason': 'IOL_OWNER_REGISTRATION_INCOMPLETE'}
+    if owner.get('trade_stream_configured') is not True:
+        return {**result, 'reason': 'IOL_TRADE_STREAM_UNVERIFIED'}
+    return {**result, 'state': 'GREEN', 'reason': 'IOL_EXECUTABLE_EVIDENCE_REQUIRED_AT_ADMISSION',
+            'iol_owner_authenticated': owner.get('authenticated') is True}
+
+
 def runtime_contracts(connection, now):
     """Read-only WS15 invariants from the canonical SQLite runtime."""
     tables = {row[0] for row in connection.execute(
@@ -360,19 +447,26 @@ def runtime_contracts(connection, now):
     missing = sorted(required - tables)
     if missing:
         return {'state':'RED','reason':'WS15_RUNTIME_TABLES_MISSING','missing':missing}
-    residual = [dict(row) for row in connection.execute("""
+    cohort = [dict(row) for row in connection.execute("""
       SELECT instrument_type,status,can_simulate,COUNT(*) AS count
       FROM candidate_identity_v2
-      WHERE instrument_type IN ('OPCIONES','FUTUROS','ON','OBLIGACIONES')
       GROUP BY instrument_type,status,can_simulate
       ORDER BY instrument_type,status,can_simulate""")]
+    residual = [row for row in cohort
+                if row["instrument_type"] in {"OPCIONES", "FUTUROS", "ON", "OBLIGACIONES"}]
     unclassified = sum(row['count'] for row in residual
                        if row['status'] not in {'AVAILABLE','PAUSED_EXPLICIT'}
                        or (row['status']=='AVAILABLE') != bool(row['can_simulate']))
-    scalping_eligible = connection.execute("""SELECT COUNT(*)
-      FROM candidate_identity_v2
-      WHERE status='AVAILABLE' AND can_simulate=1
-        AND instrument_type IN ('ACCIONES','CEDEARS','ETFS')""").fetchone()[0]
+    coverage = {}
+    for row in cohort:
+        family = coverage.setdefault(row["instrument_type"], {"keys": 0, "eligible": 0})
+        family["keys"] += row["count"]
+        if row["status"] == "AVAILABLE" and row["can_simulate"] == 1:
+            family["eligible"] += row["count"]
+    scalping_eligible = sum(coverage.get(family, {}).get("eligible", 0)
+                            for family in ("ACCIONES", "CEDEARS", "ETFS"))
+    refresh = (connection.execute("SELECT state FROM candidate_refresh_state WHERE id=1").fetchone()
+               if "candidate_refresh_state" in tables else None)
     workers = {}
     # This is an infrastructure and PAPER/0 check. There is no universal
     # business minimum of spot/scalping candidates: one unrelated family being
@@ -408,6 +502,8 @@ def runtime_contracts(connection, now):
     return {'state':'GREEN' if ok else 'RED',
             'residual_classification':residual,
             'unclassified_residuals':unclassified,
+            'paper_contract_coverage_by_family':coverage,
+            'paper_contract_coverage_publication':refresh[0] if refresh else "NO_VERIFICADO",
             'scalping_eligible_identities':scalping_eligible,
             'scalping_family_readiness':('HAS_CANDIDATES' if scalping_eligible
                                           else 'NO_READY_SPOT_CANDIDATES'),
@@ -416,6 +512,9 @@ def runtime_contracts(connection, now):
 
 def iol_reference_state(today):
     """IOL failure is a provenance state, never a synthetic zero value."""
+    if os.getenv('POROTA_RC6_MARKET_PROVIDER') == 'IOL_REST':
+        return {'state':'AMBER','source':'IOL_REST','reason':'IOL_REFERENCE_ONLY',
+                'fallback_order':[], 'decision_effect':'OBSERVE_ONLY'}
     try:
         payload = json.loads(IOL_FAMILY_REFERENCE.read_text(encoding='utf-8'))
         cache = str(payload.get('cache_state') or '').upper()
@@ -450,6 +549,10 @@ def iol_reference_state(today):
                 cache not in {'LIVE_FRESH','CACHE_FRESH','CACHE_STALE','SOURCE_UNAVAILABLE'}):
             state = 'RED'
             effective = 'SOURCE_UNAVAILABLE'
+        elif payload.get('source') == 'IOL_REST':
+            state = 'AMBER'
+            reason = 'IOL_REST_COMPLEMENTARY_REFERENCE_WITH_PPI_BYMA'
+            effective = 'CACHE_STALE' if recent_lkg else 'SOURCE_UNAVAILABLE'
         elif (cache == 'LIVE_FRESH' and payload.get('source') == 'IOL_MCP'
               and isinstance(payload.get('live_sections'), list)
               and any(sections.get(key) == 'LIVE_FRESH'
@@ -471,7 +574,7 @@ def iol_reference_state(today):
             state = 'AMBER'
             reason = 'IOL_UNAVAILABLE_WITH_PPI_BYMA_ALTERNATIVES'
             effective = 'SOURCE_UNAVAILABLE'
-        return {'state':state,'cache_state':cache,
+        return {'state':state,'cache_state':cache,'source':payload.get('source'),
                 'reason':reason if state != 'RED' else 'IOL_FAILSAFE_CONTRACT_INVALID',
                 'refreshed_at':payload.get('refreshed_at'),
                 'age_seconds':round(age,1) if age is not None else None,
@@ -781,7 +884,7 @@ def required_timers(deploy_scheduler_candidate=None):
     return output
 
 
-def byma_morning_watch(today, *, allow_latest_safe=False):
+def byma_morning_watch(today, *, allow_latest_safe=False, now=None):
     """Require today's read-only BYMA authority check before preopen.
 
     Changes to hours/calendar are blocking until reviewed because they can
@@ -796,7 +899,9 @@ def byma_morning_watch(today, *, allow_latest_safe=False):
         if observed.tzinfo is None:
             return {'state':'RED','reason':'BYMA_WATCH_TIMESTAMP_NAIVE'}
         local=observed.astimezone(TZ)
-        age = (datetime.now(TZ) - observed.astimezone(TZ)).total_seconds()
+        age = ((now or datetime.now(TZ)) - local).total_seconds()
+        if local.date() == today and age < 0:
+            return {'state':'RED','reason':'BYMA_WATCH_TIMESTAMP_FUTURE'}
         state=str(payload.get('state') or '').upper()
         changed={str(x).upper() for x in payload.get('changed_components',[]) if x}
         pending=payload.get('pending_review') or {}
@@ -823,8 +928,8 @@ def byma_morning_watch(today, *, allow_latest_safe=False):
                     digest=page.get('sha256')
                     assert page.get('status') == 'OK' and page.get('scope') == 'h1-to-footer-v2'
                     assert page.get('url') == expected.get('url')
-                    assert isinstance(digest,str) and len(digest) == 64
-                    assert digest == expected.get('sha256')
+                    assert isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest)
+                    assert digest in (expected.get('sha256'), expected.get('previous_reviewed_sha256'))
                     if name in pending:
                         assert pending[name].get('sha256') == digest
             except (OSError,ValueError,TypeError,KeyError,AssertionError,AttributeError):
@@ -894,14 +999,27 @@ def foreign_market_policy(today):
             'policy':'OBSERVE_AND_RECORD_QUOTES; HOLD_NEW_CEDEAR_OPENINGS_WHILE_US_MARKET_CLOSED'}
 
 
-def main(phase_override=None, deploy_scheduler_candidate=None, publish_paper_gate=False):
+def _intraday_timer_check(check):
+    units = check.get("units")
+    if (check.get("state") == "RED" and isinstance(units, dict)
+            and {unit for unit, value in units.items() if value.get("state") == "RED"}
+            == {"porota-preopen-rc6.timer"}):
+        return {**check, "state": "AMBER", "reason": "T10_TIMER_NOT_READY"}
+    return check
+
+
+def main(phase_override=None, deploy_scheduler_candidate=None, publish_paper_gate=False,
+         revalidate_release=None):
     now = datetime.now(TZ)
     today = now.date()
     if not byma.es_dia_habil_operativo(today):
         result = {'schema':'POROTA_RC6_PREOPEN_V3','generated_at_ar':now.isoformat(timespec='seconds'),
                           'status':'NOT_DUE','reason':'BYMA_NON_OPERATIONAL_DAY',
                           'read_only':not publish_paper_gate,'network_order_test_performed':False}
-        if publish_paper_gate:
+        if revalidate_release is not None:
+            result['paper_admission_receipt'] = {
+                'status': 'NO_GO_PAPER_SCALPING', 'reason': 'BYMA_NON_OPERATIONAL_DAY'}
+        elif publish_paper_gate:
             publish_preopen(result, now=now)
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0
@@ -922,15 +1040,17 @@ def main(phase_override=None, deploy_scheduler_candidate=None, publish_paper_gat
                  'reason':'RUNTIME_RESERVE_BELOW_TARGET' if disk_state == 'AMBER' else None},
         'required_rc6_timers': required_timers(deploy_scheduler_candidate),
         'byma_morning_watch': byma_morning_watch(
-            today, allow_latest_safe=phase_override is not None),
+            today, allow_latest_safe=phase_override is not None, now=now),
         'iol_reference_fallback': iol_reference_state(today),
         'history_quarantine': blocked_history_timers(),
         'foreign_market_policy': foreign_market_policy(today),
     }
-    if publish_paper_gate:
+    if publish_paper_gate or revalidate_release is not None:
         # Legacy function name is kept for compatibility; its evidence is now
         # a bounded *dynamic* catalog sample, never an eight-symbol whitelist.
         checks['paper_catalog_diagnostic'] = focus_contracts(DB)
+    if revalidate_release is not None and checks['observer_db'].get('market_provider') == 'IOL_REST':
+        checks['required_rc6_timers'] = _intraday_timer_check(checks['required_rc6_timers'])
     if deploy_scheduler_candidate is not None:
         for key in SOURCE_CHECK_PROVIDER:
             checks[key] = deploy_optional_source_availability(key, checks[key])
@@ -946,12 +1066,13 @@ def main(phase_override=None, deploy_scheduler_candidate=None, publish_paper_gat
             and v.get('state') == 'RED']
     paused = checks['required_rc6_timers'].get('operator_paper_paused') is True
     result = {'schema':'POROTA_RC6_PREOPEN_V3','generated_at_ar':now.isoformat(timespec='seconds'),
-              'phase':phase_override or preopen_phase(now),
+              'phase':REVALIDATION_PHASE if revalidate_release is not None else phase_override or preopen_phase(now),
               'status':'RED' if reds else 'PAUSED_NO_GO' if paused else 'GREEN',
               'red_checks':reds,'checks':checks,
               'paper_admission_hold':operator_pause_reason(now, context='host') or None,
               'dry_equivalent':phase_override is not None,
-              'read_only':not publish_paper_gate,'network_order_test_performed':False,'direct_telegram_send':False}
+              'read_only':not publish_paper_gate and revalidate_release is None,
+              'network_order_test_performed':False,'direct_telegram_send':False}
     if deploy_scheduler_candidate is not None:
         alerts = [
             {'provider':checks[key].get('provider', provider), 'check':key,
@@ -965,8 +1086,8 @@ def main(phase_override=None, deploy_scheduler_candidate=None, publish_paper_gat
             result['external_source_alerts'] = alerts
     rearm_authorized, _, rearm_summary = evaluate_rearm(now=now, context='host')
     if rearm_authorized:
-        # This is source-bound operator consent, not an execution permission.
-        # The actual PAPER admission remains behind a fresh v2 T-10 receipt.
+        # Admission also needs the daily or intraday session proof and the
+        # checks for the exact instrument at the point of execution.
         result['operator_rearm_authority'] = rearm_summary
     if paused:
         result['operator_paper_paused'] = True
@@ -978,7 +1099,16 @@ def main(phase_override=None, deploy_scheduler_candidate=None, publish_paper_gat
                 checks['required_rc6_timers']['operator_no_go_continuation'])
         if 'operator_pause_v2' in checks['required_rc6_timers']:
             result['operator_pause_v2'] = checks['required_rc6_timers']['operator_pause_v2']
-    if publish_paper_gate:
+    if revalidate_release is not None:
+        try:
+            result['paper_admission_receipt'] = publish_release_revalidation(
+                result, now=datetime.now(TZ), expected_source_sha=revalidate_release)
+        except (OSError, ValueError):
+            result['status'] = 'RED'
+            result['red_checks'].append('paper_admission_receipt')
+            result['paper_admission_receipt'] = {
+                'status': 'NO_GO_PAPER_SCALPING', 'reason': 'PAPER_RELEASE_REVALIDATION_WRITE_FAILED'}
+    elif publish_paper_gate:
         if paused and today.isoformat() >= '2026-10-29':
             # A125 LIVE gate is immutable. A176's historical continuation OR
             # the separately verified root-owned V2 operator PAUSE is the
@@ -1010,5 +1140,11 @@ if __name__ == '__main__':
     parser.add_argument('--phase', choices=('T_MINUS_45','T_MINUS_10'))
     parser.add_argument('--deploy-scheduler-candidate')
     parser.add_argument('--publish-paper-gate', action='store_true')
+    parser.add_argument('--revalidate-release')
     args = parser.parse_args()
-    raise SystemExit(main(args.phase, args.deploy_scheduler_candidate, args.publish_paper_gate))
+    if args.revalidate_release is not None and (
+            args.phase or args.deploy_scheduler_candidate or args.publish_paper_gate
+            or not re.fullmatch(r'[0-9a-f]{40}', args.revalidate_release)):
+        parser.error('invalid PAPER release revalidation scope')
+    raise SystemExit(main(args.phase, args.deploy_scheduler_candidate, args.publish_paper_gate,
+                          args.revalidate_release))

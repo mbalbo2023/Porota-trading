@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import json
 import os
-from collections import defaultdict
+import re
+from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -28,6 +29,7 @@ CASH_SWEEP_ORDER_ROUTING_ALLOWED = False
 ZERO = Decimal("0")
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 PAPER_SCHEDULE_SOURCE = "POROTA_PAPER_CAUCION_EOD_POLICY:v1"
+CAUCION_NO_OFFER = "CAUCION_NO_EXECUTABLE_OFFER"
 CASH_SWEEP_HEALTHY_RUNTIME_STATES = frozenset({
     "WAITING_WINDOW", "WAITING_CALENDAR", "HOLD", "PLACED_SIMULATED",
 })
@@ -131,6 +133,9 @@ def run_paper_sweep(broker, offers, *, obligation_snapshot: ObligationSnapshot,
             obligation_snapshot, currency=ccy, liquidity_deadline=liquidity_deadline)
     except ValueError as exc:
         return {"status":"HOLD","code":str(exc),"allocation":None}
+    offers = tuple(offers or ())
+    if not offers:
+        return {"status":"HOLD","code":CAUCION_NO_OFFER,"allocation":None}
     verified = fee_authorized_offers(offers)
     if not verified:
         return {"status":"HOLD","code":"EXACT_FEE_OR_VERSIONED_PAPER_TARIFF_MISSING","allocation":None}
@@ -236,7 +241,7 @@ def paper_schedule(at, *, start_minutes=30, cutoff_minutes=5):
     }
 
 
-def obligation_snapshot_from_ledger(store, *, observed_at, liquidity_deadline):
+def obligation_snapshot_from_ledger(store, *, observed_at, liquidity_deadline, connection=None):
     """Reserve only lifecycle obligations not already debited from PAPER cash.
 
     Spot positions, unsettled sale proceeds and open cauciones are already
@@ -251,8 +256,10 @@ def obligation_snapshot_from_ledger(store, *, observed_at, liquidity_deadline):
     cash_fci_states = frozenset({"SUBSCRIBE_REQUESTED", "SUBSCRIBE", "REDEEMED"})
     obligations = []
     point = aware_datetime(observed_at)
-    with store.connect() as connection:
-        connection.execute("BEGIN")  # One WAL snapshot for totals and events.
+    with (nullcontext(connection) if connection is not None
+          else closing(store.connect())) as connection:
+        if not connection.in_transaction:
+            connection.execute("BEGIN")  # One WAL snapshot for totals and events.
         table = connection.execute("""SELECT 1 FROM sqlite_master
           WHERE type='table' AND name='paper_family_lifecycle'""").fetchone()
         columns = {row[1] for row in connection.execute(
@@ -376,6 +383,14 @@ def obligation_snapshot_from_ledger(store, *, observed_at, liquidity_deadline):
 
 
 
+def _offer_rejection(ticker, reason):
+    code = str(reason)
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,125}|READ_ERROR:[A-Za-z0-9_]{1,110}", code):
+        code = "CAUCION_OFFER_FIELDS_INVALID"
+    shown_ticker = ticker if re.fullmatch(r"PESOS[1-9][0-9]{0,2}", ticker or "") else "CAUCION"
+    return f"{shown_ticker}:{code}"
+
+
 def offers_from_store(store, *, now):
     """Bind exact PPI identity/static PAPER policy to fresh local PPI book.
 
@@ -384,6 +399,7 @@ def offers_from_store(store, *, now):
     from datetime import datetime, time as dt_time
     from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
     from au_fee_schedule import CAUCION_PAPER_FEE_AUTHORITY
+    from bu_instrument_catalog import ppi_full_key_evidence_reason
     from rc6_caucion_fee_model import PAPER_FEE_AUTHORITY_V2
     from rc6_cauciones_contract import parse_ticker, theoretical_liquidity_date
     from cp_contract_evidence_v2_hf6 import pending_material_changes
@@ -397,34 +413,41 @@ def offers_from_store(store, *, now):
             return [], ["CAUCION_LIVE_BOOK_MISSING"]
         # The catalog can lag evidence ingestion. Recheck material changes
         # from the append-only evidence log instead of trusting stale READY.
-        pending = pending_material_changes(connection)
+        pending = pending_material_changes(connection, family="CAUCIONES")
         rows=[dict(r) for r in connection.execute("""SELECT
-          f.ticker,f.market,f.currency,f.settlement,f.status,f.capability,f.metadata_json,
+          f.ticker,f.instrument_type,f.market,f.currency,f.settlement,f.status,
+          f.capability,f.settlement_source,f.metadata_json,
           b.term_days,b.quoted_at,b.tna_fraction,b.available_principal,b.state,b.source,b.observed_at
           FROM financial_instrument_catalog f
-          JOIN paper_caucion_live_book b
+          LEFT JOIN paper_caucion_live_book b
             ON b.ticker=f.ticker AND b.market=f.market
            AND b.currency=f.currency AND b.settlement=f.settlement
           WHERE f.instrument_type='CAUCIONES' AND f.status='AVAILABLE'
-            AND f.currency='ARS' ORDER BY f.ticker""")]
+            AND f.market='BYMA' AND f.currency='ARS'
+          ORDER BY f.ticker,f.settlement""")]
     offers=[]; errors=[]
     for row in rows:
         identity_key = ("CAUCIONES", row["ticker"], row["market"],
                         row["currency"], row["settlement"])
         if identity_key in pending:
-            errors.append(f"{row['ticker']}:CHANGED_REVIEW_REQUIRED")
+            errors.append(_offer_rejection(row["ticker"], "CHANGED_REVIEW_REQUIRED"))
+            continue
+        if row["state"] is None:
+            errors.append(_offer_rejection(row["ticker"], "CAUCION_NO_BOOK_FOR_EXACT_KEY"))
             continue
         if row["source"] != PPI_BOOK_SOURCE:
-            errors.append(f"{row['ticker']}:CAUCION_LIVE_SOURCE_UNVERIFIED")
+            errors.append(_offer_rejection(row["ticker"], "CAUCION_LIVE_SOURCE_UNVERIFIED"))
             continue
         if row["state"]!="BOOK_READY":
-            errors.append(f"{row['ticker']}:{row['state']}")
+            errors.append(_offer_rejection(row["ticker"], row["state"]))
             continue
         try:
             raw=json.loads(row["metadata_json"] or "{}")
             policy=raw.get("paper_caucion_contract_v1") or {}
-            if row["capability"]!="READY_PAPER_CAUCION_PLACING":
-                raise ValueError("CAUCION_STATIC_POLICY_NOT_READY")
+            reason = ppi_full_key_evidence_reason(
+                {**row, "raw": raw}, database=getattr(store, "path", None), now=at)
+            if reason or row["capability"]!="READY_PAPER_CAUCION_PLACING":
+                raise ValueError(reason or "CAUCION_STATIC_POLICY_NOT_READY")
             if policy.get("paper_fill_policy")!="LIVE_PPI_BID_PARTICIPATION_CAP":
                 raise ValueError("CAUCION_LIVE_FILL_POLICY_MISSING")
             if policy.get("fee_authority")!=CAUCION_PAPER_FEE_AUTHORITY:
@@ -466,7 +489,7 @@ def offers_from_store(store, *, now):
                 raise ValueError("CAUCION_TERM_IDENTITY_MISMATCH")
             offers.append(offer)
         except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
-            errors.append(f"{row['ticker']}:{str(exc)}")
+            errors.append(_offer_rejection(row["ticker"], exc))
     return offers,errors
 
 def _persist_runtime(store, *, at, state, code, request_id=None, paper_id=None,
@@ -476,8 +499,15 @@ def _persist_runtime(store, *, at, state, code, request_id=None, paper_id=None,
         observer = connection.execute(
             "SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()
         real_orders = int(observer[0]) if observer else -1
-        previous = connection.execute("""SELECT last_attempt_at,request_id,paper_id
+        previous = connection.execute("""SELECT last_attempt_at,request_id,paper_id,state,code
           FROM paper_caucion_cash_sweep_state WHERE id=1""").fetchone()
+        if (result is not None and result.get("idempotent") and previous is not None
+                and tuple(previous[1:3]) == (request_id, paper_id)
+                and (paper_id is not None or tuple(previous[3:]) == (state, code)
+                     or connection.execute("""SELECT 1 FROM paper_caucion_cash_sweep_attempts
+                         WHERE request_id=? AND status=? AND code=? LIMIT 1""",
+                         (request_id, state, code)).fetchone())):
+            result = None
         connection.execute("""INSERT OR REPLACE INTO paper_caucion_cash_sweep_state
           VALUES(1,?,?,?,?,?,?,?,?,?)""", (
             aware_datetime(at).isoformat(), state,
@@ -509,23 +539,38 @@ def _existing_daily_allocation(store, request_id):
             "allocation":allocation,"idempotent":True}
 
 
+def configured_paper_schedule(at):
+    return paper_schedule(
+        at, start_minutes=os.getenv("PAPER_CAUCION_SWEEP_START_MINUTES_BEFORE_CLOSE", "30"),
+        cutoff_minutes=os.getenv("PAPER_CAUCION_SWEEP_CUTOFF_MINUTES_BEFORE_CLOSE", "5"))
+
+
+def daily_sweep_request_id(at):
+    day = aware_datetime(at).astimezone(TZ).date().isoformat()
+    return f"paper-caucion-cash-sweep:{day}:ARS:v1"
+
+
+def paper_sweep_enabled():
+    return os.getenv("PAPER_CAUCION_SWEEP_MODE", "OFF").upper() == "ACTIVE_PAPER"
+
+
 def run_worker(store, stop, *, clock_fn):
     """Canonical PAPER child: local DB/evidence only, with no order route."""
     from bv_paper_runtime import broker_from_environment
+    from rc6_caucion_repo_book import iol_offers_from_store
+    from rc6_iol_market_gateway import iol_primary_enabled
+    from rc6_paper_admission_gate import admission_status
+
     assert_cash_sweep_invariants()
     init_runtime_schema(store)
     interval = max(15, int(os.getenv("PAPER_CAUCION_SWEEP_INTERVAL_SECONDS", "30")))
-    start_minutes = int(os.getenv(
-        "PAPER_CAUCION_SWEEP_START_MINUTES_BEFORE_CLOSE", "30"))
-    cutoff_minutes = int(os.getenv(
-        "PAPER_CAUCION_SWEEP_CUTOFF_MINUTES_BEFORE_CLOSE", "5"))
-    broker = broker_from_environment(store, clock_fn=clock_fn)
+    iol = iol_primary_enabled()
+    broker = None if iol else broker_from_environment(store, clock_fn=clock_fn)
     try:
         while not stop.is_set():
             at = aware_datetime(clock_fn())
             try:
-                schedule = paper_schedule(
-                    at, start_minutes=start_minutes, cutoff_minutes=cutoff_minutes)
+                schedule = configured_paper_schedule(at)
                 if schedule is None:
                     _persist_runtime(store, at=at, state="WAITING_CALENDAR",
                                      code="CALENDAR_UNAVAILABLE_OR_CLOSED",
@@ -542,27 +587,47 @@ def run_worker(store, stop, *, clock_fn):
                                      code="SWEEP_WINDOW_CLOSED",
                                      detail="PAPER internal EOD cutoff passed; no new attempt")
                 else:
-                    day = at.astimezone(TZ).date().isoformat()
-                    request_id = f"paper-caucion-cash-sweep:{day}:ARS:v1"
+                    request_id = daily_sweep_request_id(at)
                     result = _existing_daily_allocation(store, request_id)
+                    offers, errors = (), ()
                     if result is None:
-                        offers, errors = offers_from_store(store, now=at)
-                        snapshot = obligation_snapshot_from_ledger(
-                            store, observed_at=at,
-                            liquidity_deadline=schedule["liquidity_deadline"])
-                        from rc6_paper_admission_gate import admission_status
-                        admission_allowed, admission_reason = admission_status(now=at)
-                        if admission_allowed:
-                            result = run_paper_sweep(
-                                broker, offers, obligation_snapshot=snapshot,
-                                currency="ARS", as_of=at, request_id=request_id,
-                                participation=broker.participation,
-                                max_quote_age_seconds=int(os.getenv("PAPER_CAUCION_QUOTE_MAX_AGE_SECONDS", "90")), **schedule)
+                        offers, errors = (iol_offers_from_store(store, at=at) if iol
+                                          else offers_from_store(store, now=at))
+                        if iol and not offers:
+                            code = errors[0] if len(errors) == 1 else "CAUCION_NO_QUALIFIED_REPO_BOOK"
+                            result = {"status": "HOLD", "code": code, "source": "IOL_REST",
+                                      "offer_rejections": errors}
+                        elif iol and not paper_sweep_enabled():
+                            result = {"status": "HOLD", "code": "CAUCION_REPO_BOOK_SWEEP_DISABLED"}
                         else:
-                            result = {"status": "HOLD", "code": admission_reason or "NO_GO_PAPER_SCALPING",
-                                      "reason": "GLOBAL_PAPER_PREOPEN_INTERLOCK"}
-                    else:
-                        offers, errors = (), ()
+                            admission_allowed, admission_reason = admission_status(now=at)
+                            if not admission_allowed:
+                                result = {"status": "HOLD", "code": admission_reason or "NO_GO_PAPER_SCALPING",
+                                          "reason": "GLOBAL_PAPER_PREOPEN_INTERLOCK"}
+                        if result is None:
+                            if broker is None:
+                                broker = broker_from_environment(store, clock_fn=clock_fn)
+                            snapshot = obligation_snapshot_from_ledger(
+                                store, observed_at=at,
+                                liquidity_deadline=schedule["liquidity_deadline"])
+                            try:
+                                result = run_paper_sweep(
+                                    broker, offers, obligation_snapshot=snapshot,
+                                    currency="ARS", as_of=at, request_id=request_id,
+                                    participation=broker.participation,
+                                    max_quote_age_seconds=int(os.getenv("PAPER_CAUCION_QUOTE_MAX_AGE_SECONDS", "90")),
+                                    **schedule)
+                            except ValueError as exc:
+                                code = str(exc)
+                                if not iol or not re.fullmatch(
+                                        r"(?:CAUCION_REPO_BOOK|PAPER_RUNTIME|PAPER_PREOPEN|OPERATOR_NO_GO)_[A-Z0-9_]+"
+                                        r"|NO_GO_PAPER_SCALPING", code):
+                                    raise
+                                result = {"status": "HOLD", "code": code, "allocation": None}
+                            if result["code"] == CAUCION_NO_OFFER:
+                                # Include stable dispositions in the idempotent attempt.
+                                # A changed discard set is new evidence even when HOLD repeats.
+                                result["offer_rejections"] = sorted(set(errors))
                     allocation = result.get("allocation") or {}
                     paper_id = allocation.get("paper_id")
                     state = ("PLACED_SIMULATED" if result.get("status") == "PLACED_SIMULATED"

@@ -1,0 +1,305 @@
+"""Regression for the causal PAPER decisions, exits and trajectories in #1093."""
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import time
+
+import pytest
+
+from be_paper_engine import PaperBroker, PaperStore
+from bm_exit_supervisor import PositionExitSupervisor
+from bq_exit_policy import PaperSessionPolicy
+from rc6_trader_dashboard import paper_evidence, view_common
+from rc6_trader_dashboard.projection import Projection, Store
+from test_production_paper_v1634 import quote
+
+BASE = datetime(2026, 12, 2, 15, 13, tzinfo=timezone.utc)
+
+
+def at(seconds=0):
+    return BASE + timedelta(seconds=seconds)
+
+
+def event(symbol="GGAL", price="100", seconds=0, **kwargs):
+    return quote(symbol, price, at=at(seconds).isoformat(), **kwargs)
+
+
+@pytest.fixture
+def ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_SECTOR_CONCENTRATION_POLICY", "OBSERVATION_ONLY")
+    monkeypatch.setenv("POROTA_IOL_SHADOW_CACHE_PATH", str(tmp_path / "cache.json"))
+    return PaperStore(str(tmp_path / "paper.db"))
+
+
+def decision_rows(ledger):
+    with Store(ledger.path, now=at(300)) as store:
+        page = Projection(store).decisions()
+        assert page.state == "AVAILABLE"
+        return {r["symbol"]: r for r in page.rows}
+
+
+def position(ledger, seconds=0, *, closed=False):
+    with Store(ledger.path, now=at(seconds)) as store:
+        return Projection(store).positions(closed=closed).rows[0]
+
+
+def test_admission_reader_state_is_captured_at_decision_and_survives_recovery(ledger):
+    broker = PaperBroker(ledger, require_supervisor=True)
+    for symbol, seconds, health, heartbeat in (("BMA", 0, "DEGRADED", 0),
+                                              ("PAMP", 60, "READY", 20),
+                                              ("YPFD", 120, "READY", 120)):
+        q = event(symbol, seconds=seconds)
+        with ledger.connect() as db:
+            db.execute("INSERT OR REPLACE INTO paper_supervisor_state VALUES(1,?,'RUNNING','')", (q.observed_at,))
+            db.execute("INSERT OR REPLACE INTO paper_exit_reader_state VALUES(1,?,?,?)",
+                       (at(heartbeat).isoformat(), health, "libro pendiente" if health != "READY" else "lectura completa"))
+        broker.on_quote(q)
+    decisions = decision_rows(ledger)
+    for symbol, cause, heartbeat in (("BMA", "EXIT_READER_UNAVAILABLE", 0), ("PAMP", "EXIT_READER_STALE", 20)):
+        row = decisions[symbol]
+        assert [row[k] for k in ("symbol","family","market","currency","settlement")] == [symbol,"ACCIONES","BYMA","ARS","A-24HS"]
+        assert row["reason"] == row["exit_admission"]["reason"] == cause
+        assert row["exit_admission"]["reader_heartbeat_at"] == at(heartbeat).isoformat()
+        assert row["exit_admission"]["evaluated_at"] == row["decided_at"]
+        assert row["economics"] == "NOT_EVALUATED" and row["first_filter"]
+    assert decisions["YPFD"]["reason"] not in {"EXIT_READER_UNAVAILABLE", "EXIT_READER_STALE"}
+    assert decisions["BMA"]["exit_admission"]["reader_state"] == "DEGRADED"
+
+
+@pytest.mark.parametrize("cause", ["BASELINE_SCORE_THRESHOLD", "SIGNAL_EVENT_SPAN_INSUFFICIENT"])
+def test_hold_reports_effective_filter_and_skipped_economics(ledger, cause):
+    q = event("TEST")
+    ledger.record_decision("hold", q, "HOLD", Decimal(0), cause, {"reason_code":cause})
+    row = decision_rows(ledger)["TEST"]
+    assert row["economics"] == "NOT_EVALUATED"
+    assert row["first_filter"] == paper_evidence.HOLD_REASONS[cause]
+
+
+def test_candidate_retains_decision_quote_before_and_after_later_gate(ledger):
+    q = event("CEPU")
+    later = event("CEPU", seconds=8)
+    ledger.record_decision("cepu", q, "BUY", Decimal(".7"), "ENTRY", {})
+    candidate = decision_rows(ledger)["CEPU"]
+    assert candidate["result_display"] == "BUY_CANDIDATE"
+    assert candidate["identity"] and candidate["settlement"] == "A-24HS"
+    assert candidate["receipt_clock"] == q.observed_at
+    assert candidate["source"].endswith("paper_causal_decision_freezes")
+
+    ledger.record_gates(later, "cepu", "APPROVE", "NOT_USED", "BLOCKED", "BLOCKED", "Límite de exposición",
+                        detail={"economics": {"passed": True}})
+    decided = decision_rows(ledger)["CEPU"]
+    assert decided["result_display"] == "BLOCKED"
+    assert decided["economics"] == "PASS" and decided["risk"] == "BLOCKED"
+    assert decided["receipt_clock"] == q.observed_at
+
+
+def test_verifying_exit_reports_the_reader_state_and_clock_at_decision(ledger):
+    from rc6_trader_dashboard.navigation import BY_KEY
+    from rc6_trader_dashboard.views_live import render
+
+    q = event("BBAR", seconds=4)
+    broker = PaperBroker(ledger, require_supervisor=True)
+    with ledger.connect() as db:
+        db.execute("INSERT OR REPLACE INTO paper_supervisor_state VALUES(1,?,'RUNNING','')", (at().isoformat(),))
+        db.execute("INSERT OR REPLACE INTO paper_exit_reader_state VALUES(1,?,'VERIFYING','Recorriendo posiciones abiertas')",
+                   (at().isoformat(),))
+    broker.on_quote(q)
+    row = decision_rows(ledger)["BBAR"]
+    assert row["reason"] == "EXIT_READER_UNAVAILABLE" and row["signal"] == "NOT_EVALUATED"
+    assert "ronda aún no acreditaba nuevas entradas" in row["first_filter"]
+    with Store(ledger.path, now=at(4)) as store:
+        html = render(Projection(store), BY_KEY["en-vivo"], "decisiones")
+    assert "Verificando posiciones abiertas" in html
+    assert "Último latido" in html and "02/12 12:13:00 ART" in html
+
+
+@pytest.mark.parametrize("detail,state", [({"passed":False,"reason_code":"TOO_EXPENSIVE"},"FAIL"),
+                                           ({"passed":True,"entry_cost":"1.25"},"PASS"),
+                                           ({"quantity_pending":True,"passed":None},"PENDING_QUANTITY")])
+def test_buy_economics_native_gate_contract(ledger, detail, state):
+    q = event()
+    ledger.record_decision("candidate", q, "BUY", Decimal(".8"), "ENTRY", {})
+    ledger.record_gates(q, "candidate", "APPROVE", "NOT_USED", "APPROVE", "OBSERVATION_ONLY", "ENTRY",
+                        detail={"economics":detail, "economics_mode":"SHADOW"})
+    row = decision_rows(ledger)[q.symbol]
+    assert row["economics"] == state
+    assert row["economics_detail"]["modo"] == "SHADOW"
+    assert {k:row["economics_detail"].get(k) for k in detail} == detail
+
+
+def test_legacy_identity_hash_conflict_and_future_quote(ledger):
+    for symbol, currency in (("LEGACY","USD"),("CONFLICT","USD"),("BAD_HASH","ARS"),("FUTURE",None)):
+        q = event(symbol)
+        features = {"family":"ACCIONES","market":"BYMA","settlement":"A-24HS"}
+        if currency:
+            features["currency"] = currency
+        ledger.record_decision(symbol, q, "HOLD", Decimal(0), "HOLD_FIXTURE", features)
+    with ledger.connect() as db:
+        db.execute("DELETE FROM decision_evidence_snapshots WHERE decision_key='LEGACY'")
+        db.execute("UPDATE decision_evidence_snapshots SET payload_sha256='invalid' WHERE decision_key='BAD_HASH'")
+        db.execute("UPDATE paper_decisions SET decided_at=? WHERE decision_key='FUTURE'", (at(-60).isoformat(),))
+    rows = decision_rows(ledger)
+    assert rows["LEGACY"]["currency"] == "USD" and rows["LEGACY"]["provider_clock"] is None
+    assert rows["LEGACY"]["source"] == "paper_decisions" and rows["LEGACY"]["family"] == "ACCIONES"
+    assert rows["CONFLICT"]["currency"] is None and "contradice" in rows["CONFLICT"]["identity_reason"]
+    assert rows["BAD_HASH"]["currency"] == "ARS" and rows["BAD_HASH"]["evidence"] == {}
+    assert rows["FUTURE"]["family"] == "ACCIONES" and rows["FUTURE"]["currency"] is None
+    assert rows["FUTURE"]["receipt_clock"] is None and not rows["FUTURE"].get("liquidity")
+
+
+def test_large_but_bounded_native_receipt_still_certifies_identity(ledger):
+    ledger.record_decision("large", event(), "HOLD", Decimal(0), "TEST", {"padding": "z" * 40000})
+    row = decision_rows(ledger)["GGAL"]
+    assert row["currency"] == "ARS" and row["provider_clock"] == at().isoformat()
+
+
+def test_position_stop_first_crossing_partial_fills_rebound_and_historical_measurement(ledger):
+    broker = PaperBroker(ledger, session_policy=PaperSessionPolicy())
+    opened, _, key = broker._open(event(), Decimal(".8"), {})
+    assert opened
+    initial, = ledger.open_positions()
+    # Native spot depth from the IOL normalizer uses the IOL_REST source value.
+    iol = lambda q: replace(q, metadata_source="IOL_REST")
+    entry_book = iol(event())
+    ledger.add_quote(entry_book)
+    ledger.add_quote(replace(entry_book, observed_at=at(1).isoformat()))
+    ledger.add_quote(iol(event("OTHER", price="200", seconds=2)))
+    ledger.add_quote(replace(iol(event(price="200", seconds=5)), currency="USD"))
+    ledger.add_quote(replace(iol(event(price="400", seconds=6)), metadata_source="PPI_CATALOG:PRIMARY"))
+    ledger.add_quote(iol(event(price="300", seconds=-1)))
+    with ledger.connect() as db:
+        db.execute("INSERT OR REPLACE INTO paper_position_marks VALUES(?,?,?,?)",
+                   (key, "100.25", at().isoformat(), at(1).isoformat()))
+    row = position(ledger, 10)
+    assert row["side"] == "LONG" and row["unit"] == "acciones"
+    assert row["mark"] == "100.25" and row["mark_recorded_at"] == at(1).isoformat()
+    assert Decimal(row["exit_quote_price"]) == Decimal("99.90")
+    assert row["paid_exit_cost"] == "0" and row["sale_summary"] == "Sin ventas parciales"
+    assert row["entry_authority"] and row["maxhold_at"] and row["eod_at"]
+    assert Decimal(row["estimated_exit_cost"]) > 0
+    assert row["trajectory_coverage"]["libros válidos"] == 1
+    assert row["trajectory_coverage"]["recapturas idénticas"] == 1
+    assert position(ledger, 140)["executable_mark"] == "NO_VERIFICADO"
+
+    def supervise(q):
+        ledger.add_quote(q)
+        sup = PositionExitSupervisor(broker, clock_fn=lambda:q.observed_at)
+        active, = ledger.open_positions()
+        return sup.supervise(active,q,q.observed_at)
+
+    stop = iol(event(price="96",seconds=60,bid_size="0"))
+    partial = iol(event(price="101",seconds=80,bid_size="20"))
+    final = iol(event(price="102",seconds=110,bid_size="10000"))
+    assert supervise(stop).state == "EXIT_PENDING_NO_LIQUIDITY"
+    assert supervise(partial).state == "EXIT_PARTIAL"
+    after_partial = position(ledger, 85)
+    assert Decimal(after_partial["remaining_quantity"]) < Decimal(initial["quantity"])
+    assert after_partial["trigger"]["book_at"] == stop.book_at and Decimal(after_partial["paid_exit_cost"]) > 0
+    assert supervise(final).state == "CLOSED"
+    ledger.add_quote(iol(event(price="700",seconds=120)))
+    closed = position(ledger, 160, closed=True)
+    assert closed["close_reason"] == "STOP_PAPER" and closed["trigger"]["market_source"] == "IOL_REST"
+    assert closed["trigger"]["bid"] == str(stop.bid) and closed["trigger"]["bid_size"] == "0"
+    assert closed["trigger"]["threshold_price"] == initial["stop_price"]
+    assert [f["hora"] for f in closed["exit_fills"]] == [partial.observed_at,final.observed_at]
+    assert sum(Decimal(f["cantidad"]) for f in closed["exit_fills"]) == Decimal(initial["quantity"])
+    assert len({f.label for f in view_common.CLOSES}) == len(view_common.CLOSES)
+    assert closed["entry_authority"] and closed["expected_economics"] and closed["admission_at"]
+    assert Decimal(closed["realized_net_return"]).is_finite()
+    assert closed["trajectory_coverage"]["libros válidos"] == 3 and Decimal(closed["mfe"]) < 3
+    assert Decimal(closed["mae"]) < 0 < Decimal(closed["mfe"])
+    # Pre-upgrade closed lots can recover observed outcomes but have no durable first trigger.
+    with ledger.connect() as db:
+        db.execute("DELETE FROM paper_exit_triggers WHERE paper_id=?", (key,))
+    historical = position(ledger, 200, closed=True)
+    assert historical["trigger"] is None and "histórica" in historical["trigger_reason"]
+    assert (historical["mae"],historical["mfe"]) == (closed["mae"],closed["mfe"])
+    assert historical["trigger_reason"] and historical["trajectory_coverage"] == closed["trajectory_coverage"]
+
+
+def test_ask_short_and_contradictory_or_late_book_excluded(ledger):
+    row = {"paper_id":"synthetic-short","symbol":"GGAL","asset_class":"ACCIONES","market":"BYMA",
+           "currency":"ARS","settlement":"A-24HS","opened_at":at().isoformat(),"entry_price":"100"}
+    originals = [event(price="90", seconds=1),event(price="130", seconds=2),event(price="135", seconds=2),
+                 event(price="160", seconds=-1),event(price="180", seconds=400)]
+    for q in originals:
+        ledger.add_quote(replace(q, metadata_source="IOL_REST"))
+    with Store(ledger.path, now=at(20)) as store:
+        result = paper_evidence.book_window(store,row,"SHORT",at(20),120,time.monotonic()+2)
+    assert result["trajectory_coverage"]["libros válidos"] == 1
+    assert result["trajectory_coverage"]["relojes contradictorios"] == 1
+    assert Decimal(result["mfe"]) == Decimal("9.90") and result["executable_mark"] == "NO_VERIFICADO"
+
+
+@pytest.mark.parametrize("family", ["BONOS","OBLIGACIONES"])
+def test_signed_native_first_stop_persisted_before_immediate_close(tmp_path, monkeypatch, family):
+    from test_rc6_fi_market_sale_authority import setup, AT, MILLISECOND, RELEASE
+    import rc6_fixed_income_sale_authority as authority
+    import rc6_paper_causal_decision_receipt as receipt
+    store, key, signer, _, book, _, _ = setup(tmp_path,monkeypatch,ticker="AL30" if family=="BONOS" else "ON01",
+                                              family=family,prepare=False)
+    with store.connect() as db:
+        db.execute("UPDATE paper_positions SET stop_price='100' WHERE paper_id=?",(key,))
+    p, = store.open_positions()
+    q = store.latest_quote(p)
+    def signed_after_decision(decision):
+        with store.connect() as db:
+            assert db.execute("SELECT bid FROM paper_exit_triggers WHERE paper_id=?", (key,)).fetchone()[0] == str(q.bid)
+        assert receipt.attest_after_commit(store.path, decision_key=decision, signing_key_path=signer,
+                                           expected_release_sha256=RELEASE)["signature_created"]
+        book(30, 100)
+        return authority.attest_market_sale_book2(store.path,decision_key=decision,signing_key_path=signer,release=RELEASE)
+    when = (AT+50*MILLISECOND).isoformat()
+    broker = PaperBroker(store,clock_fn=lambda:when,market_sale_witness=signed_after_decision)
+    result = PositionExitSupervisor(broker,clock_fn=lambda:when,max_hold_minutes=100000).supervise(
+        p,q,(AT+10*MILLISECOND).isoformat())
+    assert (result.state,result.cause)==("CLOSED","STOP_PAPER")
+    with store.connect() as db:
+        trigger = db.execute("SELECT * FROM paper_exit_triggers WHERE paper_id=?",(key,)).fetchone()
+    assert (trigger["cause"],trigger["threshold_price"],trigger["book_at"],trigger["market_source"]) == (
+        "STOP_PAPER","100",q.book_at,"PPI")
+    with Store(store.path, now=AT+50*MILLISECOND) as ro:
+        displayed = Projection(ro).positions(closed=True).rows[0]
+    assert displayed["close_reason"] == "FI_PAPER_MARKET_SALE_MODELED_SETTLEMENT"
+    assert displayed["trigger"]["cause"] == "STOP_PAPER" and displayed["exit_fills"]
+
+
+def test_legacy_fi_sale_without_trigger_cannot_attribute_a_later_book(tmp_path, monkeypatch):
+    from test_rc6_fi_market_sale_authority import setup, AT, MILLISECOND
+    from rc6_fixed_income_sale_authority import prepare_market_sale
+
+    store, key, _, _, _, _, _ = setup(tmp_path,monkeypatch,ticker="AL30",family="BONOS",prepare=False)
+    with store.connect() as db:
+        db.execute("UPDATE paper_positions SET stop_price='100' WHERE paper_id=?", (key,))
+    active, = store.open_positions()
+    book = store.latest_quote(active)
+    prepare_market_sale(store, active, book, "STOP_PAPER", AT+10*MILLISECOND)
+    later = (AT+50*MILLISECOND).isoformat()
+    broker = PaperBroker(store, clock_fn=lambda:later)
+    outcome = PositionExitSupervisor(broker,clock_fn=lambda:later,max_hold_minutes=100000).supervise(active,book,later)
+    assert outcome.cause == "STOP_PAPER"
+    with store.connect() as db:
+        assert db.execute("SELECT 1 FROM paper_exit_triggers WHERE paper_id=?",(key,)).fetchone() is None
+
+
+def test_take_profit_preserves_unidentified_source_without_using_catalog(ledger):
+    broker = PaperBroker(ledger)
+    assert broker._open(event(),Decimal(".8"),{})[0]
+    p, = ledger.open_positions()
+    q = replace(event(price="130",seconds=15,bid_size="0"),metadata_source="PPI_CATALOG:PRIMARY")
+    result = PositionExitSupervisor(broker,clock_fn=lambda:q.observed_at).supervise(p,q,q.observed_at)
+    assert result.cause == "TAKE_PROFIT_PAPER"
+    with ledger.connect() as db:
+        trigger = db.execute("SELECT * FROM paper_exit_triggers WHERE paper_id=?",(p["paper_id"],)).fetchone()
+    assert trigger["threshold_price"] == p["target_price"] and trigger["market_source"] is None
+
+
+def test_decision_drawer_renders_the_five_identity_parts_and_first_filter(ledger):
+    from rc6_trader_dashboard.views_live import render
+    from rc6_trader_dashboard.navigation import BY_KEY
+
+    ledger.record_decision("render",event(),"HOLD",Decimal(0),"EXIT_READER_UNAVAILABLE",{})
+    with Store(ledger.path,now=at()) as ro:
+        html = render(Projection(ro),BY_KEY["en-vivo"],"decisiones")
+    for text in ("GGAL","ACCIONES","BYMA","ARS","A-24HS","Sin evaluar","El lector de salidas"):
+        assert text in html

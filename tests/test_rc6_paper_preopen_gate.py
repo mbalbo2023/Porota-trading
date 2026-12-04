@@ -38,8 +38,12 @@ def test_persisted_gate_is_fail_closed_across_restart_and_release(tmp_path):
                                   state_path=release, receipt_path=receipt)
     assert issued["status"] == "GO_PAPER_SCALPING"
     assert gate.admission_status(now=DAY + timedelta(hours=1), candidate_sha=SHA, receipt_path=receipt) == (True, "")
-    for date, candidate in [(DAY + timedelta(days=1), SHA), (DAY, "b" * 40)]:
-        assert gate.admission_status(now=date, candidate_sha=candidate, receipt_path=receipt)[0] is False
+    assert gate.admission_status(now=DAY + timedelta(days=1), candidate_sha=SHA,
+                                 receipt_path=receipt) == (False, "PAPER_PREOPEN_TRADE_DAY_MISMATCH")
+    assert gate.admission_status(now=DAY, candidate_sha="b" * 40,
+                                 receipt_path=receipt) == (False, "PAPER_PREOPEN_RELEASE_MISMATCH")
+    assert gate.admission_status(now=DAY + timedelta(hours=8), candidate_sha=SHA,
+                                 receipt_path=receipt) == (False, "PAPER_PREOPEN_WINDOW_INVALID")
     receipt.write_text('{"status":"GO_PAPER_SCALPING"}')
     assert gate.admission_status(now=DAY, candidate_sha=SHA, receipt_path=receipt)[0] is False
 
@@ -279,6 +283,7 @@ def test_preopen_runtime_has_no_global_scalping_minimum_for_other_families():
     assert runtime["state"] == "GREEN"
     assert runtime["scalping_eligible_identities"] == 0
     assert runtime["scalping_family_readiness"] == "NO_READY_SPOT_CANDIDATES"
+    assert runtime["paper_contract_coverage_by_family"] == {"FUTUROS": {"keys": 1, "eligible": 1}}
     assert all(item["state"] == "GREEN" for item in runtime["workers"].values())
 
     db.execute("UPDATE candidate_identity_v2 SET can_simulate=0")
@@ -495,6 +500,8 @@ def test_runtime_spot_book_requires_guard_and_matching_fixture_receipt(tmp_path,
 
     state(release)
     gate.publish_preopen(result(), now=DAY, state_path=release, receipt_path=receipt)
+    assert guarded._open(candidate, D("0.8"), {})[:2] == (False, "SPOT_BOOK_CHANGED_BEFORE_FILL")
+    store.add_quote(candidate)
     assert guarded._open(candidate, D("0.8"), {})[0] is True
     with store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM paper_positions").fetchone()[0] == 1

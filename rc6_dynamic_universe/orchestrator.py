@@ -12,6 +12,11 @@ from .common import stamp, digest, identity, percentile, number
 from .routing import strategy_route, PIPELINE, EQUITY_FAMILIES
 
 
+NATIVE_PPI_BOOK_SOURCES = frozenset({
+    "PPI_MARKETDATA_CURRENT", "PPI_MARKETDATA_INTRADAY", "PPI_MARKETDATA_BOOK",
+})
+
+
 @dataclass(frozen=True)
 class EnginePolicy:
     engine: str = "SCALPING"
@@ -48,10 +53,13 @@ class UniverseOrchestrator:
             raise ValueError("DUPLICATE_EXACT_IDENTITY")
 
     def plan(self, *, at, session_open, frozen, capacity, observations=(), events=(),
-             opened=(), previous=None, phase="OPEN"):
+             opened=(), previous=None, phase="OPEN", market_provider="PPI", iol_windows=None):
         at, opening = stamp(at), stamp(session_open)
         if phase not in {"OPEN", "PREOPEN", "CLOSED"}:
             raise ValueError("INVALID_MARKET_PHASE")
+        if market_provider not in {"PPI", "IOL_REST"}:
+            raise ValueError("RC6_MARKET_PROVIDER_INVALID")
+        iol = market_provider == "IOL_REST"
         # The verified freeze is read-only. Telemetry may reference its
         # rank components; no planner operation mutates these inputs.
         payload = frozen.get("payload", {})
@@ -80,9 +88,15 @@ class UniverseOrchestrator:
         opened = [k for k in opened if k[1] in EQUITY_FAMILIES]
         capacity_contract = {k: capacity.get(k) for k in ("configuration_fingerprint", "evidence_digest",
                             "safe_limit", "slots_by_endpoint", "status")}
-        config = digest({"policy": asdict(self.policy), "capacity": capacity_contract,
+        configuration = {"policy": asdict(self.policy), "capacity": capacity_contract,
                          "catalog": sorted(ready), "preopen": frozen["digest"],
-                         "opening": opening.isoformat()})
+                         "opening": opening.isoformat()}
+        if iol:
+            configuration["market_provider"] = market_provider
+            # IOL's window advances every scanner cycle. Re-evaluate its budget
+            # each tick while retaining measured warmup and scheduling clocks.
+            configuration.pop("capacity")
+        config = digest(configuration)
         old = deepcopy(previous or {})
         reused = old.get("configuration_fingerprint") == config
         if reused and stamp(old["planned_at"]) > at:
@@ -131,7 +145,10 @@ class UniverseOrchestrator:
                             s["source_failures"].append(failure)
             else:
                 s["source_failures"] = [f for f in s["source_failures"] if f[1] != obs.get("source")]
-            if obs.get("book_at") and obs.get("book_useful") is True:
+            iol_trade = (obs.get("source") == "IOL_REST" and obs.get("endpoint") == "current"
+                         and obs.get("is_trade") is True and obs.get("useful") is True)
+            native_book = iol_trade if iol else obs.get("source") in NATIVE_PPI_BOOK_SOURCES
+            if obs.get("book_at") and obs.get("book_useful") is True and native_book:
                 book_at = stamp(obs["book_at"])
                 if book_at > received:
                     raise ValueError("FUTURE_BOOK_OBSERVATION")
@@ -144,15 +161,32 @@ class UniverseOrchestrator:
             if (obs.get("useful") and obs.get("source") and
                     0 <= (at-source).total_seconds() <= self.policy.max_age_seconds):
                 value = source.isoformat()
-                strategy_sample = (obs.get("endpoint") == "intraday" and
-                                   obs.get("source") == "PPI_MARKETDATA_INTRADAY" and
-                                   obs.get("intraday_confirmed") is True) if self.policy.engine == "SCALPING" else (
-                                   obs.get("endpoint") == "current" and obs.get("source") == "PPI_MARKETDATA_CURRENT")
+                if iol:
+                    strategy_sample = iol_trade and self.policy.engine == "EQUITY_SPOT"
+                elif self.policy.engine == "SCALPING":
+                    strategy_sample = (obs.get("endpoint") == "intraday" and
+                                       obs.get("source") == "PPI_MARKETDATA_INTRADAY" and
+                                       obs.get("intraday_confirmed") is True)
+                else:
+                    strategy_sample = (obs.get("endpoint") == "current" and
+                                       obs.get("source") == "PPI_MARKETDATA_CURRENT")
                 if strategy_sample and value not in s["samples"]:
                     s["samples"].append(value)
-                if obs.get("endpoint") == "intraday":
+                if not iol and obs.get("endpoint") == "intraday":
                     s["intraday_confirmed"] = obs.get("intraday_confirmed") is True
-                s["last_useful_observation_at"] = value
+                if not iol or iol_trade:
+                    s["last_useful_observation_at"] = value
+        if iol and self.policy.engine == "SCALPING":
+            # Replace rather than accumulate: an interrupted counter segment
+            # immediately revokes its previous warmup, even with a fresh book.
+            for s in current.values():
+                window = (iol_windows or {}).get(tuple(s["identity"]))
+                s["samples"] = window["samples"] if window else []
+                s["intraday_confirmed"] = bool(window)
+                if window:
+                    s["source"] = "IOL_WS_TRADE_TS"
+                    s["book_at"] = window["book_at"]
+                    s["last_useful_observation_at"] = s["samples"][-1]
         for event in events:
             k = tuple(event["identity"])
             s = current.get(digest(k))
@@ -172,7 +206,19 @@ class UniverseOrchestrator:
                                    if 0 <= (at-stamp(t)).total_seconds() <= self.policy.window_seconds})
             s["attempts"] = [v for v in s["attempts"] if 0 <= (at-stamp(v[0])).total_seconds() <= self.policy.window_seconds]
             s["source_failures"] = [v for v in s["source_failures"] if 0 <= (at-stamp(v[0])).total_seconds() <= self.policy.window_seconds]
-            if s["event_at"] and not 0 <= (at-stamp(s["event_at"])).total_seconds() <= self.policy.discovery_seconds:
+            if not s["event_at"]:
+                continue
+            event_at = stamp(s["event_at"])
+            sample_at = stamp(s["samples"][-1]) if s["samples"] else None
+            # Discovery cadence can be shorter than strategy warm-up. Keep an
+            # admitted sampling prospect only while native strategy observations
+            # made since the event are still fresh, within the strategy window.
+            progressing = (s["state"] in {"WARM", "HOT"} and sample_at is not None
+                           and event_at <= sample_at
+                           and 0 <= (at-sample_at).total_seconds() <= self.policy.max_age_seconds)
+            lifetime = (max(self.policy.discovery_seconds, self.policy.window_seconds)
+                        if progressing else self.policy.discovery_seconds)
+            if not 0 <= (at-event_at).total_seconds() <= lifetime:
                 s["event_at"], s["event_reasons"] = None, []
         # New measurements invalidate warmup/checkpoints, not yesterday's
         # immutable ranking. Intraday measurement cannot rewrite that ranking.
@@ -188,7 +234,7 @@ class UniverseOrchestrator:
         fresh = lambda s: (s.get("last_useful_observation_at") and
                            0 <= (at-stamp(s["last_useful_observation_at"])).total_seconds() <= self.policy.max_age_seconds)
         def warmed(s):
-            # Interval-volume capability is additionally required by the existing cf evaluator.
+            # The strategy evaluator applies its own contract to this sample window.
             return (len(s["samples"]) >= self.policy.warmup_samples and fresh(s) and
                     s.get("book_at") and 0 <= (at-stamp(s["book_at"])).total_seconds() <= self.policy.max_age_seconds and
                     0 <= (at-stamp(s["samples"][-1])).total_seconds() <= self.policy.max_age_seconds and
@@ -197,20 +243,26 @@ class UniverseOrchestrator:
             row = ranks.get(tuple(s["identity"]), {})
             return (not bool(s["event_at"]), -float(row.get("tradeability_score") or 0), s["identity"])
         tradeable = {k for k in eligible if ranks.get(k, {}).get("tradeable")}
-        prospects = sorted([s for s in current.values() if tuple(s["identity"]) in tradeable or s["event_at"]], key=priority)
+        measured = set(map(tuple, capacity.get("measured_identities", []))) if iol else eligible
+        opened_keys = set(opened)
+        prospective_keys = measured - opened_keys
+        prospects = sorted([s for s in current.values() if tuple(s["identity"]) in prospective_keys
+            and (tuple(s["identity"]) in tradeable or s["event_at"])], key=priority)
         free = max(0, safe_limit-len(opened))
-        discovery_slots = 1 if free else 0
+        discovery_slots = int(free > int(iol))
         hot_slots = min(max(0, free-discovery_slots), floor(free*self.policy.hot_share))
-        warm_slots = max(0, free-discovery_slots-hot_slots)
-        warm_capacity = warm_slots * max(1, floor(self.policy.warm_seconds/self.policy.hot_seconds))
+        if iol and free > discovery_slots:
+            hot_slots = max(1, hot_slots)
         hot = {tuple(s["identity"]) for s in prospects if warmed(s) and s["state"] in {"WARM", "HOT"}}
         hot = set(sorted(hot, key=lambda k: priority(current[digest(k)]))[:hot_slots])
+        warm_slots = max(0, free - discovery_slots - (len(hot) if iol else hot_slots))
+        warm_capacity = warm_slots * max(1, floor(self.policy.warm_seconds/self.policy.hot_seconds))
         warm = {tuple(s["identity"]) for s in prospects if tuple(s["identity"]) not in hot}
         warm = set(sorted(warm, key=lambda k: priority(current[digest(k)]))[:warm_capacity])
         for s in current.values():
             k = tuple(s["identity"])
             before = s["state"]
-            state = "HOT" if k in set(opened) | hot else "WARM" if k in warm else "DISCOVERY"
+            state = "HOT" if k in opened_keys or k in hot else "WARM" if k in warm else "DISCOVERY"
             if before != state:
                 s["state"] = state
                 if {"DISCOVERY": 0, "WARM": 1, "HOT": 2}[state] > {"DISCOVERY": 0, "WARM": 1, "HOT": 2}[before]:
@@ -247,6 +299,7 @@ class UniverseOrchestrator:
             attempts = s.get("attempts", [])
             useful_fraction = sum(bool(v[2]) for v in attempts)/len(attempts) if attempts else None
             receipts = sorted({stamp(v[0]) for v in attempts})
+            capacity_rejection = None
             reasons = list(route["reason_codes"])
             reasons.extend(v[2] for v in s.get("source_failures", []))
             if k not in ready:
@@ -256,6 +309,7 @@ class UniverseOrchestrator:
             elif not route["generic_equity"]:
                 pass
             elif not valid_capacity:
+                capacity_rejection = "NO_OPEN_RECOMMENDATION"
                 reasons.append("SCANNER_CAPACITY")
             elif state == "DISCOVERY":
                 reasons.append("DISCOVERY_ONLY")
@@ -266,6 +320,8 @@ class UniverseOrchestrator:
             signal_ready = bool(state == "HOT" and warmed(s) and valid_capacity)
             telemetry.append({"identity": k, "family": k[1], "engine": route["engine"], "strategy": route["strategy"],
                 "state": state, "rank": row.get("rank"), "rank_components": row.get("components", {}),
+                "exit_priority": k in opened_keys, "prospective_hot": k in hot,
+                "capacity_rejection": capacity_rejection,
                 "tradeability_score": row.get("tradeability_score"), "opportunity_score": "NO_VERIFICADO",
                 "score_is_probability": False, "source": s.get("source"), "provenance": row.get("provenance", []),
                 "selected_at": s.get("selected_at"), "promoted_at": s.get("promoted_at"), "demoted_at": s.get("demoted_at"),
@@ -329,13 +385,14 @@ class UniverseOrchestrator:
             "real_orders_sent": 0, "real_routes": "NOT_CALLED"}
 
 
-def reconcile_endpoint_slots(plans, slots_by_endpoint, *, global_slots=None):
+def reconcile_endpoint_slots(plans, slots_by_endpoint, *, global_slots=None, paired_current_and_intraday=False):
     """One aggregate observed budget across engines; open/HOT tasks come first.
 
     Expose reservation overflow instead of dropping existing positions. Engines
     with overlapping endpoint demand cannot both claim the whole measurement.
     """
     remaining = {k: int(number(v)) for k, v in slots_by_endpoint.items()}
+    endpoint_for = {"intraday": "current"} if paired_current_and_intraday else {}
     global_remaining = int(number(global_slots)) if global_slots is not None else min(remaining.values(), default=0)
     global_paid = set()
     tasks = []
@@ -350,21 +407,25 @@ def reconcile_endpoint_slots(plans, slots_by_endpoint, *, global_slots=None):
             tasks.append((priority, financial_rank, policy.engine, tuple(k), policy.endpoints))
     accepted, rejected, shared = [], [], set()
     for priority, _, engine, key, endpoints in sorted(tasks):
-        needed = [e for e in endpoints if (e, key) not in shared]
-        enough = all(remaining.get(e, 0) > 0 for e in needed) and (key in global_paid or global_remaining > 0)
+        consumed = {e: endpoint_for.get(e, e) for e in endpoints}
+        needed = [e for e, budget in consumed.items() if (budget, key) not in shared]
+        enough = all(remaining.get(consumed[e], 0) > 0 for e in needed) and (key in global_paid or global_remaining > 0)
         if enough or priority == 0:
             if key not in global_paid:
                 global_remaining -= 1
                 global_paid.add(key)
             for e in needed:
-                remaining[e] = remaining.get(e, 0)-1
-                shared.add((e, key))
+                budget = consumed[e]
+                remaining[budget] = remaining.get(budget, 0)-1
+                shared.add((budget, key))
             accepted.append({"engine": engine, "identity": key, "endpoints": endpoints,
                              "priority": ("OPENED_CRITICAL", "SCALPING_HOT", "STRATEGY_HOT", "WARM", "DISCOVERY", "DISCOVERY")[priority],
                              "reused_endpoints": [e for e in endpoints if e not in needed],
                              "reservation_overflow": not enough})
         else:
             rejected.append({"engine": engine, "identity": key, "reason": "SCANNER_CAPACITY"})
+    if paired_current_and_intraday and "current" in remaining:
+        remaining["intraday"] = remaining["current"]
     return {"tasks": accepted, "rejected": rejected, "remaining_slots": remaining,
             "remaining_global_slots": global_remaining,
             "deep_priority_authority": "STRATEGY_TRADEABILITY_CAPACITY", "family_quota": False,
@@ -386,6 +447,7 @@ def apply_shared_allocation(plans, allocation, previous=None):
             for row in plan["telemetry"]:
                 if tuple(row["identity"]) == k:
                     row["selected_at"] = old_state.get("selected_at")
+                    row["capacity_rejection"] = "SHARED_BUDGET_EXHAUSTED"
                     row["rejection_reason"] = list(dict.fromkeys(row["rejection_reason"]+["SCANNER_CAPACITY"]))
         plan["selected"] = [k for k in plan["selected"] if tuple(k) not in rejected]
         plan["aggregate_rejected"] = rejected

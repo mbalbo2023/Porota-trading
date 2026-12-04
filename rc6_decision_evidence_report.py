@@ -11,12 +11,13 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
+import sqlite3
 from tempfile import NamedTemporaryFile
-import time
 from typing import Any
 
 from cg_paper_workspace import artifact_root, database_path, identity_from_connection
-from rc6_audit_evidence.sqlite_snapshot import readonly_copy
+from rc6_counterfactual_close import materialize, source_reader, _error as learning_error
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
 from rc6_shadow_profiles import evaluate_profiles
 from rc6_postclose_source_contract import (ART, PENDING as EOD_PENDING,
@@ -82,7 +83,7 @@ def _profile_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
     rows = []
     for name, profile in result.get("profiles", {}).items():
         state = "VERIFIED" if name == "BASELINE_CONSERVATIVE_V1" and profile.get("state") == "FACTUAL_REFERENCE" else (
-            "VERIFIED" if profile.get("state") == "EVALUATED" else "INSUFFICIENT_EVIDENCE")
+            "VERIFIED" if profile.get("state") in {"EVALUATED", "HARD_SAFETY_BLOCKED"} else "INSUFFICIENT_EVIDENCE")
         rows.append({
             "name": name, "action": profile.get("action"),
             "state": state, "reason": ", ".join(profile.get("reason_codes") or []),
@@ -97,27 +98,27 @@ def build(*, db_path: Path | str | None = None, limit: int = MAX_ROWS) -> dict[s
     database = database_path()
     if db_path is not None and Path(db_path).absolute() != database:
         raise SnapshotError("PAPER_SOURCE_DATABASE_UNVERIFIED")
-    # Use the same private, verified SQLite capture as other RC6 audits. A
-    # direct SQLite mode=ro on the SOURCE could create a missing WAL -shm.
-    with readonly_copy(database,
-                       deadline=time.monotonic() + 10.0,
-                       scratch_root=artifact_root(database) / "sqlite-read-scratch",
-                       consumer="rc6_decision_projection") as conn:
+    with source_reader(database) as conn:
+        conn.execute("BEGIN")
         identity_from_connection(conn)
         sql = """SELECT e.decision_key,e.captured_at,e.payload_sha256,e.payload_json,
                          p.status AS paper_status,p.net_pnl,p.closed_at
                   FROM decision_evidence_snapshots e
                   LEFT JOIN paper_positions p
-                    ON p.paper_id=json_extract(e.payload_json,'$.decision.paper_id')
+                    ON p.paper_id=CASE WHEN json_valid(e.payload_json)
+                       THEN json_extract(e.payload_json,'$.decision.paper_id') END
                   ORDER BY e.captured_at DESC LIMIT ?"""
         for row in conn.execute(sql, (limit,)):
             payload = _safe_json(row["payload_json"])
             valid = bool(payload) and _canonical_hash(payload) == str(row["payload_sha256"] or "")
             decision = payload.get("decision") if isinstance(payload.get("decision"), dict) else {}
+            quote = payload.get("quote_used") if isinstance(payload.get("quote_used"), dict) else {}
+            identity = {key: quote.get(key) for key in ("asset_class", "market", "currency", "settlement")
+                        if valid and quote.get("symbol") and quote.get("symbol") == decision.get("symbol")}
             outcome = ("PENDING" if not row["paper_status"] else
                        ("CLOSED:" + str(row["net_pnl"]) if row["paper_status"] == "CLOSED" else str(row["paper_status"])))
             rows.append({
-                "decision_key": row["decision_key"], "symbol": decision.get("symbol"),
+                "decision_key": row["decision_key"], "symbol": decision.get("symbol"), **identity,
                 "evidence_at": row["captured_at"],
                 "state": "VERIFIED" if valid else "INSUFFICIENT_EVIDENCE",
                 "factual_decision": decision.get("final_result"),
@@ -132,8 +133,9 @@ def build(*, db_path: Path | str | None = None, limit: int = MAX_ROWS) -> dict[s
         "schema_version": 1, "generated_at": datetime.now(timezone.utc).isoformat(),
         "source": "decision_evidence_snapshots/read-only",
         "decisions": rows, "counts": counts,
-        "aggregate": {"decisions_total": len(rows), "profiles_mode": "SHADOW_DUAL_EVALUATION"},
-        "projection_status": "VERIFIED_PRIVATE_SOURCE",
+        "aggregate": {"decisions_total": len(rows), "source_sample_limit": limit,
+                      "profiles_mode": "SHADOW_DUAL_EVALUATION"},
+        "projection_status": "VERIFIED_PRIVATE_SOURCE", "source_read_method": "INDEXED_READ_ONLY",
         "read_only": True, "real_orders_authorized": False,
     }
 
@@ -157,14 +159,25 @@ def write_counterfactual(payload: dict[str, Any], *, root: Path | str | None = N
             continue
         decisions.append({
             "decision_key": row.get("decision_key"), "symbol": row.get("symbol"),
+            **{key: row.get(key) for key in ("asset_class", "market", "currency", "settlement")},
             "state": "VERIFIED", "factual_decision": row.get("factual_decision"),
             "evidence_at": row.get("evidence_at"),
             "profiles": [{key: profile.get(key) for key in ("name", "state", "action", "reason")}
                          for profile in row.get("profiles", [])[:3] if isinstance(profile, dict)],
         })
-    compact = {"schema_version": 1, "compact_projection": True,
+    measured = payload.get("projection_status") == "VERIFIED_PRIVATE_SOURCE"
+    source_rows = payload.get("decisions", [])
+    compact = {"schema_version": 2, "compact_projection": True,
                "generated_at": payload.get("generated_at"),
                "source": "decision_evidence_snapshots/read-only",
+               "projection_status": payload.get("projection_status"),
+               "projection_reason": payload.get("projection_reason"),
+               "source_error_code": payload.get("source_error_code"),
+               "inspected_decisions": len(source_rows) if measured else None,
+               "sample_truncated": len(source_rows) > 100,
+               "source_sample_limit": (payload.get("aggregate") or {}).get("source_sample_limit"),
+               "verified_in_sample": sum(isinstance(row, dict) and row.get("state") == "VERIFIED"
+                                         for row in source_rows) if measured else None,
                "postclose_report_status": payload.get("postclose_report_status", "NOT_APPLICABLE"),
                "postclose_report_reason": payload.get("postclose_report_reason", "NOT_APPLICABLE"),
                "postclose_paper_safety_findings": payload.get("postclose_paper_safety_findings", []),
@@ -173,10 +186,12 @@ def write_counterfactual(payload: dict[str, Any], *, root: Path | str | None = N
     raw = json.dumps(compact, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
     while len(raw) > COUNTERFACTUAL_MAX_BYTES and decisions:
         decisions.pop()
+        compact["sample_truncated"] = True
         raw = json.dumps(compact, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
     if len(raw) > COUNTERFACTUAL_MAX_BYTES:
         raise ValueError("COUNTERFACTUAL_PUBLICATION_BYTE_BUDGET")
-    target = output_path(root).with_name(COUNTERFACTUAL_NAME)
+    reports = Path(root) if root is not None else artifact_root(database_path()) / "reports"
+    target = reports / COUNTERFACTUAL_NAME
     target.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile("wb", dir=target.parent, prefix=".decision-counterfactual-", suffix=".tmp", delete=False) as handle:
         handle.write(raw); handle.flush(); os.fsync(handle.fileno())
@@ -192,7 +207,7 @@ def publish(**kwargs) -> dict[str, Any]:
     snapshot_path = Path(kwargs.pop("snapshot_path", POSTCLOSE_SNAPSHOT))
     try:
         payload = build(**kwargs)
-    except (SnapshotError, OSError, ValueError):
+    except (OSError, ValueError, sqlite3.Error) as exc:
         if not postclose:
             raise
         # External/source unavailable is a reporting AMBER, never an excuse
@@ -206,6 +221,9 @@ def publish(**kwargs) -> dict[str, Any]:
                           "profiles_mode": "SHADOW_DUAL_EVALUATION"},
             "projection_status": "NO_VERIFICADO",
             "projection_reason": "PAPER_PRIVATE_SOURCE_UNAVAILABLE",
+            "source_error_code": (str(exc) if isinstance(exc, SnapshotError)
+                                  and re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", str(exc)) else
+                                  getattr(exc, "sqlite_errorname", None) or type(exc).__name__.upper()),
             "read_only": True, "real_orders_authorized": False,
         }
     if postclose:
@@ -250,6 +268,15 @@ def publish(**kwargs) -> dict[str, Any]:
         else:
             payload["postclose_report_status"] = EOD_PENDING
             payload["postclose_report_reason"] = "POSTCLOSE_EOD_OR_SNAPSHOT_PENDING"
+        try:
+            closure = materialize(at=at, db_path=kwargs.get("db_path"), root=root, snapshot_red=snapshot_paper_red)
+            payload["counterfactual_closure"] = {
+                key: closure[key] for key in ("session", "revision", "inspected", "decisions", "auxiliary",
+                                               "completed_at", "manifest", "rules", "release_sha")}
+            payload["counterfactual_closure"].update(state="COMPLETE", previous_session=closure.get("previous_session"),
+                                                    reconciliation_error=closure.get("reconciliation_error"))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            payload["counterfactual_closure"] = {"state": "BLOCKED", "reason": learning_error(exc)}
     write(payload, root=root)
     write_counterfactual(payload, root=root)
     return payload
@@ -259,8 +286,9 @@ def main() -> int:
     result = publish(postclose=True)
     status = result.get("postclose_report_status", "OK")
     print(json.dumps({"status": status,
-                      "decisions": len(result["decisions"]), "read_only": True}, sort_keys=True))
-    return 2 if status == "INSUFFICIENT_EVIDENCE" else 0
+                      "decisions": len(result["decisions"]), "counterfactual_closure": result.get("counterfactual_closure"),
+                      "read_only": True}, sort_keys=True))
+    return 2 if status == "INSUFFICIENT_EVIDENCE" or (result.get("counterfactual_closure") or {}).get("state") == "BLOCKED" else 0
 
 
 if __name__ == "__main__":

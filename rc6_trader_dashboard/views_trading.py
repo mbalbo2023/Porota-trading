@@ -1,6 +1,6 @@
 """Family-specific fields never fall back to an equity signal."""
-from .components import fields, metric, notice
-from .projection import UNKNOWN, freshness
+from .components import PAGE_REASONS, Field, clock_text, definition_list, e, fields, metric, notice, unverified
+from .projection import UNKNOWN, freshness, json_object
 from .datasets import shadow_rows, family_summary
 from .view_common import render_table, CATALOG, CATALOG_DETAIL, OPPORTUNITIES, OPPORTUNITY_DETAIL
 
@@ -20,16 +20,94 @@ FAMILY_DETAILS = {
     "cauciones": fields("metadata.settled_free_cash|Caja libre liquidada|money;metadata.rate|Tasa;metadata.tenor|Plazo;metadata.minimum|Mínimo verificado;metadata.step|Incremento verificado;metadata.costs|Costos|money;metadata.maturity|Vencimiento|time;metadata.opportunity_cost|Costo de oportunidad|money;metadata.sweep_state|Estado allocation/sweep|status;metadata.strategy_status|Estado de estrategia|status"),
     "tesoreria": fields("metadata.nav_clock|NAV clock|time;metadata.subscription_state|Suscripción|status;metadata.redemption_state|Rescate|status;metadata.liquidity_horizon|Horizonte de liquidez;metadata.strategy_status|Estado de estrategia|status"),
 }
-STRATEGIES = fields("family|Familia;strategy|Estrategia;status|Estado de estrategia|status;entry_authority|Autoridad de entrada;ready|Aptas en catálogo|number")
-STRATEGY_DETAIL = fields("lifecycle_owner|Lifecycle owner;eligible|Eligible|number;tradeable|Tradeable|number;hot|HOT|number;cadence|Cadencia;as_of|Última evaluación|time;open_positions|Posiciones abiertas|number;trades_today|Operaciones hoy|number;net_pnl|PnL neto|money;blocker|Principal bloqueo;source_authority|Autoridad de fuente")
+STRATEGIES = fields("family|Familia;strategy|Estrategia;status|Estado de estrategia|status;entry_authority|Autoridad de entrada;ready|Aptas en catálogo|count;catalog_variants|Variantes en catálogo|count")
+STRATEGY_DETAIL = fields("ledger_rows|Variantes evaluadas por el registro de aptitud|count;paused|Variantes con pausa explícita|count;catalog_as_of|Inventario de catálogo|time;readiness_as_of|Registro de aptitud|time;evaluated|Variantes distintas en el planificador|count;exit_priority|Variantes priorizadas por posición|count;signal_evaluated|Señales nativas evaluadas en selección|count;lifecycle_owner|Lifecycle owner;eligible|Eligible|number;tradeable|Tradeable|number;hot|HOT|number;cadence|Cadencia;as_of|Última evaluación|time;open_positions|Posiciones abiertas|number;trades_today|Operaciones hoy|number;net_pnl|PnL neto|money;blocker|Principal bloqueo;source_authority|Autoridad de fuente")
+FAMILY_CATALOG = fields("family|Familia;candidates|Variantes en catálogo|count;ready|Aptas en catálogo|count")
+FAMILY_CATALOG_DETAIL = fields("ledger_rows|Variantes en el registro de aptitud|count;paused|En pausa explícita|count;catalog_as_of|Último inventario de catálogo|time;readiness_as_of|Último chequeo de aptitud|time")
+
+SCALPING_REASONS = {
+    "IOL_SCALPING_WINDOW_WARMING": "Las ventanas aún están reuniendo muestras.",
+    "IOL_INTERVAL_VOLUME_UNVERIFIED": "Falta acreditar volumen en las ventanas observadas.",
+    "IOL_FRESH_TRADE_SAMPLE_UNAVAILABLE": "Las variantes priorizadas carecen de negocios recientes acreditados en este ciclo.",
+    "IOL_SCALPING_REST_CONFIRMATION_PENDING": "Hay ventanas WebSocket completas que esperan confirmación REST de Current y libro.",
+    "IOL_SCALPING_EVALUATING": "El worker verificó ventanas intradía.",
+}
+
+
+def family_catalog_note(shadow):
+    if shadow.state == "AVAILABLE":
+        return "El corte SHADOW publicó el enrutamiento sin filas. Se muestra la aptitud del catálogo."
+    reason = PAGE_REASONS.get(shadow.reason, "El corte SHADOW no acredita el enrutamiento por familia.")
+    return reason + " Se muestra la aptitud del catálogo."
+
+
+def scalping_status(p):
+    row = p.scalping_worker
+    current = row["freshness"] == "FRESH"
+    if not current:
+        reason = ("Venció el último corte del worker SCALPING." if row["freshness"] == "STALE" else
+                  "El worker SCALPING no publicó un corte con hora válida.")
+        return notice(reason)
+
+    cut = "Corte del worker · " + clock_text(row["as_of"])
+    detail = json_object(row.get("detail"))
+    reason = SCALPING_REASONS.get(detail.get("reason")) if isinstance(detail.get("reason"), str) else None
+    priority = detail.get("priority_source")
+    if priority == "BASELINE":
+        cause = detail.get("priority_reason")
+        cut += " · Selección base"
+        if isinstance(cause, str) and cause in PAGE_REASONS:
+            cut += ". " + PAGE_REASONS[cause]
+    elif priority == "SHADOW_SCALPING":
+        cut += " · Prioridad SHADOW"
+    elif priority == "IOL_WEBSOCKET":
+        cut += " · Prioridad WebSocket IOL"
+    evaluated = detail.get("evaluated")
+    if (not isinstance(evaluated, list) or len(evaluated) > 40 or
+            not all(isinstance(key, list) and len(key) == 5 and
+                    all(isinstance(part, str) and 0 < len(part) <= 64 and part.isprintable() and part not in {"UNKNOWN", UNKNOWN}
+                        for part in key) for key in evaluated)):
+        evaluated = None
+    cards = "".join((
+        metric("Worker SCALPING", row.get("state"), kind="status"),
+        metric("Ventanas recientes del ciclo", row.get("fresh_count"), kind="count"),
+        metric("Variantes evaluadas", len(evaluated) if evaluated is not None else None, kind="count",
+               reason="El worker no publicó la lista de variantes evaluadas."),
+        metric("Ventanas confirmadas", row.get("confirmed_identities"), kind="count"),
+        metric("Candidatos de entrada", row.get("candidates"), kind="count"),
+    ))
+    exact = ""
+    if isinstance(row.get("variant_results"), list):
+        exact = ("<details><summary class='button'>Ver diagnóstico por variante</summary>" +
+                 definition_list(row, fields("last_attempt_at|Hora del intento|time;prioritized_count|Priorizadas|count;with_window_count|Con ventana|count;native_window_count|Con ventana WebSocket|count;variant_results|Motivo por variante|variant_results")) + "</details>")
+    elif evaluated:
+        exact = ("<details><summary class='button'>Ver variantes evaluadas</summary><ul class='preview-list'>" +
+                 "".join(f"<li>{e(' · '.join(key))}</li>" for key in evaluated) + "</ul></details>")
+    return ("<section class='panel' aria-label='Corte del worker SCALPING'>" +
+            f"<p class='source-line'>{e(cut)}</p>" + (f"<p>{e(reason)}</p>" if reason else "") +
+            f"<div class='metric-grid'>{cards}</div>{exact}</section>")
+
+
+def family_detail_fields(family, tab=None):
+    group = tab or next((name for name, members in FAMILY_GROUPS.items() if family in members), None)
+    excluded = set()
+    if group == "equity-spot" and family not in {"CEDEAR", "CEDEARS"}:
+        excluded = {"metadata.cedear_ratio", "metadata.underlying", "metadata.underlying_clock"}
+    if family == "FUTUROS":
+        excluded = {"metadata.right", "metadata.strike", "metadata.iv", "metadata.greeks"}
+    if family == "OPCIONES":
+        excluded = {"metadata.variation"}
+    return tuple(field for field in FAMILY_DETAILS.get(group, ()) if field.key not in excluded)
 
 
 def render(p, destination, tab):
     if tab == "resumen":
         page = shadow_rows(p, "strategies")
-        if not page.rows:
-            page = family_summary(p)
+        if page.state != "AVAILABLE" or page.total == 0:
+            return render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
+                                FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, aggregate=True, note=family_catalog_note(page))
         return render_table(p, destination, tab, page, "Routing de familias · evaluación SHADOW", STRATEGIES, STRATEGY_DETAIL,
+                            aggregate=True,
                             note="Estas filas provienen del puente de observación sin writer. OBSERVE_ONLY aquí no describe al observer PAPER: sus posiciones y decisiones factuales están en En Vivo. HOT prioriza observación, no es BUY. Readiness no concede entry_authority.")
     if tab == "cauciones":
         decisions = p.filters.get("caucion_view") == "decisiones"
@@ -37,11 +115,14 @@ def render(p, destination, tab):
         sweep = p.store.one("paper_caucion_cash_sweep_state")
         sweep_fresh = freshness(sweep.get("heartbeat_at"), p.now, 30)
         sweep_state = sweep.get("state") if sweep_fresh == "FRESH" else UNKNOWN
+        sweep_reason = ("El último heartbeat de cauciones venció." if sweep_fresh == "STALE" else
+                        "La observación no aporta un heartbeat y un estado vigentes de cauciones.")
+        previous = sweep.get("state")
+        last_state = f"Último estado registrado · {previous}" if previous and previous != UNKNOWN else "Falta un estado previo publicado."
         cards = "<div class='metric-grid'>" + "".join((
-            metric("Cash sweep cauciones", sweep_state,
-                   f"Último estado: {sweep.get('state') or UNKNOWN} · {sweep_fresh}", kind="status"),
+            metric("Cash sweep cauciones", sweep_state, last_state, kind="status", reason=sweep_reason),
             metric("Órdenes reales · sweep", sweep.get("real_orders_sent") if sweep_fresh == "FRESH" else None,
-                   "Contador factual con heartbeat fresco; desconocido no equivale a cero", kind="number"))) + "</div>"
+                   "Contador factual con heartbeat vigente", kind="number", reason=sweep_reason))) + "</div>"
         links = "".join(
             f"<a class='button' href='/trading/cauciones?caucion_view={key}' "
             f"{'aria-current=page' if selected == key else ''}>{label}</a>"
@@ -50,9 +131,11 @@ def render(p, destination, tab):
                 + cards + notice("Cauciones simuladas: caja liquidada, tasa/plazo, reserva y riesgo se evalúan antes de colocar. "
                        "Un registro PAPER no acredita una orden ni una tasa ejecutable actual.")
                 + f"<nav class='pager' aria-label='Vistas de cauciones'>{links}</nav>"
-                + "<p class='source-line'>Catálogo y contrato: <a href='/instrumentos/buscador?family=CAUCIONES'>CAUCIONES</a> "
-                  "· <a href='/instrumentos/buscador?family=CAUCION'>CAUCION</a>. PPI es identidad primaria; "
-                  "IOL es complementario. Sin cotización fresca verificada: NO_VERIFICADO.</p>")
+                + "<p class='source-line'>Catálogo y contrato · <a href='/instrumentos?family=CAUCIONES'>CAUCIONES</a> "
+                  "· <a href='/instrumentos?family=CAUCION'>CAUCION</a>. " +
+                  ("IOL REST es la fuente operativa. La decisión exige una tasa y un reloj de libro acreditados."
+                   if getattr(p, "market_provider", "PPI") == "IOL_REST" else
+                   "PPI es identidad primaria. IOL aporta referencia complementaria.") + "</p>")
         if decisions:
             return lead + render_table(
                 p, destination, tab, p.cauciones(decisions=True), "Decisiones de asignación · incluso HOLD",
@@ -65,10 +148,24 @@ def render(p, destination, tab):
             fields("paper_id|ID PAPER;request_id|Solicitud;instrument_id|Instrumento;source|Fuente de oferta;interest_days|Días de interés|number;day_count_basis|Base días|number;gross_interest|Interés bruto|money;total_fees|Costos|money;net_interest|Interés neto estimado|money;fee_payment|Pago de gastos;settled_at|Liquidación|time;terms|Términos conservados;freshness|Frescura de tasa actual|status"),
             note="TNA registrada en la colocación (fracción × 100); no representa cotización actual. Interés neto = bruto menos costos registrados.")
     note = {"equity-spot": "ACCIONES / CEDEARS / ETF: signal, economics y risk conservan autoridades independientes.",
-            "scalping": "Scalping: HOT/WARM/DISCOVERY observan; warmup no reemplaza economics/risk ni MaxHold/EOD.",
+            "scalping": "Inventario de referencia. El diagnóstico del ciclo de Scalping muestra las variantes que el worker priorizó y evaluó.",
             "renta-fija": "Renta fija usa convención nominal/precio y settlement propios. No hay fallback a momentum equity.",
-            "derivados": "Opciones / futuros requieren contrato exacto y lifecycle especializado; IV/Greeks/OI no verificados no habilitan entradas.",
+            "derivados": "Opciones y futuros requieren el contrato exacto y un lifecycle especializado. Los datos derivados requieren un recibo propio vigente.",
             "tesoreria": "FCI usa NAV y plazos de suscripción/rescate; no se enruta por momentum scanner. Cauciones tiene su vista propia."}[tab]
     page = p.catalog(families=FAMILY_GROUPS[tab])
-    return render_table(p, destination, tab, page, dict(destination.tabs)[tab], CATALOG,
-                        (*FAMILY_DETAILS[tab], *CATALOG_DETAIL), filters=True, catalog=True, note=note)
+    title = dict(destination.tabs)[tab]
+    lead, columns = "", CATALOG
+    if tab == "scalping":
+        title = "Catálogo de referencia para SCALPING"
+        if p.market_provider == "IOL_REST":
+            lead = scalping_status(p)
+    elif tab == "renta-fija":
+        columns = (Field("symbol", "Símbolo del catálogo"), *CATALOG[1:])
+    if p.market_provider == "IOL_REST":
+        from .variant_evidence import add_variant_evidence
+        add_variant_evidence(p, page, tab)
+    receipts = (fields("routing_evidence|Estrategia y alcance de selección;market_evidence|Lectura de mercado observada;admission_evidence|Admisión PAPER observada")
+                if p.market_provider == "IOL_REST" else ())
+    return lead + render_table(p, destination, tab, page, title, columns,
+                        lambda row: (*family_detail_fields(row.get("family"), tab), *CATALOG_DETAIL, *receipts),
+                        note=note)

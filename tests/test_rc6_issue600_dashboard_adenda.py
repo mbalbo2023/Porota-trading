@@ -10,6 +10,7 @@ from rc6_counterfactual_learning import read_bounded
 from rc6_shadow_runtime.persistence import EvidenceFiles, read_committed_generation
 from rc6_shadow_runtime.worker import durable_exit_observations
 from rc6_trader_dashboard import counterfactuals as cf
+from rc6_trader_dashboard.datasets import instrument_market
 from rc6_trader_dashboard.projection import Projection, Store
 from tests.test_rc6_issue600_regressions import committed
 from tests.test_ws_dash_trader_terminal_08 import database, client, NOW, STAMP
@@ -87,30 +88,27 @@ def test_canonical_aliases_auth_pagination_and_redaction(client,tmp_path,monkeyp
         assert 'do-not-render-secret' not in response.text
         assert 'channel=gates' in response.text and 'channel=exits' in response.text
         assert soup.find('a',string='Mostrar 10 más')
-    # This fixture installs only the terminal. The real application delegates
-    # /validacion to the independent M0–M11 campaign middleware.
-    assert client.get('/validacion').status_code == 404
+    assert BeautifulSoup(client.get('/validacion').text, 'html.parser').select_one(
+        '#terminal-content')['data-view'] == 'sistema/validacion'
     client.headers.pop('Authorization')
     assert client.get('/analitica/contrafactuales').status_code==401
 
 
 def test_real_dashboard_validation_is_authenticated_milestone_campaign(client,monkeypatch):
     from fastapi.testclient import TestClient
-    import en_validation_project_dashboard_rc6 as validation
+    from rc6_trader_dashboard import views_validation as validation
     import o_dashboard as dashboard
 
-    monkeypatch.setattr(validation.projection,'read',lambda:None)
-    monkeypatch.setattr(validation.iol_shadow_view,'render',lambda:'')
-    monkeypatch.setattr(validation,'_action4_section',lambda:'')
-    monkeypatch.setattr(validation,'_operational_daily_section',lambda:'')
+    monkeypatch.setattr(validation.projection, 'read', lambda **_kwargs: None)
+    monkeypatch.setattr(validation.iol, 'render', lambda **_kwargs: '')
+    monkeypatch.setattr(validation, '_action4_card', lambda _projection: '')
     with TestClient(dashboard.app) as real:
         assert real.get('/validacion').status_code == 401
         response=real.get('/validacion',headers={'Authorization':client.headers['Authorization']})
     assert response.status_code == 200
-    assert 'Camino a Producción' in response.text
+    assert BeautifulSoup(response.text, 'html.parser').select_one('#terminal-content')['data-view'] == 'sistema/validacion'
     assert 'M0 ·' in response.text and 'M11 ·' in response.text
     assert 'Dinero real' in response.text and 'BLOCKED' in response.text
-    assert 'analitica/contrafactuales' not in response.text
 
 
 def test_gate_sample_deduplicates_exact_positions_and_separates_currencies(database):
@@ -171,20 +169,35 @@ def test_live_generation_liveness_uses_measured_cadence_and_source_cap(database,
         assert p.shadow_liveness['budget_seconds']<=120
 
 
-def test_global_fresh_heartbeat_does_not_hide_stale_identity_book(database):
-    old=(NOW-timedelta(minutes=5)).isoformat()
+@pytest.mark.parametrize(
+    ("receipt", "receipt_state"),
+    [(STAMP, "FRESH"), ((NOW - timedelta(minutes=3)).isoformat(), "STALE"),
+     ("invalid", "NO_VERIFICADO"), (None, "NO_VERIFICADO")],
+)
+def test_quote_receipt_and_book_keep_independent_clocks(database, receipt, receipt_state):
+    old = (NOW - timedelta(minutes=5)).isoformat()
     with sqlite3.connect(database) as c:
-        c.execute('INSERT INTO market_snapshots(id,symbol,asset_class,market,currency,settlement,observed_at,book_at,trade_at,received_at) VALUES(1,?,?,?,?,?,?,?,?,?)',
-                  ('T000','ACCIONES','BYMA','ARS','INMEDIATA',STAMP,old,old,STAMP))
-        c.execute('INSERT INTO market_snapshots(id,symbol,asset_class,market,currency,settlement,observed_at,book_at,trade_at,received_at) VALUES(2,?,?,?,?,?,?,?,?,?)',
-                  ('T000','ACCIONES','BYMA','USD','INMEDIATA',STAMP,STAMP,STAMP,STAMP))
-    with Store(database,now=NOW) as store:
-        p=Projection(store)
-        assert p.runtime['market_freshness']=='FRESH'
-        rows=p.market_freshness_cohort().rows
-    ars,usd=rows[0],rows[1]
-    assert ars['currency']=='ARS' and ars['book_freshness']=='STALE' and ars['receipt_freshness']=='FRESH'
-    assert usd['currency']=='USD' and usd['book_freshness']=='FRESH'
+        # PAPER persists the receipt as observed_at, with no received_at column.
+        c.execute("ALTER TABLE market_snapshots DROP COLUMN received_at")
+        c.executemany("""
+            INSERT INTO market_snapshots
+            (id,symbol,asset_class,market,currency,settlement,observed_at,book_at,trade_at)
+            VALUES (?,?,?,?,?,?,?,?,?)
+        """, [(1, "T000", "ACCIONES", "BYMA", "ARS", "INMEDIATA", receipt, old, old),
+              (2, "T000", "ACCIONES", "BYMA", "USD", "INMEDIATA", STAMP, STAMP, STAMP)])
+    with Store(database, now=NOW) as store:
+        identity = json.dumps(["T000", "ACCIONES", "BYMA", "ARS", "INMEDIATA"])
+        p = Projection(store, {"identity": identity})
+        assert p.runtime["market_freshness"] == "FRESH"
+        rows = p.market_freshness_cohort().rows
+        detail = instrument_market(p).rows[0]
+    ars, usd = rows
+    assert ars["currency"] == "ARS" and ars["book_freshness"] == "STALE"
+    assert ars["received_at"] == detail["receipt_clock"] == receipt
+    assert ars["receipt_freshness"] == detail["receipt_freshness"] == receipt_state
+    assert detail["book_freshness"] == "STALE" and detail["provider_clock"] == old
+    assert usd["currency"] == "USD" and usd["book_freshness"] == "FRESH"
+    assert usd["received_at"] == STAMP
 
 
 def test_recent_ingestion_cannot_refresh_old_history_session(database):

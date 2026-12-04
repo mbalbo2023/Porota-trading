@@ -7,9 +7,9 @@ available here.  Initial legacy quiescence belongs to porota_rootless_setup.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import grp
 import hashlib
@@ -35,11 +35,35 @@ IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
 CID = re.compile(r"[0-9a-f]{64}\Z")
 ATTEMPT = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 ROLES = ("dashboard", "observer")
+SHADOW_COMMAND = ("python", "bv_paper_runtime.py", "--dynamic-shadow-worker")
+SHADOW_ISOLATED_ENV = "POROTA_RC6_SHADOW_ISOLATED"
+CPU_SHARES = {"observer": 1024, "dashboard": 512, "shadow": 256}
 PROJECT = "io.porota.project"
 DB_RELATIVE = Path("data/paper_v17/observer_v17.db")
-# Frozen PAPER settings enable both optional workers in this release contract.
-CONTROLLER_CHILDREN = ("scanner", "performance", "dynamic_shadow", "exit_reader", "notifications",
+# The in-market IOL collector may hold the shared lock for up to 210 s.
+DEPLOY_LOCK_WAIT_SECONDS = 240
+# These existing non-privileged units run checkout files rather than the
+# versioned scheduler dispatcher. Install their narrowly scoped sources too.
+PRESERVED_SOURCE_UNITS = {
+    "porota-scheduler-export-rc6.service": "scripts/porota_export_scheduler_state_rc6.sh",
+    "porota-runtime-evidence-rc6.service": "scripts/porota_publish_runtime_evidence_github_rc6.sh",
+}
+PRESERVED_RELEASE_SOURCES = (
+    "rc6_scheduler_snapshot.py",
+    PRESERVED_SOURCE_UNITS["porota-scheduler-export-rc6.service"],
+    "ops_runtime_evidence_rc6.py",
+    PRESERVED_SOURCE_UNITS["porota-runtime-evidence-rc6.service"],
+)
+# The managed IOL release has one read-only-source Performance capture child.
+CONTROLLER_CHILDREN = ("ppi_gateway", "scanner", "dynamic_shadow", "exit_reader", "notifications",
                        "candles", "intraday_scalping", "caucion_cash_sweep")
+IOL_CONTROLLER_CHILDREN = ("iol_gateway", "scanner", "dynamic_shadow", "exit_reader", "notifications",
+                           "candles", "intraday_scalping", "caucion_cash_sweep", "performance")
+IOL_CREDENTIAL_MOUNT = "/run/secrets/rc6_iol_rest.env"
+IOL_CREDENTIALS_FILE = "iol-rest.env"
+MARKET_PROVIDER_ENV = "POROTA_RC6_MARKET_PROVIDER"
+PPI_LOCAL_HISTORY = {"PPI_HISTORY_EVIDENCE_ROOT": "/app/data/evidence/ppi_history_exact_v1",
+                     "PPI_HISTORY_RAW_STORAGE_MODE": "EXTERNAL_EXACT_V1"}
 DOCKER_OPERATIONS = {
     ("image", "load"): "IMAGE_LOAD", ("image", "inspect"): "IMAGE_INSPECT",
     ("image", "ls"): "IMAGE_LS", ("image", "rm"): "IMAGE_RM",
@@ -59,6 +83,13 @@ class Hold(RuntimeError):
 def require(condition, reason):
     if not condition:
         raise Hold(reason)
+
+
+def runtime_roles(document):
+    # Releases predating CPU isolation carry the pair and no topology field.
+    isolated = document.get("shadow_isolated", False)
+    require(type(isolated) is bool, "RUNTIME_TOPOLOGY_INVALID")
+    return (*ROLES, "shadow") if isolated else ROLES
 
 
 def docker_failure(args, result, returncode=None):
@@ -184,7 +215,7 @@ def private_attempts_dir(identity):
     return state / "attempts"
 
 
-def atomic_write(path, raw, *, private=True):
+def atomic_write(path, raw, *, private=True, mode=0o600):
     path = no_alias(path)
     if private:
         private_dir(path.parent)
@@ -193,9 +224,10 @@ def atomic_write(path, raw, *, private=True):
         require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == os.getuid() and
                 not meta.st_mode & 0o022, "RELEASE_DIRECTORY_CUSTODY")
     temporary = path.with_name(path.name + "." + os.urandom(8).hex() + ".tmp")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     try:
         with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), mode)
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
@@ -212,6 +244,64 @@ def atomic_write(path, raw, *, private=True):
 
 def write_json(path, value):
     atomic_write(path, (json.dumps(value, sort_keys=True) + "\n").encode())
+
+
+def preserved_source_plan(root, identity, release, manifest):
+    rows = {row["path"]: row for row in decode(manifest)["files"]}
+    if PRESERVED_RELEASE_SOURCES[0] not in rows:
+        return []
+    source = identity.state / "releases" / release["source_sha"] / "source"
+    plan = []
+    for rel in PRESERVED_RELEASE_SOURCES:
+        row = rows.get(rel)
+        content = read_regular(source / rel, 2 * 1024**2)
+        expected = hashlib.sha256(content).hexdigest()
+        require(row is not None and expected == row["sha256"] and len(content) == row["bytes"],
+                "HOST_SOURCE_RELEASE_MISMATCH")
+        destination = no_alias(root / rel)
+        parent = destination.parent.stat()
+        require(parent.st_uid == identity.uid and not parent.st_mode & 0o022
+                and os.access(destination.parent, os.W_OK | os.X_OK), "HOST_SOURCE_DIRECTORY_CUSTODY")
+        previous = None
+        if destination.exists():
+            meta = destination.stat()
+            require(meta.st_uid in (0, identity.uid) and not meta.st_mode & 0o022, "HOST_SOURCE_FILE_CUSTODY")
+            previous = hashlib.sha256(read_regular(destination, 2 * 1024**2)).hexdigest()
+        plan.append((rel, destination, previous, expected, content))
+    if any(previous != expected for _, _, previous, expected, _ in plan):
+        for unit, entry in PRESERVED_SOURCE_UNITS.items():
+            try:
+                result = subprocess.run(
+                    ["/usr/bin/systemctl", "show", "--no-pager", "-p", "User", "-p", "ExecStart", unit],
+                    capture_output=True, text=True, timeout=8, check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise Hold("HOST_SOURCE_UNIT_UNVERIFIED") from exc
+            properties = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+            path = re.escape(str(root / entry))
+            require(result.returncode == 0 and
+                    properties.get("User") in (identity.name, str(identity.uid)) and identity.uid > 0 and
+                    re.search(path + r"(?=[ ;}]|$)", properties.get("ExecStart", "")),
+                    "HOST_SOURCE_UNIT_UNVERIFIED")
+    return plan
+
+
+def install_preserved_sources(plan):
+    observed = {}
+    for rel, destination, previous, expected, _ in plan:
+        current = (hashlib.sha256(read_regular(destination, 2 * 1024**2)).hexdigest()
+                   if destination.exists() else None)
+        require(current in (previous, expected), "HOST_SOURCE_CHANGED_DURING_DEPLOY")
+        observed[rel] = current
+    receipt = {}
+    for rel, destination, _, expected, content in plan:
+        current = observed[rel]
+        if current != expected:
+            atomic_write(destination, content, private=False, mode=0o644)
+            require(hashlib.sha256(read_regular(destination, 2 * 1024**2)).hexdigest() == expected,
+                    "HOST_SOURCE_INSTALL_MISMATCH")
+        receipt[rel] = {"sha256": expected, "updated": current != expected}
+    return receipt
 
 
 def read_release_state(identity):
@@ -288,7 +378,26 @@ def persist_release(identity, release_dir, release, manifest):
     return hashlib.sha256(raw).hexdigest()
 
 
-def publish_release_marker(root, release, *, validated, manifest=None):
+def download_evidence(raw, release):
+    """Bind the Actions download receipt to the same immutable release."""
+    from scripts.porota_release import _json
+
+    try:
+        receipt = _json(raw)
+    except ValueError as exc:
+        raise Hold("DOWNLOAD_RECEIPT_INVALID") from exc
+    require(isinstance(receipt, dict) and receipt.get("schema") == "porota.release.download.v1"
+            and all(receipt.get(key) == release[key] for key in ("source_sha", "source_tree", "image_id"))
+            and type(receipt.get("run_id")) is int and receipt["run_id"] == release["build_run_id"]
+            and type(receipt.get("run_attempt")) is int and receipt["run_attempt"] == release["build_run_attempt"]
+            and type(receipt.get("artifact_id")) is int and receipt["artifact_id"] > 0
+            and isinstance(receipt.get("artifact_digest"), str) and IMAGE_ID.fullmatch(receipt["artifact_digest"])
+            and isinstance(receipt.get("deployment_sha"), str) and SHA.fullmatch(receipt["deployment_sha"]),
+            "DOWNLOAD_RECEIPT_MISMATCH")
+    return {"deployment_sha": receipt["deployment_sha"], "download_receipt_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def publish_release_marker(root, release, *, validated, manifest=None, download=None, provider="PPI"):
     """Keep the existing operator rearm reader compatible and fail closed."""
     directory = no_alias(root / "data/deploy")
     directory.mkdir(mode=0o755, exist_ok=True)
@@ -303,6 +412,11 @@ def publish_release_marker(root, release, *, validated, manifest=None):
               "real_order_routes": "NOT_CALLED", "ppi_watch_untouched": True,
               "real_order_capability": "BLOCKED", "deployment_backend": "ROOTLESS_SPLIT",
               "recorded_at": datetime.now(timezone.utc).isoformat()}
+    if validated and download:
+        marker.update(deployment_sha=download["deployment_sha"],
+                      download_receipt_sha256=download["download_receipt_sha256"])
+    if provider == "IOL_REST":
+        marker["market_provider"] = provider
     if manifest is not None:
         require(hashlib.sha256(manifest).hexdigest() ==
                 release["members"]["porota-deploy-bundle-v2-manifest.json"]["sha256"], "MANIFEST_CHANGED")
@@ -313,11 +427,13 @@ def publish_release_marker(root, release, *, validated, manifest=None):
             "engine": "PYTHON", "execution": "SIMULATED",
             "apis": {"PPI_PRODUCTION": "MARKET_DATA_READ_ONLY", "PPI_ORDERS": "BLOCKED"},
             "changed_at": marker["recorded_at"], "telegram_notification": "NOT_SENT"}
+    if provider == "IOL_REST":
+        mode["apis"].update(IOL_REST="MARKET_DATA_READ_ONLY", PPI_PRODUCTION="DISABLED")
     atomic_write(root / "data/operation_mode.json", (json.dumps(mode, sort_keys=True) + "\n").encode(), private=False)
 
 
 @contextmanager
-def user_lock(path):
+def user_lock(path, *, wait_seconds=0):
     path = no_alias(path)
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -327,10 +443,23 @@ def user_lock(path):
         meta = os.fstat(fd)
         require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and
                 meta.st_nlink == 1 and not meta.st_mode & 0o077, "LOCK_UNSAFE")
+        deadline = time.monotonic() + wait_seconds if wait_seconds else None
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                remaining = deadline - time.monotonic() if deadline is not None else 0
+                if remaining <= 0:
+                    raise Hold("OWNER_BUSY") from exc
+                time.sleep(min(0.25, remaining))
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise Hold("OWNER_BUSY") from exc
+            named = path.lstat()
+        except OSError as exc:
+            raise Hold("LOCK_UNSAFE") from exc
+        require((meta.st_dev, meta.st_ino) == (named.st_dev, named.st_ino)
+                and named.st_nlink == 1 and named.st_uid == os.getuid()
+                and not named.st_mode & 0o077, "LOCK_UNSAFE")
         yield
     finally:
         os.close(fd)
@@ -361,8 +490,8 @@ class Docker:
             raise docker_failure(args, "EXIT_NONZERO", result.returncode)
         return result.stdout.strip()
 
-    def json(self, *args):
-        return decode(self.call(*args))
+    def json(self, *args, timeout=60):
+        return decode(self.call(*args, timeout=timeout))
 
 
 def decode(raw):
@@ -437,8 +566,9 @@ def parse_env(raw):
     return result
 
 
-def runtime_environments(config, dashboard, sha, tree):
+def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
     from porota_mode_manager import paper_settings, ppi_budget_observer_selectors
+    from rc6_performance.capture import CAPTURE_ENV
     for values in (config, dashboard):
         require(str(values.get("ALLOW_REAL_ORDERS", "false")).lower() in ("false", "0", ""),
                 "REAL_ORDERS_CONFIG")
@@ -451,11 +581,30 @@ def runtime_environments(config, dashboard, sha, tree):
                    "SERVER_TIMEZONE": "America/Argentina/Buenos_Aires",
                    "DASHBOARD_OPERATION_MODE": "PRODUCTION_PAPER",
                    "EXECUTION_MODE": "SIMULATION", "REAL_ORDER_CAPABILITY": "BLOCKED"})
-    observer = dict(common, **ppi_budget_observer_selectors(config))
+    require(provider in {"PPI", "IOL_REST"}, "RELEASE_MARKET_PROVIDER_INVALID")
+    if provider == "IOL_REST":
+        common = {key: value for key, value in common.items() if not key.startswith("PPI_")}
+        common.update(PPI_LOCAL_HISTORY)
+    observer = dict(common)
     observer.update({key: config.get(key, "") for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")})
     observer.update({"PAPER_T1_FULL_DATE_RELEASE": "true",
-                     "PPI_PRODUCTION_SECRET_FILE": "/run/secrets/ppi_production.json",
                      "POROTA_CONTRACT_EVIDENCE_MODE": config.get("POROTA_CONTRACT_EVIDENCE_MODE", "ENABLED")})
+    if provider == "IOL_REST":
+        observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT,
+                         CAPTURE_ENV: "1"})
+        reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE", "120")
+        require(isinstance(reads_per_minute, str) and re.fullmatch(r"[1-9][0-9]*", reads_per_minute),
+                "IOL_MARKET_READ_BUDGET_INVALID")
+        observer["POROTA_IOL_READS_PER_MINUTE"] = reads_per_minute
+        for name in ("POROTA_FI_EVIDENCE_MANIFEST_SHA256", "POROTA_FI_IOL_MARKET_POLICY_SHA256"):
+            pin = config.get(name, "")
+            if isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin):
+                observer[name] = pin
+        common[MARKET_PROVIDER_ENV] = provider
+    else:
+        observer.update(ppi_budget_observer_selectors(config))
+        observer.update({"PPI_PRODUCTION_SECRET_FILE": "/run/secrets/ppi_production.json",
+                         "POROTA_FI_HISTORICAL_PAPER_SALE": "1"})
     safe = {key: value for key, value in dashboard.items()
             if key.startswith(("DASHBOARD_", "COOKIE_", "SESSION_")) and
             not key.startswith(("DASHBOARD_OPERATION_MODE", "DASHBOARD_PORT", "DASHBOARD_HOST"))}
@@ -463,6 +612,25 @@ def runtime_environments(config, dashboard, sha, tree):
     safe.update({"DASHBOARD_HOST": "0.0.0.0", "DASHBOARD_PORT": "8000", "DASHBOARD_REFRESH_SECONDS": "30"})
     require(bool(safe.get("DASHBOARD_ACCESS_TOKEN")), "DASHBOARD_AUTH_REQUIRED")
     return observer, safe
+
+
+def write_iol_credentials(path, config):
+    require(config.get("IOL_ENABLED", "").lower() == "true", "IOL_REST_CREDENTIALS_UNCONFIGURED")
+    values = {key: config.get(key, "") for key in ("IOL_USERNAME", "IOL_PASSWORD")}
+    require(all(values.values()) and all("\n" not in value and "\r" not in value for value in values.values()),
+            "IOL_REST_CREDENTIALS_UNCONFIGURED")
+    raw = "IOL_ENABLED=true\n" + "".join(f"{key}={value}\n" for key, value in values.items())
+    require(parse_env(raw) == dict(values, IOL_ENABLED="true"), "IOL_REST_CREDENTIALS_UNCONFIGURED")
+    atomic_write(path, raw.encode("utf-8"))
+
+
+def require_iol_cutover_flat(path):
+    """Hold the first cutover while its predecessor has open PAPER contracts."""
+    with closing(sqlite3.connect(no_alias(path).as_uri() + "?mode=ro", uri=True, timeout=3)) as connection:
+        for table, status in (("paper_positions", "OPEN"), ("paper_cauciones", "OPEN"),
+                              ("paper_future_positions", "ACTIVE")):
+            require(connection.execute(f"SELECT 1 FROM {table} WHERE status = ? LIMIT 1", (status,)).fetchone()
+                    is None, "IOL_CUTOVER_OPEN_PAPER_CONTRACTS")
 
 
 def database_snapshot(path):
@@ -523,7 +691,7 @@ def remove_unreferenced_image(docker, image_id):
     return "REMOVED_UNREFERENCED"
 
 
-def classify_runtime(row, *, now, started):
+def classify_runtime(row, *, now, started, provider="PPI"):
     require(isinstance(row, dict) and row.get("mode") == "PRODUCTION_PAPER" and
             type(row.get("real_orders_sent")) is int and row["real_orders_sent"] == 0,
             "PAPER_RUNTIME_SAFETY")
@@ -541,6 +709,31 @@ def classify_runtime(row, *, now, started):
     if not fresh(row.get("heartbeat_at"), 120) or not new_heartbeat:
         return {"status": "PENDING", "source_alert": "NO_VERIFICADO"}
     auth, process = row.get("ppi_auth"), row.get("process_state")
+    if provider == "IOL_REST":
+        require(auth == "NOT_ATTEMPTED", "IOL_RELEASE_PPI_ACCESS_DETECTED")
+        phase = row.get("session_state")
+        if ((process, phase) in {("WAITING_MARKET", "MARKET_CLOSED"), ("READY_PREOPEN", "PREOPEN"),
+                                  ("RUNNING", "MARKET_OPEN")}):
+            stale = phase == "MARKET_OPEN" and not fresh(row.get("last_market_data_at"), 300)
+            return {"status": "READY", "source_alert": "AMBER_IOL_MARKET_DATA_STALE" if stale else "NONE"}
+        if process == "DEGRADED" and phase == "MARKET_OPEN":
+            detail = str(row.get("detail", ""))
+            cycle = r" instrumentos actualizados de \d+ elegibles; rotación activa; operaciones solo simuladas\."
+            if re.fullmatch(r"0/\d+" + cycle, detail):
+                return {"status": "READY", "source_alert": "AMBER_IOL_NO_QUALIFIED_MARKET_DATA"}
+            # The scanner deliberately stops entry evaluation when its read budget
+            # is exhausted. Postflight still verifies the live Gateway and roles.
+            deferred = re.fullmatch(
+                r"(?:IOL_GATEWAY_RATE_HOLD|IOL_HTTP_429): observación sin nuevas aperturas PAPER\. "
+                r"(\d+)/(\d+)" + cycle, detail)
+            if deferred and int(deferred[1]) < int(deferred[2]):
+                return {"status": "READY", "source_alert": "AMBER_IOL_READ_LIMIT"}
+        if process == "STARTING" or (process == "DEGRADED" and phase in {
+                "BOOT_COMMAND", "BOOT_CALENDAR", "BOOT_IOL_GATEWAY", "BOOT_IOL_GATEWAY_IDENTITY"}):
+            return {"status": "PENDING", "source_alert": "NO_VERIFICADO"}
+        if process == "DEGRADED" and str(row.get("detail", "")).startswith("Gateway IOL REST"):
+            return {"status": "PENDING", "source_alert": "NO_VERIFICADO"}
+        raise Hold("IOL_RUNTIME_UNCLASSIFIED_DEGRADED")
     if process in {"RUNNING", "WAITING_MARKET", "READY_PREOPEN"} and auth == "OK":
         stale = row.get("session_state") == "MARKET_OPEN" and not fresh(row.get("last_market_data_at"), 300)
         return {"status": "READY", "source_alert": "AMBER_PPI_MARKET_DATA_STALE" if stale else "NONE"}
@@ -566,7 +759,12 @@ def classify_runtime(row, *, now, started):
     raise Hold("RUNTIME_UNCLASSIFIED_DEGRADED")
 
 
-def read_controller_health(path):
+def controller_roles(provider, *, shadow_isolated=False):
+    roles = IOL_CONTROLLER_CHILDREN if provider == "IOL_REST" else CONTROLLER_CHILDREN
+    return tuple(role for role in roles if role != "dynamic_shadow") if shadow_isolated else roles
+
+
+def read_controller_health(path, *, provider="PPI", shadow_isolated=False):
     """Observe bounded controller evidence and live child PIDs inside its container."""
     try:
         health = decode(read_regular(path))
@@ -575,10 +773,16 @@ def read_controller_health(path):
     if not isinstance(health, dict) or not isinstance(health.get("children"), dict):
         return None
     result = {key: health.get(key) for key in (
-        "schema", "source_sha", "candidate_tree_sha", "recorded_at")}
-    result["roles_match"] = set(health["children"]) == set(CONTROLLER_CHILDREN)
+        "schema", "source_sha", "candidate_tree_sha", "recorded_at", "market_provider")}
+    sale = health.get("fixed_income_sale")
+    if isinstance(sale, dict):
+        result["fixed_income_sale"] = {key: sale.get(key) for key in (
+            "state", "model", "variants", "release_sha256", "policy_sha256",
+            "signer_key_sha256", "signer_pid")}
+    roles = controller_roles(provider, shadow_isolated=shadow_isolated)
+    result["roles_match"] = set(health["children"]) == set(roles)
     result["children"] = {}
-    for name in CONTROLLER_CHILDREN:
+    for name in roles:
         child = health["children"].get(name)
         if not isinstance(child, dict):
             continue
@@ -596,7 +800,8 @@ def read_controller_health(path):
     return result
 
 
-def classify_controller(health, *, source_sha, source_tree, now, started):
+def classify_controller(health, *, source_sha, source_tree, now, started, expected_sale=None, provider="PPI",
+                        shadow_isolated=False):
     """Startup may retain an older file; only fresh current live children pass."""
     def pending(reason, **details):
         return {"status": "PENDING", "reason": reason, **details}
@@ -610,15 +815,18 @@ def classify_controller(health, *, source_sha, source_tree, now, started):
         return pending("CONTROLLER_HEALTH_UNAVAILABLE")
     if health.get("source_sha") != source_sha or health.get("candidate_tree_sha") != source_tree:
         return pending("CONTROLLER_SOURCE_MISMATCH")
+    if health.get("market_provider", "PPI") != provider:
+        return pending("CONTROLLER_PROVIDER_MISMATCH")
     stamp = current_stamp(health.get("recorded_at"))
     if stamp is None or (now - stamp).total_seconds() > 120:
         return pending("CONTROLLER_HEALTH_STALE")
     children = health.get("children")
-    if health.get("roles_match") is not True or not isinstance(children, dict) or set(children) != set(CONTROLLER_CHILDREN):
+    roles = controller_roles(provider, shadow_isolated=shadow_isolated)
+    if health.get("roles_match") is not True or not isinstance(children, dict) or set(children) != set(roles):
         return pending("CONTROLLER_CHILD_ROLES_MISMATCH")
     waiting = []
     pids = set()
-    for name in CONTROLLER_CHILDREN:
+    for name in roles:
         child = children[name]
         if not isinstance(child, dict):
             waiting.append(name)
@@ -632,12 +840,25 @@ def classify_controller(health, *, source_sha, source_tree, now, started):
             pids.add(pid)
     if waiting:
         return pending("CONTROLLER_CHILDREN_NOT_RUNNING", children=sorted(waiting))
-    return {"status": "READY", "entrypoint": "bv_paper_runtime.py", "recorded_at": stamp.isoformat(),
-            "source_sha": source_sha, "source_tree": source_tree, "children": sorted(children)}
+    result = {"status": "READY", "entrypoint": "bv_paper_runtime.py", "recorded_at": stamp.isoformat(),
+              "source_sha": source_sha, "source_tree": source_tree, "children": sorted(children)}
+    if expected_sale is not None:
+        sale = health.get("fixed_income_sale")
+        if (not isinstance(sale, dict) or not expected_sale
+                or sale.get("state") != "ACTIVE_PAPER"
+                or sale.get("model") != "NORMALIZED_HISTORICAL_PPI_VN"
+                or sale.get("signer_pid") != children["exit_reader"]["pid"]
+                or not re.fullmatch(r"[0-9a-f]{64}", str(sale.get("signer_key_sha256") or ""))
+                or any(sale.get(key) != expected_sale.get(key) for key in (
+                    "release_sha256", "policy_sha256", "variants"))):
+            return pending("FI_PAPER_SALE_ACTIVATION_PENDING")
+        result["fixed_income_sale"] = sale
+    return result
 
 
-def validate_container(item, *, role, image_id, source_sha, source_tree, attempt, root, operator=None):
-    require(role in ROLES and isinstance(item, dict), "CONTAINER_SCOPE")
+def validate_container(item, *, role, image_id, source_sha, source_tree, attempt, root, operator=None,
+                       market_provider="PPI", attempts=None, shadow_isolated=False):
+    require(role in (CPU_SHARES if shadow_isolated else ROLES) and isinstance(item, dict), "CONTAINER_SCOPE")
     config = item.get("Config") or {}
     labels = config.get("Labels") or {}
     require(labels.get(PROJECT) == "rc6" and labels.get("io.porota.role") == role and
@@ -646,9 +867,11 @@ def validate_container(item, *, role, image_id, source_sha, source_tree, attempt
             CID.fullmatch(str(item.get("Id", ""))), "CONTAINER_SCOPE")
     require(item.get("Image") == image_id and config.get("Image") == image_id,
             "RUNTIME_IMAGE_MISMATCH")
+    command = list(SHADOW_COMMAND) if role == "shadow" else (
+        ["python", "o_dashboard.py"] if role == "dashboard" else ["python", "bv_paper_runtime.py"])
     require(config.get("User") == "0:0" and not config.get("Entrypoint") and
             config.get("WorkingDir") == "/app" and
-            config.get("Cmd") == ["python", "o_dashboard.py" if role == "dashboard" else "bv_paper_runtime.py"],
+            config.get("Cmd") == command,
             "RUNTIME_COMMAND_MISMATCH")
     env = parse_env("\n".join(config.get("Env", [])))
     require(env.get("POROTA_BUILD_SHA") == source_sha and env.get("POROTA_CANDIDATE_TREE_SHA") == source_tree,
@@ -657,20 +880,44 @@ def validate_container(item, *, role, image_id, source_sha, source_tree, attempt
             env.get("DASHBOARD_OPERATION_MODE") == "PRODUCTION_PAPER" and
             env.get("EXECUTION_MODE") == "SIMULATION" and env.get("REAL_ORDER_CAPABILITY") == "BLOCKED",
             "RUNTIME_PAPER_CONFIG")
+    require(role == "observer" or "POROTA_FI_HISTORICAL_PAPER_SALE" not in env,
+            "RUNTIME_FI_SALE_ROLE_BOUNDARY")
+    require(env.get(SHADOW_ISOLATED_ENV) == ("1" if shadow_isolated and role == "observer" else None),
+            "RUNTIME_SHADOW_OWNER_MISMATCH")
+    require(market_provider in {"PPI", "IOL_REST"} and env.get(MARKET_PROVIDER_ENV, "PPI") == market_provider,
+            "RUNTIME_MARKET_PROVIDER_MISMATCH")
+    if market_provider == "IOL_REST":
+        require({key: value for key, value in env.items() if key.startswith(("PPI_", "POROTA_PPI_"))}
+                == PPI_LOCAL_HISTORY and
+                {"IOL_USERNAME", "IOL_PASSWORD"}.isdisjoint(env) and
+                env.get("POROTA_IOL_REST_CONFIG") == (IOL_CREDENTIAL_MOUNT if role == "observer" else None),
+                "RUNTIME_PROVIDER_CREDENTIALS_BOUNDARY")
+    if role == "shadow":
+        require(not any(key.startswith(("IOL_", "TELEGRAM_", "DASHBOARD_ACCESS_", "SESSION_", "COOKIE_"))
+                        for key in env) and "POROTA_IOL_REST_CONFIG" not in env,
+                "SHADOW_CREDENTIAL_BOUNDARY")
     settings = item.get("HostConfig") or {}
+    network_mode = settings.get("NetworkMode", "")
     require(settings.get("ReadonlyRootfs") is True and settings.get("Privileged") is False and
             settings.get("CapDrop") == ["ALL"] and not settings.get("CapAdd") and
             any(value in {"no-new-privileges", "no-new-privileges:true"}
                 for value in settings.get("SecurityOpt", [])) and
-            settings.get("NetworkMode") not in {"host", "none"} and
-            not str(settings.get("NetworkMode", "")).startswith("container:") and
+            (network_mode == "none" if role == "shadow" else
+             network_mode not in {"host", "none"} and not str(network_mode).startswith("container:")) and
             settings.get("PidMode", "") != "host" and
-            0 < settings.get("Memory", 0) <= 2 * 1024**3 and
-            0 < settings.get("NanoCpus", 0) <= 2_000_000_000 and
             0 < settings.get("PidsLimit", 0) <= 512,
             "RUNTIME_ISOLATION")
+    if shadow_isolated:
+        require(settings.get("Init") is True and settings.get("CpuShares") == CPU_SHARES[role] and
+                all(settings.get(key, 0) == 0 for key in ("Memory", "NanoCpus", "CpuQuota")) and
+                not settings.get("CpusetCpus"), "RUNTIME_RESOURCE_POLICY")
+    else:
+        require(0 < settings.get("Memory", 0) <= 2 * 1024**3 and
+                0 < settings.get("NanoCpus", 0) <= 2_000_000_000, "RUNTIME_ISOLATION")
     expected = {"/app/data": (str(root / "data"), True), "/app/operator": (str(operator), False)}
-    if role == "observer":
+    if role == "observer" and market_provider == "IOL_REST":
+        expected[IOL_CREDENTIAL_MOUNT] = (str(attempts / attempt / IOL_CREDENTIALS_FILE), False)
+    elif role == "observer":
         expected["/run/secrets/ppi_production.json"] = (str(root / ".secrets/ppi_production.json"), False)
     mounts = item.get("Mounts", [])
     binds = [m for m in mounts if m.get("Type") == "bind"]
@@ -695,13 +942,134 @@ def validate_container(item, *, role, image_id, source_sha, source_tree, attempt
     ports = settings.get("PortBindings") or {}
     require(ports == ({"8000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8000"}]}
                       if role == "dashboard" else {}), "RUNTIME_PORT_BOUNDARY")
-    require(not (item.get("State") or {}).get("OOMKilled"), "RUNTIME_OOM")
+    require(role == "shadow" or not (item.get("State") or {}).get("OOMKilled"), "RUNTIME_OOM")
     return item["Id"]
 
 
-RUNTIME_PROBE = '''import json,sqlite3
+def observe_iol_owner(database):
+    from rc6_iol_market_gateway import IOLGatewayClient, iol_gateway_socket_path
+    from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer, SharedFeedUnavailable
+
+    try:
+        owner = IOLGatewayClient(socket_path=iol_gateway_socket_path(database), timeout_seconds=1).owner_status()
+    except SharedFeedUnavailable:
+        return None
+    registered = {}
+    for role in ("scanner", "exit_reader"):
+        child = owner.get("registered_clients", {}).get(role, {})
+        pid = child.get("pid")
+        tick = child.get("proc_starttime")
+        if (type(pid) is not int or pid <= 0 or not isinstance(tick, str) or
+                ReadOnlyUnixFeedServer.process_starttime(pid) != tick):
+            return None
+        registered[role] = pid
+    configured = owner.get("trade_stream_configured")
+    if "trade_stream_configured" not in owner:
+        configured = owner.get("trade_stream_state") in {
+            "WAITING_FOR_SCANNER", "CONNECTING", "SUBSCRIBED", "WAITING_FOR_RECONNECT"}
+    budget = owner.get("wire_budget", {})
+    return {"owner_pid": owner["owner_pid"], "registered": registered,
+            "authenticated": owner.get("authenticated") is True, "wire_attempts": owner.get("wire_attempts"),
+            "trade_stream_configured": configured is True,
+            "reads_per_minute": budget.get("capacity_per_minute"),
+            "collector_slots_per_minute": budget.get("collector_slots_per_minute", 0)}
+
+
+def observe_shadow_process():
+    """Identify the exact reader in its own PID namespace, below Docker's init."""
+    proc = Path("/proc")
+    try:
+        children = (proc / "1/task/1/children").read_text(encoding="ascii").split()
+    except OSError:
+        children = []
+    command = tuple(arg.encode() for arg in SHADOW_COMMAND)
+    for pid in ("1", *children):
+        try:
+            with (proc / pid / "cmdline").open("rb") as stream:
+                argv = tuple(stream.read(256).rstrip(b"\0").split(b"\0"))
+            if argv != command:
+                continue
+            fields = (proc / pid / "stat").read_text(encoding="ascii").rsplit(") ", 1)[1].split()
+            if fields[0] not in {"R", "S", "D", "I"}:
+                continue
+            age = time.clock_gettime(time.CLOCK_BOOTTIME) - int(fields[19]) / os.sysconf("SC_CLK_TCK")
+            started = datetime.now(timezone.utc) - timedelta(seconds=max(age, 0))
+            return {"pid": int(pid), "pid_alive": True, "state": "RUNNING", "started_at": started.isoformat()}
+        except (OSError, ValueError, IndexError):
+            continue
+    return {}
+
+
+def validate_resource_evidence(resources):
+    require(isinstance(resources, dict) and set(resources) == set(CPU_SHARES), "RUNTIME_RESOURCE_EVIDENCE")
+    for row in resources.values():
+        require(isinstance(row, dict) and isinstance(row.get("cpu_max"), str) and
+                re.fullmatch(r"max [1-9][0-9]*", row["cpu_max"]) and row.get("memory_max") == "max" and
+                type(row.get("cpu_weight")) is int and 1 <= row["cpu_weight"] <= 10000,
+                "RUNTIME_EFFECTIVE_RESOURCE_POLICY")
+    require(resources["observer"]["cpu_weight"] > resources["dashboard"]["cpu_weight"] >
+            resources["shadow"]["cpu_weight"], "RUNTIME_EFFECTIVE_CPU_WEIGHTS")
+    shadow = resources["shadow"].get("worker")
+    require(isinstance(shadow, dict) and shadow.get("pid_alive") is True and shadow.get("state") == "RUNNING" and
+            type(shadow.get("pid")) is int and shadow["pid"] > 0, "SHADOW_WORKER_UNVERIFIED")
+
+
+RESOURCE_PROBE = '''import json, sys
+from pathlib import Path
+from scripts.porota_rootless_host import observe_shadow_process
+group = Path("/sys/fs/cgroup")
+receipt = {
+    "cpu_max": (group / "cpu.max").read_text().strip(),
+    "cpu_weight": int((group / "cpu.weight").read_text()),
+    "memory_max": (group / "memory.max").read_text().strip(),
+}
+if sys.argv[1] == "shadow":
+    receipt["worker"] = observe_shadow_process()
+print(json.dumps(receipt))
+'''
+
+
+def read_performance_capture(path):
+    """Observe the installed writer's bounded file without exporting raw evidence."""
+    from rc6_performance.report import REPORT_FILE_LIMIT_BYTES
+    from rc6_performance.segments import MAX_SEGMENTS, SEGMENT_LIMIT_BYTES, SHADOW_DISK_RESERVE_BYTES
+
+    try:
+        raw = read_regular(path, REPORT_FILE_LIMIT_BYTES)
+        report = decode(raw)
+    except (OSError, Hold, ValueError):
+        return None
+    if (not isinstance(report, dict) or report.get("schema") != "rc6.performance-report.v1"
+            or report.get("mode") != "SHADOW" or report.get("decision_effect") != "NONE"
+            or report.get("real_order_routes") != []):
+        return None
+    publication, capture, storage = (report.get(key) for key in ("publication", "capture", "storage"))
+    if not all(isinstance(value, dict) for value in (publication, capture, storage)):
+        return None
+    if (publication.get("scope") != "ACTIVE_SEGMENT_SUMMARY" or publication.get("status") != "AVAILABLE"
+            or capture.get("status") not in ("CAPTURED", "EVIDENCE_DISK_RESERVE_REQUIRED",
+                                             "EVIDENCE_CAPACITY_REACHED")):
+        return None
+    fields = ("segments", "active_bytes", "retained_bytes", "segment_limit_bytes", "disk_reserve_bytes")
+    if (any(type(storage.get(key)) is not int for key in fields)
+            or not 1 <= storage["segments"] <= MAX_SEGMENTS
+            or not 0 < storage["active_bytes"] <= storage["retained_bytes"]
+            or storage["segment_limit_bytes"] != SEGMENT_LIMIT_BYTES
+            or storage["disk_reserve_bytes"] != SHADOW_DISK_RESERVE_BYTES):
+        return None
+    rows = capture.get("rows")
+    if type(rows) is not int or rows < 0:
+        return None
+    return {"status": capture["status"], "rows": rows, "report_bytes": len(raw),
+            "source_sha": publication.get("source_sha"), "source_tree": publication.get("source_tree"),
+            "observed_at": publication.get("observed_at"), **{key: storage[key] for key in fields}}
+
+
+RUNTIME_PROBE = '''import json,os,sqlite3
 from bd_ppi_readonly_guard import ReadOnlyTransportGuard,ReadOnlyPolicyViolation
-from scripts.porota_rootless_host import read_controller_health
+from scripts.porota_rootless_host import observe_iol_owner,read_controller_health,read_performance_capture
+provider=os.getenv('POROTA_RC6_MARKET_PROVIDER','PPI')
+controller_options={'shadow_isolated':True} if os.getenv('POROTA_RC6_SHADOW_ISOLATED')=='1' else {}
 guard=ReadOnlyTransportGuard()
 for path in ('/api/1.0/orders/confirm','/api/1.0/orders/create','/api/1.0/orders/cancel'):
     try: guard.check('POST','https://clientapi.portfoliopersonal.com'+path)
@@ -713,7 +1081,22 @@ c.execute('PRAGMA query_only=ON')
 rows=c.execute('SELECT mode,real_orders_sent,ppi_auth,process_state,session_state,last_market_data_at,heartbeat_at,detail FROM observer_state WHERE id=1').fetchall()
 assert len(rows)==1
 result=dict(rows[0])
-result['controller']=read_controller_health('/app/data/paper_v17/artifacts/observer_v17.db/runtime-health.json')
+health_path='/app/data/paper_v17/artifacts/observer_v17.db/runtime-health.json'
+if provider=='IOL_REST':
+    from iol_rest_readonly_rc6 import IOLRestError,IOLRestReadOnly
+    result['controller']=read_controller_health(health_path,provider=provider,**controller_options)
+    try: IOLRestReadOnly('/tmp').call('create_order',{})
+    except IOLRestError as exc: assert str(exc)=='IOL_REST_CAPABILITY_UNVERIFIED'
+    else: raise SystemExit(21)
+    result['iol_gateway']=observe_iol_owner('/app/data/paper_v17/observer_v17.db')
+    result['performance_capture']=read_performance_capture('/app/data/paper_v17/observer_v17.db.performance.sqlite.latest.json')
+else:
+    result['controller']=read_controller_health(health_path,**controller_options)
+if os.getenv('POROTA_FI_HISTORICAL_PAPER_SALE')=='1':
+    from rc6_fixed_income_sale_authority import deployed_sale_model
+    sale=deployed_sale_model()
+    result['expected_fixed_income_sale']={'release_sha256':sale['release'],
+        'policy_sha256':sale['policy'],'variants':len(sale['rows'])}
 print(json.dumps(result))
 c.close()
 '''
@@ -752,7 +1135,10 @@ class Host:
         item = self.inspect(cid)
         validate_container(item, role=role, image_id=document["image_id"],
                            source_sha=document["source_sha"], source_tree=document["source_tree"],
-                           attempt=document["attempt"], root=self.root, operator=self.identity.operator)
+                           attempt=document["attempt"], root=self.root, operator=self.identity.operator,
+                           market_provider=document.get("market_provider", "PPI"),
+                           attempts=self.identity.state / "attempts",
+                           shadow_isolated=document.get("shadow_isolated", False))
         return item
 
     def check_inventory(self, current, *, allow_empty_migration=False):
@@ -764,7 +1150,7 @@ class Host:
             known.update(pending["roles"].values())
         require(observed == known, "UNOWNED_ROOTLESS_CONTAINERS")
         if current:
-            require(set(current["roles"]) == set(ROLES) or
+            require(set(current["roles"]) == set(runtime_roles(current)) or
                     not current["roles"] and (current.get("legacy_quiescence", {}).get("state") == "QUIESCENT" or
                     allow_empty_migration and current.get("migration_pending") is True),
                     "CURRENT_PAIR_INCOMPLETE")
@@ -779,7 +1165,7 @@ class Host:
         pending = current.get("cleanup_pending")
         if not pending:
             return
-        self.cleanup_pair(pending)
+        self.cleanup_runtime(pending)
         if pending["image_id"] != current["image_id"] and image_present(self.docker, pending["image_id"]):
             remove_unreferenced_image(self.docker, pending["image_id"])
         current.pop("cleanup_pending")
@@ -791,7 +1177,8 @@ class Host:
             "--label", f"{PROJECT}=rc6", "--label", f"io.porota.attempt={attempt}",
             "--user", "0:0", "--read-only", "--network", "none", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true", "--pids-limit", "16", "--memory", "128m",
-            "--cpus", "0.25", "--no-healthcheck", "--entrypoint", "python", image_id,
+            "--cpus", "0.25", "--cpu-shares", str(CPU_SHARES["shadow"]),
+            "--no-healthcheck", "--entrypoint", "python", image_id,
             "-c", "import time;time.sleep(60)")
         require(CID.fullmatch(cid), "PROBE_BIRTH_UNVERIFIED")
         primary_failed = False
@@ -815,14 +1202,16 @@ class Host:
                 require(os.stat(f"/proc/{pid}/ns/user").st_ino != os.stat("/proc/self/ns/user").st_ino,
                         "USER_NAMESPACE_REQUIRED")
                 proof = self.docker.json("container", "exec", cid, "python", "-c",
-                    "import os,json,pathlib; p=pathlib.Path('/sys/fs/cgroup'); print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'cpu':(p/'cpu.max').read_text().strip(),'memory':(p/'memory.max').read_text().strip(),'pids':(p/'pids.max').read_text().strip()}))")
+                    "import os,json,pathlib; p=pathlib.Path('/sys/fs/cgroup'); print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'cpu':(p/'cpu.max').read_text().strip(),'memory':(p/'memory.max').read_text().strip(),'pids':(p/'pids.max').read_text().strip(),'cpu_weight':int((p/'cpu.weight').read_text())}))")
                 validate_effective_limits(proof, memory=128 * 1024**2, pids=16, nanocpus=250_000_000)
+                weight = proof.get("cpu_weight")
+                require(type(weight) is int and 1 <= weight < 100, "EFFECTIVE_CPU_WEIGHT_UNVERIFIED")
                 require(proof.get("uid") == 0 and proof.get("gid") == 0 and not poll.poll(0) and
                         self.inspect(cid)["State"]["Pid"] == pid, "EFFECTIVE_UID_MAPPING_CHANGED")
             finally:
                 os.close(descriptor)
             return {"container_uid": 0, "host_uid": self.identity.uid, "host_gid": self.identity.gid,
-                    "effective_cgroup_limits": "VERIFIED"}
+                    "effective_cgroup_limits": "VERIFIED", "probe_cpu_weight": weight}
         except BaseException:
             primary_failed = True
             raise
@@ -844,14 +1233,24 @@ class Host:
     def prepare_environment(self, directory, release):
         config = parse_env(read_regular(self.root / ".env").decode())
         dashboard = parse_env(read_regular(self.root / "data/diagnosticos/dashboard_preview_v1633.env").decode())
-        observer, dashboard = runtime_environments(config, dashboard, release["source_sha"], release["source_tree"])
-        for role, values in (("observer", observer), ("dashboard", dashboard)):
+        self.receipt["market_provider"] = "IOL_REST"
+        observer, dashboard = runtime_environments(config, dashboard, release["source_sha"], release["source_tree"],
+                                                   provider=self.receipt["market_provider"])
+        self.receipt["iol_reads_per_minute"] = int(observer["POROTA_IOL_READS_PER_MINUTE"])
+        self.receipt["fixed_income_sale_requested"] = observer.get("POROTA_FI_HISTORICAL_PAPER_SALE") == "1"
+        environments = {"observer": observer, "dashboard": dashboard}
+        if self.receipt.get("shadow_isolated"):
+            shadow_keys = {"POROTA_BUILD_SHA", "POROTA_CANDIDATE_TREE_SHA", MARKET_PROVIDER_ENV,
+                           "SERVER_TIMEZONE", "DASHBOARD_OPERATION_MODE", "EXECUTION_MODE",
+                           "REAL_ORDER_CAPABILITY", "MAX_DAILY_LOSS_PCT", "POROTA_CONTRACT_EVIDENCE_MODE"}
+            environments["shadow"] = {key: value for key, value in observer.items()
+                                      if key.startswith("PAPER_") or key in shadow_keys or key in PPI_LOCAL_HISTORY}
+            observer[SHADOW_ISOLATED_ENV] = "1"
+        for role, values in environments.items():
             require(all("\n" not in v and "\r" not in v for v in values.values()), "ENV_INVALID")
             atomic_write(directory / (role + ".env"),
                          ("\n".join(f"{key}={value}" for key, value in values.items()) + "\n").encode())
-        secret = self.root / ".secrets/ppi_production.json"
-        require(secret.is_file() and not no_alias(secret).stat().st_mode & 0o077 and os.access(secret, os.R_OK),
-                "PPI_SECRET_ACCESS_REQUIRED")
+        write_iol_credentials(directory / IOL_CREDENTIALS_FILE, config)
         operator = no_alias(self.identity.operator)
         meta = operator.stat()
         require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == self.identity.uid and not meta.st_mode & 0o077,
@@ -871,7 +1270,7 @@ class Host:
             "--file", source, "--env-file", directory / "compose.env", *args, timeout=180)
 
     def retire(self, document):
-        for role in ("observer", "dashboard"):
+        for role in reversed(runtime_roles(document)):
             if role not in document["roles"]:
                 continue
             item = self.check_role(document, role)
@@ -881,8 +1280,8 @@ class Host:
                 self.docker.call("container", "stop", "--time", "30", item["Id"], timeout=45)
             require(self.check_role(document, role)["State"].get("Running") is False, "RUNTIME_STOP_UNVERIFIED")
 
-    def cleanup_pair(self, document):
-        for role in ("observer", "dashboard"):
+    def cleanup_runtime(self, document):
+        for role in reversed(runtime_roles(document)):
             if role not in document["roles"]:
                 continue
             item = self.check_role(document, role)
@@ -905,14 +1304,18 @@ class Host:
                 "label=io.porota.attempt=" + document["attempt"]).splitlines():
             item = self.inspect(cid)
             role = (item.get("Config", {}).get("Labels") or {}).get("io.porota.role")
-            require(role in ROLES and role not in roles, "ATTEMPT_CLEANUP_AMBIGUOUS")
+            require(role in runtime_roles(document) and role not in roles, "ATTEMPT_CLEANUP_AMBIGUOUS")
             validate_container(item, role=role, image_id=document["image_id"],
                 source_sha=document["source_sha"], source_tree=document["source_tree"],
-                attempt=document["attempt"], root=self.root, operator=self.identity.operator)
+                attempt=document["attempt"], root=self.root, operator=self.identity.operator,
+                market_provider=document.get("market_provider", "PPI"), attempts=self.identity.state / "attempts",
+                shadow_isolated=document.get("shadow_isolated", False))
             roles[role] = cid
         return dict(document, roles=roles)
 
     def postflight(self, document, started, *, budget=1200, sleep=time.sleep, clock=time.monotonic, guard=None):
+        provider = document.get("market_provider", "PPI")
+        isolated = document.get("shadow_isolated", False)
         deadline = clock() + budget
         while clock() < deadline:
             if guard:
@@ -923,14 +1326,52 @@ class Host:
             row = self.docker.json("container", "exec", document["roles"]["observer"],
                                    "python", "-c", RUNTIME_PROBE)
             now = datetime.now(timezone.utc)
-            status = classify_runtime(row, now=now, started=started)
+            status = classify_runtime(row, now=now, started=started, provider=provider)
+            expected_sale = (row.get("expected_fixed_income_sale") or {}
+                             if document.get("fixed_income_sale_requested") else None)
             controller = classify_controller(row.get("controller"), source_sha=document["source_sha"],
-                source_tree=document["source_tree"], now=now, started=started)
+                source_tree=document["source_tree"], now=now, started=started, expected_sale=expected_sale,
+                provider=provider, shadow_isolated=isolated)
             self.receipt["controller"] = controller
             health = dashboard["State"].get("Health", {}).get("Status")
             if health == "healthy" and status["status"] == "READY" and controller["status"] == "READY":
-                return {"dashboard": "healthy", "observer": "running", "orders_guard": "BLOCKED",
-                        "source_alert": status["source_alert"], "paper_readiness": "FAIL_CLOSED_PER_INSTRUMENT"}
+                evidence = {"dashboard": "healthy", "observer": "running", "orders_guard": "BLOCKED",
+                            "source_alert": status["source_alert"], "paper_readiness": "FAIL_CLOSED_PER_INSTRUMENT"}
+                if provider == "IOL_REST":
+                    owner = row.get("iol_gateway") or {}
+                    children = row["controller"]["children"]
+                    if (owner.get("owner_pid") != children["iol_gateway"]["pid"] or
+                            owner.get("registered") != {role: children[role]["pid"] for role in ("scanner", "exit_reader")}):
+                        sleep(5)
+                        continue
+                    require(owner.get("reads_per_minute") == document["iol_reads_per_minute"],
+                            "IOL_RUNTIME_READ_BUDGET_MISMATCH")
+                    capture = row.get("performance_capture") or {}
+                    try:
+                        capture_at = datetime.fromisoformat(capture.get("observed_at", ""))
+                    except (TypeError, ValueError):
+                        capture_at = None
+                    if (capture.get("source_sha") != document["source_sha"]
+                            or capture.get("source_tree") != document["source_tree"]
+                            or capture_at is None or capture_at.tzinfo is None
+                            or not started <= capture_at <= now):
+                        self.receipt["performance_capture"] = {
+                            "status": "PENDING", "reason": "PERFORMANCE_CAPTURE_RECEIPT_MISSING_OR_STALE"}
+                        sleep(5)
+                        continue
+                    self.receipt["performance_capture"] = capture
+                    evidence.update({"iol_gateway": owner, "ppi_auth": row["ppi_auth"],
+                                     "market_session": row["session_state"]})
+                if isolated:
+                    shadow = self.check_role(document, "shadow")
+                    require(shadow["State"].get("Running") is True and not shadow["State"].get("OOMKilled"),
+                            "SHADOW_PROCESS_STOPPED")
+                    profiles = {role: self.docker.json("container", "exec", document["roles"][role],
+                                                      "python", "-B", "-c", RESOURCE_PROBE, role, timeout=10)
+                                for role in runtime_roles(document)}
+                    validate_resource_evidence(profiles)
+                    evidence["resources"] = profiles
+                return evidence
             sleep(5)
         raise Hold("RUNTIME_STARTUP_TIMEOUT")
 
@@ -940,14 +1381,25 @@ class Host:
                 "RELEASE_COORDINATES_INVALID")
         release_dir = no_alias(release_dir)
         release = verify_release(release_dir, expected_sha=source_sha, expected_tree=source_tree)
+        download_path = release_dir.parent / "download.json"
+        download = (download_evidence(read_regular(download_path, 4096), release)
+                    if download_path.exists() or download_path.is_symlink() else {})
         manifest = read_regular(release_dir / "porota-deploy-bundle-v2-manifest.json", 2 * 1024**2)
         require(hashlib.sha256(manifest).hexdigest() ==
                 release["members"]["porota-deploy-bundle-v2-manifest.json"]["sha256"], "MANIFEST_CHANGED")
         require(IMAGE_ID.fullmatch(release["image_id"]), "IMAGE_ID_INVALID")
         self.receipt.update({key: release[key] for key in ("source_sha", "source_tree", "image_id")})
+        self.receipt.update(download)
         self.receipt["attempt"] = attempt
+        self.receipt["shadow_isolated"] = True
+        phases = self.receipt["deployment_phases"] = {
+            "physical_installation": {"state": "NO_VERIFICADO"},
+            "initial_health": {"state": "NO_VERIFICADO"},
+            "integral_audit": {"state": "NO_VERIFICADO", "reason": "ACTIONS_POSTFLIGHT_PENDING"},
+        }
         private_dir(self.identity.state)
-        with user_lock(self.identity.state / "deploy.lock"):
+        wait_seconds = DEPLOY_LOCK_WAIT_SECONDS if transition is None else 0
+        with user_lock(self.identity.state / "deploy.lock", wait_seconds=wait_seconds):
             if guard:
                 guard()
             daemon_id = self.boundary()
@@ -975,6 +1427,10 @@ class Host:
             before = database_snapshot(self.root / DB_RELATIVE)
             self.receipt["database"] = before
             self.prepare_environment(directory, release)
+            first_iol = (self.receipt.get("market_provider") == "IOL_REST" and
+                         (current or {}).get("market_provider", "PPI") == "PPI")
+            if first_iol:
+                require_iol_cutover_flat(self.root / DB_RELATIVE)
             disk_before = shutil.disk_usage(self.identity.store).free
             data_free = shutil.disk_usage(self.root / "data").free
             required = required_free_bytes(release)
@@ -985,6 +1441,7 @@ class Host:
             require(disk_before >= required, "ROOTLESS_DISK_CAPACITY")
             require(data_free >= 2147483648, "DATA_DISK_CAPACITY")
             self.receipt["release_manifest_sha256"] = persist_release(self.identity, release_dir, release, manifest)
+            host_sources = preserved_source_plan(self.root, self.identity, release, manifest) if transition is None else []
             journal = directory / "receipt.json"
             write_json(journal, self.receipt)
             image_was_present = image_present(self.docker, release["image_id"])
@@ -1005,7 +1462,7 @@ class Host:
                 self.receipt["uid_mapping"] = self.effective_mapping_probe(release["image_id"], attempt)
                 self.receipt["phase"] = "CREATE"
                 self.compose(release_dir, directory, "create", "--no-build", "--pull", "never")
-                for role in ROLES:
+                for role in runtime_roles(self.receipt):
                     cid = self.compose(release_dir, directory, "ps", "--all", "--quiet", role)
                     require(CID.fullmatch(cid), "CANDIDATE_BIRTH_UNVERIFIED")
                     self.receipt["roles"][role] = cid
@@ -1014,10 +1471,13 @@ class Host:
                 require(database_snapshot(self.root / DB_RELATIVE) == before, "DATABASE_CHANGED_IDENTITY")
                 if guard:
                     guard()
+                if first_iol:
+                    require_iol_cutover_flat(self.root / DB_RELATIVE)
                 self.receipt["phase"] = "QUIESCE"
                 transitioned = True  # A partially failed transition is still a mutation attempt.
                 write_json(journal, self.receipt)
-                publish_release_marker(self.root, release, validated=False, manifest=manifest)
+                provider = self.receipt.get("market_provider", "PPI")
+                publish_release_marker(self.root, release, validated=False, manifest=manifest, provider=provider)
                 if transition:
                     # Producer and consumer share this process, user lock and
                     # the bootstrap's root-owned global lock. No supplied flag.
@@ -1032,22 +1492,33 @@ class Host:
                 self.receipt["phase"] = "START"
                 write_json(journal, self.receipt)
                 started = datetime.now(timezone.utc)
-                for role in ROLES:
+                for role in runtime_roles(self.receipt):
                     if guard:
                         guard()
                     self.check_role(self.receipt, role)
                     self.docker.call("container", "start", self.receipt["roles"][role])
+                phases["physical_installation"]["containers_started_at"] = datetime.now(timezone.utc).isoformat()
                 self.receipt["phase"] = "POSTFLIGHT"
+                write_json(journal, self.receipt)
                 self.receipt["health"] = self.postflight(self.receipt, started, guard=guard)
                 if guard:
                     guard()
                 require(database_snapshot(self.root / DB_RELATIVE) == before, "DATABASE_CHANGED_IDENTITY")
+                phases["initial_health"].update(state="VALIDADO_RUNTIME", observed_at=datetime.now(timezone.utc).isoformat())
+                if host_sources:
+                    self.receipt["phase"] = "PRESERVED_HOST_SOURCES"
+                    self.receipt["preserved_host_sources"] = install_preserved_sources(host_sources)
                 self.receipt.update({"state": "VALIDADO_RUNTIME", "real_orders_sent": 0,
                                      "operating_mode": "PRODUCTION_PAPER", "execution_mode": "SIMULATION"})
                 if current:
                     self.receipt["cleanup_pending"] = {key: current[key] for key in
                         ("source_sha", "source_tree", "image_id", "attempt", "roles")}
-                publish_release_marker(self.root, release, validated=True, manifest=manifest)
+                    for field in ("market_provider", "shadow_isolated"):
+                        if field in current:
+                            self.receipt["cleanup_pending"][field] = current[field]
+                publish_release_marker(self.root, release, validated=True, manifest=manifest, download=download,
+                                       provider=provider)
+                phases["physical_installation"].update(state="DESPLEGADO", observed_at=datetime.now(timezone.utc).isoformat())
                 write_json(current_path, self.receipt)
                 committed = True
                 self.receipt["phase"] = "CLEANUP"
@@ -1066,6 +1537,13 @@ class Host:
             except Exception as exc:
                 self.receipt.update({"state": "VALIDADO_RUNTIME" if committed else "NO_VERIFICADO", **failure_evidence(exc),
                                      "transition_started": transitioned, "action": "FIX_FORWARD_ONLY"})
+                ended = datetime.now(timezone.utc).isoformat()
+                if not committed:
+                    phases["physical_installation"].update(state="BLOQUEADO", observed_at=ended,
+                                                          reason=self.receipt["failure_signature"])
+                if self.receipt["phase"] == "POSTFLIGHT" and phases["initial_health"]["state"] != "VALIDADO_RUNTIME":
+                    phases["initial_health"].update(state="BLOQUEADO", observed_at=ended,
+                                                    reason=self.receipt["failure_signature"])
                 self.receipt["cleanup"] = {"state": "INCOMPLETE", "reclaimed_bytes": 0}
                 if committed:
                     # Housekeeping failure cannot tear down the validated replacement.
@@ -1075,7 +1553,7 @@ class Host:
                         cleanup_before = shutil.disk_usage(self.identity.store).free
                         born = self.discover_attempt(self.receipt)
                         self.retire(born)
-                        self.cleanup_pair(born)
+                        self.cleanup_runtime(born)
                         require(not self.discover_attempt(self.receipt)["roles"], "ATTEMPT_CLEANUP_INCOMPLETE")
                         if not image_was_present and image_present(self.docker, release["image_id"]):
                             removal = remove_unreferenced_image(self.docker, release["image_id"])
@@ -1086,7 +1564,8 @@ class Host:
                     except Exception as cleanup_exc:
                         self.receipt["cleanup"].update(failure_evidence(cleanup_exc))
                     if transitioned:
-                        publish_release_marker(self.root, release, validated=False, manifest=manifest)
+                        publish_release_marker(self.root, release, validated=False, manifest=manifest,
+                                               provider=self.receipt.get("market_provider", "PPI"))
                         failed = dict(current or self.receipt)
                         if not current:
                             failed["roles"] = {}
@@ -1102,7 +1581,7 @@ class Host:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("inspect", "deploy"))
+    parser.add_argument("operation", choices=("inspect", "deploy", "inventory", "replay"))
     parser.add_argument("--root", type=Path, default=Path("/opt/porota-trading"))
     parser.add_argument("--release-dir", type=Path)
     parser.add_argument("--source-sha")
@@ -1115,6 +1594,22 @@ def main(argv=None):
         if args.operation == "inspect":
             result = {"schema": "porota.rootless.runtime-inspect.v1", "state": "NO_VERIFICADO",
                       "daemon_id": manager.boundary(), "host_mutations": 0}
+        elif args.operation == "replay":
+            from scripts.rc6_iol_installed_replay import run_host
+
+            result = run_host(manager, args.source_sha, args.source_tree, args.attempt)
+        elif args.operation == "inventory":
+            from scripts.porota_rootless_jobs import scheduler_lock, verified_host
+            from scripts.rc6_iol_installed_inventory import run_host_inventory
+            from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
+
+            with scheduler_lock(manager.identity):
+                manager, current, release = verified_host(manager.root, manager.identity)
+                require((release["source_sha"], release["source_tree"], current["attempt"],
+                         current.get("market_provider")) == (args.source_sha, args.source_tree, args.attempt, "IOL_REST"),
+                        "INVENTORY_INSTALLED_RELEASE_MISMATCH")
+                result = run_host_inventory(manager, current)
+                result["runtime_metrics"] = observe_runtime_metrics(manager, current)
         else:
             require(all((args.release_dir, args.source_sha, args.source_tree, args.attempt)), "RELEASE_ARGUMENTS_REQUIRED")
             result = manager.deploy(args.release_dir, args.source_sha, args.source_tree, args.attempt)

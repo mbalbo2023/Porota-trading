@@ -2,14 +2,40 @@
 from datetime import datetime
 from decimal import Decimal
 import time
+import re
 
 from .projection import Page, UNKNOWN, age, decimal_amount, json_object
+
+PROFILE_REASONS = {
+    "SIN_PUBLICACION": "No se encontró el archivo de comparaciones ni una publicación de perfiles.",
+    "PUBLISHED_EMPTY_SAMPLE": "La lectura del productor acreditó cero decisiones en la muestra.",
+    "PUBLISHED_SAMPLE_SCOPE_UNVERIFIED": "Existe una publicación vacía. Su recibo no acredita cuántas decisiones se inspeccionaron.",
+    "PUBLICATION_SAMPLE_TRUNCATED": "El límite de tamaño de la publicación dejó fuera comparaciones. Falta su detalle.",
+    "NO_COMPARABLE_PROFILES_IN_SAMPLE": "El productor inspeccionó decisiones, pero no publicó pares comparables en este corte.",
+    "PAPER_PRIVATE_SOURCE_UNAVAILABLE": "El productor no pudo leer la fuente privada de decisiones PAPER.",
+    "PUBLICATION_CLOCK_UNVERIFIED": "El reloj de la publicación falta, carece de zona o es posterior al corte.",
+    "PUBLICATION_SHAPE": "El archivo de comparaciones no contiene una lista válida.",
+    "PUBLICATION_REJECTED": "El archivo no superó la validación de lectura, tamaño o formato.",
+}
+
+
+def _profile_page(p):
+    from rc6_counterfactual_learning import read_bounded
+    if not hasattr(p, "_counterfactual_page"):
+        p._counterfactual_page = read_bounded(
+            as_of=p.now, offset=max(0, min(2**63-1, p.integer(p.filters.get("offset"), p.offset))),
+            db_path=p.store.path, session=p.filters.get("rueda") or None)
+    return p._counterfactual_page
 
 
 def profile_decisions(p):
     """Three published profiles per factual decision; no replay on GET."""
     from cg_paper_workspace import artifact_root
 
+    cut = _profile_page(p)
+    if cut.get("close_store"):
+        return Page(cut["source"], cut["decision_rows"], cut["decision_total"], cut["state"], p.offset,
+                    cut.get("as_of"), cut["reason"])
     source = "decision_evidence_counterfactual_latest.json · committed SHADOW profiles"
     payload, state = p.bounded_file("reports/decision_evidence_counterfactual_latest.json",
                                     root=artifact_root(p.store.path))
@@ -49,17 +75,29 @@ def profile_decisions(p):
         for key in labels.values():
             row.setdefault(key + "_state", "NO_VERIFICADO")
         rows.append(row)
-    return Page(source, rows[p.offset:p.offset + 10], len(rows),
-                "HISTORICAL_OBSERVABLE" if rows else UNKNOWN, p.offset,
+    empty_measured = (payload.get("projection_status") == "VERIFIED_PRIVATE_SOURCE"
+                      and type(payload.get("inspected_decisions")) is int and payload["inspected_decisions"] == 0)
+    negative = ("PUBLISHED_EMPTY_SAMPLE" if empty_measured else "PAPER_PRIVATE_SOURCE_UNAVAILABLE"
+                if payload.get("projection_reason") == "PAPER_PRIVATE_SOURCE_UNAVAILABLE"
+                else "PUBLISHED_SAMPLE_SCOPE_UNVERIFIED")
+    return Page(source, rows[p.offset:p.offset + 10], len(rows) if rows or empty_measured else None,
+                "HISTORICAL_OBSERVABLE" if rows or empty_measured else UNKNOWN, p.offset,
                 payload["generated_at"],
-                "Máximo 100 decisiones publicadas; perfiles SHADOW descriptivos, sin fills ni autoridad de entrada")
+                "Muestra de hasta 100 decisiones publicadas" if rows else PROFILE_REASONS[negative])
 
 
 def profiles(p):
-    from rc6_counterfactual_learning import read_bounded
-    result=read_bounded(as_of=p.now,offset=p.offset)
-    page=Page(result['source'],result['rows'],result['total'],result['state'],p.offset,
-              result.get('as_of'),result['reason']+' · '+result['scope'])
+    result = _profile_page(p)
+    explanation = PROFILE_REASONS.get(result['reason'], result['reason'])
+    code = result.get("source_error_code")
+    if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", code):
+        explanation += " Código del productor " + code + "."
+    if result.get("sample_truncated"):
+        explanation += " Los conteos corresponden al subconjunto publicado y leído."
+    offset = max(0, min(2**63-1, p.integer(p.filters.get("offset"), p.offset))) if result.get("close_store") else p.offset
+    page=Page(result['source'],result['rows'],result['total'],result['state'],offset,
+              result.get('as_of'),explanation+' · '+result['scope'])
+    page.learning_session = result.get("session")
     return page,result['counts']
 
 

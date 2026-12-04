@@ -10,6 +10,10 @@ from decimal import Decimal
 
 from bs_instrument_contracts import aware_datetime
 
+CONFIRMED_INTERVAL_VOLUME = "CONFIRMED_INTERVAL_VOLUME"
+CONFIRMED_PRICE_EVENTS = "CONFIRMED_PRICE_EVENTS"
+CONFIRMED_INTRADAY_PRICE_STATES = (CONFIRMED_INTERVAL_VOLUME, CONFIRMED_PRICE_EVENTS)
+
 SCALPING_TEMPORAL_CONTRACT = {
     "schema": "rc6.event-signal-contract.v1", "version": "scalping-events-v1",
     "sample_kind": "DISTINCT_SOURCE_EVENTS", "minimum_samples": 15,
@@ -28,6 +32,22 @@ def instant_us(value):
 
 def register_exact_time(connection):
     connection.create_function("rc6_instant_us", 1, lambda v: instant_us(v) if v else None, deterministic=True)
+
+
+def spaced_event_indices(clocks, count, *, minimum_gap_seconds, maximum_gap_seconds):
+    """Select real events backward from the latest, without filling gaps."""
+    if len(clocks) < count or any(first >= second for first, second in zip(clocks, clocks[1:])):
+        return []
+    selected = [len(clocks) - 1]
+    for index in range(len(clocks) - 2, -1, -1):
+        gap = (clocks[selected[-1]] - clocks[index]).total_seconds()
+        if gap > maximum_gap_seconds:
+            break
+        if gap >= minimum_gap_seconds:
+            selected.append(index)
+            if len(selected) == count:
+                return selected[::-1]
+    return []
 
 
 def event_window_contract(points, at):

@@ -1,5 +1,4 @@
 """View adapters to existing facts and a coherent future SHADOW cut."""
-from datetime import datetime, timezone
 import json
 import os
 import re
@@ -7,42 +6,161 @@ import stat
 from pathlib import Path
 import hashlib
 from co_market_sessions_hf6 import byma_paper_spot_phase
+from rc6_scheduler_snapshot import freshness_budget, instant, scheduled_export_published, systemd_clock
 
 from .projection import Page, UNKNOWN, age, freshness, json_object, contract_labels, validated_metrics
 
 
+SELECTION_REASONS = {
+    "DISCOVERY_ONLY": "La variante continúa en observación inicial.",
+    "WARMUP_INCOMPLETE": "Faltan muestras para completar la ventana.",
+    "DEPTH_NO_VERIFICADO": "El libro no acredita profundidad utilizable.",
+    "SPREAD_NO_VERIFICADO": "El libro no acredita la diferencia entre compra y venta.",
+    "NO_RECENT_TRADES": "No se publicaron negocios recientes para este corte.",
+    "CATALOG_NOT_READY": "La variante no acredita aptitud de catálogo.",
+    "SOURCE_UNAVAILABLE": "La fuente de la variante no está disponible.",
+    "FAMILY_IDENTITY_MISMATCH": "La familia del contrato difiere de la identidad evaluada.",
+    "SPECIALIZED_LIFECYCLE": "Esta familia se observa con su motor especializado.",
+    "ETF_OPERATOR_HOLD": "La política del operador mantiene la entrada en espera.",
+    "INSUFFICIENT_ACTIVITY_EVIDENCE": "Faltan ruedas observadas para medir actividad.",
+    "LOW_ACTIVITY": "La actividad observada queda por debajo del umbral.",
+    "LIQUIDITY_UNITS_NO_VERIFICADO": "Falta acreditar la unidad del volumen o del monto negociado.",
+    "LOW_LIQUIDITY": "La liquidez observada queda por debajo del mínimo.",
+    "SPREAD_TOO_WIDE": "La diferencia de compra y venta supera el máximo.",
+    "INSUFFICIENT_DEPTH": "La profundidad del libro no alcanza para el tamaño PAPER.",
+    "STALE_QUOTES": "Venció la última cotización utilizable.",
+    "INSUFFICIENT_USEFUL_OBSERVATIONS": "Faltan observaciones útiles para acreditar el mercado.",
+    "STRATEGY_NOT_VALIDATED": "La estrategia especializada requiere validación.",
+    "PPI_REQUEST_IDENTITY_AMBIGUOUS": "La clave de consulta identifica más de una variante.",
+}
+
+
+def family_catalog_counts(p):
+    """Return zero only for successfully read tables, preserving both inventory clocks."""
+    from bs_instrument_contracts import FAMILIES, family_name
+
+    counts = {f: {} for f in sorted(FAMILIES)}
+    for table, required, sql, fields in (
+        ("financial_instrument_catalog", {"instrument_type", "last_seen_at"},
+         """SELECT instrument_type family, COUNT(*) catalog_variants,
+                   strftime('%Y-%m-%dT%H:%M:%fZ', MAX(julianday(last_seen_at))) catalog_as_of
+            FROM financial_instrument_catalog GROUP BY instrument_type""", ("catalog_variants",)),
+        ("candidate_identity_v2", {"instrument_type", "can_simulate", "status", "checked_at"},
+         """SELECT instrument_type family, COUNT(*) ledger_rows,
+                   SUM(CASE WHEN can_simulate=1 AND upper(status)='AVAILABLE' THEN 1 ELSE 0 END) ready,
+                   SUM(CASE WHEN upper(status)='PAUSED_EXPLICIT' THEN 1 ELSE 0 END) paused,
+                   strftime('%Y-%m-%dT%H:%M:%fZ', MAX(julianday(checked_at))) readiness_as_of
+            FROM candidate_identity_v2 GROUP BY instrument_type""", ("ledger_rows", "ready", "paused")),
+    ):
+        if not required <= p.store.columns(table):
+            continue
+        before = len(p.store.errors)
+        rows = p.store.query(sql)
+        if len(p.store.errors) != before:
+            continue
+        for group in counts.values():
+            group.update(dict.fromkeys(fields, 0))
+        for row in rows:
+            try:
+                family = family_name("FCI" if row["family"] == "FCI_LOCAL" else row["family"])
+            except ValueError:
+                continue
+            group = counts[family]
+            for key in fields:
+                group[key] += row[key]
+            for key in ("catalog_as_of", "readiness_as_of"):
+                stamp = row.get(key)
+                if stamp and (not group.get(key) or stamp > group[key]):
+                    group[key] = stamp
+    return counts
+
+
+def capacity_baseline(policy, engine):
+    """Keep the recorded policy mode separate from the per-engine instrument limit."""
+    policy = policy if isinstance(policy, dict) else {}
+    limits = policy.get("baseline_limits")
+    limit = limits.get(engine) if isinstance(limits, dict) else None
+    limit = limit if type(limit) is int and limit >= 0 else None
+    legacy = policy.get("baseline")
+    legacy = legacy if isinstance(legacy, str) and legacy.strip() else None
+    mode = legacy or policy.get("mode")
+    mode = mode if isinstance(mode, str) and mode.strip() else None
+    return {"baseline_mode": mode, "baseline_limit": limit,
+            # Preserve the original projection for callers reading either generation.
+            "baseline": limit if limit is not None else legacy}
+
+
 def current_open_capacity(p, plan, capacity):
     """Display only an unexpired SHADOW recommendation from the live OPEN cut."""
-    if (plan.get("phase") != "OPEN" or byma_paper_spot_phase(p.now) != "OPEN"
-            or capacity.get("status") != "SHADOW_RECOMMENDATION"
-            or capacity.get("mode") != "SHADOW" or capacity.get("real_orders_sent") != 0
+    return not open_capacity_gap(p, plan, capacity)
+
+
+def open_capacity_gap(p, plan, capacity):
+    phase = byma_paper_spot_phase(p.now)
+    if phase != "OPEN":
+        return f"La fase spot PAPER es {phase}. La capacidad ejecutable se mide durante OPEN."
+    if getattr(p, "market_provider", None) == "IOL_REST" and capacity.get("source") != "IOL_REST":
+        return "La capacidad del plan carece de una medición de la fuente IOL activa."
+    if plan.get("phase") != "OPEN":
+        return "El plan SHADOW pertenece a otro tramo de la rueda."
+    if capacity.get("status") != "SHADOW_RECOMMENDATION":
+        causes = capacity.get("reason_codes") or []
+        why = ", ".join(str(code) for code in causes[:5]) if isinstance(causes, list) else ""
+        return "El motor SHADOW no publicó una recomendación OPEN para este plan." + (" Motivo: " + why if why else "")
+    if (capacity.get("mode") != "SHADOW" or type(capacity.get("real_orders_sent")) is not int
+            or capacity["real_orders_sent"] != 0
             or capacity.get("real_routes") != "NOT_CALLED"
             or capacity.get("production_limit_modified") is not False):
-        return False
+        return "La recomendación no acredita SHADOW, cero órdenes reales y límite productivo intacto."
     limit = capacity.get("safe_limit")
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
-        return False
+    if type(limit) is not int or limit <= 0:
+        return "La recomendación OPEN no acredita un límite positivo."
     if any(not isinstance(capacity.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", capacity[key])
            for key in ("evidence_digest", "configuration_fingerprint")):
-        return False
-    if freshness(capacity.get("validated_as_of"), p.now, 120) != "FRESH":
-        return False
-    try:
-        expires = datetime.fromisoformat(str(capacity.get("expires_at")).replace("Z", "+00:00"))
-        return expires.tzinfo is not None and expires.utcoffset() is not None and p.now < expires
-    except (TypeError, ValueError, OverflowError):
-        return False
+        return "La recomendación OPEN no aporta hash de evidencia o de configuración válido."
+    evidence_clock = capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of")
+    measured_at = instant(evidence_clock)
+    if measured_at is None or measured_at > p.now:
+        return "La medición OPEN carece de un reloj de validación utilizable."
+    if (p.now - measured_at).total_seconds() > 120:
+        return "La medición OPEN venció (120 s)."
+    expires = instant(capacity.get("expires_at"))
+    if expires is None:
+        return "La recomendación OPEN carece de un reloj de expiración válido."
+    return "Venció el plazo de la recomendación OPEN." if p.now >= expires else ""
 
 
 def shadow_rows(p, kind):
-    cut = p.shadow
-    if not p.shadow_fresh:
+    live = None
+    if (getattr(p, "market_provider", None) == "IOL_REST"
+            and kind in {"opportunities", "discovery", "tradeability", "exclusions", "events", "capacity", "families", "strategies"}):
+        live = p.live_selection
+    live_selection = live and live["state"] == "LIVE_SELECTION"
+    cut = live if live_selection else p.shadow
+    source_scope = "Selección SHADOW en rueda" if live_selection else "committed SHADOW"
+    if not live_selection and (not p.shadow_fresh or (live and getattr(p, "selection_due", False))):
         return Page("CURRENT.json → committed SHADOW generation", state=UNKNOWN,
-                    reason=cut.get("reason") or "SHADOW_CUT_NOT_FRESH")
+                    offset=p.offset, reason=(live or {}).get("reason") or cut.get("reason") or "SHADOW_CUT_NOT_FRESH")
     report = cut["report"]
     if not report:
         return Page("CURRENT.json → read_committed_generation (#466)", state=cut["state"], reason=cut["reason"])
     rows = []
+    measures = report.get("selection_measurements") or {}
+    measured_plans = measures.get("plans") or {}
+    if live_selection and kind in {"families", "strategies"}:
+        routing = measures.get("families")
+        if not isinstance(routing, list):
+            return Page(source_scope, as_of=report.get("as_of"), reason="LIVE_FAMILY_ROUTING_NOT_PUBLISHED")
+        inventory = family_catalog_counts(p)
+        for item in routing:
+            family = item["family"]
+            rows.append({**item, **inventory.get(family, {}), "source": source_scope,
+                         "blocker": ("El registro mantiene variantes en pausa explícita." if inventory.get(family, {}).get("paused")
+                                     else "La admisión PAPER se comprueba por variante en su motor."),
+                         "cadence": item.get("cadence_class"),
+                         "reason": "Política por familia y medición del universo de selección.",
+                         "mode": "SHADOW"})
+        return Page(source_scope, rows[p.offset:p.offset+10], len(rows), "AVAILABLE", p.offset, report.get("as_of"))
     if kind in {"opportunities", "discovery", "tradeability", "exclusions", "events", "capacity"}:
         engines = report.get("engines", {})
         if not isinstance(engines, dict):
@@ -50,27 +168,47 @@ def shadow_rows(p, kind):
         for engine, plan in engines.items():
             if not isinstance(plan, dict):
                 continue
+            metrics = measured_plans.get(engine, {})
             if kind == "capacity":
                 discovery = json_object(plan.get("discovery", {}))
                 capacity = json_object(plan.get("capacity", {}))
-                open_verified = current_open_capacity(p, plan, capacity)
+                gap = open_capacity_gap(p, plan, capacity)
+                open_verified = not gap
                 # The detail must not expose a historical limit as if it were
                 # usable now merely because the committed report retains it.
                 capacity_detail = (capacity if open_verified else {
                     key: capacity.get(key) for key in ("status", "reason_codes", "evidence_digest",
-                                                   "validated_as_of", "expires_at") if key in capacity})
-                rows.append({**discovery, "engine": engine, "source": "committed SHADOW · engines.capacity",
+                                                   "validated_as_of", "generated_at", "expires_at") if key in capacity})
+                rows.append({**discovery, "engine": engine, "source": source_scope + " · engines.capacity",
                              "state": "SHADOW_RECOMMENDATION" if open_verified else UNKNOWN, "as_of": report.get("as_of"),
-                             "safe_capacity": capacity.get("safe_limit") if open_verified else None,
-                             "baseline": report.get("capacity_policy", {}).get("baseline"),
+                             "safe_capacity": capacity.get("safe_limit") if open_verified else None, "safe_capacity_reason": gap,
+                             **capacity_baseline(report.get("capacity_policy"), engine),
+                             "capacity_clock": capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of"),
+                             "capacity_pairs": len(capacity["measured_identities"]) if open_verified
+                                 and isinstance(capacity.get("measured_identities"), list) else None,
+                             "capacity_cycles": capacity.get("completed_cycles") if open_verified else None,
+                             "scanner_capacity_rejects": (metrics["reason_counts"].get("SCANNER_CAPACITY", 0)
+                                                         if isinstance(metrics.get("reason_counts"), dict) else None),
+                             "evaluated": metrics.get("evaluated", plan.get("telemetry_total")),
+                             "retained": metrics.get("retained", len(plan["telemetry"]) if isinstance(plan.get("telemetry"), list) else None),
+                             "exit_priority_count": len(plan["opened_priority"]) if isinstance(plan.get("opened_priority"), list) else None,
                              "endpoint_budgets": capacity.get("slots_by_endpoint") if open_verified else None,
+                             "endpoint_budgets_reason": gap,
                              "opened_priority": plan.get("opened_priority"), "capacity": capacity_detail,
-                             "planned_revisit": None, "achieved_revisit": None,
+                             "planned_revisit": metrics.get("revisit_planned_range"), "achieved_revisit": metrics.get("revisit_measured_range"),
                              "hot": plan.get("hot_count"), "warm": plan.get("warm_count"), "discovery": plan.get("discovery_count"),
                              "reason": ("Recomendación SHADOW medida; política de admisión independiente" if open_verified
-                                        else "Capacidad OPEN vigente no verificada")})
+                                        else gap)})
                 continue
-            for raw in plan.get("telemetry", []):
+            capacity = json_object(plan.get("capacity", {}))
+            capacity_gap = open_capacity_gap(p, plan, capacity)
+            sample = plan.get("telemetry", [])
+            if kind == "exclusions" and isinstance(metrics.get("exclusion_examples"), list):
+                sample = metrics["exclusion_examples"]
+            if kind == "events" and isinstance(metrics.get("event_examples"), list):
+                sample = metrics["event_examples"]
+            opened_keys = {tuple(k) for k in plan.get("opened_priority", [])}
+            for raw in sample:
                 if not isinstance(raw, dict):
                     continue
                 identity = raw.get("identity")
@@ -89,8 +227,33 @@ def shadow_rows(p, kind):
                        "generation_id": cut["pointer"]["generation_id"], "configuration_fingerprint": cut["manifest"]["configuration_fingerprint"]}
                 reasons = [str(value) for value in raw.get("rejection_reason", []) if value] if isinstance(raw.get("rejection_reason"), list) else []
                 row["reason_summary"] = " · ".join(reasons[:2]) + (f" · +{len(reasons) - 2} motivos (ver detalle)" if len(reasons) > 2 else "")
-                if row["freshness"] != "FRESH":
-                    row["freshness"] = freshness(row["as_of"], p.now)
+                priority = raw.get("exit_priority", tuple(identity) in opened_keys)
+                row["priority_kind"] = ("Supervisión de salida de una posición abierta" if priority else
+                                        "Cupo prospectivo HOT" if raw.get("prospective_hot") else "Observación de estrategia")
+                row["capacity_effect"] = {"NO_OPEN_RECOMMENDATION": "El plan SHADOW carece de una medición OPEN para asignar nuevos cupos.",
+                    "SHARED_BUDGET_EXHAUSTED": "El presupuesto compartido se agotó antes de asignar este turno."}.get(
+                    raw.get("capacity_rejection"), "No se registró rechazo de capacidad." if "SCANNER_CAPACITY" not in reasons
+                    else "El plan registró un descarte por capacidad sin detallar el submotivo.")
+                explained = [row["capacity_effect"] if code == "SCANNER_CAPACITY" else
+                             SELECTION_REASONS.get(code, "La fuente registró el motivo " + code + ".") for code in reasons]
+                row["reason_detail"] = " ".join(explained) or row["priority_kind"]
+                row["reason_display"] = " · ".join(explained[:2]) + (
+                    f" · +{len(reasons)-2} motivos en detalle" if len(reasons) > 2 else "")
+                if not reasons:
+                    row["reason_display"] = row["priority_kind"]
+                elif priority:
+                    row["reason_display"] = row["priority_kind"] + " · " + row["reason_display"]
+                row["preopen_digest"] = plan.get("preopen_digest")
+                row["capacity_open_limit"] = None if capacity_gap else capacity.get("safe_limit")
+                row["capacity_open_limit_reason"] = capacity_gap
+                components = raw.get("rank_components") or {}
+                depth = components.get("depth_paper_multiple") or {}
+                if depth.get("status") == "VERIFIED_INPUT":
+                    row["rank_depth"] = {k: depth[k] for k in ("p50", "p95", "unit", "samples") if k in depth}
+                row["rank_depth_reason"] = "El ranking previo a la apertura no publicó profundidad verificada."
+                row["capacity_clock"] = capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of")
+                row["tradeability_reason"] = "La evaluación previa de esta variante no publicó un puntaje de aptitud de mercado."
+                row["as_of"] = row["as_of"] or report.get("as_of")
                 if kind == "exclusions" and not raw.get("rejection_reason"):
                     continue
                 if kind == "events":
@@ -135,11 +298,43 @@ def shadow_rows(p, kind):
                 "exits": "economic_exit_lab", "event-risk": "event_risk", "strategies": "family_routing"}[kind]
         payload = report.get(name)
         if isinstance(payload, dict):
-            payload = payload.get("rows") or payload.get("families") or payload.get("evaluations") or payload.get("registry")
-        if isinstance(payload, list):
-            rows = [{**row, "entry_authority": False, "as_of": row.get("as_of") or report.get("as_of"),
-                     "source": f"committed SHADOW · {name}", "mode": "SHADOW"} for row in payload if isinstance(row, dict)]
-    return Page("CURRENT.json · committed SHADOW generation", rows[p.offset:p.offset + 10], len(rows),
+            groups = [payload[key] for key in ("rows", "families", "evaluations", "registry")
+                      if isinstance(payload.get(key), list)]
+            payload = next((group for group in groups if group), groups[0] if groups else None)
+        if not isinstance(payload, list) or any(not isinstance(row, dict) for row in payload):
+            return Page("CURRENT.json · committed SHADOW generation", offset=p.offset,
+                        as_of=report.get("as_of"), reason="DATASET_NOT_PUBLISHED")
+        rows = [{**row, "entry_authority": False, "as_of": row.get("as_of") or report.get("as_of"),
+                 "source": f"committed SHADOW · {name}", "mode": "SHADOW"} for row in payload]
+        if not rows:
+            return Page("CURRENT.json · committed SHADOW generation", total=0, state="AVAILABLE",
+                        offset=p.offset, as_of=report.get("as_of"))
+    if kind == "exclusions":
+        complete = bool(measured_plans) and not measures.get("missing_plans") and all(type(m.get("with_reasons")) is int for m in measured_plans.values())
+        if complete:
+            total = sum(m["with_reasons"] for m in measured_plans.values())
+            assessed = sum(m["evaluated"] for m in measured_plans.values())
+            reason = (f"{total} evaluaciones con motivos sobre {assessed} filas de plan; "
+                      f"{len(rows)} detalles accesibles en la muestra. Una variante puede figurar en dos planes.")
+        else:
+            missing = measures.get("missing_plans")
+            reason = ("Falta la telemetría de " + ", ".join(missing) + ". Los detalles pertenecen a los planes publicados."
+                      if missing else "El corte anterior sólo guardó la muestra seleccionada. Se desconoce el total de exclusiones.")
+        return Page(source_scope, rows[p.offset:p.offset+10], len(rows) if complete or rows else None,
+                    "AVAILABLE" if complete or rows else UNKNOWN, p.offset, report.get("as_of"), reason)
+    if live_selection and kind in {"opportunities", "discovery", "tradeability"} and measured_plans:
+        counts = ", ".join(f"{engine} {m['retained']}/{m['evaluated']}" for engine, m in measured_plans.items())
+        note = f"Detalle retenido / variantes evaluadas por plan · {counts}."
+        if measures.get("missing_plans"):
+            note += " Falta la telemetría de " + ", ".join(measures["missing_plans"]) + "."
+        return Page(source_scope, rows[p.offset:p.offset+10], len(rows), "AVAILABLE", p.offset, report.get("as_of"), note)
+    if live_selection and kind == "events" and not rows:
+        measured = bool(measured_plans) and not measures.get("missing_plans") and all(
+            isinstance(m.get("event_examples"), list) for m in measured_plans.values())
+        return Page(source_scope, total=0 if measured else None, state="AVAILABLE" if measured else UNKNOWN,
+                    as_of=report.get("as_of"), reason="" if measured else "La selección sólo conserva una muestra de eventos.")
+    return Page("live-selection.json.gz · SHADOW en rueda" if live_selection else "CURRENT.json · committed SHADOW generation",
+                rows[p.offset:p.offset + 10], len(rows),
                 "AVAILABLE" if rows or kind in {"opportunities", "events"} else UNKNOWN,
                 p.offset, report.get("as_of"), "SHADOW; entry_authority=false")
 
@@ -161,6 +356,8 @@ def contracts(p):
     page_rows = s.query(f"SELECT {columns},CASE WHEN length(CAST(v.evidence_json AS BLOB))<=32768 THEN v.evidence_json END evidence_json FROM contract_evidence_v2_current c JOIN contract_evidence_v2_snapshots v ON v.snapshot_id=c.snapshot_id AND v.evidence_hash=c.evidence_hash AND v.ticker=c.ticker AND v.family=c.family AND v.market=c.market AND v.currency=c.currency AND v.settlement=c.settlement WHERE c.ticker=? AND c.family=? AND c.market=? AND c.currency=? AND c.settlement=? ORDER BY c.source_class LIMIT 10", keys)
     if len(s.errors) != errors:
         return Page("contract_evidence_v2_current", reason="CONTRACT_EVIDENCE_READ_ERROR")
+    if not page_rows:
+        return Page("contract_evidence_v2_current", total=0, state="AVAILABLE", reason="EXACT_CONTRACT_NOT_PUBLISHED")
     for evidence_row in page_rows:
         payload = json_object(evidence_row.pop("evidence_json", None))
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
@@ -168,6 +365,8 @@ def contracts(p):
         display_payload = validated_metrics(payload, p.now) if verified else {}
         evidence_row.update(symbol=row["symbol"], contract=display_payload if verified else None,
                             metadata=contract_labels(display_payload) if verified else {}, state=payload.get("state", UNKNOWN) if verified else UNKNOWN,
+                            state_reason=("El snapshot con hash válido no publicó un estado contractual." if verified
+                                          else "CONTRACT_EVIDENCE_DIGEST_MISMATCH"),
                             reason="DIGEST_VERIFIED_SOURCE_EVIDENCE" if verified else "CONTRACT_EVIDENCE_DIGEST_MISMATCH",
                             as_of=evidence_row.get("observed_at"), source=evidence_row.get("source_class"),
                             freshness=freshness(evidence_row.get("observed_at"), p.now, 14 * 86400),
@@ -185,13 +384,21 @@ def instrument_market(p):
         return Page("market_snapshots", reason="EXACT_QUOTE_IDENTITY_UNAVAILABLE")
     page = p.store.page("market_snapshots", where="symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?",
                         params=(r["symbol"], r["family"], r["market"], r["currency"], r["settlement"]), order="id DESC", limit=1)
+    if page.state == "AVAILABLE" and not page.rows:
+        page.reason = "EXACT_QUOTE_NOT_PUBLISHED"
     for row in page.rows:
+        received_at = row.get("received_at") or row.get("observed_at")
         row.update(family=row.get("asset_class"), as_of=row.get("book_at") or row.get("observed_at"),
-                   provider_clock=row.get("book_at"), receipt_clock=row.get("received_at") or row.get("observed_at"),
+                   provider_clock=row.get("book_at"), receipt_clock=received_at,
+                   observation_purpose=("Libro para EXIT" if row.get("opening_block_reason") == "IOL_EXIT_OBSERVATION_ONLY"
+                                        else "Observación de mercado"),
                    freshness=freshness(row.get("book_at"), p.now, 120),
-                   book_freshness=freshness(row.get('book_at'),p.now,120),
-                   trade_freshness=freshness(row.get('trade_at'),p.now,120),
-                   receipt_freshness=freshness(row.get('received_at'),p.now,120),entry_authority=UNKNOWN)
+                   book_freshness=freshness(row.get("book_at"), p.now, 120),
+                   trade_freshness=freshness(row.get("trade_at"), p.now, 120),
+                   receipt_freshness=freshness(received_at, p.now, 120), entry_authority=UNKNOWN,
+                   book_freshness_reason="El snapshot de esta variante no acredita la hora nativa del libro.",
+                   trade_freshness_reason="No hay una hora de negocio válida de esta variante en el snapshot.",
+                   receipt_freshness_reason="El snapshot de esta variante carece de hora de recepción.")
     return page
 
 
@@ -200,7 +407,10 @@ def config(p):
     names = ("DASHBOARD_REFRESH_SECONDS", "SERVER_TIMEZONE", "PAPER_SCALPING_MODE", "PAPER_ECONOMIC_GATE_MODE",
              "PAPER_ACTIVE_SYMBOL_LIMIT", "PAPER_DAILY_LOSS_LIMIT_PCT", "PAPER_MAX_HOLD_MINUTES")
     rows = [{"setting": name, "value": os.getenv(name, UNKNOWN), "origin": "configured environment" if name in os.environ else UNKNOWN,
-             "state": "CONFIGURED" if name in os.environ else UNKNOWN} for name in names]
+             "state": "CONFIGURED" if name in os.environ else UNKNOWN,
+             "state_reason": f"{name} no está configurada en el entorno del dashboard.",
+             "value_reason": f"El entorno del dashboard no publica {name}.",
+             "origin_reason": "No hay un valor de entorno configurado para esta variable."} for name in names]
     return Page("non-secret environment allowlist (configuration, not runtime authority)", rows, len(rows), "AVAILABLE")
 
 
@@ -221,19 +431,10 @@ def artifact(p, kind):
     result = []
     captured = (payload.get("recorded_at") if kind == "scheduler" else
                 payload.get("captured_at") or payload.get("recorded_at") or payload.get("as_of"))
-    # One-minute exporter timer: three missed cycles are stale. Other
-    # artifacts retain their independent hourly display budget.
-    budget = 180 if kind == "scheduler" else 3600
+    capture_time = instant(captured)
+    budget = freshness_budget(capture_time, p.now, len(rows)) if kind == "scheduler" else 3600
     snapshot_freshness = freshness(captured, p.now, budget)
     snapshot_fresh = snapshot_freshness == "FRESH"
-
-    def systemd_time(value):
-        if not isinstance(value, str) or not value.endswith(" UTC"):
-            return None
-        try:
-            return datetime.strptime(value, "%a %Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc).isoformat()
-        except ValueError:
-            return None
 
     for row in rows:
         if not isinstance(row, dict):
@@ -243,25 +444,64 @@ def artifact(p, kind):
             # a failed service. It proves scheduling, not work completion.
             enabled, active = row.get("enabled_state"), row.get("active_state")
             outcome = row.get("last_result")
+            execution = row.get("execution_state")
             current = state == "AVAILABLE" and payload.get("state") == "OK" and snapshot_fresh
-            row_state = ("SERVICE_FAILED" if outcome not in {None, "", "success", "unknown"} else
-                         "TIMER_ACTIVE" if enabled == "enabled" and active == "active" and outcome == "success" else
-                         "SUSPENDED" if enabled in {"masked", "disabled"} and active == "inactive" else UNKNOWN)
+            skipped = execution == "SKIPPED_BY_CONDITION" and outcome == "exec-condition"
+            if outcome not in {None, "", "success", "unknown"} and not skipped:
+                row_state, reason = "SERVICE_FAILED", "Service result: " + str(outcome)[:64]
+            elif enabled in {"masked", "disabled"} and active == "inactive":
+                row_state, reason = "SUSPENDED", None
+            elif skipped:
+                row_state, reason = "Omitida por condición", "El timer disparó y la condición omitió el servicio"
+            elif enabled == "enabled" and active == "active" and scheduled_export_published(row, capture_time):
+                row_state, reason = "Instantánea publicada", "La captura se publicó durante la ejecución del exportador"
+            elif execution == "RUNNING":
+                row_state, reason = "En ejecución al capturar", None
+            elif enabled == "enabled" and active == "active" and outcome == "success":
+                row_state, reason = "TIMER_ACTIVE", None
+            else:
+                row_state, reason = UNKNOWN, "Service result: unknown" if outcome == "unknown" else None
+            execution_label = {
+                "RUNNING": "En ejecución al capturar",
+                "COMPLETED": "Ejecución terminada",
+                "NO_EXECUTION_OBSERVED": "Sin ejecución observada",
+                "UNIT_UNAVAILABLE": "Unidad de servicio no disponible",
+                "SKIPPED_BY_CONDITION": "Ejecución omitida por condición",
+            }.get(execution if isinstance(execution, str) else None, "Sin evidencia de ejecución")
+            wall_next = systemd_clock(row.get("next_elapse"))
+            mono_next = instant(row.get("next_elapse_monotonic_at"))
+            deadlines = [stamp for stamp in (wall_next, mono_next) if stamp is not None]
+            last_trigger = systemd_clock(row.get("last_trigger"))
+            if not current:
+                snapshot_reason = ("Venció el snapshot del exportador systemd." if snapshot_freshness == "STALE"
+                                   else "El exportador systemd no publicó un snapshot OK con reloj válido.")
+                reason = f"{snapshot_reason} Último resultado: {outcome}." if outcome else snapshot_reason
             row = {**row, "state": row_state if current else UNKNOWN,
                    "enabled": enabled, "active": active,
-                   "next_run": systemd_time(row.get("next_elapse")),
-                   "last_run": systemd_time(row.get("last_trigger")),
+                   "next_run": min(deadlines).isoformat() if deadlines else None,
+                   "next_calendar": wall_next.isoformat() if wall_next else None,
+                   "next_calendar_reason": ("El timer sólo informa un próximo disparo monotónico."
+                                            if mono_next and not wall_next else ""),
+                   "next_monotonic": mono_next.isoformat() if mono_next else None,
+                   "next_monotonic_reason": ("El timer sólo informa un próximo disparo por calendario."
+                                             if wall_next and not mono_next else ""),
+                   "last_run": last_trigger.isoformat() if last_trigger else None,
                    "description": row.get("description"),
-                   "reason": ("Service result: " + str(outcome)[:64]) if outcome not in {None, "success"} else None}
+                   "execution_label": execution_label, "reason": reason}
         # No arbitrary recursive payload dump: detail columns are allowlisted.
-        result.append({**row, "as_of": row.get("as_of") or captured,
-                       "source": files[kind], "freshness": freshness(row.get("as_of") or captured, p.now, budget)})
+        row_clock = captured if kind == "scheduler" else row.get("as_of") or captured
+        result.append({**row, "as_of": row_clock, "source": files[kind],
+                       "freshness": freshness(row_clock, p.now, budget)})
     page_state = state
     if kind == "scheduler":
         page_state = (snapshot_freshness if state == "AVAILABLE" and payload.get("state") == "OK"
                       else UNKNOWN)
+    page_reason = state if state != "AVAILABLE" else ""
+    if kind == "scheduler" and not page_reason and page_state != "FRESH":
+        page_reason = ("Venció el snapshot del exportador systemd." if page_state == "STALE" else
+                       "El exportador systemd no publicó un snapshot OK con reloj válido.")
     return Page(files[kind], result[p.offset:p.offset + 10], len(result) if state == "AVAILABLE" else None,
-                page_state, p.offset, captured, state)
+                page_state, p.offset, captured, page_reason)
 
 
 def logs(p):
@@ -288,20 +528,17 @@ def logs(p):
 
 
 def family_summary(p):
-    s = p.store
-    if not {"instrument_type", "status", "can_simulate", "checked_at"} <= s.columns("candidate_identity_v2"):
-        return Page("candidate_identity_v2", reason="CANONICAL_READINESS_NOT_PUBLISHED")
-    errors = len(s.errors)
-    count = s.query("SELECT COUNT(DISTINCT instrument_type) n FROM candidate_identity_v2")
-    rows = s.query("""SELECT instrument_type family,COUNT(*) candidates,
-        SUM(CASE WHEN can_simulate=1 AND upper(status)='AVAILABLE' THEN 1 ELSE 0 END) ready,
-        MAX(checked_at) as_of FROM candidate_identity_v2 GROUP BY instrument_type
-        ORDER BY instrument_type LIMIT 10 OFFSET ?""", (p.offset,))
-    if len(s.errors) != errors:
-        return Page("candidate_identity_v2", reason="FAMILY_SUMMARY_READ_ERROR")
-    for row in rows:
-        row.update(source="candidate_identity_v2", status=UNKNOWN, entry_authority=UNKNOWN,
-                   strategy=UNKNOWN, lifecycle_owner=UNKNOWN, blocker="Routing de estrategia pendiente de reconciliación #466",
-                   scope="Agregado por familia; sin identidad exacta ni mercado, moneda o plazo únicos",
-                   reason="RUNTIME_READY agregado no certifica estrategia ni autoridad de entrada")
-    return Page("candidate_identity_v2 · readiness (not strategy permission)", rows, count[0]["n"] if count else None, "AVAILABLE", p.offset)
+    before = len(p.store.errors)
+    inventory = family_catalog_counts(p)
+    if len(p.store.errors) != before:
+        return Page("catálogo y registro de aptitud", reason="FAMILY_SUMMARY_READ_ERROR")
+    if not any(group for group in inventory.values()):
+        return Page("catálogo y registro de aptitud", reason="CANONICAL_READINESS_NOT_PUBLISHED")
+    rows = [
+        {**group, "family": family, "candidates": group.get("catalog_variants"),
+         "as_of": group.get("readiness_as_of"), "source": "financial_instrument_catalog · candidate_identity_v2",
+         "scope": "Variantes de catálogo agrupadas por familia",
+         "reason": "Inventario físico y evaluación de aptitud por familia."}
+        for family, group in inventory.items()]
+    return Page("financial_instrument_catalog · candidate_identity_v2", rows[p.offset:p.offset+10],
+                len(rows), "AVAILABLE", p.offset)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import gzip
 import math
 from collections import Counter
 import json
@@ -14,11 +15,11 @@ from contextlib import closing
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
 from zoneinfo import ZoneInfo
 
 from fastapi import Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from bl_candle_engine import fingerprint
 from cb_caucion_audit import allocation_history
@@ -27,6 +28,7 @@ from ci_operational_context import breadth_observation, sector_observation
 import rc6_counterfactual_learning as counterfactual_learning
 from rc6_action4_audit import published_audit_is_safe, validate_weekly_payload
 import rc6_decision_evidence_view as decision_evidence_view
+from rc6_report_retention import report_json_path
 import cd_spot_ledger as spot_ledger
 from bs_instrument_contracts import aware_datetime
 from ak_byma_calendar import es_dia_habil_operativo
@@ -1289,6 +1291,8 @@ def _economic_shadow_panel():
 
 
 def scalping_page():
+    from rc6_signal_contracts import CONFIRMED_INTRADAY_PRICE_STATES, CONFIRMED_PRICE_EVENTS
+
     canonical_truth=truth_projection()
     scalping_truth=canonical_truth['scalping']
     readiness_truth=canonical_truth['readiness']
@@ -1301,7 +1305,8 @@ def scalping_page():
     except (KeyError,ValueError,TypeError):
         state="UNKNOWN" if worker else "NOT_STARTED"
     point_count=(_rows("SELECT COUNT(*) n FROM ppi_intraday_points") or [{"n":0}])[0]["n"] if _table("ppi_intraday_points") else 0
-    confirmed=(_rows("SELECT COUNT(*) n FROM ppi_intraday_contract_state WHERE state='CONFIRMED_INTERVAL_VOLUME'") or [{"n":0}])[0]["n"] if _table("ppi_intraday_contract_state") else 0
+    confirmed=(_rows("SELECT COUNT(*) n FROM ppi_intraday_contract_state WHERE state IN (?,?)",
+                     CONFIRMED_INTRADAY_PRICE_STATES) or [{"n":0}])[0]["n"] if _table("ppi_intraday_contract_state") else 0
     contract_rows=_rows("""SELECT symbol,asset_class,market,currency,settlement,state,observations,
       stable_overlap,changed_closed_points,new_points,last_source_at,checked_at,detail
       FROM ppi_intraday_contract_state ORDER BY checked_at DESC LIMIT 50""") if _table("ppi_intraday_contract_state") else []
@@ -1326,6 +1331,7 @@ def scalping_page():
       "PENDING_LIVE_CONFIRMATION":"Pendiente de confirmación intradía para esta identidad",
       "PPI_INTRADAY_UNSUPPORTED":"PPI no ofrece intradía para esta identidad",
       "CONFIRMED_INTERVAL_VOLUME":"Contrato intradiario confirmado para esta identidad",
+      CONFIRMED_PRICE_EVENTS:"Precios intradía confirmados para esta identidad",
     }
     raw_worker_detail=str(worker.get('detail') or 'Esperando estado del proceso.')
     identity_detail_tokens=(
@@ -2065,17 +2071,17 @@ def learning_page():
                 "green" if Decimal(item["net_total"])>0 else "red" if Decimal(item["net_total"])<0 else "gray")
           for item in expectancy),
     ))
-    counterfactual = counterfactual_learning.read()
+    counterfactual = counterfactual_learning.read_bounded(as_of=datetime.now(TZ))
     cf_counts = counterfactual["counts"]
     cf_cards = "".join((
         _card("Contrafácticos verificables", sum(cf_counts[key] for key in ("WOULD_CONFIRM", "WOULD_WARN", "WOULD_REJECT")),
-              "Sólo con decisión original y snapshot comparable", "green" if counterfactual["available"] else "gray"),
+              "Sólo con decisión original y snapshot comparable", "gray"),
         _card("Confirmaría", cf_counts["WOULD_CONFIRM"], "Evidencia observacional; no reescribe la decisión", "green" if cf_counts["WOULD_CONFIRM"] else "gray"),
         _card("Advertiría / rechazaría", cf_counts["WOULD_WARN"] + cf_counts["WOULD_REJECT"],
               "Señales que la capa nueva habría marcado", "yellow" if (cf_counts["WOULD_WARN"] + cf_counts["WOULD_REJECT"]) else "gray"),
         _card("No evaluables", cf_counts["INSUFFICIENT_EVIDENCE"],
               "Nunca se inventa un resultado sin evidencia contemporánea", "yellow" if cf_counts["INSUFFICIENT_EVIDENCE"] else "green"),
-    ))
+    )) if cf_counts else _card("Contrafácticos", "Sin medición", counterfactual["reason"], "gray")
     cf_rows = "".join(
         f"<tr><td>{_e(row['candidate_id'])}</td><td><b>{_e(row['symbol'])}</b></td>"
         f"<td>{_status(row['original_decision'])}</td><td>{_status(row['outcome'])}</td>"
@@ -2090,7 +2096,7 @@ def learning_page():
         "No cambia decisiones pasadas, parámetros, riesgo ni rutas de órdenes.</div>"
         "<table class='paper-table'><tr><th>Candidato</th><th>Instrumento</th><th>Decisión original</th><th>Contrafáctico</th>"
         "<th>Evidencia</th><th>Motivo</th></tr>" + cf_rows + "</table>"
-        f"<p class='paper-muted'>Fuente: {_e(counterfactual['source'])} · publicado: {_local_time(counterfactual['generated_at'])}</p></div>"
+        f"<p class='paper-muted'>Fuente: {_e(counterfactual['source'])} · publicado: {_local_time(counterfactual.get('as_of'))}</p></div>"
     )
     body=(f"<h1>Aprendizaje del sistema</h1><div class='paper-grid'>{cards}</div>"
           "<div class='paper-notice'><b>Aprendizaje event-driven.</b> Cada compra simulada conserva señal, economía, riesgo, liquidez, resultado y lección. "
@@ -2274,7 +2280,7 @@ def reports_page():
     today=datetime.now(TZ).date().isoformat()
     # IA intradía/paquetes IA: legado deprecado. No forman parte de la operación HF6-v2.
     recent_cutoff=(datetime.now(TZ).date()-timedelta(days=7)).isoformat()
-    reports=[r for r in reports if r.get('period_type')!='IA_SEMANAL'
+    reports=[r for r in reports if not any(str(r.get(key) or '').strip().upper() == 'IA_SEMANAL' for key in ('period_type', 'report_type'))
              and (r.get('period_type')!='DIARIO' or r.get('period_key','')>=recent_cutoff)]
     body=("<h1>Reportes</h1>"
           "<p class='paper-muted'>Reportes operativos PAPER. La experiencia principal usa tarjetas verticales para tablet/móvil.</p>"
@@ -3560,12 +3566,26 @@ def install(app,check_auth):
     def report_download(report_id:int,kind:str,request:Request,token:str=Query(default=""),authorization:str|None=Header(default=None)):
         auth(request,token,authorization)
         if kind not in {"pdf","ai"}: raise HTTPException(404,"Tipo no disponible")
-        rows=_rows("SELECT pdf_path,ai_path,state,detail FROM report_registry WHERE id=?",(report_id,))
+        rows=_rows("SELECT * FROM report_registry WHERE id=?",(report_id,))
+        if rows and any(str(rows[0].get(key) or "").strip().upper() == "IA_SEMANAL" for key in ("period_type", "report_type")):
+            raise HTTPException(404, "Informe retirado")
         if rows and not report_has_content_provenance(rows[0]):
             raise HTTPException(409,LEGACY_REPORT_PROVENANCE_MISSING)
         path=Path(rows[0]["pdf_path" if kind=="pdf" else "ai_path"]) if rows and rows[0].get("pdf_path" if kind=="pdf" else "ai_path") else None
         root=(artifact_root(DB_PATH) / 'reports').resolve()
-        if not path or not path.resolve().is_relative_to(root) or not path.exists(): raise HTTPException(404,"Informe no disponible")
+        if path and kind == "ai":
+            path = report_json_path(path)
+        if not path or not path.resolve().is_relative_to(root) or not path.is_file():
+            raise HTTPException(404,"Informe no disponible")
+        if kind == "ai" and path.name.endswith(".json.gz"):
+            def json_chunks():
+                with gzip.open(path, "rb") as archived:
+                    while chunk := archived.read(64 * 1024):
+                        yield chunk
+
+            filename = quote(path.name.removesuffix(".gz"), safe="")
+            return StreamingResponse(json_chunks(), media_type="application/json",
+                                     headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"})
         return FileResponse(path,media_type="application/pdf" if kind=="pdf" else "application/json",filename=path.name)
     @app.get("/api/logs/current")
     def log_download(request:Request,source:str=Query(default="observer"),token:str=Query(default=""),authorization:str|None=Header(default=None)):

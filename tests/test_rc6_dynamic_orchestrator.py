@@ -115,6 +115,59 @@ def test_hot_strategy_and_book_freshness_cannot_be_revived_by_radar():
     assert report['telemetry'][0]['signal_result']=='NOT_READY'
 
 
+def test_iol_book_cannot_complete_native_ppi_spot_warmup():
+    assets = catalog(1)
+    policy = EnginePolicy(engine="EQUITY_SPOT", warmup_samples=3)
+    previous = plan(assets, policy=policy)
+    for minute in (1, 2, 3):
+        at = OPEN + timedelta(minutes=minute)
+        ppi = obs(assets[0], at, source="PPI_MARKETDATA_CURRENT", endpoint="current")
+        previous = plan(assets, at, previous=previous,
+                        observations=[{**ppi, "book_useful": False}], policy=policy)
+    assert previous["telemetry"][0]["warmup_progress"]["distinct_samples"] == 3
+    iol = obs(assets[0], at, source="IOL_REST", endpoint="current")
+    observed = plan(assets, at, previous=previous, observations=[iol], policy=policy)
+    assert observed["telemetry"][0]["signal_result"] == "NOT_READY"
+    native = plan(assets, at, previous=observed, observations=[ppi], policy=policy)
+    assert native["telemetry"][0]["signal_result"] == "SAMPLES_READY"
+
+
+@pytest.mark.parametrize("family", ["ACCIONES", "CEDEARS", "ETFS"])
+def test_iol_equity_shadow_requires_its_own_trades_and_book(family):
+    assets = catalog(1)
+    assets[0]["instrument_type"] = family
+    planner = UniverseOrchestrator(assets, policy=EnginePolicy(engine="EQUITY_SPOT", warmup_samples=3))
+    scope = dict(session_open=OPEN, frozen=frozen(assets), market_provider="IOL_REST")
+    measured = dict(capacity(), measured_identities=[identity(assets[0])])
+    previous = planner.plan(at=OPEN, capacity={}, **scope)
+    assert previous["telemetry"][0]["state"] == "DISCOVERY"
+    previous = planner.plan(at=OPEN, capacity=measured, previous=previous, **scope)
+    assert previous["telemetry"][0]["state"] == "WARM"
+
+    for minute in (1, 2, 3):
+        at = OPEN + timedelta(minutes=minute)
+        ppi = obs(assets[0], at, source="PPI_MARKETDATA_CURRENT", endpoint="current")
+        iol = obs(assets[0], at, source="IOL_REST", endpoint="current")
+        previous = planner.plan(at=at, capacity=measured, previous=previous,
+                                observations=[ppi, iol], **scope)
+    assert previous["telemetry"][0]["warmup_progress"]["distinct_samples"] == 0
+
+    for minute in (4, 5, 6):
+        at = OPEN + timedelta(minutes=minute)
+        iol = dict(obs(assets[0], at, source="IOL_REST", endpoint="current"), is_trade=True)
+        previous = planner.plan(at=at, capacity=measured, previous=previous,
+                                observations=[iol], **scope)
+    first = previous["telemetry"][0]
+    assert first["state"] == "HOT" and first["signal_result"] == "SAMPLES_READY"
+    assert first["warmup_progress"]["distinct_samples"] == 3 and not first["entry_authority"]
+
+    after_expiry = at + timedelta(minutes=3)
+    ppi = obs(assets[0], after_expiry, source="PPI_MARKETDATA_CURRENT", endpoint="current")
+    expired = planner.plan(at=after_expiry, capacity=measured, previous=previous,
+                           observations=[ppi], **scope)
+    assert expired["telemetry"][0]["signal_result"] == "NOT_READY"
+
+
 def test_outside_preopen_event_promotes_prospectively_but_requires_dense_warmup():
     assets=catalog(30); freeze=frozen(assets,tradeable=False)
     before=plan(assets,freeze=freeze)
@@ -132,6 +185,51 @@ def test_outside_preopen_event_promotes_prospectively_but_requires_dense_warmup(
     assert not promoted['telemetry'][-1]['entry_authority']
     expired=plan(assets,OPEN+timedelta(minutes=10),previous=promoted,freeze=freeze)
     assert expired['telemetry'][-1]['state']=='DISCOVERY'
+
+
+def test_active_prospective_warmup_can_finish_at_the_existing_sampling_cadence():
+    policy = EnginePolicy()
+    assets = catalog(1)
+    key = identity(assets[0])
+    freeze = frozen(assets, tradeable=False)
+    event = {'identity': key, 'at': OPEN.isoformat(), 'promotion_candidate': True,
+             'reason_codes': ['RVOL_ANOMALY']}
+    previous = plan(assets, freeze=freeze, observations=[obs(assets[0], OPEN)],
+                    events=[event], policy=policy)
+    for count in range(1, policy.warmup_samples):
+        at = OPEN + timedelta(seconds=count * policy.warm_seconds)
+        previous = json.loads(json.dumps(previous))
+        previous = plan(assets, at, freeze=freeze, previous=previous, policy=policy,
+                        observations=[obs(assets[0], at)])
+        expected = 'HOT' if count == policy.warmup_samples - 1 else 'WARM'
+        assert previous['telemetry'][0]['state'] == expected
+        assert previous['checkpoint_reused']
+    assert previous['telemetry'][0]['signal_result'] == 'SAMPLES_READY'
+    assert previous['telemetry'][0]['entry_authority'] is False
+
+    stale = at + timedelta(seconds=policy.max_age_seconds + 1)
+    expired = plan(assets, stale, freeze=freeze, previous=previous, policy=policy)
+    assert expired['telemetry'][0]['state'] == 'DISCOVERY'
+
+    over_window = OPEN + timedelta(seconds=policy.window_seconds + 1)
+    expired = plan(assets, over_window, freeze=freeze, previous=previous, policy=policy,
+                   observations=[obs(assets[0], over_window)])
+    assert expired['telemetry'][0]['state'] == 'DISCOVERY'
+
+
+def test_fresh_radar_does_not_extend_discovery_without_strategy_samples():
+    assets = catalog(1)
+    freeze = frozen(assets, tradeable=False)
+    event = {'identity': identity(assets[0]), 'at': OPEN.isoformat(), 'promotion_candidate': True}
+    radar = obs(assets[0], OPEN, source='BYMA', endpoint='radar')
+    warm = plan(assets, freeze=freeze, observations=[radar], events=[event])
+    assert warm['telemetry'][0]['state'] == 'WARM'
+
+    at = OPEN + timedelta(seconds=POLICY.discovery_seconds + 1)
+    radar = obs(assets[0], at, source='BYMA', endpoint='radar')
+    expired = plan(assets, at, freeze=freeze, previous=warm, observations=[radar])
+    assert expired['telemetry'][0]['state'] == 'DISCOVERY'
+    assert expired['telemetry'][0]['warmup_progress']['distinct_samples'] == 0
 
 
 def test_open_positions_retained_on_capacity_loss_and_overflow_specialized_delegated():
@@ -365,19 +463,28 @@ def test_option_discovery_requires_verified_underlying_and_keeps_ancillary_unkno
     assert option_observation_universe([wide],{'S0':underlying},as_of=OPEN)['excluded'][0]['reason_codes']==['SPREAD_TOO_WIDE']
 
 
-def test_runtime_current_book_has_distinct_clocks_and_cannot_promote_unconfirmed_volume(tmp_path):
+@pytest.mark.parametrize(("metadata_source", "expected_source", "valid_origin"), [
+    ("PPI_CATALOG:2026-10-05T13:30:00+00:00", "PPI_MARKETDATA_CURRENT", True),
+    ("IOL_REST", "IOL_REST", True),
+    (None, "NO_VERIFICADO", False),
+])
+def test_runtime_current_book_has_distinct_clocks_and_cannot_promote_unconfirmed_volume(
+        tmp_path, metadata_source, expected_source, valid_origin):
     from be_paper_engine import PaperStore
     from tests.test_production_paper_v1634 import quote
     from dataclasses import replace
     from bf_production_paper_observer import _support_schema
     store=PaperStore(str(tmp_path/'paper.db'));_support_schema(store)
     store.state(mode='PRODUCTION_PAPER',real_orders_sent=0)
-    q=replace(quote(),observed_at=OPEN.isoformat(),trade_at=OPEN.isoformat(),book_at=OPEN.isoformat())
+    q=replace(quote(),observed_at=OPEN.isoformat(),trade_at=OPEN.isoformat(),book_at=OPEN.isoformat(),
+              metadata_source=metadata_source)
     store.add_quote(q)
     report=read_runtime(store.path,as_of=OPEN)
     current=report['observations'][0]
     assert current['endpoint']=='current' and current['source_at']==OPEN.isoformat()
-    assert current['book_useful'] is True and current['received_at']==OPEN.isoformat()
+    assert current['source'] == expected_source and current['received_at']==OPEN.isoformat()
+    assert current['book_useful'] is valid_origin and current['useful'] is valid_origin
+    assert current['entry_authority'] is False
 
 
 @pytest.mark.parametrize('alias',['report_tmp','checkpoint_tmp','checkpoint_lock','report_is_lock'])

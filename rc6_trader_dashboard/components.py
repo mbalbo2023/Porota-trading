@@ -29,7 +29,7 @@ def sanitized(value, depth=0):
         return {str(k): "[REDACTED]" if re.search(r"(?i)(token|secret|password|passwd|cookie|authorization|api.?key|account.?id|account.?number|cbu|cuit)", str(k)) else sanitized(v, depth + 1) for k, v in list(value.items())[:128]}
     if isinstance(value, (list, tuple)):
         return [sanitized(v, depth + 1) for v in value[:100]]
-    if isinstance(value, str) and re.search(r"(?i)\b(authorization|bearer|token|api[_-]?key|secret|password|passwd|cookie|account[_-]?(?:id|number)|cbu|cuit)\b", value):
+    if isinstance(value, str) and re.search(r"(?i)(?:^|[\W_])(authorization|bearer|token|api[_-]?key|secret|password|passwd|cookie|account[_-]?(?:id|number)|cbu|cuit)(?=$|[\W_])", value):
         return "[REDACTED] sensitive detail"
     return value
 
@@ -46,12 +46,13 @@ def number(value, decimals=2):
         return UNKNOWN
 
 
-def clock(value):
+def clock(value, *, include_year=False):
     try:
         stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         if stamp.tzinfo is None:
             return UNKNOWN
-        return stamp.astimezone(TZ).strftime("%d/%m %H:%M:%S ART")
+        date_format = "%d/%m/%Y" if include_year else "%d/%m"
+        return stamp.astimezone(TZ).strftime(date_format + " %H:%M:%S ART")
     except (TypeError, ValueError, OverflowError):
         # Provider boundary clocks (observed year1) may parse successfully but
         # underflow when historical ART offsets are applied. Display unknown;
@@ -59,22 +60,54 @@ def clock(value):
         return UNKNOWN
 
 
-def badge(value):
+def clock_text(value, *, missing="Falta el reloj con zona horaria del recibo"):
+    formatted = clock(value)
+    return missing if formatted == UNKNOWN else formatted
+
+
+def unverified(reason, *, value=UNKNOWN, status=False, inline=False):
+    """Display the evidence gap. Keep machine status in data attributes."""
+    message = operator_text(str(sanitized(reason)))[:320]
+    if message == "[REDACTED] sensitive detail":
+        message = "El recibo contiene un motivo sensible. Consultá la evidencia sanitizada."
+    css = "unverified-value" + (" badge badge-unknown" if status else "")
+    if inline:
+        css += " inline-reason"
+    return (f"<span class='{css}' data-status='{e(value) if unknown_value(value) else UNKNOWN}'>"
+            f"<span class='unverified-reason'>{e(message)}</span></span>")
+
+
+def unknown_value(value):
+    return isinstance(value, str) and (value.strip().upper().replace(" ", "_") in {UNKNOWN, "NO_VERIFICADA"}
+                                       or value.startswith(UNKNOWN + "_"))
+
+
+def badge(value, *, reason=None):
     text = UNKNOWN if value is None or value == "" else str(value)
+    if unknown_value(text):
+        if reason is None and text == "NO_VERIFICADO_AWAITING_RECONCILIATION":
+            reason = "La generación SHADOW espera una reconciliación comprometida."
+        return unverified(reason or "El productor del estado no publicó un resultado para este corte.",
+                          value=text, status=True)
     key = text.upper()
+    labels = {"CATALOG_ELIGIBLE": "Apta en catálogo", "CATALOG_BLOCKED": "Sin aptitud de catálogo",
+              "CATALOG_PENDING": "Evaluación pendiente", "CATALOG_AMBIGUOUS": "Identidad ambigua",
+              "SHADOW_RECOMMENDATION": "Medición SHADOW", "BUY_CANDIDATE": "Señal BUY · sin resultado final",
+              "OPENED_SIMULATED": "Apertura PAPER", "OBSERVING_IOL": "Observando IOL"}
     if key == "HOT":
         tone, icon = "hot", "◆"
-    elif key == "WARM":
+    elif key in {"WARM", "AMARILLO"}:
         tone, icon = "warm", "◇"
     elif key == "DISCOVERY":
         tone, icon = "discovery", "⌕"
-    elif key in {"PASS", "HEALTHY", "FRESH", "RUNNING", "OK"}:
+    elif key in {"PASS", "HEALTHY", "FRESH", "RUNNING", "OK", "VERDE", "CATALOG_ELIGIBLE", "GO"}:
         tone, icon = "pass", "✓"
-    elif key in {"FAIL", "BLOCKED", "STALE", "ERROR", "HARD_STOP", "SOFT_STOP", "SERVICE_FAILED"}:
+    elif key in {"FAIL", "BLOCKED", "STALE", "ERROR", "HARD_STOP", "SOFT_STOP", "SERVICE_FAILED", "ROJO",
+                 "CATALOG_BLOCKED", "CATALOG_AMBIGUOUS"}:
         tone, icon = "blocked", "!"
     else:
         tone, icon = "unknown", "·"
-    return f"<span class='badge badge-{tone}' data-status='{e(key)}'><span aria-hidden='true'>{icon}</span> {e(text)}</span>"
+    return f"<span class='badge badge-{tone}' data-status='{e(key)}'><span aria-hidden='true'>{icon}</span> {e(labels.get(key, operator_text(text)))}</span>"
 
 
 @dataclass(frozen=True)
@@ -90,6 +123,54 @@ def fields(spec):
 
 RESULT_KEYS = {"net_pnl", "gross_pnl", "unrealized_pnl", "realized_pnl", "daily_pnl",
                "expectancy", "avg_win", "avg_loss"}
+PAGE_REASONS = {"SHADOW_CUT_NOT_FRESH": "El corte SHADOW está vencido. Revisá el worker y su hora de publicación.",
+                "LIVE_SELECTION_NOT_PUBLISHED": "El selector de rueda aún no publicó una selección.",
+                "LIVE_SELECTION_RELEASE_MISMATCH": "El SHA o el árbol de la selección difiere del release instalado.",
+                "LIVE_SELECTION_STALE": "La selección de rueda superó su vigencia de 120 s.",
+                "LIVE_SELECTION_ATTEMPT_FAILED": "Falló el último intento del selector. Workers conserva el motivo y su reloj.",
+                "LIVE_SELECTION_DIGEST_MISMATCH": "La huella de la selección no coincide con su contenido.",
+                "LIVE_SELECTION_SAFETY_UNVERIFIED": "La selección carece de evidencia de solo lectura y PAPER/0.",
+                "LIVE_SELECTION_FUTURE_CLOCK": "La selección contiene un reloj posterior al corte.",
+                "LIVE_SELECTION_PLAN_UNAVAILABLE": "El selector no dispone de un plan de observación válido.",
+                "LIVE_SELECTION_PHASE_NOT_OPEN": "La selección pertenece a otro tramo de la rueda.",
+                "LIVE_FAMILY_ROUTING_NOT_PUBLISHED": "El formato del corte no publicó la evaluación de familias.",
+                "COMMITTED_GENERATION_NOT_PUBLISHED": "El worker SHADOW aún no publicó una generación comprometida.",
+                "COMMITTED_GENERATION_REJECTED": "La lectura rechazó la generación SHADOW por integridad o publicación incompleta.",
+                "DATASET_NOT_PUBLISHED": "La fuente no publicó el conjunto de datos requerido.",
+                "DATASET_SCHEMA_OR_READ_ERROR": "El esquema o la lectura de la fuente impidieron consultar los registros.",
+                "CATALOG_READ_ERROR": "Falló la lectura del catálogo para resolver la identidad exacta.",
+                "DATABASE_READ_UNAVAILABLE": "No se pudo abrir SQLite en modo de solo lectura.",
+                "EVIDENCE_NOT_PUBLISHED": "El publicador no dejó un recibo en la ruta esperada.",
+                "EVIDENCE_INVALID": "El recibo contiene JSON o un esquema inválido.",
+                "EVIDENCE_READ_FAILED": "La lectura del archivo de recibo falló.",
+                "CONTRACT_EVIDENCE_UNAVAILABLE": "SQLite no expone las tablas o columnas de evidencia contractual.",
+                "CONTRACT_EVIDENCE_READ_ERROR": "Falló la lectura del snapshot contractual de esta variante.",
+                "CONTRACT_EVIDENCE_DIGEST_MISMATCH": "El hash del snapshot no coincide con el contrato de esta variante.",
+                "EXACT_CONTRACT_NOT_PUBLISHED": "No hay un snapshot contractual publicado para esta combinación de ticker, familia, mercado, moneda y plazo.",
+                "EXACT_QUOTE_NOT_PUBLISHED": "market_snapshots no registra un libro para esta combinación de ticker, familia, mercado, moneda y plazo.",
+                "EXACT_QUOTE_IDENTITY_UNAVAILABLE": "market_snapshots no expone las columnas requeridas para consultar la identidad exacta.",
+                "EVIDENCE_SIZE_LIMIT": "El recibo supera el límite de lectura.",
+                "EVIDENCE_NOT_REGULAR": "La ruta de evidencia no apunta a un archivo regular."}
+EMBEDDED_UNKNOWN = re.compile(r"(?<![^\W_])NO[_\s-]+VERIFICAD[OA](?![^\W_])", re.IGNORECASE)
+DISPLAY_REASONS = {
+    "ENTRY_PROFILE_NOT_EVALUATED:": "Perfil sin evaluar · ",
+    "NOT_EVALUATED": "Sin evaluar",
+    "PENDING_QUANTITY": "Pendiente de verificar la cantidad",
+    "EXIT_READER_UNAVAILABLE": "Lector de salidas no disponible",
+    "SIGNAL_EVENT_SPAN_INSUFFICIENT": "La ventana de negocios fue insuficiente",
+    "DEPTH_NO_VERIFICADO": "El libro no acredita profundidad utilizable",
+    "MONEDA_NO_VERIFICADA": "El registro del importe no acredita moneda",
+    "NO_VERIFICADO_AWAITING_RECONCILIATION": "El worker SHADOW aún no comprometió la reconciliación",
+    "NO_VERIFICADO_OOS": "Falta publicar la evaluación fuera de muestra",
+}
+
+
+def operator_text(text):
+    """Translate evidence codes at the display boundary, keeping their qualifiers."""
+    text = str(text)
+    for code, description in DISPLAY_REASONS.items():
+        text = text.replace(code, description)
+    return EMBEDDED_UNKNOWN.sub("SIN_RECIBO_PUBLICADO", text)
 
 
 def result_html(value, rendered):
@@ -107,26 +188,125 @@ def result_html(value, rendered):
             f"{rendered}</span>")
 
 
+def field_reason(row, field, value):
+    reason = lookup(row, field.key + "_reason")
+    if not reason and field.key in {"state", "status", "freshness", "reason", "readiness"}:
+        reason = row.get("reason") or row.get("blocked_reason")
+    if isinstance(reason, str) and reason.strip() and not unknown_value(reason):
+        return PAGE_REASONS.get(reason, reason)
+    if field.kind == "status" and isinstance(value, str) and value in DISPLAY_REASONS:
+        return DISPLAY_REASONS[value]
+    source = row.get("_dataset") or row.get("source")
+    scope = f" ({source})" if isinstance(source, str) and not unknown_value(source) else ""
+    missing = value is None or value == "" or unknown_value(value)
+    if row.get("_read_reason") in {"DATASET_NOT_PUBLISHED", "DATASET_SCHEMA_OR_READ_ERROR", "DATABASE_READ_UNAVAILABLE"}:
+        return f"{field.label} · {PAGE_REASONS[row['_read_reason']]}{scope}"
+    if field.kind in {"time", "datetime"}:
+        return (f"Falta el reloj de {field.label}{scope}." if missing else
+                f"El reloj de {field.label}{scope} aporta una fecha con zona horaria inválida o ausente.")
+    if field.kind in {"money", "count", "number", "percent", "score"}:
+        return (f"Falta el valor numérico de {field.label}{scope}." if missing else
+                f"El valor de {field.label}{scope} no es un número finito válido.")
+    if field.key == "entry_authority":
+        return f"Falta el recibo de admisión PAPER de esta variante{scope}."
+    if field.key == "reason":
+        return f"El productor no publicó el motivo para esta fila{scope}."
+    return f"El productor de esta fila{scope} no publicó {field.label}."
+
+
 def value_html(row, field):
     value = lookup(row, field.key)
+    if field.kind == "variant_results" and isinstance(value, list):
+        descriptions = {"NO_LOCAL_RECEIPT_FOR_EXACT_IDENTITY": "Sin recibo local de la variante en la ventana",
+                        "LOCAL_TRADE_OUTSIDE_120S": "Negocio fuera de 120 segundos",
+                        "LOCAL_TRADE_ARCHIVE_MISSING": "No se publicó el archivo local de negocios",
+                        "LOCAL_RECEIPT_HASH_MISMATCH": "El hash local no identifica el negocio",
+                        "LOCAL_TRADE_IDENTITY_UNSUPPORTED": "Familia, mercado o clave no válidos para el carril",
+                        "LOCAL_TRADE_CLOCK_ORDER": "El reloj del negocio no concilia con el de captura",
+                        "LOCAL_TRADE_ARRIVED_AFTER_120S": "El negocio ya estaba vencido al recibirse",
+                        "LOCAL_TRADE_OUTSIDE_SESSION": "Negocio fuera de la sesión BYMA",
+                        "LOCAL_TRADE_FACT_INVALID": "Identidad, precio o reloj ausente o inválido",
+                        "IOL_INTERVAL_VOLUME_UNVERIFIED": "Falta un intervalo con volumen acreditado",
+                        "IOL_CATALOG_IDENTITY_NOT_ELIGIBLE": "Identidad fuera del catálogo elegible",
+                        "EVALUATED": "Evaluada"}
+        if not value:
+            return "Ninguna identidad en el alcance de este intento."
+        results = []
+        for item in value[:40]:
+            if not isinstance(item, dict) or not isinstance(item.get("identity"), (list, tuple)):
+                continue
+            identity = " · ".join(e(part) for part in item["identity"])
+            code = item.get("result")
+            trade_clock = clock_text(item.get("local_trade_at"), missing="sin negocio local acreditado")
+            results.append(f"<li>{identity} · {e(descriptions.get(code, code))} · {e(trade_clock)}</li>")
+        return "<ul>" + "".join(results) + "</ul>"
+    if field.kind == "iol_sections" and isinstance(value, dict):
+        if not value:
+            return "El archivo no publicó secciones de referencia."
+        parts = []
+        for key, section in value.items():
+            observed = clock_text(section.get("as_of"), missing="sin observación válida publicada")
+            attempted = clock_text(section.get("last_attempt_at"), missing="sin reloj de intento")
+            parts.append(f"<li><b>{e(key)}</b> · {e(section.get('raw_source_state'))}"
+                         f" · {e(section.get('transport') or 'transporte no publicado')} · sólo referencia"
+                         f" · intento {e(attempted)} · última observación {e(observed)}"
+                         " · la sección no publica un reloj nativo de libro</li>")
+        return "<ul>" + "".join(parts) + "</ul>"
     if field.kind == "status":
-        return badge(value)
-    if value is None or value == "":
-        return "<span class='muted'>NO_VERIFICADO</span>"
-    if field.kind == "time":
-        return e(clock(value))
-    if field.kind == "money":
-        rendered = e(number(value)) + " <span class='currency'>" + e(row.get("currency") or "MONEDA_NO_VERIFICADA") + "</span>"
-        return result_html(value, rendered) if field.key in RESULT_KEYS else rendered
-    if field.kind in {"number", "percent"}:
-        return e(number(value)) + (" %" if field.kind == "percent" else "")
-    if field.kind == "score":
-        return e(number(value)) + " <small class='muted'>NO PROBABILIDAD</small>"
+        return badge(value, reason=field_reason(row, field, value))
+    if field.kind == "exit_admission" and isinstance(value, dict):
+        if value.get("reader_state") == "VERIFYING":
+            value = {**value, "reader_state": "Verificando posiciones abiertas"}
+        return definition_list(value, fields("evaluated_at|Hora de evaluación|time;reader_state|Estado del lector;reader_heartbeat_at|Último latido|time;max_silence_seconds|Máximo sin latido (s)|count;reason|Motivo"))
+    if field.key == "currency" and value == "UNKNOWN":
+        return unverified("Moneda sin acreditar para esta variante.")
+    if field.kind == "report_download":
+        if isinstance(value, str) and re.fullmatch(r"/api/reports/[1-9][0-9]{0,18}/pdf", value):
+            return f"<a class='button' href='{e(value)}'>Descargar PDF</a>"
+        return unverified("El registro no acredita una descarga PDF.")
+    if value is None or value == "" or unknown_value(value):
+        return unverified(field_reason(row, field, value))
+    if field.key == "settlement" and row.get("settlement_source") == "REQUEST_CANDIDATE":
+        return e(value) + " " + unverified("Plazo solicitado, pendiente de acreditar.", inline=True)
+    if field.kind in {"time", "datetime"}:
+        formatted = clock(value, include_year=field.kind == "datetime")
+        if formatted == UNKNOWN:
+            return unverified(field_reason(row, field, value))
+        return f"<time datetime='{e(value)}'>{e(formatted)}</time>" if field.kind == "datetime" else e(formatted)
+    if field.kind in {"money", "count", "number", "percent", "score"}:
+        formatted = number(value, 0 if field.kind == "count" else 2)
+        if formatted == UNKNOWN:
+            return unverified(field_reason(row, field, value))
+        rendered = e(formatted)
+        if field.kind == "money":
+            currency = row.get("currency")
+            rendered += (f" <span class='currency'>{e(currency)}</span>" if currency and not unknown_value(currency) else
+                         " " + unverified(field_reason(row, Field("currency", "Moneda de este importe"), currency)))
+            return result_html(value, rendered) if field.key in RESULT_KEYS else rendered
+        if field.kind == "percent":
+            return rendered + " %"
+        if field.kind == "score":
+            return rendered + " <small class='muted'>NO PROBABILIDAD</small>"
+        return rendered
     if isinstance(value, bool):
         return "Sí" if value else "No"
     if isinstance(value, (list, dict)):
-        return e(json.dumps(sanitized(value), ensure_ascii=False, sort_keys=True, default=str)[:4096])
-    return e(str(sanitized(value))[:4096])
+        text = json.dumps(sanitized(value), ensure_ascii=False, sort_keys=True, default=str)
+        if EMBEDDED_UNKNOWN.search(text):
+            reason = ("Los lectores o supervisores marcados no aportan un estado o reloj acreditado al corte."
+                      if field.key == "workers" else f"Falta un recibo para los campos indicados en {field.label}.")
+            return e(operator_text(text)[:4096]) + " " + unverified(reason)
+        return e(text[:4096])
+    text = str(sanitized(value))
+    if field.key == "detail" and row.get("source") == "paper_exit_reader_state":
+        reasons = []
+        if "baseline_cadence=NO_VERIFICADO" in text:
+            reasons.append("Falta certificar la cadencia del lector de salidas.")
+        if "budget_round=NO_VERIFICADO" in text:
+            reasons.append("El presupuesto compartido aún no acredita este recorrido de salidas.")
+        if reasons:
+            return e(operator_text(text)[:4096]) + " " + unverified(" ".join(reasons))
+    return e(operator_text(text)[:4096])
 
 
 IDENTITY = fields("symbol|Ticker;family|Familia;market|Mercado;currency|Moneda;settlement|Settlement")
@@ -139,7 +319,11 @@ def definition_list(row, columns):
 
 
 def detail(row, columns, row_id, index, *, label=None):
-    label = label or f"Detalle fila {index} · {row.get('symbol') or row.get('worker') or row.get('component') or row.get('currency') or row.get('id') or 'registro'}"
+    if label is None:
+        keys = ("symbol", "worker", "component", "unit", "store", "setting", "engine",
+                "strategy", "family", "currency", "label", "date_ar", "session_date", "id")
+        name = next((row[key] for key in keys if row.get(key) not in (None, "", UNKNOWN)), None)
+        label = f"Detalle fila {index}" + (f" · {sanitized(name)}" if name is not None else "")
     dialog_id = f"{row_id}-dialog"
     return (f"<button class='button detail-trigger' type='button' data-detail-dialog='{dialog_id}' "
             f"aria-haspopup='dialog' aria-controls='{dialog_id}'>{e(label)}</button>"
@@ -152,27 +336,46 @@ def detail(row, columns, row_id, index, *, label=None):
 
 
 def pager(page, path, filters, table_id):
-    params = {k: v for k, v in filters.items() if v and k not in {"token", "offset", "limit"}}
-    def link(offset, text):
-        return f"<a class='button' aria-controls='{table_id}' href='{e(path)}?{e(urlencode({**params, 'offset': offset}))}'>{text}</a>"
+    params = {k: v for k, v in filters.items() if v and k not in {"token", "offset", "limit", "history_cursor"}}
+
+    def link(offset, text, cursor=""):
+        query = {**params, "offset": offset}
+        if cursor:
+            query["history_cursor"] = cursor
+        return f"<a class='button' aria-controls='{table_id}' href='{e(path)}?{e(urlencode(query))}'>{text}</a>"
+
     visible = len(page.rows)
-    total = number(page.total, 0) if page.total is not None else UNKNOWN
     range_text = f"{page.offset + 1}–{page.offset + visible}" if visible else "0"
-    more = link(page.offset + 10, "Mostrar 10 más") if page.total is not None and page.offset + visible < page.total else ""
-    less = link(max(0, page.offset - 10), "Mostrar menos") if page.offset else ""
-    return f"<nav class='pager' aria-label='Paginación de {e(table_id)}'><span>{range_text} de {total} · {visible} filas</span>{less}{more}</nav>"
+    if page.total is not None:
+        summary = f"{range_text} de {number(page.total, 0)}"
+    elif hasattr(page, "next_cursor"):
+        summary = f"Series {range_text} · total global sin contar"
+    else:
+        summary = (f"{visible} {'fila visible' if visible == 1 else 'filas visibles'} · " if visible else "")
+        summary += "Total de filas sin acreditar"
+    if hasattr(page, "next_cursor"):
+        more = link(page.offset + visible, "Mostrar 10 más", page.next_cursor) if page.next_cursor else ""
+        less = link(max(0, page.offset - 10), "Mostrar menos", page.previous_cursor) if page.previous_cursor else ""
+    else:
+        more = link(page.offset + 10, "Mostrar 10 más") if page.total is not None and page.offset + visible < page.total else ""
+        less = link(max(0, page.offset - 10), "Mostrar menos") if page.offset else ""
+    return f"<nav class='pager' aria-label='Paginación de {e(table_id)}'><span>{e(summary)}</span>{less}{more}</nav>"
+
+
+CHOOSE_INSTRUMENT = "<a class='button' href='/instrumentos'>Elegir instrumento</a>"
 
 
 def table(page, title, columns, extra=(), *, path="", filters=None, table_id="main-table", aggregate=False, identity=True, evidence=True):
     column_classes = [
         " ".join(name for name, enabled in (
-            ("secondary", i > 2),
+            ("secondary", i > 2 and f.kind != "datetime"),
             ("readiness-column", f.key == "readiness" and f.kind == "status"),
         ) if enabled)
         for i, f in enumerate(columns)
     ]
     body = []
-    for index, row in enumerate(page.rows[:10]):
+    for index, raw in enumerate(page.rows[:10]):
+        row = {**raw, "_dataset": page.source, "_read_reason": page.reason}
         key = row.get("paper_id") or row.get("request_id") or row.get("decision_key") or row.get("identity") or json.dumps(
             {name: row[name] for name in ("symbol", "family", "market", "currency", "settlement", "strategy", "worker", "component", "setting", "id", "lifecycle_id", "unit", "store") if name in row},
             sort_keys=True, default=str)
@@ -186,7 +389,10 @@ def table(page, title, columns, extra=(), *, path="", filters=None, table_id="ma
         # Family aggregates and service health rows have no instrument identity.
         # Keep their factual check/source fields without adding inapplicable keys.
         evidence_fields = (AGGREGATE_EVIDENCE if aggregate else EVIDENCE) if evidence else ()
-        drawer_fields = tuple(dict.fromkeys((*(() if aggregate or not identity else IDENTITY), *columns, *extra, *evidence_fields)))
+        row_extra = extra(row) if callable(extra) else extra
+        drawer_fields = tuple(dict.fromkeys((*(() if aggregate or not identity else IDENTITY), *columns, *row_extra, *evidence_fields)))
+        if not identity and row.get("grain") == "REFERENCE_CACHE":
+            drawer_fields = tuple(f for f in drawer_fields if f.key not in {"entry_authority", "provider_clock", "conflicts", "next_check", "last_success_at"})
         if not identity and row.get("grain") == "SERVICE_CHECK":
             # The internal PAPER checker publishes a check and a receipt, not
             # provider/event clocks or market-data quality for an instrument.
@@ -194,21 +400,25 @@ def table(page, title, columns, extra=(), *, path="", filters=None, table_id="ma
                             "entry_authority", "reason", "conflicts"}
             drawer_fields = tuple(f for f in drawer_fields if f.key not in inapplicable)
         body.append(f"<tr id='{row_id}' data-row='true'>{cells}<td data-label='Detalle'>{detail(row, drawer_fields, row_id, index + 1)}</td></tr>")
-    if not body:
-        reasons = {"SHADOW_CUT_NOT_FRESH": "El corte SHADOW está vencido; revisar el worker y la hora de publicación.",
-                   "COMMITTED_GENERATION_NOT_PUBLISHED": "El worker SHADOW aún no publicó una generación comprometida.",
-                   "COMMITTED_GENERATION_REJECTED": "La lectura rechazó la generación SHADOW por integridad o publicación incompleta."}
-        if page.reason in {"SELECT_EXACT_IDENTITY_FOR_MARKET", "SELECT_EXACT_IDENTITY_FOR_CONTRACT"}:
-            message = "REQUIERE_IDENTIDAD · Seleccione ticker, familia, mercado, moneda y settlement en el buscador."
-        else:
-            message = ("Sin registros en este scope." if page.state == "AVAILABLE" else
-                       "NO_VERIFICADO · " + reasons.get(page.reason, page.reason or "evidencia aún no publicada o lectura no disponible."))
-        body.append(f"<tr><td colspan='{len(columns) + 1}' class='empty'>{e(message)}</td></tr>")
-    heads = "".join(f"<th scope='col' class='{column_classes[i]}'>{e(f.label)}</th>" for i, f in enumerate(columns))
     selection_required = page.reason in {"SELECT_EXACT_IDENTITY_FOR_MARKET", "SELECT_EXACT_IDENTITY_FOR_CONTRACT"}
-    provenance = f"<div class='source-line'>Fuente: {e(page.source)} · {badge('REQUIERE_IDENTIDAD' if selection_required else page.state)}"
+    if not body:
+        if selection_required:
+            message = "REQUIERE_IDENTIDAD · Elegí ticker, familia, mercado, moneda y plazo. " + CHOOSE_INSTRUMENT
+        elif page.state == "AVAILABLE" and not page.reason:
+            message = e(getattr(page, "empty_message", "") or "Sin registros en este scope.")
+        else:
+            message = unverified(PAGE_REASONS.get(page.reason,
+                page.reason or "La fuente no aporta registros verificables para este alcance."), inline=True)
+        body.append(f"<tr><td colspan='{len(columns) + 1}' class='empty'>{message}</td></tr>")
+    heads = "".join(f"<th scope='col' class='{column_classes[i]}'>{e(f.label)}</th>" for i, f in enumerate(columns))
+    source_state = badge("REQUIERE_IDENTIDAD" if selection_required else page.state,
+                         reason=PAGE_REASONS.get(page.reason, page.reason or "La lectura no acredita el estado de la fuente."))
+    source_label = value_html({"source": page.source}, Field("source", "Fuente de la tabla"))
+    provenance = f"<div class='source-line'>Fuente: {source_label} · {source_state}"
     if page.as_of:
-        provenance += f" · {e(clock(page.as_of))}"
+        provenance += " · " + value_html({"as_of": page.as_of}, Field("as_of", "Hora del corte", "time"))
+    if selection_required and page.rows:
+        provenance += " · " + CHOOSE_INSTRUMENT
     provenance += "</div>"
     audit = detail({"reason": page.reason or "Consulta read-only; paginación en servidor."},
                    fields("reason|Estado de lectura"), f"{table_id}-reading", 1,
@@ -218,44 +428,39 @@ def table(page, title, columns, extra=(), *, path="", filters=None, table_id="ma
             + (pager(page, path, filters or {}, table_id) if path else "") + provenance + audit + "</section>")
 
 
-def metric(label, value, subtitle="", *, kind="text", currency=None, result=False):
-    shown = value_html({"v": value, "currency": currency}, Field("v", label, kind))
+def metric(label, value, subtitle="", *, kind="text", currency=None, result=False, reason=None):
+    shown = value_html({"v": value, "v_reason": reason, "currency": currency}, Field("v", label, kind))
     if result and kind == "money" and value is not None:
         shown = result_html(value, shown)
-    return f"<article class='metric-card'><h2>{e(label)}</h2><div class='metric-value'>{shown}</div><p>{e(subtitle)}</p></article>"
+    return f"<article class='metric-card'><h2>{e(label)}</h2><div class='metric-value'>{shown}</div><p>{e(operator_text(subtitle))}</p></article>"
 
 
-def filters_form(path, values, *, catalog=False, positions=False):
-    entries = (("q", "Buscar ticker"), ("family", "Familia"), ("currency", "Moneda"), ("market", "Mercado"),
-               ("settlement", "Settlement"), ("strategy", "Estrategia"))
-    html = f"<form class='filters' method='get' action='{e(path)}' aria-label='Filtros de la mesa'>"
-    for name, label in entries:
-        if catalog and name == "strategy":
-            continue
-        html += f"<label for='filter-{name}'>{label}<input id='filter-{name}' name='{name}' value='{e(values.get(name, ''))}' maxlength='80' autocomplete='off'></label>"
-    if not positions:
-        states = ("", "RUNTIME_READY", "NO_READY") if catalog else ("", "HOT", "WARM", "DISCOVERY", "BLOCKED")
-        html += "<label for='filter-state'>Estado<select id='filter-state' name='state'>"
-        for state in states:
-            html += f"<option value='{state}' {'selected' if values.get('state', '') == state else ''}>{state or 'Todos'}</option>"
-        html += "</select></label>"
-    html += f"<button class='button primary' type='submit'>Aplicar filtros</button><a class='button' href='{e(path)}'>Limpiar filtros</a></form>"
-    return html
+def instrument_search(query):
+    return ("<form class='instrument-search header-actions' role='search' method='get' action='/instrumentos'>"
+            "<label for='instrument-query'>Ticker o nombre del instrumento</label>"
+            f"<input id='instrument-query' type='search' name='q' value='{e(query)}' maxlength='80'>"
+            "<button class='button primary' type='submit'>Buscar en el catálogo</button>"
+            "<a class='button' href='/instrumentos'>Ver catálogo completo</a></form>")
 
 
 def notice(text, critical=False):
-    return f"<div class='notice {'critical' if critical else ''}' role='note'>{e(text)}</div>"
+    return f"<div class='notice {'critical' if critical else ''}' role='note'>{e(operator_text(text))}</div>"
 
 
-def funnel(counts, scope="NO_VERIFICADO · committed cut unavailable"):
+def funnel(counts, scope="Falta un corte comprometido para este embudo"):
     stages = ("READY", "ELIGIBLE", "TRADEABLE", "DISCOVERY", "WARM", "HOT", "SIGNAL", "ECONOMICS", "RISK", "PAPER")
     return ("<section class='panel'><h2>Embudo operativo</h2><ol class='funnel'>" +
-            "".join(f"<li>{badge(stage)}<b>{e(number(counts.get(stage), 0))}</b></li>" for stage in stages) +
+            "".join(f"<li>{badge(stage)}<b>{value_html({'value': counts.get(stage)}, Field('value', stage, 'count'))}</b></li>" for stage in stages) +
             f"</ol><p class='muted'>{e(scope)} · Etapas independientes · HOT ≠ BUY · DISCOVERY/WARM = observación.</p></section>")
 
 
 def timeline(events, title="Promociones / demociones / descartes en vivo", *, verified_empty=False):
-    items = "".join(f"<li><time>{e(clock(row.get('as_of')))}</time><b>{e(row.get('symbol') or UNKNOWN)}</b>{badge(row.get('state'))}<p>{e(row.get('reason') or UNKNOWN)}</p></li>" for row in events[:5])
+    def event(row):
+        row = {**row, "reason": row.get("reason_display") or row.get("reason")}
+        when, symbol, state, reason = (value_html(row, field) for field in
+            fields("as_of|Hora del evento|time;symbol|Ticker;state|Estado del evento|status;reason|Motivo del evento"))
+        return f"<li><time>{when}</time><b>{symbol}</b>{state}<p>{reason}</p></li>"
+    items = "".join(event(row) for row in events[:5])
     empty = ("<li class='muted'>Sin eventos en este scope (0).</li>" if verified_empty else
-             "<li class='muted'>NO_VERIFICADO · Sin eventos comprometidos disponibles.</li>")
+             "<li class='muted'>Falta una generación SHADOW comprometida con la secuencia de eventos.</li>")
     return f"<section class='panel'><h2>{e(title)}</h2><ol class='timeline'>{items or empty}</ol></section>"

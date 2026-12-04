@@ -63,22 +63,20 @@ def test_volumen_se_confirma_solo_con_solapamiento_estable_y_minuto_nuevo(store)
         assert connection.execute("SELECT COUNT(*) FROM ppi_intraday_points").fetchone()[0] == 11
 
 
-def test_modificar_un_minuto_cerrado_frena_el_contrato(store):
+def test_revision_del_volumen_cerrado_preserva_la_confirmacion_del_precio(store):
     first = scalping.normalize_payload(payload(10),received_at="2026-09-01T10:40:00-03:00")
     scalping.persist_payload(store,record(),first,received_at="2026-09-01T10:40:00-03:00")
     changed = scalping.normalize_payload(payload(11,changed=0),received_at="2026-09-01T10:41:00-03:00")
     result = scalping.persist_payload(store,record(),changed,
                                       received_at="2026-09-01T10:41:00-03:00")
-    assert result["state"] == "REJECTED_MUTABLE_CLOSED_POINTS"
+    assert result["state"] == "CONFIRMED_PRICE_EVENTS"
+    assert result["changed"] == 0
+    with store.connect() as connection:
+        detail = json.loads(connection.execute("SELECT detail FROM ppi_intraday_contract_state").fetchone()[0])
+    assert detail["volume_contract_state"] == "PPI_CLOSED_VOLUME_REVISED"
 
 
-def test_rotacion_usa_solo_spot_ready_y_excluye_derivados(store):
-    rows = [
-        record(),
-        record(ticker="AAPLD",instrument_type="CEDEARS",currency="USD_MEP"),
-        record(ticker="DLR/NOV26",instrument_type="FUTUROS",market="ROFEX",
-               currency="USD",settlement="INMEDIATA",capability="NEEDS_FUTURES_MARGIN_AND_CONTRACT"),
-    ]
+def _catalog_batch(store, rows):
     with store.connect() as connection:
         connection.execute("""CREATE TABLE IF NOT EXISTS candidate_identity_v2(
           ticker TEXT NOT NULL,instrument_type TEXT NOT NULL,market TEXT NOT NULL,
@@ -97,10 +95,30 @@ def test_rotacion_usa_solo_spot_ready_y_excluye_derivados(store):
              "AVAILABLE" if row["capability"].startswith("READY_PAPER_") else "PAUSED_EXPLICIT",
              row["capability"],"2026-09-01T10:00:00-03:00")
             for row in rows])
+
+
+def test_rotacion_usa_solo_spot_ready_y_excluye_derivados(store):
+    _catalog_batch(store, [
+        record(),
+        record(ticker="AAPLD",instrument_type="CEDEARS",currency="USD_MEP"),
+        record(ticker="DLR/NOV26",instrument_type="FUTUROS",market="ROFEX",
+               currency="USD",settlement="INMEDIATA",capability="NEEDS_FUTURES_MARGIN_AND_CONTRACT"),
+    ])
     selected, _, total = scalping.select_batch(store,limit=8)
     assert total == 2
     assert {row["market"] for row in selected} == {"BYMA"}
     assert {row["instrument_type"] for row in selected} == {"ACCIONES","CEDEARS"}
+
+
+def test_minimum_batch_rotates_beyond_all_eight_focus_symbols(store):
+    _catalog_batch(store, [record(ticker=ticker) for ticker in (*scalping.FOCUS, "LOMA", "TECO2")])
+    cursor = 0
+    seen = set()
+    for _ in range(3):
+        selected, cursor, total = scalping.select_batch(store, limit=8, cursor=cursor)
+        assert total == 10 and len(selected) == 8
+        seen.update(row["ticker"] for row in selected)
+    assert seen == set(scalping.FOCUS) | {"LOMA", "TECO2"}
 
 
 def test_dashboard_tiene_solapa_y_declara_scanner_sin_fills(monkeypatch, store):
@@ -156,7 +174,7 @@ def test_instrument_not_found_is_explicit_strategy_unavailability():
 
 
 def test_worker_does_not_degrade_for_explicit_ppi_instrument_unavailable(monkeypatch, store):
-    import bf_production_paper_observer as observer
+    import rc6_ppi_gateway_reader_adapter as gateway
 
     class FakeStop:
         stopped = False
@@ -167,11 +185,11 @@ def test_worker_does_not_degrade_for_explicit_ppi_instrument_unavailable(monkeyp
                 self.stopped = True
 
     class FakeReader:
-        metrics = {"http_blocked": 0}
+        metrics = {"http_blocked": 12}  # Prior/other-role denials do not block this batch.
         def __init__(self, *args, **kwargs):
             pass
         def login_once(self):
-            pass
+            raise AssertionError("SCALPING_CHILD_SECOND_SDK_LOGIN_FORBIDDEN")
         def intraday(self, ticker, instrument_type, settlement):
             if ticker == "BAES":
                 raise Exception("Instrument not found")
@@ -199,17 +217,72 @@ def test_worker_does_not_degrade_for_explicit_ppi_instrument_unavailable(monkeyp
     monkeypatch.setattr(scalping, "evaluate_candidate", lambda store, record, at: "HOLD")
     monkeypatch.setattr(scalping, "_heartbeat",
                         lambda store, **kwargs: heartbeats.append(kwargs))
-    monkeypatch.setattr(readonly, "ProductionMarketReader", FakeReader)
-    monkeypatch.setattr(observer, "_secret", lambda: ("key", "secret"))
+    attached = []
+    def fake_gateway_connect(database, *, consumer):
+        assert database == store.path and consumer == "scalping"
+        attached.append(consumer)
+        return FakeReader()
+    monkeypatch.setattr(gateway, "connect_paper_gateway_reader", fake_gateway_connect)
     monkeypatch.setenv("PAPER_INTRADAY_SCAN_SECONDS", "60")
 
     scalping.run_worker(store, FakeStop(), clock_fn=lambda: START)
+    assert attached == ["scalping"]
 
     running = [row for row in heartbeats if row["state"] == "RUNNING"]
     assert running and running[0]["successful"] == 1 and running[0]["failed"] == 0
     assert "intraday_unavailable=1" in running[0]["detail"]
     assert any(event[0] == "INTRADAY_SCALPING_UNSUPPORTED" for event in events)
     assert not any(event[0] == "INTRADAY_SCALPING_ERROR" for event in events)
+
+
+def test_worker_retries_same_rotation_after_confirmed_backoff(monkeypatch, store):
+    import rc6_ppi_gateway_reader_adapter as gateway
+
+    monotonic = [0.0]
+    requests = []
+    beats = []
+
+    class Stop:
+        stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def wait(self, seconds):
+            monotonic[0] += seconds
+            if seconds >= 60:
+                self.stopped = True
+
+    class Reader:
+        metrics = {"native_backoff_remaining_seconds": 69, "http_blocked": 12}
+        last_read_error_code = None
+
+        def intraday(self, ticker, *_):
+            requests.append((ticker, monotonic[0]))
+            if len(requests) == 1:
+                self.last_read_error_code = "PPI_NATIVE_HTTP_429"
+                raise gateway.SharedFeedUnavailable(self.last_read_error_code)
+            self.last_read_error_code = None
+            return []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(scalping.time, "monotonic", lambda: monotonic[0])
+    monkeypatch.setattr(gateway, "connect_paper_gateway_reader", lambda *_a, **_kw: Reader())
+    monkeypatch.setattr(scalping, "_market_open", lambda *_: True)
+    monkeypatch.setattr(scalping, "_heartbeat", lambda _store, **data: beats.append(data))
+    monkeypatch.setattr(scalping, "select_batch", lambda *_a, **_kw: ([record(), record(ticker="PAMP")], 2, 2))
+    monkeypatch.setattr(scalping, "normalize_payload", lambda *_a, **_kw: [])
+    monkeypatch.setattr(scalping, "persist_payload", lambda *_a, **_kw: {"inserted": 0, "state": "PENDING_LIVE_CONFIRMATION"})
+    monkeypatch.setattr(scalping, "evaluate_candidate", lambda *_a, **_kw: "HOLD")
+    monkeypatch.setenv("PAPER_INTRADAY_SCAN_SECONDS", "180")
+    scalping.run_worker(store, Stop(), clock_fn=lambda: START)
+
+    assert requests[0] == (requests[1][0], 0) and requests[1][1] == 69
+    assert requests[2][0] == "PAMP"
+    assert [beat["state"] for beat in beats].count("PROVIDER_BACKOFF") >= 2
+    assert any(beat["state"] == "RUNNING" and beat["successful"] == 2 for beat in beats)
 
 
 def test_lectura_vacia_se_reintenta_una_sola_vez_sin_login():

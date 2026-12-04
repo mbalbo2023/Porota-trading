@@ -10,8 +10,10 @@ import tempfile
 import types
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime
 from unittest.mock import patch
 
+import rc6_preopen as preopen
 from scripts import porota_rootless_host as host
 from scripts import porota_rootless_jobs as jobs
 from scripts import porota_rootless_setup as setup
@@ -26,20 +28,47 @@ class DispatcherTests(unittest.TestCase):
         host.private_dir(self.identity.state)
         with host.user_lock(self.identity.state / "deploy.lock"):
             pass
-        self.current = {"source_sha": "a" * 40, "image_id": "sha256:" + "c" * 64,
+        self.current = {"source_sha": "a" * 40, "source_tree": "e" * 40, "image_id": "sha256:" + "c" * 64,
                         "roles": {"observer": "1" * 64, "dashboard": "2" * 64}}
         self.calls = []
         self.manager = types.SimpleNamespace(
             docker=types.SimpleNamespace(call=lambda *args, **kwargs: self.calls.append(args)),
             check_role=lambda current, role: {"State": {"Running": True}})
 
-    def test_postclose_preserves_three_commands_and_targets_only_exact_dashboard_cid(self):
-        with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
+    def test_stopped_shadow_does_not_veto_scheduled_paper_work(self):
+        self.current.update(shadow_isolated=True, daemon_id="fixture")
+        self.current["roles"]["shadow"] = "3" * 64
+        self.manager.boundary = lambda: "fixture"
+        self.manager.check_role = lambda current, role: {"State": {"Running": role != "shadow"}}
+        with patch.object(jobs, "read_release_state", return_value=(self.current, {})), \
+             patch.object(jobs, "Host", return_value=self.manager), \
              patch.object(jobs, "database_snapshot", return_value={"real_orders_sent": 0}):
-            result = jobs.run_job("porota-snapshot-postclose-rc6.service", root=self.root, identity=self.identity)
-        self.assertEqual([command[4] for command in self.calls], ["/app/rc6_snapshot.py",
+            self.assertEqual(jobs.verified_host(self.root, self.identity)[1], self.current)
+            del self.current["roles"]["shadow"]
+            with self.assertRaisesRegex(host.Hold, "SCHEDULER_PAIR_REQUIRED"):
+                jobs.verified_host(self.root, self.identity)
+
+    def test_postclose_preserves_three_commands_and_publishes_campaign_on_dashboard(self):
+        self.current.update(deployment_sha="d" * 40, source_tree="e" * 40,
+                            health={"orders_guard": "BLOCKED"})
+        def call(*args, **kwargs):
+            self.calls.append(args)
+            if args[5:6] == ("/app/rc6_validation_publish.py",):
+                return json.dumps({"state": "PUBLISHED", "session_date": "2026-11-20", "records": 12})
+
+        self.manager.docker.call = call
+        with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
+             patch.object(jobs, "database_snapshot", return_value={"real_orders_sent": 0}), \
+             patch.object(jobs, "disk_usage", return_value=types.SimpleNamespace(free=2**34)):
+            result = jobs.run_job(jobs.POSTCLOSE, root=self.root, identity=self.identity)
+        self.assertEqual([command[4] for command in self.calls[:3]], ["/app/rc6_snapshot.py",
             "/app/rc6_postclose_review.py", "/app/rc6_decision_evidence_report.py"])
         self.assertTrue(all(command[:3] == ("container", "exec", "2" * 64) for command in self.calls))
+        self.assertEqual(self.calls[-1][5:7], ("/app/rc6_validation_publish.py", "--runtime-proof"))
+        proof = json.loads(self.calls[-1][-1])
+        self.assertEqual(proof["deployment_sha"], "d" * 40)
+        self.assertEqual(proof["orders_guard"], "BLOCKED")
+        self.assertEqual(result["commands"][-1]["result"], "PUBLISHED")
         self.assertEqual(result["state"], "EXECUTED")
 
     def test_preopen_uses_current_source_explicit_rootless_environment_and_shared_lock(self):
@@ -58,6 +87,136 @@ class DispatcherTests(unittest.TestCase):
              patch.object(jobs, "database_snapshot", return_value={}):
             jobs.run_job(jobs.PREOPEN, root=self.root, identity=self.identity, run=run)
 
+    def test_post_deploy_preopen_uses_exact_release_and_preserves_typed_go_receipt(self):
+        source = self.identity.state / "releases" / self.current["source_sha"] / "source"
+        host.private_dir(source)
+        self.current["database"] = {"real_orders_sent": 0}
+
+        def run(command, **kwargs):
+            self.assertEqual(command, ("/usr/bin/python3", "-B", str(source / "rc6_preopen.py"),
+                                       "--revalidate-release", self.current["source_sha"]))
+            kwargs["stdout"].write(json.dumps({
+                "schema": "POROTA_RC6_PREOPEN_V3", "status": "GREEN",
+                "paper_admission_receipt": {"status": "GO_PAPER_SCALPING",
+                                            "reason": "PAPER_CURRENT_RELEASE_REVALIDATED"},
+                "raw": "PRIVATE_PAYLOAD",
+            }).encode())
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
+             patch.object(jobs, "database_snapshot", return_value=self.current["database"]):
+            result = jobs.run_job(jobs.PREOPEN, root=self.root, identity=self.identity, run=run,
+                                  revalidate_paper_gate=True)
+        self.assertEqual(result["source_sha"], self.current["source_sha"])
+        self.assertEqual(result["commands"][0]["result"], "GO_PAPER_SCALPING")
+        self.assertEqual(result["commands"][0]["source_tree"], self.current["source_tree"])
+        self.assertNotIn("PRIVATE_PAYLOAD", json.dumps(result))
+
+    def test_iol_jobs_use_the_verified_observer_namespace_and_preserve_typed_receipt(self):
+        self.current["database"] = {"real_orders_sent": 0}
+        source = self.identity.state / "releases" / self.current["source_sha"] / "source"
+        host.private_dir(source)
+
+        def exec_observer(*args, timeout):
+            self.calls.append(args)
+            self.assertEqual(args[-6:], ("1" * 64, "python", "-B", "-m",
+                                        "scripts.rc6_iol_shadow_collect", "--oauth-health"))
+            self.assertIn("POROTA_IOL_OPERATIONAL_DB=/app/data/paper_v17/observer_v17.db", args)
+            self.assertNotIn("2" * 64, args)
+            return subprocess.CompletedProcess(args, 0, stdout='{"result":"AUTHENTICATED"}')
+
+        def exec_collector(*args, timeout):
+            self.assertEqual(args[-5:], ("1" * 64, "python", "-B", "-m", "scripts.rc6_iol_shadow_collect"))
+            self.assertIn("POROTA_IOL_SHADOW_SCOPE=AUDIT_ALL", args)
+            return subprocess.CompletedProcess(args, 0, stdout="IOL_SHADOW_COLLECTION=COMPLETE READY=1")
+
+        def source_cycle(**kwargs):
+            self.assertEqual(kwargs["release_database"], self.current["database"])
+            self.assertTrue(kwargs["iol_runner"](timeout=110).stdout.startswith("IOL_SHADOW_COLLECTION=COMPLETE"))
+            return {"status": "COMPLETE", "stages": {"iol": "OK"}}
+
+        self.manager.docker.command_result = exec_observer
+        with patch.object(jobs, "database_snapshot", return_value=self.current["database"]):
+            health = jobs.run_iol_job(jobs.IOL_HEALTH, self.root, self.identity, self.current,
+                                      manager=self.manager)
+            self.assertEqual(health, {"source": "IOL_REST", "result": "AUTHENTICATED", "exit_code": 0})
+            self.manager.docker.command_result = exec_collector
+            with patch("scripts.rc6_source_cycle_dispatch.run_cycle", side_effect=source_cycle):
+                collector = jobs.run_iol_job(jobs.IOL_COLLECTOR, self.root, self.identity, self.current,
+                                             manager=self.manager)
+            self.assertEqual(collector["exit_code"], 0)
+
+    def test_existing_iol_health_revalidates_only_when_technical_retry_is_due(self):
+        self.current.update(market_provider="IOL_REST", database={"real_orders_sent": 0})
+        source = self.identity.state / "releases" / self.current["source_sha"] / "source"
+        host.private_dir(source)
+
+        def live_preopen(command, **kwargs):
+            self.assertEqual(command[-2:], ("--revalidate-release", self.current["source_sha"]))
+            self.assertEqual(kwargs["env"]["POROTA_RC6_MARKET_PROVIDER"], "IOL_REST")
+            self.assertLess(kwargs["timeout"], 60)
+            with self.assertRaisesRegex(host.Hold, "OWNER_BUSY"):
+                with host.user_lock(self.identity.state / "paper-preopen-revalidation.lock"):
+                    pass
+            kwargs["stdout"].write(json.dumps({
+                "schema": "POROTA_RC6_PREOPEN_V3", "status": "GREEN",
+                "paper_admission_receipt": {"status": "GO_PAPER_SCALPING",
+                                            "reason": "PAPER_INTRADAY_PREOPEN_RECOVERED"},
+            }).encode())
+            return subprocess.CompletedProcess(command, 0)
+
+        health = {"source": "IOL_REST", "result": "AUTHENTICATED", "exit_code": 0}
+        with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
+             patch.object(jobs, "database_snapshot", return_value=self.current["database"]), \
+             patch.object(jobs, "run_iol_job", return_value=health), \
+             patch.object(jobs, "iol_recovery_due", side_effect=[True, False]) as retry:
+            live = jobs.run_job(jobs.IOL_HEALTH, root=self.root, identity=self.identity, run=live_preopen)
+            self.assertEqual(live["paper_recovery"]["result"], "GO_PAPER_SCALPING")
+            self.assertEqual(live["commands"], [health])
+            repeated = jobs.run_job(jobs.IOL_HEALTH, root=self.root, identity=self.identity, run=live_preopen)
+            self.assertNotIn("paper_recovery", repeated)
+            reference = jobs.run_job(jobs.IOL_HEALTH, root=self.root, identity=self.identity, run=live_preopen,
+                                     verify_rest=True)
+            self.assertNotIn("paper_recovery", reference)
+            self.assertEqual(retry.call_count, 2)
+
+    def test_runtime_evidence_runs_the_verified_publisher_under_the_shared_lock(self):
+        self.current["source_tree"] = "b" * 40
+        source = self.identity.state / "releases" / self.current["source_sha"] / "source"
+        host.private_dir(source)
+
+        def run(command, **kwargs):
+            self.assertEqual(command, ("/bin/sh", str(source / "scripts/porota_publish_runtime_evidence_github_rc6.sh"),
+                                       "--verified-release"))
+            self.assertEqual(kwargs["env"]["POROTA_BUILD_SHA"], self.current["source_sha"])
+            self.assertEqual(kwargs["env"]["POROTA_CANDIDATE_TREE_SHA"], self.current["source_tree"])
+            with self.assertRaisesRegex(host.Hold, "OWNER_BUSY"):
+                with host.user_lock(self.identity.state / "deploy.lock"):
+                    pass
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(jobs, "read_release_state", return_value=(self.current, {})), \
+             patch.object(jobs, "byma_paper_spot_phase", return_value="OPEN"):
+            jobs.publish_runtime_evidence(self.identity, root=self.root, run=run)
+
+    def test_periodic_reports_skip_outside_the_wheel_without_docker_or_publishing(self):
+        with patch.object(jobs, "read_release_state", return_value=(self.current, {})), \
+             patch.object(jobs, "byma_paper_spot_phase", return_value="CLOSED"), \
+             patch.object(jobs, "verified_host", side_effect=AssertionError("unexpected Docker read")):
+            def run(*args, **kwargs):
+                self.fail("scheduled report started outside the wheel")
+
+            for unit in (jobs.INTROSPECTION, jobs.PUBLISH):
+                receipt = jobs.run_job(unit, root=self.root, identity=self.identity, run=run)
+                self.assertEqual(receipt["state"], "SKIPPED")
+                self.assertEqual(receipt["exit_code"], 0)
+                self.assertEqual(receipt["reason"], "REPORT_OUTSIDE_PAPER_WHEEL")
+            receipt = jobs.publish_runtime_evidence(self.identity, root=self.root, run=run)
+            self.assertEqual(receipt["unit"], "porota-runtime-evidence-rc6.service")
+            self.assertEqual(receipt["state"], "SKIPPED")
+            self.assertEqual(receipt["source_sha"], self.current["source_sha"])
+            self.assertEqual(receipt["exit_code"], 0)
+
     def test_preopen_red_child_reports_only_allowlisted_checks_and_preserves_exit_two(self):
         source = self.identity.state / "releases" / self.current["source_sha"] / "source"
         host.private_dir(source)
@@ -66,8 +225,13 @@ class DispatcherTests(unittest.TestCase):
             self.assertNotEqual(kwargs["stdout"], subprocess.DEVNULL)
             self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
             body = {"schema": "POROTA_RC6_PREOPEN_V3", "status": "RED",
-                    "red_checks": ["observer_db", "required_rc6_timers"],
-                    "checks": {"observer_db": {"private": private}}}
+                    "red_checks": ["observer_db", "byma_morning_watch"],
+                    "checks": {
+                        "observer_db": {"state": "RED", "reason": private},
+                        "byma_morning_watch": {"state": "RED",
+                                               "reason": "BYMA_WATCH_DEGRADED",
+                                               "errors": [private]},
+                    }}
             kwargs["stdout"].write(json.dumps(body).encode("utf-8"))
             return subprocess.CompletedProcess(command, 2)
         with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
@@ -75,10 +239,69 @@ class DispatcherTests(unittest.TestCase):
             result = jobs.run_job(jobs.PREOPEN, root=self.root, identity=self.identity, run=run)
         self.assertEqual(result["state"], "BLOQUEADO")
         self.assertEqual(result["failure_signature"], "PREOPEN_RED_CHECKS")
-        self.assertEqual(result["preopen_red_checks"], ["observer_db", "required_rc6_timers"])
+        self.assertEqual(result["preopen_red_checks"], ["observer_db", "byma_morning_watch"])
+        self.assertEqual(result["preopen_red_reasons"], {"byma_morning_watch": "BYMA_WATCH_DEGRADED"})
         self.assertEqual(result["child_exit_code"], 2)
         self.assertEqual(result["exit_code"], 2)
         self.assertNotIn(private, json.dumps(result))
+
+    def test_preopen_ignores_unverified_byma_subreason_but_records_red_check(self):
+        source = self.identity.state / "releases" / self.current["source_sha"] / "source"
+        host.private_dir(source)
+        private = "BYMA_WATCH_PRIVATE_ERROR_NOT_FOR_JOURNAL"
+        for details in ({"state": "RED", "reason": private},
+                        {"state": "RED", "reason": [private]},
+                        {"state": "GREEN", "reason": "BYMA_WATCH_DEGRADED"}):
+            with self.subTest(details=details):
+                def run(command, **kwargs):
+                    body = {"schema": "POROTA_RC6_PREOPEN_V3", "status": "RED",
+                            "red_checks": ["byma_morning_watch"],
+                            "checks": {"byma_morning_watch": details}}
+                    kwargs["stdout"].write(json.dumps(body).encode("utf-8"))
+                    return subprocess.CompletedProcess(command, 2)
+                with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
+                     patch.object(jobs, "database_snapshot", return_value={}):
+                    result = jobs.run_job(jobs.PREOPEN, root=self.root, identity=self.identity, run=run)
+                self.assertEqual(result["failure_signature"], "PREOPEN_RED_CHECKS")
+                self.assertEqual(result["preopen_red_checks"], ["byma_morning_watch"])
+                self.assertNotIn("preopen_red_reasons", result)
+                self.assertNotIn(private, json.dumps(result))
+
+    def test_intraday_receipt_preserves_typed_red_checks_and_both_clocks(self):
+        value = {"schema": "POROTA_RC6_PREOPEN_V3", "status": "RED",
+                 "generated_at_ar": "2026-11-30T16:56:00-03:00",
+                 "red_checks": ["byma_morning_watch"],
+                 "checks": {"byma_morning_watch": {"state": "RED", "reason": "BYMA_WATCH_NOT_TODAY",
+                                                  "errors": ["PRIVATE_PROVIDER_DETAIL"]}},
+                 "paper_admission_receipt": {
+                     "status": "NO_GO_PAPER_SCALPING", "reason": "PAPER_INTRADAY_REVALIDATION_PROBE_FAILED",
+                     "t10_state": "T10_OTHER_RELEASE"}}
+        output = io.BytesIO()
+        output.write(json.dumps(value).encode())
+        result = jobs.read_release_revalidation(output, 2)
+        self.assertEqual(result["preopen_red_checks"], ["byma_morning_watch"])
+        self.assertEqual(result["preopen_red_reasons"], {"byma_morning_watch": "BYMA_WATCH_NOT_TODAY"})
+        self.assertEqual(result["checked_at_ar"], "2026-11-30T16:56:00-03:00")
+        self.assertEqual(result["checked_at_utc"], "2026-11-30T19:56:00+00:00")
+        self.assertEqual(result["t10_state"], "T10_OTHER_RELEASE")
+        self.assertNotIn("PRIVATE_PROVIDER_DETAIL", json.dumps(result))
+
+    def test_preopen_rejects_a_future_byma_receipt_dated_today(self):
+        at = datetime(2026, 11, 24, 10, 20, tzinfo=preopen.TZ)
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz):
+                return at.astimezone(tz)
+
+        latest = self.root / "byma_morning_watch_latest.json"
+        latest.write_text(json.dumps({"state": "NO_CHANGE",
+                                      "observed_at": "2026-11-24T14:00:00Z"}), encoding="utf-8")
+        with patch.object(preopen, "datetime", FixedDateTime), \
+             patch.object(preopen, "BYMA_MORNING_WATCH", latest):
+            result = preopen.byma_morning_watch(at.date())
+        self.assertEqual(result["state"], "RED")
+        self.assertEqual(result["reason"], "BYMA_WATCH_TIMESTAMP_FUTURE")
 
     def test_preopen_untrusted_child_receipt_never_publishes_raw_values(self):
         source = self.identity.state / "releases" / self.current["source_sha"] / "source"
@@ -152,7 +375,8 @@ class DispatcherTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 2, "private report content", "")
         self.manager.docker = host.Docker(self.identity, run=run)
         with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
-             patch.object(jobs, "database_snapshot", return_value={}):
+             patch.object(jobs, "database_snapshot", return_value={}), \
+             patch.object(jobs, "byma_paper_spot_phase", return_value="OPEN"):
             result = jobs.run_job(jobs.INTROSPECTION, root=self.root, identity=self.identity)
             self.assertEqual(result["exit_code"], 2)
             self.assertNotIn("private report", json.dumps(result))

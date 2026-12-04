@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import time
 from typing import Any
 from urllib.parse import quote as urlquote
 
@@ -71,6 +72,8 @@ def _paper_row_document(row: Any) -> dict[str, Any]:
 
 def init_schema(store: Any) -> None:
     """Parent migration owner only; never called on a hot child connection."""
+    from rc6_fixed_income_sale_witness import init_schema as init_sale_handoff
+
     with store.connect() as connection:
         connection.executescript("""
           CREATE TABLE IF NOT EXISTS paper_causal_decision_freezes (
@@ -100,7 +103,18 @@ def init_schema(store: Any) -> None:
           CREATE TRIGGER IF NOT EXISTS rc6_causal_receipts_no_delete
             BEFORE DELETE ON paper_causal_decision_receipts
             BEGIN SELECT RAISE(ABORT,'RC6_CAUSAL_RECEIPT_IMMUTABLE'); END;
+          CREATE TRIGGER IF NOT EXISTS rc6_causal_freezes_no_replace
+            BEFORE INSERT ON paper_causal_decision_freezes
+            WHEN EXISTS(SELECT 1 FROM paper_causal_decision_freezes
+                        WHERE id=NEW.id OR decision_key=NEW.decision_key)
+            BEGIN SELECT RAISE(ABORT,'RC6_CAUSAL_FREEZE_IMMUTABLE'); END;
+          CREATE TRIGGER IF NOT EXISTS rc6_causal_receipts_no_replace
+            BEFORE INSERT ON paper_causal_decision_receipts
+            WHEN EXISTS(SELECT 1 FROM paper_causal_decision_receipts
+                        WHERE sequence=NEW.sequence OR decision_key=NEW.decision_key)
+            BEGIN SELECT RAISE(ABORT,'RC6_CAUSAL_RECEIPT_IMMUTABLE'); END;
         """)
+        init_sale_handoff(connection)
 
 
 def freeze_in_decision_transaction(connection: sqlite3.Connection, *,
@@ -128,6 +142,10 @@ def freeze_in_decision_transaction(connection: sqlite3.Connection, *,
     lineage = features.get("performance_lineage") if isinstance(features, dict) else None
     claimed_decision_at = lineage.get("decision_at") if isinstance(lineage, dict) else None
     release_claim = _digest_or_none(os.environ.get("POROTA_RC6_RELEASE_SHA256"))
+    market_sale = features.get("fixed_income_market_sale")
+    if (action == "SELL" and isinstance(market_sale, dict) and market_sale.get("release_sha256")
+            and market_sale["release_sha256"] == PINNED_RELEASE_SHA256):
+        release_claim = market_sale["release_sha256"]
     book1_claim = _digest_or_none(features.get("ppi_book1_event_sha256"))
     identity = [getattr(quote, name, None) for name in
                 ("symbol", "asset_class", "market", "currency", "settlement")]
@@ -153,6 +171,8 @@ def freeze_in_decision_transaction(connection: sqlite3.Connection, *,
         "features_json_sha256": _sha(features_json),
         "score": score,
     }
+    if action == "SELL" and isinstance(market_sale, dict):
+        freeze["fixed_income_market_sale"] = market_sale
     raw = _json(freeze)
     if len(raw.encode("utf-8")) > MAX_RECEIPT_BYTES:
         raise ValueError("CAUSAL_DECISION_FREEZE_CAPACITY_HOLD")
@@ -160,14 +180,20 @@ def freeze_in_decision_transaction(connection: sqlite3.Connection, *,
     connection.execute("INSERT INTO paper_causal_decision_freezes "
                        "(decision_key,freeze_payload_json,freeze_sha256,prepared_before_commit_at) "
                        "VALUES(?,?,?,?)", (decision_key, raw, digest, _now()))
+    if "fixed_income_market_sale" in freeze:
+        from rc6_fixed_income_sale_witness import stage_in_decision_transaction
+
+        stage_in_decision_transaction(connection, decision_key, freeze["fixed_income_market_sale"])
     return digest
 
 
-def _read_verified_freeze(connection: sqlite3.Connection, decision_key: str
-                          ) -> tuple[dict[str, Any] | None, str | None, str]:
-    row = connection.execute("SELECT freeze_payload_json,freeze_sha256 "
+def read_verified_freeze(connection: sqlite3.Connection, decision_key: str
+                         ) -> tuple[dict[str, Any] | None, str | None, str]:
+    """Read the committed local decision with its original ledger link."""
+    row = connection.execute("SELECT CASE WHEN length(CAST(freeze_payload_json AS BLOB)) <= ? "
+                             "THEN freeze_payload_json END,freeze_sha256 "
                              "FROM paper_causal_decision_freezes WHERE decision_key=?",
-                             (decision_key,)).fetchone()
+                             (MAX_RECEIPT_BYTES, decision_key)).fetchone()
     if row is None:
         return None, None, "CAUSAL_FREEZE_ABSENT"
     raw, sha = row
@@ -209,8 +235,10 @@ def _private_ed25519_key(path: Path):
 
 
 def attest_after_commit(db_path: Path, *, decision_key: str,
-                        signing_key_path: Path | None,
-                        expected_release_sha256: str | None) -> dict[str, Any]:
+                        signing_key_path: Path | None = None,
+                        expected_release_sha256: str | None,
+                        expected_signer_key_sha256: str | None = None,
+                        exit_signer=None) -> dict[str, Any]:
     """Independent observer: read already COMMITTED decision, sign at *read* time.
 
     Never invoke from be_paper_engine. A missing key or release binding leaves
@@ -220,24 +248,33 @@ def attest_after_commit(db_path: Path, *, decision_key: str,
               "signature_created": False, "fill_accredited": False,
               "real_orders_sent": 0}
     if (not isinstance(decision_key, str) or not decision_key
-            or signing_key_path is None
+            or (signing_key_path is None) == (exit_signer is None)
             or _digest_or_none(expected_release_sha256) is None):
         return {**failed, "reason": "CAUSAL_SIGNER_OR_RELEASE_TRUST_UNAVAILABLE"}
     try:
-        signer = _private_ed25519_key(Path(signing_key_path))
         from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        if exit_signer is not None and (not isinstance(exit_signer, Ed25519PrivateKey)
+                or not decision_key.startswith("FI_SELL:") or expected_signer_key_sha256 is None):
+            return {**failed, "reason": "CAUSAL_EXIT_SIGNER_SCOPE_HOLD"}
+        signer = exit_signer if exit_signer is not None else _private_ed25519_key(Path(signing_key_path))
         public_key = signer.public_key().public_bytes(
             encoding=serialization.Encoding.Raw,
             format=serialization.PublicFormat.Raw)
         key_id = _sha(public_key)
+        if expected_signer_key_sha256 is not None and key_id != expected_signer_key_sha256:
+            return {**failed, "reason": "CAUSAL_SIGNER_KEY_UNPINNED"}
         with closing(sqlite3.connect(str(db_path), timeout=5)) as connection:
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("BEGIN IMMEDIATE")
-            frozen, sha, error = _read_verified_freeze(connection, decision_key)
+            frozen, sha, error = read_verified_freeze(connection, decision_key)
             if error:
                 connection.rollback()
                 return {**failed, "reason": error}
-            if (frozen.get("release_sha256_claim") != expected_release_sha256
+            if (exit_signer is not None and (frozen.get("action") != "SELL"
+                    or not isinstance(frozen.get("fixed_income_market_sale"), dict))
+                    or frozen.get("release_sha256_claim") != expected_release_sha256
                     or frozen.get("action") not in {"BUY", "SELL"}
                     or len(frozen.get("identity") or []) != 5
                     or any(not isinstance(v, str) or not v.strip()
@@ -278,6 +315,11 @@ def attest_after_commit(db_path: Path, *, decision_key: str,
                 "real_money_authorized": False,
                 "real_routes_used": [],
             }
+            if "fixed_income_market_sale" in frozen:
+                # The same independent observer samples both clocks after
+                # reading the durable decision on a separate connection.
+                receipt["fixed_income_market_sale"] = frozen["fixed_income_market_sale"]
+                receipt["decision_known_monotonic_ns"] = time.monotonic_ns()
             raw = _json(receipt)
             signed = base64.b64encode(signer.sign(raw.encode("utf-8"))).decode("ascii")
             digest = _sha(raw)
@@ -323,7 +365,7 @@ def verify_signed_receipt(db_path: Path, *, decision_key: str,
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
         with closing(sqlite3.connect("file:" + urlquote(str(Path(db_path).absolute()), safe="/") + "?mode=ro",
                                      uri=True, timeout=5)) as connection:
-            frozen, freeze_sha, error = _read_verified_freeze(connection, decision_key)
+            frozen, freeze_sha, error = read_verified_freeze(connection, decision_key)
             if error:
                 return {**result, "state": "BLOQUEADO", "reason": error}
             row = connection.execute("SELECT sequence,payload_json,payload_sha256,"
@@ -362,6 +404,15 @@ def verify_signed_receipt(db_path: Path, *, decision_key: str,
                 return {**result, "state": "BLOQUEADO", "reason": "CAUSAL_RECEIPT_BINDING_OR_CLOCK_HOLD"}
             Ed25519PublicKey.from_public_bytes(trusted_public_key_raw).verify(
                 base64.b64decode(signature, validate=True), raw.encode("utf-8"))
+            market_sale = frozen.get("fixed_income_market_sale")
+            market_sale_proof = {}
+            if market_sale is not None:
+                clock_ns = receipt.get("decision_known_monotonic_ns")
+                if (receipt["action"] != "SELL" or receipt.get("fixed_income_market_sale") != market_sale
+                        or type(clock_ns) is not int or clock_ns <= 0):
+                    return {**result, "state": "BLOQUEADO", "reason": "CAUSAL_FI_EXIT_RECEIPT_INVALID"}
+                market_sale_proof = {"fixed_income_market_sale": market_sale,
+                                     "decision_known_monotonic_ns": clock_ns}
             return {**result, "state": "SIGNED_DECISION_KNOWN_AT_VERIFIED",
                     "reason": "DECISION_TIMING_VERIFIED_ONLY_SOURCE_UNITS_AND_FILL_UNVERIFIED",
                     "decision_known_at": known_at,
@@ -369,7 +420,7 @@ def verify_signed_receipt(db_path: Path, *, decision_key: str,
                     "decision_signature_verified": True,
                     "freeze_sha256": freeze_sha,
                     "receipt_sha256": digest,
-                    "sequence": sequence}
+                    "sequence": sequence, **market_sale_proof}
     except Exception as exc:
         return {**result, "state": "BLOQUEADO", "reason": (
             "CAUSAL_SIGNATURE_OR_RECEIPT_INVALID:" + type(exc).__name__)}

@@ -153,11 +153,27 @@ jobs:
           python3 -B scripts/porota_validate_deploy_artifact.py \
             --repo-root . --artifact-root "$STAGE/application" --candidate-sha "$CANDIDATE_SHA" \
             --manifest-out "$STAGE/source-image.json" > "$STAGE/source-image.log"
+          if test -f scripts/rc6_iol_installed_replay.py; then
+            replay="$(docker create "${common[@]}" --pids-limit 96 --memory 512m --cpus 0.75 \
+              --no-healthcheck -e POROTA_IOL_OFFHOST_IPC=1 --entrypoint python "$IMAGE_ID" \
+              -B -m scripts.rc6_iol_installed_replay)"
+            OWNED_CIDS+=("$replay")
+            owned "$replay"
+            timeout 385 docker start --attach "$replay" > "$STAGE/isolated-replay.json"
+            cat "$STAGE/isolated-replay.json"
+            jq -e '.status == "PASS" and .iol_gateway_transport == "AF_UNIX_PEERCRED"' "$STAGE/isolated-replay.json" >/dev/null
+          fi
           # Metadata omitted from the image is mounted read-only. Runtime source,
           # dependencies and the native backend are always the immutable image.
           code="$(docker create "${common[@]}" \
             --mount "type=bind,src=$PWD/.git,dst=/app/.git,readonly" \
             --mount "type=bind,src=$PWD/docs,dst=/app/docs,readonly" \
+              --mount "type=bind,src=$PWD/.release,dst=/app/.release,readonly" \
+              --mount "type=bind,src=$PWD/RC4_CONTROL_MANIFEST.json,dst=/app/RC4_CONTROL_MANIFEST.json,readonly" \
+              --mount "type=bind,src=$PWD/RC4_MODULE_INVENTORY_STATUS.txt,dst=/app/RC4_MODULE_INVENTORY_STATUS.txt,readonly" \
+              --mount "type=bind,src=$PWD/RC4_PACKAGE_MANIFEST.json,dst=/app/RC4_PACKAGE_MANIFEST.json,readonly" \
+              --mount "type=bind,src=$PWD/RC4_SCRIPT_INVENTORY_STATUS.txt,dst=/app/RC4_SCRIPT_INVENTORY_STATUS.txt,readonly" \
+              --mount "type=bind,src=$PWD/RC4_TEST_FILE_MATRIX.tsv,dst=/app/RC4_TEST_FILE_MATRIX.tsv,readonly" \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/app \
             --entrypoint python "$IMAGE_ID" -B scripts/porota_ci.py \
             --output /tmp/code-tests.json --source-sha "$CANDIDATE_SHA" \
@@ -198,6 +214,31 @@ jobs:
           test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$code")" = '0|false'
           test "$functional_result" -eq 0
           test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$functional")" = '0|false'
+
+      - name: Exercise the candidate dashboard in Chromium on synthetic data
+        if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
+        id: trader_browser
+        env:
+          POROTA_RC6_MARKET_PROVIDER: IOL_REST
+        run: |
+          set -Eeuo pipefail
+          if git diff --quiet "$BASE_SHA" "$CANDIDATE_SHA" -- \
+            rc6_trader_dashboard scripts/rc6_dashboard_playwright_postdeploy.py tests/ci_trader_terminal_browser.py; then
+            exit 0
+          fi
+          echo 'ran=true' >> "$GITHUB_OUTPUT"
+          command -v google-chrome >/dev/null
+          python3 -m pip install --disable-pip-version-check -r requirements.lock.txt playwright==1.55.0
+          python3 -B tests/ci_trader_terminal_browser.py --exact --output "$RUNNER_TEMP/porota-browser-proof"
+
+      - name: Preserve the dashboard coverage receipt
+        if: always() && steps.trader_browser.outputs.ran == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: porota-dashboard-browser-${{ env.CANDIDATE_SHA }}
+          path: ${{ runner.temp }}/porota-browser-proof/browser-gate.json
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Export and validate the immutable release
         if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'

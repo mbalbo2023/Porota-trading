@@ -160,7 +160,8 @@ def normalize_record(raw, settlement_hint, observed_at, run_id):
     value = dict(ticker=ticker, instrument_type=kind, market=market, currency=currency,
                  settlement=settlement, settlement_source="PPI_FIELD" if raw.get("settlement") else "REQUEST_CANDIDATE",
                  description=str(raw.get("description") or ""), last_seen_at=observed_at,
-                 run_id=run_id, status="AVAILABLE", capability="", raw=raw)
+                 run_id=run_id, status="OBSERVED_SHADOW" if kind == "INDICES" else "AVAILABLE",
+                 capability="", raw=raw)
     value["capability"] = capability(value)
     return value
 
@@ -250,6 +251,8 @@ def contract_for(record):
 
 
 def capability(record):
+    if record["instrument_type"] == "INDICES":
+        return "INDEX_REFERENCE_ONLY"
     try:
         spec = contract_for(record)
     except ValueError as exc:
@@ -407,10 +410,16 @@ def complete_with_complement(record, complementary):
         raw["_contract_complement_source"] = source
     elif (isinstance(family_contract, dict) and family_contract
           and existing_family_contract != family_contract):
-        raw["_contract_conflicts"] = {
-            "fields": ["paper_family_contract_v1"], "source": source,
-            "incoming": family_contract, "existing": existing_family_contract,
-        }
+        from rc6_contract_bridge import same_bound_contract_version
+        if (canonical_family(primary["instrument_type"]) == "FCI"
+                and raw.get("_contract_complement_source") == source == "CONTRACT_EVIDENCE_V2"
+                and same_bound_contract_version(existing_family_contract, family_contract)):
+            raw["paper_family_contract_v1"] = family_contract
+        else:
+            raw["_contract_conflicts"] = {
+                "fields": ["paper_family_contract_v1"], "source": source,
+                "incoming": family_contract, "existing": existing_family_contract,
+            }
     caucion_contract = complementary.get("paper_caucion_contract_v1")
     existing_caucion_contract = raw.get("paper_caucion_contract_v1")
     if isinstance(caucion_contract, dict) and caucion_contract and not existing_caucion_contract:
@@ -418,10 +427,16 @@ def complete_with_complement(record, complementary):
         raw["_contract_complement_source"] = source
     elif (isinstance(caucion_contract, dict) and caucion_contract
           and existing_caucion_contract != caucion_contract):
-        raw["_contract_conflicts"] = {
-            "fields": ["paper_caucion_contract_v1"], "source": source,
-            "incoming": caucion_contract, "existing": existing_caucion_contract,
-        }
+        from rc6_contract_bridge import is_static_caucion_policy, same_caucion_policy_version
+        if (raw.get("_contract_complement_source") == source == "CONTRACT_EVIDENCE_V2"
+                and is_static_caucion_policy(complementary)
+                and same_caucion_policy_version(existing_caucion_contract, caucion_contract)):
+            raw["paper_caucion_contract_v1"] = caucion_contract
+        else:
+            raw["_contract_conflicts"] = {
+                "fields": ["paper_caucion_contract_v1"], "source": source,
+                "incoming": caucion_contract, "existing": existing_caucion_contract,
+            }
 
     stamp=_source_timestamp(complementary)
     freshness=dict(raw.get("_freshness_by_source") or {})
@@ -459,7 +474,7 @@ def _candidate_timestamp_is_fresh(value, checked_at, max_age_seconds):
             current = current.replace(tzinfo=ZoneInfo("UTC"))
         age = (current.astimezone(ZoneInfo("UTC"))
                - observed.astimezone(ZoneInfo("UTC"))).total_seconds()
-        return 0 <= age <= int(max_age_seconds)
+        return age >= 0 and (max_age_seconds is None or age <= int(max_age_seconds))
     except (TypeError, ValueError, OverflowError):
         return False
 
@@ -478,19 +493,17 @@ def _candidate_has_ppi_primary(settlement_source, metadata_json):
             or source in {"PPI_FIELD", "REQUEST_CANDIDATE"})
 
 
-def ppi_full_key_evidence_reason(record):
+def ppi_full_key_evidence_reason(record, *, database=None, now=None):
     """Distinguish PPI discovery from an attested executable five-key.
 
-    The SearchInstrument request may specify settlement even when the provider
-    response omits it. REQUEST_CANDIDATE is useful for SHADOW discovery and
-    scanner identity selection, but a request parameter cannot certify the
-    financial contract or PAPER settlement. Check the *literal provider raw*
-    against all five normalized catalog coordinates; do not infer a missing
-    field from the SQL key or `_availability_source`.
+    SearchInstrument may omit settlement. Preserve that raw provenance.
+    A live, signed Gateway Current/Book pair can bind an exact requested
+    settlement to an unambiguous PPI-primary catalog identity.
     """
     if not isinstance(record, dict):
         return "PPI_FULL_KEY_NOT_PROVIDER_ATTESTED"
-    if str(record.get("settlement_source") or "").upper() != "PPI_FIELD":
+    source = str(record.get("settlement_source") or "").upper()
+    if source not in {"PPI_FIELD", "REQUEST_CANDIDATE"}:
         return "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED"
     raw = record.get("raw")
     if not isinstance(raw, dict):
@@ -498,6 +511,28 @@ def ppi_full_key_evidence_reason(record):
             raw = json.loads(record.get("metadata_json") or "{}")
         except (ValueError, TypeError, json.JSONDecodeError):
             raw = {}
+    if source == "REQUEST_CANDIDATE":
+        from rc6_ppi_native_request_receipt import FIELD, verified_receipt
+
+        proof = raw.get(FIELD) if isinstance(raw, dict) else None
+        if proof is None:
+            return "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED"
+        key = tuple(record.get(name) for name in (
+            "ticker", "instrument_type", "market", "currency", "settlement"))
+        try:
+            four = (str(raw.get("ticker") or raw.get("symbol") or "").strip().upper(),
+                    canonical_family(raw.get("type") or raw.get("instrumentType")),
+                    canonical_market(raw.get("market")), cash_currency(raw.get("currency")))
+            valid_primary = (raw.get("_discovery_source") == "PPI_PRIMARY"
+                             and raw.get("settlement") in (None, "")
+                             and four == key[:4]
+                             and canonical_settlement(key[4], key[1]) == key[4])
+        except (ValueError, TypeError):
+            valid_primary = False
+        if valid_primary and verified_receipt(proof, key, database=database, now=now,
+                                             maximum_age_seconds=PAPER_PPI_IDENTITY_LKG_SECONDS):
+            return ""
+        return "PPI_NATIVE_SETTLEMENT_RECEIPT_INVALID"
     if not isinstance(raw, dict) or str(raw.get("_discovery_source") or "").upper() != "PPI_PRIMARY":
         return "PPI_FULL_KEY_NOT_PROVIDER_ATTESTED"
     literal = (raw.get("ticker") or raw.get("symbol"),
@@ -517,6 +552,91 @@ def ppi_full_key_evidence_reason(record):
     except (ValueError, TypeError):
         return "PPI_FULL_KEY_NOT_PROVIDER_ATTESTED"
     return "" if observed == expected else "PPI_FULL_KEY_NOT_PROVIDER_ATTESTED"
+
+
+def retain_ppi_settlement_witness(previous, incoming):
+    """Keep a verified PPI witness when a search only omits settlement.
+
+    SearchInstrument queries overlap and can later replay the same instrument
+    without settlement. Retention preserves the original provider record and
+    receipt clock. New literal data or material changes follow normal publication.
+    """
+    if (incoming.get("settlement_source") != "REQUEST_CANDIDATE" or not previous
+            or previous.get("status") != "AVAILABLE" or incoming.get("status") != "AVAILABLE"
+            or incoming.get("capability") in {"TYPE_NOT_ENUMERATED", "MARKET_NOT_ENUMERATED"}
+            or ppi_full_key_evidence_reason(previous)
+            or not _candidate_timestamp_is_fresh(previous.get("last_seen_at"),
+                    incoming.get("last_seen_at"), PAPER_PPI_IDENTITY_LKG_SECONDS)):
+        return False
+    coordinates = ("ticker", "instrument_type", "market", "currency", "settlement")
+    key = tuple(incoming[field] for field in coordinates)
+    raw = incoming["raw"]
+    if (tuple(previous[field] for field in coordinates) != key
+            or raw.get("_discovery_source") != "PPI_PRIMARY"
+            or raw.get("settlement") not in (None, "")
+            or canonical_family(raw.get("_provider_instrument_type")) != key[1]):
+        return False
+    from rc6_ppi_global_budget import assert_native_ppi_response_identity
+    try:
+        assert_native_ppi_response_identity(raw, key)
+    except ValueError:
+        return False
+    witness = previous.get("raw")
+    if not isinstance(witness, dict):
+        witness = json.loads(previous["metadata_json"])
+    search_fields = {"ticker", "symbol", "type", "instrumentType", "market", "currency",
+                     "settlement", "_discovery_source", "_provider_instrument_type"}
+    if key[1] != "OPCIONES":
+        search_fields.add("description")
+    return all(field in search_fields or (field in witness and witness[field] == value)
+               for field, value in raw.items())
+
+
+def scanner_diagnostic_aliases_sql(connection):
+    """Recognize obsolete Spot placeholders without relaxing request uniqueness.
+
+    Keep the catalog and ledger rows intact for diagnostics. Only a unique,
+    incomplete complementary sibling that both views have retired can leave the census.
+    Any known coordinate must agree with an available, PPI-attested five-key.
+    Older snapshots without provenance columns still count all aliases.
+    """
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(financial_instrument_catalog)")}
+    if not {"metadata_json", "settlement_source"} <= columns:
+        return "SELECT NULL ticker,NULL instrument_type,NULL market,NULL currency,NULL settlement WHERE 0"
+
+    def attested(ticker, family, market, currency, settlement, settlement_source, metadata_json):
+        return not ppi_full_key_evidence_reason({
+            "ticker": ticker, "instrument_type": family, "market": market, "currency": currency,
+            "settlement": settlement, "settlement_source": settlement_source, "metadata_json": metadata_json,
+        })
+
+    connection.create_function("rc6_scanner_ppi_primary", 2, _candidate_has_ppi_primary, deterministic=True)
+    connection.create_function("rc6_scanner_ppi_attested", 7, attested, deterministic=True)
+    return """SELECT h.ticker,h.instrument_type,h.market,h.currency,h.settlement
+      FROM financial_instrument_catalog h JOIN candidate_identity_v2 p
+        USING(ticker,instrument_type,market,currency,settlement)
+      WHERE h.instrument_type IN ('ACCIONES','CEDEARS','ETFS')
+        AND h.status='STALE' AND h.capability='MISSING_CURRENCY_OR_MARKET'
+        AND p.status='STALE' AND p.can_simulate=0
+        AND (h.market IN ('','UNKNOWN','NO_VERIFICADO') OR h.currency IN ('','UNKNOWN','NO_VERIFICADO'))
+        AND CASE WHEN json_valid(h.metadata_json) THEN
+          UPPER(h.settlement_source) IN ('IOL_COMPLEMENTARY','BYMA_PUBLIC_COMPLEMENTARY')
+          AND UPPER(json_extract(h.metadata_json,'$._discovery_source'))=UPPER(h.settlement_source)
+          AND NOT rc6_scanner_ppi_primary(h.settlement_source,h.metadata_json)
+        ELSE 0 END
+        AND (SELECT COUNT(*) FROM financial_instrument_catalog d
+          WHERE (d.ticker,d.instrument_type,d.market,d.currency,d.settlement)=
+                (h.ticker,h.instrument_type,h.market,h.currency,h.settlement))=1
+        AND (SELECT COUNT(*) FROM candidate_identity_v2 d
+          WHERE (d.ticker,d.instrument_type,d.market,d.currency,d.settlement)=
+                (h.ticker,h.instrument_type,h.market,h.currency,h.settlement))=1
+        AND EXISTS (SELECT 1 FROM financial_instrument_catalog f
+          WHERE f.ticker=h.ticker AND f.instrument_type=h.instrument_type AND f.settlement=h.settlement
+            AND f.status='AVAILABLE' AND f.capability='READY_PAPER_SPOT'
+            AND (h.market IN ('','UNKNOWN','NO_VERIFICADO') OR h.market=f.market)
+            AND (h.currency IN ('','UNKNOWN','NO_VERIFICADO') OR h.currency=f.currency)
+            AND rc6_scanner_ppi_attested(f.ticker,f.instrument_type,f.market,f.currency,
+                f.settlement,f.settlement_source,f.metadata_json))"""
 
 
 def ppi_option_full_key_evidence_reason(record):
@@ -549,7 +669,7 @@ def ppi_option_full_key_evidence_reason(record):
     return ""
 
 
-def _candidate_retry_ambiguities(connection):
+def _candidate_retry_ambiguities(connection, only_instrument=None):
     table = connection.execute("""SELECT 1 FROM sqlite_master
       WHERE type='table' AND name='complementary_contract_retry'""").fetchone()
     if not table:
@@ -562,17 +682,19 @@ def _candidate_retry_ambiguities(connection):
     required = {"ticker", "instrument_type", "market", "currency", "settlement", "reason"}
     if not required.issubset(columns):
         return set()
+    where = "" if only_instrument is None else " WHERE ticker=? AND instrument_type=?"
     return {
         tuple(str(value or "").strip().upper() for value in row[:5])
         for row in connection.execute("""SELECT ticker,instrument_type,market,currency,
-          settlement,reason FROM complementary_contract_retry""").fetchall()
+          settlement,reason FROM complementary_contract_retry""" + where,
+          only_instrument or ())
         if "AMBIG" in str(row[5] or "").upper()
     }
 
 
 def sync_candidate_universe(connection, checked_at, *,
                             freshness_seconds=PAPER_PPI_IDENTITY_LKG_SECONDS,
-                            bounded_batch=None):
+                            bounded_batch=None, only_instrument=None, database=None):
     """Atomically rebuild the legacy summary without projecting ambiguity to READY.
 
     ``candidate_universe`` intentionally remains keyed by ticker/family/market for
@@ -580,16 +702,25 @@ def sync_candidate_universe(connection, checked_at, *,
     to exactly one complete, fresh PPI-primary catalog identity.  Every other
     projection fails closed.
     """
+    if only_instrument is not None and bounded_batch is not None:
+        raise ValueError("PARTIAL_INSTRUMENT_REQUIRES_ATOMIC_PUBLICATION")
+    where = "" if only_instrument is None else " WHERE ticker=? AND instrument_type=?"
+    params = () if only_instrument is None else only_instrument
     rows = connection.execute("""SELECT ticker,instrument_type,market,currency,
       settlement,settlement_source,status,capability,last_seen_at,metadata_json
-      FROM financial_instrument_catalog
-      ORDER BY ticker,instrument_type,market,currency,settlement,last_seen_at""").fetchall()
+      FROM financial_instrument_catalog""" + where + """
+      ORDER BY ticker,instrument_type,market,currency,settlement,last_seen_at""", params).fetchall()
+    wire_aliases = {}
+    for row in rows:
+        if (row[6] in {"AVAILABLE", "STALE"}
+                and all(row[i] not in ("", "UNKNOWN", "NO_VERIFICADO", None) for i in (2, 3))):
+            wire_aliases.setdefault(tuple(row[:2]), set()).add(tuple(row[2:4]))
     grouped = {}
     for row in rows:
         ticker, family, market = (str(row[index] or "").strip().upper()
                                   for index in (0, 1, 2))
         grouped.setdefault((ticker, family, market), []).append(row)
-    retry_ambiguities = _candidate_retry_ambiguities(connection)
+    retry_ambiguities = _candidate_retry_ambiguities(connection, only_instrument)
 
     def explicit_projection(family, reasons, fallback_status, detail):
         """Classify WS15 residual families without a generic pending bucket."""
@@ -619,9 +750,13 @@ def sync_candidate_universe(connection, checked_at, *,
         full_key_reason = ppi_full_key_evidence_reason({
             "ticker": row[0], "instrument_type": row[1], "market": row[2],
             "currency": row[3], "settlement": row[4],
-            "settlement_source": row[5], "metadata_json": row[9]})
+            "settlement_source": row[5], "metadata_json": row[9]},
+            database=database, now=checked_at)
         if has_ppi_discovery and full_key_reason:
             reasons.append(full_key_reason)
+        if (row[5] == "REQUEST_CANDIDATE" and not full_key_reason
+                and len(wire_aliases.get(tuple(row[:2]), ())) != 1):
+            reasons.append("PPI_NATIVE_SETTLEMENT_IDENTITY_AMBIGUOUS")
         if any(value in {"", "UNKNOWN", "NO_VERIFICADO"}
                for value in identity_key):
             reasons.append("IDENTITY_INCOMPLETE")
@@ -692,10 +827,10 @@ def sync_candidate_universe(connection, checked_at, *,
 
     if bounded_batch is None:
         # Existing callers retain the original atomic full rebuild contract.
-        connection.execute("DELETE FROM candidate_universe")
+        connection.execute("DELETE FROM candidate_universe" + where, params)
         connection.executemany(
             "INSERT INTO candidate_universe VALUES(?,?,?,?,?,?,?,?)", projected)
-        connection.execute("DELETE FROM candidate_identity_v2")
+        connection.execute("DELETE FROM candidate_identity_v2" + where, params)
         connection.executemany(
             "INSERT INTO candidate_identity_v2 VALUES(?,?,?,?,?,?,?,?,?)", full)
         return
@@ -764,6 +899,65 @@ def persist(c, record):
                json.dumps(record["raw"], ensure_ascii=False, default=str)))
 
 
+def _unique_native_catalog_scope(con, ticker, family, market, currency):
+    keys = con.execute("""SELECT DISTINCT market,currency
+      FROM financial_instrument_catalog
+      WHERE ticker=? AND instrument_type=? AND status IN ('AVAILABLE','STALE')
+        AND market NOT IN ('','UNKNOWN','NO_VERIFICADO')
+        AND currency NOT IN ('','UNKNOWN','NO_VERIFICADO') LIMIT 2""",
+        (ticker, family)).fetchall()
+    return len(keys) == 1 and tuple(keys[0]) == (market, currency)
+
+
+def publish_native_settlement_receipt(store, identity, proof, checked_at):
+    """Publish a signed proof and its instrument's exact eligibility together."""
+    from contextlib import closing
+    from rc6_ppi_native_request_receipt import FIELD, verified_receipt
+
+    if not verified_receipt(proof, identity, database=store.path, now=checked_at,
+                            require_active=True):
+        return False
+    ticker, family, market, currency, settlement = identity
+    with closing(store.connect()) as con, con:
+        con.execute("PRAGMA busy_timeout=250")
+        con.execute("BEGIN IMMEDIATE")
+        state = con.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+        publication = con.execute("SELECT state FROM candidate_refresh_state WHERE id=1").fetchone()
+        if (state is None or tuple(state) != ("PRODUCTION_PAPER", 0)
+                or publication is None or publication[0] != "COMPLETE"):
+            return False
+        if not _unique_native_catalog_scope(con, ticker, family, market, currency):
+            return False
+        rows = con.execute("""SELECT * FROM financial_instrument_catalog
+          WHERE ticker=? AND instrument_type=? AND settlement=?
+            AND status IN ('AVAILABLE','STALE')
+            AND market NOT IN ('','UNKNOWN','NO_VERIFICADO')
+            AND currency NOT IN ('','UNKNOWN','NO_VERIFICADO') LIMIT 2""",
+            (ticker, family, settlement)).fetchall()
+        if len(rows) != 1:
+            return False
+        record = dict(rows[0])
+        if ((record["market"], record["currency"], record["status"], record["settlement_source"])
+                != (market, currency, "AVAILABLE", "REQUEST_CANDIDATE")
+                or not _candidate_timestamp_is_fresh(
+                    record["last_seen_at"], checked_at, PAPER_PPI_IDENTITY_LKG_SECONDS)):
+            return False
+        raw = json.loads(record["metadata_json"])
+        if not isinstance(raw, dict):
+            return False
+        previous = raw.get(FIELD)
+        if (verified_receipt(previous, identity, database=store.path, now=checked_at)
+                and previous["book"]["received_at"] >= proof["book"]["received_at"]):
+            return False
+        raw[FIELD] = proof
+        record["raw"] = raw
+        if ppi_full_key_evidence_reason(record, database=store.path, now=checked_at):
+            return False
+        persist(con, record)
+        sync_candidate_universe(con, checked_at, only_instrument=(ticker, family), database=store.path)
+        return True
+
+
 def lookup(store, symbol, kind, settlement, *, market=None, currency=None):
     """Una identidad ambigua no se resuelve eligiendo la primera fila."""
     ready_full_keys = set()
@@ -815,6 +1009,8 @@ def lookup(store, symbol, kind, settlement, *, market=None, currency=None):
         return None
     record = dict(rows[0])
     record["raw"] = json.loads(record.pop("metadata_json"))
+    # Recheck independently of a READY projection from before a rebuild.
+    full_key_reason = ppi_full_key_evidence_reason(record, database=getattr(store, "path", None))
     with store.connect() as c:
         ledger = []
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_identity_v2'").fetchone():
@@ -823,19 +1019,162 @@ def lookup(store, symbol, kind, settlement, *, market=None, currency=None):
         elif c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_universe'").fetchone():
             ledger = c.execute("SELECT can_simulate,status,detail FROM candidate_universe WHERE ticker=? AND instrument_type=? AND market=? AND settlement=?",
                 (symbol,kind,record["market"],settlement)).fetchall()
+        if (not full_key_reason and record["settlement_source"] == "REQUEST_CANDIDATE"
+                and not _unique_native_catalog_scope(c, symbol, kind, record["market"], record["currency"])):
+            full_key_reason = "PPI_NATIVE_SETTLEMENT_IDENTITY_AMBIGUOUS"
     if len(ledger) != 1 or not ledger[0][0] or ledger[0][1] != "AVAILABLE":
         record["_admission_reason"] = "CANDIDATE_GATE:" + (str(ledger[0][2]) if len(ledger)==1 else "NO_UNIQUE_CANDIDATE")
-    # Guard final lookup, including a stale READY projection from before a rebuild.
-    full_key_reason = ppi_full_key_evidence_reason(record)
     if full_key_reason:
         record["_admission_reason"] = full_key_reason
     return record
 
 
-def quote_terms(record, *, now=None):
+def _iol_spot_primary(record):
+    raw = record["raw"]
+    if not isinstance(raw, dict) or raw.get("_discovery_source") != "PPI_PRIMARY":
+        return False
+    source = record["settlement_source"]
+    if source == "PPI_FIELD":
+        return not ppi_full_key_evidence_reason(record)
+    if source != "REQUEST_CANDIDATE" or raw.get("settlement") not in (None, ""):
+        return False
+    try:
+        return (str(raw.get("ticker") or raw.get("symbol") or "").strip().upper(),
+                canonical_family(raw.get("type") or raw.get("instrumentType")),
+                canonical_market(raw.get("market")), cash_currency(raw.get("currency"))) == tuple(
+                    record[key] for key in ("ticker", "instrument_type", "market", "currency"))
+    except (ValueError, TypeError):
+        return False
+
+
+def _iol_local_etf_reference(key):
+    from rc6_performance.costs import MERV_LISTING_KNOWN_AT
+
+    ticker, family, market, currency, settlement = key
+    return {
+        "ticker": ticker, "instrument_type": family, "market": market,
+        "currency": currency, "settlement": settlement, "status": "OBSERVED_SHADOW",
+        "settlement_source": "BYMA_PUBLIC_COMPLEMENTARY",
+        "capability": "IOL_ETF_EXECUTION_TARIFF_UNVERIFIED",
+        "description": "gForce MSCI Merval FCIA ETF",
+        "last_seen_at": MERV_LISTING_KNOWN_AT, "run_id": "BYMA_FIMA_MERV_REFERENCE",
+        "raw": {"_discovery_source": "BYMA_PUBLIC_COMPLEMENTARY", "iol_local_etf_reference": True},
+    }
+
+
+def persist_iol_etf_observation(store, record, observation):
+    """Preserve direct market proof beside venue metadata, with no admission effect."""
+    from contextlib import closing
+    from rc6_performance.costs import local_etf_reference_keys
+
+    key = observation.quote.contract.key
+    if (key not in local_etf_reference_keys(observation.quote.observed_at)
+            or observation.current is None or not observation.quote.iol_trade_evidence
+            or record != _iol_local_etf_reference(key)):
+        raise ValueError("IOL_ETF_REFERENCE_IDENTITY_MISMATCH")
+    observed = dict(record, last_seen_at=observation.quote.observed_at)
+    observed["raw"] = dict(record["raw"], iol_current_sha256=observation.current.data_sha256,
+                           iol_book_sha256=observation.book.data_sha256)
+    with closing(store.connect()) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        previous = connection.execute("""SELECT settlement_source,metadata_json
+            FROM financial_instrument_catalog
+            WHERE (ticker,instrument_type,market,currency,settlement)=(?,?,?,?,?)""", key).fetchone()
+        if previous is None or (previous[0] == record["settlement_source"] and
+                                json.loads(previous[1]).get("iol_local_etf_reference") is True):
+            persist(connection, observed)
+
+
+def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
+    """Select exact stored keys for requalification against IOL market data."""
+    from contextlib import closing
+    from rc6_dynamic_universe.routing import EQUITY_FAMILIES
+    from rc6_performance.costs import local_etf_reference_keys
+
+    families = set(EQUITY_FAMILIES)
+    references = ()
+    if include_contracts:
+        from rc6_fixed_income_paper_strategy import FAMILIES
+        families.update(FAMILIES)
+        families.add("OPCIONES")
+        references = tuple(key for key in local_etf_reference_keys(now)
+                           if identity is None or tuple(identity) == key)
+    slots = ",".join("?" for _ in families)
+    scope = ""
+    parameters = tuple(sorted(families))
+    instrument = None
+    if identity is not None:
+        scope = "AND (f.ticker,f.instrument_type,f.market,f.currency,f.settlement)=(?,?,?,?,?)"
+        parameters += tuple(identity)
+        instrument = tuple(identity[:2])
+    with closing(store.connect()) as c:
+        has_ledger = c.execute("""SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name='candidate_identity_v2'""").fetchone() is not None
+        rows = c.execute(f"""SELECT f.*, p.can_simulate AS ledger_allowed, p.status AS ledger_status,
+            p.detail AS ledger_detail FROM financial_instrument_catalog f
+            JOIN candidate_identity_v2 p USING(ticker,instrument_type,market,currency,settlement)
+            WHERE f.instrument_type IN ({slots}) AND f.status='AVAILABLE'
+              AND ((f.instrument_type<>'OPCIONES' AND f.capability='READY_PAPER_SPOT') OR
+                  (f.instrument_type='OPCIONES' AND f.capability='READY_PAPER_OPTION_LONG'
+                   AND f.currency='ARS' AND f.settlement='INMEDIATA'))
+              AND f.market='BYMA'
+              AND f.currency IN ('ARS','USD') AND f.settlement IN ('INMEDIATA','A-24HS')
+              AND NOT EXISTS (SELECT 1 FROM financial_instrument_catalog other
+                WHERE other.ticker=f.ticker AND other.instrument_type=f.instrument_type
+                  AND other.status IN ('AVAILABLE','STALE')
+                  AND other.market NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                  AND other.currency NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                  AND (other.market!=f.market OR other.currency!=f.currency))
+              {scope} ORDER BY f.instrument_type,f.ticker,f.settlement""", parameters).fetchall() if has_ledger else ()
+        ambiguities = _candidate_retry_ambiguities(c, instrument)
+        if references and c.execute("""SELECT 1 FROM financial_instrument_catalog
+                    WHERE ticker=? AND status IN ('AVAILABLE','STALE')
+                      AND market NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                      AND currency NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                      AND (market<>? OR currency<>?) LIMIT 1""",
+                                           (references[0][0], *references[0][2:4])).fetchone():
+            references = ()
+    result = {}
+    replaceable = {"PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED", "PPI_NATIVE_SETTLEMENT_RECEIPT_INVALID",
+                   "PPI_FRESHNESS_STALE"}
+    for row in rows:
+        record = dict(row)
+        key = tuple(record[field] for field in ("ticker", "instrument_type", "market", "currency", "settlement"))
+        # The old catalog date identifies the origin of this key. IOL checks
+        # the current asset, currency and settlement at each market read.
+        if key in ambiguities or not _candidate_timestamp_is_fresh(
+                record["last_seen_at"], now.isoformat(), None):
+            continue
+        try:
+            record["raw"] = json.loads(record.pop("metadata_json"))
+        except (ValueError, TypeError):
+            continue
+        if not _iol_spot_primary(record):
+            continue
+        ledger_proved = record["ledger_status"] == "AVAILABLE" and record["ledger_allowed"] == 1
+        reasons = set(str(record["ledger_detail"] or "").split(";"))
+        awaiting_iol = (key[1] in EQUITY_FAMILIES and
+                        record["settlement_source"] in {"PPI_FIELD", "REQUEST_CANDIDATE"} and
+                        record["ledger_status"] == "AVAILABLE" and record["ledger_allowed"] == 0 and
+                        bool(reasons) and reasons <= replaceable)
+        if ledger_proved or awaiting_iol:
+            result[key] = record
+    for key in references:
+        if key not in ambiguities:
+            result.setdefault(key, _iol_local_etf_reference(key))
+    return result
+
+
+def quote_terms(record, *, now=None, iol_live_settlement=False):
     if record is None:
         return {"currency": None, "market": None, "metadata_source": None,
                 "opening_block_reason": "Falta catálogo confirmado o la identidad es ambigua"}
+    if iol_live_settlement and record.get("raw", {}).get("iol_local_etf_reference") is True:
+        contract = InstrumentContract(record["ticker"], "ETFS", record["currency"], record["market"],
+                                      record["settlement"], Decimal(1), Decimal(1),
+                                      "BYMA_FIMA_MERV_REFERENCE", minimum_quantity=Decimal(1))
+        return {"currency": contract.currency, "market": contract.market, "contract": contract,
+                "metadata_source": contract.metadata_source, "opening_block_reason": record["capability"]}
     spec = None
     try:
         spec = contract_for(record)
@@ -850,7 +1189,8 @@ def quote_terms(record, *, now=None):
         reason = record["_admission_reason"]
     if not _candidate_has_ppi_primary(record.get("settlement_source"), json.dumps(record.get("raw") or {})):
         reason = "PPI_PRIMARY_IDENTITY_NOT_VERIFIED"
-    full_key_reason = ppi_full_key_evidence_reason(record)
+    full_key_reason = ("" if iol_live_settlement and _iol_spot_primary(record)
+                       else ppi_full_key_evidence_reason(record))
     if full_key_reason:
         reason = full_key_reason
     checked = now or datetime.now(ZoneInfo("UTC"))
@@ -866,10 +1206,10 @@ def quote_terms(record, *, now=None):
             and not _candidate_timestamp_is_fresh(
                 bridge.get("observed_at"), checked.isoformat(), 86400)):
         reason = "CONTRACT_EVIDENCE_STALE"
-    if not _candidate_timestamp_is_fresh(
-            record.get("last_seen_at"), checked.isoformat(),
-            PAPER_PPI_IDENTITY_LKG_SECONDS):
-        reason = "PPI_FRESHNESS_STALE"
+    identity_age_limit = None if iol_live_settlement else PAPER_PPI_IDENTITY_LKG_SECONDS
+    if not _candidate_timestamp_is_fresh(record.get("last_seen_at"), checked.isoformat(),
+                                         identity_age_limit):
+        reason = "IOL_CATALOG_LINEAGE_CLOCK_INVALID" if iol_live_settlement else "PPI_FRESHNESS_STALE"
     holiday_reason = rc6_underlying_opening_block(record["ticker"], record["instrument_type"])
     if holiday_reason:
         reason = holiday_reason if not reason else f"{reason}; {holiday_reason}"

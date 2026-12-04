@@ -42,9 +42,13 @@ def _normalise(row: Any) -> dict[str, Any]:
     absent = [name for name in required if not row.get(name)]
     if absent:
         return _insufficient(row, "Faltan " + ", ".join(absent))
+    if str(row["original_decision"]).strip().upper() in {"", "UNKNOWN", "NO_VERIFICADO"}:
+        return _insufficient(row, "Falta la decisión factual verificable")
     if row.get("comparable") is not True:
         return _insufficient(row, "No hay snapshot contemporáneo comparable")
     outcome = str(row.get("outcome") or "").upper()
+    if outcome == "INSUFFICIENT_EVIDENCE":
+        return _insufficient(row, str(row.get("reason") or "Falta evidencia contemporánea comparable"))
     if outcome not in VALID_OUTCOMES:
         return _insufficient(row, "Resultado contrafáctico no verificado")
     return {
@@ -71,6 +75,12 @@ def _evidence_fallback(root: Path | str | None = None, *, loader=None) -> dict[s
         candidates.extend((base / "decision_evidence_counterfactual_latest.json",
                            base / "decision_evidence_latest.json",
                            base.parent / "reports" / "decision_evidence_latest.json"))
+    else:
+        from cg_paper_workspace import artifact_root
+        try:
+            candidates.append(artifact_root() / "reports" / "decision_evidence_counterfactual_latest.json")
+        except (OSError, ValueError):
+            pass
     evidence_root = os.getenv("RC6_DECISION_EVIDENCE_ROOT", "").strip()
     if evidence_root:
         candidates.extend((Path(evidence_root) / "decision_evidence_counterfactual_latest.json",
@@ -81,14 +91,43 @@ def _evidence_fallback(root: Path | str | None = None, *, loader=None) -> dict[s
     for path in candidates:
         try:
             loaded = loader(path) if loader else json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and (not loader or loaded.get('decisions') or loaded.get('compact_projection') is True):
+            if isinstance(loaded, dict) and isinstance(loaded.get("decisions"), list):
                 payload = loaded
                 break
+            if loader and loaded is not None:
+                raise ValueError("PUBLICATION_SHAPE")
         except (FileNotFoundError, OSError, json.JSONDecodeError):
             if loader:
                 raise
             continue
-    decisions = payload.get("decisions") if isinstance(payload.get("decisions"), list) else []
+    if not payload:
+        return {}
+    decisions = payload["decisions"]
+    compact = payload.get("compact_projection") is True
+    if compact and (payload.get("read_only") is not True or payload.get("real_orders_authorized") is not False):
+        if loader:
+            raise ValueError("PUBLICATION_SAFETY_INVALID")
+        return {}
+    if loader and compact and not decisions and not payload.get("projection_status"):
+        # Older compact files omit source status. Only consult the full receipt
+        # for this publication, subject to the same bounded reader.
+        for full in dict.fromkeys([path.with_name("decision_evidence_latest.json"),
+                                   *(p for p in candidates if p.name == "decision_evidence_latest.json")]):
+            try:
+                peer = loader(full)
+            except (OSError, ValueError):
+                continue
+            if (not peer or peer.get("generated_at") != payload.get("generated_at")
+                    or peer.get("source") != payload.get("source") or peer.get("read_only") is not True
+                    or peer.get("real_orders_authorized") is not False or not isinstance(peer.get("decisions"), list)):
+                continue
+            payload = {**payload, "projection_status": peer.get("projection_status"),
+                       "projection_reason": peer.get("projection_reason"),
+                       "source_error_code": peer.get("source_error_code"),
+                       "inspected_decisions": len(peer["decisions"])}
+            break
+    measured = payload.get("projection_status") == "VERIFIED_PRIVATE_SOURCE"
+    inspected = payload.get("inspected_decisions") if compact else len(decisions) if measured else None
     rows: list[dict[str, Any]] = []
     for decision in decisions[:100] if loader else decisions:
         if not isinstance(decision, dict) or decision.get("state") != "VERIFIED":
@@ -107,7 +146,7 @@ def _evidence_fallback(root: Path | str | None = None, *, loader=None) -> dict[s
             if state == "INSUFFICIENT_EVIDENCE":
                 outcome = "INSUFFICIENT_EVIDENCE"
                 reason = "SHADOW: " + str(profile.get("reason") or "Falta evidencia contemporánea")
-            elif state == "HARD_SAFETY_BLOCKED" or action == "HOLD":
+            elif state in {"EVALUATED", "VERIFIED", "HARD_SAFETY_BLOCKED"} and action == "HOLD":
                 outcome = "WOULD_WARN" if factual in {"BUY", "OPEN", "OPENED_SIMULATED", "ENTER"} else "WOULD_REJECT"
                 reason = "SHADOW: " + str(profile.get("reason") or "Perfil habría mantenido HOLD")
             elif state in {"EVALUATED", "VERIFIED"} and action in {"CANDIDATE_OPEN", "BUY", "OPEN"}:
@@ -127,18 +166,27 @@ def _evidence_fallback(root: Path | str | None = None, *, loader=None) -> dict[s
                 "compared_at": payload.get("generated_at") or evidence_at,
                 "profile": profile.get('name'),
                 "currency": decision.get('currency'), "family": decision.get('asset_class'),
+                "market": decision.get("market"), "settlement": decision.get("settlement"),
             })
-    if not rows:
-        return {}
+    empty_reason = "PUBLISHED_SAMPLE_SCOPE_UNVERIFIED"
+    if payload.get("sample_truncated") is True:
+        empty_reason = "PUBLICATION_SAMPLE_TRUNCATED"
+    elif measured and type(inspected) is int:
+        empty_reason = "PUBLISHED_EMPTY_SAMPLE" if inspected == 0 else "NO_COMPARABLE_PROFILES_IN_SAMPLE"
+    elif payload.get("projection_reason") == "PAPER_PRIVATE_SOURCE_UNAVAILABLE":
+        empty_reason = "PAPER_PRIVATE_SOURCE_UNAVAILABLE"
     return {
         "generated_at": payload.get("generated_at"),
         "source": str(payload.get("source") or "decision_evidence_snapshots/read-only") + " · SHADOW_DUAL_EVALUATION",
-        "entries": rows[:100],
-        "compact_projection": payload.get("compact_projection") is True,
+        "entries": rows,
+        "empty_reason": empty_reason, "inspected_decisions": inspected,
+        "source_error_code": payload.get("source_error_code"),
+        "sample_truncated": payload.get("sample_truncated") is True,
+        "compact_projection": compact,
     }
 
 
-def read_bounded(root=None, *, as_of, offset=0, limit=10):
+def read_bounded(root=None, *, as_of, offset=0, limit=10, db_path=None, session=None):
     """Web adapter to historical publications, independent of LIVE SHADOW.
 
     One MiB per fixed file, at most100 comparisons,10 rows per page. Existing
@@ -160,23 +208,42 @@ def read_bounded(root=None, *, as_of, offset=0, limit=10):
             value=json.loads(raw)
             if not isinstance(value,dict): raise ValueError('PUBLICATION_SHAPE')
             return value
-        except FileNotFoundError: return {}
+        except FileNotFoundError: return None
     empty={'rows':[],'counts':{},'total':None,'source':'counterfactual published evidence',
-           'state':'NO_VERIFICADO','reason':'SIN_PUBLICACION','scope':'At most100 published comparisons; not a full-history metric'}
+           'state':'NO_VERIFICADO','reason':'SIN_PUBLICACION','scope':'Muestra de hasta 100 comparaciones publicadas'}
     if type(offset) is not int or offset<0 or type(limit) is not int or not 1<=limit<=10:
         raise ValueError('COUNTERFACTUAL_PAGE_BUDGET')
+    from rc6_counterfactual_close import read_page
+    closed = read_page(as_of=as_of, offset=offset, limit=limit, db_path=db_path, root=root, session=session)
+    if closed is not None:
+        return closed
     try:
         raw=load(snapshot_path(root))
         source=SNAPSHOT_NAME
-        if not isinstance(raw.get('entries'),list) or not raw.get('entries'):
+        if raw is None:
             raw=_evidence_fallback(root,loader=load)
             source=('decision_evidence_counterfactual_latest.json' if raw.get('compact_projection') else
                     'decision_evidence_latest.json')+' · published profile comparisons'
+        elif not isinstance(raw.get("entries"), list):
+            return empty | {"reason": "PUBLICATION_SHAPE"}
         generated=clock(raw.get('generated_at'))
         if not generated or generated>as_of:
             return empty|{'reason':'PUBLICATION_CLOCK_UNVERIFIED' if raw else 'SIN_PUBLICACION'}
         entries=raw.get('entries')
         if not isinstance(entries,list): return empty|{'reason':'PUBLICATION_SHAPE'}
+        if not entries:
+            if source == SNAPSHOT_NAME:
+                measured = (raw.get("sample_complete") is True and type(raw.get("inspected_decisions")) is int
+                            and raw["inspected_decisions"] == 0)
+                reason = "PUBLISHED_EMPTY_SAMPLE" if measured else "PUBLISHED_SAMPLE_SCOPE_UNVERIFIED"
+            else:
+                reason = raw["empty_reason"]
+            result = empty | {"reason": reason, "source": source, "as_of": generated.isoformat(),
+                              "inspected_decisions": raw.get("inspected_decisions"),
+                              "source_error_code": raw.get("source_error_code")}
+            if reason == "PUBLISHED_EMPTY_SAMPLE":
+                return result | {"state":"HISTORICAL_OBSERVABLE", "counts":dict.fromkeys((*VALID_OUTCOMES, "INSUFFICIENT_EVIDENCE"), 0), "total":0}
+            return result
         rows=[]
         for item in entries[:100]:
             row=_normalise(item)
@@ -186,12 +253,13 @@ def read_bounded(root=None, *, as_of, offset=0, limit=10):
             original=item if isinstance(item,dict) else {}
             row.update(currency=original.get('currency') or 'NO_VERIFICADO',
                        family=original.get('family') or 'NO_VERIFICADO',profile=original.get('profile'),
+                       market=original.get("market"), settlement=original.get("settlement"),
                        as_of=row.get('compared_at'),entry_authority=False)
             rows.append(row)
         counts={key:sum(r['outcome']==key for r in rows) for key in (*VALID_OUTCOMES,'INSUFFICIENT_EVIDENCE')}
         return empty|{'state':'HISTORICAL_OBSERVABLE','reason':'HISTORICAL_PUBLICATION_NOT_LIVE',
             'rows':rows[offset:offset+limit],'total':len(rows),'counts':counts,
-            'source':source,'as_of':generated.isoformat(),'sample_truncated':len(entries)>100}
+            'source':source,'as_of':generated.isoformat(),'sample_truncated':len(entries)>100 or raw.get("sample_truncated") is True}
     except (OSError,ValueError,TypeError):
         return empty|{'reason':'PUBLICATION_REJECTED'}
 
