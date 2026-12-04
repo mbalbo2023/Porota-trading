@@ -158,6 +158,7 @@ TABLE_FIELDS = {
     "paper_exit_reader_state": "id heartbeat_at state detail",
     "paper_runtime_state": "id heartbeat_at state detail",
     "intraday_scalping_iol_cycles": "attempted_at completed_at evaluated_count detail",
+    "universe_cycle_metrics": "id started_at finished_at detail",
     "intraday_scalping_worker_state": "id heartbeat_at state selected successful failed confirmed_identities candidates real_orders_sent detail",
     "paper_caucion_cash_sweep_state": "id heartbeat_at state last_attempt_at code paper_id real_orders_sent detail",
     "api_health": "component state detail checked_at last_success_at source",

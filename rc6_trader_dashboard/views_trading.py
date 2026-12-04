@@ -1,7 +1,8 @@
 """Family-specific fields never fall back to an equity signal."""
 from .components import PAGE_REASONS, Field, clock_text, definition_list, e, fields, metric, notice, unverified
 from .projection import UNKNOWN, freshness, json_object
-from .datasets import shadow_rows, family_summary
+from .datasets import shadow_rows, family_summary, paper_family_activity
+from .navigation import view_path
 from .view_common import render_table, CATALOG, CATALOG_DETAIL, OPPORTUNITIES, OPPORTUNITY_DETAIL
 
 FAMILY_GROUPS = {
@@ -24,6 +25,9 @@ STRATEGIES = fields("family|Familia;strategy|Estrategia;status|Estado de estrate
 STRATEGY_DETAIL = fields("ledger_rows|Variantes evaluadas por el registro de aptitud|count;paused|Variantes con pausa explícita|count;catalog_as_of|Inventario de catálogo|time;readiness_as_of|Registro de aptitud|time;evaluated|Variantes distintas en el planificador|count;exit_priority|Variantes priorizadas por posición|count;signal_evaluated|Señales nativas evaluadas en selección|count;lifecycle_owner|Lifecycle owner;eligible|Eligible|number;tradeable|Tradeable|number;hot|HOT|number;cadence|Cadencia;as_of|Última evaluación|time;open_positions|Posiciones abiertas|number;trades_today|Operaciones hoy|number;net_pnl|PnL neto|money;blocker|Principal bloqueo;source_authority|Autoridad de fuente")
 FAMILY_CATALOG = fields("family|Familia;candidates|Variantes en catálogo|count;ready|Aptas en catálogo|count")
 FAMILY_CATALOG_DETAIL = fields("ledger_rows|Variantes en el registro de aptitud|count;paused|En pausa explícita|count;catalog_as_of|Último inventario de catálogo|time;readiness_as_of|Último chequeo de aptitud|time")
+PAPER_FAMILY = fields("family|Familia;state|Estado PAPER;eligible|Variantes IOL|count;fresh_pairs|Pares frescos|count;reason|Motivo")
+PAPER_FAMILY_DETAIL = (*fields("selected|Seleccionadas en el ciclo|count;catalog_variants|Variantes en catálogo|count;ready|Aptas en el registro de catálogo|count;as_of|Corte del escáner|time"),
+                       *FAMILY_CATALOG_DETAIL)
 
 SCALPING_REASONS = {
     "IOL_SCALPING_WINDOW_WARMING": "Las ventanas aún están reuniendo muestras.",
@@ -39,6 +43,21 @@ def family_catalog_note(shadow):
         return "El corte SHADOW publicó el enrutamiento sin filas. Se muestra la aptitud del catálogo."
     reason = PAGE_REASONS.get(shadow.reason, "El corte SHADOW no acredita el enrutamiento por familia.")
     return reason + " Se muestra la aptitud del catálogo."
+
+
+def render_paper_family_status(p, destination, tab):
+    page = paper_family_activity(p)
+    return family_view_link(destination, tab, shadow=True) + render_table(
+        p, destination, tab, page, "Seguimiento PAPER por familia", PAPER_FAMILY,
+        PAPER_FAMILY_DETAIL, aggregate=True, identity=False, evidence=False, note=page.reason)
+
+
+def family_view_link(destination, tab, *, shadow):
+    href = view_path(destination, tab)
+    if shadow:
+        href += "?family_view=shadow"
+    label = "Ver observación SHADOW" if shadow else "Volver a seguimiento PAPER"
+    return f"<p class='source-line'><a class='button' href='{e(href)}'>{label}</a></p>"
 
 
 def scalping_status(p):
@@ -102,11 +121,15 @@ def family_detail_fields(family, tab=None):
 
 def render(p, destination, tab):
     if tab == "resumen":
+        iol = getattr(p, "market_provider", None) == "IOL_REST"
+        if iol and p.filters.get("family_view") != "shadow":
+            return render_paper_family_status(p, destination, tab)
+        switch = family_view_link(destination, tab, shadow=False) if iol else ""
         page = shadow_rows(p, "strategies")
         if page.state != "AVAILABLE" or page.total == 0:
-            return render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
+            return switch + render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
                                 FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, aggregate=True, note=family_catalog_note(page))
-        return render_table(p, destination, tab, page, "Routing de familias · evaluación SHADOW", STRATEGIES, STRATEGY_DETAIL,
+        return switch + render_table(p, destination, tab, page, "Routing de familias · evaluación SHADOW", STRATEGIES, STRATEGY_DETAIL,
                             aggregate=True,
                             note="Estas filas provienen del puente de observación sin writer. OBSERVE_ONLY aquí no describe al observer PAPER: sus posiciones y decisiones factuales están en En Vivo. HOT prioriza observación, no es BUY. Readiness no concede entry_authority.")
     if tab == "cauciones":

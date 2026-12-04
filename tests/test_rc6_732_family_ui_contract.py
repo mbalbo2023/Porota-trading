@@ -1,13 +1,19 @@
 """Bounded UI contract regressions for the RC6 #732 findings."""
 import unittest
+from datetime import datetime, timezone
+import json
+from pathlib import Path
 import re
+import sqlite3
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import da_dashboard_ux_hf6 as legacy_ux
 import bg_paper_dashboard as legacy_dashboard
 from er_dashboard_truth_projection_rc6 import normalize_family
 from rc6_trader_dashboard import components, view_common, views_analytics, views_instruments, views_trading, views_universe
-from rc6_trader_dashboard.projection import Page
+from rc6_trader_dashboard.datasets import paper_family_activity
+from rc6_trader_dashboard.projection import Page, Projection, Store
 
 
 class FamilyUiContractTests(unittest.TestCase):
@@ -37,6 +43,43 @@ class FamilyUiContractTests(unittest.TestCase):
         self.assertIn("OBLIGACIONES", legacy_ux.families_for_group("on"))
         self.assertIn("OBLIGACIONES", views_trading.FAMILY_GROUPS["renta-fija"])
         self.assertIn("metadata.nominal_unit", [f.key for f in views_instruments.family_fields("OBLIGACIONES")])
+
+    def test_paper_families_use_only_current_release_cycle_and_factual_decision(self):
+        now = datetime(2026, 12, 4, 13, 42, tzinfo=timezone.utc)
+        started = "2026-12-04T13:41:00+00:00"
+        finished = "2026-12-04T13:41:55+00:00"
+        scan = {"source_sha": "a" * 40, "source_tree": "b" * 40, "complete": True,
+                "eligible": {"ACCIONES": 78, "BONOS": 3}, "selected": {"BONOS": 1}, "fresh_pairs": {"BONOS": 1}}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "family-ledger.db"
+            with sqlite3.connect(path) as db:
+                db.executescript("""CREATE TABLE universe_cycle_metrics(id INTEGER PRIMARY KEY,started_at,finished_at,detail);
+                  CREATE TABLE paper_decisions(id INTEGER PRIMARY KEY,source,decision_key,action,decided_at,features_json,reason);
+                  CREATE TABLE paper_caucion_cash_sweep_state(id INTEGER PRIMARY KEY,heartbeat_at,code,real_orders_sent);""")
+                db.execute("INSERT INTO universe_cycle_metrics VALUES(1,?,?,?)",
+                           (started, finished, "Factura de ciclo " + json.dumps({"paper_family_scan": scan})))
+                db.execute("INSERT INTO paper_decisions VALUES(1,?,?,?,?,?,?)",
+                           ("PRODUCTION_PAPER", "FI_EVIDENCE_GATED_PAPER_V1:AL30:BONOS:A-24HS:ARS:BYMA:BUCKET:HOLD",
+                            "HOLD", finished, json.dumps({"reason_code": "FI_EVIDENCE_RELEASE_PIN_MISSING"}), "HOLD"))
+                db.execute("INSERT INTO paper_caucion_cash_sweep_state VALUES(1,?,?,0)",
+                           (finished, "SWEEP_WINDOW_NOT_OPEN"))
+            with patch.dict("os.environ", {"POROTA_BUILD_SHA": scan["source_sha"], "POROTA_CANDIDATE_TREE_SHA": scan["source_tree"]}):
+                with Store(path, now=now) as store:
+                    rows = {r["family"]: r for r in paper_family_activity(Projection(store)).rows}
+                self.assertEqual(set(rows), legacy_ux.OPERATIONAL_FAMILIES)
+                self.assertEqual((rows["BONOS"]["eligible"], rows["BONOS"]["fresh_pairs"]), (3, 1))
+                self.assertEqual(rows["BONOS"]["reason"], "Falta el manifiesto aprobado de renta fija")
+                self.assertEqual((rows["ETFS"]["eligible"], rows["ETFS"]["state"]), (0, "Sin variantes en el escáner"))
+                self.assertEqual(rows["CAUCIONES"]["reason"], "La ventana de colocación está cerrada")
+                self.assertIsNone(rows["FUTUROS"]["eligible"])
+                with Store(path, now=now.replace(minute=50)) as store:
+                    stale = {r["family"]: r for r in paper_family_activity(Projection(store)).rows}
+                self.assertIsNone(stale["BONOS"]["eligible"])
+                self.assertEqual(stale["BONOS"]["state"], "Sin corte vigente")
+            with patch.dict("os.environ", {"POROTA_BUILD_SHA": "c" * 40, "POROTA_CANDIDATE_TREE_SHA": scan["source_tree"]}):
+                with Store(path, now=now) as store:
+                    mismatched = {r["family"]: r for r in paper_family_activity(Projection(store)).rows}
+                self.assertIsNone(mismatched["ACCIONES"]["fresh_pairs"])
 
     def test_legacy_aliases_do_not_duplicate_family_rows_or_totals(self):
         for group in legacy_ux.FAMILY_GROUPS:

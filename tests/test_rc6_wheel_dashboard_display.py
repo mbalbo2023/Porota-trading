@@ -65,9 +65,13 @@ class WheelDashboardTest(unittest.TestCase):
 
     def test_rejected_shadow_keeps_catalog_and_market_clock_visible(self):
         trading = self.page("/trading")
-        self.assertIn("Aptitud del catálogo por familia", trading)
+        self.assertIn("Seguimiento PAPER por familia", trading)
+        self.assertIn("Ver observación SHADOW", trading)
         self.assertNotIn("Estado de estrategia", trading)
         self.assertNotIn("Autoridad de entrada", trading)
+        shadow = self.page("/trading", family_view="shadow")
+        self.assertIn("Aptitud del catálogo por familia", shadow)
+        self.assertIn("Volver a seguimiento PAPER", shadow)
         universe = self.page("/universo")
         self.assertIn("Embudo sin un corte verificable", universe)
         self.assertIn("11:59:52 ART", universe)

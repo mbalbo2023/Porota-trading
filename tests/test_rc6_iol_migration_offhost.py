@@ -602,6 +602,48 @@ def test_local_etf_reference_bootstraps_read_scope_and_holds_until_cost_is_attri
         assert connection.execute("SELECT count(*) FROM paper_fills").fetchone()[0] == 0
 
 
+def test_iol_catalog_does_not_load_metadata_for_ineligible_ledger_rows(tmp_path, monkeypatch):
+    import bf_production_paper_observer as observer
+    import bu_instrument_catalog as catalog
+
+    store = PaperStore(str(tmp_path / "iol-catalog.db"))
+    observer._support_schema(store)
+    now = AT.isoformat()
+    states = (
+        ("IOL_EQ", "ACCIONES", "AVAILABLE", 0, "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED"),
+        ("IOL_HOLD", "ACCIONES", "AVAILABLE", 0, "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED;IDENTITY_INCOMPLETE"),
+        ("IOL_FI", "BONOS", "AVAILABLE", 1, "READY_PAPER_SPOT"),
+        ("IOL_UNREADY_FI", "BONOS", "AVAILABLE", 0, "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED"),
+        ("IOL_PAUSED", "ACCIONES", "PAUSED_EXPLICIT", 0, "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED"),
+        ("IOL_AMBIGUOUS", "ACCIONES", "AVAILABLE", 1, "READY_PAPER_SPOT"),
+    )
+    with store.connect() as connection:
+        catalog.sync_candidate_universe(connection, now)
+        for ticker, family, status, allowed, detail in states:
+            key = (ticker, family, "BYMA", "ARS", "A-24HS")
+            raw = {"ticker": ticker, "type": family, "market": "BYMA", "currency": "ARS", "_discovery_source": "PPI_PRIMARY"}
+            connection.execute("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (*key, "REQUEST_CANDIDATE", "", now, "TEST", "AVAILABLE", "READY_PAPER_SPOT", json.dumps(raw)))
+            connection.execute("INSERT INTO candidate_identity_v2 VALUES(?,?,?,?,?,?,?,?,?)",
+                               (*key, allowed, status, detail, now))
+        connection.execute("""INSERT INTO financial_instrument_catalog VALUES
+            ('IOL_AMBIGUOUS','ACCIONES','BYMA','USD','INMEDIATA','REQUEST_CANDIDATE','','2026-12-04','TEST',
+            'STALE','READY_PAPER_SPOT','{}')""")
+    inspected = set()
+    primary = catalog._iol_spot_primary
+
+    def count_primary(record):
+        inspected.add(record["ticker"])
+        return primary(record)
+
+    monkeypatch.setattr(catalog, "_iol_spot_primary", count_primary)
+    result = catalog.iol_spot_catalog(store, now=AT, include_contracts=True)
+    assert {key[0] for key in result if key[0].startswith("IOL_")} == {"IOL_EQ", "IOL_FI"}
+    assert inspected == {"IOL_EQ", "IOL_HOLD", "IOL_FI"}
+    exact = ("IOL_AMBIGUOUS", "ACCIONES", "BYMA", "ARS", "A-24HS")
+    assert not catalog.iol_spot_catalog(store, now=AT, identity=exact, include_contracts=True)
+
+
 def test_iol_inmarket_candle_evidence_binds_both_frames_to_receipts(tmp_path, monkeypatch):
     path = tmp_path / "sample.db"
     store = PaperStore(str(path))
