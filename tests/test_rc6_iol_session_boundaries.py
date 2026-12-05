@@ -85,6 +85,21 @@ def test_rest_open_reopen_holiday_and_late_restart(tmp_path, tmp_path_factory):
         assert wire.calls == ["token", "token", "depth", "depth"]
 
 
+def test_fixed_income_depth_returns_book_and_physical_read_receipts_at_open(tmp_path, tmp_path_factory):
+    identity = ("AL30", "BONOS", "BYMA", "ARS", "INMEDIATA")
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, identity) as (_, client, wire, _):
+        wire.now = at(9, 10, 30)
+        register(client, "scanner")
+        books, reads = [], []
+        for endpoint in ("asset", "depth"):
+            client.market_read(endpoint, identity, consumer="scanner", priority="HOT",
+                               native_books=books, read_receipts=reads)
+        assert wire.calls == ["token", "AL30", "depth"]
+        assert [(read["endpoint"], read["wire_calls"]) for read in reads] == [("asset", 2), ("depth", 1)]
+        assert len(books) == 1 and books[0]["session_fingerprint"] == reads[-1]["generation"]
+        assert books[0]["receipt_sha256"]
+
+
 def test_pacing_past_close_creates_no_physical_start_or_false_quota_receipt(tmp_path, tmp_path_factory):
     with open_fixture_iol_gateway(tmp_path, tmp_path_factory) as (owner, client, wire, advance):
         reference, health = _scheduled_reference_clients(owner, client)

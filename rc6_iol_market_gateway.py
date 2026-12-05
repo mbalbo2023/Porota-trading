@@ -591,7 +591,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         before = self._rest.wire_attempts
         oauth_before = self._rest.oauth_attempts
 
-        def receipt(state, **fields):
+        def wire_response(state, **fields):
             if reference:
                 fields["oauth_wire_calls"] = self._rest.oauth_attempts - oauth_before
             return self._response(state, wire_calls=self._rest.wire_attempts - before, **fields)
@@ -629,7 +629,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 if len(_canonical_bytes(body)) > 120_000:
                     raise IOLRestError("IOL_GATEWAY_REFERENCE_PAYLOAD_OVERSIZE")
                 proof = {"provider": SOURCE, "session_generation": self._generation, **body}
-                return receipt("OK", receipt_sha256=_sha(proof), **body)
+                return wire_response("OK", receipt_sha256=_sha(proof), **body)
             fixed_income = identity[1] in FIXED_INCOME_FAMILIES
             if fixed_income and endpoint == "asset":
                 self._fi_assets.pop(consumer, None)
@@ -726,19 +726,19 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                   and reservation.identity == identity):
                 self._scanner_wire = replace(
                     reservation, pending_calls=1, expires_at=governor.clock() + NATIVE_RPC_WAIT_SECONDS)
-            return receipt("OK", receipt_sha256=_sha(proof), **body, **fields)
+            return wire_response("OK", receipt_sha256=_sha(proof), **body, **fields)
         except CircuitOpenError:
-            return receipt("IOL_GATEWAY_RATE_HOLD")
+            return wire_response("IOL_GATEWAY_RATE_HOLD")
         except IOLRestError as exc:
             state = str(exc)
             status = exc.status_code if type(exc.status_code) is int else None
             if status == 404 and state == "IOL_REST_HTTP_ERROR":
                 state = "IOL_HTTP_404_" + endpoint.upper()
             retry = exc.retry_after if type(exc.retry_after) is int and exc.retry_after >= 0 else None
-            return receipt(state if _REASON.fullmatch(state) else "IOL_GATEWAY_READ_FAILED",
-                           http_status=status, retry_after_seconds=retry)
+            return wire_response(state if _REASON.fullmatch(state) else "IOL_GATEWAY_READ_FAILED",
+                                 http_status=status, retry_after_seconds=retry)
         except (ValueError, TypeError, OSError):
-            return receipt("IOL_GATEWAY_MARKET_PAYLOAD_INVALID")
+            return wire_response("IOL_GATEWAY_MARKET_PAYLOAD_INVALID")
         finally:
             if (consumer == "scanner" and endpoint in ("quote", "depth")
                     and self._rest.wire_attempts > before):
