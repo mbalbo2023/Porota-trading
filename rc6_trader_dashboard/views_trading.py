@@ -47,11 +47,15 @@ def family_catalog_note(shadow):
 
 def render_paper_family_status(p, destination, tab):
     path = view_path(destination, tab)
+    from .family_execution import execution_link, render_execution
+    if p.filters.get("family_view") == "motores":
+        return family_view_link(destination, tab, shadow=False) + render_execution(p, path)
     if p.filters.get("family_view") == "fuentes":
         from .family_sources import render_references
         return family_view_link(destination, tab, shadow=False) + render_references(p, path)
     page = paper_family_activity(p)
-    sources = f"<p class='source-line'><a class='button' href='{e(path)}?family_view=fuentes'>Fuentes por familia</a></p>"
+    sources = (f"<nav class='pager' aria-label='Detalle por familia'>{execution_link(path)}"
+               f"<a class='button' href='{e(path)}?family_view=fuentes'>Fuentes por familia</a></nav>")
     return family_view_link(destination, tab, shadow=True) + sources + render_table(
         p, destination, tab, page, "Seguimiento PAPER por familia", PAPER_FAMILY,
         PAPER_FAMILY_DETAIL, aggregate=True, identity=False, evidence=False, note=page.reason)
@@ -153,6 +157,7 @@ def render(p, destination, tab):
                             aggregate=True,
                             note="Estas filas provienen del puente de observación sin writer. OBSERVE_ONLY aquí no describe al observer PAPER: sus posiciones y decisiones factuales están en En Vivo. HOT prioriza observación, no es BUY. Readiness no concede entry_authority.")
     if tab == "cauciones":
+        from .family_execution import execution_link
         decisions = p.filters.get("caucion_view") == "decisiones"
         selected = "decisiones" if decisions else "colocaciones"
         sweep = p.store.one("paper_caucion_cash_sweep_state")
@@ -174,6 +179,7 @@ def render(p, destination, tab):
                 + cards + notice("Cauciones simuladas: caja liquidada, tasa/plazo, reserva y riesgo se evalúan antes de colocar. "
                        "Un registro PAPER no acredita una orden ni una tasa ejecutable actual.")
                 + f"<nav class='pager' aria-label='Vistas de cauciones'>{links}</nav>"
+                + (execution_link("/trading", "CAUCIONES") if getattr(p, "market_provider", None) == "IOL_REST" else "")
                 + "<p class='source-line'>Catálogo y contrato · <a href='/instrumentos?family=CAUCIONES'>CAUCIONES</a> "
                   "· <a href='/instrumentos?family=CAUCION'>CAUCION</a>. " +
                   ("IOL REST es la fuente operativa. La decisión exige una tasa y un reloj de libro acreditados."
@@ -205,6 +211,11 @@ def render(p, destination, tab):
     elif tab == "renta-fija":
         columns = (Field("symbol", "Símbolo del catálogo"), *CATALOG[1:])
     if p.market_provider == "IOL_REST":
+        if tab in {"tesoreria", "renta-fija"}:
+            from .family_execution import execution_link
+            families = ("FCI",) if tab == "tesoreria" else ("BONOS", "OBLIGACIONES")
+            lead += ("<nav class='pager' aria-label='Motores SHADOW'>" +
+                     "".join(execution_link("/trading", family) for family in families) + "</nav>")
         from .variant_evidence import add_variant_evidence
         add_variant_evidence(p, page, tab)
     receipts = (fields("routing_evidence|Estrategia y alcance de selección;market_evidence|Lectura de mercado observada;admission_evidence|Admisión PAPER observada")

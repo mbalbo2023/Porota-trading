@@ -446,3 +446,40 @@ def fund_class_observation(symbol, currency, as_of, *, broker_description=None):
     except (OSError, KeyError, ValueError, TypeError):
         return None
     return None
+
+
+def shadow_class_terms(payload, report, comparison):
+    """Extract public class terms by exact CAFCI ID, retaining the sheet's profile and original units."""
+    if sha256(payload).hexdigest() != report.source_sha256 or comparison["cafci_sha256"] != report.source_sha256:
+        raise ValueError("FCI_SHADOW_CLASS_TERMS_DIGEST_MISMATCH")
+    rows = _xlsx_rows(payload)
+    header = next((row for row in rows if row.get(21) == "Código CAFCI"), {})
+    if any(header.get(k) != title for k, title in {25: "Código de Clasificación", 28: "Código de Horizonte",
+            44: "Mínimo de Inversión", 46: "Tipo de Dinero"}.items()):
+        raise ValueError("FCI_SHADOW_PROFILE_SCHEMA_UNVERIFIED")
+    identity = {v["cafci_class_id"]: (k, v) for k, v in comparison["funds"].items()
+                if v["status"] == "UNIQUE_NAV_MATCH"}
+    public = {item.cafci_class_id: item for item in report.classes}
+    selected, group = {}, None
+    def literal(value):
+        return None if value is None else format(value, "f")
+    for row in rows:
+        if row.get(1) and set(row) == {0, 1}:
+            group = row[1]
+        if not str(row.get(21, "")).isdigit() or int(row[21]) not in identity:
+            continue
+        class_id = int(row[21])
+        symbol, match = identity[class_id]
+        item = public[class_id]
+        if (item.class_name, item.cnv_fund_id, item.currency_raw) != (match["class_name"], match["cnv_fund_id"], match["currency"]):
+            raise ValueError("FCI_SHADOW_CLASS_TERMS_IDENTITY_MISMATCH")
+        selected[symbol] = {"class_name": item.class_name, "cafci_class_id": class_id, "cnv_fund_id": item.cnv_fund_id,
+                            "currency": item.currency_raw, "category": group, "category_code": row.get(25),
+                            "horizon": row.get(4), "horizon_code": row.get(28), "money_market_type": row.get(46),
+                            "settlement_days": item.settlement_days_reported,
+                            "minimum_subscription": literal(item.minimum_subscription_reported),
+                            "subscription_fee_pct": literal(item.subscription_fee_pct),
+                            "redemption_fee_pct": literal(item.redemption_fee_pct), "quality_holds": list(item.quality_holds)}
+    return {"schema": "rc6.cafci-shadow-terms.v1", "known_at": report.captured_at.isoformat(),
+            "report_date": report.report_date.isoformat(), "source_sha256": report.source_sha256,
+            "source_filename": report.source_filename, "source_url": SOURCE_URL, "classes": selected}

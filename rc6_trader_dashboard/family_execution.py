@@ -1,0 +1,306 @@
+"""Read-only view of the family simulations included in verified worker cuts."""
+import os
+import re
+from urllib.parse import urlencode
+
+from co_market_sessions_hf6 import byma_paper_spot_phase
+from rc6_shadow_runtime.family_execution import DISPLAY_PER_FAMILY, FAMILIES, SCHEMA
+
+from .components import Field, clock, e, fields, notice, number, table
+from .family_sources import FAMILIES as FAMILY_NAMES
+from .projection import Page, TZ, age, utc_clock
+
+
+TITLE = "Resultados SHADOW por familia"
+STATES = {"CLOSED": "Simulación cerrada", "OPEN": "Simulación abierta",
+          "EVALUATED": "Evaluado", "HOLD": "En espera (HOLD)"}
+PHASES = {"OPEN": "abierta", "PREOPEN": "en preapertura", "CLOSED": "cerrada"}
+CUTS = {"FAMILY_MODEL_CUT": "Publicación de los motores de familia",
+        "FAMILY_MODEL_ARCHIVE": "Recibo archivado de los motores de familia",
+        "LIVE_SELECTION": "Selección de rueda", "COMMITTED": "Publicación integral del worker",
+        "HISTORICAL": "Última publicación integral archivada"}
+BASIS = {"HISTORICAL_REPLAY": "Reproducción histórica", "FORWARD_SHADOW": "Simulación en seguimiento",
+         "OBSERVED_INPUT_MODEL": "Modelo con datos observados"}
+REASONS = {
+    "SHADOW_FAMILY_JOURNAL_UNAVAILABLE": "El worker no pudo acceder al registro de las simulaciones.",
+    "SHADOW_MODEL_INPUT_INVALID": "El motor rechazó los datos de entrada.",
+    "SHADOW_MODEL_INPUT_UNAVAILABLE": "El motor no devolvió una evaluación para la familia.",
+    "FCI_SHADOW_REDEMPTION_SETTLED": "Se acreditó el rescate en la caja simulada.",
+    "FCI_SHADOW_SUBSCRIPTION_NAV_PENDING": "La suscripción espera su valor de cuotaparte.",
+    "FCI_SHADOW_REDEMPTION_NAV_PENDING": "El rescate espera su valor de cuotaparte.",
+    "FCI_SHADOW_REDEMPTION_CASH_PENDING": "El importe del rescate está pendiente de acreditación.",
+    "FCI_SHADOW_FRESH_NAV_REQUIRED": "Falta una valuación vigente de la clase.",
+    "FCI_SHADOW_SUBSCRIPTION_WINDOW_CLOSED": "La ventana de suscripción está cerrada.",
+    "FCI_SHADOW_REDEMPTION_WINDOW_PENDING": "Las cuotapartes esperan la ventana de rescate.",
+    "FCI_EXACT_NAV_CLASS_UNVERIFIED": "Falta conciliar la clase exacta a partir de sus valuaciones.",
+    "FCI_OUTSIDE_CASH_PARKING_MANDATE": "La clase está fuera del mandato de inversión de la caja simulada.",
+    "FCI_CASH_STRATEGY_ARS_ONLY": "La estrategia de tesorería asigna caja en pesos.",
+    "FCI_CASH_STRATEGY_REQUIRES_CLASSIC_MONEY_MARKET_T0": "La estrategia exige un fondo monetario clásico con rescate en el día.",
+    "FCI_SHADOW_CASH_ALREADY_RESERVED": "La caja quedó reservada para otra clase.",
+    "FCI_SHADOW_NAV_REVISION_REVIEW": "Una revisión de la cuotaparte requiere conciliar la valuación anterior.",
+    "REPO_SHADOW_PLACED": "El modelo registró una colocación.",
+    "REPO_SHADOW_MATURED": "La colocación venció y el modelo acreditó capital e interés.",
+    "REPO_REFERENCE_UNAVAILABLE": "Falta un libro de cauciones de IOL para esta moneda.",
+    "REPO_BID_RATE_MISSING": "El libro no acredita la tasa para colocar.",
+    "REPO_BID_AMOUNT_MISSING": "El libro no acredita el monto disponible para colocar.",
+    "REPO_COLOCADORA_BID_MISSING": "Falta una punta tomadora para modelar la colocación.",
+    "REPO_FREE_CASH_ASSIGNED_TO_BEST_NET": "El modelo asignó la caja de esta moneda al plazo con mejor interés neto.",
+    "FI_SHADOW_LIQUIDITY_ENTRY": "El libro observado permitió modelar la compra.",
+    "FI_SHADOW_HORIZON_EXIT": "Se cumplió el plazo de tenencia de la simulación.",
+    "FI_SHADOW_TARGET_EXIT": "La valuación alcanzó el objetivo de salida.",
+    "FI_SHADOW_STOP_EXIT": "Se alcanzó el límite de pérdida del modelo.",
+    "FI_SHADOW_BOOK_MISSING": "Faltan puntas de compra y venta para esta variante.",
+    "FI_SHADOW_BOOK_STALE": "El libro de esta variante está vencido.",
+    "FI_SHADOW_SESSION_CLOSED": "La sesión del instrumento está cerrada.",
+    "FI_SHADOW_SPREAD_LIMIT": "La diferencia entre las puntas excede el límite del modelo.",
+}
+EVENTS = {"SHADOW_SUBSCRIPTION_RESERVED": "Reserva para suscripción", "SHADOW_UNITS_ALLOCATED": "Asignación de cuotapartes",
+          "SHADOW_REDEMPTION_REQUESTED": "Solicitud de rescate", "SHADOW_REDEMPTION_MARKED": "Valuación del rescate",
+          "SHADOW_CASH_SETTLED": "Acreditación de caja", "PLACEMENT": "Colocación", "MATURITY": "Cobro al vencimiento",
+          "SHADOW_BUY": "Compra simulada", "SHADOW_SELL": "Venta simulada"}
+CLOCK_BASIS = {"WORKER_EVALUATION_ONLY": "Reloj de evaluación del motor. Falta una captura de la fuente.",
+               "SOURCE_CAPTURE": "Captura de la fuente", "FIRST_JOINT_IOL_CAFCI_CAPTURE": "Primera conciliación entre IOL y CAFCI",
+               "ARCHIVE_REVALIDATED_AT": "Revalidación del archivo", "LOCAL_HTTP_RECEIPT": "Recepción local de la consulta IOL",
+               "PUBLIC_HTTP_CAPTURE": "Captura del panel público de IOL",
+               "IOL_NATIVE_BOOK_UPDATE": "Actualización del libro informada por IOL",
+               "DIRECT_GET_RECEIPT_NATIVE_DEPTH_TIME_UNKNOWN": "Recepción local de las puntas. IOL no fechó la profundidad.",
+               "HISTORICAL_TRADE_HYPOTHETICAL_SPREAD": "Negocio histórico usado para modelar las puntas"}
+
+COLUMNS = fields("symbol|Instrumento;family_label|Familia;state_label|Estado SHADOW;"
+                 "entry_cash|Desembolso simulado|exact_cash;exit_cash|Cobro simulado|exact_cash;"
+                 "net_pnl|Resultado neto simulado|exact_cash")
+DETAIL = fields("state|Código de estado;reason|Código de decisión;reference|Referencia del caso;"
+                "currency|Moneda;basis_label|Base de la simulación;basis|Código de la base;"
+                "source_at|Reloj de la evidencia|datetime;source_clock_label|Qué mide este reloj;"
+                "source_age_seconds|Antigüedad de la evidencia (s)|number;"
+                "entry_at|Registro de la entrada|datetime;exit_at|Registro de la salida|datetime;"
+                "entry_valuation_date|Fecha de valuación de entrada;exit_valuation_date|Fecha de valuación de salida;"
+                "class_name|Clase del fondo;cafci_class_id|Clase CAFCI;category|Categoría CAFCI;"
+                "cash_strategy_eligible|Admitida por la estrategia de tesorería;observed_nav|Último valor por cuotaparte observado;"
+                "valuation_date|Última fecha de valuación;observed_nav_known_at|Valuación conocida el|datetime;"
+                "settlement_days|Liquidación modelada (días hábiles);entry_nav|Valor por cuotaparte de entrada;"
+                "exit_nav|Valor por cuotaparte de salida;units|Cuotapartes;cash_available_date|Fecha de acreditación;"
+                "entry_nav_known_at|Valuación de entrada conocida el|datetime;exit_nav_known_at|Valuación de salida conocida el|datetime;"
+                "maturity_at|Vencimiento|datetime;term_days|Plazo (días);tna_percent|TNA (%);"
+                "principal|Capital simulado|exact_cash;gross_interest|Interés bruto simulado|exact_cash;"
+                "rate_basis|Origen de la tasa;provenance.panel_at|Hora del panel IOL|datetime;"
+                "provenance.captured_at|Captura del panel|datetime;"
+                "fees|Gastos simulados|exact_cash;detail.quantity_vn|Cantidad nominal;"
+                "detail.entry_fee|Gastos de entrada|exact_cash;detail.exit_fee|Gastos de salida|exact_cash;"
+                "price_assumption|Supuesto de precio o profundidad;fee_assumption|Base de gastos;"
+                "detail.entry_book_at|Dato de mercado de entrada|datetime;detail.exit_book_at|Dato de mercado de salida|datetime;"
+                "book_clock_label|Reloj usado para las puntas;detail.exit_commission_rebated_intraday|Comisión de venta intradiaria bonificada;"
+                "redemption_cash_pending|Crédito de rescate pendiente|exact_cash;"
+                "projected_flow|Flujo indicativo por nominal;scenarios_display|Escenarios de salida|lines;"
+                "events_display|Movimientos de la simulación|lines")
+
+
+def execution_url(path, family=None):
+    params = {"family_view": "motores"}
+    if family:
+        params["family"] = family
+    return path + "?" + urlencode(params)
+
+
+def execution_link(path, family=None):
+    label = "Resultados SHADOW de " + FAMILY_NAMES[family] if family else TITLE
+    return f"<a class='button' href='{e(execution_url(path, family))}'>{e(label)}</a>"
+
+
+def _receipt(p, phase):
+    from rc6_shadow_runtime.family_execution import read_cut
+    from rc6_shadow_runtime.timing import SOURCE_MAX_AGE_SECONDS
+
+    candidates = []
+    separate = read_cut(p.shadow_root, as_of=p.now)
+    if separate["state"] == "FAMILY_MODEL_CUT":
+        seconds = age(separate["report"]["as_of"], p.now)
+        scope = "FAMILY_MODEL_CUT" if seconds is not None and seconds <= SOURCE_MAX_AGE_SECONDS else "FAMILY_MODEL_ARCHIVE"
+        candidates.append((separate, scope))
+    if phase == "OPEN" and p.live_selection["state"] == "LIVE_SELECTION":
+        candidates.append((p.live_selection, "LIVE_SELECTION"))
+    if p.shadow.get("report"):
+        candidates.append((p.shadow, "COMMITTED" if p.shadow_fresh else "HISTORICAL"))
+    else:
+        candidates.append((p.shadow_history, "HISTORICAL"))
+    available = [(cut, scope) for cut, scope in candidates if "family_execution" in cut.get("report", {})]
+    if not available:
+        return {}, {}, "UNAVAILABLE", "El worker todavía no publicó un recibo de estos motores en el corte consultado."
+    coordinates = {"source_sha": os.getenv("POROTA_BUILD_SHA"), "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA")}
+    pinned = all(isinstance(v, str) and re.fullmatch("[a-f0-9]{40}", v) for v in coordinates.values())
+    release = []
+    if pinned:
+        for cut, scope in available:
+            data = cut["report"]["family_execution"]
+            if isinstance(data, dict) and all(data.get(key) == value for key, value in coordinates.items()):
+                release.append((cut, scope))
+    cut, scope = max(release or available, key=lambda item: utc_clock(item[0]["report"].get("as_of")) or "")
+    if pinned and not release:
+        scope = "HISTORICAL"
+    report = cut["report"]
+    payload = report["family_execution"]
+    stamp = utc_clock(report.get("as_of"))
+    if not (isinstance(payload, dict) and payload.get("schema") == SCHEMA and payload.get("mode") == "SHADOW"
+            and payload.get("entry_authority") is False and payload.get("real_routes_used") == []
+            and stamp and utc_clock(payload.get("as_of")) == stamp and age(stamp, p.now) is not None
+            and isinstance(payload.get("rows"), list) and len(payload["rows"]) <= DISPLAY_PER_FAMILY * len(FAMILIES)
+            and all(isinstance(r, dict) and r.get("family") in FAMILIES and isinstance(r.get("state"), str)
+                    and r["state"] in STATES for r in payload["rows"])):
+        return {}, {}, "INVALID", "El recibo de motores no acredita su esquema, reloj o alcance SHADOW."
+    return payload, cut.get("pointer", {}), scope, ""
+
+
+def _events(events):
+    entries = []
+    for event in events[:16]:
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("event") or event.get("kind")
+        if not isinstance(kind, str):
+            continue
+        stamp = clock(event.get("at"), include_year=True)
+        parts = [EVENTS.get(kind, kind[:80])]
+        if stamp != "NO_VERIFICADO":
+            parts.append(stamp)
+        amount = event.get("cash_delta", event.get("cash"))
+        if amount is not None:
+            parts.append(f"{str(amount)[:80]} {str(event.get('currency') or '')[:12]}".strip())
+        entries.append(" · ".join(parts))
+    if len(events) > 16:
+        entries.append(f"Se muestran los primeros 16 de {len(events)} movimientos.")
+    return entries
+
+
+def _row(original, now):
+    row = dict(original)
+    row.update(symbol=original.get("instrument"), family_label=FAMILY_NAMES[row["family"]],
+               state_label=STATES[row["state"]], source_age_seconds=age(row.get("source_at"), now))
+    row["basis"] = row.get("basis") or row.get("execution_basis")
+    row["basis_label"] = BASIS.get(row["basis"]) if isinstance(row["basis"], str) else None
+    if isinstance(row.get("reason"), str):
+        row["reason_label"] = REASONS.get(row["reason"])
+    if isinstance(row.get("events"), list):
+        row["events_display"] = _events(row["events"])
+    detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+    provenance = row.get("provenance") if isinstance(row.get("provenance"), dict) else {}
+    clock_basis = row.get("source_clock_basis") or provenance.get("clock_basis")
+    if isinstance(clock_basis, str):
+        row["source_clock_label"] = CLOCK_BASIS.get(clock_basis, clock_basis)
+    elif row["family"] in {"BONOS", "OBLIGACIONES"} and row["state"] == "HOLD" and not detail.get("captured_at"):
+        row["source_clock_label"] = "Evaluación del motor sin libro observado."
+    assumption = detail.get("book_basis") or provenance.get("fill_assumption")
+    book_clock = detail.get("book_clock_basis")
+    if isinstance(book_clock, str):
+        row["book_clock_label"] = CLOCK_BASIS.get(book_clock, book_clock)
+    if isinstance(assumption, str):
+        row["price_assumption"] = {
+            "IOL_TRADE_PLUS_MINUS_10_BPS_HYPOTHETICAL_NO_DEPTH": "Puntas modeladas a ±10 puntos básicos del negocio histórico. Profundidad sin observar.",
+            "IOL_REST_TOP_ASSUMED_PER_VERIFIED_QUOTED_LOT": "Mejores puntas de IOL asignadas al lote nominal del modelo.",
+            "PUBLISHED_MINIMUM_ONCE_WITH_UNOBSERVED_DEPTH": "Se simuló una colocación por el mínimo publicado. Profundidad sin observar.",
+            "MODELED_NOTIONAL_WITHOUT_BOOK_DEPTH": "Capital fijado por el modelo. El panel publicó montos agregados sin profundidad.",
+            "TEN_PERCENT_OF_OBSERVED_BID": "Participación modelada sobre el 10 % del monto tomador observado.",
+        }.get(assumption, assumption)
+    if provenance.get("account_costs_verified") is False or detail.get("fee_basis") in {
+            "PAPER_PUBLIC_ESTIMATE_NO_REBATE_ACCOUNT_UNVERIFIED", "IOL_PUBLIC_GOLD_ESTIMATE_ACCOUNT_UNVERIFIED"}:
+        row["fee_assumption"] = "Gastos modelados con tarifas públicas."
+    if provenance.get("rate_basis") == "100*(MONTO_FUTURO/MONTO_CONTADO-1)*365/DIAS":
+        row["rate_basis"] = "Tasa anual implícita en el cociente entre monto futuro y monto contado del panel."
+    flow = detail.get("projected_payment")
+    if isinstance(flow, dict) and all(flow.get(k) is not None for k in ("amount", "currency", "payment_date")):
+        row["projected_flow"] = f"{flow['amount']} {flow['currency']} por valor nominal el {flow['payment_date']}"
+    scenarios = detail.get("scenarios")
+    if isinstance(scenarios, list):
+        labels = {"UP_3_PERCENT": "Suba del 3 %", "UNCHANGED": "Precio constante", "DOWN_3_PERCENT": "Baja del 3 %"}
+        row["scenarios_display"] = [
+            f"{labels[s['scenario']]} · cobro {s['hypothetical_exit_cash']} {row['currency']} "
+            f"· neto {s['hypothetical_net_pnl']} {row['currency']}" for s in scenarios[:3]
+            if isinstance(s, dict) and isinstance(s.get("scenario"), str) and s["scenario"] in labels
+            and s.get("hypothetical_exit_cash") is not None and s.get("hypothetical_net_pnl") is not None]
+    if row["state"] in {"HOLD", "EVALUATED"}:
+        for key in ("entry_at", "exit_at", "entry_cash", "exit_cash", "net_pnl"):
+            row.pop(key, None)
+        row["entry_cash_reason"] = "Sin desembolso registrado."
+        row["exit_cash_reason"] = "Sin cobro registrado."
+        row["net_pnl_reason"] = "Sin resultado realizado."
+    elif row["state"] == "OPEN":
+        row.pop("exit_at", None)
+        row.pop("exit_cash", None)
+        row.pop("net_pnl", None)
+        row["redemption_cash_pending"] = row.get("redemption_cash")
+        row["exit_cash_reason"] = "El cobro está pendiente."
+        row["net_pnl_reason"] = "Pendiente de cierre."
+    return row
+
+
+def _details(row):
+    from .components import lookup
+    return ((Field("reason_label", "Motivo"),) if row.get("reason_label") else ()) + tuple(
+        f for f in DETAIL if f.key in {"reason", "source_at", "reference"}
+        or lookup(row, f.key) not in (None, "", [], {}))
+
+
+def render_execution(p, path):
+    phase = byma_paper_spot_phase(p.now)
+    payload, pointer, scope, problem = _receipt(p, phase)
+    now = p.now.isoformat()
+    attrs = {"scope": scope, "phase": phase, "date-art": p.now.astimezone(TZ).date().isoformat(),
+             "viewed-at": now, "as-of": payload.get("as_of", "")}
+    for name, value, size in (("generation", pointer.get("generation_id"), 64),
+                              ("source-sha", payload.get("source_sha"), 40),
+                              ("source-tree", payload.get("source_tree"), 40)):
+        if isinstance(value, str) and re.fullmatch(f"[a-f0-9]{{{size}}}", value):
+            attrs[name] = value
+    data = " ".join(f"data-{key}='{e(value)}'" for key, value in attrs.items())
+    header = (f"<section class='panel' id='family-execution' {data}><h2>{TITLE}</h2>"
+              f"<p>Rueda spot PAPER {PHASES[phase]} al consultar el "
+              f"<time datetime='{e(now)}'>{e(clock(now, include_year=True))}</time>.</p>")
+    if payload:
+        as_of = payload["as_of"]
+        header += (f"<p>{CUTS[scope]} · <time datetime='{e(as_of)}'>{e(clock(as_of, include_year=True))}</time>. "
+                   "Los importes corresponden a la caja simulada de cada caso SHADOW. "
+                   "<a href='/en-vivo/cierres'>Ver operaciones cerradas del ledger PAPER</a>.</p>")
+        if attrs.get("generation"):
+            header += (f"<details class='source-line'><summary>Identificar el recibo</summary>"
+                       f"<p>Identificador del corte · <code>{attrs['generation']}</code></p>"
+                       + (f"<p>Versión del worker · <code>{attrs['source-sha']}</code></p>" if attrs.get("source-sha") else "")
+                       + "</details>")
+    if problem:
+        header += notice(problem)
+
+    family, query, state = (p.filters.get(key, "") for key in ("family", "q", "state"))
+    choices = (("", "Todas las familias"), *((key, FAMILY_NAMES[key]) for key in FAMILIES))
+    links = "".join(f"<a class='button' href='{e(execution_url(path, key))}'"
+                    + (" aria-current='page'" if family == key else "") + f">{e(label)}</a>" for key, label in choices)
+    header += f"<nav class='pager' aria-label='Resultados por familia'>{links}</nav>"
+    if family in FAMILIES:
+        ref = path + "?" + urlencode(dict(family_view="fuentes", family=family))
+        header += f"<p><a href='{e(ref)}'>Consultar fuentes de {e(FAMILY_NAMES[family])}</a></p>"
+    options = "".join(f"<option value='{key}'" + (" selected" if key == state else "") + f">{label}</option>"
+                      for key, label in (("", "Todos los estados"), *STATES.items()))
+    header += (f"<form method='get' action='{e(path)}'><input type='hidden' name='family_view' value='motores'>"
+               f"<input type='hidden' name='family' value='{e(family)}'><label for='family-query'>Buscar instrumento</label> "
+               f"<input id='family-query' type='search' name='q' value='{e(query)}' maxlength='80'> "
+               f"<label for='family-state'>Estado de la simulación</label> <select id='family-state' name='state'>{options}</select> "
+               "<button class='button' type='submit'>Filtrar resultados</button></form></section>")
+    if not payload:
+        return header
+    retained = [r for r in payload["rows"] if not family or r["family"] == family]
+    rows = [r for r in retained if (not state or r["state"] == state)
+            and query.strip().casefold() in str(r.get("instrument") or "").casefold()]
+    rows.sort(key=lambda r: tuple(STATES).index(r["state"]))
+    page = Page(CUTS[scope], [_row(r, p.now) for r in rows[p.offset:p.offset + 10]],
+                len(rows), "AVAILABLE", p.offset, payload["as_of"],
+                empty_message="Sin casos publicados para esta selección.")
+    counts = payload.get("counts") or {}
+    totals = [counts.get(key) for key in FAMILIES if not family or key == family] if isinstance(counts, dict) else []
+    if totals and all(isinstance(item, dict) and item.keys() <= STATES.keys()
+                      and all(type(v) is int and v >= 0 for v in item.values()) for item in totals):
+        count = sum(sum(item.values()) for item in totals)
+        names = {"CLOSED": "cerradas", "OPEN": "abiertas", "HOLD": "en espera", "EVALUATED": "evaluadas sin movimiento"}
+        summary = " · ".join(f"{number(sum(item.get(key, 0) for item in totals), 0)} {label}" for key, label in names.items())
+        header += f"<p class='source-line'>Estados de todos los casos al corte · {summary}.</p>"
+        if count > len(retained):
+            header += notice(f"El worker evaluó {number(count, 0)} casos en estas familias "
+                             f"y publicó el detalle de {number(len(retained), 0)}.")
+    return header + table(page, "Casos de los motores SHADOW", COLUMNS, _details, path=path,
+                          filters=p.filters, table_id="family-cases", identity=False, evidence=False)

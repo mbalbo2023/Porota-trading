@@ -47,6 +47,12 @@ def money(value):
     return decimal_value(value, "importe").quantize(CENT, rounding=ROUND_HALF_UP)
 
 
+def caucion_cash_amounts(principal, gross_interest, fees, fee_payment):
+    """Opening cash debit and realized net interest in the contract currency."""
+    upfront = fees if fee_payment == "UPFRONT" else ZERO
+    return principal + upfront, gross_interest - fees
+
+
 def init_schema(store):
     with store.connect() as c:
         c.executescript("""
@@ -682,11 +688,12 @@ class CaucionBook:
             state = self.state_at(p, at)
             if state in {'FUTURE','CANCELLED_ADMIN'}:
                 continue
-            principal, fees = Decimal(p["principal"]), Decimal(p["total_fees"])
+            debit, net = caucion_cash_amounts(Decimal(p["principal"]), Decimal(p["gross_interest"]),
+                                               Decimal(p["total_fees"]), p["fee_payment"])
             if state == "MATURED":
-                result += Decimal(p["gross_interest"]) - fees
+                result += net
             else:
-                result -= principal + (fees if p["fee_payment"] == "UPFRONT" else ZERO)
+                result -= debit
         return result
 
     def valuation(self, as_of, currency="ARS", *, connection=None):

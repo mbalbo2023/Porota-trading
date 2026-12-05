@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from decimal import Decimal, localcontext
+import hashlib
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler
 import json
@@ -669,7 +672,185 @@ def audit_family_sources(page, base_url):
     return checks
 
 
-def navigate(base_url, receipt, *, channel="chrome"):
+def audit_execution_clock(panel, installed):
+    from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
+    from rc6_trader_dashboard.components import clock
+    from rc6_trader_dashboard.family_execution import CUTS, PHASES
+
+    fields = panel.evaluate("p => ({...p.dataset})")
+    seen = datetime.fromisoformat(fields["viewedAt"])
+    phase = byma_paper_spot_phase(seen)
+    require(seen.tzinfo is not None and fields["dateArt"] == seen.astimezone(TZ).date().isoformat()
+            and fields["phase"] == phase
+            and f"Rueda spot PAPER {PHASES[phase]} al consultar el {clock(seen, include_year=True)}"
+            in panel.inner_text(), "DASHBOARD_FAMILY_SESSION_CLOCK_INVALID")
+    if installed:
+        require(abs((datetime.now(timezone.utc) - seen).total_seconds()) <= 120,
+                "DASHBOARD_FAMILY_REQUEST_CLOCK_STALE")
+    result = {"market_phase": phase, "date_art": fields["dateArt"], "viewed_at": fields["viewedAt"],
+              "scope": fields["scope"]}
+    if fields["scope"] not in CUTS:
+        require(fields["scope"] in {"UNAVAILABLE", "INVALID"}, "DASHBOARD_FAMILY_CUT_UNKNOWN")
+        return result
+    cut = datetime.fromisoformat(fields["asOf"])
+    require(cut.tzinfo is not None and cut <= seen and re.fullmatch("[a-f0-9]{64}", fields.get("generation", ""))
+            and CUTS[fields["scope"]] in panel.inner_text()
+            and panel.locator("time").nth(1).inner_text() == clock(cut, include_year=True),
+            "DASHBOARD_FAMILY_CUT_UNVERIFIED")
+    result.update(as_of=fields["asOf"], generation_id=fields["generation"])
+    for attribute, key in (("sourceSha", "source_sha"), ("sourceTree", "source_tree")):
+        if fields.get(attribute):
+            result[key] = fields[attribute]
+    return result
+
+
+def audit_execution_case(page, button, family, observation):
+    from bs_instrument_contracts import CASH_CURRENCIES
+    from rc6_trader_dashboard.components import clock, number, sanitized
+    from rc6_trader_dashboard.family_execution import STATES
+    from rc6_trader_dashboard.projection import age
+
+    labels = {"instrument": "Instrumento", "family_label": "Familia", "state": "Código de estado",
+              "state_label": "Estado SHADOW", "currency": "Moneda", "reason": "Código de decisión",
+              "reference": "Referencia del caso", "basis": "Código de la base", "source_at": "Reloj de la evidencia",
+              "age_display": "Antigüedad de la evidencia (s)",
+              "entry_at": "Registro de la entrada", "exit_at": "Registro de la salida",
+              "maturity_at": "Vencimiento", "panel_at": "Hora del panel IOL", "panel_captured_at": "Captura del panel",
+              "entry_nav_known_at": "Valuación de entrada conocida el", "exit_nav_known_at": "Valuación de salida conocida el",
+              "entry_book_at": "Dato de mercado de entrada", "exit_book_at": "Dato de mercado de salida",
+              "entry_cash": "Desembolso simulado", "exit_cash": "Cobro simulado", "net_pnl": "Resultado neto simulado",
+              "entry_valuation_date": "Fecha de valuación de entrada", "exit_valuation_date": "Fecha de valuación de salida",
+              "entry_nav": "Valor por cuotaparte de entrada", "exit_nav": "Valor por cuotaparte de salida",
+              "cash_available_date": "Fecha de acreditación", "units": "Cuotapartes", "principal": "Capital simulado",
+              "gross_interest": "Interés bruto simulado",
+              "fees": "Gastos simulados", "entry_fee": "Gastos de entrada", "exit_fee": "Gastos de salida",
+              "tna_percent": "TNA (%)", "quantity_vn": "Cantidad nominal"}
+    button.click(timeout=2_000)
+    dialog = page.locator("dialog:modal")
+    try:
+        raw = dialog.evaluate(r"""(dialog, labels) => {
+            const text = node => (node?.textContent || '').replace(/\s+/g, ' ').trim();
+            const button = document.getElementById(dialog.id).closest('td').querySelector('button');
+            const facts = Object.fromEntries([...dialog.querySelectorAll('dl.facts > div')].map(el =>
+                [text(el.querySelector('dt')), el.querySelector('dd')]));
+            const cells = [...button.closest('tr').querySelectorAll('td[data-label]:not([data-label="Detalle"])')];
+            const same = cells.every(cell => text(cell) === text(facts[cell.dataset.label]))
+                && text(button) === text(document.getElementById(dialog.getAttribute('aria-labelledby')));
+            const fields = {same};
+            for (const [key, label] of Object.entries(labels)) {
+                const field = facts[label];
+                if (!field || !field.getClientRects().length || field.querySelector('.unverified-value')) continue;
+                const data = field.querySelector('data'), time = field.querySelector('time');
+                fields[key] = data ? {value: data.value, visible: text(data), currency: text(field.querySelector('.currency'))}
+                    : time ? {value: time.dateTime, visible: text(time)} : text(field);
+            }
+            return fields;
+        }""", labels)
+        require(raw.pop("same") and raw.get("family_label") == family and raw.get("state") in STATES
+                and STATES[raw["state"]] == raw.get("state_label"), "DASHBOARD_FAMILY_DIALOG_MISMATCH")
+        require(dialog.evaluate(UNKNOWN_AUDIT)["total"] == 0, "DASHBOARD_FAMILY_DIALOG_GENERIC")
+        state = raw["state"]
+        saved = {"state": state}
+        symbol = raw.get("instrument", "")
+        if sanitized(symbol) == symbol and re.fullmatch(r"[\w ./|:+%$()-]{1,96}", symbol):
+            saved["instrument"] = symbol
+        if raw.get("reference"):
+            saved["reference_sha256"] = hashlib.sha256(raw["reference"].encode()).hexdigest()
+        for key in ("reason", "basis"):
+            if re.fullmatch("[A-Z][A-Z0-9_]{0,120}", raw.get(key, "")):
+                saved[key] = raw[key]
+        if raw.get("currency") in CASH_CURRENCIES:
+            saved["currency"] = raw["currency"]
+        for key in ("source_at", "entry_at", "exit_at", "maturity_at", "panel_at", "panel_captured_at",
+                    "entry_nav_known_at", "exit_nav_known_at", "entry_book_at", "exit_book_at"):
+            if key not in raw:
+                continue
+            stamp = raw[key]["value"]
+            require((key == "maturity_at" or datetime.fromisoformat(stamp) <= datetime.fromisoformat(observation["as_of"]))
+                    and clock(stamp, include_year=True) == raw[key]["visible"], "DASHBOARD_FAMILY_SOURCE_CLOCK_INVALID")
+            saved[key] = stamp
+        if "source_at" in saved:
+            seconds = age(saved["source_at"], datetime.fromisoformat(observation["viewed_at"]))
+            require(seconds is not None and number(seconds) == raw.get("age_display"), "DASHBOARD_FAMILY_SOURCE_AGE_INVALID")
+            saved["source_age_seconds"] = seconds
+        for key in ("entry_cash", "exit_cash", "net_pnl", "principal", "gross_interest", "fees", "entry_fee", "exit_fee"):
+            if key not in raw:
+                continue
+            value = raw[key]["value"]
+            amount = Decimal(value)
+            require(amount.is_finite() and raw[key]["currency"] == saved.get("currency")
+                    and raw[key]["visible"] == number(amount, max(2, -amount.as_tuple().exponent)),
+                    "DASHBOARD_FAMILY_CASH_MISMATCH")
+            saved[key] = value
+        for key in ("entry_valuation_date", "exit_valuation_date", "cash_available_date"):
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw.get(key, "")):
+                saved[key] = raw[key]
+        for key in ("entry_nav", "exit_nav", "units", "tna_percent", "quantity_vn"):
+            if re.fullmatch(r"-?\d{1,40}(?:\.\d{1,60})?", raw.get(key, "")):
+                saved[key] = raw[key]
+        if state in {"CLOSED", "OPEN"}:
+            require({"entry_at", "entry_cash", "source_at", "basis", "reference_sha256"} <= saved.keys()
+                    and Decimal(saved["entry_cash"]) > 0, "DASHBOARD_FAMILY_OPENING_UNVERIFIED")
+        if state == "CLOSED":
+            require({"exit_at", "exit_cash", "net_pnl"} <= saved.keys()
+                    and datetime.fromisoformat(saved["exit_at"]) >= datetime.fromisoformat(saved["entry_at"]),
+                    "DASHBOARD_FAMILY_SETTLEMENT_UNVERIFIED")
+            with localcontext() as context:
+                context.prec = 200
+                require(Decimal(saved["exit_cash"]) - Decimal(saved["entry_cash"]) == Decimal(saved["net_pnl"]),
+                        "DASHBOARD_FAMILY_SETTLEMENT_NOT_RECONCILED")
+        return saved
+    finally:
+        page.keyboard.press("Escape")
+        require(button.evaluate("b => document.activeElement === b"), "DASHBOARD_FAMILY_DIALOG_FOCUS_LOST")
+
+
+def audit_family_execution(page, base_url, receipt, *, installed):
+    from rc6_trader_dashboard.family_execution import DISPLAY_PER_FAMILY, FAMILIES, FAMILY_NAMES, TITLE, execution_url
+
+    proof = receipt["family_execution"] = {"state": "NO_VERIFICADO", "families": {}}
+    path = "/trading"
+    target = base_url + execution_url(path)
+    link = page.get_by_role("link", name=TITLE, exact=True)
+    require(click_document(page, link, target, {}).ok, "DASHBOARD_FAMILY_ENGINE_LINK_FAILED")
+    try:
+        for key in FAMILIES:
+            links = page.get_by_role("navigation", name="Resultados por familia", exact=True)
+            link = links.get_by_role("link", name=FAMILY_NAMES[key], exact=True)
+            require(click_document(page, link, base_url + execution_url(path, key), {}).ok,
+                    "DASHBOARD_FAMILY_ENGINE_FILTER_FAILED")
+            pages = proof["families"][key] = []
+            for offset in range(0, DISPLAY_PER_FAMILY, 10):
+                panel = page.locator("#family-execution")
+                observation = audit_execution_clock(panel, installed)
+                pages.append(observation)
+                observation["offset"] = offset
+                require(panel.get_by_role("link", name="Consultar fuentes de " + FAMILY_NAMES[key], exact=True).is_visible(),
+                        "DASHBOARD_FAMILY_REFERENCE_LINK_MISSING")
+                rows = observation["rows"] = []
+                for button in page.locator("#family-cases tr[data-row] button[data-detail-dialog]").all():
+                    rows.append(audit_execution_case(page, button, FAMILY_NAMES[key], observation))
+                more = page.locator("#family-cases-panel").get_by_role("link", name="Mostrar 10 más", exact=True)
+                if not more.count():
+                    break
+                href = more.get_attribute("href")
+                query = parse_qs(urlsplit(href).query)
+                require(urlsplit(href).path == path and query == {"family_view": ["motores"], "family": [key],
+                        "offset": [str(offset + 10)]} and click_document(page, more, base_url + href, {}).ok,
+                        "DASHBOARD_FAMILY_PAGINATION_INVALID")
+        observed = all(any(row.get("reason") and not row["reason"].startswith("SHADOW_")
+                           for cut in pages for row in cut["rows"]) for pages in proof["families"].values())
+        if installed:
+            require(observed, "DASHBOARD_FAMILY_EXECUTION_RECEIPT_MISSING")
+            require(all(cut.get("source_sha") == receipt["source_sha"] and cut.get("source_tree") == receipt["source_tree"]
+                        for pages in proof["families"].values() for cut in pages), "DASHBOARD_FAMILY_EXECUTION_RELEASE_MISMATCH")
+        if observed:
+            proof["state"] = "VALIDADO_RUNTIME" if installed else "ARTEFACTO_VALIDADO"
+    finally:
+        page.goto(base_url + path, wait_until="domcontentloaded", timeout=8_000)
+
+
+def navigate(base_url, receipt, *, channel="chrome", installed=False):
     from playwright.sync_api import Error, expect, sync_playwright
 
     def restrict(route):
@@ -711,6 +892,10 @@ def navigate(base_url, receipt, *, channel="chrome"):
                             row["paper_family_coverage"] = sorted(labels)
                             if path == "/trading":
                                 row["family_source_queries"] = audit_family_sources(page, base_url)
+                                audit_family_execution(page, base_url, receipt, installed=installed)
+                            else:
+                                expect(page.get_by_role("link", name="Resultados SHADOW por familia", exact=True)).to_have_attribute(
+                                    "href", path + "?family_view=motores")
                         row["first_page_details"] = audit_row_details(page, deadline - 30)
                         audit_controls(page, row, deadline - 30)
                 except Error:
@@ -811,7 +996,7 @@ def main():
         validate_runtime_receipt(runtime, expected, 0)
         receipt.update(expected)
         with dashboard_tunnel(expected, os.environ) as base_url:
-            navigate(base_url, receipt)
+            navigate(base_url, receipt, installed=True)
         if args.require_explained:
             require_full_coverage(receipt)
         receipt.update(state="VERIFICADO", real_orders_sent=0, browser="chromium", read_only=True)

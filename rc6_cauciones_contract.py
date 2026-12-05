@@ -8,7 +8,8 @@ from zoneinfo import ZoneInfo
 _TICKER_RE = re.compile(r"^(PESOS|DOLAR)([1-9][0-9]*)$")
 _MIN_BY_PREFIX = {"PESOS": Decimal("100000"), "DOLAR": Decimal("100")}
 _ARGENTINA_TZ = ZoneInfo("America/Argentina/Buenos_Aires")
-_MARKET_OPEN = time(10, 30); _MARKET_CLOSE = time(17, 0)
+COLOCADORA_OPEN = time(10, 30)
+COLOCADORA_CLOSE = time(17, 0)
 class CaucionContractError(ValueError): pass
 @dataclass(frozen=True)
 class CaucionIdentity: ticker:str; currency_prefix:str; term_days:int
@@ -52,7 +53,7 @@ def gross_interest_for_ticker(ticker:str,capital:Any,tna_percent:Any)->Decimal:
 def theoretical_liquidity_date(order_load_date:date,ticker:str)->date: return order_load_date+timedelta(days=parse_ticker(ticker).term_days)
 def is_same_day_concertation_window(moment:datetime)->bool:
     if moment.tzinfo is None: raise CaucionContractError("moment must be timezone-aware")
-    local=moment.astimezone(_ARGENTINA_TZ).timetz().replace(tzinfo=None); return _MARKET_OPEN<=local<=_MARKET_CLOSE
+    local=moment.astimezone(_ARGENTINA_TZ).timetz().replace(tzinfo=None); return COLOCADORA_OPEN<=local<=COLOCADORA_CLOSE
 def ppi_annual_commission_percent(ticker:str)->Decimal|None:
     return Decimal("2") if parse_ticker(ticker).currency_prefix=="PESOS" else None
 def estimate_ppi_costs_before_market_rights(ticker:str,capital:Any,tna_percent:Any,*,ppi_commission_annual_percent:Any,iva_percent:Any)->CaucionCostEstimate:

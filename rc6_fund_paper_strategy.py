@@ -102,6 +102,23 @@ def _at(value):
         return None
 
 
+def fund_liquidity_limit_reasons(budget, risk):
+    """Check the strategy's cash reserve and concentration in either PAPER book."""
+    liabilities = _amount(risk.known_liabilities_ars)
+    remaining = _amount(risk.minimum_remaining_cash_ars)
+    original_buffer = _amount(budget.minimum_cash_buffer_ars)
+    fraction = _amount(risk.max_fund_exposure_fraction)
+    requested = _amount(budget.requested_subscription_ars)
+    available = _amount(budget.available_cash_ars)
+    if (liabilities is None or remaining is None or original_buffer is None or fraction is None or
+            fraction == 0 or fraction > 1 or requested is None or available is None):
+        return ("FCI_STRATEGY_RISK_LIMITS_INVALID",)
+    if (requested > available * fraction or
+            requested + liabilities + max(remaining, original_buffer) > available):
+        return ("FCI_STRATEGY_LIABILITY_OR_EXPOSURE_LIMIT",)
+    return ()
+
+
 def assess_paper_fund_strategy(evidence: FundAllocationEvidence | None,
                                budget: FundAllocationBudget | None,
                                binding: FundSourceBinding | None,
@@ -168,18 +185,8 @@ def assess_paper_fund_strategy(evidence: FundAllocationEvidence | None,
     if not isinstance(risk, FundCashStrategyRisk):
         fail("FCI_STRATEGY_LIQUIDITY_RISK_REQUIRED")
     else:
-        liabilities = _amount(risk.known_liabilities_ars)
-        remaining = _amount(risk.minimum_remaining_cash_ars)
-        original_buffer = _amount(budget.minimum_cash_buffer_ars)
-        fraction = _amount(risk.max_fund_exposure_fraction)
-        requested = _amount(budget.requested_subscription_ars)
-        available = _amount(budget.available_cash_ars)
-        if (liabilities is None or remaining is None or original_buffer is None or fraction is None or
-                fraction == 0 or fraction > 1 or requested is None or available is None):
-            fail("FCI_STRATEGY_RISK_LIMITS_INVALID")
-        elif (requested > available * fraction or
-              requested + liabilities + max(remaining, original_buffer) > available):
-            fail("FCI_STRATEGY_LIABILITY_OR_EXPOSURE_LIMIT")
+        for reason in fund_liquidity_limit_reasons(budget, risk):
+            fail(reason)
         if (type(risk.max_source_age_seconds) is not int or
                 not 0 < risk.max_source_age_seconds <= 86400):
             fail("FCI_STRATEGY_SOURCE_AGE_POLICY_INVALID")

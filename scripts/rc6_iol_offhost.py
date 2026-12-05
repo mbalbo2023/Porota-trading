@@ -62,6 +62,13 @@ PAPER_CYCLES = {
 PROVIDER_HOLDS = {"FUTUROS": "IOL_A3_MARKET_UNVERIFIED",
                   "CAUCIONES": "CAUCION_REPO_BOOK_AUTHORITY_MISSING",
                   "FCI": "IOL_FUND_TERMS_AND_NAV_UNVERIFIED"}
+FAMILY_MODELS = {
+    "FCI": "tests/test_rc6_shadow_fund_execution.py",
+    "CAUCIONES": "tests/test_rc6_shadow_repo_execution.py",
+    "BONOS": "tests/test_rc6_shadow_debt_execution.py",
+    "OBLIGACIONES": "tests/test_rc6_shadow_debt_execution.py",
+}
+FAMILY_WORKER = "tests/test_rc6_shadow_family_execution.py"
 MULTI_REPLAY = (
     "tests/test_rc6_multi_replay_spot.py",
     "tests/test_rc6_multi_replay_fixed_income.py",
@@ -112,6 +119,7 @@ DOMAINS = {
                           CAUCION_SWEEP, IOL_CAUCION_SWEEP, FCI_CALENDAR, FCI_SETTLEMENT,
                           "tests/test_rc6_fund_attested_settlement.py",
                           "tests/test_rc6_option_paper_strategy.py"),
+    "connected_family_models": (FAMILY_WORKER, *sorted(set(FAMILY_MODELS.values()))),
     "complementary_sources": ("tests/test_rc6_a234_cafci_fci_reference.py",
                               "tests/test_rc6_ppi_public_fci_reference.py",
                               "tests/test_rc6_future_contract_policy.py",
@@ -202,9 +210,12 @@ def summarize_focus(junit, exit_code, *, gateway_ipc):
             "native_scanner": ("REFERENCE_HOLD" if family in {"FCI", "CAUCIONES"} else "CONTRACT_ADMITTED")
             if native else "UNVERIFIED",
             "paper_cycle": cycle if cycle_passed else "UNVERIFIED",
-            "market_viability": "INVIABLE",
+            "market_viability": "NOT_MEASURED_OFFHOST",
             "market_blocker": PROVIDER_HOLDS.get(family, "IOL_FRESH_EXECUTABLE_PAIR_UNVERIFIED"),
         }
+        if family in FAMILY_MODELS:
+            families[family]["worker_shadow_model"] = ("SETTLED_IN_ISOLATED_WORKER"
+                if passed_patterns((FAMILY_MODELS[family], FAMILY_WORKER)) else "UNVERIFIED")
     passed = (exit_code == 0 and tests and all(tests.values()) and all(value == "PASS" for value in domains.values())
               and all(row["fixture_test"] == "PASS" and row["native_scanner"] != "UNVERIFIED"
                       and row["paper_cycle"] != "UNVERIFIED" for row in families.values()))
@@ -307,7 +318,7 @@ def verdict(directory, identity):
             "offhost_tests": "PASS" if regression and paper and focused and scheduled and dispatched else "FAIL",
             "regression_tests": code.get("executed") if regression else None,
             "real_orders_sent": 0 if paper else None, "deployment_allowed": False,
-            "market_viability": "INVIABLE", "reason": "IOL_EXECUTABLE_LIVE_COVERAGE_UNVERIFIED",
+            "market_viability": "NOT_MEASURED_OFFHOST", "reason": "IOL_EXECUTABLE_LIVE_COVERAGE_UNVERIFIED",
             "domains": domains if isinstance(domains, dict) else {},
             "families": families if isinstance(families, dict) else {}}
 

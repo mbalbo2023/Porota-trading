@@ -210,6 +210,9 @@ def render_references(p, path):
                f"<form method='get' action='{e(path)}'><input type='hidden' name='family_view' value='fuentes'>"
                f"<input type='hidden' name='family' value='{e(family)}'><label>Buscar en esta familia "
                f"<input type='search' name='q' value='{e(query)}'></label> <button class='button' type='submit'>Buscar</button></form>")
+    from .family_execution import FAMILIES as EXECUTION_FAMILIES, execution_link
+    if family in EXECUTION_FAMILIES:
+        header += "<p>" + execution_link(path, family) + "</p>"
     rows = [dict(name=name, fact=fact, detail=detail, sources=sources)
             for name, fact, detail, sources in _references(family, data, receipt)
             if not query or query.casefold() in " ".join((name, fact, detail)).casefold()]

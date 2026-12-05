@@ -240,7 +240,8 @@ def _rotation(universe: list[str], fingerprint: str) -> tuple[list[str], int, di
     seen = {str(x).upper() for x in state.get("seen", []) if str(x).upper() in universe_set}
     if len(seen) >= len(universe):
         seen = set()
-        state = {"schema_version": 3, "cycle_id": int(state.get("cycle_id") or 0) + 1, "next_index": 0, "seen": []}
+        state = {"schema_version": 3, "cycle_id": int(state.get("cycle_id") or 0) + 1,
+                 "next_index": 0, "seen": [], "family_first": state.get("family_first", True)}
     start = int(state.get("next_index") or 0) % max(1, len(universe))
     priority = _priority_symbols(universe)
     selected_priority = [symbol for symbol in priority if symbol not in seen][:BATCH_SIZE]
@@ -273,6 +274,7 @@ def _commit_rotation(universe: list[str], fingerprint: str, start: int, selected
         "seen": sorted(seen),
         "priority_count": int(state.get("priority_count") or 0),
         "background_count": background_count,
+        "family_first": state.get("family_first", True),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     _atomic_json(DEFAULT_ROOT / "iol_shadow_rotation.json", committed)
@@ -469,6 +471,14 @@ def _publish_progress(universe: list[str] | int, batch: list[str], source: str, 
     _atomic_json(path, payload)
     return payload
 
+def _collect_family_references(client):
+    try:
+        family_reference.collect(client, root=DEFAULT_ROOT, db_path=DEFAULT_DB)
+        return "UPDATED"
+    except Exception as exc:
+        return "ERROR:" + type(exc).__name__
+
+
 def main(now: datetime | None = None) -> int:
     if os.getenv("POROTA_IOL_SHADOW_MODE", "OBSERVE_ONLY").strip() != "OBSERVE_ONLY":
         print("IOL_SHADOW_COLLECTION=BLOCKED_BY_POLICY")
@@ -485,30 +495,39 @@ def main(now: datetime | None = None) -> int:
         universe, universe_source = _evidence_universe_with_source()
     else:
         universe, universe_source = _operational_universe_with_source()
-    if not universe:
+    only_families = not universe and not exact_t1 and universe_source in {
+        "OPERATIONAL_CATALOG_EMPTY", "ALL_AUDITABLE_CATALOG"}
+    if not universe and not only_families:
         if exact_t1:
             print("IOL_SHADOW_COLLECTION=NOT_DUE_LATE_NO_VERIFIED_T1 SOURCE=" + universe_source
                   + " CALLS=0 OAUTH=0 BATCH=0 BATCH_READY=0 BATCH_FRESH=0")
         else:
             print("IOL_SHADOW_COLLECTION=BLOCKED_EMPTY_OPERATIONAL_UNIVERSE")
         return 0
-    fingerprint = _fingerprint(universe)
-    batch, rotation_start, prior_cycle = _rotation(universe, fingerprint)
-    primary, primary_contract = _primary_snapshot()
-    policy = CollectionPolicy(batch_size=BATCH_SIZE, retry_attempts=0)
     client = IOLGatewayReferenceClient(DEFAULT_DB, consumer="collector", allow_renew=not exact_t1)
     try:
         client.owner_status()
     except SharedFeedUnavailable:
         print("IOL_SHADOW_COLLECTION=GATEWAY_UNAVAILABLE")
         return 2
+    if only_families:
+        state = _collect_family_references(client)
+        print(f"IOL_SHADOW_COLLECTION=FAMILY_REFERENCE_ONLY FAMILY_REFERENCE={state} "
+              f"CALLS={client.calls_total} OAUTH={client.calls_oauth} BATCH=0 BATCH_READY=0 BATCH_FRESH=0")
+        return 0 if state == "UPDATED" else 2
+    fingerprint = _fingerprint(universe)
+    batch, rotation_start, prior_cycle = _rotation(universe, fingerprint)
+    primary, primary_contract = _primary_snapshot()
+    policy = CollectionPolicy(batch_size=BATCH_SIZE, retry_attempts=0)
+    # Both consumers reuse one collector wire allocation. Alternate the first
+    # turn so a full spot batch cannot spend every first wire start.
+    family_first = not exact_t1 and prior_cycle.get("family_first", True)
+    family_reference_state = _collect_family_references(client) if family_first else "NOT_DUE_LATE_T1_SCOPE"
     run_batch(batch, client, root=DEFAULT_ROOT, primary_last_by_symbol=primary, policy=policy)
-    family_reference_state = "NOT_DUE_LATE_T1_SCOPE" if exact_t1 else "UPDATED"
     if not exact_t1:
-        try:
-            family_reference.collect(client, root=DEFAULT_ROOT, db_path=DEFAULT_DB)
-        except Exception as exc:
-            family_reference_state = "ERROR:" + type(exc).__name__
+        if not family_first:
+            family_reference_state = _collect_family_references(client)
+        prior_cycle["family_first"] = not family_first
 
     cycle = _commit_rotation(universe, fingerprint, rotation_start, batch, prior_cycle)
     payload = _publish_progress(universe, batch, universe_source, fingerprint, cycle, primary_contract)

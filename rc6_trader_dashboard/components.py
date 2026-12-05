@@ -205,7 +205,7 @@ def field_reason(row, field, value):
     if field.kind in {"time", "datetime"}:
         return (f"Falta el reloj de {field.label}{scope}." if missing else
                 f"El reloj de {field.label}{scope} aporta una fecha con zona horaria inválida o ausente.")
-    if field.kind in {"money", "count", "number", "percent", "score"}:
+    if field.kind in {"money", "exact_cash", "count", "number", "percent", "score"}:
         return (f"Falta el valor numérico de {field.label}{scope}." if missing else
                 f"El valor de {field.label}{scope} no es un número finito válido.")
     if field.key == "entry_authority":
@@ -217,6 +217,20 @@ def field_reason(row, field, value):
 
 def value_html(row, field):
     value = lookup(row, field.key)
+    if field.kind == "exact_cash":
+        from bs_instrument_contracts import CASH_CURRENCIES
+        from .projection import decimal_amount
+        amount = decimal_amount(value)
+        if amount is None or abs(amount.adjusted()) > 80 or len(amount.as_tuple().digits) > 80:
+            return unverified(field_reason(row, field, value))
+        if row.get("currency") not in CASH_CURRENCIES:
+            return unverified("El recibo no identifica la moneda de este importe.")
+        raw = format(amount, "f")
+        rendered = (f"<data value='{e(raw)}'>{number(amount, max(2, -amount.as_tuple().exponent))}</data> "
+                    f"<span class='currency'>{e(row['currency'])}</span>")
+        return result_html(amount, rendered) if field.key == "net_pnl" else rendered
+    if field.kind == "lines" and isinstance(value, list):
+        return "<ul>" + "".join(f"<li>{e(operator_text(sanitized(item)))}</li>" for item in value) + "</ul>"
     if field.kind == "variant_results" and isinstance(value, list):
         descriptions = {"NO_LOCAL_RECEIPT_FOR_EXACT_IDENTITY": "Sin recibo local de la variante en la ventana",
                         "LOCAL_TRADE_OUTSIDE_120S": "Negocio fuera de 120 segundos",
