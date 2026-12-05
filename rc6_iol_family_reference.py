@@ -220,6 +220,8 @@ def _fund_asset_candidate(catalog, inventory, state):
 
 
 def _fund_asset_reference(client, symbol, variants, now):
+    from rc6_cafci_fci_reference import fund_class_observation
+
     asset = _brief_call(client, "get_fci_asset_info", {"symbol": symbol, "market": "BCBA"})
     currency, term = asset.get("currency"), asset.get("term")
     if (asset.get("symbol") != symbol or asset.get("market") != "BCBA"
@@ -227,10 +229,14 @@ def _fund_asset_reference(client, symbol, variants, now):
             or ((currency, term) not in variants and (currency, None) not in variants)):
         raise ValueError("IOL_FUND_ASSET_IDENTITY_MISMATCH")
     captured_at = (now or datetime.now(timezone.utc)).isoformat()
-    return {"asset": symbol, "market": "BCBA", "currency": asset["currency"],
-            "term": asset["term"], "description": asset.get("description"),
-            "transport": REST_SOURCE, "observed_at": captured_at,
-            "provider_trading_info": asset.get("provider_trading_info") or {}}
+    reference = {"asset": symbol, "market": "BCBA", "currency": asset["currency"],
+                 "term": asset["term"], "description": asset.get("description"),
+                 "transport": REST_SOURCE, "observed_at": captured_at,
+                 "provider_trading_info": asset.get("provider_trading_info") or {}}
+    match = fund_class_observation(symbol, currency, captured_at)
+    if match:
+        reference["observed_class_candidate"] = match
+    return reference
 
 def _number(value):
     if isinstance(value, dict):

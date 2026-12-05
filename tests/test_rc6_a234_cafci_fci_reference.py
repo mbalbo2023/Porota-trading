@@ -47,17 +47,17 @@ def reference_row(**changes):
     return fields
 
 
-def synthetic_xlsx(*class_rows, header_override=None, with_formula=False):
+def synthetic_xlsx(*class_rows, header_override=None, with_formula=False, subheader=None):
     """Minimal in-memory XLSX fixture, not an externally observed source."""
     worksheet = ET.Element(f"{{{NS}}}worksheet")
     table = ET.SubElement(worksheet, f"{{{NS}}}sheetData")
-    for n, values in [(8, {**HEADERS, **(header_override or {})})] + [
+    for n, values in [(8, {**HEADERS, **(header_override or {})}), (9, subheader or {})] + [
             (12 + offset, row) for offset, row in enumerate(class_rows)]:
         xmlrow = ET.SubElement(table, f"{{{NS}}}row", {"r": str(n)})
         for col, value in sorted(values.items()):
             if value is None:
                 continue
-            is_text = col in {1, 5, 24, 37} or n == 8
+            is_text = col in {1, 5, 24, 37} or n in {8,9}
             cell = ET.SubElement(xmlrow, f"{{{NS}}}c", {
                 "r": f"{_col(col)}{n}", "t": "inlineStr" if is_text else "n"
             })
@@ -228,3 +228,39 @@ class CafciPublicReferenceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_class_comparison_requires_currency_two_dated_closes_and_one_class():
+    from rc6_cafci_fci_reference import compare_iol_fund_closings
+    subheader = {6:"Actual", 7:"29/10/26"}
+    row = {**reference_row(), 7:"1050.000"}
+    second = {**row, 21:"6490"}
+    source = {"symbol":"ABC","currency":"ARS","market":"BCBA","bars":[
+        {"date":"2026-10-29","close":"1.05"}, {"date":"2026-10-30","close":"1.083156"}]}
+    def match(rows=(row,), **changes):
+        report = parse(synthetic_xlsx(*rows, subheader=subheader))
+        data = compare_iol_fund_closings(report, [{**source, **changes}], broker_known_at=AT)
+        assert data["entry_authority"] is False
+        return data["funds"]["ABC"]
+    assert match()["cafci_class_id"] == 6489
+    assert match((row, second))["status"] == "AMBIGUOUS_NAV_MATCH"
+    assert "cafci_class_id" not in match((row, second))
+    assert match(currency="USD")["status"] == "NO_NAV_MATCH"
+    assert match(bars=source["bars"][:1])["status"] == "MISSING_BROKER_CLOSES"
+    assert match(bars=source["bars"]*2)["status"] == "MISSING_BROKER_CLOSES"
+    assert match(bars=[{**x,"close":"1"} for x in source["bars"]])["status"] == "UNCHANGED_NAV_INSUFFICIENT"
+    assert match(bars=[{**x,"close":"1083.156"} if x["date"]=="2026-10-30" else x
+                       for x in source["bars"]])["status"] == "NO_NAV_MATCH"
+
+
+def test_dated_class_comparison_never_enters_friday_replay_or_another_currency():
+    from rc6_cafci_fci_reference import dated_iol_fund_comparison, fund_class_observation
+    record = dated_iol_fund_comparison()
+    assert len(record["funds"]) == 21
+    assert sum(x["status"] == "UNIQUE_NAV_MATCH" for x in record["funds"].values()) == 18
+    at = record["known_at"]
+    assert fund_class_observation("IOLCAMA","ARS","2026-12-04T23:59:59Z") is None
+    assert fund_class_observation("IOLCAMA","USD",at) is None
+    assert fund_class_observation("BAVPESA","ARS",at) is None
+    assert fund_class_observation("IOLCAMA","ARS",at)["cafci_class_id"] == 3697
+    assert fund_class_observation("ADCGLOA","USD",at)["class_name"].endswith("Clase D")

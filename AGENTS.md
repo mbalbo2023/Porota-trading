@@ -26,6 +26,9 @@
   con contrato y ajustes de la serie antes de usar el lote en una simulación.
   Probar el arranque con caché vacía. Un inventario anterior puede indicar qué
   símbolo consultar. La fecha de la respuesta nativa acredita la observación.
+  Para contrastar clases IOL y CAFCI, comparar VCP por una cuotaparte en dos
+  fechas de valuación y la misma moneda. Registrar colisiones, cierres faltantes
+  y cuándo se conoció el cruce. La clase inferida sirve para análisis de NAV.
 
 - IOL REST y su stream de negocios son la fuente operativa de mercado del
   release PAPER. El observer recibe las credenciales de mercado de IOL por un

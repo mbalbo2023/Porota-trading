@@ -2,6 +2,7 @@
 from functools import lru_cache
 from urllib.parse import urlencode
 
+from rc6_cafci_fci_reference import dated_iol_fund_comparison
 from rc6_multisource_discovery import (
     FAMILY_SOURCE_RECORD as RECORD, FAMILY_SOURCE_RECORD_SHA256 as RECORD_SHA256,
     dated_family_source_record,
@@ -134,13 +135,27 @@ def _references(family, data, receipt):
                        [("Cauciones BYMA", data["venue"])])
     elif family == "FCI":
         ref = data["public_class_reference"]
+        try:
+            comparison = dated_iol_fund_comparison()
+        except (OSError, KeyError, ValueError, TypeError):
+            comparison = {}
         for item in ref["sample"]:
             yield (item["class_name"], f"CAFCI {item['cafci_class_id']} · CNV {item['cnv_fund_id']} · "
                    f"cuotaparte {item['nav_per_unit']} {item['currency_raw']} al {item['nav_effective_date']}",
                    f"Plazo declarado a CAFCI {item['settlement_days_reported']} días. La cuenta necesita su propio recibo de liquidación.",
                    [("Clase CAFCI", ref["official_class_page"])])
         for item in data["iol_catalog"]:
-            yield (item["asset"], f"{item['description']} · {item['currency']}", "Instrumento del catálogo de IOL.", [])
+            detail = "Instrumento del catálogo de IOL."
+            match = comparison.get("funds", {}).get(item["asset"])
+            if match and match["currency"] == item["currency"]:
+                if match["status"] == "UNIQUE_NAV_MATCH":
+                    detail = (f"Dos cierres coinciden con {match['class_name']} · CAFCI {match['cafci_class_id']} "
+                              f"· CNV {match['cnv_fund_id']}. VCP {match['previous_nav']} el {comparison['previous_date']} "
+                              f"y {match['nav']} el {comparison['report_date']}. Conocido el {clock_text(comparison['known_at'])}. "
+                              "La acreditación de la cuenta y su plazo de rescate se verifican por separado.")
+                elif match["status"] == "MISSING_BROKER_CLOSES":
+                    detail = f"IOL no devolvió los dos cierres del {comparison['previous_date']} y {comparison['report_date']}."
+            yield (item["asset"], f"{item['description']} · {item['currency']}", detail, [])
 
 
 def _summary(family, data):

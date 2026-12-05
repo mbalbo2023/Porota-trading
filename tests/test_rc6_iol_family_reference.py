@@ -510,3 +510,17 @@ def test_collect_sanitizes_legacy_option_contract_when_chain_fails(tmp_path):
     assert row["option_chain_evidence"]["series_adjustment_state"]=="NO_VERIFICADO"
     assert row["option_chain_evidence"]["legacy_contract_lot_unverified"]==100
     assert row["option_chain_evidence"]["legacy_financial_contract_unverified"]["cash_multiplier"]=="100"
+
+
+def test_fund_collector_links_confirmed_broker_symbol_to_dated_class_without_backdating():
+    class Native:
+        def call(self, name, args):
+            assert name == "get_fci_asset_info" and args == {"symbol":"IOLCAMA","market":"BCBA"}
+            return {"symbol":"IOLCAMA","market":"BCBA","currency":"ARS","term":"T0","type":"FCI"}
+    def probe(at):
+        return m._fund_asset_reference(Native(),"IOLCAMA",{("ARS",None)},datetime.fromisoformat(at))
+    assert "observed_class_candidate" not in probe("2026-12-04T19:00:00+00:00")
+    row = probe("2026-12-09T15:00:00+00:00")
+    assert row["observed_class_candidate"]["cafci_class_id"] == 3697
+    assert row["observed_class_candidate"]["entry_authority"] is False
+    assert row["observed_class_candidate"]["known_at"] != row["observed_at"]
