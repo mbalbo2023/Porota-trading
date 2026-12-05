@@ -12,6 +12,7 @@ Horas UTC / Argentina. La fecha-hora corresponde al final registrado de la audit
 | [#244](https://github.com/mbalbo2023/Porota-trading/actions/runs/47353154940) | 2026-12-04T14:35:07Z / 04/12 11:35:07 ART | MARKET_OPEN | `cb029a4f4ffd` / `45503e63871f` | 53/53 | 331/331 | 0 |
 | [#245](https://github.com/mbalbo2023/Porota-trading/actions/runs/47405654986) | 2026-12-04T19:24:32Z / 04/12 16:24:32 ART | MARKET_OPEN | `869d37cbb8f5` / `d74c046606fd` | 53/53 | 346/346 | 0 |
 | [#246](https://github.com/mbalbo2023/Porota-trading/actions/runs/47414246449) | 2026-12-04T20:10:52Z / 04/12 17:10:52 ART | MARKET_CLOSED | `fa7f9e361c4d` / `4e13468c58e0` | 53/53 | 309/309 | 0 |
+| [#247](https://github.com/mbalbo2023/Porota-trading/actions/runs/47478029799/artifacts/15914846944) | 2026-12-05T04:27:06Z / 05/12 01:27:06 ART | MARKET_CLOSED | `312b345c5c45` / `a05e3302dbb2` | 53/53 | 301/301 | 0 |
 
 ## Cobertura de controles en el runtime #246
 
@@ -136,6 +137,14 @@ La proyección `spot_execution` del #102 registró `NO_VERIFICADO` global por `b
 
 ## Aceptación del journal histórico tras la corrección
 
-El guard posdeploy guarda `dated-journal.png` del panel de la fecha elegida mediante el formulario. Comprueba cada cohorte por moneda, familia y estrategia. Suma con `Decimal` el PnL neto y los costos de ambos lados de cada posición antes de redondear a la precisión de pantalla. Contrasta cantidad de operaciones, costos y neto con el detalle visible de la tabla, y exige igualdad entre los IDs de fills y su denominador independiente. Publica cantidades por moneda y flags de coincidencia. Con Chromium y datos sintéticos del producto corregido, hubo 5/5 posiciones en 4/4 cohortes de cuatro monedas. Diferencias independientes de neto o costos dieron `NO_VERIFICADO`. Faltantes de posición, otra fuente y fills huérfanos rechazaron el conjunto. En el SQL #102 se pudo formar una cohorte ARS de siete posiciones. La aceptación física de esta pantalla pertenece al recibo del release que incorpore la corrección.
+El guard posdeploy guarda `dated-journal.png` del panel de la fecha elegida mediante el formulario. Comprueba cada cohorte por moneda, familia y estrategia. Suma con `Decimal` el PnL neto y los costos de ambos lados de cada posición antes de redondear a la precisión de pantalla. Contrasta cantidad de operaciones, costos y neto con el detalle visible de la tabla, y exige igualdad entre los IDs de fills y su denominador independiente. Publica cantidades por moneda y flags de coincidencia. Con Chromium y datos sintéticos del producto corregido, hubo 5/5 posiciones en 4/4 cohortes de cuatro monedas. Diferencias independientes de neto o costos dieron `NO_VERIFICADO`. Faltantes de posición, otra fuente y fills huérfanos rechazaron el conjunto. En el SQL #102 se pudo formar una cohorte ARS de siete posiciones. La prueba física posterior consta en el censo #104.
 
-El recibo de aceptación de la versión corregida se conserva junto a las 53 rutas y sus detalles. [Seguimiento del candidato y recibo final en #1093](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7431410210).
+El 5/12 entre 01:28:49 y 01:29:59 ART, el navegador autenticado del #104 recorrió el producto #247 en tablet de 800 × 1100. En las 53 rutas se abrieron y cerraron 360/360 fichas de primera página. Se recuperó el foco en 360/360, coincidieron 297/297 filas con su detalle y se registraron cero errores JavaScript y cero desbordes horizontales. Las 112 capturas saneadas incluyen la tabla de Cierre diario con la rueda del viernes y siete fichas de salida abiertas. [Recibo y capturas de tablet](https://github.com/mbalbo2023/Porota-trading/actions/runs/47478791019/artifacts/15915521869).
+
+| Comprobación del viernes seleccionada desde el sábado | Resultado físico |
+|---|---|
+| Cierre diario y procedencia | Una cohorte ARS, 7/7 posiciones de PRODUCTION_PAPER, cantidad, costos y neto iguales al SQL. |
+| Salidas | 7/7 identidades, horas de entrada y salida presentes, 35/35 coincidencias de motivo, bruto, neto y costos de ambos lados. |
+| Contrafactuales | Total 5.726, 10/10 filas y motivos en tablet. Una segunda prueba abarcó dos páginas, dos anchos y tres ruedas, con 12/12 consultas y 120/120 correspondencias de fila y motivo. |
+
+El SQL y el navegador publicaron idénticos SHA de fuente y de producto y el mismo árbol. Las 301 fichas del recibo de escritorio y las 360 fichas del recorrido de tablet corresponden a los controles que cada prueba enumeró en su propia primera página. [SQL independiente](https://github.com/mbalbo2023/Porota-trading/actions/runs/47478791019/artifacts/15915616612) · [Aprendizaje en ambas resoluciones](https://github.com/mbalbo2023/Porota-trading/actions/runs/47478791019/artifacts/15915437864) · [Acta final](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7431926686).
