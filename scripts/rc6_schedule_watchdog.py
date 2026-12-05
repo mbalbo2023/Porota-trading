@@ -8,7 +8,7 @@ monitor its alerts and absence. Every output is sanitized and bounded.
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -18,6 +18,8 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
+from rc6_market_watch_calendar import observation_day
+
 REPO = "mbalbo2023/Porota-trading"
 WORKFLOW_ID = 384354765
 # A358 notifications route to the active successor; legacy #732 is closed to comments.
@@ -26,6 +28,7 @@ ART = ZoneInfo("America/Argentina/Buenos_Aires")
 MAX_REPLY = 512 * 1024
 GRACE_MINUTES = 12
 EXPECTED_CADENCE_MINUTES = 10
+FINAL_CRON_ART = time(18, 7)
 DEDUPE_PAGE_SIZE = 5
 DEDUPE_MAX_COMMENTS = 500
 # A715: tiny bounded GitHub REST pages; never lift the 512-KiB response guard.
@@ -77,16 +80,19 @@ def parse_clock(value):
         return None
 
 
-def slots(day):
+def slots(day, *, day_status=None):
     """Only useful Market Watch slots; ignore before 10:30 ART."""
     base = datetime(day.year, day.month, day.day, tzinfo=ART)
-    if base.weekday() >= 5:
+    if day_status is None:
+        day_status = observation_day(day)
+    if base.weekday() >= 5 or day_status not in {"REGULAR", "LIMITED_T1_SOURCE_ONLY"}:
         return []
     minutes = [(h, m) for h in range(10, 18) for m in (7, 17, 27, 37, 47, 57)
                if (h > 10 or m >= 30)]
-    minutes.append((18, 7))
-    return [base.replace(hour=h, minute=m).astimezone(timezone.utc)
-            for h, m in minutes]
+    minutes.append((FINAL_CRON_ART.hour, FINAL_CRON_ART.minute))
+    close = host_window_close(day)
+    times = (base.replace(hour=h, minute=m).astimezone(timezone.utc) for h, m in minutes)
+    return [slot for slot in times if slot < close]
 
 
 def host_window_close(day):
@@ -125,10 +131,11 @@ def classify(runs, now, *, workflow_state=None, grace_minutes=GRACE_MINUTES,
         raise ValueError("A358_CLOCK_NAIVE")
     now = now.astimezone(timezone.utc)
     local = now.astimezone(ART)
-    expected = slots(local.date())
+    day_status = observation_day(local.date())
+    expected = slots(local.date(), day_status=day_status)
     result = {"schema": "rc6.a358.schedule-watch.v1", "date_art": local.date().isoformat(),
               "observed_at_utc": now.isoformat().replace("+00:00", "Z"),
-              "read_only": True, "workflow_id": WORKFLOW_ID,
+              "read_only": True, "workflow_id": WORKFLOW_ID, "observation_day": day_status,
               "workflow_state": workflow_state or "NO_VERIFICADO",
               "event_required": "schedule", "first_attempt_required": 1,
               "real_order_routes_called": 0, "host_access": False,
@@ -143,6 +150,9 @@ def classify(runs, now, *, workflow_state=None, grace_minutes=GRACE_MINUTES,
               "missing_mature_run_lower_bound": 0, "api_day_covered": bool(api_day_covered),
               "detection_basis": None,
               "last_genuine_run_at_utc": None, "reason": None, "status": "NO_VERIFICADO"}
+    if day_status == "NO_VERIFICADO":
+        result.update(reason="OBSERVATION_CALENDAR_UNVERIFIED")
+        return result
     if not expected:
         result.update(status="NOT_APPLICABLE_CLOSED", reason="WEEKEND_OR_NONSESSION")
         return result
@@ -179,13 +189,15 @@ def classify(runs, now, *, workflow_state=None, grace_minutes=GRACE_MINUTES,
     in_session = [stamp for stamp in valid if allowed_start <= stamp < allowed_end]
     result["genuine_in_session"] = len(in_session)
     result["off_session_runs"] = len(valid) - result["genuine_in_session"]
-    after_final = [stamp for stamp in valid if stamp > expected[-1]]
+    # The 18:07 cron is declared year-round, even when the host window closes at 17:15.
+    last_declared = datetime.combine(local.date(), FINAL_CRON_ART, ART).astimezone(timezone.utc)
+    after_final = [stamp for stamp in valid if stamp > last_declared]
     result["after_last_declared_slot_count"] = len(after_final)
     if after_final:
         # A GitHub run created after the FINAL declared cron of the same ART
         # date is incontrovertibly late by at least this much. This cannot
         # attribute it to a particular slot or explain provider internals.
-        seconds = max(0, int((after_final[-1] - expected[-1]).total_seconds()))
+        seconds = int((after_final[-1] - last_declared).total_seconds())
         result["latest_creation_after_last_slot_lower_bound_seconds"] = seconds
         result["multi_hour_delayed_creation_proven"] = seconds >= 3600
     mature = [s for s in expected if s + timedelta(minutes=grace_minutes) <= now]
@@ -354,18 +366,24 @@ def dedupe_issue(status, receipt, token, *, get=_get, post=_post):
             break
     if not found_end:
         raise A358SafeError("A358_UNBOUNDED_DEDUPE")
+    cause = receipt.get("reason") or "NO_VERIFICADO"
+    detail = f"Motivo `{cause}`."
+    if status == "P1_SCHEDULE_SILENT":
+        basis = receipt.get("detection_basis") or "NO_VERIFICADO"
+        detail += (
+            f" Criterio `{basis}` con gracia `{receipt.get('grace_minutes', GRACE_MINUTES)} min`.\n\n"
+            f"- intervalos maduros `{receipt.get('mature_expected_slots', 'NO_VERIFICADO')}`\n"
+            f"- corridas genuinas `{receipt['genuine_runs_today']}` "
+            f"(en franja `{receipt.get('genuine_in_session', 'NO_VERIFICADO')}`)\n"
+            f"- faltantes por conteo (mínimo) `{receipt.get('missing_mature_run_lower_bound', 'NO_VERIFICADO')}`\n"
+            f"- intervalos maduros sin corrida posterior `{receipt['overdue_slots_after_last_run']}`")
     body = (f"{marker}\n## A358 P1 — Market Watch schedule ({receipt['date_art']} ART)\n"
-            f"**Estado:** \x60{status}\x60. **RCA del trigger externo:** \x60NO_VERIFICADO\x60. "
-            "Un cron declarado no equivale a ejecuciones reales.\n\n"
-            f"Corte UTC: \x60{receipt['observed_at_utc']}\x60; workflow state: "
-            f"\x60{receipt['workflow_state']}\x60; runs genuinos hoy: "
-            f"\x60{receipt['genuine_runs_today']}\x60; intervalos maduros sin run posterior: "
-            f"\x60{receipt['overdue_slots_after_last_run']}\x60; grace: "
-            f"\x60{receipt.get('grace_minutes', GRACE_MINUTES)}min\x60.\n\n"
-            "**Acción:** revisar habilitación del workflow y actor; reparar la "
-            "cadencia en el plano de control, sin atribuir culpa a GitHub sin evidencia; "
-            "exigir dos \x60event=schedule\x60 genuinos y recibos de host independientes. "
-            "Sin SSH/DB/PPI/broker/órdenes ni Deploy. \x60VALIDADO_RUNTIME=NO_VERIFICADO\x60.\n")
+            f"**{status}**. Workflow `{receipt['workflow_state']}` al corte UTC "
+            f"`{receipt['observed_at_utc']}`.\n\n{detail}\n\n"
+            "Causa en el planificador externo `NO_VERIFICADO`. "
+            "Revisar el estado del workflow y su actor. Para acreditar la recuperación, "
+            "verificar dos corridas genuinas `event=schedule` y sus recibos de host independientes. "
+            "Estado del runtime `NO_VERIFICADO`.\n")
     if len(body) > 2000:
         raise A358SafeError("A358_REPORT_TOO_LARGE")
     response_code = post(api, {"body": body}, token)

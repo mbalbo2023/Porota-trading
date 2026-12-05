@@ -1,5 +1,20 @@
 # Porota Trading RC6 — instrucciones para agentes
 
+## Auditoría de horarios y rueda PAPER
+
+- Para cada timer y worker, identificar la unidad o el bucle que ejecutó el
+  trabajo, el rol, la variante y su ventana vigente en ART. Cruzar el disparo,
+  la ejecución y el recibo del proveedor o de SQLite. Un servicio que termina
+  con código cero puede haber omitido la consulta.
+- Reconstruir la fecha ART completa por ID de posición, fill y venta parcial.
+  Conciliar aperturas anteriores, costos asignados, saldo y P&L realizado en
+  la moneda de la operación. Los contadores desde la instalación se registran
+  con su intervalo y SHA. Una evaluación vencida se cuenta como tal.
+- En Playwright, abrir los detalles de primera página y comprobar sus valores
+  contra el mismo origen, fecha y contrato. Para publicar una captura saneada,
+  verificar también el contenido visible del diálogo abierto. El informe
+  operativo de este ciclo está en la [auditoría de la rueda del 4/12](docs/auditoria-rc6/rueda-2026-12-04/README.md).
+
 ## Recuperación PAPER del 25/11/2026 a las 20:45 ART
 
 El [Deploy V2 #210](https://github.com/mbalbo2023/Porota-trading/actions/runs/45722718055/artifacts/15072503967) acredita `8fd9070728b89ae7891758f4b463baef28d875f8`, PAPER/0. Para retomar, usar el [handoff](docs/auditoria-rc6/HANDOFF.md), el [RCA](docs/auditoria-rc6/RCA_DATOS_PREOPEN_2026-11-25.md) y el [checkpoint operativo](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7177577647). El cierre por frente exige el recibo de su flujo en rueda o el registro del bloqueo probado y su condición de salida.

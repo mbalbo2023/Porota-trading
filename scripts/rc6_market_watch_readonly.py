@@ -343,6 +343,63 @@ def active_hours(at):
             or late_source_observation_hours(at))
 
 
+def workflow_time_gate():
+    """Evaluate the runner clock after reading the pinned calendar."""
+    # Host probes stream this file alone. Only the GitHub runner loads the pin.
+    from rc6_market_watch_calendar import observation_day
+
+    event = os.environ["GITHUB_EVENT_NAME"]
+    attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    mode = os.environ.get("NOTIFICATION_MODE", "")
+    manual = event == "workflow_dispatch"
+    local_date = now_utc().astimezone(ART).date()
+    day = observation_day(local_date)
+    at = now_utc()
+    if at.astimezone(ART).date() != local_date:
+        day = "NO_VERIFICADO"
+    in_hours = active_hours(at)
+    if (attempt < 1 or event not in {"schedule", "workflow_dispatch"}
+            or (manual and mode not in {"normal", "read_only"})):
+        gate = "SKIP_INVALID_CONTEXT"
+    elif in_hours and day in {"REGULAR", "LIMITED_T1_SOURCE_ONLY"}:
+        gate = "ACTIVE"
+    elif manual and mode == "read_only" and attempt == 1:
+        gate = "MANUAL_READ_ONLY_DIAGNOSTIC"
+    elif not in_hours:
+        gate = "SKIP_OFF_HOURS"
+    else:
+        gate = "SKIP_CLOSED_DAY" if day == "CLOSED" else "SKIP_CALENDAR_UNVERIFIED"
+
+    return {"gate": gate, "active": gate in {"ACTIVE", "MANUAL_READ_ONLY_DIAGNOSTIC"},
+            "event": event, "run_attempt": attempt, "observed_at_utc": at.isoformat(),
+            "cron": os.environ.get("SCHEDULE_CRON", ""), "observation_day": day}
+
+
+def record_workflow_time_gate():
+    receipt = workflow_time_gate()
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        output.write(f"active={int(receipt['active'])}\n")
+    print(f"MARKET_WATCH_TIME_GATE={receipt['gate']}")
+    print("event={event} run_attempt={run_attempt} observed_at_utc={observed_at_utc} "
+          "cron={cron!r} observation_day={observation_day}".format(**receipt))
+
+
+def workflow_ssh(operation, arguments):
+    """Admit each new connection immediately before exec. In-flight calls keep their timeout."""
+    closed = Path("evidence/host-window-closed.json")
+    if closed.exists():
+        return 75
+    receipt = workflow_time_gate()
+    if receipt["active"]:
+        return os.execv("/usr/bin/ssh", ["ssh", *arguments])
+    # Never include transport arguments, the destination or remote output in the receipt.
+    closed.write_text(json.dumps({**receipt, "skipped_operation": operation},
+                                 sort_keys=True) + "\n", encoding="utf-8")
+    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+        env.write("RC6_WATCH_HOST_WINDOW_CLOSED=1\n")
+    return 75
+
+
 def independent_session(at, root=ROOT):
     """Read the deployed audited calendar in a bounded, separate interpreter.
 
@@ -359,7 +416,14 @@ audited=c.CALENDARIO_ACTUALIZADO_EL
 known=at.year in c.ANIOS_AUDITADOS and 0<=(at.date()-audited).days<=60
 operational=known and c.es_dia_habil_operativo(at.date())
 opened=operational and BYMA_PAPER_SPOT_OPEN<=at.time().replace(tzinfo=None)<BYMA_PAPER_SPOT_CLOSE
-print(json.dumps({'state':'OPEN' if opened else 'CLOSED' if known else 'UNKNOWN','scope':'BYMA_PAPER_SPOT','operational_day':operational if known else None,'source':c.FUENTE_OFICIAL,'audited_at':audited.isoformat()}))'''
+source_day='NO_VERIFICADO'
+if known:
+    try:
+        from ak_byma_t1_source_clock import estado_negociacion_fuente_byma
+        source_day=estado_negociacion_fuente_byma(at.date(),market='BYMA',family='ACCIONES',settlement='T+1')
+    except ImportError:
+        pass
+print(json.dumps({'state':'OPEN' if opened else 'CLOSED' if known else 'UNKNOWN','scope':'BYMA_PAPER_SPOT','operational_day':operational if known else None,'equity_t1_source_day':source_day,'source':c.FUENTE_OFICIAL,'audited_at':audited.isoformat()}))'''
     try:
         out = subprocess.run([sys.executable, '-B', '-c', code, str(root), at.isoformat()],
                              capture_output=True, text=True, timeout=2, check=True)
@@ -400,12 +464,15 @@ def schedule_watch_due_by_clock(now, *, expected_session=None):
     minutes=local.hour*60+local.minute
     if local.weekday() >= 5 or minutes < 10*60+49:
         return False
+    session=expected_session if isinstance(expected_session,dict) else {}
+    if session.get('equity_t1_source_day') == 'CLOSED' and session.get('operational_day') is False:
+        return False
     if minutes < 17*60+15:
         return True
     late=COM19031_EFFECTIVE <= local.date() <= COM19031_REVIEWED_THROUGH
-    session=expected_session if isinstance(expected_session,dict) else {}
     return (late and minutes < 18*60+15
-            and session.get('operational_day') is True)
+            and (session.get('operational_day') is True
+                 or session.get('equity_t1_source_day') == 'LIMITED_T1_SOURCE_ONLY'))
 
 
 def add_schedule_health(current, repo, *, get=None):
@@ -1387,12 +1454,13 @@ def probe(*, root=ROOT, expected_sha, expected_tree_sha=None, at=None, inspect=N
     result['expected_session'] = expected
     # The late phase is an exact-identity source observation window, not a
     # statement that spot, FI, cauciones or every future remains OPEN.
+    limited_source = expected.get('equity_t1_source_day') == 'LIMITED_T1_SOURCE_ONLY'
     late_source = (late_source_observation_hours(at)
-                   and expected.get('operational_day') is True)
+                   and (expected.get('operational_day') is True or limited_source))
     result['late_source_observation_window'] = late_source
     result['late_source_contract_scope'] = ('EXACT_BYMA_T1_REFERENCE_ONLY'
                                             if late_source else 'NOT_DUE')
-    if expected.get('operational_day') is False:
+    if expected.get('operational_day') is False and not limited_source:
         result['market_clock_window'] = False
     if expected['state']=='UNKNOWN':
         add('MARKET_SESSION_UNKNOWN','P1' if active_hours(at) else 'P2')
@@ -2553,6 +2621,11 @@ def main(argv=None):
     remote.add_argument("--expected-sha", required=True)
     remote.add_argument("--expected-tree-sha")
     remote.add_argument("--root", type=Path, default=ROOT)
+    actions.add_parser("workflow-time-gate")
+    guarded = actions.add_parser("workflow-ssh")
+    guarded.add_argument("operation", choices=("snapshot", "critical", "gateway", "shadow",
+                                              "schedule-api", "lifecycle", "dashboard", "delivery"))
+    guarded.add_argument("ssh_arguments", nargs=argparse.REMAINDER)
     actions.add_parser("transport-error")
     transport=actions.add_parser('transport-diagnostic')
     transport.add_argument('--stderr',required=True,type=Path)
@@ -2584,6 +2657,11 @@ def main(argv=None):
     prior.add_argument("--run-id", required=True, type=int)
     prior.add_argument("--destination", required=True, type=Path)
     args = parser.parse_args(argv)
+    if args.action == "workflow-time-gate":
+        record_workflow_time_gate()
+        return 0
+    if args.action == "workflow-ssh":
+        return workflow_ssh(args.operation, args.ssh_arguments)
     if args.action == "probe":
         if not (len(args.expected_sha) == 40 and
                 all(x in "0123456789abcdef" for x in args.expected_sha)):

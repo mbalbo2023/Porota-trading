@@ -6,6 +6,8 @@ on:
     paths:
       - '.github/workflows/rc6-market-watch-readonly.yml'
       - 'scripts/rc6_market_watch_readonly.py'
+      - 'scripts/rc6_market_watch_calendar.py'
+      - 'scripts/rc6_a669_ppi_day_slot_guard.py'
       - 'tests/test_rc6_market_watch_readonly.py'
       - 'scripts/rc6_operator_dashboard_readonly.py'
       - 'tests/test_rc6_operator_dashboard_readonly.py'
@@ -15,6 +17,8 @@ on:
     paths:
       - '.github/workflows/rc6-market-watch-readonly.yml'
       - 'scripts/rc6_market_watch_readonly.py'
+      - 'scripts/rc6_market_watch_calendar.py'
+      - 'scripts/rc6_a669_ppi_day_slot_guard.py'
       - 'tests/test_rc6_market_watch_readonly.py'
       - 'scripts/rc6_operator_dashboard_readonly.py'
       - 'tests/test_rc6_operator_dashboard_readonly.py'
@@ -28,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       notification_mode:
-        description: 'normal delivers transitions; read_only records evidence without sending or creating delivery state'
+        description: 'normal monitors and delivers transitions during watch hours. read_only permits a fresh manual host diagnostic after hours with no delivery.'
         type: choice
         options: [normal, read_only]
         default: normal
@@ -70,27 +74,23 @@ jobs:
       SSH_KEY: ${{ secrets.DO_SSH_KEY }}
       KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
       GH_TOKEN: ${{ github.token }}
+      NOTIFICATION_MODE: ${{ inputs.notification_mode }}
+      SCHEDULE_CRON: ${{ github.event.schedule }}
     steps:
       - uses: actions/checkout@v4
+      - name: Read pinned BYMA observation calendar
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          ref: fa7f9e361c4d4e6fc7de123c91096d67726d2acd
+          path: _audited_product_calendar
+          sparse-checkout: /ak_byma_calendar.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Gate market-hours schedule
         id: window
         shell: bash
-        run: |
-          python3 - <<'PY'
-          import os
-          from datetime import date, datetime, timezone
-          from zoneinfo import ZoneInfo
-          local = datetime.now(timezone.utc).astimezone(ZoneInfo('America/Argentina/Buenos_Aires'))
-          minutes = local.hour*60 + local.minute
-          # Only surveillance extends; PAPER entry, FI and caucion do not.
-          late = date(2026,11,2) <= local.date() <= date(2026,12,31)
-          close = 18*60+15 if late else 17*60+15
-          active = (os.environ.get('GITHUB_EVENT_NAME') != 'schedule' or
-                    (local.weekday() < 5 and 10*60+30 <= minutes < close))
-          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
-              out.write('active=' + ('1' if active else '0') + '\n')
-          print('MARKET_WATCH_TIME_GATE=' + ('ACTIVE' if active else 'SKIP_OFF_HOURS'))
-          PY
+        run: python3 scripts/rc6_market_watch_readonly.py workflow-time-gate
       - name: Resolve productive commit and tree directly from GitHub
         id: productive
         if: steps.window.outputs.active == '1'
@@ -138,6 +138,7 @@ jobs:
           printf '%s\n' "$KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/rc6_market_watch" "$HOME/.ssh/known_hosts"
       - name: Collect bounded read-only host truth
+        id: snapshot
         if: steps.window.outputs.active == '1'
         shell: bash
         env:
@@ -146,7 +147,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           set +e
-          ssh -i "$HOME/.ssh/rc6_market_watch" \
+          python3 scripts/rc6_market_watch_readonly.py workflow-ssh snapshot -i "$HOME/.ssh/rc6_market_watch" \
             -o BatchMode=yes -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
@@ -155,6 +156,10 @@ jobs:
             < scripts/rc6_market_watch_readonly.py > evidence/snapshot.json 2> evidence/.transport.stderr
           rc=$?
           set -e
+          if [ -f evidence/host-window-closed.json ]; then
+            rm -f evidence/snapshot.json evidence/.transport.stderr
+            exit 0
+          fi
           PROBE_EXIT_CODE="$rc" python3 scripts/rc6_market_watch_readonly.py transport-diagnostic \
             --stderr evidence/.transport.stderr > evidence/transport.json
           rm -f evidence/.transport.stderr
@@ -163,13 +168,14 @@ jobs:
             echo "::warning::Remote READ_ONLY probe unavailable. Evidence is fail-closed."
           fi
           python3 -m json.tool evidence/snapshot.json >/dev/null
+          echo "available=1" >> "$GITHUB_OUTPUT"
       - name: Classify recent critical signatures without exporting logs
-        if: steps.window.outputs.active == '1'
+        if: steps.window.outputs.active == '1' && env.RC6_WATCH_HOST_WINDOW_CLOSED != '1'
         shell: bash
         run: |
           set -Eeuo pipefail
           set +e
-          ssh -i "$HOME/.ssh/rc6_market_watch" \
+          python3 scripts/rc6_market_watch_readonly.py workflow-ssh critical -i "$HOME/.ssh/rc6_market_watch" \
             -o BatchMode=yes -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
@@ -178,11 +184,15 @@ jobs:
             < scripts/rc6_market_watch_readonly.py > evidence/recent_critical.json 2>/dev/null
           rc=$?
           set -e
+          if [ -f evidence/host-window-closed.json ]; then
+            rm -f evidence/recent_critical.json
+            exit 0
+          fi
           if [ "$rc" -ne 0 ] || ! python3 -m json.tool evidence/recent_critical.json >/dev/null 2>&1; then
             printf '%s\n' '{"schema":"rc6.recent-critical-readonly.v1","read_only":true,"status":"UNAVAILABLE"}' > evidence/recent_critical.json
           fi
       - name: Observe the exact PPI Gateway and local catalog without provider requests
-        if: github.event_name == 'workflow_dispatch' && inputs.notification_mode == 'read_only' && steps.window.outputs.active == '1'
+        if: github.event_name == 'workflow_dispatch' && inputs.notification_mode == 'read_only' && steps.window.outputs.active == '1' && env.RC6_WATCH_HOST_WINDOW_CLOSED != '1'
         shell: bash
         env:
           EXPECTED_TREE_SHA: ${{ steps.productive.outputs.tree_sha }}
@@ -190,7 +200,7 @@ jobs:
           set -Eeuo pipefail
           [[ "$EXPECTED_TREE_SHA" =~ ^[0-9a-f]{40}$ ]]
           set +e
-          ssh -i "$HOME/.ssh/rc6_market_watch" \
+          python3 scripts/rc6_market_watch_readonly.py workflow-ssh gateway -i "$HOME/.ssh/rc6_market_watch" \
             -o BatchMode=yes -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
@@ -199,16 +209,20 @@ jobs:
             < scripts/rc6_market_watch_readonly.py > evidence/ppi_gateway.json 2>/dev/null
           rc=$?
           set -e
+          if [ -f evidence/host-window-closed.json ]; then
+            rm -f evidence/ppi_gateway.json
+            exit 0
+          fi
           if [ "$rc" -ne 0 ] || ! python3 -m json.tool evidence/ppi_gateway.json >/dev/null 2>&1; then
             printf '%s\n' '{"schema":"rc6.ppi-gateway-diagnostic-readonly.v1","read_only":true,"status":"NO_VERIFICADO","reason":"REMOTE_PROBE_UNAVAILABLE"}' > evidence/ppi_gateway.json
           fi
       - name: Diagnose SHADOW SQLite stages on manual runs only
-        if: github.event_name == 'workflow_dispatch' && steps.window.outputs.active == '1'
+        if: github.event_name == 'workflow_dispatch' && steps.window.outputs.active == '1' && env.RC6_WATCH_HOST_WINDOW_CLOSED != '1'
         shell: bash
         run: |
           set -Eeuo pipefail
           set +e
-          ssh -i "$HOME/.ssh/rc6_market_watch" \
+          python3 scripts/rc6_market_watch_readonly.py workflow-ssh shadow -i "$HOME/.ssh/rc6_market_watch" \
             -o BatchMode=yes -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
@@ -217,16 +231,20 @@ jobs:
             < scripts/rc6_market_watch_readonly.py > evidence/shadow_diagnostic.json 2>/dev/null
           rc=$?
           set -e
+          if [ -f evidence/host-window-closed.json ]; then
+            rm -f evidence/shadow_diagnostic.json
+            exit 0
+          fi
           if [ "$rc" -ne 0 ] || ! python3 -m json.tool evidence/shadow_diagnostic.json >/dev/null 2>&1; then
             printf '%s\n' '{"schema":"rc6.shadow-readonly-diagnostic.v1","status":"REMOTE_DIAGNOSTIC_UNAVAILABLE","read_only":true}' > evidence/shadow_diagnostic.json
           fi
       - name: Probe public GitHub schedule API from observer on manual runs only
-        if: github.event_name == 'workflow_dispatch' && steps.window.outputs.active == '1'
+        if: github.event_name == 'workflow_dispatch' && steps.window.outputs.active == '1' && env.RC6_WATCH_HOST_WINDOW_CLOSED != '1'
         shell: bash
         run: |
           set -Eeuo pipefail
           set +e
-          ssh -i "$HOME/.ssh/rc6_market_watch" \
+          python3 scripts/rc6_market_watch_readonly.py workflow-ssh schedule-api -i "$HOME/.ssh/rc6_market_watch" \
             -o BatchMode=yes -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
@@ -235,16 +253,20 @@ jobs:
             < scripts/rc6_market_watch_readonly.py > evidence/schedule_api.json 2>/dev/null
           rc=$?
           set -e
+          if [ -f evidence/host-window-closed.json ]; then
+            rm -f evidence/schedule_api.json
+            exit 0
+          fi
           if [ "$rc" -ne 0 ] || ! python3 -m json.tool evidence/schedule_api.json >/dev/null 2>&1; then
             printf '%s\n' '{"schema":"rc6.market-schedule-api.v1","status":"REMOTE_PROBE_UNAVAILABLE","read_only":true}' > evidence/schedule_api.json
           fi
       - name: Sample observer Docker lifecycle metadata on manual runs only
-        if: github.event_name == 'workflow_dispatch' && steps.window.outputs.active == '1'
+        if: github.event_name == 'workflow_dispatch' && steps.window.outputs.active == '1' && env.RC6_WATCH_HOST_WINDOW_CLOSED != '1'
         shell: bash
         run: |
           set -Eeuo pipefail
           set +e
-          ssh -i "$HOME/.ssh/rc6_market_watch" \
+          python3 scripts/rc6_market_watch_readonly.py workflow-ssh lifecycle -i "$HOME/.ssh/rc6_market_watch" \
             -o BatchMode=yes -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
@@ -253,16 +275,20 @@ jobs:
             < scripts/rc6_market_watch_readonly.py > evidence/observer_lifecycle.json 2>/dev/null
           rc=$?
           set -e
+          if [ -f evidence/host-window-closed.json ]; then
+            rm -f evidence/observer_lifecycle.json
+            exit 0
+          fi
           if [ "$rc" -ne 0 ] || ! python3 -m json.tool evidence/observer_lifecycle.json >/dev/null 2>&1; then
             printf '%s\n' '{"schema":"rc6.observer-lifecycle.v1","status":"REMOTE_PROBE_UNAVAILABLE","read_only":true,"events":[]}' > evidence/observer_lifecycle.json
           fi
       - name: Audit authenticated dashboard routes and connector states without exporting content
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.window.outputs.active == '1'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.window.outputs.active == '1' && env.RC6_WATCH_HOST_WINDOW_CLOSED != '1'
         shell: bash
         run: |
           set -Eeuo pipefail
           set +e
-          ssh -i "$HOME/.ssh/rc6_market_watch" \
+          python3 scripts/rc6_market_watch_readonly.py workflow-ssh dashboard -i "$HOME/.ssh/rc6_market_watch" \
             -o BatchMode=yes -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
@@ -271,6 +297,10 @@ jobs:
             < scripts/rc6_operator_dashboard_readonly.py > evidence/dashboard_audit.json 2>/dev/null
           rc=$?
           set -e
+          if [ -f evidence/host-window-closed.json ]; then
+            rm -f evidence/dashboard_audit.json
+            exit 0
+          fi
           if [ "$rc" -ne 0 ] || ! python3 -m json.tool evidence/dashboard_audit.json >/dev/null 2>&1; then
             printf '%s\n' '{"schema":"rc6.operator-dashboard-readonly.v1","read_only":true,"status":"NO_VERIFICADO","routes":[],"sources":[],"source_status":"NO_VERIFICADO"}' > evidence/dashboard_audit.json
           fi
@@ -295,13 +325,13 @@ jobs:
               sort_keys=True,separators=(',',':')))
           PY
       - name: Record genuine schedule cadence independently of observer
-        if: steps.window.outputs.active == '1'
+        if: steps.snapshot.outputs.available == '1'
         shell: bash
         run: |
           set -Eeuo pipefail
           python3 scripts/rc6_market_watch_readonly.py schedule-health --current evidence/snapshot.json --repo "$GITHUB_REPOSITORY"
       - name: Read previous committed monitor artifact (best effort)
-        if: steps.window.outputs.active == '1'
+        if: steps.snapshot.outputs.available == '1'
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -310,7 +340,7 @@ jobs:
             --workflow-id 384354765 --run-id "$GITHUB_RUN_ID" \
             --destination evidence/previous
       - name: Compare snapshots and detect transitions
-        if: steps.window.outputs.active == '1'
+        if: steps.snapshot.outputs.available == '1'
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -347,7 +377,7 @@ jobs:
           print('RC6_MONITOR_NOTIFICATION='+decision['notification'])
           PY
       - name: Send transition through existing PAPER Telegram transport
-        if: steps.window.outputs.active == '1'
+        if: steps.snapshot.outputs.available == '1'
         shell: bash
         env:
           NOTIFICATION_MODE: ${{ github.event_name == 'schedule' && 'normal' || (github.event_name == 'workflow_dispatch' && inputs.notification_mode || 'read_only') }}
@@ -361,7 +391,7 @@ jobs:
             printf '%s\n' '{"status":"NO_TRANSITION"}' > evidence/delivery.json
           else
             set +e
-            ssh -i "$HOME/.ssh/rc6_market_watch" \
+            python3 scripts/rc6_market_watch_readonly.py workflow-ssh delivery -i "$HOME/.ssh/rc6_market_watch" \
               -o BatchMode=yes -o IdentitiesOnly=yes \
               -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
               -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
@@ -370,7 +400,9 @@ jobs:
               < scripts/rc6_market_watch_readonly.py > evidence/delivery.json 2>/dev/null
             rc=$?
             set -e
-            if [ "$rc" -ne 0 ] || ! python3 -m json.tool evidence/delivery.json >/dev/null 2>&1; then
+            if [ -f evidence/host-window-closed.json ]; then
+              printf '%s\n' '{"status":"DEFERRED_WATCH_WINDOW"}' > evidence/delivery.json
+            elif [ "$rc" -ne 0 ] || ! python3 -m json.tool evidence/delivery.json >/dev/null 2>&1; then
               printf '%s\n' '{"status":"UNVERIFIED"}' > evidence/delivery.json
             fi
           fi
@@ -388,6 +420,7 @@ jobs:
           name: rc6-market-watch-${{ github.run_id }}
           path: |
             evidence/snapshot.json
+            evidence/host-window-closed.json
             evidence/transport.json
             evidence/decision.json
             evidence/shadow_diagnostic.json
@@ -401,7 +434,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Fail checks on verified critical or confirmed P1
-        if: steps.window.outputs.active == '1'
+        if: steps.snapshot.outputs.available == '1'
         shell: bash
         run: |
           python3 - <<'PY'
