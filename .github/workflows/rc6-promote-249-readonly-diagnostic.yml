@@ -1,0 +1,63 @@
+name: RC6 Promote 249 isolated installed replay
+on:
+  pull_request:
+    branches: [audit/rc6-promote-249-base-20261205]
+    types: [opened]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-promote-249-readonly-diagnostic
+  cancel-in-progress: false
+jobs:
+  replay:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.sha == '3bc7a5aed3b219b4b66d84f6a0719c8b72379d8d' &&
+      github.head_ref == 'audit/rc6-promote-249-diag-20261205' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.event.pull_request.user.login == 'mbalbo2023' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - name: Check out the exact diagnostic proposed by the owner
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          path: diagnostic
+      - name: Check out the exact installed sources for the canonical audit helpers
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 3c5a0fecec071677bb3bdbf35ab16bbc757b7911
+          persist-credentials: false
+          path: release249
+      - name: Download the original Promote receipts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          run-id: 47543620722
+          name: porota-runtime-47543620722-1
+          path: ${{ runner.temp }}/original249
+          github-token: ${{ github.token }}
+      - name: Run the committed case and the unchanged installed suite in private containers
+        env:
+          DIAGNOSTIC_HEAD: ${{ github.event.pull_request.head.sha }}
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          test "$(git -C diagnostic rev-parse HEAD)" = "$DIAGNOSTIC_HEAD"
+          test "$(git -C release249 rev-parse HEAD)" = 3c5a0fecec071677bb3bdbf35ab16bbc757b7911
+          test "$(git -C release249 rev-parse 'HEAD^{tree}')" = a121a89f72d95097ec0f7791beb3949e51e1d9b8
+          python3 -I -B diagnostic/scripts/rc6_promote_249_diagnostic.py runner \
+            release249 "$RUNNER_TEMP/original249" "$RUNNER_TEMP/replay-249-diagnostic.json"
+      - name: Retain the sanitized before-and-after receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc6-replay-249-droplet-diagnostic
+          path: ${{ runner.temp }}/replay-249-diagnostic.json
+          retention-days: 30
+          if-no-files-found: error
