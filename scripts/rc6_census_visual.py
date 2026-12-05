@@ -1,0 +1,279 @@
+"""Inspect first-page tablet dialogs through the installed read-only dashboard tunnel."""
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
+import re
+import sys
+import time
+
+from playwright.sync_api import Error, sync_playwright
+
+from rc6_trader_dashboard import SCHEMA, view_common
+from rc6_trader_dashboard.components import Field, number, operator_text
+from rc6_trader_dashboard.navigation import CANONICAL_PATHS, DESTINATIONS
+from scripts.rc6_dashboard_playwright_postdeploy import dashboard_tunnel
+
+
+# The browser removes every non-allowlisted string before taking a screenshot. Native
+# modal dialogs paint above Playwright mask overlays, so an overlay alone leaks text.
+START_MASK = r'''allowed => {
+  const safe = new Set(allowed);
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const saved = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode, el = node.parentElement;
+    if (!el || el.closest('script,style,noscript,template') || !node.data.trim() || safe.has(node.data.trim())) continue;
+    const range = document.createRange(); range.selectNodeContents(node);
+    const rects = [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0);
+    // Only the geometry survives in the replacement node. The private string stays detached.
+    const holder = document.createElement('span');
+    for (const r of rects) {
+      const line = document.createElement('span');
+      line.style.cssText = `display:inline-block;vertical-align:middle;max-width:100%;width:${r.width}px;height:${Math.min(r.height,12)}px;background:#495464;border-radius:2px;`;
+      holder.append(line);
+    }
+    saved.push([node, holder]);
+  }
+  const css = document.createElement('style');
+  css.textContent = `*::before,*::after,*::marker{content:none!important} *{background-image:none!important;list-style-image:none!important} input,select,textarea,img,picture,canvas,video,audio,svg,iframe,object,embed,math,progress,meter,[contenteditable],button[title]{visibility:hidden!important}`;
+  document.head.append(css);
+  for (const [node, holder] of saved) node.replaceWith(holder);
+  const state = {changed:false, restore:()=>{for(const [node,holder] of saved) holder.replaceWith(node);css.remove()}};
+  state.watch = new MutationObserver(()=>{ state.changed = true; });
+  state.watch.observe(document.documentElement,{subtree:true,childList:true,characterData:true,attributes:true});
+  window.__rc6PixelGuard=state;
+}'''
+END_MASK = r'''allowed => {
+  const state=window.__rc6PixelGuard, safe=new Set(allowed);
+  if (!state) return false;
+  const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+  let verified = !state.changed && !state.watch.takeRecords().length;
+  // A new page element or a newly exposed string prevents this PNG from being written.
+  for (let n=walker.nextNode(); n; n=walker.nextNode()) {
+    if (!n.parentElement?.closest('style,script,noscript,template') && n.data.trim() && !safe.has(n.data.trim())) verified=false;
+  }
+  state.watch.disconnect(); state.restore(); delete window.__rc6PixelGuard; return verified;
+}'''
+PARITY = r'''b=>{
+  const d=document.getElementById(b.getAttribute('aria-controls')), box=d.getBoundingClientRect();
+  const tidy=s=>(s||'').replace(/\s+/g,' ').trim(), title=document.getElementById(d.getAttribute('aria-labelledby'));
+  const td=b.closest('tr[data-row]');
+  const fields=[...d.querySelectorAll('dl.facts > div')].map(el=>[tidy(el.querySelector('dt')?.textContent),tidy(el.querySelector('dd')?.textContent)]);
+  const cells=td?[...td.querySelectorAll('td[data-label]:not([data-label="Detalle"])')]:[];
+  return {row:!!td, title:!!title && !!tidy(title.textContent) && (!td || tidy(title.textContent)===tidy(b.textContent)),
+    fields:!td||(cells.length>0&&fields.length>0&&cells.every(c=>fields.some(([k,v])=>k===tidy(c.dataset.label)&&v===tidy(c.textContent)))),
+    dialog_fits:box.left>=-1&&box.right<=innerWidth+1&&box.top>=-1&&box.bottom<=innerHeight+1};
+}'''
+
+
+def safe_labels():
+    labels = {item.label for item in DESTINATIONS} | {label for item in DESTINATIONS for _, label in item.tabs}
+    for values in vars(view_common).values():
+        if isinstance(values, (list, tuple)):
+            labels.update(item.label for item in values if isinstance(item, Field))
+    labels.update(('Detalle', 'Cerrar detalle', 'Estado de lectura', 'Modo runtime', 'Sesión', 'Órdenes reales',
+                   'Heartbeat', 'Hora del corte', 'Operaciones abiertas', 'Cerradas hoy', 'PRODUCTION_PAPER',
+                   'PAPER', 'SHADOW', 'MARKET_CLOSED', 'MARKET_OPEN', 'FRESH', 'STALE', 'HOLD', 'BLOCKED',
+                   'PAPER / SHADOW ONLY', 'Mostrar 10 más', 'Mostrar menos', 'Consultar rueda'))
+    return sorted(labels)
+
+
+def photo(page, target, labels):
+    page.evaluate(START_MASK, labels)
+    try:
+        # Bytes stay in memory until the privacy guard validates the full top-layer DOM.
+        data = page.screenshot(timeout=4000, caret='initial')
+    finally:
+        safe = page.evaluate(END_MASK, labels)
+    if not safe:
+        raise ValueError('CAPTURE_REDACTION_UNVERIFIED')
+    target.write_bytes(data)
+
+
+def physical(receipt):
+    if not (receipt.get('state')=='OBSERVED' and receipt.get('read_only') is True and
+            receipt.get('ppi_watch_queried') is False and receipt.get('provider_requests_generated')==0 and
+            type(receipt.get('real_orders_sent')) is int and receipt['real_orders_sent']==0 and
+            receipt.get('orders_guard')=='BLOCKED' and receipt['runtime'].get('query_only') is True and
+            receipt['runtime'].get('mode')=='PRODUCTION_PAPER'):
+        raise ValueError('PHYSICAL_PAPER_RECEIPT_REQUIRED')
+    return {key: receipt[key] for key in ('source_sha','source_tree','image_id','dashboard_cid')} | {'attempt':receipt['release_attempt']}
+
+
+def controls(page, result, output, prefix, labels, deadline):
+    from playwright.sync_api import expect
+    buttons = page.locator('#terminal-content button[data-detail-dialog]:visible')
+    result.update(available=buttons.count(), opened=0, closed=0, focused=0, matched_row=0, rows=0,
+                  labeled=0, fits=0)
+    for index, button in enumerate(buttons.all()):
+        if time.monotonic()>=deadline:
+            raise ValueError('BOUNDED_WINDOW_ENDED')
+        target = button.get_attribute('aria-controls')
+        if not target or not re.fullmatch(r'[A-Za-z0-9_.-]{1,120}',target):
+            raise ValueError('DIALOG_TARGET_INVALID')
+        button.click(timeout=2500)
+        dialog = page.locator('dialog[id='+json.dumps(target)+']')
+        expect(dialog).to_be_visible(timeout=1500)
+        if dialog.count()!=1 or not dialog.evaluate("el=>el.open && el.matches(':modal')"):
+            raise ValueError('DIALOG_DID_NOT_OPEN')
+        result['opened']+=1
+        facts=button.evaluate(PARITY)
+        result['rows']+=int(facts['row'])
+        result['matched_row']+=int(facts['row'] and facts['fields'])
+        result['labeled']+=int(facts['title']); result['fits']+=int(facts['dialog_fits'])
+        if index==0:
+            photo(page,output/(prefix+'-detail.png'),labels)
+        dialog.get_by_role('button',name='Cerrar detalle',exact=True).click(timeout=2500)
+        expect(dialog).to_be_hidden(timeout=1500); result['closed']+=1
+        result['focused']+=int(button.evaluate('b=>document.activeElement===b'))
+
+
+def selected_session(page, url, receipt, result):
+    from urllib.parse import parse_qs, urlsplit
+    runtime=receipt['runtime']; scope=runtime.get('closed_session_audit') or {}
+    day=scope.get('session')
+    if not isinstance(day,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',day):
+        return
+    for path in ('/analitica/cierre-diario','/analitica/contrafactuales'):
+        page.goto(url+path,wait_until='domcontentloaded')
+        view=page.locator('#terminal-content'); field=view.locator('input[name=rueda]')
+        out={'path':path,'requested':day,'selection_control':field.count()}; result['dated'].append(out)
+        if field.count()!=1:
+            out['state']='NO_DATE_SELECTOR'; continue
+        form=field.locator('xpath=ancestor::form[1]'); field.fill(day)
+        with page.expect_navigation(wait_until='domcontentloaded') as event:
+            form.get_by_role('button',name='Consultar rueda',exact=True).click()
+        if not (event.value and event.value.ok and parse_qs(urlsplit(page.url).query).get('rueda')==[day]
+                and field.input_value()==day):
+            raise ValueError('SESSION_NAVIGATION_UNVERIFIED')
+        out['state']='SELECTED'
+        if path=='/analitica/contrafactuales':
+            from rc6_census_dashboard import RULES, verify_rows, verify_totals
+            entries=(runtime.get('postclose_session_receipts') or {}).get('learning_store',{}).get('closures',[])
+            entries=[e for e in entries if e.get('session')==day and e.get('rules')==RULES and e.get('reconciled')]
+            if len(entries)==1:
+                out.update(sql_total_matched=verify_totals(page,entries[0]),
+                           **verify_rows(page,entries[0].get('comparison_sample',[])[:10]))
+            else:
+                out['sql']='NO_UNIQUE_RECONCILED_COHORT'
+
+
+def historical_closures(page, url, receipt, output, result, labels, deadline):
+    from playwright.sync_api import expect
+    ledger=receipt['runtime'].get('spot_execution') or {}
+    target=ledger.get('session')
+    if not target:
+        return
+    closing=[]
+    for item in ledger.get('positions',[]):
+        if item.get('closed_at') and datetime.fromisoformat(item['closed_at']).astimezone(ZoneInfo('America/Argentina/Buenos_Aires')).date().isoformat()==target:
+            closing.append(item)
+    out={'path':'/analitica/salidas','session':target,'expected':len(closing),'cases':[],
+         'sql_state':ledger.get('state','NO_VERIFICADO')};result['spot_closes']=out
+    for index,item in enumerate(closing):
+        if time.monotonic()>=deadline-240:
+            break
+        case={'ordinal':index+1,'state':'NO_VERIFICADO'};out['cases'].append(case)
+        ident=item['identity']
+        if not isinstance(ident,list) or len(ident)!=5 or any(not isinstance(v,str) or not v for v in ident):
+            case['reason']='INCOMPLETE_IDENTITY'; continue
+        symbol=ident[0]
+        opened=datetime.fromisoformat(item['opened_at']); closed=datetime.fromisoformat(item['closed_at'])
+        candidates=0
+        for offset in (0,10,20):
+            params={'q':symbol,'offset':offset}
+            r=page.goto(url+'/analitica/salidas?'+urlencode(params),wait_until='domcontentloaded')
+            if not r or not r.ok: break
+            rows=page.locator('#main-table tr[data-row]')
+            for row in rows.all():
+                if row.locator('td[data-label="Instrumento"]').text_content().strip()!=symbol:
+                    continue
+                shown=[]
+                for key in ('Apertura','Cierre'):
+                    marker=row.locator('td[data-label="'+key+'"] time')
+                    shown.append(datetime.fromisoformat(marker.get_attribute('datetime')) if marker.count()==1 else None)
+                if shown!=[opened,closed]: continue
+                button=row.locator('button[data-detail-dialog]'); button.click()
+                dialog=row.get_by_role('dialog'); expect(dialog).to_be_visible()
+                facts=dialog.locator('dl.facts > div').evaluate_all("""divs=>Object.fromEntries(divs.map(x=>{
+                  const val=x.querySelector('dd').cloneNode(true); val.querySelectorAll('.sr-only').forEach(n=>n.remove());
+                  return [x.querySelector('dt').textContent.trim(),val.textContent.replace(/\\s+/g,' ').trim()];}))""")
+                identity_matches=all(facts.get(k)==v for k,v in zip(('Ticker','Familia','Mercado','Moneda','Settlement'),ident))
+                if identity_matches:
+                    candidates+=1
+                    checks={}
+                    pairs=(('close_reason','Código de salida'),('net_pnl','PnL neto'),('gross_pnl','PnL bruto'),('entry_cost','Costo de entrada'),('exit_cost','Costo de salida'))
+                    for key,label in pairs:
+                        val=item.get(key)
+                        if val is None: continue
+                        expected=operator_text(val) if key=='close_reason' else number(val,2)+' '+ident[3]
+                        checks[key]=facts.get(label)==expected
+                    case.update(exact_identity=True, opened_closed_clocks=True, matching_fields=checks,
+                                state='OBSERVED' if checks and all(checks.values()) else 'NO_VERIFICADO')
+                    if candidates==1: photo(page,output/f'close-{index+1:02}.png',labels)
+                page.keyboard.press('Escape'); expect(dialog).to_be_hidden(); expect(button).to_be_focused()
+            if candidates or not page.get_by_role('link',name='Mostrar 10 más',exact=True).count(): break
+        case['matches']=candidates
+        if candidates!=1:
+            case.update(state='NO_VERIFICADO',reason='NO_UNIQUE_EXACT_MATCH')
+
+
+def run(receipt, output, report):
+    expected=physical(receipt)
+    report.update(product_sha=receipt['product_sha'],source_sha=expected['source_sha'],source_tree=expected['source_tree'],
+                  sql_observed_at=receipt.get('observed_at'), phase=receipt['phase'],expected_routes=len(CANONICAL_PATHS))
+    labels=safe_labels()
+    with sync_playwright() as pw, pw.chromium.launch(channel='chrome') as browser, dashboard_tunnel(expected,os.environ) as url:
+        deadline=time.monotonic()+345
+        context=browser.new_context(viewport={'width':800,'height':1100},service_workers='block',reduced_motion='reduce')
+        context.route('**/*',lambda r: r.continue_() if r.request.method=='GET' and r.request.url.startswith(url+'/') else r.abort())
+        page=context.new_page();page.set_default_timeout(7500)
+        page.on('pageerror',lambda _error:report.__setitem__('javascript_errors',report['javascript_errors']+1))
+        selected_session(page,url,receipt,report)
+        historical_closures(page,url,receipt,output,report,labels,deadline)
+        for index,(path,view) in enumerate(CANONICAL_PATHS.items(),1):
+            if time.monotonic()>=deadline: break
+            row={'path':path};report['routes'].append(row); prefix=f'view-{index:02}'
+            try:
+                reply=page.goto(url+path,wait_until='domcontentloaded')
+                if (not reply or not reply.ok or reply.headers.get('x-porota-projection')!=SCHEMA or
+                        page.locator('#terminal-content').get_attribute('data-view')!='/'.join(view)):
+                    raise ValueError('VIEW_IDENTITY_MISMATCH')
+                if (page.locator('#porota-paper-mode').get_attribute('aria-label')!='MODO SIMULACIÓN PRODUCTIVA'
+                        or page.locator('#operational-strip .order-status > .badge').inner_text().strip()!='0'):
+                    raise ValueError('PAPER_HEADER_AND_SQL_MISMATCH')
+                row['orders_sql_match']=True
+                row['overflow_px']=page.evaluate('()=>Math.max(0,document.documentElement.scrollWidth-innerWidth)')
+                photo(page,output/(prefix+'.png'),labels)
+                controls(page,row,output,prefix,labels,deadline)
+                row['state']='OBSERVED'
+            except (Error,ValueError,AssertionError) as exc:
+                row['state']='NO_VERIFICADO'
+                row['reason']=str(exc) if isinstance(exc,ValueError) and re.fullmatch('[A-Z_]{1,70}',str(exc)) else 'BROWSER_ASSERTION'
+                if row['reason'] in {'CAPTURE_REDACTION_UNVERIFIED','PAPER_HEADER_AND_SQL_MISMATCH','BOUNDED_WINDOW_ENDED'}: break
+        context.close()
+    complete=(len(report['routes'])==report['expected_routes'] and not report['javascript_errors'] and all(
+        r.get('state')=='OBSERVED' and r['overflow_px']==0 and r['rows']==r['matched_row'] and
+        all(r[k]==r['available'] for k in ('opened','closed','focused','labeled','fits')) for r in report['routes']))
+    report['state']='OBSERVED' if complete else 'NO_VERIFICADO'
+
+
+def main():
+    source,output=map(Path,sys.argv[1:]);output.mkdir(exist_ok=False,parents=True)
+    report={'schema':'rc6.census.visual.v1','state':'NO_VERIFICADO','read_only':True,'viewport':[800,1100],
+            'started_at':datetime.now(timezone.utc).isoformat(),'javascript_errors':0,'routes':[],'dated':[]}
+    try:
+        run(json.loads(source.read_text()),output,report)
+    except (Error,ValueError,KeyError,TypeError,AssertionError,OSError) as exc:
+        report['error_type']=type(exc).__name__
+        if isinstance(exc,ValueError) and re.fullmatch('[A-Z_]{1,70}',str(exc)): report['reason']=str(exc)
+    report['finished_at']=datetime.now(timezone.utc).isoformat()
+    (output/'coverage.json').write_text(json.dumps(report,sort_keys=True)+'\n')
+    return 0 if report['state']=='OBSERVED' else 1
+
+
+if __name__=='__main__':
+    sys.exit(main())

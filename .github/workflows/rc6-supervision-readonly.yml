@@ -45,6 +45,8 @@ jobs:
           [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
           echo "product=$product" >> "$GITHUB_OUTPUT"
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          detail=$(jq -r '.detail // ""' "$request")
+          echo "detail=$detail" >> "$GITHUB_OUTPUT"
           reuse=false
           if [[ $(jq -r '.detail' "$request") == "COUNTERFACTUAL_VISUAL_RECHECK" ]]; then
             artifact=$(jq -er '.artifact_id' "$request")
@@ -115,12 +117,36 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
+      - name: Inspect the tablet dashboard and its details for the requested session
+        if: always() && steps.plan.outputs.detail == 'PAPER_SESSION_RECONSTRUCTION'
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export PYTHONPATH="$GITHUB_WORKSPACE/audited-product:$GITHUB_WORKSPACE/scripts:$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/rc6-census-browser/bin/python" -B tests/test_rc6_census_visual.py
+          "$RUNNER_TEMP/rc6-census-browser/bin/python" -B scripts/rc6_census_visual.py \
+            "$RUNNER_TEMP/rc6-supervision.json" "$RUNNER_TEMP/rc6-visual"
+
+      - name: Preserve the redacted tablet evidence
+        if: always() && steps.plan.outputs.detail == 'PAPER_SESSION_RECONSTRUCTION'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-tablet-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-visual
+          retention-days: 14
+          if-no-files-found: warn
+
       - name: Record the sample in GitHub
         if: always()
         shell: bash
         run: |
           if [[ -s "$RUNNER_TEMP/rc6-supervision.json" ]]; then
             printf '## RC6 · physical READ_ONLY sample\n\n```json\n' >> "$GITHUB_STEP_SUMMARY"
-            jq . "$RUNNER_TEMP/rc6-supervision.json" >> "$GITHUB_STEP_SUMMARY"
+            jq '{state, slot, observed_at, product_sha, read_only, orders_guard, real_orders_sent, reason}' "$RUNNER_TEMP/rc6-supervision.json" >> "$GITHUB_STEP_SUMMARY"
             printf '\n```\n' >> "$GITHUB_STEP_SUMMARY"
           fi

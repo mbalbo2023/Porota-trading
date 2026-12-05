@@ -19,6 +19,11 @@ from time import monotonic, sleep
 from zoneinfo import ZoneInfo
 
 
+if sys.argv[1:2] != ["--remote"]:
+    from scripts.rc6_host_session_audit import host_session_audit
+    from scripts.rc6_paper_session_audit import session_spot_execution_evidence
+
+
 SCHEMA = "porota.rc6.supervision.readonly.v1"
 REQUEST = "porota.rc6.supervision.request.v1"
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -29,6 +34,7 @@ CODE = re.compile(r"[A-Z0-9_]{1,96}")
 TAIL = 256
 WHEEL_DETAIL = "WHEEL_INTROSPECTION"
 SESSION_DETAIL = "CLOSED_SESSION_CENSUS"
+RECONSTRUCTION_DETAIL = "PAPER_SESSION_RECONSTRUCTION"
 LEARNING_DETAIL = "COUNTERFACTUAL_EVIDENCE_AUDIT"
 SPECIALIZED_DETAIL = "SPECIALIZED_SESSION_20261130"
 SOURCE_DETAIL = "SOURCE_EVIDENCE_20261130"
@@ -2500,6 +2506,11 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
                 last = census_release_cuts(census, requested_at)[-1]
                 require(last[1] == installed and last[2] == instant(installation.get("observed_at")),
                         "SESSION_AUDIT_CURRENT_RELEASE_CUT_MISMATCH")
+            if census.get("detail") == RECONSTRUCTION_DETAIL:
+                metrics["spot_execution"] = session_spot_execution_evidence(database, census["session"], at)
+                metrics["host_session"] = host_session_audit(identity, ROOT, census["session"])
+                metrics["specialized_session_audit"] = specialized_session_audit(
+                    database, at, installed, session=date.fromisoformat(census["session"]))
             if closed_session:
                 metrics["closed_session_audit"] = closed_session_audit(database, at, requested_at, census)
                 metrics["native_campaign"] = native_campaign_receipt(database, current, product, census["session"])
@@ -2801,7 +2812,7 @@ def request_slot(now):
         require(all(moment and timedelta(0) <= at - moment <= timedelta(days=7) for moment in parsed)
                 and parsed == sorted(set(parsed)), "SUPERVISION_CYCLE_CUTS_INVALID")
         return slot, "15", {**request, "cycle_cuts": [moment.isoformat() for moment in parsed]}
-    if isinstance(request, dict) and request.get("detail") in {SESSION_DETAIL, LEARNING_DETAIL}:
+    if isinstance(request, dict) and request.get("detail") in {SESSION_DETAIL, LEARNING_DETAIL, RECONSTRUCTION_DETAIL}:
         required = {**standard, "detail": request["detail"]}
         require(all(request.get(k) == v for k, v in required.items())
                 and request.keys() <= required.keys() | {"session", "product_sha", "release_cuts", "decision_ids"}
@@ -2809,7 +2820,7 @@ def request_slot(now):
         census_window(request, at, now)
         census_release_cuts(request, at)
         census_id_range(request)
-        return slot, ("2" if request["detail"] == SESSION_DETAIL else "14"), request
+        return slot, {SESSION_DETAIL: "2", LEARNING_DETAIL: "14", RECONSTRUCTION_DETAIL: "16"}[request["detail"]], request
     require(request in (standard, {**standard, "detail": WHEEL_DETAIL},
                         {**standard, "detail": SPECIALIZED_DETAIL},
                         {**standard, "detail": SOURCE_DETAIL},
@@ -2829,6 +2840,16 @@ def request_slot(now):
                   POSTCLOSE_DETAIL: "13"}[request.get("detail")], None
 
 
+def host_probe_source(profile):
+    # The installed release is read-only. Stream only these reviewed helpers from
+    # the pinned audit checkout in the same interpreter as the existing probe.
+    probe = Path(__file__)
+    if profile != "16":
+        return probe.read_bytes()
+    modules = ("rc6_host_session_audit.py", "rc6_paper_session_audit.py", probe.name)
+    return b"\n".join(probe.with_name(name).read_bytes() for name in modules)
+
+
 def main():
     from scripts.porota_actions_host import connection, decode_receipt, ssh_run
 
@@ -2843,9 +2864,16 @@ def main():
             args += (base64.urlsafe_b64encode(json.dumps(census).encode()).decode(),)
         with connection(os.environ) as (ssh, _scp, _target):
             proc = ssh_run(ssh, args,
-                           data=Path(__file__).read_bytes(), timeout=965 if profile == "12" else 60)
+                           data=host_probe_source(profile), timeout={"12": 965, "16": 115}.get(profile, 60))
         require(proc.returncode == 0, "SUPERVISION_HOST_READ_FAILED")
         receipt = decode_receipt(proc.stdout)
+        if profile == "16" and receipt.get("encoding") == "gzip+base64":
+            from io import BytesIO
+            packed = base64.b64decode(receipt["data"], validate=True)
+            with gzip.GzipFile(fileobj=BytesIO(packed)) as archive:
+                raw = archive.read(2 * 1024 * 1024 + 1)
+            require(len(raw) <= 2 * 1024 * 1024, "SESSION_AUDIT_EXPANDED_RECEIPT_OVERSIZE")
+            receipt = json.loads(raw)
         require(receipt.get("schema") == SCHEMA and receipt.get("slot") == slot, "SUPERVISION_RECEIPT_INVALID")
         if receipt.get("state") != "OBSERVED":
             raise ValueError(code(receipt.get("reason")) or "SUPERVISION_HOST_READ_UNAVAILABLE")
@@ -2857,7 +2885,7 @@ def main():
                 and type(receipt.get("real_orders_sent")) is int and receipt["real_orders_sent"] == 0
                 and type(receipt.get("provider_requests_generated")) is int and receipt["provider_requests_generated"] == 0,
                 "SUPERVISION_RECEIPT_SAFETY_MISMATCH")
-        if profile == "2":
+        if profile in {"2", "16"}:
             result = receipt["runtime"]["closed_session_audit"]
             start, end = census_window(census, instant(result["requested_at_utc"]), instant(receipt["observed_at"]))
             require(result["session"] == census["session"] and (result["from"], result["through_exclusive"])
@@ -2869,7 +2897,9 @@ def main():
         receipt = {"schema": SCHEMA, "state": "NO_VERIFICADO", "slot": slot,
                    "checked_at": datetime.now(timezone.utc).isoformat(), "reason": code(str(exc)) or "SUPERVISION_SAMPLE_FAILED"}
     Path(output).write_text(json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8")
-    print("RC6_SUPERVISION_RECEIPT " + json.dumps(receipt, sort_keys=True), flush=True)
+    public_summary = {key: receipt.get(key) for key in ("state", "slot", "observed_at", "product_sha",
+                       "read_only", "orders_guard", "real_orders_sent", "reason")}
+    print("RC6_SUPERVISION_RECEIPT " + json.dumps(public_summary, sort_keys=True), flush=True)
     return 0 if receipt["state"] == "OBSERVED" else 1
 
 
@@ -2877,14 +2907,14 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile, *extra = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"},
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"},
                     "SUPERVISION_PROFILE_INVALID")
-            require(len(extra) == int(profile in {"2", "14", "15"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
+            require(len(extra) == int(profile in {"2", "14", "15", "16"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
             census = json.loads(base64.urlsafe_b64decode(extra[0])) if extra else None
             receipt = (full_database_diagnostic(product, tree, slot) if profile == "12" else
                        host_capacity_diagnostic(product, tree, slot) if profile == "11" else
                        deploy_lock_sample(product, tree, slot) if profile == "10" else
-                       sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9", "15"}, closed_session=profile == "2",
+                       sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9", "15"}, closed_session=profile in {"2", "16"},
                              specialized=profile == "3", sources=profile == "4", integral=profile == "5",
                              db_receipts=profile == "6", live=profile == "7", exit_chain=profile in {"8", "13"},
                              architecture=profile == "9", postclose=profile == "13", census=census,
@@ -2892,6 +2922,10 @@ if __name__ == "__main__":
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
+        if profile == "16" and receipt.get("state") == "OBSERVED":
+            # One bounded transport envelope for the complete day's projected fields.
+            body = json.dumps(receipt, separators=(",", ":"), allow_nan=False).encode()
+            receipt = {"encoding": "gzip+base64", "data": base64.b64encode(gzip.compress(body)).decode("ascii")}
         print(json.dumps(receipt, sort_keys=True))
     else:
         raise SystemExit(main())
