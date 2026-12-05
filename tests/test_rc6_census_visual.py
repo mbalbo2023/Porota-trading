@@ -1,11 +1,37 @@
 """Regression for values in native top-layer dialogs: no production data or network."""
+from copy import deepcopy
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 import unittest
 
 from playwright.sync_api import sync_playwright
+from rc6_census_journal import expected_cohorts, verify_journal
 from rc6_census_visual import END_MASK, START_MASK, photo
+from rc6_trader_dashboard.components import fields, table
+from rc6_trader_dashboard.projection import Page
+
+
+DAY = '2026-12-04'
+
+
+def journal_fixture():
+    positions, rows = [], []
+    for i, currency in enumerate(('ARS', 'USD'), 1):
+        positions.append({'paper_id': str(i), 'identity': ['TEST', 'ACCIONES', 'BYMA', currency, 'T1'],
+                          'strategy_version': 'test', 'closed_at': DAY+'T19:05:00Z', 'status_at_end': 'CLOSED',
+                          'reconciled': True, 'net_pnl': str(-i), 'entry_cost': '0.015', 'exit_cost': '0.015',
+                          'fills': [{'id': i, 'in_session': True}]})
+        rows.append({'currency': currency, 'family': 'ACCIONES', 'strategy': 'test',
+                     'sample_size': 1, 'net_pnl': str(-i), 'costs': '0.03'})
+    spot = {'session': DAY, 'source': 'PRODUCTION_PAPER', 'positions': positions,
+            'fill_denominator': {'n': 2, 'distinct_ids': 2, 'orphan': 0}}
+    scope = {'session': DAY, 'session_ledgers': {'spot_exits': [['release', 'ACCIONES', 'CLOSED', 'PRODUCTION_PAPER', 2]]}}
+    columns = fields('currency|Moneda;strategy|Estrategia;sample_size|Muestra (trades)|number;net_pnl|PnL neto|money;costs|Costos|money')
+    html = table(Page('fixture', rows, 2, 'AVAILABLE'), 'Journal de la rueda · ART', columns,
+                 fields('family|Familia'), aggregate=True)
+    html += "<script>document.addEventListener('click',e=>{const b=e.target.closest('[data-detail-dialog]');if(b)document.getElementById(b.getAttribute('aria-controls')).showModal()})</script>"
+    return {'closed_session_audit': scope, 'spot_execution': spot}, html
 
 
 class CapturePrivacy(unittest.TestCase):
@@ -51,6 +77,44 @@ class CapturePrivacy(unittest.TestCase):
             self.assertFalse(page.evaluate(END_MASK,[]))
         finally:
             page.close()
+
+
+    def test_selected_journal_reads_each_currency_and_rejects_amount_drift(self):
+        runtime, html = journal_fixture()
+        page = self.browser.new_page(viewport={'width': 800, 'height': 1100})
+        try:
+            page.set_content(html)
+            result = verify_journal(page, runtime, DAY)
+            self.assertEqual((result['state'], result['matched_positions'], result['by_currency']),
+                             ('MATCHED', 2, {'ARS': 1, 'USD': 1}))
+            for column, failed, intact in [('net_pnl', 'net_match', 'costs_match'),
+                                          ('exit_cost', 'costs_match', 'net_match')]:
+                with self.subTest(column=column):
+                    wrong = deepcopy(runtime)
+                    wrong['spot_execution']['positions'][0][column] = '999.95'
+                    result = verify_journal(page, wrong, DAY)
+                    self.assertEqual((result['state'], result[failed], result[intact]), ('NO_VERIFICADO', False, True))
+        finally:
+            page.close()
+
+    def test_selected_journal_requires_physical_denominators(self):
+        runtime, _ = journal_fixture()
+        for problem in ('spot_exits', 'orphan', 'duplicate_fill', 'source', 'date'):
+            with self.subTest(problem=problem):
+                bad = deepcopy(runtime)
+                spot = bad['spot_execution']
+                if problem == 'spot_exits':
+                    bad['closed_session_audit']['session_ledgers']['spot_exits'][0][-1] = 3
+                elif problem == 'orphan':
+                    spot['fill_denominator']['orphan'] = 1
+                elif problem == 'duplicate_fill':
+                    spot['positions'][1]['fills'][0]['id'] = spot['positions'][0]['fills'][0]['id']
+                elif problem == 'source':
+                    spot['source'] = 'TEST_OTHER'
+                else:
+                    spot['session'] = '2026-12-03'
+                with self.assertRaisesRegex(ValueError, 'JOURNAL_SQL_DENOMINATOR_'):
+                    expected_cohorts(bad, DAY)
 
 
 if __name__=='__main__':

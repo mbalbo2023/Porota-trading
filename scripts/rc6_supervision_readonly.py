@@ -1152,66 +1152,140 @@ def census_id_range(spec):
     return row
 
 
+DECISION_SCOPE_SECONDS = 10.0
+DECISION_SCOPE_PAGE_ROWS = 1024
+DECISION_SCOPE_MAX_PAGES = 256
+
+
 def physical_paper_decision_scope(connection, since, through):
-    """Seed from the captured-time index, then count actual decisions by primary-key range.
-
-    Missing snapshots within the range remain visible. A historical exterior scan that
-    exceeds the fixed budget leaves global completeness unverified.
-    """
-    from time import monotonic as read_clock
-
+    """Count the authoritative decision clock in the caller's single read snapshot."""
+    started = monotonic()
+    deadline = started + DECISION_SCOPE_SECONDS
     bounds = (since.isoformat(), through.isoformat())
-    local_sql = "source='PRODUCTION_PAPER' AND julianday(decided_at)>=julianday(?) AND julianday(decided_at)<julianday(?)"
-    result = {"basis": "PIT_SEEDED_PRIMARY_KEY_RANGE", "errors": {}}
+    local_sql = ("source='PRODUCTION_PAPER' AND julianday(decided_at)>=julianday(?) "
+                 "AND julianday(decided_at)<julianday(?)")
+    coverage = {"budget_seconds": DECISION_SCOPE_SECONDS, "page_size": DECISION_SCOPE_PAGE_ROWS,
+                "max_pages": DECISION_SCOPE_MAX_PAGES, "pages": 0, "rows_examined": 0,
+                "id_bounds": None, "unverified_id_ranges": None, "scans": {}}
+    result = {"basis": "PIT_SEEDED_PRIMARY_KEY_RANGE", "errors": {}, "id_coverage": coverage,
+              "first": None, "last": None, "rows_within_span": None, "without_any_pit_inside": None,
+              "global_sql_count": None, "globally_complete": False}
+    own_snapshot = not connection.in_transaction
+    if own_snapshot:
+        connection.execute("BEGIN")
 
     def scalar(name, sql, args, seconds):
-        deadline = read_clock() + seconds
-        connection.set_progress_handler(lambda: int(read_clock() >= deadline), 500)
+        cutoff = min(deadline, monotonic() + seconds)
+        connection.set_progress_handler(lambda: int(monotonic() >= cutoff), 500)
         try:
-            row = connection.execute(sql, args).fetchone()
-            return tuple(row) if row is not None else None
+            return tuple(connection.execute(sql, args).fetchone())
         except sqlite3.Error as error:
             result["errors"][name] = getattr(error, "sqlite_errorname", None) or "SQL_UNAVAILABLE"
             return None
 
-    # Prefix bounds safely encompass source timestamps written in ART or UTC; the
-    # numeric predicates confirm the original decision clock belongs to the requested day.
-    low = (since.date() - timedelta(days=1)).isoformat()
-    high = (through.date() + timedelta(days=2)).isoformat()
-    seeds = scalar("pit_seed", """SELECT COUNT(*),MIN(d.id),MAX(d.id)
-        FROM decision_evidence_snapshots e INDEXED BY idx_decision_evidence_captured
-        CROSS JOIN paper_decisions d ON d.decision_key=e.decision_key
-        WHERE e.captured_at>=? AND e.captured_at<? AND d.source='PRODUCTION_PAPER'
-        AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<julianday(?)""",
-        (low, high, *bounds), 2.5)
-    result["indexed_linked"] = seeds[0] if seeds else None
-    if not seeds or seeds[1] is None:
-        direct = scalar("full_scan", "SELECT COUNT(*),MIN(id),MAX(id) FROM paper_decisions WHERE "+local_sql,
-                        bounds, 1.2)
-        result.update(first=direct[1] if direct else None, last=direct[2] if direct else None,
-                      rows_within_span=direct[0] if direct else None,
-                      global_sql_count=direct[0] if direct else None, globally_complete=direct is not None)
+    def scan(name, low, high, *, backwards, check_pit):
+        # Start against the seed. Completed pages then form a contiguous extension
+        # of its proven span even when a later page is interrupted or IDs are sparse.
+        metrics = {"pages": 0, "rows_examined": 0, "matches": 0, "first": None, "last": None,
+                   "without_pit": 0 if check_pit else None}
+        coverage["scans"][name] = metrics
+        direction = "DESC" if backwards else "ASC"
+        match = ("""CASE WHEN EXISTS (SELECT 1 FROM decision_evidence_snapshots e
+                    WHERE e.decision_key=d.decision_key) THEN 1 ELSE 2 END""" if check_pit else "1")
+        sql = f"""SELECT d.id, CASE WHEN {local_sql} THEN {match} ELSE 0 END
+                  FROM paper_decisions d WHERE d.id BETWEEN ? AND ?
+                  ORDER BY d.id {direction} LIMIT ?"""
+        connection.set_progress_handler(lambda: int(monotonic() >= deadline), 500)
+        while low <= high:
+            if monotonic() >= deadline or coverage["pages"] >= DECISION_SCOPE_MAX_PAGES:
+                result["errors"][name] = "TOTAL_TIME_LIMIT" if monotonic() >= deadline else "TOTAL_PAGE_LIMIT"
+                break
+            try:
+                rows = connection.execute(sql, (*bounds, low, high, DECISION_SCOPE_PAGE_ROWS)).fetchall()
+            except sqlite3.Error as error:
+                result["errors"][name] = getattr(error, "sqlite_errorname", None) or "SQL_UNAVAILABLE"
+                break
+            coverage["pages"] += 1
+            metrics["pages"] += 1
+            coverage["rows_examined"] += len(rows)
+            metrics["rows_examined"] += len(rows)
+            for row_id, matched in rows:
+                if matched:
+                    metrics["matches"] += 1
+                    if metrics["first"] is None:
+                        metrics["first"] = metrics["last"] = row_id
+                    else:
+                        metrics["first"] = min(metrics["first"], row_id)
+                        metrics["last"] = max(metrics["last"], row_id)
+                    if matched == 2:
+                        metrics["without_pit"] += 1
+            if len(rows) < DECISION_SCOPE_PAGE_ROWS:
+                return metrics
+            if backwards:
+                high = rows[-1][0] - 1
+            else:
+                low = rows[-1][0] + 1
+        if low <= high:
+            coverage["unverified_id_ranges"].append({"scope": name, "first": low, "last": high})
+        return metrics
+
+    try:
+        # Each endpoint is a single primary-key seek. MIN and MAX in a single
+        # aggregate could scan the ledger just to discover its extent.
+        limits = scalar("id_bounds", """SELECT
+            (SELECT id FROM paper_decisions ORDER BY id LIMIT 1),
+            (SELECT id FROM paper_decisions ORDER BY id DESC LIMIT 1)""", (), 0.5)
+        result["indexed_linked"] = None
+        if limits is None:
+            return result
+        low, high = limits
+        coverage["id_bounds"] = list(limits)
+        coverage["unverified_id_ranges"] = []
+        if low is None:
+            result.update(rows_within_span=0, global_sql_count=0, globally_complete=True)
+            return result
+
+        low_date = (since.date() - timedelta(days=1)).isoformat()
+        high_date = (through.date() + timedelta(days=2)).isoformat()
+        seeds = scalar("pit_seed", """SELECT COUNT(*),MIN(d.id),MAX(d.id)
+            FROM decision_evidence_snapshots e INDEXED BY idx_decision_evidence_captured
+            CROSS JOIN paper_decisions d ON d.decision_key=e.decision_key
+            WHERE e.captured_at>=? AND e.captured_at<? AND d.source='PRODUCTION_PAPER'
+            AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<julianday(?)""",
+            (low_date, high_date, *bounds), 2.5)
+        result["indexed_linked"] = seeds[0] if seeds else None
+        if not seeds or seeds[1] is None:
+            all_rows = scan("full_scan", low, high, backwards=False, check_pit=False)
+            complete = not coverage["unverified_id_ranges"]
+            result.update(first=all_rows["first"], last=all_rows["last"], globally_complete=complete,
+                          rows_within_span=all_rows["matches"] if complete or all_rows["matches"] else None,
+                          global_sql_count=all_rows["matches"] if complete else None)
+            return result
+
+        _, first, last = seeds
+        inside = scalar("inside_span", """SELECT COUNT(*),COUNT(CASE WHEN NOT EXISTS
+            (SELECT 1 FROM decision_evidence_snapshots e WHERE e.decision_key=d.decision_key) THEN 1 END)
+            FROM paper_decisions d WHERE d.id BETWEEN ? AND ? AND """ + local_sql, (first, last, *bounds), 2.2)
+        if inside is None:
+            coverage["unverified_id_ranges"].append({"scope": "inside_span", "first": first, "last": last})
+        # Certify the short recent tail before spending the remainder on older history.
+        right = scan("after_seed", last + 1, high, backwards=False, check_pit=True)
+        left = scan("before_seed", low, first - 1, backwards=True, check_pit=True)
+        within = inside[0] + left["matches"] + right["matches"] if inside is not None else None
+        complete = not coverage["unverified_id_ranges"]
+        result.update(first=left["first"] if left["first"] is not None else first,
+                      last=right["last"] if right["last"] is not None else last,
+                      rows_within_span=within, globally_complete=complete, global_sql_count=within if complete else None,
+                      without_any_pit_inside=(inside[1] + left["without_pit"] + right["without_pit"]
+                                              if inside is not None else None),
+                      before_seed_observed=left["matches"] if "before_seed" not in result["errors"] else None,
+                      after_seed_observed=right["matches"] if "after_seed" not in result["errors"] else None)
         return result
-    _, first, last = seeds
-    # Both exterior audits use the actual decision timestamps and never assume insertion
-    # order guarantees event-time order. Include proven outliers in the export bounds.
-    left = scalar("before_seed", "SELECT COUNT(*),MIN(id) FROM paper_decisions WHERE id<? AND "+local_sql,
-                  (first,*bounds),0.65)
-    right = scalar("after_seed", "SELECT COUNT(*),MAX(id) FROM paper_decisions WHERE id>? AND "+local_sql,
-                   (last,*bounds),0.65)
-    if left and left[0]:
-        first = left[1]
-    if right and right[0]:
-        last = right[1]
-    counted = scalar("inside_span", """SELECT COUNT(*),SUM(CASE WHEN NOT EXISTS
-        (SELECT 1 FROM decision_evidence_snapshots e WHERE e.decision_key=d.decision_key) THEN 1 ELSE 0 END)
-        FROM paper_decisions d WHERE d.id BETWEEN ? AND ? AND """+local_sql, (first,last,*bounds), 2.2)
-    complete = left is not None and right is not None and counted is not None
-    result.update(first=first,last=last,rows_within_span=counted[0] if counted else None,
-                  without_any_pit_inside=counted[1] if counted else None,
-                  before_seed_observed=left[0] if left else None, after_seed_observed=right[0] if right else None,
-                  global_sql_count=counted[0] if complete else None, globally_complete=complete)
-    return result
+    finally:
+        connection.set_progress_handler(None, 0)
+        if own_snapshot:
+            connection.rollback()
+        coverage["elapsed_ms"] = round((monotonic() - started) * 1000, 3)
 
 
 def closed_session_audit(database, at, requested_at, spec):

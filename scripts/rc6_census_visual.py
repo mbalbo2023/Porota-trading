@@ -131,7 +131,7 @@ def controls(page, result, output, prefix, labels, deadline):
         result['focused']+=int(button.evaluate('b=>document.activeElement===b'))
 
 
-def selected_session(page, url, receipt, result):
+def selected_session(page, url, receipt, result, output, labels):
     from urllib.parse import parse_qs, urlsplit
     runtime=receipt['runtime']; scope=runtime.get('closed_session_audit') or {}
     day=scope.get('session')
@@ -150,6 +150,14 @@ def selected_session(page, url, receipt, result):
                 and field.input_value()==day):
             raise ValueError('SESSION_NAVIGATION_UNVERIFIED')
         out['state']='SELECTED'
+        if path=='/analitica/cierre-diario':
+            from rc6_census_journal import verify_journal
+            panel=view.locator('#main-table-panel'); panel.scroll_into_view_if_needed()
+            photo(page,output/'dated-journal.png',labels)
+            try:
+                out['journal']=verify_journal(page,runtime,day)
+            except ValueError as exc:
+                out['journal']={'state':'NO_VERIFICADO','reason':str(exc) if re.fullmatch(r'JOURNAL_[A-Z_]+',str(exc)) else 'JOURNAL_INVALID_SOURCE'}
         if path=='/analitica/contrafactuales':
             from rc6_census_dashboard import RULES, verify_rows, verify_totals
             entries=(runtime.get('postclose_session_receipts') or {}).get('learning_store',{}).get('closures',[])
@@ -232,7 +240,7 @@ def run(receipt, output, report):
         context.route('**/*',lambda r: r.continue_() if r.request.method=='GET' and r.request.url.startswith(url+'/') else r.abort())
         page=context.new_page();page.set_default_timeout(7500)
         page.on('pageerror',lambda _error:report.__setitem__('javascript_errors',report['javascript_errors']+1))
-        selected_session(page,url,receipt,report)
+        selected_session(page,url,receipt,report,output,labels)
         historical_closures(page,url,receipt,output,report,labels,deadline)
         for index,(path,view) in enumerate(CANONICAL_PATHS.items(),1):
             if time.monotonic()>=deadline: break
@@ -258,7 +266,8 @@ def run(receipt, output, report):
     complete=(len(report['routes'])==report['expected_routes'] and not report['javascript_errors'] and all(
         r.get('state')=='OBSERVED' and r['overflow_px']==0 and r['rows']==r['matched_row'] and
         all(r[k]==r['available'] for k in ('opened','closed','focused','labeled','fits')) for r in report['routes']))
-    report['state']='OBSERVED' if complete else 'NO_VERIFICADO'
+    journal_complete=any(d.get('journal',{}).get('state')=='MATCHED' for d in report['dated'])
+    report['state']='OBSERVED' if complete and journal_complete else 'NO_VERIFICADO'
 
 
 def main():
