@@ -516,7 +516,8 @@ def test_fund_collector_links_confirmed_broker_symbol_to_dated_class_without_bac
     class Native:
         def call(self, name, args):
             assert name == "get_fci_asset_info" and args == {"symbol":"IOLCAMA","market":"BCBA"}
-            return {"symbol":"IOLCAMA","market":"BCBA","currency":"ARS","term":"T0","type":"FCI"}
+            return {"symbol":"IOLCAMA","market":"BCBA","currency":"ARS","term":"T0","type":"FCI",
+                    "description":"IOL Cash Management"}
     def probe(at):
         return m._fund_asset_reference(Native(),"IOLCAMA",{("ARS",None)},datetime.fromisoformat(at))
     assert "observed_class_candidate" not in probe("2026-12-04T19:00:00+00:00")

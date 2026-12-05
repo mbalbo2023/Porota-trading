@@ -233,7 +233,7 @@ def _fund_asset_reference(client, symbol, variants, now):
                  "term": asset["term"], "description": asset.get("description"),
                  "transport": REST_SOURCE, "observed_at": captured_at,
                  "provider_trading_info": asset.get("provider_trading_info") or {}}
-    match = fund_class_observation(symbol, currency, captured_at)
+    match = fund_class_observation(symbol, currency, captured_at, broker_description=asset.get("description") or "")
     if match:
         reference["observed_class_candidate"] = match
     return reference

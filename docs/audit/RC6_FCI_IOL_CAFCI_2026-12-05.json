@@ -1,6 +1,6 @@
 {
   "broker_known_at": "2026-12-05T14:04:41.031000+00:00",
-  "broker_observation_sha256": "8db536fd4363364a57bdd7c8ba5431387c7420cfdacd3af0364dd8ef475153ab",
+  "broker_observation_sha256": "7a7b28f59c58ff17009bd87205f9af273e2bf2552791c982bebaae8cde64f562",
   "broker_source": "IOL get_fci_funds, get_asset_info and get_price_history, BCBA",
   "cafci_filename": "20261204_Planilla_Diaria_A.xlsx",
   "cafci_http_last_modified": "2026-12-04T23:23:15+00:00",
@@ -11,6 +11,7 @@
   "entry_authority": false,
   "funds": {
     "ADBAICA": {
+      "broker_description": "Adcap Cobertura",
       "cafci_class_id": 3367,
       "class_name": "Adcap Cobertura - Clase A",
       "cnv_fund_id": 1135,
@@ -21,6 +22,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "ADBARFA": {
+      "broker_description": "Adcap Balanceado XVI",
       "cafci_class_id": 4306,
       "class_name": "Adcap Balanceado XVI - Clase A",
       "cnv_fund_id": 1386,
@@ -31,6 +33,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "ADCGLOA": {
+      "broker_description": "Adcap Renta Dólar",
       "cafci_class_id": 1645,
       "class_name": "Adcap Renta Dólar - Clase D",
       "cnv_fund_id": 944,
@@ -41,6 +44,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "ADCUSAD": {
+      "broker_description": "Adcap Ahorro Dólares",
       "cafci_class_id": 1531,
       "class_name": "Adcap Ahorro Dólares - Clase D",
       "cnv_fund_id": 869,
@@ -51,6 +55,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "ADRDOLA": {
+      "broker_description": "Adcap Ahorro Pesos Fondo De Dinero",
       "cafci_class_id": 2565,
       "class_name": "Adcap Ahorro Pesos Fondo de Dinero - Clase A",
       "cnv_fund_id": 1106,
@@ -61,6 +66,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "BAVBALDA": {
+      "broker_description": "MABRA BAVSA Renta Dolar",
       "currency": "USD",
       "matching_classes": 0,
       "nav": null,
@@ -68,6 +74,7 @@
       "status": "MISSING_BROKER_CLOSES"
     },
     "BAVPESA": {
+      "broker_description": "FCI MABRA BAVSA PESOS PLUS",
       "currency": "ARS",
       "matching_classes": 0,
       "nav": null,
@@ -75,6 +82,7 @@
       "status": "MISSING_BROKER_CLOSES"
     },
     "CNXPOPA": {
+      "broker_description": "Adcap Pesos Plus",
       "cafci_class_id": 1194,
       "class_name": "Adcap Pesos Plus - Clase A",
       "cnv_fund_id": 688,
@@ -85,6 +93,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "CONIOLA": {
+      "broker_description": "Adcap Acciones",
       "cafci_class_id": 1255,
       "class_name": "Adcap Acciones - Clase A",
       "cnv_fund_id": 687,
@@ -95,6 +104,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "CONRETO": {
+      "broker_description": "Adcap Moneda",
       "cafci_class_id": 1235,
       "class_name": "Adcap Moneda - Clase A",
       "cnv_fund_id": 670,
@@ -105,6 +115,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "GESESTRA": {
+      "broker_description": "ADCAP GESTIÓN ESTRATÉGICA III",
       "currency": "ARS",
       "matching_classes": 0,
       "nav": null,
@@ -112,6 +123,7 @@
       "status": "MISSING_BROKER_CLOSES"
     },
     "IOLCAMA": {
+      "broker_description": "IOL Cash Management",
       "cafci_class_id": 3697,
       "class_name": "IOL Cash Management - Clase A",
       "cnv_fund_id": 1246,
@@ -122,6 +134,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "IOLDOLD": {
+      "broker_description": "IOL Dólar Ahorro Plus",
       "cafci_class_id": 5100,
       "class_name": "IOL Dólar Ahorro Plus - Clase D",
       "cnv_fund_id": 1516,
@@ -132,6 +145,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "IOLPORA": {
+      "broker_description": "IOL Portafolio Potenciado",
       "cafci_class_id": 5462,
       "class_name": "IOL Portafolio Potenciado - Clase A",
       "cnv_fund_id": 1657,
@@ -142,6 +156,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "PCOMAGB": {
+      "broker_description": "Premier Commodities",
       "cafci_class_id": 1061,
       "class_name": "Premier Commodities - Clase B",
       "cnv_fund_id": 658,
@@ -152,6 +167,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "PRCPPEB": {
+      "broker_description": "Premier Renta Corto Plazo En Pesos",
       "cafci_class_id": 781,
       "class_name": "Premier Renta CP en Pesos - Clase B",
       "cnv_fund_id": 281,
@@ -162,6 +178,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "PRFAHOB": {
+      "broker_description": "Premier Renta Fija Ahorro",
       "cafci_class_id": 785,
       "class_name": "Premier Renta Fija Ahorro - Clase B",
       "cnv_fund_id": 361,
@@ -172,6 +189,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "PRMCAPB": {
+      "broker_description": "Premier Capital",
       "cafci_class_id": 1187,
       "class_name": "Premier Capital - Clase B",
       "cnv_fund_id": 727,
@@ -182,6 +200,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "PRPLPEB": {
+      "broker_description": "Premier Renta Plus En Pesos",
       "cafci_class_id": 783,
       "class_name": "Premier Renta Plus en Pesos - Clase B",
       "cnv_fund_id": 482,
@@ -192,6 +211,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "PRREMIB": {
+      "broker_description": "Premier Renta Mixta",
       "cafci_class_id": 2149,
       "class_name": "Premier Renta Mixta - Clase B",
       "cnv_fund_id": 859,
@@ -202,6 +222,7 @@
       "status": "UNIQUE_NAV_MATCH"
     },
     "PRTAVAB": {
+      "broker_description": "Premier Renta Variable",
       "cafci_class_id": 784,
       "class_name": "Premier Renta Variable - Clase B",
       "cnv_fund_id": 279,

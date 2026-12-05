@@ -376,7 +376,9 @@ def compare_iol_fund_closings(report, histories, *, broker_known_at):
     funds = {}
     for observation in histories:
         symbol, currency = observation["symbol"], observation["currency"]
+        description = observation["description"]
         if (not re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,39}", symbol) or symbol in funds
+                or not isinstance(description, str) or not description.strip()
                 or observation["market"] != "BCBA" or currency not in {"ARS","USD"}):
             raise ValueError("IOL_FUND_HISTORY_IDENTITY_INVALID")
         prices = {}
@@ -399,7 +401,7 @@ def compare_iol_fund_closings(report, histories, *, broker_known_at):
             matches = index.get((currency, prior, current), [])
             status = ("UNIQUE_NAV_MATCH" if len(matches) == 1 else
                       "AMBIGUOUS_NAV_MATCH" if matches else "NO_NAV_MATCH")
-        entry = {"currency":currency, "status":status, "matching_classes":len(matches),
+        entry = {"currency":currency, "broker_description":description, "status":status, "matching_classes":len(matches),
                  "previous_nav":str(prior) if prior else None, "nav":str(current) if current else None}
         if len(matches) == 1:
             row, = matches
@@ -414,7 +416,7 @@ def compare_iol_fund_closings(report, histories, *, broker_known_at):
 
 
 FCI_COMPARISON_FILE = Path(__file__).resolve().parent / "docs/audit/RC6_FCI_IOL_CAFCI_2026-12-05.json"
-FCI_COMPARISON_SHA256 = "fb787780f2afc497d6e6f3926a1003687e97ac59818c26daf7c62edeebc867b4"
+FCI_COMPARISON_SHA256 = "422a6e6bf0ec2e12286db6e46dc751406a54acaa6630437f00753e1f7ad9173e"
 
 
 @lru_cache(maxsize=1)
@@ -428,13 +430,17 @@ def dated_iol_fund_comparison():
     return comparison
 
 
-def fund_class_observation(symbol, currency, as_of):
+def fund_class_observation(symbol, currency, as_of, *, broker_description=None):
     try:
         report = dated_iol_fund_comparison()
         if _utc(as_of, "AS_OF") < _utc(report["known_at"], "KNOWN_AT"):
             return None
         row = report["funds"].get(symbol)
         if row and row["currency"] == currency and row["status"] == "UNIQUE_NAV_MATCH":
+            if broker_description is not None and (
+                    not isinstance(broker_description, str)
+                    or row["broker_description"].casefold().split() != broker_description.casefold().split()):
+                return None
             return {**row, "known_at":report["known_at"], "report_date":report["report_date"],
                     "previous_date":report["previous_date"], "entry_authority":False}
     except (OSError, KeyError, ValueError, TypeError):

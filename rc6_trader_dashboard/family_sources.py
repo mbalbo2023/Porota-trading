@@ -14,6 +14,8 @@ from .projection import Page
 
 RECORD_URL = ("https://github.com/mbalbo2023/Porota-trading/blob/"
               "ef1fb80a378b937119ee351c303d20261e223ce8/docs/audit/RC6_FAMILY_SOURCES_2026-12-04.json")
+FCI_COMPARISON_URL = ("https://github.com/mbalbo2023/Porota-trading/blob/"
+                      "deploy/rc6-pr69-isolated-20260915/docs/audit/RC6_FCI_IOL_CAFCI_2026-12-05.json")
 FAMILIES = {"ACCIONES": "Acciones", "CEDEARS": "CEDEARs", "BONOS": "Bonos", "LETRAS": "Letras",
             "OBLIGACIONES": "Obligaciones negociables", "ETFS": "ETFs", "OPCIONES": "Opciones",
             "FUTUROS": "Futuros", "CAUCIONES": "Cauciones", "FCI": "FCI"}
@@ -146,8 +148,10 @@ def _references(family, data, receipt):
                    [("Clase CAFCI", ref["official_class_page"])])
         for item in data["iol_catalog"]:
             detail = "Instrumento del catálogo de IOL."
+            links = []
             match = comparison.get("funds", {}).get(item["asset"])
             if match and match["currency"] == item["currency"]:
+                links = [("Conciliación IOL y CAFCI", FCI_COMPARISON_URL)]
                 if match["status"] == "UNIQUE_NAV_MATCH":
                     detail = (f"Dos cierres coinciden con {match['class_name']} · CAFCI {match['cafci_class_id']} "
                               f"· CNV {match['cnv_fund_id']}. VCP {match['previous_nav']} el {comparison['previous_date']} "
@@ -155,7 +159,7 @@ def _references(family, data, receipt):
                               "La acreditación de la cuenta y su plazo de rescate se verifican por separado.")
                 elif match["status"] == "MISSING_BROKER_CLOSES":
                     detail = f"IOL no devolvió los dos cierres del {comparison['previous_date']} y {comparison['report_date']}."
-            yield (item["asset"], f"{item['description']} · {item['currency']}", detail, [])
+            yield (item["asset"], f"{item['description']} · {item['currency']}", detail, links)
 
 
 def _summary(family, data):

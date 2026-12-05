@@ -656,6 +656,14 @@ def audit_family_sources(page, base_url):
             expect(row).to_contain_text(fact)
             expect(row.get_by_role("link", name=source, exact=True)).to_be_visible()
             checks[family] = key
+            if family == "FCI":
+                candidate = sample.locator("tr").filter(has=sample.get_by_role("rowheader", name="IOLCAMA", exact=True))
+                expect(candidate).to_contain_text("Dos cierres coinciden con IOL Cash Management - Clase A")
+                expect(candidate).to_contain_text("CAFCI 3697")
+                expect(candidate).to_contain_text("12.769453 el 2026-12-03")
+                expect(candidate).to_contain_text("12.815083 el 2026-12-04")
+                expect(candidate.get_by_role("link", name="Conciliación IOL y CAFCI", exact=True)).to_be_visible()
+                checks["IOLCAMA"] = "CAFCI_3697_TWO_DATED_NAVS"
     finally:
         sample.close()
     return checks

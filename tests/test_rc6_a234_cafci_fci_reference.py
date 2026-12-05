@@ -235,7 +235,7 @@ def test_class_comparison_requires_currency_two_dated_closes_and_one_class():
     subheader = {6:"Actual", 7:"29/10/26"}
     row = {**reference_row(), 7:"1050.000"}
     second = {**row, 21:"6490"}
-    source = {"symbol":"ABC","currency":"ARS","market":"BCBA","bars":[
+    source = {"symbol":"ABC","description":"Fondo ABC","currency":"ARS","market":"BCBA","bars":[
         {"date":"2026-10-29","close":"1.05"}, {"date":"2026-10-30","close":"1.083156"}]}
     def match(rows=(row,), **changes):
         report = parse(synthetic_xlsx(*rows, subheader=subheader))
@@ -261,6 +261,7 @@ def test_dated_class_comparison_never_enters_friday_replay_or_another_currency()
     at = record["known_at"]
     assert fund_class_observation("IOLCAMA","ARS","2026-12-04T23:59:59Z") is None
     assert fund_class_observation("IOLCAMA","USD",at) is None
+    assert fund_class_observation("IOLCAMA","ARS",at,broker_description="Otro fondo") is None
     assert fund_class_observation("BAVPESA","ARS",at) is None
     assert fund_class_observation("IOLCAMA","ARS",at)["cafci_class_id"] == 3697
     assert fund_class_observation("ADCGLOA","USD",at)["class_name"].endswith("Clase D")
