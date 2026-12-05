@@ -1,5 +1,17 @@
 # Porota RC6 · Matriz de migración a IOL para la rueda PAPER
 
+## Decisiones de FCI, cauciones, bonos y ON · 5 de diciembre de 2026
+
+El worker SHADOW lee las observaciones del colector IOL y evalúa cada familia con su propio reloj. Escribe el débito y el crédito simulados por moneda en un SQLite separado, dentro de su directorio de evidencias. Cada posición conserva su referencia, desde la apertura hasta la liquidación. El recibo publicado tiene el SHA y el árbol del proceso que lo generó. **Trading → Resultados SHADOW por familia** muestra los importes y la procedencia por caso. Los movimientos de la cuenta PAPER conservan su ledger independiente. [Investigación y alcance](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7441049322)
+
+| Familia | Datos para la decisión | Validación |
+| --- | --- | --- |
+| FCI | Clase y moneda IOL/CAFCI, VCP diario conocido al evaluar, plazo de rescate y comisiones publicadas por clase. | Reservar efectivo, asignar cuotas fraccionarias, valorar el rescate y esperar la fecha de pago. Identificar por clase cuándo sólo hay un escenario retrospectivo. |
+| Cauciones | ID del plazo, vencimiento publicado, lado del libro, tasa, monto y recepción del dato. | Verificar el presupuesto por divisa, comparar plazos y acreditar una sola vez capital e interés neto al vencimiento. El último libro puede haber cambiado desde la colocación. |
+| Bonos y ON | Identidad, lote de cotización, base nominal, bid/ask y flujos IOL reconciliados por VN. | Calcular costos de ambos lados y la salida en la moneda negociada. Los cupones proyectados conservan su moneda y su condición pendiente hasta contar con pago. |
+
+La prueba del worker cubre el libro simulado, la selección en rueda, el corte de mercado cerrado, la falta de preopen, el rechazo de efectivo incoherente y la recuperación tras reinicio. La aptitud para una entrada PAPER de mercado se acredita por instrumento en su sesión. [Regresión del worker](../../tests/test_rc6_shadow_family_execution.py)
+
 ## Auditoría en rueda del 2 de diciembre de 2026
 
 El release #236 mostró un cierre SHADOW de las 09:50 ART mientras el motor publicaba `LIVE_SELECTION / OPEN` a las 13:55. Once decisiones HOLD conservaban moneda ARS en su recibo contemporáneo. La lectura histórica confirmó 254 libros válidos para SUPV y 162 para CEPU. El selector anual agotaba los 250 ms y el enlace GGAL ofrecía una sugerencia para una referencia cuya moneda, liquidación y ajuste estaban incompletos. [Auditoría, capturas y cuatro expedientes](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7352566619)

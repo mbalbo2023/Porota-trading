@@ -357,6 +357,8 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
                 continue
             output_path = market_root / output
             before_publication = _published_file_identity(output_path)
+            family_path = market_root / "iol_family_reference_latest.json"
+            before_family = _published_file_identity(family_path) if name == "iol" and not exact_t1 else None
             try:
                 if name == "iol" and iol_runner is not None:
                     result = iol_runner(timeout=timeout)
@@ -389,7 +391,9 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
                     effects = _iol_effects(marker)
                     results[name] = skipped if _published_file_identity(output_path) == before_publication else "UNEXPECTED_PUBLICATION"
                     continue
-                if not marker.startswith("IOL_SHADOW_COLLECTION=COMPLETE "):
+                if not exact_t1 and marker.startswith("IOL_SHADOW_COLLECTION=FAMILY_REFERENCE_ONLY "):
+                    output_path, before_publication = family_path, before_family
+                elif not marker.startswith("IOL_SHADOW_COLLECTION=COMPLETE "):
                     results[name] = "COLLECTOR_NOT_COMPLETED"
                     continue
                 effects = _iol_effects(marker)

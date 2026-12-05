@@ -1,7 +1,7 @@
 """IOL REST market-data adapter for the existing RC6 SHADOW collector."""
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
 import math
@@ -454,6 +454,18 @@ class IOLRestReadOnly:
             first = book  # Historical single-level responses remain reference only.
         if len(first) != 1:
             return None
+        if any(key in first[0] and (type(first[0][key]) is not type(expected) or first[0][key] != expected)
+               for key, expected in (
+                ("term_id", term["term_id"]), ("term_days", days), ("currency", currency))):
+            return None
+        if "due_date" in first[0]:
+            try:
+                dates = [datetime.fromisoformat(record["due_date"].replace("Z", "+00:00")).date()
+                         for record in (first[0], term)]
+            except (KeyError, TypeError, AttributeError, ValueError):
+                return None
+            if dates[0] != dates[1]:
+                return None
         sides = {}
         for side in ("bid", "ask"):
             level = _object(first[0].get(side))
@@ -462,10 +474,11 @@ class IOLRestReadOnly:
         if not sides:
             return None
         bid = sides.get("bid", {})
-        return {"term_days": days, "side": "COLOCADORA", "currency": currency,
+        return {"term_days": days, "term_id": term["term_id"], "side": "COLOCADORA", "currency": currency,
                 "due_date": term.get("due_date"), "minimum_amount": term.get("min_amount"),
                 "tna": bid.get("rate"), "available_amount": bid.get("amount"),
-                "provider_book_sides": sides,
+                "provider_book_sides": sides, "book_position": first[0].get("position"),
+                "received_at": datetime.fromtimestamp(self.clock(), timezone.utc).isoformat(),
                 # The published envelope has no per-book provider timestamp.
                 "reference_only": True, "transport": SOURCE}
 

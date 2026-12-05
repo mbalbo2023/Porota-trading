@@ -407,7 +407,7 @@ def durable_report_view(report, *, catalog_ready_count, engine_views=None, famil
             "real_routes", "ppi_watch", "source_identity", "runtime_configuration",
             "capacity_policy", "checkpoint_reused", "preopen_immutable",
             "preopen_file", "preopen_quality", "capacity_open_status", "observation_execution",
-            "active_paper_scanner_authority", "catalog_ready_count")
+            "active_paper_scanner_authority", "catalog_ready_count", "family_execution")
     view = {key: report[key] for key in base if key in report}
     quality = report.get("input_quality")
     truncated = (quality.get("observation_read_truncated")
@@ -831,11 +831,23 @@ class ShadowRuntime:
             if previous and stamp(previous["as_of"]) > at:
                 raise ValueError("SHADOW_CHECKPOINT_FROM_FUTURE")
             self.last_sqlite_diagnostics = {}
+            source_id, failures = self._metadata(at, previous.get("as_of", at.isoformat()))
+            sources, source_errors = self._sources()
+            family_cut = None
+            if self.market_provider == "IOL_REST":
+                # Each family owns its window. A missing equity preopen plan
+                # must not suppress a fund NAV, debt mark or matured repo.
+                from . import family_execution
+                try:
+                    family_cut = family_execution.publish(files, sources, at, source_id)
+                except (OSError, sqlite3.Error):
+                    LOG.exception("SHADOW_FAMILY_PUBLICATION_UNAVAILABLE")
+                    family_cut = family_execution.journal_unavailable(at)
+                measured("family_execution")
             inputs = read_runtime(self.database, as_of=at, row_limit=self.row_limit, market_provider=self.market_provider,
                                   query_budget_seconds=2.0,
                                   diagnostics=self.last_sqlite_diagnostics,
                                   live_selection=live_selection)
-            source_id, failures = self._metadata(at, previous.get("as_of", at.isoformat()))
             reuse = (previous.get("source_identity") == source_id and
                      previous.get("runtime_configuration") == configuration)
             if not reuse:
@@ -846,7 +858,6 @@ class ShadowRuntime:
             # checkpoint, independent of the planner's capacity fingerprint.
             started = previous.get("started_at", at.isoformat())
             context = session_context(at)
-            sources, source_errors = self._sources()
             capacity = self._capacity(as_of=at, capacity_policy=capacity_policy)
             measured("state_and_inputs")
             freeze_name = "preopen-" + context["session"] + ".json.gz"
@@ -934,7 +945,7 @@ class ShadowRuntime:
                                               if self.market_provider == "IOL_REST" else
                                               "LOCAL_REUSE_ONLY; native PPI Intraday preserved"),
                     "active_paper_scanner_authority": "FACTUAL_SIGNAL_AND_ADMISSION_UNCHANGED; sampling_policy="
-                        + capacity_policy["status"] + "; shadow fills NOT_CALLED"}
+                        + capacity_policy["status"] + "; PAPER broker NOT_CALLED"}
                 checkpoint["engines"] = result["engines"]
                 # The planner has completed all reads and shared allocation
                 # against its old state. New plans own their surviving values.
@@ -945,6 +956,8 @@ class ShadowRuntime:
                 if not spool:
                     allocator_phases['planner_completed'] = release_idle_heap()
             measured("planner_pipeline")
+            if family_cut is not None:
+                report["family_execution"] = family_cut
             if live_selection:
                 from .persistence import LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA
 
@@ -1027,7 +1040,8 @@ class ShadowRuntime:
                         hot[key] = report[key]
                 # Restore all bounded dashboard metadata from the actual audit.
                 for key in ('preopen_immutable', 'preopen_file', 'preopen_quality',
-                            'capacity_open_status', 'observation_execution', 'active_paper_scanner_authority'):
+                            'capacity_open_status', 'observation_execution', 'active_paper_scanner_authority',
+                            'family_execution'):
                     if key in report:
                         hot[key] = report[key]
             reusable_rows = () if spool else shared_preopen_row_lists(report)

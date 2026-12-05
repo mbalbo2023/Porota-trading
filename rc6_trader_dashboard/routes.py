@@ -28,7 +28,7 @@ def build_page(path, params, database_path):
         raise HTTPException(404, "Subview no disponible")
     params = desk_query(view_path(destination, tab), params)
     filters = {k: str(v)[:(512 if k == "identity" else 80)] for k, v in params.items() if k in FILTERS}
-    if (destination.key, tab) in {("trading", "resumen"), ("universo", "familias")} and params.get("family_view") in ("shadow", "fuentes"):
+    if (destination.key, tab) in {("trading", "resumen"), ("universo", "familias")} and params.get("family_view") in ("shadow", "fuentes", "motores"):
         filters["family_view"] = params["family_view"]
     if destination.key == "analitica" and tab in {"contrafactuales", "cierre-diario"} and params.get("rueda"):
         filters["rueda"] = str(params["rueda"])[:11]

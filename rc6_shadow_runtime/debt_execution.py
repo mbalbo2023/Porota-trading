@@ -1,0 +1,546 @@
+"""Intraday fixed-income SHADOW cases on dated contract terms and IOL observations."""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_FLOOR
+from functools import lru_cache
+from pathlib import Path
+
+from bs_instrument_contracts import aware_datetime, decimal_value
+from cf_sale_settlement import modeled_sale_settlement_date
+from co_market_sessions_hf6 import TZ, byma_paper_spot_open
+from iol_rest_readonly_rc6 import SYMBOL
+from rc6_fixed_income_iol_evidence import MAX_BOOK_AGE_SECONDS
+from rc6_multisource_discovery import (
+    FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256, canonical_family, canonical_market,
+    canonical_settlement, dated_family_source_record,
+)
+from rc6_performance.costs import paper_cost_contract
+
+
+MARKET_FILE = Path(__file__).with_name("debt_market_20261205.json")
+MARKET_SHA256 = "7b228cf1dc73714539745556c9d02a127d7afb4b425eddcb2e6b9511bfe35af3"
+OBSERVED = "OBSERVED_INPUT_MODEL"
+REPLAY = "HISTORICAL_REPLAY"
+FAMILIES = ("BONOS", "OBLIGACIONES")
+HORIZON = timedelta(minutes=30)
+BOOK_TTL = timedelta(seconds=MAX_BOOK_AGE_SECONDS)
+MAX_QUANTITY = Decimal(10)  # VN, per case
+MAX_CASH_ARS = Decimal(25000)  # independent SHADOW allocation per instrument
+CENTS = Decimal("0.01")
+BOOK_FIELDS = ("bid", "ask", "bid_size", "ask_size", "last", "provider_book_at", "provider_observed_at")
+
+
+def _number(value):
+    try:
+        return decimal_value(value, "FI_SHADOW_INPUT", positive=True)
+    except ValueError:
+        raise ValueError("FI_SHADOW_NUMERIC_INPUT_INVALID") from None
+
+
+def _maturity_day(raw):
+    try:
+        return date.fromisoformat(str(raw)[:10]).isoformat()
+    except ValueError:
+        raise ValueError("FI_SHADOW_MATURITY_DATE_UNVERIFIED") from None
+
+
+def _money(value):
+    return format(value.quantize(CENTS), "f")
+
+
+@lru_cache(maxsize=1)
+def _market():
+    raw = MARKET_FILE.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != MARKET_SHA256:
+        raise ValueError("FI_SHADOW_MARKET_REFERENCE_DIGEST")
+    return json.loads(raw)
+
+
+def _source_date(raw):
+    return aware_datetime(raw).astimezone(timezone.utc)
+
+
+def _exact(key, row):
+    return (row.get("symbol"), canonical_family(row.get("asset_type")), row.get("market"),
+            row.get("currency"), str(row.get("term") or "").upper()) == (
+                key[0], key[1], "BCBA", key[3], "T1")
+
+
+def _key(row):
+    term = row.get("settlement")
+    return (row.get("ticker"), canonical_family(row.get("instrument_type")), canonical_market(row.get("market")),
+            str(row.get("currency") or ""), canonical_settlement(term) if term else "")
+
+
+def _receipt_groups(snapshot, at):
+    keys, routes = {}, {}
+    for row in snapshot.get("records", ()) or ():
+        if not isinstance(row, dict):
+            continue
+        key = _key(row)
+        if key[1] not in FAMILIES or not isinstance(key[0], str) or not SYMBOL.fullmatch(key[0]):
+            continue
+        try:
+            if row.get("observed_at") and _source_date(row["observed_at"]) > at:
+                continue
+        except ValueError:
+            pass  # Keep the candidate visible with its clock blocker.
+        # A book request carries only symbol, venue and term. Conflicting cash
+        # currencies or families on that route cannot be selected by the request.
+        route = key[0], key[2], key[4]
+        keys[key] = route
+        routes.setdefault(route, []).append(row)
+    return {key: routes[route] for key, route in keys.items()}
+
+
+def collect_debt_book(client, catalog, prior, rotation, now=None):
+    """At most one exact asset and quote/depth lookup through the existing gateway per cycle."""
+    at = now or datetime.now(timezone.utc)
+    existing = dict(prior.get("fixed_income_shadow_books") or {})
+    if not byma_paper_spot_open(at) or at < _source_date(_market()["known_at"]):
+        return existing
+    witnesses = {tuple(w["identity"]) for w in _market()["instruments"].values()}
+    groups = _receipt_groups(prior, at)
+    keys = {}
+    for row in catalog:
+        key = _key(row)
+        if key[2:] != ("BYMA", "ARS", "A-24HS") or key[1] not in FAMILIES:
+            continue
+        if key not in witnesses:
+            try:
+                _schedule(groups.get(key, []), prior.get("source"), key, None, at)
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                continue
+        if len(groups.get(key, [])) <= 1:
+            keys.setdefault(key[0], set()).add(key)
+    eligible = sorted(symbol for symbol, variants in keys.items() if len(variants) == 1)
+    if not eligible:
+        return existing
+    index = int(rotation.get("debt_book", 0)) % len(eligible)
+    symbol = eligible[index]
+    rotation["debt_book"] = (index + 1) % len(eligible)
+    asset = client.call("get_asset_info", {"symbol": symbol, "market": "BCBA"})
+    book = {"symbol": asset.get("symbol"), "market": asset.get("market"), "currency": asset.get("currency"),
+            "asset_type": asset.get("type"), "term": "T1", "units_per_lot": asset.get("units_per_lot"),
+            "source": "IOL_REST"}
+    if not _exact(next(iter(keys[symbol])), book):
+        raise ValueError("FI_SHADOW_ASSET_IDENTITY_MISMATCH")
+    started = now or datetime.now(timezone.utc)
+    quote = client.call("get_asset_quote", {"symbol": symbol, "market": "BCBA", "term": "T1"})
+    if quote.get("currency") != book["currency"]:
+        raise ValueError("FI_SHADOW_QUOTE_CURRENCY_MISMATCH")
+    existing[symbol] = {**book, "captured_at": (now or datetime.now(timezone.utc)).isoformat(),
+                        "capture_started_at": started.isoformat(),
+                        "capture_kind": "DIRECT_IOL_GATEWAY_QUOTE_AND_DEPTH",
+                        "quote": {field: quote.get(field) for field in BOOK_FIELDS}}
+    return existing
+
+
+def _schedule(matched, source, key, fallback, at):
+    """Prefer an exact, later reconciled MCP schedule when the mounted collector supplies one."""
+    if not matched:
+        if fallback is None:
+            raise ValueError("FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED")
+        return fallback
+    if len(matched) != 1:
+        raise ValueError("FI_SHADOW_SCHEDULE_AMBIGUOUS")
+    analytics = matched[0].get("fixed_income_analytics") or {}
+    if not isinstance(analytics, dict):
+        raise ValueError("FI_SHADOW_FLOW_UNITS_UNVERIFIED")
+    flows = analytics.get("flows") or {}
+    if not flows:
+        if fallback is None:
+            raise ValueError("FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED")
+        return fallback
+    if (matched[0].get("source") != "IOL_COMPLEMENTARY" or
+            matched[0].get("transport", source) != "IOL_MCP"):
+        raise ValueError("FI_SHADOW_FLOW_PROVENANCE_UNVERIFIED")
+    if (not isinstance(flows, dict) or analytics.get("provider_flow_status") != "RECONCILED_PROVIDER_CALCULATION" or
+            flows.get("source") != "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION" or
+            flows.get("unit") != "CASH_PER_NOMINAL" or flows.get("entry_authority") is not False):
+        raise ValueError("FI_SHADOW_FLOW_UNITS_UNVERIFIED")
+    received = _source_date(flows.get("received_at"))
+    if received > at:
+        if fallback is None:
+            raise ValueError("FI_SHADOW_TERMS_NOT_KNOWN")
+        return fallback
+    if fallback and received <= _source_date(fallback["known_at"]):
+        return fallback
+    earliest = _source_date(flows.get("source_at"))
+    clocks = [_source_date(flows.get(k)) for k in ("analytics_calculated_at", "simulation_calculated_at")]
+    if not earliest == min(clocks) <= max(clocks) <= received <= earliest + timedelta(days=1):
+        raise ValueError("FI_SHADOW_FLOW_CLOCK_INVALID")
+    rows = flows.get("value")
+    if not isinstance(rows, list) or not 0 < len(rows) <= 250:
+        raise ValueError("FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED")
+    currency = flows.get("payment_currency")
+    if fallback is None:
+        if not matched[0].get("observed_at"):
+            raise ValueError("FI_SHADOW_CONTRACT_CLOCK_REQUIRED")
+        observed = _source_date(matched[0]["observed_at"])
+        if observed > at:
+            raise ValueError("FI_SHADOW_TERMS_NOT_KNOWN")
+        if not isinstance(matched[0].get("financial_contract_v17"), dict) or not matched[0]["financial_contract_v17"]:
+            raise ValueError("FI_SHADOW_QUOTE_BASIS_UNVERIFIED")
+        if currency not in {"ARS", "USD"} or analytics.get("simulation_payment_currency") != currency:
+            raise ValueError("FI_SHADOW_FLOW_CURRENCY_UNVERIFIED")
+        maturity = _maturity_day(analytics.get("maturity_date"))
+        lot = _number(matched[0].get("units_per_lot"))
+        if lot != lot.to_integral_value() or lot > 1000000:
+            raise ValueError("FI_SHADOW_LOT_MISMATCH")
+        fallback = {"lot": lot, "maturity": maturity, "flows": [{"currency": currency}]}
+        received = max(observed, received)
+    days = [date.fromisoformat(row["payment_date"]) for row in rows]
+    if (days != sorted(set(days)) or days[-1].isoformat() != fallback["maturity"] or
+            currency != fallback["flows"][0]["currency"] or
+            any(row.get("currency") != currency or _number(row["amount"]) <= 0 for row in rows)):
+        raise ValueError("FI_SHADOW_FLOW_CONFLICT")
+    result = {**fallback, "flows": rows, "known_at": received.isoformat(), "source_at": earliest.isoformat(),
+              "reference": "IOL_FAMILY_REFERENCE:" + key[0] + ":" + received.isoformat()}
+    contract = matched[0].get("financial_contract_v17")
+    if contract:
+        if not isinstance(contract, dict):
+            raise ValueError("FI_SHADOW_LOT_MISMATCH")
+        proof = contract.get("fixed_income_evidence") or {}
+        if (not isinstance(proof, dict) or
+                any(proof.get(k) is None for k in ("iol_lot_price", "iol_unit_price", "amount_invested_ars")) or
+                contract.get("metadata_source") != "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL"):
+            raise ValueError("FI_SHADOW_QUOTE_BASIS_UNVERIFIED")
+        lot = fallback["lot"]
+        if (tuple(contract.get(k) for k in ("family", "market", "currency", "settlement")) != tuple(key[1:]) or
+                _number(contract.get("cash_multiplier")) * lot != 1 or
+                proof.get("quote_basis") != "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK" or
+                _number(proof.get("quote_basis_nominal")) != lot or _number(proof.get("simulated_nominals")) != 1):
+            raise ValueError("FI_SHADOW_LOT_MISMATCH")
+        if _maturity_day(proof.get("maturity_date")) != result["maturity"]:
+            raise ValueError("FI_SHADOW_FLOW_CONFLICT")
+        for field in ("minimum_quantity", "quantity_step"):
+            value = contract.get(field)
+            if value is None and contract.get("paper_quantity_policy") == "ONE_NOMINAL_SIMULATION_UNIT":
+                value = 1
+            if value is None:
+                raise ValueError("FI_SHADOW_QUANTITY_RULE_UNVERIFIED")
+            value = _number(value)
+            if value != value.to_integral_value():
+                raise ValueError("FI_SHADOW_QUANTITY_RULE_UNVERIFIED")
+            result[field] = value
+        price = _number(proof.get("iol_lot_price"))
+        unit = _number(proof.get("iol_unit_price"))
+        if (abs(price / unit - lot) > lot * Decimal(".005") or
+                abs(_number(proof.get("amount_invested_ars")) / unit - 1) > Decimal(".02")):
+            raise ValueError("FI_SHADOW_LOT_MISMATCH")
+        result["anchor"] = str(price)
+    return result
+
+
+def _book(sources, snapshot, key):
+    direct = snapshot.get("fixed_income_shadow_books") or {}
+    candidates = [direct[key[0]]] if isinstance(direct, dict) and isinstance(direct.get(key[0]), dict) else []
+    sweep = sources.get("IOL_MCP") or {}
+    if isinstance(sweep, dict):
+        candidates.extend(row for row in sweep.get("symbols", ()) if isinstance(row, dict)
+                          and row.get("source") == "IOL_REST" and row.get("symbol") == key[0])
+    eligible = [row for row in candidates if row.get("source") == "IOL_REST" and _exact(key, row)]
+    if not eligible:
+        raise ValueError("FI_SHADOW_BOOK_MISSING")
+    latest = max(eligible, key=lambda row: _source_date(row.get("captured_at")))
+    same_time = [row for row in eligible if _source_date(row.get("captured_at")) == _source_date(latest["captured_at"])]
+    if any(not isinstance(row.get("quote"), dict) for row in same_time):
+        raise ValueError("FI_SHADOW_BOOK_MISSING")
+    if any(tuple(row["quote"].get(k) for k in BOOK_FIELDS)
+           != tuple(latest["quote"].get(k) for k in BOOK_FIELDS) for row in same_time):
+        raise ValueError("FI_SHADOW_BOOK_AMBIGUOUS")
+    if latest.get("source_state") in {"SOURCE_UNAVAILABLE", "EMPTY_UNEXPECTED"}:
+        raise ValueError("FI_SHADOW_BOOK_MISSING")
+    return latest
+
+
+def _book_prices(row, at, terms, basis):
+    quote = row["quote"]
+    if not isinstance(quote, dict) or not all(quote.get(k) is not None for k in ("bid", "ask")):
+        raise ValueError("FI_SHADOW_BOOK_MISSING")
+    received = _source_date(row["captured_at"])
+    direct = row.get("capture_kind") == "DIRECT_IOL_GATEWAY_QUOTE_AND_DEPTH"
+    if direct and not timedelta(0) <= received - _source_date(row.get("capture_started_at")) <= timedelta(seconds=30):
+        raise ValueError("FI_SHADOW_BOOK_CLOCK_INVALID")
+    if basis == REPLAY:
+        book_at, clock_basis = _source_date(quote["modeled_book_at"]), "HISTORICAL_TRADE_HYPOTHETICAL_SPREAD"
+    elif quote.get("provider_book_at"):
+        book_at, clock_basis = _source_date(quote["provider_book_at"]), "IOL_NATIVE_BOOK_UPDATE"
+    elif direct:
+        book_at, clock_basis = received, "DIRECT_GET_RECEIPT_NATIVE_DEPTH_TIME_UNKNOWN"
+    else:
+        raise ValueError("FI_SHADOW_BOOK_CLOCK_INVALID")
+    if not book_at <= at or book_at > received or (basis == OBSERVED and received > at):
+        raise ValueError("FI_SHADOW_BOOK_CLOCK_INVALID")
+    if at - book_at > BOOK_TTL:
+        raise ValueError("FI_SHADOW_BOOK_STALE")
+    if not byma_paper_spot_open(at) or not byma_paper_spot_open(book_at):
+        raise ValueError("FI_SHADOW_SESSION_CLOSED")
+    bid, ask = _number(quote.get("bid")), _number(quote.get("ask"))
+    if ask < bid:
+        raise ValueError("FI_SHADOW_BOOK_CROSSED")
+    if basis == OBSERVED:
+        # REST's top has no native price-unit field. A jump of a factor 100
+        # cannot silently turn a per-VN quote into a per-100 cash amount.
+        lot = terms["lot"]
+        if row.get("units_per_lot") is not None and _number(row["units_per_lot"]) != lot:
+            raise ValueError("FI_SHADOW_LOT_MISMATCH")
+        if not terms.get("anchor"):
+            raise ValueError("FI_SHADOW_QUOTE_BASIS_UNVERIFIED")
+        anchor = _number(terms["anchor"])
+        native_quote = quote.get("provider_observed_at")
+        quote_at = _source_date(native_quote) if native_quote else received
+        if (not native_quote and not direct) or not quote_at <= received or at - quote_at > timedelta(minutes=15):
+            raise ValueError("FI_SHADOW_QUOTE_CLOCK_INVALID")
+        last = _number(quote.get("last"))
+        if not anchor / 2 <= min(bid, last) <= max(ask, last) <= anchor * 2:
+            raise ValueError("FI_SHADOW_QUOTE_BASIS_UNVERIFIED")
+        if quote.get("bid_size") is None or quote.get("ask_size") is None:
+            raise ValueError("FI_SHADOW_DEPTH_INSUFFICIENT")
+        bid_size, ask_size = _number(quote.get("bid_size")), _number(quote.get("ask_size"))
+    else:
+        # Recorded trades carry no historical depth. No trade size is
+        # represented as a limit order. Liquidity in the replay is conditional.
+        bid_size = ask_size = None
+    return book_at, bid, ask, bid_size, ask_size, clock_basis
+
+
+def _row(key, date_key, basis, terms):
+    remaining = [row for row in terms["flows"] if row["payment_date"] >= date_key]
+    next_flow = {**remaining[0], "unit": "CASH_PER_VN_PROJECTED"} if remaining else None
+    return {"family": key[1], "instrument": key[0], "currency": key[3], "state": "HOLD",
+            "reference": "|".join(["FI-INTRADAY-V1", basis, *key, date_key]),
+            "basis": basis, "source_at": terms["source_at"], "reason": "FI_SHADOW_BOOK_MISSING",
+            "detail": {"identity": list(key), "lot_vn": str(terms["lot"]) if terms["lot"] else None,
+                       "max_allocation_ars": str(MAX_CASH_ARS), "max_quantity_vn": str(MAX_QUANTITY),
+                       "depth_basis": ("DISPLAYED_SIZE_ASSUMED_VN_TEN_PERCENT_LIMIT" if basis == OBSERVED
+                                       else "HYPOTHETICAL_TEN_VN_NO_HISTORICAL_DEPTH"),
+                       "schedule_known_at": terms["known_at"], "schedule_source_at": terms["source_at"],
+                       "fee_basis": "IOL_PUBLIC_GOLD_ESTIMATE_ACCOUNT_UNVERIFIED",
+                       "book_basis": ("IOL_REST_TOP_ASSUMED_PER_VERIFIED_QUOTED_LOT" if basis == OBSERVED
+                                      else "IOL_TRADE_PLUS_MINUS_10_BPS_HYPOTHETICAL_NO_DEPTH"),
+                       "projected_payment": next_flow, "projected_payments_remaining": len(remaining),
+                       "model_tir_at_reference": terms.get("tir"), "tir_source_at": terms.get("tir_at"),
+                       "tir_currency": terms["flows"][0]["currency"] if terms["flows"] else None,
+                       "schedule_authority": "DATED_IOL_PROJECTION_ISSUER_TERMS_UNVERIFIED",
+                       "coupon_cash_booked": False},
+            "evidence": {"schedule": terms["reference"], "authority": "SHADOW_ONLY",
+                         "market_data": "IOL_REST" if basis == OBSERVED else "IOL_MCP_INTRADAY_TRADES",
+                         "broker_quantity_rule": "NO_VERIFICADO", "entry_authority": False},
+            "events": []}
+
+
+def _fee_contract(key, at):
+    baseline = paper_cost_contract(key[1], key[3], at)
+    tariff = _market()["tariff"]
+    shadow = replace(baseline, policy_version="IOL_GOLD_SHADOW_SECONDARY_DEBT_20261205",
+        known_at=tariff["known_at"], effective_at=tariff["known_at"], source=tariff["source"],
+        commission=Decimal(tariff["commission"]), rights=Decimal(tariff["rights"]),
+        commission_vat=tariff["vat_on_commission"], rights_vat=tariff["vat_on_rights"],
+        clearing=Decimal(0), premium_rights=Decimal(0), clearing_vat=False, premium_rights_vat=False,
+        minimum_commission=Decimal(0), tiers=())
+    return shadow, baseline
+
+
+def _scenario(bid, qty, lot, entry, policy, at):
+    result = []
+    for name, shock in (("UP_3_PERCENT", "1.03"), ("UNCHANGED", "1"), ("DOWN_3_PERCENT", ".97")):
+        gross = (bid * Decimal(shock) * qty / lot).quantize(CENTS)
+        proceeds = gross - policy.leg_cost(gross, decision_at=at, rebated=True)
+        result.append({"scenario": name, "hypothetical_exit_cash": _money(proceeds),
+                       "hypothetical_net_pnl": _money(proceeds - entry)})
+    return result
+
+
+def _step(case, key, terms, at, book, opened=None):
+    """Open on an eligible liquid book. Exit against a later bid at the target, stop or time limit."""
+    if _source_date(terms["known_at"]) > at:
+        raise ValueError("FI_SHADOW_TERMS_NOT_KNOWN")
+    day = at.astimezone(TZ).date()
+    if not byma_paper_spot_open(at):
+        raise ValueError("FI_SHADOW_SESSION_CLOSED")
+    start = _source_date(opened["entry_at"]).astimezone(TZ).date() if opened else day
+    due = [flow for flow in terms["flows"] if date.fromisoformat(flow["payment_date"]) >= start]
+    if not due or day >= date.fromisoformat(terms["maturity"]):
+        raise ValueError("FI_SHADOW_MATURITY_OR_SCHEDULE_EXHAUSTED")
+    settlement = modeled_sale_settlement_date(key[4], at, family=key[1], market=key[2], currency=key[3])
+    if not settlement:
+        raise ValueError("FI_SHADOW_SETTLEMENT_DATE_UNVERIFIED")
+    if date.fromisoformat(due[0]["payment_date"]) <= date.fromisoformat(settlement):
+        raise ValueError("FI_SHADOW_DISTRIBUTION_RECEIPT_REQUIRED")
+    case["detail"]["projected_payment"] = {**due[0], "unit": "CASH_PER_VN_PROJECTED"}
+    book_at, bid, ask, bid_size, ask_size, clock_basis = _book_prices(book, at, terms, case["basis"])
+    case["source_at"] = book_at.isoformat()
+    spread = (ask - bid) / ask * 10000
+    lot = terms["lot"]
+    cost, historical_cost = _fee_contract(key, at)
+    replay = case["basis"] == REPLAY
+    costed_at = _source_date(cost.known_at) if replay else at
+    if cost.binding_error(costed_at):
+        raise ValueError("FI_SHADOW_FEE_UNKNOWN")
+    meta = case["detail"]
+    meta.update(bid=str(bid), ask=str(ask), spread_bps=str(spread.quantize(CENTS)),
+                book_clock_basis=clock_basis, provider_book_at=book["quote"].get("provider_book_at"),
+                modeled_settlement_date=settlement, cash_basis="MODELED_T1_CONSIDERATION",
+                captured_at=book["captured_at"], fee_policy_sha256=cost.diagnostic()["policy_sha256"],
+                fee_known_at=cost.known_at, commission_rate=str(cost.commission), rights_rate=str(cost.rights),
+                custody_costs="EXCLUDED_ACCOUNT_CUSTODY_UNVERIFIED",
+                fee_source=cost.source, vat_basis="EXEMPT_INSTRUMENT_ASSUMPTION_LEY_23576_ART_36_BIS")
+    if opened:
+        entry_at = _source_date(opened["entry_at"])
+        entered = _number(opened["entry_cash"])
+        qty = _number(opened["detail"]["quantity_vn"])
+        if book_at <= _source_date(opened["detail"]["entry_book_at"]) or at <= entry_at:
+            raise ValueError("FI_SHADOW_WAIT_LATER_BOOK")
+        if bid_size is not None and qty > bid_size * Decimal(".10"):
+            raise ValueError("FI_SHADOW_EXIT_DEPTH")
+        gross = (bid * qty / lot).quantize(CENTS)
+        same_day = start == day  # same exact key and quantity throughout this SHADOW case
+        fee = cost.leg_cost(gross, decision_at=costed_at, rebated=same_day)
+        net = gross - fee - entered
+        # The 5-Dec commission schedule may reprice a 4-Dec retrospective cash
+        # example. The historical selection must never see that later tariff.
+        signal_entry = _number(opened["detail"]["signal_entry_cash"])
+        signal_net = gross - historical_cost.leg_cost(gross, decision_at=at) - signal_entry if replay else net
+        if signal_net >= signal_entry * Decimal(".01"):
+            reason = "FI_SHADOW_TARGET_EXIT"
+        elif signal_net <= -signal_entry * Decimal(".02"):
+            reason = "FI_SHADOW_STOP_EXIT"
+        elif at - entry_at >= HORIZON:
+            reason = "FI_SHADOW_HORIZON_EXIT"
+        else:
+            raise ValueError("FI_SHADOW_HOLDING")
+        return {**case, "reference": opened["reference"], "state": "CLOSED", "reason": reason,
+                "entry_at": opened["entry_at"], "exit_at": at.isoformat(), "entry_cash": _money(entered),
+                "exit_cash": _money(gross - fee), "net_pnl": _money(net),
+                "detail": {**opened["detail"], **meta, "exit_fee": _money(fee), "exit_gross": _money(gross),
+                           "exit_commission_rebated_intraday": same_day,
+                           "exit_book_at": book_at.isoformat()},
+                "events": list(opened["events"]) + [{"kind": "SHADOW_SELL", "at": at.isoformat(),
+                           "cash": _money(gross - fee), "currency": key[3]}]}
+    if spread > 50:
+        raise ValueError("FI_SHADOW_SPREAD_LIMIT")
+    if not byma_paper_spot_open(at + HORIZON):
+        raise ValueError("FI_SHADOW_EXIT_SESSION_CLOSED")
+    qty = MAX_QUANTITY
+    if bid_size is not None:
+        qty = min(qty, (min(bid_size, ask_size) * Decimal(".10")).to_integral_value(rounding=ROUND_FLOOR))
+    step = terms.get("quantity_step", Decimal(1))
+    qty = (qty / step).to_integral_value(rounding=ROUND_FLOOR) * step
+    if qty < terms.get("minimum_quantity", Decimal(1)):
+        raise ValueError("FI_SHADOW_DEPTH_INSUFFICIENT")
+    gross = (ask * qty / lot).quantize(CENTS)
+    fee = cost.leg_cost(gross, decision_at=costed_at)
+    entered = gross + fee
+    signal_entry = gross + historical_cost.leg_cost(gross, decision_at=at) if replay else entered
+    if not 0 < signal_entry <= MAX_CASH_ARS:
+        raise ValueError("FI_SHADOW_ALLOCATION_LIMIT")
+    meta.update(quantity_vn=str(qty), entry_book_at=book_at.isoformat(), entry_book_clock_basis=clock_basis,
+                entry_fee=_money(fee), signal_entry_cash=_money(signal_entry),
+                signal_fee_basis="HISTORICAL_PAPER_SCHEDULE_KNOWN_AT_ENTRY" if replay else "IOL_GOLD_MODEL",
+                entry_gross=_money(gross), entry_ask=str(ask),
+                scenarios=_scenario(bid, qty, lot, entered, cost, costed_at))
+    return {**case, "state": "OPEN", "reason": "FI_SHADOW_LIQUIDITY_ENTRY", "entry_cash": _money(entered),
+            "entry_at": at.isoformat(), "events": [{"kind": "SHADOW_BUY", "at": at.isoformat(),
+                         "cash": "-" + _money(entered), "currency": key[3]}]}
+
+
+def _replay(key, terms, receipt, known_at):
+    opened = None
+    for timestamp, raw_price, _ in receipt.get("sampled_prints", ()):
+        at = datetime.fromtimestamp(timestamp, timezone.utc)
+        day = at.astimezone(TZ).date().isoformat()
+        price = _number(raw_price)
+        book = {"captured_at": known_at.isoformat(), "quote": {"modeled_book_at": at.isoformat(),
+                "bid": price * Decimal(".999"), "ask": price * Decimal("1.001")}}
+        case = _row(key, day, REPLAY, terms)
+        try:
+            result = _step(case, key, terms, at, book, opened)
+        except ValueError:
+            continue
+        if result["state"] == "CLOSED":
+            result["source_at"] = max(known_at, _source_date(_market()["tariff"]["known_at"])).isoformat()
+            result["evidence"].update(market_data_sha256=MARKET_SHA256,
+                tape_received_at=known_at.isoformat(), point_in_time="RETROSPECTIVE_VENUE_EVENT_SEQUENCE",
+                settlement_basis="EXACT_CATALOG_DEFAULT_ASSUMED_FOR_SYMBOL_HISTORY")
+            return result
+        opened = result
+    return None
+
+
+def evaluate(sources, as_of):
+    at = _source_date(as_of)
+    sources = sources or {}
+    snapshot = sources.get("IOL_FAMILY_REFERENCE")
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    prior = dated_family_source_record(FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256)
+    prior_at = _source_date(prior["source_collection_through_utc"])
+    market = _market()
+    market_at = _source_date(market["known_at"])
+    day = at.astimezone(TZ).date().isoformat()
+    groups = _receipt_groups(snapshot, at)
+    cases, terms_by_key = [], {}
+    if at >= prior_at:
+        for family in FAMILIES:
+            for variant in prior["families"][family]["variants"]:
+                key = tuple(variant["identity"])
+                if (key[2:] != ("BYMA", "ARS", "A-24HS") or
+                        variant["provider_flow_check"]["status"] != "RECONCILED_PROVIDER_CALCULATION"):
+                    continue
+                base = {"lot": _number(variant["quote"]["display_units_per_lot"]),
+                        "maturity": variant["issuer_maturity_date"], "known_at": prior_at.isoformat(),
+                        "source_at": variant["provider_flow_measure"]["source_calculated_at"],
+                        "flows": variant["provider_calculated_flows_per_nominal"], "reference": FAMILY_SOURCE_RECORD_SHA256}
+                receipt = market["instruments"].get(key[0]) if at >= market_at else None
+                if receipt and tuple(receipt["identity"]) == key:
+                    if at >= _source_date(market["tariff"]["known_at"]):
+                        replay = _replay(key, base, receipt, market_at)
+                        if replay:
+                            cases.append(replay)
+                    base = {**base, "lot": _number(receipt["lot_vn"]), "known_at": market_at.isoformat(),
+                            "source_at": receipt["analytics_at"], "flows": receipt["flows_per_nominal"],
+                            "reference": MARKET_SHA256, "anchor": receipt["last_lot_ars"],
+                            "tir": receipt["model_tir"], "tir_at": receipt["simulation_at"]}
+                terms_by_key[key] = base
+    active = {}
+    for row in sources.get("OPEN_FAMILY_CASES", ()):
+        if isinstance(row, dict) and row.get("basis") == OBSERVED and row.get("state") == "OPEN":
+            identity = (row.get("detail") or {}).get("identity")
+            if isinstance(identity, list) and len(identity) == 5 and identity[1] in FAMILIES:
+                active.setdefault(tuple(identity), []).append(row)
+    missing = {"lot": None, "known_at": None, "source_at": None, "flows": [], "reference": None}
+    for key in sorted(set(groups) | set(terms_by_key) | set(active)):
+        base = terms_by_key.get(key)
+        opened = active.get(key, [])
+        case = _row(key, day, OBSERVED, base or missing)
+        try:
+            if key[2:] != ("BYMA", "ARS", "A-24HS"):
+                raise ValueError("FI_SHADOW_VARIANT_UNSUPPORTED")
+            terms = _schedule(groups.get(key, ()), snapshot.get("source"), key, base, at)
+            case = _row(key, day, OBSERVED, terms)
+            if len(opened) > 1:
+                raise ValueError("FI_SHADOW_OPEN_CASE_AMBIGUOUS")
+            if not byma_paper_spot_open(at):
+                raise ValueError("FI_SHADOW_SESSION_CLOSED")
+            book = _book(sources, snapshot, key)
+            received = _source_date(book.get("captured_at"))
+            if received <= at:
+                case["detail"]["captured_at"] = received.isoformat()
+                native = book["quote"].get("provider_book_at")
+                clock = _source_date(native) if native else received
+                case["source_at"] = min(clock, received).isoformat()
+            case = _step(case, key, terms, at, book, opened[0] if opened else None)
+        except (TypeError, KeyError, ValueError, ArithmeticError) as exc:
+            reason = str(exc) if str(exc).startswith("FI_SHADOW_") else "FI_SHADOW_EVIDENCE_INVALID"
+            if len(opened) == 1:
+                case = {**opened[0], "detail": {**opened[0]["detail"], "last_hold_reason": reason}}
+            else:
+                case["reason"] = reason
+        cases.append(case)
+    return cases

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from hashlib import sha256
 from math import ceil, inf
@@ -15,7 +15,7 @@ from threading import Lock
 import time
 
 from bs_instrument_contracts import aware_datetime
-from co_market_sessions_hf6 import byma_paper_spot_open
+from co_market_sessions_hf6 import TZ, byma_paper_spot_open
 from iol_rest_readonly_rc6 import IOLRestError, IOLRestReadOnly, SOURCE, SYMBOL
 from iol_shadow_collector_rc6 import (
     CircuitOpenError, RateGovernor, exact_t1_observation_phase, is_operational_market_window,
@@ -55,7 +55,7 @@ TRADE_ACTIVITY_WAIT_MS = 3500
 REFERENCE_FIELDS = {"op", "consumer", "method", "arguments", "session_generation", "allow_renew"}
 REFERENCE_METHODS = {
     "collector": frozenset({"get_asset_info", "get_asset_quote", "get_asset_depth", "get_options_chain",
-                            "get_caucion_terms", "get_caucion_rate", "get_fci_asset_info"}),
+                            "get_caucion_terms", "get_caucion_rate", "get_fci_asset_info", "get_fci_daily_closes"}),
     "health": frozenset({"authenticate", "verify_rest"}),
 }
 REFERENCE_OPTION_TTL = 120.0
@@ -136,7 +136,7 @@ def _reference_arguments(role, method, arguments):
     fields = set(arguments)
     if role == "health" and not fields:
         return {}
-    if method == "get_fci_asset_info" and fields == {"symbol", "market"}:
+    if method in {"get_fci_asset_info", "get_fci_daily_closes"} and fields == {"symbol", "market"}:
         if arguments["market"] == "BCBA" and SYMBOL.fullmatch(arguments["symbol"]):
             return dict(arguments)
     repo_fields = {"currency", "caucion_type"}
@@ -248,6 +248,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._scheduled_references = scheduled_references
         self._collector_slots_per_minute = collector_slots_per_minute if scheduled_references else 0
         self._reference_options = {}
+        self._reference_fund_asset = None
         self._reference_repo_terms = {}
         self._scope = None
         self._scope_lock = Lock()
@@ -518,10 +519,31 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if method == "get_fci_asset_info":
             # A discovery seed permits only a fund master-data GET. Scanner, book and
             # trading identities continue to be authorized by their own scopes.
+            self._reference_fund_asset = None
             asset = self._rest.call("get_asset_info", arguments)
             if asset.get("type") != "FCI":
                 raise IOLRestError("IOL_FUND_ASSET_IDENTITY_MISMATCH")
+            self._reference_fund_asset = asset, time.monotonic() + REFERENCE_OPTION_TTL
             return asset
+        if method == "get_fci_daily_closes":
+            from rc6_cafci_fci_reference import fund_class_observation
+            from rc6_fund_nav_history import market_capture
+            pinned, self._reference_fund_asset = self._reference_fund_asset, None
+            at = aware_datetime(self._clock())
+            if not pinned or pinned[1] <= time.monotonic():
+                raise IOLRestError("IOL_FUND_DAILY_ASSET_RECEIPT_REQUIRED")
+            asset = pinned[0]
+            if ((asset.get("symbol"), asset.get("market")) != (symbol, market)
+                    or not fund_class_observation(symbol, asset.get("currency"), at,
+                                                  broker_description=asset.get("description") or "")):
+                raise IOLRestError("IOL_FUND_DAILY_CLASS_UNVERIFIED")
+            end = at.astimezone(TZ).date() - timedelta(days=1)
+            start = end - timedelta(days=9)
+            raw = self._rest.read_daily_bars(symbol, market, start, end)
+            try:
+                return market_capture(asset, raw, start, end, received_at=self._clock())
+            except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
+                raise IOLRestError("IOL_FUND_DAILY_BARS_UNVERIFIED") from exc
         keys = self._scope.reference_symbols.get((symbol, market), ())
         if method in ("get_asset_quote", "get_asset_depth"):
             matches = [key for key in keys if TERMS[key[4]] == arguments["term"]]

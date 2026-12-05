@@ -15,7 +15,7 @@ import re
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP, localcontext
 from typing import Mapping, Sequence
 
 from bs_instrument_contracts import aware_datetime, cash_currency, decimal_value
@@ -128,6 +128,44 @@ def _amount(value, code, *, positive=False):
         return decimal_value(value, code, positive=positive, nonnegative=not positive)
     except (ValueError, TypeError) as exc:
         raise ValueError(code) from exc
+
+
+def reconcile_shadow_fund_cash(subscription, entry_nav, exit_nav=None, *, subscription_fee_pct=0, redemption_fee_pct=0):
+    """Apply a local SHADOW unit/cent convention. No account receipt is produced."""
+    cent, unit = Decimal("0.01"), Decimal("0.0000001")
+    paid = _amount(subscription, "FCI_SHADOW_SUBSCRIPTION_INVALID", positive=True)
+    entry = _amount(entry_nav, "FCI_SHADOW_NAV_INVALID", positive=True)
+    exit_price = _amount(exit_nav, "FCI_SHADOW_NAV_INVALID", positive=True) if exit_nav is not None else None
+    entry_rate = _amount(subscription_fee_pct, "FCI_SHADOW_FEE_INVALID")
+    exit_rate = _amount(redemption_fee_pct, "FCI_SHADOW_FEE_INVALID")
+    if max(entry_rate, exit_rate) > 100:
+        raise ValueError("FCI_SHADOW_FEE_INVALID")
+    with localcontext() as context:
+        context.prec = 64
+        for value in (paid, entry, exit_price, entry_rate, exit_rate):
+            if value is not None and (value.adjusted() > 17 or value.as_tuple().exponent < -16):
+                raise ValueError("FCI_SHADOW_AMOUNT_RANGE_INVALID")
+        if paid != paid.quantize(cent):
+            raise ValueError("FCI_SHADOW_WHOLE_CENTS_REQUIRED")
+        entry_fee = (paid * entry_rate / 100).quantize(cent, rounding=ROUND_HALF_UP)
+        units = ((paid - entry_fee) / entry).quantize(unit, rounding=ROUND_DOWN)
+        if not units:
+            raise ValueError("FCI_SHADOW_LESS_THAN_ONE_UNIT_INCREMENT")
+        allocated = units * entry
+        booked = allocated.quantize(cent, rounding=ROUND_HALF_UP)
+        unused = paid - booked - entry_fee
+        result = {"units": format(units, "f"), "entry_cash": format(paid, ".2f"),
+                  "allocated_cash": format(booked, ".2f"), "unallocated_cash": format(unused, ".2f"),
+                  "subscription_fee": format(entry_fee, ".2f"), "allocation_rounding_cash": format(booked - allocated, "f")}
+        if exit_price is not None:
+            value = units * exit_price
+            proceeds = value.quantize(cent, rounding=ROUND_HALF_UP)
+            exit_fee = (proceeds * exit_rate / 100).quantize(cent, rounding=ROUND_HALF_UP)
+            released = proceeds - exit_fee + unused
+            result.update(redemption_cash=format(proceeds - exit_fee, ".2f"), exit_cash=format(released, ".2f"),
+                          redemption_fee=format(exit_fee, ".2f"), redemption_rounding_cash=format(proceeds - value, "f"),
+                          net_pnl=format(released - paid, ".2f"))
+        return result
 
 
 def _time(value, code):

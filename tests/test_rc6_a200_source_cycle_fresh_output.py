@@ -41,6 +41,21 @@ class Collector:
 
 
 class SourceCyclePublicationTest(unittest.TestCase):
+    def test_family_only_marks_work_only_for_the_actual_family_file(self):
+        other = Collector(self.market, publishing=OUTPUTS)
+        def run(command, **kwargs):
+            if Path(command[1]).name == "rc6_iol_shadow_collect.py":
+                if publish[0]:
+                    (self.market / "iol_family_reference_latest.json").write_text('{"generation":1}')
+                return SimpleNamespace(returncode=0, stdout=(
+                    "IOL_SHADOW_COLLECTION=FAMILY_REFERENCE_ONLY FAMILY_REFERENCE=UPDATED "
+                    "CALLS=3 OAUTH=0 BATCH=0 BATCH_READY=0 BATCH_FRESH=0"))
+            return other(command, **kwargs)
+        publish = [True]
+        self.assertEqual(self.cycle(run)["stages"]["iol"], "OK")
+        publish[0] = False
+        self.assertEqual(self.cycle(run, minute=31)["stages"]["iol"], "OUTPUT_NOT_REPUBLISHED")
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="porota-a200-")
         self.addCleanup(directory.cleanup)

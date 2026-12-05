@@ -8,6 +8,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import partial
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
@@ -215,6 +216,55 @@ def require_journal_session(page, origin, today):
     return {"historical_empty": True, "operator_selected": True, "today_cohorts": initial, "detail_focus": True}
 
 
+def require_family_execution(page, origin, root):
+    """Compare each opened family dialog with its exact offline worker receipt."""
+    from rc6_shadow_runtime import family_execution
+    from rc6_shadow_runtime.persistence import EvidenceFiles, digest
+
+    reviewed = datetime(2026, 12, 5, 22, tzinfo=timezone.utc)
+    environment = {"POROTA_SHADOW_RUNTIME_ROOT": str(root), "POROTA_BUILD_SHA": "a" * 40,
+                   "POROTA_CANDIDATE_TREE_SHA": "b" * 40}
+    result = {}
+    with patch.dict(os.environ, environment), patch("rc6_trader_dashboard.routes.Store", partial(Store, now=reviewed)):
+        with EvidenceFiles(root) as files:
+            published = family_execution.publish(files, {}, reviewed, "isolated-browser-fixture")
+        page.goto(origin + "/trading", wait_until="domcontentloaded")
+        visual.audit_family_execution(page, origin, result, installed=False)
+        symbol = next(r["instrument"] for r in published["rows"] if r["family"] == "FCI" and r["state"] == "CLOSED")
+        page.set_viewport_size({"width": 360, "height": 780})
+        page.goto(origin + "/universo/familias?family_view=motores&family=FCI")
+        page.get_by_role("searchbox", name="Buscar instrumento", exact=True).fill(symbol)
+        page.get_by_label("Estado de la simulación", exact=True).select_option("CLOSED")
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            page.get_by_role("button", name="Filtrar resultados", exact=True).click()
+        row = page.locator("#family-cases tr[data-row]")
+        assert row.count() == 1 and row.locator("td[data-label='Instrumento']").text_content() == symbol
+        button = row.get_by_role("button", name=f"Detalle fila 1 · {symbol}", exact=True)
+        button.click()
+        dialog = row.get_by_role("dialog")
+        assert dialog.is_visible() and dialog.locator("dd data").count() >= 3
+        assert page.evaluate("Math.max(document.body.scrollWidth,document.documentElement.scrollWidth) <= innerWidth")
+        page.keyboard.press("Escape")
+        assert button.evaluate("b => document.activeElement === b")
+    proof = result["family_execution"]
+    proof["mobile_filter_and_dialog"] = True
+    assert proof["state"] == "ARTEFACTO_VALIDADO"
+    for family, pages in proof["families"].items():
+        assert all((view["date_art"], view["market_phase"], view["generation_id"]) ==
+                   ("2026-12-05", "CLOSED", digest(published)) for view in pages)
+        samples = [sample for view in pages for sample in view["rows"]]
+        assert len(samples) == sum(row["family"] == family for row in published["rows"])
+        for sample in samples:
+            matches = [r for r in published["rows"] if r["family"] == family and r["state"] == sample["state"]
+                       and hashlib.sha256(r["reference"].encode()).hexdigest() == sample["reference_sha256"]]
+            assert len(matches) == 1 and sample["instrument"] == matches[0]["instrument"]
+            for key in ("currency", "reason", "basis", "source_at", "entry_at", "exit_at",
+                        "entry_valuation_date", "exit_valuation_date", "entry_cash", "exit_cash", "net_pnl"):
+                assert sample.get(key) == matches[0].get(key), (family, key)
+        assert any(s["state"] == "CLOSED" and s["basis"] == "HISTORICAL_REPLAY" for s in samples), family
+    return proof
+
+
 def run_exact(output, channel):
     from playwright.sync_api import sync_playwright
 
@@ -230,6 +280,8 @@ def run_exact(output, channel):
                     result["strategy_profile"] = require_strategy_reason_wrap(browser.new_page(), database, now)
                     result["strategy_reason_wrap_widths"] = list(REASON_WIDTHS)
                     result["daily_journal_session"] = require_journal_session(browser.new_page(), base_url, now)
+                    result["family_execution_fixture"] = require_family_execution(browser.new_page(), base_url,
+                                                                                   Path(temporary) / "family-models")
                 visual.navigate(base_url, result, channel=channel)
                 visual.require_full_coverage(result)
                 assert validation_script_sent.is_set(), "The partial validation document was never exercised"

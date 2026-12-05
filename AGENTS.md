@@ -43,6 +43,13 @@
 - Acreditar GO, READY, apertura y salida con evidencia independiente por familia.
   Registrar el primer fallo, el RCA y los avances en la
   [matriz de migración](docs/auditoria-rc6/MATRIZ_MIGRACION_RUEDA.md).
+- Para FCI, cauciones, bonos y ON, abrir **Trading → Resultados SHADOW por
+  familia**. Contrastar la fuente, la hora, la moneda, los costos, la entrada,
+  la salida y la disponibilidad de caja con el recibo del worker y su SHA.
+  Una simulación retrospectiva conserva la fecha en que se conocieron los
+  datos. Usar el comprobante del ledger PAPER para acreditar un fill de esa
+  cuenta. Probar el reinicio con posición abierta, el dato vencido y la
+  continuidad cuando falta el preopen de acciones.
 
 Este es el único punto de entrada de trabajo. El procedimiento está en
 [docs/RUNBOOK.md](docs/RUNBOOK.md); los documentos retirados se consultan desde

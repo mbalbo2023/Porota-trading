@@ -616,8 +616,16 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
     errors=[]
 
     successful_sections = []
+    debt_books = dict(prior.get("fixed_income_shadow_books") or {})
     if rest:
         section_states["fixed_income"] = "REST_ANALYTICS_UNVERIFIED"
+        # A dated schedule can be projected in SHADOW against a fresh market
+        # observation. Never publish that observation as certified PAPER terms.
+        from rc6_shadow_runtime.debt_execution import collect_debt_book
+        try:
+            debt_books = collect_debt_book(client, fixed_rows, prior, state, now)
+        except (ValueError, RuntimeError, OSError, TypeError, KeyError) as exc:
+            errors.append("FIXED_SHADOW_BOOK:" + type(exc).__name__)
     elif fixed_symbol:
         identity=fixed_by_identity[fixed_key]
         try:
@@ -691,6 +699,76 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
     else:
         successful_sections=[]
 
+    # Broad family discovery/reference calls. They do not authorize execution.
+    fci=prior.get("fci",[])
+    fund_assets=dict(prior.get("fci_asset_references") or {})
+    fund_history = dict(prior["fci_nav_histories"]) if isinstance(prior.get("fci_nav_histories"), dict) else {}
+    cauciones=prior.get("cauciones",{})
+    if rest:
+        fci=[{**row, "transport": row.get("transport", prior_transport)}
+             for row in fci if isinstance(row, dict)]
+        cauciones={currency: [{**row, "transport": row.get("transport", prior_transport)}
+                             for row in rows if isinstance(row, dict)]
+                   for currency, rows in cauciones.items() if isinstance(rows, list)}
+    if rest:
+        section_states["fci"] = "REST_CATALOGUE_UNVERIFIED"
+        seeds = fci or _prior_fund_seeds(now or datetime.now(timezone.utc))
+        symbol, variants = _fund_asset_candidate(catalog, seeds, state)
+        if symbol:
+            section = "fci:" + symbol
+            try:
+                fund_assets[symbol] = _fund_asset_reference(client, symbol, variants, now)
+                section_states[section] = "REST_ASSET_REFERENCE_ONLY"
+                section_observed_at[section] = fund_assets[symbol]["observed_at"]
+                if fund_assets[symbol].get("observed_class_candidate"):
+                    from rc6_fund_nav_history import daily_read_due, merge_history
+                    try:
+                        history = fund_history.get(symbol) or {}
+                        if daily_read_due(history, now or datetime.now(timezone.utc)):
+                            # The owner binds this single GET to the preceding exact fund read.
+                            fresh = client.call("get_fci_daily_closes", {"symbol": symbol, "market": "BCBA"})
+                            fund_history[symbol] = merge_history(history, fresh)
+                    except Exception as exc:
+                        reason = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,100}", str(exc)) else type(exc).__name__
+                        errors.append("fci_nav:" + symbol + ":" + reason)
+            except Exception as exc:
+                reason = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,100}", str(exc)) else type(exc).__name__
+                errors.append(section + ":" + reason)
+                section_states[section] = _lkg_section_state(
+                    prior, section, symbol in fund_assets, now or datetime.now(timezone.utc))
+    else:
+        try:
+            fresh=_response_rows(_brief_call(client,"get_fci_funds",{}))
+            if fresh:
+                fci=fresh; successful_sections.append("fci")
+                section_states["fci"]="LIVE_FRESH";section_observed_at["fci"]=at
+            else:
+                errors.append("FCI:EMPTY_UNEXPECTED");section_states["fci"]="EMPTY_UNEXPECTED"
+        except Exception as exc:
+            errors.append("FCI:"+type(exc).__name__);section_states["fci"]=_lkg_section_state(
+                prior,"fci",bool(fci),now or datetime.now(timezone.utc))
+    for currency in ("ARS","USD"):
+        try:
+            fresh=_response_rows(_brief_call(client,"get_caucion_rates",{"currency":currency,"caucion_type":"colocadora"}))
+            key="caucion:"+currency
+            if fresh:
+                cauciones[currency]=fresh
+                section_observed_at[key]=at
+                if rest:
+                    section_states[key] = "REST_BOOK_REFERENCE_ONLY"
+                else:
+                    successful_sections.append(key)
+                    section_states[key]="LIVE_FRESH"
+            else:
+                errors.append("CAUCION_"+currency+":EMPTY_UNEXPECTED");section_states[key]="EMPTY_UNEXPECTED"
+        except Exception as exc:
+            errors.append("CAUCION_"+currency+":"+type(exc).__name__)
+            section="caucion:"+currency
+            section_states[section]=_lkg_section_state(
+                prior,section,bool(cauciones.get(currency)),now or datetime.now(timezone.utc))
+
+    # Resolve the bounded fund, debt and repo inputs before optional chains
+    # request per-series metadata from the same scheduled collector budget.
     for underlying in option_underlyings:
         try:
             chain=_brief_call(client,"get_options_chain",{"symbol":underlying})
@@ -748,62 +826,6 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
             section_states[section]=_lkg_section_state(
                 prior,section,prior_options,now or datetime.now(timezone.utc))
 
-    # Broad family discovery/reference calls. They do not authorize execution.
-    fci=prior.get("fci",[])
-    fund_assets=dict(prior.get("fci_asset_references") or {})
-    cauciones=prior.get("cauciones",{})
-    if rest:
-        fci=[{**row, "transport": row.get("transport", prior_transport)}
-             for row in fci if isinstance(row, dict)]
-        cauciones={currency: [{**row, "transport": row.get("transport", prior_transport)}
-                             for row in rows if isinstance(row, dict)]
-                   for currency, rows in cauciones.items() if isinstance(rows, list)}
-    if rest:
-        section_states["fci"] = "REST_CATALOGUE_UNVERIFIED"
-        seeds = fci or _prior_fund_seeds(now or datetime.now(timezone.utc))
-        symbol, variants = _fund_asset_candidate(catalog, seeds, state)
-        if symbol:
-            section = "fci:" + symbol
-            try:
-                fund_assets[symbol] = _fund_asset_reference(client, symbol, variants, now)
-                section_states[section] = "REST_ASSET_REFERENCE_ONLY"
-                section_observed_at[section] = fund_assets[symbol]["observed_at"]
-            except Exception as exc:
-                reason = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,100}", str(exc)) else type(exc).__name__
-                errors.append(section + ":" + reason)
-                section_states[section] = _lkg_section_state(
-                    prior, section, symbol in fund_assets, now or datetime.now(timezone.utc))
-    else:
-        try:
-            fresh=_response_rows(_brief_call(client,"get_fci_funds",{}))
-            if fresh:
-                fci=fresh; successful_sections.append("fci")
-                section_states["fci"]="LIVE_FRESH";section_observed_at["fci"]=at
-            else:
-                errors.append("FCI:EMPTY_UNEXPECTED");section_states["fci"]="EMPTY_UNEXPECTED"
-        except Exception as exc:
-            errors.append("FCI:"+type(exc).__name__);section_states["fci"]=_lkg_section_state(
-                prior,"fci",bool(fci),now or datetime.now(timezone.utc))
-    for currency in ("ARS","USD"):
-        try:
-            fresh=_response_rows(_brief_call(client,"get_caucion_rates",{"currency":currency,"caucion_type":"colocadora"}))
-            key="caucion:"+currency
-            if fresh:
-                cauciones[currency]=fresh
-                section_observed_at[key]=at
-                if rest:
-                    section_states[key] = "REST_BOOK_REFERENCE_ONLY"
-                else:
-                    successful_sections.append(key)
-                    section_states[key]="LIVE_FRESH"
-            else:
-                errors.append("CAUCION_"+currency+":EMPTY_UNEXPECTED");section_states[key]="EMPTY_UNEXPECTED"
-        except Exception as exc:
-            errors.append("CAUCION_"+currency+":"+type(exc).__name__)
-            section="caucion:"+currency
-            section_states[section]=_lkg_section_state(
-                prior,section,bool(cauciones.get(currency)),now or datetime.now(timezone.utc))
-
     prior_cauciones=prior.get("cauciones") if isinstance(prior.get("cauciones"),dict) else {}
     prior_usable=(bool(prior.get("records")) or bool(prior.get("fci")) or
                   any(bool(rows) for rows in prior_cauciones.values()))
@@ -823,6 +845,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
     payload={"schema":SCHEMA,"refreshed_at":at,"source":transport,"decision_effect":"OBSERVE_ONLY",
              "real_money_authorized":False,"rotation":state,"records":list(by_key.values()),
              "fci":fci if isinstance(fci,list) else [],"fci_asset_references":fund_assets,
+             "fci_nav_histories":fund_history,
              "cauciones":cauciones if isinstance(cauciones,dict) else {},
              "cache_state":cache_state,"live_sections":successful_sections,
              "section_states":section_states,"section_observed_at":section_observed_at,
@@ -831,5 +854,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
              "continuation_state":"CONTINUE_WITH_PROVENANCE_NEVER_ZERO_FILL",
              "last_known_good_at":at if successful_sections else prior.get("last_known_good_at"),
              "errors":errors}
+    if debt_books:
+        payload["fixed_income_shadow_books"] = debt_books
     _atomic(path,payload)
     return payload
