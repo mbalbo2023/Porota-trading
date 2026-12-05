@@ -12,7 +12,9 @@ import json
 import os
 from pathlib import Path
 
-from scripts.rc6_history_fresh_sidecar import capture, preflight, preflight_destination
+from scripts.rc6_history_fresh_sidecar import (
+    capture, cem_dlr_history_symbol, preflight, preflight_destination,
+)
 
 
 def _fetcher(source):
@@ -49,7 +51,6 @@ def _fetcher(source):
     if source == "A3_CEM":
         from cz_a3_cem_public_history_hf6 import A3CEMPublicReadOnlyClient
         from db_a3_cem_normalizer_hf6 import closing_session_bounds
-        from rc6_ppi_future_contract_policy import standard_dlr_cem_symbol
 
         client = A3CEMPublicReadOnlyClient()
 
@@ -58,7 +59,7 @@ def _fetcher(source):
             if family not in {"FUTUROS", "OPCIONES"} or market not in {"A3", "ROFEX"}:
                 raise ValueError("FRESH_A3_IDENTITY_UNSUPPORTED")
             if (family, market, currency, settlement) == ("FUTUROS", "A3", "ARS", "INMEDIATA"):
-                symbol = standard_dlr_cem_symbol(symbol) or symbol
+                symbol = cem_dlr_history_symbol(target) or symbol
                 lower, upper = closing_session_bounds(from_day, to_day)
                 return client.closing_prices(
                     symbol=symbol, date_from=lower, date_to=upper, page=1, page_size=500)

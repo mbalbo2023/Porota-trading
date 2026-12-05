@@ -29,6 +29,10 @@
   Para contrastar clases IOL y CAFCI, comparar VCP por una cuotaparte en dos
   fechas de valuación y la misma moneda. Registrar colisiones, cierres faltantes
   y cuándo se conoció el cruce. La clase inferida sirve para análisis de NAV.
+- En A3, resolver los símbolos mensuales del histórico público con el mapeador
+  de CEM. Verificar producto, mes y año, conservar cierre y ajuste por separado
+  y rechazar dos identidades que pidan el mismo contrato. La admisión usa su
+  propio calendario de vencimientos, libro, márgenes y reglas de liquidación.
 
 - IOL REST y su stream de negocios son la fuente operativa de mercado del
   release PAPER. El observer recibe las credenciales de mercado de IOL por un
