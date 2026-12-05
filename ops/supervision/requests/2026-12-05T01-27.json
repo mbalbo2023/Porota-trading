@@ -1,0 +1,39 @@
+{
+  "schema": "porota.rc6.supervision.request.v1",
+  "slot": "2026-12-05T01-27",
+  "detail": "PAPER_SESSION_RECONSTRUCTION",
+  "session": "2026-12-04",
+  "product_sha": "312b345c5c45b4185f4de300f16419ce5421f7fe",
+  "release_cuts": [
+    {
+      "number": 243,
+      "artifact_id": 15844091112,
+      "started_at": "2026-12-04T12:51:59.460352+00:00",
+      "observed_at": "2026-12-04T12:52:50.954850+00:00"
+    },
+    {
+      "number": 244,
+      "artifact_id": 15850994672,
+      "started_at": "2026-12-04T14:27:46.287495+00:00",
+      "observed_at": "2026-12-04T14:28:52.323107+00:00"
+    },
+    {
+      "number": 245,
+      "artifact_id": 15879614101,
+      "started_at": "2026-12-04T19:18:05.813693+00:00",
+      "observed_at": "2026-12-04T19:19:12.708349+00:00"
+    },
+    {
+      "number": 246,
+      "artifact_id": 15883468017,
+      "started_at": "2026-12-04T20:04:53.273671+00:00",
+      "observed_at": "2026-12-04T20:05:49.356159+00:00"
+    },
+    {
+      "number": 247,
+      "artifact_id": 15914846944,
+      "started_at": "2026-12-05T04:22:10.460585+00:00",
+      "observed_at": "2026-12-05T04:22:58.571720+00:00"
+    }
+  ]
+}
