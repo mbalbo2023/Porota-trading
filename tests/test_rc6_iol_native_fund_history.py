@@ -133,6 +133,38 @@ def test_missing_cafci_file_keeps_archived_native_data_and_collects_new_marks(io
     frozen_histories.cache_clear()
 
 
+@pytest.mark.parametrize("bars", [[], [bar(price="1.23")]], ids=["empty", "new-price"])
+def test_changed_fund_master_keeps_the_old_series_and_holds_the_symbol(iol_gateway, tmp_path, bars):
+    from rc6_shadow_runtime import fund_execution
+
+    symbol = "PRCPPEB"
+    transport, args, tick = setup_collector(iol_gateway, tmp_path, symbol)
+    old = capture(symbol, "ARS", [bar(price="173.709006")], EARLIER + timedelta(days=1),
+                  description=frozen_native_assets()[symbol]["description"])
+    assert old["cafci_class_id"] is not None
+    path = tmp_path / "iol_family_reference_latest.json"
+    prior = json.loads(path.read_text())
+    prior["fci_nav_histories"] = {symbol: old}
+    path.write_text(json.dumps(prior))
+    transport.responses[symbol]["name"] = "Changed fund identity"
+    transport.responses["bars"] = {**args, "bars": bars, "total_bars": len(bars)}
+    current = tick(AT)
+    assert current["fci_nav_histories"][symbol] == old
+    read = current["fci_nav_reads"][symbol]
+    assert (read["state"], read["stage"], read["reason"]) == (
+        "READ_FAILED", "DAILY_BARS", "FCI_DAILY_HISTORY_IDENTITY_CHANGED")
+    decisions = [row for row in fund_execution.evaluate({"IOL_FAMILY_REFERENCE": current}, AT)
+                 if row["instrument"] == symbol and row["basis"] != fund_execution.REPLAY]
+    assert decisions and all(row["state"] == "HOLD" and "entry_cash" not in row for row in decisions)
+
+
+def test_a_new_native_listing_does_not_dispute_its_price_against_the_former_fund():
+    symbol = "PRCPPEB"
+    current = capture(symbol, "ARS", [bar(price="1.23")], description="Different fund")
+    new_series = merge_history({}, current)
+    assert observed_history(new_series, symbol, "ARS", AT)["2026-12-04"]["nav"] == "1.23"
+
+
 def test_empty_cache_rotates_all_21_native_funds_one_per_tick(iol_gateway, tmp_path, monkeypatch):
     server, client, transport, advance = iol_gateway
     collector, _ = _scheduled_reference_clients(server, client)
@@ -195,7 +227,7 @@ def test_closed_window_does_not_delay_the_first_eligible_native_read(iol_gateway
     assert transport.calls.count("bars") == 1
 
 
-def test_legacy_exact_series_migrates_without_changing_first_knowledge_and_native_identity():
+def test_legacy_exact_series_migrates_without_changing_first_knowledge_and_native_identity(monkeypatch):
     symbol, currency = "IOLCAMA", "ARS"
     first = capture(symbol, currency, [bar(price="12.815083")], description="IOL Cash Management")
     old = deepcopy(first)
@@ -205,14 +237,17 @@ def test_legacy_exact_series_migrates_without_changing_first_knowledge_and_nativ
         old.pop(key)
     assert old["cafci_class_id"] == 3697
     later = AT + timedelta(days=1)
+    monkeypatch.setattr("rc6_fund_nav_history.fund_class_observation", lambda *args, **kwargs: None)
     new = capture(symbol, currency, [bar(price="12.815083"), bar(AT, "12.87")], later,
-                  description="IOL native description without a confirmed class")
+                  description="  IOL cash   MANAGEMENT ")
     current = merge_history(old, new)
     assert current["schema"] == SCHEMA and current["cafci_class_id"] is None
     assert observed_history(current, symbol, currency, later)["2026-12-04"] == old["marks"]["2026-12-04"]
     assert current["marks"]["2026-12-09"]["known_at"] == later.isoformat()
     with pytest.raises(ValueError, match="IDENTITY_CHANGED"):
         merge_history(old, {**new, "currency": "USD"})
+    with pytest.raises(ValueError, match="IDENTITY_CHANGED"):
+        merge_history(old, {**new, "cafci_class_id": 1, "class_match_sha256": old["class_match_sha256"]})
     with pytest.raises(ValueError, match="CLASS_IDENTITY"):
         observed_history({**old, "cafci_class_id": None}, symbol, currency, later)
 

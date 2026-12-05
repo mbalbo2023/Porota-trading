@@ -12,7 +12,7 @@ from bs_instrument_contracts import aware_datetime
 from co_market_sessions_hf6 import BYMA_PAPER_SPOT_CLOSE, TZ, byma_paper_spot_open
 from rc6_cafci_fci_reference import FCI_COMPARISON_SHA256, dated_iol_fund_comparison
 from rc6_fund_nav_history import (ARCHIVE_KNOWN_AT, TERMS_SHA256, business_date, frozen_class_terms,
-                                  frozen_histories, frozen_native_assets, observed_history)
+                                  frozen_histories, frozen_native_assets, observed_history, same_fund_description)
 from rc6_fund_paper_allocator import FundAllocationBudget, project_fund_subscription_cash
 from rc6_fund_paper_reconciler import reconcile_shadow_fund_cash
 from rc6_fund_paper_strategy import FundCashStrategyRisk, STRATEGY, fund_liquidity_limit_reasons
@@ -496,10 +496,11 @@ def evaluate(sources, as_of):
                                       history.get("class_match_sha256") != FCI_COMPARISON_SHA256):
                 terms, archived = None, {}
             if asset and (not history or aware_datetime(asset["observed_at"]) >= aware_datetime(history["last_read_at"])):
-                if history and (asset["currency"] != currency or asset.get("description") != history["broker_description"]):
+                if history and (asset["currency"] != currency
+                                or not same_fund_description(asset.get("description"), history["broker_description"])):
                     raise ValueError("FCI_IOL_MASTER_HISTORY_IDENTITY_CHANGED")
                 if terms and (asset["currency"] != terms["currency"] or
-                              str(asset.get("description") or "").casefold().split() != item["broker_description"].casefold().split()):
+                              not same_fund_description(asset.get("description"), item["broker_description"])):
                     terms, archived = None, {}
             native_pending = [case for case in pending if case.get("basis") == NATIVE_FORWARD]
             if not terms or native_pending:
@@ -518,7 +519,8 @@ def evaluate(sources, as_of):
                 if aware_datetime(known) > at or not isinstance(description, str):
                     raise ValueError("FCI_IOL_NATIVE_IDENTITY_UNVERIFIED")
                 # Retain native prices across loss of the optional class data, only for the same IOL listing.
-                matching_archive = (archived_asset.get("currency") == currency and archived_asset.get("description") == description)
+                matching_archive = (archived_asset.get("currency") == currency
+                                    and same_fund_description(archived_asset.get("description"), description))
                 original_marks = archive.get(symbol, {}) if matching_archive else {}
                 disputed = set((history or {}).get("marks", {})) - set(live_marks)
                 native_marks = {**{day: mark for day, mark in original_marks.items() if day not in disputed}, **live_marks}

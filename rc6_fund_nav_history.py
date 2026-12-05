@@ -38,6 +38,11 @@ def nav_text(value):
     return text
 
 
+def same_fund_description(first, second):
+    return (isinstance(first, str) and isinstance(second, str)
+            and first.casefold().split() == second.casefold().split())
+
+
 def business_date(day, sessions):
     """Advance (or look back) across only audited local settlement days."""
     direction = 1 if sessions >= 0 else -1
@@ -164,8 +169,12 @@ def daily_read_due(history, now):
 def merge_history(previous, capture):
     """Keep first knowledge per dated NAV. Expose a later conflicting close without picking either."""
     identity = ("source", "symbol", "market", "currency")
-    if previous and any(previous.get(k) != capture[k] for k in identity):
-        raise ValueError("FCI_DAILY_HISTORY_IDENTITY_CHANGED")
+    if previous:
+        old_class, new_class = previous.get("cafci_class_id"), capture.get("cafci_class_id")
+        if (any(previous.get(k) != capture[k] for k in identity)
+                or not same_fund_description(previous.get("broker_description"), capture.get("broker_description"))
+                or (old_class is not None and new_class is not None and old_class != new_class)):
+            raise ValueError("FCI_DAILY_HISTORY_IDENTITY_CHANGED")
     current_at = aware_datetime(capture["last_read_at"])
     if previous and aware_datetime(previous["last_read_at"]) > current_at:
         raise ValueError("FCI_DAILY_HISTORY_CAPTURE_REWIND")
@@ -173,10 +182,14 @@ def merge_history(previous, capture):
     if previous:
         observed_history(previous, capture["symbol"], capture["currency"], current_at)
     marks = dict(previous["marks"]) if previous else {}
+    archive = {}
     try:
-        archive = frozen_histories().get(capture["symbol"], {})
+        asset = frozen_native_assets().get(capture["symbol"], {})
+        if (asset.get("currency") == capture["currency"]
+                and same_fund_description(asset.get("description"), capture["broker_description"])):
+            archive = frozen_histories().get(capture["symbol"], {})
     except (ValueError, OSError, TypeError, KeyError):
-        archive = {}  # An unavailable optional comparison cannot invent or erase native marks.
+        pass  # Native marks remain usable when the optional archive is unavailable.
     for key, new in capture["marks"].items():
         old = marks.get(key)
         if not old:
