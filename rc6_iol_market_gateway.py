@@ -25,6 +25,7 @@ from fe_fixed_income_nominal_contract_rc6 import FAMILIES as FIXED_INCOME_FAMILI
 from rc6_dynamic_universe.promotion import DEFAULT_POLICY
 from rc6_dynamic_universe.routing import EQUITY_FAMILIES
 from rc6_fixed_income_iol_evidence import create_iol_book, iol_quote_book_fields
+from rc6_ppi_option_contract_policy import BYMA_OPTION_REFERENCE_LOTS
 from rc6_iol_market_data import (
     IOLMarketReader, MARKETS, SPOT, TERMS, iol_trade_stream_key, read_iol_market_payload, validate_asset_identity,
 )
@@ -54,7 +55,7 @@ TRADE_ACTIVITY_WAIT_MS = 3500
 REFERENCE_FIELDS = {"op", "consumer", "method", "arguments", "session_generation", "allow_renew"}
 REFERENCE_METHODS = {
     "collector": frozenset({"get_asset_info", "get_asset_quote", "get_asset_depth", "get_options_chain",
-                            "get_caucion_terms", "get_caucion_rate"}),
+                            "get_caucion_terms", "get_caucion_rate", "get_fci_asset_info"}),
     "health": frozenset({"authenticate", "verify_rest"}),
 }
 REFERENCE_OPTION_TTL = 120.0
@@ -135,11 +136,14 @@ def _reference_arguments(role, method, arguments):
     fields = set(arguments)
     if role == "health" and not fields:
         return {}
+    if method == "get_fci_asset_info" and fields == {"symbol", "market"}:
+        if arguments["market"] == "BCBA" and SYMBOL.fullmatch(arguments["symbol"]):
+            return dict(arguments)
     repo_fields = {"currency", "caucion_type"}
     if (method == "get_caucion_terms" and fields == repo_fields
             or method == "get_caucion_rate" and fields == repo_fields | {"term_days"}):
         if (arguments["currency"] in ("ARS", "USD") and arguments["caucion_type"] == "colocadora"
-                and arguments.get("term_days", "1") in ("1", "2", "3")):
+                and re.fullmatch(r"[1-9][0-9]{0,2}", arguments.get("term_days", "1"))):
             return dict(arguments)
     if (method == "get_asset_info" and fields == {"symbol", "market"}
             or method in ("get_asset_quote", "get_asset_depth") and fields == {"symbol", "market", "term"}
@@ -511,6 +515,13 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 raise IOLRestError("IOL_GATEWAY_REPO_TERM_UNVERIFIED")
             return {"rate": self._rest._repo_quote(currency, days, terms[days])}
         symbol, market = arguments["symbol"], arguments["market"]
+        if method == "get_fci_asset_info":
+            # A discovery seed permits only a fund master-data GET. Scanner, book and
+            # trading identities continue to be authorized by their own scopes.
+            asset = self._rest.call("get_asset_info", arguments)
+            if asset.get("type") != "FCI":
+                raise IOLRestError("IOL_FUND_ASSET_IDENTITY_MISMATCH")
+            return asset
         keys = self._scope.reference_symbols.get((symbol, market), ())
         if method in ("get_asset_quote", "get_asset_depth"):
             matches = [key for key in keys if TERMS[key[4]] == arguments["term"]]
@@ -530,7 +541,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             if exact_key is not None:
                 validate_asset_identity(asset, exact_key)
             return asset
-        if not any(key[1] == "ACCIONES" and key[2] == "BYMA" for key in keys):
+        if not any(key[1] in BYMA_OPTION_REFERENCE_LOTS and key[2] == "BYMA" for key in keys):
             raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
         chain = self._rest.call(method, arguments)
         expires = time.monotonic() + REFERENCE_OPTION_TTL

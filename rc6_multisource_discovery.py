@@ -205,6 +205,23 @@ def _iol_option_observation(raw: dict) -> dict:
     return row
 
 
+def iol_fund_reference_rows(payload):
+    """Preserve the capture and scope of the inventory and of each REST asset."""
+    rest = payload.get("source") == "IOL_REST"
+    inventory_at = (payload.get("section_observed_at") or {}).get("fci")
+    for row in payload.get("fci") or []:
+        if isinstance(row, dict):
+            yield {**row, "source_method": "get_fci_funds",
+                   "observed_at": row.get("observed_at") or inventory_at or
+                   (None if rest else payload.get("refreshed_at"))}
+    details = payload.get("fci_asset_references")
+    if isinstance(details, dict):
+        for symbol, row in details.items():
+            if (isinstance(row, dict) and row.get("asset") == symbol
+                    and row.get("transport") == "IOL_REST" and row.get("observed_at")):
+                yield {**row, "source_method": "get_asset_info"}
+
+
 def _family_reference_rows(path: Path):
     payload=_load(path)
     out=[]
@@ -232,22 +249,24 @@ def _family_reference_rows(path: Path):
         }
         out.append(row)
     # FCI inventory is discovery evidence, not a complete trading contract.
-    for raw in payload.get("fci",[]) if isinstance(payload,dict) else []:
-        if not isinstance(raw,dict) or not raw.get("operable"): continue
+    for raw in iol_fund_reference_rows(payload) if isinstance(payload,dict) else ():
+        metadata = raw["source_method"] == "get_asset_info"
+        if not metadata and (not raw.get("operable") or
+                             (payload.get("source") == "IOL_REST" and not raw["observed_at"])): continue
         ticker=str(raw.get("asset") or "").strip().upper()
         if not ticker: continue
         out.append({
             "ticker":ticker,"instrument_type":"FCI",
             "market":canonical_market(raw.get("market") or "BYMA"),
             "currency":raw.get("currency"),
-            "settlement":canonical_settlement("T0","FCI"),
+            "settlement":canonical_settlement(raw.get("term") or "T0","FCI"),
             "description":str(raw.get("description") or ""),
             "source":"IOL_COMPLEMENTARY","source_channel":"IOL_FAMILY_REFERENCE",
-            "observed_at":payload.get("refreshed_at"),
+            "observed_at":raw["observed_at"],
             "identity_evidence":{
                 "market_explicit":bool(raw.get("market")),
                 "currency_explicit":bool(raw.get("currency")),
-                "settlement_explicit":False,
+                "settlement_explicit":metadata and bool(raw.get("term")),
             },
             "fci_type":raw.get("fciType"),
             "raw":dict(raw),

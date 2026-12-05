@@ -14,7 +14,7 @@ from typing import Iterable
 import cp_contract_evidence_v2_hf6 as evidence_v2
 import cq_family_contract_rules_hf6 as rules
 from au_fee_schedule import CAUCION_PAPER_FEE_AUTHORITY
-from rc6_multisource_discovery import canonical_family, canonical_market, canonical_settlement
+from rc6_multisource_discovery import canonical_family, canonical_market, canonical_settlement, iol_fund_reference_rows
 
 
 SCHEMA = "rc6-broker-parity-evidence-v1"
@@ -126,10 +126,8 @@ def _fci_records(payload, ppi):
     accepted, blocked = [], []
     source_state = str((payload.get("section_states") or {}).get("fci")
                        or payload.get("cache_state") or "UNKNOWN")
-    capture_timestamp = (payload.get("section_observed_at") or {}).get("fci") or payload.get("refreshed_at")
-    for row in payload.get("fci", []):
-        if not isinstance(row, dict):
-            continue
+    for row in iol_fund_reference_rows(payload):
+        capture_timestamp = row["observed_at"]
         candidate = {
             "ticker": _first(row, "asset", "ticker", "symbol"),
             "instrument_type": "FCI", "market": _first(row, "market") or "FCI",
@@ -137,6 +135,10 @@ def _fci_records(payload, ppi):
             "settlement": _first(row, "settlement", "term") or "INMEDIATA",
         }
         identity = FullIdentity.from_mapping(candidate)
+        if not capture_timestamp:
+            blocked.append({"identity": identity.__dict__, "blocker": "FCI_REFERENCE_CAPTURE_UNVERIFIED",
+                            "source_section": "fci"})
+            continue
         if identity not in ppi:
             blocked.append({"identity": identity.__dict__, "blocker": "BLOCKED_IDENTITY",
                             "source_section": "fci"})
@@ -149,8 +151,11 @@ def _fci_records(payload, ppi):
             "provider_timestamp": None, "capture_timestamp": capture_timestamp,
             "freshness_basis": "CAPTURE_TIMESTAMP_STATIC_ONLY",
         }
+        rest_asset = row["source_method"] == "get_asset_info"
+        source = "iol-rest-cache" if rest_asset else "iol-mcp-cache"
+        state = "REST_ASSET_REFERENCE_ONLY" if rest_asset else source_state
         accepted.append({**identity.__dict__, "source_class": "IOL_STRUCTURED_API",
-                         "source_ref": f"iol-mcp-cache:{source_state}:get_fci_funds:{identity.ticker}",
+                         "source_ref": f"{source}:{state}:{row['source_method']}:{identity.ticker}",
                          "observed_at": capture_timestamp,
                          "evidence": {k: v for k, v in evidence.items() if v is not None}})
     return accepted, blocked

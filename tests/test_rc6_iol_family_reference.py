@@ -266,6 +266,39 @@ def test_option_lot_policy_pauses_non_equity_standard_series():
     assert bond is None
 
 
+def test_fund_discovery_rotates_broker_seeds_and_local_candidates_independently():
+    inventory = [{"asset":symbol,"market":"BCBA","currency":"ARS"} for symbol in ("FONDOA","FONDOB")]
+    catalog = [{"ticker":symbol,"instrument_type":"FCI","market":"BYMA","currency":"ARS","settlement":"INMEDIATA"}
+               for symbol in ("FONDOA","FONDO1","FONDO2","FONDO3")]
+    state = {}
+    assert [m._fund_asset_candidate(catalog, inventory, state)[0] for _ in range(6)] == [
+        "FONDOA","FONDO1","FONDOB","FONDO2","FONDOA","FONDO3"]
+
+
+def test_empty_option_chains_do_not_reset_the_next_underlying_to_the_first(monkeypatch, tmp_path):
+    catalog = [{"ticker":f"SHARE{n}", "instrument_type":"ACCIONES", "market":"BYMA",
+                "currency":"ARS","settlement":"A-24HS"} for n in range(6)]
+    monkeypatch.setattr(m, "_catalog", lambda _: catalog)
+    class Empty:
+        source = "IOL_REST"
+        def __init__(self):
+            self.symbols = []
+
+        def call(self, method, args):
+            if method == "get_options_chain":
+                self.symbols.append(args["symbol"])
+                return {"underlying":args["symbol"], "options":[]}
+            if method == "get_asset_info":
+                return {"symbol":args["symbol"]}
+            assert method == "get_caucion_rates"
+            return {"rates":[]}
+
+    client = Empty()
+    for _ in range(2):
+        m.collect(client, root=tmp_path, db_path="fixture")
+    assert set(client.symbols[:6]) == {row["ticker"] for row in catalog}
+
+
 def test_option_contract_stays_incomplete_when_underlying_family_is_unknown():
     chain={"underlying":"X","options":[{"symbol":"OPT1","option_type":"C","strike_price":10,
       "expiration":"2026-10-16T15:30:00-03:00","volume":1,"is_stale":False}]}

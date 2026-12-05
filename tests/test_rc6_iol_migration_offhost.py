@@ -71,6 +71,8 @@ class ReplayHTTP:
         self.now = AT
         self.price = 100.0
         self.calls = []
+        self.responses = {}
+        self.queries = []
         self.overrides = {}
         self.reject = None
 
@@ -80,6 +82,7 @@ class ReplayHTTP:
         assert timeout == 8
         path = url.path.split("/")[-1]
         self.calls.append(path)
+        self.queries.append((path, parse_qs(url.query)))
         if url.path == "/auth/token":
             assert request.get_method() == "POST"
             flow = json.loads(request.data)
@@ -94,7 +97,9 @@ class ReplayHTTP:
             if path == self.reject:
                 raise HTTPError(request.full_url, 429, "fixture", {"Retry-After": "7"}, BytesIO())
             base = {"symbol": self.symbol, "market": "BCBA", "settlement_term": self.term}
-            if url.path.startswith("/broker/assets/"):
+            if path in self.responses:
+                row = self.responses[path]
+            elif url.path.startswith("/broker/assets/"):
                 assert parse_qs(url.query) == {"market": ["BCBA"]}
                 row = {**base, "currency": self.currency, "asset_type": self.family}
             elif path in {"quote", "depth"}:
@@ -1642,6 +1647,123 @@ def test_iol_gateway_reference_supports_quotes_and_repo_terms_with_no_order_or_l
     rate, = collector.call("get_caucion_rates", {"currency": "ARS", "caucion_type": "colocadora"})["rates"]
     assert (rate["term_days"], rate["tna"], rate["reference_only"]) == (1, 30, True)
     assert transport.calls == ["token", "quote", "depth", "terms", "quotes"]
+
+
+def test_repo_reference_selects_offered_business_maturities_across_december_holidays(iol_gateway):
+    server, client, transport, _ = iol_gateway
+    collector, _ = _scheduled_reference_clients(server, client)
+    transport.now = datetime(2026, 12, 4, 17, 0, tzinfo=timezone.utc)
+    def term(days, term_id=None, due=None):
+        return {"term_days": days, "term_id": term_id or days + 100,
+                "due_date": due or (transport.now.date() + timedelta(days=days)).isoformat(),
+                "min_amount": 100000}
+
+    # 5 and 6 December are the weekend. 7 and 8 have no settlement.
+    transport.responses["terms"] = [term(n) for n in (7, 1, 2, 3, 4, 5, 10)]
+    transport.responses["terms"].append(term(6, due="2026-12-10T00:00:00Z"))
+    transport.responses["quotes"] = [
+        {"position": 2, "bid": {"rate": 99, "amount": 99}},
+        {"position": 1, "ask": {"rate": 23, "amount": 400}},
+    ]
+    arguments = {"currency": "ARS", "caucion_type": "colocadora"}
+    rates = collector.call("get_caucion_rates", arguments)["rates"]
+    assert [row["term_days"] for row in rates] == [5, 6, 7]
+    assert [q["term_id"] for path, q in transport.queries if path == "quotes"] == [["105"], ["106"], ["107"]]
+    assert all(row["reference_only"] and row["tna"] is None
+               and row["provider_book_sides"] == {"ask": {"rate": 23, "amount": 400}} for row in rates)
+    with pytest.raises(IOLRestError, match="IOL_GATEWAY_REPO_TERM_UNVERIFIED"):
+        collector.call("get_caucion_rate", {**arguments, "term_days": "3"})
+    transport.responses["terms"] = [term(5), term(5, 405), term(6, 206), term(7, 206), term(10, due="2026-12-13")]
+    assert collector.call("get_caucion_rates", arguments) == {"rates": []}
+
+
+def test_fund_reference_uses_the_gateway_catalog_without_refreshing_the_old_inventory(iol_gateway, tmp_path, monkeypatch):
+    from bv_paper_runtime import _iol_gateway_scopes
+    from rc6_broker_parity_evidence import iol_structured_records
+    from rc6_iol_family_reference import collect
+    from rc6_multisource_discovery import _family_reference_rows
+    import bu_instrument_catalog
+
+    db = tmp_path / "fund-reference.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("""CREATE TABLE financial_instrument_catalog
+            (ticker,instrument_type,market,currency,settlement,status,settlement_source)""")
+        conn.execute("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?)",
+                     ("IOLCAMA","FCI","BYMA","ARS","INMEDIATA","OBSERVED_SHADOW","IOL_COMPLEMENTARY"))
+    monkeypatch.setattr(bu_instrument_catalog, "iol_spot_catalog", lambda *args, **kwargs: [])
+    store = SimpleNamespace(connect=lambda: sqlite3.connect(db), exit_positions=lambda: ([], None))
+    allowed, opened, references, late = _iol_gateway_scopes(store, now=AT)
+    fund = ("IOLCAMA", "FCI", "BYMA", "ARS", "INMEDIATA")
+    assert not references and not allowed["scanner"] and not allowed["exit_reader"] and not late
+    server, client, transport, _ = iol_gateway
+    server.refresh_scope(allowed, opened=opened, reference_allowed=references, verified_t1=late)
+    collector, _ = _scheduled_reference_clients(server, client)
+    args = {"symbol": "IOLCAMA", "market": "BCBA", "term": "T0"}
+    with pytest.raises(IOLRestError, match="IOL_GATEWAY_IDENTITY_SCOPE_DENIED"):
+        collector.call("get_asset_quote", args)
+    assert transport.calls == []
+    transport.responses["IOLCAMA"] = {"symbol":"IOLCAMA","market":"BCBA","currency":"ARS",
+        "asset_type":"Fondo Común de Inversión","name":"IOL Cash Management","default_settlement_term":"T0",
+        "trading_info":{"minimum_investment":100}}
+    transport.responses["terms"] = []
+    prior = (AT - timedelta(days=3)).isoformat()
+    ref_file = tmp_path / "iol_family_reference_latest.json"
+    ref_file.write_text(json.dumps({"source":"IOL_MCP","section_observed_at":{"fci":prior},
+        "fci":[{"asset":"IOLCAMA","market":"BCBA","currency":"ARS","operable":True}]}))
+    result = collect(collector, root=tmp_path, db_path=str(db), now=AT)
+    detail = result["fci_asset_references"]["IOLCAMA"]
+    assert detail["provider_trading_info"] == {"minimum_investment":100}
+    assert "operable" not in detail and "nav" not in detail and "cafci_class_id" not in detail
+    assert result["section_observed_at"] == {"fci":prior, "fci:IOLCAMA":AT.isoformat()}
+    assert result["section_states"]["fci:IOLCAMA"] == "REST_ASSET_REFERENCE_ONLY"
+    assert result["decision_effect"] == "OBSERVE_ONLY"
+    primary = {"ticker":fund[0],"instrument_type":fund[1],"market":fund[2],"currency":fund[3],
+               "settlement":fund[4],"settlement_source":"PPI_FIELD"}
+    entries = iol_structured_records(result, [primary])["accepted"]
+    assert [(r["observed_at"],r["source_ref"].split(":")[0]) for r in entries] == [
+        (prior, "iol-mcp-cache"), (AT.isoformat(), "iol-rest-cache")]
+    assert [row["observed_at"] for row in _family_reference_rows(ref_file)] == [prior, AT.isoformat()]
+    assert transport.calls.count("IOLCAMA") == 1
+    # A mismatched response cannot extend the good clock or turn a fund into spot.
+    transport.responses["IOLCAMA"]["currency"] = "USD"
+    later = AT + timedelta(minutes=1)
+    result = collect(collector, root=tmp_path, db_path=str(db), now=later)
+    assert result["fci_asset_references"]["IOLCAMA"] == detail
+    assert "fci:IOLCAMA:IOL_FUND_ASSET_IDENTITY_MISMATCH" in result["errors"]
+
+
+@pytest.mark.parametrize(("symbol", "family", "standard_lot"), [("AAPL","CEDEARS",10), ("AL30","BONOS",1000)])
+def test_iol_option_reference_accepts_listed_underlying_families(iol_gateway, tmp_path, monkeypatch,
+                                                                  symbol, family, standard_lot):
+    import rc6_iol_family_reference as reference
+
+    server, client, transport, _ = iol_gateway
+    key = (symbol, family, "BYMA", "ARS", "A-24HS")
+    server.refresh_scope({"scanner": [], "exit_reader": []}, reference_allowed=[key])
+    collector, _ = _scheduled_reference_clients(server, client)
+    # The PPI description is the one in the catalogue. The REST option response
+    # intentionally has no independently certified corporate-action adjustments.
+    rows = [
+        {"ticker":symbol,"instrument_type":family,"market":"BYMA","currency":"ARS","settlement":"A-24HS"},
+        {"ticker":"SERIE1","instrument_type":"OPCIONES","market":"BYMA","currency":"ARS","settlement":"INMEDIATA",
+         "description":f"Opción compra {symbol} AR$ 100.00 Vto. 18/12/2026"},
+    ]
+    monkeypatch.setattr(reference, "_catalog", lambda _: rows)
+    transport.responses.update({
+        "options": [{"symbol":"SERIE1", "option":{"type":"C","strike_price":100},
+                     "quotes":{"volume":1}, "book":{}}],
+        symbol: {"symbol":symbol, "market":"BCBA", "currency":"ARS", "asset_type":family},
+        "SERIE1":{"symbol":"SERIE1","market":"BCBA","currency":"ARS","asset_type":"OPCIONES"},
+        "terms": [],
+    })
+    result = reference.collect(collector, root=tmp_path, db_path="fixture", now=AT)
+    row, = result["records"]
+    assert row["option_chain_evidence"]["underlying"] == symbol
+    assert row["option_chain_evidence"]["standard_lot_reference"] == standard_lot
+    assert row["option_chain_evidence"]["series_adjustment_state"] == "NO_VERIFICADO"
+    assert row["financial_contract_v17"] is None
+    assert result["cache_state"] == "REFERENCE_ONLY"
+    assert not server.allowed["scanner"] and not server.allowed["exit_reader"]
 
 
 def test_iol_gateway_429_blocks_opening_and_exit_until_the_shared_budget_recovers(iol_gateway):

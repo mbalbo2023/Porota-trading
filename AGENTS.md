@@ -17,6 +17,14 @@
 
 ## Migración a IOL REST
 
+- En cauciones, cruzar el identificador y vencimiento que devuelve IOL con los
+  días de liquidación de BYMA. Conservar por separado las tasas y cantidades
+  de tomadores y colocadores, la fecha del libro y la de recepción.
+- Para FCI, la ficha de un símbolo tiene su propio reloj, fuente, moneda y
+  plazo de cotización. Acreditar por separado clase, horario del canal, NAV y
+  rescate. Para opciones, verificar también subyacentes CEDEAR y título público,
+  con contrato y ajustes de la serie antes de usar el lote en una simulación.
+
 - IOL REST y su stream de negocios son la fuente operativa de mercado del
   release PAPER. El observer recibe las credenciales de mercado de IOL por un
   archivo privado de solo lectura.
