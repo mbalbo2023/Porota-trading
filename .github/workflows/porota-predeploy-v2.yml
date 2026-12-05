@@ -126,6 +126,7 @@ jobs:
           mkdir "$STAGE/release" "$STAGE/application"
           echo "RELEASE_DIR=$STAGE/release" >> "$GITHUB_ENV"
           OWNED_CIDS=()
+          replay_workspace=""
           owned() {
             [[ "$1" =~ ^[0-9a-f]{64}$ ]] &&
               test "$(docker inspect -f '{{.Id}}|{{.Image}}|{{index .Config.Labels "porota.ci_run"}}' "$1")" = "$1|$IMAGE_ID|$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -138,7 +139,13 @@ jobs:
               if test "$(docker inspect -f '{{.State.Running}}' "$cid")" = true; then
                 docker stop --time 10 "$cid" >/dev/null || { rc=1; continue; }
               fi
-              owned "$cid" && docker rm "$cid" >/dev/null || rc=1
+              if [[ "$cid" == "${replay:-}" && -n "$replay_workspace" ]]; then
+                owned "$cid" && docker rm --volumes "$cid" >/dev/null &&
+                  remaining="$(docker volume ls --quiet --filter "name=$replay_workspace")" &&
+                  test -z "$remaining" || rc=1
+              else
+                owned "$cid" && docker rm "$cid" >/dev/null || rc=1
+              fi
             done
             echo "CI_CLEANUP=owned_containers_only|image_retained_until_runner_disposal|result=$rc"
             exit "$rc"
@@ -155,10 +162,12 @@ jobs:
             --manifest-out "$STAGE/source-image.json" > "$STAGE/source-image.log"
           if test -f scripts/rc6_iol_installed_replay.py; then
             replay="$(docker create "${common[@]}" --pids-limit 96 --memory 512m --cpus 0.75 \
+              --mount type=volume,dst=/tmp -e TMPDIR=/tmp \
               --no-healthcheck -e POROTA_IOL_OFFHOST_IPC=1 --entrypoint python "$IMAGE_ID" \
               -B -m scripts.rc6_iol_installed_replay)"
             OWNED_CIDS+=("$replay")
             owned "$replay"
+            replay_workspace="$(docker inspect "$replay" | python3 -B -c 'import json,sys; from scripts.rc6_iol_installed_replay import workspace_volume; print(workspace_volume(json.load(sys.stdin)[0]))')"
             timeout 385 docker start --attach "$replay" > "$STAGE/isolated-replay.json"
             cat "$STAGE/isolated-replay.json"
             jq -e '.status == "PASS" and .iol_gateway_transport == "AF_UNIX_PEERCRED"' "$STAGE/isolated-replay.json" >/dev/null

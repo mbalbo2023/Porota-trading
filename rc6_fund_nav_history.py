@@ -10,12 +10,17 @@ import re
 from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
 from bs_instrument_contracts import aware_datetime
 from co_market_sessions_hf6 import TZ
+from iol_rest_readonly_rc6 import CURRENCIES, SYMBOL
 from rc6_cafci_fci_reference import FCI_COMPARISON_SHA256, dated_iol_fund_comparison, fund_class_observation
 
 
-SCHEMA = "rc6.fci.daily-nav-history.v1"
+SCHEMA = "rc6.fci.daily-nav-history.v2"
+LEGACY_SCHEMA = "rc6.fci.daily-nav-history.v1"
 MAX_MARKS = 64
 ARCHIVE_FILE = Path(__file__).parent / "rc6_shadow_runtime/fci_iol_history_20261205.json"
+# The independent IOL receipt is also recorded in the dated IOL/CAFCI comparison.
+ARCHIVE_SHA256 = "7a7b28f59c58ff17009bd87205f9af273e2bf2552791c982bebaae8cde64f562"
+ARCHIVE_KNOWN_AT = "2026-12-05T14:04:41.031000+00:00"
 TERMS_FILE = Path(__file__).parent / "rc6_shadow_runtime/fci_cafci_terms_20261204.json"
 TERMS_SHA256 = "e242d4e8ba24465857b0f5c2ae969286d14dc0dc5688d8588c8b75cc6f584929"
 _DECIMAL = re.compile(r"[0-9]{1,18}(?:\.[0-9]{1,16})?\Z")
@@ -62,28 +67,42 @@ def frozen_class_terms():
 
 
 @lru_cache(maxsize=1)
-def frozen_histories():
-    """The complete broker observation reproduces the digest in the CAFCI comparison."""
-    comparison = dated_iol_fund_comparison()
+def _frozen_native_rows():
     rows = json.loads(ARCHIVE_FILE.read_bytes())
-    if digest(rows) != comparison["broker_observation_sha256"]:
+    if digest(rows) != ARCHIVE_SHA256:
         raise ValueError("FCI_DATED_BROKER_HISTORY_DIGEST_MISMATCH")
-    known = comparison["known_at"]
+    return rows
+
+
+@lru_cache(maxsize=1)
+def frozen_native_assets():
+    return {row["symbol"]: {"currency": row["currency"], "description": row["description"]}
+            for row in _frozen_native_rows()}
+
+
+@lru_cache(maxsize=1)
+def frozen_histories():
+    """Native IOL history, including successful empty responses, with its own first receipt."""
+    try:
+        comparison = dated_iol_fund_comparison()
+    except (OSError, KeyError, TypeError, ValueError):
+        comparison = {}
+    if comparison and (comparison["broker_observation_sha256"], comparison["broker_known_at"]) != (ARCHIVE_SHA256, ARCHIVE_KNOWN_AT):
+        raise ValueError("FCI_DATED_BROKER_RECEIPT_MISMATCH")
     series = {}
-    for row in rows:
+    for row in _frozen_native_rows():
         symbol, currency = row["symbol"], row["currency"]
-        match = fund_class_observation(symbol, currency, known, broker_description=row["description"])
-        if not match:
-            continue
         marks = {}
         for bar in row["bars"]:
             day = bar["date"]
             if day in marks:
                 raise ValueError("FCI_DUPLICATE_ARCHIVE_VALUATION_DATE")
-            marks[day] = {"valuation_date": day, "nav": nav_text(bar["close"]), "known_at": comparison["broker_known_at"],
-                          "reference": f'{comparison["broker_observation_sha256"]}:{symbol}:{day}'}
-        if (Decimal(marks[comparison["previous_date"]]["nav"]) != Decimal(match["previous_nav"]) or
-                Decimal(marks[comparison["report_date"]]["nav"]) != Decimal(match["nav"])):
+            marks[day] = {"valuation_date": day, "nav": nav_text(bar["close"]), "known_at": ARCHIVE_KNOWN_AT,
+                          "reference": f"{ARCHIVE_SHA256}:{symbol}:{day}"}
+        match = (fund_class_observation(symbol, currency, comparison["known_at"], broker_description=row["description"])
+                 if comparison else None)
+        if match and (Decimal(marks[comparison["previous_date"]]["nav"]) != Decimal(match["previous_nav"]) or
+                      Decimal(marks[comparison["report_date"]]["nav"]) != Decimal(match["nav"])):
             raise ValueError("FCI_DATED_CLASS_COMPARISON_MISMATCH")
         series[symbol] = marks
     return series
@@ -93,19 +112,23 @@ def market_capture(asset, raw, start, end, *, received_at):
     """Normalize a completed daily bar after a native fund master-data read."""
     at = aware_datetime(received_at)
     symbol, currency = asset["symbol"], asset["currency"]
-    match = fund_class_observation(symbol, currency, at, broker_description=asset["description"])
-    if (not match or (asset["type"], asset["market"]) != ("FCI", "BCBA")
+    if ((asset["type"], asset["market"]) != ("FCI", "BCBA") or not isinstance(raw, dict)
+            or not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol) or currency not in CURRENCIES
             or (raw.get("symbol"), raw.get("market")) != (symbol, "BCBA")
-            or raw.get("currency", currency) != currency or not isinstance(raw.get("bars"), list)
-            or type(raw.get("total_bars")) is not int or raw["total_bars"] != len(raw["bars"])
+            or raw.get("currency", currency) != currency):
+        raise ValueError("FCI_DAILY_HISTORY_IDENTITY_MISMATCH")
+    if (not isinstance(raw.get("bars"), list) or type(raw.get("total_bars")) is not int or raw["total_bars"] != len(raw["bars"])
             or not 0 <= (end - start).days <= 14 or end >= at.astimezone(TZ).date()
             or len(raw["bars"]) > (end - start).days + 1):
-        raise ValueError("FCI_DAILY_HISTORY_IDENTITY_OR_WINDOW_MISMATCH")
+        raise ValueError("FCI_DAILY_HISTORY_WINDOW_OR_COUNT_INVALID")
     response_sha = digest(raw)
     marks = {}
     for bar in raw["bars"]:
         if not isinstance(bar, dict) or type(bar.get("timestamp")) not in (int, float):
             raise ValueError("FCI_DAILY_BAR_CLOCK_UNVERIFIED")
+        if any(key in bar and bar[key] != expected for key, expected in (
+                ("symbol", symbol), ("market", "BCBA"), ("currency", currency))):
+            raise ValueError("FCI_DAILY_BAR_IDENTITY_MISMATCH")
         native = datetime.fromtimestamp(bar["timestamp"], tz=timezone.utc)
         if aware_datetime(bar["datetime"]) != native or native > at:
             raise ValueError("FCI_DAILY_BAR_CLOCK_UNVERIFIED")
@@ -115,9 +138,16 @@ def market_capture(asset, raw, start, end, *, received_at):
             raise ValueError("FCI_DAILY_BAR_DATE_DUPLICATE_OR_INVALID")
         marks[key] = {"valuation_date": key, "nav": nav_text(bar["close"]), "provider_bar_at": native.isoformat(),
                       "known_at": at.isoformat(), "reference": f"{response_sha}:{symbol}:{key}"}
+    description = asset.get("description") if isinstance(asset.get("description"), str) else ""
+    # The optional comparison returns None when its static receipt, date or class is unavailable.
+    match = fund_class_observation(symbol, currency, at, broker_description=description)
     return {"schema": SCHEMA, "source": "IOL_REST", "symbol": symbol, "market": "BCBA", "currency": currency,
-            "cafci_class_id": match["cafci_class_id"], "class_match_sha256": FCI_COMPARISON_SHA256,
-            "broker_description": asset["description"], "last_read_at": at.isoformat(), "marks": marks}
+            "asset_type": "FCI", "cafci_class_id": match["cafci_class_id"] if match else None,
+            "class_match_sha256": FCI_COMPARISON_SHA256 if match else None,
+            "broker_description": description, "last_read_at": at.isoformat(),
+            "last_read_state": "BARS_OBSERVED" if marks else "NO_BARS_RETURNED",
+            "last_read_bar_count": len(marks), "last_response_sha256": response_sha,
+            "requested_from": start.isoformat(), "requested_to": end.isoformat(), "marks": marks}
 
 
 def daily_read_due(history, now):
@@ -133,19 +163,27 @@ def daily_read_due(history, now):
 
 def merge_history(previous, capture):
     """Keep first knowledge per dated NAV. Expose a later conflicting close without picking either."""
-    identity = ("schema", "source", "symbol", "market", "currency", "cafci_class_id", "class_match_sha256")
+    identity = ("source", "symbol", "market", "currency")
     if previous and any(previous.get(k) != capture[k] for k in identity):
         raise ValueError("FCI_DAILY_HISTORY_IDENTITY_CHANGED")
-    if previous and aware_datetime(previous["last_read_at"]) > aware_datetime(capture["last_read_at"]):
+    current_at = aware_datetime(capture["last_read_at"])
+    if previous and aware_datetime(previous["last_read_at"]) > current_at:
         raise ValueError("FCI_DAILY_HISTORY_CAPTURE_REWIND")
+    observed_history(capture, capture["symbol"], capture["currency"], current_at)
+    if previous:
+        observed_history(previous, capture["symbol"], capture["currency"], current_at)
     marks = dict(previous["marks"]) if previous else {}
-    archive = frozen_histories().get(capture["symbol"], {})
+    try:
+        archive = frozen_histories().get(capture["symbol"], {})
+    except (ValueError, OSError, TypeError, KeyError):
+        archive = {}  # An unavailable optional comparison cannot invent or erase native marks.
     for key, new in capture["marks"].items():
         old = marks.get(key)
         if not old:
             marks[key] = new
             if key in archive and Decimal(archive[key]["nav"]) != Decimal(new["nav"]):
-                marks[key] = {**new, "conflict_known_at": new["known_at"], "conflicting_reference": archive[key]["reference"]}
+                conflict_at = max(aware_datetime(archive[key]["known_at"]), aware_datetime(new["known_at"]))
+                marks[key] = {**new, "conflict_known_at": conflict_at.isoformat(), "conflicting_reference": archive[key]["reference"]}
         elif Decimal(old["nav"]) != Decimal(new["nav"]) and "conflict_known_at" not in old:
             marks[key] = {**old, "conflict_known_at": new["known_at"], "conflicting_reference": new["reference"]}
     return {**capture, "marks": {k: marks[k] for k in sorted(marks)[-MAX_MARKS:]}}
@@ -153,17 +191,27 @@ def merge_history(previous, capture):
 
 def observed_history(history, symbol, currency, at):
     """Read the local typed history at the worker cutoff. Envelope refresh never dates a NAV."""
-    if (not isinstance(history, dict) or history.get("schema") != SCHEMA or history.get("source") != "IOL_REST"
+    if (not isinstance(history, dict) or history.get("schema") not in (SCHEMA, LEGACY_SCHEMA) or history.get("source") != "IOL_REST"
             or (history.get("symbol"), history.get("currency"), history.get("market")) != (symbol, currency, "BCBA")
-            or history.get("class_match_sha256") != FCI_COMPARISON_SHA256
+            or not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol) or currency not in CURRENCIES
             or not isinstance(history.get("broker_description"), str)):
         raise ValueError("FCI_DAILY_HISTORY_IDENTITY_OR_SOURCE_MISMATCH")
-    match = fund_class_observation(symbol, currency, at, broker_description=history["broker_description"])
-    if not match or history.get("cafci_class_id") != match["cafci_class_id"]:
-        raise ValueError("FCI_DAILY_CLASS_IDENTITY_MISMATCH")
     read_at, marks = aware_datetime(history["last_read_at"]), history["marks"]
     if read_at > at or not isinstance(marks, dict) or len(marks) > MAX_MARKS:
         raise ValueError("FCI_DAILY_HISTORY_CAPTURE_INVALID")
+    if history["schema"] == LEGACY_SCHEMA:
+        # A v1 series was emitted only for an attested class. A v1 object missing
+        # that proof cannot masquerade as a new unclassified native observation.
+        old_class = history.get("cafci_class_id")
+        if (type(old_class) is not int or old_class <= 0
+                or history.get("class_match_sha256") != FCI_COMPARISON_SHA256):
+            raise ValueError("FCI_DAILY_CLASS_IDENTITY_MISMATCH")
+    else:
+        count = history.get("last_read_bar_count")
+        if (history.get("asset_type") != "FCI" or type(count) is not int or not 0 <= count <= MAX_MARKS
+                or history.get("last_read_state") != ("BARS_OBSERVED" if count else "NO_BARS_RETURNED")
+                or not _SHA.fullmatch(str(history.get("last_response_sha256", "")))):
+            raise ValueError("FCI_DAILY_HISTORY_CAPTURE_INVALID")
     output = {}
     for key, mark in marks.items():
         day = date.fromisoformat(key)

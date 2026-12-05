@@ -238,3 +238,104 @@ def test_other_issuer_enters_collector_and_settles_only_with_exact_units_and_ide
     assert live(book, records=[{**record, "fixed_income_analytics": {}}])["reason"] == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED"
     record["financial_contract_v17"]["fixed_income_evidence"].pop("iol_unit_price")
     assert live(book, records=[record])["reason"] == "FI_SHADOW_QUOTE_BASIS_UNVERIFIED"
+
+
+def test_249_receipts_prove_twenty_schedules_and_explain_every_other_case_after_capture():
+    evidence = debt._coverage()
+    assert len(evidence) == 31
+    fields = ("ticker", "instrument_type", "market", "currency", "settlement")
+    catalogue = [dict(zip(fields, key)) for key in evidence]
+    sources = {"IOL_FAMILY_REFERENCE": {"records": catalogue, "source": "IOL_REST"}}
+    def results(at):
+        return {case["instrument"]: case for case in debt.evaluate(sources, at)
+                if case["basis"] == debt.OBSERVED}
+    saturday = results(datetime(2026, 12, 5, 23, tzinfo=timezone.utc))
+    friday = results(datetime(2026, 12, 4, 19, tzinfo=timezone.utc))
+    venues = {"USD": set(), "USD_MEP": set(), "USD_CCL": set()}
+    scenarios = set()
+    for key, receipt in evidence.items():
+        symbol = key[0]
+        assert friday[symbol]["reason"] == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED"
+        assert friday[symbol]["detail"]["projected_payment"] is None
+        assert all(r["received_by"] <= receipt["known_at"] and len(r["sha256"]) == 64 for r in receipt["requests"])
+        case = saturday[symbol]
+        assert case["state"] == "HOLD" and "entry_cash" not in case and not case["events"]
+        if "record" in receipt:
+            assert case["reason"] == "FI_SHADOW_SESSION_CLOSED"
+            flows = receipt["record"]["fixed_income_analytics"]["flows"]
+            assert flows["value"][-1]["payment_date"] == receipt["record"]["fixed_income_analytics"]["maturity_date"][:10]
+            assert case["detail"]["projected_payment"]["currency"] == flows["payment_currency"]
+            venues[flows["payment_currency"]].add(symbol)
+        else:
+            assert case["reason"] == receipt["reason"] and case["detail"]["projected_payment"] is None
+            assert case["evidence"]["schedule_checked_at"] == receipt["known_at"]
+            if case["detail"].get("scenarios"):
+                scenarios.add(symbol)
+                assert case["detail"]["scenario_trade_at"].startswith("2026-12-04")
+                assert case["detail"]["scenario_quantity_vn"] == "1"
+                assert "net_pnl" not in case and case["detail"]["coupon_cash_booked"] is False
+    assert {venue: len(symbols) for venue, symbols in venues.items()} == {"USD": 6, "USD_MEP": 12, "USD_CCL": 2}
+    assert venues["USD_CCL"] == {"CAC5O", "CLI1O"}
+    assert scenarios == {"BDC36", "DICP", "CACDO", "CP36O", "CP37O"}
+    assert saturday["CP36O"]["reason"] == "FI_SHADOW_IOL_FINAL_PAYMENT_MATURITY_MISMATCH"
+    assert saturday["DICP"]["reason"] == "FI_SHADOW_IOL_PRINCIPAL_RESIDUAL_MISMATCH"
+    assert saturday["CS51O"]["detail"]["model_tir_at_reference"] is None
+    assert saturday["CS51O"]["detail"]["tir_currency"] is None
+    assert saturday["DEC2O"]["detail"]["analytics_symbol"] == "DEC2D"
+    assert saturday["DEC2O"]["detail"]["simulation_symbol"] == "DEC2O"
+
+
+@pytest.mark.parametrize(("symbol","currency"), [("CAC5O","USD_CCL"), ("CS51O","USD_MEP"), ("BPOA7","USD")])
+def test_dated_terms_use_exact_fresh_books_for_new_shadow_entry_and_exit(symbol, currency):
+    key, receipt = next((k, r) for k, r in debt._coverage().items() if k[0] == symbol)
+    record = receipt["record"]
+    anchor = int(record["financial_contract_v17"]["fixed_income_evidence"]["iol_lot_price"])
+    entry_book = {**quote(symbol, AT, anchor - 5, anchor), "asset_type": key[1]}
+    entry = live(entry_book)
+    assert entry["state"] == "OPEN"
+    assert entry["detail"]["projected_payment"]["currency"] == currency
+    assert entry["currency"] == entry["events"][0]["currency"] == "ARS"
+    later = AT + timedelta(minutes=35)
+    assert live(entry_book, at=later)["reason"] == "FI_SHADOW_BOOK_STALE"
+    sale = {**quote(symbol, later, anchor + 3000, anchor + 3005), "asset_type": key[1]}
+    closed = live(sale, at=later, opened=[entry])
+    assert closed["state"] == "CLOSED" and Decimal(closed["net_pnl"]) > 0
+    assert closed["detail"]["coupon_cash_booked"] is False and closed["events"][1]["currency"] == "ARS"
+    assert closed["evidence"]["entry_authority"] is False
+
+
+def test_new_schedules_are_visible_to_rest_only_for_an_unambiguous_catalogue(tmp_path, tmp_path_factory):
+    key = ("CAC5O", "OBLIGACIONES", "BYMA", "ARS", "A-24HS")
+    record = dict(zip(("ticker","instrument_type","market","currency","settlement"), key))
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, key, rate=150, collector_slots=20) as (server, client, http, _):
+        http.now, http.price = AT, 88590
+        server.refresh_scope({"scanner": [], "exit_reader": []}, reference_allowed=[key])
+        collector, _ = _scheduled_reference_clients(server, client)
+        assert debt.collect_debt_book(collector, [record, {**record, "currency":"USD"}], {}, {}, AT) == {}
+        captured = debt.collect_debt_book(collector, [record], {}, {}, AT)
+        assert http.calls.count("quote") == http.calls.count("depth") == 1
+        assert live(captured["CAC5O"])["state"] == "OPEN"
+
+
+def test_inconsistent_dollar_series_or_payment_venue_cannot_supply_a_schedule():
+    key = ("CS51O", "OBLIGACIONES", "BYMA", "ARS", "A-24HS")
+    witness = debt._coverage()[key]
+    r = witness["record"]
+    identity = dict(zip(("ticker","instrument_type","market","currency","settlement"), key))
+    linked = witness["related_identity"]
+    asset = {**linked, "symbol": key[0], "currency": "ARS"}
+    mismatch = {**linked, "related_symbols": {**linked["related_symbols"], "ars": "OTHER"}}
+    with pytest.raises(ValueError, match="FIXED_RELATED_SERIES_UNVERIFIED"):
+        reference.fixed_reference_row(identity, asset, {"ticker":"CS51D"}, {"ticker":"CS51D"}, {},
+            observed_at=witness["known_at"], received_at=witness["known_at"], related_asset=mismatch)
+    with pytest.raises(ValueError, match="FIXED_QUOTE_CURRENCY_MISMATCH"):
+        reference.fixed_reference_row(identity, asset, {"ticker":"CS51D"}, {"ticker":"CS51D"},
+            {"trade":{"lot_price":{"currency":"USD"}}}, observed_at=witness["known_at"],
+            received_at=witness["known_at"], related_asset=linked)
+    financial = r["fixed_income_analytics"]
+    assert financial["dirty_price"] is None and financial["technical_value"] is None
+    wrong = {**r, "fixed_income_analytics": {**financial, "provider_payment_currency":"CCL"}}
+    with pytest.raises(ValueError, match="FI_SHADOW_FLOW_CURRENCY_UNVERIFIED"):
+        debt._schedule([wrong], "IOL_MCP", key, None, AT)
+    wrong = {**r, "fixed_income_analytics": {**financial, "model_tir":0.23}}
+    assert debt._schedule([wrong], "IOL_MCP", key, None, AT)["tir"] is None

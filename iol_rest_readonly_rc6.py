@@ -321,8 +321,9 @@ class IOLRestReadOnly:
             raise IOLRestError("IOL_REST_HISTORICAL_QUERY_UNSUPPORTED")
         result = self._get(f"/broker/market-data/{quote(symbol, safe='')}/bars",
                            {"market": market, "from": f"{start} 00:00:00", "to": f"{end} 23:59:59"})
-        if (not isinstance(result, dict) or (result.get("symbol"), result.get("market")) != (symbol, market)
-                or not isinstance(result.get("bars"), list)
+        if isinstance(result, dict) and (result.get("symbol"), result.get("market")) != (symbol, market):
+            raise IOLRestError("IOL_REST_HISTORICAL_IDENTITY_MISMATCH")
+        if (not isinstance(result, dict) or not isinstance(result.get("bars"), list)
                 or type(result.get("total_bars")) is not int
                 or result["total_bars"] != len(result["bars"]) or len(result["bars"]) > 366):
             raise IOLRestError("IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED")

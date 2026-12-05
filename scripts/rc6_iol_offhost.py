@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import builtins
+import errno
 import json
 import math
 import os
@@ -120,6 +122,11 @@ DOMAINS = {
                           "tests/test_rc6_fund_attested_settlement.py",
                           "tests/test_rc6_option_paper_strategy.py"),
     "connected_family_models": (FAMILY_WORKER, *sorted(set(FAMILY_MODELS.values()))),
+    "native_fund_history": ("tests/test_rc6_iol_native_fund_history.py",),
+    "cold_fixture_storage": (
+        "tests/test_rc6_shadow_cold_audit.py::test_mutable_capture_has_no_path_and_seal_links_same_inode",
+        "tests/test_rc6_shadow_cold_audit.py::test_worker_deferred_full_sha_checkpoint_and_business_parity",
+    ),
     "complementary_sources": ("tests/test_rc6_a234_cafci_fci_reference.py",
                               "tests/test_rc6_ppi_public_fci_reference.py",
                               "tests/test_rc6_future_contract_policy.py",
@@ -168,6 +175,47 @@ def _summarize_instrument_cases(tests, elapsed):
             "invalid_case_ids": malformed, "families": rows}
 
 
+def _failure_details(entry):
+    """Retain only known exception types, errno and locations in the shipped source."""
+    if entry is None:
+        return {"frames": []}
+    message = entry.get("message", "")[:2048]
+    trace = (entry.text or "")[-65536:]
+    classes = {name for name, cls in vars(builtins).items() if isinstance(cls, type)
+               and issubclass(cls, Exception)} | {"OperationalError", "DatabaseError", "IntegrityError"}
+    details = {"frames": []}
+    # JUnit replaces a setup/collection error's message with a generic heading.
+    error_lines = [line[1:].lstrip() for line in trace.splitlines() if re.match(r"^E\s", line)]
+    for description in (message, *reversed(error_lines)):
+        exception = description.split(":", 1)[0].rsplit(".", 1)[-1]
+        if exception not in classes:
+            continue
+        details.setdefault("exception", exception)
+        failure_errno = re.search(r"\[Errno ([1-9][0-9]{0,3})\]", description)
+        if failure_errno and (code := int(failure_errno[1])) in errno.errorcode:
+            details.setdefault("errno", code)
+            details.setdefault("errno_name", errno.errorcode[code])
+    # Arbitrary assertion text, local paths, function arguments and source lines remain private.
+    pattern = r"^((?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.py):([1-9][0-9]{0,5}): (?:in (?:[A-Za-z_]\w*|<module>)|([A-Za-z_]\w*))\s*$"
+    locations = {}
+    for line in trace.splitlines():
+        line = line.removeprefix(str(ROOT) + "/")
+        frame = re.fullmatch(pattern, line)
+        if frame and (ROOT / frame[1]).is_file():
+            point = f"{frame[1]}:{frame[2]}"
+            locations.setdefault(point, "call")
+            if frame[3] in classes:
+                locations[point] = frame[3]
+                details.setdefault("exception", frame[3])
+    details["frames"] = list(locations.items())[-3:]
+    if (failure_code := re.fullmatch(r"ValueError: (SHADOW_COLD_[A-Z_]+)", message)):
+        # Only producer-defined identifiers can enter a public receipt.
+        source = ROOT / "rc6_shadow_runtime/cold_audit.py"
+        if source.is_file() and "'" + failure_code[1] + "'" in source.read_text():
+            details["code"] = failure_code[1]
+    return details
+
+
 def summarize_focus(junit, exit_code, *, gateway_ipc):
     tests = {}
     elapsed = {}
@@ -179,9 +227,7 @@ def summarize_focus(junit, exit_code, *, gateway_ipc):
             tests[name] = problem is None and name not in tests
             if not tests[name] and len(failed_cases) < 20 and re.fullmatch(r"[A-Za-z0-9_.\[\]:/,+-]{1,220}", name):
                 entry = case.find(problem) if problem is not None else None
-                frames = re.findall(r"(tests/[A-Za-z0-9_/]+\.py:\d+): ([A-Za-z0-9_]+)",
-                                    (entry.text or "") if entry is not None else "")
-                failed_cases[name] = {"case": name, "kind": problem or "duplicate", "frames": frames[-3:]}
+                failed_cases[name] = {"case": name, "kind": problem or "duplicate", **_failure_details(entry)}
             try:
                 seconds = float(case.get("time", ""))
                 if math.isfinite(seconds) and seconds >= 0:

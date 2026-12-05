@@ -29,6 +29,21 @@
   Para contrastar clases IOL y CAFCI, comparar VCP por una cuotaparte en dos
   fechas de valuación y la misma moneda. Registrar colisiones, cierres faltantes
   y cuándo se conoció el cruce. La clase inferida sirve para análisis de NAV.
+- Iniciar el histórico diario de FCI con la identidad nativa de IOL
+  (símbolo, mercado, tipo FCI y moneda), también al arrancar sin caché de
+  CAFCI. Conservar fecha de valuación, primera recepción del valor y última
+  consulta como tres campos distintos. Comparar contra la sesión de
+  valuación que le corresponde al fondo. Si una respuesta trae cero barras,
+  conservar el último valor fechado y volver a consultar en su próxima
+  ventana. Una revisión de la fuente no altera retroactivamente una decisión.
+  Para nuevas simulaciones por símbolo, usar el plazo de rescate publicado
+  para ese fondo y moneda por IOL desde que se observó. Mostrar el plazo de
+  la clase CAFCI y la fecha de cada fuente si difieren.
+- En SHADOW, identificar los escenarios CAFCI por el código de la clase.
+  Para un símbolo que IOL todavía no vincula con esa clase, mostrar su
+  carácter condicional y el origen del plazo de liquidación. Conciliar
+  débito, cuotapartes, valuación de rescate y efectivo disponible en fecha.
+  [Causas y datos observados en #249](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7441787869)
 - En A3, resolver los símbolos mensuales del histórico público con el mapeador
   de CEM. Verificar producto, mes y año, conservar cierre y ajuste por separado
   y rechazar dos identidades que pidan el mismo contrato. La admisión usa su

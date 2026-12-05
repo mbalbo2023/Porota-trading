@@ -20,12 +20,21 @@ CUTS = {"FAMILY_MODEL_CUT": "Publicación de los motores de familia",
         "LIVE_SELECTION": "Selección de rueda", "COMMITTED": "Publicación integral del worker",
         "HISTORICAL": "Última publicación integral archivada"}
 BASIS = {"HISTORICAL_REPLAY": "Reproducción histórica", "FORWARD_SHADOW": "Simulación en seguimiento",
-         "OBSERVED_INPUT_MODEL": "Modelo con datos observados"}
+         "OBSERVED_INPUT_MODEL": "Modelo con datos observados",
+         "IOL_SYMBOL_FORWARD_SCENARIO": "Escenario en seguimiento del símbolo nativo de IOL"}
+FUND_VALUATION = {
+    "IOL_NATIVE_SYMBOL_DAILY": "Histórico diario del símbolo en IOL.",
+    "IOL_DAILY_WITH_CAFCI_CLASS": "Valor diario de IOL y clase contrastada con CAFCI.",
+    "CAFCI_CLASS_CONDITIONAL_NO_IOL_BINDING": "Escenario de una clase publicada por CAFCI. Su correspondencia con el símbolo de IOL queda abierta.",
+}
 REASONS = {
     "SHADOW_FAMILY_JOURNAL_UNAVAILABLE": "El worker no pudo acceder al registro de las simulaciones.",
     "SHADOW_MODEL_INPUT_INVALID": "El motor rechazó los datos de entrada.",
     "SHADOW_MODEL_INPUT_UNAVAILABLE": "El motor no devolvió una evaluación para la familia.",
     "FCI_SHADOW_REDEMPTION_SETTLED": "Se acreditó el rescate en la caja simulada.",
+    "FCI_IOL_SYMBOL_NOT_FOUND": "IOL no encontró la ficha del símbolo en esta consulta.",
+    "FCI_IOL_DAILY_ENDPOINT_NOT_FOUND": "IOL no encontró el histórico diario solicitado para este símbolo.",
+    "FCI_IOL_DAILY_READ_FAILED": "La consulta del histórico a IOL falló. La fecha del último valor conserva su origen.",
     "FCI_SHADOW_SUBSCRIPTION_NAV_PENDING": "La suscripción espera su valor de cuotaparte.",
     "FCI_SHADOW_REDEMPTION_NAV_PENDING": "El rescate espera su valor de cuotaparte.",
     "FCI_SHADOW_REDEMPTION_CASH_PENDING": "El importe del rescate está pendiente de acreditación.",
@@ -33,6 +42,11 @@ REASONS = {
     "FCI_SHADOW_SUBSCRIPTION_WINDOW_CLOSED": "La ventana de suscripción está cerrada.",
     "FCI_SHADOW_REDEMPTION_WINDOW_PENDING": "Las cuotapartes esperan la ventana de rescate.",
     "FCI_EXACT_NAV_CLASS_UNVERIFIED": "Falta conciliar la clase exacta a partir de sus valuaciones.",
+    "FCI_IOL_DAILY_SERIES_EMPTY": "IOL identificó el fondo y devolvió el histórico sin valores diarios.",
+    "FCI_IOL_DAILY_NAV_REQUIRED": "La serie del símbolo todavía no tiene los valores diarios necesarios para este escenario.",
+    "FCI_IOL_NATIVE_IDENTITY_UNVERIFIED": "La ficha nativa no permitió conciliar símbolo, tipo, mercado y moneda.",
+    "FCI_CAFCI_CANDIDATE_NAV_STALE": "La última valuación de esta clase precede a la fecha de la planilla.",
+    "FCI_CAFCI_CANDIDATE_SOURCE_UNVERIFIED": "La planilla de clases alternativas no pasó la verificación de origen.",
     "FCI_OUTSIDE_CASH_PARKING_MANDATE": "La clase está fuera del mandato de inversión de la caja simulada.",
     "FCI_CASH_STRATEGY_ARS_ONLY": "La estrategia de tesorería asigna caja en pesos.",
     "FCI_CASH_STRATEGY_REQUIRES_CLASSIC_MONEY_MARKET_T0": "La estrategia exige un fondo monetario clásico con rescate en el día.",
@@ -50,6 +64,12 @@ REASONS = {
     "FI_SHADOW_TARGET_EXIT": "La valuación alcanzó el objetivo de salida.",
     "FI_SHADOW_STOP_EXIT": "Se alcanzó el límite de pérdida del modelo.",
     "FI_SHADOW_BOOK_MISSING": "Faltan puntas de compra y venta para esta variante.",
+    "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED": "Falta un cronograma de pagos por valor nominal para esta especie.",
+    "FI_SHADOW_IOL_PROJECTION_NOT_FOUND": "IOL devolvió sin proyección de flujos para esta especie.",
+    "FI_SHADOW_IOL_ONE_NOMINAL_UNAVAILABLE": "IOL no aportó la simulación de un nominal para conciliar los pagos.",
+    "FI_SHADOW_IOL_PRINCIPAL_RESIDUAL_MISMATCH": "La suma de las amortizaciones difiere del capital residual informado.",
+    "FI_SHADOW_IOL_FINAL_PAYMENT_MATURITY_MISMATCH": "El último pago proyectado por IOL tiene una fecha distinta al vencimiento publicado.",
+    "FI_SHADOW_IOL_ANALYTICS_UNAVAILABLE": "IOL no devolvió la analítica necesaria para contrastar los flujos.",
     "FI_SHADOW_BOOK_STALE": "El libro de esta variante está vencido.",
     "FI_SHADOW_SESSION_CLOSED": "La sesión del instrumento está cerrada.",
     "FI_SHADOW_SPREAD_LIMIT": "La diferencia entre las puntas excede el límite del modelo.",
@@ -75,10 +95,16 @@ DETAIL = fields("state|Código de estado;reason|Código de decisión;reference|R
                 "source_age_seconds|Antigüedad de la evidencia (s)|number;"
                 "entry_at|Registro de la entrada|datetime;exit_at|Registro de la salida|datetime;"
                 "entry_valuation_date|Fecha de valuación de entrada;exit_valuation_date|Fecha de valuación de salida;"
+                "valuation_source_label|Fuente y alcance de la valuación;broker_symbol|Símbolo consultado en IOL;"
+                "broker_symbol_context|Símbolo IOL en estudio;last_iol_read_at|Última consulta del histórico a IOL|datetime;"
+                "daily_bars_observed|Valores diarios observados;outstanding_units_reported|Cuotapartes emitidas informadas;"
                 "class_name|Clase del fondo;cafci_class_id|Clase CAFCI;category|Categoría CAFCI;"
                 "cash_strategy_eligible|Admitida por la estrategia de tesorería;observed_nav|Último valor por cuotaparte observado;"
-                "valuation_date|Última fecha de valuación;observed_nav_known_at|Valuación conocida el|datetime;"
-                "settlement_days|Liquidación modelada (días hábiles);entry_nav|Valor por cuotaparte de entrada;"
+                "valuation_date|Última fecha de valuación;expected_valuation_date|Fecha de valuación exigida por la estrategia;"
+                "observed_nav_known_at|Valuación conocida el|datetime;"
+                "settlement_days|Liquidación modelada (días hábiles);channel_settlement_days|Rescate publicado por IOL (días hábiles);"
+                "class_settlement_days|Rescate informado por CAFCI (días hábiles);"
+                "provenance.redemption_terms_known_at|Plazo de rescate de IOL consultado el|datetime;entry_nav|Valor por cuotaparte de entrada;"
                 "exit_nav|Valor por cuotaparte de salida;units|Cuotapartes;cash_available_date|Fecha de acreditación;"
                 "entry_nav_known_at|Valuación de entrada conocida el|datetime;exit_nav_known_at|Valuación de salida conocida el|datetime;"
                 "maturity_at|Vencimiento|datetime;term_days|Plazo (días);tna_percent|TNA (%);"
@@ -91,7 +117,8 @@ DETAIL = fields("state|Código de estado;reason|Código de decisión;reference|R
                 "detail.entry_book_at|Dato de mercado de entrada|datetime;detail.exit_book_at|Dato de mercado de salida|datetime;"
                 "book_clock_label|Reloj usado para las puntas;detail.exit_commission_rebated_intraday|Comisión de venta intradiaria bonificada;"
                 "redemption_cash_pending|Crédito de rescate pendiente|exact_cash;"
-                "projected_flow|Flujo indicativo por nominal;scenarios_display|Escenarios de salida|lines;"
+                "projected_flow|Flujo indicativo por nominal;scenario_basis_label|Base del escenario de precio;"
+                "detail.scenario_trade_at|Negocio usado para el escenario|datetime;scenarios_display|Escenarios de salida|lines;"
                 "events_display|Movimientos de la simulación|lines")
 
 
@@ -177,6 +204,8 @@ def _row(original, now):
                state_label=STATES[row["state"]], source_age_seconds=age(row.get("source_at"), now))
     row["basis"] = row.get("basis") or row.get("execution_basis")
     row["basis_label"] = BASIS.get(row["basis"]) if isinstance(row["basis"], str) else None
+    if row["family"] == "FCI" and isinstance(row.get("valuation_basis"), str):
+        row["valuation_source_label"] = FUND_VALUATION.get(row["valuation_basis"])
     if isinstance(row.get("reason"), str):
         row["reason_label"] = REASONS.get(row["reason"])
     if isinstance(row.get("events"), list):
@@ -209,6 +238,8 @@ def _row(original, now):
     if isinstance(flow, dict) and all(flow.get(k) is not None for k in ("amount", "currency", "payment_date")):
         row["projected_flow"] = f"{flow['amount']} {flow['currency']} por valor nominal el {flow['payment_date']}"
     scenarios = detail.get("scenarios")
+    if detail.get("scenario_basis") == "DATED_LAST_TRADE_PLUS_MINUS_3_PERCENT_NO_DEPTH_OR_COUPONS":
+        row["scenario_basis_label"] = "Un valor nominal al último negocio fechado. Sensibilidad de ±3 % con gastos estimados. Sin profundidad ni cobro de cupones."
     if isinstance(scenarios, list):
         labels = {"UP_3_PERCENT": "Suba del 3 %", "UNCHANGED": "Precio constante", "DOWN_3_PERCENT": "Baja del 3 %"}
         row["scenarios_display"] = [
@@ -275,6 +306,9 @@ def render_execution(p, path):
     if family in FAMILIES:
         ref = path + "?" + urlencode(dict(family_view="fuentes", family=family))
         header += f"<p><a href='{e(ref)}'>Consultar fuentes de {e(FAMILY_NAMES[family])}</a></p>"
+    if family == "FCI":
+        header += ("<p>El valor de cuotaparte corresponde a una fecha de valuación. "
+                   "En el detalle podés consultar esa fecha, la fuente y cuándo Porota conoció el valor.</p>")
     options = "".join(f"<option value='{key}'" + (" selected" if key == state else "") + f">{label}</option>"
                       for key, label in (("", "Todos los estados"), *STATES.items()))
     header += (f"<form method='get' action='{e(path)}'><input type='hidden' name='family_view' value='motores'>"

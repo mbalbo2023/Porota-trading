@@ -517,32 +517,42 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             return {"rate": self._rest._repo_quote(currency, days, terms[days])}
         symbol, market = arguments["symbol"], arguments["market"]
         if method == "get_fci_asset_info":
-            # A discovery seed permits only a fund master-data GET. Scanner, book and
-            # trading identities continue to be authorized by their own scopes.
             self._reference_fund_asset = None
-            asset = self._rest.call("get_asset_info", arguments)
-            if asset.get("type") != "FCI":
+            try:
+                asset = self._rest.call("get_asset_info", arguments)
+            except IOLRestError as exc:
+                if exc.status_code == 404:
+                    raise IOLRestError("IOL_FUND_SYMBOL_NOT_FOUND", status_code=404) from exc
+                raise
+            if ((asset.get("symbol"), asset.get("market"), asset.get("type")) != (symbol, market, "FCI")
+                    or asset.get("currency") not in {"ARS", "USD", "USD_MEP", "USD_CCL"}):
                 raise IOLRestError("IOL_FUND_ASSET_IDENTITY_MISMATCH")
             self._reference_fund_asset = asset, time.monotonic() + REFERENCE_OPTION_TTL
             return asset
         if method == "get_fci_daily_closes":
-            from rc6_cafci_fci_reference import fund_class_observation
             from rc6_fund_nav_history import market_capture
             pinned, self._reference_fund_asset = self._reference_fund_asset, None
             at = aware_datetime(self._clock())
             if not pinned or pinned[1] <= time.monotonic():
                 raise IOLRestError("IOL_FUND_DAILY_ASSET_RECEIPT_REQUIRED")
             asset = pinned[0]
-            if ((asset.get("symbol"), asset.get("market")) != (symbol, market)
-                    or not fund_class_observation(symbol, asset.get("currency"), at,
-                                                  broker_description=asset.get("description") or "")):
-                raise IOLRestError("IOL_FUND_DAILY_CLASS_UNVERIFIED")
+            if (asset["symbol"], asset["market"]) != (symbol, market):
+                raise IOLRestError("IOL_FUND_DAILY_ASSET_IDENTITY_MISMATCH")
             end = at.astimezone(TZ).date() - timedelta(days=1)
             start = end - timedelta(days=9)
-            raw = self._rest.read_daily_bars(symbol, market, start, end)
+            try:
+                raw = self._rest.read_daily_bars(symbol, market, start, end)
+            except IOLRestError as exc:
+                if exc.status_code == 404:
+                    raise IOLRestError("IOL_FUND_HISTORY_ENDPOINT_NOT_FOUND", status_code=404) from exc
+                if str(exc) == "IOL_REST_HISTORICAL_IDENTITY_MISMATCH":
+                    raise IOLRestError("IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH") from exc
+                raise
             try:
                 return market_capture(asset, raw, start, end, received_at=self._clock())
             except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
+                if str(exc) in {"FCI_DAILY_HISTORY_IDENTITY_MISMATCH", "FCI_DAILY_BAR_IDENTITY_MISMATCH"}:
+                    raise IOLRestError("IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH") from exc
                 raise IOLRestError("IOL_FUND_DAILY_BARS_UNVERIFIED") from exc
         keys = self._scope.reference_symbols.get((symbol, market), ())
         if method in ("get_asset_quote", "get_asset_depth"):

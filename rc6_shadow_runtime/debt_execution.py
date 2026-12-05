@@ -9,11 +9,12 @@ from decimal import Decimal, ROUND_FLOOR
 from functools import lru_cache
 from pathlib import Path
 
-from bs_instrument_contracts import aware_datetime, decimal_value
+from bs_instrument_contracts import CASH_CURRENCIES, aware_datetime, decimal_value
 from cf_sale_settlement import modeled_sale_settlement_date
 from co_market_sessions_hf6 import TZ, byma_paper_spot_open
 from iol_rest_readonly_rc6 import SYMBOL
 from rc6_fixed_income_iol_evidence import MAX_BOOK_AGE_SECONDS
+from rc6_iol_family_reference import iol_payment_currency
 from rc6_multisource_discovery import (
     FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256, canonical_family, canonical_market,
     canonical_settlement, dated_family_source_record,
@@ -23,6 +24,8 @@ from rc6_performance.costs import paper_cost_contract
 
 MARKET_FILE = Path(__file__).with_name("debt_market_20261205.json")
 MARKET_SHA256 = "7b228cf1dc73714539745556c9d02a127d7afb4b425eddcb2e6b9511bfe35af3"
+SCHEDULE_FILE = Path(__file__).with_name("debt_schedule_coverage_20261205.json")
+SCHEDULE_SHA256 = "2c2f83399cd2b45249713e804182513760e33f12082fad5bfa883ba4968c412e"
 OBSERVED = "OBSERVED_INPUT_MODEL"
 REPLAY = "HISTORICAL_REPLAY"
 FAMILIES = ("BONOS", "OBLIGACIONES")
@@ -62,6 +65,14 @@ def _market():
 
 def _source_date(raw):
     return aware_datetime(raw).astimezone(timezone.utc)
+
+
+@lru_cache(maxsize=1)
+def _coverage():
+    raw = SCHEDULE_FILE.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != SCHEDULE_SHA256:
+        raise ValueError("FI_SHADOW_SCHEDULE_REFERENCE_DIGEST")
+    return {tuple(row["identity"]): row for row in json.loads(raw)["instruments"]}
 
 
 def _exact(key, row):
@@ -105,6 +116,7 @@ def collect_debt_book(client, catalog, prior, rotation, now=None):
         return existing
     witnesses = {tuple(w["identity"]) for w in _market()["instruments"].values()}
     groups = _receipt_groups(prior, at)
+    coverage = _coverage()
     keys, routes = {}, {}
     for row in catalog:
         key = _key(row)
@@ -113,10 +125,9 @@ def collect_debt_book(client, catalog, prior, rotation, now=None):
         if key[2:] != ("BYMA", "ARS", "A-24HS") or key[1] not in FAMILIES:
             continue
         if key not in witnesses:
-            if key not in groups:
-                continue
             try:
-                _schedule(groups.get(key, []), prior.get("source"), key, None, at)
+                base = _archived_schedule(coverage.get(key), key, at)
+                _schedule(groups.get(key, []), prior.get("source"), key, base, at)
             except (KeyError, TypeError, ValueError, ArithmeticError):
                 continue
         if len(groups.get(key, [])) <= 1:
@@ -182,6 +193,11 @@ def _schedule(matched, source, key, fallback, at):
     if not isinstance(rows, list) or not 0 < len(rows) <= 250:
         raise ValueError("FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED")
     currency = flows.get("payment_currency")
+    stated = analytics.get("simulation_payment_currency")
+    provider_currency = analytics.get("provider_payment_currency")
+    if (currency not in CASH_CURRENCIES or (stated is not None and stated != currency)
+            or (provider_currency is not None and iol_payment_currency(provider_currency) != currency)):
+        raise ValueError("FI_SHADOW_FLOW_CURRENCY_UNVERIFIED")
     if fallback is None:
         if not matched[0].get("observed_at"):
             raise ValueError("FI_SHADOW_CONTRACT_CLOCK_REQUIRED")
@@ -190,7 +206,7 @@ def _schedule(matched, source, key, fallback, at):
             raise ValueError("FI_SHADOW_TERMS_NOT_KNOWN")
         if not isinstance(matched[0].get("financial_contract_v17"), dict) or not matched[0]["financial_contract_v17"]:
             raise ValueError("FI_SHADOW_QUOTE_BASIS_UNVERIFIED")
-        if currency not in {"ARS", "USD"} or analytics.get("simulation_payment_currency") != currency:
+        if stated != currency:
             raise ValueError("FI_SHADOW_FLOW_CURRENCY_UNVERIFIED")
         maturity = _maturity_day(analytics.get("maturity_date"))
         lot = _number(matched[0].get("units_per_lot"))
@@ -205,6 +221,13 @@ def _schedule(matched, source, key, fallback, at):
         raise ValueError("FI_SHADOW_FLOW_CONFLICT")
     result = {**fallback, "flows": rows, "known_at": received.isoformat(), "source_at": earliest.isoformat(),
               "reference": "IOL_FAMILY_REFERENCE:" + key[0] + ":" + received.isoformat()}
+    # Coupon geography and yields belong to their source trading series.
+    # Drop any dated yield when the new observation does not support it.
+    tir = analytics.get("model_tir") if analytics.get("simulation_symbol") == key[0] else None
+    result.update(provider_payment_currency=analytics.get("provider_payment_currency", currency),
+                  analytics_symbol=analytics.get("analytics_symbol", key[0]),
+                  simulation_symbol=analytics.get("simulation_symbol", key[0]),
+                  tir=tir, tir_at=flows.get("simulation_calculated_at") if tir is not None else None)
     contract = matched[0].get("financial_contract_v17")
     if contract:
         if not isinstance(contract, dict):
@@ -239,6 +262,14 @@ def _schedule(matched, source, key, fallback, at):
             raise ValueError("FI_SHADOW_LOT_MISMATCH")
         result["anchor"] = str(price)
     return result
+
+
+def _archived_schedule(receipt, key, at):
+    if not receipt or "record" not in receipt or _source_date(receipt["known_at"]) > at:
+        return None
+    terms = _schedule([receipt["record"]], "IOL_MCP", key, None, at)
+    terms["reference"] = SCHEDULE_SHA256 + ":" + key[0]
+    return terms
 
 
 def _book(sources, snapshot, key):
@@ -325,12 +356,14 @@ def _row(key, date_key, basis, terms):
                        "depth_basis": ("DISPLAYED_SIZE_ASSUMED_VN_TEN_PERCENT_LIMIT" if basis == OBSERVED
                                        else "HYPOTHETICAL_TEN_VN_NO_HISTORICAL_DEPTH"),
                        "schedule_known_at": terms["known_at"], "schedule_source_at": terms["source_at"],
+                       "provider_payment_currency": terms.get("provider_payment_currency"),
+                       "analytics_symbol": terms.get("analytics_symbol"), "simulation_symbol": terms.get("simulation_symbol"),
                        "fee_basis": "IOL_PUBLIC_GOLD_ESTIMATE_ACCOUNT_UNVERIFIED",
                        "book_basis": ("IOL_REST_TOP_ASSUMED_PER_VERIFIED_QUOTED_LOT" if basis == OBSERVED
                                       else "IOL_TRADE_PLUS_MINUS_10_BPS_HYPOTHETICAL_NO_DEPTH"),
                        "projected_payment": next_flow, "projected_payments_remaining": len(remaining),
                        "model_tir_at_reference": terms.get("tir"), "tir_source_at": terms.get("tir_at"),
-                       "tir_currency": terms["flows"][0]["currency"] if terms["flows"] else None,
+                       "tir_currency": terms["flows"][0]["currency"] if terms.get("tir") is not None else None,
                        "schedule_authority": "DATED_IOL_PROJECTION_ISSUER_TERMS_UNVERIFIED",
                        "coupon_cash_booked": False},
             "evidence": {"schedule": terms["reference"], "authority": "SHADOW_ONLY",
@@ -359,6 +392,29 @@ def _scenario(bid, qty, lot, entry, policy, at):
         result.append({"scenario": name, "hypothetical_exit_cash": _money(proceeds),
                        "hypothetical_net_pnl": _money(proceeds - entry)})
     return result
+
+
+def _dated_price_scenarios(case, key, receipt):
+    """Price-only sensitivity, with a dated last trade and no presumed depth or payments."""
+    observation = receipt.get("dated_last_trade")
+    if not observation:
+        return
+    trade_at = _source_date(observation["trade_at"])
+    lot = _number(observation["lot_vn"])
+    price, unit = _number(observation["lot_price"]), _number(observation["unit_price"])
+    if price != unit * lot or observation["currency"] != key[3]:
+        return
+    # The public fee estimate became known on 5 Dec. Reprice the 4 Dec
+    # observation only after the fee and the reference were received.
+    known = _source_date(receipt["known_at"])
+    policy, _ = _fee_contract(key, known)
+    if policy.binding_error(known):
+        return
+    gross = unit.quantize(CENTS)
+    case["detail"].update(scenarios=_scenario(price, Decimal(1), lot, gross + policy.leg_cost(
+        gross, decision_at=known), policy, known), scenario_quantity_vn="1",
+        scenario_basis="DATED_LAST_TRADE_PLUS_MINUS_3_PERCENT_NO_DEPTH_OR_COUPONS",
+        scenario_trade_at=trade_at.isoformat(), scenario_unit_price=str(unit))
 
 
 def _step(case, key, terms, at, book, opened=None):
@@ -521,13 +577,25 @@ def evaluate(sources, as_of):
             if isinstance(identity, list) and len(identity) == 5 and identity[1] in FAMILIES:
                 active.setdefault(tuple(identity), []).append(row)
     missing = {"lot": None, "known_at": None, "source_at": None, "flows": [], "reference": None}
-    for key in sorted(set(groups) | set(terms_by_key) | set(active)):
+    coverage = _coverage()
+    books = snapshot.get("fixed_income_shadow_books") or {}
+    quoted = set()
+    if isinstance(books, dict):
+        for k, receipt in coverage.items():
+            book = books.get(k[0])
+            if isinstance(book, dict) and _exact(k, book) and _source_date(receipt["known_at"]) <= at:
+                quoted.add(k)
+    for key in sorted(set(groups) | set(terms_by_key) | set(active) | quoted):
         base = terms_by_key.get(key)
+        receipt = coverage.get(key)
         opened = active.get(key, [])
         case = _row(key, day, OBSERVED, base or missing)
         try:
             if key[2:] != ("BYMA", "ARS", "A-24HS"):
                 raise ValueError("FI_SHADOW_VARIANT_UNSUPPORTED")
+            archive = _archived_schedule(receipt, key, at)
+            if archive and (not base or _source_date(archive["known_at"]) > _source_date(base["known_at"])):
+                base = archive
             terms = _schedule(groups.get(key, ()), snapshot.get("source"), key, base, at)
             case = _row(key, day, OBSERVED, terms)
             if len(opened) > 1:
@@ -544,6 +612,13 @@ def evaluate(sources, as_of):
             case = _step(case, key, terms, at, book, opened[0] if opened else None)
         except (TypeError, KeyError, ValueError, ArithmeticError) as exc:
             reason = str(exc) if str(exc).startswith("FI_SHADOW_") else "FI_SHADOW_EVIDENCE_INVALID"
+            if (reason == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED" and receipt and receipt.get("reason")
+                    and _source_date(receipt["known_at"]) <= at):
+                reason = receipt["reason"]
+                case["source_at"] = receipt["known_at"]
+                case["evidence"].update(schedule_check=SCHEDULE_SHA256 + ":" + key[0],
+                                        schedule_checked_at=receipt["known_at"])
+                _dated_price_scenarios(case, key, receipt)
             if len(opened) == 1:
                 case = {**opened[0], "detail": {**opened[0]["detail"], "last_hold_reason": reason}}
             else:
