@@ -1,4 +1,5 @@
 """Economics, samples, factual exits and explicitly limited experiments."""
+from datetime import date
 import re
 from cg_paper_workspace import artifact_root
 from dg_dashboard_daily_result_ux_hf6 import public_report_row
@@ -16,7 +17,13 @@ def _public_text(value):
     ) else str(sanitized(text))
 
 
-def _action4_card(p, *, publication=None):
+def _session_selector(label, selected, latest=None):
+    maximum = f" max='{e(latest)}'" if latest else ""
+    return (f"<form method='get'><label>{e(label)} <input type='date' name='rueda' value='{e(selected)}'{maximum}>"
+            "</label> <button type='submit'>Consultar rueda</button></form>")
+
+
+def _action4_card(p, *, publication=None, download=True):
     """Show the already published PAPER audit; page views never run the job."""
     payload, state = publication if publication is not None else p.bounded_file(
         "reports/rc6_action4_auditoria_latest.json", root=artifact_root(p.store.path))
@@ -55,7 +62,7 @@ def _action4_card(p, *, publication=None):
     return ("<section class='panel'><h2>Action 4 · auditoría publicada</h2>"
             "<p class='muted'>Recibo histórico PAPER; su fecha no certifica la rueda actual.</p>"
             f"<dl class='facts'>{rows}</dl>" + lesson_panel +
-            "<a class='text-link' href='/api/reports/action4'>Descargar auditoría JSON autenticada</a></section>")
+            ("<a class='text-link' href='/api/reports/action4'>Descargar auditoría JSON autenticada</a>" if download else "") + "</section>")
 
 
 def _profile_decisions_panel(page):
@@ -129,9 +136,8 @@ def render(p, destination, tab):
             if counts else page.reason.split(" · ")[0],
             kind='number' if counts else 'text')
             for key in ('WOULD_CONFIRM','WOULD_WARN','WOULD_REJECT','INSUFFICIENT_EVIDENCE'))+"</div>"
-        selector = ("<form method='get'><label>Rueda de aprendizaje <input type='date' name='rueda' value='" +
-                    e(p.filters.get("rueda") or page.learning_session or "") +
-                    "'></label> <button type='submit'>Consultar rueda</button></form>") if page.source.startswith("Cierre de aprendizaje") else ""
+        selector = (_session_selector("Rueda de aprendizaje", p.filters.get("rueda") or page.learning_session or "")
+                    if page.source.startswith("Cierre de aprendizaje") else "")
         return links+note+selector+decision_panel+cards+render_table(p,destination,tab,page,'Aprendizaje contrafáctico histórico',
             fields('symbol|Ticker;profile|Perfil SHADOW;original_decision|Decisión factual;evidence_at|Fecha de evidencia|datetime;outcome|Comparación|status;currency|Moneda'),
             fields('family|Familia;market|Mercado;settlement|Liquidación;candidate_id|Evidence ID;compared_at|Comparación|time;reason|Límite / fundamento;entry_authority|Autoridad de entrada'),
@@ -171,11 +177,26 @@ def render(p, destination, tab):
                             fields("preregistered|Preregistro;economic_exit_lab|Economic/exit lab;observations|Observaciones;reason|Limitación;promotion|Promoción automática"),
                             note="Experimentos preregistrados. NO automatic promotion. OBSERVE_ONLY/SHADOW conservan entry_authority=false.")
     if tab == "cierre-diario":
-        from .daily import comparison_receipts, current_close, hold_reasons
+        from .daily import comparison_receipts, current_close, hold_reasons, report_session
+        today = p.now.astimezone(TZ).date()
+        raw = p.filters.get("rueda") or today.isoformat()
+        try:
+            session = date.fromisoformat(raw)
+        except ValueError:
+            session = None
+        if session is None or session.isoformat() != raw or session > today:
+            return _session_selector("Rueda del journal (ART)", "", today) + notice("Elegí una fecha válida hasta " + today.isoformat() + " (ART).")
+        day = session.isoformat()
+        selector = _session_selector("Rueda del journal (ART)", day, today)
         publication = p.bounded_file("reports/rc6_action4_auditoria_latest.json", root=artifact_root(p.store.path))
-        day = p.now.astimezone(TZ).date().isoformat()
-        closed = current_close(p, publication)
-        heading = "Cierre certificado por Action 4" if closed else "Corte parcial · pendiente del recibo de cierre de esta rueda"
+        certified = current_close(p, publication, session)
+        same_report = report_session(p, publication) == session
+        heading = "Cierre certificado por Action 4" if certified else "Corte parcial · pendiente del recibo de cierre de esta rueda"
+        report_card = (_action4_card(p, publication=publication, download=session == today) if same_report else
+                       notice("El recibo Action 4 disponible no acredita la fecha y el origen PRODUCTION_PAPER de este cierre."))
+        if same_report and not certified:
+            heading = "Recibo de la rueda · correspondencia con el release actual pendiente"
+        learning = f"<a href='/analitica/contrafactuales?rueda={day}'>Aprendizaje de la rueda seleccionada</a>"
         note = ("Por moneda, familia y estrategia. Cada posición cerrada cuenta una vez e incluye sus parciales. "
                 "El drawdown realizado sigue el PnL neto en orden de cierre. La valuación de cartera usa su serie patrimonial.")
         detail = fields("family|Familia;gross_pnl|PnL bruto|money;wins|Cierres ganadores|count;losses|Cierres perdedores|count;"
@@ -184,7 +205,8 @@ def render(p, destination, tab):
                         "holding_time|Duración media de posición (s)|number;clock_coverage|Muestra de duración;"
                         "exit_reasons|Motivos de salida;reason_coverage|Muestra de motivos;as_of|Último cierre|datetime")
         causal = ("<section class='panel'><h2>Evidencia adicional de la rueda</h2>"
-                  "<p>" + e(hold_reasons(p)) + "</p><p>" + e(comparison_receipts(p)) + "</p>"
+                  "<p>" + e(hold_reasons(p, session)) + "</p>" +
+                  ("<p>" + e(comparison_receipts(p)) + "</p>" if session == today else "<p>" + learning + "</p>") +
                   "<p><a href='/en-vivo/decisiones'>Motivos de HOLD por decisión</a> · "
                   "<a href='/universo/discovery'>Descubrimientos y hora de selección</a> · "
                   "<a href='/analitica/experimentos'>Laboratorio y muestra OOS</a> · "
@@ -192,9 +214,9 @@ def render(p, destination, tab):
                   "<p>Para medir oportunidades tardías se necesitan la señal original, la hora de selección y la ventana. "
                   "El baseline de caja o caución exige capital, tasa y plazo comparables. El edge requiere "
                   "una muestra fuera del entrenamiento. El ledger de cierres no certifica estas comparaciones.</p></section>")
-        return (notice(heading + " · " + day + " · " + clock_text(p.now.isoformat()))
-                + _action4_card(p, publication=publication) + committed_funnel(p)
-                + render_table(p, destination, tab, p.performance(today=True), "Journal de la rueda · ART", PERFORMANCE,
+        return (selector + notice(heading + " · " + day + " · Consultado " + clock_text(p.now.isoformat()))
+                + report_card + (committed_funnel(p) if session == today else "")
+                + render_table(p, destination, tab, p.performance(today=True, session=session), "Journal de la rueda · ART", PERFORMANCE,
                                detail, aggregate=True, note=note) + causal)
     columns = p.store.columns("report_registry")
     visible = " AND ".join(f"COALESCE(UPPER(TRIM({name})), '') <> 'IA_SEMANAL'"

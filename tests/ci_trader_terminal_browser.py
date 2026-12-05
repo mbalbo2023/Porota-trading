@@ -185,6 +185,36 @@ def require_strategy_reason_wrap(page, database, now):
             "iol_without_selection": missing, "iol_live_selection": iol, "ppi_committed_control": ppi}
 
 
+def require_journal_session(page, origin, today):
+    """Select an empty historical wheel, then re-open the factual daily cohort and its dialog."""
+    from playwright.sync_api import expect
+    from rc6_trader_dashboard.projection import TZ
+
+    day = today.astimezone(TZ).date().isoformat()
+    path = "/analitica/cierre-diario"
+    page.goto(origin + path)
+    field = page.get_by_label("Rueda del journal (ART)")
+    rows = page.locator("#main-table tr[data-row]")
+    expect(field).to_have_value(day)
+    initial = rows.count()
+    assert initial > 0
+    for selected in ("1999-01-01", day):
+        field.fill(selected)
+        with page.expect_navigation(wait_until="domcontentloaded") as event:
+            page.get_by_role("button", name="Consultar rueda").click()
+        assert event.value and event.value.ok and parse_qs(urlsplit(page.url).query) == {"rueda": [selected]}
+        expect(field).to_have_value(selected)
+        expect(rows).to_have_count(initial if selected == day else 0)
+        if selected != day:
+            expect(page.locator("#terminal-content a[href='/analitica/contrafactuales?rueda=1999-01-01']")).to_be_visible()
+    button = rows.first.locator("button[data-detail-dialog]")
+    button.click()
+    expect(rows.first.get_by_role("dialog")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(button).to_be_focused()
+    return {"historical_empty": True, "operator_selected": True, "today_cohorts": initial, "detail_focus": True}
+
+
 def run_exact(output, channel):
     from playwright.sync_api import sync_playwright
 
@@ -194,11 +224,12 @@ def run_exact(output, channel):
               "market_provider": os.environ.get("POROTA_RC6_MARKET_PROVIDER", RELEASE_PROVIDER)}
     try:
         with tempfile.TemporaryDirectory(prefix="porota-trader-ui-") as temporary, release_fixture(temporary) as (database, now):
-            with sync_playwright() as playwright, playwright.chromium.launch(channel=channel) as browser:
-                result["strategy_profile"] = require_strategy_reason_wrap(browser.new_page(), database, now)
-                result["strategy_reason_wrap_widths"] = list(REASON_WIDTHS)
             validation_script_sent = Event()
             with serve_fixture(database, slow_navigation=True, validation_script_sent=validation_script_sent) as base_url:
+                with sync_playwright() as playwright, playwright.chromium.launch(channel=channel) as browser:
+                    result["strategy_profile"] = require_strategy_reason_wrap(browser.new_page(), database, now)
+                    result["strategy_reason_wrap_widths"] = list(REASON_WIDTHS)
+                    result["daily_journal_session"] = require_journal_session(browser.new_page(), base_url, now)
                 visual.navigate(base_url, result, channel=channel)
                 visual.require_full_coverage(result)
                 assert validation_script_sent.is_set(), "The partial validation document was never exercised"

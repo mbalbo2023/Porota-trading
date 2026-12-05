@@ -14,7 +14,7 @@ import os
 import re
 from datetime import datetime, timezone
 from typing import Any
-from urllib.request import Request, urlopen
+from urllib.request import BaseHandler, Request, build_opener, urlopen
 
 from rc6_dynamic_universe.common import digest, stamp
 from rc6_shadow_runtime.source_authority import (VERSION as AUTHORITY_VERSION, native_time, receipt_time, resolve_field, source_rank)
@@ -375,7 +375,25 @@ def parse_public_payload(source: str, url: str, body: bytes, http_status: int = 
         "source_record_count": len(raw_records),
     }
 
-def _byma_post(url: str, endpoint: str, family: str) -> dict[str, Any]:
+class PublicCaptureWindowClosed(Exception):
+    """The scheduled market capture crossed its boundary before another request."""
+
+
+class _PublicSessionGuard(BaseHandler):
+    def __init__(self, session_open):
+        self.session_open = session_open
+
+    def http_request(self, request):
+        # urllib executes request processors again on each HTTP(S) redirect.
+        if not self.session_open():
+            raise PublicCaptureWindowClosed
+        return request
+
+    https_request = http_request
+
+
+def _byma_post(url: str, endpoint: str, family: str, *, open_request=None) -> dict[str, Any]:
+    open_request = open_request or urlopen
     target = url.rstrip("/") + "/vanoms-be-core/rest/api/bymadata/free/" + endpoint
     records, pages = [], []
     expected_total = None
@@ -388,7 +406,7 @@ def _byma_post(url: str, endpoint: str, family: str) -> dict[str, Any]:
             "User-Agent": "Porota-RC6-read-only/1.0",
             "Accept": "application/json", "Content-Type": "application/json",
         })
-        with urlopen(request, timeout=float(os.getenv("POROTA_PUBLIC_SOURCE_TIMEOUT", "15"))) as response:
+        with open_request(request, timeout=float(os.getenv("POROTA_PUBLIC_SOURCE_TIMEOUT", "15"))) as response:
             payload = response.read(MAX_BYTES + 1)
             status = int(getattr(response, "status", 200))
         if len(payload) > MAX_BYTES:
@@ -420,7 +438,7 @@ def _byma_post(url: str, endpoint: str, family: str) -> dict[str, Any]:
         "expected_total":expected_total,"observed_at":_now()}
 
 
-def _collect_byma_public(base_url: str) -> dict[str, Any]:
+def _collect_byma_public(base_url: str, *, open_request=None) -> dict[str, Any]:
     merged: list[dict[str, Any]] = []
     endpoint_results = []
     errors = []
@@ -434,9 +452,11 @@ def _collect_byma_public(base_url: str) -> dict[str, Any]:
     )
     for endpoint, family in endpoint_families:
         try:
-            result = _byma_post(base_url, endpoint, family)
+            result = _byma_post(base_url, endpoint, family, open_request=open_request)
             endpoint_results.append(result)
             merged.extend(result.get("records", []))
+        except PublicCaptureWindowClosed:
+            raise
         except Exception as exc:
             errors.append(f"{endpoint}:{type(exc).__name__}:{str(exc)[:120]}")
     # Preserve one row per symbol/settlement/currency; CEDEARs can overlap only
@@ -461,13 +481,16 @@ def _collect_byma_public(base_url: str) -> dict[str, Any]:
     }
 
 
-def collect_public_sources(urls: dict[str, str] | None = None) -> dict[str, Any]:
+def collect_public_sources(urls: dict[str, str] | None = None, *, session_open=None) -> dict[str, Any]:
     results = []
     selected = urls or SOURCE_URLS
+    open_request = urlopen if session_open is None else build_opener(_PublicSessionGuard(session_open)).open
     for source, url in selected.items():
         if source == "BYMA" and "open.bymadata.com.ar" in url:
             try:
-                results.append(_collect_byma_public(url))
+                results.append(_collect_byma_public(url, open_request=open_request))
+            except PublicCaptureWindowClosed:
+                raise
             except Exception as exc:
                 results.append({"source": source, "url": url, "status": "UNAVAILABLE",
                                 "http_status": None, "record_count": 0,
@@ -479,12 +502,14 @@ def collect_public_sources(urls: dict[str, str] | None = None) -> dict[str, Any]
                 "User-Agent": "Porota-RC6-read-only/1.0",
                 "Accept": "application/json,text/html;q=0.9",
             })
-            with urlopen(request, timeout=float(os.getenv("POROTA_PUBLIC_SOURCE_TIMEOUT", "15"))) as response:
+            with open_request(request, timeout=float(os.getenv("POROTA_PUBLIC_SOURCE_TIMEOUT", "15"))) as response:
                 body = response.read(MAX_BYTES + 1)
                 status = int(getattr(response, "status", 200))
             if len(body) > MAX_BYTES:
                 raise ValueError("PUBLIC_SOURCE_RESPONSE_TOO_LARGE")
             results.append(parse_public_payload(source, url, body, status))
+        except PublicCaptureWindowClosed:
+            raise
         except Exception as exc:
             results.append({
                 "source": source, "url": url, "status": "UNAVAILABLE", "http_status": None,

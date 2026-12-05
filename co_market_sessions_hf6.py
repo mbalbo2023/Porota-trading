@@ -4,13 +4,8 @@ RC5 centraliza aquí los relojes que usa POROTA. No convierte una ventana de
 mercado en autorización para operar: la capacidad de órdenes reales continúa
 BLOCKED y las familias no verificadas siguen fail-closed.
 
-BYMA publicó el Comunicado 19024 el 2026-09-22 como referencia vigente de horarios.
-La página pública actual de horarios apunta a un PDF ajeno (INFORME BYMA 2026),
-por lo que RC5 no infiere subastas/cierres especiales desde ese adjunto roto.
-Para el PAPER spot que POROTA ya simula se promueve únicamente la ventana
-regular 10:30 <= t < 17:00, consistente con la extensión de negociación vigente
-y con páginas operativas actuales de BYMA. El archivo local usa un reloj de
-fuente separado para las series T+1 auditadas.
+El Comunicado 19031 rige desde el 2 de noviembre de 2026. PAPER spot usa
+10:30 <= t < 17:00. El archivo local aplica la franja de cada serie T+1.
 """
 from __future__ import annotations
 
@@ -18,7 +13,9 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 
-from ak_byma_t1_source_clock import BYMA_T1_EXACT_SETTLEMENTS, estado_negociacion_fuente_byma
+from ak_byma_t1_source_clock import (
+    BYMA_T1_EXACT_SETTLEMENTS, BYMA_T1_REGULAR_HOURS_LIMITED_DAYS, estado_negociacion_fuente_byma,
+)
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 
@@ -37,10 +34,10 @@ class MarketSession:
 
 # ---- BYMA -----------------------------------------------------------------
 BYMA_HOURS_SOURCE = (
-    "https://www.byma.com.ar/comunicados/com19024-horarios"
+    "https://www.byma.com.ar/comunicados/com19031-horarios"
 )
-BYMA_HOURS_SOURCE_DATE = date(2026, 9, 22)
-BYMA_HOURS_COMMUNICATION = "19024"
+BYMA_HOURS_SOURCE_DATE = date(2026, 10, 28)
+BYMA_HOURS_COMMUNICATION = "19031"
 BYMA_CURRENT_HOURS_PAGE = "https://www.byma.com.ar/mercado/horarios"
 
 # Source-history clocks from COM19031 (effective 02-Nov-2026).
@@ -69,9 +66,7 @@ BYMA_PAPER_SPOT = MarketSession(
     source=BYMA_HOURS_SOURCE,
     source_date=BYMA_HOURS_SOURCE_DATE,
     notes=(
-        "RC6 PAPER regular only; comunicado vigente 19024. "
-        "Adjunto horario público 2026-09-05 detectado mal enlazado; "
-        "subastas y sesiones extendidas no se infieren ni se habilitan."
+        "RC6 PAPER spot 10:30–17:00. Las franjas de fuente tienen contrato por serie."
     ),
 )
 
@@ -81,8 +76,8 @@ BYMA_T1_EQUITY_SOURCE = MarketSession(
     regular_open=BYMA_PAPER_SPOT_OPEN,
     regular_close=time(18, 0),
     preopen_start=None,
-    source="https://www.byma.com.ar/comunicados/com19031-horarios",
-    source_date=date(2026, 10, 28),
+    source=BYMA_HOURS_SOURCE,
+    source_date=BYMA_HOURS_SOURCE_DATE,
     notes="Regular trading window for exact T+1 equities and CEDEARs.",
 )
 
@@ -141,7 +136,7 @@ def byma_source_session_for(day: date, *, market: str, family: str,
         day, market=market, family=family, settlement=settlement)
     if base_session is None or state not in {"REGULAR", "LIMITED_T1_SOURCE_ONLY"}:
         return None
-    if (state == "REGULAR"
+    if ((state == "REGULAR" or day in BYMA_T1_REGULAR_HOURS_LIMITED_DAYS)
             and BYMA_EOD_FLOOR_EFFECTIVE_DATE <= day <= BYMA_T1_SOURCE_REVIEWED_THROUGH
             and family.upper() in {"ACCIONES", "CEDEARS"}
             and str(settlement or "").strip().upper() in BYMA_T1_EXACT_SETTLEMENTS):
@@ -209,5 +204,5 @@ def byma_schedule_status() -> dict:
         "interval": "[10:30,17:00)",
         "extended_sessions_enabled": False,
         "unverified_special_sessions": "FAIL_CLOSED",
-        "public_attachment_status": "MISLINKED_UNRELATED_PDF_OBSERVED_2026-09-05",
+        "public_attachment_status": "COM19031_PDF_VERIFIED",
     }

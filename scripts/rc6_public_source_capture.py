@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """One-shot read-only capture of public BYMA, CNV and A3 pages.
 
-This is intentionally not scheduled every minute. It records only what the
-public response actually contains; HTML/JavaScript landing pages remain
+The market timer schedules a bounded capture. It records only what the
+public response actually contains. HTML/JavaScript landing pages remain
 REFERENCE_ONLY and never become instrument evidence by inference.
 """
 from __future__ import annotations
@@ -12,17 +12,18 @@ import json
 import os
 from pathlib import Path
 
-from rc6_source_consolidation import collect_public_sources
+from co_market_sessions_hf6 import byma_paper_spot_open
+from rc6_source_consolidation import PublicCaptureWindowClosed, collect_public_sources
 
 
-def capture(output: str | Path) -> dict:
+def capture(output: str | Path, *, session_open=None) -> dict:
     """Capture the single structured public-source snapshot used by RC6.
 
     BYMA discovery happens here and nowhere in the morning authority watcher.
     The watcher consumes this exact atomic file so instrument discovery and
     authority-change detection cannot diverge into two independent scrapers.
     """
-    result = collect_public_sources()
+    result = collect_public_sources(session_open=session_open)
     target = Path(output)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_suffix(target.suffix + ".tmp")
@@ -42,7 +43,12 @@ def main() -> int:
         "/opt/porota-trading/data/market/rc6_public_sources_latest.json",
     ))
     args = parser.parse_args()
-    result = capture(args.output)
+    regular_cycle = os.getenv("POROTA_PUBLIC_MARKET_CYCLE") == "1"
+    try:
+        result = capture(args.output, session_open=byma_paper_spot_open if regular_cycle else None)
+    except PublicCaptureWindowClosed:
+        print("PUBLIC_SOURCE_CAPTURE=NOT_DUE_PHASE")
+        return 0
     target = Path(args.output)
     print("PUBLIC_SOURCE_CAPTURE=" + json.dumps({
         "schema": result.get("schema"),

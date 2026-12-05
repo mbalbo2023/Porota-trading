@@ -532,8 +532,8 @@ class Projection:
         value = group["stages"].get(stage, 0)
         return value if type(value) is int and value >= 0 else None
 
-    def daily_where(self, column):
-        start = datetime.combine(self.now.astimezone(TZ).date(), datetime.min.time(), TZ)
+    def daily_where(self, column, session=None):
+        start = datetime.combine(session or self.now.astimezone(TZ).date(), datetime.min.time(), TZ)
         return f"julianday({column})>=julianday(?) AND julianday({column})<julianday(?)", (
             start.isoformat(), (start + timedelta(days=1)).isoformat())
 
@@ -637,13 +637,13 @@ class Projection:
             row = s.query("SELECT COUNT(*) total,SUM(CASE WHEN can_simulate=1 AND upper(status)='AVAILABLE' THEN 1 ELSE 0 END) ready FROM candidate_identity_v2")
             if row:
                 result.update(READY=row[0]["ready"] or 0, catalog_candidates=row[0]["total"])
-        if "status" in s.columns("paper_positions"):
-            row = s.query("SELECT COUNT(*) n FROM paper_positions WHERE status='OPEN'")
+        if {"status", "source"} <= s.columns("paper_positions"):
+            row = s.query("SELECT COUNT(*) n FROM paper_positions WHERE source='PRODUCTION_PAPER' AND status='OPEN'")
             if row:
                 result["open_positions"] = row[0]["n"]
             if "closed_at" in s.columns("paper_positions"):
                 condition, params = self.daily_where("closed_at")
-                row = s.query("SELECT COUNT(*) n FROM paper_positions WHERE status='CLOSED' AND " + condition, params)
+                row = s.query("SELECT COUNT(*) n FROM paper_positions WHERE source='PRODUCTION_PAPER' AND status='CLOSED' AND " + condition, params)
                 if row:
                     result["closed_today"] = row[0]["n"]
         # A coherent but stale generation is historical evidence, not live HOT/SIGNAL.
@@ -686,9 +686,11 @@ class Projection:
     def positions(self, closed=False, limit=10, today=False, *, detailed=True):
         s = self.store
         cols = s.columns("paper_positions")
+        if "source" not in cols:
+            return Page("paper_positions", reason="PAPER_POSITION_SOURCE_UNVERIFIED")
         if not {"status", "paper_id", "opened_at"} <= cols:
             return Page("paper_positions", reason="POSITION_SCHEMA_UNAVAILABLE")
-        where, params = ["status=?"], ["CLOSED" if closed else "OPEN"]
+        where, params = ["source='PRODUCTION_PAPER'", "status=?"], ["CLOSED" if closed else "OPEN"]
         if today and "closed_at" in cols:
             condition, args = self.daily_where("closed_at")
             where.append(condition)
@@ -1029,8 +1031,8 @@ class Projection:
                 WHERE id>COALESCE((SELECT MAX(id) FROM market_snapshots),0)-500
                 ORDER BY id DESC LIMIT 500''')
             positions = (s.query('SELECT '+s.select('paper_positions')+
-                         " FROM paper_positions WHERE status='OPEN' ORDER BY opened_at DESC LIMIT 10")
-                         if set(identity) | {'status','opened_at'} <= s.columns('paper_positions') else [])
+                         " FROM paper_positions WHERE source='PRODUCTION_PAPER' AND status='OPEN' ORDER BY opened_at DESC LIMIT 10")
+                         if set(identity) | {'status','opened_at','source'} <= s.columns('paper_positions') else [])
         finally:
             if s.connection is not None:
                 s.connection.set_progress_handler(None, 0)
@@ -1273,17 +1275,19 @@ class Projection:
         return {"state": "SAMPLED" if rows else UNKNOWN,"rows":rows,"cursors":cursors,
                 "scope":"Últimas 10 versiones locales; canasta observada, sin cobertura global"}
 
-    def performance(self, today=False):
+    def performance(self, today=False, *, session=None):
         s = self.store
         required = {"status", "currency", "asset_class", "strategy_version", "net_pnl", "gross_pnl", "entry_cost", "exit_cost"}
         columns = s.columns("paper_positions")
+        if "source" not in columns:
+            return Page("paper_positions", reason="PAPER_POSITION_SOURCE_UNVERIFIED")
         if not required <= columns:
             return Page("paper_positions", reason="PERFORMANCE_CURRENCY_ATTRIBUTION_UNAVAILABLE")
-        condition, params = "status='CLOSED'", ()
+        condition, params = "source='PRODUCTION_PAPER' AND status='CLOSED'", ()
         if today:
             if "closed_at" not in columns:
                 return Page("paper_positions", reason="PERFORMANCE_CLOSE_CLOCK_UNAVAILABLE")
-            day, params = self.daily_where("closed_at")
+            day, params = self.daily_where("closed_at", session)
             condition += " AND " + day + " AND julianday(closed_at)<=julianday(?)"
             params = (*params, self.now.isoformat())
         first_open = ("CASE WHEN COUNT(utc_clock(opened_at)) = COUNT(*) THEN MIN(utc_clock(opened_at)) END"
@@ -1334,10 +1338,10 @@ class Projection:
         """Factual, filter-matched win rate over every PAPER close in today's ART session."""
         s = self.store
         cols = s.columns("paper_positions")
-        if not {"status", "closed_at", "net_pnl"} <= cols:
+        if not {"source", "status", "closed_at", "net_pnl"} <= cols:
             return {"state": "SCHEMA_UNAVAILABLE", "sample": None, "wins": None, "win_rate": None}
         day, params = self.daily_where("closed_at")
-        where = ["status='CLOSED'", day]
+        where = ["source='PRODUCTION_PAPER'", "status='CLOSED'", day]
         values = list(params)
         for key, column in (("family", "asset_class"), ("currency", "currency"),
                             ("market", "market"), ("strategy", "strategy_version"),

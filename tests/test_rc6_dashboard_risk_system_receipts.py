@@ -31,7 +31,7 @@ def dashboard(tmp_path, monkeypatch):
             CREATE TABLE paper_daily_risk(day,currency,baseline_equity,limit_pct,loss_budget,
                 last_equity,daily_pnl,state,latched_at,evaluated_at,detail);
             CREATE TABLE paper_positions(paper_id,symbol,status,currency,market,asset_class,
-                settlement,opened_at,closed_at,entry_price,entry_cost,quantity,features_json,close_reason);
+                settlement,opened_at,closed_at,entry_price,entry_cost,quantity,features_json,close_reason,source);
             CREATE TABLE paper_fills(id,paper_id,side);
             CREATE TABLE paper_position_marks(paper_id,mark_price,book_at,marked_at);
             CREATE TABLE paper_equity_by_currency(id,currency,equity,measured_at);
@@ -57,7 +57,7 @@ def test_exposure_currency_bookmark_is_visible_paginated_and_local(dashboard):
     with sqlite3.connect(dashboard) as db:
         for i, currency in enumerate(["USD"] * 12 + ["ARS"]):
             db.execute("INSERT INTO paper_positions VALUES(?,?,'OPEN',?,'BYMA','ACCIONES','A-24HS',"
-                       "?,NULL,'5','0','2','{}',NULL)", (str(i), f"P{i}", currency, STAMP))
+                       "?,NULL,'5','0','2','{}',NULL,'PRODUCTION_PAPER')", (str(i), f"P{i}", currency, STAMP))
     markup, _ = routes.build_page("/riesgo/exposicion", {"currency":"usd", "q":"obsolete"}, dashboard)
     scoped = BeautifulSoup(markup, "html.parser")
     assert scoped.select_one("main p.source-line strong").get_text(strip=True) == "USD"
@@ -80,7 +80,7 @@ def test_open_exposure_clock_scoped_currency_read_failure(dashboard):
     assert "0 posiciones PAPER abiertas" in page(dashboard, "/riesgo/exposicion")
     with sqlite3.connect(dashboard) as db:
         db.execute("INSERT INTO paper_positions VALUES('demo','DEMO','OPEN','ARS','BYMA','ACCIONES',"
-                   "'A-24HS',?,NULL,'5','0','2',?,NULL)",
+                   "'A-24HS',?,NULL,'5','0','2',?,NULL,'PRODUCTION_PAPER')",
                    ((AT-timedelta(minutes=1)).isoformat(), '{"contract_cash_multiplier":"2"}'))
         db.execute("INSERT INTO paper_position_marks VALUES('demo','10',?,?)", (STAMP, STAMP))
     result = page(dashboard, "/riesgo/exposicion")

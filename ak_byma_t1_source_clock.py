@@ -4,7 +4,7 @@ The canonical BYMA non-operational calendar is deliberately byte-frozen by
 historical A92/A151 rescue provenance checks. This module imports that calendar
 instead of editing its original bytes or reproducing its holiday list.
 
-The 06-Nov-2026 negotiated-but-no-settlement exception is SOURCE_ONLY for
+Negotiation without same-day settlement is SOURCE_ONLY for
 audited exact T+1 contracts. This pure clock never authorizes orders, PAPER,
 settlement, provider GET, quota, or a published EOD/source receipt.
 """
@@ -14,8 +14,11 @@ from datetime import date
 import ak_byma_calendar as calendar
 
 
-# BYMA calendar official note (3), 06-Nov-2026: negotiation without settlement.
-BYMA_T1_SOURCE_ONLY_LIMITED_DAYS = frozenset({date(2026, 11, 6)})
+# BYMA's 2026 calendar, note (3), records trading without settlement.
+# The 07-Dec session uses regular hours (COM19031). The archived 06-Nov
+# coverage retains its previously verified 17:00 cutoff.
+BYMA_T1_REGULAR_HOURS_LIMITED_DAYS = frozenset({date(2026, 12, 7)})
+BYMA_T1_SOURCE_ONLY_LIMITED_DAYS = BYMA_T1_REGULAR_HOURS_LIMITED_DAYS | {date(2026, 11, 6)}
 BYMA_T1_SOURCE_ONLY_FAMILIES = frozenset({
     "ACCIONES", "CEDEARS", "BONOS", "LETRAS", "OBLIGACIONES",
 })
@@ -47,7 +50,7 @@ def estado_negociacion_fuente_byma(dia: date, *, market: str,
     """Return REGULAR, LIMITED_T1_SOURCE_ONLY or CLOSED for a source date.
 
     The exception is observational only: ``calendar.es_dia_habil_operativo``
-    remains False on November 6 and cannot be bypassed for PAPER/settlement.
+    remains False on these dates for PAPER/settlement.
     Unverified days/markets/contracts stay CLOSED.
     """
     if type(dia) is not date or str(market or "").strip().upper() != "BYMA":

@@ -1488,8 +1488,8 @@ def test_iol_gateway_catalog_swap_retains_open_exit_and_revokes_only_retired_str
         persist(db, GGAL)
     store.exit_positions = lambda: ([dict(zip(("symbol", "asset_class", "market", "currency",
                                                "settlement"), GGAL))], [])
-    allowed, opened, references = _iol_gateway_scopes(store, now=AT)
-    server.refresh_scope(allowed, opened=opened, reference_allowed=references)
+    allowed, opened, references, verified_t1 = _iol_gateway_scopes(store, now=AT)
+    server.refresh_scope(allowed, opened=opened, reference_allowed=references, verified_t1=verified_t1)
     prior = client.owner_status()
     assert client.prepare_trades([GGAL]) == 1
 
@@ -1499,9 +1499,9 @@ def test_iol_gateway_catalog_swap_retains_open_exit_and_revokes_only_retired_str
             db.execute("UPDATE financial_instrument_catalog SET status='STALE' WHERE ticker='GGAL'")
         else:
             db.execute("UPDATE candidate_identity_v2 SET status='HOLD',can_simulate=0 WHERE ticker='GGAL'")
-    allowed, opened, references = _iol_gateway_scopes(store, now=AT)
+    allowed, opened, references, verified_t1 = _iol_gateway_scopes(store, now=AT)
     assert GGAL in references and GGAL not in allowed["scanner"]
-    server.refresh_scope(allowed, opened=opened, reference_allowed=references)
+    server.refresh_scope(allowed, opened=opened, reference_allowed=references, verified_t1=verified_t1)
     current = client.owner_status()
     assert prior["session_generation"] == current["session_generation"]
     assert prior["catalog_scope_revision"] != current["catalog_scope_revision"]

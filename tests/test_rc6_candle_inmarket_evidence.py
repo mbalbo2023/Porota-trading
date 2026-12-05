@@ -7,11 +7,14 @@ import hashlib
 import io
 import sys
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from scripts.rc6_candle_inmarket_evidence import (
-    atomic_write_json, build_summary, collect_inputs, is_fresh,
+    IOL_SAMPLE_SOURCE, atomic_write_json, build_summary, collect_inputs, is_fresh, main,
 )
 
 
@@ -39,6 +42,7 @@ def _corrupt_root(path, table):
         stream.write(b'\xff')
 
 
+@patch.dict("os.environ", {"POROTA_RC6_MARKET_PROVIDER": "PPI"})
 class CandleIntegrityScopeRegressionTests(unittest.TestCase):
     def test_only_owned_table_btrees_are_checked_and_global_scope_is_explicit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -117,7 +121,6 @@ class CandleIntegrityScopeRegressionTests(unittest.TestCase):
             self.assertEqual(before,hashlib.sha256(db.read_bytes()).hexdigest())
 
     def test_failed_producer_publishes_explicit_partial_scope_without_global_claim(self):
-        from scripts.rc6_candle_inmarket_evidence import main
         with tempfile.TemporaryDirectory() as directory:
             db=Path(directory)/'failed.db';_scope_store(db);_corrupt_root(db,'candle_dirty')
             output=Path(directory)/'evidence.json'
@@ -130,7 +133,27 @@ class CandleIntegrityScopeRegressionTests(unittest.TestCase):
             self.assertEqual(result['integrity_scope'],'CANDLE_EVIDENCE_TABLES')
             self.assertEqual(result['global_database_integrity_status'],'NOT_ASSERTED_BY_THIS_EVIDENCE')
 
+    def test_journal_collection_failure_omits_private_paths_and_fallback_measurements(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "private-database"
+            latest = Path(directory) / "private-latest"
+            argv = ["verify", "--sample-source", IOL_SAMPLE_SOURCE, "--db-path", str(db),
+                    "--summary-path", str(latest), "--journal-receipt"]
+            for reason in ("SQLITE_CANTOPEN", "MISSING_REQUIRED_TABLES"):
+                stream = io.StringIO()
+                with patch.object(sys, "argv", argv), redirect_stdout(stream):
+                    self.assertEqual(main(), 1)
+                receipt = json.loads(stream.getvalue())
+                self.assertEqual(receipt["status"], "RED")
+                self.assertFalse(receipt["checks"]["schema_collected"])
+                self.assertEqual(receipt["collection_failure"], reason)
+                self.assertNotIn("current_cursor", receipt)
+                self.assertNotIn("dirty_due_bars", receipt)
+                self.assertNotIn("private", stream.getvalue())
+                db.touch()
 
+
+@patch.dict("os.environ", {"POROTA_RC6_MARKET_PROVIDER": "PPI"})
 class CandleInmarketEvidenceTests(unittest.TestCase):
     def summary(self, **overrides):
         values = dict(
@@ -183,6 +206,91 @@ class CandleInmarketEvidenceTests(unittest.TestCase):
             stored = json.loads(target.read_text())
             self.assertEqual(stored["status"], "GREEN")
             self.assertNotIn("token", json.dumps(stored).lower())
+
+
+def test_cli_without_source_uses_observer_provider_even_when_snapshot_cursor_advanced(tmp_path, monkeypatch):
+    path = tmp_path / "observer.db"
+    output = tmp_path / "evidence.json"
+    _scope_store(path)
+    monkeypatch.setattr(sys, "argv", ["verify-candles", "--db-path", str(path), "--baseline-cursor", "118740",
+                                      "--summary-path", str(output), "--observed-at", "2026-09-17T14:30:30+00:00"])
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    assert main() == 1
+    iol = json.loads(output.read_text())
+    assert iol["sample_source"] == IOL_SAMPLE_SOURCE
+    assert iol["checks"]["iol_receipts_both_resolutions"] is False
+    observed = iol["observed_at"]
+    collected = collect_inputs(db_path=str(path), observed_at=observed)
+    assert collected["sample_source"] == IOL_SAMPLE_SOURCE
+    summary = build_summary(baseline_cursor=118740, observed_at=observed,
+                            **{key: value for key, value in collected.items() if key != "sample_source"})
+    assert summary["checks"]["iol_receipts_both_resolutions"] is False
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
+    assert main() == 0
+    assert json.loads(output.read_text())["checks"]["cursor_strictly_advanced"] is True
+
+
+def test_missing_baseline_is_only_valid_for_receipt_based_iol_evidence(tmp_path, monkeypatch):
+    path = tmp_path / "observer.db"
+    output = tmp_path / "evidence.json"
+    _scope_store(path)
+    args = ["verify-candles", "--db-path", str(path), "--summary-path", str(output),
+            "--observed-at", "2026-09-17T14:30:30+00:00"]
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    assert main() == 1
+    iol = json.loads(output.read_text())
+    assert iol["baseline_cursor"] is None
+    assert iol["current_cursor"] == 118741
+    assert iol["checks"]["iol_receipts_both_resolutions"] is False
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
+    with pytest.raises(SystemExit) as missing:
+        main()
+    assert missing.value.code == 2
+
+
+@pytest.mark.parametrize("session", [None, "b" * 64], ids=["generation", "generation-and-session"])
+def test_iol_candles_accept_archived_day_counter_and_still_bind_price_to_receipt(tmp_path, session):
+    from be_paper_engine import PaperStore
+    from bl_candle_engine import SampleMaterializer, canonical, fingerprint, record_iol_trade_sample
+    from tests.test_rc6_iol_migration_offhost import AT, GGAL, reader
+
+    store = PaperStore(str(tmp_path / "sample.db"))
+    store.state(mode="PRODUCTION_PAPER", real_orders_sent=0)
+    market, _ = reader(tmp_path, GGAL)
+    observation = market.observe(GGAL)
+    trade = {"identity": list(GGAL), "trade_at": observation.current.provider_at,
+             "day_nominals": "1800", "gateway_generation": "a" * 64}
+    if session is not None:
+        trade["stream_session"] = session
+    observation = replace(observation, quote=replace(observation.quote, iol_trade_evidence=trade))
+    assert record_iol_trade_sample(store, observation, as_of=AT)
+    observed = (AT + timedelta(minutes=5)).isoformat()
+    assert SampleMaterializer(store).tick(observed)["versions"] == 2
+
+    def evidence():
+        inputs = collect_inputs(db_path=store.path, observed_at=observed, sample_source=IOL_SAMPLE_SOURCE)
+        return build_summary(baseline_cursor=None, observed_at=observed, **inputs)
+
+    with store.connect() as db:
+        receipt = json.loads(db.execute("SELECT body_json FROM historical_raw_archive").fetchone()[0])
+        assert receipt["iol_day_counter"]["nominals"] == "1800"
+        assert receipt["iol_day_counter"].get("stream_session") == session
+    result = evidence()
+    assert result["status"] == "GREEN"
+    assert result["iol_sampled_progress"] == {
+        "identity": list(GGAL), "known_at_by_resolution": {"1m": observed, "5m": observed}}
+    with store.connect() as db:
+        receipt["iol_day_counter"]["nominals"] = "1801"
+        db.execute("UPDATE historical_raw_archive SET body_json=?", (canonical(receipt),))
+    assert evidence()["status"] == "RED"
+    with store.connect() as db:
+        receipt["price"] = "9999"
+        db.execute("UPDATE historical_raw_archive SET body_json=?,body_hash=?", (canonical(receipt), fingerprint(receipt)))
+        db.execute("UPDATE candle_worker_state SET cursor=5")
+    result = evidence()
+    assert result["status"] == "RED"
+    assert result["checks"]["iol_receipts_both_resolutions"] is False
 
 
 if __name__ == "__main__":

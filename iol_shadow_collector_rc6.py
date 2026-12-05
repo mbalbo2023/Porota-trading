@@ -12,6 +12,8 @@ from datetime import date, datetime, time as clock_time, timezone
 from zoneinfo import ZoneInfo
 
 import ak_byma_calendar as byma
+from ak_byma_t1_source_clock import BYMA_T1_SOURCE_ONLY_LIMITED_DAYS
+from co_market_sessions_hf6 import byma_source_session_for
 import json
 from math import floor, isfinite
 import os
@@ -71,7 +73,7 @@ def is_operational_market_window(now: datetime | None = None, *,
     not an exact settlement. Actual late collection MUST also pass
     is_verified_late_contract_window(). Neither API authorizes PAPER opening.
     """
-    if now is not None and now.tzinfo is None:
+    if now is not None and (now.tzinfo is None or now.utcoffset() is None):
         return False
     local = (now or datetime.now(MARKET_TZ)).astimezone(MARKET_TZ)
     if local.year not in byma.ANIOS_AUDITADOS:
@@ -94,26 +96,47 @@ def is_operational_market_window(now: datetime | None = None, *,
     return False  # Futures/subtypes and unknown contracts need their own proof.
 
 
-def is_late_observation_window(now: datetime | None = None) -> bool:
-    """COM19031 date/time window for *considering* exact late identities.
-
-    The official BYMA schedule is segmented: variable-income T+1 and regular
-    options/plazos close at 18:00, but cash-immediate, fixed income and
-    cauciones close at 17:00. Some futures close at 18:00 and some at 15:00;
-    this observer does not carry their requisite subtype contract.
-    """
+def exact_t1_observation_phase(now: datetime | None = None) -> str | None:
+    """When only verified T+1 keys may be observed. Never admits PAPER."""
     if now is not None and (now.tzinfo is None or now.utcoffset() is None):
-        return False
+        return None
     local = (now or datetime.now(MARKET_TZ)).astimezone(MARKET_TZ)
     if (not COM19031_EFFECTIVE <= local.date() <= COM19031_REVIEWED_THROUGH
             or local.year not in byma.ANIOS_AUDITADOS):
-        return False
+        return None
     try:
-        if not byma.es_dia_habil_operativo(local.date()):
-            return False
+        if byma.es_dia_habil_operativo(local.date()):
+            return "LATE_T1" if MARKET_CLOSE <= local.time() < clock_time(18) else None
+        if local.date() in BYMA_T1_SOURCE_ONLY_LIMITED_DAYS:
+            # The last verified source close bounds dispatch. Individual keys
+            # are checked again against their own family and settlement.
+            session = byma_source_session_for(local.date(), market="BYMA",
+                                              family="ACCIONES", settlement="A-24HS")
+            if session and session.regular_open <= local.time() < session.regular_close:
+                return "LIMITED_T1"
     except (ValueError, TypeError, KeyError, OSError):
+        return None
+    return None
+
+
+def is_late_observation_window(now: datetime | None = None) -> bool:
+    now = now or datetime.now(MARKET_TZ)
+    return bool(exact_t1_observation_phase(now) and now.astimezone(MARKET_TZ).time() >= MARKET_CLOSE)
+
+
+def is_verified_t1_reference_window(now: datetime, *, family: str, market: str,
+                                    settlement: str, settlement_source: str) -> bool:
+    phase = exact_t1_observation_phase(now)
+    if (phase is None or str(market).strip().upper() != "BYMA"
+            or str(settlement).strip().upper() != "A-24HS"
+            or str(settlement_source).strip().upper() != "PPI_FIELD"):
         return False
-    return MARKET_CLOSE <= local.time() < clock_time(18, 0)
+    family = str(family).strip().upper()
+    if phase == "LATE_T1":
+        return family in COM19031_1800_FAMILIES
+    local = now.astimezone(MARKET_TZ)
+    session = byma_source_session_for(local.date(), market="BYMA", family=family, settlement="A-24HS")
+    return bool(session and session.regular_open <= local.time() < session.regular_close)
 
 
 def is_verified_late_contract_window(now: datetime | None = None, *,
@@ -125,11 +148,10 @@ def is_verified_late_contract_window(now: datetime | None = None, *,
     variable-income cash-immediate routes and all unidentified futures need
     their own verified adapter/segment before any after-17 collection.
     """
+    now = now or datetime.now(MARKET_TZ)
     return (is_late_observation_window(now)
-            and str(family).strip().upper() in COM19031_1800_FAMILIES
-            and str(market).strip().upper() == "BYMA"
-            and str(settlement).strip().upper() == "A-24HS"
-            and str(settlement_source).strip().upper() == "PPI_FIELD")
+            and is_verified_t1_reference_window(now, family=family, market=market,
+                                                settlement=settlement, settlement_source=settlement_source))
 
 
 class ReadOnlyMarketData(Protocol):
@@ -318,7 +340,7 @@ class RateGovernor:
                 "cooldown_seconds": cooldown,
             }
 
-    def acquire(self, *, reserve: int = 0) -> None:
+    def acquire(self, *, reserve: int = 0, admit: Callable[[], None] | None = None) -> None:
         now = self.clock()
         if now < self.open_until:
             raise CircuitOpenError("IOL_SHADOW_CIRCUIT_OPEN")
@@ -339,6 +361,8 @@ class RateGovernor:
             self._minute.expire(now)
             if now < self.open_until or self._minute.used >= self.capacity_per_minute - reserve:
                 raise CircuitOpenError("IOL_WIRE_BUDGET_HOLD")
+            if admit is not None:
+                admit()  # The pacing wait may have crossed the source close.
             self._minute.record(now)
             self._attempt_waited = delay > 0
             self.last = now

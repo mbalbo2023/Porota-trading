@@ -122,10 +122,12 @@ def build(db_path=None, now=None):
         has_asset_class = "asset_class" in position_columns
         position_scope = "ALL_PAPER_POSITION_FAMILIES" if has_asset_class else "LEGACY_SCHEMA_UNFILTERED"
         asset_select = ",asset_class" if has_asset_class else ""
+        has_position_source = "source" in position_columns
+        source_filter = " AND source='PRODUCTION_PAPER'" if has_position_source else ""
         positions = _rows(connection, f"""
             SELECT paper_id,status,opened_at,closed_at,close_reason{asset_select}
             FROM paper_positions
-            WHERE (date(opened_at, '-3 hours')=? OR date(closed_at, '-3 hours')=?)""",
+            WHERE (date(opened_at, '-3 hours')=? OR date(closed_at, '-3 hours')=?){source_filter}""",
             (day, day))
         gates = _rows(connection, """
             SELECT final_result, COUNT(*) AS total FROM trade_gate_evaluations
@@ -210,6 +212,7 @@ def build(db_path=None, now=None):
             "scope": "ALL_CONTRACT_FAMILIES_PAPER",
             "scope_evidence": {
                 "positions": position_scope,
+                "position_source": "PRODUCTION_PAPER" if has_position_source else "LEGACY_SOURCE_UNVERIFIED",
                 "position_families": dict(sorted(families.items())),
                 "gates_events_learning": "LEGACY_ACTIVITY_UNATTRIBUTED_BY_ASSET_CLASS",
                 "events": "AVAILABLE" if events is not None else "SOURCE_UNAVAILABLE",

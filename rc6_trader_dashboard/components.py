@@ -123,7 +123,8 @@ def fields(spec):
 
 RESULT_KEYS = {"net_pnl", "gross_pnl", "unrealized_pnl", "realized_pnl", "daily_pnl",
                "expectancy", "avg_win", "avg_loss"}
-PAGE_REASONS = {"SHADOW_CUT_NOT_FRESH": "El corte SHADOW está vencido. Revisá el worker y su hora de publicación.",
+PAGE_REASONS = {"PAPER_POSITION_SOURCE_UNVERIFIED": "El ledger no acredita el origen PRODUCTION_PAPER de sus posiciones.",
+                "SHADOW_CUT_NOT_FRESH": "El corte SHADOW está vencido. Revisá el worker y su hora de publicación.",
                 "LIVE_SELECTION_NOT_PUBLISHED": "El selector de rueda aún no publicó una selección.",
                 "LIVE_SELECTION_RELEASE_MISMATCH": "El SHA o el árbol de la selección difiere del release instalado.",
                 "LIVE_SELECTION_STALE": "La selección de rueda superó su vigencia de 120 s.",

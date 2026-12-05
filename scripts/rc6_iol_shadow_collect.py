@@ -16,10 +16,10 @@ import sqlite3
 from typing import Any
 
 from iol_rest_readonly_rc6 import IOLRestError, SOURCE as REST_SOURCE
-from iol_shadow_collector_rc6 import (CollectionPolicy, _atomic_json,
+from iol_shadow_collector_rc6 import (CollectionPolicy, _atomic_json, exact_t1_observation_phase,
                                       is_late_observation_window,
                                       is_operational_market_window,
-                                      is_verified_late_contract_window, run_batch)
+                                      is_verified_t1_reference_window, run_batch)
 import rc6_iol_family_reference as family_reference
 from rc6_iol_market_gateway import IOLGatewayReferenceClient
 from rc6_ppi_shared_feed import SharedFeedUnavailable
@@ -122,7 +122,7 @@ def _operational_universe() -> list[str]:
 
 
 def _late_verified_universe_with_source(now: datetime, scope: str) -> tuple[list[str], str]:
-    """After 17:00, admit only exact BYMA/T+1 identities verified by PPI.
+    """In restricted sessions, admit only exact BYMA/T+1 identities verified by PPI.
 
     BYMA COM19031 (02-Nov-2026, replacing COM19024) does not extend immediate
     settlement, fixed income, cauciones or every future to 18:00. Its separate
@@ -131,7 +131,8 @@ def _late_verified_universe_with_source(now: datetime, scope: str) -> tuple[list
     family-only catalog queries are unsafe. No emergency ticker fallback,
     IOL reauthentication, writes to the DB or PAPER admission occur here.
     """
-    if not is_late_observation_window(now):
+    phase = exact_t1_observation_phase(now)
+    if phase is None:
         return [], "NOT_LATE_WINDOW"
     try:
         conn = sqlite3.connect(f"file:{DEFAULT_DB}?mode=ro", uri=True, timeout=2)
@@ -140,7 +141,7 @@ def _late_verified_universe_with_source(now: datetime, scope: str) -> tuple[list
             rows = conn.execute(
                 "SELECT ticker,instrument_type,market,currency,settlement,settlement_source "
                 "FROM financial_instrument_catalog WHERE status='AVAILABLE' "
-                "AND upper(instrument_type) IN ('ACCIONES','CEDEARS','OPCIONES') "
+                "AND upper(trim(market))='BYMA' AND upper(trim(settlement))='A-24HS' "
                 "AND trim(ticker)<>'' ORDER BY ticker LIMIT ?",
                 (LATE_CATALOG_MAX_ROWS + 1,),
             ).fetchall()
@@ -151,24 +152,25 @@ def _late_verified_universe_with_source(now: datetime, scope: str) -> tuple[list
     if len(rows) > LATE_CATALOG_MAX_ROWS:
         return [], "LATE_CATALOG_CAPACITY_UNVERIFIED"
     identities: dict[str, set[tuple[str, ...]]] = {}
+    eligible = set()
     for ticker, family, market, currency, settlement, provenance in rows:
-        if str(currency).strip().upper() not in {"ARS", "USD"}:
-            continue  # IOL term=t1 carries no currency selector; do not guess.
-        if not is_verified_late_contract_window(
+        symbol = str(ticker).strip().upper()
+        identity = tuple(str(value).strip().upper() for value in (family, market, currency, settlement))
+        # Check collisions across every key on the provider's symbol/market/T1
+        # route, including rows whose family or currency cannot be admitted.
+        identities.setdefault(symbol, set()).add(identity)
+        if identity[2] in {"ARS", "USD"} and is_verified_t1_reference_window(
                 now, family=family, market=market, settlement=settlement,
                 settlement_source=provenance):
-            continue
-        symbol = str(ticker).strip().upper()
-        identity = (str(family).upper(), str(market).upper(),
-                    str(currency).upper(), str(settlement).upper())
-        identities.setdefault(symbol, set()).add(identity)
-    eligible = {symbol for symbol, values in identities.items() if len(values) == 1}
+            eligible.add(symbol)
+    eligible = {symbol for symbol in eligible if len(identities[symbol]) == 1}
     key = "POROTA_IOL_EVIDENCE_UNIVERSE" if scope == "AUDIT_ALL" else "POROTA_IOL_SHADOW_UNIVERSE"
     configured = {symbol.strip().upper() for symbol in os.getenv(key, "").split(",")
                   if symbol.strip()}
     if configured:
         eligible &= configured
-    return sorted(eligible), "PPI_EXACT_BYMA_T1_LATE_SESSION"
+    source = "PPI_EXACT_BYMA_T1_LATE_SESSION" if phase == "LATE_T1" else "PPI_EXACT_BYMA_T1_WITHOUT_SETTLEMENT"
+    return sorted(eligible), source
 
 
 def _fingerprint(universe: list[str]) -> str:
@@ -449,6 +451,7 @@ def _publish_progress(universe: list[str] | int, batch: list[str], source: str, 
         "provider_timestamped": source_timestamped,
         "capture_recent": capture_fresh,
         "cycle_fresh": cycle_source_fresh,
+        "batch_provider_fresh": sum(provider_fresh(by_symbol[symbol]) for symbol in batch if symbol in by_symbol),
         "cycle_capture_recent": cycle_capture_fresh,
         "cache_ready": cache_ready,
         "cache_symbols": len(cache_seen),
@@ -471,20 +474,21 @@ def main(now: datetime | None = None) -> int:
         print("IOL_SHADOW_COLLECTION=BLOCKED_BY_POLICY")
         return 0
     current = now or datetime.now(timezone.utc)
-    late = is_late_observation_window(current)
-    if not is_operational_market_window(current) and not late:
-        print("IOL_SHADOW_COLLECTION=NOT_DUE_OUTSIDE_MARKET")
+    exact_t1 = exact_t1_observation_phase(current)
+    if not is_operational_market_window(current) and not exact_t1:
+        print("IOL_SHADOW_COLLECTION=NOT_DUE_OUTSIDE_MARKET CALLS=0 OAUTH=0 BATCH=0 BATCH_READY=0 BATCH_FRESH=0")
         return 0
     scope = os.getenv("POROTA_IOL_SHADOW_SCOPE", "OPERATIONAL").strip().upper()
-    if late:
+    if exact_t1:
         universe, universe_source = _late_verified_universe_with_source(current, scope)
     elif scope == "AUDIT_ALL":
         universe, universe_source = _evidence_universe_with_source()
     else:
         universe, universe_source = _operational_universe_with_source()
     if not universe:
-        if late:
-            print("IOL_SHADOW_COLLECTION=NOT_DUE_LATE_NO_VERIFIED_T1 SOURCE=" + universe_source)
+        if exact_t1:
+            print("IOL_SHADOW_COLLECTION=NOT_DUE_LATE_NO_VERIFIED_T1 SOURCE=" + universe_source
+                  + " CALLS=0 OAUTH=0 BATCH=0 BATCH_READY=0 BATCH_FRESH=0")
         else:
             print("IOL_SHADOW_COLLECTION=BLOCKED_EMPTY_OPERATIONAL_UNIVERSE")
         return 0
@@ -492,16 +496,15 @@ def main(now: datetime | None = None) -> int:
     batch, rotation_start, prior_cycle = _rotation(universe, fingerprint)
     primary, primary_contract = _primary_snapshot()
     policy = CollectionPolicy(batch_size=BATCH_SIZE, retry_attempts=0)
-    client = IOLGatewayReferenceClient(DEFAULT_DB, consumer="collector", allow_renew=not late)
+    client = IOLGatewayReferenceClient(DEFAULT_DB, consumer="collector", allow_renew=not exact_t1)
     try:
         client.owner_status()
     except SharedFeedUnavailable:
         print("IOL_SHADOW_COLLECTION=GATEWAY_UNAVAILABLE")
         return 2
-    run_batch(batch, client, root=DEFAULT_ROOT, primary_last_by_symbol=primary,
-              policy=policy)
-    family_reference_state = "NOT_DUE_LATE_T1_SCOPE" if late else "UPDATED"
-    if not late:
+    run_batch(batch, client, root=DEFAULT_ROOT, primary_last_by_symbol=primary, policy=policy)
+    family_reference_state = "NOT_DUE_LATE_T1_SCOPE" if exact_t1 else "UPDATED"
+    if not exact_t1:
         try:
             family_reference.collect(client, root=DEFAULT_ROOT, db_path=DEFAULT_DB)
         except Exception as exc:
@@ -548,7 +551,12 @@ def main(now: datetime | None = None) -> int:
     consolidated = consolidate(ppi_rows, iol_rows, official_rows)
     _atomic_json(DEFAULT_ROOT / "rc6_consolidated_ppi_iol_latest.json", consolidated)
     progress = payload.get("progress", {})
-    print(f"IOL_SHADOW_COLLECTION=COMPLETE READY={progress.get('ready', 0)} OBSERVED={progress.get('completed', 0)} UNIVERSE={len(universe)} SOURCE={universe_source} FAMILY_REFERENCE={family_reference_state} LATE_T1_ONLY={str(late).lower()} CALLS={client.calls_total}")
+    batch_ready = payload.get("telemetry", {}).get("ready_in_batch", "NO_VERIFICADO")
+    print(f"IOL_SHADOW_COLLECTION=COMPLETE READY={progress.get('ready', 0)} OBSERVED={progress.get('completed', 0)} "
+          f"UNIVERSE={len(universe)} SOURCE={universe_source} FAMILY_REFERENCE={family_reference_state} "
+          f"LATE_T1_ONLY={str(is_late_observation_window(current)).lower()} CALLS={client.calls_total} "
+          f"OAUTH={client.calls_oauth} BATCH={len(batch)} BATCH_READY={batch_ready} "
+          f"BATCH_FRESH={progress.get('batch_provider_fresh', 'NO_VERIFICADO')}")
     return 0
 
 
