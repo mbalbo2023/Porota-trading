@@ -2578,6 +2578,24 @@ def host_resource_controls(manager, current, role):
         return {"state": "NO_VERIFICADO", "reason": code(str(exc)) or "HOST_CGROUP_CONTROLS_UNAVAILABLE"}
 
 
+def closed_session_projections(database, at, requested_at, census, *, identity, current, product, installed):
+    session = census["session"]
+    detail = census.get("detail")
+    audit = closed_session_audit(database, at, requested_at, census)
+    result = {"closed_session_audit": audit}
+    if detail in {RECONSTRUCTION_DETAIL, SESSION_GAPS_DETAIL}:
+        result["spot_execution"] = session_spot_execution_evidence(
+            database, session, at, decisions_only=detail == SESSION_GAPS_DETAIL,
+            decision_scope=audit["decision_scope"])
+        result["host_session"] = host_session_audit(identity, ROOT, session)
+    if detail == RECONSTRUCTION_DETAIL:
+        result["specialized_session_audit"] = specialized_session_audit(
+            database, at, installed, session=date.fromisoformat(session))
+    if detail != SESSION_GAPS_DETAIL:
+        result["native_campaign"] = native_campaign_receipt(database, current, product, session)
+    return result
+
+
 def sample(product, tree, slot, wheel=False, closed_session=False, specialized=False, sources=False, integral=False,
            db_receipts=False, live=False, exit_chain=False, architecture=False, postclose=False,
            census=None, learning_followup=False):
@@ -2646,21 +2664,9 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
                 last = census_release_cuts(census, requested_at)[-1]
                 require(last[1] == installed and last[2] == instant(installation.get("observed_at")),
                         "SESSION_AUDIT_CURRENT_RELEASE_CUT_MISMATCH")
-            if census.get("detail") == SESSION_GAPS_DETAIL:
-                metrics["host_session"] = host_session_audit(identity, ROOT, census["session"])
-            if census.get("detail") == RECONSTRUCTION_DETAIL:
-                metrics["spot_execution"] = session_spot_execution_evidence(database, census["session"], at)
-                metrics["host_session"] = host_session_audit(identity, ROOT, census["session"])
-                metrics["specialized_session_audit"] = specialized_session_audit(
-                    database, at, installed, session=date.fromisoformat(census["session"]))
             if closed_session:
-                metrics["closed_session_audit"] = closed_session_audit(database, at, requested_at, census)
-                if census.get("detail") == SESSION_GAPS_DETAIL:
-                    metrics["spot_execution"] = session_spot_execution_evidence(
-                        database, census["session"], at, decisions_only=True,
-                        decision_scope=metrics["closed_session_audit"]["decision_scope"])
-                else:
-                    metrics["native_campaign"] = native_campaign_receipt(database, current, product, census["session"])
+                metrics.update(closed_session_projections(database, at, requested_at, census, identity=identity,
+                                                          current=current, product=product, installed=installed))
             else:
                 metrics["retained_entry_inputs"] = retained_entry_inputs(database, at, requested_at, census)
                 metrics["full_database_service_receipt"] = scheduler_receipt("porota-full-db-integrity-rc6.service", current)

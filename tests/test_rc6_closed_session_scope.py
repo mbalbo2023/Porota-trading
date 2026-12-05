@@ -137,5 +137,35 @@ class PagedDecisionScopeTests(unittest.TestCase):
             self.assertEqual((after["global_sql_count"], after["first"]), (2, 3000))
 
 
+class ClosedSessionProjectionTests(unittest.TestCase):
+    def test_full_and_gap_reports_share_the_measured_decision_scope(self):
+        session = "2026-12-04"
+        day = datetime(2026,12,5,tzinfo=timezone.utc)
+        database = Path("test.db")
+        for detail in (census.RECONSTRUCTION_DETAIL, census.SESSION_GAPS_DETAIL, census.SESSION_DETAIL):
+            with self.subTest(detail=detail):
+                scope = {"first":115190,"last":117534,"globally_complete":False}
+                request = {"session":session,"detail":detail}
+                with (patch.object(census,"closed_session_audit",return_value={"decision_scope":scope}) as day_audit,
+                      patch.object(census,"session_spot_execution_evidence") as spot,
+                      patch.object(census,"host_session_audit") as host,
+                      patch.object(census,"specialized_session_audit") as specialized,
+                      patch.object(census,"native_campaign_receipt") as campaign):
+                    results = census.closed_session_projections(database,day,day,request,identity="id",
+                                                                 current={},product="sha",installed=day)
+                day_audit.assert_called_once_with(database,day,day,request)
+                self.assertIs(results["closed_session_audit"]["decision_scope"],scope)
+                if detail in {census.RECONSTRUCTION_DETAIL,census.SESSION_GAPS_DETAIL}:
+                    spot.assert_called_once_with(database,session,day,
+                        decisions_only=detail == census.SESSION_GAPS_DETAIL,decision_scope=scope)
+                    self.assertIs(spot.call_args.kwargs["decision_scope"],scope)
+                    host.assert_called_once_with("id",census.ROOT,session)
+                else:
+                    spot.assert_not_called()
+                    host.assert_not_called()
+                self.assertEqual(specialized.call_count,int(detail == census.RECONSTRUCTION_DETAIL))
+                self.assertEqual(campaign.call_count,int(detail != census.SESSION_GAPS_DETAIL))
+
+
 if __name__=='__main__':
     unittest.main()
