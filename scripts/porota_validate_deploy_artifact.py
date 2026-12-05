@@ -53,8 +53,11 @@ RUNTIME_EXACT = {
     "docs/audit/ws14_iol_mcp_sanitized_evidence.json",
     "docs/evidence/rc6-fi-paper-sale-sources.json",
     "rc6_shadow_runtime/debt_market_20261205.json",
+    "rc6_shadow_runtime/debt_schedule_coverage_20261205.json",
     "rc6_shadow_runtime/fci_iol_history_20261205.json",
+    "rc6_shadow_runtime/fci_iol_redemption_20261205.json",
     "rc6_shadow_runtime/fci_cafci_terms_20261204.json",
+    "rc6_shadow_runtime/fci_cafci_candidates_20261204.json",
     "rc6_shadow_runtime/repo_panel_20261205.json",
 }
 # These are two declared PAPER roots used by porota_mode_manager.py. The

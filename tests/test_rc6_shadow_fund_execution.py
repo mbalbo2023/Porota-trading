@@ -7,7 +7,7 @@ import pytest
 
 from iol_rest_readonly_rc6 import IOLRestError
 from rc6_cafci_fci_reference import dated_iol_fund_comparison
-from rc6_fund_nav_history import frozen_histories, market_capture, merge_history
+from rc6_fund_nav_history import ARCHIVE_KNOWN_AT, frozen_histories, market_capture, merge_history
 from rc6_fund_paper_reconciler import reconcile_shadow_fund_cash
 from rc6_shadow_runtime import fund_execution as fund
 from tests.test_rc6_iol_migration_offhost import iol_gateway, _scheduled_reference_clients
@@ -41,10 +41,15 @@ def view(symbol, at, histories=None, pending=(), realized="0.00"):
 def test_named_five_day_archive_and_all_exact_classes_use_original_currency_and_receipt_clocks():
     cutoff = datetime.fromisoformat("2026-12-05T14:04:48.082753+00:00")
     rows = fund.evaluate({}, cutoff)
-    cycles = {row["instrument"]: row for row in rows if row["basis"] == fund.REPLAY}
+    cycles = {row["instrument"]: row for row in rows if row["basis"] == fund.REPLAY and row["valuation_basis"] == fund.ENRICHED}
     assert len(cycles) == 18
     assert {s for s, row in cycles.items() if row["currency"] == "USD"} == {"ADCUSAD", "ADCGLOA", "IOLDOLD"}
-    assert not any(r["state"] in {"OPEN", "CLOSED"} for r in fund.evaluate({}, cutoff - timedelta(microseconds=1)))
+    native_at = datetime.fromisoformat(ARCHIVE_KNOWN_AT)
+    assert not any(r["state"] in {"OPEN", "CLOSED"} for r in fund.evaluate({}, native_at - timedelta(microseconds=1)))
+    for earlier in (native_at, cutoff - timedelta(microseconds=1)):
+        native = [r for r in fund.evaluate({}, earlier) if r["basis"] == fund.REPLAY]
+        assert len(native) == 18 and all(r["valuation_basis"] == fund.NATIVE and r["cafci_class_id"] is None for r in native)
+        assert all(r["source_at"] == ARCHIVE_KNOWN_AT for r in native)
     for row in cycles.values():
         assert row["state"] == "CLOSED" and row["capital_scope"] == "ISOLATED_PER_CLASS_SCENARIO"
         assert row["entry_cash"] == ("100.00" if row["currency"] == "USD" else "1000.00")
@@ -59,7 +64,30 @@ def test_named_five_day_archive_and_all_exact_classes_use_original_currency_and_
             cycle["net_pnl"]) == (3697, "12.759588", "12.759713", "78.3724364", "2026-12-03", "0.01")
     assert cycles["PRTAVAB"]["net_pnl"] == "-20.80" and cycles["ADCGLOA"]["net_pnl"] == "-0.06"
     assert {s for s, r in cycles.items() if r["cash_strategy_eligible"]} == {"PRCPPEB", "ADRDOLA"}
-    assert len([r for r in rows if r["reason"] == "FCI_EXACT_NAV_CLASS_UNVERIFIED"]) == 3
+    empty = [r for r in rows if r["reason"] == "FCI_IOL_DAILY_SERIES_EMPTY"]
+    assert {r["instrument"] for r in empty} == {"BAVBALDA", "BAVPESA", "GESESTRA"}
+    assert all(r["daily_bars_observed"] == 0 and r["cafci_class_id"] is None for r in empty)
+
+
+def test_dated_iol_redemption_applies_to_next_decision_in_the_symbol_currency():
+    comparison = dated_iol_fund_comparison()
+    after = noon("2026-12-09")
+    panel = fund._iol_redemption_panel()
+    assert set(panel["funds"]) == {k for k, v in comparison["funds"].items() if v.get("status") == "UNIQUE_NAV_MATCH"}
+    for symbol, days in (("PRCPPEB", 0), ("IOLCAMA", 1), ("ADCGLOA", 2)):
+        terms = fund._public_terms(symbol, comparison["funds"][symbol], comparison, after)
+        row = fund._channel_terms(terms, after)
+        assert row["settlement_days"] == row["channel_settlement_days"] == days
+        assert row["class_settlement_days"] == terms["settlement_days"]
+        assert row["provenance"]["redemption_terms_known_at"] == panel["known_at"]
+        assert fund._channel_terms(terms, noon("2026-12-05")) == terms
+        other = dict(terms, currency="USD" if terms["currency"] == "ARS" else "ARS")
+        assert fund._channel_terms(other, after) == other
+    decisions = fund.evaluate({"FCI_FORWARD_REALIZED_ARS": "0.00"}, after)
+    by_basis = {r["basis"]: r for r in decisions if r["instrument"] == "IOLCAMA"}
+    assert by_basis[fund.FORWARD]["channel_settlement_days"] == 1
+    assert by_basis[fund.REPLAY]["settlement_days"] == 2
+    assert "channel_settlement_days" not in by_basis[fund.REPLAY]
 
 
 def test_unmatured_replay_and_no_invented_freshness(monkeypatch):
@@ -121,10 +149,10 @@ def test_forward_one_sleeve_reserves_cash_and_only_uses_later_session_valuations
 def test_unknown_stale_future_duplicate_revision_and_wrong_source_block_new_cash():
     symbol = "ADRDOLA"
     at = noon("2026-12-09")
-    assert view(symbol, at)["reason"] == "FCI_SHADOW_FRESH_NAV_REQUIRED"
+    assert view(symbol, noon("2026-12-10"))["reason"] == "FCI_SHADOW_FRESH_NAV_REQUIRED"
     assert view(symbol, noon("2026-12-05"))["reason"] == "FCI_SHADOW_SUBSCRIPTION_WINDOW_CLOSED"
     old = native_history(symbol, "2026-12-09", [("2026-12-03", "19.845463")])
-    assert view(symbol, at, {symbol: old})["reason"] == "FCI_SHADOW_FRESH_NAV_REQUIRED"
+    assert view(symbol, noon("2026-12-10"), {symbol: old})["reason"] == "FCI_SHADOW_FRESH_NAV_REQUIRED"
     good = native_history(symbol, "2026-12-09", [("2026-12-04", "19.856572")])
     assert view(symbol, at, {symbol: dict(good, source="PPI_AUTHENTICATED")})["state"] == "HOLD"
     assert view(symbol, at - timedelta(seconds=1), {symbol: good})["state"] == "HOLD"
@@ -159,7 +187,7 @@ def test_scheduled_fund_daily_history_requires_same_gateway_asset_and_window(iol
     with pytest.raises(IOLRestError, match="ASSET_RECEIPT_REQUIRED"):
         collector.call("get_fci_daily_closes", args)
     collector.call("get_fci_asset_info", args)
-    with pytest.raises(IOLRestError, match="CLASS_UNVERIFIED"):
+    with pytest.raises(IOLRestError, match="ASSET_IDENTITY_MISMATCH"):
         collector.call("get_fci_daily_closes", {**args, "symbol": "PRCPPEB"})
     transport.now = noon("2026-12-12")
     with pytest.raises(IOLRestError, match="WINDOW_CLOSED"):
@@ -221,3 +249,170 @@ def test_worker_journal_restarts_and_preserves_fci_cash_across_losing_cycles(tmp
     next_open = tick(noon("2026-12-11") + timedelta(minutes=1), final)
     assert next_open["reference"] != closed["reference"] and next_open["entry_cash"] == "991.48"
     assert next_open["cash_available_after_entry"] == "1000.00"
+
+
+def test_conditional_class_scenarios_keep_separate_ids_and_settle_after_holidays():
+    def cases(at):
+        return {r["instrument"]: r for r in fund.evaluate({}, at) if r.get("valuation_basis") == fund.CONDITIONAL}
+    sat = cases(noon("2026-12-05"))
+    assert len(sat) == 12
+    assert {key for key, r in sat.items() if r["state"] == "HOLD"} == {"CAFCI5783", "CAFCI5785"}
+    valid = [v for v in sat.values() if v["state"] == "OPEN"]
+    assert len(valid) == 10 and all(v["cash_available_date"] == "2026-12-09" for v in valid)
+    assert all(v["broker_symbol_binding"] == "NO_VERIFICADO" and "broker_symbol" not in v for v in valid)
+    assert all("exit_cash" not in v and sum(Decimal(e["cash_delta"]) for e in v["events"]) == -Decimal(v["entry_cash"]) for v in valid)
+    assert {v["instrument"] for v in valid if v["outstanding_units_reported"] == "0"} == {"CAFCI5779","CAFCI5781","CAFCI5784"}
+    assert sat["CAFCI5780"]["broker_symbol_context"] == "BAVBALDA"
+    assert sat["CAFCI5780"]["entry_nav"] == "1.083822" and sat["CAFCI5780"]["exit_nav"] == "1.083855"
+    before = cases(datetime.fromisoformat("2026-12-09T16:59:59-03:00"))
+    closing = cases(datetime.fromisoformat("2026-12-09T17:00:00-03:00"))
+    assert before["CAFCI5777"]["state"] == "OPEN" and closing["CAFCI5777"]["state"] == "CLOSED"
+    assert Decimal(closing["CAFCI5777"]["net_pnl"]) == Decimal(closing["CAFCI5777"]["exit_cash"]) - 1000
+
+
+def test_published_daily_nav_crosses_weekend_and_two_holidays_without_same_day_request():
+    wed = noon("2026-12-09")
+    src = {"FCI_FORWARD_REALIZED_ARS": "0.00"}
+    def selected(at):
+        return next(r for r in fund.evaluate(src, at) if r["instrument"] == "PRCPPEB" and r["basis"] == fund.FORWARD)
+    for closed_day in ("2026-12-05", "2026-12-07", "2026-12-08"):
+        assert selected(noon(closed_day))["reason"] == "FCI_SHADOW_SUBSCRIPTION_WINDOW_CLOSED"
+    available = selected(wed)
+    assert available["state"] == "OPEN" and available["expected_valuation_date"] == available["valuation_date"] == "2026-12-04"
+    assert datetime.fromisoformat(available["last_iol_read_at"]).date().isoformat() == "2026-12-05"
+    assert selected(noon("2026-12-10"))["reason"] == "FCI_SHADOW_FRESH_NAV_REQUIRED"
+    assert selected(datetime.fromisoformat("2026-12-09T15:00:00-03:00"))["state"] == "HOLD"
+
+
+def test_native_symbol_daily_scenario_survives_optional_class_outage_and_restarts(tmp_path, monkeypatch):
+    from rc6_shadow_runtime.family_execution import run
+    from rc6_shadow_runtime.persistence import EvidenceFiles
+    symbol = "BAVBALDA"
+    history = native_history(symbol, "2026-12-05", [("2026-12-03","1.08"),("2026-12-04","1.09")])
+    assert history["cafci_class_id"] is None
+    def missing():
+        raise OSError("optional class document absent")
+    monkeypatch.setattr(fund, "dated_iol_fund_comparison", missing)
+    monkeypatch.setattr(fund, "_candidate_document", missing)
+    def tick(at, data):
+        with EvidenceFiles(tmp_path) as files:
+            cut = run(files, {"IOL_FAMILY_REFERENCE": {"fci_nav_histories": {symbol: data} if data else {}}},
+                      at, dataset="native-fci", evaluators=[(("FCI",), fund.evaluate)])
+        return [r for r in cut["rows"] if r["instrument"] == symbol]
+    wed = noon("2026-12-09")
+    initial = tick(wed, history)
+    replay = next(r for r in initial if r["basis"] == fund.REPLAY)
+    assert replay["valuation_basis"] == fund.NATIVE and replay["currency"] == "USD"
+    assert replay["entry_nav"] == "1.08" and replay["exit_nav"] == "1.09"
+    opened = next(r for r in initial if r["basis"] == fund.NATIVE_FORWARD)
+    assert opened["state"] == "OPEN" and opened["entry_cash"] == "100.00" and opened["cafci_class_id"] is None
+    assert opened["expected_valuation_date"] == "2026-12-04" and opened["broker_symbol_binding"] == "NO_VERIFICADO"
+    history = native_history(symbol, "2026-12-10", [("2026-12-09","1.10")], history)
+    waiting = next(r for r in tick(noon("2026-12-10"), history) if r["basis"] == fund.NATIVE_FORWARD)
+    assert waiting["reference"] == opened["reference"] and waiting["entry_nav"] == "1.10"
+    history = native_history(symbol, "2026-12-11", [("2026-12-10","1.07")], history)
+    marked = next(r for r in tick(noon("2026-12-11"), history) if r["basis"] == fund.NATIVE_FORWARD)
+    assert marked["state"] == "OPEN" and "exit_cash" not in marked
+    closed = next(r for r in tick(datetime.fromisoformat("2026-12-11T17:00:00-03:00"), None) if r["basis"] == fund.NATIVE_FORWARD)
+    assert closed["state"] == "CLOSED" and closed["net_pnl"] == "-2.73"
+    assert all(e["currency"] == "USD" for e in closed["events"]) and closed["account_terms"] == "NO_VERIFICADO"
+
+
+def test_intraday_quote_or_failed_read_cannot_substitute_for_daily_nav_or_disappear_other_classes():
+    symbol = "BAVPESA"
+    at = noon("2026-12-09")
+    read = {"symbol": symbol, "market": "BCBA", "attempted_at": at.isoformat(), "stage": "DAILY_BARS",
+            "state": "HISTORY_NOT_FOUND", "reason": "IOL_FUND_HISTORY_ENDPOINT_NOT_FOUND"}
+    quote = {"symbol": symbol, "market": "BCBA", "currency": "ARS", "price": "123.45", "observed_at": at.isoformat()}
+    def run(receipt):
+        return fund.evaluate({"IOL_MCP": {"quotes": [quote]}, "IOL_FAMILY_REFERENCE": {
+            "fci_nav_reads": {symbol: receipt}}}, at)
+    rows = run(read)
+    held = next(r for r in rows if r["instrument"] == symbol)
+    assert held["state"] == "HOLD" and held["reason"] == "FCI_IOL_DAILY_ENDPOINT_NOT_FOUND"
+    assert held["daily_bars_observed"] == 0 and "observed_nav" not in held and "entry_cash" not in held
+    assert [r for r in rows if r["instrument"] == "CAFCI5777"][0]["state"] == "OPEN"
+    assert len([r for r in rows if r.get("valuation_basis") == fund.ENRICHED and r["state"] == "CLOSED"]) == 18
+    for malformed in [dict(read, attempted_at=(at+timedelta(seconds=1)).isoformat()), dict(read, symbol="GESESTRA"),
+                      dict(read, attempted_at="bad")]:
+        current = next(r for r in run(malformed) if r["instrument"] == symbol)
+        assert current["reason"] == "FCI_IOL_DAILY_SERIES_EMPTY" and "last_iol_attempt_at" not in current
+
+
+def test_changed_native_description_or_currency_cannot_inherit_frozen_class_fee_and_allocation():
+    at = noon("2026-12-09")
+    symbol = "PRCPPEB"
+    asset = {"asset": symbol, "market": "BCBA", "transport": "IOL_REST", "currency": "ARS",
+             "observed_at": at.isoformat(), "description": "Changed fund identity"}
+    rows = fund.evaluate({"IOL_FAMILY_REFERENCE": {"fci_asset_references": {symbol: asset}},
+                          "FCI_FORWARD_REALIZED_ARS": "0.00"}, at)
+    current = next(r for r in rows if r["instrument"] == symbol and r["basis"] == fund.NATIVE_FORWARD)
+    assert current["state"] == "HOLD" and current["cafci_class_id"] is None and current["daily_bars_observed"] == 0
+    assert not any(r["instrument"] == symbol and r["basis"] == fund.FORWARD and r["state"] == "OPEN" for r in rows)
+    assert any(r["instrument"] == "ADRDOLA" and r["basis"] == fund.FORWARD and r["state"] == "OPEN" for r in rows)
+
+
+def test_unlisted_but_exact_native_fund_does_not_require_a_guess_about_its_class_or_name():
+    at = noon("2026-12-05")
+    symbol = "TESTFCI"
+    asset = {"symbol": symbol, "market": "BCBA", "type": "FCI", "currency": "USD_CCL", "description": ""}
+    end = at.date() - timedelta(days=1)
+    bars = [bar("2026-12-03", "1.01"), bar("2026-12-04", "1.02")]
+    history = market_capture(asset, {"symbol": symbol, "market": "BCBA", "bars": bars, "total_bars": 2},
+                             end-timedelta(days=6), end, received_at=at)
+    rows = fund.evaluate({"IOL_FAMILY_REFERENCE": {"fci_nav_histories": {symbol: history}}}, noon("2026-12-09"))
+    forward = next(r for r in rows if r["instrument"] == symbol and r["basis"] == fund.NATIVE_FORWARD)
+    assert forward["state"] == "OPEN" and forward["entry_cash"] == "100.00" and forward["currency"] == "USD_CCL"
+    assert forward["valuation_basis"] == fund.NATIVE and forward["broker_symbol_binding"] == "NO_VERIFICADO"
+    assert forward["expected_valuation_date"] == forward["valuation_date"] == "2026-12-04"
+
+
+def test_negative_master_for_unlisted_symbol_is_visible_without_inventing_native_identity():
+    symbol, at = "TEST404", noon("2026-12-09")
+    receipt = {"symbol": symbol, "market": "BCBA", "attempted_at": at.isoformat(), "stage": "ASSET_INFO",
+               "state": "SYMBOL_NOT_FOUND", "reason": "IOL_FUND_SYMBOL_NOT_FOUND", "requested_currency": "USD"}
+    def rows(stamp):
+        return [r for r in fund.evaluate({"IOL_FAMILY_REFERENCE": {"fci_nav_reads": {symbol: receipt}}}, stamp)
+                if r["instrument"] == symbol]
+    held, = rows(at)
+    assert not rows(at - timedelta(microseconds=1))
+    assert held["state"] == "HOLD" and held["reason"] == "FCI_IOL_SYMBOL_NOT_FOUND"
+    assert held["currency"] == "USD" and held["currency_basis"] == "LOOKUP_REQUEST_ONLY"
+    assert held["last_iol_attempt_at"] == at.isoformat() and held["daily_bars_observed"] == 0
+    assert held["requested_symbol"] == symbol and "broker_symbol" not in held and "entry_cash" not in held
+
+
+@pytest.mark.parametrize(("symbol", "basis", "price"), [("PRCPPEB",fund.FORWARD,"173.709006"),
+                                                      ("BAVBALDA",fund.NATIVE_FORWARD,"1.09")])
+def test_later_identity_conflict_preserves_daily_mark_and_stops_new_reservation(symbol, basis, price):
+    at = noon("2026-12-09")
+    prior = native_history(symbol, "2026-12-05", [("2026-12-04", price)])
+    receipt = {"symbol": symbol, "market": "BCBA", "attempted_at": at.isoformat(), "stage": "DAILY_BARS",
+               "state": "READ_FAILED", "reason": "IOL_FUND_DAILY_ASSET_IDENTITY_MISMATCH"}
+    def assessment(data, read=receipt):
+        rows = fund.evaluate({"FCI_FORWARD_REALIZED_ARS": "0.00", "IOL_FAMILY_REFERENCE": {
+            "fci_nav_reads": {symbol: read}, "fci_nav_histories": {symbol: data}}}, at)
+        return next(r for r in rows if r["instrument"] == symbol and r["basis"] == basis)
+    held = assessment(prior)
+    assert held["reason"] == "FCI_IOL_DAILY_IDENTITY_CONFLICT" and held["state"] == "HOLD"
+    assert held["observed_nav"] == price and held["valuation_date"] == "2026-12-04" and "entry_cash" not in held
+    assert assessment(prior, dict(receipt, reason="BACKEND_UNAVAILABLE"))["state"] == "OPEN"
+    refreshed = native_history(symbol, "2026-12-09", [("2026-12-04", price)], prior)
+    assert assessment(refreshed, dict(receipt, attempted_at=(at - timedelta(seconds=1)).isoformat()))["state"] == "OPEN"
+
+
+def test_iol_only_archive_remains_usable_when_class_file_is_unavailable(monkeypatch):
+    def missing():
+        raise OSError("optional class document absent")
+    monkeypatch.setattr(fund, "dated_iol_fund_comparison", missing)
+    at = noon("2026-12-09")
+    rows = fund.evaluate({}, at)
+    decisions = {r["instrument"]:r for r in rows if r["basis"] == fund.NATIVE_FORWARD}
+    assert len(decisions) == 21
+    assert {s for s, r in decisions.items() if r["reason"] == "FCI_IOL_DAILY_SERIES_EMPTY"} == {"BAVBALDA","BAVPESA","GESESTRA"}
+    assert sum(row["state"] == "OPEN" for row in decisions.values()) == 18
+    assert all(r["cafci_class_id"] is None for r in decisions.values())
+    assert not any(r["basis"] == fund.FORWARD and r["state"] == "OPEN" for r in rows)
+    observed = decisions["PRCPPEB"]
+    assert observed["daily_bars_observed"] == 5 and observed["valuation_date"] == observed["expected_valuation_date"] == "2026-12-04"
+    assert observed["last_iol_read_at"] == observed["observed_nav_known_at"] == ARCHIVE_KNOWN_AT

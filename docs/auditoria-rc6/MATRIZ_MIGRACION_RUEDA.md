@@ -6,11 +6,28 @@ El worker SHADOW lee las observaciones del colector IOL y evalúa cada familia c
 
 | Familia | Datos para la decisión | Validación |
 | --- | --- | --- |
-| FCI | Clase y moneda IOL/CAFCI, VCP diario conocido al evaluar, plazo de rescate y comisiones publicadas por clase. | Reservar efectivo, asignar cuotas fraccionarias, valorar el rescate y esperar la fecha de pago. Identificar por clase cuándo sólo hay un escenario retrospectivo. |
+| FCI | Ficha e histórico diario de IOL por símbolo, BCBA y moneda. CAFCI informa la clase, su valuación y condiciones públicas. Cada fecha conserva su origen. | Reservar caja, asignar las cuotapartes con el VCP de la fecha de solicitud y acreditar el rescate cuando corresponda. Una clase alternativa se identifica como escenario independiente. |
 | Cauciones | ID del plazo, vencimiento publicado, lado del libro, tasa, monto y recepción del dato. | Verificar el presupuesto por divisa, comparar plazos y acreditar una sola vez capital e interés neto al vencimiento. El último libro puede haber cambiado desde la colocación. |
 | Bonos y ON | Identidad, lote de cotización, base nominal, bid/ask y flujos IOL reconciliados por VN. | Calcular costos de ambos lados y la salida en la moneda negociada. Los cupones proyectados conservan su moneda y su condición pendiente hasta contar con pago. |
 
 La prueba del worker cubre el libro simulado, la selección en rueda, el corte de mercado cerrado, la falta de preopen, el rechazo de efectivo incoherente y la recuperación tras reinicio. La aptitud para una entrada PAPER de mercado se acredita por instrumento en su sesión. [Regresión del worker](../../tests/test_rc6_shadow_family_execution.py)
+
+El #249 reveló que el colector pedía el histórico a IOL sólo si CAFCI ya tenía
+una coincidencia. El acoplamiento impedía recibir valores nuevos de un
+símbolo cuya serie había estado vacía. La adquisición debe funcionar por la
+ficha nativa. El motor conserva la fecha económica del VCP, el momento en que
+lo conoció y la fecha de la última consulta. Durante el fin de semana el
+último cierre hábil mantiene su fecha. Para cada solicitud de suscripción o
+rescate se conserva la política de corte y la procedencia del plazo aplicado.
+Las tarifas y los plazos publicados para una clase y los anunciados por el
+canal IOL se contrastan por separado. [Recibo físico y RCA](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7441787869) · [Comparación por clase](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7441631095)
+
+El panel de IOL del 5/12 informó los plazos de rescate de 18 símbolos del
+catálogo. IOLCAMA figuraba a un día hábil y la clase CAFCI asociada a dos.
+Las decisiones posteriores a la captura usan el dato del canal por símbolo
+y moneda. Un caso abierto conserva el plazo pactado. En los escenarios de
+una clase alternativa se conserva el plazo propio de esa clase.
+[Panel de rescates de IOL](https://iol.invertironline.com/mercado/cotizaciones/argentina/fondos)
 
 ## Auditoría en rueda del 2 de diciembre de 2026
 

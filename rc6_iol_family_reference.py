@@ -12,7 +12,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
-from iol_rest_readonly_rc6 import SOURCE as REST_SOURCE
+from bs_instrument_contracts import CASH_CURRENCIES
+from iol_rest_readonly_rc6 import SOURCE as REST_SOURCE, SYMBOL as REST_SYMBOL
 from rc6_multisource_discovery import (
     FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256, canonical_family, canonical_market,
     canonical_settlement, dated_family_source_record,
@@ -200,15 +201,16 @@ def _fund_asset_candidate(catalog, inventory, state):
 
     broker, local = {}, {}
     for row in inventory:
-        if (isinstance(row, dict) and isinstance(row.get("asset"), str) and row.get("market") == "BCBA"
+        if (isinstance(row, dict) and isinstance(row.get("asset"), str) and REST_SYMBOL.fullmatch(row["asset"])
+                and row.get("market") in (None, "BCBA")
                 and row.get("currency") in {"ARS", "USD", "USD_MEP", "USD_CCL"}):
             broker.setdefault(row["asset"], set()).add((row["currency"], None))
     for row in catalog:
         if canonical_family(row.get("instrument_type")) != "FCI" or row.get("market") != "BYMA":
             continue
-        if (row.get("ticker") not in broker and row.get("settlement") in TERMS
+        if (isinstance(row.get("ticker"), str) and REST_SYMBOL.fullmatch(row["ticker"]) and row["ticker"] not in broker
                 and row.get("currency") in {"ARS", "USD"}):
-            local.setdefault(row["ticker"], set()).add((row["currency"], TERMS[row["settlement"]]))
+            local.setdefault(row["ticker"], set()).add((row["currency"], TERMS.get(row.get("settlement"))))
     pools = [(key, rows) for key, rows in (("broker", broker), ("catalog", local)) if rows]
     if not pools:
         return None, set()
@@ -225,18 +227,60 @@ def _fund_asset_reference(client, symbol, variants, now):
     asset = _brief_call(client, "get_fci_asset_info", {"symbol": symbol, "market": "BCBA"})
     currency, term = asset.get("currency"), asset.get("term")
     if (asset.get("symbol") != symbol or asset.get("market") != "BCBA"
-            or canonical_family(asset.get("type")) != "FCI" or term not in {"T0", "T1"}
-            or ((currency, term) not in variants and (currency, None) not in variants)):
+            or canonical_family(asset.get("type")) != "FCI" or currency not in {c for c, _ in variants}):
         raise ValueError("IOL_FUND_ASSET_IDENTITY_MISMATCH")
     captured_at = (now or datetime.now(timezone.utc)).isoformat()
+    description = asset.get("description") if isinstance(asset.get("description"), str) else ""
     reference = {"asset": symbol, "market": "BCBA", "currency": asset["currency"],
-                 "term": asset["term"], "description": asset.get("description"),
+                 "term": term, "description": description,
                  "transport": REST_SOURCE, "observed_at": captured_at,
                  "provider_trading_info": asset.get("provider_trading_info") or {}}
-    match = fund_class_observation(symbol, currency, captured_at, broker_description=asset.get("description") or "")
+    match = fund_class_observation(symbol, currency, captured_at, broker_description=description)
     if match:
         reference["observed_class_candidate"] = match
     return reference
+
+
+def _fund_retry_pending(read, at):
+    if not read or read.get("state") not in {"SYMBOL_NOT_FOUND", "HISTORY_NOT_FOUND", "READ_FAILED"}:
+        return False
+    last = datetime.fromisoformat(read["attempted_at"])
+    if last > at:
+        raise ValueError("FCI_DAILY_HISTORY_CAPTURE_REWIND")
+    if read.get("reason") in {"IOL_GATEWAY_MARKET_WINDOW_CLOSED", "IOL_GATEWAY_LATE_REFERENCE_SCOPE_DENIED",
+                              "IOL_GATEWAY_RATE_HOLD", "IOL_REST_AUTH_ON_HOLD"}:
+        return False  # Reevaluate the unchanged gateway window/reservation at the next tick.
+    if read["state"] in {"SYMBOL_NOT_FOUND", "HISTORY_NOT_FOUND"}:
+        zone = ZoneInfo("America/Argentina/Buenos_Aires")
+        return last.astimezone(zone).date() == at.astimezone(zone).date()
+    return (at - last).total_seconds() < 3600
+
+
+def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
+    reason = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,100}", str(exc)) else type(exc).__name__
+    state = ("SYMBOL_NOT_FOUND" if stage == "ASSET_INFO" and _http_status(exc) == 404 else
+             "HISTORY_NOT_FOUND" if stage == "DAILY_BARS" and _http_status(exc) == 404 else "READ_FAILED")
+    read = {"symbol": symbol, "market": "BCBA", "attempted_at": at.isoformat(),
+            "state": state, "stage": stage, "reason": reason}
+    requested_currencies = {c for c, _ in variants}
+    if len(requested_currencies) == 1:
+        read["requested_currency"] = requested_currencies.pop()
+    if currency:
+        read["currency"] = currency  # Only the exact native asset response attests this field.
+    return read
+
+
+def _fund_daily_reference(client, symbol, currency, history):
+    from rc6_fund_nav_history import merge_history
+
+    # The gateway binds this single GET to the preceding exact fund read.
+    fresh = client.call("get_fci_daily_closes", {"symbol": symbol, "market": "BCBA"})
+    if (fresh.get("symbol"), fresh.get("market"), fresh.get("currency")) != (symbol, "BCBA", currency):
+        raise ValueError("FCI_DAILY_HISTORY_IDENTITY_CHANGED")
+    combined = merge_history(history, fresh)
+    read = {"symbol": symbol, "market": "BCBA", "currency": currency, "attempted_at": fresh["last_read_at"],
+            "state": fresh["last_read_state"], "stage": "DAILY_BARS", "response_sha256": fresh["last_response_sha256"]}
+    return combined, read
 
 def _number(value):
     if isinstance(value, dict):
@@ -258,6 +302,14 @@ def _quote_price_bases(quote: dict):
     if lot is None:
         lot = _number(trade.get("lot_price"))
     return unit, lot
+
+
+def iol_payment_currency(value):
+    """Keep the native IOL payment venue separate from the ARS trading currency."""
+    if not isinstance(value, str):
+        return None
+    currency = {"MEP": "USD_MEP", "CCL": "USD_CCL"}.get(value, value)
+    return currency if currency in CASH_CURRENCIES else None
 
 
 def _fixed_flow_reference(analytics: dict, simulation: dict, units_per_lot: object,
@@ -295,8 +347,8 @@ def _fixed_flow_reference(analytics: dict, simulation: dict, units_per_lot: obje
             return reject("LOT_UNIT_UNVERIFIED")
         if decimal(simulation.get("nominals")) != 1:
             return reject("ONE_NOMINAL_SIMULATION_REQUIRED")
-        payment_currency = simulation.get("payment_currency")
-        if payment_currency not in {"ARS", "USD"}:
+        payment_currency = iol_payment_currency(simulation.get("payment_currency"))
+        if payment_currency is None:
             return reject("PAYMENT_CURRENCY_UNVERIFIED")
         calc_times = []
         capture = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
@@ -451,6 +503,62 @@ def _fixed_contract(symbol:str, asset:dict, analytics:dict, simulation:dict, quo
         "maturity_date":maturity,
       }
     }
+
+
+def fixed_reference_row(identity, asset, analytics, simulation, quote, *, observed_at, received_at, related_asset=None):
+    """Use the ARS series for price and a verified IOL series for projected payments."""
+    symbol = str(identity["ticker"]).strip().upper()
+    family = canonical_family(identity.get("instrument_type"))
+    currency = str(identity.get("currency") or "").upper()
+    settlement = canonical_settlement(identity.get("settlement"), family)
+    trade = quote.get("trade") or {}
+    lot_price = trade.get("lot_price")
+    if isinstance(lot_price, dict) and lot_price.get("currency") not in (None, currency):
+        raise ValueError("FIXED_QUOTE_CURRENCY_MISMATCH")
+    sources = {analytics.get("ticker", symbol), simulation.get("ticker", symbol)}
+    if sources - {symbol}:
+        linked = asset.get("related_symbols") or {}
+        dollar = linked.get("dollar")
+        if (not dollar or not related_asset or sources - {symbol, dollar}
+                or asset.get("symbol") != symbol or linked.get("ars") != symbol
+                or (asset.get("market"), currency) != ("BCBA", "ARS")
+                or related_asset.get("related_symbols") != linked or related_asset.get("symbol") != dollar
+                or (related_asset.get("market"), related_asset.get("currency")) != ("BCBA", "USD")
+                or canonical_family(related_asset.get("type")) != family
+                or canonical_settlement(related_asset.get("term"), family) != settlement
+                or related_asset.get("units_per_lot") != asset.get("units_per_lot")):
+            raise ValueError("FIXED_RELATED_SERIES_UNVERIFIED")
+    contract = _fixed_contract(symbol, asset, analytics, simulation, quote, identity_family=family,
+                               identity_currency=currency, identity_settlement=settlement)
+    if not contract:
+        raise ValueError("FIXED_CONTRACT_INCOMPLETE")
+    result = _fixed_flow_reference(analytics, simulation, asset.get("units_per_lot"), received_at=received_at)
+    prices = (analytics.get("prices") or {}) if analytics.get("ticker", symbol) == symbol else {}
+    financial = {"provider_flow_status": result["status"], "provider_flow_reason": result["reason"],
+                 "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+                 "analytics_symbol": analytics.get("ticker", symbol), "simulation_symbol": simulation.get("ticker", symbol),
+                 "maturity_date": (analytics.get("calculation_inputs") or {}).get("maturity_date") or simulation.get("maturity_date"),
+                 "dirty_price": prices.get("dirty_price"), "technical_value": prices.get("technical_value"),
+                 "simulation_payment_currency": iol_payment_currency(simulation.get("payment_currency")),
+                 "provider_payment_currency": simulation.get("payment_currency")}
+    if result["status"] == "RECONCILED_PROVIDER_CALCULATION":
+        financial["flows"] = {key: result[key] for key in ("analytics_calculated_at", "simulation_calculated_at",
+                    "calculation_gap_seconds", "received_at", "payment_currency", "provider_independence",
+                    "contractual_authority", "entry_authority")}
+        financial["flows"].update(value=result["flows"], source="IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+                                  source_at=result["source_calculated_at"], clock_basis="FEATURE_COMPUTED_AT",
+                                  unit=result["nominal_unit"])
+        if simulation.get("ticker") == symbol:
+            # A related trading series may provide projected coupon terms, but
+            # its investment price cannot establish a yield for this series.
+            tir = simulation.get("tir")
+            if isinstance(tir, (float, int)) and not isinstance(tir, bool) and math.isfinite(tir):
+                financial["model_tir"] = tir
+    return {"ticker": symbol, "instrument_type": family,
+            "market": canonical_market(identity.get("market") or asset.get("market") or "BYMA"),
+            "currency": currency, "settlement": settlement, "description": str(asset.get("description") or ""),
+            "source": "IOL_COMPLEMENTARY", "transport": "IOL_MCP", "observed_at": observed_at,
+            "units_per_lot": asset.get("units_per_lot"), "financial_contract_v17": contract, "fixed_income_analytics": financial}
 
 
 def _option_expiry(value):
@@ -639,51 +747,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
             quote=_brief_call(client,"get_asset_quote",{
                 "symbol":fixed_symbol,"market":"BCBA",
                 "term":"t0" if settlement=="INMEDIATA" else "t1"})
-            contract=_fixed_contract(
-                fixed_symbol,asset,analytics,simulation,quote,
-                identity_family=family,identity_currency=currency,
-                identity_settlement=settlement)
-            if not contract:
-                raise ValueError("FIXED_CONTRACT_INCOMPLETE")
-            flow_reference=_fixed_flow_reference(
-                analytics, simulation, asset.get("units_per_lot"),
-                received_at=(now or datetime.now(timezone.utc)).isoformat())
-            flow_analytics={
-                "provider_flow_status":flow_reference["status"],
-                "provider_flow_reason":flow_reference["reason"],
-                "provider_flow_authority":"IOL_SAME_PROVIDER_REFERENCE_ONLY",
-            }
-            if flow_reference["status"]=="RECONCILED_PROVIDER_CALCULATION":
-                flow_analytics["flows"]={
-                    "value":flow_reference["flows"],
-                    "source":"IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
-                    "source_at":flow_reference["source_calculated_at"],
-                    "analytics_calculated_at":flow_reference["analytics_calculated_at"],
-                    "simulation_calculated_at":flow_reference["simulation_calculated_at"],
-                    "calculation_gap_seconds":flow_reference["calculation_gap_seconds"],
-                    "received_at":flow_reference["received_at"],
-                    "clock_basis":"FEATURE_COMPUTED_AT",
-                    "unit":flow_reference["nominal_unit"],
-                    "payment_currency":flow_reference["payment_currency"],
-                    "provider_independence":flow_reference["provider_independence"],
-                    "contractual_authority":flow_reference["contractual_authority"],
-                    "entry_authority":False,
-                }
-            row={"ticker":fixed_symbol,"instrument_type":family,
-                 "market":canonical_market(identity.get("market") or asset.get("market") or "BYMA"),
-                 "currency":currency,"settlement":settlement,
-                 "description":str(asset.get("description") or ""),
-                 "source":"IOL_COMPLEMENTARY","observed_at":at,
-                 "units_per_lot":asset.get("units_per_lot"),
-                 "financial_contract_v17":contract,
-                 "fixed_income_analytics":{
-                   "maturity_date":(analytics.get("calculation_inputs") or {}).get("maturity_date")
-                       or simulation.get("maturity_date"),
-                   "dirty_price":(analytics.get("prices") or {}).get("dirty_price"),
-                   "technical_value":(analytics.get("prices") or {}).get("technical_value"),
-                   "simulation_payment_currency":simulation.get("payment_currency"),
-                   **flow_analytics,
-                 }}
+            row = fixed_reference_row(identity, asset, analytics, simulation, quote, observed_at=at,
+                                      received_at=(now or datetime.now(timezone.utc)).isoformat())
             by_key[(family,fixed_symbol,row["market"],currency,settlement)]=row
             successful_sections=["fixed_income"]
             section_states["fixed_income"]="LIVE_FRESH"
@@ -703,6 +768,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
     fci=prior.get("fci",[])
     fund_assets=dict(prior.get("fci_asset_references") or {})
     fund_history = dict(prior["fci_nav_histories"]) if isinstance(prior.get("fci_nav_histories"), dict) else {}
+    fund_reads = dict(prior["fci_nav_reads"]) if isinstance(prior.get("fci_nav_reads"), dict) else {}
     cauciones=prior.get("cauciones",{})
     if rest:
         fci=[{**row, "transport": row.get("transport", prior_transport)}
@@ -715,27 +781,45 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
         seeds = fci or _prior_fund_seeds(now or datetime.now(timezone.utc))
         symbol, variants = _fund_asset_candidate(catalog, seeds, state)
         if symbol:
+            from rc6_fund_nav_history import daily_read_due
+
             section = "fci:" + symbol
+            nav_section = "fci_nav:" + symbol
+            clock = now or datetime.now(timezone.utc)
+            prior_read = fund_reads.get(symbol)
+            history = fund_history.get(symbol) or {}
             try:
-                fund_assets[symbol] = _fund_asset_reference(client, symbol, variants, now)
-                section_states[section] = "REST_ASSET_REFERENCE_ONLY"
-                section_observed_at[section] = fund_assets[symbol]["observed_at"]
-                if fund_assets[symbol].get("observed_class_candidate"):
-                    from rc6_fund_nav_history import daily_read_due, merge_history
+                retry_pending = _fund_retry_pending(prior_read, clock)
+                try:
+                    daily_due = daily_read_due(history, clock)
+                except (KeyError, TypeError, ValueError):
+                    # Recertify the native asset; merge_history reports invalid NAV evidence separately.
+                    daily_due = True
+                if retry_pending and prior_read["stage"] == "ASSET_INFO":
+                    section_states[section] = prior_read["state"]
+                elif symbol in fund_assets and (not daily_due or retry_pending and (
+                        history or prior_read["state"] == "HISTORY_NOT_FOUND")):
+                    section_states[section] = "REST_CACHED_ASSET_REFERENCE_ONLY"
+                else:
+                    fund_assets[symbol] = _fund_asset_reference(client, symbol, variants, now)
+                    section_states[section] = "REST_ASSET_REFERENCE_ONLY"
+                    section_observed_at[section] = fund_assets[symbol]["observed_at"]
+                if daily_due and not retry_pending:
                     try:
-                        history = fund_history.get(symbol) or {}
-                        if daily_read_due(history, now or datetime.now(timezone.utc)):
-                            # The owner binds this single GET to the preceding exact fund read.
-                            fresh = client.call("get_fci_daily_closes", {"symbol": symbol, "market": "BCBA"})
-                            fund_history[symbol] = merge_history(history, fresh)
+                        fund_history[symbol], fund_reads[symbol] = _fund_daily_reference(
+                            client, symbol, fund_assets[symbol]["currency"], history)
+                        section_observed_at[nav_section] = fund_reads[symbol]["attempted_at"]
                     except Exception as exc:
-                        reason = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,100}", str(exc)) else type(exc).__name__
-                        errors.append("fci_nav:" + symbol + ":" + reason)
+                        fund_reads[symbol] = _fund_error_read(symbol, "DAILY_BARS", exc, now or datetime.now(timezone.utc),
+                                                             currency=fund_assets[symbol]["currency"])
+                        errors.append(nav_section + ":" + fund_reads[symbol]["reason"])
             except Exception as exc:
-                reason = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,100}", str(exc)) else type(exc).__name__
-                errors.append(section + ":" + reason)
+                fund_reads[symbol] = _fund_error_read(symbol, "ASSET_INFO", exc, now or datetime.now(timezone.utc), variants=variants)
+                errors.append(section + ":" + fund_reads[symbol]["reason"])
                 section_states[section] = _lkg_section_state(
                     prior, section, symbol in fund_assets, now or datetime.now(timezone.utc))
+            if symbol in fund_reads:
+                section_states[nav_section] = fund_reads[symbol]["state"]
     else:
         try:
             fresh=_response_rows(_brief_call(client,"get_fci_funds",{}))
@@ -837,7 +921,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
             str(prior_good).replace("Z","+00:00"))).total_seconds()
     except (TypeError,ValueError):
         prior_age=None
-    native_reference = any(value in {"REST_ASSET_REFERENCE_ONLY", "REST_CHAIN_REFERENCE_ONLY", "REST_NO_SERIES_RETURNED",
+    native_reference = any(value in {"REST_ASSET_REFERENCE_ONLY", "REST_CACHED_ASSET_REFERENCE_ONLY", "REST_CHAIN_REFERENCE_ONLY", "REST_NO_SERIES_RETURNED",
                                      "REST_BOOK_REFERENCE_ONLY"} for value in section_states.values())
     cache_state=("LIVE_FRESH" if successful_sections else "REFERENCE_ONLY" if native_reference else
                  "CACHE_FRESH" if prior and prior_age is not None and 0<=prior_age<=86400 else
@@ -845,7 +929,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
     payload={"schema":SCHEMA,"refreshed_at":at,"source":transport,"decision_effect":"OBSERVE_ONLY",
              "real_money_authorized":False,"rotation":state,"records":list(by_key.values()),
              "fci":fci if isinstance(fci,list) else [],"fci_asset_references":fund_assets,
-             "fci_nav_histories":fund_history,
+             "fci_nav_histories":fund_history,"fci_nav_reads":fund_reads,
              "cauciones":cauciones if isinstance(cauciones,dict) else {},
              "cache_state":cache_state,"live_sections":successful_sections,
              "section_states":section_states,"section_observed_at":section_observed_at,

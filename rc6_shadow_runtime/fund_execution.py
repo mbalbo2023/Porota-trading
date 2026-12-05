@@ -2,12 +2,17 @@
 from datetime import date, datetime, time
 from dataclasses import replace
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+from functools import lru_cache
+from hashlib import sha256
+import json
+from pathlib import Path
 import re
 
 from bs_instrument_contracts import aware_datetime
 from co_market_sessions_hf6 import BYMA_PAPER_SPOT_CLOSE, TZ, byma_paper_spot_open
 from rc6_cafci_fci_reference import FCI_COMPARISON_SHA256, dated_iol_fund_comparison
-from rc6_fund_nav_history import TERMS_SHA256, business_date, frozen_class_terms, frozen_histories, observed_history
+from rc6_fund_nav_history import (ARCHIVE_KNOWN_AT, TERMS_SHA256, business_date, frozen_class_terms,
+                                  frozen_histories, frozen_native_assets, observed_history, same_fund_description)
 from rc6_fund_paper_allocator import FundAllocationBudget, project_fund_subscription_cash
 from rc6_fund_paper_reconciler import reconcile_shadow_fund_cash
 from rc6_fund_paper_strategy import FundCashStrategyRisk, STRATEGY, fund_liquidity_limit_reasons
@@ -17,6 +22,16 @@ from rc6_paper_family_lifecycle import PaperFundTerms
 POLICY = "FCI_LOCAL_SHADOW_CASH_PARKING_V1"
 HISTORICAL_MODEL = "FCI_CLASS_SUBSCRIPTION_REDEMPTION_MODEL_V1"
 FORWARD, REPLAY = "FORWARD_SHADOW", "HISTORICAL_REPLAY"
+NATIVE_FORWARD = "IOL_SYMBOL_FORWARD_SCENARIO"
+NATIVE_POLICY = "FCI_IOL_DAILY_SYMBOL_SIMULATION_V1"
+CONDITIONAL_POLICY = "FCI_CAFCI_CONDITIONAL_CLASS_SIMULATION_V1"
+NATIVE, ENRICHED, CONDITIONAL = "IOL_NATIVE_SYMBOL_DAILY", "IOL_DAILY_WITH_CAFCI_CLASS", "CAFCI_CLASS_CONDITIONAL_NO_IOL_BINDING"
+_CANDIDATES = Path(__file__).with_name("fci_cafci_candidates_20261204.json")
+_CANDIDATES_SHA = "cf7e8a8abe5333f6d3ad627529b366ec88d6a6636a89d4bccfc65e2ce2083025"
+_IOL_REDEMPTION = Path(__file__).with_name("fci_iol_redemption_20261205.json")
+_IOL_REDEMPTION_SHA = "a9c291fff7523fd5b8102e56f8bfa21a9bb88b30e42a88cdb0dc2acd6f406853"
+_SCENARIO_CASH = {"ARS": Decimal("1000.00"), "USD": Decimal("100.00"),
+                  "USD_MEP": Decimal("100.00"), "USD_CCL": Decimal("100.00")}
 _BUDGET = FundAllocationBudget(Decimal("2000.00"), Decimal("1000.00"), Decimal("1000.00"),
                                Decimal("1000.00"), 10, 1)
 _RISK = FundCashStrategyRisk(Decimal(0), Decimal("1000.00"), 86400, Decimal("0.5"))
@@ -25,6 +40,39 @@ _CUTOFF = time(15)
 
 def _window(at):
     return byma_paper_spot_open(at) and at.astimezone(TZ).time() < _CUTOFF
+
+
+@lru_cache(maxsize=1)
+def _iol_redemption_panel():
+    raw = _IOL_REDEMPTION.read_bytes()
+    if sha256(raw).hexdigest() != _IOL_REDEMPTION_SHA:
+        raise ValueError("FCI_IOL_REDEMPTION_PANEL_DIGEST_INVALID")
+    panel = json.loads(raw)
+    if panel["schema"] != "rc6.iol-fund-channel-redemption.v1":
+        raise ValueError("FCI_IOL_REDEMPTION_PANEL_SCHEMA_INVALID")
+    return panel
+
+
+def _channel_terms(terms, at):
+    """Apply IOL's published redemption window to new decisions after observation."""
+    panel = _iol_redemption_panel()
+    listed = panel["funds"].get(terms["instrument"])
+    captured = aware_datetime(panel["known_at"])
+    if captured > at or not listed or listed["currency"] != terms["currency"]:
+        return terms
+    days = listed["business_days"]
+    if type(days) is not int or days not in (0, 1, 2):
+        raise ValueError("FCI_IOL_REDEMPTION_DAYS_INVALID")
+    return {**terms, "channel_settlement_days": days, "settlement_days": days,
+            "class_settlement_days": terms["settlement_days"] if terms.get("cafci_class_id") else None,
+            "cash_strategy_eligible": (terms.get("currency") == "ARS" and terms.get("category_code") == "3"
+                                       and terms.get("horizon_code") == "1" and terms.get("money_market_type") == "Clásico"
+                                       and days == 0),
+            "terms_known_at": max(aware_datetime(terms["terms_known_at"]), captured).isoformat(),
+            "provenance": {**terms["provenance"], "redemption_terms": "IOL_PUBLIC_CHANNEL_DATED",
+                           "redemption_terms_known_at": captured.isoformat(), "redemption_terms_url": panel["source_url"],
+                           "redemption_terms_extract_sha256": _IOL_REDEMPTION_SHA,
+                           "cash_payment": "MODELED_AT_BYMA_CLOSE_AFTER_IOL_CHANNEL_REDEMPTION_DAYS"}}
 
 
 def _forward_budget(realized):
@@ -40,7 +88,7 @@ def _forward_budget(realized):
 
 def _opening_cash(terms, budget):
     currency = terms["currency"]
-    amount = budget.requested_subscription_ars if budget else {"ARS": Decimal("1000.00"), "USD": Decimal("100.00")}[currency]
+    amount = budget.requested_subscription_ars if budget else _SCENARIO_CASH[currency]
     contract = PaperFundTerms(terms["instrument"], "FCI", currency, "BYMA", "LOCAL_SHADOW", POLICY,
                               paper_subscription_policy="INTERNAL_RISK_BUDGET_BY_AMOUNT",
                               paper_subscription_min=Decimal(terms["minimum_subscription"]))
@@ -82,7 +130,8 @@ def _public_terms(symbol, item, comparison, at):
         raise ValueError("FCI_SHADOW_SETTLEMENT_DAYS_UNKNOWN_OR_OUTSIDE_MODEL")
     liquid = (public["currency"] == "ARS" and public["category_code"] == "3" and
               public["horizon_code"] == "1" and public["money_market_type"] == "Clásico" and public["settlement_days"] == 0)
-    return {**public, "instrument": symbol, "policy": POLICY, "cash_strategy_eligible": liquid,
+    return {**public, "instrument": symbol, "broker_symbol": symbol, "broker_symbol_binding": "IOL_CAFCI_TWO_DATED_NAVS_UNIQUE",
+            "valuation_basis": ENRICHED, "terms_known_at": comparison["known_at"], "policy": POLICY, "cash_strategy_eligible": liquid,
             "provenance": {"identity": "IOL_CAFCI_TWO_DATED_NAVS_UNIQUE", "class_match_sha256": FCI_COMPARISON_SHA256,
                            "nav_comparison_known_at": comparison["known_at"], "public_terms_sha256": document["source_sha256"],
                            "public_terms_extract_sha256": TERMS_SHA256, "commercial_rules": "LOCAL_SHADOW_MODEL",
@@ -94,10 +143,11 @@ def _public_terms(symbol, item, comparison, at):
 
 
 def _subscription(terms, basis, day, at, source_at, support, budget=None):
-    policy = POLICY if basis == FORWARD else HISTORICAL_MODEL
-    ref = f'fci:{policy}:{basis}:{terms["cafci_class_id"]}:{day}'
+    policy = POLICY if basis == FORWARD else terms.get("scenario_policy", HISTORICAL_MODEL)
+    case_id = terms["cafci_class_id"] if terms.get("cafci_class_id") else terms["instrument"]
+    ref = f'fci:{policy}:{basis}:{case_id}:{day}'
     return {**_base(terms["instrument"], terms["currency"], basis, ref, source_at), **terms,
-            "policy": policy, "entry_cash": _opening_cash(terms, budget),
+            "policy": policy, "strategy": STRATEGY if basis == FORWARD else policy, "entry_cash": _opening_cash(terms, budget),
             "entry_at": at.isoformat(), "entry_valuation_date": day, "signal_reference": support,
             "state": "OPEN", "reason": "FCI_SHADOW_SUBSCRIPTION_NAV_PENDING"}
 
@@ -162,22 +212,35 @@ def _events(row):
 
 def _retrospective(terms, comparison, at):
     marks = frozen_histories()[terms["instrument"]]
-    # A fixed first-two-session cash-parking rule. Prices do not select the dates or the class.
-    start, end = sorted(marks)[:2]
-    day = date.fromisoformat(start)
-    if business_date(day, 1).isoformat() != end:
+    return _daily_replay(terms, marks, comparison["known_at"], comparison["broker_observation_sha256"], at,
+                         "FIRST_JOINT_IOL_CAFCI_CAPTURE")
+
+
+def _daily_replay(terms, marks, known, support, at, clock_basis):
+    # Earliest pair of consecutive sessions, independently of the direction or amount of the return.
+    days = sorted(marks)
+    pair = next(((a, b) for a, b in zip(days, days[1:])
+                 if business_date(date.fromisoformat(a), 1).isoformat() == b), None)
+    if not pair:
         raise ValueError("FCI_SHADOW_REPLAY_MISSING_NEXT_VALUATION")
+    start, end = pair
+    observed = max(map(aware_datetime, (known, marks[start]["known_at"], marks[end]["known_at"])))
+    if observed > at:
+        raise ValueError("FCI_SHADOW_NAV_NOT_YET_KNOWN")
     entry, request = (datetime.combine(date.fromisoformat(d), time(12), TZ) for d in (start, end))
-    result = _subscription(terms, REPLAY, start, entry, comparison["known_at"], comparison["broker_observation_sha256"])
+    result = _subscription(terms, REPLAY, start, entry, observed.isoformat(), support)
     result = _value_redemption(_request_redemption(_allocate(result, marks[start]), request), marks[end])
     maturity = aware_datetime(result["maturity_at"])
     if maturity <= at:
         result = _pay(result, maturity)
-    return _events({**result, "model_clock": "RETROSPECTIVE_LOCAL_NOON_REQUESTS", "capital_scope": "ISOLATED_PER_CLASS_SCENARIO",
-                    "source_clock_basis": "FIRST_JOINT_IOL_CAFCI_CAPTURE", "point_in_time_strategy_performance": False})
+    return _events({**result, "model_clock": "RETROSPECTIVE_LOCAL_NOON_REQUESTS",
+                    "capital_scope": "ISOLATED_PER_SYMBOL_SCENARIO" if terms.get("valuation_basis") == NATIVE else "ISOLATED_PER_CLASS_SCENARIO",
+                    "valuation_date": end, "observed_nav": marks[end]["nav"], "observed_nav_known_at": marks[end]["known_at"],
+                    "observed_nav_reference": marks[end]["reference"], "source_clock_basis": clock_basis,
+                    "point_in_time_strategy_performance": False})
 
 
-def _forward(terms, pending, cash_free, realized, history, marks, at):
+def _forward(terms, pending, cash_free, realized, history, marks, at, *, basis=FORWARD):
     local = at.astimezone(TZ)
     symbol, currency = terms["instrument"], terms["currency"]
     if len(pending) > 1:
@@ -186,11 +249,10 @@ def _forward(terms, pending, cash_free, realized, history, marks, at):
     if pending:
         # The worker re-presents its durable open row. Keep the original debit, identity and fill clocks.
         row = dict(pending[0])
-        if (row.get("state") != "OPEN" or row.get("cafci_class_id") != terms["cafci_class_id"] or row.get("currency") != "ARS"
-                or row.get("policy") != POLICY or aware_datetime(row["entry_at"]) > at):
+        if (row.get("state") != "OPEN" or row.get("cafci_class_id") != terms.get("cafci_class_id")
+                or row.get("currency") != currency or row.get("instrument") != symbol or row.get("basis") != basis
+                or row.get("policy") != (POLICY if basis == FORWARD else NATIVE_POLICY) or aware_datetime(row["entry_at"]) > at):
             raise ValueError("FCI_SHADOW_OPEN_IDENTITY_MISMATCH")
-        if known:
-            row["source_at"] = max(aware_datetime(row["source_at"]), aware_datetime(known)).isoformat()
         for key in ("entry_valuation_date", "exit_valuation_date"):
             previous = (history or {}).get("marks", {}).get(row.get(key), {})
             if previous.get("conflict_known_at") and aware_datetime(previous["conflict_known_at"]) <= at:
@@ -200,6 +262,7 @@ def _forward(terms, pending, cash_free, realized, history, marks, at):
             if not mark or aware_datetime(mark["known_at"]) < aware_datetime(row["entry_at"]):
                 return row
             row = _allocate(row, mark)
+            row["source_at"] = max(aware_datetime(row["source_at"]), aware_datetime(mark["known_at"])).isoformat()
         if not row.get("redemption_requested_at"):
             if not _window(at) or local.date().isoformat() <= row["entry_valuation_date"]:
                 return row
@@ -209,8 +272,9 @@ def _forward(terms, pending, cash_free, realized, history, marks, at):
             if not mark or aware_datetime(mark["known_at"]) < aware_datetime(row["redemption_requested_at"]):
                 return row
             row = _value_redemption(row, mark)
+            row["source_at"] = max(aware_datetime(row["source_at"]), aware_datetime(mark["known_at"])).isoformat()
         return _pay(row, at) if at >= aware_datetime(row["maturity_at"]) else row
-    if not terms["cash_strategy_eligible"]:
+    if basis == FORWARD and not terms["cash_strategy_eligible"]:
         reason = "FCI_CASH_STRATEGY_ARS_ONLY" if currency != "ARS" else "FCI_CASH_STRATEGY_REQUIRES_CLASSIC_MONEY_MARKET_T0"
         return _status(symbol, currency, "EVALUATED", reason, at, source_at=known)
     if not _window(at):
@@ -218,8 +282,14 @@ def _forward(terms, pending, cash_free, realized, history, marks, at):
     prior = business_date(local.date(), -1).isoformat()
     if prior in (history or {}).get("marks", {}) and prior not in marks:
         return _status(symbol, currency, "HOLD", "FCI_SHADOW_NAV_REVISION_REVIEW", at, source_at=known)
-    if not known or aware_datetime(known).astimezone(TZ).date() != local.date() or prior not in marks:
+    if prior not in marks:
         return _status(symbol, currency, "HOLD", "FCI_SHADOW_FRESH_NAV_REQUIRED", at, source_at=known)
+    # A VCP belongs to its valuation session. A new HTTP read cannot change that session.
+    signal = marks[prior]
+    known = max(aware_datetime(signal["known_at"]), aware_datetime(terms["terms_known_at"])).isoformat()
+    if basis == NATIVE_FORWARD:
+        return {**_subscription(terms, basis, local.date().isoformat(), at, known, signal["reference"]),
+                "capital_scope": "ISOLATED_PER_SYMBOL_SCENARIO"}
     if not cash_free:
         return _status(symbol, currency, "EVALUATED", "FCI_SHADOW_CASH_ALREADY_RESERVED", at, source_at=known)
     try:
@@ -242,52 +312,254 @@ def _latest(row, marks, archive, history):
         mark = marks.get(key) or archive[key]
         row.update(observed_nav=mark["nav"], valuation_date=key, observed_nav_known_at=mark["known_at"],
                    observed_nav_reference=mark["reference"])
+    row["daily_bars_observed"] = len(all_dates)
+    row["last_iol_read_at"] = (history or {}).get("last_read_at")
     return row
+
+
+@lru_cache(maxsize=1)
+def _candidate_document():
+    raw = _CANDIDATES.read_bytes()
+    if sha256(raw).hexdigest() != _CANDIDATES_SHA:
+        raise ValueError("FCI_CAFCI_CANDIDATE_DIGEST_INVALID")
+    data = json.loads(raw)
+    if data["schema"] != "rc6.cafci-conditional-class-scenarios.v1" or data["broker_symbol_binding"] != "NO_VERIFICADO":
+        raise ValueError("FCI_CAFCI_CANDIDATE_SCOPE_INVALID")
+    return data
+
+
+def _conditional_classes(at):
+    document = _candidate_document()
+    known = document["known_at"]
+    if aware_datetime(known) > at:
+        return []
+    rows = []
+    for item in document["classes"]:
+        symbol, currency = "CAFCI" + str(item["cafci_class_id"]), item["currency"]
+        terms = {**item, "instrument": symbol, "valuation_basis": CONDITIONAL,
+                 "scenario_policy": CONDITIONAL_POLICY, "broker_symbol_binding": "NO_VERIFICADO",
+                 "terms_known_at": known, "cash_strategy_eligible": False,
+                 "provenance": {"identity": "CAFCI_CLASS_ID_ONLY", "source_sha256": document["source_sha256"],
+                               "source_extract_sha256": _CANDIDATES_SHA, "account_receipt": False,
+                               "fees": "CAFCI_PUBLISHED_PERCENT", "cash_payment": "MODELED_AT_BYMA_CLOSE_AFTER_REPORTED_SETTLEMENT_DAYS"}}
+        if (item["quality_holds"] or item["valuation_date"] != document["report_date"]
+                or item["previous_date"] != document["previous_date"] or not item["previous_nav"]):
+            hold = _status(symbol, currency, "HOLD", "FCI_CAFCI_CANDIDATE_NAV_STALE", at, source_at=known)
+            rows.append({**hold, **terms, "basis": REPLAY, "strategy": CONDITIONAL_POLICY,
+                         "observed_nav": item["nav"], "observed_nav_known_at": known})
+            continue
+        marks = {day: {"valuation_date": day, "nav": nav, "known_at": known,
+                       "reference": f'{document["source_sha256"]}:{symbol}:{day}'}
+                 for day, nav in ((item["previous_date"], item["previous_nav"]), (item["valuation_date"], item["nav"]))}
+        rows.append(_daily_replay(terms, marks, known, document["source_sha256"], at, "CAFCI_CLASS_PUBLICATION_CAPTURE"))
+    return rows
+
+
+def _native_terms(symbol, currency, description, known):
+    # Local scenario assumptions are independent of the broker's account terms and the candidate share classes.
+    return {"instrument": symbol, "currency": currency, "broker_symbol": symbol, "broker_description": description,
+            "cafci_class_id": None, "class_name": None, "broker_symbol_binding": "NO_VERIFICADO",
+            "valuation_basis": NATIVE, "scenario_policy": NATIVE_POLICY, "terms_known_at": known,
+            "cash_strategy_eligible": False, "terms_source": "LOCAL_SHADOW_ASSUMPTIONS",
+            "minimum_subscription": "0.01", "subscription_fee_pct": "0",
+            "redemption_fee_pct": "0", "settlement_days": 1,
+            "provenance": {"identity": "IOL_NATIVE_FCI_SYMBOL_MARKET_CURRENCY", "account_receipt": False,
+                           "commercial_rules": "LOCAL_SHADOW_ONLY", "fees": "ASSUMED_ZERO_NOT_ACCOUNT_VERIFIED",
+                           "cash_payment": "SIMULATED_NEXT_BUSINESS_DAY_AT_CLOSE", "cutoff_art": "15:00"}}
+
+
+def _entry_read_hold(read):
+    if read.get("state") == "SYMBOL_NOT_FOUND":
+        return "FCI_IOL_SYMBOL_NOT_FOUND"
+    if read.get("state") == "READ_FAILED" and "IDENTITY" in str(read.get("reason") or ""):
+        return "FCI_IOL_DAILY_IDENTITY_CONFLICT"
+    return None
+
+
+def _native_rows(terms, history, marks, pending, read, at):
+    symbol, currency = terms["instrument"], terms["currency"]
+    known = terms["terms_known_at"]
+    rows = []
+    if len(marks) >= 2:
+        try:
+            replay = _daily_replay(terms, marks, known, "IOL_REST_DAILY_BARS:" + symbol, at, "IOL_DAILY_BARS_CAPTURE")
+            rows.append({**replay, "last_iol_read_at": history["last_read_at"], "daily_bars_observed": len(marks)})
+        except ValueError as exc:
+            if str(exc) != "FCI_SHADOW_REPLAY_MISSING_NEXT_VALUATION":
+                raise
+    terms = _channel_terms(terms, at)
+    blocked = _entry_read_hold(read)
+    if not pending and (not marks or blocked):
+        reason = blocked or {"HISTORY_NOT_FOUND": "FCI_IOL_DAILY_ENDPOINT_NOT_FOUND",
+                  "READ_FAILED": "FCI_IOL_DAILY_READ_FAILED", "NO_BARS_RETURNED": "FCI_IOL_DAILY_SERIES_EMPTY"}.get(
+                      read.get("state") or (history or {}).get("last_read_state"), "FCI_IOL_DAILY_NAV_REQUIRED")
+        decision = _status(symbol, currency, "HOLD", reason, at, source_at=read.get("attempted_at") or known)
+    else:
+        decision = _forward(terms, pending, True, None, history, marks, at, basis=NATIVE_FORWARD)
+        if decision["state"] in {"OPEN", "CLOSED"}:
+            decision = _events(decision)
+    row = {**terms, **decision, "basis": NATIVE_FORWARD, "strategy": NATIVE_POLICY}
+    if row["state"] in {"HOLD", "EVALUATED"}:
+        row["reference"] = "fci:native-assessment:" + symbol
+    row = _latest(row, marks, {}, history)
+    if not pending and _window(at):
+        row["expected_valuation_date"] = business_date(at.astimezone(TZ).date(), -1).isoformat()
+    if read:
+        row.update(last_iol_attempt_at=read["attempted_at"], daily_read_state=read.get("state"), daily_read_reason=read.get("reason"))
+    rows.append(row)
+    return rows
+
+
+def _receipt_at(value, field, at):
+    if not isinstance(value, dict):
+        return False
+    try:
+        return aware_datetime(value[field]) <= at
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def evaluate(sources, as_of):
     """Return replay, funding decision and instrument-level coverage without contacting providers."""
     at = aware_datetime(as_of)
+    reports = sources.get("IOL_FAMILY_REFERENCE")
+    reports = reports if isinstance(reports, dict) else {}
+    histories, assets, reads = (reports[k] if isinstance(reports.get(k), dict) else {}
+                               for k in ("fci_nav_histories", "fci_asset_references", "fci_nav_reads"))
+    active = [row for row in sources.get("OPEN_FAMILY_CASES", ()) if isinstance(row, dict) and row.get("family") == "FCI"]
+    cash_free = not any(row.get("basis") == FORWARD for row in active)
+    rows = []
+    # Each static enrichment has its own availability. A native daily history is usable without either file.
     try:
         comparison = dated_iol_fund_comparison()
-        if aware_datetime(comparison["known_at"]) > at:
-            return [_status("FCI", "", "HOLD", "FCI_SHADOW_CLASS_NOT_YET_KNOWN", at)]
-        archive = frozen_histories()
-        frozen_class_terms()
+        items = comparison["funds"] if aware_datetime(comparison["known_at"]) <= at else {}
+    except (OSError, KeyError, TypeError, ValueError):
+        comparison, items = {}, {}
+    try:
+        archive, archive_assets = (frozen_histories(), frozen_native_assets()) if aware_datetime(ARCHIVE_KNOWN_AT) <= at else ({}, {})
+    except (OSError, KeyError, TypeError, ValueError):
+        archive, archive_assets = {}, {}
+    universe = set(items) | set(archive_assets) | set(histories) | set(assets) | set(reads) | {
+        r["instrument"] for r in active if r.get("basis") in (NATIVE_FORWARD, FORWARD)}
+    # One treasury allocation per tick, in stable class order among equivalently eligible funds.
+    for symbol in sorted(universe, key=lambda key: ((items.get(key) or {}).get("cafci_class_id", 0), key)):
+        item, history, asset = items.get(symbol, {}), histories.get(symbol), assets.get(symbol) or {}
+        pending = [case for case in active if case.get("instrument") == symbol]
+        read = reads.get(symbol) or {}
+        if not _receipt_at(read, "attempted_at", at) or (read.get("symbol"), read.get("market")) != (symbol, "BCBA"):
+            read = {}
+        if (not _receipt_at(asset, "observed_at", at)
+                or (asset.get("asset"), asset.get("market"), asset.get("transport")) != (symbol, "BCBA", "IOL_REST")):
+            asset = {}
+        archived_asset = archive_assets.get(symbol, {})
+        if not (item or archived_asset or history or asset or pending):
+            if read:
+                currency = read.get("currency") or read.get("requested_currency")
+                issue = _entry_read_hold(read) or {"HISTORY_NOT_FOUND": "FCI_IOL_DAILY_ENDPOINT_NOT_FOUND"}.get(
+                    read.get("state"), "FCI_IOL_DAILY_READ_FAILED")
+                row = _status(symbol, currency if currency in _SCENARIO_CASH else "", "HOLD", issue, at, source_at=read["attempted_at"])
+                rows.append({**row, "basis": NATIVE_FORWARD, "reference": "fci:native-assessment:" + symbol,
+                             "strategy": NATIVE_POLICY, "valuation_basis": NATIVE, "requested_symbol": symbol,
+                             "currency_basis": "IOL_ASSET_INFO" if read.get("currency") else "LOOKUP_REQUEST_ONLY",
+                             "cafci_class_id": None, "broker_symbol_binding": "NO_VERIFICADO", "daily_bars_observed": 0,
+                             "last_iol_attempt_at": read["attempted_at"], "daily_read_state": read.get("state"),
+                             "daily_read_reason": read.get("reason")})
+            continue
+        terms = None
+        archived = archive.get(symbol, {})
+        if item.get("status") == "UNIQUE_NAV_MATCH":
+            try:
+                terms = _public_terms(symbol, item, comparison, at)
+                if archived:
+                    rows.append(_retrospective(terms, comparison, at))
+            except (OSError, KeyError, TypeError, ValueError):
+                terms = None
+        if history is not None and not isinstance(history, dict):
+            rows.append(_status(symbol, item.get("currency") or "", "HOLD", "FCI_DAILY_HISTORY_CAPTURE_INVALID", at))
+            continue
+        currency = ((history or {}).get("currency") or asset.get("currency") or archived_asset.get("currency") or item.get("currency")
+                    or (pending[0].get("currency") if pending else None))
+        if currency not in _SCENARIO_CASH:
+            rows.append(_status(symbol, currency or "", "HOLD", "FCI_IOL_NATIVE_IDENTITY_UNVERIFIED", at))
+            continue
+        try:
+            live_marks = observed_history(history, symbol, currency, at) if history else {}
+            if read:
+                # A newer accepted history resolves its failed read. A newer master also resolves a missing symbol.
+                accepted = (history or {}).get("last_read_at")
+                if read.get("stage") == "ASSET_INFO" and asset:
+                    accepted = max(filter(None, (accepted, asset["observed_at"])), key=aware_datetime)
+                if accepted and aware_datetime(accepted) > aware_datetime(read["attempted_at"]):
+                    read = {}
+            # Never apply a former class or its commercial terms to an unlinked native listing.
+            if history and terms and (history.get("cafci_class_id") != terms["cafci_class_id"] or
+                                      history.get("class_match_sha256") != FCI_COMPARISON_SHA256):
+                terms, archived = None, {}
+            if asset and (not history or aware_datetime(asset["observed_at"]) >= aware_datetime(history["last_read_at"])):
+                if history and (asset["currency"] != currency
+                                or not same_fund_description(asset.get("description"), history["broker_description"])):
+                    raise ValueError("FCI_IOL_MASTER_HISTORY_IDENTITY_CHANGED")
+                if terms and (asset["currency"] != terms["currency"] or
+                              not same_fund_description(asset.get("description"), item["broker_description"])):
+                    terms, archived = None, {}
+            native_pending = [case for case in pending if case.get("basis") == NATIVE_FORWARD]
+            if not terms or native_pending:
+                if history:
+                    known, description = history["last_read_at"], history["broker_description"]
+                elif (asset.get("asset"), asset.get("market"), asset.get("transport")) == (symbol, "BCBA", "IOL_REST"):
+                    known, description = asset["observed_at"], asset.get("description")
+                elif archived_asset:
+                    known, description = ARCHIVE_KNOWN_AT, archived_asset["description"]
+                elif item:
+                    known, description = comparison["broker_known_at"], item.get("broker_description")
+                elif native_pending:
+                    known, description = native_pending[0]["source_at"], native_pending[0].get("broker_description")
+                else:
+                    raise ValueError("FCI_IOL_NATIVE_IDENTITY_UNVERIFIED")
+                if aware_datetime(known) > at or not isinstance(description, str):
+                    raise ValueError("FCI_IOL_NATIVE_IDENTITY_UNVERIFIED")
+                # Retain native prices across loss of the optional class data, only for the same IOL listing.
+                matching_archive = (archived_asset.get("currency") == currency
+                                    and same_fund_description(archived_asset.get("description"), description))
+                original_marks = archive.get(symbol, {}) if matching_archive else {}
+                disputed = set((history or {}).get("marks", {})) - set(live_marks)
+                native_marks = {**{day: mark for day, mark in original_marks.items() if day not in disputed}, **live_marks}
+                observed = history
+                if not observed and matching_archive:
+                    observed = {"last_read_at": ARCHIVE_KNOWN_AT, "last_read_state": "BARS_OBSERVED" if original_marks else "NO_BARS_RETURNED",
+                                "marks": original_marks}
+                native_terms = _native_terms(symbol, currency, description, known)
+                rows.extend(_native_rows(native_terms, observed,
+                                         native_marks, native_pending, read, at))
+            if terms:
+                terms = _channel_terms(terms, at)
+                disputed = set((history or {}).get("marks", {})) - set(live_marks)
+                marks = {**{day: mark for day, mark in archived.items() if day not in disputed}, **live_marks}
+                strategy_cases = [case for case in pending if case.get("basis") == FORWARD]
+                blocked = _entry_read_hold(read)
+                if not strategy_cases and blocked:
+                    row = _status(symbol, currency, "HOLD", blocked, at, source_at=read["attempted_at"])
+                else:
+                    row = _forward(terms, strategy_cases, cash_free, sources.get("FCI_FORWARD_REALIZED_ARS"), history, marks, at)
+                if row["state"] in {"OPEN", "CLOSED"}:
+                    row = _events(row)
+                    cash_free = False
+                else:
+                    row = {**terms, **row}
+                if not strategy_cases and terms["cash_strategy_eligible"] and _window(at):
+                    row["expected_valuation_date"] = business_date(at.astimezone(TZ).date(), -1).isoformat()
+                row = _latest(row, live_marks, archived, history)
+                if not history and archived:
+                    row["last_iol_read_at"] = comparison["broker_known_at"]
+                if read:
+                    row.update(last_iol_attempt_at=read["attempted_at"], daily_read_state=read.get("state"),
+                               daily_read_reason=read.get("reason"))
+                rows.append(row)
+        except (ValueError, TypeError, KeyError, OverflowError, AttributeError) as exc:
+            reason = str(exc) if str(exc).startswith("FCI_") else "FCI_SHADOW_NAV_SOURCE_OR_OPEN_CASE_INVALID"
+            rows.append(_status(symbol, currency, "HOLD", reason, at))
+    try:
+        rows.extend(_conditional_classes(at))
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
-        return [_status("FCI", "", "HOLD", "FCI_SHADOW_DATED_SOURCE_UNVERIFIED", at)]
-    envelope = sources.get("IOL_FAMILY_REFERENCE")
-    all_history = envelope.get("fci_nav_histories", {}) if isinstance(envelope, dict) else {}
-    active = [row for row in sources.get("OPEN_FAMILY_CASES", ()) if isinstance(row, dict)
-              and (row.get("family"), row.get("basis")) == ("FCI", FORWARD)]
-    cash_free = not active
-    rows = []
-    # Equivalent eligible classes compete for one sleeve in stable CAFCI ID order, independent of returns.
-    for symbol, item in sorted(comparison["funds"].items(), key=lambda pair: pair[1].get("cafci_class_id", 0)):
-        currency = item["currency"]
-        if item["status"] != "UNIQUE_NAV_MATCH":
-            hold = _status(symbol, currency, "HOLD", "FCI_EXACT_NAV_CLASS_UNVERIFIED", at, source_at=comparison["known_at"])
-            rows.append({**hold, "class_comparison_status": item["status"], "matching_classes": item["matching_classes"]})
-            continue
-        try:
-            terms = _public_terms(symbol, item, comparison, at)
-            rows.append(_retrospective(terms, comparison, at))
-        except (ValueError, TypeError, KeyError, OverflowError) as exc:
-            reason = str(exc) if str(exc).startswith("FCI_") else "FCI_SHADOW_CLASS_TERMS_UNVERIFIED"
-            rows.append(_status(symbol, currency, "HOLD", reason, at, source_at=comparison["known_at"]))
-            continue
-        try:
-            history = all_history.get(symbol)
-            marks = observed_history(history, symbol, currency, at) if history else {}
-            pending = [case for case in active if case.get("instrument") == symbol]
-            row = _forward(terms, pending, cash_free, sources.get("FCI_FORWARD_REALIZED_ARS"), history, marks, at)
-            if row["state"] in {"OPEN", "CLOSED"}:
-                row = _events(row)
-                cash_free = False
-            row.update(class_name=item["class_name"], cafci_class_id=item["cafci_class_id"], category=terms["category"],
-                       cash_strategy_eligible=terms["cash_strategy_eligible"], settlement_days=terms["settlement_days"])
-            rows.append(_latest(row, marks, archive.get(symbol, {}), history))
-        except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
-            rows.append(_status(symbol, currency, "HOLD", "FCI_SHADOW_NAV_SOURCE_OR_OPEN_CASE_INVALID", at))
-            continue
-    return rows
+        rows.append(_status("CAFCI", "", "HOLD", "FCI_CAFCI_CANDIDATE_SOURCE_UNVERIFIED", at))
+    return rows or [_status("FCI", "", "HOLD", "FCI_IOL_DAILY_NAV_REQUIRED", at)]

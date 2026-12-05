@@ -104,6 +104,32 @@ def test_latest_verified_cut_wins_without_renewing_a_historical_market_clock(des
     assert page(CLOSED).select_one("#family-execution")["data-scope"] == "COMMITTED"
 
 
+def test_fund_details_show_the_native_daily_value_and_date_of_knowledge(desk):
+    root, page = desk
+    payload = sample()
+    row = payload["rows"][0]
+    row.update(valuation_basis="IOL_NATIVE_SYMBOL_DAILY", broker_symbol="IOLCAMA",
+               valuation_date="2026-12-03", observed_nav="12.769453",
+               observed_nav_known_at="2026-12-04T13:00:00+00:00",
+               last_iol_read_at="2026-12-05T13:45:00+00:00", daily_bars_observed=2)
+    cut(root, payload, "family")
+    native = facts(page(family="FCI"))
+    assert native["Fuente y alcance de la valuación"].text == "Histórico diario del símbolo en IOL."
+    assert native["Símbolo consultado en IOL"].text == "IOLCAMA"
+    assert native["Última fecha de valuación"].text == "2026-12-03"
+    assert native["Valuación conocida el"].time["datetime"] == row["observed_nav_known_at"]
+    assert native["Última consulta del histórico a IOL"].time["datetime"] == row["last_iol_read_at"]
+
+    row.pop("broker_symbol")
+    row.update(instrument="CAFCI5784", valuation_basis="CAFCI_CLASS_CONDITIONAL_NO_IOL_BINDING",
+               broker_symbol_context="BAVBALDA", outstanding_units_reported="0")
+    cut(root, payload, "family")
+    conditional = facts(page(family="FCI"))
+    assert "Escenario de una clase publicada por CAFCI" in conditional["Fuente y alcance de la valuación"].text
+    assert conditional["Símbolo IOL en estudio"].text == "BAVBALDA" and "Símbolo consultado en IOL" not in conditional
+    assert conditional["Cuotapartes emitidas informadas"].text == "0"
+
+
 @pytest.mark.parametrize("change", [
     {"schema": "old"}, {"mode": "PAPER"}, {"entry_authority": True}, {"real_routes_used": ["route"]},
     {"as_of": (CLOSED + timedelta(seconds=1)).isoformat()}, {"rows": [{"family": "FCI", "state": "INVALID"}]},

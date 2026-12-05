@@ -261,6 +261,11 @@ def require_family_execution(page, origin, root):
             for key in ("currency", "reason", "basis", "source_at", "entry_at", "exit_at",
                         "entry_valuation_date", "exit_valuation_date", "entry_cash", "exit_cash", "net_pnl"):
                 assert sample.get(key) == matches[0].get(key), (family, key)
+            if family == "FCI":
+                for key in ("valuation_basis", "broker_symbol", "broker_symbol_context", "valuation_date",
+                            "observed_nav_known_at", "last_iol_read_at", "expected_valuation_date",
+                            "channel_settlement_days", "class_settlement_days"):
+                    assert sample.get(key) == matches[0].get(key), (sample["instrument"], key)
         assert any(s["state"] == "CLOSED" and s["basis"] == "HISTORICAL_REPLAY" for s in samples), family
     return proof
 

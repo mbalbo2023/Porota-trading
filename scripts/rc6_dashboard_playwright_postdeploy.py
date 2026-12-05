@@ -707,7 +707,7 @@ def audit_execution_clock(panel, installed):
 def audit_execution_case(page, button, family, observation):
     from bs_instrument_contracts import CASH_CURRENCIES
     from rc6_trader_dashboard.components import clock, number, sanitized
-    from rc6_trader_dashboard.family_execution import STATES
+    from rc6_trader_dashboard.family_execution import FUND_VALUATION, STATES
     from rc6_trader_dashboard.projection import age
 
     labels = {"instrument": "Instrumento", "family_label": "Familia", "state": "Código de estado",
@@ -720,6 +720,12 @@ def audit_execution_case(page, button, family, observation):
               "entry_book_at": "Dato de mercado de entrada", "exit_book_at": "Dato de mercado de salida",
               "entry_cash": "Desembolso simulado", "exit_cash": "Cobro simulado", "net_pnl": "Resultado neto simulado",
               "entry_valuation_date": "Fecha de valuación de entrada", "exit_valuation_date": "Fecha de valuación de salida",
+              "valuation_source": "Fuente y alcance de la valuación", "broker_symbol": "Símbolo consultado en IOL",
+              "broker_symbol_context": "Símbolo IOL en estudio", "valuation_date": "Última fecha de valuación",
+              "expected_valuation_date": "Fecha de valuación exigida por la estrategia",
+              "observed_nav_known_at": "Valuación conocida el", "last_iol_read_at": "Última consulta del histórico a IOL",
+              "channel_settlement_days": "Rescate publicado por IOL (días hábiles)",
+              "class_settlement_days": "Rescate informado por CAFCI (días hábiles)",
               "entry_nav": "Valor por cuotaparte de entrada", "exit_nav": "Valor por cuotaparte de salida",
               "cash_available_date": "Fecha de acreditación", "units": "Cuotapartes", "principal": "Capital simulado",
               "gross_interest": "Interés bruto simulado",
@@ -762,7 +768,8 @@ def audit_execution_case(page, button, family, observation):
         if raw.get("currency") in CASH_CURRENCIES:
             saved["currency"] = raw["currency"]
         for key in ("source_at", "entry_at", "exit_at", "maturity_at", "panel_at", "panel_captured_at",
-                    "entry_nav_known_at", "exit_nav_known_at", "entry_book_at", "exit_book_at"):
+                    "entry_nav_known_at", "exit_nav_known_at", "entry_book_at", "exit_book_at",
+                    "observed_nav_known_at", "last_iol_read_at"):
             if key not in raw:
                 continue
             stamp = raw[key]["value"]
@@ -782,9 +789,26 @@ def audit_execution_case(page, button, family, observation):
                     and raw[key]["visible"] == number(amount, max(2, -amount.as_tuple().exponent)),
                     "DASHBOARD_FAMILY_CASH_MISMATCH")
             saved[key] = value
-        for key in ("entry_valuation_date", "exit_valuation_date", "cash_available_date"):
+        for key in ("entry_valuation_date", "exit_valuation_date", "cash_available_date",
+                    "valuation_date", "expected_valuation_date"):
             if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw.get(key, "")):
                 saved[key] = raw[key]
+        if "valuation_source" in raw:
+            matches = [code for code, label in FUND_VALUATION.items() if label == raw["valuation_source"]]
+            require(len(matches) == 1, "DASHBOARD_FUND_VALUATION_SOURCE_UNKNOWN")
+            saved["valuation_basis"] = matches[0]
+            for key in ("channel_settlement_days", "class_settlement_days"):
+                if key in raw:
+                    require(re.fullmatch(r"[0-9]{1,2}", raw[key]), "DASHBOARD_FUND_SETTLEMENT_DAYS_INVALID")
+                    saved[key] = int(raw[key])
+            for key in ("broker_symbol", "broker_symbol_context"):
+                if key in raw:
+                    require(re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,39}", raw[key]), "DASHBOARD_FUND_SYMBOL_INVALID")
+                    saved[key] = raw[key]
+            if saved["valuation_basis"] == "CAFCI_CLASS_CONDITIONAL_NO_IOL_BINDING":
+                require("broker_symbol" not in saved and "broker_symbol_context" in saved
+                        and re.fullmatch(r"CAFCI[0-9]+", saved.get("instrument", "")),
+                        "DASHBOARD_CONDITIONAL_CLASS_SHOWN_AS_BROKER_SYMBOL")
         for key in ("entry_nav", "exit_nav", "units", "tna_percent", "quantity_vn"):
             if re.fullmatch(r"-?\d{1,40}(?:\.\d{1,60})?", raw.get(key, "")):
                 saved[key] = raw[key]
