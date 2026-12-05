@@ -83,6 +83,60 @@ class SessionAuditTest(unittest.TestCase):
         self.assertNotIn("positions",result)
         self.assertNotIn("fills",result["admission_quotes"][0])
 
+    def seed_exit_attempts(self):
+        # A callback's timestamp may precede the writer's contemporaneous event
+        # timestamp even though its event is committed later.
+        due = "2026-12-04T15:58:00Z"
+        part = "2026-12-04T15:59:30Z"
+        final = "2026-12-04T16:00:00Z"
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE paper_fills SET filled_at=? WHERE id=2", (part,))
+            db.execute("""INSERT INTO paper_exit_intents VALUES(?,'CLOSED','EOD_PAPER',?,'',?,3)""",
+                       (self.pid,due,final))
+            def event(when, kind, detail, pid=None, source="PRODUCTION_PAPER"):
+                db.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
+                           (when,source,kind,pid or self.pid,detail))
+            event(due,"PAPER_EXIT_STATE","EXIT_DUE; EOD_PAPER; secret-text")
+            event("2026-12-04T15:58:00.050000Z","EXIT_PENDING_NO_LIQUIDITY","Sin profundidad para un lote de salida")
+            event(due,"PAPER_EXIT_STATE","EXIT_PENDING_EXECUTION; EOD_PAPER; El ejecutor no confirmó un cierre")
+            event(due,"PAPER_EXIT_STATE","EXIT_DUE; EOD_PAPER; ignore-shadow",source="SHADOW")
+            event('2026-12-04T15:58:04Z',"EXIT_BOOK_ERROR","TEST: PRIVATE; reason=private-text")
+            event('2026-12-04T15:58:05Z',"EXIT_PENDING_COST_CONTRACT","not-our-row",pid="PAPER-"+"e"*32)
+            event('2026-12-04T15:59:29Z',"PAPER_EXIT_STATE","EXIT_DUE; EOD_PAPER; private")
+            event(part,"PAPER_FILLED_SELL","raw-not-for-export")
+            event('2026-12-04T15:59:59Z',"PAPER_EXIT_STATE","EXIT_DUE; EOD_PAPER; private")
+            event(final,"PAPER_FILLED_SELL","raw-not-for-export")
+            event('2026-12-04T16:00:01Z',"PAPER_EXIT_STATE","EXIT_PENDING_EXECUTION; EOD_PAPER; outside window")
+
+    def test_eod_retries_reconcile_ids_and_hide_private_payloads(self):
+        self.seed_exit_attempts()
+        result = self.audit()["eod_exit_attempts"][self.pid]
+        self.assertEqual(result["state"],"OBSERVED")
+        self.assertEqual((result["stored_attempts"],result["no_fill_attempts"],result["fill_ids"]),(3,1,[2,3]))
+        self.assertEqual([a["outcome"] for a in result["attempts"]],["NO_FILL","FILLED","FILLED"])
+        self.assertEqual(result["attempts"][0]["writer_events"][0]["kind"],"DEPTH_BELOW_ONE_LOT")
+        self.assertEqual(result["attempts"][0]["terminal_reason"],"CLOSE_NOT_CONFIRMED")
+        self.assertEqual([e["kind"] for e in result["other_events"]],["EXIT_BOOK_ERROR"])
+        self.assertNotIn("PRIVATE",json.dumps(result))
+        self.assertNotIn("private",json.dumps(result))
+        self.assertNotIn("raw-",json.dumps(result))
+        followup=session_spot_execution_evidence(self.path,"2026-12-04",datetime(2026,12,5,6,tzinfo=timezone.utc),
+                                                 decisions_only=True)
+        self.assertEqual(followup["eod_exit_attempts"][self.pid],result)
+
+    def test_eod_missing_records_or_index_do_not_become_complete_attempt_series(self):
+        self.seed_exit_attempts()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM paper_events WHERE event_type='PAPER_EXIT_STATE' AND detail LIKE 'EXIT_PENDING_EXECUTION%'")
+        result=self.audit()["eod_exit_attempts"][self.pid]
+        self.assertEqual(result["state"],"NO_VERIFICADO")
+        self.assertIn("ATTEMPT_WITHOUT_TERMINAL_EVENT",result["gaps"])
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP INDEX idx_shadow_event_type_at_jd")
+        result=self.audit()["eod_exit_attempts"][self.pid]
+        self.assertEqual(result["state"],"NO_VERIFICADO")
+        self.assertEqual(result["reason"],"SQLITE_ERROR")
+
     def test_wrong_ledger_and_book_are_not_certified(self):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE paper_positions SET net_pnl='99'")

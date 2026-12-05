@@ -9,6 +9,127 @@ from time import monotonic
 from zoneinfo import ZoneInfo
 
 
+def eod_paper_exit_attempts(db, position, session_start, session_stop, budget_end):
+    """Read the named PAPER position's append-only exit events in SQLite insertion order."""
+    from rc6_trader_dashboard.paper_evidence import clock
+
+    closed = clock(position.get("closed_at"))
+    if (position.get("close_reason") != "EOD_PAPER" or closed is None
+            or not session_start <= closed < session_stop):
+        return None
+    pid = position["paper_id"]
+    result = {"state": "NO_VERIFICADO", "attempts": [], "other_events": []}
+    deadline = min(budget_end, monotonic() + 0.7)
+    db.set_progress_handler(lambda: int(monotonic() >= deadline), 500)
+    try:
+        intent = db.execute("""SELECT due_at,supervised_at,attempts FROM paper_exit_intents
+            WHERE paper_id=? AND state='CLOSED' AND cause='EOD_PAPER'""", (pid,)).fetchone()
+        if not intent:
+            return {**result, "reason": "EXIT_INTENT_UNAVAILABLE"}
+        if not isinstance(intent["attempts"], int) or intent["attempts"] < 1:
+            return {**result, "reason": "EXIT_ATTEMPT_COUNTER_INVALID"}
+        if intent["attempts"] == 1:
+            return None
+        due = clock(intent["due_at"])
+        if due is None or not session_start <= due <= closed or clock(intent["supervised_at"]) != closed:
+            return {**result, "reason": "EXIT_INTENT_WINDOW_UNVERIFIED"}
+        result.update(intent_at=due.isoformat(), closed_at=closed.isoformat(), stored_attempts=intent["attempts"])
+        if closed-due > timedelta(minutes=10):
+            return {**result, "reason": "EXIT_ATTEMPT_WINDOW_LIMIT"}
+        # The producer has no execution-attempt UUID. Preserve event IDs and both clocks.
+        # A callback can log its initial clock again after a broker event with a later clock.
+        # Only known enum tokens or modeled reasons are projected, never free-text details.
+        rows = db.execute("""SELECT id,event_at,event_type,
+                CASE WHEN event_type='PAPER_EXIT_STATE' AND instr(detail,'; EOD_PAPER; ')>0
+                    THEN substr(detail,1,instr(detail,';')-1) END AS state,
+                CASE WHEN event_type='EXIT_PENDING_NO_LIQUIDITY'
+                       AND detail='Sin profundidad para un lote de salida' THEN 'DEPTH_BELOW_ONE_LOT'
+                     WHEN event_type='PAPER_EXIT_STATE' AND detail LIKE
+                       'EXIT_PENDING_EXECUTION; EOD_PAPER; Error del ejecutor: %' THEN 'EXECUTOR_EXCEPTION'
+                     WHEN event_type='PAPER_EXIT_STATE' AND
+                       detail='EXIT_PENDING_EXECUTION; EOD_PAPER; El ejecutor no confirmó un cierre'
+                       THEN 'CLOSE_NOT_CONFIRMED' END AS reason
+            FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+            WHERE event_type IN ('PAPER_EXIT_STATE','PAPER_FILLED_SELL','EXIT_PENDING_NO_LIQUIDITY',
+                                 'EXIT_PENDING_COST_CONTRACT','EXIT_PENDING_IDENTITY_MISMATCH','EXIT_BOOK_ERROR')
+              AND julianday(event_at)>=julianday(?) AND julianday(event_at)<=julianday(?)
+              AND paper_id=? AND source='PRODUCTION_PAPER' ORDER BY id LIMIT 161""",
+            (due.isoformat(),closed.isoformat(),pid)).fetchall()
+        if len(rows) > 160:
+            return {**result, "reason": "EXIT_EVENT_ROW_LIMIT"}
+        sales = db.execute("""SELECT id,filled_at FROM paper_fills INDEXED BY idx_spot_fills_position_side
+            WHERE paper_id=? AND side='SELL_SIMULATED' AND source='PRODUCTION_PAPER'
+              AND julianday(filled_at)>=julianday(?) AND julianday(filled_at)<=julianday(?)
+            ORDER BY id LIMIT 65""", (pid,due.isoformat(),closed.isoformat())).fetchall()
+        if len(sales) > 64:
+            return {**result, "reason": "EXIT_FILL_ROW_LIMIT"}
+    except sqlite3.Error as error:
+        return {**result, "reason": getattr(error, "sqlite_errorname", None) or "EXIT_QUERY_UNAVAILABLE"}
+
+    by_clock = {}
+    for fill in sales:
+        by_clock.setdefault(clock(fill["filled_at"]), []).append(fill["id"])
+    used_fills = []
+    pending = None
+    gaps = set()
+    writer_reasons = {"EXIT_PENDING_NO_LIQUIDITY","EXIT_PENDING_COST_CONTRACT","EXIT_PENDING_IDENTITY_MISMATCH"}
+    precheck_states = {"EXIT_PENDING_NO_QUOTE","EXIT_PENDING_STALE_QUOTE","EXIT_PENDING_NO_LIQUIDITY",
+                       "EXIT_PENDING_IDENTITY_MISMATCH","EXIT_PENDING_INVALID_BOOK","EXIT_PENDING_MARKET_CLOSED"}
+    for row in rows:
+        when = clock(row["event_at"])
+        if when is None or not due <= when <= closed:
+            gaps.add("EVENT_CLOCK_OUT_OF_WINDOW")
+            continue
+        event = {"event_id": row["id"], "at": when.isoformat()}
+        kind, state = row["event_type"], row["state"]
+        if kind == "PAPER_EXIT_STATE" and state == "EXIT_DUE":
+            if pending is not None:
+                gaps.add("ATTEMPT_WITHOUT_TERMINAL_EVENT")
+            pending = {"due_event": event, "writer_events": []}
+            result["attempts"].append(pending)
+        elif kind in writer_reasons:
+            event["kind"] = row["reason"] or kind
+            if pending is None:
+                gaps.add("WRITER_EVENT_OUTSIDE_ATTEMPT")
+                result["other_events"].append(event)
+            else:
+                pending["writer_events"].append(event)
+        elif kind == "PAPER_FILLED_SELL" or (kind=="PAPER_EXIT_STATE" and state=="EXIT_PENDING_EXECUTION"):
+            if pending is None:
+                gaps.add("TERMINAL_EVENT_WITHOUT_EXIT_DUE")
+                result["other_events"].append({**event, "kind": kind if state is None else state})
+                continue
+            pending["terminal_event"] = event
+            if kind == "PAPER_FILLED_SELL":
+                candidates = by_clock.get(when, [])
+                pending["outcome"] = "FILLED"
+                if len(candidates) == 1:
+                    pending["fill_id"] = candidates[0]
+                    used_fills.append(candidates[0])
+                else:
+                    gaps.add("SELL_EVENT_FILL_MATCH_NOT_UNIQUE")
+            else:
+                pending["outcome"] = "NO_FILL"
+                pending["terminal_reason"] = row["reason"]
+            pending = None
+        elif kind == "EXIT_BOOK_ERROR" or state in precheck_states:
+            result["other_events"].append({**event, "kind": state or kind})
+    if pending is not None:
+        gaps.add("ATTEMPT_WITHOUT_TERMINAL_EVENT")
+    if len(result["attempts"]) != result["stored_attempts"]:
+        gaps.add("ATTEMPT_COUNT_MISMATCH")
+    if sorted(used_fills) != sorted(fill["id"] for fill in sales):
+        gaps.add("FILL_IDS_UNRECONCILED")
+    if not sales or not any(clock(fill["filled_at"]) == closed for fill in sales):
+        gaps.add("FINAL_FILL_UNRECONCILED")
+    if not result["attempts"] or clock(result["attempts"][0]["due_event"]["at"]) != due:
+        gaps.add("FIRST_EXIT_DUE_UNRECONCILED")
+    result.update(event_rows=len(rows), fill_ids=sorted(used_fills),
+                  no_fill_attempts=sum(a.get("outcome") == "NO_FILL" for a in result["attempts"]),
+                  gaps=sorted(gaps), state="OBSERVED" if not gaps else "NO_VERIFICADO")
+    return result
+
+
 def session_spot_execution_evidence(database, session, at, *, decisions_only=False, decision_scope=None):
     from bl_candle_engine import fingerprint
     from cd_spot_ledger import partition
@@ -173,6 +294,9 @@ def session_spot_execution_evidence(database, session, at, *, decisions_only=Fal
                     "expected_economics": {**numbers(validated.get("expected_economics") or {}, "net_reward_risk net_reward_per_unit net_loss_per_unit entry_cost stop_exit_cost target_exit_cost")},
                     "unit": validated.get("unit") if validated.get("unit") in {"acciones","certificados","participaciones","contratos","valor nominal"} else None,
                     "fills": []}
+            exit_attempts = eod_paper_exit_attempts(db, p, start, stop, budget_end)
+            if exit_attempts is not None:
+                result.setdefault("eod_exit_attempts", {})[pid] = exit_attempts
             if decisions_only:
                 result.setdefault("admission_quotes",[]).append({k:info[k] for k in
                     ("paper_id","identity","opened_at","admission_verified","entry_quote","signal","expected_economics")})

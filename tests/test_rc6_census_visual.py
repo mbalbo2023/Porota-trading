@@ -97,6 +97,22 @@ class CapturePrivacy(unittest.TestCase):
         finally:
             page.close()
 
+    def test_empty_journal_requires_an_available_table(self):
+        runtime, _ = journal_fixture()
+        runtime['spot_execution'].update(positions=[], fill_denominator={'n': 0, 'distinct_ids': 0, 'orphan': None})
+        runtime['closed_session_audit']['session_ledgers']['spot_exits'] = []
+        page = self.browser.new_page()
+        try:
+            for projection in (Page('fixture', [], 0, 'AVAILABLE'), Page('fixture', reason='PERFORMANCE_READ_ERROR')):
+                page.set_content(table(projection, 'Journal de la rueda · ART', fields('currency|Moneda')))
+                if projection.state == 'AVAILABLE':
+                    self.assertEqual(verify_journal(page, runtime, DAY)['state'], 'MATCHED')
+                else:
+                    with self.assertRaisesRegex(ValueError, 'JOURNAL_TABLE_SOURCE_UNAVAILABLE'):
+                        verify_journal(page, runtime, DAY)
+        finally:
+            page.close()
+
     def test_selected_journal_requires_physical_denominators(self):
         runtime, _ = journal_fixture()
         for problem in ('spot_exits', 'orphan', 'duplicate_fill', 'source', 'date'):

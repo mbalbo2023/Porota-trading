@@ -78,6 +78,8 @@ def verify_journal(page, runtime, day):
     seen = set()
     panel = page.locator('#main-table-panel')
     expect(panel.get_by_role('heading', name='Journal de la rueda · ART', exact=True)).to_be_visible()
+    if panel.locator('.source-line [data-status=AVAILABLE]').count() != 1:
+        raise ValueError('JOURNAL_TABLE_SOURCE_UNAVAILABLE')
     for offset in range(0, max(1, len(expected)), 10):
         for row in panel.locator('tr[data-row]').all():
             button = row.locator('button[data-detail-dialog]'); button.click()
