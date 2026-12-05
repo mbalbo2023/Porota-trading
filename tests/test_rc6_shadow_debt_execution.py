@@ -214,6 +214,8 @@ def test_other_issuer_enters_collector_and_settles_only_with_exact_units_and_ide
         http.now, http.price = AT, 1100000
         server.refresh_scope({"scanner": [], "exit_reader": []}, reference_allowed=[key])
         collector, _ = _scheduled_reference_clients(server, client)
+        ambiguous = [record, {**record, "currency": "USD"}]
+        assert debt.collect_debt_book(collector, ambiguous, {"records": [record]}, {}, AT) == {}
         captured = debt.collect_debt_book(collector, [record], {"records": [record]}, {}, AT)
         assert http.calls.count("quote") == http.calls.count("depth") == 1
         book = captured[key[0]]

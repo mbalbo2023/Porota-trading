@@ -105,19 +105,23 @@ def collect_debt_book(client, catalog, prior, rotation, now=None):
         return existing
     witnesses = {tuple(w["identity"]) for w in _market()["instruments"].values()}
     groups = _receipt_groups(prior, at)
-    keys = {}
+    keys, routes = {}, {}
     for row in catalog:
         key = _key(row)
+        if key[2] == "BYMA" and key[4] == "A-24HS":
+            routes.setdefault(key[0], set()).add(key)
         if key[2:] != ("BYMA", "ARS", "A-24HS") or key[1] not in FAMILIES:
             continue
         if key not in witnesses:
+            if key not in groups:
+                continue
             try:
                 _schedule(groups.get(key, []), prior.get("source"), key, None, at)
             except (KeyError, TypeError, ValueError, ArithmeticError):
                 continue
         if len(groups.get(key, [])) <= 1:
             keys.setdefault(key[0], set()).add(key)
-    eligible = sorted(symbol for symbol, variants in keys.items() if len(variants) == 1)
+    eligible = sorted(symbol for symbol, variants in keys.items() if len(variants) == len(routes[symbol]) == 1)
     if not eligible:
         return existing
     index = int(rotation.get("debt_book", 0)) % len(eligible)
@@ -393,6 +397,8 @@ def _step(case, key, terms, at, book, opened=None):
                 fee_source=cost.source, vat_basis="EXEMPT_INSTRUMENT_ASSUMPTION_LEY_23576_ART_36_BIS")
     if opened:
         entry_at = _source_date(opened["entry_at"])
+        if _number(opened["detail"]["lot_vn"]) != lot:
+            raise ValueError("FI_SHADOW_POSITION_CONTRACT_CHANGED")
         entered = _number(opened["entry_cash"])
         qty = _number(opened["detail"]["quantity_vn"])
         if book_at <= _source_date(opened["detail"]["entry_book_at"]) or at <= entry_at:
