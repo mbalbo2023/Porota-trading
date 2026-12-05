@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -25,10 +25,44 @@ def run(hour, minute, **kw):
 
 
 class ScheduleWatchdogTest(unittest.TestCase):
+    def setUp(self):
+        # Cadence fixtures control their observation day independently of a checkout.
+        calendar = patch.object(a358, "observation_day", return_value="REGULAR")
+        self.calendar_day = calendar.start()
+        self.addCleanup(calendar.stop)
+
+    def test_observation_days_preserve_t1_and_suppress_holiday_or_unverified_alerts(self):
+        cases = [
+            ("2026-12-07T21:29:00Z", "LIMITED_T1_SOURCE_ONLY", 46, "P1_SCHEDULE_SILENT"),
+            ("2026-12-08T21:29:00Z", "CLOSED", 0, "NOT_APPLICABLE_CLOSED"),
+            ("2027-01-04T21:29:00Z", "NO_VERIFICADO", 0, "NO_VERIFICADO"),
+            ("2026-10-30T21:29:00Z", "REGULAR", 40, "P1_SCHEDULE_SILENT"),
+        ]
+        for instant, day_status, expected_slots, status in cases:
+            with self.subTest(instant=instant):
+                self.calendar_day.return_value = day_status
+                now = datetime.fromisoformat(instant)
+                self.assertEqual(expected_slots, len(a358.slots(now.astimezone(a358.ART).date())))
+                result = a358.classify([], now, workflow_state="active")
+                self.assertEqual(day_status, result["observation_day"])
+                self.assertEqual(status, result["status"])
+                if day_status == "NO_VERIFICADO":
+                    self.assertEqual("OBSERVATION_CALENDAR_UNVERIFIED", result["reason"])
+
     def test_expected_10_37_and_18_07(self):
         slots = a358.slots(at(10, 40).astimezone(a358.ART).date())
         self.assertEqual("10:37", slots[0].astimezone(a358.ART).strftime("%H:%M"))
         self.assertEqual("18:07", slots[-1].astimezone(a358.ART).strftime("%H:%M"))
+
+    def test_off_host_window_arrival_before_final_declared_cron_is_not_proven_late(self):
+        run = dict(id=1, event="schedule", run_attempt=1, head_branch="main",
+                   created_at="2026-10-30T20:47:00Z")  # 17:47 ART
+        now = datetime.fromisoformat("2026-10-30T21:30:00Z")
+        result = a358.classify([run], now, workflow_state="active")
+        self.assertEqual(40, result["mature_expected_slots"])
+        self.assertEqual(1, result["off_session_runs"])
+        self.assertEqual(0, result["after_last_declared_slot_count"])
+        self.assertEqual(0, result["latest_creation_after_last_slot_lower_bound_seconds"])
 
     def test_weekend_closed_is_explicit(self):
         d = datetime(2026, 11, 1, 16, tzinfo=timezone.utc)
@@ -367,6 +401,35 @@ class ScheduleWatchdogTest(unittest.TestCase):
         self.assertEqual(expected, posted[0][0])
         self.assertIn("<!--RC6-A358:2026-11-11:P1_SCHEDULE_SILENT-->",
                       posted[0][1]["body"])
+
+    def test_december_fourth_comment_explains_the_actual_p1_predicate(self):
+        arrivals = [(47300658547, "2026-12-04T08:47:49Z"),
+                    (47317701438, "2026-12-04T10:37:39Z"),
+                    (47428783488, "2026-12-04T21:27:24Z")]
+        runs = [dict(id=run_id, created_at=stamp, head_branch="main",
+                     event="schedule", run_attempt=1) for run_id, stamp in arrivals]
+        receipt = a358.classify(runs, datetime.fromisoformat("2026-12-04T21:29:05.378448Z"),
+                                workflow_state="active")
+        self.assertEqual("P1_SCHEDULE_SILENT", receipt["status"])
+        post = Mock(return_value=201)
+        self.assertEqual("ISSUE_COMMENT_CREATED", a358.dedupe_issue(
+            receipt["status"], receipt, "mock", get=lambda *_: [], post=post))
+        body = post.call_args.args[1]["body"]
+        for field in ("MATURE_RUN_COUNT_LOWER_BOUND", "intervalos maduros `46`",
+                      "corridas genuinas `3`", "en franja `0`",
+                      "faltantes por conteo (mínimo) `43`",
+                      "intervalos maduros sin corrida posterior `0`", "gracia `12 min`"):
+            self.assertIn(field, body)
+
+    def test_disabled_workflow_notification_does_not_claim_a_measured_cadence(self):
+        receipt = a358.classify([], at(12, 0), workflow_state="disabled_manually")
+        post = Mock(return_value=201)
+        self.assertEqual("ISSUE_COMMENT_CREATED", a358.dedupe_issue(
+            receipt["status"], receipt, "mock", get=lambda *_: [], post=post))
+        body = post.call_args.args[1]["body"]
+        self.assertIn("WORKFLOW_NOT_ACTIVE", body)
+        self.assertNotIn("- corridas genuinas", body)
+        self.assertNotIn("faltantes por conteo", body)
 
     def test_no_notification_for_non_p1(self):
         self.assertEqual("NOT_REQUIRED", a358.dedupe_issue("NO_VERIFICADO", {}, "mock"))

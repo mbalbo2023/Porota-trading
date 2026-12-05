@@ -30,6 +30,12 @@ def one(run_id, created_at="2026-11-06T15:15:00Z", **changes):
 
 
 class BoundedSchedulePaginationTest(unittest.TestCase):
+    def setUp(self):
+        # The sample day (06-Nov) allowed negotiation without settlement.
+        calendar = patch.object(a358, "observation_day", return_value="LIMITED_T1_SOURCE_ONLY")
+        calendar.start()
+        self.addCleanup(calendar.stop)
+
     def test_day_utc_filter_is_exact_art_midnight_and_small_page(self):
         seen = []
 

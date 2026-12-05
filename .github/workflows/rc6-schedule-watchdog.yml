@@ -9,6 +9,8 @@ on:
     paths:
       - .github/workflows/rc6-schedule-watchdog.yml
       - scripts/rc6_schedule_watchdog.py
+      - scripts/rc6_market_watch_calendar.py
+      - scripts/rc6_a669_ppi_day_slot_guard.py
       - tests/test_rc6_schedule_watchdog.py
       - docs/ops/RC6_SCHEDULE_WATCHDOG.md
   push:
@@ -16,6 +18,8 @@ on:
     paths:
       - .github/workflows/rc6-schedule-watchdog.yml
       - scripts/rc6_schedule_watchdog.py
+      - scripts/rc6_market_watch_calendar.py
+      - scripts/rc6_a669_ppi_day_slot_guard.py
       - tests/test_rc6_schedule_watchdog.py
       - docs/ops/RC6_SCHEDULE_WATCHDOG.md
   schedule:
@@ -56,6 +60,30 @@ jobs:
         run: |
           mkdir -p evidence
           printf '%s\n' '{"schema":"rc6.a358.schedule-watch.v1","status":"NO_VERIFICADO","reason":"CHECK_NOT_EXECUTED","read_only":true,"host_access":false}' > evidence/a358-watchdog.json
+      - name: Read pinned BYMA observation calendar
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          ref: fa7f9e361c4d4e6fc7de123c91096d67726d2acd
+          path: _audited_product_calendar
+          sparse-checkout: /ak_byma_calendar.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify the pinned observation calendar on the candidate
+        if: github.event_name == 'pull_request'
+        run: |
+          PYTHONPATH=scripts python3 - <<'PY'
+          from datetime import date
+          from rc6_market_watch_calendar import observation_day
+          assert observation_day(date(2026, 12, 4)) == 'REGULAR'
+          assert observation_day(date(2026, 12, 7)) == 'LIMITED_T1_SOURCE_ONLY'
+          assert observation_day(date(2026, 12, 8)) == 'CLOSED'
+          assert observation_day(date(2026, 12, 14)) == 'REGULAR'
+          assert observation_day(date(2026, 12, 24)) == 'LIMITED_T1_SOURCE_ONLY'
+          assert observation_day(date(2026, 12, 25)) == 'CLOSED'
+          assert observation_day(date(2026, 12, 31)) == 'CLOSED'
+          assert observation_day(date(2027, 1, 4)) == 'NO_VERIFICADO'
+          PY
       - name: Deterministic tests and no-host safety guards
         shell: bash
         run: |

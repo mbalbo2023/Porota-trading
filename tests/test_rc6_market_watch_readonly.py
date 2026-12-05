@@ -1,4 +1,5 @@
 """Adversarial offline contracts for the remote READ_ONLY RC6 market monitor."""
+import ast
 import importlib.util
 import hashlib
 import io
@@ -10,14 +11,17 @@ import stat
 import subprocess
 import tempfile
 import sys
+import textwrap
 import types
 import unittest
 import zipfile
+from contextlib import chdir, redirect_stdout
 from datetime import datetime, timezone, timedelta
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 SOURCE = Path(__file__).resolve().parents[1] / "scripts/rc6_market_watch_readonly.py"
+sys.path.insert(0, str(SOURCE.parent))
 spec = importlib.util.spec_from_file_location("rc6_market_watch_readonly", SOURCE)
 monitor = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(monitor)
@@ -1703,8 +1707,175 @@ class MonitorContracts(unittest.TestCase):
     def test_com19031_main_workflow_has_last_1807_tick_and_date_aware_gate(self):
         workflow = (SOURCE.parents[1] / '.github/workflows/rc6-market-watch-readonly.yml').read_text()
         self.assertIn("cron: '7 21 * * 1-5'", workflow)
-        self.assertIn('close = 18*60+15 if late else 17*60+15', workflow)
-        self.assertIn('date(2026,11,2)', workflow)
+        self.assertIn('python3 scripts/rc6_market_watch_readonly.py workflow-time-gate', workflow)
+        self.assertIn('NOTIFICATION_MODE: ${{ inputs.notification_mode }}', workflow)
+        self.assertIn('SCHEDULE_CRON: ${{ github.event.schedule }}', workflow)
+
+    def test_workflow_gate_uses_execution_clock_for_normal_runs_and_retries(self):
+        cases = [
+            ('2026-12-04T13:29:59Z', False), ('2026-12-04T13:30:00Z', True),
+            ('2026-12-04T21:07:00Z', True), ('2026-12-04T21:14:59Z', True),
+            ('2026-12-04T21:15:00Z', False), ('2026-12-04T21:27:43Z', False),
+            ('2026-12-05T02:52:38Z', False), ('2026-12-05T15:00:00Z', False),
+            ('2026-10-30T20:14:59Z', True), ('2026-10-30T20:15:00Z', False),
+        ]
+        for instant, permitted in cases:
+            for event, mode, attempt in (('schedule', '', 1), ('schedule', '', 2),
+                                         ('workflow_dispatch', 'normal', 1),
+                                         ('workflow_dispatch', 'normal', 2)):
+                with self.subTest(instant=instant, event=event, attempt=attempt):
+                    gate = 'ACTIVE' if permitted else 'SKIP_OFF_HOURS'
+                    self.check_workflow_gate(instant, event, mode, attempt, permitted, gate)
+
+    def test_only_explicit_fresh_read_only_dispatch_can_diagnose_after_hours(self):
+        instant = '2026-12-05T02:52:38Z'
+        self.check_workflow_gate(instant, 'workflow_dispatch', 'read_only', 1,
+                                 True, 'MANUAL_READ_ONLY_DIAGNOSTIC')
+        self.check_workflow_gate(instant, 'workflow_dispatch', 'read_only', 2,
+                                 False, 'SKIP_OFF_HOURS')
+        self.check_workflow_gate(instant, 'schedule', 'read_only', 1, False, 'SKIP_OFF_HOURS')
+        for event, mode in (('workflow_dispatch', ''), ('workflow_dispatch', 'unknown'),
+                            ('push', 'read_only')):
+            with self.subTest(event=event, mode=mode):
+                self.check_workflow_gate('2026-12-04T15:00:00Z', event, mode, 1,
+                                         False, 'SKIP_INVALID_CONTEXT')
+
+    def test_negotiation_without_settlement_and_holiday_have_different_host_gates(self):
+        for event, mode in (('schedule', ''), ('workflow_dispatch', 'normal')):
+            with self.subTest(event=event):
+                self.check_workflow_gate('2026-12-07T21:07:00Z', event, mode, 1,
+                                         True, 'ACTIVE', 'LIMITED_T1_SOURCE_ONLY')
+                self.check_workflow_gate('2026-12-08T15:00:00Z', event, mode, 1,
+                                         False, 'SKIP_CLOSED_DAY', 'CLOSED')
+                self.check_workflow_gate('2027-01-04T15:00:00Z', event, mode, 1,
+                                         False, 'SKIP_CALENDAR_UNVERIFIED', 'NO_VERIFICADO')
+        self.check_workflow_gate('2026-12-08T15:00:00Z', 'workflow_dispatch', 'read_only', 1,
+                                 True, 'MANUAL_READ_ONLY_DIAGNOSTIC', 'CLOSED')
+
+    def test_recheck_before_first_and_later_ssh_uses_the_current_clock(self):
+        before = datetime.fromisoformat('2026-12-04T21:14:59Z')
+        closed = datetime.fromisoformat('2026-12-04T21:15:00Z')
+        for event, mode, attempt, first_permitted in (
+                ('schedule', '', 1, False), ('schedule', '', 2, True),
+                ('workflow_dispatch', 'normal', 1, True), ('workflow_dispatch', 'read_only', 2, False)):
+            with self.subTest(event=event, attempt=attempt), tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+                Path('evidence').mkdir()
+                env = {'GITHUB_EVENT_NAME': event, 'NOTIFICATION_MODE': mode,
+                       'GITHUB_RUN_ATTEMPT': str(attempt), 'GITHUB_ENV': 'env', 'GITHUB_OUTPUT': 'output'}
+                with patch.dict(os.environ, env), patch.object(monitor, 'now_utc', return_value=before) as clock, \
+                     patch('rc6_market_watch_calendar.observation_day', return_value='REGULAR'), \
+                     patch.object(os, 'execv', return_value=0) as transport, redirect_stdout(io.StringIO()):
+                    monitor.main(['workflow-time-gate'])
+                    self.assertEqual('active=1\n', Path('output').read_text())
+                    if first_permitted:
+                        self.assertEqual(0, monitor.main(['workflow-ssh', 'snapshot', '-i', 'fake-key']))
+                        transport.assert_called_once_with('/usr/bin/ssh', ['ssh', '-i', 'fake-key'])
+                    clock.return_value = closed
+                    blocked = 'critical' if first_permitted else 'snapshot'
+                    self.assertEqual(75, monitor.main(['workflow-ssh', blocked, '-i', 'private-arg']))
+                    self.assertEqual(75, monitor.main(['workflow-ssh', 'delivery', '-i', 'private-arg']))
+                    self.assertEqual(int(first_permitted), transport.call_count)
+                receipt = json.loads(Path('evidence/host-window-closed.json').read_text())
+                self.assertEqual(blocked, receipt['skipped_operation'])
+                self.assertEqual('SKIP_OFF_HOURS', receipt['gate'])
+                self.assertEqual(closed.isoformat(), receipt['observed_at_utc'])
+                self.assertNotIn('private-arg', str(receipt))
+                self.assertEqual('RC6_WATCH_HOST_WINDOW_CLOSED=1\n', Path('env').read_text())
+
+    def test_fresh_manual_diagnostic_still_reaches_each_read_only_transport_after_close(self):
+        env = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'NOTIFICATION_MODE': 'read_only',
+               'GITHUB_RUN_ATTEMPT': '1'}
+        with chdir(self.root), patch.dict(os.environ, env), \
+             patch.object(monitor, 'now_utc', return_value=datetime.fromisoformat('2026-12-04T21:15:00Z')), \
+             patch('rc6_market_watch_calendar.observation_day', return_value='REGULAR'), \
+             patch.object(os, 'execv', return_value=0) as transport:
+            for operation in ('snapshot', 'critical', 'gateway', 'shadow', 'schedule-api', 'lifecycle', 'dashboard'):
+                self.assertEqual(0, monitor.main(['workflow-ssh', operation, '-i', 'key']))
+            self.assertEqual(7, transport.call_count)
+
+    def test_workflow_guards_all_eight_transports_and_requires_a_snapshot_for_consumers(self):
+        workflow = (SOURCE.parents[1] / '.github/workflows/rc6-market-watch-readonly.yml').read_text()
+        steps = workflow.split('      - name: ')[1:]
+        guarded = [step for step in steps if 'workflow-ssh ' in step]
+        self.assertEqual(8, len(guarded))
+        self.assertNotRegex(workflow, r'(?m)^\s*(?:/usr/bin/)?ssh\s')
+        for source in (SOURCE, SOURCE.with_name('rc6_operator_dashboard_readonly.py')):
+            for node in ast.parse(source.read_text()).body:
+                if isinstance(node, ast.FunctionDef) and node.name == 'workflow_ssh':
+                    continue
+                self.assertFalse(any(isinstance(value, ast.Constant) and
+                                     value.value in ('ssh', '/usr/bin/ssh') for value in ast.walk(node)),
+                                 f'unguarded SSH call in {source.name}:{node.lineno}')
+        for step in guarded:
+            self.assertIn('evidence/host-window-closed.json', step)
+            self.assertIn('timeout ', step)
+        for name in ('Record genuine schedule', 'Read previous committed', 'Compare snapshots',
+                     'Send transition', 'Fail checks'):
+            step, = (step for step in steps if step.startswith(name))
+            self.assertIn("if: steps.snapshot.outputs.available == '1'", step)
+        capture, = (step for step in guarded if 'workflow-ssh snapshot ' in step)
+        self.assertLess(capture.index('exit 0'), capture.index('transport-diagnostic'))
+        self.assertLess(capture.index('transport-diagnostic'), capture.index('available=1'))
+        delivery, = (step for step in guarded if 'workflow-ssh delivery ' in step)
+        self.assertIn('DEFERRED_WATCH_WINDOW', delivery)
+        upload, = (step for step in steps if step.startswith('Save immutable'))
+        self.assertIn('evidence/host-window-closed.json', upload)
+
+    def test_closing_while_workflow_runs_preserves_evidence_and_keeps_delivery_pending(self):
+        workflow = (SOURCE.parents[1] / '.github/workflows/rc6-market-watch-readonly.yml').read_text()
+        steps = workflow.split('      - name: ')[1:]
+        evidence = self.root / 'evidence'
+        evidence.mkdir()
+        (self.root / 'scripts').symlink_to(SOURCE.parent, target_is_directory=True)
+        env = dict(os.environ, DO_USER='test', DO_HOST='test.invalid', EXPECTED_SHA=SHA,
+                   EXPECTED_TREE_SHA=SHA, GITHUB_OUTPUT=str(self.root / 'output'),
+                   NOTIFICATION_MODE='normal')
+        # Simulate only the transport refusing entry. Execute the actual downstream
+        # Bash and Python transformations, with no SSH process or network access.
+        prefix = """python3() {
+            if [[ "${2:-}" == workflow-ssh ]]; then
+                echo '{"gate":"SKIP_OFF_HOURS"}' > evidence/host-window-closed.json
+                return 75
+            fi
+            command python3 "$@"
+        }
+        """
+        def run_step(name):
+            step, = (step for step in steps if step.startswith(name))
+            body = textwrap.dedent(step.split('        run: |\n', 1)[1])
+            subprocess.run(['bash', '-c', prefix + body], cwd=self.root, env=env,
+                           check=True, capture_output=True, timeout=8)
+
+        run_step('Collect bounded')
+        self.assertEqual(['host-window-closed.json'], [p.name for p in evidence.iterdir()])
+        self.assertFalse((self.root / 'output').exists())
+        run_step('Classify recent critical')
+        self.assertFalse((evidence / 'recent_critical.json').exists())
+        decision = monitor.classify(monitor.transport_error())
+        self.assertEqual('ALERT', decision['notification'])
+        (evidence / 'decision.json').write_text(json.dumps(decision))
+        run_step('Send transition')
+        final = json.loads((evidence / 'decision.json').read_text())
+        self.assertEqual('DEFERRED_WATCH_WINDOW', final['delivery_status'])
+        self.assertEqual([], final['acknowledged_codes'])
+
+    def check_workflow_gate(self, instant, event, mode, attempt, permitted, gate,
+                            day_status='REGULAR'):
+        output = self.root / 'actions-output'
+        output.write_text('')
+        cron = '7 21 * * 1-5' if event == 'schedule' else ''
+        env = {'GITHUB_EVENT_NAME': event, 'GITHUB_RUN_ATTEMPT': str(attempt),
+               'GITHUB_OUTPUT': str(output), 'NOTIFICATION_MODE': mode, 'SCHEDULE_CRON': cron}
+        log = io.StringIO()
+        with patch.dict(os.environ, env), redirect_stdout(log), \
+             patch('rc6_market_watch_calendar.observation_day', return_value=day_status), \
+             patch.object(monitor, 'now_utc', return_value=datetime.fromisoformat(instant)):
+            self.assertEqual(0, monitor.main(['workflow-time-gate']))
+        self.assertEqual(f'active={int(permitted)}\n', output.read_text())
+        self.assertIn(f'MARKET_WATCH_TIME_GATE={gate}\n', log.getvalue())
+        self.assertIn(f'event={event} run_attempt={attempt}', log.getvalue())
+        self.assertIn(f'cron={cron!r}', log.getvalue())
+        self.assertIn(f'observation_day={day_status}', log.getvalue())
 
     def test_late_mixed_observer_state_cannot_assert_spot_scope_failure(self):
         late = datetime(2026, 11, 2, 17, 30, tzinfo=monitor.ART)
@@ -1718,6 +1889,21 @@ class MonitorContracts(unittest.TestCase):
         self.assertEqual(snapshot['late_source_contract_scope'], 'EXACT_BYMA_T1_REFERENCE_ONLY')
         self.assertNotIn('OBSERVER_SESSION_DISAGREEMENT', self.codes(snapshot))
         self.assertIn('OBSERVER_LATE_SOURCE_SCOPE_UNVERIFIED', self.codes(snapshot, 'P2'))
+
+    def test_limited_equity_source_does_not_open_paper_spot(self):
+        at = datetime(2026, 12, 7, 17, 45, tzinfo=monitor.ART)
+        session = {'state': 'CLOSED', 'operational_day': False,
+                   'equity_t1_source_day': 'LIMITED_T1_SOURCE_ONLY'}
+        with patch.object(monitor, 'independent_session', return_value=session), \
+             patch.object(monitor, '_resources', return_value=self.resources), \
+             patch.object(monitor, '_host_control_state', return_value={}):
+            snapshot = monitor.probe(root=self.root, at=at, expected_sha=SHA, inspect=self.inspect)
+        self.assertEqual('CLOSED', snapshot['expected_session']['state'])
+        self.assertTrue(snapshot['late_source_observation_window'])
+        self.assertTrue(monitor.schedule_watch_due_by_clock(at, expected_session=session))
+        holiday = {'state': 'CLOSED', 'operational_day': False, 'equity_t1_source_day': 'CLOSED'}
+        self.assertFalse(monitor.schedule_watch_due_by_clock(
+            datetime(2026, 12, 8, 12, tzinfo=monitor.ART), expected_session=holiday))
 
     def test_host_diagnostic_uses_bounded_container_read_and_redacts_stderr(self):
         payload = {"schema": "rc6.shadow-readonly-diagnostic.v1", "read_only": True,
@@ -1994,7 +2180,7 @@ class A367CalendarSubprocessRegression(unittest.TestCase):
             'ANIOS_AUDITADOS = frozenset({2026})\n'
             'FUENTE_OFICIAL = "SYNTHETIC_CALENDAR_ONLY"\n'
             'def es_dia_habil_operativo(day):\n'
-            '    return day.weekday() < 5 and day != date(2026,11,6)\n',
+            '    return day.weekday() < 5 and day not in (date(2026,11,6), date(2026,12,7))\n',
             encoding="utf-8")
         (self.fixture_root / "co_market_sessions_hf6.py").write_text(
             'from datetime import time\n'
@@ -2019,6 +2205,16 @@ class A367CalendarSubprocessRegression(unittest.TestCase):
         for instant in ("2026-11-02T10:20:00-03:00",
                         "2026-11-02T17:30:00-03:00"):
             self.assertEqual("CLOSED", self.session_at(instant)["state"])
+
+    def test_deployed_source_clock_is_read_separately_from_the_paper_calendar(self):
+        (self.fixture_root / 'ak_byma_t1_source_clock.py').write_text(
+            'def estado_negociacion_fuente_byma(day, *, market, family, settlement):\n'
+            '    assert (market, family, settlement) == ("BYMA", "ACCIONES", "T+1")\n'
+            '    return "LIMITED_T1_SOURCE_ONLY"\n', encoding='utf-8')
+        result = self.session_at("2026-12-07T17:45:00-03:00")
+        self.assertEqual("CLOSED", result["state"])
+        self.assertFalse(result["operational_day"])
+        self.assertEqual("LIMITED_T1_SOURCE_ONLY", result["equity_t1_source_day"])
 
     def test_weekend_and_holiday_fixture_are_closed(self):
         self.assertEqual("CLOSED", self.session_at(
