@@ -35,6 +35,7 @@ TAIL = 256
 WHEEL_DETAIL = "WHEEL_INTROSPECTION"
 SESSION_DETAIL = "CLOSED_SESSION_CENSUS"
 RECONSTRUCTION_DETAIL = "PAPER_SESSION_RECONSTRUCTION"
+SESSION_GAPS_DETAIL = "PAPER_SESSION_GAPS"
 LEARNING_DETAIL = "COUNTERFACTUAL_EVIDENCE_AUDIT"
 SPECIALIZED_DETAIL = "SPECIALIZED_SESSION_20261130"
 SOURCE_DETAIL = "SOURCE_EVIDENCE_20261130"
@@ -1151,6 +1152,68 @@ def census_id_range(spec):
     return row
 
 
+def physical_paper_decision_scope(connection, since, through):
+    """Seed from the captured-time index, then count actual decisions by primary-key range.
+
+    Missing snapshots within the range remain visible. A historical exterior scan that
+    exceeds the fixed budget leaves global completeness unverified.
+    """
+    from time import monotonic as read_clock
+
+    bounds = (since.isoformat(), through.isoformat())
+    local_sql = "source='PRODUCTION_PAPER' AND julianday(decided_at)>=julianday(?) AND julianday(decided_at)<julianday(?)"
+    result = {"basis": "PIT_SEEDED_PRIMARY_KEY_RANGE", "errors": {}}
+
+    def scalar(name, sql, args, seconds):
+        deadline = read_clock() + seconds
+        connection.set_progress_handler(lambda: int(read_clock() >= deadline), 500)
+        try:
+            row = connection.execute(sql, args).fetchone()
+            return tuple(row) if row is not None else None
+        except sqlite3.Error as error:
+            result["errors"][name] = getattr(error, "sqlite_errorname", None) or "SQL_UNAVAILABLE"
+            return None
+
+    # Prefix bounds safely encompass source timestamps written in ART or UTC; the
+    # numeric predicates confirm the original decision clock belongs to the requested day.
+    low = (since.date() - timedelta(days=1)).isoformat()
+    high = (through.date() + timedelta(days=2)).isoformat()
+    seeds = scalar("pit_seed", """SELECT COUNT(*),MIN(d.id),MAX(d.id)
+        FROM decision_evidence_snapshots e INDEXED BY idx_decision_evidence_captured
+        CROSS JOIN paper_decisions d ON d.decision_key=e.decision_key
+        WHERE e.captured_at>=? AND e.captured_at<? AND d.source='PRODUCTION_PAPER'
+        AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<julianday(?)""",
+        (low, high, *bounds), 2.5)
+    result["indexed_linked"] = seeds[0] if seeds else None
+    if not seeds or seeds[1] is None:
+        direct = scalar("full_scan", "SELECT COUNT(*),MIN(id),MAX(id) FROM paper_decisions WHERE "+local_sql,
+                        bounds, 1.2)
+        result.update(first=direct[1] if direct else None, last=direct[2] if direct else None,
+                      rows_within_span=direct[0] if direct else None,
+                      global_sql_count=direct[0] if direct else None, globally_complete=direct is not None)
+        return result
+    _, first, last = seeds
+    # Both exterior audits use the actual decision timestamps and never assume insertion
+    # order guarantees event-time order. Include proven outliers in the export bounds.
+    left = scalar("before_seed", "SELECT COUNT(*),MIN(id) FROM paper_decisions WHERE id<? AND "+local_sql,
+                  (first,*bounds),0.65)
+    right = scalar("after_seed", "SELECT COUNT(*),MAX(id) FROM paper_decisions WHERE id>? AND "+local_sql,
+                   (last,*bounds),0.65)
+    if left and left[0]:
+        first = left[1]
+    if right and right[0]:
+        last = right[1]
+    counted = scalar("inside_span", """SELECT COUNT(*),SUM(CASE WHEN NOT EXISTS
+        (SELECT 1 FROM decision_evidence_snapshots e WHERE e.decision_key=d.decision_key) THEN 1 ELSE 0 END)
+        FROM paper_decisions d WHERE d.id BETWEEN ? AND ? AND """+local_sql, (first,last,*bounds), 2.2)
+    complete = left is not None and right is not None and counted is not None
+    result.update(first=first,last=last,rows_within_span=counted[0] if counted else None,
+                  without_any_pit_inside=counted[1] if counted else None,
+                  before_seed_observed=left[0] if left else None, after_seed_observed=right[0] if right else None,
+                  global_sql_count=counted[0] if complete else None, globally_complete=complete)
+    return result
+
+
 def closed_session_audit(database, at, requested_at, spec):
     """Reconcile an explicit ART date and verified temporal release cuts in one SQL snapshot."""
     since, through = census_window(spec, requested_at, at)
@@ -1162,7 +1225,6 @@ def closed_session_audit(database, at, requested_at, spec):
     replay, clocks, by_reason = Counter(), Counter(), Counter()
     boundaries = [(stamp, label) for number, start, observed, _ in reversed(cuts)
                   for stamp, label in ((observed, str(number)), (start, f"TRANSITION_{number}"))]
-    source_where = "source='PRODUCTION_PAPER' AND julianday(decided_at)>=julianday(?) AND julianday(decided_at)<julianday(?)"
     query = """SELECT d.id,d.decision_key,d.decided_at,d.action,SUBSTR(d.reason,1,144),
              g.final_result,e.payload_sha256 IS NOT NULL,g.technical_gate,g.ai_gate,g.patrimonial_gate,
              CASE WHEN length(d.features_json)<=65536 THEN d.features_json END, SUBSTR(g.reason,1,144)
@@ -1192,14 +1254,17 @@ def closed_session_audit(database, at, requested_at, spec):
         overall_deadline = monotonic() + 18
         deadline = monotonic() + 2.5
         db.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
-        totals = read_rows(db, gaps, "decision_denominator",
-                           "SELECT COUNT(*),MIN(id),MAX(id) FROM paper_decisions WHERE " + source_where, bounds)
-        total, first_id, last_session_id = totals[0] if totals else (None, None, None)
-        if requested_ids and total and not (requested_ids["first"] <= first_id <= last_session_id <= requested_ids["last"]):
+        scope = physical_paper_decision_scope(db, since, through)
+        # The helper owns independent read deadlines. Restore the per-page budget here.
+        db.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
+        total = scope["global_sql_count"]
+        within = scope["rows_within_span"]
+        first_id, last_session_id = scope["first"], scope["last"]
+        if total is None:
+            gaps["decision_denominator"] = "GLOBAL_DECISION_DENOMINATOR_UNVERIFIED"
+        if requested_ids and first_id is not None and not (requested_ids["first"] <= first_id <= last_session_id <= requested_ids["last"]):
             gaps["requested_decision_ids"] = "SESSION_AUDIT_ID_RANGE_DOES_NOT_COVER_SQL_SESSION"
-        # Use the SQL-derived extrema when available. A supplied range can
-        # support a partial trace when the independent denominator timed out.
-        if not totals and requested_ids:
+        if first_id is None and total is None and requested_ids:
             first_id, last_session_id = requested_ids["first"], requested_ids["last"]
         last_id = first_id - 1 if first_id is not None else None
         examined, pages = 0, 0
@@ -1269,8 +1334,8 @@ def closed_session_audit(database, at, requested_at, spec):
                 gaps[name] = "LEDGER_GROUP_LIMIT"
             ledger[name] = [[segment, code(kind), code(state), code(source), total]
                             for segment, kind, state, source, total in rows] if name not in gaps else None
-    if total is not None and examined != total:
-        gaps.setdefault("decision_pages", "VERIFIED_DECISION_DENOMINATOR_CHANGED")
+    if within is not None and examined != within:
+        gaps.setdefault("decision_pages", "VERIFIED_DECISION_SPAN_COUNT_MISMATCH")
     if examined > cap:
         gaps["decision_export"] = "SESSION_AUDIT_ROW_LIMIT"
     if clocks:
@@ -1288,7 +1353,8 @@ def closed_session_audit(database, at, requested_at, spec):
             "from_utc": since.astimezone(timezone.utc).isoformat(),
             "through_exclusive_utc": through.astimezone(timezone.utc).isoformat(),
             "release_cuts": spec.get("release_cuts", []), "requested_decision_ids": requested_ids,
-            "sql_decision_ids": [first_id, last_session_id] if totals and first_id is not None else None,
+            "sql_decision_ids": [first_id, last_session_id] if first_id is not None else None,
+            "decision_scope": scope,
             "sql_decisions": total, "decision_rows_examined": examined, "page_size": page, "pages": pages,
             "decision_export_truncated": "decision_export" in gaps,
             "decision_trace": packed, "missing_clock": dict(clocks),
@@ -2506,6 +2572,8 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
                 last = census_release_cuts(census, requested_at)[-1]
                 require(last[1] == installed and last[2] == instant(installation.get("observed_at")),
                         "SESSION_AUDIT_CURRENT_RELEASE_CUT_MISMATCH")
+            if census.get("detail") == SESSION_GAPS_DETAIL:
+                metrics["host_session"] = host_session_audit(identity, ROOT, census["session"])
             if census.get("detail") == RECONSTRUCTION_DETAIL:
                 metrics["spot_execution"] = session_spot_execution_evidence(database, census["session"], at)
                 metrics["host_session"] = host_session_audit(identity, ROOT, census["session"])
@@ -2513,7 +2581,12 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
                     database, at, installed, session=date.fromisoformat(census["session"]))
             if closed_session:
                 metrics["closed_session_audit"] = closed_session_audit(database, at, requested_at, census)
-                metrics["native_campaign"] = native_campaign_receipt(database, current, product, census["session"])
+                if census.get("detail") == SESSION_GAPS_DETAIL:
+                    metrics["spot_execution"] = session_spot_execution_evidence(
+                        database, census["session"], at, decisions_only=True,
+                        decision_scope=metrics["closed_session_audit"]["decision_scope"])
+                else:
+                    metrics["native_campaign"] = native_campaign_receipt(database, current, product, census["session"])
             else:
                 metrics["retained_entry_inputs"] = retained_entry_inputs(database, at, requested_at, census)
                 metrics["full_database_service_receipt"] = scheduler_receipt("porota-full-db-integrity-rc6.service", current)
@@ -2525,8 +2598,9 @@ def sample(product, tree, slot, wheel=False, closed_session=False, specialized=F
                 except (ImportError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
                     metrics["historical_funnel_receipt"] = {"state": "NO_VERIFICADO",
                         "reason": code(str(exc)) or "FUNNEL_READ_UNAVAILABLE"}
-            metrics["postclose_session_receipts"] = postclose_session_receipts(
-                database, current, at, target_session=census["session"])
+            if census.get("detail") != SESSION_GAPS_DETAIL:
+                metrics["postclose_session_receipts"] = postclose_session_receipts(
+                    database, current, at, target_session=census["session"])
         elif postclose:
             require(byma_paper_spot_phase(at) == "CLOSED", "PAPER_POSRUEDA_REQUIRED")
             metrics["postclose_session_receipts"] = postclose_session_receipts(database, current, at)
@@ -2812,7 +2886,7 @@ def request_slot(now):
         require(all(moment and timedelta(0) <= at - moment <= timedelta(days=7) for moment in parsed)
                 and parsed == sorted(set(parsed)), "SUPERVISION_CYCLE_CUTS_INVALID")
         return slot, "15", {**request, "cycle_cuts": [moment.isoformat() for moment in parsed]}
-    if isinstance(request, dict) and request.get("detail") in {SESSION_DETAIL, LEARNING_DETAIL, RECONSTRUCTION_DETAIL}:
+    if isinstance(request, dict) and request.get("detail") in {SESSION_DETAIL, LEARNING_DETAIL, RECONSTRUCTION_DETAIL, SESSION_GAPS_DETAIL}:
         required = {**standard, "detail": request["detail"]}
         require(all(request.get(k) == v for k, v in required.items())
                 and request.keys() <= required.keys() | {"session", "product_sha", "release_cuts", "decision_ids"}
@@ -2820,7 +2894,7 @@ def request_slot(now):
         census_window(request, at, now)
         census_release_cuts(request, at)
         census_id_range(request)
-        return slot, {SESSION_DETAIL: "2", LEARNING_DETAIL: "14", RECONSTRUCTION_DETAIL: "16"}[request["detail"]], request
+        return slot, {SESSION_DETAIL: "2", LEARNING_DETAIL: "14", RECONSTRUCTION_DETAIL: "16", SESSION_GAPS_DETAIL: "17"}[request["detail"]], request
     require(request in (standard, {**standard, "detail": WHEEL_DETAIL},
                         {**standard, "detail": SPECIALIZED_DETAIL},
                         {**standard, "detail": SOURCE_DETAIL},
@@ -2844,7 +2918,7 @@ def host_probe_source(profile):
     # The installed release is read-only. Stream only these reviewed helpers from
     # the pinned audit checkout in the same interpreter as the existing probe.
     probe = Path(__file__)
-    if profile != "16":
+    if profile not in {"16", "17"}:
         return probe.read_bytes()
     modules = ("rc6_host_session_audit.py", "rc6_paper_session_audit.py", probe.name)
     return b"\n".join(probe.with_name(name).read_bytes() for name in modules)
@@ -2864,10 +2938,10 @@ def main():
             args += (base64.urlsafe_b64encode(json.dumps(census).encode()).decode(),)
         with connection(os.environ) as (ssh, _scp, _target):
             proc = ssh_run(ssh, args,
-                           data=host_probe_source(profile), timeout={"12": 965, "16": 115}.get(profile, 60))
+                           data=host_probe_source(profile), timeout={"12": 965, "16": 115, "17": 115}.get(profile, 60))
         require(proc.returncode == 0, "SUPERVISION_HOST_READ_FAILED")
         receipt = decode_receipt(proc.stdout)
-        if profile == "16" and receipt.get("encoding") == "gzip+base64":
+        if profile in {"16", "17"} and receipt.get("encoding") == "gzip+base64":
             from io import BytesIO
             packed = base64.b64decode(receipt["data"], validate=True)
             with gzip.GzipFile(fileobj=BytesIO(packed)) as archive:
@@ -2885,7 +2959,7 @@ def main():
                 and type(receipt.get("real_orders_sent")) is int and receipt["real_orders_sent"] == 0
                 and type(receipt.get("provider_requests_generated")) is int and receipt["provider_requests_generated"] == 0,
                 "SUPERVISION_RECEIPT_SAFETY_MISMATCH")
-        if profile in {"2", "16"}:
+        if profile in {"2", "16", "17"}:
             result = receipt["runtime"]["closed_session_audit"]
             start, end = census_window(census, instant(result["requested_at_utc"]), instant(receipt["observed_at"]))
             require(result["session"] == census["session"] and (result["from"], result["through_exclusive"])
@@ -2907,14 +2981,14 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile, *extra = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"},
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17"},
                     "SUPERVISION_PROFILE_INVALID")
-            require(len(extra) == int(profile in {"2", "14", "15", "16"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
+            require(len(extra) == int(profile in {"2", "14", "15", "16", "17"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
             census = json.loads(base64.urlsafe_b64decode(extra[0])) if extra else None
             receipt = (full_database_diagnostic(product, tree, slot) if profile == "12" else
                        host_capacity_diagnostic(product, tree, slot) if profile == "11" else
                        deploy_lock_sample(product, tree, slot) if profile == "10" else
-                       sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9", "15"}, closed_session=profile in {"2", "16"},
+                       sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9", "15"}, closed_session=profile in {"2", "16", "17"},
                              specialized=profile == "3", sources=profile == "4", integral=profile == "5",
                              db_receipts=profile == "6", live=profile == "7", exit_chain=profile in {"8", "13"},
                              architecture=profile == "9", postclose=profile == "13", census=census,
@@ -2922,7 +2996,7 @@ if __name__ == "__main__":
         except Exception as exc:
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
-        if profile == "16" and receipt.get("state") == "OBSERVED":
+        if profile in {"16", "17"} and receipt.get("state") == "OBSERVED":
             # One bounded transport envelope for the complete day's projected fields.
             body = json.dumps(receipt, separators=(",", ":"), allow_nan=False).encode()
             receipt = {"encoding": "gzip+base64", "data": base64.b64encode(gzip.compress(body)).decode("ascii")}

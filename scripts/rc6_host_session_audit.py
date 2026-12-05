@@ -90,29 +90,44 @@ def _ha_read(path, limit):
 
 
 def _ha_command(argv, env, deadline, cap=256000):
-    """Discard stderr; bound subprocess time and stdout before parsing in memory."""
+    """Classify bounded stderr without exposing messages, arguments or host paths."""
     try:
         if monotonic() >= deadline:
             return None, "", "BUDGET"
-        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               stdin=subprocess.DEVNULL, env=env) as proc:
             limit = min(deadline, monotonic() + 5)
-            raw = bytearray()
+            raw, diagnostic = bytearray(), bytearray()
             try:
                 with selectors.DefaultSelector() as selector:
-                    selector.register(proc.stdout, selectors.EVENT_READ)
-                    while True:
+                    selector.register(proc.stdout, selectors.EVENT_READ, "out")
+                    selector.register(proc.stderr, selectors.EVENT_READ, "err")
+                    while selector.get_map():
                         remaining = limit - monotonic()
-                        if remaining <= 0 or not selector.select(remaining):
+                        ready = selector.select(remaining) if remaining>0 else []
+                        if not ready:
                             return None, "", "TIMEOUT"
-                        chunk = os.read(proc.stdout.fileno(), 32768)
-                        if not chunk:
-                            break
-                        raw.extend(chunk)
-                        if len(raw) > cap:
-                            return None, "", "BYTE_LIMIT"
+                        for key,_ in ready:
+                            chunk = os.read(key.fd, 32768)
+                            if not chunk:
+                                selector.unregister(key.fd)
+                            elif key.data == "out":
+                                raw.extend(chunk)
+                                if len(raw) > cap:
+                                    return None, "", "BYTE_LIMIT"
+                            elif len(diagnostic)<8192:
+                                diagnostic.extend(chunk[:8192-len(diagnostic)])
                 code = proc.wait(timeout=max(0.01, limit - monotonic()))
-                return code, raw.decode("utf-8"), None if code == 0 else "EXIT_NONZERO"
+                message = diagnostic.decode("utf-8","replace").lower()
+                error = None if code==0 else "EXIT_NONZERO"
+                for needle,label in (("permission denied","PERMISSION_DENIED"),("no crontab for","NO_CRONTAB"),
+                        ("no journal files","NO_VISIBLE_JOURNAL"),("failed to parse timestamp","INVALID_TIME"),
+                        ("unrecognized option","UNSUPPORTED_OPTION"),("invalid option","UNSUPPORTED_OPTION"),
+                        ("no such file","MISSING_RESOURCE")):
+                    if needle in message and (code or not raw):
+                        error = label
+                        break
+                return code, raw.decode("utf-8"), error
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -121,7 +136,11 @@ def _ha_command(argv, env, deadline, cap=256000):
 
 
 def _ha_props(block):
-    p = dict(item.split("=", 1) for item in block.splitlines() if "=" in item)
+    p = {}
+    for item in block.splitlines():
+        field,equals,value = item.partition("=")
+        if equals:
+            p[field] = p.get(field,"")+" "+value if field in p and field in ("TimersCalendar","TimersMonotonic") else value
     if not _ha_safe_unit(p.get("Id")):
         return None
     summary = {f: p[f] for f in ("ActiveState","LoadState","SubState","UnitFileState","Result")
@@ -219,6 +238,20 @@ def _ha_journal(rows, names, start, end):
             continue
         unit = next((v for v in (row.get("USER_UNIT"),row.get("_SYSTEMD_USER_UNIT"),
                       row.get("UNIT"),row.get("_SYSTEMD_UNIT")) if isinstance(v,str) and v in accepted), None)
+        # Per-UID journals may omit manager metadata for a service. In a query
+        # constrained by exact -u names, accept only the typed RC6 unit field.
+        message = row.get("MESSAGE")
+        receipt = None
+        if isinstance(message,str):
+            try:
+                receipt = json.loads(message)
+            except ValueError:
+                pass
+        typed = isinstance(receipt,dict) and receipt.get("schema")=="porota.rootless.job.v1"
+        claimed = (row.get("USER_UNIT"),row.get("_SYSTEMD_USER_UNIT"),row.get("UNIT"),row.get("_SYSTEMD_UNIT"))
+        project_claim = any(isinstance(v,str) and (_HA_UNIT.fullmatch(v) or _HA_EXTERNAL.search(v)) for v in claimed)
+        if not unit and not project_claim and typed and _ha_safe_unit(receipt.get("unit")) and receipt["unit"] in accepted:
+            unit = receipt["unit"]
         if not unit:
             continue
         local = stamp.astimezone(_HA_ART)
@@ -237,11 +270,7 @@ def _ha_journal(rows, names, start, end):
         if not isinstance(message,str):
             unreadable += 1
             continue
-        try:
-            receipt = json.loads(message)
-        except ValueError:
-            continue
-        if not isinstance(receipt,dict) or receipt.get("schema")!="porota.rootless.job.v1":
+        if not typed:
             continue
         if receipt.get("unit",unit) != unit:
             continue
@@ -294,17 +323,24 @@ def _ha_journals(manager, env, units, start, end, deadline):
     batches = [[collector]] if collector in services else []
     other = [n for n in services if n!=collector]
     batches.extend(other[i:i+20] for i in range(0,len(other),20))
-    for i, names in enumerate(batches[:8]):
-        flags = ["--unit" if manager=="system" else "--user-unit"]
-        cmd = ["/usr/bin/journalctl","--"+manager,"--quiet","--no-pager",
-            "--since="+start.strftime("%Y-%m-%d %H:%M:%S UTC"),"--until="+end.strftime("%Y-%m-%d %H:%M:%S UTC"),
-            "--lines=6001","--output=json","--output-fields=MESSAGE,MESSAGE_ID,UNIT,USER_UNIT,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT"]
+    lookups = [(str(i),names,start,end) for i,names in enumerate(batches[:8])]
+    if manager=="system" and collector in services:
+        lo = start+timedelta(hours=17,minutes=10,seconds=50)
+        lookups.insert(0,("focused_1711",[collector],lo,lo+timedelta(seconds=40)))
+    for key, names, lo, hi in lookups:
+        # For system jobs the installed census obtains real receipts from the
+        # default journal view. --system excludes the accessible per-UID file.
+        cmd = ["/usr/bin/journalctl","--no-pager","--since=@"+str(int(lo.timestamp())),
+            "--until=@"+str(int(hi.timestamp())),"--lines=6001","--output=json",
+            "--output-fields=MESSAGE,MESSAGE_ID,UNIT,USER_UNIT,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT"]
+        if manager=="user":
+            cmd.append("--user")
         for name in names:
-            cmd.extend([flags[0],name])
+            cmd.extend(["--unit" if manager=="system" else "--user-unit",name])
         rc,out,error = _ha_command(cmd,env,deadline,12*1024*1024)
         rows = out.splitlines()
-        groups[str(i)] = {"units":names,"journal_error":error,"truncated":len(rows)>=6001,
-            "lines_read":len(rows),**_ha_journal(rows, names, start, end)}
+        groups[key] = {"units":names,"view":"DEFAULT" if manager=="system" else "USER",
+            "journal_error":error,"truncated":len(rows)>=6001,"lines_read":len(rows),**_ha_journal(rows,names,lo,hi)}
     return groups
 
 
@@ -363,11 +399,15 @@ def _ha_cron(env,deadline):
         except OSError:
             datasets["periodic_"+period] = {"error":"UNREADABLE_OR_ABSENT"}
     rc,out,error = _ha_command(["/usr/bin/crontab","-l"],env,deadline,65536)
-    datasets["ssh_user_crontab"] = {"matches":_ha_cron_lines(out,False)} if not error else {"error":"UNAVAILABLE_OR_NO_CRONTAB"}
+    datasets["ssh_user_crontab"] = {"matches":_ha_cron_lines(out,False)} if not error else {"error":error}
     try:
         datasets["root_user_crontab"] = {"matches":_ha_cron_lines(_ha_read(Path("/var/spool/cron/crontabs/root"),65536),False)}
+    except PermissionError:
+        datasets["root_user_crontab"] = {"error":"PERMISSION_DENIED"}
+    except FileNotFoundError:
+        datasets["root_user_crontab"] = {"error":"NOT_FOUND"}
     except (OSError,UnicodeError):
-        datasets["root_user_crontab"] = {"error":"UNREADABLE_OR_ABSENT"}
+        datasets["root_user_crontab"] = {"error":"UNREADABLE"}
     result["sources"] = datasets
     result["other_users"] = "OUTSIDE_AUTHORIZED_ACCOUNT"
     return result
@@ -407,8 +447,15 @@ def _ha_market_cache(root):
             "last_batch":{k:telemetry[k] for k in ("batch_symbols","attempted_in_batch","ready_in_batch",
                 "unavailable_in_batch","calls_total","calls_429","errors_total") if type(telemetry.get(k)) is int
                 and telemetry[k] >= 0}}
-    except (OSError, ValueError):
-        return {"state":"UNREADABLE_OR_ABSENT_OR_OVERSIZE"}
+    except PermissionError:
+        return {"state":"PERMISSION_DENIED"}
+    except FileNotFoundError:
+        return {"state":"NOT_FOUND"}
+    except OSError as error:
+        reason = str(error)
+        return {"state":reason if reason in ("FILE_ALIAS","FILE_TOO_LARGE","FILE_INELIGIBLE") else "UNREADABLE"}
+    except ValueError:
+        return {"state":"INVALID_JSON"}
 
 
 def host_session_audit(identity, root, session):

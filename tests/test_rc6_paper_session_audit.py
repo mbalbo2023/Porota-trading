@@ -63,6 +63,26 @@ class SessionAuditTest(unittest.TestCase):
         self.assertNotIn("private-", json.dumps(data))
         self.assertEqual(before,hashlib.sha256(self.path.read_bytes()).hexdigest())
 
+    def test_only_new_evidence_resolves_ids_and_includes_ungated_decision(self):
+        when = "2026-12-04T15:00:00Z"
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for n, ticker in [(500,"TEST"),(501,"BBAR")]:
+                key = "paper-momentum:"+ticker+":ACCIONES:A-24HS:ARS:BYMA:"+when
+                db.execute("INSERT INTO paper_decisions VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (n,"PRODUCTION_PAPER","paper-momentum-v17",key,when,ticker,"BUY","0.8","Momentum positivo y friccion admisible","{}"))
+                if n==500:
+                    db.execute("""INSERT INTO trade_gate_evaluations
+                        VALUES(1,?,?,?,'APPROVE','NOT_USED','APPROVE','OPENED_SIMULATED','OPENED_SIMULATED',?,'{}')""",
+                        (when,key,ticker,self.pid))
+        result = session_spot_execution_evidence(self.path,"2026-12-04",datetime(2026,12,5,6,tzinfo=timezone.utc),
+                    decisions_only=True, decision_scope={"first":500,"last":501,"globally_complete":False})
+        self.assertEqual([r["id"] for r in result["buy_attempts"]],[500,501])
+        self.assertEqual(result["buy_attempts"][0]["identity"],["TEST","ACCIONES","BYMA","ARS","A-24HS"])
+        self.assertIsNone(result["buy_attempts"][1]["gate_id"])
+        self.assertFalse(result["attempt_scope"]["all_decisions_global"])
+        self.assertNotIn("positions",result)
+        self.assertNotIn("fills",result["admission_quotes"][0])
+
     def test_wrong_ledger_and_book_are_not_certified(self):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE paper_positions SET net_pnl='99'")

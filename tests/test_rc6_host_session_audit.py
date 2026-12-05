@@ -73,3 +73,22 @@ def test_verifier_and_cache_have_independent_clocks_and_no_raw_data(tmp_path):
     assert cache["last_batch"]=={"batch_symbols":12}
     assert cache["refreshed_at"]!="2026-12-04T20:11:07+00:00"
     assert "DO_NOT_EXPORT" not in json.dumps([candle,cache])
+
+
+def test_system_journal_uses_visible_view_and_typed_unit_fallback(monkeypatch):
+    unit = "porota-iol-shadow-collector-rc6.service"
+    start = datetime.fromisoformat("2026-12-04T03:00:00+00:00")
+    end = datetime.fromisoformat("2026-12-05T03:00:00+00:00")
+    now = datetime.fromisoformat("2026-12-04T20:11:04+00:00")
+    body = {"schema":"porota.rootless.job.v1","unit":unit,"state":"SKIPPED","failure_signature":"DEPLOY_IN_PROGRESS"}
+    calls = []
+    def command(args,env,deadline,limit):
+        calls.append(args)
+        return 0,json.dumps({"MESSAGE":json.dumps(body),"__REALTIME_TIMESTAMP":int(now.timestamp()*1000000)}),None
+    monkeypatch.setattr(audit,"_ha_command",command)
+    result=audit._ha_journals("system",{},[unit],start,end,123.0)
+    assert all("--system" not in args and "--unit" in args for args in calls)
+    assert "--since=@"+str(int(now.timestamp())-14) in calls[0]
+    assert result["focused_1711"]["iol_1711"][0]["reason"]=="DEPLOY_IN_PROGRESS"
+    row = "Id=porota-preopen-rc6.timer\nTimersCalendar={ OnCalendar=Mon..Fri *-*-* 09:45:00 UTC ; next=x }\nTimersCalendar={ OnCalendar=Mon..Fri *-*-* 10:20:00 UTC ; next=x }"
+    assert len(audit._ha_props(row)[1]["TimersCalendar"])==2

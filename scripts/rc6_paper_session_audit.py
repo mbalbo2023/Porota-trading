@@ -3,13 +3,13 @@
 import re
 import sqlite3
 from collections import Counter
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from time import monotonic
 from zoneinfo import ZoneInfo
 
 
-def session_spot_execution_evidence(database, session, at):
+def session_spot_execution_evidence(database, session, at, *, decisions_only=False, decision_scope=None):
     from bl_candle_engine import fingerprint
     from cd_spot_ledger import partition
     from rc6_trader_dashboard import paper_evidence as evidence
@@ -47,7 +47,7 @@ def session_spot_execution_evidence(database, session, at):
 
     day = date.fromisoformat(session)
     art = ZoneInfo("America/Argentina/Buenos_Aires")
-    start = datetime.combine(day, time.min, art)
+    start = datetime.combine(day, datetime.min.time(), art)
     stop = min(start + timedelta(days=1), at.astimezone(art))
     if stop < start + timedelta(hours=17):
         raise ValueError("CLOSED_PAPER_SESSION_REQUIRED")
@@ -75,30 +75,54 @@ def session_spot_execution_evidence(database, session, at):
                 result["states"][scope] = "ROW_LIMIT"
             return [dict(row) for row in records[:cap]]
 
-        day_fills = rows("denominator", """SELECT COUNT(*) n,COUNT(DISTINCT f.paper_id) positions,
-            COUNT(DISTINCT f.id) distinct_ids,SUM(CASE WHEN p.paper_id IS NULL OR p.source <> f.source THEN 1 ELSE 0 END) orphan
-            FROM paper_fills f LEFT JOIN paper_positions p USING(paper_id) WHERE f.source='PRODUCTION_PAPER'
-            AND julianday(f.filled_at)>=julianday(?) AND julianday(f.filled_at)<julianday(?)""", bounds)
-        result["fill_denominator"] = day_fills[0] if day_fills else None
+        if not decisions_only:
+            day_fills = rows("denominator", """SELECT COUNT(*) n,COUNT(DISTINCT f.paper_id) positions,
+                COUNT(DISTINCT f.id) distinct_ids,SUM(CASE WHEN p.paper_id IS NULL OR p.source <> f.source THEN 1 ELSE 0 END) orphan
+                FROM paper_fills f LEFT JOIN paper_positions p USING(paper_id) WHERE f.source='PRODUCTION_PAPER'
+                AND julianday(f.filled_at)>=julianday(?) AND julianday(f.filled_at)<julianday(?)""", bounds)
+            result["fill_denominator"] = day_fills[0] if day_fills else None
         pos = rows("positions", """SELECT p.* FROM paper_positions p WHERE p.source='PRODUCTION_PAPER'
             AND ((julianday(p.opened_at)<julianday(?) AND
                    (p.closed_at IS NULL OR julianday(p.closed_at)>=julianday(?))) OR p.paper_id IN
                 (SELECT f.paper_id FROM paper_fills f WHERE f.source='PRODUCTION_PAPER'
                  AND julianday(f.filled_at)>=julianday(?) AND julianday(f.filled_at)<julianday(?)))
             ORDER BY p.opened_at,p.paper_id LIMIT 33""", (bounds[1], bounds[0], *bounds), 32)
-        attempts = rows("buy_attempts", """SELECT d.id,d.decision_key,d.decided_at,d.symbol,d.strategy_version,d.score,
-            json_extract(CASE WHEN json_valid(d.features_json) THEN d.features_json END,'$.reason_code') AS decision_code,
-            g.id gate_id,g.evaluated_at,g.technical_gate,g.ai_gate,g.patrimonial_gate,g.final_result,g.reason,g.paper_id
-            FROM paper_decisions d LEFT JOIN trade_gate_evaluations g USING(decision_key)
-            WHERE d.source='PRODUCTION_PAPER' AND d.action='BUY'
-            AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<julianday(?)
-            ORDER BY d.id LIMIT 257""", bounds, 256)
+        projection = """SELECT d.id,d.decision_key,d.decided_at,d.symbol,d.strategy_version,d.score,
+            json_extract(CASE WHEN length(d.features_json)<=65536 AND json_valid(d.features_json) THEN d.features_json END,'$.reason_code') AS decision_code,
+            CASE WHEN d.reason='Momentum positivo y friccion admisible' THEN 'POSITIVE_MOMENTUM_ACCEPTABLE_FRICTION' END signal_reason,
+            g.id gate_id,g.evaluated_at,g.technical_gate,g.ai_gate,g.patrimonial_gate,g.final_result,g.reason,g.paper_id """
+        decision_time = """d.source='PRODUCTION_PAPER' AND d.action='BUY'
+            AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<julianday(?)"""
+        # The gate ledger is much smaller than the decision table. Each candidate then
+        # looks up its factual decision by UNIQUE(decision_key), including prior-position entries.
+        gated = rows("buy_gates", projection + """
+            FROM trade_gate_evaluations g CROSS JOIN paper_decisions d ON d.decision_key=g.decision_key
+            WHERE julianday(g.evaluated_at)>=julianday(?) AND julianday(g.evaluated_at)<julianday(?)
+            AND """ + decision_time + " ORDER BY g.id LIMIT 257", (*bounds,*bounds), 256)
+        attempts_by_id = {row["id"]:row for row in gated}
+        scope = decision_scope or {}
+        if scope.get("first") is not None and scope.get("last") is not None:
+            inside = rows("buy_decision_span", projection + """
+                FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON g.decision_key=d.decision_key
+                WHERE d.id BETWEEN ? AND ? AND """ + decision_time + " ORDER BY d.id LIMIT 257",
+                (scope["first"],scope["last"],*bounds),256)
+            attempts_by_id.update((row["id"],row) for row in inside)
+        result["attempt_scope"] = {"gated_ids":len(gated), "all_decisions_global":scope.get("globally_complete"),
+                                   "first_decision_id":scope.get("first"),"last_decision_id":scope.get("last")}
+        attempts = sorted(attempts_by_id.values(),key=lambda row:row["id"])
         for a in attempts:
             parts = (a.get("decision_key") or "").split(":")
-            family_key = (parts[2] if len(parts)>5 else None)
+            ordered = []
+            if len(parts) >= 7 and parts[1] == a["symbol"]:
+                symbol, family, first, currency, third = parts[1:6]
+                market, settlement = (first, third) if parts[0] == "SCALPING" else (third, first)
+                ordered = [identifier(v) for v in (symbol, family, market, currency, settlement)]
             result["buy_attempts"].append({"id": a["id"], "gate_id": a["gate_id"], "paper_id": position_id(a["paper_id"]),
                 **codes(a, "symbol strategy_version decision_code technical_gate ai_gate patrimonial_gate final_result"),
-                "gate_reason": identifier(a["reason"]), "family": identifier(family_key),
+                "gate_reason": identifier(a["reason"]), "signal_reason": a.get("signal_reason"),
+                "identity": ordered if ordered and all(ordered) else None,
+                "gate_reason_codes": [v for v in re.split(r"[:;, ]+", a["reason"] or "")[:12]
+                                      if re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", v) and "_" in v],
                 "engine": "SCALPING" if parts[0] == "SCALPING" else "NATIVE",
                 **clocks(a, "decided_at evaluated_at"), **numbers(a,"score")})
 
@@ -122,6 +146,14 @@ def session_spot_execution_evidence(database, session, at):
             pit = evidence.payload(receipt, sample_key) if validated.get("entry_authority") else {}
             raw_quote = pit.get("quote_used") or {}
             atom = pit.get("inputs_used") or {}
+            candidate = atom.get("candidate") if isinstance(atom.get("candidate"),dict) else {}
+            lineage = features.get("performance_lineage") if isinstance(features.get("performance_lineage"),dict) else {}
+            trade_receipt = raw_quote.get("iol_trade_evidence") if isinstance(raw_quote.get("iol_trade_evidence"),dict) else {}
+            trade_bound = (raw_quote.get("metadata_source") == "IOL_REST" and raw_quote.get("last_kind") == "TRADE"
+                           and trade_receipt.get("identity") == identity and clock(raw_quote.get("trade_at")) is not None
+                           and clock(trade_receipt.get("trade_at")) == clock(raw_quote.get("trade_at"))
+                           and re.fullmatch(r"[0-9a-f]{64}", str(trade_receipt.get("gateway_generation"))))
+            day_nominals = evidence.number(trade_receipt.get("day_nominals")) if trade_bound else None
             policy = (features.get("exit_policy") or {}) if isinstance(features.get("exit_policy"), dict) else {}
             end = evidence.clock(p.get("closed_at"))
             closed_in_or_before = end is not None and end < stop
@@ -130,14 +162,21 @@ def session_spot_execution_evidence(database, session, at):
                     "status_at_end": identifier(p["status"]) if closed_in_or_before else "OPEN",
                     **codes(p,"strategy_version currency_source"), **numbers(p,"quantity entry_price entry_cost stop_price target_price"),
                     "execution_style": identifier(features.get("execution_style")),
-                    "strategy_id": identifier(features.get("strategy_id") or (features.get("performance_lineage") or {}).get("strategy_id")),
+                    "strategy_id": identifier(features.get("strategy_id") or lineage.get("strategy_id")),
                     "admission_verified": bool(pit), **clocks(validated,"admission_at maxhold_at eod_at"),
                     "entry_quote": {**numbers(raw_quote,"bid ask bid_size ask_size last"), **clocks(raw_quote,"observed_at book_at trade_at"),
-                                    **codes(raw_quote,"metadata_source last_kind")},
-                    "signal": {**numbers(atom,"score momentum spread sma3 sma8 sma20"), **codes(atom,"reason_code")},
+                                    **codes(raw_quote,"metadata_source last_kind"),
+                                    "ws_day_nominals": numeric(day_nominals) if day_nominals is not None and day_nominals >= 0 else None},
+                    "signal": {**numbers(atom,"momentum spread sma3 sma8 sma20 samples paper_threshold"),
+                               **numbers(candidate,"score score_threshold spread_bps confirmation_count required_confirmations"),
+                               **codes(atom,"reason_code")},
                     "expected_economics": {**numbers(validated.get("expected_economics") or {}, "net_reward_risk net_reward_per_unit net_loss_per_unit entry_cost stop_exit_cost target_exit_cost")},
                     "unit": validated.get("unit") if validated.get("unit") in {"acciones","certificados","participaciones","contratos","valor nominal"} else None,
                     "fills": []}
+            if decisions_only:
+                result.setdefault("admission_quotes",[]).append({k:info[k] for k in
+                    ("paper_id","identity","opened_at","admission_verified","entry_quote","signal","expected_economics")})
+                continue
             if closed_in_or_before:
                 info.update(**codes(p,"close_reason"), **numbers(p,"gross_pnl net_pnl exit_cost exit_price"))
             guard()
@@ -193,9 +232,13 @@ def session_spot_execution_evidence(database, session, at):
             result["positions"].append(info)
         if store.errors:
             result["states"]["dashboard_financial_projection"] = dict(Counter(store.errors))
+        if decisions_only:
+            result.pop("positions")
+            result["state"] = "OBSERVED" if not result["states"] else "NO_VERIFICADO"
+            return result
         included = [f["id"] for p in result["positions"] for f in p["fills"] if f["in_session"]]
         result["distinct_session_fill_ids"] = len(set(included))
         result["coverage_matches"] = bool(day_fills and day_fills[0]["n"] == len(included) == len(set(included))
-                                          and not day_fills[0]["orphan"] and not result["states"])
+                                          and not day_fills[0]["orphan"] and not (set(result["states"]) - {"buy_gates","buy_decision_span"}))
         result["state"] = "OBSERVED" if result["coverage_matches"] else "NO_VERIFICADO"
     return result
