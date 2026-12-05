@@ -60,7 +60,19 @@ def _body(value):
                       ensure_ascii=False, allow_nan=False).encode("utf-8")
 
 
-def _target(raw):
+def cem_dlr_history_symbol(target):
+    """Translate an exact A3 monthly dollar future for public history reads."""
+    if target[1:] != ("FUTUROS", "A3", "ARS", "INMEDIATA"):
+        return None
+    from fd_a3_identity_mapper_rc6 import A3IdentityError, porota_to_a3_dlr
+
+    try:
+        return porota_to_a3_dlr(target[0])
+    except A3IdentityError:
+        return None
+
+
+def _target(raw, source):
     if not isinstance(raw, (list, tuple)) or len(raw) != 5:
         raise ValueError("FRESH_EXACT_IDENTITY_REQUIRED")
     target = tuple(str(part or "").strip().upper() for part in raw)
@@ -69,8 +81,9 @@ def _target(raw):
     if not re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,39}", target[0]):
         from rc6_ppi_future_contract_policy import standard_dlr_cem_symbol
 
-        if (target[1:] != ("FUTUROS", "A3", "ARS", "INMEDIATA")
-                or standard_dlr_cem_symbol(target[0]) is None):
+        symbol = (cem_dlr_history_symbol(target) if source == "A3_CEM"
+                  else standard_dlr_cem_symbol(target[0]))
+        if target[1:] != ("FUTUROS", "A3", "ARS", "INMEDIATA") or symbol is None:
             raise ValueError("FRESH_SYMBOL_INVALID")
     try:
         if cash_currency(target[3]) != target[3]:
@@ -88,7 +101,9 @@ def _request_key(source, target):
         return symbol, family
     if source in {"IOL", "IOL_CONNECTOR"}:
         return symbol, market
-    # A3 symbol aliases and BYMA resolution must be reviewed independently.
+    if source == "A3_CEM":
+        # The CEM closing-price query carries a symbol and date range only.
+        return (cem_dlr_history_symbol(target) or symbol,)
     return symbol, family, market, settlement
 
 
@@ -141,11 +156,11 @@ def _explicit_currency(row):
 
 def _identity_conflicts(row, target, source):
     symbols = {target[0]}
-    if source == "A3_CEM" and target[1:] == ("FUTUROS", "A3", "ARS", "INMEDIATA"):
-        from rc6_ppi_future_contract_policy import standard_dlr_cem_symbol
-
-        cem_symbol = standard_dlr_cem_symbol(target[0])
-        if cem_symbol is not None and row.get("product") == "DLR" and row.get("symbol") == cem_symbol:
+    if source == "A3_CEM":
+        cem_symbol = cem_dlr_history_symbol(target)
+        if cem_symbol is not None:
+            if row.get("product") != "DLR" or row.get("symbol") != cem_symbol:
+                return True
             symbols.add(cem_symbol)
     for names, expected in ((('symbol', 'ticker'), symbols),
                             (('instrumentType', 'type'), {target[1]}),
@@ -180,7 +195,7 @@ def preflight(targets, source):
         raise ValueError("FRESH_SOURCE_UNVERIFIED")
     keys, resolved = {}, []
     for raw in targets:
-        target = _target(raw)
+        target = _target(raw, source)
         if target in resolved:
             raise ValueError("FRESH_DUPLICATE_TARGET")
         key = _request_key(source, target)

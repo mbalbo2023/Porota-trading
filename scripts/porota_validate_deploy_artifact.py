@@ -49,6 +49,7 @@ RUNTIME_EXACT = {
     "n_instrument_watchlist.json",
     "POROTA_SECTOR_MAP_V1.csv",
     "docs/audit/RC6_FAMILY_SOURCES_2026-12-04.json",
+    "docs/audit/RC6_FCI_IOL_CAFCI_2026-12-05.json",
     "docs/evidence/rc6-fi-paper-sale-sources.json",
 }
 # These are two declared PAPER roots used by porota_mode_manager.py. The

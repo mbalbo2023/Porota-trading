@@ -13,7 +13,11 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from iol_rest_readonly_rc6 import SOURCE as REST_SOURCE
-from rc6_multisource_discovery import canonical_family, canonical_market, canonical_settlement
+from rc6_multisource_discovery import (
+    FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256, canonical_family, canonical_market,
+    canonical_settlement, dated_family_source_record,
+)
+from rc6_ppi_option_contract_policy import BYMA_OPTION_REFERENCE_LOTS, OPTION_DESCRIPTION
 
 SCHEMA="rc6-iol-family-reference-v1"
 DEFAULT_ROOT=Path(os.getenv("POROTA_IOL_SHADOW_ROOT","/opt/porota-trading/data/market"))
@@ -161,6 +165,7 @@ def _catalog(db:str):
         rows=[dict(r) for r in c.execute(f"""SELECT ticker,instrument_type,market,currency,settlement,status,{description}
           FROM financial_instrument_catalog
           WHERE upper(COALESCE(status,'')) IN ('AVAILABLE','STALE','OBSERVED_SHADOW')
+             OR (upper(instrument_type)='OPCIONES' AND upper(status)='PAUSED_EXPLICIT')
           ORDER BY instrument_type,ticker""")]
         c.close();return rows
     except sqlite3.Error:return []
@@ -175,6 +180,63 @@ def _rotate(values:list[str], state:dict, key:str):
 def _iol_shadow(root:Path):
     p=_load(root/"iol_shadow_latest.json")
     return {str(r.get("symbol") or "").upper():r for r in p.get("symbols",[]) if isinstance(r,dict)}
+
+
+def _prior_fund_seeds(at):
+    """Only names/currencies to query. The dated inventory cannot refresh a fund."""
+    try:
+        receipt = dated_family_source_record(FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256)
+        if datetime.fromisoformat(receipt["source_collection_through_utc"].replace("Z", "+00:00")) > at:
+            return []
+        return [{"asset": row["asset"], "currency": row["currency"], "market": "BCBA"}
+                for row in receipt["families"]["FCI"]["iol_catalog"]]
+    except (OSError, TypeError, ValueError, KeyError):
+        return []
+
+
+def _fund_asset_candidate(catalog, inventory, state):
+    """Broker discovery may precede exact identity in the local PAPER catalogue."""
+    from rc6_iol_market_data import TERMS
+
+    broker, local = {}, {}
+    for row in inventory:
+        if (isinstance(row, dict) and isinstance(row.get("asset"), str) and row.get("market") == "BCBA"
+                and row.get("currency") in {"ARS", "USD", "USD_MEP", "USD_CCL"}):
+            broker.setdefault(row["asset"], set()).add((row["currency"], None))
+    for row in catalog:
+        if canonical_family(row.get("instrument_type")) != "FCI" or row.get("market") != "BYMA":
+            continue
+        if (row.get("ticker") not in broker and row.get("settlement") in TERMS
+                and row.get("currency") in {"ARS", "USD"}):
+            local.setdefault(row["ticker"], set()).add((row["currency"], TERMS[row["settlement"]]))
+    pools = [(key, rows) for key, rows in (("broker", broker), ("catalog", local)) if rows]
+    if not pools:
+        return None, set()
+    index = int(state.get("fund_source_index", 0)) % len(pools)
+    key, candidates = pools[index]
+    state["fund_source_index"] = (index + 1) % len(pools)
+    symbol = _rotate(list(candidates), state, "fund_asset_index_" + key)
+    return symbol, candidates[symbol]
+
+
+def _fund_asset_reference(client, symbol, variants, now):
+    from rc6_cafci_fci_reference import fund_class_observation
+
+    asset = _brief_call(client, "get_fci_asset_info", {"symbol": symbol, "market": "BCBA"})
+    currency, term = asset.get("currency"), asset.get("term")
+    if (asset.get("symbol") != symbol or asset.get("market") != "BCBA"
+            or canonical_family(asset.get("type")) != "FCI" or term not in {"T0", "T1"}
+            or ((currency, term) not in variants and (currency, None) not in variants)):
+        raise ValueError("IOL_FUND_ASSET_IDENTITY_MISMATCH")
+    captured_at = (now or datetime.now(timezone.utc)).isoformat()
+    reference = {"asset": symbol, "market": "BCBA", "currency": asset["currency"],
+                 "term": asset["term"], "description": asset.get("description"),
+                 "transport": REST_SOURCE, "observed_at": captured_at,
+                 "provider_trading_info": asset.get("provider_trading_info") or {}}
+    match = fund_class_observation(symbol, currency, captured_at, broker_description=asset.get("description") or "")
+    if match:
+        reference["observed_class_candidate"] = match
+    return reference
 
 def _number(value):
     if isinstance(value, dict):
@@ -423,7 +485,8 @@ def _option_records(chain:dict, infos:dict[str,dict], observed_at:str, *,
     underlying_info=underlying_info if isinstance(underlying_info,dict) else {}
     underlying_family=canonical_family(underlying_info.get("type") or underlying_info.get("asset_type"))
     underlying_exact=str(underlying_info.get("symbol") or "").strip().upper()==underlying
-    contract_lot=100 if underlying_exact and underlying_family=="ACCIONES" else None
+    lot = BYMA_OPTION_REFERENCE_LOTS.get(underlying_family) if underlying_exact else None
+    contract_lot = int(lot) if lot else None
     rows=[]
     options=[r for r in chain.get("options",[]) if isinstance(r,dict)]
     options.sort(key=lambda r:(bool(r.get("is_stale")), -(float(r.get("volume") or 0))))
@@ -525,22 +588,24 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
     # Option chains are keyed by their underlying, not by the option ticker.
     # Rotate provider-confirmed underlyings across every BYMA family for which
     # BYMA currently lists standardized options.
-    shares={str(r["ticker"]).upper() for r in catalog
-            if canonical_family(r.get("instrument_type"))=="ACCIONES"
-            and canonical_market(r.get("market"))=="BYMA"}
+    underlying_catalog = {str(r["ticker"]).upper(): canonical_family(r.get("instrument_type"))
+                          for r in catalog if canonical_market(r.get("market")) == "BYMA"
+                          and canonical_family(r.get("instrument_type")) in BYMA_OPTION_REFERENCE_LOTS}
     described=[]
     for row in catalog:
         if canonical_family(row.get("instrument_type")) != "OPCIONES":
             continue
-        match=re.search(r"\b(?:CALL|PUT)\s+([A-Z0-9.]+)\b",str(row.get("description") or "").upper())
-        if match and match.group(1) in shares:
-            described.append(match.group(1))
-    underlyings=sorted(set(described)) or sorted(shares)
+        description = str(row.get("description") or "").strip()
+        native = OPTION_DESCRIPTION.fullmatch(description)
+        alias = re.search(r"\b(?:CALL|PUT)\s+([A-Z0-9.]+)\b", description.upper())
+        symbol = native["underlying"] if native else (alias[1] if alias else None)
+        if symbol in underlying_catalog:
+            described.append(symbol)
+    underlyings=sorted(set(described)) or sorted(
+        symbol for symbol, family in underlying_catalog.items() if rest or family == "ACCIONES")
     if "GGAL" in underlyings:
         underlyings=["GGAL"]+[item for item in underlyings if item!="GGAL"]
-    has_option_cache=any(str(r.get("instrument_type") or "").upper()=="OPCIONES"
-                         for r in prior.get("records",[]) if isinstance(r,dict))
-    start=(int(state.get("option_underlying_index",0)) if has_option_cache else 0) % max(1,len(underlyings))
+    start=int(state.get("option_underlying_index",0)) % max(1,len(underlyings))
     option_underlyings=(underlyings[start:]+underlyings[:start])[:MAX_OPTION_UNDERLYINGS]
     state["option_underlying_index"]=(start+len(option_underlyings))%max(1,len(underlyings))
 
@@ -632,6 +697,10 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
             chain_underlying=str(chain.get("underlying") or "").strip().upper()
             if chain_underlying != str(underlying).strip().upper():
                 raise ValueError("IOL_OPTION_CHAIN_UNDERLYING_MISMATCH")
+            if rest and chain.get("options") == []:
+                section_states["options:"+underlying] = "REST_NO_SERIES_RETURNED"
+                section_observed_at["options_empty:"+underlying] = at
+                continue
             underlying_info=_brief_call(client,"get_asset_info",{"symbol":underlying,"market":"BCBA"})
             if str(underlying_info.get("symbol") or "").strip().upper() != chain_underlying:
                 raise ValueError("IOL_OPTION_UNDERLYING_INFO_MISMATCH")
@@ -681,6 +750,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
 
     # Broad family discovery/reference calls. They do not authorize execution.
     fci=prior.get("fci",[])
+    fund_assets=dict(prior.get("fci_asset_references") or {})
     cauciones=prior.get("cauciones",{})
     if rest:
         fci=[{**row, "transport": row.get("transport", prior_transport)}
@@ -689,9 +759,20 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
                              for row in rows if isinstance(row, dict)]
                    for currency, rows in cauciones.items() if isinstance(rows, list)}
     if rest:
-        # The official panel inventory is reachable, but its screener is not
-        # proven to return an operable FCI universe. Keep historical references.
         section_states["fci"] = "REST_CATALOGUE_UNVERIFIED"
+        seeds = fci or _prior_fund_seeds(now or datetime.now(timezone.utc))
+        symbol, variants = _fund_asset_candidate(catalog, seeds, state)
+        if symbol:
+            section = "fci:" + symbol
+            try:
+                fund_assets[symbol] = _fund_asset_reference(client, symbol, variants, now)
+                section_states[section] = "REST_ASSET_REFERENCE_ONLY"
+                section_observed_at[section] = fund_assets[symbol]["observed_at"]
+            except Exception as exc:
+                reason = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,100}", str(exc)) else type(exc).__name__
+                errors.append(section + ":" + reason)
+                section_states[section] = _lkg_section_state(
+                    prior, section, symbol in fund_assets, now or datetime.now(timezone.utc))
     else:
         try:
             fresh=_response_rows(_brief_call(client,"get_fci_funds",{}))
@@ -734,12 +815,15 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
             str(prior_good).replace("Z","+00:00"))).total_seconds()
     except (TypeError,ValueError):
         prior_age=None
-    cache_state=("LIVE_FRESH" if successful_sections else
+    native_reference = any(value in {"REST_ASSET_REFERENCE_ONLY", "REST_CHAIN_REFERENCE_ONLY", "REST_NO_SERIES_RETURNED",
+                                     "REST_BOOK_REFERENCE_ONLY"} for value in section_states.values())
+    cache_state=("LIVE_FRESH" if successful_sections else "REFERENCE_ONLY" if native_reference else
                  "CACHE_FRESH" if prior and prior_age is not None and 0<=prior_age<=86400 else
                  "CACHE_STALE" if prior_usable and prior_good else "SOURCE_UNAVAILABLE")
     payload={"schema":SCHEMA,"refreshed_at":at,"source":transport,"decision_effect":"OBSERVE_ONLY",
              "real_money_authorized":False,"rotation":state,"records":list(by_key.values()),
-             "fci":fci if isinstance(fci,list) else [],"cauciones":cauciones if isinstance(cauciones,dict) else {},
+             "fci":fci if isinstance(fci,list) else [],"fci_asset_references":fund_assets,
+             "cauciones":cauciones if isinstance(cauciones,dict) else {},
              "cache_state":cache_state,"live_sections":successful_sections,
              "section_states":section_states,"section_observed_at":section_observed_at,
              "fallback_order":["IOL_LIVE_BOUNDED_RETRY","IOL_LAST_KNOWN_GOOD",

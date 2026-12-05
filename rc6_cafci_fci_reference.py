@@ -17,6 +17,9 @@ from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from io import BytesIO
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
+from pathlib import Path
+import json
 import re
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
@@ -62,6 +65,7 @@ class CafciClassReference:
     source_url: str = SOURCE_URL
     authority: str = REFERENCE_STATUS
     runtime_entry_authority: bool = False
+    previous_nav_per_unit: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +81,7 @@ class CafciDailyReference:
     fees_account_specific_verified: bool = False
     broker_cutoffs_verified: bool = False
     broker_receipts_verified: bool = False
+    previous_nav_date: date | None = None
 
     @property
     def summary(self) -> dict[str, object]:
@@ -267,6 +272,15 @@ def parse_cafci_daily_reference(
     header = next((row for row in rows if row[0] == "8"), None)
     if header is None or any(header.get(key) != name for key, name in _HEADER.items()):
         raise ValueError("CAFCI_SCHEMA_HEADER_DRIFT")
+    subheader = next((row for row in rows if row[0] == "9"), {})
+    previous_date = None
+    if subheader.get(6) == "Actual":
+        try:
+            previous_date = datetime.strptime(subheader.get(7, ""), "%d/%m/%y").date()
+        except ValueError:
+            pass
+        if previous_date is not None and previous_date >= report_date:
+            previous_date = None
     result: list[CafciClassReference] = []
     ids: set[int] = set()
     for row in rows:
@@ -321,6 +335,9 @@ def parse_cafci_daily_reference(
             # CAFCI publishes -1 and 999/9999/99999 sentinels.
             # None is not T+0 or a valid broker redemption calendar.
             holds.append("SETTLEMENT_SENTINEL_OR_UNVERIFIED")
+        previous = row.get(7, "")
+        previous_unit = (Decimal(previous) / 1000 if previous_date is not None and
+                         re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,16})?", previous) else None)
         result.append(CafciClassReference(
             class_name=name, cafci_class_id=cid,
             cnv_fund_id=_integer(row.get(19), "FUND_CNV_ID"),
@@ -328,6 +345,7 @@ def parse_cafci_daily_reference(
             nav_effective_date=effective,
             nav_per_thousand=value_mil,
             nav_per_unit=value_mil / Decimal(1000) if value_mil is not None else None,
+            previous_nav_per_unit=previous_unit,
             subscription_fee_pct=fees_in, redemption_fee_pct=fees_out,
             settlement_days_reported=settlement if 0 <= settlement <= 365 else None,
             minimum_subscription_reported=_decimal(
@@ -338,4 +356,93 @@ def parse_cafci_daily_reference(
     if not result:
         raise ValueError("CAFCI_NO_CLASS_REFERENCES")
     return CafciDailyReference(report_date, source_filename, expected_sha256,
-                               captured, modified, tuple(result))
+                               captured, modified, tuple(result), previous_nav_date=previous_date)
+
+
+def compare_iol_fund_closings(report, histories, *, broker_known_at):
+    """Corroborate a class by two dated prices in the same currency, for observation only."""
+    if report.previous_nav_date is None:
+        raise ValueError("CAFCI_PRIOR_NAV_DATE_UNVERIFIED")
+    dates = (report.previous_nav_date.isoformat(), report.report_date.isoformat())
+    index = {}
+    for row in report.classes:
+        if (row.nav_effective_date == report.report_date and row.currency_raw in {"USD","ARS"}
+                and row.previous_nav_per_unit and row.previous_nav_per_unit > 0
+                and row.nav_per_unit and row.nav_per_unit > 0):
+            index.setdefault((row.currency_raw, row.previous_nav_per_unit, row.nav_per_unit), []).append(row)
+    broker_at = _utc(broker_known_at, "BROKER_CAPTURE")
+    if broker_at.date() < report.report_date:
+        raise ValueError("IOL_NAV_CAPTURE_PRECEDES_REPORT_DATE")
+    funds = {}
+    for observation in histories:
+        symbol, currency = observation["symbol"], observation["currency"]
+        description = observation["description"]
+        if (not re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,39}", symbol) or symbol in funds
+                or not isinstance(description, str) or not description.strip()
+                or observation["market"] != "BCBA" or currency not in {"ARS","USD"}):
+            raise ValueError("IOL_FUND_HISTORY_IDENTITY_INVALID")
+        prices = {}
+        for bar in observation["bars"]:
+            day = bar.get("date")
+            if day not in dates:
+                continue
+            close = str(bar.get("close", ""))
+            if day in prices or not re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,16})?", close):
+                prices[day] = None
+            else:
+                prices[day] = Decimal(close)
+        prior, current = (prices.get(day) for day in dates)
+        matches = []
+        if not prior or not current:
+            status = "MISSING_BROKER_CLOSES"
+        elif prior == current:
+            status = "UNCHANGED_NAV_INSUFFICIENT"
+        else:
+            matches = index.get((currency, prior, current), [])
+            status = ("UNIQUE_NAV_MATCH" if len(matches) == 1 else
+                      "AMBIGUOUS_NAV_MATCH" if matches else "NO_NAV_MATCH")
+        entry = {"currency":currency, "broker_description":description, "status":status, "matching_classes":len(matches),
+                 "previous_nav":str(prior) if prior else None, "nav":str(current) if current else None}
+        if len(matches) == 1:
+            row, = matches
+            entry.update(class_name=row.class_name, cafci_class_id=row.cafci_class_id, cnv_fund_id=row.cnv_fund_id)
+        funds[symbol] = entry
+    return {"schema":"rc6.iol-cafci-nav-comparison.v1", "entry_authority":False,
+            "known_at":max(report.captured_at, broker_at).isoformat(), "broker_known_at":broker_at.isoformat(),
+            "cafci_known_at":report.captured_at.isoformat(), "cafci_http_last_modified":report.http_last_modified_at.isoformat(),
+            "cafci_filename":report.source_filename, "cafci_sha256":report.source_sha256,
+            "previous_date":dates[0], "report_date":dates[1], "total_classes":len(report.classes),
+            "comparable_classes":sum(len(group) for group in index.values()), "funds":funds}
+
+
+FCI_COMPARISON_FILE = Path(__file__).resolve().parent / "docs/audit/RC6_FCI_IOL_CAFCI_2026-12-05.json"
+FCI_COMPARISON_SHA256 = "422a6e6bf0ec2e12286db6e46dc751406a54acaa6630437f00753e1f7ad9173e"
+
+
+@lru_cache(maxsize=1)
+def dated_iol_fund_comparison():
+    raw = FCI_COMPARISON_FILE.read_bytes()
+    if sha256(raw).hexdigest() != FCI_COMPARISON_SHA256:
+        raise ValueError("IOL_FUND_COMPARISON_DIGEST_MISMATCH")
+    comparison = json.loads(raw)
+    if comparison["schema"] != "rc6.iol-cafci-nav-comparison.v1" or comparison["entry_authority"] is not False:
+        raise ValueError("IOL_FUND_COMPARISON_SCHEMA_INVALID")
+    return comparison
+
+
+def fund_class_observation(symbol, currency, as_of, *, broker_description=None):
+    try:
+        report = dated_iol_fund_comparison()
+        if _utc(as_of, "AS_OF") < _utc(report["known_at"], "KNOWN_AT"):
+            return None
+        row = report["funds"].get(symbol)
+        if row and row["currency"] == currency and row["status"] == "UNIQUE_NAV_MATCH":
+            if broker_description is not None and (
+                    not isinstance(broker_description, str)
+                    or row["broker_description"].casefold().split() != broker_description.casefold().split()):
+                return None
+            return {**row, "known_at":report["known_at"], "report_date":report["report_date"],
+                    "previous_date":report["previous_date"], "entry_authority":False}
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+    return None

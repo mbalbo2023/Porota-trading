@@ -17,6 +17,23 @@
 
 ## Migración a IOL REST
 
+- En cauciones, cruzar el identificador y vencimiento que devuelve IOL con los
+  días de liquidación de BYMA. Conservar por separado las tasas y cantidades
+  de tomadores y colocadores, la fecha del libro y la de recepción.
+- Para FCI, la ficha de un símbolo tiene su propio reloj, fuente, moneda y
+  plazo de cotización. Acreditar por separado clase, horario del canal, NAV y
+  rescate. Para opciones, verificar también subyacentes CEDEAR y título público,
+  con contrato y ajustes de la serie antes de usar el lote en una simulación.
+  Probar el arranque con caché vacía. Un inventario anterior puede indicar qué
+  símbolo consultar. La fecha de la respuesta nativa acredita la observación.
+  Para contrastar clases IOL y CAFCI, comparar VCP por una cuotaparte en dos
+  fechas de valuación y la misma moneda. Registrar colisiones, cierres faltantes
+  y cuándo se conoció el cruce. La clase inferida sirve para análisis de NAV.
+- En A3, resolver los símbolos mensuales del histórico público con el mapeador
+  de CEM. Verificar producto, mes y año, conservar cierre y ajuste por separado
+  y rechazar dos identidades que pidan el mismo contrato. La admisión usa su
+  propio calendario de vencimientos, libro, márgenes y reglas de liquidación.
+
 - IOL REST y su stream de negocios son la fuente operativa de mercado del
   release PAPER. El observer recibe las credenciales de mercado de IOL por un
   archivo privado de solo lectura.

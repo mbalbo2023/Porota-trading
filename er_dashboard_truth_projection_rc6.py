@@ -168,7 +168,7 @@ def _family_summary(payload):
     states = payload.get("section_states")
     for section, raw in sorted(states.items()) if isinstance(states, dict) else ():
         native = str(raw or "SOURCE_UNAVAILABLE").upper()
-        if native in {"REST_CHAIN_REFERENCE_ONLY", "REST_BOOK_REFERENCE_ONLY"}:
+        if native in {"REST_CHAIN_REFERENCE_ONLY", "REST_BOOK_REFERENCE_ONLY", "REST_ASSET_REFERENCE_ONLY"}:
             state = "REFERENCE_ONLY"
         elif native in {"REST_CATALOGUE_UNVERIFIED", "REST_ANALYTICS_UNVERIFIED"}:
             state = "SCOPE_UNVERIFIED"

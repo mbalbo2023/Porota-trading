@@ -1,18 +1,21 @@
 """Read-only, dated source records for the ten families. Never used by admission."""
 from functools import lru_cache
-from hashlib import sha256
-import json
-from pathlib import Path
 from urllib.parse import urlencode
+
+from rc6_cafci_fci_reference import dated_iol_fund_comparison
+from rc6_multisource_discovery import (
+    FAMILY_SOURCE_RECORD as RECORD, FAMILY_SOURCE_RECORD_SHA256 as RECORD_SHA256,
+    dated_family_source_record,
+)
 
 from .components import clock_text, e, notice, pager
 from .projection import Page
 
 
-RECORD = Path(__file__).resolve().parents[1] / "docs/audit/RC6_FAMILY_SOURCES_2026-12-04.json"
-RECORD_SHA256 = "d17e5945e0040e9e4b64f7c46369e19c5363aefe979fbf0f575572a5100ea661"
 RECORD_URL = ("https://github.com/mbalbo2023/Porota-trading/blob/"
               "ef1fb80a378b937119ee351c303d20261e223ce8/docs/audit/RC6_FAMILY_SOURCES_2026-12-04.json")
+FCI_COMPARISON_URL = ("https://github.com/mbalbo2023/Porota-trading/blob/"
+                      "deploy/rc6-pr69-isolated-20260915/docs/audit/RC6_FCI_IOL_CAFCI_2026-12-05.json")
 FAMILIES = {"ACCIONES": "Acciones", "CEDEARS": "CEDEARs", "BONOS": "Bonos", "LETRAS": "Letras",
             "OBLIGACIONES": "Obligaciones negociables", "ETFS": "ETFs", "OPCIONES": "Opciones",
             "FUTUROS": "Futuros", "CAUCIONES": "Cauciones", "FCI": "FCI"}
@@ -48,12 +51,8 @@ CONDITIONS = {
 
 @lru_cache(maxsize=1)
 def _record():
-    raw = RECORD.read_bytes()
-    if sha256(raw).hexdigest() != RECORD_SHA256:
-        raise ValueError("FAMILY_SOURCE_DIGEST_MISMATCH")
-    data = json.loads(raw)
-    if (data["schema"] != "porota.rc6.family-source-evidence.v1" or data["operational_admission_changed"] is not False
-            or set(data["families"]) != FAMILIES.keys()):
+    data = dated_family_source_record(RECORD, RECORD_SHA256)
+    if set(data["families"]) != FAMILIES.keys():
         raise ValueError("FAMILY_SOURCE_RECORD_INVALID")
     return data
 
@@ -138,13 +137,29 @@ def _references(family, data, receipt):
                        [("Cauciones BYMA", data["venue"])])
     elif family == "FCI":
         ref = data["public_class_reference"]
+        try:
+            comparison = dated_iol_fund_comparison()
+        except (OSError, KeyError, ValueError, TypeError):
+            comparison = {}
         for item in ref["sample"]:
             yield (item["class_name"], f"CAFCI {item['cafci_class_id']} · CNV {item['cnv_fund_id']} · "
                    f"cuotaparte {item['nav_per_unit']} {item['currency_raw']} al {item['nav_effective_date']}",
                    f"Plazo declarado a CAFCI {item['settlement_days_reported']} días. La cuenta necesita su propio recibo de liquidación.",
                    [("Clase CAFCI", ref["official_class_page"])])
         for item in data["iol_catalog"]:
-            yield (item["asset"], f"{item['description']} · {item['currency']}", "Instrumento del catálogo de IOL.", [])
+            detail = "Instrumento del catálogo de IOL."
+            links = []
+            match = comparison.get("funds", {}).get(item["asset"])
+            if match and match["currency"] == item["currency"]:
+                links = [("Conciliación IOL y CAFCI", FCI_COMPARISON_URL)]
+                if match["status"] == "UNIQUE_NAV_MATCH":
+                    detail = (f"Dos cierres coinciden con {match['class_name']} · CAFCI {match['cafci_class_id']} "
+                              f"· CNV {match['cnv_fund_id']}. VCP {match['previous_nav']} el {comparison['previous_date']} "
+                              f"y {match['nav']} el {comparison['report_date']}. Conocido el {clock_text(comparison['known_at'])}. "
+                              "La acreditación de la cuenta y su plazo de rescate se verifican por separado.")
+                elif match["status"] == "MISSING_BROKER_CLOSES":
+                    detail = f"IOL no devolvió los dos cierres del {comparison['previous_date']} y {comparison['report_date']}."
+            yield (item["asset"], f"{item['description']} · {item['currency']}", detail, links)
 
 
 def _summary(family, data):

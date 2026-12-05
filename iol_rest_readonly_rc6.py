@@ -1,7 +1,7 @@
 """IOL REST market-data adapter for the existing RC6 SHADOW collector."""
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 import json
 import math
@@ -12,6 +12,9 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from zoneinfo import ZoneInfo
+
+from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
 
 
 SOURCE = "IOL_REST"
@@ -398,31 +401,71 @@ class IOLRestReadOnly:
                          "is_stale": True,  # No native market timestamp in this response.
                          "bid_price": _object(book.get("bid")).get("price"),
                          "ask_price": _object(book.get("ask")).get("price")})
+        if data and not rows:
+            raise IOLRestError("IOL_REST_OPTIONS_UNVERIFIED")
         return {"underlying": symbol, "options": rows}
 
     def _repo_terms(self, currency):
         terms = self._get("/broker/market-data/repos/terms", {"currency": currency})
         if not isinstance(terms, list):
             raise IOLRestError("IOL_REST_REPO_TERMS_UNVERIFIED")
-        result = {}
-        for days in (1, 2, 3):
-            rows = [_object(row) for row in terms]
-            matches = [row for row in rows if row.get("term_days") == days
-                       and type(row.get("term_id")) is int and row["term_id"] > 0]
-            if len(matches) == 1:
-                result[days] = matches[0]
-        return result
+        zone = ZoneInfo("America/Argentina/Buenos_Aires")
+        today = datetime.fromtimestamp(self.clock(), zone).date()
+        by_days, seen_ids, repeated_ids = {}, set(), set()
+        for entry in terms:
+            row = _object(entry)
+            days, term_id = row.get("term_days"), row.get("term_id")
+            if type(days) is not int or days <= 0 or type(term_id) is not int or term_id <= 0:
+                continue
+            if term_id in seen_ids:
+                repeated_ids.add(term_id)
+            seen_ids.add(term_id)
+            # Even conflicting provider rows with a bad date invalidate the tenor.
+            if days in by_days:
+                by_days[days] = None
+                continue
+            by_days[days] = None
+            try:
+                stamp = datetime.fromisoformat(row["due_date"].replace("Z", "+00:00"))
+                # due_date names a civil maturity, including provider encodings
+                # at midnight UTC. It is never the timestamp of a book event.
+                due = stamp.date()
+            except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+                continue
+            if (due - today).days == days and es_dia_habil_operativo(due):
+                by_days[days] = row
+        # IOL's three-business-day reference must not fan out over all tenors.
+        sessions = []
+        day = today + timedelta(days=1)
+        while len(sessions) < 3 and day.year in ANIOS_AUDITADOS:
+            if es_dia_habil_operativo(day):
+                sessions.append((day - today).days)
+            day += timedelta(days=1)
+        return {days: by_days[days] for days in sessions
+                if by_days.get(days) and by_days[days]["term_id"] not in repeated_ids}
 
     def _repo_quote(self, currency, days, term):
         book = self._get("/broker/market-data/repos/quotes", {"currency": currency, "term_id": term["term_id"]})
         if not isinstance(book, list) or not book:
             return None
-        bid = _object(_object(book[0]).get("bid"))
-        if not _positive(bid.get("rate")) or not _positive(bid.get("amount")):
+        first = [row for row in book if isinstance(row, dict)
+                 and type(row.get("position")) is int and row["position"] == 1]
+        if len(book) == 1 and isinstance(book[0], dict) and "position" not in book[0]:
+            first = book  # Historical single-level responses remain reference only.
+        if len(first) != 1:
             return None
+        sides = {}
+        for side in ("bid", "ask"):
+            level = _object(first[0].get(side))
+            if _positive(level.get("rate")) and _positive(level.get("amount")):
+                sides[side] = {"rate": level["rate"], "amount": level["amount"]}
+        if not sides:
+            return None
+        bid = sides.get("bid", {})
         return {"term_days": days, "side": "COLOCADORA", "currency": currency,
                 "due_date": term.get("due_date"), "minimum_amount": term.get("min_amount"),
-                "tna": bid["rate"], "available_amount": bid["amount"],
+                "tna": bid.get("rate"), "available_amount": bid.get("amount"),
+                "provider_book_sides": sides,
                 # The published envelope has no per-book provider timestamp.
                 "reference_only": True, "transport": SOURCE}
 

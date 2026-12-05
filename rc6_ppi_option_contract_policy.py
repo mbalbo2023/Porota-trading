@@ -22,6 +22,9 @@ OPTION_DESCRIPTION = re.compile(
     r"(?P<expiry>[0-9]{2}/[0-9]{2}/[0-9]{4})$"
 )
 OPTION_LOT_BY_UNDERLYING_FAMILY = {"ACCIONES": "100", "CEDEARS": "10"}
+# BYMA also lists public-debt options. The standard size is discovery data;
+# the reviewed PPI admission policy above has its own, narrower scope.
+BYMA_OPTION_REFERENCE_LOTS = {**OPTION_LOT_BY_UNDERLYING_FAMILY, "BONOS": "1000"}
 PPI_OPTION_UNDERLYING_SETTLEMENT = "INMEDIATA"
 OPTION_DERIVED_SOURCE_REF = (
     "PPI_SEARCH_INSTRUMENT_DESCRIPTION+BYMA_OPTION_CONTRACT_2026+"

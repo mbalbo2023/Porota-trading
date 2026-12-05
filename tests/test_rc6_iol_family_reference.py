@@ -266,6 +266,74 @@ def test_option_lot_policy_pauses_non_equity_standard_series():
     assert bond is None
 
 
+def test_fund_discovery_rotates_broker_seeds_and_local_candidates_independently():
+    inventory = [{"asset":symbol,"market":"BCBA","currency":"ARS"} for symbol in ("FONDOA","FONDOB")]
+    catalog = [{"ticker":symbol,"instrument_type":"FCI","market":"BYMA","currency":"ARS","settlement":"INMEDIATA"}
+               for symbol in ("FONDOA","FONDO1","FONDO2","FONDO3")]
+    state = {}
+    assert [m._fund_asset_candidate(catalog, inventory, state)[0] for _ in range(6)] == [
+        "FONDOA","FONDO1","FONDOB","FONDO2","FONDOA","FONDO3"]
+
+
+def test_empty_option_chains_do_not_reset_the_next_underlying_to_the_first(monkeypatch, tmp_path):
+    catalog = [{"ticker":f"SHARE{n}", "instrument_type":("ACCIONES","CEDEARS","BONOS")[n % 3], "market":"BYMA",
+                "currency":"ARS","settlement":"A-24HS"} for n in range(6)]
+    monkeypatch.setattr(m, "_catalog", lambda _: catalog)
+    class Empty:
+        source = "IOL_REST"
+        def __init__(self):
+            self.symbols = []
+
+        def call(self, method, args):
+            if method == "get_options_chain":
+                self.symbols.append(args["symbol"])
+                return {"underlying":args["symbol"], "options":[]}
+            assert method == "get_caucion_rates"
+            return {"rates":[]}
+
+    client = Empty()
+    for _ in range(2):
+        result = m.collect(client, root=tmp_path, db_path="fixture",
+                           now=datetime(2026,11,30,17,tzinfo=timezone.utc))
+    assert set(client.symbols[:6]) == {row["ticker"] for row in catalog}
+    for symbol in client.symbols[-4:]:
+        assert result["section_states"]["options:"+symbol] == "REST_NO_SERIES_RETURNED"
+        assert "options_empty:"+symbol in result["section_observed_at"]
+        assert "options:"+symbol not in result["section_observed_at"]
+    assert not any(error.startswith("OPTIONS:") for error in result["errors"])
+
+
+def test_rest_fund_cold_start_queries_a_published_seed_without_republishing_the_inventory(tmp_path):
+    at = datetime(2026,12,5,13,tzinfo=timezone.utc)
+    assert m._prior_fund_seeds(datetime(2026,12,4,12,tzinfo=timezone.utc)) == []
+    seeds = m._prior_fund_seeds(at)
+    assert len(seeds) == 21 and any(row["asset"] == "IOLCAMA" for row in seeds)
+    class Broker:
+        source = "IOL_REST"
+        def call(self, name, arguments):
+            if name == "get_fci_asset_info":
+                row = next(row for row in seeds if row["asset"] == arguments["symbol"])
+                return {"symbol":row["asset"],"currency":row["currency"],"market":"BCBA","term":"T0","type":"FCI"}
+            assert name == "get_caucion_rates"
+            return {"rates":[]}
+    result = m.collect(Broker(), root=tmp_path, db_path=str(tmp_path/"missing"), now=at)
+    assert result["fci"] == [] and "fci" not in result["section_observed_at"]
+    fresh, = result["fci_asset_references"].values()
+    assert fresh["observed_at"] == at.isoformat() and "operable" not in fresh
+
+
+def test_reference_catalog_includes_paused_option_descriptions_only(tmp_path):
+    db = tmp_path / "catalog.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute("""CREATE TABLE financial_instrument_catalog(
+            ticker, instrument_type, market, currency, settlement, status, description)""")
+        connection.executemany("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?)", [
+            ("SERIE","OPCIONES","BYMA","ARS","INMEDIATA","PAUSED_EXPLICIT","CALL AL30"),
+            ("ON","OBLIGACIONES","BYMA","ARS","A-24HS","PAUSED_EXPLICIT"," obligación pausada"),
+        ])
+    assert [(row["ticker"], row["description"]) for row in m._catalog(str(db))] == [("SERIE","CALL AL30")]
+
+
 def test_option_contract_stays_incomplete_when_underlying_family_is_unknown():
     chain={"underlying":"X","options":[{"symbol":"OPT1","option_type":"C","strike_price":10,
       "expiration":"2026-10-16T15:30:00-03:00","volume":1,"is_stale":False}]}
@@ -442,3 +510,18 @@ def test_collect_sanitizes_legacy_option_contract_when_chain_fails(tmp_path):
     assert row["option_chain_evidence"]["series_adjustment_state"]=="NO_VERIFICADO"
     assert row["option_chain_evidence"]["legacy_contract_lot_unverified"]==100
     assert row["option_chain_evidence"]["legacy_financial_contract_unverified"]["cash_multiplier"]=="100"
+
+
+def test_fund_collector_links_confirmed_broker_symbol_to_dated_class_without_backdating():
+    class Native:
+        def call(self, name, args):
+            assert name == "get_fci_asset_info" and args == {"symbol":"IOLCAMA","market":"BCBA"}
+            return {"symbol":"IOLCAMA","market":"BCBA","currency":"ARS","term":"T0","type":"FCI",
+                    "description":"IOL Cash Management"}
+    def probe(at):
+        return m._fund_asset_reference(Native(),"IOLCAMA",{("ARS",None)},datetime.fromisoformat(at))
+    assert "observed_class_candidate" not in probe("2026-12-04T19:00:00+00:00")
+    row = probe("2026-12-09T15:00:00+00:00")
+    assert row["observed_class_candidate"]["cafci_class_id"] == 3697
+    assert row["observed_class_candidate"]["entry_authority"] is False
+    assert row["observed_class_candidate"]["known_at"] != row["observed_at"]

@@ -99,13 +99,16 @@ def test_explicit_conflicting_identity_or_currency_never_reaches_canonical(tmp_p
     assert row['price_basis_status'] == 'UNVERIFIED' and row['status'] == 'STAGED_REVIEW_REQUIRED'
 
 
+@pytest.mark.parametrize("ticker,source_symbol", [
+    ("DLR/NOV26", "DLR112026"), ("DLR/ENE27", "DLR012027"),
+])
 def test_a3_cem_standard_dlr_uses_provider_symbol_and_retains_original_evidence(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, ticker, source_symbol):
     from cz_a3_cem_public_history_hf6 import A3CEMPublicReadOnlyClient
     from scripts.rc6_history_fresh_probe import _fetcher
 
-    target = ("DLR/NOV26", "FUTUROS", "A3", "ARS", "INMEDIATA")
-    quote = {"symbol": "DLR112026", "product": "DLR", "dateTime": "2026-10-23T00:00:00Z",
+    target = (ticker, "FUTUROS", "A3", "ARS", "INMEDIATA")
+    quote = {"symbol": source_symbol, "product": "DLR", "dateTime": "2026-10-23T00:00:00Z",
              "close": 1560, "settlement": 1560.5}
     calls = []
 
@@ -122,7 +125,7 @@ def test_a3_cem_standard_dlr_uses_provider_symbol_and_retains_original_evidence(
         receipt = capture(sidecar, [target], "A3_CEM", fetch, now=NOW)
     finally:
         close()
-    assert len(calls) == 1 and calls[0]["symbol"] == "DLR112026"
+    assert len(calls) == 1 and calls[0]["symbol"] == source_symbol
     assert calls[0]["date_to"] == "2026-10-26T23:59:59.999999+00:00"
     row = _records(sidecar)[0]
     assert json.loads(row["retained_rows_json"]) == [quote]
@@ -133,6 +136,21 @@ def test_a3_cem_standard_dlr_uses_provider_symbol_and_retains_original_evidence(
         assert connection.execute("SELECT economic_day FROM fresh_row_revisions_rc6").fetchone() == (
             "2026-10-23",)
     assert verify(sidecar, now=NOW + timedelta(minutes=2))["state"] == "EVIDENCE_ONLY_NO_GO"
+
+
+def test_a3_cem_rollover_history_preserves_execution_guards_and_rejects_alias_collisions():
+    from rc6_ppi_future_contract_policy import standard_dlr_terms
+
+    identity = ("FUTUROS", "A3", "ARS", "INMEDIATA")
+    target = ("DLR/ENE27", *identity)
+    assert standard_dlr_terms(target[0]) is None
+    assert preflight([target], "A3_CEM") == [target]
+    for alias in ("DLR/JAN27", "DLR012027"):
+        with pytest.raises(ValueError, match="FRESH_PROVIDER_REQUEST_AMBIGUOUS"):
+            preflight([target, (alias, *identity)], "A3_CEM")
+    for variant in ("DLR/ENE27M", "DLR/ENE27-DLR/FEB27"):
+        with pytest.raises(ValueError, match="FRESH_SYMBOL_INVALID"):
+            preflight([(variant, *identity)], "A3_CEM")
 
 
 def test_conflicting_currency_aliases_are_dropped_even_when_first_alias_matches(tmp_path):

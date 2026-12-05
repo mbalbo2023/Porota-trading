@@ -85,3 +85,12 @@ def test_missing_or_modified_record_does_not_replace_live_paper(rendered, tmp_pa
             assert "Fuentes por familia</a>" in rendered()
     finally:
         family_sources._record.cache_clear()
+
+
+def test_fci_reference_detail_shows_two_observed_closes_and_missing_quotes(rendered):
+    page = rendered(family_view="fuentes", family="FCI", q="IOLCAMA")
+    assert "Dos cierres coinciden con IOL Cash Management - Clase A" in page
+    assert "CAFCI 3697" in page and "12.815083 el 2026-12-04" in page
+    assert "05/12 11:04:48 ART" in page
+    assert "dos cierres del 2026-12-03 y 2026-12-04" in rendered(family_view="fuentes", family="FCI", q="BAVPESA")
+    assert is_runtime_relevant("docs/audit/RC6_FCI_IOL_CAFCI_2026-12-05.json")
