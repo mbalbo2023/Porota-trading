@@ -7,11 +7,29 @@ fill metadata. Discovery does not itself authorize PAPER execution.
 from __future__ import annotations
 import json, os
 from datetime import date, datetime, timedelta
+from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
 from bs_instrument_contracts import family_name
+
+FAMILY_SOURCE_RECORD = Path(__file__).resolve().parent / "docs/audit/RC6_FAMILY_SOURCES_2026-12-04.json"
+FAMILY_SOURCE_RECORD_SHA256 = "d17e5945e0040e9e4b64f7c46369e19c5363aefe979fbf0f575572a5100ea661"
+
+
+@lru_cache(maxsize=2)
+def dated_family_source_record(path, digest):
+    """Read the immutable observation shared by the dashboard and cold-start discovery."""
+    raw = path.read_bytes()
+    if sha256(raw).hexdigest() != digest:
+        raise ValueError("FAMILY_SOURCE_DIGEST_MISMATCH")
+    data = json.loads(raw)
+    if (data["schema"] != "porota.rc6.family-source-evidence.v1"
+            or data["operational_admission_changed"] is not False):
+        raise ValueError("FAMILY_SOURCE_RECORD_INVALID")
+    return data
 
 PREFIXES=tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 PPI_QUERY_TYPES={

@@ -276,7 +276,7 @@ def test_fund_discovery_rotates_broker_seeds_and_local_candidates_independently(
 
 
 def test_empty_option_chains_do_not_reset_the_next_underlying_to_the_first(monkeypatch, tmp_path):
-    catalog = [{"ticker":f"SHARE{n}", "instrument_type":"ACCIONES", "market":"BYMA",
+    catalog = [{"ticker":f"SHARE{n}", "instrument_type":("ACCIONES","CEDEARS","BONOS")[n % 3], "market":"BYMA",
                 "currency":"ARS","settlement":"A-24HS"} for n in range(6)]
     monkeypatch.setattr(m, "_catalog", lambda _: catalog)
     class Empty:
@@ -288,15 +288,50 @@ def test_empty_option_chains_do_not_reset_the_next_underlying_to_the_first(monke
             if method == "get_options_chain":
                 self.symbols.append(args["symbol"])
                 return {"underlying":args["symbol"], "options":[]}
-            if method == "get_asset_info":
-                return {"symbol":args["symbol"]}
             assert method == "get_caucion_rates"
             return {"rates":[]}
 
     client = Empty()
     for _ in range(2):
-        m.collect(client, root=tmp_path, db_path="fixture")
+        result = m.collect(client, root=tmp_path, db_path="fixture",
+                           now=datetime(2026,11,30,17,tzinfo=timezone.utc))
     assert set(client.symbols[:6]) == {row["ticker"] for row in catalog}
+    for symbol in client.symbols[-4:]:
+        assert result["section_states"]["options:"+symbol] == "REST_NO_SERIES_RETURNED"
+        assert "options_empty:"+symbol in result["section_observed_at"]
+        assert "options:"+symbol not in result["section_observed_at"]
+    assert not any(error.startswith("OPTIONS:") for error in result["errors"])
+
+
+def test_rest_fund_cold_start_queries_a_published_seed_without_republishing_the_inventory(tmp_path):
+    at = datetime(2026,12,5,13,tzinfo=timezone.utc)
+    assert m._prior_fund_seeds(datetime(2026,12,4,12,tzinfo=timezone.utc)) == []
+    seeds = m._prior_fund_seeds(at)
+    assert len(seeds) == 21 and any(row["asset"] == "IOLCAMA" for row in seeds)
+    class Broker:
+        source = "IOL_REST"
+        def call(self, name, arguments):
+            if name == "get_fci_asset_info":
+                row = next(row for row in seeds if row["asset"] == arguments["symbol"])
+                return {"symbol":row["asset"],"currency":row["currency"],"market":"BCBA","term":"T0","type":"FCI"}
+            assert name == "get_caucion_rates"
+            return {"rates":[]}
+    result = m.collect(Broker(), root=tmp_path, db_path=str(tmp_path/"missing"), now=at)
+    assert result["fci"] == [] and "fci" not in result["section_observed_at"]
+    fresh, = result["fci_asset_references"].values()
+    assert fresh["observed_at"] == at.isoformat() and "operable" not in fresh
+
+
+def test_reference_catalog_includes_paused_option_descriptions_only(tmp_path):
+    db = tmp_path / "catalog.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute("""CREATE TABLE financial_instrument_catalog(
+            ticker, instrument_type, market, currency, settlement, status, description)""")
+        connection.executemany("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?)", [
+            ("SERIE","OPCIONES","BYMA","ARS","INMEDIATA","PAUSED_EXPLICIT","CALL AL30"),
+            ("ON","OBLIGACIONES","BYMA","ARS","A-24HS","PAUSED_EXPLICIT"," obligación pausada"),
+        ])
+    assert [(row["ticker"], row["description"]) for row in m._catalog(str(db))] == [("SERIE","CALL AL30")]
 
 
 def test_option_contract_stays_incomplete_when_underlying_family_is_unknown():

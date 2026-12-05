@@ -13,7 +13,10 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from iol_rest_readonly_rc6 import SOURCE as REST_SOURCE
-from rc6_multisource_discovery import canonical_family, canonical_market, canonical_settlement
+from rc6_multisource_discovery import (
+    FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256, canonical_family, canonical_market,
+    canonical_settlement, dated_family_source_record,
+)
 from rc6_ppi_option_contract_policy import BYMA_OPTION_REFERENCE_LOTS, OPTION_DESCRIPTION
 
 SCHEMA="rc6-iol-family-reference-v1"
@@ -162,6 +165,7 @@ def _catalog(db:str):
         rows=[dict(r) for r in c.execute(f"""SELECT ticker,instrument_type,market,currency,settlement,status,{description}
           FROM financial_instrument_catalog
           WHERE upper(COALESCE(status,'')) IN ('AVAILABLE','STALE','OBSERVED_SHADOW')
+             OR (upper(instrument_type)='OPCIONES' AND upper(status)='PAUSED_EXPLICIT')
           ORDER BY instrument_type,ticker""")]
         c.close();return rows
     except sqlite3.Error:return []
@@ -176,6 +180,18 @@ def _rotate(values:list[str], state:dict, key:str):
 def _iol_shadow(root:Path):
     p=_load(root/"iol_shadow_latest.json")
     return {str(r.get("symbol") or "").upper():r for r in p.get("symbols",[]) if isinstance(r,dict)}
+
+
+def _prior_fund_seeds(at):
+    """Only names/currencies to query. The dated inventory cannot refresh a fund."""
+    try:
+        receipt = dated_family_source_record(FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256)
+        if datetime.fromisoformat(receipt["source_collection_through_utc"].replace("Z", "+00:00")) > at:
+            return []
+        return [{"asset": row["asset"], "currency": row["currency"], "market": "BCBA"}
+                for row in receipt["families"]["FCI"]["iol_catalog"]]
+    except (OSError, TypeError, ValueError, KeyError):
+        return []
 
 
 def _fund_asset_candidate(catalog, inventory, state):
@@ -580,7 +596,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
         if symbol in underlying_catalog:
             described.append(symbol)
     underlyings=sorted(set(described)) or sorted(
-        symbol for symbol, family in underlying_catalog.items() if family == "ACCIONES")
+        symbol for symbol, family in underlying_catalog.items() if rest or family == "ACCIONES")
     if "GGAL" in underlyings:
         underlyings=["GGAL"]+[item for item in underlyings if item!="GGAL"]
     start=int(state.get("option_underlying_index",0)) % max(1,len(underlyings))
@@ -675,6 +691,10 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
             chain_underlying=str(chain.get("underlying") or "").strip().upper()
             if chain_underlying != str(underlying).strip().upper():
                 raise ValueError("IOL_OPTION_CHAIN_UNDERLYING_MISMATCH")
+            if rest and chain.get("options") == []:
+                section_states["options:"+underlying] = "REST_NO_SERIES_RETURNED"
+                section_observed_at["options_empty:"+underlying] = at
+                continue
             underlying_info=_brief_call(client,"get_asset_info",{"symbol":underlying,"market":"BCBA"})
             if str(underlying_info.get("symbol") or "").strip().upper() != chain_underlying:
                 raise ValueError("IOL_OPTION_UNDERLYING_INFO_MISMATCH")
@@ -734,7 +754,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
                    for currency, rows in cauciones.items() if isinstance(rows, list)}
     if rest:
         section_states["fci"] = "REST_CATALOGUE_UNVERIFIED"
-        symbol, variants = _fund_asset_candidate(catalog, fci, state)
+        seeds = fci or _prior_fund_seeds(now or datetime.now(timezone.utc))
+        symbol, variants = _fund_asset_candidate(catalog, seeds, state)
         if symbol:
             section = "fci:" + symbol
             try:
@@ -788,7 +809,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
             str(prior_good).replace("Z","+00:00"))).total_seconds()
     except (TypeError,ValueError):
         prior_age=None
-    native_reference = any(value in {"REST_ASSET_REFERENCE_ONLY", "REST_CHAIN_REFERENCE_ONLY",
+    native_reference = any(value in {"REST_ASSET_REFERENCE_ONLY", "REST_CHAIN_REFERENCE_ONLY", "REST_NO_SERIES_RETURNED",
                                      "REST_BOOK_REFERENCE_ONLY"} for value in section_states.values())
     cache_state=("LIVE_FRESH" if successful_sections else "REFERENCE_ONLY" if native_reference else
                  "CACHE_FRESH" if prior and prior_age is not None and 0<=prior_age<=86400 else

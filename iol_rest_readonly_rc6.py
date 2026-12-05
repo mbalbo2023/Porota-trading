@@ -401,6 +401,8 @@ class IOLRestReadOnly:
                          "is_stale": True,  # No native market timestamp in this response.
                          "bid_price": _object(book.get("bid")).get("price"),
                          "ask_price": _object(book.get("ask")).get("price")})
+        if data and not rows:
+            raise IOLRestError("IOL_REST_OPTIONS_UNVERIFIED")
         return {"underlying": symbol, "options": rows}
 
     def _repo_terms(self, currency):

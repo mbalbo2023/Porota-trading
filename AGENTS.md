@@ -24,6 +24,8 @@
   plazo de cotización. Acreditar por separado clase, horario del canal, NAV y
   rescate. Para opciones, verificar también subyacentes CEDEAR y título público,
   con contrato y ajustes de la serie antes de usar el lote en una simulación.
+  Probar el arranque con caché vacía. Un inventario anterior puede indicar qué
+  símbolo consultar. La fecha de la respuesta nativa acredita la observación.
 
 - IOL REST y su stream de negocios son la fuente operativa de mercado del
   release PAPER. El observer recibe las credenciales de mercado de IOL por un

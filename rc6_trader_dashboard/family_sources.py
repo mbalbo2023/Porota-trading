@@ -1,16 +1,16 @@
 """Read-only, dated source records for the ten families. Never used by admission."""
 from functools import lru_cache
-from hashlib import sha256
-import json
-from pathlib import Path
 from urllib.parse import urlencode
+
+from rc6_multisource_discovery import (
+    FAMILY_SOURCE_RECORD as RECORD, FAMILY_SOURCE_RECORD_SHA256 as RECORD_SHA256,
+    dated_family_source_record,
+)
 
 from .components import clock_text, e, notice, pager
 from .projection import Page
 
 
-RECORD = Path(__file__).resolve().parents[1] / "docs/audit/RC6_FAMILY_SOURCES_2026-12-04.json"
-RECORD_SHA256 = "d17e5945e0040e9e4b64f7c46369e19c5363aefe979fbf0f575572a5100ea661"
 RECORD_URL = ("https://github.com/mbalbo2023/Porota-trading/blob/"
               "ef1fb80a378b937119ee351c303d20261e223ce8/docs/audit/RC6_FAMILY_SOURCES_2026-12-04.json")
 FAMILIES = {"ACCIONES": "Acciones", "CEDEARS": "CEDEARs", "BONOS": "Bonos", "LETRAS": "Letras",
@@ -48,12 +48,8 @@ CONDITIONS = {
 
 @lru_cache(maxsize=1)
 def _record():
-    raw = RECORD.read_bytes()
-    if sha256(raw).hexdigest() != RECORD_SHA256:
-        raise ValueError("FAMILY_SOURCE_DIGEST_MISMATCH")
-    data = json.loads(raw)
-    if (data["schema"] != "porota.rc6.family-source-evidence.v1" or data["operational_admission_changed"] is not False
-            or set(data["families"]) != FAMILIES.keys()):
+    data = dated_family_source_record(RECORD, RECORD_SHA256)
+    if set(data["families"]) != FAMILIES.keys():
         raise ValueError("FAMILY_SOURCE_RECORD_INVALID")
     return data
 

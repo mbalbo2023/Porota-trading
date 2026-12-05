@@ -1732,6 +1732,19 @@ def test_fund_reference_uses_the_gateway_catalog_without_refreshing_the_old_inve
     assert "fci:IOLCAMA:IOL_FUND_ASSET_IDENTITY_MISMATCH" in result["errors"]
 
 
+def test_rest_option_chain_distinguishes_empty_from_unreadable_levels(iol_gateway):
+    server, client, transport, _ = iol_gateway
+    key = ("AL30","BONOS","BYMA","ARS","A-24HS")
+    server.refresh_scope({"scanner": [], "exit_reader": []}, reference_allowed=[key])
+    collector, _ = _scheduled_reference_clients(server, client)
+    arguments = {"symbol":"AL30"}
+    transport.responses["options"] = []
+    assert collector.call("get_options_chain", arguments) == {"underlying":"AL30","options":[]}
+    transport.responses["options"] = [{"symbol":""}]
+    with pytest.raises(IOLRestError, match="IOL_REST_OPTIONS_UNVERIFIED"):
+        collector.call("get_options_chain", arguments)
+
+
 @pytest.mark.parametrize(("symbol", "family", "standard_lot"), [("AAPL","CEDEARS",10), ("AL30","BONOS",1000)])
 def test_iol_option_reference_accepts_listed_underlying_families(iol_gateway, tmp_path, monkeypatch,
                                                                   symbol, family, standard_lot):
