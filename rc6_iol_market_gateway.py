@@ -18,7 +18,8 @@ from bs_instrument_contracts import aware_datetime
 from co_market_sessions_hf6 import byma_paper_spot_open
 from iol_rest_readonly_rc6 import IOLRestError, IOLRestReadOnly, SOURCE, SYMBOL
 from iol_shadow_collector_rc6 import (
-    COM19031_1800_FAMILIES, CircuitOpenError, RateGovernor, is_late_observation_window,
+    CircuitOpenError, RateGovernor, exact_t1_observation_phase, is_operational_market_window,
+    is_verified_t1_reference_window,
 )
 from fe_fixed_income_nominal_contract_rc6 import FAMILIES as FIXED_INCOME_FAMILIES
 from rc6_dynamic_universe.promotion import DEFAULT_POLICY
@@ -158,6 +159,7 @@ def _reference_arguments(role, method, arguments):
 class _CatalogScope:
     allowed: dict
     reference_allowed: frozenset
+    verified_t1: frozenset
     reference_symbols: dict
     stream_keys: dict
     stream_identities: dict
@@ -229,7 +231,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
     control_schema = CONTROL_SCHEMA
 
     def __init__(self, rest, *, allowed, socket_path, supervisor_pid, clock=None, trade_stream=None,
-                 opened=(), scheduled_references=False, reference_allowed=None,
+                 opened=(), scheduled_references=False, reference_allowed=None, verified_t1=(),
                  collector_slots_per_minute=0):
         if (not isinstance(rest, IOLRestReadOnly) or not isinstance(rest.governor, RateGovernor)
                 or rest.governor.max_wait_seconds is None
@@ -253,7 +255,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._exit_asset_reuses = 0
         self._scanner_wire = None
         self.trade_stream = trade_stream
-        self.refresh_scope(allowed, opened=opened, reference_allowed=reference_allowed)
+        self.refresh_scope(allowed, opened=opened, reference_allowed=reference_allowed, verified_t1=verified_t1)
         # The effective rate can change within the minute. Expire by native
         # attempt time so a previous rate cannot evict still-active EXIT reads.
         self._wire = deque()
@@ -272,18 +274,19 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
     def allowed(self):
         return self._scope.allowed
 
-    def refresh_scope(self, allowed, *, opened=(), reference_allowed=None):
+    def refresh_scope(self, allowed, *, opened=(), reference_allowed=None, verified_t1=()):
         if set(allowed) != set(ROLE_PRIORITIES):
             raise ValueError("IOL_GATEWAY_ROLE_SCOPE_REQUIRED")
         scoped = {role: frozenset(_identity(key) for key in keys) for role, keys in allowed.items()}
         opened = tuple(sorted(_identity(key) for key in opened))
         scoped["exit_reader"] |= frozenset(opened)
         references = scoped["scanner"] if reference_allowed is None else frozenset(map(_identity, reference_allowed))
+        verified_t1 = references.intersection(verified_t1)
         exit_round_calls = len(ROLE_ENDPOINTS["exit_reader"]) * max(1, len(opened))
         planned_exit_calls = exit_wire_demand(len(opened))
         previous = self._scope
         if (previous is not None and previous.allowed == scoped
-                and previous.reference_allowed == references
+                and previous.reference_allowed == references and previous.verified_t1 == verified_t1
                 and previous.opened == opened):
             with self._scope_lock:
                 if previous.state != "CURRENT":
@@ -303,10 +306,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         stream_keys = {identity: transport for transport, identity in stream_identities.items()}
         opened_digest = exit_scope_digest(opened)
         revision = _sha({"allowed": {role: sorted(keys) for role, keys in scoped.items()},
-                         "references": sorted(references),
+                         "references": sorted(references), "verified_t1": sorted(verified_t1),
                          "planned_exit_calls": planned_exit_calls, "opened_digest": opened_digest})
         with self._scope_lock:
-            self._scope = _CatalogScope(scoped, references, dict(reference_symbols), stream_keys, stream_identities,
+            self._scope = _CatalogScope(scoped, references, verified_t1, dict(reference_symbols), stream_keys, stream_identities,
                                         exit_round_calls, planned_exit_calls, opened, opened_digest, revision)
             self._assets.clear()
             if previous is not None and self.trade_stream is not None:
@@ -459,7 +462,33 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 and self._supervisor_starttime is not None
                 and self.process_starttime(self._supervisor_pid) == self._supervisor_starttime)
 
-    def _read_reference(self, method, arguments, *, late):
+    def _require_read_window(self, consumer, method, arguments, oauth=False):
+        """Re-evaluate the owner's clock and exact current scope at each native start."""
+        now = self._clock()
+        if consumer == "health":
+            # This role only authenticates or performs the explicit release probe.
+            # Normal late reference collection already prohibits a new grant.
+            if oauth and exact_t1_observation_phase(now) == "LATE_T1":
+                raise IOLRestError("IOL_REST_AUTH_ON_HOLD", failure_class="WIRE_WINDOW")
+            return
+        if is_operational_market_window(now):
+            return
+        if consumer != "collector" or not exact_t1_observation_phase(now):
+            raise IOLRestError("IOL_GATEWAY_MARKET_WINDOW_CLOSED", failure_class="WIRE_WINDOW")
+        if oauth:
+            raise IOLRestError("IOL_REST_AUTH_ON_HOLD", failure_class="WIRE_WINDOW")
+        if method in {"get_asset_quote", "get_asset_depth", "get_asset_info"} and arguments.get("term", "T1") == "T1":
+            scope = self._scope
+            keys = [key for key in scope.reference_symbols.get((arguments["symbol"], arguments["market"]), ())
+                    if key[4] == "A-24HS"]
+            if scope.state == "CURRENT" and len(keys) == 1 and keys[0] in scope.verified_t1:
+                _, family, market, _, settlement = keys[0]
+                if is_verified_t1_reference_window(now, family=family, market=market,
+                                                   settlement=settlement, settlement_source="PPI_FIELD"):
+                    return keys[0]
+        raise IOLRestError("IOL_GATEWAY_LATE_REFERENCE_SCOPE_DENIED", failure_class="WIRE_WINDOW")
+
+    def _read_reference(self, method, arguments, exact_key=None):
         if method in REFERENCE_METHODS["health"]:
             self._rest.authenticate()
             if method == "authenticate":
@@ -471,8 +500,6 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 raise IOLRestError("IOL_REST_REFERENCE_IDENTITY_UNVERIFIED")
             return {"result": "REFERENCE_GD30_VERIFIED"}
         if method.startswith("get_caucion_"):
-            if late:
-                raise IOLRestError("IOL_GATEWAY_LATE_REFERENCE_SCOPE_DENIED")
             currency = arguments["currency"]
             if method == "get_caucion_terms":
                 terms = self._rest._repo_terms(currency)
@@ -485,11 +512,6 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             return {"rate": self._rest._repo_quote(currency, days, terms[days])}
         symbol, market = arguments["symbol"], arguments["market"]
         keys = self._scope.reference_symbols.get((symbol, market), ())
-        if late:
-            keys = tuple(key for key in keys if key[1] in COM19031_1800_FAMILIES
-                         and key[2] == "BYMA" and key[4] == "A-24HS")
-            if not keys or method == "get_options_chain" or arguments.get("term", "T1") != "T1":
-                raise IOLRestError("IOL_GATEWAY_LATE_REFERENCE_SCOPE_DENIED")
         if method in ("get_asset_quote", "get_asset_depth"):
             matches = [key for key in keys if TERMS[key[4]] == arguments["term"]]
             if len(matches) != 1:
@@ -504,7 +526,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if method == "get_asset_info":
             if not keys and self._reference_options.get((symbol, market), 0) <= time.monotonic():
                 raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
-            return self._rest.call(method, arguments)
+            asset = self._rest.call(method, arguments)
+            if exact_key is not None:
+                validate_asset_identity(asset, exact_key)
+            return asset
         if not any(key[1] == "ACCIONES" and key[2] == "BYMA" for key in keys):
             raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
         chain = self._rest.call(method, arguments)
@@ -563,7 +588,14 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             if identity not in scope.allowed[consumer]:
                 return self._response("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
         governor = self._rest.governor
-        before = governor.calls_total
+        before = self._rest.wire_attempts
+        oauth_before = self._rest.oauth_attempts
+
+        def receipt(state, **fields):
+            if reference:
+                fields["oauth_wire_calls"] = self._rest.oauth_attempts - oauth_before
+            return self._response(state, wire_calls=self._rest.wire_attempts - before, **fields)
+
         self._wire_consumer = consumer
         exit_reserve, auth_reserve = self._wire_reserves(scope, self._exit_wire_plan(scope))
         _, collector_left, scanner_left = self._shared_entry_reserves(exit_reserve, auth_reserve)
@@ -585,17 +617,19 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         original_renew = self._rest.allow_renew
         captured_book_ns = None
         try:
+            self._rest.wire_guard = partial(self._require_read_window, consumer, endpoint, arguments)
+            exact_key = self._rest.wire_guard(False)
             if reference:
-                late = is_late_observation_window(self._clock())
-                self._rest.allow_renew = original_renew and allow_renew and not late
-                payload = self._read_reference(endpoint, arguments, late=late)
+                phase = exact_t1_observation_phase(self._clock())
+                hold_renew = exact_key is not None or (consumer == "health" and phase == "LATE_T1")
+                self._rest.allow_renew = original_renew and allow_renew and not hold_renew
+                payload = self._read_reference(endpoint, arguments, exact_key)
                 body = {"consumer": consumer, "method": endpoint, "arguments": arguments,
                         "received_at": aware_datetime(self._clock()).isoformat(), "payload": payload}
                 if len(_canonical_bytes(body)) > 120_000:
                     raise IOLRestError("IOL_GATEWAY_REFERENCE_PAYLOAD_OVERSIZE")
                 proof = {"provider": SOURCE, "session_generation": self._generation, **body}
-                return self._response("OK", wire_calls=governor.calls_total-before,
-                                      receipt_sha256=_sha(proof), **body)
+                return receipt("OK", receipt_sha256=_sha(proof), **body)
             fixed_income = identity[1] in FIXED_INCOME_FAMILIES
             if fixed_income and endpoint == "asset":
                 self._fi_assets.pop(consumer, None)
@@ -692,31 +726,29 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                   and reservation.identity == identity):
                 self._scanner_wire = replace(
                     reservation, pending_calls=1, expires_at=governor.clock() + NATIVE_RPC_WAIT_SECONDS)
-            return self._response("OK", wire_calls=governor.calls_total-before,
-                                  receipt_sha256=_sha(proof), **body, **fields)
+            return receipt("OK", receipt_sha256=_sha(proof), **body, **fields)
         except CircuitOpenError:
-            return self._response("IOL_GATEWAY_RATE_HOLD", wire_calls=governor.calls_total-before)
+            return receipt("IOL_GATEWAY_RATE_HOLD")
         except IOLRestError as exc:
             state = str(exc)
             status = exc.status_code if type(exc.status_code) is int else None
             if status == 404 and state == "IOL_REST_HTTP_ERROR":
                 state = "IOL_HTTP_404_" + endpoint.upper()
             retry = exc.retry_after if type(exc.retry_after) is int and exc.retry_after >= 0 else None
-            return self._response(state if _REASON.fullmatch(state) else "IOL_GATEWAY_READ_FAILED",
-                                  wire_calls=governor.calls_total-before, http_status=status,
-                                  retry_after_seconds=retry)
+            return receipt(state if _REASON.fullmatch(state) else "IOL_GATEWAY_READ_FAILED",
+                           http_status=status, retry_after_seconds=retry)
         except (ValueError, TypeError, OSError):
-            return self._response("IOL_GATEWAY_MARKET_PAYLOAD_INVALID",
-                                  wire_calls=governor.calls_total-before)
+            return receipt("IOL_GATEWAY_MARKET_PAYLOAD_INVALID")
         finally:
             if (consumer == "scanner" and endpoint in ("quote", "depth")
-                    and governor.calls_total > before):
+                    and self._rest.wire_attempts > before):
                 with self._scope_lock:
                     if identity in self._scope.stream_keys:
                         self._last_scanner_attempts[identity] = time.monotonic_ns()
                         if captured_book_ns is not None:
                             self._last_scanner_books[identity] = captured_book_ns
             self._rest.allow_renew = original_renew
+            self._rest.wire_guard = None
             self._rest.wire_reserve = self._rest.oauth_wire_reserve = 0
             self._wire_consumer = None
 
@@ -1352,7 +1384,7 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
             raise ValueError("IOL_GATEWAY_REFERENCE_METHOD_DENIED")
         super().__init__(socket_path=iol_gateway_socket_path(database), timeout_seconds=5)
         self.consumer, self.allow_renew = consumer, allow_renew
-        self.calls_total = self.calls_429 = 0
+        self.calls_total = self.calls_429 = self.calls_oauth = 0
 
     def call(self, method, arguments):
         if self.consumer == "collector" and method == "get_caucion_rates":
@@ -1382,14 +1414,20 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
                 "method": method, "arguments": arguments, "session_generation": generation,
                 "allow_renew": self.allow_renew}, require_owner_identity=True)
         except SharedFeedUnavailable as exc:
-            self.calls_total = self.calls_429 = "NO_VERIFICADO"
+            self.calls_total = self.calls_429 = self.calls_oauth = "NO_VERIFICADO"
             raise IOLRestError("IOL_GATEWAY_IPC_UNAVAILABLE") from exc
         if ((response.get("owner_pid"), response.get("session_generation")) != (owner_pid, generation)
                 or response.get("schema") != DATA_SCHEMA or response.get("provider") != SOURCE
                 or response.get("paper_ready") is not False or response.get("order_route") != "NOT_PRESENT"):
-            self.calls_total = self.calls_429 = "NO_VERIFICADO"
+            self.calls_total = self.calls_429 = self.calls_oauth = "NO_VERIFICADO"
             raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED")
         count, status = response.get("wire_calls"), response.get("http_status")
+        oauth = response.get("oauth_wire_calls", 0 if count == 0 else None)
+        if type(count) is int and type(oauth) is int and 0 <= oauth <= count:
+            if type(self.calls_oauth) is int:
+                self.calls_oauth += oauth
+        else:
+            self.calls_oauth = "NO_VERIFICADO"
         if type(count) is not int or count < 0:
             self.calls_total = self.calls_429 = "NO_VERIFICADO"
         elif type(self.calls_total) is int:
@@ -1410,5 +1448,6 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
                        "session_generation": generation, **body})):
                 raise ValueError
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            self.calls_total = self.calls_429 = self.calls_oauth = "NO_VERIFICADO"
             raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED") from exc
         return body["payload"]

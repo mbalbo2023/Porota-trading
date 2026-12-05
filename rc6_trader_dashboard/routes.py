@@ -30,7 +30,7 @@ def build_page(path, params, database_path):
     filters = {k: str(v)[:(512 if k == "identity" else 80)] for k, v in params.items() if k in FILTERS}
     if (destination.key, tab) in {("trading", "resumen"), ("universo", "familias")} and params.get("family_view") in ("shadow", "fuentes"):
         filters["family_view"] = params["family_view"]
-    if destination.key == "analitica" and tab == "contrafactuales" and params.get("rueda"):
+    if destination.key == "analitica" and tab in {"contrafactuales", "cierre-diario"} and params.get("rueda"):
         filters["rueda"] = str(params["rueda"])[:11]
     if destination.key == "analitica" and tab in {"historico", "anual"}:
         # PPI adjustment keys include the provider plus its complete request-family selector.

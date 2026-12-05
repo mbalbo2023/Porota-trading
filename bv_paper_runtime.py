@@ -189,15 +189,17 @@ def _iol_gateway_scopes(store, *, now=None):
     scan_keys = iol_gateway_identities(iol_spot_catalog(store, now=now, include_contracts=True))
     # Reference collection needs provider metadata for catalogue candidates before PAPER admission.
     with closing(store.connect()) as connection:
-        rows = connection.execute("""SELECT ticker,instrument_type,market,currency,settlement
+        rows = connection.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,settlement_source
             FROM financial_instrument_catalog WHERE status IN ('AVAILABLE','STALE')""").fetchall()
-    reference_keys = scan_keys | iol_gateway_identities(tuple(row) for row in rows)
+    reference_keys = scan_keys | iol_gateway_identities(tuple(row[:5]) for row in rows)
+    verified_t1 = iol_gateway_identities(tuple(row[:5]) for row in rows
+        if row[2] == "BYMA" and row[4] == "A-24HS" and row[5:] == ("AVAILABLE", "PPI_FIELD"))
     opened, _ = store.exit_positions()
     # A repeated exact key still consumes a traversal for each position.
     exit_keys = tuple(key for position in opened for key in iol_gateway_identities((
         (position['symbol'], position['asset_class'], position['market'],
          position['currency'], position['settlement']),)))
-    return {"scanner": scan_keys, "exit_reader": scan_keys}, exit_keys, reference_keys
+    return {"scanner": scan_keys, "exit_reader": scan_keys}, exit_keys, reference_keys, verified_t1
 
 
 def _make_iol_gateway_owner(store, socket_path):
@@ -207,7 +209,7 @@ def _make_iol_gateway_owner(store, socket_path):
     from rc6_iol_market_gateway import IOLMarketGateway
     from rc6_iol_trade_stream import IOLTradeStreamPool
 
-    allowed, opened, references = _iol_gateway_scopes(store)
+    allowed, opened, references, verified_t1 = _iol_gateway_scopes(store)
     config = os.getenv("POROTA_IOL_REST_CONFIG")
     credentials = {"config": config} if config else {}
     setting = os.getenv("POROTA_IOL_READS_PER_MINUTE", "AUTO")
@@ -227,7 +229,7 @@ def _make_iol_gateway_owner(store, socket_path):
     collector_slots = 20 if initial_rate >= 120 else 0
     return IOLMarketGateway(rest, allowed=allowed, opened=opened, socket_path=socket_path,
                             supervisor_pid=os.getppid(), trade_stream=stream,
-                            scheduled_references=True, reference_allowed=references,
+                            scheduled_references=True, reference_allowed=references, verified_t1=verified_t1,
                             collector_slots_per_minute=collector_slots)
 
 
@@ -252,8 +254,8 @@ def run_iol_gateway_worker(store, stop):
                     raise RuntimeError("IOL_GATEWAY_SERVER_THREAD_EXITED")
                 if time.monotonic() >= next_scope_refresh:
                     try:
-                        allowed, opened, references = _iol_gateway_scopes(store)
-                        owner.refresh_scope(allowed, opened=opened, reference_allowed=references)
+                        allowed, opened, references, verified_t1 = _iol_gateway_scopes(store)
+                        owner.refresh_scope(allowed, opened=opened, reference_allowed=references, verified_t1=verified_t1)
                     except sqlite3.Error as exc:
                         owner.note_scope_refresh_failed()
                         LOG.warning("IOL_GATEWAY_CATALOG_REFRESH_FAILED: %s",

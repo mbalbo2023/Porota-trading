@@ -28,9 +28,10 @@ from rc6_validation_runtime import PROOF_SOURCE
 from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
 from rc6_scheduler_snapshot import instant
 from scripts.porota_rootless_host import (
-    Hold, Host, Identity, DB_RELATIVE, ROLES, database_snapshot, no_alias,
+    Hold, Host, Identity, DB_RELATIVE, ROLES, database_snapshot, docker_failure, failure_evidence, no_alias,
     read_regular, read_release_state, require, runtime_roles, user_lock, write_json,
 )
+from scripts.rc6_candle_inmarket_evidence import JOURNAL_SCHEMA, PPI_SAMPLE_SOURCE, SAMPLE_SOURCE_BY_PROVIDER, journal_evidence
 
 POSTCLOSE = "porota-snapshot-postclose-rc6.service"
 
@@ -200,6 +201,20 @@ def execute_commands(manager, current, role, commands, *, timeout=600, classifie
         results.append({"role": role, "cid": current["roles"][role], "command": command[0],
                         "exit_code": code, "result": "CLASSIFIED_CRITICAL" if code == 2 else "EXIT_ZERO"})
     return results
+
+
+def read_candle_journal(result, sample_source):
+    """Use only this child's bounded stdout, including when Docker returns nonzero."""
+    if isinstance(result.stdout, str) and 0 < len(result.stdout) <= 4096:
+        try:
+            child = json.loads(result.stdout)
+        except (ValueError, RecursionError):
+            child = None
+        if isinstance(child, dict) and child.get("schema") == JOURNAL_SCHEMA:
+            receipt = journal_evidence(child, sample_source)
+            if receipt and (result.returncode, receipt["status"]) in ((0, "GREEN"), (1, "RED")):
+                return receipt
+    return {"sample_source": sample_source, "status": "NO_VERIFICADO", "reason": "CANDLE_JOURNAL_RECEIPT_UNVERIFIED"}
 
 
 def publisher_command(arguments):
@@ -453,6 +468,8 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
                 current, _ = read_release_state(identity)
                 return _closed_report_receipt(unit, current, phase)
         manager, current, _ = verified_host(root, identity)
+        job_receipt = {"schema": "porota.rootless.job.v1", "unit": unit,
+                       "source_sha": current["source_sha"], "image_id": current["image_id"]}
         preopen_failure = None
         paper_recovery = None
         if revalidate_paper_gate:
@@ -475,14 +492,26 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
                     paper_recovery = {"source": "PAPER_RELEASE_REVALIDATION", "result": "NO_GO_PAPER_SCALPING",
                                       "reason": "PAPER_INTRADAY_REVALIDATION_TIMEOUT", "exit_code": 2}
         elif unit == INMARKET:
-            baseline_path = identity.state / "inmarket-baseline-20260917"
-            if not baseline_path.exists():
-                baseline_path = Path("/var/lib/porota/rc6-candle-inmarket-baseline-20260917")
-            baseline = read_regular(baseline_path, 128).decode().strip()
-            require(re.fullmatch(r"[0-9]{1,20}", baseline), "INMARKET_BASELINE_UNVERIFIED")
-            commands_result = execute_commands(manager, current, "observer", (("python",
-                "/app/scripts/rc6_candle_inmarket_evidence.py", "--baseline-cursor", baseline,
-                "--summary-path", "/app/data/validation/candle_inmarket_latest.json"),))
+            sample_source = SAMPLE_SOURCE_BY_PROVIDER.get(current.get("market_provider", "PPI"))
+            require(sample_source is not None, "INMARKET_MARKET_PROVIDER_UNVERIFIED")
+            baseline_args = ()
+            if sample_source == PPI_SAMPLE_SOURCE:
+                baseline_path = identity.state / "inmarket-baseline-20260917"
+                if not baseline_path.exists():
+                    baseline_path = Path("/var/lib/porota/rc6-candle-inmarket-baseline-20260917")
+                baseline = read_regular(baseline_path, 128).decode().strip()
+                require(re.fullmatch(r"[0-9]{1,20}", baseline), "INMARKET_BASELINE_UNVERIFIED")
+                baseline_args = ("--baseline-cursor", baseline)
+            require(manager.check_role(current, "observer")["State"].get("Running") is True, "SCHEDULER_RUNTIME_STOPPED")
+            cid = current["roles"]["observer"]
+            child = manager.docker.command_result("container", "exec", cid, "python",
+                "/app/scripts/rc6_candle_inmarket_evidence.py", *baseline_args, "--sample-source", sample_source,
+                "--summary-path", "/app/data/validation/candle_inmarket_latest.json", "--journal-receipt", timeout=600)
+            job_receipt["candle_evidence"] = read_candle_journal(child, sample_source)
+            if child.returncode != 0:
+                failure = docker_failure(("container", "exec"), "EXIT_NONZERO", child.returncode)
+                return {**job_receipt, **failure_evidence(failure), "state": "BLOQUEADO", "exit_code": 1}
+            commands_result = [{"role": "observer", "cid": cid, "command": "python", "exit_code": 0, "result": "EXIT_ZERO"}]
         else:
             source = source_directory(identity, current)
             env = host_job_environment(root, identity, current, source)
@@ -534,12 +563,8 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
         if unit in IOL_JOBS:
             require(observed_database == current.get("database"), "IOL_RELEASE_DATABASE_IDENTITY_CHANGED")
         if unit == PREOPEN and preopen_failure is not None:
-            return {"schema": "porota.rootless.job.v1", "unit": unit, "state": "BLOQUEADO",
-                    "source_sha": current["source_sha"], "image_id": current["image_id"],
-                    "real_orders_sent": 0, **preopen_failure}
-        return {"schema": "porota.rootless.job.v1", "unit": unit, "state": "EXECUTED",
-                "source_sha": current["source_sha"], "image_id": current["image_id"],
-                "real_orders_sent": 0, "commands": commands_result,
+            return {**job_receipt, "state": "BLOQUEADO", "real_orders_sent": 0, **preopen_failure}
+        return {**job_receipt, "state": "EXECUTED", "real_orders_sent": 0, "commands": commands_result,
                 **({"paper_recovery": paper_recovery} if paper_recovery is not None else {}),
                 "exit_code": 2 if any(row.get("exit_code") == 2 for row in commands_result) else 0}
 
@@ -575,9 +600,10 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return result["exit_code"]
     except Exception as exc:
-        reason = str(exc) if isinstance(exc, Hold) else "UNCLASSIFIED_SCHEDULER_FAILURE"
+        evidence = failure_evidence(exc) if isinstance(exc, Hold) else {"failure_signature": "UNCLASSIFIED_SCHEDULER_FAILURE"}
+        reason = evidence["failure_signature"]
         print(json.dumps({"schema": "porota.rootless.job.v1", "state": "SKIPPED" if reason == "DEPLOY_IN_PROGRESS" else "BLOQUEADO",
-                          "failure_signature": reason, "unit": args.unit}))
+                          **evidence, "unit": args.unit}))
         return 0 if reason == "DEPLOY_IN_PROGRESS" else 1
 
 

@@ -28,6 +28,7 @@ import tempfile
 from zoneinfo import ZoneInfo
 
 import ak_byma_calendar as calendar
+from iol_shadow_collector_rc6 import exact_t1_observation_phase, is_late_observation_window
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -90,11 +91,13 @@ def phase_status(instant: datetime, phase: str) -> tuple[bool, str]:
     The OPEN phase is intentionally the current *collector* window, not an
     assertion that every family closes at 17:00 after the COM19031 transition.
     """
-    if instant.tzinfo is None:
+    if instant.tzinfo is None or instant.utcoffset() is None:
         return False, "CLOCK_MISSING_TIMEZONE"
     local = instant.astimezone(ART)
     if local.year not in calendar.ANIOS_AUDITADOS:
         return False, "CALENDAR_YEAR_UNVERIFIED"
+    if phase == "late_source" and is_late_observation_window(local):
+        return True, "COM19031_EXACT_LATE_SOURCE"
     try:
         if not calendar.es_dia_habil_operativo(local.date()):
             return False, "NON_TRADING_DAY"
@@ -130,9 +133,7 @@ def phase_status(instant: datetime, phase: str) -> tuple[bool, str]:
         # This admits a bounded *attempt*, not a market-wide quote collection.
         # The IOL child selects only PPI_FIELD/BYMA/A-24HS exact identities;
         # futures, cash-immediate and cauciones cannot inherit an 18:00 close.
-        allowed = (COM19031_EFFECTIVE <= local.date() <= COM19031_REVIEWED_THROUGH
-                   and CLOSE <= local.time() < LATE_CLOSE)
-        return allowed, "COM19031_EXACT_LATE_SOURCE" if allowed else "LATE_SOURCE_NOT_DUE"
+        return False, "LATE_SOURCE_NOT_DUE"
     raise SourceCycleBlocked("UNKNOWN_PHASE")
 
 
@@ -297,14 +298,30 @@ def _child_environment(market_root: Path, db: Path, environment=None) -> dict[st
     return {**environment, **{key: str(value) for key, value in canonical.items()}}
 
 
-def run_cycle(*, now: datetime | None = None, db: Path = DEFAULT_DB,
+def _iol_effects(marker: str) -> dict:
+    """Allowlist only the child's per-run counts. A process exit cannot supply them."""
+    names = {"CALLS": "wire_calls", "OAUTH": "oauth_calls", "BATCH": "batch_symbols",
+             "BATCH_READY": "batch_ready", "BATCH_FRESH": "batch_provider_fresh"}
+    counts = {name: "NO_VERIFICADO" for name in names.values()}
+    for field in marker.split():
+        key, _, value = field.partition("=")
+        if key in names and 0 < len(value) <= 12 and value.isascii() and value.isdecimal():
+            counts[names[key]] = int(value)
+    total, oauth = counts["wire_calls"], counts["oauth_calls"]
+    counts["market_calls"] = total - oauth if type(total) is int and type(oauth) is int and oauth <= total else "NO_VERIFICADO"
+    return counts
+
+
+def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
               market_root: Path = DEFAULT_MARKET_ROOT, lock: Path = DEFAULT_LOCK,
               runner=subprocess.run, iol_runner=None, release_database: dict | None = None,
               environment=None) -> dict:
-    now = now or datetime.now(timezone.utc)
+    if clock is None:
+        clock = (lambda: now) if now is not None else (lambda: datetime.now(timezone.utc))
+    now = now or clock()
     regular, reason = phase_status(now, "open")
-    late, _ = phase_status(now, "late_source")
-    if not regular and not late:
+    exact_t1 = exact_t1_observation_phase(now)
+    if not regular and not exact_t1:
         return {"status": "NOT_DUE", "reason": reason, "stages": {}}
     if os.getenv("POROTA_IOL_SHADOW_MODE", "OBSERVE_ONLY").strip() != "OBSERVE_ONLY":
         raise SourceCycleBlocked("OBSERVE_ONLY_REQUIRED")
@@ -325,14 +342,18 @@ def run_cycle(*, now: datetime | None = None, db: Path = DEFAULT_DB,
         evidence_due = _due(state, "last_evidence_success_at", now, EVIDENCE_TTL_SECONDS)
         due = {"iol": True, "public": public_due, "evidence": evidence_due}
         results = {}
+        effects = _iol_effects("")
         changed = False
         # After 17:00 only the exact T+1/regular-options BYMA IOL subset may
         # be observed. Public-source sweeping and global projections keep the
         # established baseline and are not silently extended by this timer.
-        stages = STAGES[:1] if late else STAGES
+        stages = STAGES[:1] if exact_t1 else STAGES
         for name, relative, timeout, output in stages:
             if not due[name]:
                 results[name] = "NOT_DUE_TTL"
+                continue
+            if name == "public" and not phase_status(clock(), "open")[0]:
+                results[name] = "NOT_DUE_PHASE"
                 continue
             output_path = market_root / output
             before_publication = _published_file_identity(output_path)
@@ -341,7 +362,8 @@ def run_cycle(*, now: datetime | None = None, db: Path = DEFAULT_DB,
                     result = iol_runner(timeout=timeout)
                 else:
                     result = runner([sys.executable, str(ROOT / relative)], cwd=str(ROOT),
-                                    env=child_env, capture_output=True, text=True,
+                                    env=({**child_env, "POROTA_PUBLIC_MARKET_CYCLE": "1"} if name == "public" else child_env),
+                                    capture_output=True, text=True,
                                     timeout=timeout, check=False)
             except (OSError, subprocess.TimeoutExpired):
                 results[name] = "EXECUTION_UNVERIFIED"
@@ -351,18 +373,32 @@ def run_cycle(*, now: datetime | None = None, db: Path = DEFAULT_DB,
                 continue
             # The legacy collector returns zero even when it declines a cycle.
             # A successful Python process is not proof of an IOL observation.
-            if name == "iol" and not any(
-                    line.startswith("IOL_SHADOW_COLLECTION=COMPLETE ")
-                    for line in (result.stdout or "").splitlines()):
-                if late and any(
-                        line.startswith("IOL_SHADOW_COLLECTION=NOT_DUE_LATE_NO_VERIFIED_T1 ")
-                        for line in (result.stdout or "").splitlines()):
-                    results[name] = "NOT_DUE_LATE_EXACT_CONTRACT"
+            if name == "iol":
+                markers = [line for line in (result.stdout or "").splitlines()
+                           if line.startswith("IOL_SHADOW_COLLECTION=")]
+                marker = markers[0] if len(markers) == 1 else ""
+                checked = clock()
+                skipped = None
+                if ((exact_t1 or exact_t1_observation_phase(checked))
+                        and marker.startswith("IOL_SHADOW_COLLECTION=NOT_DUE_LATE_NO_VERIFIED_T1 ")):
+                    skipped = "NOT_DUE_LATE_EXACT_CONTRACT"
+                if (marker.partition(" ")[0] == "IOL_SHADOW_COLLECTION=NOT_DUE_OUTSIDE_MARKET"
+                        and not phase_status(checked, "open")[0] and not exact_t1_observation_phase(checked)):
+                    skipped = "NOT_DUE_PHASE"
+                if skipped:
+                    effects = _iol_effects(marker)
+                    results[name] = skipped if _published_file_identity(output_path) == before_publication else "UNEXPECTED_PUBLICATION"
                     continue
-                results[name] = "COLLECTOR_NOT_COMPLETED"
-                continue
+                if not marker.startswith("IOL_SHADOW_COLLECTION=COMPLETE "):
+                    results[name] = "COLLECTOR_NOT_COMPLETED"
+                    continue
+                effects = _iol_effects(marker)
             try:
                 after_publication = _published_file_identity(output_path)
+                if (name == "public" and (result.stdout or "").strip() == "PUBLIC_SOURCE_CAPTURE=NOT_DUE_PHASE"
+                        and after_publication == before_publication):
+                    results[name] = "NOT_DUE_PHASE"
+                    continue
                 if after_publication is None or after_publication == before_publication:
                     # Never advance public/evidence TTLs on a retained output.
                     # This also protects IOL when an old output coexists with
@@ -380,12 +416,13 @@ def run_cycle(*, now: datetime | None = None, db: Path = DEFAULT_DB,
                 changed = True
         if changed:
             _state_write(state_path, state)
-    status = ("NOT_DUE" if late and set(results.values()) == {"NOT_DUE_LATE_EXACT_CONTRACT"}
-              else "COMPLETE" if all(value in {"OK", "NOT_DUE_TTL"}
-                                     for value in results.values()) else "DEGRADED")
+    skipped = {"NOT_DUE_LATE_EXACT_CONTRACT", "NOT_DUE_TTL", "NOT_DUE_PHASE"}
+    outcomes = set(results.values())
+    status = "NOT_DUE" if outcomes <= skipped else "COMPLETE" if outcomes <= skipped | {"OK"} else "DEGRADED"
     return {"status": status,
-            "reason": "COM19031_EXACT_LATE_T1_OBSERVE_ONLY" if late else "PAPER_OBSERVE_ONLY",
-            "stages": results, "real_orders_sent": 0}
+            "reason": {"LATE_T1": "COM19031_EXACT_LATE_T1_OBSERVE_ONLY",
+                       "LIMITED_T1": "BYMA_T1_WITHOUT_SETTLEMENT_OBSERVE_ONLY"}.get(exact_t1, "PAPER_OBSERVE_ONLY"),
+            "stages": results, "iol_effects": effects, "real_orders_sent": 0}
 
 
 def main(argv=None) -> int:
@@ -397,7 +434,7 @@ def main(argv=None) -> int:
         ok, _ = phase_status(now, args.check_phase)
         return 0 if ok else 1
     try:
-        result = run_cycle(now=now)
+        result = run_cycle()
     except (OSError, ValueError) as exc:
         # Stable class/reason only: no OAuth token, provider data or DB paths.
         result = {"status": "BLOCKED", "reason": str(exc)[:80], "stages": {}}

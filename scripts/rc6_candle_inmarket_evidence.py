@@ -28,7 +28,25 @@ QUERY_BUDGET_SECONDS = 2.0
 RECENT_VERSION_LIMIT = 256
 PPI_SAMPLE_SOURCE = "PPI_GUARDED_CURRENT"
 IOL_SAMPLE_SOURCE = "IOL_REST_TRADE_SAMPLE"
-SAMPLE_SOURCES = (PPI_SAMPLE_SOURCE, IOL_SAMPLE_SOURCE)
+SAMPLE_SOURCE_BY_PROVIDER = {"PPI": PPI_SAMPLE_SOURCE, "IOL_REST": IOL_SAMPLE_SOURCE}
+SAMPLE_SOURCES = tuple(SAMPLE_SOURCE_BY_PROVIDER.values())
+JOURNAL_SCHEMA = "porota.candle.inmarket.journal.v1"
+JOURNAL_CHECKS = {"schema_collected", "candle_worker_running", "candle_heartbeat_fresh",
+                  "dirty_due_bars_zero", "dirty_timestamps_valid"}
+COLLECTION_FAILURES = {"MISSING_REQUIRED_TABLES", "CANDLE_WORKER_STATE_MISSING",
+                       "CANDLE_TABLE_INTEGRITY_UNVERIFIED", "SQLITE_BUSY", "SQLITE_LOCKED",
+                       "SQLITE_INTERRUPT", "SQLITE_CANTOPEN", "SQLITE_CORRUPT", "SQLITE_NOTADB", "SQLITE_IOERR"}
+
+
+def _selected_sample_source(sample_source: str | None) -> str:
+    if sample_source is None:
+        provider = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
+        if provider not in SAMPLE_SOURCE_BY_PROVIDER:
+            raise ValueError("CANDLE_EVIDENCE_MARKET_PROVIDER_UNVERIFIED")
+        return SAMPLE_SOURCE_BY_PROVIDER[provider]
+    if sample_source not in SAMPLE_SOURCES:
+        raise ValueError("CANDLE_EVIDENCE_SAMPLE_SOURCE_INVALID")
+    return sample_source
 
 
 def _as_nonnegative_int(value: Any, field: str) -> int:
@@ -73,9 +91,15 @@ def _iol_samples_match_receipts(conn, series_id, identity, candle, known_at):
     for event, price, received, digest, body, body_hash in rows:
         if (not _parse_iso(event) <= _parse_iso(received) <= _parse_iso(known_at)
                 or len(digest) != 64 or any(digit not in "0123456789abcdef" for digit in digest)
-                or hashlib.sha256(body.encode("utf-8")).hexdigest() != body_hash
-                or json.loads(body) != {"identity": list(identity), "trade_at": event,
-                                         "price": price, "wire_sha256": digest}):
+                or hashlib.sha256(body.encode("utf-8")).hexdigest() != body_hash):
+            return False
+        receipt = json.loads(body)
+        if not isinstance(receipt, dict):
+            return False
+        # The full hash covers the optional cumulative counter. A sampled
+        # price candle uses the trade facts and has no interval-volume claim.
+        receipt.pop("iol_day_counter", None)
+        if receipt != {"identity": list(identity), "trade_at": event, "price": price, "wire_sha256": digest}:
             return False
     return True
 
@@ -122,7 +146,7 @@ def _materialized_guarded_samples(conn, observed_at, sample_source):
     return {}
 
 
-def collect_inputs(*, db_path: str, observed_at: str, sample_source: str = PPI_SAMPLE_SOURCE,
+def collect_inputs(*, db_path: str, observed_at: str, sample_source: str | None = None,
                    query_budget_seconds: float = QUERY_BUDGET_SECONDS) -> dict[str, Any]:
     """Check the owned candle btrees and inputs in one bounded RO snapshot.
 
@@ -130,8 +154,7 @@ def collect_inputs(*, db_path: str, observed_at: str, sample_source: str = PPI_S
     that unrelated multi-GB scan in this ten-minute evidence producer evicts
     the live PAPER working set; a candle proof must not claim global integrity.
     """
-    if sample_source not in SAMPLE_SOURCES:
-        raise ValueError("CANDLE_EVIDENCE_SAMPLE_SOURCE_INVALID")
+    sample_source = _selected_sample_source(sample_source)
     if (type(query_budget_seconds) not in (int, float)
             or not 0 < query_budget_seconds <= QUERY_BUDGET_SECONDS):
         raise ValueError("CANDLE_EVIDENCE_QUERY_BUDGET_INVALID")
@@ -206,13 +229,14 @@ def build_summary(
     required_tables: list[str] | None = None,
     table_quick_checks: dict[str, str] | None = None,
     guarded_current_sampled_progress: dict[str, Any] | None = None,
-    sample_source: str = PPI_SAMPLE_SOURCE,
+    sample_source: str | None = None,
     iol_sampled_progress: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build fail-closed proof. Open bars are reported but never treated as dirty."""
-    if sample_source not in SAMPLE_SOURCES:
-        raise ValueError("CANDLE_EVIDENCE_SAMPLE_SOURCE_INVALID")
-    baseline = _as_nonnegative_int(baseline_cursor, "baseline_cursor")
+    sample_source = _selected_sample_source(sample_source)
+    iol_selected = sample_source == IOL_SAMPLE_SOURCE
+    baseline = (None if iol_selected and baseline_cursor is None
+                else _as_nonnegative_int(baseline_cursor, "baseline_cursor"))
     current = _as_nonnegative_int(current_cursor, "current_cursor")
     due = _as_nonnegative_int(dirty_due_bars, "dirty_due_bars")
     open_bars = _as_nonnegative_int(dirty_open_bars, "dirty_open_bars")
@@ -230,7 +254,6 @@ def build_summary(
         fresh_heartbeat = 0 <= heartbeat_age <= FRESHNESS_TTL_SECONDS
     except ValueError:
         fresh_heartbeat = False
-    iol_selected = sample_source == IOL_SAMPLE_SOURCE
     if iol_selected:
         progress_check = {"iol_receipts_both_resolutions": bool(iol_sampled_progress)}
     elif guarded_current_sampled_progress:
@@ -278,6 +301,45 @@ def build_summary(
     }
 
 
+def journal_evidence(summary: dict[str, Any], sample_source: str) -> dict[str, Any] | None:
+    """Project only the verifier's check codes, counts and normalized observation time."""
+    if (not isinstance(summary, dict) or sample_source not in SAMPLE_SOURCES
+            or summary.get("sample_source") != sample_source):
+        return None
+    checks = summary.get("checks")
+    if not isinstance(checks, dict):
+        return None
+    if sample_source == IOL_SAMPLE_SOURCE:
+        progress = "iol_receipts_both_resolutions"
+    else:
+        progress = "guarded_current_both_resolutions" if "guarded_current_both_resolutions" in checks else "cursor_strictly_advanced"
+    if (set(checks) != JOURNAL_CHECKS | {progress, "candle_tables_quick_check_ok"}
+            or any(type(value) is not bool for value in checks.values())):
+        return None
+    status = "GREEN" if all(checks.values()) else "RED"
+    if summary.get("status") != status:
+        return None
+    try:
+        observed = _parse_iso(summary["observed_at"]).isoformat()
+    except (KeyError, ValueError, OverflowError):
+        return None
+    receipt = {"schema": JOURNAL_SCHEMA, "status": status, "sample_source": sample_source,
+               "observed_at": observed, "checks": checks}
+    if checks["schema_collected"]:
+        state = summary.get("worker_state")
+        receipt["worker_state"] = state if state in ("RUNNING", "BACKLOG") else "UNKNOWN"
+        for key in ("current_cursor", "dirty_due_bars", "dirty_open_bars", "invalid_dirty_timestamp_count"):
+            count = summary.get(key)
+            if type(count) is not int or not 0 <= count < 2**63:
+                return None
+            receipt[key] = count
+    else:
+        # The CLI builds a fallback RED on a collection exception. Its zeros are unmeasured.
+        reason = summary.get("collection_failure")
+        receipt["collection_failure"] = reason if isinstance(reason, str) and reason in COLLECTION_FAILURES else "COLLECTION_FAILED"
+    return receipt
+
+
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     """Publish complete JSON or retain the previous file; never a partial file."""
     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -300,28 +362,42 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline-cursor", required=True)
+    parser.add_argument("--baseline-cursor", help="Snapshot baseline required for PPI evidence")
     parser.add_argument("--db-path", default=DEFAULT_DB_PATH)
     parser.add_argument("--observed-at", default=datetime.now(timezone.utc).isoformat())
     parser.add_argument("--summary-path", required=True, type=Path)
-    parser.add_argument("--sample-source", choices=SAMPLE_SOURCES, default=PPI_SAMPLE_SOURCE)
+    parser.add_argument("--sample-source", choices=SAMPLE_SOURCES)
+    parser.add_argument("--journal-receipt", action="store_true",
+                        help="Emit the public check codes for this invocation as one JSON object")
     args = parser.parse_args()
     try:
+        sample_source = _selected_sample_source(args.sample_source)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if sample_source == PPI_SAMPLE_SOURCE and args.baseline_cursor is None:
+        parser.error("--baseline-cursor is required for PPI evidence")
+    collection_failure = None
+    try:
         collected = collect_inputs(db_path=args.db_path, observed_at=args.observed_at,
-                                   sample_source=args.sample_source)
+                                   sample_source=sample_source)
         summary = build_summary(
             baseline_cursor=args.baseline_cursor, observed_at=args.observed_at, **collected
         )
     except Exception as exc:
+        collection_failure = getattr(exc, "sqlite_errorname", None) or str(exc).partition(":")[0]
         summary = build_summary(
             baseline_cursor=args.baseline_cursor, current_cursor=0, worker_state="UNKNOWN",
             heartbeat_at="", quick_check="UNKNOWN", dirty_due_bars=0, dirty_open_bars=0,
             invalid_dirty_timestamp_count=0, observed_at=args.observed_at,
             collection_error=f"{type(exc).__name__}:{exc}",
-            table_quick_checks={}, sample_source=args.sample_source,
+            table_quick_checks={}, sample_source=sample_source,
         )
     atomic_write_json(args.summary_path, summary)
-    print(f"INMARKET_CANDLE_EVIDENCE={summary['status']}|SUMMARY:{args.summary_path}")
+    if args.journal_receipt:
+        print(json.dumps(journal_evidence({**summary, "sample_source": sample_source,
+                                           "collection_failure": collection_failure}, sample_source), sort_keys=True))
+    else:
+        print(f"INMARKET_CANDLE_EVIDENCE={summary['status']}|SUMMARY:{args.summary_path}")
     return 0 if summary["status"] == "GREEN" else 1
 
 

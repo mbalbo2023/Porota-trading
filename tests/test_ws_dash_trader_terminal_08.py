@@ -77,11 +77,11 @@ def database(tmp_path):
             c.execute("INSERT INTO candidate_identity_v2 VALUES(?,?,?,?,?,1,'AVAILABLE','fixture',?)", (*key, STAMP))
         for i, (currency, net) in enumerate((("ARS", "0.1"), ("ARS", "0.2"), ("USD", "5"), ("USD_MEP", "7"), ("USD_CCL", "9"))):
             c.execute("INSERT INTO paper_positions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
-                "closed-" + str(i), "T000", "ACCIONES", "BYMA", currency, "INMEDIATA", "PAPER",
+                "closed-" + str(i), "T000", "ACCIONES", "BYMA", currency, "INMEDIATA", "PRODUCTION_PAPER",
                 "S1", "CLOSED", "1", "100", "1", "90", "110", (NOW - timedelta(minutes=10)).isoformat(),
                 STAMP, "102", "1", str(float(net) + 2), net, "EOD", "{}", "0", "0"))
         c.execute("INSERT INTO paper_positions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
-            "open-1", "T000", "ACCIONES", "BYMA", "ARS", "INMEDIATA", "PAPER", "S1", "OPEN", "10", "100", "1", "90", "110", STAMP,
+            "open-1", "T000", "ACCIONES", "BYMA", "ARS", "INMEDIATA", "PRODUCTION_PAPER", "S1", "OPEN", "10", "100", "1", "90", "110", STAMP,
             None, None, None, None, None, None, "{}", "0", "0"))
         c.execute("INSERT INTO paper_position_marks VALUES('open-1','103',?,?)", ((NOW - timedelta(hours=1)).isoformat(), STAMP))
         for i in range(22):
@@ -401,7 +401,7 @@ def test_open_position_pnl_uses_validated_residual_lot_after_partial_sale(databa
         c.execute("UPDATE paper_positions SET opened_at=?,features_json=? WHERE paper_id='open-1'",
                   (opened, '{"contract_cash_multiplier":"2"}'))
         c.execute("UPDATE paper_position_marks SET book_at=?,marked_at=? WHERE paper_id='open-1'", (STAMP, STAMP))
-        c.execute("INSERT INTO paper_fills VALUES(1,'open-1','PAPER','SELL_SIMULATED',?,'4','102','0.5','0')", (sold,))
+        c.execute("INSERT INTO paper_fills VALUES(1,'open-1','PRODUCTION_PAPER','SELL_SIMULATED',?,'4','102','0.5','0')", (sold,))
         c.execute("INSERT INTO paper_spot_sales VALUES(1,'open-1','0.40','16','15.10','815.50',NULL,'PAPER_CONSERVATIVE_CALENDAR','PARTIAL')")
     with Store(database, now=NOW) as s:
         row = Projection(s).positions().rows[0]

@@ -140,7 +140,7 @@ def test_bymadata_json_payload_normalizes_live_fields():
 
 
 def test_bymadata_public_collection_merges_read_only_panels(monkeypatch):
-    def fake_post(_base_url, endpoint, family):
+    def fake_post(_base_url, endpoint, family, *, open_request=None):
         symbol = "AAPL" if endpoint == "cedears" else "BBAR"
         return {
             "source": "BYMA",

@@ -62,13 +62,13 @@ def test_daily_closed_position_cohorts_and_independent_causal_sources(tmp_path):
     db = tmp_path / "journal.db"
     with sqlite3.connect(db) as writer:
         writer.executescript("""CREATE TABLE paper_positions(paper_id,status,currency,asset_class,strategy_version,
-            net_pnl,gross_pnl,entry_cost,exit_cost,opened_at,closed_at,close_reason);
+            net_pnl,gross_pnl,entry_cost,exit_cost,opened_at,closed_at,close_reason,source);
             CREATE TABLE paper_spot_sales(paper_id,net_pnl);
             INSERT INTO paper_spot_sales VALUES ('p1','-1');
             CREATE TABLE trade_gate_evaluations(evaluated_at,final_result,detail_json);
             INSERT INTO trade_gate_evaluations VALUES('2026-12-02T14:20:00Z','HOLD','{"reason_code":"SCORE_BELOW"}');""")
         def position(key, currency, net, closed, reason):
-            writer.execute("INSERT INTO paper_positions VALUES(?, 'CLOSED', ?, 'ACCIONES', 'S', ?, ?, '1','1',?,?,?)",
+            writer.execute("INSERT INTO paper_positions VALUES(?, 'CLOSED', ?, 'ACCIONES', 'S', ?, ?, '1','1',?,?,?,'PRODUCTION_PAPER')",
                            (key, currency, str(net), str(net+2), "2026-12-02T14:00:00Z", closed, reason))
         position("p2", "ARS", -3, "2026-12-02T14:20:00Z", "STOP_PAPER")
         position("p1", "ARS", -2, "2026-12-02T14:10:00Z", "EOD_PAPER")
@@ -107,7 +107,7 @@ def test_only_current_session_and_release_can_certify_daily_close(tmp_path):
                "window": {"from_local": "2026-12-02T00:00:00-03:00", "to_local": "2026-12-02T18:08:11-03:00"},
                "safety": {"observer_mode": "PRODUCTION_PAPER", "sqlite": "READ_ONLY", "real_orders_sent": 0,
                           "broker_routes_called": False, "observer_session_state": "MARKET_CLOSED"},
-               "dashboard_daily_report": {"periodo": "2026-12-02", "scope": "ALL_CONTRACT_FAMILIES_PAPER",
+               "dashboard_daily_report": {"periodo": "2026-12-02", "scope_evidence": {"position_source": "PRODUCTION_PAPER"}, "scope": "ALL_CONTRACT_FAMILIES_PAPER",
                                           "closure_state": "POSTCLOSE_VERIFIED"}}
     assert current_close(p, (receipt, "AVAILABLE"))
     for changed in ({"origin": {**origin, "commit": "c"*40}}, {"generated_at_utc": "2026-12-03T21:08:11Z"},

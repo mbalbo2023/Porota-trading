@@ -54,13 +54,23 @@ def _receive(socket, timeout, *, clock=None):
     return (message, arrived, decoded_ms) if clock is not None else message
 
 
-def _ack(socket, label, on_trade, *, clock=None):
+def _ack(socket, label, on_trade, *, clock=None, active=None):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        frame = _receive(socket, max(0, deadline - time.monotonic()), clock=clock)
+        if active is not None and not active():
+            return False
+        remaining = max(0, deadline - time.monotonic())
+        try:
+            frame = _receive(socket, min(1, remaining) if active is not None else remaining, clock=clock)
+        except TimeoutError:
+            if active is not None:
+                continue
+            raise
+        if active is not None and not active():
+            return False
         result, *timing = frame if clock is not None else (frame,)
         if (result.get("type"), result.get("code"), result.get("msg")) == ("Success", 200, label):
-            return
+            return True
         on_trade(result, *timing)
     raise TimeoutError("IOL_TRADE_STREAM_ACK_TIMEOUT")
 
@@ -297,6 +307,8 @@ class IOLTradeStream:
             self._set_state("CONNECTING")
             failure = None
             try:
+                if pool is not None and not pool._session_allowed(token, authenticate=True):
+                    continue
                 with connect(URL, proxy=None, open_timeout=5, close_timeout=1,
                              ping_interval=None, max_size=64 * 1024) as socket:
                     if pool is not None:
@@ -326,7 +338,13 @@ class IOLTradeStream:
         active = {}
         stream_session = token_hex(32)
 
+        def session_open():
+            return (not stop.is_set() and token == self._bearer()
+                    and (pool is None or pool._session_allowed(token)))
+
         def record(message, arrived=None, decoded_ms=None):
+            if pool is not None and not session_open():
+                return  # A receive started in-session may finish after the close.
             received = self._clock()
             if message.get("type") == "Q" and self._quotes_enabled:
                 sample, field = _best_quote(message, received), "quote_at"
@@ -359,17 +377,18 @@ class IOLTradeStream:
             return
 
         _send(socket, "auth_token", token=token)
-        _ack(socket, "Connected", record, clock=self._clock)
+        if not _ack(socket, "Connected", record, clock=self._clock, active=session_open):
+            return
         if pool is not None:
             pool._socket_authenticated(slot, token)
         ping_at = time.monotonic() + HEARTBEAT_SECONDS
         sync_at = time.monotonic()
-        while (not stop.is_set() and token == self._bearer() and self._has_wanted()
-               and (pool is None or pool._session_allowed(token))):
+        while session_open() and self._has_wanted():
             tick = time.monotonic()
             if tick >= ping_at:
                 _send(socket, "ping")
-                _ack(socket, "Pong", record)
+                if not _ack(socket, "Pong", record, active=session_open):
+                    return
                 ping_at = time.monotonic() + HEARTBEAT_SECONDS
             if tick >= sync_at and (pool is None or pool._subscriptions_allowed()):
                 with self._lock:
@@ -381,10 +400,13 @@ class IOLTradeStream:
                 for action, ack, keys in (("unsubscribe", "Unsubscribed", removed),
                                           ("subscribe", "Subscribed", added)):
                     if keys:
+                        if not session_open():
+                            return
                         wires = ["|".join(key) for key in sorted(keys)]
                         _send(socket, action, trades=wires, quotes=wires if self._quotes_enabled else [], order_book=[])
                         try:
-                            _ack(socket, ack, record, clock=self._clock)
+                            if not _ack(socket, ack, record, clock=self._clock, active=session_open):
+                                return
                         except StreamError as exc:
                             if action == "subscribe":
                                 exc.keys = tuple(keys)
@@ -396,6 +418,8 @@ class IOLTradeStream:
                                 active.pop(key)
                         self._set_state("SUBSCRIBED" if active else "SUBSCRIBING", token, active)
                 sync_at = time.monotonic() + 2
+            if not session_open():
+                break
             try:
                 record(*_receive(socket, 1, clock=self._clock))
             except TimeoutError:

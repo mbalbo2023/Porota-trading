@@ -8,35 +8,44 @@ from rc6_performance.metrics import realized_drawdown
 from .projection import JSON_LIMIT, TZ, age, json_object, utc_clock
 
 
-def current_close(p, publication):
-    """Only a PAPER postclose receipt from this release and ART session certifies the journal."""
+def report_session(p, publication):
+    """Return the ART date independently attested by the PAPER report and its own clocks."""
     payload, state = publication
     if state != "AVAILABLE" or not published_audit_is_safe(payload) or payload.get("status") != "PAPER_READ_ONLY":
-        return False
+        return None
     daily = json_object(payload.get("dashboard_daily_report"))
     window = json_object(payload.get("window"))
-    origin = json_object(payload.get("origin"))
-    release = p.release_evidence[0]
-    day = p.now.astimezone(TZ).date()
     start, end, created = (utc_clock(t) for t in (window.get("from_local"), window.get("to_local"),
                                                    payload.get("generated_at_utc")))
     if not all((start, end, created)) or not start <= end <= created or age(created, p.now) is None:
+        return None
+    dates = {datetime.fromisoformat(t).astimezone(TZ).date() for t in (start, end, created)}
+    day = datetime.fromisoformat(start).astimezone(TZ).date()
+    if (len(dates) != 1 or daily.get("periodo") != day.isoformat() or
+            daily.get("scope") != "ALL_CONTRACT_FAMILIES_PAPER" or daily.get("closure_state") != "POSTCLOSE_VERIFIED" or
+            payload["safety"].get("observer_session_state") != "MARKET_CLOSED" or
+            json_object(daily.get("scope_evidence")).get("position_source") != "PRODUCTION_PAPER"):
+        return None
+    return day
+
+
+def current_close(p, publication, session=None):
+    day = session or p.now.astimezone(TZ).date()
+    if report_session(p, publication) != day:
         return False
-    return (all(datetime.fromisoformat(t).astimezone(TZ).date() == day for t in (start, end, created))
-            and daily.get("periodo") == day.isoformat() and daily.get("scope") == "ALL_CONTRACT_FAMILIES_PAPER"
-            and daily.get("closure_state") == "POSTCLOSE_VERIFIED"
-            and payload["safety"].get("observer_session_state") == "MARKET_CLOSED" and bool(release)
-            and origin.get("deployment_sha") == release["deployment_sha"]
-            and origin.get("commit") == release["candidate_sha"])
+    release = p.release_evidence[0]
+    origin = json_object(publication[0].get("origin"))
+    return bool(release and origin.get("deployment_sha") == release["deployment_sha"]
+                and origin.get("commit") == release["candidate_sha"])
 
 
-def hold_reasons(p):
+def hold_reasons(p, session=None):
     """Factual gate ledger, all families; no attribution to the closed cohorts."""
     store = p.store
     columns = store.columns("trade_gate_evaluations")
     if not {"evaluated_at", "final_result", "detail_json"} <= columns:
         return "El ledger de gates no ofrece hora, decisión y detalle para esta consulta."
-    day, params = p.daily_where("evaluated_at")
+    day, params = p.daily_where("evaluated_at", session)
     before = len(store.errors)
     groups = store.query(f"""WITH causes AS (
         SELECT CASE WHEN length(CAST(detail_json AS BLOB)) <= {JSON_LIMIT} AND json_valid(detail_json)

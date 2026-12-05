@@ -90,6 +90,9 @@ class IOLRestReadOnly:
         self.active = None
         self.auth_blocked = False
         self.wire_observer = None
+        self.wire_guard = None
+        self.wire_attempts = 0
+        self.oauth_attempts = 0
         self.wire_reserve = 0
         self.oauth_wire_reserve = 0
 
@@ -125,10 +128,16 @@ class IOLRestReadOnly:
                           data=json.dumps(auth).encode() if auth is not None else None, headers=headers)
         if self.governor is not None:
             reserve = self.oauth_wire_reserve if auth is not None else self.wire_reserve
-            if reserve:
+            if self.wire_guard is not None:
+                self.governor.acquire(reserve=reserve, admit=lambda: self.wire_guard(auth is not None))
+            elif reserve:
                 self.governor.acquire(reserve=reserve)
             else:
                 self.governor.acquire()
+        if self.wire_guard is not None:
+            self.wire_guard(auth is not None)
+        self.wire_attempts += 1
+        self.oauth_attempts += auth is not None
         started = time.monotonic()
         status = "TRANSPORT_ERROR"
         body_bytes = None
@@ -236,6 +245,8 @@ class IOLRestReadOnly:
                 if not _token_text(access) or not _token_text(refresh) or not _positive(seconds) or seconds > 86400:
                     raise IOLRestError("IOL_REST_TOKEN_UNVERIFIED", status_code=401)
             except IOLRestError as error:
+                if error.failure_class == "WIRE_WINDOW":
+                    raise  # An off-hours request did not invalidate the OAuth session.
                 write_json(self.store, {"retry_at": now + max(AUTH_RETRY_SECONDS, error.retry_after or 0)})
                 raise
             state = {"access_token": access, "refresh_token": refresh,

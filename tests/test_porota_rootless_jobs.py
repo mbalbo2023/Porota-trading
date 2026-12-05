@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -17,6 +18,7 @@ import rc6_preopen as preopen
 from scripts import porota_rootless_host as host
 from scripts import porota_rootless_jobs as jobs
 from scripts import porota_rootless_setup as setup
+from scripts import rc6_candle_inmarket_evidence as candles
 
 
 class DispatcherTests(unittest.TestCase):
@@ -31,8 +33,11 @@ class DispatcherTests(unittest.TestCase):
         self.current = {"source_sha": "a" * 40, "source_tree": "e" * 40, "image_id": "sha256:" + "c" * 64,
                         "roles": {"observer": "1" * 64, "dashboard": "2" * 64}}
         self.calls = []
+        def command_result(*args, timeout):
+            self.calls.append(args)
+            return subprocess.CompletedProcess(args, 0, stdout="")
         self.manager = types.SimpleNamespace(
-            docker=types.SimpleNamespace(call=lambda *args, **kwargs: self.calls.append(args)),
+            docker=types.SimpleNamespace(call=lambda *args, **kwargs: self.calls.append(args), command_result=command_result),
             check_role=lambda current, role: {"State": {"Running": True}})
 
     def test_stopped_shadow_does_not_veto_scheduled_paper_work(self):
@@ -351,6 +356,25 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(stream.getvalue())["failure_signature"], "SCHEDULER_SOURCE_CUSTODY")
 
+    def test_collector_journals_docker_timeout_and_unavailable_without_command_data(self):
+        for failure, reason in ((subprocess.TimeoutExpired("private argv", 15), "TIMEOUT"),
+                                (FileNotFoundError("private socket"), "UNAVAILABLE")):
+            with self.subTest(reason=reason):
+                def failing_command(*args, **kwargs):
+                    raise failure
+                def verify(*args):
+                    host.Docker(self.identity, run=failing_command).call("container", "inspect", "private container")
+                stream = io.StringIO()
+                with patch.object(jobs.Identity, "current", return_value=self.identity), \
+                     patch.object(jobs, "verified_host", side_effect=verify), redirect_stdout(stream):
+                    code = jobs.main(["--unit", jobs.IOL_COLLECTOR])
+                receipt = json.loads(stream.getvalue())
+                self.assertEqual((code, receipt["state"], receipt["failure_signature"]),
+                                 (1, "BLOQUEADO", "DOCKER_COMMAND_UNAVAILABLE"))
+                self.assertEqual(receipt["docker_failure"], {"operation": "CONTAINER_INSPECT", "result": reason,
+                                                             "returncode": None})
+                self.assertNotIn("private", stream.getvalue())
+
     def test_deploy_lock_prevents_any_job_or_docker_call(self):
         with host.user_lock(self.identity.state / "deploy.lock"), \
              patch.object(jobs, "verified_host") as verified, \
@@ -390,6 +414,79 @@ class DispatcherTests(unittest.TestCase):
         with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
              patch.object(jobs, "database_snapshot", return_value={}):
             jobs.run_job("porota-full-db-integrity-rc6.service", root=self.root, identity=self.identity)
+
+    def test_inmarket_uses_the_sample_source_of_the_verified_release(self):
+        (self.identity.state / "inmarket-baseline-20260917").write_text("42\n")
+        for profile, source, baseline in (({"market_provider": "IOL_REST"}, "IOL_REST_TRADE_SAMPLE", ()),
+                                          ({"market_provider": "PPI"}, "PPI_GUARDED_CURRENT", ("--baseline-cursor", "42")),
+                                          ({}, "PPI_GUARDED_CURRENT", ("--baseline-cursor", "42"))):
+            with self.subTest(profile=profile), \
+                 patch.object(jobs, "verified_host", return_value=(self.manager, self.current | profile, {})), \
+                 patch.object(jobs, "database_snapshot", return_value={}):
+                jobs.run_job(jobs.INMARKET, root=self.root, identity=self.identity)
+                self.assertEqual(self.calls[-1], ("container", "exec", self.current["roles"]["observer"],
+                    "python", "/app/scripts/rc6_candle_inmarket_evidence.py", *baseline,
+                    "--sample-source", source, "--summary-path", "/app/data/validation/candle_inmarket_latest.json",
+                    "--journal-receipt"))
+
+    def test_inmarket_iol_does_not_need_a_legacy_baseline_file(self):
+        self.current["market_provider"] = "IOL_REST"
+        with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
+             patch.object(jobs, "database_snapshot", return_value={}), \
+             patch.object(jobs, "read_regular", side_effect=AssertionError("unexpected cursor read")):
+            self.assertEqual(jobs.run_job(jobs.INMARKET, root=self.root, identity=self.identity)["exit_code"], 0)
+
+    def test_inmarket_journals_separate_red_and_green_checks_when_latest_file_is_replaced(self):
+        self.current["market_provider"] = "IOL_REST"
+        latest = self.root / "private-summary.json"
+        times = [f"2026-12-04T19:5{i}:00+00:00" for i in range(3)]
+        data = {"current_cursor": 10, "worker_state": "RUNNING", "heartbeat_at": times[0],
+                "quick_check": candles.DELEGATED_CHECK, "table_quick_checks": {k: "ok" for k in candles.REQUIRED_CANDLE_TABLES},
+                "dirty_due_bars": 0, "dirty_open_bars": 2, "invalid_dirty_timestamp_count": 0,
+                "sample_source": candles.IOL_SAMPLE_SOURCE, "iol_sampled_progress": {"identity": "private symbol"}}
+        observations = [dict(data, worker_state="BACKLOG", dirty_due_bars=3), dict(data, iol_sampled_progress={}), data]
+        invocations = iter(times)
+
+        def child(*command, timeout):
+            argv = list(command[4:]) + ["--observed-at", next(invocations)]
+            argv[argv.index("--summary-path") + 1] = str(latest)
+            stdout = io.StringIO()
+            with patch.object(sys, "argv", argv), redirect_stdout(stdout):
+                code = candles.main()
+            return subprocess.CompletedProcess(command, code, stdout=stdout.getvalue())
+
+        self.manager.docker.command_result = child
+        journal = []
+        with patch.object(jobs.Identity, "current", return_value=self.identity), \
+             patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
+             patch.object(jobs, "database_snapshot", return_value={}), \
+             patch.object(candles, "collect_inputs", side_effect=observations):
+            for expected in (1, 1, 0):
+                stream = io.StringIO()
+                with redirect_stdout(stream):
+                    self.assertEqual(jobs.main(["--unit", jobs.INMARKET]), expected)
+                self.assertNotIn("private", stream.getvalue())
+                journal.append(json.loads(stream.getvalue()))
+
+        self.assertEqual([row["state"] for row in journal], ["BLOQUEADO", "BLOQUEADO", "EXECUTED"])
+        self.assertEqual([row["candle_evidence"]["observed_at"] for row in journal], times)
+        self.assertEqual([{k for k, passed in row["candle_evidence"]["checks"].items() if not passed} for row in journal],
+                         [{"candle_worker_running", "dirty_due_bars_zero"}, {"iol_receipts_both_resolutions"}, set()])
+        self.assertEqual(journal[0]["candle_evidence"]["dirty_due_bars"], 3)
+        self.assertEqual(journal[0]["docker_failure"], {"operation": "CONTAINER_EXEC", "result": "EXIT_NONZERO", "returncode": 1})
+        self.assertEqual(json.loads(latest.read_text())["status"], "GREEN")
+
+        for exit_code, output in ((0, "private stdout"), (1, json.dumps(journal[2]["candle_evidence"])),
+                                  (125, "private daemon error"), (1, "[" * 1100 + "]" * 1100)):
+            with self.subTest(exit_code=exit_code), \
+                 patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
+                 patch.object(jobs, "database_snapshot", return_value={}), \
+                 patch.object(self.manager.docker, "command_result", return_value=subprocess.CompletedProcess([], exit_code, output)):
+                result = jobs.run_job(jobs.INMARKET, root=self.root, identity=self.identity)
+                self.assertEqual(result["exit_code"], int(exit_code != 0))
+                self.assertEqual(result["candle_evidence"]["status"], "NO_VERIFICADO")
+                self.assertNotIn("checks", result["candle_evidence"])
+                self.assertNotIn("private", json.dumps(result))
 
     def test_launcher_locks_before_loading_current_and_sanitizes_missing_receipt(self):
         account = types.SimpleNamespace(pw_uid=os.getuid(), pw_dir=str(self.identity.home))
