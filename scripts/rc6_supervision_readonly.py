@@ -49,6 +49,7 @@ IOL_READ_LANES = ("WARM", "HOT")
 DEPLOY_LOCK_DETAIL = "HOST_DEPLOY_LOCK_20261201"
 CAPACITY_DETAIL = "HOST_CAPACITY_20261201"
 FULL_DB_DETAIL = "CLOSED_FULL_DB_INTEGRITY_20261201"
+ARCHIVE_SOURCE_DETAIL = "CLOSED_ARCHIVE_SOURCE_COUNTS"
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -2893,7 +2894,40 @@ def host_capacity_diagnostic(product, tree, slot):
                 "read_only": True, "ppi_watch_queried": False, "provider_requests_generated": 0}
 
 
-def full_database_diagnostic(product, tree, slot):
+def archive_source_counts(database, cold, deadline):
+    from scripts.rc6_iol_installed_inventory import SOURCES, _history_sources
+
+    def read_only(path):
+        connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)
+        return closing(connection)
+
+    with read_only(database) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 2000)
+        candles, last_end = db.execute("SELECT COUNT(*),MAX(bar_end) FROM candle_versions").fetchone()
+        require(candles == 0 or instant(last_end) is not None, "ARCHIVE_BAR_CLOCK_INVALID")
+
+    with read_only(cold) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        versions, reason = _history_sources(db, deadline, "history_versions_v2", seconds=120)
+        require(versions is not None, reason)
+        # The canonical table lacks a covering source index. Conditional counts
+        # read it once without allocating a full-table temporary sort.
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 2000)
+        counts = ", ".join("COUNT(CASE WHEN source = ? THEN 1 END)" for _ in SOURCES)
+        total, *by_source = db.execute(f"SELECT COUNT(*), {counts} FROM history_canonical_v2", SOURCES).fetchone()
+    canonical = {source: count for source, count in zip(SOURCES, by_source) if count}
+    if other := total - sum(by_source):
+        canonical["OTHER"] = other
+    require(monotonic() < deadline, "ARCHIVE_SOURCE_COUNTS_DEADLINE")
+    return {"candle_versions": candles, "max_bar_end": clock(last_end),
+            "history_versions": sum(row["rows"] for row in versions),
+            "versions_by_source": {row["source"]: row["rows"] for row in versions},
+            "history_canonical": total, "canonical_by_source": canonical}
+
+
+def full_database_diagnostic(product, tree, slot, *, source_counts=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -2915,6 +2949,15 @@ def full_database_diagnostic(product, tree, slot):
         require(before == current["database"] and current["health"]["orders_guard"] == "BLOCKED", "PAPER_DATABASE_SAFETY")
         cold = no_alias(ROOT / "data/market_history.db")
         started = monotonic()
+        if source_counts:
+            archive = archive_source_counts(database, cold, started + 135)
+            require(database_snapshot(database) == before, "ARCHIVE_DATABASE_IDENTITY_CHANGED")
+            return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot,
+                    "observed_at": datetime.now(timezone.utc).isoformat(), "elapsed_seconds": round(monotonic() - started, 3),
+                    "product_sha": product, "source_tree": tree, "source_sha": candidate, "image_id": current["image_id"],
+                    "release_attempt": current["attempt"], "phase": "CLOSED", "archive": archive,
+                    "read_only": True, "ppi_watch_queried": False, "provider_requests_generated": 0,
+                    "orders_guard": "BLOCKED", "real_orders_sent": before["real_orders_sent"]}
         with closing(sqlite3.connect(cold.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as connection:
             connection.execute("PRAGMA query_only=ON")
             connection.execute("BEGIN")
@@ -3004,13 +3047,14 @@ def request_slot(now):
                         {**standard, "detail": DEPLOY_LOCK_DETAIL},
                         {**standard, "detail": CAPACITY_DETAIL},
                         {**standard, "detail": FULL_DB_DETAIL},
+                        {**standard, "detail": ARCHIVE_SOURCE_DETAIL},
                         {**standard, "detail": POSTCLOSE_DETAIL},
                         {**standard, "detail": ARCHITECTURE_DETAIL}), "SUPERVISION_REQUEST_INVALID")
     return slot, {None: "0", WHEEL_DETAIL: "1", SPECIALIZED_DETAIL: "3",
                   SOURCE_DETAIL: "4", INTEGRAL_DETAIL: "5", PREWHEEL_DB_DETAIL: "6",
                   LIVE_DETAIL: "7", EXIT_DETAIL: "8", ARCHITECTURE_DETAIL: "9",
                   DEPLOY_LOCK_DETAIL: "10", CAPACITY_DETAIL: "11", FULL_DB_DETAIL: "12",
-                  POSTCLOSE_DETAIL: "13"}[request.get("detail")], None
+                  POSTCLOSE_DETAIL: "13", ARCHIVE_SOURCE_DETAIL: "18"}[request.get("detail")], None
 
 
 def host_probe_source(profile):
@@ -3037,7 +3081,7 @@ def main():
             args += (base64.urlsafe_b64encode(json.dumps(census).encode()).decode(),)
         with connection(os.environ) as (ssh, _scp, _target):
             proc = ssh_run(ssh, args,
-                           data=host_probe_source(profile), timeout={"12": 965, "16": 115, "17": 115}.get(profile, 60))
+                           data=host_probe_source(profile), timeout={"12": 965, "16": 115, "17": 115, "18": 155}.get(profile, 60))
         require(proc.returncode == 0, "SUPERVISION_HOST_READ_FAILED")
         receipt = decode_receipt(proc.stdout)
         if profile in {"16", "17"} and receipt.get("encoding") == "gzip+base64":
@@ -3080,11 +3124,11 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile, *extra = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17"},
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"},
                     "SUPERVISION_PROFILE_INVALID")
             require(len(extra) == int(profile in {"2", "14", "15", "16", "17"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
             census = json.loads(base64.urlsafe_b64decode(extra[0])) if extra else None
-            receipt = (full_database_diagnostic(product, tree, slot) if profile == "12" else
+            receipt = (full_database_diagnostic(product, tree, slot, source_counts=profile == "18") if profile in {"12", "18"} else
                        host_capacity_diagnostic(product, tree, slot) if profile == "11" else
                        deploy_lock_sample(product, tree, slot) if profile == "10" else
                        sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9", "15"}, closed_session=profile in {"2", "16", "17"},
