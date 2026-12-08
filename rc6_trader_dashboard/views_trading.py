@@ -143,6 +143,66 @@ def family_detail_fields(family, tab=None):
     return tuple(field for field in FAMILY_DETAILS.get(group, ()) if field.key not in excluded)
 
 
+FCI_TICK_SQL = """SELECT event_at,source,
+    CASE WHEN length(CAST(detail AS BLOB))<=1000 THEN detail END AS detail
+    FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+    WHERE event_type='FCI_PAPER_TICK' ORDER BY julianday(event_at) DESC,id DESC LIMIT 1"""
+
+
+def fund_paper_status(p):
+    """One indexed, release-bound liquidity worker receipt. Never merge with SHADOW."""
+    import os
+    import re
+    from .projection import age
+
+    heading = "<h2>FCI · última evaluación PAPER</h2>"
+    missing = ("<section class='panel' data-fci-paper='NO_VERIFICADO'>" + heading +
+               notice("Falta un recibo de tesorería verificable para esta versión.") + "</section>")
+    rows = p.store.query(FCI_TICK_SQL)
+    if not rows:
+        return missing
+    row = rows[0]
+    tick = json_object(row["detail"])
+    at = tick.get("evaluated_at")
+    release = [os.getenv("POROTA_BUILD_SHA", ""), os.getenv("POROTA_CANDIDATE_TREE_SHA", "")]
+    code, state = tick.get("code"), tick.get("state")
+    seen = age(row["event_at"], p.now)
+    elapsed = age(at, p.now)
+    if (not all(re.fullmatch("[a-f0-9]{40}", sha) for sha in release)
+            or tick.get("release") != release or row["source"] != "PRODUCTION_PAPER"
+            or tick.get("worker") != "caucion_cash_sweep" or tick.get("real_routes_used") != []
+            or seen is None or elapsed is None or elapsed < seen
+            or not isinstance(code, str) or not re.fullmatch("[A-Z][A-Z0-9_]{2,100}", code)
+            or state not in ("HOLD", "SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED",
+                             "REDEEM_REQUESTED", "REDEEMED")):
+        return missing
+    native, ars, mandates = (tick.get(k) for k in ("native_symbols", "native_ars", "mandated_classes"))
+    if (any(v is not None and (type(v) is not int or v < 0) for v in (native, ars, mandates))
+            or (ars is not None and (native is None or ars > native)) or mandates not in (None, 0, 1)):
+        return missing
+    fresh = freshness(at, p.now, 360)
+    reasons = {
+        "FCI_AUTHENTICATED_CHANNEL_AND_CLASS_MISSING": "Falta el mandato con clase y corte del canal acreditados.",
+        "FCI_RUNTIME_MARKET_CLOSED_OR_CALENDAR_UNKNOWN": "Rueda cerrada o calendario sin verificar.",
+        "FCI_RUNTIME_OUTSIDE_CONSERVATIVE_MARKET_WINDOW": "Fuera de la ventana de suscripción PAPER.",
+        "FCI_RUNTIME_SETTLEMENT_SOURCE_PIN_MISSING": "Falta acreditar la autoridad de liquidación.",
+        "FCI_RUNTIME_ATTESTED_SETTLEMENT_RECEIPT_REQUIRED": "Se espera el siguiente comprobante firmado.",
+        "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING": "Falta la cuotaparte de la sesión de valuación exigida.",
+        "FCI_PAPER_SUBSCRIPTION_RECORDED": "El ledger registró la solicitud de suscripción simulada.",
+        "FCI_ATTESTED_SETTLEMENT": "El ledger incorporó un comprobante firmado.",
+    }
+    attrs = {"paper": fresh, "code": code, "state": state, "at": at,
+             "native": native, "ars": ars, "mandates": mandates}
+    data = " ".join(f"data-fci-{k}='{e(v)}'" for k, v in attrs.items() if v is not None)
+    counts = [f"{label} · {value}" for label, value in (
+        ("Símbolos IOL", native), ("En ARS", ars), ("Mandatos recibidos", mandates)) if value is not None]
+    clock = ("Corte vencido" if fresh == "STALE" else "Corte") + " · " + clock_text(at)
+    return (f"<section class='panel' {data}>" + heading +
+            f"<p>{e(clock)} · {e(state)} · {e(reasons.get(code, code))}</p>" +
+            (f"<p>{e(' · '.join(counts))}</p>" if counts else "") +
+            f"<p class='source-line'>Tesorería PAPER · FCI_PAPER_TICK · {e(release[0][:12])}</p></section>")
+
+
 def render(p, destination, tab):
     if tab == "resumen":
         iol = getattr(p, "market_provider", None) == "IOL_REST"
@@ -211,6 +271,8 @@ def render(p, destination, tab):
     elif tab == "renta-fija":
         columns = (Field("symbol", "Símbolo del catálogo"), *CATALOG[1:])
     if p.market_provider == "IOL_REST":
+        if tab == "tesoreria":
+            lead += fund_paper_status(p)
         if tab in {"tesoreria", "renta-fija"}:
             from .family_execution import execution_link
             families = ("FCI",) if tab == "tesoreria" else ("BONOS", "OBLIGACIONES")

@@ -211,3 +211,21 @@ def test_conflicting_native_echo_and_unranked_single_level_remain_reference_only
     row = client._repo_quote("ARS", 5, term)
     assert row["reference_only"] and row["book_position"] is None
     assert prospective(snapshot([row]), SESSION)[0]["reason"] == "REPO_BEST_BID_UNVERIFIED"
+
+
+def test_explicit_provider_currency_conflict_does_not_relabel_a_repo_or_hide_other_terms(tmp_path, monkeypatch):
+    client = IOLRestReadOnly(tmp_path, clock=lambda: SESSION.timestamp())
+    requested = []
+
+    def read(path, args):
+        if path.endswith("/terms"):
+            return [{"term_days": 5, "term_id": 671, "due_date": "2026-12-28", "currency": "USD"},
+                    {"term_days": 6, "term_id": 672, "due_date": "2026-12-29", "currency": "ARS"}]
+        requested.append(args["term_id"])
+        return [{"position": 1, **native(SESSION)["provider_book_sides"]}]
+
+    monkeypatch.setattr(client, "_get", read)
+    result = client.call("get_caucion_rates", {"currency": "ARS", "caucion_type": "colocadora"})
+    assert requested == [672]
+    row, = result["rates"]
+    assert row["currency"] == "ARS" and row["term_days"] == 6 and row["reference_only"] is True

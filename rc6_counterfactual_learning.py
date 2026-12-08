@@ -186,11 +186,12 @@ def _evidence_fallback(root: Path | str | None = None, *, loader=None) -> dict[s
     }
 
 
-def read_bounded(root=None, *, as_of, offset=0, limit=10, db_path=None, session=None):
+def read_bounded(root=None, *, as_of, offset=0, limit=10, db_path=None, session=None,
+                 rules=None, revision=None, filters=None):
     """Web adapter to historical publications, independent of LIVE SHADOW.
 
-    One MiB per fixed file, at most100 comparisons,10 rows per page. Existing
-    legacy read() remains compatible; this path never calls its unbounded I/O.
+    The committed store pages up to ten decisions with their profiles. Legacy
+    fixed files are bounded to one MiB and the first 100 sampled comparisons.
     """
     from datetime import datetime
     import stat
@@ -214,7 +215,8 @@ def read_bounded(root=None, *, as_of, offset=0, limit=10, db_path=None, session=
     if type(offset) is not int or offset<0 or type(limit) is not int or not 1<=limit<=10:
         raise ValueError('COUNTERFACTUAL_PAGE_BUDGET')
     from rc6_counterfactual_close import read_page
-    closed = read_page(as_of=as_of, offset=offset, limit=limit, db_path=db_path, root=root, session=session)
+    closed = read_page(as_of=as_of, offset=offset, limit=limit, db_path=db_path, root=root, session=session,
+                       rules=rules, revision=revision, filters=filters)
     if closed is not None:
         return closed
     try:

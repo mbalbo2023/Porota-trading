@@ -1,13 +1,117 @@
 """Economics, samples, factual exits and explicitly limited experiments."""
 from datetime import date
 import re
+from urllib.parse import urlencode
+from bs_instrument_contracts import CASH_CURRENCIES, FAMILIES
 from cg_paper_workspace import artifact_root
 from dg_dashboard_daily_result_ux_hf6 import public_report_row
 from rc6_action4_audit import published_audit_is_safe
-from .components import PAGE_REASONS, Field, fields, funnel, metric, notice, e, clock_text, badge, sanitized, unverified, value_html
-from .datasets import shadow_rows, artifact
-from .view_common import render_table, PERFORMANCE, PERFORMANCE_DETAIL, CLOSES, CLOSE_DETAIL, committed_funnel
-from .projection import TZ
+from .components import (PAGE_REASONS, Field, definition_list, fields, metric, notice, e, clock,
+                         clock_text, sanitized, table, unverified, value_html)
+from .datasets import shadow_rows
+from .view_common import render_table, PERFORMANCE, CLOSE_DETAIL, committed_funnel
+from .projection import POSITION_FILTERS, TZ
+
+
+ANALYTICS_FIELDS = {"q": "Ticker", "family": "Familia", "currency": "Moneda",
+                    "market": "Mercado", "strategy": "Estrategia", "settlement": "Liquidación"}
+PERIOD_PERFORMANCE = fields("as_of|Último cierre ART|datetime;currency|Moneda;family|Familia;strategy|Estrategia;"
+                            "sample_size|Cierres|count;net_pnl|PnL neto|money;costs|Costos|money;win_rate|Win rate|percent")
+PERIOD_DETAIL = fields("gross_pnl|PnL bruto|money;wins|Ganadoras|count;losses|Perdedoras|count;expectancy|Expectativa|money;"
+                       "profit_factor|Profit factor|number;avg_win|Ganancia media|money;avg_loss|Pérdida media|money;"
+                       "drawdown|Drawdown realizado|money;holding_time|Duración media (s)|number;"
+                       "exit_reasons|Motivos de salida;first_opened_at|Primera apertura|datetime")
+PERIOD_CLOSES = fields("symbol|Instrumento;reason|Motivo de salida;closed_at|Cierre ART|datetime;"
+                       "sale_summary|Ventas parciales;net_pnl|PnL neto|money")
+SIGNAL_DETAIL = fields("currency|Moneda;cohort|Variante de cohorte;regime|Régimen;horizon_seconds|Horizonte (s)|number;"
+                       "entry_hour_art|Hora de entrada ART;native_strategy_version|Versión nativa;"
+                       "registry_version|Huella del registro;generation_id|Generación;cut_state|Estado de la evidencia;"
+                       "depth|Profundidad;entry_authority|Autoridad de entrada")
+LEARNING_URL = "/analitica/contrafactuales"
+MONTHS = ("enero", "febrero", "marzo", "abril", "mayo", "junio",
+          "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre")
+
+
+def _period_controls(p, path):
+    today = p.now.astimezone(TZ).date().isoformat()
+    dates = "".join(f"<label>{label}<input type='date' name='{key}' max='{today}' value='{e(p.filters.get(key, ''))}'>"
+                    "</label>" for key, label in (("desde", "Desde ART"), ("hasta", "Hasta ART")))
+    fields_html = []
+    for key in POSITION_FILTERS:
+        value = p.filters.get(key) or ""
+        choices = {"family": sorted(FAMILIES), "currency": sorted(CASH_CURRENCIES)}.get(key)
+        if choices is not None:
+            if value and value not in choices:
+                choices.append(value)
+            options = "".join(f"<option value='{e(option)}'{' selected' if value == option else ''}>"
+                              f"{e(option or 'Todas')}</option>" for option in ("", *choices))
+            control = f"<select name='{key}'>{options}</select>"
+        else:
+            control = f"<input type='text' name='{key}' maxlength='80' value='{e(value)}'>"
+        fields_html.append(f"<label>{ANALYTICS_FIELDS[key]}{control}</label>")
+    return (f"<form method='get' action='{path}' class='panel filters' aria-label='Período y filtros de cierres'>"
+            + dates + "".join(fields_html) + "<div class='header-actions'>"
+            "<button class='button primary' type='submit'>Aplicar período y filtros</button>"
+            f"<a class='button' href='{path}'>Restablecer filtros</a></div></form>")
+
+
+def _period_close_view(p, *, performance=False):
+    path = "/analitica" if performance else "/analitica/salidas"
+    period, reason = p.analytics_period(default_latest=performance)
+    if period:
+        start, end = period
+        p.filters.update(desde=start.isoformat(), hasta=end.isoformat())
+    controls = _period_controls(p, path)
+    if reason:
+        return controls + notice(reason)
+    filters = {key: p.filters[key] for key in ("desde", "hasta", *POSITION_FILTERS) if p.filters.get(key)}
+    scope = (notice(f"Período ART · {start:%d/%m/%Y} al {end:%d/%m/%Y}")
+             if period else notice("Historial de cierres PAPER · Todas las fechas publicadas"))
+    if not performance:
+        back = (f"<p><a class='button' href='/analitica?{e(urlencode(filters))}'>Ver Performance de este período</a></p>"
+                if period else "")
+        page = p.positions(closed=True, period=period)
+        return controls + scope + back + table(
+            page, "Salidas factuales PAPER", PERIOD_CLOSES, CLOSE_DETAIL, path=path,
+            filters=filters, keep_columns=True)
+    summary = p.performance(period=period, by_currency=True)
+    cards = []
+    for row in summary.rows:
+        currency = row["currency"]
+        subtitle = f"{row['wins']} ganadoras de {row['sample_size']} cierres PAPER"
+        cards.append(f"<section class='panel'><h2>Totales del período · {e(currency or 'Moneda sin acreditar')}</h2>"
+                     "<div class='metric-grid'>"
+                     + metric("Resultado neto", row["net_pnl"], kind="money", currency=currency, result=True)
+                     + metric("Win rate", row["win_rate"], subtitle, kind="percent",
+                              reason="Hay posiciones sin un PnL neto válido para calcular el win rate.")
+                     + metric("Costos", row["costs"], kind="money", currency=currency)
+                     + metric("Último cierre", clock(row["as_of"], include_year=True), "Hora argentina")
+                     + "</div></section>")
+    exits = (f"<p><a class='button primary' href='/analitica/salidas?{e(urlencode(filters))}'>"
+             "Ver salidas de este período</a></p>")
+    note = notice("Fuente PAPER: paper_positions. Una posición cerrada incluye sus ventas parciales. "
+                  "Los montos se agrupan por moneda. El win rate cuenta cierres netos positivos sobre todos los cierres, incluidos los empates.")
+    page = p.performance(period=period)
+    cauciones = p.caucion_performance(period)
+    specialized = ""
+    if cauciones is not None:
+        if cauciones.rows:
+            money_fields = fields("sample_size|Cauciones liquidadas|count;net_pnl|Interés neto|money;"
+                                  "costs|Costos|money;as_of|Última liquidación ART|datetime;"
+                                  "cost_scopes|Alcance de los costos")
+            specialized = "".join(f"<h3>Cauciones PAPER liquidadas · {e(row['currency'])}</h3>" + definition_list(row, money_fields)
+                                  for row in cauciones.rows)
+        else:
+            message = ("Sin cauciones PAPER liquidadas en este período." if cauciones.state == "AVAILABLE" else
+                       cauciones.reason)
+            specialized = notice(message) if cauciones.state == "AVAILABLE" else unverified(message, inline=True)
+        specialized += "<p class='source-line'>Fuente: paper_cauciones · liquidación registrada y recibos de costos PAPER.</p>"
+    links = ("<section class='panel'><h2>Fuentes especializadas</h2>" + specialized
+             + "<div class='header-actions'><a class='button' href='/trading/cauciones'>Consultar ledger PAPER de cauciones</a>"
+             "<a class='button' href='/trading?family_view=motores'>Consultar resultados SHADOW por familia</a></div></section>")
+    return controls + scope + exits + "".join(cards) + note + table(
+        page, "Performance por fecha ART", PERIOD_PERFORMANCE, PERIOD_DETAIL, path=path,
+        filters=filters, aggregate=True, keep_columns=True) + links
 
 
 def _public_text(value):
@@ -17,10 +121,13 @@ def _public_text(value):
     ) else str(sanitized(text))
 
 
-def _session_selector(label, selected, latest=None):
+def _session_selector(label, selected, latest=None, *, action="", filters=None):
     maximum = f" max='{e(latest)}'" if latest else ""
-    return (f"<form method='get'><label>{e(label)} <input type='date' name='rueda' value='{e(selected)}'{maximum}>"
-            "</label> <button type='submit'>Consultar rueda</button></form>")
+    target = f" action='{e(action)}'" if action else ""
+    hidden = "".join(f"<input type='hidden' name='{e(key)}' value='{e(value)}'>" for key, value in (filters or {}).items())
+    return (f"<form method='get'{target} class='header-actions'>{hidden}"
+            f"<label>{e(label)} <input type='date' name='rueda' value='{e(selected)}'{maximum}></label>"
+            " <button class='button' type='submit'>Consultar rueda</button></form>")
 
 
 def _action4_card(p, *, publication=None, download=True):
@@ -65,30 +172,114 @@ def _action4_card(p, *, publication=None, download=True):
             ("<a class='text-link' href='/api/reports/action4'>Descargar auditoría JSON autenticada</a>" if download else "") + "</section>")
 
 
-def _profile_decisions_panel(page):
-    names = (("conservative", "Conservador"), ("balanced", "Balanceado"),
-             ("aggressive", "Agresivo"))
-    entries = []
+def _profile_decisions_panel(page, filters=None):
     for row in page.rows:
-        profiles = "".join(
-            "<li><b>" + label + "</b> " + value_html(row, Field(key, "Acción del perfil " + label)) + " · " +
-            badge(row[key + "_state"], reason=_public_text(row.get(key + "_reason")) or
-                  "El recibo no acredita una decisión para este perfil.") + " · " +
-            e(_public_text(row.get(key + "_reason") or "Sin motivo publicado")) +
-            "</li>" for key, label in names)
-        entries.append("<li><details><summary>" + value_html(row, Field("symbol", "Ticker")) +
-                       " · Decisión factual PAPER · " + value_html(row, Field("factual_decision", "Decisión factual PAPER")) +
-                       " · " + value_html(row, Field("as_of", "Hora de la decisión", "time")) + "</summary><ul>" + profiles +
-                       "</ul><p class='muted'>Evidence ID: " + e(str(row["decision_key"])[:100]) +
-                       " · autoridad de entrada: No</p></details></li>")
-    message = ("<ul>" + "".join(entries) + "</ul><p class='muted'>Primeras " + str(len(entries)) +
-               " decisiones de hasta " + str(page.total) + " publicadas en este corte.</p>"
-               if entries else "<p>" + unverified(page.reason or "La fuente no publicó perfiles para este alcance.") + "</p>")
-    return ("<section class='panel'><h2>Perfiles por decisión · conservador / balanceado / agresivo</h2>"
-            "<p class='muted'>SHADOW histórico. Una acción se muestra sólo con evidencia VERIFIED; "
-            "ningún perfil envía órdenes ni modifica la decisión factual.</p>" + message +
-            "<p class='muted'>Fuente: " + e(page.source) + " · " +
-            value_html({"as_of": page.as_of}, Field("as_of", "Hora de publicación de perfiles", "time")) + "</p></section>")
+        row["variant"] = " · ".join(_public_text(row[key]) for key in
+                                    ("symbol", "family", "market", "currency", "settlement") if row.get(key))
+        for key in ("conservative", "aggressive", "balanced"):
+            state = row.get(key + "_state")
+            action = row.get(key) if state == "VERIFIED" else None
+            row[key + "_display"] = ("Consideraría abrir" if action == "CANDIDATE_OPEN" else action or
+                                     ("Sin evaluación independiente" if key == "conservative" else "Sin evaluación acreditada"))
+            reason = row.get(key + "_reason")
+            row[key + "_reason"] = (_public_text(reason) if reason and reason != "LEGACY_FACTUAL_REFERENCE_NOT_EVALUATED"
+                                    else "El perfil legado copiaba la decisión factual." if key == "conservative" and not action
+                                    else "El recibo no publicó un motivo para este perfil.")
+        row["factual_reason"] = _public_text(row.get("factual_reason"))
+    columns = fields("variant|Variante;as_of|Decisión ART|datetime;factual_decision|Motor actual;"
+                     "aggressive_display|Agresivo;conservative_display|Conservador")
+    details = fields("decision_key|Clave de decisión;source_hash|Huella de la evidencia congelada;"
+                     "factual_state|Estado del motor;factual_reason|Motivo del motor;"
+                     "aggressive_policy|Política agresiva;aggressive_reason|Motivo del perfil agresivo;"
+                     "aggressive_evidence|Evidencia agresiva;"
+                     "conservative_policy|Política conservadora;conservative_reason|Motivo del perfil conservador;"
+                     "conservative_evidence|Evidencia conservadora;"
+                     "balanced_display|Balanceado;balanced_reason|Motivo del perfil balanceado;"
+                     "entry_authority|Autoridad de entrada")
+    note = notice("Motor actual muestra la decisión PAPER registrada. Agresivo y Conservador comparan criterios SHADOW sobre esa decisión. "
+                  "«Consideraría abrir» describe un criterio y no acredita un fill.")
+    return note + table(page, "Comparación por decisión", columns, details, path=LEARNING_URL, filters=filters,
+                        identity=False, keep_columns=True,
+                        detail_label=lambda row, i: f"Ver evidencia {row.get('symbol') or 'de decisión'} · {i}")
+
+
+def _return_card_values(row, *, cumulative=False):
+    results = (
+        ("return_pct", "Retorno neto de cartera PAPER ARS", "percent", "return_reason"),
+        ("ipc_pct", "IPC nacional INDEC", "percent", "ipc_reason"),
+        ("rem_pct", "Estimación REM BCRA", "percent", "rem_reason"),
+        ("real_return_pct", "Retorno real con IPC", "percent", "real_return_reason"),
+        ("rem_real_pct", "Retorno real estimado con REM", "percent", "rem_real_reason"),
+        ("win_rate", "Win rate", "percent", "close_reason"),
+        ("net_pnl", "PnL neto de cierres", "money", "close_reason"),
+        ("costs", "Costos de cierres", "money", "close_reason"),
+        ("expectancy", "Expectativa por cierre", "money", "close_reason"),
+        ("drawdown_pct", "Drawdown de cartera", "percent", "drawdown_reason"),
+    )
+    values = {**row, "currency": "ARS"}
+    if cumulative:
+        results = tuple(result for result in results if result[0] in {"return_pct", "ipc_pct", "real_return_pct", "win_rate"})
+    parts = []
+    for key, label, kind, reason_key in results:
+        value = values.get(key)
+        if value is None:
+            reason = values.get(reason_key)
+            if key == "ipc_pct" and values.get("ipc_release_at"):
+                reason = "Publicación prevista para " + clock(values["ipc_release_at"], include_year=True) + "."
+            shown = unverified("No disponible. " + (str(reason) if reason else "Falta evidencia comparable para el período."))
+            if key == "win_rate" and values.get("sample_size") == 0:
+                shown = "Sin muestra"
+        else:
+            shown = value_html(values, Field(key, label, kind))
+        if key == "win_rate" and values.get("wins") is not None and values.get("sample_size"):
+            shown += " · " + e(f"{values['wins']} de {values['sample_size']} cierres")
+        parts.append(f"<div><dt>{e(label)}</dt><dd>{shown}</dd></div>")
+    return "<dl class='facts'>" + "".join(parts) + "</dl>"
+
+
+def _monthly_returns(p):
+    from .monthly_performance import monthly_rows
+
+    rows, evidence = monthly_rows(p)
+    cards = []
+    for row in rows:
+        month = date.fromisoformat(row["month"] + "-01")
+        label = f"{MONTHS[month.month - 1].capitalize()} {month.year}"
+        if row["period_state"] == "AWAITING_FINAL_CUT":
+            coverage = "Pendiente del corte final del mes"
+        elif row["period_state"] == "PARTIAL":
+            coverage = "Mes en curso"
+        else:
+            coverage = "Mes completo"
+        if row.get("as_of"):
+            coverage += " · corte del " + clock(row["as_of"], include_year=True)
+        detail = fields("baseline_at|Valuación inicial|datetime;closing_at|Valuación final|datetime;"
+                        "return_method|Método de retorno;return_state|Evidencia de patrimonio;"
+                        "rem_version|Edición REM;rem_released_on|Fecha oficial de publicación REM;"
+                        "rem_known_at|REM utilizable desde|datetime;rem_source|Fuente REM;"
+                        "rem_open_pct|Estimación REM disponible al inicio|percent;rem_open_version|Edición REM al inicio;"
+                        "ipc_version|Versión IPC;ipc_known_at|Publicación IPC|datetime;ipc_source|Fuente IPC;"
+                        "close_state|Evidencia de cierres")
+        cards.append(f"<article class='panel'><h3>{e(label)}</h3><p class='muted'>{e(coverage)}</p>"
+                     + _return_card_values(row)
+                     + f"<details><summary>Ver evidencia de {e(label)}</summary>"
+                     + definition_list(row, detail) + "</details></article>")
+    cumulative = evidence.get("cumulative")
+    aggregate = ("<section class='panel'><h3>Acumulado desde noviembre de 2026</h3>"
+                 "<p>Retornos enlazados para meses completos. Win rate sobre los cierres de la cohorte acumulada.</p>"
+                 + _return_card_values(cumulative, cumulative=True) + "</section>") if cumulative else ""
+    selector = (f"<form class='header-actions' method='get' action='{LEARNING_URL}'>"
+                "<input type='hidden' name='channel' value='rendimiento'>"
+                "<label>Mes de rendimiento "
+                f"<input type='month' name='mes' min='2026-11' max='{p.now.astimezone(TZ):%Y-%m}' value='{e(p.filters.get('mes', ''))}'>"
+                "</label><button class='button' type='submit'>Consultar mes</button>"
+                f"<a class='button' href='{LEARNING_URL}?channel=rendimiento'>Ver todos los meses</a></form>")
+    source = f"<p class='source-line'>{e(evidence.get('source') or 'Publicación mensual de cierre PAPER ARS')}</p>"
+    empty = notice(evidence.get("reason") or "Sin publicación verificable para el mes consultado.") if not cards else ""
+    return ("<section><h2>Rendimiento real</h2>"
+            "<p>Retorno neto de la cartera PAPER en pesos frente a la inflación del mismo período. "
+            "El REM del BCRA publica estimaciones y el IPC del INDEC publica la medición observada.</p>"
+            + selector + empty + "".join(cards) + aggregate + source + "</section>")
 
 
 def render(p, destination, tab):
@@ -96,26 +287,30 @@ def render(p, destination, tab):
         from .annual import render
         return render(p,destination,tab)
     if tab=='contrafactuales':
-        selected=p.filters.get('channel','profiles')
+        selected = p.filters.get("channel", "profiles")
         show_receipts = selected in {"receipts", "receipt-history"}
-        learning_url = "/analitica/contrafactuales"
-        receipts_url = learning_url + "?channel=receipts"
+        show_returns = selected == "rendimiento"
+        receipts_url = LEARNING_URL + "?channel=receipts"
         current = " aria-current='page'"
         learning_nav = ("<nav class='header-actions' aria-label='Aprendizaje'>"
-                        f"<a class='button' href='{learning_url}'{'' if show_receipts else current}>Contrafácticos</a>"
+                        f"<a class='button' href='{LEARNING_URL}'{'' if show_receipts or show_returns else current}>Contrafácticos</a>"
+                        f"<a class='button' href='{LEARNING_URL}?channel=rendimiento'{current if show_returns else ''}>Rendimiento real</a>"
                         f"<a class='button' href='{receipts_url}'{current if show_receipts else ''}>Recibos M0 a M11</a>"
                         "</nav>")
         if show_receipts:
             from .views_validation import render_receipts
             return learning_nav + render_receipts(
-                p, activity_url=receipts_url, campaign_url=learning_url + "?channel=receipt-history",
+                p, activity_url=receipts_url, campaign_url=LEARNING_URL + "?channel=receipt-history",
                 campaign=selected == "receipt-history")
+        if show_returns:
+            return learning_nav + _monthly_returns(p)
 
         from . import counterfactuals as cf
         labels={'profiles':'Decisión factual vs perfiles','gates':'Gates SHADOW → BINDING','exits':'Salidas same-entry / replay'}
         links=learning_nav+"<nav class='section-nav' aria-label='Clases contrafácticas'>"+''.join(
-            "<a href='/analitica/contrafactuales?channel="+key+"'>"+e(label)+"</a>" for key,label in labels.items())+"</nav>"
-        note=notice('Evidencia histórica observable, independiente del estado LIVE. Comparaciones SHADOW, sin fills reales, sin cambiar decisiones ni promover parámetros. Fechas y alcance de muestra explícitos.')
+            f"<a class='button' href='{LEARNING_URL}?channel={key}'{current if selected == key else ''}>{e(label)}</a>"
+            for key, label in labels.items())+"</nav>"
+        note = notice("Evidencia histórica SHADOW. La muestra conserva la fecha de observación y la procedencia de la comparación.")
         if selected=='gates':
             page=cf.gates(p)
             return links+note+render_table(p,destination,tab,page,labels['gates'],
@@ -128,35 +323,41 @@ def render(p, destination, tab):
                 fields('symbol|Ticker;currency|Moneda;policy|Política SHADOW;state|Comparabilidad|status;modeled_net|Neto modelado comparable|money'),
                 fields('family|Familia;market|Mercado;settlement|Liquidación;paper_id|Entrada factual;opened_at|Entrada|time;registered_at|Registro|time;as_of|Cut histórico|time;coverage|Cobertura de trayectoria;path_observations|Muestras|number;reason|Límite de comparabilidad;entry_evidence_sha256|Hash entrada;path_sha256|Hash trayectoria;comparison_basis|Base de comparación;economic_edge_validated|Edge validado'),
                 note='Replay de la misma entrada factual; no se ejecuta ningún replay en la petición web. Caminos censurados/no comparables no publican neto como resultado completo.')
-        page,counts=cf.profiles(p)
-        decisions=cf.profile_decisions(p) if p.offset == 0 else None
-        decision_panel = _profile_decisions_panel(decisions) if decisions is not None else ''
-        cards="<div class='metric-grid'>"+''.join(metric(key,counts[key] if key in counts else "Sin medición",
-            (page.reason if page.source.startswith("Cierre de aprendizaje") else 'Comparaciones en la muestra publicada')
-            if counts else page.reason.split(" · ")[0],
-            kind='number' if counts else 'text')
-            for key in ('WOULD_CONFIRM','WOULD_WARN','WOULD_REJECT','INSUFFICIENT_EVIDENCE'))+"</div>"
-        selector = (_session_selector("Rueda de aprendizaje", p.filters.get("rueda") or page.learning_session or "")
-                    if page.source.startswith("Cierre de aprendizaje") else "")
-        return links+note+selector+decision_panel+cards+render_table(p,destination,tab,page,'Aprendizaje contrafáctico histórico',
-            fields('symbol|Ticker;profile|Perfil SHADOW;original_decision|Decisión factual;evidence_at|Fecha de evidencia|datetime;outcome|Comparación|status;currency|Moneda'),
-            fields('family|Familia;market|Mercado;settlement|Liquidación;candidate_id|Evidence ID;compared_at|Comparación|time;reason|Límite / fundamento;entry_authority|Autoridad de entrada'),
-            note='WOULD_CONFIRM/WARN/REJECT exige publicación comparable y clocks válidos. Un reporte antiguo sigue visible como histórico; no acredita salud LIVE.')
+        if selected == "comparaciones":
+            page, _ = cf.profiles(p)
+            return links + render_table(
+                p, destination, tab, page, "Comparaciones históricas publicadas",
+                fields("symbol|Ticker;profile|Perfil SHADOW;original_decision|Decisión factual;evidence_at|Fecha de evidencia|datetime;outcome|Comparación|status;currency|Moneda"),
+                fields("family|Familia;market|Mercado;settlement|Liquidación;candidate_id|Evidence ID;compared_at|Comparación|time;reason|Límite / fundamento;entry_authority|Autoridad de entrada"),
+                note="La publicación histórica por perfil aporta resultados de comparación. Falta la clave necesaria para agruparlos por decisión.")
+        decisions = cf.profile_decisions(p)
+        session = p.filters.get("rueda") or getattr(decisions, "learning_session", None)
+        lookups = {k: v for k, v in p.filters.items() if k in POSITION_FILTERS and v}
+        selector = _session_selector("Rueda de aprendizaje (ART)", session or "", p.now.astimezone(TZ).date(),
+                                     action=LEARNING_URL, filters=lookups)
+        paging = {**lookups, "rueda": session, "rules": getattr(decisions, "learning_rules", None),
+                  "revision": getattr(decisions, "learning_revision", None)}
+        legacy = ""
+        if not decisions.rows and decisions.total is None and not session:
+            page, _ = cf.profiles(p)
+            if page.rows or page.total is not None:
+                legacy = (f"<p><a class='button' href='{LEARNING_URL}?channel=comparaciones'>"
+                          "Ver comparaciones históricas por perfil</a></p>")
+        return links + selector + _profile_decisions_panel(decisions, paging) + legacy
     if tab == "performance":
-        return render_table(p, destination, tab, p.performance(), "Performance por moneda / estrategia / familia", PERFORMANCE, PERFORMANCE_DETAIL,
-                            aggregate=True,
-                            note="El win rate se presenta junto a la muestra, los costos, el neto, la expectativa y el profit factor cuando están definidos. La ventaja y la calibración fuera de muestra requieren evidencia propia.")
+        return _period_close_view(p, performance=True)
     if tab == "senales":
         return render_table(p, destination, tab, shadow_rows(p, "signals"), "Señales y cohortes SHADOW",
-                            fields("family|Familia;strategy|Estrategia;state|Fuera de muestra|status;sample_size|Muestra|count;score_bucket|Tramo de puntaje"),
-                            fields("hit_rate|Hit rate|percent;forward_returns|Forward returns;mfe|MFE validada;mae|MAE validada;auc|AUC dataset validado;calibration|Calibración OOS;registry_version|Registry / versión"),
+                            fields("family|Familia;strategy|Estrategia;sample_size|Observaciones|count;"
+                                   "state|Fuera de muestra|status;score_bucket|Tramo de puntaje"),
+                            (*SIGNAL_DETAIL, *fields("auc|AUC fuera de muestra;calibration|Calibración OOS")),
                             aggregate=True,
-                            note="La cohorte SHADOW agrega instrumentos. AUC y calibración requieren la publicación del conjunto de datos correspondiente.")
+                            note="Las cohortes SHADOW resumen observaciones agregadas. AUC y calibración OOS requieren una muestra independiente.")
     if tab == "salidas":
-        return render_table(p, destination, tab, p.positions(closed=True), "Salidas factuales PAPER", CLOSES,
-                            (*CLOSE_DETAIL, *fields("shadow_alternative|Alternativa SHADOW;counterfactual|Same-entry counterfactual;trailing|Experimento trailing;break_even|Experimento break-even")),
-                            note="TP / SL / EOD / MaxHold factuales se conservan. Alternativas SHADOW no modifican la política de salida.")
+        return _period_close_view(p)
     if tab == "historico":
+        from .annual import series_reference
+
         local=p.local_history_summary()
         local_panel = ("<div class='notice' role='note'>Histórico local · " + unverified(
             "No hay una publicación EOD local en el almacén histórico." if local.get("reason") == "LOCAL_EOD_NOT_PUBLISHED"
@@ -167,15 +368,37 @@ def render(p, destination, tab):
             from .projection import json_object
             identity=json_object(row["identity_json"]); body=json_object(row["body_json"])
             local_panel += "<p class='muted'>" + e(str(identity.get("symbol"))+" / "+str(identity.get("currency"))+" / "+str(identity.get("settlement"))+" · "+str(row["session"])+" · "+str(body.get("quality"))+" · minutos "+str(body.get("captured_minutes"))+"/"+str(body.get("expected_minutes"))+" · faltantes "+str(body.get("missing_minutes"))+" · publicación "+clock_text(row["known_at"])) + "</p>"
-        return local_panel + render_table(p, destination, tab, p.history(), "Calidad & coverage histórica",
-                            fields("symbol|Ticker;family|Familia;row_count|Filas históricas|number;series_last_session|Última sesión;freshness|Sesiones históricas|status"),
-                            fields("date_from|Desde;date_to|Hasta;expected_last_session|Última sesión esperada;last_ingest_at|Última ingesta|time;ingest_freshness|Frescura de ingesta|status;coverage|Coverage;gaps|Gaps;depth|Profundidad;candles|Velas;readiness_authority|Autoridad sobre readiness;source|Fuente"),
-                            note="Histórico es calidad de datos; nunca gobierna RUNTIME_READY ni autoriza estrategias.")
+        trade_filters = {key: p.filters[key] for key in POSITION_FILTERS if p.filters.get(key)}
+        trade_path = "/analitica/salidas" + ("?" + urlencode(trade_filters) if trade_filters else "")
+        navigation = ("<div class='header-actions'><a class='button' href='/analitica/anual'>Abrir análisis anual por instrumento</a>"
+                      f"<a class='button' href='{e(trade_path)}'>Consultar historial de cierres PAPER</a></div>")
+        page = p.history()
+        series_links = []
+        for row in page.rows:
+            if type(row.get("full_ohlc")) is int:
+                row["quality"] = f"{row['full_ohlc']} de {row['row_count']} filas con OHLC completo"
+            reference = series_reference(row)
+            if reference:
+                href, key, limits = reference
+                row["series_limit"] = "Pendiente acreditar " + ", ".join(limits) if limits else "Clave exacta y bases publicadas."
+                label = "Abrir serie anual de " + " · ".join(key)
+                series_links.append(f"<li><a href='{e(href)}'>{e(label)}</a></li>")
+        if series_links:
+            navigation += ("<details class='panel'><summary>Series anuales de esta página</summary><ul>"
+                           + "".join(series_links) + "</ul></details>")
+        return navigation + local_panel + render_table(p, destination, tab, page, "Cobertura de series históricas",
+                            fields("symbol|Ticker;family|Familia;currency|Moneda;row_count|Filas históricas|number;series_last_session|Última sesión ART;freshness|Sesiones históricas|status"),
+                            fields("date_from|Desde;date_to|Hasta;expected_last_session|Última sesión esperada ART;"
+                                   "last_ingest_at|Última ingesta|datetime;ingest_freshness|Frescura de ingesta|status;"
+                                   "price_basis|Base de precio;adjustment_basis|Ajuste;series_limit|Alcance de la evidencia;"
+                                   "quality|Calidad de la serie;readiness_authority|Autoridad sobre readiness;source|Fuente"),
+                            note="Las series de mercado se consultan por instrumento y variante. La última sesión de la serie y la hora de ingesta tienen alcances distintos. La autorización de estrategias se consulta en Trading.")
     if tab == "experimentos":
         return render_table(p, destination, tab, shadow_rows(p, "experiments"), "Registro de experimentos SHADOW / validación",
-                            fields("registry_version|Registry / versión;strategy|Evaluator;state|OOS|status;sample_size|Observaciones|number;entry_authority|Autoridad de entrada"),
-                            fields("preregistered|Preregistro;economic_exit_lab|Economic/exit lab;observations|Observaciones;reason|Limitación;promotion|Promoción automática"),
-                            note="Experimentos preregistrados. NO automatic promotion. OBSERVE_ONLY/SHADOW conservan entry_authority=false.")
+                            fields("family|Familia;strategy|Evaluador;sample_size|Observaciones|count;state|Fuera de muestra|status"),
+                            (*SIGNAL_DETAIL, *fields("reason|Límite de comparabilidad;promotion|Promoción automática")),
+                            aggregate=True,
+                            note="El registro identifica al evaluador SHADOW de cada cohorte. La promoción automática está deshabilitada.")
     if tab == "cierre-diario":
         from .daily import comparison_receipts, current_close, hold_reasons, report_session
         today = p.now.astimezone(TZ).date()

@@ -195,12 +195,22 @@ def test_position_stop_first_crossing_partial_fills_rebound_and_historical_measu
     after_partial = position(ledger, 85)
     assert Decimal(after_partial["remaining_quantity"]) < Decimal(initial["quantity"])
     assert after_partial["trigger"]["book_at"] == stop.book_at and Decimal(after_partial["paid_exit_cost"]) > 0
+    assert after_partial["exit_original_assessment"]["price_state"] == paper_evidence.EXIT_REASONS["STOP_PAPER"]
+    assert after_partial["exit_latest_assessment"]["evaluated_at"] == partial.observed_at
+    assert after_partial["exit_latest_assessment"]["price_state"] == "Bid dentro de los umbrales"
+    assert after_partial["exit_remaining_before"] == initial["quantity"]
+    assert after_partial["exit_first_fill_latency_ms"] == 20000
     assert supervise(final).state == "CLOSED"
     ledger.add_quote(iol(event(price="700",seconds=120)))
     closed = position(ledger, 160, closed=True)
     assert closed["close_reason"] == "STOP_PAPER" and closed["trigger"]["market_source"] == "IOL_REST"
     assert closed["trigger"]["bid"] == str(stop.bid) and closed["trigger"]["bid_size"] == "0"
     assert closed["trigger"]["threshold_price"] == initial["stop_price"]
+    assert closed["exit_original_cause"] == "STOP_PAPER"
+    assert closed["exit_latest_assessment"]["book_at"] == final.book_at
+    assert closed["exit_remaining_before"] == after_partial["remaining_quantity"]
+    assert closed["remaining_quantity"] == "0"
+    assert closed["exit_final_fill_latency_ms"] == 50000
     assert [f["hora"] for f in closed["exit_fills"]] == [partial.observed_at,final.observed_at]
     assert sum(Decimal(f["cantidad"]) for f in closed["exit_fills"]) == Decimal(initial["quantity"])
     assert len({f.label for f in view_common.CLOSES}) == len(view_common.CLOSES)
@@ -211,10 +221,41 @@ def test_position_stop_first_crossing_partial_fills_rebound_and_historical_measu
     # Pre-upgrade closed lots can recover observed outcomes but have no durable first trigger.
     with ledger.connect() as db:
         db.execute("DELETE FROM paper_exit_triggers WHERE paper_id=?", (key,))
+        db.execute("DELETE FROM paper_exit_assessments WHERE paper_id=?", (key,))
     historical = position(ledger, 200, closed=True)
     assert historical["trigger"] is None and "histórica" in historical["trigger_reason"]
     assert (historical["mae"],historical["mfe"]) == (closed["mae"],closed["mfe"])
     assert historical["trigger_reason"] and historical["trajectory_coverage"] == closed["trajectory_coverage"]
+    assert "exit_original_assessment" not in historical and historical["exit_first_fill_latency_ms"] == 20000
+
+
+@pytest.mark.parametrize("price,observed", [("90", "STOP_PAPER"), ("120", "TAKE_PROFIT_PAPER")])
+def test_time_priority_does_not_hide_simultaneous_price_crossing(ledger, price, observed):
+    policy = PaperSessionPolicy()
+    broker = PaperBroker(ledger, session_policy=policy)
+    assert broker._open(event(), Decimal(".8"), {})[0]
+    active, = ledger.open_positions()
+    # 16:55 ART: session exit and max hold have elapsed. Use a book with
+    # independent source, receipt and evaluation clocks and zero depth.
+    book_time = datetime.fromisoformat("2026-12-02T16:55:00-03:00")
+    receive_time = book_time + timedelta(milliseconds=250)
+    eval_time = receive_time + timedelta(milliseconds=500)
+    book = replace(quote(price=price, at=book_time.isoformat(), bid_size="0"),
+                   observed_at=receive_time.isoformat())
+    supervisor = PositionExitSupervisor(broker, clock_fn=lambda: eval_time, session_policy=policy,
+                                        max_hold_minutes=60)
+    result = supervisor.supervise(active, book, eval_time.isoformat())
+    assert (result.cause, result.state) == ("EOD_PAPER", "EXIT_PENDING_NO_LIQUIDITY")
+    with Store(ledger.path, now=eval_time) as store:
+        row, = Projection(store).positions().rows
+    original = row["exit_original_assessment"]
+    assert row["exit_original_cause"] == "EOD_PAPER" and row["trigger"] is None
+    assert original["time_rules"] == "EOD_PAPER · MAX_HOLD_PAPER"
+    assert original["price_state"] == paper_evidence.EXIT_REASONS[observed]
+    assert original["bid"] == str(book.bid) and original["bid_size"] == "0"
+    assert original["book_to_receipt_ms"] == 250 and original["receipt_to_exit_ms"] == 500
+    assert row["remaining_quantity"] == active["quantity"]
+    assert "exit_final_fill_latency_ms" not in row
 
 
 def test_ask_short_and_contradictory_or_late_book_excluded(ledger):
@@ -231,8 +272,9 @@ def test_ask_short_and_contradictory_or_late_book_excluded(ledger):
     assert Decimal(result["mfe"]) == Decimal("9.90") and result["executable_mark"] == "NO_VERIFICADO"
 
 
-@pytest.mark.parametrize("family", ["BONOS","OBLIGACIONES"])
-def test_signed_native_first_stop_persisted_before_immediate_close(tmp_path, monkeypatch, family):
+@pytest.mark.parametrize("family,cause", [("BONOS", "STOP_PAPER"), ("OBLIGACIONES", "STOP_PAPER"),
+                                         ("BONOS", "MAX_HOLD_PAPER")])
+def test_signed_native_intent_persisted_before_immediate_close(tmp_path, monkeypatch, family, cause):
     from test_rc6_fi_market_sale_authority import setup, AT, MILLISECOND, RELEASE
     import rc6_fixed_income_sale_authority as authority
     import rc6_paper_causal_decision_receipt as receipt
@@ -244,24 +286,32 @@ def test_signed_native_first_stop_persisted_before_immediate_close(tmp_path, mon
     q = store.latest_quote(p)
     def signed_after_decision(decision):
         with store.connect() as db:
-            assert db.execute("SELECT bid FROM paper_exit_triggers WHERE paper_id=?", (key,)).fetchone()[0] == str(q.bid)
+            assert db.execute("SELECT cause FROM paper_exit_intents WHERE paper_id=?", (key,)).fetchone()[0] == cause
+            original = db.execute("SELECT evidence_json FROM paper_exit_assessments WHERE paper_id=? AND phase='ORIGINAL'",
+                                  (key,)).fetchone()
+            assert f'"bid":"{q.bid}"' in original[0]
         assert receipt.attest_after_commit(store.path, decision_key=decision, signing_key_path=signer,
                                            expected_release_sha256=RELEASE)["signature_created"]
         book(30, 100)
         return authority.attest_market_sale_book2(store.path,decision_key=decision,signing_key_path=signer,release=RELEASE)
     when = (AT+50*MILLISECOND).isoformat()
     broker = PaperBroker(store,clock_fn=lambda:when,market_sale_witness=signed_after_decision)
-    result = PositionExitSupervisor(broker,clock_fn=lambda:when,max_hold_minutes=100000).supervise(
+    result = PositionExitSupervisor(broker,clock_fn=lambda:when,
+                                    max_hold_minutes=100000 if cause == "STOP_PAPER" else 1).supervise(
         p,q,(AT+10*MILLISECOND).isoformat())
-    assert (result.state,result.cause)==("CLOSED","STOP_PAPER")
+    assert (result.state,result.cause)==("CLOSED",cause)
     with store.connect() as db:
         trigger = db.execute("SELECT * FROM paper_exit_triggers WHERE paper_id=?",(key,)).fetchone()
-    assert (trigger["cause"],trigger["threshold_price"],trigger["book_at"],trigger["market_source"]) == (
-        "STOP_PAPER","100",q.book_at,"PPI")
+    if cause == "STOP_PAPER":
+        assert (trigger["cause"],trigger["threshold_price"],trigger["book_at"],trigger["market_source"]) == (
+            cause,"100",q.book_at,"PPI")
+    else:
+        assert trigger is None
     with Store(store.path, now=AT+50*MILLISECOND) as ro:
         displayed = Projection(ro).positions(closed=True).rows[0]
     assert displayed["close_reason"] == "FI_PAPER_MARKET_SALE_MODELED_SETTLEMENT"
-    assert displayed["trigger"]["cause"] == "STOP_PAPER" and displayed["exit_fills"]
+    assert displayed["exit_original_cause"] == cause and displayed["exit_fills"]
+    assert displayed["exit_original_assessment"]["price_state"] == paper_evidence.EXIT_REASONS["STOP_PAPER"]
 
 
 def test_legacy_fi_sale_without_trigger_cannot_attribute_a_later_book(tmp_path, monkeypatch):

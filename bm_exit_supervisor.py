@@ -65,6 +65,11 @@ def init_schema(store):
           cause TEXT NOT NULL, evaluated_at TEXT NOT NULL, book_at TEXT NOT NULL,
           received_at TEXT NOT NULL, threshold_price TEXT NOT NULL,
           bid TEXT NOT NULL, bid_size TEXT NOT NULL, market_source TEXT);
+        CREATE TABLE IF NOT EXISTS paper_exit_assessments(
+          paper_id TEXT NOT NULL REFERENCES paper_positions(paper_id),
+          phase TEXT NOT NULL CHECK(phase IN ('ORIGINAL','LATEST')),
+          evaluated_at TEXT NOT NULL, clock_us INTEGER NOT NULL,
+          evidence_json TEXT NOT NULL, PRIMARY KEY(paper_id,phase));
         CREATE TABLE IF NOT EXISTS paper_future_exit_intents(
           lifecycle_id TEXT PRIMARY KEY REFERENCES paper_future_positions(lifecycle_id),
           state TEXT NOT NULL, cause TEXT, due_at TEXT, blocked_reason TEXT NOT NULL,
@@ -153,7 +158,7 @@ class PositionExitSupervisor:
         with self.store.connect() as c:
             c.execute("INSERT OR REPLACE INTO paper_supervisor_state VALUES(1,?,?,?)", (at,state,detail))
 
-    def _persist(self, p, verdict, at, attempted=False, trigger=None):
+    def _persist(self, p, verdict, at, attempted=False, trigger=None, assessment=None):
         with self.store.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             actual = c.execute("SELECT status FROM paper_positions WHERE paper_id=?", (p["paper_id"],)).fetchone()
@@ -161,11 +166,24 @@ class PositionExitSupervisor:
                 return Verdict(p["paper_id"], "WATCH_POSITION_MISSING", verdict.cause,
                                "La posición desapareció antes de conciliar el fill")
             if actual[0] == "CLOSED":
-                return Verdict(p["paper_id"], "CLOSED", verdict.cause, "Fill ya registrado")
+                closed_intent = c.execute("SELECT cause FROM paper_exit_intents WHERE paper_id=?",
+                                          (p["paper_id"],)).fetchone()
+                return Verdict(p["paper_id"], "CLOSED", closed_intent[0] if closed_intent else verdict.cause,
+                               "Fill ya registrado")
             if actual[0] != "OPEN":
                 verdict = Verdict(p["paper_id"],"WATCH_INVALID_LEDGER",verdict.cause,
                                   "Estado de posición no reconocido; requiere conciliación")
             previous = c.execute("SELECT * FROM paper_exit_intents WHERE paper_id=?", (p["paper_id"],)).fetchone()
+            if previous:
+                try:
+                    evaluated_earlier = utc_microseconds(at) < utc_microseconds(previous["supervised_at"])
+                except (ValueError, TypeError):
+                    evaluated_earlier = False
+                if evaluated_earlier:
+                    return Verdict(p["paper_id"], "WATCH_OUT_OF_ORDER_EVALUATION", previous["cause"],
+                                   "La ronda de salida es anterior a la ya asentada")
+                if previous["cause"] and verdict.state == "OPEN":
+                    return Verdict(p["paper_id"], previous["state"], previous["cause"], previous["blocked_reason"])
             due = previous["due_at"] if previous else None
             cause = (previous["cause"] if previous else None) or verdict.cause
             c.execute("""INSERT INTO paper_exit_intents VALUES(?,?,?,?,?,?,?)
@@ -174,21 +192,33 @@ class PositionExitSupervisor:
               supervised_at=excluded.supervised_at,attempts=excluded.attempts""",
               (p["paper_id"],verdict.state,cause,due or (at if cause else None),verdict.reason,at,
                (previous["attempts"] if previous else 0) + int(attempted)))
-            first_trigger = trigger and verdict.cause == cause and not (previous and previous["cause"])
-            if first_trigger:
-                # A legacy FI decision could have committed before its generic
-                # exit-state write. Its later retry is not the original trigger.
-                earlier_fi = p.get("asset_class") in {"BONOS", "OBLIGACIONES"} and c.execute(
-                    "SELECT 1 FROM paper_fi_sale_witness_handoff WHERE paper_id=?", (p["paper_id"],)).fetchone()
-                if not earlier_fi:
-                    c.execute("""INSERT OR IGNORE INTO paper_exit_triggers
-                      (paper_id,cause,evaluated_at,book_at,received_at,threshold_price,bid,bid_size,market_source)
-                      VALUES(?,?,?,?,?,?,?,?,?)""", (p["paper_id"], cause, at, *trigger))
+            new_intent = cause and not (previous and previous["cause"])
+            first_trigger = trigger and verdict.cause == cause and new_intent
+            # A legacy FI decision could have committed before its generic
+            # exit-state write. Its later retry is not the original trigger.
+            earlier_fi = new_intent and p.get("asset_class") in {"BONOS", "OBLIGACIONES"} and c.execute(
+                "SELECT 1 FROM paper_fi_sale_witness_handoff WHERE paper_id=?", (p["paper_id"],)).fetchone()
+            if first_trigger and not earlier_fi:
+                c.execute("""INSERT OR IGNORE INTO paper_exit_triggers
+                  (paper_id,cause,evaluated_at,book_at,received_at,threshold_price,bid,bid_size,market_source)
+                  VALUES(?,?,?,?,?,?,?,?,?)""", (p["paper_id"], cause, at, *trigger))
+            if cause and assessment is not None:
+                evidence = json.dumps({**assessment, "state": verdict.state, "detail": verdict.reason},
+                                      ensure_ascii=False, separators=(",", ":"))
+                clock_us = utc_microseconds(at)
+                c.execute("""INSERT INTO paper_exit_assessments VALUES(?,'LATEST',?,?,?)
+                    ON CONFLICT(paper_id,phase) DO UPDATE SET evaluated_at=excluded.evaluated_at,
+                    clock_us=excluded.clock_us,evidence_json=excluded.evidence_json
+                    WHERE excluded.clock_us>=paper_exit_assessments.clock_us""",
+                    (p["paper_id"], at, clock_us, evidence))
+                if new_intent and not earlier_fi:
+                    c.execute("INSERT OR IGNORE INTO paper_exit_assessments VALUES(?,'ORIGINAL',?,?,?)",
+                              (p["paper_id"], at, clock_us, evidence))
             if not previous or (previous["state"],previous["cause"]) != (verdict.state,cause):
                 c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
                           (at,"PRODUCTION_PAPER","PAPER_EXIT_STATE",p["paper_id"],
                            f"{verdict.state}; {cause or 'NONE'}; {verdict.reason}"))
-        if cause and not (previous and previous["cause"]):
+        if new_intent:
             self._probe(p["paper_id"], "INTENT_COMMITTED", self.clock_fn(), cause)
         return Verdict(p['paper_id'],verdict.state,cause,verdict.reason)
 
@@ -258,15 +288,19 @@ class PositionExitSupervisor:
             previous = c.execute("SELECT * FROM paper_exit_intents WHERE paper_id=?", (p["paper_id"],)).fetchone()
         cause = previous["cause"] if previous else None
         trigger = None
+        assessment = {"eod_due": None, "hold_cause": None, "price_state": "BOOK_UNAVAILABLE",
+                      "remaining_before": str(p["quantity"]) if p.get("quantity") is not None else None}
         def verdict(state, reason):
             if cause and not (previous and previous["cause"]):
                 self._probe(p["paper_id"], "CONDITION", self.clock_fn(), cause)
-            return self._persist(p, Verdict(p["paper_id"],state,cause,reason), at, trigger=trigger)
+            return self._persist(p, Verdict(p["paper_id"],state,cause,reason), at,
+                                 trigger=trigger, assessment=assessment)
         try:
             age = (utc_microseconds(at) - utc_microseconds(p["opened_at"])) / 60_000_000
             if age < 0:
                 return verdict("WATCH_INVALID_CLOCK", "Apertura posterior al reloj")
-            if not cause and self.session_policy and self.session_policy.exit_due(p, at):
+            assessment["eod_due"] = False
+            if self.session_policy and self.session_policy.exit_due(p, at):
                 # EOD seguro por defecto: el motor queda flat al cierre.
                 # CARRY_ELIGIBLE es opt-in y no se activa en este deploy:
                 # solo conserva acciones/CEDEARs para una validacion posterior
@@ -278,7 +312,8 @@ class PositionExitSupervisor:
                     and asset_class in {"ACCIONES", "CEDEARS", "EQUITIES", "CEDEAR"}
                 )
                 if not carry_eligible:
-                    cause = "EOD_PAPER"
+                    assessment["eod_due"] = True
+                    cause = cause or "EOD_PAPER"
             hold_limit = self.max_hold_minutes
             is_scalping = False
             try:
@@ -299,8 +334,9 @@ class PositionExitSupervisor:
                     if reviewed_hold <= 0:
                         return verdict("WATCH_INVALID_CLOCK", "Horizonte auditado anterior a la apertura")
                     hold_limit = min(hold_limit, reviewed_hold)
-            if not cause and age >= hold_limit:
-                cause = "SCALPING_MAX_HOLD_PAPER" if is_scalping else "MAX_HOLD_PAPER"
+            if age >= hold_limit:
+                assessment["hold_cause"] = "SCALPING_MAX_HOLD_PAPER" if is_scalping else "MAX_HOLD_PAPER"
+                cause = cause or assessment["hold_cause"]
         except (ValueError, TypeError):
             return verdict("WATCH_INVALID_CLOCK", "Fecha de apertura inválida")
         prefix = "EXIT_PENDING_" if cause else "WATCH_"
@@ -338,11 +374,25 @@ class PositionExitSupervisor:
             except (KeyError, OSError, ValueError, TypeError) as exc:
                 reason = str(exc) if str(exc).startswith("FI_") else "FI_IOL_HELD_BOOK_UNVERIFIED"
                 return verdict(prefix + "FI_NATIVE_EVIDENCE", reason)
-        # El stop puede dispararse con precio y cantidad cero: decide salir y
+        # El stop puede dispararse con profundidad cero: decide salir y
         # conserva la intención; la ejecución todavía exige profundidad.
+        # Registrar el cruce observado aun si la causa vinculante es temporal
+        # o si la posición conserva una intención de una ronda anterior.
+        price_cause, threshold = None, None
+        try:
+            stop, target = Decimal(p["stop_price"]), Decimal(p["target_price"])
+            if bid <= stop:
+                price_cause, threshold = "STOP_PAPER", str(stop)
+            elif bid >= target:
+                price_cause, threshold = "TAKE_PROFIT_PAPER", str(target)
+            assessment["price_state"] = price_cause or "WITHIN_THRESHOLDS"
+        except (KeyError, ArithmeticError, TypeError, ValueError):
+            assessment["price_state"] = "THRESHOLDS_UNVERIFIED"
+            if not cause:
+                return verdict("WATCH_INVALID_LEDGER", "Umbrales de salida inválidos")
         # Take Profit shadow: evalúa neto/costos/impuesto configurado sin
         # cambiar el disparador vigente ni cerrar por sí mismo.
-        if not cause and bid >= Decimal(p["target_price"]):
+        if not cause and price_cause == "TAKE_PROFIT_PAPER":
             try:
                 import rc6_cost_settlement_takeprofit_shadow as shadow_costs
                 features = json.loads(p.get("features_json") or "{}")
@@ -358,13 +408,7 @@ class PositionExitSupervisor:
             except Exception as exc:
                 self.store.event("TAKE_PROFIT_SHADOW_ERROR",
                                  f"{p['paper_id']}: {type(exc).__name__}")
-        if not cause and bid <= Decimal(p["stop_price"]):
-            cause, threshold = "STOP_PAPER", p["stop_price"]
-        elif not cause and bid >= Decimal(p["target_price"]):
-            cause, threshold = "TAKE_PROFIT_PAPER", p["target_price"]
-        else:
-            threshold = None
-        if threshold is not None:
+        if cause or price_cause:
             # IOL's depth normalizer marks its own Quote IOL_REST. A metadata
             # catalog or a TEST_FIXTURE tag does not identify a market feed.
             source = "IOL_REST" if q.metadata_source == "IOL_REST" else None
@@ -379,7 +423,11 @@ class PositionExitSupervisor:
                         source = "PPI"
                 except (ValueError, TypeError, KeyError, ArithmeticError):
                     pass
-            trigger = (q.book_at, q.observed_at, threshold, str(bid), str(size), source)
+            assessment.update(book_at=q.book_at, received_at=q.observed_at, threshold_price=threshold,
+                              bid=str(bid), bid_size=str(size), market_source=source)
+            if not cause:
+                cause = price_cause
+                trigger = (q.book_at, q.observed_at, threshold, str(bid), str(size), source)
         if not cause:
             return verdict("OPEN", "Dentro de parámetros")
         if size * self.broker.participation <= 0:
@@ -393,11 +441,12 @@ class PositionExitSupervisor:
                 from rc6_fixed_income_sale_witness import read_witness, replan
 
                 key = None
-                if trigger:
-                    # The native SELL decision and fill may commit in this very
-                    # call. Commit its threshold first, including on a restart.
-                    verdict("EXIT_DUE", "Cruce registrado; venta nativa PAPER pendiente")
-                    trigger = None
+                # The native SELL decision may commit in this call even after
+                # a time exit. Persist the intent before invoking its writer.
+                committed = verdict("EXIT_DUE", "Salida decidida; venta nativa PAPER pendiente")
+                if committed.state != "EXIT_DUE":
+                    return committed
+                cause, trigger = committed.cause, None
                 try:
                     key = prepare_market_sale(self.store, p, q, cause, at)
                     witness = (self.market_sale_witness(key) if self.market_sale_witness
@@ -421,7 +470,10 @@ class PositionExitSupervisor:
                         replan(self.store, key, reason)
                     return verdict("EXIT_PENDING_FI_NATIVE_EVIDENCE", reason[:180])
             return verdict("EXIT_PENDING_FI_NATIVE_EVIDENCE", "FI_NATIVE_EVIDENCE_REQUIRED")
-        verdict("EXIT_DUE", "Salida decidida; pendiente de fill")
+        committed = verdict("EXIT_DUE", "Salida decidida; pendiente de fill")
+        if committed.state != "EXIT_DUE":
+            return committed
+        cause = committed.cause
         reason = "El ejecutor no confirmó un cierre"
         try:
             self.close_fn(p, q, cause, as_of=at)
@@ -440,7 +492,8 @@ class PositionExitSupervisor:
                                'Fill parcial registrado; remanente '+remaining['quantity'])
         except Exception as exc:
             reason = "Error del ejecutor: " + type(exc).__name__
-        return self._persist(p, Verdict(p["paper_id"],"EXIT_PENDING_EXECUTION",cause,reason),at,attempted=True)
+        return self._persist(p, Verdict(p["paper_id"],"EXIT_PENDING_EXECUTION",cause,reason),at,
+                             attempted=True, assessment=assessment)
 
     def tick(self, quotes=None):
         at = aware_datetime(self.clock_fn()).isoformat()

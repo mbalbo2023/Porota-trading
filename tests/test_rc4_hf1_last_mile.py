@@ -31,7 +31,7 @@ class Store:
         return c
 
 
-def test_pending_diagnostic_uses_symbol_alias_and_elapsed_boundary(tmp_path):
+def test_pending_diagnostic_uses_symbol_alias_and_elapsed_boundary(tmp_path, monkeypatch):
     db = tmp_path / "paper.db"
     c = sqlite3.connect(db)
     c.executescript("""
@@ -54,10 +54,17 @@ def test_pending_diagnostic_uses_symbol_alias_and_elapsed_boundary(tmp_path):
               ("PAPER-1", "ARS", "100", None, "PENDING_CONFIRMATION"))
     c.commit(); c.close()
 
+    monkeypatch.delenv("PAPER_T1_FULL_DATE_RELEASE", raising=False)
+    disabled = diag.snapshot(Store(db), "2026-09-04T12:00:00-03:00")
+    assert disabled["rows"][0]["state"] == "PENDING_CONFIRMATION"
+    assert disabled["rows"][0]["modeled_available_at"] == "2026-09-03T00:00:00-03:00"
+    assert disabled["rows"][0]["paper_available_at"] is None and disabled["live_pending"] == "100"
+    monkeypatch.setenv("PAPER_T1_FULL_DATE_RELEASE", "true")
     snap = diag.snapshot(Store(db), "2026-09-04T12:00:00-03:00")
     assert snap["state"] == "READY"
     assert snap["rows"][0]["ticker"] == "ALUA"
     assert snap["rows"][0]["state"] == "AVAILABLE_AFTER_FULL_SETTLEMENT_DATE"
+    assert snap["rows"][0]["paper_available_at"] == disabled["rows"][0]["modeled_available_at"]
     assert snap["live_pending"] == "0"
 
 

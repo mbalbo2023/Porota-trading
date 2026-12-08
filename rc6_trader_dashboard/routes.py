@@ -28,10 +28,22 @@ def build_page(path, params, database_path):
         raise HTTPException(404, "Subview no disponible")
     params = desk_query(view_path(destination, tab), params)
     filters = {k: str(v)[:(512 if k == "identity" else 80)] for k, v in params.items() if k in FILTERS}
+    if (destination.key, tab) == ("riesgo", "resumen") and params.get("caja") == "cobros":
+        filters["caja"] = "cobros"
+        if params.get("sale_day"):
+            filters["sale_day"] = str(params["sale_day"])[:11]
     if (destination.key, tab) in {("trading", "resumen"), ("universo", "familias")} and params.get("family_view") in ("shadow", "fuentes", "motores"):
         filters["family_view"] = params["family_view"]
     if destination.key == "analitica" and tab in {"contrafactuales", "cierre-diario"} and params.get("rueda"):
         filters["rueda"] = str(params["rueda"])[:11]
+    if destination.key == "analitica" and tab == "contrafactuales":
+        for name, limit in (("mes", 7), ("rules", 80), ("revision", 10)):
+            if name in params:
+                filters[name] = str(params[name])[:limit + 1]
+    if destination.key == "analitica" and tab in {"performance", "salidas"}:
+        for name in ("desde", "hasta"):
+            if name in params:
+                filters[name] = str(params[name])[:11]
     if destination.key == "analitica" and tab in {"historico", "anual"}:
         # PPI adjustment keys include the provider plus its complete request-family selector.
         # Keep one excess character so an oversized key can be rejected without matching a prefix.
@@ -41,7 +53,8 @@ def build_page(path, params, database_path):
                 filters[name] = str(params[name])[:limit + 1]
     # Counterfactual sub-tabs use "channel=exits". It is not a funnel channel;
     # carrying that query to another Analytics tab must not erase its cohort.
-    if destination.key == "analitica" and tab != "contrafactuales" and filters.get("channel") in {"profiles", "gates", "exits"}:
+    if destination.key == "analitica" and tab != "contrafactuales" and filters.get("channel") in {
+            "profiles", "gates", "exits", "receipts", "receipt-history", "rendimiento", "comparaciones"}:
         filters.pop("channel")
     start = perf_counter()
     with Store(database_path) as store:

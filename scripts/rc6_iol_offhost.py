@@ -125,6 +125,7 @@ DOMAINS = {
     "family_lifecycles": (FI_RUNTIME, FI_EXIT, FI_ROUNDTRIP, FI_LOCKED_EXIT_GUARD,
                           CAUCION_SWEEP, IOL_CAUCION_SWEEP, FCI_CALENDAR, FCI_SETTLEMENT,
                           "tests/test_rc6_fund_attested_settlement.py",
+                          "tests/test_rc6_fund_paper_runtime.py",
                           "tests/test_rc6_option_paper_strategy.py"),
     "connected_family_models": (FAMILY_WORKER, *sorted(set(FAMILY_MODELS.values()))),
     "native_fund_history": ("tests/test_rc6_iol_native_fund_history.py",),

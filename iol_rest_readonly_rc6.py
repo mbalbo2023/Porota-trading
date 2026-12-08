@@ -426,6 +426,10 @@ class IOLRestReadOnly:
                 by_days[days] = None
                 continue
             by_days[days] = None
+            # The query scopes older responses that omit currency. An explicit
+            # conflicting currency must never be relabelled by that query.
+            if "currency" in row and row["currency"] != currency:
+                continue
             try:
                 stamp = datetime.fromisoformat(row["due_date"].replace("Z", "+00:00"))
                 # due_date names a civil maturity, including provider encodings

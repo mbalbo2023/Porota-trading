@@ -50,6 +50,70 @@ def page(db, route, **params):
     return BeautifulSoup(html, "html.parser").select_one("#terminal-content").get_text(" ", strip=True)
 
 
+def test_cash_uses_one_currency_cut_and_pages_partial_t1_receipts(dashboard, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    cut = datetime.fromisoformat("2026-12-09T23:59:59.999999-03:00")
+    traces = []
+    monkeypatch.setattr(routes, "Store", lambda path: Store(path, now=cut, trace=traces.append))
+    monkeypatch.setenv("PAPER_T1_FULL_DATE_RELEASE", "true")
+    with sqlite3.connect(dashboard) as db:
+        for column in ("cash", "pending_proceeds", "exposure", "caucion_principal", "caucion_accrued",
+                       "realized_pnl", "unrealized_pnl"):
+            db.execute(f"ALTER TABLE paper_equity_by_currency ADD COLUMN {column} TEXT")
+        db.execute("ALTER TABLE paper_fills ADD COLUMN filled_at TEXT")
+        db.executescript("""
+            CREATE TABLE paper_sale_receivables(paper_id,currency,net_proceeds,available_at,basis);
+            CREATE TABLE paper_spot_sales(paper_id,fill_id,net_proceeds,available_at,basis);
+        """)
+        db.execute("INSERT INTO paper_equity_by_currency VALUES(1,'ARS','318680.7885',?,'1000',"
+                   "'315363.2885','2000','300','15','70','12')", (cut.isoformat(),))
+        db.execute("INSERT INTO paper_valuation_quality VALUES('ARS',?,'OTHER_CUT',11)", (STAMP,))
+        sale_at = "2026-12-04T16:35:00-03:00"
+        for index in range(13):
+            currency = "USD" if index == 12 else "ARS"
+            status = "OPEN" if index == 11 else "CLOSED"
+            db.execute("INSERT INTO paper_positions VALUES(?,?,?,?, 'BYMA','ACCIONES','A-24HS',?,?,'1','0','2','{}',NULL,"
+                       "'PRODUCTION_PAPER')", (str(index), f"VENTA{index}", status, currency, STAMP,
+                                                sale_at if status == "CLOSED" else None))
+            db.execute("INSERT INTO paper_fills VALUES(?,?,'SELL_SIMULATED',?)", (index, str(index), sale_at))
+            if status == "OPEN":
+                db.execute("INSERT INTO paper_spot_sales VALUES(?,?,'29363.2885',NULL,'PENDING_CONFIRMATION')",
+                           (str(index), index))
+            else:
+                db.execute("INSERT INTO paper_sale_receivables VALUES(?,?,'26000',NULL,'PENDING_CONFIRMATION')",
+                           (str(index), currency))
+    summary = page(dashboard, "/riesgo")
+    assert "Cobros a liquidar" in summary and "315.363,2885 ARS" in summary
+    assert "Corte del ledger" in summary and "Ajuste implícito del corte 2,50 ARS" in summary
+    assert "otro corte de valuación" in summary and "OTHER_CUT" not in summary
+    assert not any("paper_sale_receivables" in query or "paper_spot_sales" in query for query in traces)
+
+    filters = {"caja": "cobros", "currency": "ARS", "sale_day": "2026-12-04"}
+    markup, _ = routes.build_page("/riesgo", filters, dashboard)
+    desk = BeautifulSoup(markup, "html.parser")
+    assert len(desk.select("tr[data-row]")) == 10
+    assert "09/12 23:59:59 ART" in desk.select_one("#terminal-content .source-line").get_text()
+    assert "2026-12-09" in desk.get_text() and "10/12/2026 00:00:00 ART" in desk.get_text()
+    assert "Pendiente hasta la frontera PAPER" in desk.get_text()
+    next_url = desk.find("a", string="Mostrar 10 más")["href"]
+    assert parse_qs(urlsplit(next_url).query) == {k: [v] for k, v in {**filters, "offset": "10"}.items()}
+    later_rows = page(dashboard, "/riesgo", **filters, offset="10")
+    assert "VENTA12" not in later_rows
+    assert "Venta parcial" in desk.get_text() and "29.363,2885 ARS" in desk.get_text()
+    assert "Sin ventas registradas" in page(dashboard, "/riesgo", **{**filters, "sale_day": "2026-12-03"})
+    assert "Elegí una fecha ART" in page(dashboard, "/riesgo", **{**filters, "sale_day": "2026-12-10"})
+
+    cut = datetime.fromisoformat("2026-12-10T00:00:00-03:00")
+    with sqlite3.connect(dashboard) as db:
+        db.execute("UPDATE paper_equity_by_currency SET measured_at=?,pending_proceeds='0',cash='316363.2885'",
+                   (cut.isoformat(),))
+    assert "Disponible tras completar la fecha de liquidación" in page(dashboard, "/riesgo", **filters)
+    monkeypatch.delenv("PAPER_T1_FULL_DATE_RELEASE", raising=False)
+    modeled_only = page(dashboard, "/riesgo", **filters)
+    assert "Frontera cumplida · liberación de caja sin verificar" in modeled_only
+    assert "Disponible tras completar" not in modeled_only
+
 
 def test_exposure_currency_bookmark_is_visible_paginated_and_local(dashboard):
     from urllib.parse import parse_qs, urlsplit

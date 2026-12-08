@@ -34,21 +34,29 @@ def _limits(key):
     return missing
 
 
+def series_reference(row):
+    """Use the observed series key for the link, including its monetary basis."""
+    key = tuple(row.get(name) for name in SERIES_KEY)
+    if not all(isinstance(value, str) and value.strip() for value in key):
+        return None
+    identity = json.dumps(key[:len(IDENTITY)], ensure_ascii=False, separators=(",", ":"))
+    params = {"identity": identity, **dict(zip(BASES, key[-2:]))}
+    return "/analitica/anual?" + urlencode(params), key, _limits(key)
+
+
 def _selector(p, destination, tab):
     page = p.history()
     links = []
     for row in page.rows:
-        key = tuple(row.get(name) for name in SERIES_KEY)
-        if not all(isinstance(value, str) and value.strip() for value in key):
+        reference = series_reference(row)
+        if reference is None:
             continue
-        ident = key[:len(IDENTITY)]
-        params = {"identity": json.dumps(ident, ensure_ascii=False, separators=(",", ":")), **dict(zip(BASES, key[-2:]))}
-        limits = _limits(key)
+        href, key, limits = reference
         kind = "Referencia del proveedor" if limits else "Serie con identidad y bases acreditadas"
         row["series_kind"] = kind
         row["series_limit"] = ", ".join(limits) if limits else "Identidad y bases presentes en la fuente."
         label = " / ".join(key) + " · " + kind
-        links.append(f"<a class='button' href='/analitica/anual?{e(urlencode(params))}'>{e(label)}</a>")
+        links.append(f"<a class='button' href='{e(href)}'>{e(label)}</a>")
     selector_status = ""
     if not links:
         if page.reason:

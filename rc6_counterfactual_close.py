@@ -10,17 +10,24 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import time
 
 from ak_byma_calendar import es_dia_habil_operativo
 from cg_paper_workspace import artifact_root, checked_path, database_path, identity_from_connection
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
 from rc6_postclose_source_contract import ART
-from rc6_shadow_profiles import PROFILE_ORDER
+from rc6_shadow_profiles import PROFILE_ORDER, SHADOW_CONSERVATIVE_V1, policy_parameters
 from scripts.rc6_source_cycle_dispatch import postclose_window
 
 DB_NAME = "counterfactual_learning.sqlite"
-PREVIOUS_RULES = "rc6.entry-profile-comparison.v1"
-RULES = "rc6.entry-profile-comparison.v2"
+ORIGINAL_RULES = "rc6.entry-profile-comparison.v1"
+PREVIOUS_RULES = "rc6.entry-profile-comparison.v2"
+CONSERVATIVE_RULES = "rc6.entry-profile-comparison.v3"
+RULES = CONSERVATIVE_RULES
+RULE_VERSIONS = (ORIGINAL_RULES, PREVIOUS_RULES, CONSERVATIVE_RULES)
+PROFILE_LABELS = dict(zip((*PROFILE_ORDER[1:], SHADOW_CONSERVATIVE_V1),
+                          ("balanced", "aggressive", "conservative")))
+VARIANTS = ("symbol", "family", "market", "currency", "settlement")
 OUTCOMES = ("WOULD_CONFIRM", "WOULD_WARN", "WOULD_REJECT", "INSUFFICIENT_EVIDENCE")
 BATCH = 64
 SOURCE = "Cierre de aprendizaje PAPER · perfiles SHADOW"
@@ -44,6 +51,15 @@ CREATE TABLE IF NOT EXISTS comparisons(
  action TEXT, state TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL, evaluated_at TEXT NOT NULL,
  PRIMARY KEY(closure_id,decision_key,profile),
  FOREIGN KEY(closure_id,decision_key) REFERENCES evidence(closure_id,decision_key)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS decision_receipts_v3(
+ closure_id INTEGER NOT NULL, decision_key TEXT NOT NULL, decision_at TEXT NOT NULL,
+ decision_clock TEXT NOT NULL, first_revision INTEGER NOT NULL, factual_reason TEXT, inputs_json TEXT NOT NULL,
+ PRIMARY KEY(closure_id,decision_key),
+ FOREIGN KEY(closure_id,decision_key) REFERENCES evidence(closure_id,decision_key)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS decision_receipt_order ON decision_receipts_v3(closure_id,decision_at DESC,decision_key);
+CREATE TABLE IF NOT EXISTS close_profile_policies(
+ rules TEXT NOT NULL, profile TEXT NOT NULL, policy_json TEXT NOT NULL,
+ PRIMARY KEY(rules,profile)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS close_revisions(
  closure_id INTEGER NOT NULL REFERENCES closures(id), revision INTEGER NOT NULL, manifest TEXT NOT NULL,
  completed_at TEXT NOT NULL, release_sha TEXT, inspected INTEGER NOT NULL, decisions INTEGER NOT NULL,
@@ -190,6 +206,8 @@ def _input_clock_error(payload, quote, captured_at, cutoff):
         if (_clock(runtime["decision_at"]) != decision or _clock(quote["observed_at"]) != captured
                 or decision > cutoff or (not pre_signal and (_clock(runtime["signal_at"]) != signal or signal > decision))):
             return "DECISION_NATIVE_CLOCK_MISMATCH"
+        if RULES == CONSERVATIVE_RULES and decision.astimezone(ART).date() != captured.astimezone(ART).date():
+            return "DECISION_NATIVE_SESSION_MISMATCH"
         native_inputs = inputs.get("entry_signal_inputs")
         if isinstance(native_inputs, dict):
             samples = native_inputs.get("price_samples", [])
@@ -219,6 +237,20 @@ def _scalping_contract_matches(payload, quote, key):
     fingerprint = digest(tuple(quote.get(k) for k in columns))
     expected = f"scalping-native:{fingerprint}:{payload.get('decision_at')}:{quote.get('book_at')}"
     return key == expected
+
+
+def _frozen_inputs(payload, profiles, *, trusted):
+    inputs = payload.get("inputs_used")
+    candidate = inputs.get("candidate") if trusted and isinstance(inputs, dict) else None
+    safety = inputs.get("hard_safety") if trusted and isinstance(inputs, dict) else None
+    keys = ("score", "score_threshold", "spread_bps", "max_spread_bps",
+            "confirmation_count", "required_confirmations")
+    return {"candidate": {key: str(candidate[key])[:80] for key in keys if key in candidate}
+            if isinstance(candidate, dict) else {},
+            "hard_safety": {key[:80]: value is True for key, value in list(safety.items())[:20]}
+            if isinstance(safety, dict) else {},
+            "effective_thresholds": {name: profile["effective_thresholds"] for name, profile in profiles.items()
+                                     if profile.get("effective_thresholds")}}
 
 
 def _insert_result(out, cid, raw, at):
@@ -272,8 +304,30 @@ def _insert_result(out, cid, raw, at):
         factual if trusted else None, state, error or "FROZEN_FACTUAL_DECISION"))
     if kind == "AUXILIARY":
         return
-    profiles = {row["name"]: row for row in _profile_rows(payload)} if not error else {}
-    for name in PROFILE_ORDER[1:]:
+    independent = RULES == CONSERVATIVE_RULES
+    profiles = {row["name"]: row for row in _profile_rows(payload, include_conservative=independent)} if not error else {}
+    if independent:
+        decision_at = _clock(raw["captured_at"])
+        clock_source = "FROZEN_CAPTURE"
+        clock_verified = (not error or error in {"SCALPING_ENTRY_PROFILE_NOT_APPLICABLE",
+                                                 "ENTRY_PROFILE_INPUTS_NOT_RECORDED"}
+                          or error.startswith("ENTRY_PROFILE_NOT_EVALUATED:"))
+        if (clock_verified
+                and payload.get("schema") == "rc6.decision-inputs.v1"
+                and runtime.get("clock_mode") == "NATIVE" and strategy in {"SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE"}
+                and payload.get("decision_at") == runtime.get("decision_at") and payload.get("decision_at")):
+            decision_at = _clock(payload["decision_at"])
+            if decision_at <= _clock(at):
+                clock_source = "NATIVE_DECISION"
+            else:
+                decision_at = _clock(raw["captured_at"])
+        out.execute("""INSERT INTO decision_receipts_v3 VALUES(?,?,?,?,
+                    (SELECT revision+1 FROM closures WHERE id=?),?,?)""", (
+                    cid, key, decision_at.isoformat(timespec="microseconds"), clock_source, cid,
+                    str(decision.get("reason") or "")[:240] if trusted else None,
+                    json.dumps(_frozen_inputs(payload, profiles, trusted=bool(profiles)))))
+    names = (*PROFILE_ORDER[1:], SHADOW_CONSERVATIVE_V1) if independent else PROFILE_ORDER[1:]
+    for name in names:
         p = profiles.get(name, {})
         action = p.get("action")
         outcome = "INSUFFICIENT_EVIDENCE"
@@ -307,12 +361,20 @@ def _run(source, out, at, day):
         cid = cut["id"]
         if (cut["source_dev"], cut["source_inode"]) != (stat.st_dev, stat.st_ino):
             raise SnapshotError("PAPER_SOURCE_REPLACED")
+        if RULES == CONSERVATIVE_RULES:
+            for name in PROFILE_LABELS:
+                policy = json.dumps(policy_parameters(name), sort_keys=True, separators=(",", ":"))
+                out.execute("INSERT OR IGNORE INTO close_profile_policies VALUES(?,?,?)", (RULES, name, policy))
+                published = out.execute("SELECT policy_json FROM close_profile_policies WHERE rules=? AND profile=?",
+                                        (RULES, name)).fetchone()
+                if published["policy_json"] != policy:
+                    raise SnapshotError("LEARNING_POLICY_VERSION_DIVERGED")
         if cut["manifest"] == digest:
             return dict(cut)
         changed = out.execute("""SELECT 1 FROM evidence e LEFT JOIN input_cut i ON e.decision_key=i.k
-                 WHERE e.closure_id IN (SELECT id FROM closures WHERE dataset=? AND session=? AND rules IN (?,?))
+                 WHERE e.closure_id IN (SELECT id FROM closures WHERE dataset=? AND session=? AND rules IN (?,?,?))
                    AND (i.k IS NULL OR e.source_hash<>i.h OR e.captured_at<>i.instant) LIMIT 1""",
-                              (dataset, day.isoformat(), RULES, PREVIOUS_RULES)).fetchone()
+                              (dataset, day.isoformat(), *RULE_VERSIONS)).fetchone()
         if changed:
             raise SnapshotError("IMMUTABLE_DECISION_DIVERGED")
         pending = out.execute("""SELECT k,stamp,h FROM input_cut i WHERE NOT EXISTS(
@@ -336,7 +398,8 @@ def _run(source, out, at, day):
         if ((after.st_dev, after.st_ino) != (stat.st_dev, stat.st_ino)
                 or identity_from_connection(read)["dataset_id"] != dataset):
             raise SnapshotError("PAPER_SOURCE_REPLACED")
-        if n + aux != expected or sum(counts.values()) != n * (len(PROFILE_ORDER)-1):
+        alternatives = len(PROFILE_ORDER) if RULES == CONSERVATIVE_RULES else len(PROFILE_ORDER) - 1
+        if n + aux != expected or sum(counts.values()) != n * alternatives:
             raise SnapshotError("SESSION_COMPARISONS_DO_NOT_RECONCILE")
         out.execute("""UPDATE closures SET revision=revision+1,manifest=?,completed_at=?,release_sha=?,
                     inspected=?,decisions=?,auxiliary=?,counts=? WHERE id=?""", (
@@ -376,9 +439,9 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
             cut = _run(source, out, at, day)
             problem = None
             if session is None:
-                previous = out.execute("""SELECT session FROM closures WHERE dataset=? AND rules IN (?,?)
+                previous = out.execute("""SELECT session FROM closures WHERE dataset=? AND rules IN (?,?,?)
                            AND revision>0 AND session<? ORDER BY session DESC LIMIT 1""",
-                           (cut["dataset"], RULES, PREVIOUS_RULES, day.isoformat())).fetchone()
+                           (cut["dataset"], *RULE_VERSIONS, day.isoformat())).fetchone()
                 if previous:
                     out.execute("SAVEPOINT previous_close")
                     try:
@@ -401,7 +464,74 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
             raise
 
 
-def read_page(*, as_of, offset, limit=10, db_path=None, root=None, session=None):
+def _decision_page(c, cut, offset, limit, filters):
+    independent = cut["rules"] == CONSERVATIVE_RULES
+    if independent:
+        relation = "decision_receipts_v3 d JOIN evidence e USING(closure_id,decision_key)"
+        where = "d.closure_id=? AND d.first_revision<=?"
+        params = [cut["id"], cut["revision"]]
+        receipt = "d.decision_at,d.decision_clock,d.factual_reason AS frozen_reason,d.inputs_json"
+        order = "d.decision_at DESC,d.decision_key"
+        policies = {name: json.loads(policy) for name, policy in c.execute(
+            "SELECT profile,policy_json FROM close_profile_policies WHERE rules=?", (cut["rules"],))}
+        if policies.keys() != PROFILE_LABELS.keys():
+            raise SnapshotError("LEARNING_POLICY_RECEIPT_MISSING")
+    else:
+        relation = "evidence e"
+        where = """e.closure_id=? AND e.kind='DECISION' AND EXISTS(
+                   SELECT 1 FROM comparisons r WHERE r.closure_id=e.closure_id AND r.decision_key=e.decision_key
+                   AND r.evaluated_at<=?)"""
+        params = [cut["id"], cut["completed_at"]]
+        receipt = "e.captured_at AS decision_at,'FROZEN_CAPTURE' AS decision_clock,NULL AS frozen_reason,NULL AS inputs_json"
+        order = "e.captured_at DESC,e.decision_key"
+        policies = {}
+    for key in VARIANTS:
+        if filters.get(key):
+            where += f" AND e.{key}=?"
+            params.append(filters[key])
+    counts = json.loads(cut["counts"])
+    total = cut["decisions"]
+    if len(params) > 2:
+        counts = dict.fromkeys(OUTCOMES, 0)
+        counts.update(c.execute(f"""SELECT r.outcome,count(*) FROM {relation}
+            JOIN comparisons r ON r.closure_id=e.closure_id AND r.decision_key=e.decision_key
+            WHERE {where} AND r.evaluated_at<=? GROUP BY r.outcome""", (*params, cut["completed_at"])))
+        total = sum(counts.values()) // (3 if independent else 2)
+    decisions = c.execute(f"""SELECT e.decision_key,e.symbol,e.family,e.market,e.currency,e.settlement,
+                 e.captured_at AS evidence_at,e.factual AS factual_decision,e.factual_state,e.reason,e.source_hash,
+                 {receipt} FROM {relation} WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?""",
+                          (*params, limit, offset)).fetchall()
+    rows, decision_rows = [], []
+    for decision in decisions:
+        row = dict(decision)
+        inputs = json.loads(row.pop("inputs_json") or "{}")
+        row.update(as_of=row["decision_at"], factual_reason=row.pop("frozen_reason") or row["reason"],
+                   entry_authority=False, session=cut["session"], rules=cut["rules"], revision=cut["revision"],
+                   release_sha=cut["release_sha"], cut_manifest=cut["manifest"])
+        row.setdefault("conservative", None)
+        row["conservative_state"] = "INSUFFICIENT_EVIDENCE"
+        row["conservative_reason"] = "LEGACY_FACTUAL_REFERENCE_NOT_EVALUATED"
+        previous = c.execute("""SELECT profile,action,state,reason,outcome,evaluated_at FROM comparisons
+                               WHERE closure_id=? AND decision_key=? AND evaluated_at<=?""",
+                             (cut["id"], row["decision_key"], cut["completed_at"]))
+        for profile in previous:
+            name = profile["profile"]
+            label = PROFILE_LABELS[name]
+            row.update({label: profile["action"], label + "_state": profile["state"],
+                        label + "_reason": profile["reason"], label + "_policy": name,
+                        label + "_evidence": ({"frozen": inputs.get("candidate"), "safety": inputs.get("hard_safety"),
+                                              "policy": policies.get(name),
+                                              "thresholds": inputs.get("effective_thresholds", {}).get(name)}
+                                              if independent else None)})
+            public = {key: row[key] for key in (*VARIANTS, "decision_key", "evidence_at", "source_hash")}
+            rows.append(public | dict(profile) | {"original_decision": row["factual_decision"],
+                "candidate_id": row["decision_key"] + ":" + name, "compared_at": profile["evaluated_at"],
+                "as_of": profile["evaluated_at"], "entry_authority": False})
+        decision_rows.append(row)
+    return rows, decision_rows, counts, total
+
+
+def read_page(*, as_of, offset, limit=10, db_path=None, root=None, session=None, rules=None, revision=None, filters=None):
     """Return a single committed generation including the panel and all card totals."""
     source = Path(db_path).absolute() if db_path is not None else database_path()
     empty = dict(rows=[], decision_rows=[], counts={}, total=None, decision_total=None, source=SOURCE,
@@ -410,54 +540,35 @@ def read_page(*, as_of, offset, limit=10, db_path=None, root=None, session=None)
     try:
         path = _reports(source, root) / DB_NAME
         if not path.exists() and not path.is_symlink():
-            return empty | {"reason": "La rueda solicitada no tiene cierre publicado"} if session else None
+            return empty | {"reason": "La rueda solicitada no tiene cierre publicado"} if (session or rules or revision) else None
         if session and date.fromisoformat(session).isoformat() != session:
             raise SnapshotError("INVALID_SESSION_DATE")
+        if ((rules is not None and rules not in RULE_VERSIONS) or
+                (revision is not None and (type(revision) is not int or not 1 <= revision < 2**63))):
+            raise SnapshotError("INVALID_LEARNING_CUT")
         stat = checked_path(source).stat()
         with closing(sqlite3.connect(checked_path(path).as_uri() + "?mode=ro", uri=True, timeout=.2)) as c:
             c.row_factory = sqlite3.Row
+            deadline = time.monotonic() + .25
+            c.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
             c.execute("PRAGMA query_only=ON")
             c.execute("BEGIN")
             cutoff = _clock(as_of).isoformat()
             cut = c.execute("""SELECT h.id,h.session,h.rules,v.* FROM closures h JOIN close_revisions v ON v.closure_id=h.id
-                         WHERE h.source_dev=? AND h.source_inode=? AND h.rules IN (?,?)
-                         AND v.completed_at<=? AND (? IS NULL OR h.session=?)
-                         ORDER BY h.session DESC,(h.rules=?) DESC,v.revision DESC LIMIT 1""",
-                         (stat.st_dev, stat.st_ino, RULES, PREVIOUS_RULES, cutoff, session, session, RULES)).fetchone()
+                         WHERE h.source_dev=? AND h.source_inode=? AND h.rules IN (?,?,?)
+                         AND v.completed_at<=? AND (? IS NULL OR h.session=?) AND (? IS NULL OR h.rules=?)
+                         AND (? IS NULL OR v.revision=?)
+                         ORDER BY h.session DESC,h.rules DESC,v.revision DESC LIMIT 1""",
+                         (stat.st_dev, stat.st_ino, *RULE_VERSIONS, cutoff, session, session,
+                          rules, rules, revision, revision)).fetchone()
             attempt = c.execute("SELECT * FROM attempts WHERE id=1 AND attempted_at<=?", (cutoff,)).fetchone()
             issue = (f" · Intento de la rueda {attempt['session']} · {attempt['error']}"
                      if attempt and attempt["error"] else "")
             if not cut:
                 return empty | {"reason": empty["reason"] + issue}
-            cid = cut["id"]
-            counts = json.loads(cut["counts"])
-            selected = c.execute("""SELECT e.decision_key,e.captured_at AS evidence_at,e.symbol,e.family,
-                      e.market,e.currency,e.settlement,e.factual AS original_decision,e.source_hash,
-                      r.profile,r.action,r.outcome,r.reason,r.evaluated_at AS compared_at
-                   FROM comparisons r JOIN evidence e USING(closure_id,decision_key)
-                   WHERE r.closure_id=? AND r.evaluated_at<=? ORDER BY r.decision_key,r.profile LIMIT ? OFFSET ?""",
-                                 (cid, cut["completed_at"], limit, offset))
-            rows = [dict(r) | {"candidate_id": r["decision_key"] + ":" + r["profile"],
-                               "as_of": r["compared_at"], "entry_authority": False} for r in selected]
-            decision_rows = []
-            if offset == 0:
-                # Both panels and the four cards share this SQLite read transaction.
-                labels = dict(zip(PROFILE_ORDER[1:], ("balanced", "aggressive")))
-                decisions = c.execute("""SELECT decision_key,symbol,factual AS factual_decision,
-                         captured_at AS as_of,factual_state AS conservative_state,reason AS conservative_reason
-                         FROM evidence e WHERE e.closure_id=? AND kind='DECISION' AND EXISTS(
-                         SELECT 1 FROM comparisons r WHERE r.closure_id=e.closure_id AND r.decision_key=e.decision_key
-                         AND r.evaluated_at<=?) ORDER BY captured_at DESC,decision_key LIMIT ?""",
-                         (cid, cut["completed_at"], limit)).fetchall()
-                for decision in decisions:
-                    row = dict(decision) | {"conservative": decision["factual_decision"], "entry_authority": False}
-                    for name, action, state, reason in c.execute("""SELECT profile,action,state,reason FROM comparisons
-                            WHERE closure_id=? AND decision_key=?""", (cid, decision["decision_key"])):
-                        key = labels[name]
-                        row.update({key: action, key+"_state": state, key+"_reason": reason})
-                    decision_rows.append(row)
+            rows, decision_rows, counts, total = _decision_page(c, cut, offset, limit, filters or {})
             return empty | dict(rows=rows, decision_rows=decision_rows, counts=counts,
-                                total=sum(counts.values()), decision_total=cut["decisions"],
+                                total=sum(counts.values()), decision_total=total,
                                 state="HISTORICAL_OBSERVABLE", as_of=cut["completed_at"],
                                 reason=f"Rueda {cut['session']} · revisión {cut['revision']} · {cut['rules']} · {cut['decisions']} decisiones"
                                        f" · {cut['auxiliary']} recibos auxiliares" + issue,

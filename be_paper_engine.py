@@ -530,6 +530,9 @@ class PaperStore:
         # también en una base nueva creada por los tests/runtime, antes del primer fill.
         spot_liquidity.init_schema(self)
         init_financial_schema(self)
+        from rc6_monthly_learning import SOURCE_SCHEMA as monthly_learning_schema
+        with self.connect() as c:
+            c.executescript(monthly_learning_schema)
         from rc6_paper_family_lifecycle import init_schema as init_family_lifecycle_schema
         init_family_lifecycle_schema(self)
         # The parent owns this migration. Runtime children only read the FI
@@ -3810,8 +3813,12 @@ class PaperBroker:
         for currency, values in results.items():
             c.execute("INSERT OR REPLACE INTO paper_valuation_quality VALUES(?,?,?,?)",
                       (currency,measured_at,*quality[currency]))
-            c.execute("INSERT INTO paper_equity_by_currency VALUES(NULL,?,?,?,?,?,?,?,?,?,?)",
-                      (measured_at, currency, *(str(value) for value in values.values())))
+            mark = c.execute("INSERT INTO paper_equity_by_currency VALUES(NULL,?,?,?,?,?,?,?,?,?,?)",
+                             (measured_at, currency, *(str(value) for value in values.values())))
+            if currency == "ARS":
+                from rc6_monthly_learning import record_equity_close
+                record_equity_close(c, equity_id=mark.lastrowid, measured_at=measured_at,
+                                    quality=quality[currency][0], capital=self.initial_balances)
         ars = results["ARS"]
         # Compatibilidad: la serie histórica principal conserva sólo ARS.
         # No sumar dólares, MEP y CCL sin una conversión valuada explícita.

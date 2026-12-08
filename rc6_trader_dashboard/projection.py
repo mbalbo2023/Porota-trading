@@ -6,7 +6,7 @@ provider calls. Missing data never becomes a measured zero or new authority.
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import cached_property
 import json
 import os
@@ -17,6 +17,7 @@ import stat
 import time
 from zoneinfo import ZoneInfo
 
+from bs_instrument_contracts import CASH_CURRENCIES
 from .generation import read_shadow
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -24,6 +25,9 @@ UNKNOWN = "NO_VERIFICADO"
 JSON_LIMIT = 32 * 1024
 FILE_LIMIT = 1024 * 1024
 ROW_LIMIT = 10
+POSITION_FILTERS = {"q": "symbol", "family": "asset_class", "currency": "currency",
+                    "market": "market", "strategy": "strategy_version", "settlement": "settlement"}
+PERIOD_SCOPE_ERROR = "El ledger no publica los campos requeridos para los filtros de cierres de este período."
 
 
 def contract_labels(metadata):
@@ -147,9 +151,12 @@ TABLE_FIELDS = {
     "paper_causal_decision_freezes": "decision_key freeze_payload_json freeze_sha256",
     "paper_position_marks": "paper_id mark_price book_at marked_at",
     "paper_exit_triggers": "paper_id cause evaluated_at book_at received_at threshold_price bid bid_size market_source",
+    "paper_exit_assessments": "paper_id phase evaluated_at evidence_json",
     "paper_book_consumption": "fill_id book_at book_json",
     "paper_exit_intents": "paper_id state cause due_at blocked_reason supervised_at attempts",
     "paper_spot_sales": "fill_id paper_id entry_cost gross_pnl net_pnl net_proceeds available_at basis reason",
+    "paper_sale_receivables": "paper_id currency net_proceeds available_at basis",
+    "paper_fi_native_sales": "fill_id paper_id applied_at net_proceeds available_at settlement_basis",
     "paper_fills": "id paper_id source side filled_at quantity price costs slippage",
     "paper_equity_by_currency": "id measured_at currency cash exposure pending_proceeds caucion_principal caucion_accrued unrealized_pnl realized_pnl equity",
     "paper_valuation_quality": "currency measured_at state stale_positions",
@@ -537,6 +544,14 @@ class Projection:
         return f"julianday({column})>=julianday(?) AND julianday({column})<julianday(?)", (
             start.isoformat(), (start + timedelta(days=1)).isoformat())
 
+    def period_where(self, column, period):
+        start, end = period
+        lower = datetime.combine(start, datetime.min.time(), TZ)
+        upper = min(self.now, datetime.combine(end, datetime.max.time(), TZ))
+        # SQLite julianday() rounds near midnight. Compare canonical UTC
+        # microseconds so a close at 23:59:59.999999 ART stays in that date.
+        return f"utc_clock({column}) BETWEEN ? AND ?", (utc_clock(lower), utc_clock(upper))
+
     def instrument_filter(self, alias="c"):
         prefix = alias + "." if alias else ""
         where, params = [], []
@@ -683,28 +698,41 @@ class Projection:
             result["HOT"] = measured_hot if measured_hot is not None else group["stages"].get("HOT")
         return result
 
-    def positions(self, closed=False, limit=10, today=False, *, detailed=True):
+    def position_scope(self, columns, *, closed, period=None, today=False):
+        where, params = ["source='PRODUCTION_PAPER'", "status=?"], ["CLOSED" if closed else "OPEN"]
+        if period:
+            condition, args = self.period_where("closed_at", period)
+            where.append(condition)
+            params.extend(args)
+        elif today and "closed_at" in columns:
+            condition, args = self.daily_where("closed_at")
+            where.append(condition)
+            params.extend(args)
+        for key, column in POSITION_FILTERS.items():
+            if self.filters.get(key) and column in columns:
+                where.append(f"{column} LIKE ?" if key == "q" else f"{column}=? COLLATE NOCASE")
+                params.append("%" + self.filters[key] + "%" if key == "q" else self.filters[key])
+        return " AND ".join(where), tuple(params)
+
+    def position_filters_supported(self, columns):
+        return all(not self.filters.get(key) or column in columns for key, column in POSITION_FILTERS.items())
+
+    def positions(self, closed=False, limit=10, today=False, *, detailed=True, period=None):
         s = self.store
         cols = s.columns("paper_positions")
         if "source" not in cols:
             return Page("paper_positions", reason="PAPER_POSITION_SOURCE_UNVERIFIED")
         if not {"status", "paper_id", "opened_at"} <= cols:
             return Page("paper_positions", reason="POSITION_SCHEMA_UNAVAILABLE")
-        where, params = ["source='PRODUCTION_PAPER'", "status=?"], ["CLOSED" if closed else "OPEN"]
-        if today and "closed_at" in cols:
-            condition, args = self.daily_where("closed_at")
-            where.append(condition)
-            params.extend(args)
-        for key, column in (("family", "asset_class"), ("currency", "currency"), ("market", "market"),
-                            ("strategy", "strategy_version"), ("settlement", "settlement")):
-            if self.filters.get(key) and column in cols:
-                where.append(f"{column}=? COLLATE NOCASE")
-                params.append(self.filters[key])
-        if self.filters.get("q") and "symbol" in cols:
-            where.append("symbol LIKE ?")
-            params.append("%" + self.filters["q"] + "%")
-        page = s.page("paper_positions", where=" AND ".join(where), params=params,
-                      order="closed_at DESC,paper_id" if closed and "closed_at" in cols else "opened_at,paper_id", offset=self.offset, limit=limit)
+        if period and "closed_at" not in cols:
+            return Page("paper_positions", reason="PERFORMANCE_CLOSE_CLOCK_UNAVAILABLE")
+        if period and not self.position_filters_supported(cols):
+            return Page("paper_positions", reason=PERIOD_SCOPE_ERROR)
+        where, params = self.position_scope(cols, closed=closed, period=period, today=today)
+        order = "opened_at,paper_id"
+        if closed and "closed_at" in cols:
+            order = "utc_clock(closed_at) DESC,paper_id" if period else "closed_at DESC,paper_id"
+        page = s.page("paper_positions", where=where, params=params, order=order, offset=self.offset, limit=limit)
         keys = [r["paper_id"] for r in page.rows]
         marks = {r["paper_id"]: r for r in s.by_keys("paper_position_marks", "paper_id", keys)}
         intents = {r["paper_id"]: r for r in s.by_keys("paper_exit_intents", "paper_id", keys)}
@@ -716,7 +744,7 @@ class Projection:
             sales = s.query(f"SELECT {s.select('paper_spot_sales')} FROM paper_spot_sales WHERE paper_id IN ({slots})", keys)
         partial_source = partial_schema and len(s.errors) == prior_errors
         from .paper_evidence import financial_rows, position_terms
-        fills, samples, receipts, triggers = financial_rows(s, page.rows)
+        fills, samples, receipts, triggers, assessments = financial_rows(s, page.rows)
         window_deadline = time.monotonic() + 1
         supervisor = self.workers().rows if keys and not closed else []
         for row in page.rows:
@@ -762,7 +790,7 @@ class Projection:
             row["partial_sales"] = [r for r in sales if r["paper_id"] == row["paper_id"]]
             pk = row["paper_id"]
             position_terms(row, fills.get(pk, []), samples.get(pk, {}), receipts,
-                           triggers.get(pk, {}), s, self.now, detailed=detailed, deadline=window_deadline,
+                           triggers.get(pk, {}), assessments.get(pk, {}), s, self.now, detailed=detailed, deadline=window_deadline,
                            closed=closed, partial_source=partial_source)
         return page
 
@@ -808,19 +836,35 @@ class Projection:
         return page
 
     def balances(self):
+        from bs_instrument_contracts import CASH_CURRENCIES
+
         s = self.store
         if not {"id", "currency", "measured_at"} <= s.columns("paper_equity_by_currency"):
             return Page("paper_equity_by_currency", reason="CURRENCY_LEDGER_UNAVAILABLE")
         errors = len(s.errors)
-        rows = s.query(f"SELECT {s.select('paper_equity_by_currency', 'e')} FROM paper_equity_by_currency e JOIN (SELECT currency,MAX(id) id FROM paper_equity_by_currency GROUP BY currency) x ON e.id=x.id ORDER BY e.currency LIMIT 10")
+        currencies = sorted(CASH_CURRENCIES)
+        placeholders = ",".join("(?)" for _ in currencies)
+        rows = s.query(f"""WITH currencies(currency) AS (VALUES {placeholders})
+            SELECT {s.select('paper_equity_by_currency', 'e')}
+            FROM currencies JOIN paper_equity_by_currency e ON e.id=(
+                SELECT x.id FROM paper_equity_by_currency x WHERE x.currency=currencies.currency
+                ORDER BY x.id DESC LIMIT 1)
+            ORDER BY e.currency""", currencies)
         quality = {r["currency"]: r for r in s.page("paper_valuation_quality").rows}
         if len(s.errors) != errors:
             return Page("paper_equity_by_currency + paper_valuation_quality", reason="CURRENCY_LEDGER_READ_ERROR")
         for row in rows:
+            measured = utc_clock(row["measured_at"])
+            mark_quality = quality.get(row["currency"], {})
+            reason = ("La calidad publicada corresponde a otro corte de valuación." if mark_quality
+                      else "El ledger no publicó calidad de valuación para esta moneda.")
+            if not measured or utc_clock(mark_quality.get("measured_at")) != measured:
+                mark_quality = {}
             row.update(freshness=freshness(row["measured_at"], self.now),
-                       valuation_state=quality.get(row["currency"], {}).get("state", UNKNOWN),
-                       qualification_as_of=quality.get(row["currency"], {}).get("measured_at"),
-                       stale_positions=quality.get(row["currency"], {}).get("stale_positions"),
+                       valuation_state=mark_quality.get("state", UNKNOWN),
+                       valuation_state_reason=reason,
+                       qualification_as_of=mark_quality.get("measured_at"),
+                       stale_positions=mark_quality.get("stale_positions"),
                        reserved=row.get("caucion_principal"), source="paper_equity_by_currency")
         return Page("paper_equity_by_currency + paper_valuation_quality", rows, len(rows), "AVAILABLE")
 
@@ -1275,7 +1319,31 @@ class Projection:
         return {"state": "SAMPLED" if rows else UNKNOWN,"rows":rows,"cursors":cursors,
                 "scope":"Últimas 10 versiones locales; canasta observada, sin cobertura global"}
 
-    def performance(self, today=False, *, session=None):
+    def analytics_period(self, *, default_latest=False):
+        today = self.now.astimezone(TZ).date()
+        start_text = self.filters.get("desde")
+        end_text = self.filters.get("hasta")
+        if start_text or end_text:
+            start_text, end_text = start_text or end_text, end_text or start_text
+            try:
+                start, end = date.fromisoformat(start_text), date.fromisoformat(end_text)
+            except ValueError:
+                return None, "Ingresá fechas válidas para el período ART."
+            if start.isoformat() != start_text or end.isoformat() != end_text or not start <= end <= today:
+                return None, "Elegí un período ART con fecha inicial anterior o igual a la final, hasta hoy."
+            return (start, end), ""
+        if not default_latest:
+            return None, ""
+        columns = self.store.columns("paper_positions")
+        if {"source", "status", "closed_at"} <= columns and self.position_filters_supported(columns):
+            condition, params = self.position_scope(columns, closed=True)
+            rows = self.store.query(f"""SELECT MAX(utc_clock(closed_at)) AS latest FROM paper_positions
+                WHERE {condition} AND utc_clock(closed_at)<=?""", (*params, utc_clock(self.now)))
+            if rows and rows[0]["latest"]:
+                today = datetime.fromisoformat(rows[0]["latest"]).astimezone(TZ).date()
+        return (today, today), ""
+
+    def performance(self, today=False, *, session=None, period=None, by_currency=False):
         s = self.store
         required = {"status", "currency", "asset_class", "strategy_version", "net_pnl", "gross_pnl", "entry_cost", "exit_cost"}
         columns = s.columns("paper_positions")
@@ -1284,7 +1352,13 @@ class Projection:
         if not required <= columns:
             return Page("paper_positions", reason="PERFORMANCE_CURRENCY_ATTRIBUTION_UNAVAILABLE")
         condition, params = "source='PRODUCTION_PAPER' AND status='CLOSED'", ()
-        if today:
+        if period:
+            if "closed_at" not in columns:
+                return Page("paper_positions", reason="PERFORMANCE_CLOSE_CLOCK_UNAVAILABLE")
+            if not self.position_filters_supported(columns):
+                return Page("paper_positions", reason=PERIOD_SCOPE_ERROR)
+            condition, params = self.position_scope(columns, closed=True, period=period)
+        elif today:
             if "closed_at" not in columns:
                 return Page("paper_positions", reason="PERFORMANCE_CLOSE_CLOCK_UNAVAILABLE")
             day, params = self.daily_where("closed_at", session)
@@ -1295,7 +1369,11 @@ class Projection:
         last_close = ("CASE WHEN COUNT(utc_clock(closed_at)) = COUNT(*) THEN MAX(utc_clock(closed_at)) END"
                       if "closed_at" in columns else "NULL")
         errors = len(s.errors)
-        rows = s.query(f"""SELECT currency,asset_class family,strategy_version strategy,COUNT(*) sample_size,
+        scope = "currency" if by_currency else "currency,asset_class,strategy_version"
+        labels = "currency" if by_currency else "currency,asset_class family,strategy_version strategy"
+        order = f"as_of DESC,{scope}" if period else scope
+        pagination = "" if by_currency else " LIMIT 10 OFFSET ?"
+        rows = s.query(f"""SELECT {labels},COUNT(*) sample_size,
             decimal_sum(net_pnl) net_pnl,decimal_sum(gross_pnl) gross_pnl,
             decimal_sum(decimal_add(entry_cost,exit_cost)) costs,
             SUM(CASE WHEN decimal_sign(net_pnl)>0 THEN 1 ELSE 0 END) wins,
@@ -1305,12 +1383,14 @@ class Projection:
             decimal_sum(CASE WHEN decimal_sign(net_pnl)<0 THEN net_pnl ELSE '0' END) negative_sum,
             {first_open} first_opened_at,{last_close} as_of
             FROM paper_positions WHERE {condition}
-            GROUP BY currency,asset_class,strategy_version ORDER BY currency,asset_class,strategy_version LIMIT 10 OFFSET ?""", (*params, self.offset))
-        totals = s.query(f"SELECT COUNT(*) n FROM (SELECT 1 FROM paper_positions WHERE {condition} GROUP BY currency,asset_class,strategy_version)", params)
+            GROUP BY {scope} ORDER BY {order}{pagination}""", params if by_currency else (*params, self.offset))
+        totals = (s.query(f"SELECT COUNT(*) n FROM (SELECT 1 FROM paper_positions WHERE {condition} GROUP BY {scope})", params)
+                  if not by_currency else [{"n": len(rows)}])
         if len(s.errors) != errors:
             return Page("paper_positions · CLOSED ledger aggregates", reason="PERFORMANCE_READ_ERROR")
         for row in rows:
             n = row["sample_size"]
+            currency_accredited = not period or row["currency"] in CASH_CURRENCIES
             net = decimal_amount(row["net_pnl"])
             positive, negative = decimal_amount(row["positive_sum"]), decimal_amount(row["negative_sum"])
             valid = row["invalid_amounts"] == 0
@@ -1329,10 +1409,71 @@ class Projection:
                 row["avg_win_reason"] = f"No aplica. Esta cohorte tiene 0 ganadoras en {n} cierres."
             if valid and not row["losses"]:
                 row["avg_loss_reason"] = f"No aplica. Esta cohorte tiene 0 perdedoras en {n} cierres."
-        if today:
+            if not currency_accredited:
+                for key in ("net_pnl", "gross_pnl", "costs", "expectancy", "profit_factor", "avg_win", "avg_loss"):
+                    row[key] = None
+                    row[key + "_reason"] = "El ledger no acredita una moneda contractual para estos importes."
+        if today or (period and not by_currency):
             from .daily import journal_details
             journal_details(s, rows, condition, params)
+            if period:
+                for row in rows:
+                    if row["currency"] not in CASH_CURRENCIES:
+                        row.update(drawdown=None, drawdown_reason="Falta acreditar la moneda contractual de los cierres.")
         return Page("paper_positions · CLOSED ledger aggregates", rows, totals[0]["n"] if totals else None, "AVAILABLE", self.offset)
+
+    def caucion_performance(self, period):
+        """Settle separately from paper_positions using the native PAPER receipt."""
+        from bt_caucion_paper import paper_caucion_economic_projection
+        source = "paper_cauciones"
+        family = self.filters.get("family")
+        if family and family.upper() != "CAUCIONES":
+            return None
+        if any(self.filters.get(key) for key in ("strategy", "market", "settlement")):
+            return Page(source, reason="El ledger de cauciones requiere un alcance sin filtros de estrategia, mercado o liquidación.")
+        s = self.store
+        required = set(TABLE_FIELDS[source].split())
+        if not required <= s.columns(source):
+            return Page(source, reason="Falta el contrato completo del ledger de cauciones PAPER.")
+        condition, args = self.period_where("settled_at", period)
+        where = ["source='PRODUCTION_PAPER'", "status='MATURED'", condition]
+        params = list(args)
+        if self.filters.get("currency"):
+            where.append("currency=? COLLATE NOCASE")
+            params.append(self.filters["currency"])
+        if self.filters.get("q"):
+            where.append("instrument_id LIKE ?")
+            params.append("%" + self.filters["q"] + "%")
+        errors = len(s.errors)
+        records = s.query(f"""SELECT {s.select(source)} FROM paper_cauciones
+            WHERE {" AND ".join(where)} ORDER BY utc_clock(settled_at) DESC,paper_id LIMIT 1001""", params)
+        if len(s.errors) != errors or s.connection is None:
+            return Page(source, reason="Falló la lectura de las cauciones liquidadas.")
+        if len(records) > 1000:
+            return Page(source, reason="Elegí un período con hasta 1.000 cauciones liquidadas para conciliar todos sus recibos.")
+        groups = {}
+        scopes = {
+            "BOOKED_PAPER_CONTRACT": "Costo del contrato PAPER",
+            "HISTORICAL_BOOKED_BEFORE_RESTATEMENT": "Costo PAPER anterior a la conciliación",
+            "PUBLIC_MODEL_PAPER_ONLY_ACCOUNT_UNVERIFIED": "Modelo público PAPER, tarifa de cuenta pendiente",
+        }
+        try:
+            for row in paper_caucion_economic_projection(s.connection, records, as_of=self.now):
+                currency = row["currency"]
+                gross, costs = map(decimal_amount, (row["gross_interest"], row["total_fees"]))
+                fee_scope = scopes.get(row["fee_evidence_scope"])
+                if currency not in CASH_CURRENCIES or gross is None or costs is None or fee_scope is None:
+                    raise ValueError("CAUCION_ECONOMICS_UNVERIFIED")
+                group = groups.setdefault(currency, {"currency": currency, "sample_size": 0, "net_pnl": Decimal(0),
+                                                     "costs": Decimal(0), "as_of": row["settled_at"], "cost_scopes": set()})
+                group["sample_size"] += 1
+                group["net_pnl"] += gross - costs
+                group["costs"] += costs
+                group["cost_scopes"].add(fee_scope)
+        except (ValueError, TypeError, KeyError, sqlite3.Error):
+            return Page(source, reason="Los recibos PAPER no acreditan conjuntamente los importes y costos de las cauciones.")
+        rows = [{**row, "cost_scopes": " · ".join(sorted(row["cost_scopes"]))} for row in groups.values()]
+        return Page(source, rows, len(groups), "AVAILABLE")
 
     def close_win_rate_today(self):
         """Factual, filter-matched win rate over every PAPER close in today's ART session."""

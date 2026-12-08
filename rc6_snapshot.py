@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import urllib.request
 from datetime import datetime
@@ -15,6 +17,7 @@ import ak_byma_calendar as byma
 from rc6_postclose_source_contract import (PENDING as EOD_PENDING,
                                           postclose_eod_receipt,
                                           verified_current_source)
+from co_market_sessions_hf6 import BYMA_PAPER_SPOT_OPEN
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 BASE_URL = os.getenv("RC6_SNAPSHOT_DASHBOARD_URL", "http://127.0.0.1:8000")
@@ -156,6 +159,18 @@ def write_snapshot(snapshot: dict, output: Path = OUTPUT) -> None:
         if os.path.exists(temporary):
             os.unlink(temporary)
 
+
+def _publish_preopen_freshness(now):
+    if now.astimezone(TZ).time() >= BYMA_PAPER_SPOT_OPEN:
+        return "NOT_DUE"
+    try:
+        result = subprocess.run([sys.executable, "-B", "-m", "rc6_preopen_freshness_audit"],
+                                capture_output=True, timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return "NO_VERIFICADO"
+    return "COMPLETED" if result.returncode == 0 else "NO_VERIFICADO"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--phase", choices=("preopen", "postclose"), required=True)
@@ -165,11 +180,14 @@ def main() -> int:
         print(json.dumps({"schema_version": 1, "phase": args.phase, "status": "NOT_DUE", "read_only": True}, sort_keys=True))
         return 0
     try:
+        preopen_freshness = _publish_preopen_freshness(now) if args.phase == "preopen" else "NOT_DUE"
         eod_receipt = (postclose_eod_receipt(now) if args.phase == "postclose"
                        and now.date() >= COM19031_EFFECTIVE else None)
         snapshot = build_snapshot(args.phase, now, _request_state(), eod_source=eod_receipt)
         write_snapshot(snapshot)
-        print(json.dumps({"schema_version": 1, "phase": args.phase, "status": snapshot["status"], "read_only": True, "real_orders_sent": snapshot["real_orders_sent"]}, sort_keys=True))
+        print(json.dumps({"schema_version": 1, "phase": args.phase, "status": snapshot["status"], "read_only": True,
+                          "real_orders_sent": snapshot["real_orders_sent"],
+                          "preopen_freshness_worker": preopen_freshness}, sort_keys=True))
         # Source AMBER degrades report truth, not operational PAPER health.
         return 0 if snapshot["status"] in {"VERIFIED", EOD_PENDING} else 2
     except Exception as exc:

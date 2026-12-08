@@ -78,8 +78,8 @@ def _profile_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _profile_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    result = evaluate_profiles(_profile_snapshot(payload))
+def _profile_rows(payload: dict[str, Any], *, include_conservative: bool = False) -> list[dict[str, Any]]:
+    result = evaluate_profiles(_profile_snapshot(payload), include_conservative=include_conservative)
     rows = []
     for name, profile in result.get("profiles", {}).items():
         state = "VERIFIED" if name == "BASELINE_CONSERVATIVE_V1" and profile.get("state") == "FACTUAL_REFERENCE" else (
@@ -88,6 +88,7 @@ def _profile_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
             "name": name, "action": profile.get("action"),
             "state": state, "reason": ", ".join(profile.get("reason_codes") or []),
             "outcome": "PENDING",
+            **({"effective_thresholds": profile.get("effective_thresholds")} if include_conservative else {}),
         })
     return rows
 
@@ -277,6 +278,12 @@ def publish(**kwargs) -> dict[str, Any]:
                                                     reconciliation_error=closure.get("reconciliation_error"))
         except (OSError, ValueError, sqlite3.Error) as exc:
             payload["counterfactual_closure"] = {"state": "BLOCKED", "reason": learning_error(exc)}
+        try:
+            from rc6_monthly_learning import materialize as materialize_monthly
+            payload["monthly_performance"] = materialize_monthly(
+                at=at, db_path=kwargs.get("db_path"), root=root, snapshot_red=snapshot_paper_red)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            payload["monthly_performance"] = {"state": "BLOCKED", "reason": learning_error(exc)}
     write(payload, root=root)
     write_counterfactual(payload, root=root)
     return payload
@@ -287,6 +294,7 @@ def main() -> int:
     status = result.get("postclose_report_status", "OK")
     print(json.dumps({"status": status,
                       "decisions": len(result["decisions"]), "counterfactual_closure": result.get("counterfactual_closure"),
+                      "monthly_performance": result.get("monthly_performance"),
                       "read_only": True}, sort_keys=True))
     return 2 if status == "INSUFFICIENT_EVIDENCE" or (result.get("counterfactual_closure") or {}).get("state") == "BLOCKED" else 0
 

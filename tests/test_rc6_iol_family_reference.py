@@ -525,3 +525,70 @@ def test_fund_collector_links_confirmed_broker_symbol_to_dated_class_without_bac
     assert row["observed_class_candidate"]["cafci_class_id"] == 3697
     assert row["observed_class_candidate"]["entry_authority"] is False
     assert row["observed_class_candidate"]["known_at"] != row["observed_at"]
+
+
+@pytest.mark.parametrize("family", ["BONOS", "OBLIGACIONES", "LETRAS"])
+@pytest.mark.parametrize("override", [{"units_per_lot": 100.5}, {"term": None}, {"market": None}])
+def test_no_truncated_lot_or_inferred_venue_and_settlement(family, override):
+    asset = {"type": family, "currency": "ARS", "market": "BCBA", "term": "T1",
+             "units_per_lot": 100, **override}
+    simulation = {"nominals": 1, "dirty_price_per100": 56.4, "amount_invested_ars": 874.1}
+    quote = {"unit_price": 874.1, "trade": {"lot_price": {"currency": "ARS", "value": 87410}}}
+    assert m._fixed_contract("TEST", asset, {}, simulation, quote, identity_family=family,
+                             identity_currency="ARS", identity_settlement="A-24HS") is None
+
+
+def test_both_iol_views_must_report_zero_terminal_principal():
+    analytics, simulation = _flow_pair()
+    analytics["cashflow"][0]["residual_balance"] = "0.00001"
+    result = m._fixed_flow_reference(analytics, simulation, 100, received_at="2026-10-26T02:00:03+00:00")
+    assert result["reason"] == "TERMINAL_PRINCIPAL_RESIDUAL_MISMATCH"
+    assert result["status"] == "NO_VERIFICADO" and "flows" not in result
+
+
+@pytest.mark.parametrize("conflict", [{"instrument_type": "CEDEARS"}, {"currency": "USD"}])
+def test_option_reference_skips_only_ambiguous_underlyings(tmp_path, monkeypatch, conflict):
+    primary = {"ticker": "GGAL", "instrument_type": "ACCIONES", "market": "BYMA",
+               "currency": "ARS", "settlement": "A-24HS"}
+    independent = {**primary, "ticker": "YPFD"}
+    catalog = [primary, {**primary, **conflict}, independent, {**independent, "settlement": "INMEDIATA"}]
+    monkeypatch.setattr(m, "_catalog", lambda _: catalog)
+    calls = []
+
+    class Broker:
+        source = "IOL_REST"
+        def call(self, name, args):
+            if name == "get_options_chain":
+                calls.append(args["symbol"])
+                return {"underlying": args["symbol"], "options": []}
+            assert name == "get_caucion_rates"
+            return {"rates": []}
+
+    for _ in range(2):
+        calls.clear()
+        result = m.collect(Broker(), root=tmp_path, now=datetime(2026,11,30,17,tzinfo=timezone.utc))
+        assert calls == ["YPFD"]
+        assert result["section_states"]["options:GGAL"] == "IOL_OPTION_UNDERLYING_AMBIGUOUS"
+        assert "options:GGAL" not in result["section_observed_at"]
+        catalog.reverse()
+
+
+def test_iol_underlying_must_agree_with_catalog_before_attaching_a_lot(tmp_path, monkeypatch):
+    catalog = [{"ticker": "AAPL", "instrument_type": "CEDEARS", "market": "BYMA",
+                "currency": "ARS", "settlement": "A-24HS"}]
+    monkeypatch.setattr(m, "_catalog", lambda _: catalog)
+
+    class Broker:
+        source = "IOL_REST"
+        def call(self, name, args):
+            if name == "get_options_chain":
+                return {"underlying": "AAPL", "options": [{"symbol": "TEST"}]}
+            if name == "get_asset_info":
+                assert args["symbol"] == "AAPL"
+                return {"symbol": "AAPL", "type": "ACCIONES", "market": "BCBA", "currency": "ARS"}
+            assert name == "get_caucion_rates"
+            return {"rates": []}
+
+    result = m.collect(Broker(), root=tmp_path, now=datetime(2026,11,30,17,tzinfo=timezone.utc))
+    assert result["section_states"]["options:AAPL"] == "IOL_OPTION_UNDERLYING_INFO_MISMATCH"
+    assert not result["records"] and "options:AAPL" not in result["section_observed_at"]

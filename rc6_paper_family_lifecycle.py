@@ -23,6 +23,7 @@ from bs_instrument_contracts import (InstrumentContract, aware_datetime, cash_cu
 
 PAPER_ONLY = True
 REAL_ROUTES_USED = ()
+FCI_PARKING_PREFIX = "paper-fci-parking:v1:"
 FCI_CALENDAR_AUTHORITY_ERROR = "FCI_RUNTIME_SOURCE_CALENDAR_NOT_AUTHENTICATED"
 FCI_WRITER_AUTHORITY_ERROR = "FCI_RUNTIME_NAV_OR_REDEMPTION_WRITER_UNVERIFIED"
 
@@ -41,13 +42,8 @@ def _within_mark_age(stamp, source, maximum_seconds):
     return 0 <= elapsed <= maximum
 
 
-def _runtime_fund_session_error(at):
-    """Necessary market floor, never a replacement for each FCI class cutoff.
-
-    FCI has no authenticated per-class calendar/NAV/fee runtime handoff yet.
-    A READY catalog label, a permissive caller callback and even a weekday
-    must not manufacture one.  Offline fixture entry is unaffected.
-    """
+def _fund_market_error(at):
+    """Necessary market floor, never a substitute for the channel cutoff."""
     from zoneinfo import ZoneInfo
     from ak_byma_calendar import es_dia_habil_operativo
     from co_market_sessions_hf6 import BYMA_PAPER_SPOT_OPEN, BYMA_PAPER_SPOT_CLOSE
@@ -58,6 +54,13 @@ def _runtime_fund_session_error(at):
     clock = local.time().replace(tzinfo=None)
     if not BYMA_PAPER_SPOT_OPEN <= clock < BYMA_PAPER_SPOT_CLOSE:
         return "FCI_RUNTIME_OUTSIDE_CONSERVATIVE_MARKET_WINDOW"
+    return ""
+
+
+def _runtime_fund_session_error(at):
+    """Generic callers cannot supply their own calendar authority."""
+    if reason := _fund_market_error(at):
+        return reason
     # The spot hours above are only a necessary guard. FCI subscription
     # cutoffs and class-specific operating dates are not spot session hours.
     from rc6_fund_paper_allocator import RUNTIME_ENTRY_AUTHORITY
@@ -460,6 +463,39 @@ class FamilyPaperExecutor:
                 detail=detail, connection=connection,
                 _subscription_authority=_FCI_LOCKED_SUBSCRIPTION)
 
+    def subscribe_current_fund(self):
+        """Sole authenticated producer. The caller supplies no terms, clock or cash."""
+        from bv_paper_runtime import broker_from_environment
+        from rc6_fund_paper_runtime import prepare_entry, locked_decision, final_check
+        from rc6_paper_runtime_safety import runtime_admission_context
+
+        source, file_version = prepare_entry(self.store, aware_datetime(_now()))
+        broker = broker_from_environment(self.store)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            runtime, error = runtime_admission_context(self.store, connection=db)
+            if not runtime or error:
+                raise ValueError(error or "FCI_RUNTIME_DATASET_REQUIRED")
+            at = aware_datetime(_now())
+            try:
+                terms, amount, receipt = locked_decision(broker, db, source, at)
+                final_at = aware_datetime(_now())
+                if final_at < at:
+                    raise ValueError("FCI_SUBSCRIPTION_CLOCK_REWIND")
+                final_check(source, file_version, final_at)
+            except ValueError:
+                # Only DailyRisk can have written before admission. Retain its
+                # latch and notification even when this subscription is denied.
+                db.commit()
+                raise
+            key = FCI_PARKING_PREFIX + receipt["calendar_date"]
+            return apply_paper_event(
+                self.store, lifecycle_id=key, event_id=key + ":subscribe",
+                family="FCI", instrument=terms.symbol, currency="ARS",
+                to_state="SUBSCRIBE_REQUESTED", amount=-amount, occurred_at=at,
+                detail={**fund_subscription_detail(terms, amount), "fci_entry_v1": receipt},
+                connection=db, _subscription_authority=_FCI_LOCKED_SUBSCRIPTION)
+
     def record_fund_settlement(self, evidence, *, lifecycle_id, receipts, proof):
         """Advance an existing runtime PAPER commitment under signed source evidence.
 
@@ -568,6 +604,12 @@ class FamilyPaperExecutor:
                 raise ValueError("FCI_SETTLEMENT_PAYOUT_MISMATCH")
             result = reconcile_fund_events(
                 lifecycle_id, prior_events + proposed, receipts, evidence, as_of=stamp)
+            if lifecycle_id.startswith(FCI_PARKING_PREFIX):
+                if "fci_entry_v1" not in prior_events[0]["detail"]:
+                    raise ValueError("FCI_SETTLEMENT_OPENING_SCOPE_MISMATCH")
+                from rc6_fund_paper_runtime import validate_settlement
+                validate_settlement(prior_events[0]["detail"]["fci_entry_v1"], class_digest,
+                                    prior_events + proposed, receipts, claims, stamp)
             for event in proposed:
                 apply_paper_event(
                     self.store, connection=connection, instrument=terms.symbol, currency=terms.currency,
@@ -1892,7 +1934,16 @@ def fund_risk_snapshot(store, currency, at, *, connection=None, exclusive=False)
             else:
                 value, nav_at = allocation
                 tz = ZoneInfo("America/Argentina/Buenos_Aires")
-                stale |= nav_at.astimezone(tz).date() != point.astimezone(tz).date()
+                nav_day = nav_at.astimezone(tz).date()
+                today = point.astimezone(tz).date()
+                if opening["lifecycle_id"].startswith(FCI_PARKING_PREFIX):
+                    # This producer consumes completed daily NAVs, not spot
+                    # quotes. Only a verified allocation receipt dates the
+                    # mark. A later payment or poll cannot refresh it.
+                    from rc6_fund_nav_history import business_date
+                    stale |= not business_date(today, -1) <= nav_day <= today
+                else:
+                    stale |= nav_day != today
             amounts["redeeming" if state == "REDEEM_REQUESTED" else "exposure"] += value
             amounts["unrealized"] += value - paid
         else:

@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 from threading import Event, Thread
@@ -45,7 +46,13 @@ def release_fixture(temporary):
                    "POROTA_SHADOW_RUNTIME_ROOT": str(Path(temporary) / "shadow")}
     # SQLite, the SHADOW publisher and every request use the same weekday OPEN cut.
     with patch.dict(os.environ, environment), patch("rc6_trader_dashboard.routes.Store", partial(Store, now=module.NOW)):
-        yield module.database.__wrapped__(Path(temporary)), module.NOW
+        database = module.database.__wrapped__(Path(temporary))
+        with sqlite3.connect(database) as db:
+            db.execute("""INSERT INTO paper_equity_by_currency
+                (measured_at,currency,cash,exposure,pending_proceeds,caucion_principal,caucion_accrued,
+                 unrealized_pnl,realized_pnl,equity) VALUES(?,'ARS','900','100','0','0','0','0','0','1000')""",
+                (module.NOW.isoformat(),))
+        yield database, module.NOW
 
 
 @contextmanager

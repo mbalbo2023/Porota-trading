@@ -12,6 +12,11 @@ class Destination:
     icon: str
     question: str
     tabs: tuple[tuple[str, str], ...]
+    hidden_tabs: frozenset[str] = frozenset()
+
+    @property
+    def visible_tabs(self):
+        return tuple((key, label) for key, label in self.tabs if key not in self.hidden_tabs)
 
 
 DESTINATIONS = (
@@ -38,7 +43,7 @@ DESTINATIONS = (
     Destination("analitica", "Analítica", "/analitica", "▥", "¿El sistema tiene edge y qué está aprendiendo?", (
         ("performance", "Performance"), ("senales", "Señales"), ("salidas", "Salidas"),
         ("historico", "Histórico"), ("anual", "Análisis anual"), ("experimentos", "Experimentos"), ("contrafactuales", "Aprendizaje"),
-        ("cierre-diario", "Cierre diario"), ("reportes", "Reportes"))),
+        ("cierre-diario", "Cierre diario"), ("reportes", "Reportes")), frozenset({"anual"})),
     Destination("sistema", "Sistema", "/sistema", "⚙", "¿La plataforma técnica está sana?", (
         ("resumen", "Resumen"), ("salud", "Salud"), ("workers", "Workers"),
         ("integraciones", "Integraciones"), ("scheduler", "Scheduler"), ("evidencia", "Evidencia"),

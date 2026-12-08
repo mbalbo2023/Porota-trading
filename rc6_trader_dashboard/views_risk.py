@@ -1,8 +1,79 @@
 """Risk facts, exits and currencies without re-running financial guards."""
+from datetime import date, datetime, time, timedelta
+from urllib.parse import urlencode
+
+from bs_instrument_contracts import CASH_CURRENCIES
+from cr_pending_settlement_diagnostics_hf6 import TZ, receipt_page
+
 from .components import e, fields
+from .paper_evidence import clock, number
 from .projection import Page, age, utc_clock
 from .view_common import (render_table, BALANCES, BALANCE_DETAIL, DAILY_RISK,
                           POSITIONS, POSITION_DETAIL, PERFORMANCE, PERFORMANCE_DETAIL)
+
+
+BALANCE_COMPONENTS = ("cash", "pending_proceeds", "exposure", "caucion_principal", "caucion_accrued")
+RECEIPTS = fields("ticker|Instrumento;closed_at|Venta|datetime;sale_kind|Tipo de venta;net_proceeds|Neto a cobrar|exact_cash;"
+                  "expected_business_date|Fecha hábil esperada;modeled_available_at|Disponibilidad modelada PAPER|datetime;"
+                  "settlement_status|Estado al corte")
+RECEIPT_DETAIL = fields("currency|Moneda;settlement|Plazo;reference|Asiento del ledger;origin|Fuente del recibo;"
+                        "basis|Base registrada;available_at|Hora registrada en el recibo|time;cut_at|Corte de caja|time")
+SETTLEMENT_STATUS = {"PENDING_EXPECTED": "Pendiente hasta la frontera PAPER",
+                     "PENDING_CONFIRMATION": "Pendiente de confirmación",
+                     "AVAILABLE_NOW": "Disponible según el modelo PAPER",
+                     "AVAILABLE_AFTER_FULL_SETTLEMENT_DATE": "Disponible tras completar la fecha de liquidación",
+                     "INVALID_SETTLEMENT_RECEIPT": "Recibo sin liquidación verificable"}
+
+
+def cash_receipts(p, destination, tab, balances):
+    currencies = {row["currency"]: row for row in balances.rows if row["currency"] in CASH_CURRENCIES}
+    currency = p.filters.get("currency") or ("ARS" if "ARS" in currencies else next(iter(currencies), "ARS"))
+    cut_raw = currencies.get(currency, {}).get("measured_at")
+    cut = clock(cut_raw)
+    sale_day = p.filters.get("sale_day", "")
+    source = "paper_sale_receivables + paper_spot_sales + paper_fi_native_sales"
+    page = Page(source, as_of=cut_raw, reason="Falta un corte verificable para esta moneda.")
+    if cut and cut <= p.now:
+        cut_day = cut.astimezone(TZ).date()
+        try:
+            first = date.fromisoformat(sale_day) if sale_day else cut_day - timedelta(days=9)
+            if first > cut_day or (sale_day and first.isoformat() != sale_day):
+                raise ValueError
+            end = (first if sale_day else cut_day) + timedelta(days=1)
+        except (ValueError, OverflowError):
+            page.reason = "Elegí una fecha ART de venta hasta la fecha del corte."
+        else:
+            scope = receipt_page(p.store, currency=currency, start=datetime.combine(first, time.min, TZ),
+                                 end=datetime.combine(end, time.min, TZ), cut=cut, offset=p.offset)
+            if scope is None:
+                page.reason = "No se pudo leer el detalle de los recibos de venta."
+            else:
+                rows, total = scope
+                for row in rows:
+                    state = SETTLEMENT_STATUS.get(row["state"])
+                    boundary = clock(row.get("modeled_available_at"))
+                    if row["state"] == "PENDING_CONFIRMATION" and boundary:
+                        state = ("Frontera cumplida · liberación de caja sin verificar" if boundary <= cut
+                                 else "Pendiente hasta la frontera PAPER")
+                    row.update(cut_at=cut_raw, settlement_status=state,
+                               modeled_available_at_reason="El contrato no acredita una frontera PAPER.",
+                               available_at_reason="El recibo PAPER no registra una hora de acreditación.")
+                page = Page(source, rows, total, "AVAILABLE", p.offset, cut_raw,
+                            empty_message="Sin ventas registradas para la moneda y las fechas elegidas.")
+    options = "".join(f"<option value='{e(unit)}'{' selected' if unit == currency else ''}>{e(unit)}</option>"
+                      for unit in sorted(currencies))
+    nav = ("<form action='/riesgo' method='get'><input type='hidden' name='caja' value='cobros'>"
+           "<label for='cash-currency'>Moneda</label> "
+           f"<select id='cash-currency' name='currency'>{options}</select> "
+           "<label for='cash-sale-day'>Fecha de venta ART</label> "
+           f"<input id='cash-sale-day' type='date' name='sale_day' value='{e(sale_day)}'> "
+           "<button type='submit'>Ver recibos</button> "
+           "<a class='button' href='/riesgo'>Volver a patrimonio</a></form>")
+    return nav + render_table(p, destination, tab, page, "Cobros de ventas PAPER", RECEIPTS, RECEIPT_DETAIL,
+                              identity=False, evidence=False,
+                              note="Sin seleccionar fecha se muestran los últimos diez días calendario hasta el corte. "
+                                   "La fecha hábil esperada y la disponibilidad modelada se calculan por contrato. "
+                                   "La tabla muestra ventas del período elegido. El total de cobros a liquidar viene del ledger.")
 
 
 def event_risk_page(p):
@@ -53,8 +124,21 @@ def event_risk_page(p):
 
 def render(p, destination, tab):
     if tab == "resumen":
-        return render_table(p, destination, tab, p.balances(), "Patrimonio y exposición por moneda", BALANCES, BALANCE_DETAIL,
-                            note="La valuación conserva por separado ARS, USD, USD_MEP y USD_CCL.")
+        balances = p.balances()
+        if p.filters.get("caja") == "cobros":
+            return cash_receipts(p, destination, tab, balances)
+        for row in balances.rows:
+            components = [number(row.get(key)) for key in BALANCE_COMPONENTS]
+            equity = number(row.get("equity"))
+            if equity is not None and all(value is not None for value in components):
+                row["equity_adjustment"] = str(equity - sum(components))
+        links = " ".join(f"<a class='button' href='/riesgo?{e(urlencode({'caja': 'cobros', 'currency': row['currency']}))}'>"
+                         f"Ver recibos {e(row['currency'])}</a>" for row in balances.rows)
+        return render_table(p, destination, tab, balances, "Patrimonio y caja PAPER por moneda", BALANCES, BALANCE_DETAIL,
+                            identity=False, evidence=False,
+                            note="Patrimonio = caja disponible + cobros a liquidar + exposición + capital en cauciones + "
+                                 "caución devengada + ajuste implícito del corte. El motor incorpora en ese ajuste el PnL no "
+                                 "realizado de futuros. El PnL realizado acumulado se informa aparte.") + links
     if tab == "limites":
         def detail(row):
             columns = fields("baseline_equity|Patrimonio base diario|money;last_equity|Patrimonio evaluado|money;daily_loss|Pérdida neta diaria medida|money;latch_state|Activación del límite;detail|Motivo de DailyRisk;evaluated_at|Evaluado|datetime;source|Fuente")

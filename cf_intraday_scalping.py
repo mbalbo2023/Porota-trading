@@ -1008,6 +1008,51 @@ def sized_etf_range(connection, quote, policy, entry_notional, *, features, at):
             "entry_notional": str(entry_notional)}
 
 
+def intraday_cost_comparison(quote, costs, *, at, spread, observed_range, net_margin):
+    """Compare both PAPER fees at the same visible lot and decision cut."""
+    from bq_exit_policy import PaperSessionPolicy
+
+    comparison = {"state": "UNAVAILABLE", "entry_authority": False, "observed_at": _stamp(at)}
+    contract = quote.contract
+    policy = PaperSessionPolicy()
+    if contract is None or costs.family not in SCALPING_STRATEGY_FAMILIES:
+        return {**comparison, "reason": "SCALPING_EXACT_LOT_UNAVAILABLE"}
+    reason = costs.binding_error(at) or policy.admission_error(quote, at)
+    if reason:
+        return {**comparison, "reason": reason}
+    if (os.getenv("PAPER_EOD_POLICY", "FORCE_CLOSE").upper() != "FORCE_CLOSE"
+            or os.getenv("PAPER_INTRADAY_FEE_REBATE", "true").strip().lower() not in {"1", "true", "yes", "si", "sí"}
+            or costs.rebate_policy != "COMMISSION_ON_SMALLER_INTRADAY_LEG"):
+        return {**comparison, "reason": "SCALPING_INTRADAY_REBATE_POLICY_UNAVAILABLE"}
+    quantity = contract.minimum_quantity or contract.quantity_step
+    if min(quote.bid_size, quote.ask_size) < quantity:
+        return {**comparison, "reason": "SCALPING_VISIBLE_DEPTH_BELOW_CONTRACT_LOT"}
+
+    buy = quote.ask * quantity * contract.cash_multiplier
+    sell = quote.bid * quantity * contract.cash_multiplier
+    buy_fee = costs.leg_cost(buy, decision_at=at)
+    full_fees = buy_fee + costs.leg_cost(sell, decision_at=at)
+    sale_fee, rebate = costs.sale_cost(buy_notional=buy, sell_notional=sell, buy_quantity=quantity,
+                                      sell_quantity=quantity, bought_at=at, decision_at=at, intraday_eligible=True)
+    intraday_fees = buy_fee + sale_fee
+    slippage = Decimal("0.0004")
+    full_required = full_fees / buy + spread + slippage + net_margin
+    intraday_required = intraday_fees / buy + spread + slippage + net_margin
+    _, close_at = policy.bounds(at, quote)
+    return {**comparison, "state": "SHADOW_COMPARISON", "scope": "SAME_VISIBLE_LOT_AT_CURRENT_BOOK",
+            "policy_version": costs.policy_version, "source": costs.source,
+            "currency": contract.currency, "quantity": str(quantity),
+            "buy_notional": str(buy), "sell_notional": str(sell),
+            "full_fees": str(full_fees), "intraday_fees": str(intraday_fees), "modeled_rebate": str(rebate),
+            "full_required_move_fraction": str(full_required),
+            "intraday_required_move_fraction": str(intraday_required),
+            "observed_range_fraction": str(observed_range), "slippage_fraction": str(slippage),
+            "net_margin_fraction": str(net_margin),
+            "full_range_above_cost": observed_range > full_required,
+            "intraday_range_above_cost": observed_range > intraday_required,
+            "force_close_from": _stamp(close_at - timedelta(minutes=policy.exit_minutes))}
+
+
 def evaluate_candidate(store, record, *, at, iol_windows=None):
     identity = _identity(record)
     reason = ""
@@ -1089,6 +1134,15 @@ def evaluate_candidate(store, record, *, at, iol_windows=None):
                 economics["cost_contract"] = costs.diagnostic()
                 if cost_error := costs.binding_error(at):
                     raise ValueError(cost_error)
+            if iol:
+                # A failed diagnostic may never turn an admissible baseline decision into a HOLD.
+                try:
+                    economics["intraday_cost_comparison"] = intraday_cost_comparison(
+                        executable_quote, costs, at=at, spread=spread, observed_range=observed_range,
+                        net_margin=net_margin)
+                except (ValueError, TypeError, ArithmeticError):
+                    economics["intraday_cost_comparison"] = {"state": "UNAVAILABLE", "entry_authority": False,
+                                                             "reason": "SCALPING_DIAGNOSTIC_INPUT_INVALID"}
             if exact_etf:
                 economics.update(quantity_pending=True, minimum_net_margin_fraction=str(net_margin))
             else:

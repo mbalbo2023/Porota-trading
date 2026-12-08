@@ -5,7 +5,7 @@ partial or altered restatement must fail closed rather than display the old
 cost alongside an apparently green PAPER PnL.
 """
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
 import sqlite3
@@ -111,6 +111,25 @@ def test_exact_six_append_only_receipts_unify_cash_pnl_and_provenance(six_positi
                    for row in rows)
         assert [tuple(x) for x in db.execute(
             "SELECT paper_id,total_fees FROM paper_cauciones ORDER BY paper_id")] == original
+
+
+def test_performance_shows_specialized_caucion_ledger_only_with_verified_receipts(six_positions):
+    from rc6_trader_dashboard.projection import Projection, Store
+
+    day = date(2026, 8, 31)
+    with Store(six_positions, now=KNOWN_AT) as store:
+        failed = Projection(store, {"currency": "ARS"}).caucion_performance((day, day))
+        assert failed.state == "NO_VERIFICADO" and not failed.rows
+    apply_restatement(six_positions, CANDIDATE, now=KNOWN_AT, origin=ORIGIN)
+    with Store(six_positions, now=KNOWN_AT) as store:
+        page = Projection(store, {"currency": "ARS"}).caucion_performance((day, day))
+        assert page.state == "AVAILABLE" and page.source == "paper_cauciones" and page.total == 1
+        row = page.rows[0]
+        assert row["currency"] == "ARS" and row["sample_size"] == 6
+        assert row["net_pnl"] == Decimal("18") - row["costs"]
+        assert "tarifa de cuenta pendiente" in row["cost_scopes"]
+        off = Projection(store, {"currency": "USD"}).caucion_performance((day, day))
+        assert off.state == "AVAILABLE" and off.total == 0
 
 
 def test_external_autocommit_reader_pins_and_releases_one_receipt_snapshot(six_positions):

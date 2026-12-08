@@ -1,4 +1,5 @@
 """Historical, bounded learning lanes; no live authority or replay execution."""
+from collections import Counter
 from datetime import datetime
 from decimal import Decimal
 import time
@@ -22,20 +23,29 @@ PROFILE_REASONS = {
 def _profile_page(p):
     from rc6_counterfactual_learning import read_bounded
     if not hasattr(p, "_counterfactual_page"):
+        from rc6_counterfactual_close import VARIANTS
+        revision = p.filters.get("revision")
         p._counterfactual_page = read_bounded(
-            as_of=p.now, offset=max(0, min(2**63-1, p.integer(p.filters.get("offset"), p.offset))),
-            db_path=p.store.path, session=p.filters.get("rueda") or None)
+            as_of=p.now, offset=p.offset,
+            db_path=p.store.path, session=p.filters.get("rueda") or None,
+            rules=p.filters.get("rules") or None, revision=p.integer(revision, 0) if revision else None,
+            filters={key: p.filters.get(key) for key in VARIANTS})
     return p._counterfactual_page
 
 
 def profile_decisions(p):
     """Three published profiles per factual decision; no replay on GET."""
     from cg_paper_workspace import artifact_root
+    from rc6_counterfactual_close import VARIANTS, ART
 
     cut = _profile_page(p)
     if cut.get("close_store"):
-        return Page(cut["source"], cut["decision_rows"], cut["decision_total"], cut["state"], p.offset,
+        page = Page(cut["source"], cut["decision_rows"], cut["decision_total"], cut["state"], p.offset,
                     cut.get("as_of"), cut["reason"])
+        page.learning_session = cut.get("session")
+        page.learning_rules = cut.get("rules")
+        page.learning_revision = cut.get("revision")
+        return page
     source = "decision_evidence_counterfactual_latest.json · committed SHADOW profiles"
     payload, state = p.bounded_file("reports/decision_evidence_counterfactual_latest.json",
                                     root=artifact_root(p.store.path))
@@ -48,22 +58,31 @@ def profile_decisions(p):
             not generated or generated > p.now or
             not isinstance(payload.get("decisions"), list)):
         return Page(source, reason="PROFILE_PUBLICATION_UNVERIFIED")
-    labels = {"BASELINE_CONSERVATIVE_V1": "conservative",
-              "SHADOW_BALANCED_V1": "balanced",
+    labels = {"SHADOW_BALANCED_V1": "balanced",
               "SHADOW_AGGRESSIVE_V1": "aggressive"}
+    sample = [raw for raw in payload["decisions"][:100] if isinstance(raw, dict)
+              and isinstance(raw.get("decision_key"), str) and raw["decision_key"].strip()]
+    keys = Counter(raw["decision_key"] for raw in sample)
     rows = []
-    for raw in payload["decisions"][:100]:
-        if not isinstance(raw, dict) or raw.get("state") != "VERIFIED":
+    for raw in sample:
+        if raw.get("state") != "VERIFIED" or keys[raw["decision_key"]] != 1:
             continue
         stamped = _clock(raw.get("evidence_at"))
-        if not stamped or stamped > generated or not raw.get("decision_key"):
+        if (not stamped or stamped > generated or
+                (p.filters.get("rueda") and stamped.astimezone(ART).date().isoformat() != p.filters["rueda"])):
             continue
         profiles = raw.get("profiles")
         if not isinstance(profiles, list):
             profiles = []
-        row = {"decision_key": raw["decision_key"], "symbol": raw.get("symbol"),
+        row = {"decision_key": raw["decision_key"], "symbol": raw.get("symbol"), "family": raw.get("asset_class"),
+               **{key: raw.get(key) for key in ("market", "currency", "settlement")},
                "factual_decision": raw.get("factual_decision"),
-               "as_of": raw["evidence_at"], "entry_authority": False}
+               "as_of": raw["evidence_at"], "entry_authority": False,
+               "factual_state": "VERIFIED", "conservative": None,
+               "conservative_state": "INSUFFICIENT_EVIDENCE",
+               "conservative_reason": "LEGACY_FACTUAL_REFERENCE_NOT_EVALUATED"}
+        if any(p.filters.get(key) and row.get(key) != p.filters[key] for key in VARIANTS):
+            continue
         for profile in profiles[:3]:
             if not isinstance(profile, dict) or profile.get("name") not in labels:
                 continue
@@ -72,6 +91,7 @@ def profile_decisions(p):
             row[key] = profile.get("action") if verified else None
             row[key + "_state"] = "VERIFIED" if verified else "INSUFFICIENT_EVIDENCE"
             row[key + "_reason"] = profile.get("reason")
+            row[key + "_policy"] = profile["name"]
         for key in labels.values():
             row.setdefault(key + "_state", "NO_VERIFICADO")
         rows.append(row)
@@ -80,6 +100,8 @@ def profile_decisions(p):
     negative = ("PUBLISHED_EMPTY_SAMPLE" if empty_measured else "PAPER_PRIVATE_SOURCE_UNAVAILABLE"
                 if payload.get("projection_reason") == "PAPER_PRIVATE_SOURCE_UNAVAILABLE"
                 else "PUBLISHED_SAMPLE_SCOPE_UNVERIFIED")
+    rows.sort(key=lambda row: row["decision_key"])
+    rows.sort(key=lambda row: _clock(row["as_of"]), reverse=True)
     return Page(source, rows[p.offset:p.offset + 10], len(rows) if rows or empty_measured else None,
                 "HISTORICAL_OBSERVABLE" if rows or empty_measured else UNKNOWN, p.offset,
                 payload["generated_at"],
@@ -94,8 +116,7 @@ def profiles(p):
         explanation += " Código del productor " + code + "."
     if result.get("sample_truncated"):
         explanation += " Los conteos corresponden al subconjunto publicado y leído."
-    offset = max(0, min(2**63-1, p.integer(p.filters.get("offset"), p.offset))) if result.get("close_store") else p.offset
-    page=Page(result['source'],result['rows'],result['total'],result['state'],offset,
+    page=Page(result['source'],result['rows'],result['total'],result['state'],p.offset,
               result.get('as_of'),explanation+' · '+result['scope'])
     page.learning_session = result.get("session")
     return page,result['counts']

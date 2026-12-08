@@ -84,10 +84,16 @@ def test_canonical_aliases_auth_pagination_and_redaction(client,tmp_path,monkeyp
         assert response.status_code==200
         soup=BeautifulSoup(response.text,'html.parser')
         assert soup.select_one('#terminal-content')['data-view']=='analitica/contrafactuales'
-        assert len(soup.select('tr[data-row]'))==10
         assert 'do-not-render-secret' not in response.text
         assert 'channel=gates' in response.text and 'channel=exits' in response.text
-        assert soup.find('a',string='Mostrar 10 más')
+        assert soup.find('th', string='Motor actual') and soup.find('th', string='Conservador')
+        # The older producer has per-profile rows without an exact key to merge.
+        assert not soup.select('tr[data-row]')
+        legacy = soup.find('a', string='Ver comparaciones históricas por perfil')
+        archive = BeautifulSoup(client.get(legacy["href"]).text, 'html.parser')
+        assert len(archive.select('tr[data-row]')) == 10
+        assert archive.find('a', string='Mostrar 10 más')
+        assert 'do-not-render-secret' not in archive.get_text()
     assert BeautifulSoup(client.get('/validacion').text, 'html.parser').select_one(
         '#terminal-content')['data-view'] == 'sistema/validacion'
     client.headers.pop('Authorization')

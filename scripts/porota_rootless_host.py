@@ -397,7 +397,8 @@ def download_evidence(raw, release):
     return {"deployment_sha": receipt["deployment_sha"], "download_receipt_sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def publish_release_marker(root, release, *, validated, manifest=None, download=None, provider="PPI"):
+def publish_release_marker(root, release, *, validated, manifest=None, download=None, provider="PPI",
+                           physical_evidence=None):
     """Keep the existing operator rearm reader compatible and fail closed."""
     directory = no_alias(root / "data/deploy")
     directory.mkdir(mode=0o755, exist_ok=True)
@@ -415,6 +416,8 @@ def publish_release_marker(root, release, *, validated, manifest=None, download=
     if validated and download:
         marker.update(deployment_sha=download["deployment_sha"],
                       download_receipt_sha256=download["download_receipt_sha256"])
+    if validated and physical_evidence is not None:
+        marker["physical_evidence"] = physical_evidence
     if provider == "IOL_REST":
         marker["market_provider"] = provider
     if manifest is not None:
@@ -579,6 +582,7 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
     common.update({"PAPER_V17_DB_PATH": "/app/data/paper_v17/observer_v17.db",
                    "POROTA_BUILD_SHA": sha, "POROTA_CANDIDATE_TREE_SHA": tree,
                    "SERVER_TIMEZONE": "America/Argentina/Buenos_Aires",
+                   "PAPER_T1_FULL_DATE_RELEASE": "true",
                    "DASHBOARD_OPERATION_MODE": "PRODUCTION_PAPER",
                    "EXECUTION_MODE": "SIMULATION", "REAL_ORDER_CAPABILITY": "BLOCKED"})
     require(provider in {"PPI", "IOL_REST"}, "RELEASE_MARKET_PROVIDER_INVALID")
@@ -590,8 +594,7 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
         common["PAPER_INTRADAY_BATCH_LIMIT"] = str(DEFAULT_INTRADAY_BATCH_LIMIT)
     observer = dict(common)
     observer.update({key: config.get(key, "") for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")})
-    observer.update({"PAPER_T1_FULL_DATE_RELEASE": "true",
-                     "POROTA_CONTRACT_EVIDENCE_MODE": config.get("POROTA_CONTRACT_EVIDENCE_MODE", "ENABLED")})
+    observer["POROTA_CONTRACT_EVIDENCE_MODE"] = config.get("POROTA_CONTRACT_EVIDENCE_MODE", "ENABLED")
     if provider == "IOL_REST":
         observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT,
                          CAPTURE_ENV: "1"})
@@ -1540,8 +1543,11 @@ class Host:
                     for field in ("market_provider", "shadow_isolated"):
                         if field in current:
                             self.receipt["cleanup_pending"][field] = current[field]
+                physical_evidence = {"startup_verified": True,
+                                     "data_free_bytes": shutil.disk_usage(self.root / "data").free,
+                                     "docker_free_bytes": shutil.disk_usage(self.identity.store).free}
                 publish_release_marker(self.root, release, validated=True, manifest=manifest, download=download,
-                                       provider=provider)
+                                       provider=provider, physical_evidence=physical_evidence)
                 phases["physical_installation"].update(state="DESPLEGADO", observed_at=datetime.now(timezone.utc).isoformat())
                 write_json(current_path, self.receipt)
                 committed = True

@@ -1,9 +1,13 @@
+from dataclasses import replace
 from datetime import datetime, timedelta
+from decimal import Decimal
 import json
 
-from be_paper_engine import PaperStore
+from be_paper_engine import PaperStore, Quote
+from bs_instrument_contracts import InstrumentContract
 import bu_instrument_catalog as catalog
 import cf_intraday_scalping as scalping
+from rc6_performance.costs import paper_quote_cost_contract
 from tests.rc6_convergence_fixtures import with_synthetic_volume_contract
 
 START=datetime.fromisoformat('2026-09-07T10:30:00-03:00')
@@ -70,6 +74,34 @@ def test_prior_day_rejection_does_not_poison_new_session(tmp_path):
 
 def test_partial_shadow_capability_is_observable_only():
     assert "READY_SHADOW_PARTIAL" in scalping.SCALPING_PAPER_CAPABILITIES
+
+
+def test_iol_cost_comparison_preserves_actual_decision_authority(monkeypatch):
+    monkeypatch.setenv("PAPER_EOD_POLICY", "FORCE_CLOSE")
+    monkeypatch.setenv("PAPER_INTRADAY_FEE_REBATE", "true")
+    at = "2026-12-04T12:40:00-03:00"
+    contract = InstrumentContract("GGAL", "ACCIONES", "ARS", "BYMA", "A-24HS",
+                                  Decimal(1), Decimal(1), "IOL_CONTRACT", minimum_quantity=Decimal(10))
+    quote = Quote("GGAL", "ACCIONES", "A-24HS", Decimal(10_000), Decimal(10_000),
+                  Decimal(10_000), Decimal(12), Decimal(25), at, contract=contract,
+                  currency="ARS", market="BYMA", metadata_source="IOL_REST", book_at=at)
+    costs = paper_quote_cost_contract(quote, at)
+    inputs = {"at": at, "spread": Decimal(0), "observed_range": Decimal("0.016"),
+              "net_margin": Decimal("0.005")}
+    result = scalping.intraday_cost_comparison(quote, costs, **inputs)
+    assert result["entry_authority"] is False and result["state"] == "SHADOW_COMPARISON"
+    assert Decimal(result["full_fees"]) == Decimal("1573.00")
+    assert Decimal(result["intraday_fees"]) == Decimal("847.00")
+    assert Decimal(result["full_required_move_fraction"]) == Decimal("0.02113")
+    assert Decimal(result["intraday_required_move_fraction"]) == Decimal("0.01387")
+    assert result["full_range_above_cost"] is False and result["intraday_range_above_cost"] is True
+    assert scalping.intraday_cost_comparison(replace(quote, bid_size=Decimal(9)), costs, **inputs)["reason"] == (
+        "SCALPING_VISIBLE_DEPTH_BELOW_CONTRACT_LOT")
+    assert scalping.intraday_cost_comparison(quote, costs, **{**inputs, "at": "2026-12-04T16:50:00-03:00"})[
+        "reason"] == "EOD_NO_NEW_ENTRIES"
+    monkeypatch.setenv("PAPER_INTRADAY_FEE_REBATE", "false")
+    assert scalping.intraday_cost_comparison(quote, costs, **inputs)["reason"] == (
+        "SCALPING_INTRADAY_REBATE_POLICY_UNAVAILABLE")
 
 
 def test_default_scanner_capacity_can_confirm_large_universe_inside_regular_session():

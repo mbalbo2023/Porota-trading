@@ -273,6 +273,17 @@ def value_html(row, field):
         if value.get("reader_state") == "VERIFYING":
             value = {**value, "reader_state": "Verificando posiciones abiertas"}
         return definition_list(value, fields("evaluated_at|Hora de evaluación|time;reader_state|Estado del lector;reader_heartbeat_at|Último latido|time;max_silence_seconds|Máximo sin latido (s)|count;reason|Motivo"))
+    if field.kind == "exit_assessment" and isinstance(value, dict):
+        columns = fields("evaluated_at|Hora de evaluación|datetime;time_rules|Reglas de tiempo vencidas;"
+                         "price_state|Cruce observado;detail|Motivo de la evaluación")
+        if value.get("book_at"):
+            columns += fields("book_at|Reloj del libro|datetime;received_at|Recepción del libro|datetime;"
+                              "bid|Bid observado|money;bid_size|Profundidad observada|number;"
+                              "market_source|Fuente del libro;book_to_receipt_ms|Libro a recepción (ms)|number;"
+                              "receipt_to_exit_ms|Recepción a evaluación (ms)|number")
+            if value.get("threshold_price") is not None:
+                columns += fields("threshold_price|Umbral de precio observado|money")
+        return definition_list(value, columns)
     if field.key == "currency" and value == "UNKNOWN":
         return unverified("Moneda sin acreditar para esta variante.")
     if field.kind == "report_download":
@@ -380,10 +391,11 @@ def pager(page, path, filters, table_id):
 CHOOSE_INSTRUMENT = "<a class='button' href='/instrumentos'>Elegir instrumento</a>"
 
 
-def table(page, title, columns, extra=(), *, path="", filters=None, table_id="main-table", aggregate=False, identity=True, evidence=True):
+def table(page, title, columns, extra=(), *, path="", filters=None, table_id="main-table", aggregate=False,
+          identity=True, evidence=True, keep_columns=False, detail_label=None):
     column_classes = [
         " ".join(name for name, enabled in (
-            ("secondary", i > 2 and f.kind != "datetime"),
+            ("secondary", not keep_columns and i > 2 and f.kind != "datetime"),
             ("readiness-column", f.key == "readiness" and f.kind == "status"),
         ) if enabled)
         for i, f in enumerate(columns)
@@ -421,7 +433,9 @@ def table(page, title, columns, extra=(), *, path="", filters=None, table_id="ma
             inapplicable = {"data_freshness", "data_quality", "provider_clock",
                             "entry_authority", "reason", "conflicts"}
             drawer_fields = tuple(f for f in drawer_fields if f.key not in inapplicable)
-        body.append(f"<tr id='{row_id}' data-row='true'>{cells}<td data-label='Detalle'>{detail(row, drawer_fields, row_id, index + 1)}</td></tr>")
+        label = detail_label(row, page.offset + index + 1) if detail_label is not None else None
+        drawer = detail(row, drawer_fields, row_id, index + 1, label=label)
+        body.append(f"<tr id='{row_id}' data-row='true'>{cells}<td data-label='Detalle'>{drawer}</td></tr>")
     selection_required = page.reason in {"SELECT_EXACT_IDENTITY_FOR_MARKET", "SELECT_EXACT_IDENTITY_FOR_CONTRACT"}
     if not body:
         if selection_required:

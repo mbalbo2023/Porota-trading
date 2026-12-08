@@ -24,6 +24,7 @@ import rc6_iol_family_reference as family_reference
 from rc6_iol_market_gateway import IOLGatewayReferenceClient
 from rc6_ppi_shared_feed import SharedFeedUnavailable
 from rc6_source_consolidation import consolidate
+from rc6_validation_runtime import IDENTITY, bind_deploy
 
 DEFAULT_UNIVERSE = ("GGAL", "YPFD", "PAMP", "BMA", "BBAR", "SUPV", "CEPU", "AAPL")
 DEFAULT_ROOT = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", "/opt/porota-trading/data/market"))
@@ -227,7 +228,7 @@ def _priority_symbols(universe: list[str]) -> list[str]:
     return ordered[:BATCH_SIZE]
 
 
-def _rotation(universe: list[str], fingerprint: str) -> tuple[list[str], int, dict[str, Any]]:
+def _rotation(universe: list[str], fingerprint: str, source: str | None = None) -> tuple[list[str], int, dict[str, Any]]:
     state_path = DEFAULT_ROOT / "iol_shadow_rotation.json"
     try:
         state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -242,6 +243,15 @@ def _rotation(universe: list[str], fingerprint: str) -> tuple[list[str], int, di
         seen = set()
         state = {"schema_version": 3, "cycle_id": int(state.get("cycle_id") or 0) + 1,
                  "next_index": 0, "seen": [], "family_first": state.get("family_first", True)}
+    build = os.getenv("POROTA_BUILD_SHA")
+    tree = os.getenv("POROTA_CANDIDATE_TREE_SHA")
+    now = datetime.now(timezone.utc)
+    marker = bind_deploy(DEFAULT_ROOT.parent, build=build, tree=tree, now=now)
+    release = {key: marker[key] for key in IDENTITY if key in marker}
+    started = _parse_time(state.get("generation_started_at"))
+    if (state.get("release") != release or state.get("universe_source") != source
+            or started is None or started > now):
+        state.update(generation_started_at=now.isoformat(), release=release, universe_source=source)
     start = int(state.get("next_index") or 0) % max(1, len(universe))
     priority = _priority_symbols(universe)
     selected_priority = [symbol for symbol in priority if symbol not in seen][:BATCH_SIZE]
@@ -276,6 +286,9 @@ def _commit_rotation(universe: list[str], fingerprint: str, start: int, selected
         "background_count": background_count,
         "family_first": state.get("family_first", True),
         "updated_at": datetime.now(timezone.utc).isoformat(),
+        "generation_started_at": state.get("generation_started_at"),
+        "release": state.get("release"),
+        "universe_source": state.get("universe_source"),
     }
     _atomic_json(DEFAULT_ROOT / "iol_shadow_rotation.json", committed)
     return committed
@@ -466,6 +479,15 @@ def _publish_progress(universe: list[str] | int, batch: list[str], source: str, 
         "universe_fingerprint": fingerprint,
         "universe_source": source,
     }
+    if isinstance(universe, list) and rest:
+        # The rotation schedules an exact IOL request (symbol / market / term).
+        # Family, currency and settlement authority are separate observations.
+        # Publish the actual scope in this same atomic cache generation.
+        payload["progress"].update(
+            scheduled_symbols=universe,
+            generation_started_at=cycle.get("generation_started_at"),
+            release=cycle.get("release"),
+        )
     payload["primary_comparison_contract"] = primary_contract
     payload["telemetry"] = {**telemetry, "ready_total": ready, "last_batch_size": len(batch)}
     _atomic_json(path, payload)
@@ -516,7 +538,7 @@ def main(now: datetime | None = None) -> int:
               f"CALLS={client.calls_total} OAUTH={client.calls_oauth} BATCH=0 BATCH_READY=0 BATCH_FRESH=0")
         return 0 if state == "UPDATED" else 2
     fingerprint = _fingerprint(universe)
-    batch, rotation_start, prior_cycle = _rotation(universe, fingerprint)
+    batch, rotation_start, prior_cycle = _rotation(universe, fingerprint, universe_source)
     primary, primary_contract = _primary_snapshot()
     policy = CollectionPolicy(batch_size=BATCH_SIZE, retry_attempts=0)
     # Both consumers reuse one collector wire allocation. Alternate the first

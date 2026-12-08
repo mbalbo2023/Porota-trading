@@ -408,8 +408,12 @@ def _fixed_flow_reference(analytics: dict, simulation: dict, units_per_lot: obje
             prior = payable
             previous_balance = residual
             previous_period = period
-        if prior != maturity or decimal(simulated_rows[-1]["residual_balance"]) != 0:
+        if prior != maturity:
             return reject("TERMINAL_FLOW_UNVERIFIED")
+        # Unit conversion tolerances cannot turn a non-zero terminal balance
+        # on either of the two provider schedules into a full redemption.
+        if decimal(analytic_rows[-1]["residual_balance"]) != 0 or previous_balance != 0:
+            return reject("TERMINAL_PRINCIPAL_RESIDUAL_MISMATCH")
         total = decimal(simulation.get("total_to_collect"))
         if abs(sum((Decimal(flow["amount"]) for flow in flows), Decimal(0))-total) > Decimal("0.000001"):
             return reject("FLOW_TOTAL_MISMATCH")
@@ -444,19 +448,25 @@ def _fixed_contract(symbol:str, asset:dict, analytics:dict, simulation:dict, quo
     if observed_family != expected_family:
         return None
     currency = str(identity_currency or asset.get("currency") or "").upper()
-    settlement = canonical_settlement(identity_settlement or asset.get("term"), expected_family)
+    settlement = canonical_settlement(identity_settlement or asset.get("term"))
+    if canonical_market(asset.get("market")) != "BYMA" or settlement not in {"INMEDIATA", "A-24HS"}:
+        return None
     asset_currency = str(asset.get("currency") or "").upper()
     if asset_currency != currency:
         return None
     if asset.get("symbol") and str(asset["symbol"]).upper() != symbol.upper():
         return None
-    if canonical_settlement(asset.get("term"), expected_family) != settlement:
+    if canonical_settlement(asset.get("term")) != settlement:
         return None
     try:
-        nominal = float(simulation.get("nominals"))
+        nominal = Decimal(str(simulation.get("nominals")))
         dirty = float(simulation.get("dirty_price_per100"))
-        units_per_lot = int(asset.get("units_per_lot") or 0)
-    except (TypeError, ValueError):
+        lot = Decimal(str(asset.get("units_per_lot")))
+        if (not nominal.is_finite() or not lot.is_finite() or
+                not 1 <= lot <= 1000000 or lot != lot.to_integral_value()):
+            return None
+        units_per_lot = int(lot)
+    except (TypeError, ValueError, OverflowError, InvalidOperation):
         return None
     unit_price, lot_price = _quote_price_bases(quote)
     if currency == "ARS":
@@ -483,7 +493,7 @@ def _fixed_contract(symbol:str, asset:dict, analytics:dict, simulation:dict, quo
     maturity=(analytics.get("calculation_inputs") or {}).get("maturity_date") or simulation.get("maturity_date")
     return {
       "family":expected_family,"currency":currency,
-      "market":canonical_market(asset.get("market") or "BYMA"),"settlement":settlement,
+      "market":canonical_market(asset["market"]),"settlement":settlement,
       "cash_multiplier":format(multiplier, ".12g"),"quantity_step":"1",
       "minimum_quantity":"1",
       "paper_quantity_min":"1","paper_quantity_step":"1",
@@ -510,7 +520,10 @@ def fixed_reference_row(identity, asset, analytics, simulation, quote, *, observ
     symbol = str(identity["ticker"]).strip().upper()
     family = canonical_family(identity.get("instrument_type"))
     currency = str(identity.get("currency") or "").upper()
-    settlement = canonical_settlement(identity.get("settlement"), family)
+    settlement = canonical_settlement(identity.get("settlement"))
+    if (not symbol or asset.get("symbol") != symbol or not settlement or
+            canonical_market(identity.get("market")) != canonical_market(asset.get("market"))):
+        raise ValueError("FIXED_EXACT_IDENTITY_UNVERIFIED")
     trade = quote.get("trade") or {}
     lot_price = trade.get("lot_price")
     if isinstance(lot_price, dict) and lot_price.get("currency") not in (None, currency):
@@ -525,7 +538,7 @@ def fixed_reference_row(identity, asset, analytics, simulation, quote, *, observ
                 or related_asset.get("related_symbols") != linked or related_asset.get("symbol") != dollar
                 or (related_asset.get("market"), related_asset.get("currency")) != ("BCBA", "USD")
                 or canonical_family(related_asset.get("type")) != family
-                or canonical_settlement(related_asset.get("term"), family) != settlement
+                or canonical_settlement(related_asset.get("term")) != settlement
                 or related_asset.get("units_per_lot") != asset.get("units_per_lot")):
             raise ValueError("FIXED_RELATED_SERIES_UNVERIFIED")
     contract = _fixed_contract(symbol, asset, analytics, simulation, quote, identity_family=family,
@@ -535,6 +548,7 @@ def fixed_reference_row(identity, asset, analytics, simulation, quote, *, observ
     result = _fixed_flow_reference(analytics, simulation, asset.get("units_per_lot"), received_at=received_at)
     prices = (analytics.get("prices") or {}) if analytics.get("ticker", symbol) == symbol else {}
     financial = {"provider_flow_status": result["status"], "provider_flow_reason": result["reason"],
+                 "provider_flow_received_at": received_at,
                  "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
                  "analytics_symbol": analytics.get("ticker", symbol), "simulation_symbol": simulation.get("ticker", symbol),
                  "maturity_date": (analytics.get("calculation_inputs") or {}).get("maturity_date") or simulation.get("maturity_date"),
@@ -696,9 +710,20 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
     # Option chains are keyed by their underlying, not by the option ticker.
     # Rotate provider-confirmed underlyings across every BYMA family for which
     # BYMA currently lists standardized options.
-    underlying_catalog = {str(r["ticker"]).upper(): canonical_family(r.get("instrument_type"))
-                          for r in catalog if canonical_market(r.get("market")) == "BYMA"
-                          and canonical_family(r.get("instrument_type")) in BYMA_OPTION_REFERENCE_LOTS}
+    # get_options_chain carries a symbol only. Two settlements can share a
+    # chain, but two families or currencies cannot choose each other's lot.
+    variants = {}
+    for row in catalog:
+        family = canonical_family(row.get("instrument_type"))
+        symbol = str(row.get("ticker") or "").strip().upper()
+        if symbol and canonical_market(row.get("market")) == "BYMA" and family in BYMA_OPTION_REFERENCE_LOTS:
+            variants.setdefault(symbol, set()).add((family, str(row.get("currency") or "").upper()))
+    underlying_catalog = {}
+    for symbol, choices in variants.items():
+        if len(choices) != 1:
+            section_states["options:" + symbol] = "IOL_OPTION_UNDERLYING_AMBIGUOUS"
+            continue
+        underlying_catalog[symbol] = next(iter(choices))
     described=[]
     for row in catalog:
         if canonical_family(row.get("instrument_type")) != "OPCIONES":
@@ -710,7 +735,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
         if symbol in underlying_catalog:
             described.append(symbol)
     underlyings=sorted(set(described)) or sorted(
-        symbol for symbol, family in underlying_catalog.items() if rest or family == "ACCIONES")
+        symbol for symbol, (family, _) in underlying_catalog.items() if rest or family == "ACCIONES")
     if "GGAL" in underlyings:
         underlyings=["GGAL"]+[item for item in underlyings if item!="GGAL"]
     start=int(state.get("option_underlying_index",0)) % max(1,len(underlyings))
@@ -864,8 +889,14 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
                 section_observed_at["options_empty:"+underlying] = at
                 continue
             underlying_info=_brief_call(client,"get_asset_info",{"symbol":underlying,"market":"BCBA"})
-            if str(underlying_info.get("symbol") or "").strip().upper() != chain_underlying:
-                raise ValueError("IOL_OPTION_UNDERLYING_INFO_MISMATCH")
+            observed = (canonical_family(underlying_info.get("type") or underlying_info.get("asset_type")),
+                        str(underlying_info.get("currency") or "").strip().upper())
+            if (str(underlying_info.get("symbol") or "").strip().upper() != chain_underlying or
+                    canonical_market(underlying_info.get("market")) != "BYMA" or
+                    observed != underlying_catalog[underlying] or observed[1] not in CASH_CURRENCIES):
+                section_states["options:" + underlying] = "IOL_OPTION_UNDERLYING_INFO_MISMATCH"
+                errors.append("OPTIONS:" + underlying + ":IOL_OPTION_UNDERLYING_INFO_MISMATCH")
+                continue
             candidates=[r for r in chain.get("options",[]) if isinstance(r,dict) and r.get("symbol")]
             candidates.sort(key=lambda r:(bool(r.get("is_stale")), -(float(r.get("volume") or 0))))
             infos={}
