@@ -263,8 +263,10 @@ def test_timer_properties_keep_literals_and_separate_missing_from_empty():
     for row in result["units"]:
         assert row["without_all"]["stdout"] == "TimersCalendar=" + literal + "\n"
         assert row["without_all"]["properties"]["TimersCalendar"]["value"] == literal
-        assert row["without_all"]["properties"]["TimersMonotonic"] == {"present": False, "empty": False, "value": None}
-        assert row["with_all"]["properties"]["TimersMonotonic"] == {"present": True, "empty": True, "value": ""}
+        assert row["without_all"]["properties"]["TimersMonotonic"] == {"present": False, "empty": False, "value": None,
+            "occurrences": 0, "values": []}
+        assert row["with_all"]["properties"]["TimersMonotonic"] == {"present": True, "empty": True, "value": "",
+            "occurrences": 1, "values": [""]}
     for command, options in commands:
         assert command[:2] == ("/usr/bin/systemctl", "show")
         assert command[2] in probe.TIMER_PROPERTY_UNITS
@@ -273,11 +275,32 @@ def test_timer_properties_keep_literals_and_separate_missing_from_empty():
     assert len(json.dumps(result).encode()) < probe.TIMER_PROPERTIES_BYTES
 
 
-@pytest.mark.parametrize("raw,reason", [("TimersCalendar=x\nTimersCalendar=y\n", "TIMER_PROPERTIES_DUPLICATE_FIELD"),
-    ("Environment=PRIVATE_TOKEN\n", "TIMER_PROPERTIES_UNEXPECTED_FIELD"),
+@pytest.mark.parametrize("raw,reason", [("Environment=PRIVATE_TOKEN\n", "TIMER_PROPERTIES_UNEXPECTED_FIELD"),
     ("TimersCalendar=" + "x" * 8193, "TIMER_PROPERTIES_OUTPUT_LIMIT")])
 def test_timer_properties_fail_closed_without_exporting_other_fields(raw, reason):
     with pytest.raises(ValueError, match=reason):
+        probe.literal_timer_properties(run=lambda *a, **k: SimpleNamespace(returncode=0, stdout=raw.encode()))
+
+
+def test_timer_vector_occurrences_preserve_two_calendar_and_two_monotonic_structs():
+    calendar = ["{ OnCalendar=Mon..Fri *-*-* 17:08:00 America/Argentina/Buenos_Aires ; next_elapse=Wed 2026-12-09 20:08:00 UTC }",
+                "{ OnCalendar=Mon..Fri *-*-* 18:08:00 America/Argentina/Buenos_Aires ; next_elapse=Wed 2026-12-09 21:08:00 UTC }"]
+    monotonic = ["{ OnBootUSec=1min 30s ; next_elapse=0 }", "{ OnUnitActiveUSec=5min ; next_elapse=0 }"]
+    raw = "".join("TimersCalendar=" + value + "\n" for value in calendar)
+    raw += "".join("TimersMonotonic=" + value + "\n" for value in monotonic)
+    result = probe.literal_timer_properties(run=lambda *a, **k: SimpleNamespace(returncode=0, stdout=raw.encode()))
+    for unit in result["units"]:
+        for mode in ("without_all", "with_all"):
+            assert unit[mode]["stdout"] == raw
+            for key, expected in (("TimersCalendar", calendar), ("TimersMonotonic", monotonic)):
+                assert unit[mode]["properties"][key] == {"present": True, "empty": False,
+                    "occurrences": 2, "values": expected, "value": " ".join(expected)}
+
+
+def test_timer_total_receipt_limit_is_explicit_without_exporting_partial_output():
+    raw = "TimersCalendar=" + "x" * 1000 + "\n"
+    assert len(raw.encode()) < 8192
+    with pytest.raises(ValueError, match="TIMER_PROPERTIES_RECEIPT_LIMIT"):
         probe.literal_timer_properties(run=lambda *a, **k: SimpleNamespace(returncode=0, stdout=raw.encode()))
 
 

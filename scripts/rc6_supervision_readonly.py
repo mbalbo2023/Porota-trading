@@ -3018,20 +3018,23 @@ def literal_timer_properties(*, run=subprocess.run):
             raw = response.stdout.decode("utf-8") if isinstance(response.stdout, bytes) else response.stdout
             require(isinstance(raw, str), "TIMER_PROPERTIES_OUTPUT_INVALID")
             total += len(raw.encode())
-            require(total <= 8192, "TIMER_PROPERTIES_OUTPUT_LIMIT")
+            require(len(raw.encode()) <= 8192, "TIMER_PROPERTIES_OUTPUT_LIMIT")
             values = {name: [] for name in TIMER_PROPERTY_NAMES}
             for line in raw.splitlines():
                 key, equal, value = line.partition("=")
                 require(equal and key in values, "TIMER_PROPERTIES_UNEXPECTED_FIELD")
                 values[key].append(value)
-            require(all(len(value) <= 1 for value in values.values()), "TIMER_PROPERTIES_DUPLICATE_FIELD")
             entry[tag] = {"exit_code": response.returncode, "stdout": raw, "stdout_bytes": len(raw.encode()),
-                "properties": {key: {"present": bool(value), "empty": value == [""],
-                    "value": value[0] if value else None} for key, value in values.items()}}
+                "properties": {key: {"present": bool(value), "empty": bool(value) and all(item == "" for item in value),
+                    "occurrences": len(value), "values": value, "value": " ".join(value) if value else None}
+                    for key, value in values.items()}}
         results.append(entry)
-    return {"scope": TIMER_PROPERTIES_DETAIL, "units": results, "property_names": list(TIMER_PROPERTY_NAMES),
+    result = {"scope": TIMER_PROPERTIES_DETAIL, "units": results, "property_names": list(TIMER_PROPERTY_NAMES),
             "literal_stdout_bytes": total, "maximum_receipt_bytes": TIMER_PROPERTIES_BYTES,
-            "commands": 6, "timeout_seconds_per_command": 2, "provider_requests_generated": 0}
+            "maximum_stdout_bytes_per_command": 8192, "commands": 6,
+            "timeout_seconds_per_command": 2, "provider_requests_generated": 0}
+    require(len(json.dumps(result, allow_nan=False).encode()) <= TIMER_PROPERTIES_BYTES, "TIMER_PROPERTIES_RECEIPT_LIMIT")
+    return result
 
 
 def timer_properties_diagnostic(product, tree, slot, request):
