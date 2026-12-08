@@ -1,0 +1,9 @@
+{
+  "schema": "porota.rc6.supervision.request.v1",
+  "slot": "2026-12-08T20-33",
+  "detail": "LOCK_CUSTODY_READONLY",
+  "product_sha": "747303f20945d9d87723e95e4714540b3850a902",
+  "source_sha": "03626fdc10a53be40aa2d5292617853b7f52ad06",
+  "source_tree": "003fede3756f8fb52e2fda71ee0d8f1ac4a953ce",
+  "image_id": "sha256:12b4a900b9da7e267131a0e7ae326915ab022c8fd51c15d1a0a17ddb4b1a3afe"
+}
