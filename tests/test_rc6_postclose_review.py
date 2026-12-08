@@ -55,6 +55,21 @@ def test_postclose_no_ppi_eod_session_receipt_cannot_certify_report():
     assert "PPI_EOD_CURRENT_SESSION_SOURCE_PENDING" in review["findings"]
 
 
+def test_iol_postclose_reports_missing_provider_attestation_at_the_existing_tick(monkeypatch):
+    from rc6_postclose_source_contract import postclose_eod_receipt
+
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    now = datetime(2026, 12, 9, 18, 8, tzinfo=TZ)
+    receipt = postclose_eod_receipt(now)
+    assert receipt["reason"] == "IOL_EOD_SOURCE_NOT_ATTESTED"
+    paper = snapshot(generated_at=now.isoformat(), status=receipt["state"], postclose_eod_source=receipt)
+    review = build_review(paper, now)
+    assert review["status"] == "PROVISIONAL_POSTCLOSE_SOURCE_PENDING"
+    assert "IOL_EOD_SOURCE_NOT_ATTESTED" in review["findings"]
+    assert "PPI_EOD_CURRENT_SESSION_SOURCE_PENDING" not in review["findings"]
+    assert review["real_orders_authorized"] is False
+
+
 def test_postclose_unverified_paper_snapshot_is_not_masked_as_eod_pending():
     now = datetime(2026, 11, 11, 18, 30, tzinfo=TZ)
     unsafe = snapshot(status="INSUFFICIENT_EVIDENCE",

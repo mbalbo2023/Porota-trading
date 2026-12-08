@@ -119,11 +119,13 @@ def postclose_eod_receipt(at: datetime, *, db_path: Path | str | None = None) ->
     except (KeyError, TypeError, ValueError, OSError):
         result["reason"] = "MARKET_CALENDAR_UNVERIFIED"
         return result
+    if iol:
+        # A later clock cannot supply missing certified IOL daily bars. The
+        # separate local archive is sampled and does not grant this receipt.
+        result["reason"] = "IOL_EOD_SOURCE_NOT_ATTESTED"
+        return result
     if now < byma_eod_publication_floor(now):
         result["reason"] = "BYMA_EOD_PUBLICATION_FLOOR_NOT_REACHED"
-        return result
-    if iol:
-        result["reason"] = "IOL_EOD_SOURCE_NOT_ATTESTED"
         return result
     try:
         database = database_path()
