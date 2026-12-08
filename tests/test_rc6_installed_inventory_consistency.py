@@ -4,6 +4,8 @@ import sqlite3
 import time
 from types import SimpleNamespace
 
+import pytest
+
 import rc6_preopen as preopen
 from scripts import porota_rootless_jobs as jobs
 from scripts import rc6_iol_installed_inventory as inventory
@@ -47,6 +49,49 @@ def test_bounded_history_breakdown_retains_available_count_as_partial(tmp_path, 
     assert result['rows']['history_canonical_v2'] == 1
     assert result['canonical_by_source'] is None
     assert result['canonical_by_source_failure'] == 'INVENTORY_DB_QUERY_BUDGET'
+
+
+@pytest.mark.parametrize("observer,slow_table", ((True, "candle_versions"), (False, "history_canonical_v2")))
+def test_sqlite_inventory_preserves_small_checks_under_large_scan_pressure(tmp_path, monkeypatch, observer, slow_table):
+    db = tmp_path / 'inventory.db'
+    expected = inventory.OBSERVER_TABLES if observer else inventory.HISTORY_TABLES
+    with closing(sqlite3.connect(db)) as writer:
+        writer.executescript("""
+            CREATE TABLE observer_state(id INTEGER PRIMARY KEY, mode, real_orders_sent, ppi_auth, heartbeat_at);
+            INSERT INTO observer_state VALUES(1,'PRODUCTION_PAPER',0,'NOT_ATTEMPTED','2026-12-09T13:20:00+00:00');
+            CREATE TABLE candle_series(identity_json TEXT);
+            CREATE TABLE candle_versions(id INTEGER PRIMARY KEY,bar_end TEXT);
+            INSERT INTO candle_versions VALUES(1,'2026-12-04T20:00:00+00:00'),(2,'2026-12-04T15:00:00+00:00');
+        """)
+        for table in set(expected) - {"observer_state", "candle_series", "candle_versions"}:
+            writer.execute(f"CREATE TABLE {table}(source TEXT)")
+        writer.commit()
+
+    query = inventory._bounded_query
+    exhausted = False
+
+    def measured_query(connection, deadline, sql, *args, **kwargs):
+        nonlocal exhausted
+        if sql == f"SELECT COUNT(*) FROM {slow_table}" or sql.startswith("SELECT source, COUNT(*)"):
+            exhausted = True
+        if exhausted:
+            return None, "INVENTORY_DB_QUERY_BUDGET"
+        return query(connection, deadline, sql, *args, **kwargs)
+
+    monkeypatch.setattr(inventory, "_bounded_query", measured_query)
+    result = inventory._observe_database(db, expected, time.monotonic() + 2, observer=observer)
+    assert result["state"] == "PARTIAL"
+    if observer:
+        assert result["paper_mode"] == "PRODUCTION_PAPER"
+        assert result["real_orders_sent"] == 0
+        assert result["observer_state_quick_check"] is True
+        assert result["rows"]["paper_workspace"] == 0
+        assert result["last_ingested_candle_at"] == "2026-12-04T15:00:00+00:00"
+        assert result["latest_candle_at"] is None
+        assert result["query_failures"]["latest_candle_at"] == "INVENTORY_DB_QUERY_BUDGET"
+    else:
+        assert result["rows"]["history_local_daily_v1"] == 0
+        assert result["rows"]["local_eod_receipts_v1"] == 0
 
 
 def test_iol_preopen_names_stale_observer_and_separates_missing_gateway(tmp_path, monkeypatch):

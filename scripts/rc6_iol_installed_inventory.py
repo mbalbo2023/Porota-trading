@@ -371,6 +371,21 @@ def _canonical_sources(connection, deadline):
     return counts, None
 
 
+def _observe_candle_inventory(connection, deadline, result, failures):
+    endings, reason = _bounded_query(connection, deadline, "SELECT MAX(bar_end) FROM candle_versions")
+    result["latest_candle_at"] = _iso(endings[0][0]) if endings else None
+    if reason:
+        failures["latest_candle_at"] = reason
+
+    source = "CASE WHEN json_valid(identity_json) THEN json_extract(identity_json, '$.source') END"
+    resolution = ("CASE WHEN json_valid(identity_json) THEN CASE json_extract(identity_json, '$.resolution') "
+                  "WHEN '1m' THEN '1m' WHEN '5m' THEN '5m' WHEN '1d' THEN '1d' ELSE 'OTHER' END ELSE 'OTHER' END")
+    series = _sources(connection, deadline, "candle_series", source, (resolution,))
+    result["candle_series_by_source"] = series
+    if series is None:
+        failures["candle_series_by_source"] = "INVENTORY_DB_QUERY_UNAVAILABLE"
+
+
 def _observe_database(path, expected, deadline, *, observer=False):
     try:
         filename = no_alias(path).as_uri() + "?mode=ro"
@@ -391,24 +406,6 @@ def _observe_database(path, expected, deadline, *, observer=False):
                       "snapshot_started_at": snapshot_started,
                       "schema_version": _scalar(connection, deadline, "PRAGMA schema_version"),
                       "tables_missing": sorted(set(expected) - present), "rows": counts}
-            if not observer:
-                for table, field, collect in (
-                    ("history_versions_v2", "versions_by_source",
-                     lambda: _history_sources(connection, deadline, "history_versions_v2", seconds=1.5)),
-                    ("history_canonical_v2", "canonical_by_source", lambda: _canonical_sources(connection, deadline)),
-                ):
-                    breakdown, reason = collect() if table in present else (None, "INVENTORY_DB_TABLE_MISSING")
-                    result[field] = breakdown
-                    if breakdown is not None:
-                        counts[table] = sum(row["rows"] for row in breakdown)
-                    else:
-                        result[field + "_failure"] = reason
-                        failures[field] = reason
-            for table in sorted(present - counts.keys()):
-                rows, reason = _bounded_query(connection, deadline, f"SELECT COUNT(*) FROM {table}")
-                counts[table] = rows[0][0] if rows else None
-                if reason:
-                    failures[table] = reason
             if observer:
                 state = _read_query(connection, deadline, "SELECT mode,real_orders_sent,ppi_auth,heartbeat_at FROM observer_state WHERE id=1")
                 if state and len(state) == 1:
@@ -419,22 +416,45 @@ def _observe_database(path, expected, deadline, *, observer=False):
                     result["heartbeat_at"] = _iso(heartbeat)
                 else:
                     failures["observer_state"] = "INVENTORY_OBSERVER_STATE_UNAVAILABLE"
-                check = _scalar(connection, deadline, "PRAGMA quick_check('observer_state')")
-                result["observer_state_quick_check"] = None if check is None else check == "ok"
-                if check is None:
-                    failures["observer_state_quick_check"] = "INVENTORY_DB_QUERY_UNAVAILABLE"
-                # CandleArchive stores UTC bar endings, including when old bars are revised later.
-                result["latest_candle_at"] = _iso(_scalar(connection, deadline,
-                    "SELECT MAX(bar_end) FROM candle_versions"))
-                if result["latest_candle_at"] is None:
-                    result["last_ingested_candle_at"] = _iso(_scalar(connection, deadline,
-                        "SELECT bar_end FROM candle_versions ORDER BY id DESC LIMIT 1"))
-                source = "CASE WHEN json_valid(identity_json) THEN json_extract(identity_json, '$.source') END"
-                resolution = ("CASE WHEN json_valid(identity_json) THEN CASE json_extract(identity_json, '$.resolution') "
-                              "WHEN '1m' THEN '1m' WHEN '5m' THEN '5m' WHEN '1d' THEN '1d' ELSE 'OTHER' END ELSE 'OTHER' END")
-                result["candle_series_by_source"] = _sources(connection, deadline, "candle_series", source, (resolution,))
-                if result["candle_series_by_source"] is None:
-                    failures["candle_series_by_source"] = "INVENTORY_DB_QUERY_UNAVAILABLE"
+                rows, reason = _bounded_query(connection, deadline, "PRAGMA quick_check('observer_state')")
+                result["observer_state_quick_check"] = rows[0][0] == "ok" if rows else None
+                if reason:
+                    failures["observer_state_quick_check"] = reason
+                # Read the indexed insertion tip before scanning any large table. Revisions can
+                # append an older bar here, so only MAX(bar_end) can attest the latest market bar.
+                rows, reason = _bounded_query(connection, deadline,
+                    "SELECT bar_end FROM candle_versions ORDER BY id DESC LIMIT 1")
+                result["last_ingested_candle_at"] = _iso(rows[0][0]) if rows else None
+                if reason:
+                    failures["last_ingested_candle_at"] = reason
+                scan_last = {"market_snapshots", "candle_versions", "candle_samples",
+                             "paper_decisions", "trade_gate_evaluations"}
+            else:
+                scan_last = {"history_canonical_v2", "history_versions_v2"}
+
+            # Attest the small tables before attempting source breakdowns or other scans.
+            # Keep every read inside the same SQLite snapshot, including fallbacks.
+            for table in sorted(present, key=lambda table: (table in scan_last, table)):
+                rows, reason = _bounded_query(connection, deadline, f"SELECT COUNT(*) FROM {table}")
+                counts[table] = rows[0][0] if rows else None
+                if reason:
+                    failures[table] = reason
+            if observer:
+                _observe_candle_inventory(connection, deadline, result, failures)
+            else:
+                for table, field, collect in (
+                    ("history_versions_v2", "versions_by_source",
+                     lambda: _history_sources(connection, deadline, "history_versions_v2", seconds=1.5)),
+                    ("history_canonical_v2", "canonical_by_source", lambda: _canonical_sources(connection, deadline)),
+                ):
+                    breakdown, reason = collect() if table in present else (None, "INVENTORY_DB_TABLE_MISSING")
+                    result[field] = breakdown
+                    if breakdown is None:
+                        result[field + "_failure"] = reason
+                        failures[field] = reason
+                    elif counts[table] is None:
+                        counts[table] = sum(row["rows"] for row in breakdown)
+                        failures.pop(table, None)
             if failures or result["tables_missing"] or result["schema_version"] is None:
                 result["state"] = "PARTIAL"
             result["query_failures"] = failures
@@ -445,12 +465,12 @@ def _observe_database(path, expected, deadline, *, observer=False):
 
 
 def _runtime_inventory():
-    started = time.monotonic()
+    observer = _observe_database(OBSERVER, OBSERVER_TABLES, time.monotonic() + 3.5, observer=True)
     return {
         "source_sha": os.getenv("POROTA_BUILD_SHA"), "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA"),
         "python": ".".join(str(part) for part in sys.version_info[:3]), "sqlite": sqlite3.sqlite_version,
-        "observer": _observe_database(OBSERVER, OBSERVER_TABLES, started + 3.5, observer=True),
-        "history": _observe_database(HISTORY, HISTORY_TABLES, started + 8),
+        "observer": observer,
+        "history": _observe_database(HISTORY, HISTORY_TABLES, time.monotonic() + 4.5),
     }
 
 

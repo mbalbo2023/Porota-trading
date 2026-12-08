@@ -81,12 +81,17 @@ IOL_SPOT = frozenset({"ACCIONES", "CEDEARS", "ETFS"})
 IOL_SPECIALIZED = frozenset({"BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES"})
 DOMAINS = {
     "timers": ("tests/test_rc6_a145_timer_phases.py::test_verified_art_phases_and_com19024_snapshot_switch",
-               "tests/test_rc6_a145_timer_phases.py::test_nontrading_holiday_closed_2027_never_launch_provider"),
+               "tests/test_rc6_a145_timer_phases.py::test_nontrading_holiday_closed_2027_never_launch_provider",
+               "tests/test_rc6_a145_timer_phases.py::test_december_9_slow_iol_does_not_start_regular_projections_at_close",
+               "tests/test_rc6_a145_timer_phases.py::test_december_9_reopens_paper_with_independent_family_clocks"),
     "workers": ("tests/test_porota_rootless_jobs.py", "tests/test_porota_runtime_controller.py"),
     "apis_current_book": (LAB, "tests/test_rc6_iol_rest_cutover.py", "tests/test_rc6_iol_oauth_health.py",
                           "tests/test_rc6_iol_trade_stream_pool.py"),
     "history": (LAB + "::test_iol_daily_ingest_preserves_canonical_history", "test_hf6_history_data912_v2.py",
                 LAB + "::test_iol_local_eod_archive_does_not_certify_postclose_provider",
+                "tests/test_rc6_a510_history_trading_day.py::TestA510TradedHistoryDay::test_december_9_archive_waits_for_last_source_close_and_opens_at_floor",
+                "tests/test_rc6_installed_inventory_consistency.py",
+                "tests/test_rc6_postclose_review.py::test_iol_postclose_reports_missing_provider_attestation_at_the_existing_tick",
                 "tests/test_rc6_issue600_regressions.py::test_local_archives_above_old_cold_cap_without_rewriting_provenance",
                 "tests/test_rc6_issue600_regressions.py::test_local_disk_reserve_drop_rolls_back_receipt_and_cursor"),
     "candles": (LAB + "::test_iol_family_contract", NATIVE_REPLAY,

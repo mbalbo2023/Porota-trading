@@ -131,3 +131,16 @@ class TestA510TradedHistoryDay(unittest.TestCase):
         response = local_eod.consolidate("/does-not-exist", "/not-used",
             as_of="2026-11-06T21:00:00+00:00", free_bytes=local_eod.RESERVE)
         self.assertEqual(response["state"], "NOT_DUE")
+
+    def test_december_9_archive_waits_for_last_source_close_and_opens_at_floor(self):
+        with TemporaryDirectory(prefix="a510-eod-floor-") as work:
+            source = Path(work) / "hot.db"
+            target = Path(work) / "cold.db"
+            day = datetime(2026, 12, 9, tzinfo=ART)
+            for hour, minute in ((17, 15), (17, 59), (18, 14)):
+                result = local_eod.consolidate(source, target, as_of=day.replace(hour=hour, minute=minute))
+                self.assertEqual(result["state"], "NOT_DUE")
+                self.assertFalse(target.exists())
+            # The floor releases the clock gate. Source custody is still mandatory.
+            with self.assertRaises(FileNotFoundError):
+                local_eod.consolidate(source, target, as_of=day.replace(hour=18, minute=15))
