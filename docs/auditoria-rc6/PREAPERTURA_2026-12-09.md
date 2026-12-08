@@ -1,5 +1,23 @@
 # Preapertura PAPER del 9 de diciembre de 2026
 
+## Resultado instalado
+
+Deploy V2 #251 `VALIDADO_RUNTIME` el 08/12/2026 a las 10:59:05 ART (2026-12-08T13:59:05.233451Z). Fuente `ad7cd41298d31b44ea2fe9dce25438dd81b943db`, árbol `3f9c85e1d9f4b3b239efc63c8368a9f09be29412`, producto `20fd244254e66dc049ec3ee5dca44c339becb2c6`. El hash de identidad del dataset, dispositivo e inodo coinciden con #250. Modo `PRODUCTION_PAPER / SIMULATION`, órdenes reales bloqueadas y `real_orders_sent=0`. La limpieza acotada recuperó 837.103.616 bytes. [PR #1349](https://github.com/mbalbo2023/Porota-trading/pull/1349) · [Recibo físico del #251](https://github.com/mbalbo2023/Porota-trading/actions/runs/48073893825/artifacts/16173264845)
+
+Predeploy #1461 aprobó 9.911 pruebas y 682 casos de replay en la imagen. El replay instalado volvió a completar los 682 casos, incluidos 30 instrumentos de diez familias, con Gateway local AF_UNIX y sin montajes operativos. Playwright autenticado verificó 53 rutas, 301 detalles, 94 filas de FCI, cauciones, bonos y ON y cero errores JavaScript. El scheduler observó 76/76 unidades y cinco enlaces críticos. IOL respondió con referencia válida para GD30. La comprobación de apertura del feriado informó `NO_GO_PAPER_SCALPING / BYMA_NON_OPERATIONAL_DAY`. [Predeploy #1461](https://github.com/mbalbo2023/Porota-trading/actions/runs/48070667343)
+
+El inventario del #251 registró los cuatro conteos exactos y preservó los campos de seguridad y el último ID de vela. El máximo de fecha de vela y los dos desgloses por origen agotaron su plazo y se midieron por separado en el mismo release. La medición SQL leyó 190.809 revisiones de vela y acreditó un extremo máximo el 04/12/2026 a las 17:00 ART (20:00 UTC). Las sumas por origen coincidieron con el inventario instalado. [Censo #108](https://github.com/mbalbo2023/Porota-trading/actions/runs/48076815726/artifacts/16175377125) · [PR #1351](https://github.com/mbalbo2023/Porota-trading/pull/1351)
+
+| Fuente archivada | Versiones | Canónicas |
+| --- | ---: | ---: |
+| A3 CEM | 1.196 | 1.196 |
+| BYMA Intervalores | 2 | 2 |
+| IOL MCP | 158.954 | 158.954 |
+| PPI histórica reportada | 578.868 | 577.302 |
+| Total | 739.020 | 737.454 |
+
+El histórico local conserva 30.079 revisiones diarias muestreadas. La referencia operativa IOL REST, el archivo muestreado y una publicación diaria de IOL con calidad de fuente tienen recibos distintos. El ensayo fechado el 9 comprobó `NOT_DUE` a las 18:14:59, `LOCAL_EOD_READY` a las 18:15 con una revisión de vela T+1 de prueba y cero importaciones en el reintento.
+
 ## Evidencia de base
 
 El [censo físico #105](https://github.com/mbalbo2023/Porota-trading/actions/runs/48062787181/artifacts/16169385547) observó el 8 de diciembre a las 09:44:58 ART el Deploy V2 #250. Producto `60225d01733620ab17da616c0c6af27c021741d7`, fuente `5463919ecf65410649bad9bb67d821c55e006cd9`, árbol `74b40429b97c35482cad1e099cbf2ebcb4157df1`. El modo fue `PRODUCTION_PAPER`, la puerta de órdenes estuvo `BLOCKED` y SQLite registró `real_orders_sent=0`. El [recibo del navegador](https://github.com/mbalbo2023/Porota-trading/actions/runs/48062787181/artifacts/16168327508) registra cuatro comprobaciones autenticadas y cero errores de JavaScript. Las rutas completas de la base están en el [postflight #250](https://github.com/mbalbo2023/Porota-trading/actions/runs/47552651931/artifacts/15946837440).
