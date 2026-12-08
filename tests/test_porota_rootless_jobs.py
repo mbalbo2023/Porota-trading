@@ -585,6 +585,15 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 1)
         failure = json.loads(output.getvalue())
         self.assertEqual(failure["failure_signature"], "SCHEDULER_LAUNCHER_CUSTODY")
+        if os.getuid() == 0:
+            # Native FCI replay uses namespace UID0 for its owner files. The
+            # host launcher must reject that identity before opening a lock.
+            # The same image's ordinary botuser suite exercises the positive
+            # custody/mutex path below; neither path is skipped or stubbed.
+            self.assertEqual(failure["failure_stage"], "IDENTITY")
+            self.assertNotIn("lock", namespace)
+            self.assertNotIn(str(self.root), output.getvalue())
+            return
         self.assertEqual(failure["failure_stage"], "CURRENT_RELEASE")
         self.assertNotIn(str(self.root), output.getvalue())
         os.close(namespace["lock"])
