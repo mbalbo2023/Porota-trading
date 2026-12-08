@@ -93,23 +93,6 @@ def test_nontrading_holiday_closed_2027_never_launch_provider(tmp_path):
     assert runner.calls == []
 
 
-def test_december_9_slow_iol_does_not_start_regular_projections_at_close(tmp_path, monkeypatch):
-    monkeypatch.setattr(dispatch, "_paper_zero", lambda _db: None)
-    market = tmp_path / "market"
-    market.mkdir()
-    runner = StubRunner(market)
-    started = instant(day=9, month=12, hour=16, minute=59)
-
-    def clock():
-        return started if not runner.calls else started + timedelta(minutes=1)
-
-    result = dispatch.run_cycle(now=started, clock=clock, db=tmp_path / "paper.db",
-                                market_root=market, lock=tmp_path / "lock", runner=runner)
-    assert result["status"] == "COMPLETE"
-    assert result["stages"] == {"iol": "OK", "public": "NOT_DUE_PHASE", "evidence": "NOT_DUE_PHASE"}
-    assert runner.calls == ["rc6_iol_shadow_collect.py"]
-
-
 def test_december_9_reopens_paper_with_independent_family_clocks():
     from co_market_sessions_hf6 import byma_paper_spot_phase, phase_for, session_for
     from di_caucion_cash_sweep_runtime_hf6 import paper_schedule

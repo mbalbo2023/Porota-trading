@@ -82,7 +82,7 @@ IOL_SPECIALIZED = frozenset({"BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES"})
 DOMAINS = {
     "timers": ("tests/test_rc6_a145_timer_phases.py::test_verified_art_phases_and_com19024_snapshot_switch",
                "tests/test_rc6_a145_timer_phases.py::test_nontrading_holiday_closed_2027_never_launch_provider",
-               "tests/test_rc6_a145_timer_phases.py::test_december_9_slow_iol_does_not_start_regular_projections_at_close",
+               "tests/test_rc6_iol_session_boundaries.py::test_slow_iol_completion_does_not_start_a_new_public_sweep",
                "tests/test_rc6_a145_timer_phases.py::test_december_9_reopens_paper_with_independent_family_clocks"),
     "workers": ("tests/test_porota_rootless_jobs.py", "tests/test_porota_runtime_controller.py"),
     "apis_current_book": (LAB, "tests/test_rc6_iol_rest_cutover.py", "tests/test_rc6_iol_oauth_health.py",

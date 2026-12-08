@@ -352,7 +352,7 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
             if not due[name]:
                 results[name] = "NOT_DUE_TTL"
                 continue
-            if name != "iol" and not phase_status(clock(), "open")[0]:
+            if name == "public" and not phase_status(clock(), "open")[0]:
                 results[name] = "NOT_DUE_PHASE"
                 continue
             output_path = market_root / output

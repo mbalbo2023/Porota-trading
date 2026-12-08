@@ -289,8 +289,9 @@ def test_ws_session_closing_while_computing_subscriptions_prevents_new_send():
     assert [call["action"] for _, call in market.calls] == ["auth_token"]
 
 
-def test_slow_iol_completion_does_not_start_a_new_public_sweep(tmp_path, monkeypatch):
-    now = [at(4, 16, 59, 59)]
+@pytest.mark.parametrize("day", (4, 9))
+def test_slow_iol_completion_does_not_start_a_new_public_sweep(tmp_path, monkeypatch, day):
+    now = [at(day, 16, 59, 59)]
     monkeypatch.setattr(dispatch, "_paper_zero", lambda *a, **k: None)
     started = []
 
@@ -299,7 +300,7 @@ def test_slow_iol_completion_does_not_start_a_new_public_sweep(tmp_path, monkeyp
         started.append(name)
         if name == "rc6_iol_shadow_collect.py":
             (tmp_path / "iol_shadow_latest.json").write_text("{}")
-            now[0] = at(4, 17)
+            now[0] = at(day, 17)
             return SimpleNamespace(returncode=0, stdout="IOL_SHADOW_COLLECTION=COMPLETE CALLS=NO_VERIFICADO")
         assert name == "rc6_full_universe_evidence.py"  # local projection from available files
         (tmp_path / "rc6_instrument_evidence_latest.json").write_text("{}")
