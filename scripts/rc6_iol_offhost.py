@@ -148,7 +148,8 @@ def _test_name(node):
 def _selected(name, pattern):
     path, _, testcase = pattern.partition("::")
     prefix = path.removesuffix(".py").replace("/", ".") + "."
-    return name.startswith(prefix + testcase)
+    # Pytest uses "::" for nested selectors. JUnit emits classes in the dotted classname.
+    return name.startswith(prefix + testcase.replace("::", "."))
 
 
 def _summarize_instrument_cases(tests, elapsed):
