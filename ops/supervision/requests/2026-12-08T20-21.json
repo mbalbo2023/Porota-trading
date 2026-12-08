@@ -1,0 +1,10 @@
+{
+  "schema": "porota.rc6.supervision.request.v1",
+  "slot": "2026-12-08T20-21",
+  "detail": "MONTHLY_FINANCIAL_VALUES_READONLY",
+  "months": [
+    "2026-11",
+    "2026-12"
+  ],
+  "product_sha": "747303f20945d9d87723e95e4714540b3850a902"
+}
