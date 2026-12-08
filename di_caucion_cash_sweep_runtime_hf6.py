@@ -97,6 +97,7 @@ def fee_authorized_offers(offers) -> list[CaucionOffer]:
     """Exact broker budgets or the versioned ARS PAPER tariff are admissible."""
     from au_fee_schedule import CAUCION_PAPER_FEE_AUTHORITY
     from rc6_caucion_fee_model import PAPER_FEE_AUTHORITY_V2
+    from rc6_caucion_repo_book import NATIVE_FILL_POLICY, NATIVE_FEE_AUTHORITY
     result = []
     for offer in offers or ():
         if not isinstance(offer, CaucionOffer):
@@ -107,7 +108,9 @@ def fee_authorized_offers(offers) -> list[CaucionOffer]:
                  and ((offer.paper_fill_policy == "CONSERVATIVE_NOTIONAL_CAP"
                        and offer.fee_authority == CAUCION_PAPER_FEE_AUTHORITY)
                       or (offer.paper_fill_policy == "LIVE_PPI_BID_PARTICIPATION_CAP"
-                          and offer.fee_authority == PAPER_FEE_AUTHORITY_V2)))
+                          and offer.fee_authority == PAPER_FEE_AUTHORITY_V2)
+                      or (offer.paper_fill_policy == NATIVE_FILL_POLICY
+                          and offer.fee_authority == NATIVE_FEE_AUTHORITY)))
         if exact or paper:
             result.append(offer)
     return result

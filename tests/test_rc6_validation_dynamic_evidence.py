@@ -1,9 +1,47 @@
 from datetime import datetime, timezone
 import json
 import sqlite3
+from hashlib import sha256
 
 import rc6_validation_dynamic as dynamic
 from rc6_validation_runtime import EXPORT_UNIT, POSTCLOSE_UNIT, scheduler_status
+
+
+def test_iol_coverage_counts_only_unique_valid_scheduled_keys_of_the_same_generation(tmp_path):
+    from rc6_validation_runtime import IDENTITY
+
+    now = datetime(2026, 12, 9, 18, tzinfo=timezone.utc)
+    start = "2026-12-09T13:00:00+00:00"
+    release = {key: str(index) * (64 if key == "download_receipt_sha256" else 40)
+               for index, key in enumerate(IDENTITY, 1)}
+    release["image_id"] = "sha256:" + "d" * 64
+    release["recorded_at"] = "2026-12-09T12:00:00+00:00"
+    scheduled = ["GGAL", "PAMP", "YPFD", "CEPU"]
+
+    def row(symbol, **overrides):
+        return {"symbol": symbol, "market": "BCBA", "term": "t1", "asset_type": "ACCIONES",
+                "currency": "ARS", "source": "IOL_REST", "state": "READY", "captured_at": start,
+                "quote": {"provider_observed_at": start, "last": 100}, **overrides}
+
+    payload = {"source": "IOL_REST", "mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
+               "market": "BCBA", "term": "t1", "refreshed_at": now.isoformat(),
+               "progress": {"scheduled": len(scheduled), "scheduled_symbols": scheduled,
+                            "universe_fingerprint": sha256(",".join(scheduled).encode()).hexdigest()[:16],
+                            "cycle_id": 7, "generation_started_at": start,
+                            "release": {key: release[key] for key in IDENTITY}},
+               "symbols": [row("GGAL"), row("PAMP", captured_at="2026-12-08T18:00:00+00:00"),
+                           row("YPFD"), row("YPFD"), row("EXTRA")]}
+    path = tmp_path / dynamic.IOL_CACHE
+    path.parent.mkdir()
+    path.write_text(json.dumps(payload))
+    observed = dynamic._iol_coverage(tmp_path, now=now, release=release)
+    assert observed["observed"] == 1 and observed["target"] == 4
+    assert observed["missing_keys"] == 3
+    assert observed["extra_keys"] == 1 and observed["previous_keys"] == 1
+    assert observed["ambiguous_keys"] == 1 and observed["status"] == "OBSERVADO"
+    payload["progress"]["release"]["deployment_sha"] = "f" * 40
+    path.write_text(json.dumps(payload))
+    assert dynamic._iol_coverage(tmp_path, now=now, release=release)["status"] == "STALE"
 
 
 def test_validation_does_not_present_bounded_old_data_as_current_evidence(tmp_path, monkeypatch):

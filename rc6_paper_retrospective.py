@@ -1,0 +1,518 @@
+"""Bounded inventory and factual reconstruction of every retained PAPER operation.
+
+Native fills and economic ledgers are the denominator. A retained mutable
+gate, ORIGINAL exit assessment or local hash is evidence of a recorded fact;
+none certifies a broker order, historical edge or the optimal exit.
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from decimal import Decimal, DecimalException
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+from tempfile import NamedTemporaryFile
+import time
+
+from cg_paper_workspace import artifact_root, capital_profile, checked_path, database_path, identity_from_connection
+from rc6_counterfactual_close import _clock, _error, source_reader
+from rc6_postclose_source_contract import ART
+
+SCHEMA = "rc6.paper-retrospective.v1"
+NAME = "rc6_paper_retrospective_latest.json"
+MAX_POSITIONS = 10000
+MAX_FILLS = 50000
+MAX_DECISIONS = 200000
+MAX_SECONDS = 5
+MAX_JSON_BYTES = 65536
+MAX_BODY_BYTES = 24 * 1024 * 1024
+MAX_REPORT_BYTES = 128 * 1024 * 1024
+CURRENCIES = {"ARS", "USD", "USD_MEP", "USD_CCL"}
+CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,159}\Z")
+
+
+class ReadBudget(ValueError):
+    pass
+
+
+def _object(raw):
+    try:
+        value = json.loads(raw) if raw else {}
+        return value if isinstance(value, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _decimal(raw):
+    value = Decimal(str(raw))
+    if not value.is_finite() or abs(value.adjusted()) > 100:
+        raise ValueError("RETROSPECTIVE_AMOUNT_UNVERIFIED")
+    return value
+
+
+def _code(value):
+    return value if isinstance(value, str) and CODE.fullmatch(value) else None
+
+
+def _economic_value(value):
+    if type(value) is bool or _code(value):
+        return True
+    try:
+        _decimal(value)
+        return len(str(value)) <= 128
+    except (ValueError, TypeError, DecimalException):
+        return False
+
+
+def _safe_error_types(value, prefix="", *, level=0):
+    """Export typed diagnostics, never exception messages or response bodies."""
+    output = {}
+    if not isinstance(value, dict) or level > 3:
+        return output
+    for key, item in list(value.items())[:64]:
+        if not isinstance(key, str) or not _code(key):
+            continue
+        name = (prefix + "." + key).strip(".")
+        if key in {"error_type", "exception_type", "failure_class", "stage", "reason_code"} or key.endswith("_error"):
+            if _code(item):
+                output[name] = item
+        if isinstance(item, dict):
+            output.update(_safe_error_types(item, name, level=level + 1))
+        if len(output) >= 16:
+            break
+    return dict(list(output.items())[:16])
+
+
+class Reader:
+    def __init__(self, conn):
+        self.conn = conn
+        self.deadline = time.monotonic() + MAX_SECONDS
+        self.body_bytes = 0
+        self.coverage = {}
+        self.tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        conn.set_progress_handler(lambda: int(time.monotonic() > self.deadline), 1000)
+
+    def check(self):
+        if time.monotonic() > self.deadline:
+            raise ReadBudget("RETROSPECTIVE_QUERY_TIME_BUDGET")
+
+    def rows(self, table, columns, limit, *, where="", parameters=()):
+        self.check()
+        if table not in self.tables:
+            self.coverage[table] = {"state": "NOT_RETAINED", "count": None}
+            return []
+        actual = {row[1] for row in self.conn.execute("PRAGMA table_info(" + table + ")")}
+        fields, missing = [], []
+        for column in columns.split():
+            if column not in actual:
+                fields.append("NULL AS " + column)
+                missing.append(column)
+            else:
+                size = MAX_JSON_BYTES if column.endswith("_json") else 1000 if column == "reason" else 256
+                fields.append(f"CASE WHEN length(CAST({column} AS BLOB))<={size} THEN {column} END AS {column}")
+        output = []
+        sql = "SELECT " + ",".join(fields) + " FROM " + table + (" WHERE " + where if where else "") + " LIMIT ?"
+        for row in self.conn.execute(sql, (*parameters, limit + 1)):
+            if len(output) >= limit:
+                raise ReadBudget("RETROSPECTIVE_" + table.upper() + "_ROW_BUDGET")
+            self.check()
+            item = dict(row)
+            self.body_bytes += sum(len(value.encode()) for key, value in item.items()
+                                   if key.endswith("_json") and isinstance(value, str))
+            if self.body_bytes > MAX_BODY_BYTES:
+                raise ReadBudget("RETROSPECTIVE_JSON_READ_BUDGET")
+            output.append(item)
+        self.coverage[table] = {"state": "ALL_RETAINED_ROWS", "count": len(output), "missing_columns": missing}
+        return output
+
+
+def _entry(read, position, features, gates, buys):
+    result = {"state": "HISTORICAL_INPUTS_NOT_RETAINED", "correctness": "NO_VERIFICADO",
+              "reason": "ENTRY_DECISION_OR_GATES_NOT_RETAINED", "safe_error_types": _safe_error_types(features)}
+    linked = gates.get(position["paper_id"], [])
+    result["gate_receipts"] = []
+    for gate in linked[:8]:
+        detail = _object(gate["detail_json"])
+        result["gate_receipts"].append({key: gate[key] for key in
+            ("id", "decision_key", "evaluated_at", "technical_gate", "ai_gate", "patrimonial_gate", "final_result")})
+        result["safe_error_types"].update(_safe_error_types(detail))
+        economics = detail.get("economics")
+        if isinstance(economics, dict):
+            result["recorded_economics"] = {key: economics[key] for key in
+                ("passed", "net_return_pct", "gross_return_pct", "round_trip_cost_pct", "hurdle_prorated_pct", "reason")
+                if key in economics and _economic_value(economics[key])}
+    result["gate_receipts_truncated"] = len(linked) > 8
+    key = features.get("financial_admission_snapshot_key")
+    if isinstance(key, str) and len(key) <= 1024:
+        receipt = read.execute("""SELECT payload_sha256,CASE WHEN length(CAST(payload_json AS BLOB))<=65536
+                                 THEN payload_json END FROM decision_evidence_snapshots WHERE decision_key=?""", (key,)).fetchone()
+        result["atomic_admission_key"] = key
+        if receipt and receipt[1] is not None:
+            body = _object(receipt[1])
+            quote, decision = body.get("quote_used", {}), body.get("decision", {})
+            from rc6_performance.common import decision_snapshot_phase
+            try:
+                phase = decision_snapshot_phase(body)
+                ordered = _clock(body.get("captured_at")) <= _clock(position["opened_at"])
+            except (ValueError, TypeError):
+                phase, ordered = None, False
+            valid = (sha256(receipt[1].encode()).hexdigest() == receipt[0] == features.get("financial_admission_snapshot_sha256")
+                     and body.get("decision_key") == key and phase == "ATOMIC_PAPER_ADMISSION" and ordered
+                     and isinstance(quote, dict) and isinstance(decision, dict)
+                     and decision.get("paper_id") == position["paper_id"]
+                     and all(quote.get(field) == position.get(field) for field in
+                             ("symbol", "asset_class", "market", "currency", "settlement")))
+            result["atomic_admission_sha256"] = receipt[0]
+            if valid:
+                result.update(state="RECORDED_ATOMIC_ADMISSION", reason="LOCAL_RECEIPT_HASH_AND_IDENTITY_MATCHED")
+            else:
+                result["reason"] = "ENTRY_ATOMIC_RECEIPT_UNRECONCILED"
+        else:
+            result["reason"] = "ENTRY_ATOMIC_RECEIPT_NOT_RETAINED"
+    approved = [gate for gate in linked if gate["final_result"] == "OPENED_SIMULATED"
+                and gate["technical_gate"] == "APPROVE" and gate["patrimonial_gate"] == "APPROVE"]
+    if approved and result["state"] == "HISTORICAL_INPUTS_NOT_RETAINED":
+        result.update(state="RECORDED_GATE_ADMISSION", reason="MUTABLE_GATE_RECEIPT_ONLY")
+    result["economic_correctness"] = ("RECORDED_GATE_PASSED" if any(
+        _object(gate["detail_json"]).get("economics", {}).get("passed") is True
+        for gate in linked if isinstance(_object(gate["detail_json"]).get("economics"), dict)) else
+        "HISTORICAL_ECONOMIC_EXPECTATION_NOT_RETAINED")
+    # A correct local ledger/admission does not establish expected profitability.
+    result["edge_state"] = "NO_VERIFICADO"
+    result["edge_reason"] = "REALIZED_PNL_DOES_NOT_ESTABLISH_EX_ANTE_EDGE"
+    return result
+
+
+def _exit(position, originals, triggers):
+    original, trigger = originals.get(position["paper_id"]), triggers.get(position["paper_id"])
+    result = {"original_exit_reason": position["close_reason"], "optimality": "NO_VERIFICADO",
+              "state": "HISTORICAL_INPUTS_NOT_RETAINED", "missing_inputs": []}
+    if original:
+        evidence = _object(original["evidence_json"])
+        allowed = ("eod_due", "hold_cause", "price_state", "remaining_before", "book_at", "received_at",
+                   "threshold_price", "bid", "bid_size", "market_source", "state")
+        result["original_assessment"] = {"evaluated_at": original["evaluated_at"], "clock_us": original["clock_us"],
+            "evidence_sha256": sha256((original["evidence_json"] or "").encode()).hexdigest(),
+            "evidence": {key: evidence[key] for key in allowed if key in evidence},
+            "safe_error_types": _safe_error_types(evidence)}
+    else:
+        result["missing_inputs"].append("ORIGINAL_EXIT_ASSESSMENT_NOT_RETAINED")
+    if trigger:
+        result["first_trigger"] = {key: trigger[key] for key in
+            ("cause", "evaluated_at", "book_at", "received_at", "threshold_price", "bid", "bid_size", "market_source")}
+        try:
+            result["first_trigger"]["clock_state"] = ("ORDERED_RECORDED_CLOCKS" if
+                _clock(trigger["book_at"]) <= _clock(trigger["received_at"]) <= _clock(trigger["evaluated_at"]) else
+                "UNRECONCILED_CLOCKS")
+        except (ValueError, TypeError):
+            result["first_trigger"]["clock_state"] = "UNVERIFIED_CLOCKS"
+    elif position["status"] != "OPEN":
+        result["missing_inputs"].append("FIRST_TRIGGER_NOT_RETAINED")
+    result["missing_inputs"].append("COMPLETE_RECEIVED_EXECUTABLE_BOOK_TRAJECTORY_NOT_RECONSTRUCTED")
+    if position["status"] == "OPEN":
+        result["position_state"] = "OPEN_OPERATION_EXIT_NOT_YET_DUE_OR_COMPLETED"
+    return result
+
+
+def _operation(reader, position, fills, gates, originals, triggers, at):
+    from cd_spot_ledger import partition
+
+    reader.check()
+    key = position["paper_id"]
+    legs = fills.get(key, [])
+    features = _object(position["features_json"])
+    row = {field: position[field] for field in ("paper_id", "source", "strategy_version", "symbol", "asset_class",
+        "market", "currency", "currency_source", "settlement", "status", "opened_at", "closed_at", "quantity",
+        "entry_price", "entry_cost", "exit_price", "exit_cost", "gross_pnl", "net_pnl", "stop_price", "target_price")}
+    row["features_sha256"] = sha256((position["features_json"] or "").encode()).hexdigest()
+    row["fills"] = legs
+    buys = [leg for leg in legs if leg["side"] == "BUY_SIMULATED"]
+    row["entry_assessment"] = _entry(reader.conn, position, features, gates, buys)
+    row["exit_assessment"] = _exit(position, originals, triggers)
+    try:
+        if (position["features_json"] is None or position["source"] != "PRODUCTION_PAPER"
+                or position["currency"] not in CURRENCIES or position["currency_source"] in {None, "", "LEGACY_ASSUMED_ARS"}):
+            raise ValueError("POSITION_SOURCE_CURRENCY_OR_TERMS_UNVERIFIED")
+        if (len(buys) != 1 or buys[0]["source"] != position["source"]
+                or _clock(buys[0]["filled_at"]) != _clock(position["opened_at"])
+                or any(_decimal(buys[0][fill]) != _decimal(position[term]) for fill, term in
+                       (("quantity", "quantity"), ("price", "entry_price"), ("costs", "entry_cost")))
+                or any(leg["side"] not in {"BUY_SIMULATED", "SELL_SIMULATED"} for leg in legs)):
+            raise ValueError("ENTRY_FILL_UNRECONCILED")
+        remaining, slices = partition(reader.conn, position, at)
+        net = sum((_decimal(part["net_pnl"]) for part in slices), Decimal(0))
+        gross = sum((_decimal(part["gross_pnl"]) for part in slices), Decimal(0))
+        allocated_fees = sum((_decimal(part["entry_cost"]) + _decimal(part["exit_cost"]) for part in slices), Decimal(0))
+        if gross - allocated_fees != net:
+            raise ValueError("REALIZED_FEES_AND_PNL_UNRECONCILED")
+        if position["status"] == "CLOSED" and _clock(position["closed_at"]) <= at and net != _decimal(position["net_pnl"]):
+            raise ValueError("CLOSED_POSITION_PNL_UNRECONCILED")
+        row.update(ledger_state="RECONCILED", effective_state="OPEN" if remaining else position["status"],
+                   remaining_quantity=remaining["quantity"] if remaining else "0", realized_slices=len(slices),
+                   realized_gross_pnl=str(gross), realized_fees=str(allocated_fees), realized_net_pnl=str(net),
+                   paid_fill_fees=str(sum((_decimal(leg["costs"]) for leg in legs if _clock(leg["filled_at"]) <= at), Decimal(0))))
+        row["entry_assessment"]["fill_state"] = "RECONCILED"
+        if row["entry_assessment"]["state"] == "RECORDED_ATOMIC_ADMISSION":
+            row["entry_assessment"]["correctness"] = "LOCAL_LEDGER_AND_ADMISSION_SUPPORTED"
+    except (ValueError, TypeError, KeyError, IndexError, DecimalException) as exc:
+        row.update(ledger_state="NO_VERIFICADO", ledger_reason=_error(exc), realized_net_pnl=None)
+        row["entry_assessment"]["fill_state"] = "NO_VERIFICADO"
+    return row
+
+
+def _specialized(reader, at):
+    cauciones = reader.rows("paper_cauciones", "paper_id source instrument_id currency status principal gross_interest total_fees fee_payment opened_at maturity_at settled_at terms_json request_id request_fingerprint annual_rate_fraction interest_days day_count_basis", MAX_POSITIONS)
+    families = reader.rows("paper_family_lifecycle", "lifecycle_id family instrument currency state updated_at ledger_total metadata_json", MAX_POSITIONS)
+    events = reader.rows("paper_family_lifecycle_events", "event_id lifecycle_id family from_state to_state amount occurred_at detail_json", MAX_FILLS)
+    futures = reader.rows("paper_future_positions", "lifecycle_id symbol currency market settlement side quantity cash_multiplier entry_price margin_reserved entry_cost exit_cost variation_realized unrealized_pnl opened_at closed_at status close_reason metadata_json", MAX_POSITIONS)
+    fi_cash = reader.rows("paper_fi_cash_entries", "event_row_id paper_id currency amount kind economic_at known_at booked_at", MAX_FILLS)
+    projected = []
+    if cauciones:
+        from bt_caucion_paper import CaucionBook, paper_caucion_economic_projection
+        try:
+            for item in paper_caucion_economic_projection(reader.conn, cauciones, as_of=at):
+                reader.check()
+                state = CaucionBook.state_at(item, at)
+                projected.append({key: item[key] for key in ("paper_id", "source", "instrument_id", "currency", "principal",
+                    "gross_interest", "total_fees", "opened_at", "maturity_at", "settled_at", "fee_evidence_scope")} |
+                    {"state": state, "ledger_state": "RECONCILED", "net_interest":
+                     str(_decimal(item["gross_interest"]) - _decimal(item["total_fees"])),
+                     "realized_net_pnl": str(_decimal(item["gross_interest"]) - _decimal(item["total_fees"])) if state == "MATURED" else "0"})
+        except (ValueError, KeyError, TypeError, DecimalException) as exc:
+            projected = [{key: item[key] for key in ("paper_id", "source", "instrument_id", "currency", "status", "principal",
+                "gross_interest", "total_fees", "opened_at", "maturity_at", "settled_at")} |
+                {"ledger_state": "NO_VERIFICADO", "reason": _error(exc), "realized_net_pnl": None} for item in cauciones]
+    family_rows = [{key: item[key] for key in ("lifecycle_id", "family", "instrument", "currency", "state", "updated_at", "ledger_total")} |
+                   {"ledger_state": "RECORDED_NATIVE_EVENTS", "metadata_sha256": sha256((item["metadata_json"] or "").encode()).hexdigest()}
+                   for item in families]
+    event_rows = [{key: item[key] for key in ("event_id", "lifecycle_id", "family", "from_state", "to_state", "amount", "occurred_at")} |
+                  {"detail_sha256": sha256((item["detail_json"] or "").encode()).hexdigest()} for item in events]
+    future_rows = [{key: value for key, value in item.items() if key != "metadata_json"} |
+                   {"recorded_realized_pnl": _object(item["metadata_json"]).get("realized_pnl"),
+                    "ledger_state": "RECORDED_NATIVE_FUTURE_POSITION"} for item in futures]
+    return {"cauciones": projected, "family_lifecycles": family_rows, "family_events": event_rows,
+            "futures": future_rows, "fixed_income_cash_entries": fi_cash}
+
+
+def _roster(positions, fills, decisions, specialized):
+    days = defaultdict(lambda: Counter(positions_opened=0, positions_closed=0, fills=0,
+        simulated_order_intents=0, cauciones_opened=0, cauciones_settled=0, fci_events=0, futures_opened=0,
+        futures_closed=0, future_events=0, fixed_income_cash_entries=0))
+    bounds = {}
+    invalid = Counter()
+    def add(category, value, counter):
+        try:
+            stamp = _clock(value)
+        except (ValueError, TypeError):
+            invalid[category] += 1
+            return
+        text = stamp.isoformat()
+        if category not in bounds:
+            bounds[category] = {"min_at": text, "max_at": text, "count": 0}
+        bounds[category]["min_at"] = min(bounds[category]["min_at"], text)
+        bounds[category]["max_at"] = max(bounds[category]["max_at"], text)
+        bounds[category]["count"] += 1
+        days[stamp.astimezone(ART).date().isoformat()][counter] += 1
+    for row in positions:
+        add("positions_opened", row["opened_at"], "positions_opened")
+        if row["closed_at"]:
+            add("positions_closed", row["closed_at"], "positions_closed")
+    for row in fills:
+        add("fills", row["filled_at"], "fills")
+    for row in decisions:
+        add("simulated_order_intents", row["decided_at"], "simulated_order_intents")
+    for row in specialized["cauciones"]:
+        add("cauciones_opened", row["opened_at"], "cauciones_opened")
+        if row["settled_at"]:
+            add("cauciones_settled", row["settled_at"], "cauciones_settled")
+    for row in specialized["futures"]:
+        add("futures_opened", row["opened_at"], "futures_opened")
+        if row["closed_at"]:
+            add("futures_closed", row["closed_at"], "futures_closed")
+    for row in specialized["family_events"]:
+        add("family_events", row["occurred_at"], "fci_events" if row["family"] == "FCI" else "future_events")
+    for row in specialized["fixed_income_cash_entries"]:
+        add("fixed_income_cash_entries", row["booked_at"], "fixed_income_cash_entries")
+    return [{"session_date_art": day, **dict(days[day]), "orders": None} for day in sorted(days)], bounds, dict(invalid)
+
+
+def _legacy_gate_reasons(reader):
+    """Four retained BUY identifiers from the earlier sanitized exporter.
+
+    Hash and presence describe the original native reason. A safe derived
+    class stays explicitly separate from an absent or human-written code.
+    """
+    output = []
+    for identifier in (108796, 109326, 111113, 112960):
+        reader.check()
+        decision = reader.conn.execute("""SELECT id,source,decision_key,decided_at,action,
+            CASE WHEN length(CAST(reason AS BLOB))<=4096 THEN reason END reason,
+            reason IS NOT NULL AND length(reason)>0 reason_present,length(CAST(reason AS BLOB)) reason_bytes
+            FROM paper_decisions WHERE id=?""", (identifier,)).fetchone()
+        row = {"id": identifier, "id_namespace": "paper_decisions", "state": "NOT_RETAINED"}
+        if decision is None:
+            output.append(row)
+            continue
+        if decision["source"] != "PRODUCTION_PAPER" or decision["action"] != "BUY":
+            output.append(row | {"state": "RETAINED_ID_IS_NOT_PAPER_BUY"})
+            continue
+        gate = reader.conn.execute("""SELECT id,patrimonial_gate,final_result,
+            CASE WHEN length(CAST(reason AS BLOB))<=4096 THEN reason END reason,
+            reason IS NOT NULL AND length(reason)>0 reason_present,length(CAST(reason AS BLOB)) reason_bytes,
+            CASE WHEN length(CAST(detail_json AS BLOB))<=65536 THEN detail_json END detail_json
+            FROM trade_gate_evaluations WHERE decision_key=?""", (decision["decision_key"],)).fetchone()
+        raw = gate["reason"] if gate is not None else decision["reason"]
+        detail = _object(gate["detail_json"]) if gate else {}
+        prefix = raw.partition(":")[0] if isinstance(raw, str) and ":" in raw else None
+        original_code = _code(raw)
+        derived = _code(detail.get("reason_code"))
+        if not derived and gate and gate["patrimonial_gate"] == "BLOCKED":
+            derived = "PATRIMONIAL_ADMISSION_REJECTED"
+        row.update(state="NATIVE_REASON_INSPECTED", decided_at=decision["decided_at"],
+                   linked_gate_id=gate["id"] if gate else None,
+                   original_reason_present=bool((gate if gate else decision)["reason_present"]),
+                   original_reason_bytes=(gate if gate else decision)["reason_bytes"],
+                   reason_projection="HASHED_OR_EMPTY" if raw is not None else "OMITTED_READ_BUDGET",
+                   reason_source="trade_gate_evaluations.reason" if gate else "paper_decisions.reason",
+                   original_reason_code=original_code, original_reason_prefix=_code(prefix),
+                   reason_sha256=sha256(raw.encode()).hexdigest() if isinstance(raw, str) else None,
+                   projected_reason_class=derived, projected_class_is_original_code=False,
+                   detail_keys=sorted(key for key in detail if _code(key))[:32],
+                   safe_error_types=_safe_error_types(detail))
+        output.append(row)
+    return output
+
+
+def _build(reader, identity, at, source):
+    if not {"paper_positions", "paper_fills", "paper_decisions"} <= reader.tables:
+        raise ValueError("RETROSPECTIVE_NATIVE_LEDGER_TABLES_REQUIRED")
+    positions = reader.rows("paper_positions", "paper_id source strategy_version symbol asset_class market currency currency_source settlement status quantity entry_price entry_cost stop_price target_price opened_at closed_at exit_price exit_cost gross_pnl net_pnl close_reason features_json", MAX_POSITIONS)
+    fills = reader.rows("paper_fills", "id paper_id source side filled_at quantity price costs slippage", MAX_FILLS)
+    decisions = reader.rows("paper_decisions", "id source strategy_version decision_key decided_at symbol action score reason", MAX_DECISIONS,
+        where="source='PRODUCTION_PAPER' AND action IN ('BUY','SELL')")
+    gates = reader.rows("trade_gate_evaluations", "id evaluated_at decision_key symbol technical_gate ai_gate patrimonial_gate final_result reason paper_id detail_json", MAX_POSITIONS * 4, where="paper_id IS NOT NULL")
+    originals = reader.rows("paper_exit_assessments", "paper_id phase evaluated_at clock_us evidence_json", MAX_POSITIONS, where="phase='ORIGINAL'")
+    triggers = reader.rows("paper_exit_triggers", "paper_id cause evaluated_at book_at received_at threshold_price bid bid_size market_source", MAX_POSITIONS)
+    by_position, by_gate = defaultdict(list), defaultdict(list)
+    for leg in fills:
+        by_position[leg["paper_id"]].append(leg)
+    for row in gates:
+        by_gate[row["paper_id"]].append(row)
+    original_map = {row["paper_id"]: row for row in originals}
+    trigger_map = {row["paper_id"]: row for row in triggers}
+    operations = [_operation(reader, row, by_position, by_gate, original_map, trigger_map, at) for row in positions]
+    specialized = _specialized(reader, at)
+    family_ids = {row["lifecycle_id"] for row in specialized["family_lifecycles"]}
+    orphan_futures = sum(row["lifecycle_id"] not in family_ids for row in specialized["futures"])
+    if len(positions) + len(specialized["cauciones"]) + len(specialized["family_lifecycles"]) + orphan_futures > MAX_POSITIONS:
+        raise ReadBudget("RETROSPECTIVE_TOTAL_POSITION_BUDGET")
+    if len(fills) + len(specialized["family_events"]) + len(specialized["fixed_income_cash_entries"]) > MAX_FILLS:
+        raise ReadBudget("RETROSPECTIVE_TOTAL_EVENT_BUDGET")
+    roster, bounds, invalid = _roster(positions, fills, decisions, specialized)
+    ids = {row["paper_id"] for row in positions}
+    orphans = [row for row in fills if row["paper_id"] not in ids]
+    net, fees = defaultdict(Decimal), defaultdict(Decimal)
+    reconciled = [row for row in operations if row["ledger_state"] == "RECONCILED"]
+    for row in reconciled:
+        net[row["currency"]] += _decimal(row["realized_net_pnl"])
+        fees[row["currency"]] += _decimal(row["realized_fees"])
+    extra_economics = any(specialized[key] for key in ("cauciones", "family_lifecycles", "futures", "fixed_income_cash_entries"))
+    full_account = len(reconciled) == len(positions) and not orphans and not extra_economics and not invalid
+    reader.check()
+    return {"schema": SCHEMA, "state": "COMPLETE", "source": "NATIVE_PAPER_WAL", "known_at": at.isoformat(),
+        "release_sha": os.getenv("POROTA_BUILD_SHA"), "dataset_id": identity["dataset_id"],
+        "safety": {"mode": "PRODUCTION_PAPER", "native_real_orders_sent": 0,
+                   "real_order_source": "NOT_CONSULTED", "counter_scope": "NATIVE_OBSERVER_COUNTER_ONLY"},
+        "coverage": {"denominator": "ALL_RETAINED_NATIVE_POSITIONS_AND_FILLS_NO_SESSION_FILTER",
+            "positions": len(positions), "fills": len(fills), "simulated_order_intents": len(decisions),
+            "orders": None, "orders_reason": "NO_DISTINCT_ORDER_LEDGER_BUY_SELL_DECISIONS_ARE_INTENTS",
+            "all_retained_rows_read": True, "tables": reader.coverage, "source_time_bounds": bounds,
+            "invalid_clock_counts": invalid, "historical_trajectory_state": "HISTORICAL_INPUTS_NOT_RETAINED",
+            "external_audits": "ACTIONS_ARTIFACTS_NOT_MOUNTED_NOT_USED_TO_RESTRICT_NATIVE_DENOMINATOR"},
+        "limits": {"positions": MAX_POSITIONS, "fills_and_family_events": MAX_FILLS,
+                   "actionable_decisions": MAX_DECISIONS, "query_seconds": MAX_SECONDS, "json_bytes": MAX_BODY_BYTES},
+        "roster": roster, "operations": operations, "orphan_fills": orphans, "specialized": specialized,
+        "legacy_gate_reason_cases": _legacy_gate_reasons(reader),
+        "totals": {"reconciled_spot_positions": len(reconciled), "unreconciled_spot_positions": len(positions)-len(reconciled),
+            "spot_realized_net_by_currency": {key: str(value) for key, value in net.items()},
+            "spot_realized_fees_by_currency": {key: str(value) for key, value in fees.items()},
+            "account_realized_net_by_currency": {key: str(value) for key, value in net.items()} if full_account else None,
+            "account_net_state": "RECONCILED_SPOT_ACCOUNT" if full_account else "NO_VERIFICADO",
+            "account_net_reason": "" if full_account else "SPECIALIZED_CASH_OR_UNRECONCILED_POSITION_REQUIRES_SEPARATE_ACCOUNT_PROOF",
+            "open_positions": sum(row.get("effective_state") == "OPEN" for row in operations),
+            "original_exit_assessments": len(originals), "first_triggers": len(triggers),
+            "no_optimality_claim": True}}
+
+
+def _atomic(path, payload):
+    path = checked_path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    if len(encoded) > MAX_REPORT_BYTES:
+        raise ReadBudget("RETROSPECTIVE_REPORT_BYTE_BUDGET")
+    with NamedTemporaryFile("wb", prefix=".retrospective-", suffix=".tmp", dir=path.parent, delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(staged, checked_path(path))
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        staged.unlink(missing_ok=True)
+    return sha256(encoded).hexdigest(), len(encoded)
+
+
+def materialize(*, at, db_path=None, root=None):
+    at = _clock(at)
+    source = database_path()
+    if db_path is not None and Path(db_path).absolute() != source:
+        raise ValueError("RETROSPECTIVE_NATIVE_SOURCE_UNVERIFIED")
+    if (os.getenv("ALLOW_REAL_ORDERS", "false").lower() not in {"false", "0", ""}
+            or os.getenv("REAL_ORDER_CAPABILITY", "BLOCKED") != "BLOCKED"
+            or os.getenv("EXECUTION_MODE", "SIMULATION") not in {"SIMULATION", "SIMULATED"}):
+        raise ValueError("RETROSPECTIVE_PAPER_SAFETY_CONTRADICTION")
+    info = source.stat()
+    with source_reader(source) as read:
+        read.execute("BEGIN")
+        identity = identity_from_connection(read)
+        guard = read.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+        if (guard is None or guard[0] != "PRODUCTION_PAPER" or type(guard[1]) is not int or guard[1] != 0
+                or identity.get("initial_capital_json") != capital_profile()
+                or read.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal"):
+            raise ValueError("RETROSPECTIVE_PAPER_STATE_UNVERIFIED")
+        reader = Reader(read)
+        try:
+            payload = _build(reader, identity, at, source)
+        except (ReadBudget, sqlite3.Error) as exc:
+            if not isinstance(exc, ReadBudget) and getattr(exc, "sqlite_errorname", None) != "SQLITE_INTERRUPT":
+                raise
+            reason = _error(exc) if isinstance(exc, ReadBudget) else "RETROSPECTIVE_QUERY_TIME_BUDGET"
+            payload = {"schema": SCHEMA, "state": "NO_VERIFICADO", "reason": reason,
+                "source": "NATIVE_PAPER_WAL", "known_at": at.isoformat(), "dataset_id": identity["dataset_id"],
+                "coverage": {"all_retained_rows_read": False, "tables": reader.coverage}, "totals": None}
+    after = source.stat()
+    if (info.st_dev, info.st_ino) != (after.st_dev, after.st_ino):
+        raise ValueError("RETROSPECTIVE_NATIVE_SOURCE_REPLACED")
+    target = (Path(root) if root is not None else artifact_root(source) / "reports") / NAME
+    digest, size = _atomic(target, payload)
+    return {"state": payload["state"], "path": str(target), "sha256": digest, "bytes": size,
+            "reason": payload.get("reason"), "counts": {key: payload.get("coverage", {}).get(key)
+                for key in ("positions", "fills", "simulated_order_intents")},
+            "coverage": {"all_retained_rows_read": payload["coverage"]["all_retained_rows_read"],
+                         "sessions": len(payload.get("roster", [])),
+                         "first_session": payload["roster"][0]["session_date_art"] if payload.get("roster") else None,
+                         "last_session": payload["roster"][-1]["session_date_art"] if payload.get("roster") else None,
+                         "unreconciled_positions": payload["totals"]["unreconciled_spot_positions"] if payload.get("totals") else None}}

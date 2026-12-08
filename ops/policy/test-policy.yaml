@@ -37,4 +37,14 @@ productive_scope:
   retired_contracts: ops/policy/retired-release-tests.json
   report:
     evidence_json: /tmp/code-tests.json
-  exclusions: []
+  exclusions:
+    - path: tests/test_rc6_fund_native_paper.py
+      classification: ISOLATED_NAMESPACE_OWNER_INTEGRATION
+      reason: >-
+        The real rootless runtime authority uses namespace UID0 owner files.
+        The generic botuser code runner cannot reproduce that custody.
+        The same immutable image must execute at least 14 native FCI cases
+        with zero failures or skips in the isolated predeploy replay and
+        installed postflight replay; no admission gate is stubbed.
+      successor: scripts/rc6_iol_installed_replay.py
+      owner: Porota RC6 release

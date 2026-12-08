@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deploy V2 installation of the two IOL REST service drop-ins."""
+"""Deploy V2 installation of reviewed IOL and existing postclose drop-ins."""
 from __future__ import annotations
 
 import json
@@ -18,12 +18,16 @@ PRODUCT_ROOT = Path("/opt/porota-trading")
 SYSTEMCTL = "/usr/bin/systemctl"
 OVERRIDE = "95-porota-iol-rest.conf"
 IOL_HEALTH = "porota-iol-oauth-health-rc6.service"
+POSTCLOSE = "porota-snapshot-postclose-rc6.service"
+POSTCLOSE_TIMER = POSTCLOSE.removesuffix(".service") + ".timer"
+POSTCLOSE_CALENDARS = frozenset(f"Mon..Fri *-*-* {hour}:23:00 America/Argentina/Buenos_Aires" for hour in (17, 18))
+POSTCLOSE_TIMER_CONTENT = ("[Timer]\nOnCalendar=\n" + "".join("OnCalendar=" + value + "\n" for value in sorted(POSTCLOSE_CALENDARS))).encode()
 LEGACY = {
     "porota-iol-shadow-collector-rc6.service": ("/scripts/rc6_source_cycle_dispatch.py", frozenset()),
     IOL_HEALTH: ("/scripts/rc6_iol_oauth_health.py", frozenset({"90-porota-iol-release.conf"})),
 }
 SERVICE_KEYS = "ActiveState,LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ExecStart,User,Group,Conditions,WorkingDirectory"
-TIMER_KEYS = "LoadState,ActiveState,UnitFileState,Triggers,TimersCalendar,TimersMonotonic,AccuracyUSec,Persistent"
+TIMER_KEYS = "LoadState,ActiveState,UnitFileState,Triggers,TimersCalendar,TimersMonotonic,AccuracyUSec,Persistent,FragmentPath,DropInPaths,NeedDaemonReload"
 
 
 def require(condition, reason):
@@ -73,6 +77,49 @@ def working_directory_effective(service, unit):
     return unit != IOL_HEALTH or service.get("WorkingDirectory") == str(PRODUCT_ROOT)
 
 
+def verified_postclose_service(account):
+    service = properties(POSTCLOSE, SERVICE_KEYS)
+    fragment = UNIT_ROOT / POSTCLOSE
+    checked_path(fragment, 0)
+    match = re.search(r"argv\[\]=([^;]+);", service.get("ExecStart", ""))
+    require(service.get("LoadState") == "loaded" and service.get("FragmentPath") == str(fragment)
+            and service.get("User") == account.pw_name and service.get("Group") == str(account.pw_gid)
+            and service.get("WorkingDirectory") == str(PRODUCT_ROOT) and service.get("NeedDaemonReload") == "no"
+            and match is not None and match[1].strip() == launcher_command(account, POSTCLOSE),
+            "IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED")
+    for item in service.get("DropInPaths", "").split():
+        dropin = Path(item)
+        require(dropin.parent == UNIT_ROOT / (POSTCLOSE + ".d")
+                and dropin.name == "90-porota-rootless.conf", "IOL_POSTCLOSE_SERVICE_DROPIN_UNREVIEWED")
+        checked_path(dropin, 0)
+    return service
+
+
+def postclose_calendar_effective(state):
+    values = re.findall(r"OnCalendar=([^;}\n]+)", state.get("TimersCalendar", ""))
+    return {value.strip() for value in values} == POSTCLOSE_CALENDARS
+
+
+def postclose_timer_plan(state):
+    fragment = UNIT_ROOT / POSTCLOSE_TIMER
+    require(state.get("FragmentPath") == str(fragment), "IOL_POSTCLOSE_TIMER_FRAGMENT_UNVERIFIED")
+    checked_path(fragment, 0)
+    directory = UNIT_ROOT / (POSTCLOSE_TIMER + ".d")
+    path = directory / OVERRIDE
+    if directory.exists() or directory.is_symlink():
+        checked_path(directory, 0, directory=True)
+    for item in state.get("DropInPaths", "").split():
+        require(Path(item) == path, "IOL_POSTCLOSE_TIMER_DROPIN_UNREVIEWED")
+        checked_path(Path(item), 0)
+    exists = path.exists() or path.is_symlink()
+    if exists:
+        checked_path(path, 0)
+        require(path.read_bytes() == POSTCLOSE_TIMER_CONTENT, "IOL_POSTCLOSE_TIMER_OVERRIDE_DRIFT")
+    effective = (exists and str(path) in state.get("DropInPaths", "").split()
+                 and state.get("NeedDaemonReload") == "no" and postclose_calendar_effective(state))
+    return path, not effective
+
+
 def publish(path, content):
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".porota-iol-rest-", delete=False) as stream:
         temporary = Path(stream.name)
@@ -96,6 +143,7 @@ def reconcile(account, *, install):
     checked_path(UNIT_ROOT, 0, directory=True)
     checked_path(PRODUCT_ROOT, account.pw_uid, directory=True)
     plans, timers = {}, {}
+    timer_plan = None
     for unit, (legacy_command, legacy_overrides) in LEGACY.items():
         timer = unit.removesuffix(".service") + ".timer"
         timer_state = properties(timer, TIMER_KEYS)
@@ -131,23 +179,52 @@ def reconcile(account, *, install):
         change = not already_effective or installed_content != content or not working_directory_effective(service, unit)
         if change:
             plans[unit] = (path, content)
-    if install and plans:
-        systemctl("stop", *plans)
+    postclose_service = verified_postclose_service(account)
+    timer_state = properties(POSTCLOSE_TIMER, TIMER_KEYS)
+    require(timer_state.get("LoadState") == "loaded" and timer_state.get("Triggers") == POSTCLOSE,
+            "IOL_TIMER_IDENTITY_UNVERIFIED")
+    timers[POSTCLOSE_TIMER] = timer_state
+    timer_path, timer_changed = postclose_timer_plan(timer_state)
+    if timer_changed:
+        timer_plan = timer_path
+    if install and (plans or timer_plan):
+        if plans:
+            systemctl("stop", *plans)
         for path, content in plans.values():
             path.parent.mkdir(mode=0o755, exist_ok=True)
             checked_path(path.parent, 0, directory=True)
             publish(path, content)
+        if timer_plan:
+            timer_plan.parent.mkdir(mode=0o755, exist_ok=True)
+            checked_path(timer_plan.parent, 0, directory=True)
+            publish(timer_plan, POSTCLOSE_TIMER_CONTENT)
         systemctl("daemon-reload")
+        if timer_plan and timers[POSTCLOSE_TIMER].get("ActiveState") == "active":
+            systemctl("restart", POSTCLOSE_TIMER)
     if install:
         for unit in LEGACY:
             service = properties(unit, SERVICE_KEYS)
             path = UNIT_ROOT / (unit + ".d") / OVERRIDE
             require(effective(service, account, unit, path) and working_directory_effective(service, unit),
                     "IOL_REST_UNIT_NOT_EFFECTIVE")
-        require(all(properties(timer, TIMER_KEYS) == state for timer, state in timers.items()), "IOL_TIMER_STATE_CHANGED")
+        require(verified_postclose_service(account) == postclose_service, "IOL_POSTCLOSE_SERVICE_CHANGED")
+        for timer, state in timers.items():
+            current = properties(timer, TIMER_KEYS)
+            if timer == POSTCLOSE_TIMER:
+                path = UNIT_ROOT / (timer + ".d") / OVERRIDE
+                require(postclose_calendar_effective(current) and str(path) in current.get("DropInPaths", "").split()
+                        and current.get("NeedDaemonReload") == "no", "IOL_POSTCLOSE_TIMER_NOT_EFFECTIVE")
+                retained = ("LoadState", "ActiveState", "UnitFileState", "Triggers", "TimersMonotonic", "AccuracyUSec", "Persistent", "FragmentPath")
+                require(all(current.get(key) == state.get(key) for key in retained), "IOL_TIMER_STATE_CHANGED")
+            else:
+                require(current == state, "IOL_TIMER_STATE_CHANGED")
     return {"state": "EFFECTIVE" if install else "PREFLIGHT_OK", "source": "IOL_REST",
             "services": {unit: {"configured": install, "uid": account.pw_uid} for unit in LEGACY},
-            "timers": {unit: state.get("ActiveState") for unit, state in timers.items()}}
+            "timers": {unit: state.get("ActiveState") for unit, state in timers.items()},
+            "postclose_timer": {"unit": POSTCLOSE_TIMER, "configured": install,
+                "calendar": sorted(POSTCLOSE_CALENDARS), "effective": install,
+                "active_state": timers[POSTCLOSE_TIMER].get("ActiveState"),
+                "service_changed": False}}
 
 
 def main():

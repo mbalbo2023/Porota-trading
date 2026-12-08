@@ -58,7 +58,8 @@ class Com19031TimeAuthorityTest(unittest.TestCase):
                     settlement_source="PPI_FIELD"))
                 self.assertFalse(dispatch.phase_status(instant, "intraday_ppt_senebi")[0])
         self.assertFalse(dispatch.phase_status(local(18), "late_source")[0])
-        self.assertTrue(dispatch.phase_status(local(18, 8), "postclose_snapshot")[0])
+        self.assertFalse(dispatch.phase_status(local(18, 8), "postclose_snapshot")[0])
+        self.assertTrue(dispatch.phase_status(local(18, 23), "postclose_snapshot")[0])
         self.assertFalse(dispatch.phase_status(local(18, 8), "intraday_ppt_senebi")[0])
 
     def test_clock_contract_fails_closed_before_effective_holiday_and_expiry(self):

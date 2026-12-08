@@ -1,0 +1,324 @@
+"""Normal native PAPER entry/lifecycle, using the real release and owner gate.
+
+Only filesystem locations and the clock are injected. No admission function,
+signer, source quarantine or risk check is replaced with a successful stub.
+All market values are explicit test observations, never claimed live facts.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+import json
+import os
+
+import pytest
+
+from be_paper_engine import PaperStore
+from bv_paper_runtime import broker_from_environment
+import rc6_fund_paper_runtime as runtime
+import rc6_paper_family_lifecycle as lifecycle
+import rc6_paper_admission_gate as spot_gate
+from rc6_fund_nav_history import merge_history
+from scripts import rc6_operator_paper_rearm as operator
+from tests.test_rc6_a180_operator_rearm import prepared
+from tests.test_rc6_iol_native_fund_history import capture, bar
+
+
+OPEN = "2026-12-09T13:00:00-03:00"
+SYMBOL = "IOLCAMA"
+DESCRIPTION = "IOL Cash Management"
+KEY = runtime.PREFIX + OPEN[:10] + ":" + SYMBOL
+
+
+@pytest.fixture
+def native(tmp_path, monkeypatch):
+    if os.geteuid() != 0:
+        pytest.skip("Owner gate requires namespace UID0; run this module with unshare -Ur or in the release container")
+    directory, marker, frozen, _ = prepared(tmp_path)
+    monkeypatch.setattr(operator, "OPERATOR_DIR_RUNTIME", directory)
+    monkeypatch.setattr(operator, "MARKER_RUNTIME", marker)
+    monkeypatch.setattr(operator, "FROZEN_RUNTIME", frozen)
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b" * 40)
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("PAPER_INITIAL_CAPITAL_ARS", "1000000")
+    monkeypatch.setenv("PAPER_RISK_PER_TRADE", "0.001")
+    store = PaperStore(str(tmp_path / "native-paper.db"))
+    monkeypatch.setenv("PAPER_V17_DB_PATH", store.path)
+    lifecycle.FamilyPaperExecutor(store)
+    broker = broker_from_environment(store)
+    clock = [OPEN]
+    monkeypatch.setattr(lifecycle, "_now", lambda: clock[0])
+    path = tmp_path / "iol_family_reference_latest.json"
+
+    def publish(day="2026-12-04", price="12.815083", *, symbol=SYMBOL, description=DESCRIPTION, empty=False):
+        at = datetime.fromisoformat(clock[0])
+        ref = json.loads(path.read_text()) if path.exists() else {
+            "schema": "rc6-iol-family-reference-v1", "source": "IOL_REST",
+            "decision_effect": "OBSERVE_ONLY", "real_money_authorized": False,
+            "fci_asset_references": {}, "fci_nav_histories": {}, "fci_nav_reads": {}}
+        prior = ref["fci_nav_histories"].get(symbol)
+        observed = capture(symbol, "ARS", [] if empty else [bar(datetime.fromisoformat(day + "T17:30:00-03:00"), price)],
+                           at, description=description)
+        history = merge_history(prior, observed)
+        ref["fci_nav_histories"][symbol] = history
+        ref["fci_asset_references"][symbol] = {"asset": symbol, "market": "BCBA", "currency": "ARS",
+            "description": description, "transport": "IOL_REST", "observed_at": at.isoformat()}
+        ref["fci_nav_reads"][symbol] = {"symbol": symbol, "market": "BCBA", "currency": "ARS",
+            "attempted_at": at.isoformat(), "state": observed["last_read_state"],
+            "response_sha256": observed["last_response_sha256"]}
+        path.write_text(json.dumps(ref))
+        return ref
+
+    def tick(at=None):
+        if at:
+            clock[0] = at
+        return runtime.run_tick(PaperStore(store.path), datetime.fromisoformat(clock[0]))
+
+    publish()
+    return store, broker, clock, path, publish, tick, directory
+
+
+def states(store, key=KEY):
+    with store.connect() as db:
+        return [row[0] for row in db.execute("SELECT to_state FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid", (key,))]
+
+
+def test_native_entry_uses_real_owner_release_gate_without_spot_go_or_signer(native):
+    store, broker, clock, path, publish, tick, directory = native
+    assert operator.evaluate_rearm(now=datetime.fromisoformat(OPEN))[0]
+    assert not spot_gate.admission_status(now=datetime.fromisoformat(OPEN))[0]
+    assert not (directory / runtime.ENTRY).exists()
+    assert not (directory / "paper-fci-settlement-authority-v1.json").exists()
+    # Exercise the actual scheduled worker route, not just the pure allocator.
+    from tests.test_rc6_iol_caucion_book_runtime import _read_tick
+    _read_tick(store, datetime.fromisoformat(OPEN))
+    assert states(store) == ["SUBSCRIBE_REQUESTED"]
+    assert broker._cash(OPEN, "ARS") == Decimal("999000")
+    with store.connect() as db:
+        detail = json.loads(db.execute("SELECT detail_json FROM paper_family_lifecycle_events WHERE lifecycle_id=?", (KEY,)).fetchone()[0])
+        assert detail["fci_entry_v1"]["paper_policy"]["provenance"] == "RELEASE_PAPER_ASSUMPTIONS_NOT_BROKER_TERMS"
+        assert detail["fund_terms"]["broker_subscription_min"] == "NO_VERIFICADO"
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
+def test_native_cash_nav_rescue_maturity_and_restart_are_idempotent(native):
+    from dh_paper_dynamic_risk_gate_hf6 import portfolio_capacity
+    store, broker, clock, path, publish, tick, _ = native
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: tick(), range(2)))
+    assert sum(row["code"] == "FCI_PAPER_SUBSCRIPTION_RECORDED" for row in results) == 1, results
+    assert broker._cash(OPEN, "ARS") == 999000
+    risk = portfolio_capacity(broker, "ARS", OPEN, candidate_risk=Decimal("24001"))
+    assert risk.open_stop_risk == 1000 and not risk.admitted
+    assert states(store) == ["SUBSCRIBE_REQUESTED"]
+    clock[0] = "2026-12-10T12:00:00-03:00"
+    publish("2026-12-09", "10")
+    assert tick()["state"] == "SETTLED"
+    assert tick()["state"] == "REDEEM_REQUESTED"
+    assert tick()["state"] == "REDEEM_REQUESTED"
+    assert broker._cash(clock[0], "ARS") == 999000
+    assert lifecycle.fund_risk_snapshot(store, "ARS", clock[0])["redeeming"] == 1000
+    clock[0] = "2026-12-11T09:59:00-03:00"
+    publish("2026-12-10", "11")
+    assert tick()["state"] == "REDEEM_REQUESTED"
+    clock[0] = "2026-12-11T10:00:00-03:00"
+    assert tick()["state"] == "REDEEMED"
+    assert broker._cash(clock[0], "ARS") == Decimal("1000100")
+    assert lifecycle.fund_risk_snapshot(store, "ARS", clock[0])["realized"] == 100
+    assert portfolio_capacity(broker, "ARS", clock[0], candidate_risk=Decimal("1")).open_stop_risk == 0
+    for _ in range(2):
+        # Reopening the same dataset cannot repeat the payment or remove cash.
+        reopened = PaperStore(store.path)
+        assert lifecycle.fund_cash_effect(reopened, "ARS", clock[0]) == 100
+    assert states(store) == ["SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED", "REDEEM_REQUESTED", "REDEEMED"]
+
+
+@pytest.mark.parametrize("fault,expected", [
+    ("stale", "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING"),
+    ("ambiguous", "FCI_NATIVE_IDENTITY_OR_READ_AMBIGUOUS"),
+    ("cash", "FCI_STRATEGY_LIABILITY_OR_EXPOSURE_LIMIT"),
+    ("unpublished", "FCI_NATIVE_REDEMPTION_TERM_UNPUBLISHED"),
+    ("counter", "PAPER_RUNTIME_STATE_NOT_SAFE"),
+    ("pause", "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM"),
+])
+def test_native_negative_guards_never_debit(native, fault, expected):
+    store, broker, clock, path, publish, tick, directory = native
+    ref = json.loads(path.read_text())
+    if fault == "stale":
+        ref["fci_nav_histories"][SYMBOL]["marks"].clear()
+    elif fault == "ambiguous":
+        ref["fci_asset_references"][SYMBOL]["description"] = "Another fund class"
+    elif fault == "cash":
+        with store.connect() as db:
+            db.execute("INSERT INTO paper_family_lifecycle VALUES('held','FUTUROS','TEST','ARS','OPEN',?,'-999000','{}')", (OPEN,))
+    elif fault == "unpublished":
+        publish(symbol="BAVPESA", description="Unpublished Term Fund")
+        ref = json.loads(path.read_text())
+        for group in ("fci_asset_references", "fci_nav_histories", "fci_nav_reads"):
+            del ref[group][SYMBOL]
+    elif fault == "counter":
+        store.state(mode="PRODUCTION_PAPER", real_orders_sent=1)
+    elif fault == "pause":
+        (directory / operator.RECEIPT_NAME).unlink()
+    path.write_text(json.dumps(ref))
+    result = tick()
+    assert result["code"] == expected, result
+    with store.connect() as db:
+        assert not db.execute("SELECT 1 FROM paper_family_lifecycle_events WHERE family='FCI'").fetchone()
+
+
+def test_bad_symbol_and_empty_refresh_do_not_block_healthy_symbol(native):
+    store, broker, clock, path, publish, tick, _ = native
+    clock[0] = "2026-12-09T13:05:00-03:00"
+    ref = publish(empty=True)
+    assert ref["fci_nav_histories"][SYMBOL]["marks"]["2026-12-04"]["known_at"] == OPEN
+    publish(symbol="BAVPESA", description="Unpublished Term Fund")
+    ref = json.loads(path.read_text())
+    ref["fci_asset_references"]["BROKEN"] = None
+    path.write_text(json.dumps(ref))
+    result = tick()
+    per_symbol = {row["symbol"]: row for row in result["instrument_results"]}
+    assert per_symbol[SYMBOL]["state"] == "SUBSCRIBE_REQUESTED"
+    assert per_symbol["BAVPESA"]["code"] == "FCI_NATIVE_REDEMPTION_TERM_UNPUBLISHED"
+    assert per_symbol["BROKEN"]["code"] == "FCI_NATIVE_IDENTITY_OR_HISTORY_MISSING"
+    assert broker._cash(clock[0], "ARS") == 999000
+    clock[0] = "2026-12-10T12:00:00-03:00"
+    ref = publish("2026-12-09", "10")
+    ref["fci_asset_references"].update({"AAA" + str(index): None for index in range(65)})
+    path.write_text(json.dumps(ref))
+    report = tick()
+    assert report["instrument_results"][0]["symbol"] == SYMBOL
+    assert report["instrument_results"][0]["state"] == "SETTLED"
+    assert len(report["instrument_results"]) <= 64 and report["unevaluated_instruments"] > 0
+
+
+def test_holiday_payment_waits_for_business_day_and_verified_redemption_nav(native):
+    from dh_paper_dynamic_risk_gate_hf6 import portfolio_capacity
+    store, broker, clock, path, publish, tick, _ = native
+    clock[0] = "2026-12-22T13:00:00-03:00"
+    path.unlink()
+    publish("2026-12-21", "10")
+    key = runtime.PREFIX + clock[0][:10] + ":" + SYMBOL
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    clock[0] = "2026-12-23T12:00:00-03:00"
+    publish("2026-12-22", "10")
+    assert tick()["state"] == "SETTLED"
+    assert tick()["state"] == "REDEEM_REQUESTED"
+    clock[0] = "2026-12-25T12:00:00-03:00"
+    publish("2026-12-23", "9.9")
+    assert tick()["state"] == "REDEEM_REQUESTED"
+    assert broker._cash(clock[0], "ARS") == 999000
+    clock[0] = "2026-12-28T10:00:00-03:00"
+    assert tick()["state"] == "REDEEMED"
+    assert states(store, key)[-1] == "REDEEMED"
+    assert broker._cash(clock[0], "ARS") == 999990
+    risk = portfolio_capacity(broker, "ARS", clock[0], candidate_risk=Decimal("1"))
+    assert risk.open_stop_risk == 0 and risk.realized_loss_consumed == 10
+
+
+def test_native_redemption_cash_tamper_is_rejected_by_canonical_cash_projection(native):
+    store, broker, clock, path, publish, tick, _ = native
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    clock[0] = "2026-12-10T12:00:00-03:00"
+    publish("2026-12-09", "10")
+    tick()
+    tick()
+    clock[0] = "2026-12-11T12:00:00-03:00"
+    publish("2026-12-10", "10")
+    assert tick()["state"] == "REDEEMED"
+    with store.connect() as db:
+        db.execute("UPDATE paper_family_lifecycle_events SET amount='1001' WHERE lifecycle_id=? AND to_state='REDEEMED'", (KEY,))
+    with pytest.raises(ValueError, match="FCI_RUNTIME_REDEMPTION_SOURCE_UNVERIFIED"):
+        broker._cash(clock[0], "ARS")
+
+
+def test_nav_marking_uses_fund_day_and_preserves_rounding_cash(native, monkeypatch):
+    store, broker, clock, path, publish, tick, _ = native
+    # A different explicit holding policy exercises daily valuation before the
+    # scheduled redemption. No source or admission gate is stubbed.
+    monkeypatch.setitem(runtime.NATIVE_PAPER_POLICY, "holding_horizon_business_days", 3)
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    clock[0] = "2026-12-10T12:00:00-03:00"
+    publish("2026-12-09", "10.3")
+    assert tick()["state"] == "SETTLED"
+    snap = lifecycle.fund_risk_snapshot(store, "ARS", clock[0])
+    assert snap["exposure"] == 1000 and snap["unrealized"] == 0 and not snap["stale"]
+    clock[0] = "2026-12-11T12:00:00-03:00"
+    publish("2026-12-10", "10.4")
+    assert tick()["state"] == "NAV_MARKED"
+    snap = lifecycle.fund_risk_snapshot(store, "ARS", clock[0])
+    assert snap["exposure"] > 1000 and snap["unrealized"] == snap["exposure"] - 1000
+    assert not snap["stale"] and broker._cash(clock[0], "ARS") == 999000
+    before = states(store)
+    assert tick()["state"] == "NAV_MARKED"
+    assert states(store) == before
+    # A later source conflict cannot rewrite the already recorded decision.
+    ref = json.loads(path.read_text())
+    ref["fci_nav_histories"][SYMBOL]["marks"]["2026-12-10"]["conflict_known_at"] = clock[0]
+    path.write_text(json.dumps(ref))
+    assert tick()["code"] == "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING"
+    assert states(store) == before and broker._cash(clock[0], "ARS") == 999000
+    assert lifecycle.fund_risk_snapshot(store, "ARS", clock[0])["exposure"] == snap["exposure"]
+
+
+@pytest.mark.parametrize("stage", ["ASSET_INFO", "DAILY_BARS"])
+def test_shared_source_deferred_does_not_refresh_or_invalidate_known_fund_nav(native, stage):
+    store, broker, clock, path, publish, tick, _ = native
+    ref = json.loads(path.read_text())
+    known = ref["fci_nav_histories"][SYMBOL]["marks"]["2026-12-04"]["known_at"]
+    clock[0] = "2026-12-09T13:05:00-03:00"
+    read = {"symbol": SYMBOL, "market": "BCBA", "state": "DEFERRED", "stage": stage,
+            "attempted_at": clock[0], "reason": "IOL_GATEWAY_SOURCE_CYCLE_BUDGET_EXHAUSTED",
+            "scope": "SHARED_SOURCE", "retry_policy": "NEXT_NORMAL_COLLECTOR_TICK"}
+    if stage == "DAILY_BARS":
+        read["currency"] = "ARS"
+        ref["fci_asset_references"][SYMBOL]["observed_at"] = clock[0]
+    else:
+        read["requested_currency"] = "ARS"
+    ref["fci_nav_reads"][SYMBOL] = read
+    path.write_text(json.dumps(ref))
+    result = tick()
+    assert result["state"] == "SUBSCRIBE_REQUESTED", result
+    assert result["instrument_results"][0]["nav_known_at"] == known
+    assert broker._cash(clock[0], "ARS") == 999000
+
+
+def test_native_entry_keeps_more_recent_native_nav_separate_from_settlement_floor(native):
+    store, broker, clock, path, publish, tick, _ = native
+    publish("2026-12-07", "13")
+    result = tick()
+    assert result["state"] == "SUBSCRIBE_REQUESTED", result
+    with store.connect() as db:
+        entry = json.loads(db.execute("SELECT detail_json FROM paper_family_lifecycle_events WHERE lifecycle_id=?", (KEY,)).fetchone()[0])["fci_entry_v1"]
+    assert entry["mark"]["valuation_date"] == "2026-12-07" and entry["mark"]["nav"] == "13"
+    assert entry["source_min_required_date"] == "2026-12-04"
+    assert entry["paper_policy"]["nav_reference_model"] == "LAST_KNOWN_NAV_PAPER_MODEL"
+    assert broker._cash(clock[0], "ARS") == 999000
+
+
+def test_native_marking_keeps_nonsettlement_nav_but_redemption_day_remains_exact(native, monkeypatch):
+    store, broker, clock, path, publish, tick, _ = native
+    ref = publish("2026-12-07", "13")
+    identity = {"symbol": SYMBOL, "description": DESCRIPTION}
+    assert runtime._native_mark(ref, identity, date(2026, 12, 4), datetime.fromisoformat(OPEN), latest=True)["valuation_date"] == "2026-12-07"
+    with pytest.raises(ValueError, match="FCI_NAV_REQUIRED_VALUATION_DAY_MISSING"):
+        runtime._native_mark(ref, identity, date(2026, 12, 5), datetime.fromisoformat(OPEN))
+    monkeypatch.setitem(runtime.NATIVE_PAPER_POLICY, "holding_horizon_business_days", 3)
+    clock[0] = "2026-12-22T13:00:00-03:00"
+    path.unlink()
+    publish("2026-12-21", "10")
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    clock[0] = "2026-12-23T12:00:00-03:00"
+    publish("2026-12-22", "10")
+    assert tick()["state"] == "SETTLED"
+    clock[0] = "2026-12-28T12:00:00-03:00"
+    publish("2026-12-23", "10.1")
+    publish("2026-12-24", "10.2")
+    result = tick()
+    assert result["state"] == "NAV_MARKED", result
+    key = runtime.PREFIX + "2026-12-22:" + SYMBOL
+    with store.connect() as db:
+        detail = json.loads(db.execute("SELECT detail_json FROM paper_family_lifecycle_events WHERE lifecycle_id=? AND to_state='NAV_MARKED'", (key,)).fetchone()[0])
+    assert detail["mark"]["valuation_date"] == "2026-12-24"
+    assert not lifecycle.fund_risk_snapshot(store, "ARS", clock[0])["stale"]

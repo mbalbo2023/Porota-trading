@@ -133,7 +133,8 @@ TRANSITIONS = {
         "SUBSCRIBE": {"PENDING"},  # legacy replay compatibility
         "PENDING": {"NAV_APPLIED"},
         "NAV_APPLIED": {"SETTLED"},
-        "SETTLED": {"REDEEM_REQUESTED"},
+        "SETTLED": {"NAV_MARKED", "REDEEM_REQUESTED"},
+        "NAV_MARKED": {"NAV_MARKED", "REDEEM_REQUESTED"},
         "REDEEM_REQUESTED": {"REDEEMED"},
     },
     "FUTUROS": {
@@ -463,13 +464,13 @@ class FamilyPaperExecutor:
                 detail=detail, connection=connection,
                 _subscription_authority=_FCI_LOCKED_SUBSCRIPTION)
 
-    def subscribe_current_fund(self):
-        """Sole authenticated producer. The caller supplies no terms, clock or cash."""
+    def subscribe_current_fund(self, *, native_symbol=None):
+        """Verify the source and locked PAPER book; caller supplies only a selector."""
         from bv_paper_runtime import broker_from_environment
         from rc6_fund_paper_runtime import prepare_entry, locked_decision, final_check
         from rc6_paper_runtime_safety import runtime_admission_context
 
-        source, file_version = prepare_entry(self.store, aware_datetime(_now()))
+        source, file_version = prepare_entry(self.store, aware_datetime(_now()), native_symbol=native_symbol)
         broker = broker_from_environment(self.store)
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -489,12 +490,48 @@ class FamilyPaperExecutor:
                 db.commit()
                 raise
             key = FCI_PARKING_PREFIX + receipt["calendar_date"]
+            if native_symbol is not None:
+                key += ":" + terms.symbol
+                existing = db.execute("SELECT state FROM paper_family_lifecycle WHERE lifecycle_id=?", (key,)).fetchone()
+                if existing:
+                    return {"state": existing["state"], "idempotent": True, "real_routes_used": []}
             return apply_paper_event(
                 self.store, lifecycle_id=key, event_id=key + ":subscribe",
                 family="FCI", instrument=terms.symbol, currency="ARS",
                 to_state="SUBSCRIBE_REQUESTED", amount=-amount, occurred_at=at,
                 detail={**fund_subscription_detail(terms, amount), "fci_entry_v1": receipt},
                 connection=db, _subscription_authority=_FCI_LOCKED_SUBSCRIPTION)
+
+    def advance_native_fund(self, lifecycle_id):
+        """Advance only an existing native PAPER model in one locked transaction."""
+        from rc6_fund_paper_runtime import native_advancement, validate_native_lifecycle, _reference
+        from rc6_paper_runtime_safety import runtime_admission_context
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            runtime, error = runtime_admission_context(self.store, connection=db)
+            if not runtime or error:
+                raise ValueError(error or "FCI_RUNTIME_DATASET_REQUIRED")
+            at = aware_datetime(_now())
+            root = db.execute("SELECT * FROM paper_family_lifecycle WHERE lifecycle_id=?", (lifecycle_id,)).fetchone()
+            if not root or root["family"] != "FCI":
+                raise ValueError("FCI_NATIVE_OPENING_REQUIRED")
+            ref, path, version = _reference(self.store)
+            proposed = native_advancement(self.store, db, lifecycle_id, at, ref)
+            latest = path.stat(follow_symlinks=False)
+            if (version.st_ino, version.st_dev, version.st_mtime_ns, version.st_size) != (
+                    latest.st_ino, latest.st_dev, latest.st_mtime_ns, latest.st_size):
+                raise ValueError("FCI_NATIVE_REFERENCE_CHANGED")
+            state = root["state"]
+            for event in proposed:
+                state = event["state"]
+                suffix = event["detail"].get("mark", {}).get("valuation_date", "")
+                apply_paper_event(
+                    self.store, lifecycle_id=lifecycle_id, event_id=lifecycle_id + ":" + state + ":" + suffix,
+                    family="FCI", instrument=root["instrument"], currency=root["currency"],
+                    to_state=state, amount=event["amount"], occurred_at=at,
+                    detail=event["detail"], connection=db, _financial_authority=_FCI_LOCKED_SETTLEMENT)
+            validate_native_lifecycle(db, lifecycle_id, at)
+            return {"state": state, "idempotent": not proposed, "real_routes_used": []}
 
     def record_fund_settlement(self, evidence, *, lifecycle_id, receipts, proof):
         """Advance an existing runtime PAPER commitment under signed source evidence.
@@ -1790,6 +1827,12 @@ def _verify_fund_redemption_cash(connection, row, amount):
 
     try:
         detail = json.loads(row["detail_json"])
+        if detail.get("schema") == "rc6.fci.native-paper-event.v2":
+            from rc6_fund_paper_runtime import validate_native_lifecycle
+            native = validate_native_lifecycle(connection, row["lifecycle_id"], row["occurred_at"])
+            if native["state"] != "REDEEMED" or native["paid"] + native["realized"] != amount:
+                raise ValueError("FCI_NATIVE_REDEMPTION_CASH_INVALID")
+            return
         proof = detail.get("fci_cash_attestation")
         claims = verify_settlement_attestation(proof,
                                                at=row["occurred_at"])
@@ -1915,6 +1958,24 @@ def fund_risk_snapshot(store, currency, at, *, connection=None, exclusive=False)
         state = latest["to_state"]
         if opening["to_state"] not in {"SUBSCRIBE_REQUESTED", "SUBSCRIBE"} or paid < 0:
             raise ValueError("FCI_RISK_OPENING_INVALID")
+        if json.loads(opening["detail_json"]).get("fci_entry_v1", {}).get("schema") == "rc6.fci.native-paper-entry.v2":
+            from rc6_fund_paper_runtime import validate_native_lifecycle
+            from rc6_fund_nav_history import business_date
+            native = validate_native_lifecycle(connection, opening["lifecycle_id"], latest["occurred_at"])
+            amounts["cash_effect"] -= paid
+            if native["state"] == "REDEEMED":
+                payout = decimal_value(latest["amount"], "FCI rescate", positive=True)
+                amounts["cash_effect"] += payout
+                amounts["realized"] += native["realized"]
+            elif native["state"] in {"SETTLED", "NAV_MARKED", "REDEEM_REQUESTED"}:
+                value = native["value"]
+                amounts["redeeming" if native["state"] == "REDEEM_REQUESTED" else "exposure"] += value
+                amounts["unrealized"] += value - paid
+                day = point.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).date()
+                stale |= native["mark"]["valuation_date"] < business_date(day, -1).isoformat()
+            else:
+                amounts["committed"] += paid
+            continue
         amounts["cash_effect"] -= paid
         if state == "REDEEMED":
             payout = decimal_value(latest["amount"], "FCI rescate", nonnegative=True)

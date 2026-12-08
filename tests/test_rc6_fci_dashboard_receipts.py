@@ -1,0 +1,100 @@
+"""The native PAPER worker's bounded receipt is rendered without invented zeros."""
+from datetime import datetime, timedelta, timezone
+import json
+from types import SimpleNamespace
+
+from bs4 import BeautifulSoup
+import pytest
+
+from rc6_fund_paper_strategy import NATIVE_PAPER_POLICY
+from rc6_trader_dashboard.views_trading import FCI_TICK_SQL, fund_paper_status
+
+
+NOW = datetime(2026, 12, 9, 15, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def receipt(monkeypatch):
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b" * 40)
+    return {"worker": "caucion_cash_sweep", "release": ["a" * 40, "b" * 40],
+            "evaluated_at": (NOW - timedelta(seconds=2)).isoformat(),
+            "real_routes_used": [], "state": "HOLD", "code": "FCI_NATIVE_INVENTORY_INVALID"}
+
+
+def render(receipt):
+    row = {"source": "PRODUCTION_PAPER", "event_at": (NOW - timedelta(seconds=1)).isoformat(),
+           "detail": json.dumps(receipt)}
+    p = SimpleNamespace(store=SimpleNamespace(query=lambda sql: [row]), now=NOW)
+    return BeautifulSoup(fund_paper_status(p), "html.parser")
+
+
+def test_missing_native_inventory_counts_retain_their_field_causes(receipt):
+    page = render(receipt)
+    panel = page.select_one("[data-fci-paper='FRESH']")
+    assert "data-fci-native" not in panel.attrs
+    assert "Los conteos no fueron medidos" in page.get_text()
+    cards = page.select(".metric-card")
+    assert len(cards) == 3
+    assert "lectura válida del inventario nativo" in cards[0].get_text()
+    assert "moneda observada por IOL" in cards[1].get_text()
+    assert "lectura del mandato de clase y canal" in cards[2].get_text()
+    assert "FCI_NATIVE_INVENTORY_INVALID" not in page.get_text()
+
+
+def test_measured_empty_inventory_is_a_zero_not_missing_evidence(receipt):
+    receipt.update(code="FCI_NATIVE_INVENTORY_EMPTY", native_symbols=0, native_ars=0, mandated_classes=0,
+                   instrument_results=[], paper_policy=NATIVE_PAPER_POLICY["schema"])
+    page = render(receipt)
+    assert page.select_one("[data-fci-native='0'][data-fci-ars='0'][data-fci-mandates='0']")
+    assert [card.select_one(".metric-value").get_text(strip=True) for card in page.select(".metric-card")] == ["0"] * 3
+    assert "0 resultados de símbolos" in page.get_text()
+    assert "Inventario publicado: 0 símbolos; 0 en ARS" in page.get_text()
+    assert "Son supuestos PAPER" in page.get_text()
+
+
+def test_native_results_above_legacy_size_keep_per_symbol_reasons_and_policy(receipt):
+    receipt.update(native_symbols=12, native_ars=12, mandated_classes=0,
+                   state="NAV_MARKED", code="FCI_NATIVE_PAPER_NAV_MARKED", paper_policy=NATIVE_PAPER_POLICY["schema"],
+                   instrument_results=[{"symbol": f"FUND{i}", "state": "HOLD", "real_routes_used": [],
+                                        "code": "FCI_NATIVE_REDEMPTION_TERM_UNPUBLISHED"} for i in range(12)])
+    assert 1000 < len(json.dumps(receipt).encode()) < 32768
+    assert "32768" in FCI_TICK_SQL
+    page = render(receipt)
+    assert page.select_one("[data-fci-state='NAV_MARKED']")
+    assert len(page.select("[data-fci-symbol]")) == 12
+    assert "12 resultados de símbolos" in page.get_text()
+    assert "plazo de rescate acreditado para este símbolo y moneda" in page.get_text()
+    policy = page.select_one("[data-fci-policy]")
+    assert policy["data-fci-policy"] == NATIVE_PAPER_POLICY["schema"]
+    assert "no términos comerciales del bróker" in policy.get_text()
+    receipt["instrument_results"][0]["real_routes_used"] = ["ORDER"]
+    assert render(receipt).select_one("[data-fci-paper='NO_VERIFICADO']")
+
+
+def test_unknown_policy_does_not_display_the_current_version_assumptions(receipt):
+    receipt.update(paper_policy="rc6.fci.native-paper-policy.foreign", native_symbols=1, native_ars=1)
+    page = render(receipt)
+    assert not page.select("[data-fci-policy]")
+    assert "esta versión no puede interpretar" in page.get_text()
+
+
+def test_native_source_clocks_and_zero_day_redemption_are_kept_distinct(receipt):
+    symbol = {"symbol": "FUND", "state": "HOLD", "real_routes_used": [],
+              "code": "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING", "source": "IOL_REST_NATIVE_DAILY_NAV",
+              "nav_valuation_date": "2026-12-04", "nav_known_at": "2026-12-05T13:00:00+00:00",
+              "last_read_at": "2026-12-08T15:00:00+00:00", "redemption_business_days": 0,
+              "redemption_known_at": "2026-12-05T14:00:00+00:00"}
+    receipt.update(native_symbols=1, native_ars=1, instrument_results=[symbol])
+    page = render(receipt)
+    fields = page.select_one("[data-fci-symbol='FUND'] [data-fci-source]")
+    assert fields["data-fci-nav-known-at"] == symbol["nav_known_at"]
+    assert fields["data-fci-last-read-at"] == symbol["last_read_at"]
+    assert fields["data-fci-redemption-business-days"] == "0"
+    assert "Primera recepción del valor" in fields.get_text()
+    assert "Última consulta del histórico" in fields.get_text()
+    symbol["nav_known_at"] = (NOW + timedelta(seconds=1)).isoformat()
+    invalid = render(receipt)
+    assert not invalid.select("[data-fci-nav-known-at]")
+    assert "Falta la primera recepción válida" in invalid.get_text()
+    assert invalid.select_one("[data-fci-redemption-business-days='0']")

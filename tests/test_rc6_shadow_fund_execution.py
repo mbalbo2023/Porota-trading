@@ -166,7 +166,7 @@ def test_unknown_stale_future_duplicate_revision_and_wrong_source_block_new_cash
         native_history(symbol, "2026-12-09", [("2026-12-04", "19.85"), ("2026-12-04", "19.85")])
 
 
-def test_scheduled_fund_daily_history_requires_same_gateway_asset_and_window(iol_gateway):
+def test_scheduled_fund_daily_history_requires_same_gateway_asset_and_own_calendar(iol_gateway):
     server, client, transport, _ = iol_gateway
     collector, _ = _scheduled_reference_clients(server, client)
     transport.now = noon("2026-12-09")
@@ -190,8 +190,12 @@ def test_scheduled_fund_daily_history_requires_same_gateway_asset_and_window(iol
     with pytest.raises(IOLRestError, match="ASSET_IDENTITY_MISMATCH"):
         collector.call("get_fci_daily_closes", {**args, "symbol": "PRCPPEB"})
     transport.now = noon("2026-12-12")
-    with pytest.raises(IOLRestError, match="WINDOW_CLOSED"):
+    assert collector.call("get_fci_asset_info", args)["type"] == "FCI"
+    before_unknown = list(transport.calls)
+    transport.now = noon("2027-01-02")
+    with pytest.raises(IOLRestError, match="VALUATION_CALENDAR_UNVERIFIED"):
         collector.call("get_fci_asset_info", args)
+    assert transport.calls == before_unknown
     assert transport.calls.count("bars") == 1
 
 

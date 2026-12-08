@@ -177,13 +177,30 @@ def test_verified_art_phases_and_com19024_snapshot_switch():
     assert not dispatch.phase_status(instant(hour=9), "morning")[0]
     assert dispatch.phase_status(instant(hour=10, minute=30), "open")[0]
     assert not dispatch.phase_status(instant(hour=17), "open")[0]
-    assert dispatch.phase_status(instant(hour=17, minute=8), "postclose_snapshot")[0]
-    assert not dispatch.phase_status(instant(hour=18, minute=8), "postclose_snapshot")[0]
-    nov2 = instant(day=2, month=11, hour=18, minute=8)
+    assert not dispatch.phase_status(instant(hour=17, minute=8), "postclose_snapshot")[0]
+    assert dispatch.phase_status(instant(hour=17, minute=23), "postclose_snapshot")[0]
+    assert not dispatch.phase_status(instant(hour=18, minute=23), "postclose_snapshot")[0]
+    nov2 = instant(day=2, month=11, hour=18, minute=23)
     assert dispatch.phase_status(nov2, "postclose_snapshot")[0]
     assert not dispatch.phase_status(nov2.replace(hour=17), "postclose_snapshot")[0]
     assert dispatch.phase_status(instant(hour=23, minute=20), "db_postclose")[0]
     assert not dispatch.phase_status(instant(hour=17, minute=20), "db_postclose")[0]
+
+
+def test_existing_postclose_tick_follows_the_actual_source_floor_with_a_cushion():
+    from datetime import timedelta
+    from co_market_sessions_hf6 import byma_eod_publication_floor
+
+    timer = (ROOT / "systemd/porota-snapshot-postclose-rc6.timer").read_text()
+    for cut in (instant(day=5, month=10), instant(day=2, month=11)):
+        floor = byma_eod_publication_floor(cut)
+        start, end = dispatch.postclose_window(cut.date())
+        assert start == floor + timedelta(minutes=8) and end == floor + timedelta(minutes=15)
+        assert f"{start:%H:%M}:00 America/Argentina/Buenos_Aires" in timer
+        assert not dispatch.phase_status(floor, "postclose_snapshot")[0]
+        assert not dispatch.phase_status(start - timedelta(seconds=1), "postclose_snapshot")[0]
+        assert dispatch.phase_status(start, "postclose_snapshot")[0]
+        assert not dispatch.phase_status(end, "postclose_snapshot")[0]
 
 
 def test_collector_family_late_windows_fail_closed_for_ambiguous_identity():
@@ -224,4 +241,4 @@ def test_host_calendar_wiring_keeps_a125_a138_and_oauth_scope():
     db = (ROOT / "systemd/porota-full-db-integrity-rc6.timer").read_text()
     assert "23:20:00" in db and "17:20:00" not in db
     snapshot = (ROOT / "systemd/porota-snapshot-postclose-rc6.timer").read_text()
-    assert "17:08:00" in snapshot and "18:08:00" in snapshot
+    assert "17:23:00" in snapshot and "18:23:00" in snapshot

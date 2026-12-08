@@ -108,7 +108,7 @@ def test_regular_collector_still_reads_family_sources_with_empty_spot_universe(t
 
 
 @pytest.mark.parametrize("live", [False, True], ids=["committed", "live_selection"])
-def test_installed_worker_runs_four_families_without_a_broker_fill(tmp_path, monkeypatch, live):
+def test_installed_worker_dispatches_each_family_without_a_broker_fill(tmp_path, monkeypatch, live):
     from rc6_shadow_runtime.persistence import read_committed_generation, read_live_selection
     from rc6_shadow_runtime.worker import ShadowRuntime
     from tests.test_rc6_shadow_runtime_wiring import make_store
@@ -140,6 +140,12 @@ def test_installed_worker_runs_four_families_without_a_broker_fill(tmp_path, mon
             "SHADOW_FAMILY_JOURNAL_UNAVAILABLE", "SHADOW_MODEL_INPUT_INVALID",
             "SHADOW_ADAPTER_RECEIPT_INVALID", "SHADOW_SETTLEMENT_NOT_RECONCILED"} for r in rows)
         settlements = [r for r in rows if r["state"] == "CLOSED"]
+        if family == "LETRAS":
+            # The archived source has no reconciled letter cashflows. Dispatch
+            # must expose that missing input, without inventing a past fill.
+            assert not settlements
+            assert all(r["state"] == "HOLD" for r in rows)
+            continue
         assert settlements, (family, rows)
         for r in settlements:
             assert Decimal(r["exit_cash"]) - Decimal(r["entry_cash"]) == Decimal(r["net_pnl"])

@@ -39,7 +39,7 @@ class Campaign(unittest.TestCase):
                                              "PAPER_V17_DB_PATH": str(self.db)}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)
-        self.now = datetime(2026, 11, 20, 21, 10, tzinfo=timezone.utc)
+        self.now = datetime(2026, 11, 20, 21, 25, tzinfo=timezone.utc)
         installed_at = (self.now - timedelta(hours=2)).isoformat()
         self.write_json(self.data / "deploy" / "CURRENT_STATE_V2.json", {
             **RELEASE, "recorded_at": installed_at,
@@ -146,7 +146,7 @@ class Campaign(unittest.TestCase):
     def test_december_campaign_clocks_holidays_and_report_before_review(self):
         from scripts.rc6_source_cycle_dispatch import next_postclose_window
 
-        dec4 = datetime(2026, 12, 4, 21, 10, tzinfo=timezone.utc)
+        dec4 = datetime(2026, 12, 4, 21, 25, tzinfo=timezone.utc)
         dec5 = dec4 + timedelta(days=1)
         dec7 = dec4 + timedelta(days=3)
         dec8 = dec4 + timedelta(days=4)
@@ -226,6 +226,9 @@ class Campaign(unittest.TestCase):
     def test_both_routes_render_the_same_attributed_receipts(self):
         from bs4 import BeautifulSoup
         from rc6_trader_dashboard.routes import build_page
+        from scripts.rc6_dashboard_playwright_postdeploy import (
+            EVIDENCE_FIELDS, milestone_source_contract, validate_milestone_contract,
+        )
 
         self.publish(self.now)
         load_projection = projection.read
@@ -237,6 +240,7 @@ class Campaign(unittest.TestCase):
                 projection.snapshot_path(self.root).unlink()
             with patch.object(projection, "read", side_effect=lambda *, now: load_projection(self.root, now=cut)):
                 pages = [BeautifulSoup(build_page(path, query, str(self.db))[0], "html.parser") for path, query in paths]
+            source_contract = milestone_source_contract(load_projection(self.root, now=cut))
             snapshots = []
             for page in pages:
                 self.assertEqual(len(page.select("dialog[id^='validation-M']")), 12)
@@ -248,7 +252,101 @@ class Campaign(unittest.TestCase):
                 self.assertEqual(evidence["data-deployment-sha"], RELEASE["deployment_sha"] if index < 2 else "")
                 self.assertTrue("Fuera del avance PAPER" in page.select_one("#validation-M11-dialog").parent.get_text())
                 snapshots.append([node.attrs for node in page.select("dialog[id^='validation-M'] [data-evidence-kind]")])
+                for code, expected_groups in source_contract.items():
+                    groups = {}
+                    for node in page.select(f"#validation-{code}-dialog [data-evidence-kind]"):
+                        kind = node["data-evidence-kind"]
+                        if kind not in {"campaign-criterion", "campaign-context", "daily-criterion", "daily-context"}:
+                            continue
+                        groups.setdefault(kind, {})[node["data-criterion"]] = {
+                            name: node["data-" + name.replace("_", "-")] for name in EVIDENCE_FIELDS
+                            if "data-" + name.replace("_", "-") in node.attrs}
+                    validate_milestone_contract(code, groups, expected_groups)
             self.assertEqual(snapshots[0], snapshots[1])
+
+    def test_existing_daily_producer_refreshes_facts_without_creating_a_holiday_campaign(self):
+        from bs4 import BeautifulSoup
+        from rc6_trader_dashboard.routes import build_page
+
+        dec4 = datetime(2026, 12, 4, 21, 25, tzinfo=timezone.utc)
+        dec8 = datetime(2026, 12, 8, 18, 10, tzinfo=timezone.utc)
+        self.mark_session(dec4)
+        self.publish(dec4)
+        campaign = projection.snapshot_path(self.root).read_bytes()
+        ledger = ledger_path(self.root).read_bytes()
+        self.mark_session(dec8)
+        with patch.object(projection, "datetime") as clock:
+            clock.now.return_value = dec8
+            current = projection.refresh(self.root, full_verify=False, daily_audit=True)
+        self.assertEqual(projection.snapshot_path(self.root).read_bytes(), campaign)
+        self.assertEqual(ledger_path(self.root).read_bytes(), ledger)
+        self.assertEqual(current["milestones"]["M3"]["context_evidence"]["postclose"]["status"], "NOT_DUE")
+
+        shown = projection.read(self.root, now=dec8)
+        self.assertEqual(shown["snapshot_status"], "STALE")
+        self.assertEqual(shown["session_date"], "2026-12-04")
+        self.assertEqual(shown["daily_evidence"]["status"], "OBSERVADO")
+        self.assertEqual(shown["daily_evidence"]["observed_at"], dec8.isoformat())
+        self.assertIsNone(shown["milestones"]["M1"]["compliance_pct"])
+        self.assertEqual(shown["milestones"]["M10"]["claim_status"], "BLOCKED_BY_POLICY")
+        self.assertEqual(shown["summary"]["milestones_green"], 0)
+        # The daily inventory's read clock must not become an activity clock.
+        activity = current["milestones"]["M4"]["context_evidence"]["paper_activity"]
+        self.assertIsNone(activity["observed_at"])
+
+        load_projection = projection.read
+        with patch.object(projection, "read", side_effect=lambda *, now: load_projection(self.root, now=dec8)):
+            pages = [BeautifulSoup(build_page(path, query, str(self.db))[0], "html.parser")
+                     for path, query in (("/sistema/validacion", {}),
+                                         ("/analitica/contrafactuales", {"channel": "receipts"}))]
+        for page in pages:
+            self.assertEqual(len(page.select("[data-evidence-kind='daily-criterion']")),
+                             sum(len(m.exit_criteria) for m in publisher.MILESTONES if m.code not in {"M10", "M11"}))
+            self.assertIn("recibo de alertas", page.select_one("#validation-M4-dialog").get_text())
+            self.assertIn("firma de revisión humana", page.select_one("#validation-M8-dialog").get_text())
+        snapshots = [[node.attrs for node in page.select("[data-evidence-kind^='daily-']")] for page in pages]
+        self.assertEqual(*snapshots)
+
+        # A compact artifact from another release/day or a future clock is not
+        # silently presented alongside this release's campaign.
+        path = projection.snapshot_path(self.root).with_name(projection.COMPACT_NAME)
+        for mutate in (
+            lambda value: value["release"].update(deployment_sha="f" * 40),
+            lambda value: value.update(generated_at=(dec8 + timedelta(seconds=1)).isoformat()),
+            lambda value: value.update(generated_at=(dec8 - timedelta(days=1)).isoformat()),
+            lambda value: value.update(ledger_status="VERIFY_ERROR"),
+        ):
+            fresh = json.loads(json.dumps(current))
+            mutate(fresh)
+            self.write_json(path, fresh)
+            self.assertEqual(projection.read(self.root, now=dec8)["daily_evidence"]["status"], "NO_VERIFICADO")
+
+        nested = json.loads(json.dumps(current))
+        target = nested["milestones"]["M5"]
+        target.update(evidence_status="CURRENT", compliance_pct=100)
+        target["criteria_evidence"]["fees/slippage"] = {
+            "status": "VERIFICADO", "source": "fixture-receipt", "source_sha": RELEASE["candidate_sha"],
+            "deployment_sha": RELEASE["deployment_sha"], "observed_at": (dec8 + timedelta(seconds=1)).isoformat()}
+        target["criteria_evidence"]["exits"] = {
+            "status": "VERIFICADO", "source": "fixture-receipt", "source_sha": "f" * 40,
+            "deployment_sha": RELEASE["deployment_sha"], "observed_at": dec8.isoformat()}
+        self.write_json(path, nested)
+        checked = projection.read(self.root, now=dec8)["daily_evidence"]["milestones"]["M5"]
+        self.assertEqual(checked["criteria_evidence"]["fees/slippage"]["status"], "NO_VERIFICADO")
+        self.assertEqual(checked["criteria_evidence"]["exits"]["status"], "NO_VERIFICADO")
+
+    def test_source_receipt_is_the_only_postclose_provenance_criterion(self):
+        cut = self.now
+        self.mark_session(cut)
+        with patch.dict("os.environ", {"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"}):
+            self.publish(cut)
+        row = projection.read(self.root, now=cut)["milestones"]["M3"]
+        check = row["criteria_evidence"]["A3/PPI provenance"]
+        self.assertEqual(check["status"], "PENDIENTE")
+        self.assertEqual(check["reason"], "IOL_EOD_SOURCE_NOT_ATTESTED")
+        self.assertIn("SAMPLED", check["detail"])
+        self.assertIsNone(check["observed_at"])
+        self.assertEqual(check, row["context_evidence"]["postclose"])
 
 
 class Scheduler(unittest.TestCase):

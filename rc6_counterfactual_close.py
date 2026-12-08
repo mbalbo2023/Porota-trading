@@ -30,6 +30,9 @@ PROFILE_LABELS = dict(zip((*PROFILE_ORDER[1:], SHADOW_CONSERVATIVE_V1),
 VARIANTS = ("symbol", "family", "market", "currency", "settlement")
 OUTCOMES = ("WOULD_CONFIRM", "WOULD_WARN", "WOULD_REJECT", "INSUFFICIENT_EVIDENCE")
 BATCH = 64
+MAX_SESSION_DECISIONS = 20000
+MAX_INPUT_BYTES = 262144
+MAX_SESSION_SECONDS = 20
 SOURCE = "Cierre de aprendizaje PAPER · perfiles SHADOW"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS closures(
@@ -74,6 +77,20 @@ def _clock(value):
     if result.tzinfo is None or result.utcoffset() is None:
         raise SnapshotError("DECISION_TIMEZONE_MISSING")
     return result.astimezone(timezone.utc)
+
+
+def latest_complete_session(at):
+    """Resolve a completed audited session, including on a closed-market day.
+
+    Publication still uses ``at`` as its knowledge clock. A deployment on a
+    holiday must never attribute its new comparison to the previous close.
+    """
+    at = _clock(at)
+    for offset in range(32):
+        day = at.astimezone(ART).date() - timedelta(days=offset)
+        if es_dia_habil_operativo(day) and at >= postclose_window(day)[0]:
+            return day
+    raise SnapshotError("POSTCLOSE_CALENDAR_SESSION_UNAVAILABLE")
 
 
 def _reports(source, root):
@@ -132,6 +149,8 @@ def _manifest(read, output, day, at):
         k TEXT PRIMARY KEY, stamp TEXT NOT NULL, instant TEXT NOT NULL, h TEXT NOT NULL) WITHOUT ROWID""")
     digest = sha256()
     count = 0
+    deadline = time.monotonic() + MAX_SESSION_SECONDS
+    read.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
     columns = [r["name"] for r in read.execute("PRAGMA index_info(idx_decision_evidence_captured)")]
     if columns[:2] != ["captured_at", "decision_key"]:
         raise SnapshotError("DECISION_SESSION_INDEX_REQUIRED")
@@ -147,6 +166,8 @@ def _manifest(read, output, day, at):
                 raise SnapshotError("DECISION_CLOCK_AFTER_CLOSE_CUT")
             if not isinstance(key, str) or not key:
                 raise SnapshotError("DECISION_KEY_MISSING")
+            if count >= MAX_SESSION_DECISIONS or time.monotonic() > deadline:
+                raise SnapshotError("DECISION_SESSION_READ_BUDGET")
             output.execute("INSERT INTO input_cut VALUES(?,?,?,?)", (key, raw_time, instant.isoformat(), fingerprint))
             digest.update(json.dumps([key, raw_time, fingerprint], separators=(",", ":")).encode() + b"\n")
             count += 1
@@ -361,6 +382,10 @@ def _run(source, out, at, day):
         cid = cut["id"]
         if (cut["source_dev"], cut["source_inode"]) != (stat.st_dev, stat.st_ino):
             raise SnapshotError("PAPER_SOURCE_REPLACED")
+        latest = out.execute("""SELECT max(v.completed_at) FROM close_revisions v JOIN closures h ON h.id=v.closure_id
+                              WHERE h.dataset=? AND h.session=?""", (dataset, day.isoformat())).fetchone()[0]
+        if latest and _clock(latest) > at:
+            raise SnapshotError("LEARNING_CUT_CLOCK_ROLLBACK")
         if RULES == CONSERVATIVE_RULES:
             for name in PROFILE_LABELS:
                 policy = json.dumps(policy_parameters(name), sort_keys=True, separators=(",", ":"))
@@ -381,14 +406,18 @@ def _run(source, out, at, day):
                  SELECT 1 FROM evidence WHERE closure_id=? AND decision_key=i.k) ORDER BY k""", (cid,))
         while batch := pending.fetchmany(BATCH):
             marks = ",".join("?" for _ in batch)
-            with closing(read.execute(f"""SELECT decision_key,captured_at,payload_sha256,payload_json
-                 FROM decision_evidence_snapshots WHERE decision_key IN ({marks})""", [r[0] for r in batch])) as cursor:
+            with closing(read.execute(f"""SELECT decision_key,captured_at,payload_sha256,
+                 CASE WHEN length(CAST(payload_json AS BLOB))<=? THEN payload_json END payload_json
+                 FROM decision_evidence_snapshots WHERE decision_key IN ({marks})""",
+                                     [MAX_INPUT_BYTES, *(r[0] for r in batch)])) as cursor:
                 records = {r["decision_key"]: r for r in cursor}
             # No source transaction is held during profile evaluation or result writes.
             for key, stamp, fingerprint in batch:
                 r = records.get(key)
                 if not r or r["captured_at"] != stamp or r["payload_sha256"] != fingerprint:
                     raise SnapshotError("IMMUTABLE_DECISION_DIVERGED")
+                if r["payload_json"] is None:
+                    raise SnapshotError("DECISION_PAYLOAD_READ_BUDGET")
                 _insert_result(out, cid, r, at.isoformat())
         kinds = dict(out.execute("SELECT kind,count(*) FROM evidence WHERE closure_id=? GROUP BY kind", (cid,)))
         counts = dict.fromkeys(OUTCOMES, 0)
@@ -412,8 +441,9 @@ def _run(source, out, at, day):
 def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False):
     at = _clock(at)
     day = session or at.astimezone(ART).date()
-    if (not es_dia_habil_operativo(day) or at < postclose_window(day)[0]
-            or at < postclose_window(at.astimezone(ART).date())[0]):
+    if (not isinstance(day, date) or not es_dia_habil_operativo(day)
+            or day > at.astimezone(ART).date() or at < postclose_window(day)[0]
+            or (session is None and at < postclose_window(at.astimezone(ART).date())[0])):
         raise SnapshotError("POSTCLOSE_SESSION_REQUIRED")
     source = database_path()
     if db_path is not None and Path(db_path).absolute() != source:

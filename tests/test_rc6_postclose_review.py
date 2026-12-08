@@ -59,7 +59,7 @@ def test_iol_postclose_reports_missing_provider_attestation_at_the_existing_tick
     from rc6_postclose_source_contract import postclose_eod_receipt
 
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
-    now = datetime(2026, 12, 9, 18, 8, tzinfo=TZ)
+    now = datetime(2026, 12, 9, 18, 23, tzinfo=TZ)
     receipt = postclose_eod_receipt(now)
     assert receipt["reason"] == "IOL_EOD_SOURCE_NOT_ATTESTED"
     paper = snapshot(generated_at=now.isoformat(), status=receipt["state"], postclose_eod_source=receipt)

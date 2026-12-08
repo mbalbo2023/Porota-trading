@@ -1,0 +1,216 @@
+"""Native IOL intraday PAPER model on dated, exact nominal economics.
+
+This reuses the existing debt SHADOW model, with its published assumptions.
+It does not attest issuer terms, account tariffs, OOS edge or actual payments.
+The PAPER broker still owns cash/risk and its independent signed Book2 sale.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+
+from bs_instrument_contracts import aware_datetime, decimal_value
+
+SCHEMA = "rc6.fi-native-iol-intraday-paper-model.v1"
+EVIDENCE_SCHEMA = "rc6.fi-native-iol-intraday-input.v1"
+AUTHORITY = "VERSIONED_PAPER_INTRADAY_MODEL_IOL_DATED_NOMINAL_ECONOMICS"
+FAMILIES = frozenset({"BONOS", "LETRAS", "OBLIGACIONES"})
+STRATEGY_IDS = {family: "FI_NATIVE_INTRADAY_" + family + "_PAPER_V1" for family in FAMILIES}
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False)
+
+
+def digest(value):
+    return hashlib.sha256(_canonical(value).encode()).hexdigest()
+
+
+def policy_digest():
+    from rc6_shadow_runtime import debt_execution as debt
+    return digest({"schema": SCHEMA, "schedule": debt.SCHEDULE_SHA256,
+                   "market": debt.MARKET_SHA256, "max_quantity_vn": debt.MAX_QUANTITY,
+                   "max_cash_ars": debt.MAX_CASH_ARS, "horizon_seconds": debt.HORIZON.total_seconds(),
+                   "entry_model": "EXISTING_DEBT_SHADOW_LIQUIDITY_MODEL",
+                   "depth_unit": "PAPER_ASSUMED_VN", "payments": "NO_PROJECTED_CASH_BOOKING"})
+
+
+def reference_snapshot(store=None):
+    """Read the existing bounded collector output; no query or new freshness."""
+    from rc6_iol_family_reference import DEFAULT_ROOT
+    fallback = Path(store.path).parent.parent / "market" if store is not None else DEFAULT_ROOT
+    root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", str(fallback)))
+    path = root / "iol_family_reference_latest.json"
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(8 * 1024 * 1024 + 1)
+        if len(raw) > 8 * 1024 * 1024:
+            raise ValueError("FI_MODEL_REFERENCE_OVERSIZE")
+        result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise ValueError("FI_MODEL_REFERENCE_INVALID")
+        return result
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE") from exc
+
+
+def nominal_terms(identity, contract, at, *, snapshot=None, store=None):
+    """Resolve the same dated sources as SHADOW, never ticker-only fallback."""
+    from rc6_shadow_runtime import debt_execution as debt
+    from rc6_multisource_discovery import (
+        FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256, dated_family_source_record,
+    )
+    at = aware_datetime(at)
+    key = tuple(identity)
+    if (len(key) != 5 or key[1] not in FAMILIES or key[2:] != ("BYMA", "ARS", "A-24HS")
+            or contract is None or contract.key != key):
+        raise ValueError("FI_MODEL_EXACT_NOMINAL_VARIANT_REQUIRED")
+    snapshot = reference_snapshot(store) if snapshot is None else snapshot
+    prior = dated_family_source_record(FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256)
+    prior_at = aware_datetime(prior["source_collection_through_utc"])
+    base = None
+    if at >= prior_at:
+        for row in prior["families"][key[1]]["variants"]:
+            if (tuple(row["identity"]) == key and
+                    row["provider_flow_check"]["status"] == "RECONCILED_PROVIDER_CALCULATION"):
+                base = {"lot": decimal_value(row["quote"]["display_units_per_lot"], "lot", positive=True),
+                        "maturity": row["issuer_maturity_date"], "known_at": prior_at.isoformat(),
+                        "source_at": row["provider_flow_measure"]["source_calculated_at"],
+                        "flows": row["provider_calculated_flows_per_nominal"],
+                        "reference": FAMILY_SOURCE_RECORD_SHA256}
+    market = debt._market()
+    market_at = aware_datetime(market["known_at"])
+    row = market["instruments"].get(key[0]) if at >= market_at else None
+    if row and tuple(row["identity"]) == key:
+        base = {"lot": decimal_value(row["lot_vn"], "lot", positive=True),
+                "maturity": row["maturity"], "known_at": market_at.isoformat(),
+                "source_at": row["analytics_at"], "flows": row["flows_per_nominal"],
+                "reference": debt.MARKET_SHA256, "anchor": row["last_lot_ars"]}
+    archived = debt._archived_schedule(debt._coverage().get(key), key, at)
+    if archived and (not base or aware_datetime(archived["known_at"]) > aware_datetime(base["known_at"])):
+        base = archived
+    groups = debt._receipt_groups(snapshot, at)
+    terms = debt._schedule(groups.get(key, ()), snapshot.get("source"), key, base, at)
+    if (contract.cash_multiplier * terms["lot"] != 1 or
+            contract.quantity_step != terms.get("quantity_step", Decimal(1)) or
+            contract.minimum_quantity != terms.get("minimum_quantity", Decimal(1))):
+        raise ValueError("FI_MODEL_NOMINAL_CONTRACT_CONFLICT")
+    return terms
+
+
+def market_policy(store, identity, contract, at):
+    """A released PAPER assumption replaces a missing private policy file."""
+    from rc6_fixed_income_sale_authority import sale_release_anchor
+    from rc6_performance.costs import paper_cost_contract
+    terms = nominal_terms(identity, contract, at, store=store)
+    release = sale_release_anchor(os.getenv("POROTA_BUILD_SHA"), os.getenv("POROTA_CANDIDATE_TREE_SHA"))
+    costs = paper_cost_contract(identity[1], identity[3], at, symbol=identity[0],
+                                market=identity[2], settlement=identity[4])
+    if costs.binding_error(at):
+        raise ValueError("FI_MARKET_SALE_PAPER_COST_UNVERIFIED")
+    return {"minimum_post_ack_ms": 0, "fee_policy_sha256": costs.diagnostic()["policy_sha256"],
+            "economic_policy_authority": AUTHORITY, "release_sha256": release,
+            "nominal_source_reference": terms["reference"],
+            "nominal_source_known_at": terms["known_at"],
+            "depth_size_unit": "PAPER_ASSUMED_VN", "account_tariff_verified": False}, costs, policy_digest()
+
+
+def strategy_inputs(store, quote, at):
+    from rc6_fixed_income_iol_evidence import iol_entry_market_evidence
+    from rc6_fixed_income_runtime import quote_sha256
+    from rc6_performance.costs import paper_quote_cost_contract
+    from rc6_shadow_runtime import debt_execution as debt
+    at = aware_datetime(at)
+    key = quote.contract.key if quote.contract else ()
+    iol_entry_market_evidence(quote, key, at)
+    terms = nominal_terms(key, quote.contract, at, store=store)
+    # The model does not pass historical books to the broker. Its top, trade
+    # and both clocks below are the same authenticated current IOL observation.
+    book = {"symbol": key[0], "asset_type": key[1], "market": "BCBA", "currency": key[3],
+            "term": "T1", "source": "IOL_REST", "units_per_lot": terms["lot"],
+            "captured_at": quote.observed_at,
+            "quote": {"bid": quote.bid, "ask": quote.ask, "bid_size": quote.bid_size,
+                      "ask_size": quote.ask_size, "last": quote.last,
+                      "provider_book_at": quote.book_at, "provider_observed_at": quote.trade_at}}
+    case = debt._row(key, at.astimezone(debt.TZ).date().isoformat(), debt.OBSERVED, terms)
+    opened = debt._step(case, key, terms, at, book)
+    costs = paper_quote_cost_contract(quote, at)
+    if costs.binding_error(at):
+        raise ValueError("FI_MODEL_PAPER_COST_UNVERIFIED")
+    receipt = {"schema": EVIDENCE_SCHEMA, "model": SCHEMA, "model_policy_sha256": policy_digest(),
+               "decision_at": at.isoformat(), "exit_at": (at + debt.HORIZON).isoformat(),
+               "identity": list(key), "quote_sha256": quote_sha256(quote),
+               "book_receipt_sha256": quote.iol_native_rest_book["receipt_sha256"],
+               "terms_sha256": digest(terms), "nominal_source_reference": terms["reference"],
+               "nominal_source_known_at": terms["known_at"], "nominal_source_at": terms["source_at"],
+               "depth_size_unit": "PAPER_ASSUMED_VN", "issuer_terms_verified": False,
+               "account_tariff_verified": False, "oos_edge_verified": False,
+               "projected_payments_booked": False, "paper_only": True, "real_routes_used": []}
+    return {"paper_model": SCHEMA, "case": opened, "runtime_evidence": receipt,
+            "cost_contract": costs.diagnostic(), "source_kind": "IOL_REST"}
+
+
+def decide(quote, engine, at, inputs):
+    from rc6_fixed_income_paper_strategy import NATIVE_MARKET_EXIT_MODE, _hold
+    family = quote.asset_class
+    case, evidence = inputs["case"], inputs["runtime_evidence"]
+    if inputs.get("paper_model") != SCHEMA or case["state"] != "OPEN":
+        return _hold("FI_MODEL_INPUTS_INVALID", family)
+    at = aware_datetime(at)
+    from rc6_shadow_runtime.debt_execution import HORIZON
+    diagnostic = inputs["cost_contract"]
+    plan = {"mode": NATIVE_MARKET_EXIT_MODE, "verified": True,
+            "strategy_id": STRATEGY_IDS[family], "identity": list(quote.contract.key),
+            "quantity_vn": case["detail"]["quantity_vn"],
+            "fee_policy_sha256": diagnostic.get("schedule_sha256", diagnostic["policy_sha256"]),
+            "max_hold_minutes": int(HORIZON.total_seconds() // 60),
+            "exit_at": (at + HORIZON).isoformat(), "coupon_ledger_required": True,
+            "nominal_rebase_required": False, "economic_event_policy": "EXACT_NOMINAL_EVENT_REDUCER_V1",
+            "paper_model": SCHEMA, "model_policy_sha256": policy_digest(),
+            "model_terms_sha256": evidence["terms_sha256"],
+            "projected_payments_booked": False}
+    authorized = getattr(engine, "fixed_income_native_exit_authorized", None)
+    if not callable(authorized) or authorized(quote, plan, at) is not True:
+        return _hold("FI_NATIVE_EVENT_EXIT_ENGINE_NOT_BOUND", family)
+    features = {"family": family, "strategy": STRATEGY_IDS[family], "paper_only": True,
+                "entry_authority": False, "real_routes_used": [], "signal_ready": True,
+                "reason_code": "FI_NATIVE_INTRADAY_MODEL_CANDIDATE", "paper_model": SCHEMA,
+                "fixed_income_exit_plan": plan, "fixed_income_runtime_evidence": evidence,
+                "scenario_is_forecast": False, "model_entry": case,
+                "score_is_probability": False,
+                "warnings": ["ISSUER_TERMS_NO_VERIFICADO", "OOS_EDGE_NO_VERIFICADO",
+                             "ACCOUNT_TARIFF_NO_VERIFICADO", "DEPTH_UNIT_PAPER_ASSUMED_VN"]}
+    # The existing model selects a liquid nominal lot, not a directional edge.
+    return "BUY", Decimal(1), "FI_NATIVE_INTRADAY_MODEL_CANDIDATE", features
+
+
+def verify_admission(store, quote, plan, evidence, at):
+    """Recompute exact model/market binding under the admission transaction."""
+    from rc6_fixed_income_runtime import quote_sha256
+    if (not isinstance(evidence, dict) or evidence.get("schema") != EVIDENCE_SCHEMA
+            or evidence.get("model_policy_sha256") != policy_digest()
+            or evidence.get("identity") != list(quote.contract.key)
+            or evidence.get("quote_sha256") != quote_sha256(quote)
+            or plan.get("paper_model") != SCHEMA or plan.get("model_policy_sha256") != policy_digest()
+            or plan.get("model_terms_sha256") != evidence.get("terms_sha256")):
+        raise ValueError("FI_MODEL_CHANGED_BEFORE_ADMISSION")
+    from rc6_fixed_income_iol_evidence import iol_entry_market_evidence
+    from rc6_shadow_runtime.debt_execution import HORIZON
+    now, decision = aware_datetime(at), aware_datetime(evidence.get("decision_at"))
+    if (not decision <= now < aware_datetime(evidence.get("exit_at"))
+            or aware_datetime(evidence["exit_at"]) != decision + HORIZON
+            or plan.get("exit_at") != evidence["exit_at"]
+            or plan.get("max_hold_minutes") != int(HORIZON.total_seconds() // 60)):
+        raise ValueError("FI_MODEL_HORIZON_CHANGED_BEFORE_ADMISSION")
+    iol_entry_market_evidence(quote, quote.contract.key, now)
+    if digest(nominal_terms(quote.contract.key, quote.contract, now, store=store)) != evidence["terms_sha256"]:
+        raise ValueError("FI_MODEL_TERMS_CHANGED_BEFORE_ADMISSION")
+    actual = strategy_inputs(store, quote, decision)
+    if actual["runtime_evidence"] != evidence or actual["case"]["detail"]["quantity_vn"] != plan["quantity_vn"]:
+        raise ValueError("FI_MODEL_CHANGED_BEFORE_ADMISSION")

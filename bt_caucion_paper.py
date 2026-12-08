@@ -27,6 +27,8 @@ ADMIN_CANCEL_AUTHORITY_A207 = "ISSUE773_A207_PAPER_ACCOUNTING_REVERSAL_20261030"
 
 def offer_payload(offer):
     values = asdict(offer)
+    if values.get("paper_model_evidence") is None:
+        values.pop("paper_model_evidence", None)
     for key, value in values.items():
         if isinstance(value, Decimal):
             values[key] = format(value.normalize(), 'f')
@@ -185,6 +187,7 @@ class CaucionOffer:
     # explicitly named conservative cap with versioned fee provenance.
     paper_fill_policy: str | None = None
     fee_authority: str | None = None
+    paper_model_evidence: dict | None = None
 
     def __post_init__(self):
         if not self.instrument_id.strip() or not self.metadata_source.strip():
@@ -201,21 +204,39 @@ class CaucionOffer:
         if self.quoted_total_fees is not None:
             object.__setattr__(self, "quoted_total_fees", decimal_value(self.quoted_total_fees, "costos cotizados", nonnegative=True))
             object.__setattr__(self, "fee_quote_principal", decimal_value(self.fee_quote_principal, "capital del presupuesto", positive=True))
-        if self.paper_fill_policy not in {None, "CONSERVATIVE_NOTIONAL_CAP", "LIVE_PPI_BID_PARTICIPATION_CAP"}:
+        from rc6_caucion_repo_book import NATIVE_FILL_POLICY, NATIVE_FEE_AUTHORITY, NATIVE_SOURCE_PREFIX, NATIVE_MODEL
+        native_model = self.paper_fill_policy == NATIVE_FILL_POLICY
+        if native_model and self.fee_authority != NATIVE_FEE_AUTHORITY:
+            raise ValueError("CAUCION_IOL_PAPER_MODEL_FEE_REQUIRED")
+        if self.paper_fill_policy not in {None, "CONSERVATIVE_NOTIONAL_CAP", "LIVE_PPI_BID_PARTICIPATION_CAP", NATIVE_FILL_POLICY}:
             raise ValueError("Política PAPER de caución no soportada")
         if (self.paper_fill_policy is not None
                 and not (self.metadata_source.startswith("CONTRACT_EVIDENCE_V2:")
-                         or self.metadata_source.startswith("PPI_PRIMARY_LIVE_BOOK+PAPER_POLICY:"))):
+                         or self.metadata_source.startswith("PPI_PRIMARY_LIVE_BOOK+PAPER_POLICY:")
+                         or native_model and self.metadata_source.startswith(NATIVE_SOURCE_PREFIX))):
             raise ValueError("Falta provenance v2 o PPI live+policy verificable de la política PAPER de caución")
         if self.fee_authority is not None:
             from au_fee_schedule import CAUCION_PAPER_FEE_AUTHORITY
             from rc6_caucion_fee_model import PAPER_FEE_AUTHORITY_V2
-            if (self.currency != "ARS" or self.quoted_total_fees is not None
+            if native_model:
+                if (self.currency != "ARS" or self.fee_authority != NATIVE_FEE_AUTHORITY
+                        or self.quoted_total_fees is not None or not isinstance(self.paper_model_evidence, dict)
+                        or self.paper_model_evidence.get("schema") != NATIVE_MODEL
+                        or self.paper_model_evidence.get("provider_book_clock_verified") is not False
+                        or self.paper_model_evidence.get("account_tariff_verified") is not False
+                        or self.paper_model_evidence.get("real_routes_used") != []):
+                    raise ValueError("CAUCION_IOL_PAPER_MODEL_INVALID")
+                from rc6_ppi_shared_feed import _canonical_bytes
+                if self.metadata_source != NATIVE_SOURCE_PREFIX + hashlib.sha256(_canonical_bytes(self.paper_model_evidence)).hexdigest():
+                    raise ValueError("CAUCION_IOL_PAPER_MODEL_DIGEST_MISMATCH")
+            elif (self.currency != "ARS" or self.quoted_total_fees is not None
                     or self.paper_fill_policy not in {"CONSERVATIVE_NOTIONAL_CAP", "LIVE_PPI_BID_PARTICIPATION_CAP"}
                     or self.fee_authority not in {CAUCION_PAPER_FEE_AUTHORITY, PAPER_FEE_AUTHORITY_V2}
                     or (self.fee_authority == PAPER_FEE_AUTHORITY_V2
                         and self.paper_fill_policy != "LIVE_PPI_BID_PARTICIPATION_CAP")):
                 raise ValueError("Autoridad de costos PAPER incompatible")
+        if self.paper_model_evidence is not None and not native_model:
+            raise ValueError("CAUCION_IOL_PAPER_MODEL_POLICY_REQUIRED")
         if self.currency != "ARS" and self.quoted_total_fees is None:
             raise ValueError("Caución en moneda extranjera requiere costos explícitos en esa moneda/plaza")
         start = date.fromisoformat(self.start_date)
@@ -241,6 +262,19 @@ class CaucionOffer:
             if principal != self.fee_quote_principal:
                 raise ValueError("El costo presupuestado corresponde a otro capital")
             fees = money(self.quoted_total_fees)
+        elif self.paper_fill_policy == "IOL_REFERENCE_BID_PARTICIPATION_MODEL":
+            # Freeze the public assumptions inside the lot. A later deployed
+            # tariff must not reprice an already placed PAPER contract.
+            terms = self.paper_model_evidence["fee_provenance"]
+            if (terms.get("cost_model") != "IOL_PUBLIC_COLOCADORA_CEILING_V1"
+                    or terms.get("commission_basis") != "PRINCIPAL_ACT_365"
+                    or terms.get("market_rights_basis") != "MODELED_MATURITY_VALUE_ACT_90"
+                    or terms.get("vat_basis") != "COMMISSION_AND_MARKET_RIGHTS"):
+                raise ValueError("CAUCION_IOL_PAPER_FEE_MODEL_INVALID")
+            commission = principal * decimal_value(terms["commission_annual_percent"], "commission", nonnegative=True) / 100 * self.interest_days / 365
+            rights = (principal + interest) * decimal_value(terms["market_rights_90_day_percent"], "rights", nonnegative=True) / 100 * self.interest_days / 90
+            vat = decimal_value(terms["vat_percent"], "VAT", nonnegative=True) / 100
+            fees = money((commission + rights) * (1 + vat))
         elif self.fee_authority is not None and self._is_new_public_fee_model():
             from rc6_caucion_fee_model import conservative_public_modeled_fee
             # A public, conservative PAPER *scenario*; neither PPI account
@@ -527,6 +561,9 @@ def validate_position(p, *, cancel_receipt=None):
         if offer.quoted_total_fees is not None and (
                 principal!=offer.fee_quote_principal or fees!=money(offer.quoted_total_fees)):
             raise ValueError('Costo no concuerda con el presupuesto exacto')
+        if (offer.paper_fill_policy == "IOL_REFERENCE_BID_PARTICIPATION_MODEL"
+                and fees != offer.economics(principal)[1]):
+            raise ValueError('Costo no concuerda con el modelo PAPER conservado')
         digest = hashlib.sha256((p['terms_json']+'|'+format(principal.normalize(),'f')).encode()).hexdigest()
         if digest!=p['request_fingerprint']:
             raise ValueError('Huella de términos/capital inconsistente')
@@ -743,7 +780,10 @@ class CaucionBook:
         if not isinstance(request_id, str) or not request_id.strip():
             raise ValueError("Falta clave idempotente de la colocación")
         interest, fees, net = offer.economics(principal)
-        terms = json.dumps(asdict(offer), sort_keys=True, default=str)
+        stored_terms = asdict(offer)
+        if stored_terms.get("paper_model_evidence") is None:
+            stored_terms.pop("paper_model_evidence", None)
+        terms = json.dumps(stored_terms, sort_keys=True, default=str)
         request_fingerprint = hashlib.sha256((terms + "|" + format(principal.normalize(), "f")).encode()).hexdigest()
         c = connection
         previous = c.execute("SELECT * FROM paper_cauciones WHERE request_id=?", (request_id,)).fetchone()

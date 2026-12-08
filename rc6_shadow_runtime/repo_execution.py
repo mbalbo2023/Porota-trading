@@ -15,7 +15,7 @@ from bt_caucion_paper import CaucionOffer, TZ, caucion_cash_amounts, money
 from df_caucion_end_of_day_sweep_hf6 import plan_sweep
 from di_caucion_cash_sweep_runtime_hf6 import paper_schedule
 from rc6_caucion_repo_book import MAX_BOOK_AGE_SECONDS
-from rc6_cauciones_contract import (COLOCADORA_CLOSE, COLOCADORA_OPEN, gross_interest_for_ticker,
+from rc6_cauciones_contract import (COLOCADORA_CLOSE, COLOCADORA_OPEN, gross_interest,
                                     parse_ticker, theoretical_liquidity_date)
 
 
@@ -57,8 +57,13 @@ def _hold(currency, reason, *, instrument=None, reference=None, observed=None):
 
 
 def _fees(currency, ticker, amount, rate, days):
-    gross = money(gross_interest_for_ticker(ticker, amount, rate))
-    commission = gross_interest_for_ticker(ticker, amount, IOL_COMMISSION_PCT[currency])
+    # IOL supplies its own minimum. A PPI amount validator must not impose
+    # PPI's 100,000 ARS floor while calculating the IOL public fee model.
+    identity = parse_ticker(ticker)
+    if identity.currency_prefix != PREFIX[currency] or identity.term_days != days:
+        raise _Hold("REPO_TERM_IDENTITY_UNVERIFIED")
+    gross = money(gross_interest(amount, rate, days))
+    commission = gross_interest(amount, IOL_COMMISSION_PCT[currency], days)
     # IOL publishes one combined charge at 0.045% per 90 days. Model its base
     # conservatively at maturity value and VAT at 21% on both taxable items.
     rights = (amount + gross) * Decimal("0.00045") * days / 90
@@ -171,7 +176,7 @@ def _advance(opened, at):
     principal, gross, fees = (Decimal(opened[key]) for key in ("principal", "gross_interest", "fees"))
     debit, net = caucion_cash_amounts(principal, gross, fees, opened["fee_payment"])
     if (opened["fee_payment"] != "MATURITY" or debit != Decimal(opened["entry_cash"])
-            or gross != money(gross_interest_for_ticker(contract.ticker, principal, opened["tna_percent"]))
+            or gross != money(gross_interest(principal, opened["tna_percent"], contract.term_days))
             or not fees.is_finite() or fees < 0 or not net.is_finite() or net <= 0):
         raise _Hold("REPO_OPENING_CASH_INVALID")
     if at < maturity:

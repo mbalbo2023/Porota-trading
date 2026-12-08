@@ -51,7 +51,10 @@ def test_dated_market_cases_have_real_prints_separate_modeled_depth_and_pit():
         assert Decimal(case["net_pnl"]) == Decimal(case["exit_cash"]) - Decimal(case["entry_cash"]) < 0
         moves = [Decimal(item["hypothetical_net_pnl"]) for item in case["detail"]["scenarios"]]
         assert moves[0] > 0 > moves[1] > moves[2]
-    ordinary = [case for case in results if case["basis"] == debt.OBSERVED]
+    letters = [case for case in results if case["family"] == "LETRAS"]
+    assert {case["instrument"] for case in letters} == {"D15E7", "D29E7"}
+    assert all(case["reason"] == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED" for case in letters)
+    ordinary = [case for case in results if case["basis"] == debt.OBSERVED and case["family"] != "LETRAS"]
     assert {case["instrument"] for case in ordinary} == {"AL30", "AL35", "AO29", "YMCJO"}
     assert all(case["reason"] == "FI_SHADOW_SESSION_CLOSED" and case["detail"]["projected_payment"]
                and "entry_cash" not in case for case in ordinary)

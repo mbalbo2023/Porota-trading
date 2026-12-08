@@ -41,6 +41,13 @@ FCI_CALENDAR = ("tests/test_rc6_a232_fund_caucion_market_entry.py"
                 "::test_fci_weekday_go_and_ready_catalog_still_need_authenticated_class_calendar")
 FCI_SETTLEMENT = ("tests/test_rc6_fund_attested_settlement.py"
                   "::test_runtime_settlement_applies_signed_receipts_once_and_credits_exact_payment")
+FCI_NATIVE = "tests/test_rc6_fund_native_paper.py"
+FCI_NATIVE_MIN_CASES = 14
+FCI_NATIVE_REQUIRED = (
+    FCI_NATIVE + "::test_native_entry_uses_real_owner_release_gate_without_spot_go_or_signer",
+    FCI_NATIVE + "::test_native_cash_nav_rescue_maturity_and_restart_are_idempotent",
+    FCI_NATIVE + "::test_holiday_payment_waits_for_business_day_and_verified_redemption_nav",
+)
 PAPER_CYCLES = {
     "ACCIONES": ("BUY_SELL_SIMULATED", (NATIVE_CASE + "[ACCIONES]",)),
     "CEDEARS": ("BUY_SELL_SIMULATED", (NATIVE_CASE + "[CEDEARS]",)),
@@ -59,16 +66,17 @@ PAPER_CYCLES = {
     "OPCIONES": ("BUY_SELL_SIMULATED", (NATIVE_CASE + "[OPCIONES]",)),
     "FUTUROS": ("OPEN_MARGIN_CLOSE_SIMULATED", (NATIVE_CASE + "[FUTUROS]",)),
     "CAUCIONES": ("PLACEMENT_AND_MATURITY_SIMULATED", (CAUCION_SWEEP + "[CURRENT_STATIC-None]",)),
-    "FCI": ("OFFLINE_SUBSCRIBE_REDEEM_RUNTIME_CALENDAR_HOLD", (FCI_CALENDAR, FCI_SETTLEMENT)),
+    "FCI": ("NATIVE_SUBSCRIBE_NAV_REDEEM_CASH_PAPER", FCI_NATIVE_REQUIRED + (FCI_CALENDAR, FCI_SETTLEMENT)),
 }
 PROVIDER_HOLDS = {"FUTUROS": "IOL_A3_MARKET_UNVERIFIED",
-                  "CAUCIONES": "CAUCION_REPO_BOOK_AUTHORITY_MISSING",
+                  "CAUCIONES": "IOL_REPO_REFERENCE_MISSING",
                   "FCI": "IOL_FUND_TERMS_AND_NAV_UNVERIFIED"}
 FAMILY_MODELS = {
     "FCI": "tests/test_rc6_shadow_fund_execution.py",
     "CAUCIONES": "tests/test_rc6_shadow_repo_execution.py",
     "BONOS": "tests/test_rc6_shadow_debt_execution.py",
     "OBLIGACIONES": "tests/test_rc6_shadow_debt_execution.py",
+    "LETRAS": "tests/test_rc6_letter_shadow_dispatch.py",
 }
 FAMILY_WORKER = "tests/test_rc6_shadow_family_execution.py"
 MULTI_REPLAY = (
@@ -126,9 +134,12 @@ DOMAINS = {
                           CAUCION_SWEEP, IOL_CAUCION_SWEEP, FCI_CALENDAR, FCI_SETTLEMENT,
                           "tests/test_rc6_fund_attested_settlement.py",
                           "tests/test_rc6_fund_paper_runtime.py",
+                          "tests/test_rc6_native_fixed_income_paper_model.py",
+                          "tests/test_rc6_native_caucion_paper_model.py",
                           "tests/test_rc6_option_paper_strategy.py"),
     "connected_family_models": (FAMILY_WORKER, *sorted(set(FAMILY_MODELS.values()))),
     "native_fund_history": ("tests/test_rc6_iol_native_fund_history.py",),
+    "native_fund_paper": (FCI_NATIVE,),
     "cold_fixture_storage": (
         "tests/test_rc6_shadow_cold_audit.py::test_mutable_capture_has_no_path_and_seal_links_same_inode",
         "tests/test_rc6_shadow_cold_audit.py::test_worker_deferred_full_sha_checkpoint_and_business_parity",
@@ -227,10 +238,13 @@ def summarize_focus(junit, exit_code, *, gateway_ipc):
     tests = {}
     elapsed = {}
     failed_cases = {}
+    skipped = set()
     if junit.is_file():
         for case in ElementTree.parse(junit).iter("testcase"):
             name = _test_name(case)
             problem = next((kind for kind in ("error", "skipped", "failure") if case.find(kind) is not None), None)
+            if problem == "skipped":
+                skipped.add(name)
             tests[name] = problem is None and name not in tests
             if not tests[name] and len(failed_cases) < 20 and re.fullmatch(r"[A-Za-z0-9_.\[\]:/,+-]{1,220}", name):
                 entry = case.find(problem) if problem is not None else None
@@ -249,6 +263,15 @@ def summarize_focus(junit, exit_code, *, gateway_ipc):
 
     domains = {area: "PASS" if passed_patterns(patterns) else "FAIL"
                for area, patterns in DOMAINS.items()}
+    native = {name: passed for name, passed in tests.items() if _selected(name, FCI_NATIVE)}
+    native_skipped = sum(name in skipped for name in native)
+    native_proof = {"status": "PASS" if passed_patterns(FCI_NATIVE_REQUIRED) and len(native) >= FCI_NATIVE_MIN_CASES
+                    and all(native.values()) and not native_skipped else "FAIL",
+                    "collected": len(native), "executed": len(native) - native_skipped,
+                    "failed": sum(not passed and name not in skipped for name, passed in native.items()),
+                    "skipped": native_skipped, "owner_gate": "REAL_NAMESPACE_OWNER_FILES",
+                    "real_routes_used": []}
+    domains["native_fund_paper"] = native_proof["status"]
     multi = _summarize_instrument_cases(tests, elapsed)
     domains["multi_instrument_paper"] = multi["status"]
     families = {}
@@ -278,7 +301,8 @@ def summarize_focus(junit, exit_code, *, gateway_ipc):
             "native_gateway_transport": "AF_UNIX_PEERCRED" if gateway_ipc and passed else "IN_PROCESS",
             "iol_gateway_transport": ("AF_UNIX_PEERCRED" if gateway_ipc and
                                       domains["iol_gateway_scanner_exit"] == "PASS" else "IN_PROCESS"),
-            "domains": domains, "families": families, "multi_instrument_replay": multi}
+            "domains": domains, "families": families, "multi_instrument_replay": multi,
+            "native_fund_paper": native_proof}
 
 
 def run_focus(output):

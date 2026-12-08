@@ -141,7 +141,7 @@ def test_missing_campaign_and_next_audited_session(tmp_path, monkeypatch):
     with Store(tmp_path / "paper.db", now=NOW) as s:
         html = views_validation.render(Projection(s))
         assert "Falta una publicación válida de la campaña" in html
-        assert "02/12/2026 18:08–18:30 ART" in html and "Consultar salud intrarrueda" in html
+        assert "02/12/2026 18:23–18:30 ART" in html and "Consultar salud intrarrueda" in html
         assert "Bloqueado por política" in html and "0/12" not in html
     friday_after = datetime.fromisoformat("2026-12-04T22:00:00Z")
     start, end = next_postclose_window(friday_after)

@@ -20,14 +20,17 @@ IMAGE, SHA, TREE, ATTEMPT = "sha256:" + "c" * 64, "d" * 40, "e" * 40, "42-1"
 
 def container():
     return {"Name": "/porota-rc6-iol-replay-" + ATTEMPT, "Image": IMAGE,
-            "Config": {"Labels": {"io.porota.scope": "rc6-iol-replay"}},
+            "Config": {"User": "0:0", "Labels": {"io.porota.scope": "rc6-iol-replay"}},
             "State": {"Running": False, "OOMKilled": False},
-            "HostConfig": {"NetworkMode": "none", "Mounts": [{"Type": "volume", "Target": "/tmp"}]},
+            "HostConfig": {"NetworkMode": "none", "CapDrop": ["ALL"],
+                           "SecurityOpt": ["no-new-privileges:true"],
+                           "Mounts": [{"Type": "volume", "Target": "/tmp"}]},
             "Mounts": [{"Type": "volume", "Name": VOLUME, "Driver": "local", "Destination": "/tmp", "RW": True}]}
 
 
 @pytest.mark.parametrize("case", ["named", "other_volume", "bind", "extra", "tmpfs", "bind_options",
-                                  "driver", "subpath", "volumes_from", "network"])
+                                  "driver", "subpath", "volumes_from", "network", "user", "cap_add",
+                                  "cap_drop", "privileged", "new_privileges", "devices", "pid_host", "userns_host"])
 def test_replay_refuses_an_operational_or_unattributed_mount(case):
     item = container()
     host = item["HostConfig"]
@@ -51,13 +54,30 @@ def test_replay_refuses_an_operational_or_unattributed_mount(case):
         spec["VolumeOptions"] = {"Subpath": "preexisting"}
     elif case == "volumes_from":
         host["VolumesFrom"] = ["another-container"]
-    else:
+    elif case == "network":
         host["NetworkMode"] = "bridge"
+    elif case == "user":
+        item["Config"]["User"] = "1000:1000"
+    elif case == "cap_add":
+        host["CapAdd"] = ["SYS_ADMIN"]
+    elif case == "cap_drop":
+        host["CapDrop"] = []
+    elif case == "privileged":
+        host["Privileged"] = True
+    elif case == "new_privileges":
+        host["SecurityOpt"] = []
+    elif case == "devices":
+        host["Devices"] = [{"PathOnHost": "/dev/kvm", "PathInContainer": "/dev/kvm"}]
+    elif case == "pid_host":
+        host["PidMode"] = "host"
+    elif case == "userns_host":
+        host["UsernsMode"] = "host"
     with pytest.raises(Hold, match="REPLAY_"):
         replay.workspace_volume(item)
 
 
-@pytest.mark.parametrize("condition", ["success", "test_failure", "invalid_receipt", "foreign_mount", "retained"])
+@pytest.mark.parametrize("condition", ["success", "test_failure", "invalid_receipt", "foreign_mount", "retained",
+                                       "native_skipped", "native_missing", "native_zero"])
 def test_exact_owned_container_removes_only_its_anonymous_volume(tmp_path, monkeypatch, condition):
     item = container()
     if condition == "foreign_mount":
@@ -69,6 +89,13 @@ def test_exact_owned_container_removes_only_its_anonymous_volume(tmp_path, monke
             return CID
         return VOLUME if condition == "retained" and args[:2] == ("volume", "ls") else ""
     receipt = {"schema": "porota.iol.focus.v1", "status": "FAIL" if condition == "test_failure" else "PASS"}
+    receipt["native_fund_paper"] = {"status": "PASS", "collected": 14, "executed": 14, "skipped": 0, "failed": 0}
+    if condition == "native_skipped":
+        receipt["native_fund_paper"].update(executed=13, skipped=1)
+    elif condition == "native_zero":
+        receipt["native_fund_paper"].update(collected=0, executed=0)
+    elif condition == "native_missing":
+        del receipt["native_fund_paper"]
     docker = SimpleNamespace(call=call, command_result=Mock(return_value=SimpleNamespace(
         stdout=json.dumps({} if condition == "invalid_receipt" else receipt), returncode=0)))
     manager = SimpleNamespace(root=tmp_path, identity=SimpleNamespace(store=tmp_path), docker=docker, inspect=lambda cid: item)
@@ -85,6 +112,7 @@ def test_exact_owned_container_removes_only_its_anonymous_volume(tmp_path, monke
         with pytest.raises(Hold):
             replay.run_host(manager, SHA, TREE, ATTEMPT)
     assert "type=volume,dst=/tmp" in calls[0] and "TMPDIR=/tmp" in calls[0]
+    assert calls[0][calls[0].index("--user") + 1] == "0:0"
     if condition == "foreign_mount":
         assert calls[-1] == ("container", "rm", CID)
         docker.command_result.assert_not_called()
@@ -122,6 +150,8 @@ def test_predeploy_mount_and_cleanup_match_the_installed_replay():
     body = next(step["run"] for job in workflow["jobs"].values() for step in job["steps"]
                 if 'rc6_iol_installed_replay)' in step.get("run", ""))
     assert "--mount type=volume,dst=/tmp -e TMPDIR=/tmp" in body
+    assert '--user 0:0 --pids-limit 96' in body
+    assert '.native_fund_paper.skipped == 0' in body
     assert "workspace_volume(json.load(sys.stdin)[0])" in body
     assert 'docker rm --volumes "$cid"' in body and 'docker volume ls --quiet --filter "name=$replay_workspace"' in body
 
@@ -142,3 +172,35 @@ def test_fixture_receipt_requires_both_cold_inode_and_byte_parity(tmp_path):
     tree.append(cases[0])
     ET.SubElement(cases[1], "failure")
     assert storage_status() == "FAIL"
+
+
+def test_native_fund_receipt_requires_real_positive_entry_roundtrip_and_no_skip(tmp_path):
+    tree = ET.Element("testsuite")
+    cases = []
+    for selector in rc6_iol_offhost.FCI_NATIVE_REQUIRED:
+        path, _, name = selector.partition("::")
+        cases.append(ET.SubElement(tree, "testcase", classname=path.removesuffix(".py").replace("/", "."), name=name))
+    for index in range(rc6_iol_offhost.FCI_NATIVE_MIN_CASES - len(cases)):
+        ET.SubElement(tree, "testcase", classname="tests.test_rc6_fund_native_paper", name="test_other_required_case_" + str(index))
+    doc = tmp_path / "native.xml"
+    def proof():
+        ET.ElementTree(tree).write(doc)
+        return rc6_iol_offhost.summarize_focus(doc, 0, gateway_ipc=True)["native_fund_paper"]
+    result = proof()
+    assert result["status"] == "PASS" and result["collected"] == result["executed"] == 14 and result["skipped"] == 0
+    ET.SubElement(cases[0], "skipped")
+    result = proof()
+    assert result["status"] == "FAIL" and result["executed"] == 13 and result["skipped"] == 1
+    tree.remove(cases[0])
+    result = proof()
+    assert result["status"] == "FAIL" and result["executed"] == 13 and result["skipped"] == 0
+
+
+def test_owner_integration_exclusion_cannot_remove_native_cases_from_immutable_replay():
+    from scripts.porota_ci import _policy
+    root = Path(__file__).resolve().parents[1]
+    ignored, _ = _policy(root)
+    assert "--ignore=" + rc6_iol_offhost.FCI_NATIVE in ignored
+    assert rc6_iol_offhost.DOMAINS["native_fund_paper"] == (rc6_iol_offhost.FCI_NATIVE,)
+    assert len(rc6_iol_offhost.FCI_NATIVE_REQUIRED) == 3 and rc6_iol_offhost.FCI_NATIVE_MIN_CASES >= 14
+    assert all(selector in rc6_iol_offhost.PAPER_CYCLES["FCI"][1] for selector in rc6_iol_offhost.FCI_NATIVE_REQUIRED)

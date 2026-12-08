@@ -98,7 +98,7 @@ def _seed(db, paper_id):
                               (paper_id,)).fetchone() if present else None)
         terminal = (receipt is not None and root["closed_at"] is not None
                     and aware_datetime(receipt[0]) == aware_datetime(root["closed_at"]))
-    if sells and family in {"BONOS", "OBLIGACIONES"}:
+    if sells and family in {"BONOS", "LETRAS", "OBLIGACIONES"}:
         from rc6_fixed_income_paper_market_sale import REASON, sale_rows_checked
         allocated = sale_rows_checked(db, paper_id)
         if {row["fill_id"] for row in allocated} != {fill["id"] for fill in sells}:

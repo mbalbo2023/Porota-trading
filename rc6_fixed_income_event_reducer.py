@@ -228,7 +228,7 @@ def reduce_events(position: PositionSeed, events: Iterable[EconomicEvent], *, as
                            event.source_kind, source_reference, source_sha, code,
                            fixing_value, unit)
         elif kind == "MARKET_SALE":
-            if (family not in {"BONOS", "OBLIGACIONES"}
+            if (family not in _FIXED_INCOME
                     or event.source_kind not in {"PPI_LIVE_BOOK", "IOL_LIVE_BOOK"}
                     or effective_us < opened_us):
                 raise ValueError("FIXED_INCOME_PAPER_SALE_SOURCE_REQUIRED")

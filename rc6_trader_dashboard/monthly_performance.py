@@ -4,7 +4,7 @@ from decimal import Decimal
 import re
 import sqlite3
 
-from rc6_monthly_learning import FIRST_MONTH, month_index, read_snapshots
+from rc6_monthly_learning import FIRST_MONTH, month_index, read_benchmarks, read_snapshots
 from .projection import TZ, decimal_amount
 
 SOURCE = "Cierre mensual PAPER ARS · ledger y valuaciones de cierre · REM BCRA e IPC INDEC"
@@ -28,8 +28,8 @@ REM = (
     ("2026-12", "1.9", "REM-2026-11", _dated("2026-12-05"), BCRA + "relevamiento-expectativas-mercado-2026-11.pdf"),
 )
 REM_RELEASE_DATES = {"REM-2026-10": "2026-11-05", "REM-2026-11": "2026-12-04"}
-# Immutable releases may be appended here. The latest actual published level
-# general national IPC for the target period wins at each requested clock.
+# Optional immutable archived releases. New official IPC observations come
+# automatically from the versioned receipts of the existing macro worker.
 IPC = ()
 IPC_SCHEDULE = {
     "2026-11": ("2026-12-15T16:00:00-03:00", "INDEC-CALENDARIO-2026-S2-2026-10-01", _dated("2026-10-02"), INDEC),
@@ -63,7 +63,7 @@ def _real(nominal, inflation):
     return str(Decimal(100) * ((1 + nominal/100) / (1 + inflation/100) - 1))
 
 
-def _merge_benchmarks(row, now):
+def _merge_benchmarks(row, now, ipc_observations=()):
     month = row["month"]
     row.update(ipc_state="PENDING", ipc_reason="Falta la publicación oficial del IPC para este mes.",
                rem_state="NO_VERIFICADO", rem_reason="Falta una edición REM publicada para este mes.")
@@ -89,7 +89,7 @@ def _merge_benchmarks(row, now):
             row["ipc_release_at"] = release_at
         else:
             row.update(ipc_state="NO_VERIFICADO", ipc_reason="Falta acreditar el dato de la publicación de INDEC.")
-    observed = _last_known(IPC, month, now)
+    observed = _last_known((*IPC, *ipc_observations), month, now)
     _data(row, "ipc", observed, "OBSERVED")
     if observed:
         row.update(ipc_reason="", ipc_release_at=None)
@@ -155,6 +155,10 @@ def monthly_rows(p):
         saved = read_snapshots(p.store.path, p.now, months, connection=p.store.connection)
     except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
         saved = {}
+    try:
+        ipc = read_benchmarks(p.store.path, p.now, months, connection=p.store.connection)
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
+        ipc = ()
     rows = []
     for month in months:
         row = saved.get(month, {"month": month, "currency": "ARS",
@@ -167,7 +171,7 @@ def monthly_rows(p):
         for field in ("return_reason", "close_reason", "drawdown_reason"):
             if row.get(field) in REASONS:
                 row[field] = REASONS[row[field]]
-        rows.append(_merge_benchmarks(row, p.now))
+        rows.append(_merge_benchmarks(row, p.now, ipc))
     visible = [row for row in reversed(rows) if not selection or row["month"] == selection]
     return visible[:PAGE_MONTHS], evidence | {"state": "AVAILABLE" if saved else "NO_VERIFICADO",
             "as_of": max((row["known_at"] for row in saved.values()), default=None), "cumulative": _cumulative(rows)}

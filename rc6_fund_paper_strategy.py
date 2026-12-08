@@ -32,6 +32,21 @@ PAPER_ONLY = True
 RUNTIME_ENTRY_AUTHORITY = False
 REAL_ROUTES_USED = ()
 STRATEGY = "FCI_ARS_EXACT_CLASS_LIQUIDITY_PARKING_V1"
+# Release-owned simulation assumptions. None of these values claims to be a
+# broker tariff, manager minimum or official channel cutoff. Native symbol,
+# daily NAV and redemption delay still require dated IOL observations.
+NATIVE_PAPER_POLICY = {
+    "schema": "rc6.fci.native-paper-policy.v2", "paper_only": True,
+    "provenance": "RELEASE_PAPER_ASSUMPTIONS_NOT_BROKER_TERMS",
+    "allocation_model": "FULL_PRINCIPAL_EXISTING_PAPER_RISK_PER_TRADE",
+    "nav_reference_model": "LAST_KNOWN_NAV_PAPER_MODEL",
+    "minimum_cash_buffer_ars": "1000", "holding_horizon_business_days": 1,
+    "subscription_min_ars": "1000", "subscription_amount_unit_ars": "0.01",
+    "subscription_fee_ars": "0", "redemption_fee_ars": "0",
+    "unit_increment": "0.0000001", "cutoff_hhmm": "14:00",
+    "open_hhmm": "10:00", "settlement_hhmm": "10:00",
+    "calendar": "AUDITED_BYMA_BUSINESS_DAYS_PAPER_ASSUMPTION",
+}
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _EXTERNAL_UNAUTHENTICATED = "FCI_EXTERNAL_PROVENANCE_NOT_AUTHENTICATED"
 _SOURCE_KINDS = frozenset({"PPI_AUTHENTICATED", "IOL_MCP_AUTHENTICATED", "FUND_MANAGER_AUTHENTICATED"})

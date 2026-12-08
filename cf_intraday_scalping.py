@@ -1582,6 +1582,10 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
             if not confirmations:
                 watched.clear()
                 deadline = time.monotonic() + min(interval, 60)
+            evaluated, admitted, confirmed, candidates = [], {}, 0, 0
+            recent = []
+            attempted_key = None
+            phase = "GATEWAY_PRIORITY"
             try:
                 priority, priority_reason = None, "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"
                 try:
@@ -1604,29 +1608,35 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                         reader.close()
                         reader = None
                 rejected = {}
+                phase = "LOCAL_WINDOWS"
                 with closing(store.connect()) as connection:
                     windows = iol_intraday.read_windows(connection, at, identities=priority, rejections=rejected)
                 for key in confirmations:
                     watched.pop(key, None)
+                phase = "STREAM_WINDOW_CONFIRMATION"
                 stream_vetoes = _merge_iol_stream_windows(reader, store, windows, priority, at, watch=watched)
                 recent = [key for key in (windows if priority is None else priority) if key in windows
                           and 0 <= (at - windows[key]["fresh_trade_at"]).total_seconds() <= INTRADAY_SOURCE_MAX_AGE_SECONDS]
                 if priority is None:
                     recent.sort(key=lambda key: (-len(windows[key]["points"]), key))
                     recent = recent[:batch_limit]
-                evaluated, admitted, confirmed, candidates = [], {}, 0, 0
                 ready = [key for key in recent if windows[key]["points"] and key not in stream_vetoes]
                 if ready:
+                    phase = "CATALOG_LOOKUP"
                     eligible = iol_spot_catalog(store, now=at)
                     for key in ready:
                         if key not in eligible:
                             continue
+                        attempted_key = key
+                        phase = "EVALUATE_CANDIDATE"
                         action = evaluate_candidate(store, eligible[key], at=at, iol_windows=windows)
                         evaluated.append(key)
+                        phase = "EVALUATION_WINDOW"
                         points, _ = iol_intraday.inputs(windows[key])
                         confirmed += int(event_window_contract(points, at)["passed"])
                         if action == "BUY_CANDIDATE":
                             candidates += 1
+                            phase = "PROMOTE_PAPER_CANDIDATE"
                             admitted[key] = promote_paper_candidate(store, eligible[key], at=at)
                 reason = ("IOL_SCALPING_EVALUATING" if confirmed else
                           "IOL_SCALPING_REST_CONFIRMATION_PENDING" if "IOL_SCALPING_REST_CONFIRMATION_PENDING" in stream_vetoes.values() else
@@ -1634,6 +1644,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                           "IOL_INTERVAL_VOLUME_UNVERIFIED" if recent else "IOL_FRESH_TRADE_SAMPLE_UNAVAILABLE")
                 # Keep the actual prioritized identity, local clock and first unsuccessful
                 # stage. The receipt explains this selection without changing its inputs.
+                phase = "CYCLE_RECEIPT"
                 assessed = list(priority) if priority is not None else list(recent)
                 per_identity = []
                 for key in assessed:
@@ -1658,6 +1669,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 cycle = {"source": iol_intraday.SOURCE, "reason": reason,
                          "priority_source": "BASELINE" if priority is None else "IOL_WEBSOCKET",
                          "priority_reason": priority_reason, "attempted_at": _stamp(attempted),
+                         "evaluated_at": _stamp(at), "incomplete": False,
                          "cycle_trigger": "REST_CONFIRMATION" if confirmations else "FULL_SELECTION",
                          "batch_limit": batch_limit,
                          "prioritized_count": len(priority) if priority is not None else None,
@@ -1665,14 +1677,28 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                          "native_window_count": sum(windows.get(key, {}).get("source") == "IOL_GATEWAY_TRADE_SERIES" for key in assessed),
                          "fresh_count": len(recent), "evaluated_count": len(evaluated),
                          "observed": recent, "evaluated": evaluated, "variant_results": per_identity}
+                phase = "HEARTBEAT"
                 _heartbeat(store, at=clock_fn(), state="RUNNING" if confirmed else "OBSERVING_IOL", cursor=0,
                            selected=len(recent), successful=len(recent), confirmed=confirmed, candidates=candidates,
                            detail=json.dumps(cycle, sort_keys=True, separators=(",", ":")), iol_cycle=cycle)
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
                 watched.clear()
-                cycle = {"reason": "IOL_SCALPING_SAMPLE_READ_UNAVAILABLE",
-                         "attempted_at": _stamp(attempted), "evaluated_count": 0}
+                # evaluate_candidate commits each exact key independently. A
+                # later SQLite failure cannot erase those completed evaluations.
+                code = getattr(exc, "sqlite_errorcode", None)
+                name = getattr(exc, "sqlite_errorname", None)
+                cycle = {"source": iol_intraday.SOURCE, "reason": "IOL_SCALPING_SQLITE_CYCLE_INCOMPLETE",
+                         "attempted_at": _stamp(attempted), "evaluated_at": _stamp(at),
+                         "evaluated_count": len(evaluated), "evaluated": evaluated, "observed": recent,
+                         "count_scope": "COMPLETED_EVALUATIONS_LOWER_BOUND", "incomplete": True,
+                         "phase": phase, "attempted_key": attempted_key,
+                         "error_class": type(exc).__name__,
+                         "sqlite_errorcode": code if type(code) is int and 0 <= code <= 2147483647 else None,
+                         "sqlite_errorname": name if isinstance(name, str) and re.fullmatch(r"SQLITE_[A-Z0-9_]{1,64}", name) else None,
+                         "cycle_trigger": "REST_CONFIRMATION" if confirmations else "FULL_SELECTION",
+                         "batch_limit": batch_limit}
                 _heartbeat(store, at=clock_fn(), state="DEGRADED", cursor=0, failed=1,
+                           selected=len(recent), successful=len(evaluated), confirmed=confirmed, candidates=candidates,
                            detail=json.dumps(cycle, sort_keys=True), iol_cycle=cycle)
             confirmations = _wait_iol_confirmations(store, stop, watched, deadline)
     finally:

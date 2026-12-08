@@ -6,7 +6,8 @@ import pytest
 from be_paper_engine import PaperBroker
 from cg_paper_workspace import runtime_store
 from rc6_monthly_learning import (
-    _close_window, _trading_days, linked_twr, materialize, read_snapshots, record_equity_close,
+    _close_window, _trading_days, linked_twr, materialize, materialize_benchmarks,
+    read_benchmarks, read_snapshots, record_equity_close,
 )
 from rc6_trader_dashboard import monthly_performance as view
 from rc6_trader_dashboard.projection import Projection, Store
@@ -93,7 +94,7 @@ def test_nightly_cut_reads_verified_ledger_and_capital_separately(paper):
              WHERE source='PRODUCTION_PAPER' AND status='CLOSED' AND currency='ARS' AND closed_at>=? AND closed_at<?""",
                           ("2026-12-01", "2027-01-01"))
         assert "SEARCH paper_positions USING INDEX idx_learning_paper_closed" in next(plan)[3]
-    cutoff = _clock("2026-12-04T18:10:00-03:00")
+    cutoff = _clock("2026-12-04T18:25:00-03:00")
     first = materialize(at=cutoff)
     assert materialize(at=cutoff+timedelta(seconds=30))["revisions"] == first["revisions"]
     assert read_snapshots(path, cutoff-timedelta(seconds=1), ["2026-11", "2026-12"]) == {}
@@ -123,7 +124,7 @@ def test_equity_producer_captures_only_compatible_mark_and_does_not_backfill(pap
         mark = db.execute("""SELECT c.quality,e.equity FROM paper_learning_equity_closes c
                              JOIN paper_equity_by_currency e ON e.id=c.equity_id""").fetchone()
         assert tuple(mark) == ("CURRENT", "1000")
-    clock = when + timedelta(minutes=10)
+    clock = when + timedelta(minutes=25)
     materialize(at=clock)
     rows, _ = _read(path, clock)
     assert rows[0]["sample_size"] == 0 and rows[0]["win_rate"] is None
@@ -143,7 +144,7 @@ def test_old_schema_migration_preserves_ledger_and_cannot_certify_old_equity_qua
         # The live table preserves one status per currency. This newer stamp
         # cannot certify either historical endpoint, even on a fixed seed.
         db.execute("INSERT INTO paper_valuation_quality VALUES('ARS','2026-12-04T18:01:00-03:00','CURRENT',0)")
-    cutoff = _clock("2026-12-04T18:10:00-03:00")
+    cutoff = _clock("2026-12-04T18:25:00-03:00")
     assert materialize(at=cutoff)["state"] == "COMPLETE"
     assert _read(path, cutoff, {"mes": "2026-11"})[0][0].get("sample_size") is None
     runtime_store(path)
@@ -160,7 +161,7 @@ def test_certified_equity_receipt_requires_same_mark_clock_and_positive_basis(pa
         _mark(db, date(2026, 10, 30), "1000")
         _mark(db, date(2026, 11, 30), "1050")
         db.execute("UPDATE paper_equity_by_currency SET measured_at='2026-11-30T18:01:00-03:00' WHERE equity='1050'")
-    cutoff = _clock("2026-12-04T18:10:00-03:00")
+    cutoff = _clock("2026-12-04T18:25:00-03:00")
     materialize(at=cutoff)
     row = _read(path, cutoff, {"mes":"2026-11"})[0][0]
     assert row["baseline_at"] and row["closing_at"] is None and row.get("return_pct") is None
@@ -194,3 +195,116 @@ def test_external_flow_math_requires_balanced_before_and_after_valuations():
     assert linked_twr(D(100), D(100)) == 0
     with pytest.raises(ValueError, match="EXTERNAL_FLOW_VALUATION_UNVERIFIED"):
         linked_twr(D(100), D(120), [(D(100), D(120), D(25))])
+
+
+def _historical_flat_month(db):
+    from bt_caucion_paper import record_sale
+    db.execute("UPDATE paper_workspace SET created_at='2026-10-01T00:00:00+00:00'")
+    close = "2026-11-03T19:00:00+00:00"
+    _position(db, "flat-ars", close, 20)
+    db.execute("UPDATE paper_positions SET opened_at='2026-11-02T17:00:00+00:00',settlement='A-24HS'")
+    db.execute("UPDATE paper_fills SET filled_at='2026-11-02T17:00:00+00:00' WHERE side='BUY_SIMULATED'")
+    record_sale(db, "flat-ars", "A-24HS", close, "121", currency="ARS")
+    for day, equity, cash, pending, pnl in ((date(2026, 10, 30), "1000", "1000", "0", "0"),
+                                          (date(2026, 11, 30), "1020", "899", "121", "20")):
+        at = _close_window(day)[0] + timedelta(seconds=30)
+        db.execute("""INSERT INTO paper_equity_by_currency
+                      VALUES(NULL,?,'ARS',?,'0',?,'0','0','0',?,?)""",
+                   (at.isoformat(), cash, pending, pnl, equity))
+
+
+def test_holiday_publication_uses_native_flat_ledger_without_inventing_old_quality(paper):
+    from rc6_counterfactual_close import latest_complete_session
+    path, store = paper
+    with store.connect() as db:
+        _historical_flat_month(db)
+        db.execute("INSERT INTO paper_valuation_quality VALUES('ARS','2026-12-04T18:01:00-03:00','STALE_MARKS',1)")
+    at = _clock("2026-12-08T13:00:00-03:00")
+    day = latest_complete_session(at)
+    assert day == date(2026, 12, 4)
+    result = materialize(at=at, session=day)
+    assert result["session"] == "2026-12-04"
+    assert read_snapshots(path, at-timedelta(microseconds=1), ["2026-11"]) == {}
+    nov = _read(path, at, {"mes":"2026-11"})[0][0]
+    assert nov["sample_size"] == 1 and nov["net_pnl"] == "20"
+    assert nov["return_state"] == "LEDGER_RECONSTRUCTED" and Decimal(nov["return_pct"]) == 2
+    assert (nov["baseline_equity_ars"], nov["closing_equity_ars"]) == ("1000", "1020")
+    receipt = nov["closing_evidence"]
+    assert receipt["pending_proceeds_ars"] == "121" and receipt["cash_ars"] == "899"
+    assert receipt["quality"] == "RETROSPECTIVE_LEDGER_RECONCILIATION" and receipt["fills"] == 2
+    assert len(receipt["ledger_sha256"]) == 64 and nov.get("drawdown_pct") is None
+    assert nov["known_at"] == at.isoformat(timespec="microseconds")
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM paper_learning_equity_closes").fetchone()[0] == 0
+        assert db.execute("SELECT state FROM paper_valuation_quality").fetchone()[0] == "STALE_MARKS"
+
+
+@pytest.mark.parametrize("missing", ["open_position", "wrong_cash", "unknown_origin", "family_collateral", "receivable"])
+def test_retrospective_flat_mark_fails_closed_on_unreconciled_account(paper, missing):
+    _, store = paper
+    with store.connect() as db:
+        _historical_flat_month(db)
+        if missing == "open_position":
+            db.execute("UPDATE paper_positions SET closed_at=NULL,status='OPEN'")
+            db.execute("DELETE FROM paper_fills WHERE side='SELL_SIMULATED'")
+        elif missing == "wrong_cash":
+            db.execute("UPDATE paper_equity_by_currency SET cash='900' WHERE equity='1020'")
+        elif missing == "unknown_origin":
+            db.execute("UPDATE paper_workspace SET created_at='2026-12-01T00:00:00+00:00'")
+        elif missing == "family_collateral":
+            db.execute("INSERT INTO paper_family_lifecycle VALUES('future','FUTUROS','DLR','ARS','CLOSED','2026-11-10T18:00:00+00:00','0','{}')")
+            db.execute("INSERT INTO paper_family_lifecycle_events VALUES('e','future','FUTUROS',NULL,'CLOSED','0','2026-11-10T18:00:00+00:00','{}')")
+        else:
+            db.execute("DELETE FROM paper_sale_receivables")
+    at = _clock("2026-12-08T13:00:00-03:00")
+    materialize(at=at, session=date(2026, 12, 4))
+    nov = _read(paper[0], at, {"mes":"2026-11"})[0][0]
+    assert nov.get("return_pct") is None and nov["return_state"] == "NO_VERIFICADO"
+
+
+def test_existing_macro_source_publishes_ipc_revisions_without_retroactive_knowledge(paper):
+    path, store = paper
+    with store.connect() as db:
+        _historical_flat_month(db)
+        db.execute("""CREATE TABLE financial_series(source,indicator,observed_date,value,unit,fetched_at,
+                       PRIMARY KEY(source,indicator,observed_date))""")
+    initial = _clock("2026-12-08T13:00:00-03:00")
+    materialize(at=initial, session=date(2026, 12, 4))
+    assert _read(path, initial, {"mes":"2026-11"})[0][0]["ipc_state"] == "PENDING"
+    received = _clock("2026-12-15T16:10:00-03:00")
+    published = received + timedelta(minutes=1)
+    with store.connect() as db:
+        db.execute("INSERT INTO financial_series VALUES('INDEC / datos.gob.ar','IPC mensual INDEC','2026-11-01',1.9,'% mensual',?)",
+                   (received.isoformat(),))
+    assert materialize_benchmarks(at=published)["published"] == 1
+    assert read_benchmarks(path, published-timedelta(microseconds=1), ["2026-11"]) == ()
+    first = _read(path, published, {"mes":"2026-11"})[0][0]
+    assert first["ipc_pct"] == "1.9" and first["ipc_state"] == "OBSERVED"
+    assert first["ipc_known_at"] == published.isoformat() and Decimal(first["real_return_pct"]) > 0
+    corrected = published + timedelta(days=1)
+    with store.connect() as db:
+        db.execute("UPDATE financial_series SET value=2.1,fetched_at=?", (corrected.isoformat(),))
+    assert materialize_benchmarks(at=corrected)["published"] == 1
+    latest = _read(path, corrected, {"mes":"2026-11"})[0][0]
+    assert latest["ipc_pct"] == "2.1" and latest["ipc_version"] != first["ipc_version"]
+    assert Decimal(latest["real_return_pct"]) < 0
+    assert _read(path, published, {"mes":"2026-11"})[0][0]["ipc_pct"] == "1.9"
+    assert materialize_benchmarks(at=corrected+timedelta(minutes=1))["published"] == 0
+
+
+def test_equity_budget_does_not_discard_completed_native_close_totals(paper, monkeypatch):
+    import sqlite3
+    import rc6_monthly_learning as monthly
+    _, store = paper
+    with store.connect() as db:
+        _position(db, "closed", "2026-11-30T20:00:00+00:00", 7)
+    def over_budget(*args):
+        error = sqlite3.OperationalError("interrupted")
+        error.sqlite_errorname = "SQLITE_INTERRUPT"
+        raise error
+    monkeypatch.setattr(monthly, "_portfolio_return", over_budget)
+    at = _clock("2026-12-08T13:00:00-03:00")
+    materialize(at=at, session=date(2026, 12, 4))
+    nov = _read(paper[0], at, {"mes":"2026-11"})[0][0]
+    assert nov["sample_size"] == 1 and nov["net_pnl"] == "7" and nov.get("return_pct") is None
+    assert nov["return_error"] == "SQLITE_INTERRUPT"

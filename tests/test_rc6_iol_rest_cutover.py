@@ -194,6 +194,9 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
             path = tmp_path / (unit + ".d") / units.OVERRIDE
             path.parent.mkdir()
             path.write_bytes(units.definition(account, unit).replace(b"WorkingDirectory=/opt/porota-trading\n", b""))
+        timer_path = tmp_path / (units.POSTCLOSE_TIMER + ".d") / units.OVERRIDE
+        timer_path.parent.mkdir()
+        timer_path.write_bytes(units.POSTCLOSE_TIMER_CONTENT)
     commands, updated = [], False
     def control(*args):
         nonlocal updated
@@ -202,7 +205,18 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
             updated = True
     def properties(unit, keys):
         if keys == units.TIMER_KEYS:
-            return {"LoadState": "loaded", "ActiveState": "active", "Triggers": unit.removesuffix(".timer") + ".service"}
+            state = {"LoadState": "loaded", "ActiveState": "active", "Triggers": unit.removesuffix(".timer") + ".service"}
+            if unit == units.POSTCLOSE_TIMER:
+                installed = updated or already_installed
+                path = tmp_path / (unit + ".d") / units.OVERRIDE
+                calendar = units.POSTCLOSE_CALENDARS if installed else {"Mon..Fri *-*-* 17:08:00 America/Argentina/Buenos_Aires", "Mon..Fri *-*-* 18:08:00 America/Argentina/Buenos_Aires"}
+                state.update(FragmentPath=str(tmp_path / unit), DropInPaths=str(path) if installed else "",
+                             NeedDaemonReload="no", TimersCalendar=" ".join("{ OnCalendar=" + value + " ; }" for value in sorted(calendar)))
+            return state
+        if unit == units.POSTCLOSE:
+            return {"LoadState":"loaded", "FragmentPath":str(tmp_path / unit), "NeedDaemonReload":"no",
+                    "User":account.pw_name, "Group":"1000", "WorkingDirectory":"/opt/porota-trading", "DropInPaths":"",
+                    "ExecStart":"{ argv[]=" + units.launcher_command(account, unit) + " ; }"}
         path = tmp_path / (unit + ".d") / units.OVERRIDE
         installed = updated or already_installed
         directory = "/opt/porota-trading" if unit != health or updated else "/fixture/restricted"
@@ -217,10 +231,25 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
     assert commands == []
     assert units.reconcile(account, install=True)["state"] == "EFFECTIVE"
     changing = (health,) if already_installed else tuple(units.LEGACY)
-    assert commands == [("stop", *changing), ("daemon-reload",)]
+    assert commands == [("stop", *changing), ("daemon-reload",)] + ([] if already_installed else [("restart", units.POSTCLOSE_TIMER)])
+    assert not (tmp_path / (units.POSTCLOSE + ".d") / units.OVERRIDE).exists()
+    assert (tmp_path / (units.POSTCLOSE_TIMER + ".d") / units.OVERRIDE).read_bytes() == units.POSTCLOSE_TIMER_CONTENT
     assert all((tmp_path / (unit + ".d") / units.OVERRIDE).read_bytes() == units.definition(account, unit)
                for unit in units.LEGACY)
     assert b"WorkingDirectory=/opt/porota-trading\n" in (tmp_path / (health + ".d") / units.OVERRIDE).read_bytes()
     commands.clear()
     assert units.reconcile(account, install=True)["state"] == "EFFECTIVE"
     assert commands == []
+
+
+def test_postclose_timer_rejects_unreviewed_dropin_and_calendar_drift(tmp_path, monkeypatch):
+    monkeypatch.setattr(units, "UNIT_ROOT", tmp_path)
+    monkeypatch.setattr(units, "checked_path", lambda *args, **kwargs: None)
+    path = tmp_path / (units.POSTCLOSE_TIMER + ".d") / units.OVERRIDE
+    path.parent.mkdir()
+    path.write_bytes(b"[Timer]\nOnCalendar=*:*:00\n")
+    state = {"FragmentPath": str(tmp_path / units.POSTCLOSE_TIMER), "DropInPaths":str(path)}
+    with pytest.raises(ValueError, match="IOL_POSTCLOSE_TIMER_OVERRIDE_DRIFT"):
+        units.postclose_timer_plan(state)
+    with pytest.raises(ValueError, match="IOL_POSTCLOSE_TIMER_DROPIN_UNREVIEWED"):
+        units.postclose_timer_plan(state | {"DropInPaths":str(path.with_name("unreviewed.conf"))})

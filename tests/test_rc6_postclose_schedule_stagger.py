@@ -8,9 +8,11 @@ def _timer(name: str) -> str:
 
 
 def test_postclose_heavy_jobs_are_staggered_out_of_old_cluster():
-    assert "17:08:00 America/Argentina/Buenos_Aires" in _timer(
-        "porota-snapshot-postclose-rc6.timer"
-    )
+    snapshot = _timer("porota-snapshot-postclose-rc6.timer")
+    # The report follows the source publication floor and still finishes its
+    # scheduling slot before the 35/42/50-minute introspection chain.
+    assert "17:23:00 America/Argentina/Buenos_Aires" in snapshot
+    assert "18:23:00 America/Argentina/Buenos_Aires" in snapshot
     assert "*:35:00" in _timer("porota-introspection-rc6.timer")
     assert "*:42:00" in _timer("porota-introspection-publish-rc6.timer")
     assert "*:50:00" in _timer("porota-runtime-evidence-rc6.timer")

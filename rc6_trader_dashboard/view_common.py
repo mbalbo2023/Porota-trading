@@ -14,6 +14,31 @@ CLOSES = fields("symbol|Instrumento;opened_at|Apertura|datetime;closed_at|Cierre
 CLOSE_DETAIL = fields("time_in_position_seconds|Duración (s)|number;close_reason|Código de salida;gross_pnl|PnL bruto|money;entry_cost|Costo de entrada|money;exit_cost|Costo de salida|money;stop_price|Stop|money;target_price|Objetivo|money;maxhold_at|Permanencia máxima hasta|time;eod_at|Salida de fin de rueda|time;trigger|Primer libro disparador;exit_due_at|Intención de salida desde|time;exit_fills|Ventas simuladas;admission_at|Admisión PAPER|time;entry_authority|Procedencia de la admisión;realized_net_return|Retorno neto realizado|percent;expected_economics|Economía prevista en la entrada;mfe|MFE observada|percent;mae|MAE observada|percent;trajectory_coverage|Cobertura de libros;trajectory_reason|Alcance de la medición")
 POSITION_DETAIL += EXIT_ASSESSMENTS
 CLOSE_DETAIL += fields("remaining_quantity|Cantidad remanente verificada|number") + EXIT_ASSESSMENTS
+
+
+def _with_fixed_income_model(detail):
+    def displayed(row):
+        model = lookup(row, "features.fixed_income_runtime_evidence")
+        if not isinstance(model, dict) or not model.get("model"):
+            return detail
+        extra = fields(
+            "features.fixed_income_runtime_evidence.model|Modelo PAPER de renta fija;"
+            "features.fixed_income_runtime_evidence.nominal_source_reference|Fuente de la convención nominal;"
+            "features.fixed_income_runtime_evidence.nominal_source_known_at|Convención nominal conocida desde|time;"
+            "features.fixed_income_runtime_evidence.nominal_source_at|Fecha de la fuente nominal|time;"
+            "features.fixed_income_runtime_evidence.depth_size_unit|Unidad de profundidad del modelo;"
+            "features.fixed_income_runtime_evidence.issuer_terms_verified|Términos del emisor acreditados;"
+            "features.fixed_income_runtime_evidence.account_tariff_verified|Tarifa de cuenta acreditada;"
+            "features.fixed_income_runtime_evidence.oos_edge_verified|Ventaja fuera de muestra acreditada;"
+            "features.fixed_income_runtime_evidence.projected_payments_booked|Pagos proyectados contabilizados;"
+            "features.economics.paper_model|Modelo económico PAPER;"
+            "features.economics.observed_liquidation_net|Resultado neto observado de liquidación|money")
+        return detail + tuple(field for field in extra if lookup(row, field.key) is not None)
+    return displayed
+
+
+POSITION_DETAIL = _with_fixed_income_model(POSITION_DETAIL)
+CLOSE_DETAIL = _with_fixed_income_model(CLOSE_DETAIL)
 DECISIONS = fields("decided_at|Decisión|datetime;symbol|Instrumento;result_display|Estado de la decisión|status;strategy|Estrategia;economics|Economía|status;first_filter|Primer filtro o resultado")
 DECISION_DETAIL = fields("reason|Motivo registrado;identity_reason|Fuente de la identidad;signal|Señal|status;risk|Riesgo|status;score|Puntaje|score;economics_detail|Evaluación económica y costos;exit_admission|Lector EXIT al decidir|exit_admission;provider_clock|Reloj del libro|time;receipt_clock|Cotización observada|time;liquidity|Puntas y profundidad;decision_key|ID de evidencia;evidence|Evidencia contemporánea;gates|Evaluación factual")
 CATALOG = fields("symbol|Ticker;family|Familia;readiness|Aptitud de catálogo|status;market|Mercado;currency|Moneda;settlement|Settlement")

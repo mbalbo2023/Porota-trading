@@ -23,6 +23,8 @@ ARCHIVE_SHA256 = "7a7b28f59c58ff17009bd87205f9af273e2bf2552791c982bebaae8cde64f5
 ARCHIVE_KNOWN_AT = "2026-12-05T14:04:41.031000+00:00"
 TERMS_FILE = Path(__file__).parent / "rc6_shadow_runtime/fci_cafci_terms_20261204.json"
 TERMS_SHA256 = "e242d4e8ba24465857b0f5c2ae969286d14dc0dc5688d8588c8b75cc6f584929"
+IOL_REDEMPTION_FILE = Path(__file__).parent / "rc6_shadow_runtime/fci_iol_redemption_20261205.json"
+IOL_REDEMPTION_SHA256 = "a9c291fff7523fd5b8102e56f8bfa21a9bb88b30e42a88cdb0dc2acd6f406853"
 _DECIMAL = re.compile(r"[0-9]{1,18}(?:\.[0-9]{1,16})?\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -41,6 +43,41 @@ def nav_text(value):
 def same_fund_description(first, second):
     return (isinstance(first, str) and isinstance(second, str)
             and first.casefold().split() == second.casefold().split())
+
+
+@lru_cache(maxsize=1)
+def _iol_redemption_terms():
+    raw = IOL_REDEMPTION_FILE.read_bytes()
+    if sha256(raw).hexdigest() != IOL_REDEMPTION_SHA256:
+        raise ValueError("FCI_IOL_REDEMPTION_PANEL_DIGEST_INVALID")
+    panel = json.loads(raw)
+    if (panel.get("schema") != "rc6.iol-fund-channel-redemption.v1"
+            or not isinstance(panel.get("funds"), dict)
+            or panel.get("source_url") != "https://iol.invertironline.com/mercado/cotizaciones/argentina/fondos"):
+        raise ValueError("FCI_IOL_REDEMPTION_PANEL_SCHEMA_INVALID")
+    aware_datetime(panel["known_at"])
+    return panel
+
+
+def observed_iol_redemption_terms(symbol, currency, at):
+    """The exact native symbol's published channel term, from its first receipt.
+
+    A default market settlement in an asset response and a CAFCI class term
+    cannot establish the IOL subscription/redemption channel's lead time.
+    """
+    if not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol) or currency not in CURRENCIES:
+        raise ValueError("FCI_IOL_REDEMPTION_IDENTITY_INVALID")
+    panel = _iol_redemption_terms()
+    known = aware_datetime(panel["known_at"])
+    row = panel["funds"].get(symbol)
+    if known > aware_datetime(at) or not isinstance(row, dict) or row.get("currency") != currency:
+        return None
+    days = row.get("business_days")
+    if type(days) is not int or days not in (0, 1, 2):
+        raise ValueError("FCI_IOL_REDEMPTION_DAYS_INVALID")
+    return {"symbol": symbol, "market": "BCBA", "currency": currency, "business_days": days,
+            "source": "IOL_PUBLIC_CHANNEL_DATED", "known_at": known.isoformat(),
+            "source_reference": panel["source_url"], "source_sha256": IOL_REDEMPTION_SHA256}
 
 
 def business_date(day, sessions):
@@ -139,7 +176,9 @@ def market_capture(asset, raw, start, end, *, received_at):
             raise ValueError("FCI_DAILY_BAR_CLOCK_UNVERIFIED")
         day = native.astimezone(TZ).date()
         key = day.isoformat()
-        if not start <= day <= end or not es_dia_habil_operativo(day) or key in marks:
+        # A native NAV date is an observed provider fact. The model's BYMA
+        # settlement calendar cannot establish whether IOL publishes that NAV.
+        if not start <= day <= end or key in marks:
             raise ValueError("FCI_DAILY_BAR_DATE_DUPLICATE_OR_INVALID")
         marks[key] = {"valuation_date": key, "nav": nav_text(bar["close"]), "provider_bar_at": native.isoformat(),
                       "known_at": at.isoformat(), "reference": f"{response_sha}:{symbol}:{key}"}
@@ -155,15 +194,28 @@ def market_capture(asset, raw, start, end, *, received_at):
             "requested_from": start.isoformat(), "requested_to": end.isoformat(), "marks": marks}
 
 
+def required_valuation_date(at):
+    """Conservative PAPER requirement under the audited BYMA settlement model."""
+    day = aware_datetime(at).astimezone(TZ).date()
+    if day.year not in ANIOS_AUDITADOS:
+        raise ValueError("FCI_SHADOW_SETTLEMENT_CALENDAR_UNKNOWN")
+    return business_date(day, -1)
+
+
 def daily_read_due(history, now):
+    now = aware_datetime(now)
+    required = required_valuation_date(now).isoformat()
     if not history:
         return True
     last = aware_datetime(history["last_read_at"])
     day = now.astimezone(TZ).date()
     if last > now:
         raise ValueError("FCI_DAILY_HISTORY_CAPTURE_REWIND")
+    marks = observed_history(history, history["symbol"], history["currency"], now)
+    if required in marks:
+        return False
     return (last.astimezone(TZ).date() < day or
-            (now - last).total_seconds() >= 3600 and business_date(day, -1).isoformat() not in history["marks"])
+            (now - last).total_seconds() >= 3600)
 
 
 def merge_history(previous, capture):
@@ -231,7 +283,7 @@ def observed_history(history, symbol, currency, at):
         known, native = aware_datetime(mark["known_at"]), aware_datetime(mark["provider_bar_at"])
         pieces = mark["reference"].split(":")
         if (pieces[1:] != [symbol, key] or not _SHA.fullmatch(pieces[0]) or mark["valuation_date"] != key
-                or day != native.astimezone(TZ).date() or not es_dia_habil_operativo(day)
+                or day != native.astimezone(TZ).date()
                 or native > known or day >= known.astimezone(TZ).date() or known > read_at):
             raise ValueError("FCI_DAILY_NAV_PROVENANCE_INVALID")
         nav_text(mark["nav"])

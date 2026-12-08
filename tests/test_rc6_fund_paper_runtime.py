@@ -187,7 +187,7 @@ def test_signed_allocation_and_t_plus_payment_survive_reopen_and_closed_entry_ga
 
 
 @pytest.mark.parametrize("fault,expected", [
-    ("authority", "FCI_AUTHENTICATED_CHANNEL_AND_CLASS_MISSING"),
+    ("authority", "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM"),
     ("pin", "FCI_RUNTIME_SETTLEMENT_SOURCE_PIN_MISSING"),
     ("release", "FCI_CHANNEL_OR_RELEASE_SCOPE_UNVERIFIED"),
     ("dataset", "FCI_ENTRY_SCOPE_OR_RECEIPT_CHANGED"),
@@ -263,7 +263,7 @@ def test_iol_liquidity_worker_writes_one_bounded_receipt_after_sweep_check(case)
     assert len(rows) == 1
     report = json.loads(rows[0][0])
     assert report["worker"] == "caucion_cash_sweep" and report["native_ars"] == 1
-    assert report["code"] == "FCI_AUTHENTICATED_CHANNEL_AND_CLASS_MISSING"
+    assert report["code"] == "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM"
     assert states(store) == []
 
 
@@ -285,7 +285,7 @@ def test_treasury_latest_receipt_uses_legacy_index_and_rejects_other_release(cas
         html = render(Projection(reader), next(d for d in DESTINATIONS if d.key == "trading"), "tesoreria")
         assert "data-fci-paper='FRESH'" in html and "data-fci-state='HOLD'" in html
         assert "data-fci-native='1'" in html and "data-fci-mandates='0'" in html
-        assert "13:00:00 ART" in html and "Falta el mandato" in html and "private" not in html
+        assert "13:00:00 ART" in html and "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM" in html and "private" not in html
     with Store(store.path, now=AT + timedelta(minutes=7)) as reader:
         assert "data-fci-paper='STALE'" in fund_paper_status(Projection(reader))
         monkeypatch.setenv("POROTA_BUILD_SHA", "e"*40)

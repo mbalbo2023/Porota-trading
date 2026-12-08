@@ -190,6 +190,9 @@ def technical_observations(data, observer, marker, now):
                                                release=marker, scope=installed_scope,
                                                detail="Guard de órdenes bloqueado al instalar." if route else None),
         },
+        "M7": {
+            "scheduler host truth": _scheduler_check(snapshot, now, marker, marker, scope=local_scope),
+        },
     }
 
 
