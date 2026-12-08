@@ -285,14 +285,20 @@ def open_capacity_gap(p, plan, capacity):
     return "Venció el plazo de la recomendación OPEN." if p.now >= expires else ""
 
 
+def _published_empty_signal_lab(entry):
+    return isinstance(entry, dict) and "cohorts" not in entry and entry.get("rows") == []
+
+
 def _signal_lab_rows(p):
     """Read a measured SHADOW sample without treating an archive as live selection."""
     now = getattr(p, "now", None)
     phase = byma_paper_spot_phase(now) if now is not None else None
     cut = p.shadow
+    explicit_empty = _published_empty_signal_lab((cut.get("report") or {}).get("entry_signal_lab"))
+    previous_empty_format = explicit_empty and p.shadow_fresh
     live = (phase not in {None, "CLOSED"} and p.shadow_fresh and cut.get("report", {}).get("phase") == phase
             and isinstance(cut["report"].get("entry_signal_lab"), dict))
-    if now is not None and not live:
+    if now is not None and not live and not previous_empty_format:
         cut = p.shadow_history
     source = "CURRENT.json · laboratorio de entrada SHADOW"
     report = cut.get("report") or {}
@@ -302,16 +308,20 @@ def _signal_lab_rows(p):
         accepted = p.shadow_fresh and utc_clock(report.get("as_of")) is not None
         source += " · muestra observada"
     else:
-        expected = "COMMITTED_COHERENT_SHADOW" if live else "HISTORICAL_COHERENT_SHADOW"
+        expected = "COMMITTED_COHERENT_SHADOW" if live or previous_empty_format else "HISTORICAL_COHERENT_SHADOW"
         accepted = cut.get("state") == expected and age(report.get("as_of"), now) is not None
         source += (" · Mercado cerrado · corte histórico" if phase == "CLOSED" else
-                   " · corte vigente" if live else " · corte histórico")
+                   " · corte vigente" if live else " · muestra observada" if previous_empty_format else
+                   " · corte histórico")
     if not accepted:
         reason = ("La lectura rechazó la generación SHADOW."
                   if cut.get("reason") == "COMMITTED_GENERATION_REJECTED"
                   else "Falta una generación SHADOW íntegra con reloj verificable.")
         return Page(source, offset=p.offset, reason="Sin publicación verificable. " + reason)
     entry = report.get("entry_signal_lab")
+    if _published_empty_signal_lab(entry):
+        return Page(source, total=0, state="AVAILABLE", offset=p.offset, as_of=report["as_of"],
+                    empty_message="El corte verificable no contiene cohortes en este alcance.")
     if not isinstance(entry, dict) or not isinstance(entry.get("cohorts"), list):
         return Page(source, offset=p.offset, as_of=report["as_of"],
                     reason="Sin publicación verificable del laboratorio en este corte SHADOW.")
