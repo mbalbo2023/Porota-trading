@@ -33,7 +33,7 @@ class IOLUnitFailure(ValueError):
         allowed = {'loaded', 'fragment_path', 'working_directory', 'daemon_reloaded',
                    'single_execstart', 'direct_identity', 'direct_command', 'root_wrapper_identity',
                    'root_wrapper_command', 'canonical_execution_profile', 'no_execstart_override',
-                   'no_rootful_docker_dependency', 'same_service_config'}
+                   'no_rootful_docker_dependency', 'same_service_config', 'same_timer_config'}
         self.checks = {key: value for key, value in checks.items()
                        if key in allowed and type(value) is bool} if type(checks) is dict else {}
 

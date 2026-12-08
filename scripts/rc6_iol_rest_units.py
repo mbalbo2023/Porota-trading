@@ -57,7 +57,17 @@ def systemctl(*args):
 
 
 def properties(unit, keys):
-    return dict(line.split("=", 1) for line in systemctl("show", "--no-pager", "-p", keys, unit).splitlines() if "=" in line)
+    result = {}
+    for line in systemctl("show", "--no-pager", "-p", keys, unit).splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key in result:
+            require(key in {"TimersCalendar", "TimersMonotonic"}, "IOL_SYSTEMD_DUPLICATE_PROPERTY")
+            result[key] += " " + value
+        else:
+            result[key] = value
+    return result
 
 
 def launcher_command(account, unit):
@@ -174,6 +184,46 @@ def postclose_timer_plan(state):
     return path, not effective
 
 
+def timer_declarations(raw, bases):
+    """Keep the configured base/value; systemctl's next_elapse is runtime."""
+    require(isinstance(raw, str), "IOL_TIMER_DECLARATION_UNVERIFIED")
+    if not raw.strip():
+        return []
+    pattern = re.compile(r"\{\s*([A-Za-z][A-Za-z0-9]*)\s*=\s*([^;{}]+?)\s*;\s*next_elapse\s*=\s*[^;{}]*\}")
+    declarations, offset = [], 0
+    for match in pattern.finditer(raw):
+        require(not raw[offset:match.start()].strip() and match[1] in bases, "IOL_TIMER_DECLARATION_UNVERIFIED")
+        declarations.append((match[1], " ".join(match[2].split())))
+        offset = match.end()
+    require(declarations and not raw[offset:].strip(), "IOL_TIMER_DECLARATION_UNVERIFIED")
+    return sorted(declarations)
+
+
+def timer_configuration(timer, state):
+    """Seal the existing IOL timer without changing or restarting it."""
+    fragment = UNIT_ROOT / timer
+    require(state.get("FragmentPath") == str(fragment), "IOL_TIMER_FRAGMENT_UNVERIFIED")
+    paths = [fragment]
+    for item in state.get("DropInPaths", "").split():
+        path = Path(item)
+        require(path.parent == UNIT_ROOT / (timer + ".d"), "IOL_TIMER_DROPIN_UNREVIEWED")
+        paths.append(path)
+    hashes = []
+    for path in paths:
+        checked_path(path, 0)
+        require(path.stat().st_size <= 65536, "IOL_TIMER_CONFIG_READ_BUDGET")
+        raw = path.read_bytes()
+        require(len(raw) <= 65536, "IOL_TIMER_CONFIG_READ_BUDGET")
+        hashes.append((str(path), sha256(raw).hexdigest()))
+    stable = {key: state.get(key) for key in ("LoadState", "ActiveState", "UnitFileState", "Triggers",
+        "AccuracyUSec", "Persistent", "FragmentPath", "NeedDaemonReload")}
+    stable.update(calendar=timer_declarations(state.get("TimersCalendar"), {"OnCalendar"}),
+                  monotonic=timer_declarations(state.get("TimersMonotonic"),
+                    {"OnActiveUSec", "OnBootUSec", "OnStartupUSec", "OnUnitActiveUSec", "OnUnitInactiveUSec"}),
+                  file_sha256=hashes)
+    return sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def publish(path, content):
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".porota-iol-rest-", delete=False) as stream:
         temporary = Path(stream.name)
@@ -196,7 +246,7 @@ def reconcile(account, *, install):
     checked_path(state / "scheduler-dispatch.py", account.pw_uid)
     checked_path(UNIT_ROOT, 0, directory=True)
     checked_path(PRODUCT_ROOT, account.pw_uid, directory=True)
-    plans, timers = {}, {}
+    plans, timers, timer_seals = {}, {}, {}
     timer_plan = None
     for unit, (legacy_command, legacy_overrides) in LEGACY.items():
         timer = unit.removesuffix(".service") + ".timer"
@@ -204,6 +254,7 @@ def reconcile(account, *, install):
         require(timer_state.get("LoadState") == "loaded" and timer_state.get("Triggers") == unit,
                 "IOL_TIMER_IDENTITY_UNVERIFIED")
         timers[timer] = timer_state
+        timer_seals[timer] = timer_configuration(timer, timer_state)
         service = properties(unit, SERVICE_KEYS)
         fragment = UNIT_ROOT / unit
         require(service.get("LoadState") == "loaded" and service.get("FragmentPath") == str(fragment),
@@ -269,13 +320,16 @@ def reconcile(account, *, install):
                         and current.get("NeedDaemonReload") == "no", "IOL_POSTCLOSE_TIMER_NOT_EFFECTIVE")
                 retained = ("LoadState", "ActiveState", "UnitFileState", "Triggers", "TimersMonotonic", "AccuracyUSec", "Persistent", "FragmentPath")
                 require(all(current.get(key) == state.get(key) for key in retained), "IOL_TIMER_STATE_CHANGED")
-            else:
-                require(current == state, "IOL_TIMER_STATE_CHANGED")
+    for timer, seal in timer_seals.items():
+        if timer_configuration(timer, properties(timer, TIMER_KEYS)) != seal:
+            raise UnitVerificationError("IOL_TIMER_STATE_CHANGED", {"same_timer_config": False})
     if verified_postclose_service(account, configuration=True) != postclose_service:
         raise UnitVerificationError("IOL_POSTCLOSE_SERVICE_CHANGED", {"same_service_config": False})
     return {"state": "EFFECTIVE" if install else "PREFLIGHT_OK", "source": "IOL_REST",
             "services": {unit: {"configured": install, "uid": account.pw_uid} for unit in LEGACY},
             "timers": {unit: state.get("ActiveState") for unit, state in timers.items()},
+            "iol_timer_configuration": {unit: {"sha256": seal, "same_timer_config": True}
+                                        for unit, seal in timer_seals.items()},
             "postclose_timer": {"unit": POSTCLOSE_TIMER, "configured": install,
                 "calendar": sorted(POSTCLOSE_CALENDARS), "effective": install,
                 "active_state": timers[POSTCLOSE_TIMER].get("ActiveState"),

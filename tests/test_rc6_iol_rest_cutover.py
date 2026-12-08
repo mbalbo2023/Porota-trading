@@ -18,6 +18,23 @@ from scripts import rc6_source_cycle_dispatch as dispatch
 from scripts.porota_rootless_host import database_snapshot
 
 
+def test_systemctl_multiline_timer_properties_preserve_all_declared_rules(monkeypatch):
+    calendars = sorted(units.POSTCLOSE_CALENDARS)
+    raw = "LoadState=loaded\n" + "\n".join(
+        "TimersCalendar={ OnCalendar=" + value + " ; next_elapse=Wed 2026-12-09 21:23:00 UTC }"
+        for value in calendars)
+    raw += ("\nTimersMonotonic={ OnBootUSec=2min ; next_elapse=2min }"
+            "\nTimersMonotonic={ OnUnitActiveUSec=10min ; next_elapse=12min }\n")
+    monkeypatch.setattr(units, "systemctl", lambda *args: raw)
+    state = units.properties(units.POSTCLOSE_TIMER, units.TIMER_KEYS)
+    assert units.postclose_calendar_effective(state)
+    assert units.timer_declarations(state["TimersMonotonic"], {"OnBootUSec", "OnUnitActiveUSec"}) == [
+        ("OnBootUSec", "2min"), ("OnUnitActiveUSec", "10min")]
+    monkeypatch.setattr(units, "systemctl", lambda *args: "User=root\nUser=porotaadmin\n")
+    with pytest.raises(ValueError, match="IOL_SYSTEMD_DUPLICATE_PROPERTY"):
+        units.properties(units.POSTCLOSE, units.SERVICE_KEYS)
+
+
 NOW = datetime(2026, 11, 24, 14, 0, tzinfo=timezone.utc)
 QUOTE_AT = "2026-11-24T13:59:48+00:00"
 BOOK_AT = "2026-11-24T13:59:50+00:00"
@@ -185,7 +202,7 @@ def test_source_dispatch_requires_release_database_identity_before_children(tmp_
 
 @pytest.mark.parametrize("already_installed", [False, True])
 @pytest.mark.parametrize("postclose_user", ["porotaadmin", "root"])
-@pytest.mark.parametrize("postclose_drift", [None, "fragment", "dropin"])
+@pytest.mark.parametrize("postclose_drift", [None, "fragment", "dropin", "iol_calendar", "iol_monotonic", "iol_fragment", "iol_dropin"])
 def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypatch, already_installed,
                                                            postclose_user, postclose_drift):
     monkeypatch.setattr(units, "UNIT_ROOT", tmp_path)
@@ -200,6 +217,15 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
     postclose_dropin.parent.mkdir()
     postclose_dropin.write_bytes(b"[Service]\nTimeoutStartSec=5min\n")
     postclose_base["DropInPaths"] = str(postclose_dropin)
+    iol_timers = {}
+    for service_unit in units.LEGACY:
+        timer = service_unit.removesuffix(".service") + ".timer"
+        fragment = tmp_path / timer
+        fragment.write_bytes((units.Path(__file__).resolve().parents[1] / "systemd" / timer).read_bytes())
+        dropin = tmp_path / (timer + ".d") / "90-preserved.conf"
+        dropin.parent.mkdir()
+        dropin.write_bytes(b"[Timer]\nAccuracySec=30s\n")
+        iol_timers[timer] = (fragment, dropin)
     if already_installed:
         for unit in units.LEGACY:
             path = tmp_path / (unit + ".d") / units.OVERRIDE
@@ -218,6 +244,10 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
                 postclose_fragment.write_bytes(fragment_before + b"\n# unexpected source drift\n")
             elif postclose_drift == "dropin":
                 postclose_dropin.write_bytes(b"[Service]\nTimeoutStartSec=7min\n")
+            elif postclose_drift == "iol_fragment":
+                next(iter(iol_timers.values()))[0].write_bytes(b"[Timer]\nOnBootSec=7min\n")
+            elif postclose_drift == "iol_dropin":
+                next(iter(iol_timers.values()))[1].write_bytes(b"[Timer]\nAccuracySec=60s\n")
     def properties(unit, keys):
         if keys == units.TIMER_KEYS:
             state = {"LoadState": "loaded", "ActiveState": "active", "Triggers": unit.removesuffix(".timer") + ".service"}
@@ -227,6 +257,19 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
                 calendar = units.POSTCLOSE_CALENDARS if installed else {"Mon..Fri *-*-* 17:08:00 America/Argentina/Buenos_Aires", "Mon..Fri *-*-* 18:08:00 America/Argentina/Buenos_Aires"}
                 state.update(FragmentPath=str(tmp_path / unit), DropInPaths=str(path) if installed else "",
                              NeedDaemonReload="no", TimersCalendar=" ".join("{ OnCalendar=" + value + " ; }" for value in sorted(calendar)))
+            else:
+                fragment, dropin = iol_timers[unit]
+                calendar = "Mon..Fri *-*-* 10:30..59:00 America/Argentina/Buenos_Aires"
+                if updated and postclose_drift == "iol_calendar":
+                    calendar = calendar.replace("10:30..59", "10:31..59")
+                monotonic = ""
+                if unit == health.removesuffix(".service") + ".timer":
+                    offset = "11min" if updated and postclose_drift == "iol_monotonic" else "10min"
+                    monotonic = "{ OnUnitActiveUSec=" + offset + " ; next_elapse=" + ("1h 20min" if updated else "1h 10min") + " } { OnBootUSec=2min ; next_elapse=2min }"
+                state.update(FragmentPath=str(fragment), DropInPaths=str(dropin), NeedDaemonReload="no",
+                             UnitFileState="enabled", AccuracyUSec="30s", Persistent="no", TimersMonotonic=monotonic,
+                             TimersCalendar="{ OnCalendar=" + calendar + " ; next_elapse=" +
+                                ("Tue 2026-12-08 10:31:00 -03" if updated else "Tue 2026-12-08 10:30:00 -03") + " }")
             return state
         if unit == units.POSTCLOSE:
             # Activation and execution traces can change while a timer is
@@ -247,14 +290,18 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
     assert units.reconcile(account, install=False)["state"] == "PREFLIGHT_OK"
     assert commands == []
     if postclose_drift:
-        with pytest.raises(units.UnitVerificationError, match="IOL_POSTCLOSE_SERVICE_CHANGED") as error:
+        reason = "IOL_TIMER_STATE_CHANGED" if postclose_drift.startswith("iol_") else "IOL_POSTCLOSE_SERVICE_CHANGED"
+        check = "same_timer_config" if postclose_drift.startswith("iol_") else "same_service_config"
+        with pytest.raises(units.UnitVerificationError, match=reason) as error:
             units.reconcile(account, install=True)
-        assert error.value.checks == {"same_service_config":False}
+        assert error.value.checks == {check:False}
         return
     receipt = units.reconcile(account, install=True)
     assert receipt["state"] == "EFFECTIVE"
     assert receipt["postclose_timer"]["same_service_config"] is True
     assert receipt["postclose_timer"]["execution_profile"] == ("ROOT_RUNUSER" if postclose_user == "root" else "DIRECT_ACCOUNT")
+    assert set(receipt["iol_timer_configuration"]) == set(iol_timers)
+    assert all(item["same_timer_config"] and len(item["sha256"]) == 64 for item in receipt["iol_timer_configuration"].values())
     assert postclose_fragment.read_bytes() == fragment_before
     assert postclose_dropin.read_bytes() == b"[Service]\nTimeoutStartSec=5min\n"
     changing = (health,) if already_installed else tuple(units.LEGACY)

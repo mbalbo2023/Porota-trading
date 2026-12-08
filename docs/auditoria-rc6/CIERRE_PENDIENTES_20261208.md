@@ -130,3 +130,25 @@ EXIT y hashes públicos de política/release/clave. Exporta únicamente campos
 tipados permitidos, sin claves privadas ni texto libre de errores. Mantiene
 las verificaciones del camino PPI. Este recibo acredita el signer instalado,
 no la disponibilidad de fuente, VN, flujo ni entrada de un instrumento.
+
+## Comparador de timers IOL: configuración frente a próximo vencimiento
+
+La revisión extendida encontró el mismo tipo de falso veto en los timers IOL:
+`TimersCalendar` y `TimersMonotonic` incluyen el próximo vencimiento dinámico
+además de las reglas. Comparar sus strings completos puede rechazar un rearme
+legítimo entre dos lecturas. Es un defecto demostrado del comparador; los
+censos normalizados no prueban que haya causado un incidente concreto hoy.
+La [API oficial de systemd](https://www.freedesktop.org/software/systemd/man/255/org.freedesktop.systemd1.html)
+describe ambos componentes.
+
+La defensa sella reglas/offsets y hashes de fragmento/drop-ins con custodia,
+conservando identidad, trigger y estado operativo. Excluye sólo el próximo
+vencimiento. Las regresiones usan representaciones reales con cambios de
+`next_elapse` y siguen rechazando cambios de calendario, offset o bytes. No
+se modifica la configuración ni el horario de los timers IOL.
+
+El lector conserva todas las líneas repetidas de `TimersCalendar` y
+`TimersMonotonic` que imprime systemctl, para no perder la primera regla de
+las dos configuradas. Rechaza duplicados de propiedades escalares. Una
+prueba con la salida multilineal literal recorre el parser y verifica los
+dos calendarios y los dos offsets, además del rechazo de User duplicado.
