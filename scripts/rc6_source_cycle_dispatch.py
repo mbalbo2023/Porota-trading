@@ -20,6 +20,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import pwd
 import sqlite3
 import stat
 import subprocess
@@ -233,22 +234,83 @@ def _state_write(path: Path, data: dict) -> None:
             os.unlink(temporary)
 
 
+def _source_lock_private_state(path: Path) -> bool:
+    """Only the fixed rootless lock may adopt the old dispatcher mode.
+
+    Its location comes from the operating-system account, never from a
+    caller-supplied home or state directory. Other source locks must already
+    satisfy the private contract and cannot use the legacy migration.
+    """
+    state = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/porota-rc6"
+    if path != state / "iol-source-cycle.lock":
+        return False
+    metadata = state.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o700):
+        raise SourceCycleBlocked("SOURCE_CYCLE_LOCK_UNSAFE")
+    return True
+
+
+def _source_lock_metadata(metadata, *, allow_legacy: bool) -> None:
+    modes = {0o600, 0o644} if allow_legacy else {0o600}
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+            or metadata.st_nlink != 1 or metadata.st_size != 0
+            or stat.S_IMODE(metadata.st_mode) not in modes):
+        raise SourceCycleBlocked("SOURCE_CYCLE_LOCK_UNSAFE")
+
+
+def _source_lock_named(path: Path, metadata, *, allow_legacy: bool) -> None:
+    if any(part.is_symlink() for part in (path, *path.parents)):
+        raise SourceCycleBlocked("SOURCE_CYCLE_LOCK_UNSAFE")
+    _source_lock_private_state(path)
+    named = path.lstat()
+    _source_lock_metadata(named, allow_legacy=allow_legacy)
+    if (metadata.st_dev, metadata.st_ino) != (named.st_dev, named.st_ino):
+        raise SourceCycleBlocked("SOURCE_CYCLE_LOCK_UNSAFE")
+
+
 @contextmanager
-def _exclusive_lock(path: Path):
-    if not path.is_absolute():
+def source_cycle_lock(path: Path):
+    """Share one private inode between regular capture and release refresh.
+
+    Previous capture code created 0644 locks. Adopt exactly that empty owned
+    regular-file profile only at the fixed private rootless location, after
+    obtaining its existing flock. Never replace/unlink an inode: another
+    process may already hold or be waiting for the same kernel lock.
+    """
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
         raise SourceCycleBlocked("SOURCE_CYCLE_LOCK_PATH_UNSAFE")
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o644)
+    fd = None
     try:
-        metadata = os.fstat(fd)
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-            raise SourceCycleBlocked("SOURCE_CYCLE_LOCK_UNSAFE")
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise SourceCycleBlocked("SOURCE_CYCLE_LOCK_BUSY") from exc
+            if any(part.is_symlink() for part in (path, *path.parents)):
+                raise SourceCycleBlocked("SOURCE_CYCLE_LOCK_UNSAFE")
+            legacy = _source_lock_private_state(path)
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+            metadata = os.fstat(fd)
+            _source_lock_metadata(metadata, allow_legacy=legacy)
+            _source_lock_named(path, metadata, allow_legacy=legacy)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise SourceCycleBlocked("SOURCE_CYCLE_LOCK_BUSY") from exc
+            # Recheck custody after acquiring the lock and again after fchmod;
+            # neither a rename race nor a failed migration may enter the body.
+            metadata = os.fstat(fd)
+            _source_lock_metadata(metadata, allow_legacy=legacy)
+            _source_lock_named(path, metadata, allow_legacy=legacy)
+            if stat.S_IMODE(metadata.st_mode) == 0o644:
+                os.fchmod(fd, 0o600)
+            metadata = os.fstat(fd)
+            _source_lock_metadata(metadata, allow_legacy=False)
+            _source_lock_named(path, metadata, allow_legacy=False)
+        except OSError as exc:
+            raise SourceCycleBlocked("SOURCE_CYCLE_LOCK_UNSAFE") from exc
         yield
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def _chmod_owned(path: Path) -> None:
@@ -336,7 +398,7 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
         if not market_root.is_absolute() or market_root.is_symlink():
             raise SourceCycleBlocked("SOURCE_CYCLE_OUTPUT_ROOT_UNSAFE")
         _paper_zero(db, release_database=release_database)
-        with _exclusive_lock(lock):
+        with source_cycle_lock(lock):
             output = market_root / "iol_family_reference_latest.json"
             before = _published_file_identity(output)
             try:
@@ -373,7 +435,7 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
         _paper_zero(db, release_database=release_database)
     child_env = _child_environment(market_root, db, environment)
     state_path = market_root / "rc6_source_cycle_dispatch_state.json"
-    with _exclusive_lock(lock):
+    with source_cycle_lock(lock):
         state = _state_read(state_path, now)
         public_due = _due(state, "last_public_success_at", now, PUBLIC_TTL_SECONDS)
         # A public refresh does not imply that the heavier full-universe

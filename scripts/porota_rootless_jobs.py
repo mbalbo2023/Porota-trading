@@ -500,6 +500,8 @@ def run_release_evidence(*, root=Path("/opt/porota-trading"), identity=None):
     decisions keep their original clocks; new publications use the actual
     installation clock. This command installs no timer or background worker.
     """
+    from scripts.rc6_source_cycle_dispatch import SourceCycleBlocked, source_cycle_lock
+
     identity = identity or Identity.current()
     with scheduler_lock(identity):
         manager, current, _ = verified_host(root, identity)
@@ -508,9 +510,13 @@ def run_release_evidence(*, root=Path("/opt/porota-trading"), identity=None):
         require(before == current.get("database"), "PAPER_RELEASE_DATABASE_IDENTITY_UNVERIFIED")
         # Share the regular source-cycle lock: the current minute's existing
         # timer cannot overwrite a newer fund map during initialization.
-        with user_lock(identity.state / "iol-source-cycle.lock"):
-            child = _observer_iol_job(manager, current,
-                                      ("--funds-only", "--max-fund-steps", "64"), timeout=300)
+        try:
+            with source_cycle_lock(identity.state / "iol-source-cycle.lock"):
+                child = _observer_iol_job(manager, current,
+                                          ("--funds-only", "--max-fund-steps", "64"), timeout=300)
+        except SourceCycleBlocked as exc:
+            reason = "OWNER_BUSY" if str(exc) == "SOURCE_CYCLE_LOCK_BUSY" else "LOCK_UNSAFE"
+            raise Hold(reason) from exc
         require(child.returncode == 0, "FCI_RELEASE_SOURCE_REFRESH_FAILED")
         funds = fund_collection_receipt(child.stdout)
         native = manager.docker.command_result("container", "exec", current["roles"]["observer"],

@@ -209,9 +209,33 @@ class DispatcherTests(unittest.TestCase):
             self.assertEqual(retry.call_count, 2)
 
     def test_release_refresh_uses_installed_producers_and_rechecks_native_database(self):
+        from scripts import rc6_source_cycle_dispatch as dispatch
+
         self.current.update(market_provider="IOL_REST", attempt="9-1", database={"real_orders_sent": 0})
         details = release_details(self.current["source_sha"])
         commands = []
+        # Execute the regular dispatcher before its release consumer. Only
+        # provider subprocesses and the independent DB seal are fixtures;
+        # both entry points must create/acquire the actual shared inode.
+        path = self.identity.state / "iol-source-cycle.lock"
+        market = self.root / "market"
+        market.mkdir()
+        outputs = {Path(relative).name: output for _, relative, _, output in dispatch.STAGES}
+
+        def capture(command, **_kwargs):
+            with self.assertRaisesRegex(host.Hold, "OWNER_BUSY"):
+                with host.user_lock(path):
+                    self.fail("strict consumer entered during regular capture")
+            output = market / outputs[Path(command[1]).name]
+            output.write_text('{"capture_fixture":true}')
+            return subprocess.CompletedProcess(command, 0, "IOL_SHADOW_COLLECTION=COMPLETE READY=1 OBSERVED=1\n")
+
+        with patch.object(host, "database_snapshot", return_value=self.current["database"]):
+            produced = dispatch.run_cycle(now=datetime(2026, 12, 4, 14, 0, tzinfo=dispatch.ART),
+                db=self.root / "native.db", market_root=market, lock=path,
+                release_database=self.current["database"], runner=capture)
+        self.assertEqual(produced["status"], "COMPLETE")
+        inode = path.stat().st_ino
 
         def call(*args, **kwargs):
             commands.append(args)
@@ -230,6 +254,8 @@ class DispatcherTests(unittest.TestCase):
              patch.object(jobs, "database_snapshot", return_value=self.current["database"]) as identity:
             result = jobs.run_release_evidence(root=self.root, identity=self.identity)
         self.assertEqual(identity.call_count, 2)
+        self.assertEqual(path.stat().st_ino, inode)
+        self.assertEqual(path.stat().st_mode & 0o7777, 0o600)
         self.assertEqual(result["commands"][0]["details"], {**details, "native_eod": eod_details(self.current["source_sha"])})
         self.assertEqual(result["commands"][0]["fund_collection"], "UPDATED")
         self.assertEqual(result["source_sha"], self.current["source_sha"])
@@ -238,6 +264,20 @@ class DispatcherTests(unittest.TestCase):
         self.assertLess(next(i for i,c in enumerate(commands) if "/app/rc6_iol_daily_eod.py" in c),
                         next(i for i,c in enumerate(commands) if "scripts.rc6_learning_release_refresh" in c))
         self.assertTrue(any("validation_projection" in cmd for cmd in self.calls))
+
+    def test_release_refresh_preserves_typed_source_lock_failures_without_child_work(self):
+        from scripts.rc6_source_cycle_dispatch import SourceCycleBlocked
+
+        self.current.update(market_provider="IOL_REST", database={"real_orders_sent": 0})
+        for source, normalized in (("SOURCE_CYCLE_LOCK_BUSY", "OWNER_BUSY"),
+                                   ("SOURCE_CYCLE_LOCK_UNSAFE", "LOCK_UNSAFE")):
+            with self.subTest(source=source), \
+                 patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
+                 patch.object(jobs, "database_snapshot", return_value=self.current["database"]), \
+                 patch("scripts.rc6_source_cycle_dispatch.source_cycle_lock", side_effect=SourceCycleBlocked(source)), \
+                 self.assertRaisesRegex(host.Hold, "^" + normalized + "$"):
+                jobs.run_release_evidence(root=self.root, identity=self.identity)
+        self.assertEqual(self.calls, [])
 
     def test_release_refresh_cannot_report_a_partial_publication_as_complete(self):
         self.current.update(market_provider="IOL_REST", attempt="9-1", database={"real_orders_sent": 0})
