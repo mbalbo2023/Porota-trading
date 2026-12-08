@@ -1597,20 +1597,26 @@ def test_iol_gateway_recent_trades_are_scanner_only_exact_fresh_and_prioritize_u
     assert transport.calls == ["token", "depth"]
 
 
-def test_iol_focus_receipt_requires_pool_and_coverage_planner_results(tmp_path):
+def test_iol_focus_receipt_requires_pool_coverage_and_nested_history_results(tmp_path):
     from xml.etree import ElementTree
     from scripts.rc6_iol_offhost import DOMAINS, summarize_focus
 
     domains = {"apis_current_book": "tests/test_rc6_iol_trade_stream_pool.py",
-               "funnels": "tests/test_rc6_iol_coverage.py"}
+               "funnels": "tests/test_rc6_iol_coverage.py",
+               "history": ("tests/test_rc6_a510_history_trading_day.py::TestA510TradedHistoryDay"
+                           "::test_december_9_archive_waits_for_last_source_close_and_opens_at_floor")}
     suite = ElementTree.Element("testsuite")
     receipts = {}
     for domain, required in domains.items():
         assert required in DOMAINS[domain]
         for pattern in DOMAINS[domain]:
             path, _, case = pattern.partition("::")
+            case_class, _, name = case.rpartition("::")
+            classname = path.removesuffix(".py").replace("/", ".")
+            if case_class:
+                classname += "." + case_class.replace("::", ".")
             receipt = ElementTree.SubElement(suite, "testcase",
-                classname=path.removesuffix(".py").replace("/", "."), name=case or "test_fixture")
+                classname=classname, name=name or "test_fixture")
             if pattern == required:
                 receipts[domain] = receipt
     junit = tmp_path / "focus.xml"
@@ -1619,6 +1625,7 @@ def test_iol_focus_receipt_requires_pool_and_coverage_planner_results(tmp_path):
     assert all(results[domain] == "PASS" for domain in domains)
     ElementTree.SubElement(receipts["apis_current_book"], "failure")
     suite.remove(receipts["funnels"])
+    suite.remove(receipts["history"])
     ElementTree.ElementTree(suite).write(junit)
     results = summarize_focus(junit, 2, gateway_ipc=False)["domains"]
     assert all(results[domain] == "FAIL" for domain in domains)

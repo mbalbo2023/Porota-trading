@@ -18,7 +18,7 @@ import time
 
 import ak_byma_calendar as calendar
 from bl_candle_engine import Bar, CandleArchive, Series, canonical, fingerprint, init_schema, stamp
-from co_market_sessions_hf6 import TZ, byma_source_session_for
+from co_market_sessions_hf6 import TZ, byma_eod_publication_floor, byma_source_session_for
 from cv_history_store_adapter_hf6 import HistoricalStore
 
 HEADROOM = 64 * 1024**2
@@ -147,7 +147,7 @@ def consolidate(source_path, history_path, *, as_of, batch_size=MAX_ROWS, free_b
         raise ValueError("LOCAL_EOD_BATCH_LIMIT")
     if local.year not in calendar.ANIOS_AUDITADOS:
         return base | {"state": "BLOCKED", "reason": "CALENDAR_UNVERIFIED"}
-    if not calendar.es_dia_habil_operativo(local.date()) or local.hour*60+local.minute < 17*60+15:
+    if not calendar.es_dia_habil_operativo(local.date()) or local < byma_eod_publication_floor(local):
         return base | {"state": "NOT_DUE", "reason": "POSTCLOSE_WINDOW_REQUIRED"}
     source = Path(source_path).absolute()
     target = Path(history_path).absolute()

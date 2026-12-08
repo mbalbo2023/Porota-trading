@@ -100,8 +100,12 @@ def build_review(snapshot: dict, now: datetime) -> dict:
         findings.extend(safety_findings or ["PAPER_SAFETY_ATTESTATION_UNVERIFIED"])
         next_actions.append("RESOLVE_PAPER_SAFETY_WITH_RUNTIME_EVIDENCE")
     if snapshot_fresh and paper_safe and eod_required and not snapshot_current:
-        findings.append("PPI_EOD_CURRENT_SESSION_SOURCE_PENDING")
-        next_actions.append("RETRY_READ_ONLY_POSTCLOSE_AFTER_SOURCE_RECEIPT")
+        if receipt.get("source") == "IOL_REST" and receipt.get("reason") == "IOL_EOD_SOURCE_NOT_ATTESTED":
+            findings.append("IOL_EOD_SOURCE_NOT_ATTESTED")
+            next_actions.append("QUALIFY_IOL_DAILY_PUBLICATION")
+        else:
+            findings.append("PPI_EOD_CURRENT_SESSION_SOURCE_PENDING")
+            next_actions.append("RETRY_READ_ONLY_POSTCLOSE_AFTER_SOURCE_RECEIPT")
     if closed == 0:
         findings.append("NO_CLOSED_PAPER_OPERATIONS")
         next_actions.append("REVIEW_DECISION_LOG_AND_CANDIDATE_COVERAGE")

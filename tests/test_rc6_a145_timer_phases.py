@@ -93,6 +93,39 @@ def test_nontrading_holiday_closed_2027_never_launch_provider(tmp_path):
     assert runner.calls == []
 
 
+def test_december_9_reopens_paper_with_independent_family_clocks():
+    from co_market_sessions_hf6 import byma_paper_spot_phase, phase_for, session_for
+    from di_caucion_cash_sweep_runtime_hf6 import paper_schedule
+    from rc6_preopen import preopen_phase
+    from rc6_shadow_runtime.fund_execution import _window
+
+    for day in (7, 8):
+        at = instant(day=day, month=12, hour=13)
+        assert byma_paper_spot_phase(at) == "CLOSED"
+        assert paper_schedule(at) is None
+        assert not _window(at)
+    assert iol.exact_t1_observation_phase(instant(day=7, month=12, hour=13)) == "LIMITED_T1"
+    assert iol.exact_t1_observation_phase(instant(day=8, month=12, hour=13)) is None
+
+    day = instant(day=9, month=12, hour=0)
+    assert dispatch.phase_status(day.replace(hour=8, minute=30), "morning")[0]
+    assert preopen_phase(day.replace(hour=9, minute=45)) == "T_MINUS_45"
+    assert preopen_phase(day.replace(hour=10, minute=20)) == "T_MINUS_10"
+    assert byma_paper_spot_phase(day.replace(hour=10, minute=29)) == "PREOPEN"
+    assert byma_paper_spot_phase(day.replace(hour=10, minute=30)) == "OPEN"
+    assert _window(day.replace(hour=14, minute=59))
+    assert not _window(day.replace(hour=15))
+    repo = paper_schedule(day.replace(hour=13))
+    assert repo["sweep_start_at"] == day.replace(hour=16, minute=30)
+    assert repo["order_cutoff_at"] == day.replace(hour=16, minute=55)
+    assert phase_for(session_for("A3", "DLR"), day.replace(hour=10)) == "OPEN"
+    assert phase_for(session_for("A3", "DLR"), day.replace(hour=15)) == "CLOSED"
+    assert phase_for(session_for("A3", "SOJA"), day.replace(hour=11)) == "OPEN"
+    assert byma_paper_spot_phase(day.replace(hour=17)) == "CLOSED"
+    assert iol.exact_t1_observation_phase(day.replace(hour=17, minute=59)) == "LATE_T1"
+    assert iol.exact_t1_observation_phase(day.replace(hour=18)) is None
+
+
 def test_paper_zero_and_symlink_state_fail_closed(tmp_path, monkeypatch):
     _paper_db(tmp_path / "paper.db", orders=1)
     market = tmp_path / "market"
