@@ -56,6 +56,9 @@ FINANCIAL_BYTES = 128 * 1024
 FINANCIAL_SQL_SECONDS = 2.0
 TIMER_PROPERTIES_DETAIL = "SYSTEMD_TIMER_PROPERTIES_READONLY"
 TIMER_PROPERTIES_BYTES = 16 * 1024
+LOCK_CUSTODY_DETAIL = "LOCK_CUSTODY_READONLY"
+LOCK_CUSTODY_BYTES = 16 * 1024
+SOURCE_CYCLE_LOCK = "iol-source-cycle.lock"
 TIMER_PROPERTY_UNITS = ("porota-iol-shadow-collector-rc6.timer", "porota-iol-oauth-health-rc6.timer",
                         "porota-snapshot-postclose-rc6.timer")
 TIMER_PROPERTY_NAMES = ("TimersCalendar", "TimersMonotonic")
@@ -3067,6 +3070,90 @@ def timer_properties_diagnostic(product, tree, slot, request):
         return receipt
 
 
+def lock_custody_request(request, standard):
+    """The only inspected file is the installed account's source-cycle lock."""
+    require(isinstance(request, dict) and set(request) == set(standard) | {"detail", "product_sha", "source_sha", "source_tree", "image_id"}
+            and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == LOCK_CUSTODY_DETAIL
+            and all(REVISION.fullmatch(str(request.get(key, ""))) for key in ("product_sha", "source_sha", "source_tree"))
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", str(request.get("image_id", ""))), "LOCK_CUSTODY_REQUEST_INVALID")
+
+
+def lock_custody_values(state, owner_uid):
+    """Metadata only: no child open, content read, flock, creation or chmod."""
+    state = Path(state).absolute()
+    require(type(owner_uid) is int and owner_uid >= 0
+            and not any(item.is_symlink() for item in (state, *state.parents)), "LOCK_CUSTODY_STATE_PATH_UNSAFE")
+
+    def fields(meta):
+        kinds = ((stat.S_ISREG, "REGULAR"), (stat.S_ISDIR, "DIRECTORY"), (stat.S_ISLNK, "SYMLINK"),
+                 (stat.S_ISFIFO, "FIFO"), (stat.S_ISSOCK, "SOCKET"), (stat.S_ISBLK, "BLOCK"), (stat.S_ISCHR, "CHARACTER"))
+        return {"exists": True, "type": next((name for match, name in kinds if match(meta.st_mode)), "OTHER"),
+                "mode": oct(stat.S_IMODE(meta.st_mode)), "uid": meta.st_uid, "gid": meta.st_gid,
+                "device": meta.st_dev, "inode": meta.st_ino, "nlink": meta.st_nlink, "size_bytes": meta.st_size}
+
+    descriptor = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        parent = os.fstat(descriptor)
+        require(stat.S_ISDIR(parent.st_mode), "LOCK_CUSTODY_STATE_NOT_DIRECTORY")
+
+        def leaf():
+            try:
+                return fields(os.stat(SOURCE_CYCLE_LOCK, dir_fd=descriptor, follow_symlinks=False))
+            except FileNotFoundError:
+                return {"exists": False}
+
+        observed = leaf()
+        named_parent = state.lstat()
+        require(fields(parent) == fields(named_parent) and fields(parent) == fields(os.fstat(descriptor))
+                and observed == leaf(), "LOCK_CUSTODY_CHANGED_DURING_SAMPLE")
+        parent_values = fields(parent)
+        parent_values["matches_private_state_custody"] = (parent.st_uid == owner_uid and not parent.st_mode & 0o077)
+        observed["matches_user_lock_custody"] = (observed.get("type") == "REGULAR"
+            and observed.get("uid") == owner_uid and observed.get("nlink") == 1
+            and not int(observed.get("mode", "0o777"), 8) & 0o077)
+        result = {"scope": LOCK_CUSTODY_DETAIL, "fixed_relative_name": SOURCE_CYCLE_LOCK,
+                  "expected_owner_uid": owner_uid, "state_directory": parent_values, "lock_lstat": observed,
+                  "metadata_stable_during_sample": True, "child_file_opened": False, "file_contents_read": False,
+                  "permissions_changed": False, "flock_performed": False, "lock_created": False}
+        require(len(json.dumps(result, allow_nan=False).encode()) <= LOCK_CUSTODY_BYTES, "LOCK_CUSTODY_RECEIPT_LIMIT")
+        return result
+    finally:
+        os.close(descriptor)
+
+
+def lock_custody_diagnostic(product, tree, slot, request):
+    lock_custody_request(request, {"schema": REQUEST, "slot": slot})
+    candidate, source = locate_installed_source()
+    sys.path.insert(0, str(source))
+    from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot
+    from scripts.porota_rootless_jobs import scheduler_lock, verified_host
+
+    identity = Identity.current()
+    with scheduler_lock(identity):
+        _manager, current, _release = verified_host(ROOT, identity)
+        require((current["deployment_sha"], current["source_sha"], current["source_tree"], current["image_id"])
+                == (request["product_sha"], request["source_sha"], request["source_tree"], request["image_id"])
+                and candidate == request["source_sha"], "LOCK_CUSTODY_INSTALLED_RELEASE_MISMATCH")
+        before = database_snapshot(ROOT / DB_RELATIVE)
+        require(before == current["database"] and current["health"]["orders_guard"] == "BLOCKED"
+                and type(before.get("real_orders_sent")) is int and before["real_orders_sent"] == 0,
+                "PAPER_DATABASE_SAFETY")
+        observed = lock_custody_values(identity.state, identity.uid)
+        after = database_snapshot(ROOT / DB_RELATIVE)
+        require(after == before and type(after.get("real_orders_sent")) is int and after["real_orders_sent"] == 0,
+                "LOCK_CUSTODY_DATABASE_OR_GUARD_CHANGED")
+        receipt = {"schema": SCHEMA, "state": "OBSERVED", "slot": slot,
+            "observed_at": datetime.now(timezone.utc).isoformat(), "requested_product_sha": product,
+            "requested_source_tree": tree, "product_sha": current["deployment_sha"],
+            "source_sha": candidate, "source_tree": current["source_tree"], "image_id": current["image_id"],
+            "release_attempt": current["attempt"], "lock_custody": observed, "database_identity": before,
+            "orders_guard": "BLOCKED", "real_orders_sent": before["real_orders_sent"],
+            "real_orders_sent_after": after["real_orders_sent"], "read_only": True,
+            "provider_requests_generated": 0, "ppi_watch_queried": False, "host_db_writes": 0, "browser_used": False}
+        require(len(json.dumps(receipt, allow_nan=False).encode()) <= LOCK_CUSTODY_BYTES, "LOCK_CUSTODY_RECEIPT_LIMIT")
+        return receipt
+
+
 def financial_request(request, standard, product=None):
     """One manual census, never a supervisor, provider call or deployment.
 
@@ -3435,6 +3522,9 @@ def request_slot(now):
     standard = {"schema": REQUEST, "slot": slot}
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
+    if isinstance(request, dict) and request.get("detail") == LOCK_CUSTODY_DETAIL:
+        lock_custody_request(request, standard)
+        return slot, "21", request
     if isinstance(request, dict) and request.get("detail") == TIMER_PROPERTIES_DETAIL:
         timer_properties_request(request, standard)
         return slot, "20", request
@@ -3506,20 +3596,22 @@ def main():
         require(REVISION.fullmatch(product) and REVISION.fullmatch(tree), "SUPERVISION_PRODUCT_IDENTITY_INVALID")
         slot, profile, census = request_slot(datetime.now(ART))
         args = ("/usr/bin/python3", "-I", "-B", "-", "--remote", product, tree, slot, profile)
-        if profile in {"19", "20"}:
-            args = ("/usr/bin/timeout", "--kill-after=1s", "15s" if profile == "19" else "25s", *args)
+        if profile in {"19", "20", "21"}:
+            args = ("/usr/bin/timeout", "--kill-after=1s", "25s" if profile == "20" else "15s", *args)
         if census is not None:
-            if profile == "20":
-                timer_properties_request(census, {"schema": REQUEST, "slot": slot})
+            if profile in {"20", "21"}:
+                validator = timer_properties_request if profile == "20" else lock_custody_request
+                validator(census, {"schema": REQUEST, "slot": slot})
             else:
                 require(census["product_sha"] == product, "SESSION_AUDIT_PRODUCT_CHANGED")
             args += (base64.urlsafe_b64encode(json.dumps(census).encode()).decode(),)
         with connection(os.environ) as (ssh, _scp, _target):
             proc = ssh_run(ssh, args,
-                           data=host_probe_source(profile), timeout={"12": 965, "16": 115, "17": 115, "18": 155, "19": 20, "20": 30}.get(profile, 60))
+                           data=host_probe_source(profile), timeout={"12": 965, "16": 115, "17": 115, "18": 155, "19": 20, "20": 30, "21": 20}.get(profile, 60))
         require(proc.returncode == 0, "SUPERVISION_HOST_READ_FAILED")
         require(profile != "19" or len(proc.stdout) <= FINANCIAL_BYTES, "FINANCIAL_RECEIPT_LIMIT")
         require(profile != "20" or len(proc.stdout) <= TIMER_PROPERTIES_BYTES, "TIMER_PROPERTIES_RECEIPT_LIMIT")
+        require(profile != "21" or len(proc.stdout) <= LOCK_CUSTODY_BYTES, "LOCK_CUSTODY_RECEIPT_LIMIT")
         receipt = decode_receipt(proc.stdout)
         if profile in {"16", "17"} and receipt.get("encoding") == "gzip+base64":
             from io import BytesIO
@@ -3531,9 +3623,9 @@ def main():
         require(receipt.get("schema") == SCHEMA and receipt.get("slot") == slot, "SUPERVISION_RECEIPT_INVALID")
         if receipt.get("state") != "OBSERVED":
             raise ValueError(code(receipt.get("reason")) or "SUPERVISION_HOST_READ_UNAVAILABLE")
-        verified_tree = (receipt.get("source_tree") == tree if profile not in {"10", "11", "20"} else
+        verified_tree = (receipt.get("source_tree") == tree if profile not in {"10", "11", "20", "21"} else
                          receipt.get("requested_source_tree") == tree and REVISION.fullmatch(receipt.get("source_tree", "")))
-        expected_product = census["product_sha"] if profile == "20" else product
+        expected_product = census["product_sha"] if profile in {"20", "21"} else product
         require(receipt.get("product_sha") == expected_product and verified_tree
                 and receipt.get("read_only") is True and receipt.get("ppi_watch_queried") is False
                 and receipt.get("orders_guard") == "BLOCKED"
@@ -3561,11 +3653,18 @@ def main():
                     and type(receipt.get("real_orders_sent_after")) is int and receipt["real_orders_sent_after"] == 0
                     and receipt.get("host_db_writes") == 0 and receipt.get("browser_used") is False,
                     "TIMER_PROPERTIES_RECEIPT_SAFETY_MISMATCH")
-        if profile in {"19", "20"}:
+        if profile == "21":
+            require(receipt.get("requested_product_sha") == product
+                    and all(receipt.get(key) == census[key] for key in ("source_sha", "source_tree", "image_id"))
+                    and receipt["lock_custody"]["scope"] == LOCK_CUSTODY_DETAIL
+                    and type(receipt.get("real_orders_sent_after")) is int and receipt["real_orders_sent_after"] == 0
+                    and receipt.get("host_db_writes") == 0 and receipt.get("browser_used") is False,
+                    "LOCK_CUSTODY_RECEIPT_SAFETY_MISMATCH")
+        if profile in {"19", "20", "21"}:
             receipt["audit_script_sha256"] = sha256(host_probe_source(profile)).hexdigest()
             audit_commit = os.getenv("GITHUB_SHA", "")
             receipt["audit_commit_sha"] = audit_commit if REVISION.fullmatch(audit_commit) else None
-            ceiling = FINANCIAL_BYTES if profile == "19" else TIMER_PROPERTIES_BYTES
+            ceiling = {"19": FINANCIAL_BYTES, "20": TIMER_PROPERTIES_BYTES, "21": LOCK_CUSTODY_BYTES}[profile]
             require(len(json.dumps(receipt, allow_nan=False).encode()) <= ceiling, "SUPERVISION_RECEIPT_SIZE_LIMIT")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         receipt = {"schema": SCHEMA, "state": "NO_VERIFICADO", "slot": slot,
@@ -3581,11 +3680,12 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile, *extra = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20"},
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21"},
                     "SUPERVISION_PROFILE_INVALID")
-            require(len(extra) == int(profile in {"2", "14", "15", "16", "17", "19", "20"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
+            require(len(extra) == int(profile in {"2", "14", "15", "16", "17", "19", "20", "21"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
             census = json.loads(base64.urlsafe_b64decode(extra[0])) if extra else None
-            receipt = (timer_properties_diagnostic(product, tree, slot, census) if profile == "20" else
+            receipt = (lock_custody_diagnostic(product, tree, slot, census) if profile == "21" else
+                       timer_properties_diagnostic(product, tree, slot, census) if profile == "20" else
                        financial_values_diagnostic(product, tree, slot, census) if profile == "19" else
                        full_database_diagnostic(product, tree, slot, source_counts=profile == "18") if profile in {"12", "18"} else
                        host_capacity_diagnostic(product, tree, slot) if profile == "11" else
