@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from io import BytesIO
 import json
+from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -33,6 +34,33 @@ def test_systemctl_multiline_timer_properties_preserve_all_declared_rules(monkey
     monkeypatch.setattr(units, "systemctl", lambda *args: "User=root\nUser=porotaadmin\n")
     with pytest.raises(ValueError, match="IOL_SYSTEMD_DUPLICATE_PROPERTY"):
         units.properties(units.POSTCLOSE, units.SERVICE_KEYS)
+
+
+@pytest.mark.parametrize("mode", ("without_all", "with_all"))
+def test_physical_timer_wire_accepts_omitted_empty_vectors_and_seals_every_rule(tmp_path, monkeypatch, mode):
+    captured = json.loads((Path(__file__).parent / "fixtures/rc6_systemd_timer_wire_20261208.json").read_text())
+    assert captured["source_run"] == 48162691703 and captured["artifact_id"] == 16217736475
+    monkeypatch.setattr(units, "UNIT_ROOT", tmp_path)
+    monkeypatch.setattr(units, "checked_path", lambda *args, **kwargs: None)
+    for row in captured["units"]:
+        timer = row["unit"]
+        fragment = tmp_path / timer
+        fragment.write_text("[Timer]\nUnit=" + timer.removesuffix(".timer") + ".service\n")
+        raw = row[mode]
+        monkeypatch.setattr(units, "systemctl", lambda *args: raw)
+        state = units.properties(timer, units.TIMER_KEYS)
+        state.update(LoadState="loaded", ActiveState="active", FragmentPath=str(fragment), NeedDaemonReload="no")
+        if timer == "porota-iol-oauth-health-rc6.timer":
+            assert len(units.timer_declarations(state["TimersMonotonic"], {"OnUnitActiveUSec", "OnBootUSec"})) == 2
+        else:
+            assert "TimersMonotonic" not in state  # actual empty-vector wire, even with --all
+        seal = units.timer_configuration(timer, state)
+        later = {key: value.replace("Wed 2026-12-09", "Thu 2026-12-10") if isinstance(value, str) else value
+                 for key, value in state.items()}
+        assert units.timer_configuration(timer, later) == seal
+        assert units.timer_configuration(timer, dict(state, TimersCalendar="")) != seal
+        with pytest.raises(ValueError, match="IOL_TIMER_DECLARATION_UNVERIFIED"):
+            units.timer_configuration(timer, dict(state, TimersMonotonic=None))
 
 
 NOW = datetime(2026, 11, 24, 14, 0, tzinfo=timezone.utc)

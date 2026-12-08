@@ -217,8 +217,10 @@ def timer_configuration(timer, state):
         hashes.append((str(path), sha256(raw).hexdigest()))
     stable = {key: state.get(key) for key in ("LoadState", "ActiveState", "UnitFileState", "Triggers",
         "AccuracyUSec", "Persistent", "FragmentPath", "NeedDaemonReload")}
-    stable.update(calendar=timer_declarations(state.get("TimersCalendar"), {"OnCalendar"}),
-                  monotonic=timer_declarations(state.get("TimersMonotonic"),
+    # systemctl omits an empty timer vector, including with --all. A present
+    # malformed value still fails validation; only absence means no rules.
+    stable.update(calendar=timer_declarations(state.get("TimersCalendar", ""), {"OnCalendar"}),
+                  monotonic=timer_declarations(state.get("TimersMonotonic", ""),
                     {"OnActiveUSec", "OnBootUSec", "OnStartupUSec", "OnUnitActiveUSec", "OnUnitInactiveUSec"}),
                   file_sha256=hashes)
     return sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

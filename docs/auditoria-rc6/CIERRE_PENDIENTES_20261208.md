@@ -152,3 +152,35 @@ El lector conserva todas las líneas repetidas de `TimersCalendar` y
 las dos configuradas. Rechaza duplicados de propiedades escalares. Una
 prueba con la salida multilineal literal recorre el parser y verifica los
 dos calendarios y los dos offsets, además del rechazo de User duplicado.
+
+## Promote 254: propiedad vectorial vacía omitida por systemctl
+
+[Promote 254](https://github.com/mbalbo2023/Porota-trading/actions/runs/48160360470)
+se bloqueó antes de staging/instalación con `IOL_TIMER_DECLARATION_UNVERIFIED`.
+La causa quedó demostrada por el [censo READ_ONLY 114](https://github.com/mbalbo2023/Porota-trading/actions/runs/48162691703):
+2076 bytes de stdout literal de tres timers, con/sin `--all`, cero consultas
+a proveedores, cero escrituras de DB, guard bloqueado y contador nativo cero
+antes/después. Artefacto 16217736475, ZIP SHA256
+`e61b3eb438ad02e8690ee8b3dafbc5fb80ea15ea85ca5c4b70e0b179099a4aa2`.
+
+**RCA.** systemctl omite por completo `TimersMonotonic` cuando ese vector
+no tiene reglas, incluso con `--all`. Así ocurre en los timers collector y
+poscierre observados. El normalizador pasaba `None` para una clave omitida y
+la rechazaba como formato inválido. Las pruebas anteriores cubrían vector
+con elementos o string vacío, pero no una clave ausente en stdout físico.
+El fallo no prueba una mala configuración de los timers.
+
+**Fix y guard.** Sólo la ausencia de una de las dos propiedades vectoriales
+se normaliza a cero reglas. Un valor presente malformado sigue rechazado.
+Se preservan custodia, identidad y hashes de fragmentos/drop-ins, cada regla
+de Calendar/Monotonic y las defensas contra drift. La captura literal se
+conserva en `tests/fixtures/rc6_systemd_timer_wire_20261208.json`, con su run,
+artefacto y digest. La regresión recorre properties→timer_configuration en
+los tres timers y ambos modos, valida omisión legítima, reloj que avanza,
+regla eliminada y valor presente inválido. No modifica horarios ni servicios.
+
+Lección: un adaptador del plano de control debe probar stdout físico con
+propiedades repetidas y omitidas. La representación de un vector vacío en
+la CLI no se puede deducir de su tipo D-Bus ni de fixtures con claves completas.
+El nuevo candidato requiere artefacto propio y validación física; los
+recibos de 253/254 no acreditan instalaciones.
