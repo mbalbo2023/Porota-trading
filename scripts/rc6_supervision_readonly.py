@@ -50,6 +50,15 @@ DEPLOY_LOCK_DETAIL = "HOST_DEPLOY_LOCK_20261201"
 CAPACITY_DETAIL = "HOST_CAPACITY_20261201"
 FULL_DB_DETAIL = "CLOSED_FULL_DB_INTEGRITY_20261201"
 ARCHIVE_SOURCE_DETAIL = "CLOSED_ARCHIVE_SOURCE_COUNTS"
+FINANCIAL_DETAIL = "MONTHLY_FINANCIAL_VALUES_READONLY"
+FINANCIAL_MONTHS = ("2026-11", "2026-12")
+FINANCIAL_BYTES = 128 * 1024
+FINANCIAL_SQL_SECONDS = 2.0
+TIMER_PROPERTIES_DETAIL = "SYSTEMD_TIMER_PROPERTIES_READONLY"
+TIMER_PROPERTIES_BYTES = 16 * 1024
+TIMER_PROPERTY_UNITS = ("porota-iol-shadow-collector-rc6.timer", "porota-iol-oauth-health-rc6.timer",
+                        "porota-snapshot-postclose-rc6.timer")
+TIMER_PROPERTY_NAMES = ("TimersCalendar", "TimersMonotonic")
 FILL_SIDES = {"BUY": "BUY", "SELL": "SELL", "BUY_SIMULATED": "BUY", "SELL_SIMULATED": "SELL"}
 CONTRACT_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ +/-]{0,39}")
 TIMERS = (
@@ -2983,6 +2992,360 @@ def fci_paper_inventory_diagnostic(database, path, candidate, tree):
         return {"state": "NO_VERIFICADO", "reason": "FCI_INVENTORY_READ_UNAVAILABLE"}
 
 
+def timer_properties_request(request, standard):
+    """Explicit installed coordinates may differ from HEAD after a failed deploy.
+
+    {"schema":"porota.rc6.supervision.request.v1","slot":"YYYY-MM-DDTHH-MM",
+     "detail":"SYSTEMD_TIMER_PROPERTIES_READONLY","product_sha":"<installed deployment SHA>",
+     "source_sha":"<installed build SHA>","source_tree":"<installed tree SHA>",
+     "image_id":"sha256:<installed image digest>"}
+    """
+    require(isinstance(request, dict) and set(request) == set(standard) | {"detail", "product_sha", "source_sha", "source_tree", "image_id"}
+            and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == TIMER_PROPERTIES_DETAIL
+            and all(REVISION.fullmatch(str(request.get(key, ""))) for key in ("product_sha", "source_sha", "source_tree"))
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", str(request.get("image_id", ""))), "TIMER_PROPERTIES_REQUEST_INVALID")
+
+
+def literal_timer_properties(*, run=subprocess.run):
+    """Six fixed systemctl reads, two seconds each, only two property names."""
+    results, total = [], 0
+    for unit in TIMER_PROPERTY_UNITS:
+        entry = {"unit": unit}
+        for include_all, tag in ((False, "without_all"), (True, "with_all")):
+            command = ("/usr/bin/systemctl", "show", unit, "--no-pager",
+                       "--property=" + ",".join(TIMER_PROPERTY_NAMES)) + (("--all",) if include_all else ())
+            response = run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2, check=False)
+            raw = response.stdout.decode("utf-8") if isinstance(response.stdout, bytes) else response.stdout
+            require(isinstance(raw, str), "TIMER_PROPERTIES_OUTPUT_INVALID")
+            total += len(raw.encode())
+            require(total <= 8192, "TIMER_PROPERTIES_OUTPUT_LIMIT")
+            values = {name: [] for name in TIMER_PROPERTY_NAMES}
+            for line in raw.splitlines():
+                key, equal, value = line.partition("=")
+                require(equal and key in values, "TIMER_PROPERTIES_UNEXPECTED_FIELD")
+                values[key].append(value)
+            require(all(len(value) <= 1 for value in values.values()), "TIMER_PROPERTIES_DUPLICATE_FIELD")
+            entry[tag] = {"exit_code": response.returncode, "stdout": raw, "stdout_bytes": len(raw.encode()),
+                "properties": {key: {"present": bool(value), "empty": value == [""],
+                    "value": value[0] if value else None} for key, value in values.items()}}
+        results.append(entry)
+    return {"scope": TIMER_PROPERTIES_DETAIL, "units": results, "property_names": list(TIMER_PROPERTY_NAMES),
+            "literal_stdout_bytes": total, "maximum_receipt_bytes": TIMER_PROPERTIES_BYTES,
+            "commands": 6, "timeout_seconds_per_command": 2, "provider_requests_generated": 0}
+
+
+def timer_properties_diagnostic(product, tree, slot, request):
+    timer_properties_request(request, {"schema": REQUEST, "slot": slot})
+    candidate, source = locate_installed_source()
+    sys.path.insert(0, str(source))
+    from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot
+    from scripts.porota_rootless_jobs import scheduler_lock, verified_host
+
+    identity = Identity.current()
+    with scheduler_lock(identity):
+        _manager, current, _release = verified_host(ROOT, identity)
+        require((current["deployment_sha"], current["source_sha"], current["source_tree"], current["image_id"])
+                == (request["product_sha"], request["source_sha"], request["source_tree"], request["image_id"])
+                and candidate == request["source_sha"], "TIMER_PROPERTIES_INSTALLED_RELEASE_MISMATCH")
+        before = database_snapshot(ROOT / DB_RELATIVE)
+        require(before == current["database"] and current["health"]["orders_guard"] == "BLOCKED", "PAPER_DATABASE_SAFETY")
+        observed = literal_timer_properties()
+        after = database_snapshot(ROOT / DB_RELATIVE)
+        require(after == before, "TIMER_PROPERTIES_DATABASE_OR_GUARD_CHANGED")
+        receipt = {"schema": SCHEMA, "state": "OBSERVED", "slot": slot,
+            "observed_at": datetime.now(timezone.utc).isoformat(), "requested_product_sha": product,
+            "requested_source_tree": tree, "product_sha": current["deployment_sha"],
+            "source_sha": candidate, "source_tree": current["source_tree"], "image_id": current["image_id"],
+            "release_attempt": current["attempt"], "timer_properties": observed,
+            "orders_guard": "BLOCKED", "real_orders_sent": before["real_orders_sent"],
+            "real_orders_sent_after": after["real_orders_sent"], "read_only": True,
+            "provider_requests_generated": 0, "ppi_watch_queried": False, "host_db_writes": 0, "browser_used": False}
+        require(len(json.dumps(receipt, allow_nan=False).encode()) <= TIMER_PROPERTIES_BYTES, "TIMER_PROPERTIES_RECEIPT_LIMIT")
+        return receipt
+
+
+def financial_request(request, standard, product=None):
+    """One manual census, never a supervisor, provider call or deployment.
+
+    Add ONE request only when the installed product has been verified:
+    {"schema":"porota.rc6.supervision.request.v1","slot":"YYYY-MM-DDTHH-MM",
+     "detail":"MONTHLY_FINANCIAL_VALUES_READONLY","months":["2026-11","2026-12"],
+     "product_sha":"<40 lowercase hex characters>"}
+    The existing workflow supplies the 0–90 minute ART slot and deploy mutex.
+    """
+    require(isinstance(request, dict) and set(request) == set(standard) | {"detail", "months", "product_sha"}
+            and all(request.get(k) == v for k, v in standard.items())
+            and request.get("detail") == FINANCIAL_DETAIL
+            and request.get("months") == list(FINANCIAL_MONTHS)
+            and REVISION.fullmatch(str(request.get("product_sha", "")))
+            and (product is None or request["product_sha"] == product), "FINANCIAL_REQUEST_INVALID")
+
+
+def financial_number(value):
+    from decimal import Decimal, InvalidOperation
+    if value is None:
+        return None
+    require(not isinstance(value, bool) and len(str(value)) <= 128, "FINANCIAL_NUMBER_INVALID")
+    try:
+        number = Decimal(str(value))
+        require(number.is_finite() and abs(number.adjusted()) <= 100, "FINANCIAL_NUMBER_INVALID")
+    except InvalidOperation:
+        raise ValueError("FINANCIAL_NUMBER_INVALID") from None
+    return str(number)
+
+
+def financial_fields(body):
+    """An allowlist prevents an unknown JSON key from exporting private text."""
+    require(isinstance(body, dict), "FINANCIAL_PAYLOAD_INVALID")
+    result = {}
+    numbers = ("sample_size wins losses breakeven unreconciled win_rate net_pnl costs expectancy return_pct "
+               "drawdown_pct baseline_equity_id closing_equity_id baseline_equity_ars closing_equity_ars "
+               "initial_capital_ars cash_ars pending_proceeds_ars positions fills source_positions_inspected "
+               "source_position_limit source_fills_per_position_limit").split()
+    clocks = ("as_of period_start period_end last_closed_at baseline_at closing_at first_fill_at last_fill_at flat_at").split()
+    codes = ("currency period_state close_state close_reason return_state return_reason return_method "
+             "drawdown_reason baseline_reconstruction_reason closing_reconstruction_reason method quality external_flows").split()
+    for key in numbers:
+        if key in body:
+            result[key] = financial_number(body[key])
+    for key in clocks:
+        if key in body:
+            require(body[key] is None or clock(body[key]) is not None, "FINANCIAL_CLOCK_INVALID")
+            result[key] = clock(body[key])
+    for key in codes:
+        if key in body:
+            require(body[key] in (None, "") or code(body[key]) is not None, "FINANCIAL_LABEL_INVALID")
+            result[key] = body[key]
+    for key in ("close_evidence_sha256", "ledger_sha256", "baseline_release", "closing_release", "reconstruction_release_sha"):
+        if key in body:
+            value = body[key]
+            size = 64 if key.endswith("sha256") else 40
+            require(value is None or re.fullmatch(r"[0-9a-f]{" + str(size) + "}", str(value)), "FINANCIAL_HASH_INVALID")
+            result[key] = value
+    for key in ("baseline_evidence", "closing_evidence"):
+        if key in body:
+            result[key] = financial_fields(body[key])
+    return result
+
+
+def monthly_financial_values(database, learning, at):
+    """Read committed revisions and their native marks; never materialize them."""
+    from decimal import Decimal
+    from cg_paper_workspace import identity_from_connection
+    from rc6_monthly_learning import IPC_SERIES, IPC_SOURCE, VERSION
+    from rc6_trader_dashboard import monthly_performance as display
+
+    started = monotonic()
+    deadline = started + FINANCIAL_SQL_SECONDS
+    gaps = {}
+    result = {"scope": FINANCIAL_DETAIL, "currency": "ARS", "months": list(FINANCIAL_MONTHS),
+              "as_of_utc": at.isoformat(), "as_of_art": at.astimezone(ART).isoformat(),
+              "monthly_performance": [], "monthly_benchmarks": [], "equity_closes": [], "equity_marks": [],
+              "limits": {"months": 2, "revisions_per_month": 4, "equity_closes": 32, "equity_marks": 32,
+                         "monthly_payload_bytes": 8192, "ipc_payload_bytes": 4096,
+                         "sql_seconds": FINANCIAL_SQL_SECONDS, "receipt_bytes": FINANCIAL_BYTES}, "gaps": gaps}
+    source_meta = database.stat()
+    mark_ids = []
+
+    def rows(db, key, sql, params=()):
+        if monotonic() >= deadline:
+            gaps[key] = "FINANCIAL_SQL_BUDGET_EXPIRED"
+            return []
+        return read_rows(db, gaps, key, sql, params)
+
+    def connect(path, *, immutable=False):
+        db = sqlite3.connect(path.as_uri() + "?mode=ro" + ("&immutable=1" if immutable else ""), uri=True, timeout=.15)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 500)
+        db.execute("BEGIN")
+        return closing(db)
+
+    with connect(database) as primary:
+        workspace = identity_from_connection(primary)
+        dataset = workspace["dataset_id"]
+        result["dataset_sha256"] = sha256(dataset.encode()).hexdigest()
+        result["source_coordinates"] = {"device": source_meta.st_dev, "inode": source_meta.st_ino,
+                                         "workspace_created_at": clock(workspace["created_at"])}
+        guard = primary.execute("SELECT mode,real_orders_sent,session_state FROM observer_state WHERE id=1").fetchone()
+        require(guard and guard[0] == "PRODUCTION_PAPER" and type(guard[1]) is int and guard[1] == 0,
+                "FINANCIAL_PAPER_GUARD_INVALID")
+        result["guard"] = {"mode": guard[0], "real_orders_sent": guard[1], "session_state": code(guard[2])}
+        capital = workspace.get("initial_capital_json")
+        require(capital is None or isinstance(capital, str) and len(capital.encode()) <= 4096, "FINANCIAL_CAPITAL_LIMIT")
+        result["initial_capital_ars"] = financial_number(json.loads(capital).get("ARS")) if capital else None
+        if learning.is_file():
+            before = learning.stat()
+            require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "FINANCIAL_LEARNING_ALIAS")
+            for suffix in ("-wal", "-journal"):
+                sidecar = Path(str(learning) + suffix)
+                require(not sidecar.is_symlink() and (not sidecar.exists() or sidecar.stat().st_size == 0),
+                        "FINANCIAL_LEARNING_UNCHECKPOINTED")
+            with connect(learning, immutable=True) as saved:
+                for month in FINANCIAL_MONTHS:
+                    published = rows(saved, "monthly_performance_" + month, """SELECT revision,known_at,digest,
+                        CASE WHEN length(CAST(payload AS BLOB))<=8192 THEN payload END payload
+                        FROM monthly_performance WHERE dataset=? AND version=? AND month=? AND source_dev=?
+                        AND source_inode=? AND known_at<=? ORDER BY revision DESC LIMIT 5""",
+                        (dataset, VERSION, month, source_meta.st_dev, source_meta.st_ino, at.isoformat(timespec="microseconds")))
+                    if not published:
+                        gaps.setdefault("monthly_performance_" + month, "MONTHLY_PUBLICATION_NOT_FOUND")
+                    if len(published) > 4:
+                        gaps["monthly_performance_" + month + "_older_revisions"] = "OLDER_REVISIONS_NOT_EXPORTED"
+                    for row in published[:4]:
+                        try:
+                            require(type(row["revision"]) is int and row["revision"] > 0, "MONTHLY_REVISION_INVALID")
+                            raw = row["payload"]
+                            require(isinstance(raw, str) and sha256(raw.encode()).hexdigest() == row["digest"], "MONTHLY_SNAPSHOT_DIGEST_UNVERIFIED")
+                            body = json.loads(raw)
+                            require(body.get("month") == month and body.get("currency") == "ARS"
+                                    and instant(body.get("as_of")) and instant(row["known_at"])
+                                    and instant(body["as_of"]) <= instant(row["known_at"]) <= at, "MONTHLY_SNAPSHOT_IDENTITY_UNVERIFIED")
+                            projected = financial_fields(body)
+                            result["monthly_performance"].append({"month": month, "version": VERSION,
+                                "revision": row["revision"], "known_at": clock(row["known_at"]), "digest": row["digest"],
+                                "digest_verified": True, "values": projected})
+                            mark_ids.extend(int(body[key]) for key in ("baseline_equity_id", "closing_equity_id")
+                                            if type(body.get(key)) is int and body[key] > 0)
+                        except (ValueError, TypeError, KeyError):
+                            gaps["monthly_performance_" + month + "_revision_" + str(row["revision"])] = "MONTHLY_REVISION_UNVERIFIED"
+                    benchmarks = rows(saved, "monthly_benchmarks_" + month, """SELECT revision,known_at,digest,
+                        CASE WHEN length(CAST(payload AS BLOB))<=4096 THEN payload END payload
+                        FROM monthly_benchmarks WHERE dataset=? AND indicator='IPC' AND month=? AND known_at<=?
+                        ORDER BY revision DESC LIMIT 5""", (dataset, month, at.isoformat(timespec="microseconds")))
+                    if not benchmarks:
+                        gaps.setdefault("monthly_benchmarks_" + month, "IPC_VERSION_NOT_RECEIVED")
+                    if len(benchmarks) > 4:
+                        gaps["monthly_benchmarks_" + month + "_older_revisions"] = "OLDER_REVISIONS_NOT_EXPORTED"
+                    for row in benchmarks[:4]:
+                        try:
+                            require(type(row["revision"]) is int and row["revision"] > 0, "IPC_REVISION_INVALID")
+                            require(isinstance(row["payload"], str), "IPC_SNAPSHOT_READ_BUDGET")
+                            body = json.loads(row["payload"])
+                            stable = {key: body.get(key) for key in ("month", "indicator", "pct", "source", "series_id")}
+                            require(stable["month"] == month and stable["indicator"] == "IPC"
+                                    and stable["source"] == IPC_SOURCE and stable["series_id"] == IPC_SERIES
+                                    and sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()).hexdigest() == row["digest"]
+                                    and instant(body.get("source_fetched_at")) and instant(row["known_at"])
+                                    and instant(body["source_fetched_at"]) <= instant(row["known_at"]) <= at
+                                    and re.fullmatch(r"INDEC-IPC-NACIONAL-\d{4}-\d{2}-R[0-9]+-[0-9a-f]{12}", str(body.get("version"))),
+                                    "IPC_SNAPSHOT_IDENTITY_UNVERIFIED")
+                            result["monthly_benchmarks"].append(stable | {"pct": financial_number(stable["pct"]),
+                                "version": body["version"], "revision": row["revision"], "digest": row["digest"],
+                                "digest_verified": True, "known_at": clock(row["known_at"]),
+                                "source_fetched_at": clock(body["source_fetched_at"]), "released_at": None,
+                                "publication_time_basis": "FIRST_VERSIONED_MACRO_RECEIPT"})
+                        except (ValueError, TypeError, KeyError):
+                            gaps["monthly_benchmarks_" + month + "_revision_" + str(row["revision"])] = "IPC_REVISION_UNVERIFIED"
+            after = learning.stat()
+            require(all(getattr(before, key) == getattr(after, key) for key in
+                        ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")), "FINANCIAL_LEARNING_CHANGED")
+            require(all(not Path(str(learning) + suffix).exists() or Path(str(learning) + suffix).stat().st_size == 0
+                        for suffix in ("-wal", "-journal")), "FINANCIAL_LEARNING_UNCHECKPOINTED")
+            result["learning_coordinates"] = {"device": before.st_dev, "inode": before.st_ino,
+                                               "size_bytes": before.st_size, "mtime_ns": before.st_mtime_ns}
+        else:
+            gaps["monthly_store"] = "LEARNING_STORE_NOT_PUBLISHED"
+        latest = rows(primary, "latest_equity", """SELECT id FROM paper_equity_by_currency
+            INDEXED BY idx_paper_equity_currency_latest WHERE currency='ARS' ORDER BY id DESC LIMIT 1""")
+        latest_id = latest[0][0] if latest else None
+        if latest_id is not None:
+            mark_ids.insert(0, latest_id)
+        else:
+            gaps.setdefault("latest_equity", "LATEST_ARS_EQUITY_NOT_FOUND")
+        closes = rows(primary, "equity_closes", """SELECT session,equity_id,measured_at,quality,basis,release_sha
+            FROM paper_learning_equity_closes WHERE session>=? AND session<=? ORDER BY session DESC LIMIT 33""",
+            ("2026-11-01", min("2026-12-31", at.astimezone(ART).date().isoformat())))
+        if len(closes) > 32:
+            gaps["equity_closes_older"] = "OLDER_EQUITY_CLOSES_NOT_EXPORTED"
+        for row in closes[:32]:
+            if (re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(row["session"])) and instant(row["measured_at"])
+                    and instant(row["measured_at"]) <= at and code(row["quality"]) and code(row["basis"])
+                    and type(row["equity_id"]) is int and row["equity_id"] > 0
+                    and (row["release_sha"] is None or REVISION.fullmatch(str(row["release_sha"])))):
+                result["equity_closes"].append(dict(row))
+                mark_ids.append(row["equity_id"])
+            else:
+                gaps["equity_closes_invalid"] = "EQUITY_CLOSE_COORDINATES_INVALID"
+        mark_ids = list(dict.fromkeys(mark_ids))
+        if len(mark_ids) > 32:
+            gaps["equity_marks_older"] = "EQUITY_MARK_LIMIT_REACHED"
+        for key in mark_ids[:32]:
+            marks = rows(primary, "equity_mark_" + str(key), """SELECT id,measured_at,currency,cash,exposure,
+                pending_proceeds,caucion_principal,caucion_accrued,unrealized_pnl,realized_pnl,equity
+                FROM paper_equity_by_currency WHERE id=? AND currency='ARS'""", (key,))
+            if not marks or not instant(marks[0]["measured_at"]) or instant(marks[0]["measured_at"]) > at:
+                gaps["equity_mark_" + str(key)] = "EQUITY_MARK_NOT_OBSERVED_AT_CUT"
+                continue
+            mark = dict(marks[0])
+            for name in set(mark) - {"id", "measured_at", "currency"}:
+                mark[name] = financial_number(mark[name])
+            mark["measured_at"] = clock(mark["measured_at"])
+            components = sum(Decimal(mark[name]) for name in ("cash", "pending_proceeds", "exposure", "caucion_principal", "caucion_accrued"))
+            mark["equity_component_delta"] = str(Decimal(mark["equity"]) - components)
+            result["equity_marks"].append(mark)
+            if key == latest_id:
+                result["latest_cash"] = mark
+        quality = rows(primary, "valuation_quality", "SELECT currency,measured_at,state,stale_positions FROM paper_valuation_quality WHERE currency='ARS' LIMIT 1")
+        if quality:
+            result["latest_valuation_quality"] = {"currency": "ARS", "measured_at": clock(quality[0]["measured_at"]),
+                "state": code(quality[0]["state"]), "stale_positions": count(quality[0]["stale_positions"]),
+                "same_clock_as_latest_cash": bool(result.get("latest_cash") and instant(quality[0]["measured_at"]) == instant(result["latest_cash"]["measured_at"]))}
+        else:
+            gaps.setdefault("valuation_quality", "ARS_VALUATION_QUALITY_NOT_FOUND")
+    result["rem_versions"] = [{"month": month, "pct": financial_number(value), "version": version,
+        "known_at": known.isoformat(), "released_on": display.REM_RELEASE_DATES.get(version), "source": url,
+        "kind": "ESTIMATE", "origin": "INSTALLED_VERSIONED_DISPLAY_CODE"} for month, value, version, known, url in display.REM
+        if month in FINANCIAL_MONTHS and known <= at]
+    result["ipc_schedule"] = [{"month": month, "scheduled_at": value[0], "version": value[1],
+        "known_at": value[2].isoformat(), "source": value[3]} for month, value in display.IPC_SCHEDULE.items()
+        if month in FINANCIAL_MONTHS and value[2] <= at]
+    code_path = Path(display.__file__)
+    require(code_path.stat().st_size <= 65536, "FINANCIAL_DISPLAY_SOURCE_LIMIT")
+    result["benchmark_code_sha256"] = sha256(code_path.read_bytes()).hexdigest()
+    require((source_meta.st_dev, source_meta.st_ino) == (database.stat().st_dev, database.stat().st_ino), "FINANCIAL_SOURCE_REPLACED")
+    result["read_elapsed_ms"] = round((monotonic() - started) * 1000, 3)
+    result["coverage"] = {"verified_monthly_revisions": len(result["monthly_performance"]),
+        "verified_ipc_revisions": len(result["monthly_benchmarks"]), "native_equity_marks": len(result["equity_marks"]),
+        "exported_months": sorted({row["month"] for row in result["monthly_performance"]}),
+        "gap_count": len(gaps), "business_readiness_assessed": False}
+    return result
+
+
+def financial_values_diagnostic(product, tree, slot, request):
+    financial_request(request, {"schema": REQUEST, "slot": slot}, product)
+    candidate, source = locate_installed_source()
+    sys.path.insert(0, str(source))
+    from cg_paper_workspace import artifact_root
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+    from rc6_counterfactual_close import DB_NAME
+    from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot, no_alias
+    from scripts.porota_rootless_jobs import scheduler_lock, verified_host
+
+    identity = Identity.current()
+    with scheduler_lock(identity):
+        _manager, current, _release = verified_host(ROOT, identity)
+        require((current["deployment_sha"], current["source_tree"], current["source_sha"]) == (product, tree, candidate),
+                "INSTALLED_RELEASE_OR_PRODUCT_TREE_MISMATCH")
+        at = datetime.now(timezone.utc)
+        require(byma_paper_spot_phase(at) == "CLOSED", "FINANCIAL_CENSUS_REQUIRES_CLOSED")
+        database = no_alias(ROOT / DB_RELATIVE)
+        before = database_snapshot(database)
+        require(before == current["database"] and current["health"]["orders_guard"] == "BLOCKED", "PAPER_DATABASE_SAFETY")
+        financial = monthly_financial_values(database, no_alias(artifact_root(database) / "reports" / DB_NAME), at)
+        after = database_snapshot(database)
+        require(before == after, "FINANCIAL_DATABASE_OR_GUARD_CHANGED")
+        receipt = {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": at.isoformat(),
+            "product_sha": product, "source_tree": tree, "source_sha": candidate, "image_id": current["image_id"],
+            "release_attempt": current["attempt"], "phase": "CLOSED", "financial_values": financial,
+            "read_only": True, "provider_requests_generated": 0, "ppi_watch_queried": False,
+            "orders_guard": "BLOCKED", "real_orders_sent": before["real_orders_sent"],
+            "real_orders_sent_after": after["real_orders_sent"], "host_db_writes": 0,
+            "monthly_publications_performed": 0, "browser_used": False}
+        require(len(json.dumps(receipt, allow_nan=False).encode()) <= FINANCIAL_BYTES, "FINANCIAL_RECEIPT_LIMIT")
+        return receipt
+
+
 def full_database_diagnostic(product, tree, slot, *, source_counts=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
@@ -3069,6 +3432,12 @@ def request_slot(now):
     standard = {"schema": REQUEST, "slot": slot}
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
+    if isinstance(request, dict) and request.get("detail") == TIMER_PROPERTIES_DETAIL:
+        timer_properties_request(request, standard)
+        return slot, "20", request
+    if isinstance(request, dict) and request.get("detail") == FINANCIAL_DETAIL:
+        financial_request(request, standard)
+        return slot, "19", request
     if isinstance(request, dict) and request.get("detail") == WHEEL_DETAIL and "cycle_cuts" in request:
         require(set(request) - {"comparison_release"} == set(standard) | {"detail", "cycle_cuts", "product_sha"}
                 and all(request[key] == value for key, value in standard.items())
@@ -3134,13 +3503,20 @@ def main():
         require(REVISION.fullmatch(product) and REVISION.fullmatch(tree), "SUPERVISION_PRODUCT_IDENTITY_INVALID")
         slot, profile, census = request_slot(datetime.now(ART))
         args = ("/usr/bin/python3", "-I", "-B", "-", "--remote", product, tree, slot, profile)
+        if profile in {"19", "20"}:
+            args = ("/usr/bin/timeout", "--kill-after=1s", "15s" if profile == "19" else "25s", *args)
         if census is not None:
-            require(census["product_sha"] == product, "SESSION_AUDIT_PRODUCT_CHANGED")
+            if profile == "20":
+                timer_properties_request(census, {"schema": REQUEST, "slot": slot})
+            else:
+                require(census["product_sha"] == product, "SESSION_AUDIT_PRODUCT_CHANGED")
             args += (base64.urlsafe_b64encode(json.dumps(census).encode()).decode(),)
         with connection(os.environ) as (ssh, _scp, _target):
             proc = ssh_run(ssh, args,
-                           data=host_probe_source(profile), timeout={"12": 965, "16": 115, "17": 115, "18": 155}.get(profile, 60))
+                           data=host_probe_source(profile), timeout={"12": 965, "16": 115, "17": 115, "18": 155, "19": 20, "20": 30}.get(profile, 60))
         require(proc.returncode == 0, "SUPERVISION_HOST_READ_FAILED")
+        require(profile != "19" or len(proc.stdout) <= FINANCIAL_BYTES, "FINANCIAL_RECEIPT_LIMIT")
+        require(profile != "20" or len(proc.stdout) <= TIMER_PROPERTIES_BYTES, "TIMER_PROPERTIES_RECEIPT_LIMIT")
         receipt = decode_receipt(proc.stdout)
         if profile in {"16", "17"} and receipt.get("encoding") == "gzip+base64":
             from io import BytesIO
@@ -3152,9 +3528,10 @@ def main():
         require(receipt.get("schema") == SCHEMA and receipt.get("slot") == slot, "SUPERVISION_RECEIPT_INVALID")
         if receipt.get("state") != "OBSERVED":
             raise ValueError(code(receipt.get("reason")) or "SUPERVISION_HOST_READ_UNAVAILABLE")
-        verified_tree = (receipt.get("source_tree") == tree if profile not in {"10", "11"} else
+        verified_tree = (receipt.get("source_tree") == tree if profile not in {"10", "11", "20"} else
                          receipt.get("requested_source_tree") == tree and REVISION.fullmatch(receipt.get("source_tree", "")))
-        require(receipt.get("product_sha") == product and verified_tree
+        expected_product = census["product_sha"] if profile == "20" else product
+        require(receipt.get("product_sha") == expected_product and verified_tree
                 and receipt.get("read_only") is True and receipt.get("ppi_watch_queried") is False
                 and receipt.get("orders_guard") == "BLOCKED"
                 and type(receipt.get("real_orders_sent")) is int and receipt["real_orders_sent"] == 0
@@ -3168,6 +3545,25 @@ def main():
         if profile == "14":
             require(receipt["runtime"]["retained_entry_inputs"]["session"] == census["session"],
                     "SESSION_AUDIT_RECEIPT_BOUNDS_MISMATCH")
+        if profile == "19":
+            require(receipt["financial_values"]["scope"] == FINANCIAL_DETAIL
+                    and receipt["financial_values"]["months"] == list(FINANCIAL_MONTHS)
+                    and receipt.get("real_orders_sent_after") == 0 and receipt.get("browser_used") is False
+                    and receipt.get("host_db_writes") == 0 and receipt.get("monthly_publications_performed") == 0,
+                    "FINANCIAL_RECEIPT_SAFETY_MISMATCH")
+        if profile == "20":
+            require(receipt.get("requested_product_sha") == product
+                    and all(receipt.get(key) == census[key] for key in ("source_sha", "source_tree", "image_id"))
+                    and receipt["timer_properties"]["scope"] == TIMER_PROPERTIES_DETAIL
+                    and type(receipt.get("real_orders_sent_after")) is int and receipt["real_orders_sent_after"] == 0
+                    and receipt.get("host_db_writes") == 0 and receipt.get("browser_used") is False,
+                    "TIMER_PROPERTIES_RECEIPT_SAFETY_MISMATCH")
+        if profile in {"19", "20"}:
+            receipt["audit_script_sha256"] = sha256(host_probe_source(profile)).hexdigest()
+            audit_commit = os.getenv("GITHUB_SHA", "")
+            receipt["audit_commit_sha"] = audit_commit if REVISION.fullmatch(audit_commit) else None
+            ceiling = FINANCIAL_BYTES if profile == "19" else TIMER_PROPERTIES_BYTES
+            require(len(json.dumps(receipt, allow_nan=False).encode()) <= ceiling, "SUPERVISION_RECEIPT_SIZE_LIMIT")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         receipt = {"schema": SCHEMA, "state": "NO_VERIFICADO", "slot": slot,
                    "checked_at": datetime.now(timezone.utc).isoformat(), "reason": code(str(exc)) or "SUPERVISION_SAMPLE_FAILED"}
@@ -3182,11 +3578,13 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile, *extra = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"},
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20"},
                     "SUPERVISION_PROFILE_INVALID")
-            require(len(extra) == int(profile in {"2", "14", "15", "16", "17"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
+            require(len(extra) == int(profile in {"2", "14", "15", "16", "17", "19", "20"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
             census = json.loads(base64.urlsafe_b64decode(extra[0])) if extra else None
-            receipt = (full_database_diagnostic(product, tree, slot, source_counts=profile == "18") if profile in {"12", "18"} else
+            receipt = (timer_properties_diagnostic(product, tree, slot, census) if profile == "20" else
+                       financial_values_diagnostic(product, tree, slot, census) if profile == "19" else
+                       full_database_diagnostic(product, tree, slot, source_counts=profile == "18") if profile in {"12", "18"} else
                        host_capacity_diagnostic(product, tree, slot) if profile == "11" else
                        deploy_lock_sample(product, tree, slot) if profile == "10" else
                        sample(product, tree, slot, wheel=profile in {"1", "5", "7", "8", "9", "15"}, closed_session=profile in {"2", "16", "17"},
@@ -3204,3 +3602,4 @@ if __name__ == "__main__":
         print(json.dumps(receipt, sort_keys=True))
     else:
         raise SystemExit(main())
+
