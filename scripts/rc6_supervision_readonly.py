@@ -2927,6 +2927,62 @@ def archive_source_counts(database, cold, deadline):
             "history_canonical": total, "canonical_by_source": canonical}
 
 
+def fci_paper_inventory_diagnostic(database, path, candidate, tree):
+    """Read only the latest PAPER receipt and aggregate invalid cached identities."""
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+            db.execute("PRAGMA query_only=ON")
+            event = db.execute("""SELECT event_at,source,
+                CASE WHEN length(CAST(detail AS BLOB))<=1000 THEN detail END
+                FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                WHERE event_type='FCI_PAPER_TICK' ORDER BY julianday(event_at) DESC,id DESC LIMIT 1""").fetchone()
+        if not event or event[1] != "PRODUCTION_PAPER" or not isinstance(event[2], str):
+            return {"state": "NO_VERIFICADO", "reason": "FCI_TICK_UNAVAILABLE"}
+        tick = json.loads(event[2])
+        at = instant(tick.get("evaluated_at"))
+        event_at = instant(event[0])
+        if (not at or not event_at or event_at < at or tick.get("release") != [candidate, tree]
+                or tick.get("real_routes_used") != []):
+            return {"state": "NO_VERIFICADO", "reason": "FCI_TICK_NOT_BOUND"}
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            require(stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1 and 0 < metadata.st_size <= 8*1024**2,
+                    "FCI_REFERENCE_FILE_INVALID")
+            raw = stream.read(metadata.st_size + 1)
+            require(len(raw) == metadata.st_size, "FCI_REFERENCE_FILE_CHANGED")
+        ref = json.loads(raw)
+        if ((ref.get("schema"), ref.get("source"), ref.get("decision_effect")) !=
+                ("rc6-iol-family-reference-v1", "IOL_REST", "OBSERVE_ONLY")
+                or ref.get("real_money_authorized") is not False):
+            return {"state": "NO_VERIFICADO", "reason": "FCI_REFERENCE_ENVELOPE_UNVERIFIED"}
+        seen = datetime.fromtimestamp(metadata.st_mtime, timezone.utc)
+        result = {"state": "OBSERVED", "clock": clock(tick["evaluated_at"]), "code": code(tick.get("code")),
+                  "market_cache_clock": clock(ref.get("refreshed_at")), "file_clock": seen.isoformat(),
+                  "file_predates_tick": seen <= at}
+        assets = ref.get("fci_asset_references")
+        if not isinstance(assets, dict):
+            return {**result, "symbols": None, "violations": {"MISSING_OR_NON_OBJECT_ASSET_INVENTORY": 1}}
+        problems = Counter()
+        samples = []
+        for symbol, value in assets.items():
+            if not isinstance(value, dict):
+                reasons = ["ASSET_ROW_NOT_OBJECT"]
+            else:
+                observed = instant(value.get("observed_at"))
+                reasons = [reason for reason, mismatch in
+                           (("SYMBOL_MISMATCH", value.get("asset") != symbol),
+                            ("MARKET_MISMATCH", value.get("market") != "BCBA"),
+                            ("TRANSPORT_MISMATCH", value.get("transport") != "IOL_REST"),
+                            ("OBSERVED_AT_INVALID", observed is None),
+                            ("OBSERVED_AFTER_TICK", observed is not None and observed > at)) if mismatch]
+            problems.update(reasons)
+            if reasons and len(samples) < 8 and re.fullmatch(r"[A-Z0-9._-]{1,40}", symbol):
+                samples.append({"instrument": symbol, "reasons": reasons})
+        return {**result, "symbols": len(assets), "violations": dict(problems), "examples": samples}
+    except (OSError, TypeError, ValueError, sqlite3.Error, AttributeError, KeyError):
+        return {"state": "NO_VERIFICADO", "reason": "FCI_INVENTORY_READ_UNAVAILABLE"}
+
+
 def full_database_diagnostic(product, tree, slot, *, source_counts=False):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
@@ -2951,11 +3007,13 @@ def full_database_diagnostic(product, tree, slot, *, source_counts=False):
         started = monotonic()
         if source_counts:
             archive = archive_source_counts(database, cold, started + 135)
+            fci = fci_paper_inventory_diagnostic(database, no_alias(ROOT / "data/market/iol_family_reference_latest.json"),
+                                                 candidate, tree)
             require(database_snapshot(database) == before, "ARCHIVE_DATABASE_IDENTITY_CHANGED")
             return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot,
                     "observed_at": datetime.now(timezone.utc).isoformat(), "elapsed_seconds": round(monotonic() - started, 3),
                     "product_sha": product, "source_tree": tree, "source_sha": candidate, "image_id": current["image_id"],
-                    "release_attempt": current["attempt"], "phase": "CLOSED", "archive": archive,
+                    "release_attempt": current["attempt"], "phase": "CLOSED", "archive": archive, "fci_paper": fci,
                     "read_only": True, "ppi_watch_queried": False, "provider_requests_generated": 0,
                     "orders_guard": "BLOCKED", "real_orders_sent": before["real_orders_sent"]}
         with closing(sqlite3.connect(cold.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as connection:
