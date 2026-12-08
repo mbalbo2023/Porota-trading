@@ -59,7 +59,7 @@ FAMILIES = (
 )
 FAMILY_REASON = {
     "FUTUROS": "IOL_A3_MARKET_UNVERIFIED",
-    "CAUCIONES": "CAUCION_REPO_BOOK_AUTHORITY_MISSING",
+    "CAUCIONES": "IOL_REPO_REFERENCE_MISSING",
     "FCI": "IOL_FUND_TERMS_AND_NAV_UNVERIFIED",
 }
 
@@ -288,7 +288,7 @@ def test_iol_workers_observe_samples_and_hold_unqualified_cauciones(tmp_path, mo
     cutoff = cauciones.paper_schedule(AT)["order_cutoff_at"]
     cauciones.run_worker(store, sweep, clock_fn=lambda: cutoff - timedelta(minutes=1))
     assert (sweep.row["state"], sweep.row["code"], sweep.row["real_orders_sent"]) == (
-        "HOLD", "CAUCION_REPO_BOOK_AUTHORITY_MISSING", 0)
+        "HOLD", "IOL_REPO_REFERENCE_MISSING", 0)
     assert transport.calls == initial_calls
     cauciones.run_worker(store, ObserveOneCycle("paper_caucion_cash_sweep_state"),
                          clock_fn=lambda: cutoff - timedelta(seconds=30))
@@ -296,7 +296,7 @@ def test_iol_workers_observe_samples_and_hold_unqualified_cauciones(tmp_path, mo
                          clock_fn=lambda: cutoff)
     with store.connect() as conn:
         attempts = conn.execute("""SELECT status,code FROM paper_caucion_cash_sweep_attempts""").fetchall()
-        assert [tuple(row) for row in attempts] == [("HOLD", "CAUCION_REPO_BOOK_AUTHORITY_MISSING")]
+        assert [tuple(row) for row in attempts] == [("HOLD", "IOL_REPO_REFERENCE_MISSING")]
         assert conn.execute("SELECT count(*) FROM paper_fills").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM paper_cauciones").fetchone()[0] == 0
 

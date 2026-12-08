@@ -227,9 +227,92 @@ def _scanner_iol_error(error):
             return f"IOL_HTTP_{error.status_code}"
         if re.fullmatch(r"IOL_[A-Z0-9_]{1,100}", str(error)):
             return str(error)
+        return "IOL_MARKET_OBSERVATION_FAILED"
     if iol_gateway_reader_needs_reattach(error):
         return "IOL_GATEWAY_UNAVAILABLE"
-    return "IOL_MARKET_OBSERVATION_FAILED"
+    # This try also contains local quote persistence and PAPER admission.
+    # A Python/SQLite failure there must not be attributed to an IOL outage.
+    if isinstance(error, sqlite3.Error):
+        return "SCANNER_SQLITE_ERROR"
+    if isinstance(error, TimeoutError):
+        return "SCANNER_TIMEOUT"
+    if isinstance(error, OSError):
+        return "SCANNER_OS_ERROR"
+    if isinstance(error, ArithmeticError):
+        return "SCANNER_ARITHMETIC_ERROR"
+    if isinstance(error, (ValueError, TypeError, KeyError)):
+        return "SCANNER_INVALID_INPUT"
+    return "SCANNER_INTERNAL_ERROR"
+
+
+def _scanner_exception_type(error):
+    """Public Python type metadata only; never exception args, repr or traceback."""
+    kind = type(error)
+    result = {
+        "module": kind.__module__ if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,63}", kind.__module__) else "unknown",
+        "class": kind.__name__ if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,47}", kind.__name__) else "Exception",
+    }
+    if isinstance(error, sqlite3.Error):
+        sql_code = getattr(error, "sqlite_errorname", None)
+        if isinstance(sql_code, str) and re.fullmatch(r"SQLITE_[A-Z0-9_]{1,64}", sql_code):
+            result["sqlite_code"] = sql_code
+    if isinstance(error, OSError) and type(error.errno) is int and 0 < error.errno <= 4095:
+        result["errno"] = error.errno
+    return result
+
+
+def _record_scanner_failure(store, symbol, error, *, iol, phase, identity=None,
+                            quote_observed_at=None, cycle_started=None):
+    """Keep the legacy counter and a causal, indexed receipt in one transaction."""
+    classify = _scanner_iol_error if iol else _scanner_ppi_error
+    reason = classify(error)
+    root, seen = error, {id(error)}
+    for _ in range(5):
+        cause = root.__cause__ or (None if root.__suppress_context__ else root.__context__)
+        if cause is None or id(cause) in seen:
+            break
+        seen.add(id(cause))
+        root = cause
+    safe_part = re.compile(r"[A-Z0-9][A-Z0-9./_-]{0,47}\Z")
+    safe_symbol = symbol if isinstance(symbol, str) and safe_part.fullmatch(symbol) else "UNVERIFIED"
+    payload = {
+        "schema": "rc6.scanner.failure.v1", "market_provider": "IOL_REST" if iol else "PPI",
+        "phase": phase if phase in {"IDENTITY", "TRADE_REFRESH", "QUOTE_READ", "QUOTE_PERSIST",
+                                     "TEMPORAL_GUARD", "PAIR_EVIDENCE", "PAPER_ENTRY", "STATE_WRITE"} else "UNKNOWN",
+        "symbol": safe_symbol, "reason": reason,
+        "exception": _scanner_exception_type(root),
+    }
+    if root is not error:
+        payload["raised"] = _scanner_exception_type(error)
+        payload["cause_code"] = classify(root)
+    if (isinstance(identity, (tuple, list)) and len(identity) == 5
+            and all(isinstance(part, str) and safe_part.fullmatch(part) for part in identity)):
+        payload["identity"] = list(identity)
+    for name, value in (("quote_observed_at", quote_observed_at), ("cycle_started", cycle_started)):
+        try:
+            parsed = datetime.fromisoformat(value) if isinstance(value, str) and len(value) <= 40 else None
+            if parsed is not None and parsed.utcoffset() is not None:
+                payload[name] = parsed.isoformat()
+        except (ValueError, OverflowError):
+            pass
+    build = os.getenv("POROTA_BUILD_SHA", "")
+    if re.fullmatch(r"[0-9a-f]{40}", build):
+        payload["source_sha"] = build
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    for optional in ("raised", "source_sha", "cycle_started"):
+        if len(encoded) <= 1000:
+            break
+        # PaperStore.event's legacy payload budget is 1,000 characters.
+        # Retain the original cause and exact identity instead of broken JSON.
+        payload.pop(optional, None)
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    at = now_iso()
+    with store.connect() as connection:
+        connection.executemany("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)", (
+            (at, "PRODUCTION_PAPER", "DATA_ERROR", None, f"{safe_symbol}: {reason}"),
+            (at, "PRODUCTION_PAPER", "SCANNER_FAILURE", None, encoded),
+        ))
+    return reason
 
 
 # Calendario BYMA RC6, fuente auditada: https://www.byma.com.ar/mercado/calendario-bursatil
@@ -4149,6 +4232,7 @@ def run():
                 symbol_clock = time.perf_counter()
                 symbol_timings = {} if iol else None
                 requested_before = cycle_requested
+                failure_phase, failure_identity, failure_quote_clock = "IDENTITY", None, None
                 try:
                     request_key = (symbol, asset_class, settlement)
                     scope = scopes.get(request_key, {})
@@ -4159,6 +4243,7 @@ def run():
                         scope_identity = next(iter(exact_opened)) if len(exact_opened) == 1 else None
                     elif priority == "OPENED_CRITICAL":
                         priority = "DISCOVERY"
+                    failure_identity = scope_identity
                     if scope_identity is None:
                         cycle_identity_rejections += 1
                         cycle_failures += 1
@@ -4166,6 +4251,7 @@ def run():
                         store.event("DATA_REJECTED", f"{symbol}: {reason}")
                         continue
                     if iol and priority != "OPENED_CRITICAL":
+                        failure_phase = "TRADE_REFRESH"
                         key = tuple(scope_identity)
                         stream_result = _refresh_iol_trade_before_dispatch(
                             reader, key, stream_states.get(key), ws_trade_times.get(key), datetime.now(timezone.utc))
@@ -4180,10 +4266,12 @@ def run():
                         elapsed = (datetime.now(timezone.utc) - ws_receipt_times[tuple(scope_identity)]).total_seconds()
                         if elapsed >= 0:
                             symbol_timings["ws_received_to_confirmation_ms"] = elapsed * 1000
+                    failure_phase = "QUOTE_READ"
                     q = _read_scanner_quote(reader, store, symbol, asset_class, settlement,
                         priority=priority, identity=scope_identity, scanner_primary=scanner_primary,
                         catalog_read_error=catalog_read_error, persist_iol=iol, observation_hold=observation_hold,
                         timings=symbol_timings)
+                    failure_phase, failure_quote_clock = "QUOTE_PERSIST", q.observed_at
                     if coverage and tuple(scope_identity) == coverage.get("rest_followed_trade"):
                         coverage["followed_book"] = book_followup(
                             coverage.get("followed_trade_received_at"), q.book_at, q.observed_at)
@@ -4201,10 +4289,12 @@ def run():
                     if not iol:
                         store.add_quote(q)
                     quotes[(symbol, asset_class, settlement, q.currency, q.market)] = q
+                    failure_phase = "TEMPORAL_GUARD"
                     if _scanner_trade_temporal_rejection(
                             q, broker, store, checked_at=now_iso(), observe_only=bool(observation_hold)):
                         cycle_temporal_rejections += 1
                         continue
+                    failure_phase = "PAIR_EVIDENCE"
                     if iol and asset_class in PAPER_SPOT_FAMILIES and (pair := paired_sample(q, scope_identity)):
                         iol_pairs.append(pair)
                         confirmed_trades[tuple(scope_identity)] = (
@@ -4213,6 +4303,7 @@ def run():
                     # The independent EXIT supervisor can use the exact
                     # persisted Book without granting a new entry or cash.
                     if not observation_hold:
+                        failure_phase = "PAPER_ENTRY"
                         allow_openings, opening_reason = _scanner_opening_capacity(
                             request_key, focus=focus, feasibility=feasibility)
                         # La apertura de CEDEAR exige rueda regular de su subyacente.
@@ -4228,14 +4319,16 @@ def run():
                             ),
                         )
                     cycle_ok += 1
+                    failure_phase = "STATE_WRITE"
                     store.state(last_market_data_at=q.observed_at)
                 except ReadOnlyPolicyViolation as exc:
                     store.event("HTTP_BLOCKED", str(exc))
                     store.state(process_state="DEGRADED", detail="La barrera bloqueo una ruta no permitida.")
                 except Exception as exc:
                     cycle_failures += 1
-                    read_error = read_error_code(exc)
-                    store.event("DATA_ERROR", f"{symbol}: {read_error}")
+                    read_error = _record_scanner_failure(
+                        store, symbol, exc, iol=iol, phase=failure_phase, identity=failure_identity,
+                        quote_observed_at=failure_quote_clock, cycle_started=cycle_started)
                     if (session_invalid(exc) or _scanner_gateway_reader_lost(exc)
                             or iol and iol_gateway_reader_needs_reattach(exc)):
                         cycle_session_invalid = True

@@ -142,6 +142,17 @@ def fixed_income_strategy_inputs(store, quote, decision_at, *, directory=None,
     pin = (manifest_sha256 if manifest_sha256 is not None else
            os.getenv("POROTA_FI_EVIDENCE_MANIFEST_SHA256", ""))
     if not pin:
+        if (manifest_sha256 is None and directory is None
+                and quote.metadata_source == "IOL_REST"
+                and os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST"):
+            from rc6_fixed_income_paper_model import strategy_inputs
+            try:
+                return strategy_inputs(store, quote, decision_at)
+            except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError) as exc:
+                code = str(exc)
+                raise FixedIncomeEvidenceError(
+                    code if re.fullmatch(r"(?:FI_|IOL_)[A-Z0-9_]+", code)
+                    else "FI_MODEL_INPUTS_UNAVAILABLE") from exc
         _fail("FI_EVIDENCE_RELEASE_PIN_MISSING")
     root = Path(directory if directory is not None else os.getenv(
         "POROTA_FI_EVIDENCE_DIRECTORY", str(Path(store.path).parent / "fixed-income-evidence")))

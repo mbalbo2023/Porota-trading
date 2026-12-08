@@ -28,7 +28,7 @@ SCHEDULE_FILE = Path(__file__).with_name("debt_schedule_coverage_20261205.json")
 SCHEDULE_SHA256 = "2c2f83399cd2b45249713e804182513760e33f12082fad5bfa883ba4968c412e"
 OBSERVED = "OBSERVED_INPUT_MODEL"
 REPLAY = "HISTORICAL_REPLAY"
-FAMILIES = ("BONOS", "OBLIGACIONES")
+FAMILIES = ("BONOS", "LETRAS", "OBLIGACIONES")
 HORIZON = timedelta(minutes=30)
 BOOK_TTL = timedelta(seconds=MAX_BOOK_AGE_SECONDS)
 MAX_QUANTITY = Decimal(10)  # VN, per case
@@ -598,11 +598,13 @@ def evaluate(sources, as_of):
     market_at = _source_date(market["known_at"])
     day = at.astimezone(TZ).date().isoformat()
     groups = _receipt_groups(snapshot, at)
-    cases, terms_by_key = [], {}
+    cases, terms_by_key, dated_candidates = [], {}, {}
     if at >= prior_at:
         for family in FAMILIES:
             for variant in prior["families"][family]["variants"]:
                 key = tuple(variant["identity"])
+                if key[2:] == ("BYMA", "ARS", "A-24HS"):
+                    dated_candidates[key] = prior_at
                 if (key[2:] != ("BYMA", "ARS", "A-24HS") or
                         variant["provider_flow_check"]["status"] != "RECONCILED_PROVIDER_CALCULATION"):
                     continue
@@ -636,11 +638,15 @@ def evaluate(sources, as_of):
             book = books.get(k[0])
             if isinstance(book, dict) and _exact(k, book) and _source_date(receipt["known_at"]) <= at:
                 quoted.add(k)
-    for key in sorted(set(groups) | set(terms_by_key) | set(active) | quoted):
+    for key in sorted(set(groups) | set(terms_by_key) | set(active) | quoted | set(dated_candidates)):
         base = terms_by_key.get(key)
         receipt = coverage.get(key)
         opened = active.get(key, [])
         case = _row(key, day, OBSERVED, base or missing)
+        if not base and key in dated_candidates:
+            case["source_at"] = dated_candidates[key].isoformat()
+            case["evidence"].update(identity_source=FAMILY_SOURCE_RECORD_SHA256,
+                                    identity_known_at=case["source_at"])
         try:
             if key[2:] != ("BYMA", "ARS", "A-24HS"):
                 raise ValueError("FI_SHADOW_VARIANT_UNSUPPORTED")
@@ -679,4 +685,12 @@ def evaluate(sources, as_of):
             else:
                 case["reason"] = reason
         cases.append(case)
+    for family in FAMILIES:
+        if not any(row["family"] == family for row in cases):
+            cases.append({"family": family, "instrument": family, "currency": "ARS", "state": "HOLD",
+                          "basis": OBSERVED, "source_at": None,
+                          "reference": "FI-IDENTITY-MISSING:" + family,
+                          "reason": "FI_SHADOW_EXACT_IDENTITY_REQUIRED", "events": [],
+                          "detail": {"identity": None, "coupon_cash_booked": False},
+                          "evidence": {"authority": "SHADOW_ONLY", "entry_authority": False}})
     return cases

@@ -172,7 +172,8 @@ def iol_reviewed_policy(store, identity, contract, at):
         raise ValueError(reason)
     pin = os.getenv(POLICY_PIN, "")
     if not pin:
-        raise ValueError("FI_IOL_PRICE_AND_DEPTH_POLICY_PIN_MISSING")
+        from rc6_fixed_income_paper_model import market_policy
+        return market_policy(store, identity, contract, at)
     pin = _digest(pin)
     release = sale_release_anchor(os.getenv("POROTA_BUILD_SHA"), os.getenv("POROTA_CANDIDATE_TREE_SHA"))
     root = Path(os.getenv("POROTA_FI_EVIDENCE_DIRECTORY",

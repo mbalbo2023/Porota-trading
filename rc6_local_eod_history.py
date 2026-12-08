@@ -3,7 +3,9 @@
 Copies existing 1m/5m candle revisions to the existing cold HIST_DB_PATH.
 Daily sampled ranges remain a separate quality-qualified projection in that
 same database. They never enter provider OHLC or History v2 canonical tables.
-No broker, provider, HOT writer or PPI Watch is reachable from this module.
+The local copier never reaches a broker, provider, HOT writer or PPI Watch.
+Its existing CLI also runs a separate bounded native IOL daily-reference
+step after the local copy; that evidence never enters sampled/canonical OHLC.
 """
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -346,8 +348,27 @@ def consolidate(source_path, history_path, *, as_of, batch_size=MAX_ROWS, free_b
 
 def main():
     from cg_paper_workspace import database_path
-    result=consolidate(database_path(),os.getenv('HIST_DB_PATH','/app/data/market_history.db'),
+    started = time.monotonic()
+    database = database_path()
+    result=consolidate(database,os.getenv('HIST_DB_PATH','/app/data/market_history.db'),
                        as_of=datetime.now(timezone.utc))
+    if os.getenv('POROTA_RC6_MARKET_PROVIDER') == 'IOL_REST':
+        current = datetime.now(timezone.utc)
+        local = current.astimezone(TZ)
+        remaining = 38 - (time.monotonic() - started)
+        if not calendar.es_dia_habil_operativo(local.date()) or current < byma_eod_publication_floor(current):
+            result['iol_native_eod'] = {'state':'NOT_DUE', 'reason':'POSTCLOSE_NATIVE_WINDOW_REQUIRED'}
+        elif remaining < 6:
+            # Preserve the existing 45-second process deadline even after a
+            # worst-case cold batch. The next five-minute tick resumes it.
+            result['iol_native_eod'] = {'state':'DEFERRED', 'reason':'LOCAL_ARCHIVE_PROCESS_BUDGET'}
+        else:
+            from rc6_iol_daily_eod import collect
+            try:
+                result['iol_native_eod'] = collect(db_path=database, budget_seconds=min(8, remaining-5))
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                result['iol_native_eod'] = {'state':'NO_VERIFICADO', 'reason':'IOL_EOD_COLLECTION_FAILED',
+                                            'exception_class':type(exc).__name__}
     print(json.dumps(result,sort_keys=True))
     # BACKLOG means a committed bounded batch with durable cursor. The existing
     # timer drains the next batch; blocked/deferred/corrupt remain failures.

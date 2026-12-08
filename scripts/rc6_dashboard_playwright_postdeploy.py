@@ -18,11 +18,12 @@ import selectors
 import shlex
 import socket
 from socketserver import UnixStreamServer
+import stat
 import subprocess
 import sys
 import time
-from urllib.parse import parse_qs, urljoin, urlsplit
-from uuid import uuid4
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+from uuid import UUID, uuid4
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -44,6 +45,101 @@ NAVIGATION_LABELS = {item.path: item.label for item in DESTINATIONS} | {
 SUBROUTES = {item.key: tuple(view_path(item, tab) for tab, _ in item.visible_tabs) for item in DESTINATIONS}
 HISTORICAL_ANNUAL_PATH = "/analitica/anual"
 DETAIL_LIMIT = 60
+SEMANTIC_PATH = "/__rc6_readonly_source_evidence"
+REPORT_LIMIT = 16 * 1024 * 1024
+RELEASE_REPORTS = {
+    "paper_retrospective": ("rc6_paper_retrospective_latest.json", "rc6.paper-retrospective.v1", "NATIVE_PAPER_WAL", "dataset_id"),
+    "scalping": ("scalping_retrospective_latest.json", "rc6.scalping-retrospective.v1", "RETAINED_NATIVE_PAPER_SQLITE", "paper_dataset_id"),
+}
+EVIDENCE_FIELDS = ("status", "observed_at", "source", "source_sha", "deployment_sha", "observed", "target",
+                   "missing_keys", "extra_keys", "previous_keys", "ambiguous_keys", "unresolved_keys",
+                   "generation", "generation_started_at", "evaluated_at", "session_date", "date_ar", "expected_session_date",
+                   "reference_verified_native_series", "reference_required_native_series")
+SOURCE_PROBE = """import json,sys,sqlite3
+from rc6_validation_projection import read
+from scripts.rc6_dashboard_playwright_postdeploy import milestone_source_contract
+from cg_paper_workspace import database_path
+if sys.argv[1] in {'paper_retrospective','scalping'}:
+ from scripts.rc6_dashboard_playwright_postdeploy import read_release_report
+ sys.stdout.buffer.write(read_release_report(sys.argv[1],expected_sha=sys.argv[2]))
+elif sys.argv[1]=='validation':
+ print(json.dumps(milestone_source_contract(read()),separators=(',',':')))
+else:
+ with sqlite3.connect(database_path().as_uri()+'?mode=ro',uri=True,timeout=.2) as db:
+  db.execute('PRAGMA query_only=ON')
+  rows=db.execute(\"SELECT detail FROM paper_events INDEXED BY idx_shadow_event_type_at_jd WHERE event_type='FCI_PAPER_TICK' ORDER BY julianday(event_at) DESC,id DESC LIMIT 12\").fetchall()
+  found=[value for row in rows if len(row[0].encode())<=32768 for value in [json.loads(row[0])] if value.get('evaluated_at')==sys.argv[2]]
+  print(json.dumps(found[0] if len(found)==1 else {},separators=(',',':')))
+"""
+
+
+def semantic_request(target):
+    query = parse_qs(target.query, keep_blank_values=True)
+    require(target.path == SEMANTIC_PATH and not target.netloc and not target.scheme
+            and all(len(values) == 1 for values in query.values()), "DASHBOARD_SOURCE_REQUEST_SCOPE")
+    kind, stamp = query.get("kind", [""])[0], query.get("at", [""])[0]
+    require(kind in {"validation", "fci", *RELEASE_REPORTS}
+            and set(query) == ({"kind", "at"} if kind == "fci" else {"kind"})
+            and (kind != "fci" or re.fullmatch(r"[0-9T:.+Z-]{20,40}", stamp)), "DASHBOARD_SOURCE_REQUEST_SCOPE")
+    return kind, stamp
+
+
+def validate_release_report(raw, kind, *, expected_sha, dataset=None, known_at=None, now=None):
+    require(kind in RELEASE_REPORTS and isinstance(raw, bytes) and 0 < len(raw) <= REPORT_LIMIT,
+            "DASHBOARD_RELEASE_REPORT_SIZE_OR_SCOPE")
+    _, schema, source, dataset_field = RELEASE_REPORTS[kind]
+    value = json.loads(raw)
+    require(isinstance(value, dict) and value.get("schema") == schema and value.get("source") == source
+            and value.get("release_sha") == expected_sha and re.fullmatch(r"[0-9a-f]{40}", expected_sha),
+            "DASHBOARD_RELEASE_REPORT_PROVENANCE")
+    identity = value.get(dataset_field)
+    require(isinstance(identity, str) and str(UUID(identity)) == identity and (dataset is None or identity == dataset),
+            "DASHBOARD_RELEASE_REPORT_DATASET")
+    clock = datetime.fromisoformat(str(value.get("known_at")).replace("Z", "+00:00"))
+    require(clock.tzinfo is not None and clock.utcoffset() is not None
+            and clock <= (now or datetime.now(timezone.utc))
+            and (known_at is None or clock == datetime.fromisoformat(known_at.replace("Z", "+00:00"))),
+            "DASHBOARD_RELEASE_REPORT_CLOCK")
+    if kind == "paper_retrospective":
+        safety = value.get("safety") or {}
+        require(value.get("state") == "COMPLETE" and safety.get("mode") == "PRODUCTION_PAPER"
+                and type(safety.get("native_real_orders_sent")) is int and safety["native_real_orders_sent"] == 0,
+                "DASHBOARD_RELEASE_REPORT_PAPER_SAFETY")
+    else:
+        require(value.get("state") in {"OBSERVED", "PARTIAL"} and type(value.get("real_orders_sent")) is int
+                and value["real_orders_sent"] == 0, "DASHBOARD_RELEASE_REPORT_PAPER_SAFETY")
+    return value
+
+
+def read_release_report(kind, *, expected_sha):
+    from cg_paper_workspace import artifact_root, checked_path, database_path, read_identity
+
+    require(kind in RELEASE_REPORTS and os.getenv("POROTA_BUILD_SHA") == expected_sha,
+            "DASHBOARD_RELEASE_REPORT_RELEASE")
+    database = database_path()
+    path = checked_path(artifact_root(database) / "reports" / RELEASE_REPORTS[kind][0])
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and 0 < before.st_size <= REPORT_LIMIT,
+                "DASHBOARD_RELEASE_REPORT_FILE")
+        raw = stream.read(REPORT_LIMIT + 1)
+        after = os.fstat(stream.fileno())
+    require((before.st_ino, before.st_size, before.st_mtime_ns) == (after.st_ino, after.st_size, after.st_mtime_ns)
+            and len(raw) == before.st_size, "DASHBOARD_RELEASE_REPORT_CHANGED")
+    validate_release_report(raw, kind, expected_sha=expected_sha, dataset=read_identity(database)["dataset_id"])
+    return raw
+
+
+def container_report_bytes(docker, current, kind):
+    """The generic Docker text reader caps at 1 MiB and strips bytes; do neither here."""
+    require(kind in RELEASE_REPORTS, "DASHBOARD_RELEASE_REPORT_SCOPE")
+    command = ("/usr/bin/docker", "--host", f"unix://{docker.identity.socket}", "container", "exec",
+               current["roles"]["dashboard"], "python", "-B", "-c", SOURCE_PROBE, kind, current["source_sha"])
+    result = docker.run(command, check=False, text=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        timeout=15, env=docker.identity.environment(), cwd="/")
+    require(result.returncode == 0 and isinstance(result.stdout, bytes) and 0 < len(result.stdout) <= REPORT_LIMIT,
+            "DASHBOARD_RELEASE_REPORT_CONTAINER_READ")
+    return result.stdout
 SECONDARY_ROUTES = {"/validacion": "sistema/validacion", "/sistema/validacion?channel=campaign": "sistema/validacion",
                     "/sistema/scheduler?offset=20": "sistema/scheduler",
                     "/trading/cauciones?caucion_view=decisiones": "trading/cauciones",
@@ -165,6 +261,30 @@ def serve(expected, socket_path):
 
             def do_GET(self):
                 target = urlsplit(self.path)
+                if target.path == SEMANTIC_PATH and not target.netloc and not target.scheme:
+                    try:
+                        kind, stamp = semantic_request(target)
+                    except ValueError:
+                        self.send_error(404)
+                        return
+                    try:
+                        report = kind in RELEASE_REPORTS
+                        if report:
+                            body = container_report_bytes(manager.docker, current, kind)
+                        else:
+                            raw = manager.docker.call("container", "exec", current["roles"]["dashboard"],
+                                "python", "-B", "-c", SOURCE_PROBE, kind, stamp, timeout=12)
+                            body = json.dumps(json.loads(raw), separators=(",", ":")).encode()
+                        require(len(body) <= (REPORT_LIMIT if report else BODY_LIMIT), "DASHBOARD_SOURCE_EVIDENCE_SIZE")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+                        self.send_error(502)
+                    return
                 if (target.netloc or target.scheme or "token" in parse_qs(target.query, keep_blank_values=True) or
                         target.path not in CANONICAL_PATHS.keys() | {"/health", "/validacion", "/favicon.ico"}):
                     self.send_error(404)
@@ -583,11 +703,53 @@ def audit_selected_identity(page, base_url, deadline):
             "unverified_labels": unknown_rollup(findings)}
 
 
-def audit_milestones(page, receipt):
+def criterion_source_contract(check):
+    check = check if isinstance(check, dict) else {}
+    return {key: str(check[key] if check.get(key) is not None else ("NO_VERIFICADO" if key == "status" else ""))
+            for key in EVIDENCE_FIELDS if check.get(key) is not None or key in EVIDENCE_FIELDS[:5]}
+
+
+def milestone_source_contract(snapshot):
+    """Bounded public evidence fields only, taken directly from the installed reader."""
+    from em_validation_campaign_rc6 import MILESTONES
+    from rc6_validation_dynamic import pending_criteria
+
+    result = {}
+    for milestone in MILESTONES:
+        row = snapshot.get("milestones", {}).get(milestone.code, {})
+        checks = row.get("criteria_evidence") or pending_criteria(milestone)
+        groups = {"campaign-criterion": {name: checks.get(name) for name in milestone.exit_criteria},
+                  "campaign-context": row.get("context_evidence") or {}}
+        daily = snapshot.get("daily_evidence", {}).get("milestones", {}).get(milestone.code)
+        if isinstance(daily, dict):
+            groups.update({"daily-criterion": daily.get("criteria_evidence") or {},
+                           "daily-context": daily.get("context_evidence") or {}})
+        result[milestone.code] = {kind: {name: criterion_source_contract(check) for name, check in values.items()}
+                                  for kind, values in groups.items() if values}
+    return result
+
+
+def validate_milestone_contract(code, groups, expected=None):
+    from em_validation_campaign_rc6 import MILESTONE_BY_CODE
+
+    criteria = groups.get("campaign-criterion", {})
+    require(set(criteria) == set(MILESTONE_BY_CODE[code].exit_criteria), "DASHBOARD_MILESTONE_CRITERIA_SCOPE_MISMATCH")
+    for checks in groups.values():
+        for check in checks.values():
+            if check.get("status") == "VERIFICADO":
+                require(all(check.get(key) for key in EVIDENCE_FIELDS[:5]), "DASHBOARD_MILESTONE_VERIFIED_ATTRIBUTION_MISSING")
+            if "observed" in check and "target" in check:
+                require(0 <= int(check["observed"]) <= int(check["target"]), "DASHBOARD_MILESTONE_DENOMINATOR_INVALID")
+    if expected is not None:
+        require(groups == expected, "DASHBOARD_MILESTONE_SOURCE_VALUES_MISMATCH")
+
+
+def audit_milestones(page, receipt, *, expected=None):
     from playwright.sync_api import Error, TimeoutError, expect
 
     scope = page.locator("#terminal-content section[aria-label='Hitos de validación']")
     receipt["milestone_details"] = []
+    receipt["milestone_semantics"] = {}
     findings = []
     for code in ("M" + str(index) for index in range(12)):
         phase = "SECTION"
@@ -615,6 +777,18 @@ def audit_milestones(page, receipt):
             current_pct = panel.locator("[data-current-compliance]")
             historic_pct = panel.locator("[data-historical-compliance]")
             require(not (current_pct.count() and historic_pct.count()), "DASHBOARD_MILESTONE_STALE_SCORE_MIXED")
+            groups = {}
+            for node in dialog.locator("[data-evidence-kind]").all():
+                kind = node.get_attribute("data-evidence-kind")
+                if kind not in {"campaign-criterion", "campaign-context", "daily-criterion", "daily-context"}:
+                    continue
+                key = node.get_attribute("data-criterion")
+                check = {field: node.get_attribute("data-" + field.replace("_", "-"))
+                         for field in EVIDENCE_FIELDS if node.get_attribute("data-" + field.replace("_", "-")) is not None}
+                require(bool(node.locator("dd").inner_text().strip()), "DASHBOARD_MILESTONE_REASON_MISSING")
+                groups.setdefault(kind, {})[key] = check
+            validate_milestone_contract(code, groups, expected.get(code) if expected is not None else None)
+            receipt["milestone_semantics"][code] = groups
             if code == "M1":
                 selector = "[data-criterion='real_orders_sent=0']"
                 require(dialog.locator("[data-evidence-kind='campaign-criterion']" + selector).count() == 1,
@@ -640,7 +814,7 @@ def audit_milestones(page, receipt):
     receipt["milestone_unverified_labels"] = unknown_rollup(findings)
 
 
-def audit_learning_receipts(page, base_url, receipt, *, installed=False):
+def audit_learning_receipts(page, base_url, receipt, *, installed=False, milestone_expected=None):
     from playwright.sync_api import expect
 
     learning = receipt["learning_receipts"] = {}
@@ -673,7 +847,9 @@ def audit_learning_receipts(page, base_url, receipt, *, installed=False):
     link = navigation.get_by_role("link", name="Recibos M0 a M11", exact=True)
     response = click_document(page, link, path + "?channel=receipts", learning.setdefault("receipt_navigation", {}))
     require(response.status == 200, "DASHBOARD_LEARNING_RECEIPTS_NAVIGATION_FAILED")
-    audit_milestones(page, learning)
+    audit_milestones(page, learning, expected=milestone_expected)
+    require(learning["milestone_semantics"] == receipt.get("milestone_semantics"),
+            "DASHBOARD_MILESTONE_ROUTES_DIFFER")
 
     progress = page.get_by_role("link", name="Avance por rueda", exact=True)
     response = click_document(page, progress, path + "?channel=receipt-history", learning.setdefault("history_navigation", {}))
@@ -965,6 +1141,113 @@ def audit_family_execution(page, base_url, receipt, *, installed):
         page.goto(base_url + path, wait_until="domcontentloaded", timeout=8_000)
 
 
+def source_evidence(page, base_url, kind, stamp=""):
+    reply = page.request.get(base_url + SEMANTIC_PATH + "?" + urlencode({"kind": kind, **({"at": stamp} if stamp else {})}),
+                             timeout=15_000)
+    require(reply.ok, "DASHBOARD_DIRECT_SOURCE_READ_FAILED")
+    value = reply.json()
+    require(isinstance(value, dict) and bool(value), "DASHBOARD_DIRECT_SOURCE_RECEIPT_MISSING")
+    return value
+
+
+def export_release_reports(base_url, runtime, destination):
+    """Preserve the exact producer bytes already attested in runtime.json."""
+    details = (runtime.get("release_evidence") or {}).get("details") or {}
+    destination = Path(destination)
+    require(not destination.is_symlink(), "DASHBOARD_RELEASE_REPORT_OUTPUT_ALIAS")
+    destination.mkdir(parents=True, exist_ok=True)
+    origin = urlsplit(base_url)
+    require(origin.scheme == "http" and origin.hostname == "127.0.0.1" and origin.port,
+            "DASHBOARD_RELEASE_REPORT_TUNNEL_REQUIRED")
+    exports = {}
+    for kind, (filename, _, _, dataset_field) in RELEASE_REPORTS.items():
+        expected = (details.get(kind) or {}).get("sha256")
+        require(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected),
+                "DASHBOARD_RELEASE_REPORT_MANIFEST_HASH_MISSING")
+        upstream = HTTPConnection(origin.hostname, origin.port, timeout=30)
+        try:
+            upstream.request("GET", SEMANTIC_PATH + "?" + urlencode({"kind": kind}))
+            response = upstream.getresponse()
+            raw = response.read(REPORT_LIMIT + 1)
+            require(response.status == 200 and hashlib.sha256(raw).hexdigest() == expected,
+                    "DASHBOARD_RELEASE_REPORT_MANIFEST_HASH_MISMATCH")
+        finally:
+            upstream.close()
+        value = validate_release_report(raw, kind, expected_sha=runtime["source_sha"], known_at=details.get("known_at"))
+        require(not (destination / filename).is_symlink(), "DASHBOARD_RELEASE_REPORT_OUTPUT_ALIAS")
+        staged = destination / ("." + filename + "." + uuid4().hex + ".tmp")
+        try:
+            staged.write_bytes(raw)
+            staged.replace(destination / filename)
+        finally:
+            staged.unlink(missing_ok=True)
+        exports[kind] = {"file": "reports/" + filename, "sha256": expected, "bytes": len(raw),
+                         "schema": value["schema"], "dataset_id": value[dataset_field], "known_at": value["known_at"]}
+    require(len({value["dataset_id"] for value in exports.values()}) == 1,
+            "DASHBOARD_RELEASE_REPORT_DATASETS_DIFFER")
+    return exports
+
+
+def validate_fci_receipt_contract(actual, expected):
+    for key, field in (("code", "code"), ("state", "state"), ("at", "evaluated_at"),
+                       ("native", "native_symbols"), ("ars", "native_ars"), ("mandates", "mandated_classes"),
+                       ("unevaluated", "unevaluated_instruments"), ("truncated", "truncated_instruments")):
+        require(actual.get(key) == (str(expected[field]) if expected.get(field) is not None else None),
+                "DASHBOARD_FCI_SOURCE_VALUES_MISMATCH")
+    results = expected.get("instrument_results", [])
+    require(len(actual["instruments"]) == len(results), "DASHBOARD_FCI_SOURCE_SYMBOLS_MISMATCH")
+    for observed, raw in zip(actual["instruments"], results):
+        require(observed["symbol"] == raw["symbol"] and observed["reason"] == raw["code"],
+                "DASHBOARD_FCI_SOURCE_REASON_MISMATCH")
+        for key in ("source", "nav_valuation_date", "nav_known_at", "last_read_at", "redemption_business_days", "redemption_known_at"):
+            require(observed.get(key) == (str(raw[key]) if raw.get(key) is not None else None),
+                    "DASHBOARD_FCI_SOURCE_CLOCKS_MISMATCH")
+    if expected.get("paper_policy"):
+        require(actual.get("policy") == expected["paper_policy"], "DASHBOARD_FCI_POLICY_VERSION_MISMATCH")
+
+
+def audit_fci_paper(page, base_url, receipt, *, installed):
+    from playwright.sync_api import expect
+
+    fund = page.locator("[data-fci-paper]")
+    expect(fund.get_by_role("heading", name="FCI · última evaluación PAPER", exact=True)).to_be_visible()
+    freshness = fund.get_attribute("data-fci-paper")
+    require(freshness in {"FRESH", "STALE", "NO_VERIFICADO"}, "DASHBOARD_FCI_RECEIPT_STATE_INVALID")
+    result = {"state": freshness, "code": fund.get_attribute("data-fci-code")}
+    if freshness == "NO_VERIFICADO":
+        require("recibo" in fund.inner_text().lower(), "DASHBOARD_FCI_MISSING_REASON_ABSENT")
+        receipt["fci_paper"] = result
+        return
+    actual = {key: fund.get_attribute("data-fci-" + key)
+              for key in ("code", "state", "at", "native", "ars", "mandates", "unevaluated", "truncated")}
+    actual["instruments"] = []
+    disclosures = fund.locator("details")
+    for detail in disclosures.all():
+        detail.locator("summary").click()
+        require(detail.get_attribute("open") is not None, "DASHBOARD_FCI_DETAILS_NOT_OPEN")
+    for item in fund.locator("[data-fci-symbol]").all():
+        symbol, code = item.get_attribute("data-fci-symbol"), item.get_attribute("data-fci-reason")
+        require(bool(symbol and code) and code not in item.inner_text(), "DASHBOARD_FCI_UNTRANSLATED_REASON")
+        values = {"symbol": symbol, "reason": code}
+        for key in ("source", "nav_valuation_date", "nav_known_at", "last_read_at", "redemption_business_days", "redemption_known_at"):
+            values[key] = item.locator("div[data-fci-source],div[data-fci-redemption-known-at]").first.get_attribute(
+                "data-fci-" + key.replace("_", "-")) if item.locator("div[data-fci-source],div[data-fci-redemption-known-at]").count() else None
+        actual["instruments"].append(values)
+    policy = fund.locator("[data-fci-policy]")
+    actual["policy"] = policy.get_attribute("data-fci-policy") if policy.count() else None
+    if policy.count():
+        require("supuestos PAPER" in policy.inner_text() and "reserva mínima" in policy.inner_text(),
+                "DASHBOARD_FCI_POLICY_ASSUMPTIONS_MISSING")
+    if installed:
+        validate_fci_receipt_contract(actual, source_evidence(page, base_url, "fci", actual["at"]))
+    for detail in reversed(disclosures.all()):
+        detail.locator("summary").click()
+    result.update(worker_state=actual["state"], observed_at=actual["at"], native_symbols=actual["native"],
+                  native_ars=actual["ars"], symbols=actual["instruments"], policy=actual["policy"],
+                  source_values_match=installed)
+    receipt["fci_paper"] = result
+
+
 def navigate(base_url, receipt, *, channel="chrome", installed=False):
     from playwright.sync_api import Error, expect, sync_playwright
 
@@ -1012,11 +1295,7 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
                                 expect(page.get_by_role("link", name="Resultados SHADOW por familia", exact=True)).to_have_attribute(
                                     "href", path + "?family_view=motores")
                         if path == "/trading/tesoreria":
-                            fund = page.locator("[data-fci-paper]")
-                            expect(fund.get_by_role("heading", name="FCI · última evaluación PAPER", exact=True)).to_be_visible()
-                            state = fund.get_attribute("data-fci-paper")
-                            require(state in {"FRESH", "STALE", "NO_VERIFICADO"}, "DASHBOARD_FCI_RECEIPT_STATE_INVALID")
-                            receipt["fci_paper"] = {"state": state, "code": fund.get_attribute("data-fci-code")}
+                            audit_fci_paper(page, base_url, receipt, installed=installed)
                         row["first_page_details"] = audit_row_details(page, deadline - 30)
                         audit_controls(page, row, deadline - 30)
                 except Error:
@@ -1051,7 +1330,8 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
             response = click_document(page, link, base_url + "/sistema/validacion", navigation)
             require(response.status == 200, "DASHBOARD_MILESTONE_NAVIGATION_FAILED")
             expect(page.locator("#terminal-content")).to_have_attribute("data-view", "sistema/validacion")
-            audit_milestones(page, receipt)
+            milestone_expected = source_evidence(page, base_url, "validation") if installed else None
+            audit_milestones(page, receipt, expected=milestone_expected)
 
             page.set_viewport_size({"width": 800, "height": 1100})
             page.locator("#terminal-menu").click()
@@ -1061,7 +1341,7 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
             page.locator("#refresh-data").click()
             expect(page.locator("#refresh-status")).to_contain_text("Datos actualizados")
             receipt["mobile_navigation_and_refresh"] = True
-            audit_learning_receipts(page, base_url, receipt, installed=installed)
+            audit_learning_receipts(page, base_url, receipt, installed=installed, milestone_expected=milestone_expected)
             page.set_viewport_size({"width": 1440, "height": 900})
             audit_analytics_history(page, base_url, receipt)
             audit_cash_receipts(page, base_url, receipt)
@@ -1120,6 +1400,7 @@ def main():
         validate_runtime_receipt(runtime, expected, 0)
         receipt.update(expected)
         with dashboard_tunnel(expected, os.environ) as base_url:
+            receipt["retrospective_reports"] = export_release_reports(base_url, runtime, args.receipt.parent / "reports")
             navigate(base_url, receipt, installed=True)
         if args.require_explained:
             require_full_coverage(receipt)

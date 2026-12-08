@@ -21,6 +21,29 @@ from scripts import porota_rootless_setup as setup
 from scripts import rc6_candle_inmarket_evidence as candles
 
 
+def release_details(sha):
+    return {"schema": "rc6.learning-release-refresh.v1", "source": "RC6_RELEASE_EVIDENCE", "release_sha": sha,
+            "state": "COMPLETE", "result": "REFRESHED", "exit_code": 0, "real_orders_sent": 0,
+            "known_at": "2026-12-08T15:00:00+00:00", "session": "2026-12-04",
+            "counterfactual": {"state": "COMPLETE", "inspected": 0, "decisions": 0, "auxiliary": 0},
+            "monthly": {"state": "COMPLETE", "revisions": {"2026-12": 1}},
+            "paper_retrospective": {"state": "COMPLETE", "counts": {"positions": 0, "fills": 0}},
+            "scalping": {"state": "OBSERVED", "counts": {}},
+            "fci": {"state": "UNAVAILABLE", "native_assets": 0, "nav_histories": 0, "dated_terms_ready": 0,
+                    "required_nav_ready": 0, "availability": "UNAVAILABLE"}}
+
+
+def eod_details(sha):
+    return {"schema": "rc6.iol.daily-eod.receipt.v1", "source": "IOL_REST", "source_sha": sha,
+            "scope": "NATIVE_IOL_SYMBOL_MARKET_DAILY", "state": "NO_VERIFICADO", "coverage_state": "PARTIAL",
+            "required_native_series": 0, "verified_native_series": 0, "paper_entry_authority": False,
+            "density_authority": False, "all_families_approved": False}
+
+
+FUND_MARKER = ("IOL_FUND_COLLECTION=UPDATED CALLS=36 OAUTH=0 STEPS=18 OBSERVED=18 UNAVAILABLE=0 "
+               "NAV_VALUES=0 REMAINING=0 REASON=FCI_NATIVE_STEP_OBSERVED CHECKED_AT=2026-12-08T15:00:00+00:00\n")
+
+
 class DispatcherTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -184,6 +207,70 @@ class DispatcherTests(unittest.TestCase):
                                      verify_rest=True)
             self.assertNotIn("paper_recovery", reference)
             self.assertEqual(retry.call_count, 2)
+
+    def test_release_refresh_uses_installed_producers_and_rechecks_native_database(self):
+        self.current.update(market_provider="IOL_REST", attempt="9-1", database={"real_orders_sent": 0})
+        details = release_details(self.current["source_sha"])
+        commands = []
+
+        def call(*args, **kwargs):
+            commands.append(args)
+            if "--funds-only" in args:
+                with self.assertRaisesRegex(host.Hold, "OWNER_BUSY"):
+                    with host.user_lock(self.identity.state / "iol-source-cycle.lock"):
+                        pass
+                return subprocess.CompletedProcess(args, 0, FUND_MARKER)
+            if "/app/rc6_iol_daily_eod.py" in args:
+                self.assertEqual(kwargs["timeout"], 30)
+                return subprocess.CompletedProcess(args, 0, json.dumps(eod_details(self.current["source_sha"])))
+            return subprocess.CompletedProcess(args, 0, json.dumps(details))
+
+        self.manager.docker.command_result = call
+        with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
+             patch.object(jobs, "database_snapshot", return_value=self.current["database"]) as identity:
+            result = jobs.run_release_evidence(root=self.root, identity=self.identity)
+        self.assertEqual(identity.call_count, 2)
+        self.assertEqual(result["commands"][0]["details"], {**details, "native_eod": eod_details(self.current["source_sha"])})
+        self.assertEqual(result["commands"][0]["fund_collection"], "UPDATED")
+        self.assertEqual(result["source_sha"], self.current["source_sha"])
+        self.assertTrue(any("--funds-only" in cmd and "--max-fund-steps" in cmd for cmd in commands))
+        self.assertTrue(any("scripts.rc6_learning_release_refresh" in cmd for cmd in commands))
+        self.assertLess(next(i for i,c in enumerate(commands) if "/app/rc6_iol_daily_eod.py" in c),
+                        next(i for i,c in enumerate(commands) if "scripts.rc6_learning_release_refresh" in c))
+        self.assertTrue(any("validation_projection" in cmd for cmd in self.calls))
+
+    def test_release_refresh_cannot_report_a_partial_publication_as_complete(self):
+        self.current.update(market_provider="IOL_REST", attempt="9-1", database={"real_orders_sent": 0})
+
+        def call(*args, **kwargs):
+            if "--funds-only" in args:
+                return subprocess.CompletedProcess(args, 0, FUND_MARKER)
+            if "/app/rc6_iol_daily_eod.py" in args:
+                return subprocess.CompletedProcess(args, 0, json.dumps(eod_details(self.current["source_sha"])))
+            return subprocess.CompletedProcess(args, 2, json.dumps({"source": "RC6_RELEASE_EVIDENCE",
+                "result": "REFRESH_PARTIAL", "real_orders_sent": 0}))
+
+        self.manager.docker.command_result = call
+        with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
+             patch.object(jobs, "database_snapshot", return_value=self.current["database"]), \
+             self.assertRaisesRegex(host.Hold, "LEARNING_RELEASE_REFRESH_INCOMPLETE"):
+            jobs.run_release_evidence(root=self.root, identity=self.identity)
+        self.assertFalse(any("validation_projection" in cmd for cmd in self.calls))
+
+    def test_release_evidence_preserves_intraday_deferred_scope_and_zero_source_availability(self):
+        details = release_details(self.current["source_sha"])
+        details["state"] = "PARTIAL_SCOPE"
+        for key in ("counterfactual", "monthly"):
+            details[key] = {"state": "DEFERRED_ACTIVE_SESSION", "reason": "RUNTIME_SESSION_NOT_CLOSED"}
+        self.assertTrue(jobs.learning_release_receipt_valid(details, self.current["source_sha"]))
+        self.assertEqual(details["fci"]["availability"], "UNAVAILABLE")
+        details["release_sha"] = "f" * 40
+        self.assertFalse(jobs.learning_release_receipt_valid(details, self.current["source_sha"]))
+        eod = eod_details(self.current["source_sha"])
+        self.assertEqual(jobs.native_eod_receipt(json.dumps(eod), self.current["source_sha"])["coverage_state"], "PARTIAL")
+        eod["coverage_state"] = "COMPLETE"
+        with self.assertRaisesRegex(host.Hold, "NATIVE_EOD_RELEASE_RECEIPT_UNVERIFIED"):
+            jobs.native_eod_receipt(json.dumps(eod), self.current["source_sha"])
 
     def test_runtime_evidence_runs_the_verified_publisher_under_the_shared_lock(self):
         self.current["source_tree"] = "b" * 40
@@ -498,6 +585,15 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 1)
         failure = json.loads(output.getvalue())
         self.assertEqual(failure["failure_signature"], "SCHEDULER_LAUNCHER_CUSTODY")
+        if os.getuid() == 0:
+            # Native FCI replay uses namespace UID0 for its owner files. The
+            # host launcher must reject that identity before opening a lock.
+            # The same image's ordinary botuser suite exercises the positive
+            # custody/mutex path below; neither path is skipped or stubbed.
+            self.assertEqual(failure["failure_stage"], "IDENTITY")
+            self.assertNotIn("lock", namespace)
+            self.assertNotIn(str(self.root), output.getvalue())
+            return
         self.assertEqual(failure["failure_stage"], "CURRENT_RELEASE")
         self.assertNotIn(str(self.root), output.getvalue())
         os.close(namespace["lock"])

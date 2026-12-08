@@ -417,11 +417,21 @@ def _save_financial(store, source, indicator, points, unit):
     return len(points)
 
 
+def _publish_monthly_benchmarks(store):
+    """Publish received IPC independently of the other financial series."""
+    from rc6_monthly_learning import materialize_benchmarks
+    try:
+        return materialize_benchmarks(at=now_iso(), db_path=store.path)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        from rc6_counterfactual_close import _error
+        return {"state": "BLOCKED", "reason": _error(exc), "published": 0}
+
+
 def refresh_financial(store, timeout=10):
     """Series oficiales INDEC/datos.gob.ar; BCRA activo fue retirado por decisión del operador."""
     init_schema(store)
     if not _job_due(store, "FINANCIAL_REFRESH", 12 * 3600):
-        return {"state": "CACHED"}
+        return {"state": "CACHED", "monthly_benchmarks": _publish_monthly_benchmarks(store)}
     successes, failures, rows = 0, [], 0
     since = (datetime.now(TZ).date() - timedelta(days=730)).isoformat()
     for name, series_id in DATOS_AR_SERIES.items():
@@ -440,7 +450,8 @@ def refresh_financial(store, timeout=10):
     state = "VERDE" if successes and not failures else "AMARILLO" if successes else "ROJO"
     detail = f"{successes} series correctas; {rows} puntos; " + (", ".join(failures) if failures else "sin fallas")
     _job(store, "FINANCIAL_REFRESH", state, detail, success=bool(successes))
-    return {"state": state, "rows": rows, "failures": failures}
+    return {"state": state, "rows": rows, "failures": failures,
+            "monthly_benchmarks": _publish_monthly_benchmarks(store)}
 
 
 def _clean(text):

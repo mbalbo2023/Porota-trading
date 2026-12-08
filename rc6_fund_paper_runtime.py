@@ -1,15 +1,14 @@
-"""FCI PAPER on the existing liquidity worker. No provider or order client.
+"""FCI PAPER on the liquidity worker, with no provider or order client.
 
-One explicit, release/account/dataset-scoped class mandate per ART session.
-The read-only operator receipt binds the exact official IOL mapping, channel
-terms, four source documents and budget. The local collector can corroborate
-the NAV, never authorize a class. Settlement has its own signer and clock.
+Native IOL symbols use dated NAV/channel evidence and explicit release-owned
+simulation assumptions. An explicitly supplied external class mandate retains
+its signed settlement path. Local simulation never claims a broker payment.
 """
 from __future__ import annotations
 
 from dataclasses import asdict
-from datetime import timedelta
-from decimal import Decimal
+from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP, localcontext
 import json
 import logging
 import os
@@ -18,13 +17,14 @@ import re
 import stat
 
 from bs_instrument_contracts import aware_datetime, decimal_value
-from cg_paper_workspace import artifact_root, identity_from_connection
+from cg_paper_workspace import artifact_root, identity_from_connection, read_identity
 from co_market_sessions_hf6 import TZ
 from rc6_fund_nav_history import business_date, digest, observed_history, same_fund_description
 from rc6_fund_paper_allocator import FundAllocationBudget, FundAllocationEvidence, FundNavMark
 from rc6_fund_paper_reconciler import FundClassEvidence, FundReceipt, fund_evidence_digest
 from rc6_fund_paper_strategy import (
     FundCashStrategyRisk, FundSourceBinding, assess_paper_fund_strategy, evidence_binding_sha256,
+    NATIVE_PAPER_POLICY, fund_liquidity_limit_reasons,
 )
 from rc6_fund_source_quarantine import (
     FundSourceFact, SETTLEMENT_RECEIPT_REQUIRED, _settlement_authority_pins, inspect_fund_source_bundle,
@@ -38,6 +38,8 @@ SETTLEMENT = "paper-fci-settlement-v1.json"
 SCHEMA = "rc6.fci.paper-entry.v1"
 MAX_REFERENCE = 8 * 1024 * 1024
 LOG = logging.getLogger("paper.fci")
+NATIVE_SCHEMA = "rc6.fci.native-paper-entry.v2"
+NATIVE_EVENT = "rc6.fci.native-paper-event.v2"
 
 
 def _read(path, limit):
@@ -141,6 +143,8 @@ def _source(ref, at):
 
 def locked_decision(broker, db, source, at):
     """Use only the locked PAPER balances and the contract from the canonical catalog."""
+    if isinstance(source, dict) and source.get("schema") == NATIVE_SCHEMA:
+        return _native_locked_decision(broker, db, source, at)
     from bu_instrument_catalog import contract_for, lookup
     from di_caucion_cash_sweep_runtime_hf6 import obligation_snapshot_from_ledger, required_reserve
     from rc6_paper_family_lifecycle import PaperFundTerms, future_positions
@@ -245,13 +249,28 @@ def _gate(at):
         raise ValueError(reason or "FCI_GLOBAL_ADMISSION_DENIED")
 
 
-def prepare_entry(store, at):
-    _gate(at)
+def prepare_entry(store, at, *, native_symbol=None):
     ref, path, info = _reference(store)
+    if native_symbol is not None:
+        _native_gate(at)
+        source = _native_source(ref, native_symbol, at)
+        source["dataset_id"] = read_identity(store.path)["dataset_id"]
+        return source, (path, info)
+    _gate(at)
     return _source(ref, at), (path, info)
 
 
 def final_check(source, file_version, at):
+    if isinstance(source, dict) and source.get("schema") == NATIVE_SCHEMA:
+        _native_gate(at)
+        path, info = file_version
+        latest, stamp = _read(path, MAX_REFERENCE)
+        if ((info.st_ino, info.st_dev, info.st_mtime_ns, info.st_size) !=
+                (stamp.st_ino, stamp.st_dev, stamp.st_mtime_ns, stamp.st_size)
+                or _native_source(latest, source["symbol"], at) !=
+                   {k: v for k, v in source.items() if k != "dataset_id"}):
+            raise ValueError("FCI_NATIVE_REFERENCE_CHANGED")
+        return
     _gate(at)
     mandate, _, calendar, *_ = source
     if (mandate != _authority() or _settlement_authority_pins()[1] != mandate["account_scope_sha256"]
@@ -327,6 +346,416 @@ def _advance(store, opening):
     return result.state
 
 
+def _native_session_error(at, policy, *, entry=True):
+    from ak_byma_calendar import es_dia_habil_operativo, ANIOS_AUDITADOS
+    local = aware_datetime(at).astimezone(TZ)
+    if local.year not in ANIOS_AUDITADOS or not es_dia_habil_operativo(local.date()):
+        return "FCI_NATIVE_CALENDAR_CLOSED_OR_UNKNOWN"
+    clock = local.strftime("%H:%M")
+    if entry and not policy["open_hhmm"] <= clock < policy["cutoff_hhmm"]:
+        return "FCI_CLASS_CUTOFF_PASSED"
+    return ""
+
+
+def _native_gate(at):
+    from rc6_iol_market_gateway import iol_primary_enabled
+    from rc6_operator_family_hold import paper_entry_hold_reason
+    from rc6_paper_admission_gate import operator_pause_reason
+    if not iol_primary_enabled():
+        raise ValueError("FCI_IOL_PROFILE_REQUIRED")
+    reason = (_native_session_error(at, NATIVE_PAPER_POLICY) or paper_entry_hold_reason("FCI")
+              or operator_pause_reason(at))
+    if reason:
+        raise ValueError(reason)
+
+
+def _latest_native_mark(marks, minimum_day, at):
+    """Model age uses its settlement floor; a newer native close keeps its date."""
+    minimum = minimum_day.isoformat()
+    maximum = (at.astimezone(TZ).date() - timedelta(days=1)).isoformat()
+    eligible = [day for day in marks if minimum <= day <= maximum]
+    return marks[max(eligible)] if eligible else None
+
+
+def _native_source(ref, symbol, at):
+    """Verify a native symbol without inventing a PPI/CAFCI class crosswalk."""
+    from rc6_fund_nav_history import observed_iol_redemption_terms
+    asset = ref.get("fci_asset_references", {}).get(symbol)
+    history = ref.get("fci_nav_histories", {}).get(symbol)
+    read = ref.get("fci_nav_reads", {}).get(symbol)
+    if (not re.fullmatch(r"[A-Z0-9._-]{1,40}", symbol) or not isinstance(asset, dict)
+            or not isinstance(history, dict) or not isinstance(read, dict)):
+        raise ValueError("FCI_NATIVE_IDENTITY_OR_HISTORY_MISSING")
+    deferred = (read.get("state") == "DEFERRED" and read.get("scope") == "SHARED_SOURCE"
+                and read.get("retry_policy") == "NEXT_NORMAL_COLLECTOR_TICK"
+                and read.get("currency") in (None, "ARS") and read.get("requested_currency") in (None, "ARS")
+                and aware_datetime(history["last_read_at"]) <= aware_datetime(read["attempted_at"]) <= at)
+    observed = (read.get("state") in {"BARS_OBSERVED", "NO_BARS_RETURNED"}
+                and read.get("currency") == "ARS"
+                and (read.get("response_sha256"), read.get("attempted_at")) ==
+                    (history.get("last_response_sha256"), history.get("last_read_at")))
+    if ((asset.get("asset"), asset.get("market"), asset.get("currency"), asset.get("transport")) !=
+            (symbol, "BCBA", "ARS", "IOL_REST")
+            or not same_fund_description(asset.get("description"), history.get("broker_description"))
+            or not asset.get("description")
+            or aware_datetime(asset["observed_at"]) > at or aware_datetime(history["last_read_at"]) > at
+            or (read.get("symbol"), read.get("market")) != (symbol, "BCBA")
+            or not (observed or deferred)):
+        raise ValueError("FCI_NATIVE_IDENTITY_OR_READ_AMBIGUOUS")
+    terms = observed_iol_redemption_terms(symbol, "ARS", at)
+    if terms is None:
+        raise ValueError("FCI_NATIVE_REDEMPTION_TERM_UNPUBLISHED")
+    marks = observed_history(history, symbol, "ARS", at)
+    day = business_date(at.astimezone(TZ).date(), -1)
+    mark = _latest_native_mark(marks, day, at)
+    if mark is None:
+        raise ValueError("FCI_NAV_REQUIRED_VALUATION_DAY_MISSING")
+    release = release_coordinates()
+    if not release:
+        raise ValueError("FCI_NATIVE_RELEASE_UNVERIFIED")
+    return {"schema": NATIVE_SCHEMA, "symbol": symbol, "market": "BCBA", "currency": "ARS",
+            "description": asset["description"], "identity_known_at": asset["observed_at"],
+            "mark": mark, "source_min_required_date": day.isoformat(),
+            "redemption_terms": terms, "release": release,
+            "paper_policy": dict(NATIVE_PAPER_POLICY)}
+
+
+def _native_locked_decision(broker, db, source, at):
+    from rc6_paper_family_lifecycle import PaperFundTerms, future_positions
+    from di_caucion_cash_sweep_runtime_hf6 import obligation_snapshot_from_ledger, required_reserve
+    from dh_paper_dynamic_risk_gate_hf6 import portfolio_capacity
+    policy = source["paper_policy"]
+    symbol = source["symbol"]
+    if (identity_from_connection(db)["dataset_id"] != source["dataset_id"]
+            or source["release"] != release_coordinates() or policy != NATIVE_PAPER_POLICY):
+        raise ValueError("FCI_ENTRY_SCOPE_OR_RECEIPT_CHANGED")
+    if db.execute("SELECT 1 FROM paper_family_lifecycle WHERE family='FCI' AND instrument=? AND state<>'REDEEMED'",
+                  (symbol,)).fetchone():
+        raise ValueError("FCI_OUTSTANDING_LIFECYCLE")
+    # The source and the PAPER policy have different authority. Do not write
+    # fictional broker minima, official cutoffs or legal class evidence.
+    terms = PaperFundTerms(symbol, "FCI", "ARS", "BCBA", "INMEDIATA", "IOL_NATIVE_SYMBOL_PAPER_V2",
+                          paper_subscription_policy="INTERNAL_RISK_BUDGET_BY_AMOUNT",
+                          paper_subscription_min=policy["subscription_min_ars"],
+                          paper_amount_unit=policy["subscription_amount_unit_ars"])
+    cash = broker._cash(at, "ARS", connection=db, for_execution=True)
+    buffer = Decimal(policy["minimum_cash_buffer_ars"])
+    days = policy["holding_horizon_business_days"] + source["redemption_terms"]["business_days"]
+    deadline = datetime.combine(business_date(at.astimezone(TZ).date(), days), at.astimezone(TZ).timetz())
+    obligations = obligation_snapshot_from_ledger(broker.store, observed_at=at, liquidity_deadline=deadline, connection=db)
+    reserve = required_reserve(obligations, currency="ARS", liquidity_deadline=deadline)
+    error = broker.daily_risk.admission_error("ARS", at, connection=db)
+    if error:
+        raise ValueError(error)
+    equity = db.execute("SELECT last_equity FROM paper_daily_risk WHERE currency='ARS' AND day=?",
+                        (at.astimezone(TZ).date().isoformat(),)).fetchone()
+    capital = min(broker.initial_balances["ARS"], decimal_value(equity[0], "FCI_EQUITY", positive=True))
+    amount = min(capital * broker.risk_pct, capital * broker.max_position_pct)
+    amount = (amount / Decimal(policy["subscription_amount_unit_ars"])).to_integral_value(rounding=ROUND_DOWN) * Decimal(policy["subscription_amount_unit_ars"])
+    amount = terms.subscription_amount(amount)
+    budget = FundAllocationBudget(cash, buffer, capital * broker.max_position_pct, amount, days, 0)
+    risk = FundCashStrategyRisk(reserve, buffer, 86400, broker.max_position_pct)
+    reasons = fund_liquidity_limit_reasons(budget, risk)
+    if reasons:
+        raise ValueError(reasons[0])
+    if amount > capital * min(broker.risk_pct, broker.max_position_pct):
+        raise ValueError("FCI_FULL_PRINCIPAL_RISK_LIMIT")
+    opened = broker._positions_at(at, db)[0]
+    futures = future_positions(broker.store, connection=db, active_only=True, as_of=at)
+    fci_count = db.execute("SELECT COUNT(*) FROM paper_family_lifecycle WHERE family='FCI' AND state<>'REDEEMED'").fetchone()[0]
+    if len(opened) + len(futures) + fci_count >= broker.max_positions:
+        raise ValueError("FCI_POSITION_CAP")
+    from rc6_paper_family_lifecycle import fund_risk_snapshot
+    fund = fund_risk_snapshot(broker.store, "ARS", at, connection=db)
+    exposure = (sum(Decimal(p["entry_price"]) * Decimal(p["quantity"]) * broker._position_multiplier(p)
+                    for p in opened if p["currency"] == "ARS")
+                + broker._future_exposure("ARS", connection=db, as_of=at)
+                + fund["exposure"] + fund["committed"] + fund["redeeming"])
+    if exposure + amount > capital * broker.max_total_exposure_pct:
+        raise ValueError("FCI_TOTAL_EXPOSURE_CAP")
+    capacity = portfolio_capacity(broker, "ARS", at, candidate_risk=amount, connection=db)
+    if not capacity.admitted:
+        raise ValueError(capacity.reason)
+    receipt = {**source, "calendar_date": at.astimezone(TZ).date().isoformat(),
+               "paper_policy_sha256": digest(policy),
+               "risk_inputs": {"source": "EXISTING_PAPER_BROKER_ENVIRONMENT_POLICY",
+                               "risk_pct": str(broker.risk_pct), "max_position_pct": str(broker.max_position_pct),
+                               "max_total_exposure_pct": str(broker.max_total_exposure_pct),
+                               "max_positions": broker.max_positions},
+               "cash_ars": str(cash), "reserve_ars": str(reserve), "buffer_ars": str(buffer),
+               "capital_ars": str(capital), "real_routes_used": []}
+    return terms, amount, receipt
+
+
+def _native_mark(ref, entry, day, at, *, latest=False):
+    """Read only the required dated mark, preserving its first knowledge clock."""
+    symbol = entry["symbol"]
+    asset = ref.get("fci_asset_references", {}).get(symbol, {})
+    history = ref.get("fci_nav_histories", {}).get(symbol, {})
+    if ((asset.get("asset"), asset.get("market"), asset.get("currency"), asset.get("transport")) !=
+            (symbol, "BCBA", "ARS", "IOL_REST")
+            or not same_fund_description(asset.get("description"), entry["description"])
+            or not same_fund_description(history.get("broker_description"), entry["description"])
+            or aware_datetime(asset["observed_at"]) > at):
+        raise ValueError("FCI_NATIVE_IDENTITY_OR_READ_AMBIGUOUS")
+    marks = observed_history(history, symbol, "ARS", at)
+    mark = _latest_native_mark(marks, day, at) if latest else marks.get(day.isoformat())
+    if mark is None:
+        raise ValueError("FCI_NAV_REQUIRED_VALUATION_DAY_MISSING")
+    return mark
+
+
+def _native_event_detail(entry, *, mark=None, **values):
+    return {"schema": NATIVE_EVENT, "paper_only": True, "execution": "SIMULATION",
+            "source": "LOCAL_PAPER_MODEL_NOT_BROKER_RECEIPT", "real_routes_used": [],
+            "policy_sha256": digest(entry["paper_policy"]), **({"mark": mark} if mark else {}), **values}
+
+
+def _native_allocation(paid, mark, policy):
+    with localcontext() as ctx:
+        ctx.prec = 64
+        price = decimal_value(mark["nav"], "FCI_NAV_INVALID", positive=True)
+        fee = Decimal(policy["subscription_fee_ars"])
+        units = ((paid - fee) / price).quantize(Decimal(policy["unit_increment"]), rounding=ROUND_DOWN)
+        if units <= 0:
+            raise ValueError("FCI_PAPER_AMOUNT_BELOW_UNIT")
+        return {"units": str(units), "subscription_fee_ars": str(fee),
+                "residual_cash_ars": str(paid - fee - units * price)}
+
+
+def _native_value(allocation, mark):
+    with localcontext() as ctx:
+        ctx.prec = 64
+        return Decimal(allocation["units"]) * Decimal(mark["nav"]) + Decimal(allocation["residual_cash_ars"])
+
+
+def native_advancement(store, db, lifecycle_id, at, ref):
+    """Produce deterministic model transitions under the existing ledger lock."""
+    rows = [dict(row) for row in db.execute("SELECT * FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid",
+                                           (lifecycle_id,))]
+    opening = rows[0]
+    entry = json.loads(opening["detail_json"])["fci_entry_v1"]
+    policy = entry["paper_policy"]
+    state = rows[-1]["to_state"]
+    if entry.get("schema") != NATIVE_SCHEMA:
+        raise ValueError("FCI_NATIVE_OPENING_REQUIRED")
+    validate_native_lifecycle(db, lifecycle_id, at)
+    if aware_datetime(rows[-1]["occurred_at"]) > at:
+        raise ValueError("FCI_NATIVE_CLOCK_REWIND")
+    proposed = []
+    def add(state, *, mark=None, amount="0", **detail):
+        proposed.append({"state": state, "amount": amount,
+                         "detail": _native_event_detail(entry, mark=mark, **detail)})
+    if state in {"SUBSCRIBE_REQUESTED", "PENDING"}:
+        day = aware_datetime(opening["occurred_at"]).astimezone(TZ).date()
+        mark = _native_mark(ref, entry, day, at)
+        if state == "SUBSCRIBE_REQUESTED":
+            add("PENDING")
+        add("NAV_APPLIED", mark=mark)
+        allocation = _native_allocation(-Decimal(opening["amount"]), mark, policy)
+        add("SETTLED", mark=mark, **allocation)
+        return proposed
+    settled = next((json.loads(row["detail_json"]) for row in rows if row["to_state"] == "SETTLED"), None)
+    if state in {"SETTLED", "NAV_MARKED"}:
+        today = at.astimezone(TZ).date()
+        day = business_date(today, -1)
+        latest_mark = _native_mark(ref, entry, day, at, latest=True)
+        last_mark = next(json.loads(row["detail_json"])["mark"] for row in reversed(rows)
+                         if "mark" in json.loads(row["detail_json"]))
+        if latest_mark["valuation_date"] > last_mark["valuation_date"]:
+            add("NAV_MARKED", mark=latest_mark)
+        request_day = business_date(aware_datetime(opening["occurred_at"]).astimezone(TZ).date(),
+                                    policy["holding_horizon_business_days"])
+        if today >= request_day and not _native_session_error(at, policy):
+            due = business_date(today, entry["redemption_terms"]["business_days"])
+            add("REDEEM_REQUESTED", units=settled["units"], due_date=due.isoformat())
+        return proposed
+    if state == "REDEEM_REQUESTED":
+        requested = rows[-1]
+        request_day = aware_datetime(requested["occurred_at"]).astimezone(TZ).date()
+        due = business_date(request_day, entry["redemption_terms"]["business_days"])
+        local = at.astimezone(TZ)
+        if (local.date() < due or _native_session_error(at, policy, entry=False)
+                or local.strftime("%H:%M") < policy["settlement_hhmm"]):
+            return []
+        mark = _native_mark(ref, entry, request_day, at)
+        value = _native_value(settled, mark)
+        fee = Decimal(policy["redemption_fee_ars"])
+        cash = (value - fee).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if cash <= 0:
+            raise ValueError("FCI_NATIVE_REDEMPTION_CASH_INVALID")
+        add("REDEEMED", mark=mark, amount=str(cash), units=settled["units"], redemption_fee_ars=str(fee),
+            rounding_cash_ars=str(cash - (value - fee)), due_date=due.isoformat())
+    return proposed
+
+
+def validate_native_lifecycle(db, lifecycle_id, at):
+    """Recompute native PAPER economics from immutable model/source snapshots.
+
+    This verifies local accounting integrity, not external account authority.
+    It never consumes the current source file when checking a past cash event.
+    """
+    from rc6_fund_nav_history import nav_text, observed_iol_redemption_terms
+    from rc6_paper_family_lifecycle import TRANSITIONS, PaperFundTerms, fund_subscription_detail
+    rows = [dict(row) for row in db.execute("SELECT * FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid",
+                                           (lifecycle_id,)) if aware_datetime(row["occurred_at"]) <= aware_datetime(at)]
+    if not rows:
+        raise ValueError("FCI_NATIVE_OPENING_REQUIRED")
+    opening = rows[0]
+    detail = json.loads(opening["detail_json"])
+    entry = detail["fci_entry_v1"]
+    policy = entry["paper_policy"]
+    root = db.execute("SELECT * FROM paper_family_lifecycle WHERE lifecycle_id=?", (lifecycle_id,)).fetchone()
+    if (entry["schema"] != NATIVE_SCHEMA or policy.get("schema") != NATIVE_PAPER_POLICY["schema"]
+            or policy != NATIVE_PAPER_POLICY or entry["real_routes_used"] != []
+            or entry.get("paper_policy_sha256") != digest(policy)
+            or entry["dataset_id"] != identity_from_connection(db)["dataset_id"]
+            or (entry["market"], entry["currency"]) != ("BCBA", "ARS")
+            or entry["redemption_terms"] != observed_iol_redemption_terms(entry["symbol"], "ARS", opening["occurred_at"])
+            or opening["to_state"] != "SUBSCRIBE_REQUESTED" or Decimal(opening["amount"]) >= 0
+            or not root or (root["family"], root["instrument"], root["currency"]) != ("FCI", entry["symbol"], "ARS")):
+        raise ValueError("FCI_NATIVE_OPENING_SCOPE_INVALID")
+    if aware_datetime(root["updated_at"]) <= aware_datetime(at) and (
+            root["state"] != rows[-1]["to_state"]
+            or aware_datetime(root["updated_at"]) != aware_datetime(rows[-1]["occurred_at"])
+            or Decimal(root["ledger_total"]) != sum((Decimal(row["amount"]) for row in rows), Decimal(0))):
+        raise ValueError("FCI_NATIVE_EVENT_INVALID")
+    paid = -Decimal(opening["amount"])
+    expected_terms = PaperFundTerms(entry["symbol"], "FCI", "ARS", "BCBA", "INMEDIATA", "IOL_NATIVE_SYMBOL_PAPER_V2",
+                                   paper_subscription_policy="INTERNAL_RISK_BUDGET_BY_AMOUNT",
+                                   paper_subscription_min=policy["subscription_min_ars"],
+                                   paper_amount_unit=policy["subscription_amount_unit_ars"])
+    expected_terms.subscription_amount(paid)
+    if any(detail.get(key) != value for key, value in fund_subscription_detail(expected_terms, paid).items()):
+        raise ValueError("FCI_NATIVE_OPENING_SCOPE_INVALID")
+    allocation = None
+    requested = None
+    mark = None
+    realized = None
+    prior = opening
+    for row in rows[1:]:
+        event = json.loads(row["detail_json"])
+        state = row["to_state"]
+        if (row["family"] != "FCI" or row["from_state"] != prior["to_state"]
+                or state not in TRANSITIONS["FCI"].get(row["from_state"], ())
+                or aware_datetime(row["occurred_at"]) < aware_datetime(prior["occurred_at"])
+                or event.get("schema") != NATIVE_EVENT or event.get("paper_only") is not True
+                or event.get("source") != "LOCAL_PAPER_MODEL_NOT_BROKER_RECEIPT"
+                or event.get("policy_sha256") != digest(policy) or event.get("real_routes_used") != []
+                or (state != "REDEEMED" and Decimal(row["amount"]) != 0)):
+            raise ValueError("FCI_NATIVE_EVENT_INVALID")
+        if "mark" in event:
+            prior_mark = mark
+            mark = event["mark"]
+            nav_text(mark["nav"])
+            native = aware_datetime(mark["provider_bar_at"])
+            known = aware_datetime(mark["known_at"])
+            day = native.astimezone(TZ).date()
+            if (mark["valuation_date"] != day.isoformat()
+                    or day >= known.astimezone(TZ).date() or "conflict_known_at" in mark
+                    or not native <= known <= aware_datetime(row["occurred_at"])
+                    or not re.fullmatch(r"[0-9a-f]{64}:" + re.escape(entry["symbol"]) + ":" + mark["valuation_date"], mark["reference"])):
+                raise ValueError("FCI_NATIVE_MARK_INVALID")
+            if state in {"NAV_APPLIED", "SETTLED"} and day != aware_datetime(opening["occurred_at"]).astimezone(TZ).date():
+                raise ValueError("FCI_NATIVE_ALLOCATION_VALUATION_DAY_INVALID")
+            marking_date = aware_datetime(row["occurred_at"]).astimezone(TZ).date()
+            if state == "NAV_MARKED" and (not business_date(marking_date, -1) <= day < marking_date
+                    or allocation is None or prior_mark is None
+                    or mark["valuation_date"] <= prior_mark["valuation_date"]):
+                raise ValueError("FCI_NATIVE_MARK_VALUATION_DAY_INVALID")
+        if state == "SETTLED":
+            expected = _native_allocation(paid, mark, policy)
+            if any(event.get(key) != value for key, value in expected.items()):
+                raise ValueError("FCI_NATIVE_ALLOCATION_INVALID")
+            allocation = event
+        if state == "REDEEM_REQUESTED":
+            requested = row
+            if allocation is None or event["units"] != allocation["units"]:
+                raise ValueError("FCI_NATIVE_REDEMPTION_UNITS_INVALID")
+        if state == "REDEEMED":
+            if allocation is None or requested is None:
+                raise ValueError("FCI_NATIVE_REDEMPTION_SEQUENCE_INVALID")
+            request_day = aware_datetime(requested["occurred_at"]).astimezone(TZ).date()
+            due = business_date(request_day, entry["redemption_terms"]["business_days"])
+            stamp = aware_datetime(row["occurred_at"]).astimezone(TZ)
+            value = _native_value(allocation, mark)
+            fee = Decimal(policy["redemption_fee_ars"])
+            expected = (value - fee).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if (stamp.date() < due or _native_session_error(stamp, policy, entry=False)
+                    or stamp.strftime("%H:%M") < policy["settlement_hhmm"]
+                    or mark["valuation_date"] != request_day.isoformat()
+                    or event["units"] != allocation["units"] or Decimal(row["amount"]) != expected
+                    or Decimal(event["redemption_fee_ars"]) != fee
+                    or Decimal(event["rounding_cash_ars"]) != expected - (value - fee)):
+                raise ValueError("FCI_NATIVE_REDEMPTION_CASH_INVALID")
+            realized = expected - paid
+        prior = row
+    value = _native_value(allocation, mark) if allocation is not None else paid
+    return {"state": rows[-1]["to_state"], "paid": paid, "value": value,
+            "mark": mark, "realized": realized, "entry": entry}
+
+
+def _native_tick(store, at, ref, report):
+    from rc6_paper_family_lifecycle import FamilyPaperExecutor
+    executor = FamilyPaperExecutor(store)
+    assets = ref.get("fci_asset_references", {})
+    with store.connect() as db:
+        existing = db.execute("""SELECT l.lifecycle_id,l.instrument,l.state,e.detail_json
+            FROM paper_family_lifecycle l JOIN paper_family_lifecycle_events e USING(lifecycle_id)
+            WHERE l.family='FCI' AND e.to_state='SUBSCRIBE_REQUESTED'
+              AND (l.state<>'REDEEMED' OR l.lifecycle_id GLOB ?)""",
+              (PREFIX + at.astimezone(TZ).date().isoformat() + ":*",)).fetchall()
+    native = [row for row in existing if json.loads(row["detail_json"]).get("fci_entry_v1", {}).get("schema") == NATIVE_SCHEMA]
+    active_symbols = {row["instrument"] for row in native if row["state"] != "REDEEMED"}
+    candidates = {key for key, asset in assets.items()
+                      if isinstance(key, str) and re.fullmatch(r"[A-Z0-9._-]{1,40}", key)
+                      and (not isinstance(asset, dict) or asset.get("currency") in (None, "ARS"))}
+    symbols = sorted(active_symbols) + sorted(candidates - active_symbols)
+    results = []
+    for symbol in symbols[:64]:
+        item = {"symbol": symbol, "state": "HOLD", "real_routes_used": []}
+        # Display first-receipt and valuation clocks separately from poll time.
+        # A bad symbol loses its own diagnostics, not the rest of the cohort.
+        try:
+            from rc6_fund_nav_history import observed_iol_redemption_terms
+            history = ref.get("fci_nav_histories", {}).get(symbol)
+            if history:
+                marks = observed_history(history, symbol, "ARS", at)
+                if marks:
+                    latest_mark = marks[max(marks)]
+                    item.update(source="IOL_REST_NATIVE_DAILY_NAV", nav_valuation_date=latest_mark["valuation_date"],
+                                nav_known_at=latest_mark["known_at"], last_read_at=history["last_read_at"])
+            redemption = observed_iol_redemption_terms(symbol, "ARS", at)
+            if redemption:
+                item.update(redemption_business_days=redemption["business_days"], redemption_known_at=redemption["known_at"])
+        except (ValueError, TypeError, KeyError, OSError):
+            pass
+        try:
+            active = [row for row in native if row["instrument"] == symbol and row["state"] != "REDEEMED"]
+            key = PREFIX + at.astimezone(TZ).date().isoformat() + ":" + symbol
+            if len(active) > 1:
+                raise ValueError("FCI_AMBIGUOUS_ACTIVE_LIFECYCLE")
+            if active:
+                result = executor.advance_native_fund(active[0]["lifecycle_id"])
+                item.update(state=result["state"], lifecycle_id=active[0]["lifecycle_id"], code="FCI_NATIVE_PAPER_" + result["state"])
+            elif any(row["lifecycle_id"] == key for row in native):
+                item.update(state="REDEEMED", lifecycle_id=key, code="FCI_SESSION_ALREADY_COMPLETED")
+            else:
+                result = executor.subscribe_current_fund(native_symbol=symbol)
+                item.update(state=result["state"], lifecycle_id=key, code="FCI_PAPER_SUBSCRIPTION_RECORDED")
+        except Exception as exc:
+            code = str(exc).split(" ", 1)[0]
+            item["code"] = code if isinstance(exc, ValueError) and re.fullmatch(r"[A-Z][A-Z0-9_]{2,100}", code) else "FCI_RUNTIME_INPUT_OR_LEDGER_INVALID"
+        results.append(item)
+    report.update(instrument_results=results, paper_policy=NATIVE_PAPER_POLICY["schema"], mandated_classes=0,
+                  unevaluated_instruments=max(0, len(symbols) - 64))
+    successes = [item for item in results if item["state"] != "HOLD"]
+    if successes:
+        report.update({k: v for k, v in successes[0].items() if k != "code"})
+        return successes[0]["code"]
+    return results[0]["code"] if results else "FCI_NATIVE_INVENTORY_EMPTY"
+
+
 def _tick(store, at, report):
     from rc6_paper_family_lifecycle import FamilyPaperExecutor
     key = PREFIX + at.astimezone(TZ).date().isoformat()
@@ -334,7 +763,8 @@ def _tick(store, at, report):
         active = db.execute("""SELECT l.lifecycle_id,l.instrument,l.state,e.detail_json
           FROM paper_family_lifecycle l JOIN paper_family_lifecycle_events e USING(lifecycle_id)
           WHERE l.family='FCI' AND l.lifecycle_id GLOB ? AND e.to_state='SUBSCRIBE_REQUESTED'
-            AND (l.state<>'REDEEMED' OR l.lifecycle_id=?) LIMIT 2""", (PREFIX + "*", key)).fetchall()
+            AND json_extract(e.detail_json,'$.fci_entry_v1.schema') IS NOT ?
+            AND (l.state<>'REDEEMED' OR l.lifecycle_id=?) LIMIT 2""", (PREFIX + "*", NATIVE_SCHEMA, key)).fetchall()
     if len(active) > 1:
         raise ValueError("FCI_AMBIGUOUS_ACTIVE_LIFECYCLE")
     if active:
@@ -350,18 +780,16 @@ def _tick(store, at, report):
         return "FCI_ATTESTED_SETTLEMENT"
     ref, _, _ = _reference(store)
     assets = ref.get("fci_asset_references")
-    if not isinstance(assets, dict) or any(
-            (row["asset"], row["market"], row["transport"]) != (key, "BCBA", "IOL_REST")
-            or aware_datetime(row["observed_at"]) > at for key, row in assets.items()):
+    if not isinstance(assets, dict):
         raise ValueError("FCI_NATIVE_INVENTORY_INVALID")
     report["native_symbols"] = len(assets)
-    report["native_ars"] = sum(row["currency"] == "ARS" for row in assets.values())
+    report["native_ars"] = sum(isinstance(row, dict) and row.get("currency") == "ARS" for row in assets.values())
     from rc6_paper_family_lifecycle import _fund_market_error
     try:
         mandate = _authority()
     except ValueError as exc:
         if str(exc) == "FCI_AUTHENTICATED_CHANNEL_AND_CLASS_MISSING":
-            report["mandated_classes"] = 0
+            return _native_tick(store, at, ref, report)
         raise ValueError(_fund_market_error(at) or str(exc)) from None
     report["mandated_classes"] = 1
     if reason := _fund_market_error(at):
@@ -385,7 +813,12 @@ def run_tick(store, at):
         report["code"] = (code if isinstance(exc, ValueError) and re.fullmatch(r"[A-Z][A-Z0-9_]{2,100}", code)
                           else "FCI_RUNTIME_INPUT_OR_LEDGER_INVALID")
     try:
-        store.event("FCI_PAPER_TICK", json.dumps(report, separators=(",", ":")))
+        raw = json.dumps(report, separators=(",", ":"))
+        while len(raw.encode("utf-8")) > 32768 and report.get("instrument_results"):
+            report["instrument_results"].pop()
+            report["truncated_instruments"] = report.get("truncated_instruments", 0) + 1
+            raw = json.dumps(report, separators=(",", ":"))
+        store.event("FCI_PAPER_TICK", raw)
     except Exception:
         LOG.warning("FCI_PAPER_TICK_RECEIPT_UNAVAILABLE")
     return report

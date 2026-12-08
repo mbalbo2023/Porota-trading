@@ -13,6 +13,16 @@ def workspace_volume(item):
     """Accept only the anonymous local /tmp the engine created for this one container."""
     settings = item.get("HostConfig")
     require(isinstance(settings, dict), "REPLAY_ISOLATION_UNVERIFIED")
+    # Namespace UID0 is the real producer identity in the rootless observer.
+    # This isolated replay must exercise the owner-file gate without stubs.
+    require(item.get("Config", {}).get("User") == "0:0"
+            and settings.get("Privileged") in (None, False)
+            and set(settings.get("CapDrop") or ()) == {"ALL"}
+            and not settings.get("CapAdd")
+            and "no-new-privileges:true" in (settings.get("SecurityOpt") or ())
+            and not settings.get("Devices") and not settings.get("DeviceRequests")
+            and not settings.get("PidMode") and not settings.get("IpcMode") == "host"
+            and not settings.get("UsernsMode") == "host", "REPLAY_PROCESS_ISOLATION_UNVERIFIED")
     declared, mounted = settings.get("Mounts"), item.get("Mounts")
     require(settings.get("NetworkMode") == "none" and not settings.get("Binds") and not settings.get("Tmpfs")
             and not settings.get("VolumesFrom") and isinstance(declared, list) and len(declared) == 1
@@ -32,6 +42,7 @@ def workspace_volume(item):
 
 def run_host(manager, source_sha, source_tree, attempt):
     from scripts.porota_rootless_jobs import scheduler_lock, verified_host
+    from scripts.rc6_iol_offhost import FCI_NATIVE_MIN_CASES
 
     with scheduler_lock(manager.identity):
         manager, current, release = verified_host(manager.root, manager.identity)
@@ -45,7 +56,7 @@ def run_host(manager, source_sha, source_tree, attempt):
         # A private disk volume also supports the worker's anonymous COLD pack and same-inode publication.
         cid = manager.docker.call("container", "create", "--name", name, "--label", "io.porota.scope=rc6-iol-replay",
             "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-            "--user", "1000:1000", "--cpus", "0.75", "--memory", "512m", "--pids-limit", "96",
+            "--user", "0:0", "--cpus", "0.75", "--memory", "512m", "--pids-limit", "96",
             "--mount", "type=volume,dst=/tmp", "--env", "TMPDIR=/tmp", "--env", "POROTA_IOL_OFFHOST_IPC=1",
             "--no-healthcheck", "--entrypoint", "python", image, "-B", "-m", "scripts.rc6_iol_installed_replay")
         require(CID.fullmatch(cid), "REPLAY_CONTAINER_ID_INVALID")
@@ -65,6 +76,11 @@ def run_host(manager, source_sha, source_tree, attempt):
             require(result.get("schema") == "porota.iol.focus.v1" and
                     result.get("status") in {"PASS", "FAIL"} and proc.returncode == 0 and
                     inspect()["State"].get("OOMKilled") is False, "REPLAY_FIXTURE_RECEIPT_UNVERIFIED")
+            native = result.get("native_fund_paper")
+            require(isinstance(native, dict) and all(type(native.get(key)) is int for key in ("collected", "executed", "skipped", "failed"))
+                    and native["collected"] >= FCI_NATIVE_MIN_CASES and native.get("executed") == native["collected"]
+                    and native.get("skipped") == 0 and native["failed"] >= 0
+                    and native.get("status") in {"PASS", "FAIL"}, "REPLAY_NATIVE_FUND_NOT_EXERCISED")
         finally:
             stopped = inspect()
             if stopped["State"].get("Running") is True:
@@ -90,7 +106,7 @@ def run_host(manager, source_sha, source_tree, attempt):
 def main():
     from scripts.rc6_iol_offhost import run_fixture_suite
 
-    require(os.environ.get("POROTA_IOL_OFFHOST_IPC") == "1" and
+    require(os.geteuid() == 0 and os.environ.get("POROTA_IOL_OFFHOST_IPC") == "1" and
             not any(os.getenv(key) for key in ("PAPER_V17_DB_PATH", "PPI_API_KEY", "IOL_PASSWORD", "DO_SSH_KEY")),
             "REPLAY_ISOLATION_REQUIRED")
     print(json.dumps(run_fixture_suite(), sort_keys=True))

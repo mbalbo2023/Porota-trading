@@ -9,8 +9,11 @@ import pytest
 
 import rc6_cafci_fci_reference as cafci
 from rc6_fund_nav_history import (ARCHIVE_KNOWN_AT, LEGACY_SCHEMA, SCHEMA, daily_read_due, frozen_histories,
-                                  frozen_native_assets, market_capture, merge_history, observed_history)
-from rc6_iol_family_reference import collect
+                                  frozen_native_assets, market_capture, merge_history, observed_history,
+                                  observed_iol_redemption_terms, business_date, required_valuation_date)
+from ak_byma_calendar import es_dia_habil_operativo
+from rc6_iol_family_reference import collect, fund_daily_read_due, funds_reference_due
+from iol_shadow_collector_rc6 import CollectionPolicy
 from tests.test_rc6_iol_migration_offhost import iol_gateway, _scheduled_reference_clients
 
 
@@ -21,6 +24,20 @@ UNMATCHED = {"BAVBALDA": "USD", "BAVPESA": "ARS", "GESESTRA": "ARS"}
 
 def bar(at=EARLIER, price="10.754211"):
     return {"timestamp": int(at.timestamp()), "datetime": at.isoformat(), "close": price}
+
+
+def test_native_channel_redemption_keeps_exact_symbol_currency_and_first_knowledge():
+    receipt = observed_iol_redemption_terms("IOLCAMA", "ARS", AT)
+    assert receipt["business_days"] == 1
+    assert receipt["source"] == "IOL_PUBLIC_CHANNEL_DATED"
+    assert receipt["known_at"] == "2026-12-05T17:22:28+00:00"
+    assert receipt["source_reference"].startswith("https://iol.invertironline.com/")
+    assert len(receipt["source_sha256"]) == 64
+    assert observed_iol_redemption_terms("IOLCAMA", "USD", AT) is None
+    assert observed_iol_redemption_terms("IOLCAMA", "ARS", EARLIER) is None
+    # Unknown native symbols do not inherit either another fund's term or a CAFCI class term.
+    assert observed_iol_redemption_terms("BAVPESA", "ARS", AT) is None
+    assert observed_iol_redemption_terms("PRCPPEB", "ARS", AT)["business_days"] == 0
 
 
 def capture(symbol, currency, bars, at=AT, *, description=None, market="BCBA"):
@@ -43,10 +60,35 @@ def setup_collector(iol_gateway, tmp_path, symbol="BAVPESA"):
     transport.responses["terms"] = []
     path = tmp_path / "iol_family_reference_latest.json"
     path.write_text(json.dumps({"fci": [{"asset": symbol, "currency": currency}]}))
-    def tick(at):
+    def tick(at, *, funds_only=False):
         transport.now = at
-        return collect(collector, root=tmp_path, db_path=str(tmp_path / "absent.db"), now=at)
+        return collect(collector, root=tmp_path, db_path=str(tmp_path / "absent.db"), now=at,
+                       funds_only=funds_only)
     return transport, args, tick
+
+
+def test_native_nav_on_dec7_is_preserved_independently_of_the_settlement_model(iol_gateway, tmp_path):
+    transport, args, tick = setup_collector(iol_gateway, tmp_path, "IOLCAMA")
+    received = datetime.fromisoformat("2026-12-08T14:00:00-03:00")
+    native = datetime.fromisoformat("2026-12-07T12:00:00-03:00")
+    transport.responses["IOLCAMA"]["name"] = "IOL Cash Management"
+    transport.responses["bars"] = {**args, "total_bars": 2, "bars": [
+        bar(EARLIER, "12.815083"), bar(native, "12.825083")]}
+    current = tick(received, funds_only=True)
+    assert current["fci_nav_reads"]["IOLCAMA"]["state"] == "BARS_OBSERVED"
+    history = current["fci_nav_histories"]["IOLCAMA"]
+    marks = observed_history(history, "IOLCAMA", "ARS", received)
+    assert set(marks) == {"2026-12-04", "2026-12-07"}
+    mark = marks["2026-12-07"]
+    assert mark["valuation_date"] == "2026-12-07" and mark["nav"] == "12.825083"
+    assert datetime.fromisoformat(mark["provider_bar_at"]) == native
+    assert mark["known_at"] == received.isoformat()
+    # Source observation and the conservative PAPER/settlement requirement are distinct facts.
+    assert max(marks) == "2026-12-07" and required_valuation_date(received).isoformat() == "2026-12-04"
+    assert not es_dia_habil_operativo(native.date())
+    terms = observed_iol_redemption_terms("IOLCAMA", "ARS", received)
+    assert business_date(native.date(), terms["business_days"]).isoformat() == "2026-12-09"
+    assert not daily_read_due(history, received)
 
 
 @pytest.mark.parametrize("symbol", UNMATCHED)
@@ -217,14 +259,114 @@ def test_bad_wire_history_retains_date_and_distinguishes_identity_from_invalid_b
     assert transport.calls.count("bars") == transport.calls.count(symbol) == 2
 
 
-def test_closed_window_does_not_delay_the_first_eligible_native_read(iol_gateway, tmp_path):
+def test_fund_native_read_before_spot_open_does_not_require_a_spot_book(iol_gateway, tmp_path):
     transport, args, tick = setup_collector(iol_gateway, tmp_path)
     symbol = args["symbol"]
     closed, opened = AT.replace(hour=10, minute=29), AT.replace(hour=10, minute=30)
-    assert tick(closed)["fci_nav_reads"][symbol]["reason"] == "IOL_GATEWAY_MARKET_WINDOW_CLOSED"
-    assert transport.calls == []
-    assert tick(opened)["fci_nav_reads"][symbol]["state"] == "NO_BARS_RETURNED"
+    assert tick(closed, funds_only=True)["fci_nav_reads"][symbol]["state"] == "NO_BARS_RETURNED"
+    assert tick(opened, funds_only=True)["fci_nav_reads"][symbol]["state"] == "NO_BARS_RETURNED"
+    assert transport.calls == ["token", symbol, "bars"]
     assert transport.calls.count("bars") == 1
+
+
+def test_funds_only_initializes_the_actual_cache_on_a_holiday_and_retains_nav_clocks(iol_gateway, tmp_path):
+    transport, args, tick = setup_collector(iol_gateway, tmp_path, "PRCPPEB")
+    symbol = args["symbol"]
+    path = tmp_path / "iol_family_reference_latest.json"
+    prior = json.loads(path.read_text())
+    # The installed Dec-04 cache has no native maps even though its envelope schema is valid.
+    prior.update(schema="rc6-iol-family-reference-v1", refreshed_at=EARLIER.isoformat(),
+                 source="IOL_MCP", rotation={"fixed_index": 7, "option_underlying_index": 3},
+                 fixed_income_shadow_books={"untouched": {"observed_at": EARLIER.isoformat()}},
+                 cauciones={"ARS": [{"tna": 24, "observed_at": EARLIER.isoformat()}]})
+    path.write_text(json.dumps(prior))
+    holiday = datetime.fromisoformat("2026-12-08T14:00:00-03:00")
+    due = fund_daily_read_due(root=tmp_path, db_path=str(tmp_path / "absent.db"), now=holiday)
+    assert due["due"] and due["required_valuation_date"] == "2026-12-04"
+    assert transport.calls == []  # Planning needs neither a gateway session nor OAuth.
+    transport.responses["bars"] = {**args, "total_bars": 1, "bars": [bar(price="173.709006")]}
+    current = tick(holiday, funds_only=True)
+    assert current["collection_scope"] == "FCI_ONLY"
+    assert current["rotation"]["fixed_index"] == 7 and current["rotation"]["option_underlying_index"] == 3
+    assert current["fixed_income_shadow_books"] == prior["fixed_income_shadow_books"]
+    assert current["cauciones"]["ARS"][0]["observed_at"] == EARLIER.isoformat()
+    assert transport.calls == ["token", symbol, "bars"]
+    history = current["fci_nav_histories"][symbol]
+    assert history["last_read_at"] == holiday.isoformat()
+    mark = observed_history(history, symbol, "ARS", holiday)["2026-12-04"]
+    assert mark["known_at"] == holiday.isoformat() and datetime.fromisoformat(mark["provider_bar_at"]) == EARLIER
+    preopen = AT.replace(hour=10, minute=29)
+    assert not funds_reference_due(root=tmp_path, db_path=str(tmp_path / "absent.db"), now=preopen)
+    assert not daily_read_due(history, preopen)
+    assert tick(preopen, funds_only=True)["fci_nav_histories"][symbol] == history
+    assert transport.calls == ["token", symbol, "bars"]
+
+
+def test_fund_shared_wire_budget_defers_without_an_hour_of_instrument_negative_cache(iol_gateway, tmp_path):
+    transport, args, tick = setup_collector(iol_gateway, tmp_path)
+    server, _, _, advance = iol_gateway
+    symbol = args["symbol"]
+    original_policy = server._rest.governor.policy
+    server._rest.governor.policy = CollectionPolicy(max_calls_per_minute=1)
+    first = tick(AT, funds_only=True)
+    read = first["fci_nav_reads"][symbol]
+    assert (read["state"], read["reason"], read["scope"], read["retry_policy"]) == (
+        "DEFERRED", "IOL_GATEWAY_RATE_HOLD", "SHARED_SOURCE", "NEXT_NORMAL_COLLECTOR_TICK")
+    assert first["fci_collection"]["state"] == "DEFERRED"
+    assert transport.calls == ["token"]
+    later = AT + timedelta(minutes=1)
+    assert funds_reference_due(root=tmp_path, db_path=str(tmp_path / "absent.db"), now=later)
+    assert transport.calls == ["token"]
+    advance(60)
+    server._rest.governor.policy = original_policy
+    recovered = tick(later, funds_only=True)
+    assert recovered["fci_collection"]["state"] == "OBSERVED"
+    assert recovered["fci_nav_reads"][symbol]["state"] == "NO_BARS_RETURNED"
+    assert transport.calls == ["token", symbol, "bars"]
+
+
+def test_bad_native_history_row_does_not_hide_a_healthy_fund_or_crash_the_collector(iol_gateway, tmp_path):
+    transport, args, tick = setup_collector(iol_gateway, tmp_path)
+    healthy = tick(AT, funds_only=True)
+    path = tmp_path / "iol_family_reference_latest.json"
+    healthy["fci"].append({"asset": "GESESTRA", "currency": "ARS"})
+    healthy["fci_asset_references"]["GESESTRA"] = None
+    healthy["fci_nav_histories"]["GESESTRA"] = "legacy invalid row"
+    path.write_text(json.dumps(healthy))
+    transport.responses["GESESTRA"] = {"symbol": "GESESTRA", "market": "BCBA", "currency": "ARS",
+                                       "asset_type": "FCI", "name": "Native Fund GESESTRA"}
+    transport.responses["bars"] = {"symbol": "GESESTRA", "market": "BCBA", "total_bars": 0, "bars": []}
+    later = AT + timedelta(minutes=1)
+    assert funds_reference_due(root=tmp_path, db_path=str(tmp_path / "absent.db"), now=later)
+    current = tick(later, funds_only=True)
+    assert current["fci_collection"]["state"] == "INSTRUMENT_HOLD"
+    assert current["fci_nav_reads"]["GESESTRA"]["state"] == "READ_FAILED"
+    assert current["fci_nav_histories"][args["symbol"]] == healthy["fci_nav_histories"][args["symbol"]]
+
+
+@pytest.mark.parametrize("broken_read", [None, "failed"], ids=["missing-receipt", "failed-then-recovered"])
+def test_due_fund_repairs_its_read_receipt_without_redating_retained_nav(iol_gateway, tmp_path, broken_read):
+    transport, args, tick = setup_collector(iol_gateway, tmp_path)
+    _, _, _, advance = iol_gateway
+    symbol = args["symbol"]
+    transport.responses["bars"] = {**args, "total_bars": 1, "bars": [bar()]}
+    first = tick(AT, funds_only=True)
+    prior_mark = first["fci_nav_histories"][symbol]["marks"]["2026-12-04"]
+    if broken_read is None:
+        first["fci_nav_reads"].pop(symbol)
+    else:
+        first["fci_nav_reads"][symbol] = {"symbol": symbol, "market": "BCBA", "currency": "ARS",
+            "state": "READ_FAILED", "stage": "DAILY_BARS", "attempted_at": AT.isoformat(),
+            "reason": "IOL_FUND_DAILY_BARS_UNVERIFIED"}
+    (tmp_path / "iol_family_reference_latest.json").write_text(json.dumps(first))
+    later = AT + timedelta(minutes=61)
+    assert funds_reference_due(root=tmp_path, db_path=str(tmp_path / "absent.db"), now=later)
+    advance(61 * 60)
+    recovered = tick(later, funds_only=True)
+    assert recovered["fci_nav_reads"][symbol]["state"] == "BARS_OBSERVED"
+    assert recovered["fci_nav_histories"][symbol]["marks"]["2026-12-04"] == prior_mark
+    assert recovered["fci_nav_histories"][symbol]["last_read_at"] == later.isoformat()
+    assert transport.calls.count("bars") == 2
 
 
 def test_legacy_exact_series_migrates_without_changing_first_knowledge_and_native_identity(monkeypatch):

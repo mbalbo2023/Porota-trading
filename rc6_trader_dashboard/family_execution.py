@@ -215,7 +215,7 @@ def _row(original, now):
     clock_basis = row.get("source_clock_basis") or provenance.get("clock_basis")
     if isinstance(clock_basis, str):
         row["source_clock_label"] = CLOCK_BASIS.get(clock_basis, clock_basis)
-    elif row["family"] in {"BONOS", "OBLIGACIONES"} and row["state"] == "HOLD" and not detail.get("captured_at"):
+    elif row["family"] in {"BONOS", "LETRAS", "OBLIGACIONES"} and row["state"] == "HOLD" and not detail.get("captured_at"):
         row["source_clock_label"] = "Evaluación del motor sin libro observado."
     assumption = detail.get("book_basis") or provenance.get("fill_assumption")
     book_clock = detail.get("book_clock_basis")

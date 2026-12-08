@@ -273,7 +273,13 @@ def require_family_execution(page, origin, root):
                             "observed_nav_known_at", "last_iol_read_at", "expected_valuation_date",
                             "channel_settlement_days", "class_settlement_days"):
                     assert sample.get(key) == matches[0].get(key), (sample["instrument"], key)
-        assert any(s["state"] == "CLOSED" and s["basis"] == "HISTORICAL_REPLAY" for s in samples), family
+        if family == "LETRAS":
+            assert samples and all(s["state"] == "HOLD" and s["reason"] in {
+                "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED", "FI_SHADOW_EXACT_IDENTITY_REQUIRED"} for s in samples)
+            assert all(s.get("entry_cash") is None and s.get("exit_cash") is None and s.get("net_pnl") is None
+                       for s in samples), "Missing letter inputs cannot become a closed economic replay"
+        else:
+            assert any(s["state"] == "CLOSED" and s["basis"] == "HISTORICAL_REPLAY" for s in samples), family
     return proof
 
 

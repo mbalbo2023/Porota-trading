@@ -283,7 +283,13 @@ class PositionExitSupervisor:
         except ValueError:
             family = None
         if family == "LETRAS":
-            return self._supervise_fixed_income(p, at)
+            from rc6_fixed_income_paper_model import SCHEMA as MODEL
+            try:
+                plan = json.loads(p.get("features_json") or "{}").get("fixed_income_exit_plan", {})
+            except (TypeError, ValueError):
+                plan = {}
+            if plan.get("paper_model") != MODEL:
+                return self._supervise_fixed_income(p, at)
         with self.store.connect() as c:
             previous = c.execute("SELECT * FROM paper_exit_intents WHERE paper_id=?", (p["paper_id"],)).fetchone()
         cause = previous["cause"] if previous else None
@@ -325,7 +331,7 @@ class PositionExitSupervisor:
             except (ValueError, TypeError, AttributeError):
                 hold_limit = self.max_hold_minutes
                 features = {}
-            if family in {"BONOS", "OBLIGACIONES"}:
+            if family in {"BONOS", "LETRAS", "OBLIGACIONES"}:
                 from rc6_fixed_income_paper_strategy import NATIVE_MARKET_EXIT_MODE
                 plan = features.get("fixed_income_exit_plan")
                 if isinstance(plan, dict) and plan.get("mode") == NATIVE_MARKET_EXIT_MODE:
@@ -433,7 +439,7 @@ class PositionExitSupervisor:
         if size * self.broker.participation <= 0:
             return verdict("EXIT_PENDING_NO_LIQUIDITY", "Sin profundidad de salida")
         # BONOS/ON settle through the signed native FI path.
-        if family in {"BONOS", "OBLIGACIONES"}:
+        if family in {"BONOS", "LETRAS", "OBLIGACIONES"}:
             iol_book = getattr(q, "iol_native_rest_book", None)
             iol_exit_book = isinstance(iol_book, dict) and iol_book.get("consumer") == "exit_reader"
             if q.ppi_native_rest_book is not None or iol_exit_book:

@@ -100,9 +100,15 @@ class HostTransportTests(unittest.TestCase):
                     host.execute('deploy', repo, release_dir, env=env)
 
     def promotion_evidence(self):
+        from tests.test_porota_rootless_jobs import release_details, eod_details, FUND_MARKER
+        from scripts.porota_rootless_jobs import fund_collection_receipt
         coordinates = {**self.release, 'attempt': '99-1'}
+        details = {**release_details(self.release['source_sha']), 'native_eod': eod_details(self.release['source_sha'])}
         runtime = {**self.receipt, **coordinates, 'market_provider': 'IOL_REST',
                    'paper_opening': {'state': 'OBSERVED', 'reason': 'BYMA_NON_OPERATIONAL_DAY'},
+                   'release_evidence': {**coordinates, 'state': 'OBSERVED', 'result': 'REFRESHED',
+                                        'source': 'RC6_RELEASE_EVIDENCE', 'exit_code': 0, 'details': details,
+                                        'fund_collection': 'UPDATED', 'fund_collection_receipt': fund_collection_receipt(FUND_MARKER)},
                    'installed_inventory': {**coordinates, 'scheduler': {'state': 'OBSERVED', 'requested_units': 5,
                        'observed_units': 5, 'operational_ppi_units': {}, 'scheduled_t10': {'state': 'NOT_DUE'},
                        'critical_bindings': {'state': 'VALIDADO_RUNTIME'}},
@@ -113,6 +119,56 @@ class HostTransportTests(unittest.TestCase):
                      'dashboard_cid': runtime['roles']['dashboard'], 'read_only': True, 'real_orders_sent': 0}
         host.deployment_phases(runtime, host_verified=True)
         return runtime, dashboard
+
+    def test_effective_calendar_precedes_installed_inventory_and_daily_evidence(self):
+        release = {**self.release, 'build_run_id': 70, 'build_run_attempt': 1, 'image_size_bytes': 1,
+                   'members': {'porota-predeploy-image.tar.gz': {'bytes': 1},
+                               'porota-deploy-bundle-v2.tgz': {'bytes': 1}}}
+        download = {**self.release, 'schema': 'porota.release.download.v1', 'deployment_sha': 'd'*40,
+                    'run_id': 70, 'run_attempt': 1, 'artifact_id': 88, 'artifact_digest': 'sha256:'+'e'*64}
+        raw = json.dumps(download).encode()
+        runtime = {**self.receipt, 'market_provider': 'IOL_REST', 'deployment_sha': 'd'*40,
+                   'download_receipt_sha256': hashlib.sha256(raw).hexdigest()}
+        phases = []
+
+        def remote(_ssh, command, **kwargs):
+            if host.STAGE_CREATE in command:
+                return subprocess.CompletedProcess(command, 0,
+                    b'/home/porotaadmin/.local/state/porota-rc6/stage.A12bc\n', b'')
+            return subprocess.CompletedProcess(command, 0, json.dumps(runtime).encode(), b'')
+
+        def units(_ssh, _installer, mode):
+            phases.append(mode)
+            return {'state': 'EFFECTIVE' if mode == 'install' else 'PREFLIGHT_OK'}
+
+        def installed(_ssh, _stage, _release, _attempt, mode, **kwargs):
+            phases.append(mode)
+            return {'status': 'PASS'}
+
+        def scheduled(_ssh, _release, role, _source):
+            phases.append(role)
+            return {'state': 'OBSERVED', 'result': 'REFRESHED'}
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / 'source/scripts').mkdir(parents=True)
+            (repo / 'source/scripts/rc6_iol_rest_units.py').write_text('pass\n')
+            release_dir = repo / 'release'
+            release_dir.mkdir()
+            (release_dir / 'release.json').write_text(json.dumps(release))
+            (repo / 'download.json').write_bytes(raw)
+            with patch.object(host, 'connection', return_value=nullcontext(([], [], 'user@host'))), \
+                 patch.object(host, 'ssh_run', side_effect=remote), \
+                 patch.object(host.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)), \
+                 patch('scripts.porota_release.verify_release', return_value=release), \
+                 patch('scripts.porota_actions_release.promotion_source', return_value=(release['source_sha'], release['source_tree'])), \
+                 patch('scripts.porota_actions_release.git', return_value=download['deployment_sha']), \
+                 patch.object(host, 'iol_rest_units', side_effect=units), \
+                 patch.object(host, 'installed_iol_postflight', side_effect=installed), \
+                 patch.object(host, 'scheduler_postflight', side_effect=scheduled):
+                host.execute('deploy', repo, release_dir, env={'GITHUB_RUN_ID': '99', 'GITHUB_RUN_ATTEMPT': '1'})
+        self.assertEqual(phases, ['preflight', 'install', 'inventory', 'replay', 'release_evidence',
+                                  'paper_opening', 'health'])
 
     def test_closed_market_keeps_technical_audit_valid_with_complete_evidence(self):
         runtime, dashboard = self.promotion_evidence()
@@ -139,6 +195,16 @@ class HostTransportTests(unittest.TestCase):
                                              dashboard_succeeded=True))
         self.assertTrue(phases['integral_audit']['checks']['dashboard_playwright'])
         self.assertFalse(phases['integral_audit']['checks']['critical_scheduler_bindings'])
+
+    def test_deploy_requires_its_installed_evidence_producers(self):
+        runtime, dashboard = self.promotion_evidence()
+        for invalid in ({}, {**runtime['release_evidence'], 'source_sha': 'f'*40},
+                        {**runtime['release_evidence'], 'result': 'PARTIAL'}):
+            with self.subTest(invalid=invalid):
+                runtime['release_evidence'] = invalid
+                self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy',
+                                 host_succeeded=True, dashboard_succeeded=True))
+                self.assertFalse(runtime['deployment_phases']['integral_audit']['checks']['release_evidence'])
 
     def test_audit_command_persists_verdict_before_returning_failure(self):
         runtime, _ = self.promotion_evidence()

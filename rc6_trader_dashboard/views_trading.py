@@ -144,9 +144,32 @@ def family_detail_fields(family, tab=None):
 
 
 FCI_TICK_SQL = """SELECT event_at,source,
-    CASE WHEN length(CAST(detail AS BLOB))<=1000 THEN detail END AS detail
+    CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END AS detail
     FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
     WHERE event_type='FCI_PAPER_TICK' ORDER BY julianday(event_at) DESC,id DESC LIMIT 1"""
+
+
+def caucion_detail(row):
+    detail = fields("paper_id|ID PAPER;request_id|Solicitud;instrument_id|Instrumento;source|Fuente de oferta;interest_days|Días de interés|number;day_count_basis|Base días|number;gross_interest|Interés bruto|money;total_fees|Costos|money;net_interest|Interés neto estimado|money;fee_payment|Pago de gastos;settled_at|Liquidación|time;terms|Términos conservados;freshness|Frescura de tasa actual|status")
+    terms = row.get("terms") or {}
+    model = terms.get("paper_model_evidence") if isinstance(terms, dict) else None
+    if not isinstance(model, dict):
+        return detail
+    row["caucion_model"] = {**model, "provider_book_at_reason":
+        "IOL no publicó la hora nativa del libro. El modelo PAPER mide frescura desde la recepción HTTP local."}
+    return detail + fields(
+        "caucion_model.schema|Modelo PAPER de la caución;"
+        "caucion_model.freshness_basis|Base de frescura del modelo;"
+        "caucion_model.provider_book_at|Hora nativa del libro IOL|time;"
+        "caucion_model.provider_book_clock_verified|Reloj nativo acreditado;"
+        "caucion_model.maturity_clock|Reloj de vencimiento del modelo;"
+        "caucion_model.day_count_basis|Base de interés PAPER;"
+        "caucion_model.account_tariff_verified|Tarifa de cuenta acreditada;"
+        "caucion_model.fee_provenance.cost_model|Modelo de costos PAPER;"
+        "caucion_model.fee_provenance.cost_source_url|Fuente del modelo de costos;"
+        "caucion_model.fee_provenance.cost_observed_at|Costos observados desde|time;"
+        "caucion_model.fee_provenance.commission_basis|Base de comisión;"
+        "caucion_model.fee_provenance.market_rights_basis|Base de derechos de mercado")
 
 
 def fund_paper_status(p):
@@ -173,15 +196,29 @@ def fund_paper_status(p):
             or tick.get("worker") != "caucion_cash_sweep" or tick.get("real_routes_used") != []
             or seen is None or elapsed is None or elapsed < seen
             or not isinstance(code, str) or not re.fullmatch("[A-Z][A-Z0-9_]{2,100}", code)
-            or state not in ("HOLD", "SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED",
+            or state not in ("HOLD", "SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "NAV_MARKED", "SETTLED",
                              "REDEEM_REQUESTED", "REDEEMED")):
         return missing
     native, ars, mandates = (tick.get(k) for k in ("native_symbols", "native_ars", "mandated_classes"))
+    unevaluated, truncated = (tick.get(k) for k in ("unevaluated_instruments", "truncated_instruments"))
     if (any(v is not None and (type(v) is not int or v < 0) for v in (native, ars, mandates))
+            or any(v is not None and (type(v) is not int or v < 0) for v in (unevaluated, truncated))
             or (ars is not None and (native is None or ars > native)) or mandates not in (None, 0, 1)):
         return missing
     fresh = freshness(at, p.now, 360)
     reasons = {
+        "FCI_NATIVE_REFERENCE_MISSING": "El colector no publicó la referencia nativa de FCI de IOL.",
+        "FCI_NATIVE_REFERENCE_UNVERIFIED": "La referencia nativa no acredita su fuente, modo de observación y contrato de lectura.",
+        "FCI_NATIVE_INVENTORY_INVALID": "El inventario nativo contiene una ficha cuya identidad, fuente o fecha no se pudo acreditar. Los conteos no fueron medidos.",
+        "FCI_NATIVE_IDENTITY_OR_HISTORY_MISSING": "Falta la ficha, el histórico de cuotaparte o el recibo de consulta del símbolo seleccionado.",
+        "FCI_NATIVE_CLASS_OR_READ_MISMATCH": "La ficha, clase, moneda o recibo de consulta del fondo seleccionado no coinciden.",
+        "FCI_NATIVE_IDENTITY_OR_READ_AMBIGUOUS": "La identidad nativa, la descripción o el reloj del histórico no coinciden con su ficha y consulta IOL.",
+        "FCI_NATIVE_REDEMPTION_TERM_UNPUBLISHED": "IOL no publicó un plazo de rescate acreditado para este símbolo y moneda.",
+        "FCI_NATIVE_CALENDAR_CLOSED_OR_UNKNOWN": "El calendario PAPER indica rueda cerrada o no acredita esta fecha.",
+        "FCI_NATIVE_RELEASE_UNVERIFIED": "La evaluación no pudo vincular la identidad del release PAPER.",
+        "FCI_NATIVE_INVENTORY_EMPTY": "El inventario leído no contiene símbolos FCI para evaluar en ARS.",
+        "FCI_ENTRY_AUTHORITY_UNTRUSTED": "El recibo de clase y canal no pasó su verificación de procedencia.",
+        "FCI_CHANNEL_OR_RELEASE_SCOPE_UNVERIFIED": "El recibo de clase y canal no acredita el release, su vigencia o los términos de rescate.",
         "FCI_AUTHENTICATED_CHANNEL_AND_CLASS_MISSING": "Falta el mandato con clase y corte del canal acreditados.",
         "FCI_RUNTIME_MARKET_CLOSED_OR_CALENDAR_UNKNOWN": "Rueda cerrada o calendario sin verificar.",
         "FCI_RUNTIME_OUTSIDE_CONSERVATIVE_MARKET_WINDOW": "Fuera de la ventana de suscripción PAPER.",
@@ -190,16 +227,132 @@ def fund_paper_status(p):
         "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING": "Falta la cuotaparte de la sesión de valuación exigida.",
         "FCI_PAPER_SUBSCRIPTION_RECORDED": "El ledger registró la solicitud de suscripción simulada.",
         "FCI_ATTESTED_SETTLEMENT": "El ledger incorporó un comprobante firmado.",
+        "FCI_RUNTIME_INPUT_OR_LEDGER_INVALID": "El worker no pudo acreditar la lectura de fuente o el ledger de FCI en este ciclo.",
+        "FCI_SESSION_ALREADY_COMPLETED": "La suscripción y el rescate PAPER de la sesión ya finalizaron.",
+        "FCI_CLASS_CUTOFF_PASSED": "Pasó el corte de suscripción de la clase o venció su recibo.",
+        "FCI_OUTSTANDING_LIFECYCLE": "Hay una suscripción o rescate PAPER anterior todavía pendiente.",
+        "FCI_NATIVE_PAPER_PENDING": "La solicitud simulada espera su cuotaparte de suscripción.",
+        "FCI_NATIVE_PAPER_NAV_APPLIED": "La cuotaparte observada se aplicó a la solicitud simulada.",
+        "FCI_NATIVE_PAPER_NAV_MARKED": "La tenencia simulada conserva su marca diaria de cuotaparte observada.",
+        "FCI_NATIVE_PAPER_SETTLED": "La suscripción quedó liquidada dentro del modelo PAPER.",
+        "FCI_NATIVE_PAPER_REDEEM_REQUESTED": "El modelo PAPER solicitó el rescate y conserva el plazo de IOL.",
+        "FCI_NATIVE_PAPER_REDEEMED": "El rescate quedó acreditado dentro del modelo PAPER.",
+        "FCI_NATIVE_OPENING_REQUIRED": "Falta una apertura PAPER nativa verificable para continuar el ciclo del fondo.",
+        "FCI_NATIVE_CLOCK_REWIND": "El reloj de avance precede al último evento del fondo.",
+        "FCI_NATIVE_OPENING_SCOPE_INVALID": "La apertura no concilia identidad, release, política o cuenta PAPER.",
+        "FCI_NATIVE_EVENT_INVALID": "Un evento del fondo no concilia su cadena y alcance PAPER.",
+        "FCI_NATIVE_MARK_INVALID": "La marca de cuotaparte no concilia el valor, fecha o primera recepción.",
+        "FCI_NATIVE_ALLOCATION_INVALID": "El importe y las cuotapartes no concilian con la política PAPER.",
+        "FCI_NATIVE_REDEMPTION_UNITS_INVALID": "Las cuotapartes solicitadas para rescate no concilian con la tenencia PAPER.",
+        "FCI_NATIVE_REDEMPTION_SEQUENCE_INVALID": "La secuencia de suscripción y rescate no concilia con el ledger PAPER.",
+        "FCI_NATIVE_REDEMPTION_CASH_INVALID": "El efectivo, el costo o la fecha de acreditación del rescate no concilian.",
+        "FCI_FULL_PRINCIPAL_RISK_LIMIT": "El capital completo a suscribir supera el riesgo PAPER permitido.",
+        "FCI_POSITION_CAP": "La cartera alcanzó su límite de posiciones PAPER.",
+        "FCI_TOTAL_EXPOSURE_CAP": "La suscripción superaría el límite de exposición PAPER.",
     }
+    fallback = "El recibo dejó la admisión de FCI en espera; falta acreditar un requisito de fuente, cuenta o ledger."
+    state_labels = {"HOLD": "En espera", "SUBSCRIBE_REQUESTED": "Suscripción solicitada", "PENDING": "Pendiente",
+                    "NAV_APPLIED": "Cuotaparte aplicada", "NAV_MARKED": "Tenencia valuada", "SETTLED": "Suscripción liquidada",
+                    "REDEEM_REQUESTED": "Rescate solicitado", "REDEEMED": "Rescate acreditado"}
+
+    def symbol_details(item):
+        from datetime import date
+        from rc6_scheduler_snapshot import instant
+        from .projection import TZ
+
+        observed = instant(at)
+        first, read = instant(item.get("nav_known_at")), instant(item.get("last_read_at"))
+        try:
+            day = date.fromisoformat(item.get("nav_valuation_date"))
+        except (TypeError, ValueError):
+            day = None
+        nav_valid = (item.get("source") == "IOL_REST_NATIVE_DAILY_NAV" and first and read and day
+                     and first <= read <= observed and day < first.astimezone(TZ).date())
+        redemption = instant(item.get("redemption_known_at"))
+        days = item.get("redemption_business_days")
+        redemption_valid = type(days) is int and days in (0, 1, 2) and redemption and redemption <= observed
+        values = {
+            "source": "IOL REST · histórico diario nativo" if nav_valid else None,
+            "source_reason": "Falta un histórico diario nativo con fuente y relojes conciliados.",
+            "nav_valuation_date": day.isoformat() if nav_valid else None,
+            "nav_valuation_date_reason": "Falta la fecha de valuación acreditada por el histórico nativo.",
+            "nav_known_at": item.get("nav_known_at") if nav_valid else None,
+            "nav_known_at_reason": "Falta la primera recepción válida de esta cuotaparte.",
+            "last_read_at": item.get("last_read_at") if nav_valid else None,
+            "last_read_at_reason": "Falta la última consulta conciliada con la primera recepción.",
+            "redemption_business_days": days if redemption_valid else None,
+            "redemption_business_days_reason": "IOL no publicó un plazo de rescate acreditado para este símbolo y moneda.",
+            "redemption_known_at": item.get("redemption_known_at") if redemption_valid else None,
+            "redemption_known_at_reason": "Falta la fecha de observación del plazo de rescate IOL.",
+        }
+        attrs = "".join(f" data-fci-{key.replace('_', '-')}='{e(item.get('source') if key == 'source' else value)}'" for key, value in values.items()
+                        if not key.endswith("_reason") and value is not None)
+        return (f"<div{attrs}>" + definition_list(values, fields(
+            "source|Fuente de la cuotaparte;nav_valuation_date|Fecha de valuación;nav_known_at|Primera recepción del valor|time;"
+            "last_read_at|Última consulta del histórico|time;redemption_business_days|Plazo de rescate IOL (días hábiles)|count;"
+            "redemption_known_at|Plazo de rescate conocido desde|time")) + "</div>")
+
+    results = tick.get("instrument_results")
+    instruments = ""
+    if results is not None:
+        if (not isinstance(results, list) or len(results) > 64
+                or any(not isinstance(item, dict)
+                       or not re.fullmatch(r"[A-Z0-9._-]{1,40}", str(item.get("symbol", "")))
+                       or item.get("real_routes_used") != []
+                       or item.get("state") not in ("HOLD", "SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "NAV_MARKED",
+                                                    "SETTLED", "REDEEM_REQUESTED", "REDEEMED")
+                       or not re.fullmatch(r"[A-Z][A-Z0-9_]{2,100}", str(item.get("code", ""))) for item in results)
+                or len({item["symbol"] for item in results}) != len(results)):
+            return missing
+        instruments = ("<details><summary class='button'>Ver resultado PAPER por símbolo</summary>"
+                       f"<p>{len(results)} resultados de símbolos en este ciclo. "
+                       f"Inventario publicado: {native if native is not None else 'sin medición'} símbolos; "
+                       f"{ars if ars is not None else 'sin medición de'} en ARS. "
+                       "Los resultados pueden incluir tenencias anteriores o fichas pendientes de identidad.</p>"
+                       "<ul class='preview-list'>" + "".join(
+                           f"<li data-fci-symbol='{e(item['symbol'])}' data-fci-reason='{e(item['code'])}'>"
+                           f"<strong>{e(item['symbol'])}</strong> · {e(state_labels[item['state']])} · "
+                           f"{e(reasons.get(item['code'], PAGE_REASONS.get(item['code'], fallback)))}"
+                           + symbol_details(item) + "</li>" for item in results) +
+                       "</ul></details>")
+    policy = ""
+    if tick.get("paper_policy"):
+        from rc6_fund_paper_strategy import NATIVE_PAPER_POLICY
+        if tick["paper_policy"] == NATIVE_PAPER_POLICY["schema"]:
+            policy = ("<details data-fci-policy='" + e(tick["paper_policy"]) + "'><summary class='button'>"
+                      "Ver supuestos del modelo PAPER</summary><p>Política de simulación del release · "
+                      "presupuesto por suscripción = capital PAPER verificado × fracción de riesgo por operación del motor" +
+                      " · reserva mínima ARS " + e(NATIVE_PAPER_POLICY["minimum_cash_buffer_ars"]) +
+                      " · costo de suscripción ARS " + e(NATIVE_PAPER_POLICY["subscription_fee_ars"]) +
+                      " · costo de rescate ARS " + e(NATIVE_PAPER_POLICY["redemption_fee_ars"]) +
+                      " · ventana " + e(NATIVE_PAPER_POLICY["open_hhmm"]) + "–" +
+                      e(NATIVE_PAPER_POLICY["cutoff_hhmm"]) +
+                      " ART · permanencia " + e(NATIVE_PAPER_POLICY["holding_horizon_business_days"]) +
+                      " día hábil más el plazo de rescate observado. Son supuestos PAPER, no términos comerciales del bróker. "
+                      "La identidad, cuotaparte y plazo de rescate conservan su fuente y fecha IOL.</p></details>")
+        else:
+            policy = notice("El recibo declara una política PAPER que esta versión no puede interpretar.")
     attrs = {"paper": fresh, "code": code, "state": state, "at": at,
-             "native": native, "ars": ars, "mandates": mandates}
+             "native": native, "ars": ars, "mandates": mandates, "unevaluated": unevaluated, "truncated": truncated}
     data = " ".join(f"data-fci-{k}='{e(v)}'" for k, v in attrs.items() if v is not None)
-    counts = [f"{label} · {value}" for label, value in (
-        ("Símbolos IOL", native), ("En ARS", ars), ("Mandatos recibidos", mandates)) if value is not None]
+    counts = "<div class='metric-grid'>" + "".join((
+        metric("Símbolos IOL medidos", native, kind="count",
+               reason="El recibo no acredita una lectura válida del inventario nativo."),
+        metric("Símbolos medidos en ARS", ars, kind="count",
+               reason="Falta el inventario nativo con la moneda observada por IOL."),
+        metric("Mandatos externos de clase recibidos", mandates, kind="count",
+               reason="El ciclo no alcanzó o no acreditó la lectura del mandato de clase y canal."),
+    )) + "</div>"
     clock = ("Corte vencido" if fresh == "STALE" else "Corte") + " · " + clock_text(at)
+    omitted = (f"<p>Fuera del lote de este ciclo: {unevaluated}. Se conservan pendientes de evaluación.</p>"
+               if unevaluated is not None else "")
+    if truncated is not None:
+        omitted += f"<p>Resultados omitidos del recibo por límite de tamaño: {truncated}.</p>"
     return (f"<section class='panel' {data}>" + heading +
-            f"<p>{e(clock)} · {e(state)} · {e(reasons.get(code, code))}</p>" +
-            (f"<p>{e(' · '.join(counts))}</p>" if counts else "") +
+            f"<p>{e(clock)} · {e(state_labels[state])} · {e(reasons.get(code, PAGE_REASONS.get(code, fallback)))}</p>" +
+            counts +
+            "<p>Los conteos corresponden al recibo del worker. Cero es una medición publicada; un campo ausente conserva su causa. "
+            "Cada símbolo conserva sus requisitos de identidad, cuotaparte, rescate y disponibilidad de caja.</p>" + omitted + instruments + policy +
             f"<p class='source-line'>Tesorería PAPER · FCI_PAPER_TICK · {e(release[0][:12])}</p></section>")
 
 
@@ -254,7 +407,7 @@ def render(p, destination, tab):
         return lead + render_table(
             p, destination, tab, p.cauciones(), "Colocaciones caución · ledger PAPER",
             fields("opened_at|Apertura|time;status|Estado|status;currency|Moneda;principal|Principal|money;tna_percent|TNA (%)|percent;maturity_at|Vencimiento|time"),
-            fields("paper_id|ID PAPER;request_id|Solicitud;instrument_id|Instrumento;source|Fuente de oferta;interest_days|Días de interés|number;day_count_basis|Base días|number;gross_interest|Interés bruto|money;total_fees|Costos|money;net_interest|Interés neto estimado|money;fee_payment|Pago de gastos;settled_at|Liquidación|time;terms|Términos conservados;freshness|Frescura de tasa actual|status"),
+            caucion_detail,
             note="TNA registrada en la colocación (fracción × 100); no representa cotización actual. Interés neto = bruto menos costos registrados.")
     note = {"equity-spot": "ACCIONES / CEDEARS / ETF: signal, economics y risk conservan autoridades independientes.",
             "scalping": "Inventario de referencia. El diagnóstico del ciclo de Scalping muestra las variantes que el worker priorizó y evaluó.",

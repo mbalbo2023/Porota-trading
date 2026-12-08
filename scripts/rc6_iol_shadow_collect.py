@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -493,12 +494,79 @@ def _publish_progress(universe: list[str] | int, batch: list[str], source: str, 
     _atomic_json(path, payload)
     return payload
 
-def _collect_family_references(client):
+def _collect_family_references(client, *, now=None, funds_only=False):
     try:
-        family_reference.collect(client, root=DEFAULT_ROOT, db_path=DEFAULT_DB)
+        family_reference.collect(client, root=DEFAULT_ROOT, db_path=DEFAULT_DB,
+                                 now=now, funds_only=funds_only)
         return "UPDATED"
     except Exception as exc:
         return "ERROR:" + type(exc).__name__
+
+
+def collect_funds(now: datetime | None = None, *, max_steps=1) -> int:
+    """Refresh dated fund references independently of spot quote hours.
+
+    This is a daily NAV obligation, never a live market scan. The due check
+    precedes both Gateway access and OAuth, and keeps negative-result retry
+    deadlines. The bounded multi-step mode is used once at installation.
+    """
+    if os.getenv("POROTA_IOL_SHADOW_MODE", "OBSERVE_ONLY").strip() != "OBSERVE_ONLY":
+        print("IOL_FUND_COLLECTION=BLOCKED_BY_POLICY")
+        return 2
+    if type(max_steps) is not int or not 1 <= max_steps <= 64:
+        raise ValueError("FCI_REFRESH_BOUND_INVALID")
+    def clock():
+        return now if now is not None else datetime.now(timezone.utc)
+    def plan():
+        return family_reference.fund_daily_read_due(root=DEFAULT_ROOT, db_path=DEFAULT_DB, now=clock())
+    def emit(state, *, reason, client=None, remaining=False, steps=0, observed=0, unavailable=0, nav_values=0):
+        reason = reason if isinstance(reason, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,100}", reason) else "FCI_SOURCE_REASON_UNVERIFIED"
+        calls = client.calls_total if client is not None else 0
+        oauth = client.calls_oauth if client is not None else 0
+        print(f"IOL_FUND_COLLECTION={state} CALLS={calls} OAUTH={oauth} STEPS={steps} "
+              f"OBSERVED={observed} UNAVAILABLE={unavailable} NAV_VALUES={nav_values} "
+              f"REMAINING={int(remaining)} REASON={reason} CHECKED_AT={clock().isoformat()}")
+    due = plan()
+    if not due["due"]:
+        emit("UNAVAILABLE" if due.get("status") == "BLOCKED" else "NOT_DUE",
+             reason=due["reason"])
+        return 0
+    client = IOLGatewayReferenceClient(DEFAULT_DB, consumer="collector", allow_renew=True)
+    try:
+        client.owner_status()
+    except SharedFeedUnavailable:
+        emit("UNAVAILABLE", reason="IOL_GATEWAY_UNAVAILABLE", client=client, remaining=True)
+        return 0
+    steps = observed = unavailable = nav_values = 0
+    while steps < max_steps and due["due"]:
+        try:
+            payload = family_reference.collect(client, root=DEFAULT_ROOT, db_path=DEFAULT_DB,
+                                               now=now, funds_only=True)
+        except Exception as exc:
+            print(f"IOL_FUND_COLLECTION=FAILED REASON={type(exc).__name__} STEPS={steps}")
+            return 2
+        steps += 1
+        collected = payload.get("fci_collection", {})
+        if collected.get("state") == "DEFERRED":
+            emit("DEFERRED", reason=collected.get("reason", "FCI_SHARED_SOURCE_DEFERRED"), client=client,
+                 remaining=True, steps=steps, observed=observed, unavailable=unavailable, nav_values=nav_values)
+            return 0
+        if collected.get("state") == "OBSERVED":
+            observed += 1
+            history = payload.get("fci_nav_histories", {}).get(collected.get("symbol"), {})
+            count = history.get("last_read_bar_count")
+            if type(count) is int and count >= 0:
+                nav_values += count
+        else:
+            unavailable += 1
+        # A returned NAV is known after its provider read. Production must
+        # re-plan against the current clock, never the pre-GET start instant.
+        due = plan()
+    state = "UPDATED" if observed else "UNAVAILABLE" if steps else "NOT_DUE"
+    emit(state, reason="FCI_NATIVE_STEP_OBSERVED" if observed else "FCI_NATIVE_SOURCE_UNAVAILABLE" if steps else due["reason"],
+         client=client, remaining=due["due"], steps=steps, observed=observed,
+         unavailable=unavailable, nav_values=nav_values)
+    return 0
 
 
 def main(now: datetime | None = None) -> int:
@@ -533,7 +601,7 @@ def main(now: datetime | None = None) -> int:
         print("IOL_SHADOW_COLLECTION=GATEWAY_UNAVAILABLE")
         return 2
     if only_families:
-        state = _collect_family_references(client)
+        state = _collect_family_references(client, now=now)
         print(f"IOL_SHADOW_COLLECTION=FAMILY_REFERENCE_ONLY FAMILY_REFERENCE={state} "
               f"CALLS={client.calls_total} OAUTH={client.calls_oauth} BATCH=0 BATCH_READY=0 BATCH_FRESH=0")
         return 0 if state == "UPDATED" else 2
@@ -544,11 +612,11 @@ def main(now: datetime | None = None) -> int:
     # Both consumers reuse one collector wire allocation. Alternate the first
     # turn so a full spot batch cannot spend every first wire start.
     family_first = not exact_t1 and prior_cycle.get("family_first", True)
-    family_reference_state = _collect_family_references(client) if family_first else "NOT_DUE_LATE_T1_SCOPE"
+    family_reference_state = _collect_family_references(client, now=now) if family_first else "NOT_DUE_LATE_T1_SCOPE"
     run_batch(batch, client, root=DEFAULT_ROOT, primary_last_by_symbol=primary, policy=policy)
     if not exact_t1:
         if not family_first:
-            family_reference_state = _collect_family_references(client)
+            family_reference_state = _collect_family_references(client, now=now)
         prior_cycle["family_first"] = not family_first
 
     cycle = _commit_rotation(universe, fingerprint, rotation_start, batch, prior_cycle)
@@ -616,7 +684,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--oauth-health", action="store_true")
     parser.add_argument("--verify-rest", action="store_true")
+    parser.add_argument("--funds-only", action="store_true")
+    parser.add_argument("--max-fund-steps", type=int, default=1)
     options = parser.parse_args()
     if options.verify_rest and not options.oauth_health:
         parser.error("--verify-rest requires --oauth-health")
-    raise SystemExit(oauth_health(verify_rest=options.verify_rest) if options.oauth_health else main())
+    if options.funds_only and options.oauth_health:
+        parser.error("--funds-only and --oauth-health are exclusive")
+    if options.max_fund_steps != 1 and not options.funds_only:
+        parser.error("--max-fund-steps requires --funds-only")
+    raise SystemExit(collect_funds(max_steps=options.max_fund_steps) if options.funds_only else
+                     oauth_health(verify_rest=options.verify_rest) if options.oauth_health else main())

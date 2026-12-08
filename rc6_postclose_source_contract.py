@@ -31,6 +31,38 @@ SOURCE_COLUMNS = ("source", "status", "last_attempt_at", "last_success_at", "ite
 SOURCE_CONSUMER = "PPI_HISTORY_INGEST_MONITOR"
 HEX_256 = re.compile(r"[a-f0-9]{64}\Z")
 RAW_PROVENANCE = "OBSERVER_PPI_HISTORY_CANONICAL_V2_RAW_FULL_KEY"
+IOL_PROVENANCE = "NATIVE_IOL_DAILY_BARS_SOURCE_REPORTED"
+
+
+def _iol_source_receipt(result, at, db_path):
+    from rc6_iol_daily_eod import SCOPE, read_receipt
+    try:
+        database = database_path()
+        if db_path is not None and Path(db_path).absolute() != database:
+            raise ValueError("FOREIGN_PAPER_DB")
+        native = read_receipt(database, at)
+        if native['session'] != result['session']:
+            result.update(reason="IOL_EOD_SOURCE_SESSION_PENDING", previous_native_session=native['session'])
+            return result
+        observed, required = native['verified_native_series'], native['required_native_series']
+        result.update(scope=SCOPE, verified_native_series=observed, required_native_series=required,
+            target_exact_keys=native['target_exact_keys'], coverage_state=native['coverage_state'],
+            source_success_at=native['source_success_at'], paper_dataset_id=native['paper_dataset_id'],
+            source_detail_sha256=native['receipt_sha256'], source_cohort_sha256=native['source_cohort_sha256'],
+            source_native_provenance=IOL_PROVENANCE, source_sha=native['source_sha'],
+            settlement="UNREPORTED", density_authority=False, reason_counts=native['reason_counts'],
+            **{key:native[key] for key in ('obligatory_scope','required_cohort_state',
+                'reference_verified_native_series','reference_required_native_series','reference_scope',
+                'reference_catalog_truncated','reference_reason_counts')})
+        if observed:
+            result.update(state=VERIFIED if observed == required else "PARTIAL_SOURCE_SESSION",
+                reason="IOL_NATIVE_DAILY_COHORT_OBSERVED" if observed == required else "IOL_NATIVE_DAILY_COHORT_PARTIAL")
+        else:
+            result['reason'] = "IOL_EOD_NO_NATIVE_BAR_OBSERVED"
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+        result['reason'] = (str(exc) if re.fullmatch(r'IOL_EOD_[A-Z0-9_]{1,100}', str(exc))
+                            else "IOL_EOD_SOURCE_NOT_ATTESTED")
+    return result
 
 
 def _parse_attestation(detail: object, session: str) -> tuple[int, int] | None:
@@ -119,14 +151,11 @@ def postclose_eod_receipt(at: datetime, *, db_path: Path | str | None = None) ->
     except (KeyError, TypeError, ValueError, OSError):
         result["reason"] = "MARKET_CALENDAR_UNVERIFIED"
         return result
-    if iol:
-        # A later clock cannot supply missing certified IOL daily bars. The
-        # separate local archive is sampled and does not grant this receipt.
-        result["reason"] = "IOL_EOD_SOURCE_NOT_ATTESTED"
-        return result
     if now < byma_eod_publication_floor(now):
         result["reason"] = "BYMA_EOD_PUBLICATION_FLOOR_NOT_REACHED"
         return result
+    if iol:
+        return _iol_source_receipt(result, at, db_path)
     try:
         database = database_path()
         if (db_path is not None and Path(db_path).absolute() != database):
@@ -203,10 +232,49 @@ def postclose_eod_receipt(at: datetime, *, db_path: Path | str | None = None) ->
     return result
 
 
+def _current_iol_source(receipt, at, *, require_complete):
+    """Validate attribution and source clocks independently of cohort coverage."""
+    from rc6_iol_daily_eod import MAX_KEYS, SCOPE
+    try:
+        success = datetime.fromisoformat(str(receipt['source_success_at']).replace('Z', '+00:00'))
+        dataset = str(receipt['paper_dataset_id'])
+        observed, required = receipt['verified_native_series'], receipt['required_native_series']
+        return (at.tzinfo is not None and at.utcoffset() is not None
+            and byma.es_dia_habil_operativo(at.astimezone(ART).date())
+            and receipt.get('schema') == 'rc6.postclose-eod-source.v2'
+            and receipt.get('source') == 'IOL_REST' and receipt.get('scope') == SCOPE
+            and receipt.get('source_native_provenance') == IOL_PROVENANCE
+            and receipt.get('obligatory_scope') == 'OPERATED_OR_MANAGED_COMPLETED_SESSION'
+            and receipt.get('all_families_approved') is False and receipt.get('paper_entry_authority') is False
+            and receipt.get('density_authority') is False and receipt.get('settlement') == 'UNREPORTED'
+            and receipt.get('verified_exact_keys') == receipt.get('required_exact_keys') == 0
+            and (receipt.get('state'), receipt.get('coverage_state')) == (
+                    (VERIFIED, 'COMPLETE') if observed == required else ('PARTIAL_SOURCE_SESSION', 'PARTIAL'))
+            and (not require_complete or observed == required)
+            and receipt.get('session') == at.astimezone(ART).date().isoformat()
+            and type(observed) is int and type(required) is int and 0 < observed <= required <= MAX_KEYS
+            and str(uuid.UUID(dataset)) == dataset
+            and re.fullmatch(r'[0-9a-f]{40}', str(receipt.get('source_sha'))) is not None
+            and all(HEX_256.fullmatch(str(receipt.get(key))) is not None
+                    and receipt[key] != '0' * 64 for key in ('source_detail_sha256','source_cohort_sha256'))
+            and success.tzinfo is not None and success.utcoffset() is not None
+            and success.astimezone(ART).date() == at.astimezone(ART).date()
+            and byma_eod_publication_floor(at) <= success <= at)
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def observed_current_source(receipt, at):
+    """A partial native cohort is observed; it cannot certify the whole close."""
+    if os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST":
+        return _current_iol_source(receipt, at, require_complete=False)
+    return verified_current_source(receipt, at)
+
+
 def verified_current_source(receipt: object, at: datetime) -> bool:
     """Reject stale or forged source tokens even if their state says verified."""
     if os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST":
-        return False  # The installed release has local samples and no certified daily source receipt.
+        return _current_iol_source(receipt, at, require_complete=True)
     if not isinstance(receipt, dict) or at.tzinfo is None or at.utcoffset() is None:
         return False
     try:

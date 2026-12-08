@@ -52,7 +52,10 @@ CONTEXT_LABELS = {
     "daily_review": "Revisión de la rueda",
 }
 SCOPES = {"LOCAL_RUNTIME": "Lectura local de runtime", "INSTALLATION": "Al instalar el release",
-          "POLICY": "Política", "IOL_SHADOW": "IOL SHADOW", "PREOPEN": "Preapertura"}
+          "POLICY": "Política", "IOL_SHADOW": "IOL SHADOW", "PREOPEN": "Preapertura",
+          "IOL_CERTIFIED_DAILY_PUBLICATION": "Publicación diaria certificada de IOL",
+          "NATIVE_IOL_SYMBOL_MARKET_DAILY": "Series diarias nativas IOL por símbolo y mercado; liquidación sin publicar",
+          "BOUNDED_PPI_FULL_KEY_HISTORY_BATCH_ONLY": "Lote acotado de históricos PPI por clave exacta"}
 
 
 def _evidence_item(name, check, kind, *, key=None):
@@ -78,13 +81,23 @@ def _evidence_item(name, check, kind, *, key=None):
     if type(check.get("sessions_observed")) is int:
         fields_html.append(f"{check['sessions_observed']} sesiones observadas")
     if type(check.get("observed")) is int and type(check.get("target")) is int:
-        fields_html.append(f"{check['observed']}/{check['target']} claves acreditadas")
+        units = ("solicitudes con observación válida" if key == "iol_coverage" else
+                 "series diarias nativas observadas" if check.get("measurement_basis") == "NATIVE_SERIES" else "claves acreditadas")
+        fields_html.append(f"{check['observed']}/{check['target']} {units}")
+    if check.get("obligatory_scope") == "OPERATED_OR_MANAGED_COMPLETED_SESSION":
+        fields_html.append("Cohorte requerida: instrumentos operados o gestionados en la rueda indicada")
+    reference, reference_target = check.get("reference_verified_native_series"), check.get("reference_required_native_series")
+    if type(reference) is int and type(reference_target) is int:
+        fields_html.append(f"Extensión de catálogo independiente: {reference}/{reference_target} series observadas")
+    if check.get("reference_catalog_truncated") is True:
+        fields_html.append("La extensión del catálogo excede el límite de esta consulta")
     if isinstance(check.get("depth_counts"), dict):
         fields_html.append(", ".join(f"{key} {value}" for key, value in check["depth_counts"].items()))
     if check.get("evaluated_at"):
         fields_html.append(f"Evaluación {clock_text(check['evaluated_at'])}")
     if kind.endswith("context") and key == "iol_coverage" and type(check.get("target")) is int:
-        fields_html.extend((f"{check.get('extra_keys', 0)} claves fuera de alcance",
+        fields_html.extend((f"{check.get('missing_keys', 0)} claves programadas sin observación válida en esta generación",
+                            f"{check.get('extra_keys', 0)} claves fuera de alcance",
                             f"{check.get('previous_keys', 0)} anteriores de la lista programada",
                             f"{check.get('ambiguous_keys', 0)} claves programadas ambiguas",
                             f"{check.get('unresolved_keys', 0)} claves sin familia o moneda acreditada",
@@ -96,9 +109,15 @@ def _evidence_item(name, check, kind, *, key=None):
                         f"SHA de fuente {sha}" if sha else None,
                         f"SHA de deploy {deploy}" if deploy else None))
     fields_text = " · ".join(operator_text(sanitized(value)) for value in fields_html if value)
+    measurement_attrs = "".join(
+        f" data-{name.replace('_', '-')}='{e(check[name])}'"
+        for name in ("observed", "target", "missing_keys", "extra_keys", "previous_keys", "ambiguous_keys",
+                     "unresolved_keys", "generation", "generation_started_at", "evaluated_at",
+                     "session_date", "date_ar", "expected_session_date", "reference_verified_native_series", "reference_required_native_series")
+        if check.get(name) is not None and isinstance(check[name], (str, int)))
     return (f"<div data-evidence-kind='{e(kind)}' data-criterion='{e(key or name)}'"
             f" data-status='{e(status)}' data-observed-at='{e(clock or '')}' data-source='{e(source or '')}'"
-            f" data-source-sha='{e(sha or '')}' data-deployment-sha='{e(deploy or '')}'>"
+            f" data-source-sha='{e(sha or '')}' data-deployment-sha='{e(deploy or '')}'{measurement_attrs}>"
             f"<dt>{e(name)}</dt><dd>{e(fields_text)}</dd></div>")
 
 
@@ -123,13 +142,13 @@ def _last_check_html(checked):
             if type(pct) is int else "")
 
 
-def _milestone_cards(rows, context, technical, live_preopen):
+def _milestone_cards(rows, context, technical, live_preopen, daily=None, live_postclose=None):
     cards = []
     for milestone in MILESTONES:
         code = milestone.code
         row = rows.get(code, {})
         title = f"{code} · {milestone.name}"
-        criteria = row.get("criteria_evidence") or {}
+        criteria = row.get("criteria_evidence") or projection.dynamic.pending_criteria(milestone)
         exits = {name: criteria.get(name) for name in milestone.exit_criteria}
         checks = _evidence_section("Criterios de campaña", exits, "campaign-criterion")
         technical_milestone = technical.get(code)
@@ -140,11 +159,18 @@ def _milestone_cards(rows, context, technical, live_preopen):
         checks += _evidence_section("Recibos de la rueda registrada", context_checks, "campaign-context")
         if code == "M3" and live_preopen and live_preopen != context_checks.get("preopen"):
             checks += _evidence_section("Evidencia de la fecha consultada", {"preopen": live_preopen}, "live-context")
+        if code == "M3" and live_postclose and live_postclose != context_checks.get("postclose"):
+            checks += _evidence_section("Publicación de la fuente consultada", {"postclose": live_postclose}, "live-context")
+        daily_row = (daily or {}).get("milestones", {}).get(code)
+        if isinstance(daily_row, dict):
+            checks += _evidence_section("Criterios revisados por el productor diario", daily_row.get("criteria_evidence"),
+                                        "daily-criterion")
+            checks += _evidence_section("Recibos del productor diario", daily_row.get("context_evidence"), "daily-context")
         checks += _last_check_html(row.get("last_check"))
         facts = {**row, **context, "objective": row.get("objective") or milestone.goal,
                  "blocker": row.get("blocker") or ("Política PAPER/SHADOW prohíbe órdenes reales." if code == "M11"
                                                 else "Falta una observación que acredite los criterios de la rueda.")}
-        default = "Bloqueado por política" if code == "M11" else "Pendiente"
+        default = "Bloqueado por política" if code in {"M10", "M11"} else "Pendiente"
         label = CLAIMS.get(row.get("claim_status"), default)
         pct = row.get("compliance_pct")
         score = ""
@@ -234,6 +260,12 @@ def render_receipts(p, *, activity_url, campaign_url, campaign):
                "campaign_release": receipt_release.get("deployment_sha") or "Sin release publicado",
                "campaign_scope": scope, "next_window": window}
     title += notice(f"Campaña de poscierre · {scope} · Siguiente ventana programada {window}")
+    daily = snapshot.get("daily_evidence") or {}
+    if daily.get("status") == "OBSERVADO":
+        title += notice("Lectura diaria de hechos · " + clock_text(daily.get("observed_at")) +
+                        " · Criterios y recibos actuales disponibles en cada detalle. La campaña conserva su propia rueda y revisión.")
+    else:
+        title += notice(daily.get("detail") or "Falta una lectura diaria del release y fecha ART consultados.")
     if snapshot.get("installed_deployment_sha"):
         title += notice("Release instalado vinculado al lector · " + snapshot["installed_deployment_sha"])
     title += "<p><a href='/sistema/salud'>Consultar salud intrarrueda y reloj del observer</a></p>"
@@ -244,7 +276,8 @@ def render_receipts(p, *, activity_url, campaign_url, campaign):
            f"<a class='button' href='{campaign_url}'{current if campaign else ''}>Avance por rueda</a>"
            "</nav>")
     cards = _milestone_cards(snapshot.get("milestones", {}), context,
-                             snapshot.get("technical_evidence") or {}, snapshot.get("live_preopen"))
+                             snapshot.get("technical_evidence") or {}, snapshot.get("live_preopen"), daily,
+                             snapshot.get("live_postclose"))
     journeys = _journeys(snapshot, campaign=campaign)
     return title + rule + nav + (journeys + cards if campaign else cards + journeys)
 

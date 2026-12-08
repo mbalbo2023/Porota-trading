@@ -113,10 +113,15 @@ def native_market_exit_quantity(quote, plan, at):
     quantity = quote.contract.quantity(plan["quantity_vn"])
     decision_at, exit_at = aware_datetime(at), aware_datetime(plan["exit_at"])
     minutes = plan["max_hold_minutes"]
-    if (family not in {"BONOS", "OBLIGACIONES"} or quote.contract.key != identity
+    from rc6_fixed_income_paper_model import SCHEMA as MODEL, STRATEGY_IDS as MODEL_STRATEGIES, policy_digest
+    model = plan.get("paper_model") == MODEL
+    if (family not in FAMILIES or (family == "LETRAS" and not model) or quote.contract.key != identity
             or quote.contract.minimum_quantity is None or quantity != quantity.to_integral_value()
             or plan.get("identity") != list(identity) or plan["mode"] != NATIVE_MARKET_EXIT_MODE
-            or plan["strategy_id"] != STRATEGY_IDS[family] or plan.get("verified") is not True
+            or plan["strategy_id"] != (MODEL_STRATEGIES[family] if model else STRATEGY_IDS[family])
+            or (model and (plan.get("model_policy_sha256") != policy_digest()
+                           or plan.get("projected_payments_booked") is not False))
+            or plan.get("verified") is not True
             or plan.get("coupon_ledger_required") is not True
             or plan.get("economic_event_policy") != "EXACT_NOMINAL_EVENT_REDUCER_V1"
             or type(minutes) is not int or minutes <= 0
@@ -359,6 +364,9 @@ def decide_fixed_income(quote, engine, at):
         inputs = producer(quote, at)
         if not isinstance(inputs, Mapping):
             return _hold("FI_INPUT_PRODUCER_INCOMPLETE", family)
+        if "paper_model" in inputs:
+            from rc6_fixed_income_paper_model import decide
+            return decide(quote, engine, at, inputs)
         if (inputs.get("upstream_authenticated") is not True or
                 inputs.get("receipt_attested_by_release") is not True or
                 inputs.get("source_kind") not in _VALID_BOOKS):

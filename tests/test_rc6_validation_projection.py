@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import rc6_validation_projection as projection
+import pytest
 
 
 def test_old_preopen_receipt_cannot_promote_history_green(tmp_path, monkeypatch):
@@ -79,3 +80,36 @@ def test_explicit_full_verify_is_the_only_path_that_requests_deep_db_check(tmp_p
     projection.refresh(tmp_path, full_verify=False)
 
     assert captured["deep"] is False
+
+
+@pytest.mark.parametrize("observed,status", [(0, "PENDIENTE"), (2, "OBSERVADO"), (4, "VERIFICADO")])
+def test_native_iol_daily_publication_uses_its_own_series_denominator(monkeypatch, tmp_path, observed, status):
+    from rc6_postclose_source_contract import IOL_PROVENANCE
+    from rc6_iol_daily_eod import SCOPE
+
+    now = datetime(2026, 12, 9, 21, 20, tzinfo=timezone.utc)
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    receipt = {"schema": "rc6.postclose-eod-source.v2", "source": "IOL_REST", "scope": SCOPE,
+               "session": "2026-12-09", "source_native_provenance": IOL_PROVENANCE,
+               "verified_native_series": observed, "required_native_series": 4,
+               "verified_exact_keys": 0, "required_exact_keys": 0, "settlement": "UNREPORTED",
+               "density_authority": False, "all_families_approved": False, "paper_entry_authority": False,
+               "obligatory_scope": "OPERATED_OR_MANAGED_COMPLETED_SESSION",
+               "source_sha": "a" * 40, "source_success_at": (now - timedelta(seconds=10)).isoformat() if observed else None,
+               "paper_dataset_id": "4a49f24d-d45c-4b3a-a39e-270f5bec5399",
+               "source_detail_sha256": "d" * 64, "source_cohort_sha256": "e" * 64,
+               "coverage_state": "COMPLETE" if observed == 4 else "PARTIAL",
+               "state": "VERIFIED_SOURCE_SESSION" if observed == 4 else "PARTIAL_SOURCE_SESSION",
+               "reason": "IOL_NATIVE_DAILY_COHORT_OBSERVED" if observed == 4 else "IOL_NATIVE_DAILY_COHORT_PARTIAL"}
+    monkeypatch.setattr(projection, "postclose_eod_receipt", lambda *args, **kwargs: receipt)
+    pulse = projection._postclose_pulse(now, tmp_path / "paper.db",
+                                       {"candidate_sha": "a" * 40, "deployment_sha": "c" * 40})
+    assert pulse["status"] == status
+    assert pulse["observed"] == observed and pulse["target"] == 4
+    assert pulse["measurement_basis"] == "NATIVE_SERIES"
+    assert pulse["source_sha"] == "a" * 40
+    if observed:
+        assert pulse["observed_at"] == receipt["source_success_at"]
+        late = projection._postclose_pulse(now + timedelta(hours=2), tmp_path / "paper.db",
+                                          {"candidate_sha": "a" * 40, "deployment_sha": "c" * 40})
+        assert late["status"] == status and late["observed_at"] == pulse["observed_at"]

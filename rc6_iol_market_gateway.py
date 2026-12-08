@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from hashlib import sha256
 from math import ceil, inf
@@ -55,7 +55,8 @@ TRADE_ACTIVITY_WAIT_MS = 3500
 REFERENCE_FIELDS = {"op", "consumer", "method", "arguments", "session_generation", "allow_renew"}
 REFERENCE_METHODS = {
     "collector": frozenset({"get_asset_info", "get_asset_quote", "get_asset_depth", "get_options_chain",
-                            "get_caucion_terms", "get_caucion_rate", "get_fci_asset_info", "get_fci_daily_closes"}),
+                            "get_caucion_terms", "get_caucion_rate", "get_fci_asset_info", "get_fci_daily_closes",
+                            "get_daily_eod_reference"}),
     "health": frozenset({"authenticate", "verify_rest"}),
 }
 REFERENCE_OPTION_TTL = 120.0
@@ -138,6 +139,14 @@ def _reference_arguments(role, method, arguments):
         return {}
     if method in {"get_fci_asset_info", "get_fci_daily_closes"} and fields == {"symbol", "market"}:
         if arguments["market"] == "BCBA" and SYMBOL.fullmatch(arguments["symbol"]):
+            return dict(arguments)
+    if method == "get_daily_eod_reference" and fields == {"symbol", "market", "session"}:
+        try:
+            session = date.fromisoformat(arguments["session"])
+        except ValueError:
+            session = None
+        if (SYMBOL.fullmatch(arguments["symbol"]) and arguments["market"] == "BCBA"
+                and session is not None and session.isoformat() == arguments["session"]):
             return dict(arguments)
     repo_fields = {"currency", "caucion_type"}
     if (method == "get_caucion_terms" and fields == repo_fields
@@ -470,6 +479,29 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
     def _require_read_window(self, consumer, method, arguments, oauth=False):
         """Re-evaluate the owner's clock and exact current scope at each native start."""
         now = self._clock()
+        if consumer == "collector" and method == "get_daily_eod_reference":
+            from rc6_iol_daily_eod import latest_complete_session
+            scope = self._scope
+            keys = scope.reference_symbols.get((arguments["symbol"], arguments["market"]), ())
+            if scope.state != "CURRENT" or len({(key[1], key[3]) for key in keys}) != 1:
+                raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
+            try:
+                complete = latest_complete_session(now)
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                raise IOLRestError("IOL_DAILY_VALUATION_CALENDAR_UNVERIFIED", failure_class="WIRE_WINDOW") from exc
+            if complete is None or arguments["session"] != complete.isoformat():
+                raise IOLRestError("IOL_DAILY_SESSION_NOT_COMPLETE", failure_class="WIRE_WINDOW")
+            return
+        if consumer == "collector" and method in {"get_fci_asset_info", "get_fci_daily_closes"}:
+            # A completed daily NAV has its own valuation session. It does not
+            # need an open spot book; the existing owner still enforces auth,
+            # wire reservations, exact native identity and bounded history.
+            from rc6_fund_nav_history import required_valuation_date
+            try:
+                required_valuation_date(now)
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                raise IOLRestError("IOL_FUND_VALUATION_CALENDAR_UNVERIFIED", failure_class="WIRE_WINDOW") from exc
+            return
         if consumer == "health":
             # This role only authenticates or performs the explicit release probe.
             # Normal late reference collection already prohibits a new grant.
@@ -516,6 +548,17 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 raise IOLRestError("IOL_GATEWAY_REPO_TERM_UNVERIFIED")
             return {"rate": self._rest._repo_quote(currency, days, terms[days])}
         symbol, market = arguments["symbol"], arguments["market"]
+        if method == "get_daily_eod_reference":
+            from rc6_iol_daily_eod import market_capture
+            keys = self._scope.reference_symbols.get((symbol, market), ())
+            if self._scope.state != "CURRENT" or len({(key[1], key[3]) for key in keys}) != 1:
+                raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
+            asset = self._rest.call("get_asset_info", {"symbol": symbol, "market": market})
+            validate_asset_identity(asset, keys[0])
+            asset = {**asset, "observed_at": aware_datetime(self._clock()).isoformat()}
+            session = date.fromisoformat(arguments["session"])
+            raw = self._rest.read_daily_bars(symbol, market, session, session)
+            return market_capture(asset, raw, session, received_at=self._clock())
         if method == "get_fci_asset_info":
             self._reference_fund_asset = None
             try:

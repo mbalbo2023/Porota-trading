@@ -31,6 +31,12 @@ _AUTH_BOOTSTRAP_ERRORS=frozenset({
     "IOL_MCP_OAUTH_STORE_UNAVAILABLE", "IOL_MCP_OAUTH_NOT_READY",
     "IOL_MCP_OAUTH_REFRESH_UNAVAILABLE", "IOL_MCP_OAUTH_STORE_WRITE_FAILED",
 })
+_FUND_SOURCE_HOLDS = frozenset({
+    "IOL_GATEWAY_MARKET_WINDOW_CLOSED", "IOL_GATEWAY_LATE_REFERENCE_SCOPE_DENIED",
+    "IOL_GATEWAY_RATE_HOLD", "IOL_GATEWAY_SCHEDULER_HOLD", "IOL_GATEWAY_READ_DEADLINE",
+    "IOL_GATEWAY_OWNER_CHANGED", "IOL_GATEWAY_UNREGISTERED_CLIENT", "IOL_REST_AUTH_ON_HOLD",
+    "IOL_REFERENCE_SOURCE_CIRCUIT_OPEN",
+})
 
 
 class IOLReferenceCircuitOpen(RuntimeError):
@@ -195,7 +201,7 @@ def _prior_fund_seeds(at):
         return []
 
 
-def _fund_asset_candidate(catalog, inventory, state):
+def _fund_asset_candidate(catalog, inventory, state, *, due=None):
     """Broker discovery may precede exact identity in the local PAPER catalogue."""
     from rc6_iol_market_data import TERMS
 
@@ -214,11 +220,22 @@ def _fund_asset_candidate(catalog, inventory, state):
     pools = [(key, rows) for key, rows in (("broker", broker), ("catalog", local)) if rows]
     if not pools:
         return None, set()
-    index = int(state.get("fund_source_index", 0)) % len(pools)
-    key, candidates = pools[index]
-    state["fund_source_index"] = (index + 1) % len(pools)
-    symbol = _rotate(list(candidates), state, "fund_asset_index_" + key)
-    return symbol, candidates[symbol]
+    source_index = int(state.get("fund_source_index", 0)) % len(pools)
+    for source_offset in range(len(pools)):
+        index = (source_index + source_offset) % len(pools)
+        key, candidates = pools[index]
+        symbols = sorted(candidates)
+        cursor_key = "fund_asset_index_" + key
+        cursor = int(state.get(cursor_key, 0)) % len(symbols)
+        for offset in range(len(symbols)):
+            position = (cursor + offset) % len(symbols)
+            symbol = symbols[position]
+            if due is not None and not due(symbol, candidates[symbol]):
+                continue
+            state["fund_source_index"] = (index + 1) % len(pools)
+            state[cursor_key] = (position + 1) % len(symbols)
+            return symbol, candidates[symbol]
+    return None, set()
 
 
 def _fund_asset_reference(client, symbol, variants, now):
@@ -242,7 +259,7 @@ def _fund_asset_reference(client, symbol, variants, now):
 
 
 def _fund_retry_pending(read, at):
-    if not read or read.get("state") not in {"SYMBOL_NOT_FOUND", "HISTORY_NOT_FOUND", "READ_FAILED"}:
+    if not isinstance(read, dict) or read.get("state") not in {"SYMBOL_NOT_FOUND", "HISTORY_NOT_FOUND", "READ_FAILED"}:
         return False
     last = datetime.fromisoformat(read["attempted_at"])
     if last > at:
@@ -256,9 +273,88 @@ def _fund_retry_pending(read, at):
     return (at - last).total_seconds() < 3600
 
 
+def _fund_asset_reference_valid(asset, symbol, variants, at):
+    if (not isinstance(asset, dict) or (asset.get("asset"), asset.get("market"), asset.get("transport")) !=
+            (symbol, "BCBA", REST_SOURCE) or asset.get("currency") not in {c for c, _ in variants}
+            or not isinstance(asset.get("description"), str)):
+        return False
+    try:
+        observed = datetime.fromisoformat(asset["observed_at"].replace("Z", "+00:00"))
+        return observed.tzinfo is not None and observed <= at
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _fund_read_reference_due(read, history):
+    if not isinstance(history, dict) or not isinstance(read, dict):
+        return True
+    if (read.get("symbol"), read.get("market")) != (history.get("symbol"), "BCBA"):
+        return True
+    if read.get("state") == "DEFERRED":
+        return (read.get("scope") != "SHARED_SOURCE" or read.get("retry_policy") != "NEXT_NORMAL_COLLECTOR_TICK"
+                or read.get("currency", history.get("currency")) != history.get("currency"))
+    return ((read.get("currency"), read.get("state"), read.get("response_sha256"), read.get("attempted_at")) !=
+            (history.get("currency"), history.get("last_read_state"), history.get("last_response_sha256"),
+             history.get("last_read_at")))
+
+
+def _fund_due(prior, symbol, variants, at):
+    """A bad row affects only its native symbol; a recent failed read stays bounded."""
+    from rc6_fund_nav_history import daily_read_due
+
+    reads = prior.get("fci_nav_reads")
+    read = reads.get(symbol) if isinstance(reads, dict) else None
+    try:
+        if _fund_retry_pending(read, at):
+            return False
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass  # An invalid receipt cannot keep an otherwise due symbol permanently suppressed.
+    assets = prior.get("fci_asset_references")
+    asset = assets.get(symbol) if isinstance(assets, dict) else None
+    if not _fund_asset_reference_valid(asset, symbol, variants, at):
+        return True
+    histories = prior.get("fci_nav_histories")
+    history = histories.get(symbol) if isinstance(histories, dict) else None
+    try:
+        from rc6_fund_nav_history import same_fund_description
+        if history and not same_fund_description(asset["description"], history.get("broker_description")):
+            return True
+        return daily_read_due(history, at) or _fund_read_reference_due(read, history)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
+        return True
+
+
+def fund_daily_read_due(*, root:Path|str|None=None, db_path:str|None=None, now=None):
+    """Plan one existing collector turn locally, before constructing a gateway client."""
+    from rc6_fund_nav_history import required_valuation_date
+
+    at = now or datetime.now(timezone.utc)
+    try:
+        required = required_valuation_date(at).isoformat()
+    except (KeyError, TypeError, ValueError, OSError):
+        return {"due": False, "status": "BLOCKED", "reason": "FCI_VALUATION_CALENDAR_UNVERIFIED"}
+    base = Path(root) if root is not None else DEFAULT_ROOT
+    prior = _load(base / "iol_family_reference_latest.json")
+    inventory = prior.get("fci") if isinstance(prior.get("fci"), list) else []
+    seeds = inventory or _prior_fund_seeds(at)
+    symbol, variants = _fund_asset_candidate(_catalog(db_path or DEFAULT_DB), seeds,
+        dict(prior.get("rotation") or {}), due=lambda symbol, variants: _fund_due(prior, symbol, variants, at))
+    return {"due": symbol is not None, "status": "DUE" if symbol else "NOT_DUE",
+            "reason": "FCI_NATIVE_IDENTITY_OR_VALUATION_DUE" if symbol else "FCI_NATIVE_VALUATION_RETAINED_OR_RETRY_PENDING",
+            "symbol": symbol, "required_valuation_date": required, "maximum_symbols": 1,
+            "maximum_market_calls": 3, "retry_interval_seconds": 3600}
+
+
+def funds_reference_due(*, root:Path|str|None=None, db_path:str|None=None, now=None):
+    """Boolean local-only plan used by the normal source-cycle entry point."""
+    return fund_daily_read_due(root=root, db_path=db_path, now=now)["due"]
+
+
 def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
     reason = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,100}", str(exc)) else type(exc).__name__
-    state = ("SYMBOL_NOT_FOUND" if stage == "ASSET_INFO" and _http_status(exc) == 404 else
+    deferred = reason in _FUND_SOURCE_HOLDS or _transient(exc) or _auth_failure(exc)
+    state = ("DEFERRED" if deferred else
+             "SYMBOL_NOT_FOUND" if stage == "ASSET_INFO" and _http_status(exc) == 404 else
              "HISTORY_NOT_FOUND" if stage == "DAILY_BARS" and _http_status(exc) == 404 else "READ_FAILED")
     read = {"symbol": symbol, "market": "BCBA", "attempted_at": at.isoformat(),
             "state": state, "stage": stage, "reason": reason}
@@ -267,6 +363,8 @@ def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
         read["requested_currency"] = requested_currencies.pop()
     if currency:
         read["currency"] = currency  # Only the exact native asset response attests this field.
+    if deferred:
+        read.update(scope="SHARED_SOURCE", retry_policy="NEXT_NORMAL_COLLECTOR_TICK")
     return read
 
 
@@ -679,11 +777,13 @@ def _sanitize_prior_option(row:dict):
     return safe
 
 
-def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None):
+def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None, funds_only=False):
     # An OAuth 403, long Retry-After or exhausted transient budget cannot
     # fan out into dozens of equivalent refresh attempts across family tools.
     transport = getattr(client, "source", "IOL_MCP")
     rest = transport == REST_SOURCE
+    if type(funds_only) is not bool or funds_only and not rest:
+        raise ValueError("IOL_FUND_COLLECTION_REST_REQUIRED")
     client=_CycleReadClient(client)
     root=Path(root) if root is not None else DEFAULT_ROOT
     db=db_path or DEFAULT_DB
@@ -695,7 +795,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
     section_states={}
     section_observed_at=dict(prior.get("section_observed_at") or {})
     catalog=_catalog(db)
-    fixed_rows=[r for r in catalog
+    fixed_rows=[r for r in catalog if not funds_only
                 if canonical_family(r.get("instrument_type")) in {"BONOS","LETRAS","OBLIGACIONES"}]
     fixed_by_identity={"|".join(str(r.get(k) or "").upper() for k in ("ticker","instrument_type","market","currency","settlement")):r for r in fixed_rows if r.get("ticker")}
     prior_record_tickers={str(r.get("ticker") or "").upper()
@@ -738,11 +838,13 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
         symbol for symbol, (family, _) in underlying_catalog.items() if rest or family == "ACCIONES")
     if "GGAL" in underlyings:
         underlyings=["GGAL"]+[item for item in underlyings if item!="GGAL"]
-    start=int(state.get("option_underlying_index",0)) % max(1,len(underlyings))
-    option_underlyings=(underlyings[start:]+underlyings[:start])[:MAX_OPTION_UNDERLYINGS]
-    state["option_underlying_index"]=(start+len(option_underlyings))%max(1,len(underlyings))
+    option_underlyings=[]
+    if not funds_only:
+        start=int(state.get("option_underlying_index",0)) % max(1,len(underlyings))
+        option_underlyings=(underlyings[start:]+underlyings[:start])[:MAX_OPTION_UNDERLYINGS]
+        state["option_underlying_index"]=(start+len(option_underlyings))%max(1,len(underlyings))
 
-    records=[{**(_sanitize_prior_option(r) if canonical_family(r.get("instrument_type"))=="OPCIONES" else r),
+    records=[{**(_sanitize_prior_option(r) if not funds_only and canonical_family(r.get("instrument_type"))=="OPCIONES" else r),
               "transport": r.get("transport", prior_transport)}
              for r in prior.get("records",[]) if isinstance(r,dict)]
     by_key={(r.get("instrument_type"),r.get("ticker"),r.get("market"),r.get("currency"),r.get("settlement")):r for r in records}
@@ -750,7 +852,9 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
 
     successful_sections = []
     debt_books = dict(prior.get("fixed_income_shadow_books") or {})
-    if rest:
+    if funds_only:
+        section_states["fixed_income"] = "NOT_REQUESTED_FCI_ONLY"
+    elif rest:
         section_states["fixed_income"] = "REST_ANALYTICS_UNVERIFIED"
         # A dated schedule can be projected in SHADOW against a fresh market
         # observation. Never publish that observation as certified PAPER terms.
@@ -791,9 +895,10 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
 
     # Broad family discovery/reference calls. They do not authorize execution.
     fci=prior.get("fci",[])
-    fund_assets=dict(prior.get("fci_asset_references") or {})
+    fund_assets = dict(prior["fci_asset_references"]) if isinstance(prior.get("fci_asset_references"), dict) else {}
     fund_history = dict(prior["fci_nav_histories"]) if isinstance(prior.get("fci_nav_histories"), dict) else {}
     fund_reads = dict(prior["fci_nav_reads"]) if isinstance(prior.get("fci_nav_reads"), dict) else {}
+    fund_collection = {"state": "NOT_REQUESTED", "symbol": None, "maximum_symbols": 1}
     cauciones=prior.get("cauciones",{})
     if rest:
         fci=[{**row, "transport": row.get("transport", prior_transport)}
@@ -804,9 +909,11 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
     if rest:
         section_states["fci"] = "REST_CATALOGUE_UNVERIFIED"
         seeds = fci or _prior_fund_seeds(now or datetime.now(timezone.utc))
-        symbol, variants = _fund_asset_candidate(catalog, seeds, state)
+        symbol, variants = _fund_asset_candidate(catalog, seeds, state,
+            due=(lambda symbol, variants: _fund_due(prior, symbol, variants, now or datetime.now(timezone.utc)))
+                if funds_only else None)
         if symbol:
-            from rc6_fund_nav_history import daily_read_due
+            from rc6_fund_nav_history import daily_read_due, same_fund_description
 
             section = "fci:" + symbol
             nav_section = "fci_nav:" + symbol
@@ -816,19 +923,26 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
             try:
                 retry_pending = _fund_retry_pending(prior_read, clock)
                 try:
-                    daily_due = daily_read_due(history, clock)
+                    daily_due = daily_read_due(history, clock) or _fund_read_reference_due(prior_read, history)
+                    prior_asset = fund_assets.get(symbol)
+                    if history and isinstance(prior_asset, dict) and not same_fund_description(
+                            prior_asset.get("description"), history.get("broker_description")):
+                        daily_due = True
                 except (KeyError, TypeError, ValueError):
                     # Recertify the native asset; merge_history reports invalid NAV evidence separately.
                     daily_due = True
                 if retry_pending and prior_read["stage"] == "ASSET_INFO":
                     section_states[section] = prior_read["state"]
-                elif symbol in fund_assets and (not daily_due or retry_pending and (
+                elif _fund_asset_reference_valid(fund_assets.get(symbol), symbol, variants, clock) and (not daily_due or retry_pending and (
                         history or prior_read["state"] == "HISTORY_NOT_FOUND")):
                     section_states[section] = "REST_CACHED_ASSET_REFERENCE_ONLY"
                 else:
                     fund_assets[symbol] = _fund_asset_reference(client, symbol, variants, now)
                     section_states[section] = "REST_ASSET_REFERENCE_ONLY"
                     section_observed_at[section] = fund_assets[symbol]["observed_at"]
+                    if history and isinstance(history, dict) and not same_fund_description(
+                            fund_assets[symbol]["description"], history.get("broker_description")):
+                        daily_due = True
                 if daily_due and not retry_pending:
                     try:
                         fund_history[symbol], fund_reads[symbol] = _fund_daily_reference(
@@ -845,6 +959,14 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
                     prior, section, symbol in fund_assets, now or datetime.now(timezone.utc))
             if symbol in fund_reads:
                 section_states[nav_section] = fund_reads[symbol]["state"]
+        latest_read = fund_reads.get(symbol) if symbol else None
+        fund_collection = {"symbol": symbol, "maximum_symbols": 1,
+            "state": ("DEFERRED" if isinstance(latest_read, dict) and latest_read.get("state") == "DEFERRED" else
+                      "INSTRUMENT_HOLD" if isinstance(latest_read, dict) and latest_read.get("state") in
+                          {"SYMBOL_NOT_FOUND", "HISTORY_NOT_FOUND", "READ_FAILED"} else
+                      "OBSERVED" if symbol else "NOT_DUE")}
+        if isinstance(latest_read, dict) and latest_read.get("reason"):
+            fund_collection.update(reason=latest_read["reason"], stage=latest_read.get("stage"))
     else:
         try:
             fresh=_response_rows(_brief_call(client,"get_fci_funds",{}))
@@ -856,7 +978,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
         except Exception as exc:
             errors.append("FCI:"+type(exc).__name__);section_states["fci"]=_lkg_section_state(
                 prior,"fci",bool(fci),now or datetime.now(timezone.utc))
-    for currency in ("ARS","USD"):
+    for currency in (() if funds_only else ("ARS","USD")):
         try:
             fresh=_response_rows(_brief_call(client,"get_caucion_rates",{"currency":currency,"caucion_type":"colocadora"}))
             key="caucion:"+currency
@@ -958,9 +1080,10 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None)
                  "CACHE_FRESH" if prior and prior_age is not None and 0<=prior_age<=86400 else
                  "CACHE_STALE" if prior_usable and prior_good else "SOURCE_UNAVAILABLE")
     payload={"schema":SCHEMA,"refreshed_at":at,"source":transport,"decision_effect":"OBSERVE_ONLY",
+             "collection_scope":"FCI_ONLY" if funds_only else "FAMILY_ROTATION",
              "real_money_authorized":False,"rotation":state,"records":list(by_key.values()),
              "fci":fci if isinstance(fci,list) else [],"fci_asset_references":fund_assets,
-             "fci_nav_histories":fund_history,"fci_nav_reads":fund_reads,
+             "fci_nav_histories":fund_history,"fci_nav_reads":fund_reads,"fci_collection":fund_collection,
              "cauciones":cauciones if isinstance(cauciones,dict) else {},
              "cache_state":cache_state,"live_sections":successful_sections,
              "section_states":section_states,"section_observed_at":section_observed_at,

@@ -59,6 +59,63 @@ IOL_CACHE = "market/iol_shadow_latest.json"
 _SIZE_LIMIT = 48 * 1024**2
 _ART = ZoneInfo("America/Argentina/Buenos_Aires")
 
+# Each missing exit has its own cause. Activity, a working UI or a successful
+# deployment cannot supply the independent evidence required by another exit.
+PENDING_CRITERIA = {
+    "M0": {"disco": "Falta medir capacidad de datos y Docker en el mismo corte.",
+           "Docker": "Falta el recibo del par rootless instalado.",
+           "backups/restore": "Falta una restauración probada con RPO y RTO.",
+           "timers": "Falta el inventario vigente del scheduler del host.",
+           "restart behavior": "Falta el recibo de arranque y continuidad del runtime."},
+    "M1": {"PRODUCTION_PAPER": "Falta vincular modo y heartbeat al release instalado.",
+           "SIMULATED": "Falta el recibo de ejecución simulada del release.",
+           "real_orders_sent=0": "Falta un contador cero con heartbeat vigente.",
+           "order routing blocked": "Falta el recibo del guard de órdenes reales bloqueado."},
+    "M2": {"PPI read-only": "Falta acreditar el perfil de mercado instalado.",
+           "Contract Evidence": "Falta el recibo contractual por variante exacta.",
+           "calendario": "Falta la autoridad de horario por mercado, familia y plazo.",
+           "instrument identity": "Falta la procedencia de identidad por variante exacta.",
+           "settlement": "Falta la autoridad contractual de liquidación por variante."},
+    "M3": {"freshness": "Falta el pulso de preapertura con su sesión esperada.",
+           "depth/density": "Falta el denominador de barras por clave exacta.",
+           "sampled semantics": "Falta el recibo que separa muestras locales de barras certificadas por la fuente.",
+           "no lookahead": "Falta conciliar fecha de valuación, primera recepción y decisión.",
+           "A3/PPI provenance": "Falta la publicación diaria certificada de la fuente operativa."},
+    "M4": {"multiple sessions": "El número de ruedas observadas requiere una revisión de estabilidad.",
+           "no anomalous restarts": "Falta conciliar arranques y continuidad de estado entre ruedas.",
+           "daily reconciliation": "Faltan los dos límites de posiciones y la conciliación por rueda.",
+           "useful alerts": "Falta el recibo de alertas y su resolución."},
+    "M5": {"bid/ask": "Falta conciliar cada fill con su libro contemporáneo y profundidad.",
+           "fees/slippage": "Falta conciliar costos y deslizamiento por fill y moneda.",
+           "settlement": "Falta conciliar cada cobro con su fecha de disponibilidad.",
+           "exits": "Falta conciliar intención, intentos, parciales y causa de salida por posición.",
+           "MFE/MAE measured": "Falta el recorrido observado con libro, reloj y cobertura por posición."},
+    "M6": {"HAC/panel": "Falta una estimación versionada con universo y N efectivo.",
+           "block bootstrap by trading day": "Falta el remuestreo independiente por rueda.",
+           "cohorts": "Falta una cohorte fuera de muestra con fechas y política congeladas.",
+           "leave-outs": "Faltan pruebas de exclusión por instrumento, familia y rueda.",
+           "multiple testing/DSR": "Falta el control de pruebas múltiples y selección de estrategias."},
+    "M7": {"tablet": "Falta el recibo de uso en la tablet del operador.",
+           "Voice Access": "Falta la prueba de navegación con Voice Access del operador.",
+           "Telegram": "Falta conciliar entrega y ACK de una alerta operativa.",
+           "dashboard": "Falta vincular la aceptación funcional de las vistas al release.",
+           "scheduler host truth": "Falta el inventario vigente y ejecución efectiva del scheduler del host."},
+    "M8": {"daily objectives": "Falta un recibo de objetivos de la rueda.",
+           "results": "Falta el informe de resultados de esa rueda y release.",
+           "lessons": "Falta revisar las lecciones con evidencia de la rueda.",
+           "daily sign-off": "Falta la firma de revisión humana de la rueda."},
+    "M9": {"audit findings closed": "Falta el recibo autorizado de cierre de hallazgos.",
+           "consensus": "Falta la revisión independiente sobre el mismo candidato y evidencia.",
+           "evidence links": "Falta el índice de evidencia ligado a la revisión.",
+           "no unresolved P0": "Falta acreditar el estado de hallazgos P0 en ese corte."},
+}
+
+
+def pending_criteria(milestone):
+    reasons = PENDING_CRITERIA.get(milestone.code, {})
+    return {label: criterion("NO_VERIFICADO", detail=reasons.get(label, "Fuera del alcance PAPER/SHADOW."))
+            for label in milestone.exit_criteria}
+
 
 def _iol_coverage(data, *, now, release):
     path = Path(os.getenv("POROTA_IOL_SHADOW_CACHE_PATH") or data / IOL_CACHE)
@@ -120,6 +177,7 @@ def _iol_coverage(data, *, now, release):
                          detail="Solicitudes IOL por símbolo, mercado y plazo con familia y moneda observadas. La autoridad de identidad, calendario y settlement se acreditan por variante.",
                          scope="IOL_SHADOW")
     evidence.update(observed=len(valid), target=count,
+                    missing_keys=len(scope - valid),
                     extra_keys=len(set(keys) - scope), previous_keys=len(aged),
                     ambiguous_keys=sum(keys[key] > 1 for key in scope),
                     unresolved_keys=len(unresolved),
@@ -173,10 +231,13 @@ def grade(row, criteria, *, evidence_ref=None):
 
 
 def policy_block(row):
+    governance = row.get("milestone") == "M10"
     return {**row, "state": "GRAY", "compliance_pct": None, "claim_status": "BLOCKED_BY_POLICY",
             "evidence_status": "POLICY_BLOCKED", "work_status": "BLOCKED", "evidence_at": None,
             "evidence_ref": None, "criteria_status": {}, "criteria_evidence": {}, "last_check": None,
-            "context_evidence": {}, "observed_evidence": "Dinero real bloqueado por política RC6.",
+            "context_evidence": {}, "observed_evidence": (
+                "La gobernanza de dinero real requiere un proyecto futuro autorizado." if governance else
+                "Dinero real bloqueado por política RC6."),
             "blocker": "Alcance PAPER/SHADOW.", "next_action": "Conservar el bloqueo."}
 
 
@@ -194,10 +255,11 @@ def _row(milestone, prior, *, db_probe, observer, runtime, now):
         "observed_evidence": "Sin evidencia verificable actual", "deviation": "",
         "blocker": "Requiere evidencia verificable", "next_action": "Publicar evidencia verificable",
         "evaluated_at": now.isoformat(), "dynamic": True,
-        "criteria_status": {}, "criteria_evidence": {}, "context_evidence": {},
+        "criteria_evidence": pending_criteria(milestone), "context_evidence": {},
         "last_check": last_check(prior),
     }
-    if code == "M11":
+    row["criteria_status"] = {label: check["status"] for label, check in row["criteria_evidence"].items()}
+    if code in FUTURE_MILESTONES:
         # The persisted ledger field remains numeric. read() always applies the
         # policy before returning a view, irrespective of the stored data.
         return {**policy_block(row), "compliance_pct": 0}

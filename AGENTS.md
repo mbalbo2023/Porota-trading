@@ -142,6 +142,13 @@ el código, Actions y los recibos prueban lo que realmente existe o se ejecutó.
 
 ## Datos y resultados
 
+- Para PAPER, distinguir un recibo nativo de mercado, un supuesto versionado del
+  simulador y un comprobante de cuenta. No exigir un archivo externo sin productor
+  como condición implícita de toda simulación. Conservar fuentes, clocks y límites
+  del modelo; nunca presentar un supuesto como tarifa, profundidad o pago real.
+- Una referencia diaria de cuotaparte o cierre tiene una obligación y calendario
+  propios. No heredar automáticamente la ventana de un escáner spot. Cuota o
+  autenticación compartida diferida no equivalen a identidad inválida del fondo.
 - Conservar la identidad y procedencia del catálogo y del histórico. El scanner
   IOL recertifica en rueda ficha, moneda, plazo, negocio y libro por clave
   exacta. Los contratos especializados requieren fuentes y recibos acreditados

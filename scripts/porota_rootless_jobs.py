@@ -389,6 +389,155 @@ def _observer_iol_job(manager, current, arguments, *, timeout):
         *arguments, timeout=timeout)
 
 
+def fund_collection_receipt(raw):
+    lines = [line for line in (raw or "").splitlines() if line.startswith("IOL_FUND_COLLECTION=")]
+    require(len(lines) == 1 and len(lines[0]) <= 2048, "FCI_RELEASE_SOURCE_REFRESH_UNVERIFIED")
+    parts = [part.split("=", 1) for part in lines[0].split()]
+    require(all(len(part) == 2 for part in parts) and len({part[0] for part in parts}) == len(parts),
+            "FCI_RELEASE_SOURCE_REFRESH_UNVERIFIED")
+    row = dict(parts)
+    require(set(row) == {"IOL_FUND_COLLECTION", "CALLS", "OAUTH", "STEPS", "OBSERVED", "UNAVAILABLE",
+                         "NAV_VALUES", "REMAINING", "REASON", "CHECKED_AT"}
+            and row["IOL_FUND_COLLECTION"] in {"UPDATED", "NOT_DUE", "DEFERRED", "UNAVAILABLE"}
+            and re.fullmatch(r"[A-Z][A-Z0-9_]{1,100}", row["REASON"])
+            and instant(row["CHECKED_AT"]) is not None, "FCI_RELEASE_SOURCE_REFRESH_UNVERIFIED")
+    result = {"schema": "rc6.fci.release-source-query.v1", "source": "IOL_REST",
+              "state": row["IOL_FUND_COLLECTION"], "reason": row["REASON"], "checked_at": row["CHECKED_AT"]}
+    for field, name in (("CALLS", "wire_calls"), ("OAUTH", "oauth_calls"), ("STEPS", "steps"),
+                        ("OBSERVED", "observed"), ("UNAVAILABLE", "unavailable"), ("NAV_VALUES", "nav_values"),
+                        ("REMAINING", "remaining")):
+        value = row[field]
+        require(re.fullmatch(r"[0-9]{1,8}", value) or field in {"CALLS", "OAUTH"} and value == "NO_VERIFICADO",
+                "FCI_RELEASE_SOURCE_COUNTER_UNVERIFIED")
+        result[name] = None if value == "NO_VERIFICADO" else int(value)
+    require(result["remaining"] in (0, 1) and 0 <= result["observed"] + result["unavailable"] <= result["steps"] <= 64
+            and (result["state"] != "UPDATED" or result["observed"] > 0)
+            and (result["state"] != "NOT_DUE" or result["steps"] == 0), "FCI_RELEASE_SOURCE_COUNTER_UNVERIFIED")
+    return result
+
+
+def learning_release_receipt_valid(details, source_sha):
+    """A refreshed hook is technical evidence; per-source availability stays explicit."""
+    if (not isinstance(details, dict) or details.get("schema") != "rc6.learning-release-refresh.v1"
+            or details.get("source") != "RC6_RELEASE_EVIDENCE" or details.get("release_sha") != source_sha
+            or details.get("state") not in {"COMPLETE", "PARTIAL_SCOPE"} or details.get("result") != "REFRESHED"
+            or type(details.get("exit_code")) is not int or details["exit_code"] != 0
+            or type(details.get("real_orders_sent")) is not int or details["real_orders_sent"] != 0
+            or instant(details.get("known_at")) is None):
+        return False
+    for key in ("counterfactual", "monthly"):
+        value = details.get(key)
+        if not isinstance(value, dict) or value.get("state") not in {"COMPLETE", "DEFERRED_ACTIVE_SESSION", "NOT_APPLICABLE"}:
+            return False
+        if value["state"] == "DEFERRED_ACTIVE_SESSION" and value.get("reason") != "RUNTIME_SESSION_NOT_CLOSED":
+            return False
+        if key == "counterfactual" and value["state"] == "COMPLETE" and any(
+                type(value.get(name)) is not int or value[name] < 0 for name in ("inspected", "decisions", "auxiliary")):
+            return False
+        if key == "monthly" and value["state"] == "COMPLETE" and (not isinstance(value.get("revisions"), dict)
+                or any(type(number) is not int or number < 1 for number in value["revisions"].values())):
+            return False
+    for key, states in (("paper_retrospective", {"COMPLETE"}), ("scalping", {"OBSERVED", "PARTIAL"})):
+        value = details.get(key)
+        if (not isinstance(value, dict) or value.get("state") not in states or not isinstance(value.get("counts"), dict)
+                or any(number is not None and (type(number) is not int or number < 0) for number in value["counts"].values())):
+            return False
+    fci = details.get("fci")
+    names = ("native_assets", "nav_histories", "dated_terms_ready", "required_nav_ready")
+    if (not isinstance(fci, dict) or not all(name in fci for name in names)
+            or fci.get("state") not in {"OBSERVED", "UNAVAILABLE", "NO_VERIFICADO"}
+            or not all(number is None or type(number) is int and number >= 0 for number in (fci[name] for name in names))):
+        return False
+    if fci["state"] == "NO_VERIFICADO":
+        return all(fci[name] is None for name in names) and fci.get("availability") == "UNAVAILABLE"
+    return (all(type(fci[name]) is int for name in names)
+            and fci["required_nav_ready"] <= fci["nav_histories"] <= fci["native_assets"]
+            and fci["dated_terms_ready"] <= fci["native_assets"]
+            and fci.get("availability") == ("AVAILABLE" if fci["required_nav_ready"] else "UNAVAILABLE")
+            and (fci["native_assets"] > 0 if fci["state"] == "OBSERVED" else fci["native_assets"] == 0))
+
+
+def native_eod_receipt(raw, source_sha):
+    require(isinstance(raw, str) and len(raw.encode()) <= 8192, "NATIVE_EOD_RELEASE_RECEIPT_OVERSIZE")
+    result = json.loads(raw)
+    require(isinstance(result, dict) and result.get("schema") == "rc6.iol.daily-eod.receipt.v1"
+            and result.get("source") == "IOL_REST" and result.get("scope") == "NATIVE_IOL_SYMBOL_MARKET_DAILY"
+            and result.get("state") in {"DEFERRED", "NO_VERIFICADO", "NATIVE_BARS_OBSERVED"}, "NATIVE_EOD_RELEASE_RECEIPT_UNVERIFIED")
+    if result["state"] == "DEFERRED":
+        require(result.get("reason") == "IOL_EOD_PRODUCER_BUSY" and result.get("attempted_this_run") == 0,
+                "NATIVE_EOD_RELEASE_RECEIPT_UNVERIFIED")
+    else:
+        required, verified = result.get("required_native_series"), result.get("verified_native_series")
+        require(result.get("source_sha") == source_sha and type(required) is int and type(verified) is int
+                and 0 <= verified <= required and result.get("coverage_state") ==
+                ("COMPLETE" if verified and verified == required else "PARTIAL")
+                and result["state"] == ("NATIVE_BARS_OBSERVED" if verified else "NO_VERIFICADO")
+                and result.get("paper_entry_authority") is False and result.get("density_authority") is False
+                and result.get("all_families_approved") is False, "NATIVE_EOD_RELEASE_RECEIPT_UNVERIFIED")
+    return result
+
+
+def release_evidence_valid(value, source_sha):
+    details = value.get("details") if isinstance(value, dict) else None
+    funds = value.get("fund_collection_receipt") if isinstance(value, dict) else None
+    if not learning_release_receipt_valid(details, source_sha) or not isinstance(funds, dict):
+        return False
+    if (funds.get("schema") != "rc6.fci.release-source-query.v1" or funds.get("source") != "IOL_REST"
+            or funds.get("state") != value.get("fund_collection")
+            or funds.get("state") not in {"UPDATED", "NOT_DUE", "DEFERRED", "UNAVAILABLE"}):
+        return False
+    try:
+        native_eod_receipt(json.dumps(details.get("native_eod")), source_sha)
+    except (ValueError, TypeError, Hold):
+        return False
+    return True
+
+
+def run_release_evidence(*, root=Path("/opt/porota-trading"), identity=None):
+    """Initialize the release's existing evidence producers once after deploy.
+
+    Source refresh obeys the shared read-only Gateway budget. Historical
+    decisions keep their original clocks; new publications use the actual
+    installation clock. This command installs no timer or background worker.
+    """
+    identity = identity or Identity.current()
+    with scheduler_lock(identity):
+        manager, current, _ = verified_host(root, identity)
+        require(current.get("market_provider") == "IOL_REST", "IOL_RELEASE_PROVIDER_REQUIRED")
+        before = database_snapshot(root / DB_RELATIVE)
+        require(before == current.get("database"), "PAPER_RELEASE_DATABASE_IDENTITY_UNVERIFIED")
+        # Share the regular source-cycle lock: the current minute's existing
+        # timer cannot overwrite a newer fund map during initialization.
+        with user_lock(identity.state / "iol-source-cycle.lock"):
+            child = _observer_iol_job(manager, current,
+                                      ("--funds-only", "--max-fund-steps", "64"), timeout=300)
+        require(child.returncode == 0, "FCI_RELEASE_SOURCE_REFRESH_FAILED")
+        funds = fund_collection_receipt(child.stdout)
+        native = manager.docker.command_result("container", "exec", current["roles"]["observer"],
+                     "python", "-B", "/app/rc6_iol_daily_eod.py", timeout=30)
+        require(native.returncode == 0, "NATIVE_EOD_RELEASE_REFRESH_FAILED")
+        native_eod = native_eod_receipt(native.stdout, current["source_sha"])
+        learned = manager.docker.command_result("container", "exec", current["roles"]["observer"],
+                    "python", "-B", "-m", "scripts.rc6_learning_release_refresh", timeout=150)
+        try:
+            require(len(learned.stdout or "") <= 65536, "LEARNING_RELEASE_RECEIPT_OVERSIZE")
+            details = json.loads(learned.stdout)
+        except (ValueError, TypeError):
+            raise Hold("LEARNING_RELEASE_RECEIPT_INVALID") from None
+        require(learned.returncode == 0 and learning_release_receipt_valid(details, current["source_sha"]),
+                "LEARNING_RELEASE_REFRESH_INCOMPLETE")
+        details["native_eod"] = native_eod
+        execute_commands(manager, current, "dashboard",
+                         (("python", "-B", "/app/az_maintenance_job.py", "validation_projection"),), timeout=90)
+        require(database_snapshot(root / DB_RELATIVE) == before, "PAPER_RELEASE_DATABASE_IDENTITY_CHANGED")
+        return {"schema": "porota.rootless.job.v1", "state": "EXECUTED",
+                "source_sha": current["source_sha"], "source_tree": current["source_tree"],
+                "image_id": current["image_id"], "attempt": current["attempt"], "real_orders_sent": 0,
+                "commands": [{"source": "RC6_RELEASE_EVIDENCE", "result": "REFRESHED", "exit_code": 0,
+                              "fund_collection": funds["state"], "fund_collection_receipt": funds,
+                              "details": details}], "exit_code": 0}
+
+
 def run_iol_job(unit, root, identity, current, *, manager, verify_rest=False, run=subprocess.run):
     from iol_rest_readonly_rc6 import SOURCE
     from scripts.rc6_source_cycle_dispatch import run_cycle
@@ -398,11 +547,12 @@ def run_iol_job(unit, root, identity, current, *, manager, verify_rest=False, ru
     require(sealed_db == database_snapshot(db), "IOL_RELEASE_DATABASE_IDENTITY_UNVERIFIED")
     if unit == IOL_COLLECTOR:
         env = {**identity.environment(), "POROTA_IOL_SHADOW_MODE": "OBSERVE_ONLY",
-               "POROTA_IOL_SHADOW_SCOPE": "AUDIT_ALL", "PYTHONDONTWRITEBYTECODE": "1",
+               "POROTA_IOL_SHADOW_SCOPE": "AUDIT_ALL", "POROTA_RC6_MARKET_PROVIDER": "IOL_REST", "PYTHONDONTWRITEBYTECODE": "1",
                "PYTHONPATH": str(source_directory(identity, current))}
         cycle = run_cycle(db=db, market_root=root / "data/market", lock=identity.state / "iol-source-cycle.lock",
                           release_database=sealed_db, environment=env, runner=run,
-                          iol_runner=lambda *, timeout: _observer_iol_job(manager, current, (), timeout=timeout))
+                          iol_runner=lambda *, timeout: _observer_iol_job(manager, current, (), timeout=timeout),
+                          funds_runner=lambda *, timeout: _observer_iol_job(manager, current, ("--funds-only",), timeout=timeout))
         code = 0 if cycle["status"] in {"NOT_DUE", "COMPLETE"} else 2
         return {"source": SOURCE, "source_cycle": cycle, "exit_code": code}
 
@@ -576,9 +726,16 @@ def main(argv=None):
     parser.add_argument("--revalidate-paper-gate", action="store_true")
     parser.add_argument("--docker-bridge", nargs=argparse.REMAINDER)
     parser.add_argument("--publish-runtime-evidence", action="store_true")
+    parser.add_argument("--refresh-release-evidence", action="store_true")
     args = parser.parse_args(argv)
     try:
         identity = Identity.current()
+        if args.refresh_release_evidence:
+            require(args.unit is None and not args.verify_iol_rest and not args.revalidate_paper_gate
+                    and not args.publish_runtime_evidence and args.docker_bridge is None, "SCHEDULER_UNIT_SCOPE")
+            receipt = run_release_evidence(identity=identity)
+            print(json.dumps(receipt, sort_keys=True))
+            return receipt["exit_code"]
         if args.publish_runtime_evidence:
             require(args.unit is None and not args.verify_iol_rest and not args.revalidate_paper_gate
                     and args.docker_bridge is None,

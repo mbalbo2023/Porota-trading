@@ -14,7 +14,7 @@ import sqlite3
 from rc6_dynamic_universe.common import digest, stamp
 
 SCHEMA = "rc6.family-shadow-execution.v1"
-FAMILIES = ("FCI", "CAUCIONES", "BONOS", "OBLIGACIONES")
+FAMILIES = ("FCI", "CAUCIONES", "BONOS", "LETRAS", "OBLIGACIONES")
 JOURNAL = "family-execution.sqlite3"
 CUT = "family-execution.json.gz"
 DISPLAY_PER_FAMILY = 100
@@ -26,7 +26,7 @@ def _evaluators():
     from . import debt_execution, fund_execution, repo_execution
     return ((("FCI",), fund_execution.evaluate),
             (("CAUCIONES",), repo_execution.evaluate),
-            (("BONOS", "OBLIGACIONES"), debt_execution.evaluate))
+            (debt_execution.FAMILIES, debt_execution.evaluate))
 
 
 def _hold(family, reason, original=None):

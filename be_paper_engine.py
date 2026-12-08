@@ -1766,6 +1766,9 @@ class PaperBroker:
         if family not in STRATEGY_IDS:
             return None
         plan = features.get("fixed_income_exit_plan")
+        from rc6_fixed_income_paper_model import SCHEMA as MODEL, STRATEGY_IDS as MODEL_STRATEGIES
+        if features.get("paper_model") == MODEL and features.get("strategy") == MODEL_STRATEGIES[family]:
+            return plan if isinstance(plan, dict) and plan.get("paper_model") == MODEL else {}
         mode = NATIVE_MATURITY_MODE if family == "LETRAS" else NATIVE_MARKET_EXIT_MODE
         if features.get("strategy") == STRATEGY_IDS[family]:
             return plan if isinstance(plan, dict) else {}
@@ -1794,7 +1797,8 @@ class PaperBroker:
                 "SELECT mode, real_orders_sent FROM observer_state WHERE id=1").fetchone()
             if state is None or tuple(state) != (SOURCE, 0):
                 return False
-            if family_name(q.asset_class) == "LETRAS":
+            from rc6_fixed_income_event_ledger import NATIVE_MATURITY_MODE
+            if plan.get("mode") == NATIVE_MATURITY_MODE:
                 native_maturity_quantity(q, plan, at)
                 return self._fixed_income_maturity_ledger_available(connection)
             native_market_exit_quantity(q, plan, at)
@@ -2101,7 +2105,10 @@ class PaperBroker:
                     return "OPTION_NATIVE_STRATEGY_NOT_BOUND"
             else:
                 from rc6_fixed_income_paper_strategy import STRATEGY_IDS
-                if strategy != STRATEGY_IDS[family]:
+                from rc6_fixed_income_paper_model import SCHEMA as MODEL, STRATEGY_IDS as MODEL_STRATEGIES
+                expected_strategy = (MODEL_STRATEGIES[family] if features.get("paper_model") == MODEL
+                                     else STRATEGY_IDS[family])
+                if strategy != expected_strategy:
                     return "FI_NATIVE_STRATEGY_NOT_BOUND"
                 if not income_plan:
                     return ("FI_NATIVE_MATURITY_PLAN_INVALID" if family == "LETRAS"
@@ -2146,12 +2153,17 @@ class PaperBroker:
                 if (frozen.get("fixed_income_exit_plan") != income_plan
                         or not isinstance(evidence, dict)
                         or frozen.get("fixed_income_runtime_evidence") != evidence
-                        or _digest(evidence.get("manifest_sha256")) != os.getenv("POROTA_FI_EVIDENCE_MANIFEST_SHA256")
                         or evidence.get("quote_sha256") != quote_sha256(q)
                         or evidence.get("identity") != income_plan.get("identity")):
                     return "FI_NATIVE_SIGNAL_CHANGED_BEFORE_ADMISSION"
-                _digest(evidence.get("receipt_sha256"))
-                if q.metadata_source == "IOL_REST":
+                from rc6_fixed_income_paper_model import SCHEMA as MODEL, verify_admission
+                if income_plan.get("paper_model") == MODEL:
+                    verify_admission(self.store, q, income_plan, evidence, self.execution_time(q))
+                else:
+                    if _digest(evidence.get("manifest_sha256")) != os.getenv("POROTA_FI_EVIDENCE_MANIFEST_SHA256"):
+                        return "FI_NATIVE_SIGNAL_CHANGED_BEFORE_ADMISSION"
+                    _digest(evidence.get("receipt_sha256"))
+                if q.metadata_source == "IOL_REST" and income_plan.get("paper_model") != MODEL:
                     from rc6_fixed_income_iol_evidence import iol_entry_market_evidence, iol_reviewed_policy
 
                     at = self.execution_time(q)
@@ -2176,7 +2188,8 @@ class PaperBroker:
         from rc6_fixed_income_paper_strategy import native_market_exit_quantity, native_maturity_quantity
         from rc6_performance.costs import paper_quote_cost_contract
         at = self.execution_time(q)
-        maturity = family_name(q.asset_class) == "LETRAS"
+        from rc6_fixed_income_event_ledger import NATIVE_MATURITY_MODE
+        maturity = plan.get("mode") == NATIVE_MATURITY_MODE
         quantity = (native_maturity_quantity(q, plan, at) if maturity
                     else native_market_exit_quantity(q, plan, at))
         entry = self._spot_fill_price(q.ask, side="BUY", contract=q.contract, at=at)
@@ -2191,6 +2204,21 @@ class PaperBroker:
         if at_risk <= 0:
             raise ValueError("FI_NATIVE_MATURITY_ENTRY_BASIS_INVALID" if maturity
                              else "FI_NATIVE_MARKET_ENTRY_BASIS_INVALID")
+        from rc6_fixed_income_paper_model import SCHEMA as MODEL
+        if plan.get("paper_model") == MODEL:
+            # The existing liquidity experiment has no asserted positive edge.
+            # Publish its current liquidation loss and reserve full principal;
+            # cash, fees, size, source and exit remain independently binding.
+            exit_price = self._spot_fill_price(q.bid, side="SELL", contract=q.contract, at=at)
+            exit_value = exit_price * q.contract.cash_multiplier * quantity
+            exit_fee = policy.leg_cost(exit_value, decision_at=at)
+            net = exit_value - exit_fee - at_risk
+            return {"passed": True, "paper_model": MODEL, "scenario_is_forecast": False,
+                    "modeled_tariff": "PAPER_COST_SCHEDULE_ACCOUNT_UNVERIFIED",
+                    "entry_outlay": str(at_risk), "full_principal_risk": str(at_risk),
+                    "observed_liquidation_cash": str(exit_value - exit_fee),
+                    "observed_liquidation_net": str(net), "net_reward_risk": str(net / at_risk),
+                    "cost_contract": diagnostic, "reason_code": ""}
         if maturity:
             proceeds = D(plan["redemption_cash"])
             tariff = "FULL_ENTRY_LEG_ONLY"
@@ -3023,7 +3051,8 @@ class PaperBroker:
         except ValueError as exc:
             return False, str(exc), None
         income_plan = self._fixed_income_entry_plan(q, features)
-        maturity_entry = family == "LETRAS" and income_plan is not None
+        from rc6_fixed_income_event_ledger import NATIVE_MATURITY_MODE
+        maturity_entry = income_plan is not None and income_plan.get("mode") == NATIVE_MATURITY_MODE
         full_principal_risk = family == "OPCIONES" or income_plan is not None
         income_capacity_error = ("FI_NATIVE_MATURITY_REVIEWED_LOT_EXCEEDS_CAPACITY" if maturity_entry
                                  else "FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY")

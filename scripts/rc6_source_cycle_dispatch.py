@@ -69,10 +69,11 @@ class SourceCycleBlocked(ValueError):
 
 
 def postclose_window(day):
-    # The global campaign follows the last regular PPT close under COM19031.
-    hour = 18 if day >= COM19031_EFFECTIVE else 17
-    return (datetime.combine(day, clock_time(hour, 8), ART),
-            datetime.combine(day, clock_time(hour, 30), ART))
+    from co_market_sessions_hf6 import byma_eod_publication_floor
+    # Reuse the existing eight-minute cushion after the source's publication
+    # floor, rather than publishing seven minutes before the source is due.
+    floor = byma_eod_publication_floor(day)
+    return floor + timedelta(minutes=8), floor + timedelta(minutes=15)
 
 
 def next_postclose_window(now, completed_day=None):
@@ -314,7 +315,7 @@ def _iol_effects(marker: str) -> dict:
 
 def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
               market_root: Path = DEFAULT_MARKET_ROOT, lock: Path = DEFAULT_LOCK,
-              runner=subprocess.run, iol_runner=None, release_database: dict | None = None,
+              runner=subprocess.run, iol_runner=None, funds_runner=None, release_database: dict | None = None,
               environment=None) -> dict:
     if clock is None:
         clock = (lambda: now) if now is not None else (lambda: datetime.now(timezone.utc))
@@ -322,7 +323,46 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
     regular, reason = phase_status(now, "open")
     exact_t1 = exact_t1_observation_phase(now)
     if not regular and not exact_t1:
-        return {"status": "NOT_DUE", "reason": reason, "stages": {}}
+        # A missing dated NAV is a daily reference obligation, not a spot
+        # scan. Reuse this existing job and lock without opening other feeds
+        # outside their independently audited market windows.
+        if (environment or os.environ).get("POROTA_RC6_MARKET_PROVIDER") != "IOL_REST":
+            return {"status": "NOT_DUE", "reason": reason, "stages": {}}
+        from rc6_iol_family_reference import funds_reference_due
+        if not funds_reference_due(root=market_root, db_path=str(db), now=now):
+            return {"status": "NOT_DUE", "reason": reason, "stages": {}}
+        if os.getenv("POROTA_IOL_SHADOW_MODE", "OBSERVE_ONLY").strip() != "OBSERVE_ONLY":
+            raise SourceCycleBlocked("OBSERVE_ONLY_REQUIRED")
+        if not market_root.is_absolute() or market_root.is_symlink():
+            raise SourceCycleBlocked("SOURCE_CYCLE_OUTPUT_ROOT_UNSAFE")
+        _paper_zero(db, release_database=release_database)
+        with _exclusive_lock(lock):
+            output = market_root / "iol_family_reference_latest.json"
+            before = _published_file_identity(output)
+            try:
+                child = (funds_runner(timeout=110) if funds_runner is not None else
+                         runner([sys.executable, str(ROOT / "scripts/rc6_iol_shadow_collect.py"), "--funds-only"],
+                                cwd=str(ROOT), env=_child_environment(market_root, db, environment),
+                                capture_output=True, text=True, timeout=110, check=False))
+            except (OSError, subprocess.TimeoutExpired):
+                return {"status": "DEGRADED", "reason": "FCI_DAILY_REFERENCE",
+                        "stages": {"fci": "EXECUTION_UNVERIFIED"}, "real_orders_sent": 0}
+            markers = [line for line in (child.stdout or "").splitlines()
+                       if line.startswith("IOL_FUND_COLLECTION=")]
+            marker = markers[0] if len(markers) == 1 else ""
+            after = _published_file_identity(output)
+            if child.returncode == 0 and marker.startswith(("IOL_FUND_COLLECTION=UPDATED ", "IOL_FUND_COLLECTION=DEFERRED ")):
+                state = "OK" if after is not None and after != before else "OUTPUT_NOT_REPUBLISHED"
+                if state == "OK":
+                    _chmod_owned(output)
+            elif child.returncode == 0 and marker.startswith("IOL_FUND_COLLECTION=NOT_DUE "):
+                state = "NOT_DUE" if after == before else "UNEXPECTED_PUBLICATION"
+            elif child.returncode == 0 and marker.startswith("IOL_FUND_COLLECTION=UNAVAILABLE "):
+                state = "SOURCE_UNAVAILABLE"
+            else:
+                state = "COLLECTOR_NOT_COMPLETED"
+        return {"status": "COMPLETE" if state == "OK" else "NOT_DUE" if state == "NOT_DUE" else "DEGRADED",
+                "reason": "FCI_DAILY_REFERENCE", "stages": {"fci": state}, "real_orders_sent": 0}
     if os.getenv("POROTA_IOL_SHADOW_MODE", "OBSERVE_ONLY").strip() != "OBSERVE_ONLY":
         raise SourceCycleBlocked("OBSERVE_ONLY_REQUIRED")
     if not market_root.is_absolute() or market_root.is_symlink():

@@ -14,12 +14,13 @@ from em_validation_campaign_rc6 import MILESTONE_BY_CODE, load_records
 from rc6_scheduler_snapshot import instant
 from rc6_validation_runtime import IDENTITY, bind_deploy, criterion, read_object, technical_observations
 from rc6_preopen_freshness_audit import previous_expected_byma_session
-from rc6_postclose_source_contract import postclose_eod_receipt, verified_current_source
-from co_market_sessions_hf6 import BYMA_PAPER_SPOT_OPEN
+from rc6_postclose_source_contract import observed_current_source, postclose_eod_receipt, verified_current_source
+from co_market_sessions_hf6 import BYMA_PAPER_SPOT_OPEN, byma_eod_publication_floor
 from scripts.rc6_source_cycle_dispatch import phase_status
 from rc6_validation_operational_daily import collect as collect_operational_daily
 
 SNAPSHOT_NAME = "validation_milestones_rc6.json"
+COMPACT_NAME = "validation_milestones_compact_rc6.json"
 SCHEMA_VERSION = 4
 PREOPEN_REF = "rc6-preopen-freshness-audit/read-only · preopen_freshness_rc6.json"
 TZ_AR = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -115,18 +116,47 @@ def _freshness_pulse(root=None, *, now=None, release=None):
 
 
 def _postclose_pulse(now, db, release):
-    due, reason = phase_status(now, "postclose_snapshot")
+    campaign_window, reason = phase_status(now, "postclose_snapshot")
+    business, calendar_reason = phase_status(now, "business_day")
+    # The source's publication clock remains valid after the campaign window.
+    # Reading its receipt cannot mint a later campaign or change its cut.
+    due = business and (campaign_window or now >= byma_eod_publication_floor(now))
+    if not business:
+        reason = calendar_reason
     day = now.astimezone(TZ_AR).date().isoformat()
     raw = postclose_eod_receipt(now, db_path=db) if due else {"reason": reason}
     verified = due and verified_current_source(raw, now)
+    native = raw.get("scope") == "NATIVE_IOL_SYMBOL_MARKET_DAILY"
+    observed = due and native and observed_current_source(raw, now)
+    descriptions = {
+        "IOL_EOD_SOURCE_NOT_ATTESTED": "IOL no publicó un recibo de barras diarias certificadas para esta sesión. El archivo local SAMPLED tiene otro alcance.",
+        "NON_TRADING_DAY": "Sin rueda PAPER normal en la fecha ART.",
+        "BYMA_EOD_PUBLICATION_FLOOR_NOT_REACHED": "Todavía no se alcanzó la ventana de publicación diaria de la fuente.",
+        "NO_VERIFIED_SOURCE_RECEIPT": "Falta el recibo de publicación diaria de la fuente.",
+        "IOL_NATIVE_DAILY_COHORT_OBSERVED": "IOL publicó barras diarias de la cohorte nativa por símbolo y mercado. Liquidación y densidad intradía conservan su evidencia independiente.",
+        "IOL_NATIVE_DAILY_COHORT_PARTIAL": "IOL publicó una parte de la cohorte diaria nativa. Las series faltantes conservan sus motivos; esta cobertura no acredita todas las variantes de liquidación.",
+        "IOL_EOD_NO_NATIVE_BAR_OBSERVED": "El productor consultó la cohorte nativa y todavía no acreditó una barra de esta sesión.",
+        "IOL_EOD_SOURCE_SESSION_PENDING": "El último recibo de la fuente nativa pertenece a otra sesión.",
+        "IOL_EOD_REQUIRED_COHORT_CHANGED": "Cambió la cohorte de instrumentos operados o gestionados después del recibo. Se espera la próxima publicación de esa cohorte.",
+    }
+    reason = raw.get("reason")
     result = criterion(
-        "VERIFICADO" if verified else ("PENDIENTE" if due else "NOT_DUE"),
-        source=raw.get("source"), observed_at=instant(raw.get("source_success_at")) if verified else None,
-        release=release, detail=raw.get("reason"), scope=raw.get("scope"),
+        "VERIFICADO" if verified else ("OBSERVADO" if observed else "PENDIENTE" if due else "NOT_DUE"),
+        source=raw.get("source"), observed_at=instant(raw.get("source_success_at")) if verified or observed else None,
+        release=({**release, "candidate_sha": raw.get("source_sha")} if native else release),
+        detail=descriptions.get(reason, "La fuente no acredita una publicación diaria vigente para este corte."),
+        scope=raw.get("scope"),
     )
+    count, target = ((raw.get("verified_native_series"), raw.get("required_native_series")) if native
+                     else (raw.get("verified_exact_keys"), raw.get("required_exact_keys")))
+    measured = (type(count) is int and type(target) is int and 0 <= count <= target and target > 0
+                and raw.get("session") == day)
     return {**result, "expected_session_date": day, "evaluated_at": now.isoformat(),
-            "observed": raw.get("verified_exact_keys") if verified else None,
-            "target": raw.get("required_exact_keys") if verified else None}
+            "reason": reason,
+            "coverage_state": raw.get("coverage_state"), "measurement_basis": "NATIVE_SERIES" if native else "EXACT_KEYS",
+            "observed": count if measured else None, "target": target if measured else None,
+            **{key: raw[key] for key in ("obligatory_scope", "reference_verified_native_series", "reference_required_native_series",
+                                        "reference_catalog_truncated") if key in raw}}
 
 
 def _activity_check(operational, now):
@@ -148,9 +178,10 @@ def _activity_check(operational, now):
     day = max(valid)
     latest = valid[day]
     return {**criterion("OBSERVADO" if day == today else "HISTORICAL",
-                        source="observer_v17.db/read-only/operational-daily", observed_at=now,
+                        source="observer_v17.db/read-only/operational-daily",
                         detail=f"{latest.get('decisions', 0)} decisiones, {latest.get('fills', 0)} fills y {latest.get('closed', 0)} cierres."),
-            "session_date": day.isoformat(), "sessions_observed": len(valid)}
+            "session_date": day.isoformat(), "sessions_observed": len(valid),
+            "evaluated_at": now.isoformat()}
 
 
 def _apply_daily_operational_audit(rows, *, now, root, db, release, operational, postclose=False):
@@ -183,19 +214,23 @@ def _apply_daily_operational_audit(rows, *, now, root, db, release, operational,
                                                  if ppi_catalog else "Falta la procedencia de identidad por variante.")),
         "settlement": criterion("NO_VERIFICADO", detail="El plazo solicitado a IOL requiere evidencia contractual independiente."),
     }
-    m2.update(criteria_evidence=availability, criteria_status={key: item["status"] for key, item in availability.items()})
+    dynamic.grade(m2, availability)
 
     m3 = rows["M3"]
     preopen = _freshness_pulse(root, now=now, release=release)
     m3["context_evidence"]["preopen"] = preopen
-    criteria = {label: criterion("NO_VERIFICADO") for label in MILESTONE_BY_CODE["M3"].exit_criteria}
+    criteria = dynamic.pending_criteria(MILESTONE_BY_CODE["M3"])
     if preopen["available"]:
         criteria["freshness"] = {**preopen, "detail": f"ACCIONES y CEDEARS. {preopen['detail']}"}
         if preopen["depth_counts"]:
             criteria["depth/density"] = {**preopen, "status": "OBSERVADO",
                                          "detail": "Barras por clave exacta, por rango de profundidad."}
     if postclose:
-        m3["context_evidence"]["postclose"] = _postclose_pulse(now, db, release)
+        closing = _postclose_pulse(now, db, release)
+        m3["context_evidence"]["postclose"] = closing
+        # This exit is credited only by the external source contract, never by
+        # local samples, the requested session or the time at which we read it.
+        criteria["A3/PPI provenance"] = closing
     dynamic.grade(m3, criteria)
     rows["M4"]["context_evidence"]["paper_activity"] = _activity_check(operational, now)
     return rows
@@ -213,6 +248,7 @@ def refresh(root=None, *, full_verify=None, daily_audit=False):
     else:
         records, ledger_status = _latched_rows(previous), "DAILY_COMPACT"
     now = datetime.now(timezone.utc)
+    marker = {}
     rows = dynamic.evaluate(records, deep_db_check=bool(full_verify))
     if full_verify or daily_audit:
         db = Path(dynamic._db_path()).absolute()
@@ -222,16 +258,46 @@ def refresh(root=None, *, full_verify=None, daily_audit=False):
             activity = {"reason": type(exc).__name__}
         marker = bind_deploy(db.parent.parent, build=os.getenv("POROTA_BUILD_SHA"),
                              tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"), now=now)
-        _apply_daily_operational_audit(rows, now=now, root=root, db=db, release=marker, operational=activity)
+        _apply_daily_operational_audit(rows, now=now, root=root, db=db, release=marker,
+                                     operational=activity, postclose=True)
     payload = {
         "schema_version": SCHEMA_VERSION, "generated_at": now.isoformat(), "source": "rc6-validation-projection-worker",
         "audit_kind": "DEEP_READ_ONLY" if full_verify else "DAILY_READ_ONLY" if daily_audit else "LIMITED_PROJECTION",
         "ledger_status": ledger_status, "ledger_error": error, "milestones": rows, "summary": dynamic.summary(rows),
-        "real_money_state": "BLOCKED",
+        "real_money_state": "BLOCKED", "release": {key: marker.get(key) for key in IDENTITY},
     }
     # An auxiliary probe must never replace the latest postclose campaign.
-    _write_atomic(snapshot_path(root).with_name("validation_milestones_compact_rc6.json"), payload)
+    _write_atomic(snapshot_path(root).with_name(COMPACT_NAME), payload)
     return payload
+
+
+def _daily_evidence(root, *, now, marker):
+    """Read the existing daily producer separately from the immutable campaign.
+
+    A maintenance run on a holiday may update measured facts and missing
+    criteria, but never creates a campaign, a sign-off or a future session.
+    """
+    value = read_object(snapshot_path(root).with_name(COMPACT_NAME))
+    stamp = instant(value.get("generated_at"))
+    installed = instant(marker.get("recorded_at"))
+    bound = value.get("release")
+    if (not marker or not isinstance(bound, dict) or not installed or not stamp
+            or not installed <= stamp <= now or stamp.astimezone(TZ_AR).date() != now.astimezone(TZ_AR).date()
+            or value.get("schema_version") != SCHEMA_VERSION
+            or value.get("audit_kind") not in {"DAILY_READ_ONLY", "DEEP_READ_ONLY"}
+            or value.get("ledger_status") == "VERIFY_ERROR"
+            or any(bound.get(key) != marker[key] for key in IDENTITY)):
+        return {"status": "NO_VERIFICADO", "detail": "Falta una lectura diaria de este release y fecha ART."}
+    rows = value.get("milestones")
+    if not isinstance(rows, dict):
+        return {"status": "NO_VERIFICADO", "detail": "La lectura diaria no publicó el contrato por hito."}
+    return {"status": "OBSERVADO", "observed_at": stamp.isoformat(), "release": bound,
+            "source": COMPACT_NAME,
+            "milestones": {code: _grade_at_cut({**row, "milestone": code}, now=now, published=stamp,
+                                               current=True, release=bound, schema=SCHEMA_VERSION)
+                           for code, row in rows.items()
+                           if code in MILESTONE_BY_CODE and code not in dynamic.FUTURE_MILESTONES
+                           and isinstance(row, dict)}}
 
 
 def _grade_at_cut(row, *, now, published, current, release, schema):
@@ -306,12 +372,14 @@ def read(root=None, *, data=None, now=None):
     live = {
         "technical_evidence": technical,
         "live_preopen": _freshness_pulse(root, now=now, release=marker),
+        "live_postclose": _postclose_pulse(now, db, marker) if marker.get("market_provider") == "IOL_REST" else None,
+        "daily_evidence": _daily_evidence(root, now=now, marker=marker),
         "installed_deployment_sha": marker.get("deployment_sha"),
         "calendar_state": "SESSION" if business else reason,
         "real_money_state": "BLOCKED",
     }
     if value is None or value.get("schema_version") not in {3, SCHEMA_VERSION}:
-        pending = {"M11": dynamic.policy_block({})}
+        pending = {code: dynamic.policy_block({"milestone": code}) for code in dynamic.FUTURE_MILESTONES}
         return {**live, "milestones": pending, "snapshot_status": "UNAVAILABLE", "summary": dynamic.summary(pending)}
 
     release = value.get("release")
@@ -343,6 +411,7 @@ def read(root=None, *, data=None, now=None):
     rows = {code: _grade_at_cut({**row, "milestone": code}, now=now, published=published, current=current, release=release,
                                schema=value["schema_version"])
             for code, row in value["milestones"].items() if isinstance(row, dict)}
-    rows["M11"] = dynamic.policy_block(rows.get("M11", {}))
+    for code in dynamic.FUTURE_MILESTONES:
+        rows[code] = dynamic.policy_block({**rows.get(code, {}), "milestone": code})
     return {**value, **live, "milestones": rows, "summary": dynamic.summary(rows),
             "snapshot_status": "CURRENT" if current else "STALE", "freshness_reasons": gaps}

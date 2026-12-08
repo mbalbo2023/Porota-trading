@@ -13,7 +13,7 @@ from rc6_trader_dashboard.counterfactuals import profile_decisions, profiles
 from rc6_trader_dashboard.projection import Projection, Store
 
 UTC = timezone.utc
-NOW = datetime(2026, 12, 2, 21, 10, tzinfo=UTC)
+NOW = datetime(2026, 12, 2, 21, 25, tzinfo=UTC)
 FIRST = NOW.replace(hour=14, minute=0)
 
 
@@ -340,3 +340,42 @@ def test_learning_rerun_rejects_policy_change_under_published_version(source, mo
         close.materialize(at=NOW + timedelta(seconds=1))
     after = read_bounded(as_of=NOW + timedelta(seconds=1))
     assert after["revision"] == 1 and after["decision_rows"][0]["conservative_evidence"]["policy"] == before
+
+
+def test_closed_day_republishes_frozen_last_session_under_new_rules_at_actual_known_time(source, monkeypatch):
+    _, db = source
+    friday = datetime(2026, 12, 4, 17, 0, tzinfo=UTC)
+    closed = friday.replace(hour=21, minute=25)
+    holiday = datetime(2026, 12, 8, 16, 0, tzinfo=UTC)
+    assert close.latest_complete_session(holiday).isoformat() == "2026-12-04"
+    add(db, "friday", friday, change=native_spot_clock)
+    db.commit()
+    with monkeypatch.context() as old:
+        old.setattr(close, "RULES", close.PREVIOUS_RULES)
+        original = close.materialize(at=closed)
+    new = close.materialize(at=holiday, session=close.latest_complete_session(holiday))
+    before = close.read_page(as_of=holiday-timedelta(microseconds=1), offset=0)
+    after = close.read_page(as_of=holiday, offset=0)
+    assert before["rules"] == close.PREVIOUS_RULES and before["total"] == 2
+    assert after["rules"] == close.CONSERVATIVE_RULES and after["total"] == 3
+    assert new["manifest"] == original["manifest"] and new["completed_at"] == holiday.isoformat()
+    row = after["decision_rows"][0]
+    assert row["source_hash"] == before["decision_rows"][0]["source_hash"]
+    assert row["settlement"] == "A-24HS" and row["conservative_policy"] == "SHADOW_CONSERVATIVE_V1"
+    assert close.materialize(at=holiday+timedelta(minutes=1), session=close.latest_complete_session(holiday))["completed_at"] == new["completed_at"]
+    with pytest.raises(ValueError, match="LEARNING_CUT_CLOCK_ROLLBACK"):
+        close.materialize(at=holiday-timedelta(seconds=1), session=close.latest_complete_session(holiday))
+
+
+def test_session_budget_preserves_last_committed_generation(source, monkeypatch):
+    _, db = source
+    add(db, "first")
+    db.commit()
+    first = close.materialize(at=NOW)
+    add(db, "second")
+    db.commit()
+    monkeypatch.setattr(close, "MAX_SESSION_DECISIONS", 1)
+    with pytest.raises(ValueError, match="DECISION_SESSION_READ_BUDGET"):
+        close.materialize(at=NOW+timedelta(seconds=1))
+    page = close.read_page(as_of=NOW+timedelta(seconds=1), offset=0)
+    assert page["manifest"] == first["manifest"] and page["decision_total"] == 1

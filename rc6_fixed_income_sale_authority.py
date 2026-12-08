@@ -24,7 +24,7 @@ import rc6_paper_causal_decision_receipt as causal
 from rc6_ppi_shared_feed import NATIVE_READ_SCHEMA, ReadOnlyUnixFeedClient, _sha as native_sha
 
 
-SALE_FAMILIES = frozenset({"BONOS", "OBLIGACIONES"})
+SALE_FAMILIES = frozenset({"BONOS", "LETRAS", "OBLIGACIONES"})
 POLICY_SCHEMA = "rc6.fi-market-sale-policy.v2"
 ECONOMICS_SCHEMA = "rc6.fi-market-sale-ppi-economics.v1"
 WITNESS_SCHEMA = "rc6.fi-market-sale-book2-ed25519.v1"
@@ -100,19 +100,32 @@ def deployed_exit_signing_model():
     if os.getenv("POROTA_RC6_MARKET_PROVIDER") != IOL_PROVIDER:
         return deployed_sale_model()
     pin = os.getenv(IOL_POLICY_PIN, "")
+    native_model = not pin
     if not pin:
-        return None
+        from rc6_fixed_income_paper_model import policy_digest
+        pin = policy_digest()
     if (os.getenv("DASHBOARD_OPERATION_MODE") != "PRODUCTION_PAPER"
             or os.getenv("EXECUTION_MODE") != "SIMULATION"
             or os.getenv("REAL_ORDER_CAPABILITY") != "BLOCKED"
             or os.getenv("ALLOW_REAL_ORDERS", "").lower() not in {"", "false", "0"}):
+        if native_model:
+            # An incomplete/non-runtime caller does not gain a signer. Its FI
+            # entries remain HOLD; it need not veto unrelated runtime startup.
+            return None
         raise ValueError("FI_IOL_EXIT_SIGNER_MODE_BLOCKED")
+    if native_model and not all(re.fullmatch(r"[0-9a-f]{40}", os.getenv(name, ""))
+                                for name in ("POROTA_BUILD_SHA", "POROTA_CANDIDATE_TREE_SHA")):
+        return None
     return {"release": sale_release_anchor(os.getenv("POROTA_BUILD_SHA"),
                                           os.getenv("POROTA_CANDIDATE_TREE_SHA")),
-            "policy": _digest(pin), "quantity_model": "RELEASE_REVIEWED_IOL_REST_VN"}
+            "policy": _digest(pin), "quantity_model": (
+                "VERSIONED_IOL_INTRADAY_PAPER_ASSUMPTIONS" if native_model
+                else "RELEASE_REVIEWED_IOL_REST_VN")}
 
 
 def native_market_sale_enabled(identity):
+    if os.getenv("POROTA_RC6_MARKET_PROVIDER") == IOL_PROVIDER:
+        return identity[1] in SALE_FAMILIES
     model = deployed_sale_model()
     return identity in model["rows"] if model else bool(os.getenv(POLICY_PIN))
 

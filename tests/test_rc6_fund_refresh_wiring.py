@@ -1,0 +1,122 @@
+"""The existing source job separates dated fund obligations from spot hours."""
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+import io
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+
+from scripts import rc6_iol_shadow_collect as collector
+from scripts import rc6_source_cycle_dispatch as dispatch
+
+
+HOLIDAY = datetime(2026, 12, 8, 15, tzinfo=timezone.utc)
+
+
+def test_no_daily_obligation_never_authenticates():
+    output = io.StringIO()
+    with patch.object(collector.family_reference, "fund_daily_read_due", return_value={"due":False,"status":"NOT_DUE","reason":"FCI_NATIVE_VALUATION_RETAINED_OR_RETRY_PENDING"}), \
+         patch.object(collector, "IOLGatewayReferenceClient") as client, redirect_stdout(output):
+        assert collector.collect_funds(now=HOLIDAY, max_steps=64) == 0
+    client.assert_not_called()
+    assert output.getvalue().startswith("IOL_FUND_COLLECTION=NOT_DUE CALLS=0 OAUTH=0 STEPS=0 OBSERVED=0 ")
+    assert "REMAINING=0" in output.getvalue()
+
+
+def test_closed_spot_only_reads_due_fund_and_respects_budget():
+    client = SimpleNamespace(owner_status=Mock(), calls_total=2, calls_oauth=0)
+    output = io.StringIO()
+    with patch.object(collector.family_reference, "fund_daily_read_due", return_value={"due":True,"status":"DUE","reason":"FCI_NATIVE_IDENTITY_OR_VALUATION_DUE"}), \
+         patch.object(collector.family_reference, "collect", return_value={"fci_collection": {"state": "DEFERRED"}}) as collect, \
+         patch.object(collector, "IOLGatewayReferenceClient", return_value=client), \
+         patch.object(collector, "run_batch") as spots, redirect_stdout(output):
+        assert collector.collect_funds(now=HOLIDAY, max_steps=64) == 0
+    assert collect.call_count == 1
+    assert collect.call_args.kwargs["funds_only"] is True
+    assert collect.call_args.kwargs["now"] == HOLIDAY
+    spots.assert_not_called()
+    assert output.getvalue().startswith("IOL_FUND_COLLECTION=DEFERRED ")
+
+
+def test_fund_warmup_has_no_unbounded_override():
+    for value in (0, 65, True, "51"):
+        with pytest.raises(ValueError, match="FCI_REFRESH_BOUND_INVALID"):
+            collector.collect_funds(now=HOLIDAY, max_steps=value)
+
+
+def test_production_warmup_replans_two_funds_after_actual_native_receipt_clock():
+    clock = [HOLIDAY]
+    observed = []
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+    def plan(**kwargs):
+        assert not observed or kwargs["now"] >= observed[-1]
+        return {"due": len(observed) < 2, "status": "DUE" if len(observed) < 2 else "NOT_DUE",
+                "reason": "FCI_NATIVE_VALUATION_RETAINED_OR_RETRY_PENDING"}
+    def collect(*args, **kwargs):
+        assert kwargs["now"] is None  # Production source captures post-GET time.
+        clock[0] += timedelta(seconds=2)
+        observed.append(clock[0])
+        return {"fci_collection": {"state": "OBSERVED", "symbol": "FCI" + str(len(observed))},
+                "fci_nav_histories": {"FCI" + str(len(observed)): {"last_read_bar_count": 1}}}
+    client = SimpleNamespace(owner_status=Mock(), calls_total=4, calls_oauth=0)
+    output = io.StringIO()
+    with patch.object(collector, "datetime", Clock), patch.object(collector.family_reference, "fund_daily_read_due", side_effect=plan), \
+         patch.object(collector.family_reference, "collect", side_effect=collect), \
+         patch.object(collector, "IOLGatewayReferenceClient", return_value=client), redirect_stdout(output):
+        assert collector.collect_funds(max_steps=64) == 0
+    assert len(observed) == 2 and "STEPS=2 OBSERVED=2 UNAVAILABLE=0 NAV_VALUES=2 REMAINING=0" in output.getvalue()
+
+
+def test_absent_gateway_is_typed_unavailable_without_claiming_cache_update():
+    from scripts.porota_rootless_jobs import fund_collection_receipt
+    output = io.StringIO()
+    client = SimpleNamespace(owner_status=Mock(side_effect=collector.SharedFeedUnavailable("offline")), calls_total=0, calls_oauth=0)
+    with patch.object(collector.family_reference, "fund_daily_read_due", return_value={"due":True}), \
+         patch.object(collector, "IOLGatewayReferenceClient", return_value=client), redirect_stdout(output):
+        assert collector.collect_funds(now=HOLIDAY) == 0
+    result = fund_collection_receipt(output.getvalue())
+    assert result["state"] == "UNAVAILABLE" and result["observed"] == result["steps"] == 0
+
+
+def test_holiday_dispatch_reuses_fund_runner_without_other_sources(tmp_path):
+    market = tmp_path / "market"
+    market.mkdir()
+    runner = Mock(side_effect=AssertionError("spot/public/evidence called"))
+
+    def funds(*, timeout):
+        assert timeout == 110
+        (market / "iol_family_reference_latest.json").write_text('{"fci_asset_references":{}}')
+        return SimpleNamespace(returncode=0, stdout="IOL_FUND_COLLECTION=UPDATED CALLS=2 OAUTH=0 STEPS=1\n")
+
+    with patch("rc6_iol_family_reference.funds_reference_due", return_value=True), \
+         patch.object(dispatch, "_paper_zero") as paper:
+        result = dispatch.run_cycle(now=HOLIDAY, db=tmp_path / "source.db", market_root=market,
+                    lock=tmp_path / "source.lock", runner=runner, funds_runner=funds,
+                    release_database={"test": "same identity"},
+                    environment={"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"})
+    assert result["status"] == "COMPLETE"
+    assert result["stages"] == {"fci": "OK"}
+    assert result["real_orders_sent"] == 0
+    paper.assert_called_once()
+    runner.assert_not_called()
+    assert not (market / "rc6_source_cycle_dispatch_state.json").exists()
+
+
+def test_old_file_cannot_credit_fund_publication(tmp_path):
+    market = tmp_path / "market"
+    market.mkdir()
+    (market / "iol_family_reference_latest.json").write_text("{}")
+    with patch("rc6_iol_family_reference.funds_reference_due", return_value=True), \
+         patch.object(dispatch, "_paper_zero"):
+        result = dispatch.run_cycle(now=HOLIDAY, db=tmp_path / "source.db", market_root=market,
+                    lock=tmp_path / "source.lock",
+                    funds_runner=lambda **kw: SimpleNamespace(returncode=0,
+                        stdout="IOL_FUND_COLLECTION=UPDATED CALLS=2 OAUTH=0 STEPS=1\n"),
+                    environment={"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"})
+    assert result["status"] == "DEGRADED"
+    assert result["stages"] == {"fci": "OUTPUT_NOT_REPUBLISHED"}

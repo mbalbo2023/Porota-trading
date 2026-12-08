@@ -114,6 +114,7 @@ def _evidence_row(value):
 
 def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_succeeded):
     """Record Actions' integral verdict without rewriting the physical result."""
+    from scripts.porota_rootless_jobs import release_evidence_valid
     phases = deployment_phases(receipt)
     checks = {}
     if not host_succeeded:
@@ -125,6 +126,7 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
         scheduler = _evidence_row(inventory.get('scheduler'))
         metrics = _evidence_row(inventory.get('runtime_metrics'))
         replay = _evidence_row(receipt.get('synthetic_replay'))
+        refreshed = _evidence_row(receipt.get('release_evidence'))
         retired_units = scheduler.get('operational_ppi_units')
         requested = scheduler.get('requested_units')
         checks = {
@@ -149,6 +151,10 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
                 and dashboard.get('dashboard_cid') == _evidence_row(receipt.get('roles')).get('dashboard')
                 and dashboard.get('read_only') is True
                 and type(dashboard.get('real_orders_sent')) is int and dashboard['real_orders_sent'] == 0),
+            'release_evidence': (_matches_installed(refreshed, receipt)
+                and refreshed.get('state') == 'OBSERVED' and refreshed.get('result') == 'REFRESHED'
+                and refreshed.get('source') == 'RC6_RELEASE_EVIDENCE' and refreshed.get('exit_code') == 0
+                and release_evidence_valid(refreshed, receipt.get('source_sha'))),
         }
         if all(checks.values()):
             state, reason = 'VALIDADO_RUNTIME', None
@@ -217,7 +223,8 @@ roles={'health':('porota-iol-oauth-health-rc6.service','--verify-iol-rest'),
        'paper_opening':('porota-preopen-rc6.service','--revalidate-paper-gate')}
 unit=sys.argv[1]
 launcher=pathlib.Path(account.pw_dir)/'.local/state/porota-rc6/scheduler-dispatch.py'
-args=['/usr/bin/python3','-B',str(launcher),'--unit',*roles[unit]]
+args=['/usr/bin/python3','-B',str(launcher)]
+args+=['--refresh-release-evidence'] if unit=='release_evidence' else ['--unit',*roles[unit]]
 os.chdir('/opt/porota-trading')
 os.execve(args[0],args,{'HOME':account.pw_dir,'USER':account.pw_name,'LOGNAME':account.pw_name,
            'PATH':'/usr/bin:/bin:/usr/sbin:/sbin','POROTA_RUNTIME_BACKEND':'ROOTLESS','PYTHONDONTWRITEBYTECODE':'1'})
@@ -269,7 +276,8 @@ def paper_opening_diagnostics(command, release):
 def scheduler_postflight(ssh, release, role, source):
     unverified = {'state': 'NO_VERIFICADO', 'source': source, 'role': role}
     try:
-        proc = ssh_run(ssh, ['/usr/bin/python3', '-I', '-B', '-c', SCHEDULER_UNIT_PROBE, role], timeout=220)
+        proc = ssh_run(ssh, ['/usr/bin/python3', '-I', '-B', '-c', SCHEDULER_UNIT_PROBE, role],
+                       timeout=600 if role == 'release_evidence' else 220)
     except ValueError:
         return {**unverified, 'reason': 'SCHEDULER_PROBE_TRANSPORT_UNAVAILABLE'}
     try:
@@ -305,6 +313,17 @@ def scheduler_postflight(ssh, release, role, source):
             evidence['http_status'] = http_status
         if role == 'paper_opening':
             evidence.update(paper_opening_diagnostics(commands[0], release))
+        if role == 'release_evidence':
+            for key in ('source_sha', 'source_tree', 'image_id', 'attempt'):
+                if key in receipt:
+                    evidence[key] = receipt[key]
+            require(all(evidence.get(key) == release[key] for key in ('source_sha', 'source_tree', 'image_id')),
+                    'RUNTIME_RELEASE_MISMATCH')
+            evidence['details'] = _evidence_row(commands[0].get('details'))
+            evidence['fund_collection'] = commands[0].get('fund_collection')
+            evidence['fund_collection_receipt'] = commands[0].get('fund_collection_receipt')
+            from scripts.porota_rootless_jobs import release_evidence_valid
+            require(release_evidence_valid(evidence, release['source_sha']), 'RELEASE_EVIDENCE_RECEIPT_UNVERIFIED')
         return evidence
     reason = (failure if isinstance(failure, str) and re.fullmatch(r'[A-Z_0-9]{1,96}', failure)
               else 'SCHEDULER_PROBE_CONTRACT_UNVERIFIED')
@@ -429,6 +448,16 @@ def execute(operation, repository, release_dir=None, *, env=None):
                     except ValueError as exc:
                         raise HostFailure(str(exc), result) from exc
                     deployment_phases(result, host_verified=True)
+                    # Apply the reviewed existing timer before collecting the
+                    # installed inventory and today's technical projection.
+                    # Otherwise their fresh timestamps would attest the old
+                    # postclose calendar rather than this release's binding.
+                    if iol_installer is not None:
+                        try:
+                            result['iol_rest'] = iol_rest_units(ssh, iol_installer, 'install')
+                            result['iol_rest']['collector'] = {'state': 'TIMER_MANAGED'}
+                        except ValueError as exc:
+                            raise HostFailure(str(exc), result) from exc
                     if operation == 'deploy' and result.get('market_provider') == 'IOL_REST':
                         result['installed_inventory'] = installed_iol_postflight(ssh, stage, release, attempt,
                                                                                 'inventory', timeout=75)
@@ -436,12 +465,15 @@ def execute(operation, repository, release_dir=None, *, env=None):
                                                                               'replay', timeout=420)
                     try:
                         if operation == 'deploy':
+                            if result.get('market_provider') == 'IOL_REST':
+                                result['release_evidence'] = scheduler_postflight(
+                                    ssh, release, 'release_evidence', 'RC6_RELEASE_EVIDENCE')
+                                require(result['release_evidence'].get('state') == 'OBSERVED'
+                                        and result['release_evidence'].get('result') == 'REFRESHED',
+                                        'RELEASE_EVIDENCE_REFRESH_INCOMPLETE')
                             result['paper_opening'] = scheduler_postflight(
                                 ssh, release, 'paper_opening', 'PAPER_RELEASE_REVALIDATION')
                         if iol_installer is not None:
-                            result['iol_rest'] = iol_rest_units(ssh, iol_installer, 'install')
-                            # The existing timer owns the collector's DB and output files.
-                            result['iol_rest']['collector'] = {'state': 'TIMER_MANAGED'}
                             result['iol_rest']['health'] = scheduler_postflight(ssh, release, 'health', 'IOL_REST')
                     except ValueError as exc:
                         raise HostFailure(str(exc), result) from exc

@@ -33,6 +33,10 @@ RECEIPT_NAME = "caucion-repo-book-v1.json"
 CLOCK_UNVERIFIED = "IOL_REPO_BOOK_CLOCK_UNVERIFIED"
 AUTHORITY_MISSING = "CAUCION_REPO_BOOK_AUTHORITY_MISSING"
 RECEIPT_MISSING = "CAUCION_REPO_BOOK_RECEIPT_MISSING"
+NATIVE_MODEL = "rc6.caucion-iol-reference-paper-model.v1"
+NATIVE_FILL_POLICY = "IOL_REFERENCE_BID_PARTICIPATION_MODEL"
+NATIVE_FEE_AUTHORITY = "IOL_PUBLIC_COLOCADORA_MODEL_V1"
+NATIVE_SOURCE_PREFIX = "IOL_REST_REFERENCE+PAPER_MODEL:"
 MAX_BOOK_AGE_SECONDS = 90
 _SOURCES = {"IOL_REST", "BYMA_STRUCTURED_API"}
 _BOOK_COUNT = 32
@@ -190,15 +194,115 @@ def _catalog_reason(connection, key, *, at, pending):
 
 def iol_offers_from_store(store, *, at, connection=None):
     """Use the same source and exact catalog checks in planning and placement."""
+    if connection is None:
+        with closing(store.connect()) as db:
+            db.execute("BEGIN")
+            native = _native_reference_offers(store, db, aware_datetime(at))
+    else:
+        native = _native_reference_offers(store, connection, aware_datetime(at))
+    if native[1] != ["IOL_REPO_REFERENCE_MISSING"]:
+        # The normal model has no dependency on ownership of an unrelated
+        # legacy operator directory. An existing invalid/stale source fails
+        # as that source; an older signed alternative cannot hide its conflict.
+        return native
     try:
         claims = _read_signed_books(store)
     except ValueError as exc:
+        if str(exc) == AUTHORITY_MISSING:
+            # The normal authenticated REST collector already supplies these
+            # observations. PAPER can model them without inventing a separate
+            # publisher or relabelling the receive clock as a provider clock.
+            return native
         return [], [str(exc)]
     if connection is None:
         with closing(store.connect()) as db:
             db.execute("BEGIN")
             return _qualified_offers(db, claims, aware_datetime(at))
     return _qualified_offers(connection, claims, aware_datetime(at))
+
+
+def _native_reference_offers(store, connection, at):
+    from datetime import datetime
+    from decimal import Decimal
+    from bs_instrument_contracts import decimal_value
+    from cp_contract_evidence_v2_hf6 import pending_material_changes
+    from rc6_fixed_income_paper_model import reference_snapshot
+    from rc6_cauciones_contract import COLOCADORA_CLOSE, theoretical_liquidity_date
+    from rc6_shadow_runtime.repo_execution import TARIFF_OBSERVED_AT, _fees
+    try:
+        snapshot = reference_snapshot(store)
+        if not snapshot:
+            return [], ["IOL_REPO_REFERENCE_MISSING"]
+        if (snapshot.get("schema") != "rc6-iol-family-reference-v1" or snapshot.get("source") != "IOL_REST"
+                or snapshot.get("section_states", {}).get("caucion:ARS") != "REST_BOOK_REFERENCE_ONLY"):
+            return [], ["IOL_REPO_REFERENCE_SOURCE_UNVERIFIED"]
+        section = aware_datetime(snapshot.get("section_observed_at", {}).get("caucion:ARS"))
+        rows = snapshot.get("cauciones", {}).get("ARS")
+        if not isinstance(rows, list) or not 0 < len(rows) <= _BOOK_COUNT:
+            return [], ["IOL_REPO_REFERENCE_ROWS_INVALID"]
+        if not section <= at or at < TARIFF_OBSERVED_AT:
+            return [], ["IOL_REPO_REFERENCE_CLOCK_INVALID"]
+        ids = Counter(row.get("term_id") for row in rows if isinstance(row, dict))
+        tenors = Counter(row.get("term_days") for row in rows if isinstance(row, dict))
+        pending = pending_material_changes(connection, family="CAUCIONES")
+        offers, errors = [], set()
+        for row in rows:
+            try:
+                if not isinstance(row, dict):
+                    raise ValueError("IOL_REPO_REFERENCE_ROWS_INVALID")
+                days, term_id = row.get("term_days"), row.get("term_id")
+                if (type(days) is not int or not 1 <= days <= 90 or type(term_id) is not int or term_id <= 0
+                        or ids[term_id] != 1 or tenors[days] != 1 or row.get("transport") != "IOL_REST"
+                        or row.get("reference_only") is not True or row.get("currency") != "ARS"
+                        or row.get("side") != "COLOCADORA" or row.get("book_position") != 1):
+                    raise ValueError("IOL_REPO_REFERENCE_IDENTITY_UNVERIFIED")
+                ticker = "PESOS" + str(days)
+                key = (ticker, "CAUCIONES", "BYMA", "ARS", "INMEDIATA")
+                if any(row.get(field) not in (None, ticker) for field in ("ticker", "instrument")):
+                    raise ValueError("IOL_REPO_REFERENCE_IDENTITY_UNVERIFIED")
+                received = aware_datetime(row.get("received_at"))
+                if (not section <= received <= at or (at - received).total_seconds() > MAX_BOOK_AGE_SECONDS
+                        or received.astimezone(TZ).date() != at.astimezone(TZ).date()):
+                    raise ValueError("IOL_REPO_REFERENCE_STALE_OR_FUTURE")
+                start = received.astimezone(TZ).date()
+                due = datetime.fromisoformat(row["due_date"].replace("Z", "+00:00")).date()
+                if (due != theoretical_liquidity_date(start, ticker) or (due - start).days != days
+                        or not es_dia_habil_operativo(start) or not es_dia_habil_operativo(due)):
+                    raise ValueError("IOL_REPO_REFERENCE_MATURITY_UNVERIFIED")
+                bid = row.get("provider_book_sides", {}).get("bid", {})
+                rate = decimal_value(bid.get("rate"), "repo rate", positive=True)
+                amount = decimal_value(bid.get("amount"), "repo amount", positive=True)
+                minimum = decimal_value(row.get("minimum_amount"), "repo minimum", positive=True)
+                if (decimal_value(row.get("tna"), "repo rate", positive=True) != rate
+                        or decimal_value(row.get("available_amount"), "repo amount", positive=True) != amount):
+                    raise ValueError("IOL_REPO_REFERENCE_BID_CONFLICT")
+                reason = _catalog_reason(connection, key, at=at, pending=pending)
+                if reason:
+                    raise ValueError(reason)
+                _, fee_provenance = _fees("ARS", ticker, minimum, rate, days)
+                evidence = {"schema": NATIVE_MODEL, "identity": list(key), "term_id": term_id,
+                    "source": "IOL_REST", "route": "/broker/market-data/repos/quotes",
+                    "source_receipt_sha256": sha256(_canonical_bytes(row)).hexdigest(),
+                    "section_at": section.isoformat(), "received_at": received.isoformat(),
+                    "provider_book_at": None, "provider_book_clock_verified": False,
+                    "freshness_basis": "LOCAL_HTTP_RECEIPT_PAPER_MODEL", "side": "COLOCADORA",
+                    "provider_due_date": row["due_date"], "maturity_clock": "MODEL_BYMA_REGULAR_CLOSE",
+                    "day_count_basis": "PAPER_ACT_365", "principal_step": "PAPER_ONE_CURRENCY_UNIT",
+                    "fee_payment": "PAPER_AT_MATURITY", "account_tariff_verified": False,
+                    "fee_provenance": fee_provenance, "paper_only": True, "real_routes_used": []}
+                pin = sha256(_canonical_bytes(evidence)).hexdigest()
+                offers.append(CaucionOffer(ticker, "ARS", rate / 100, start.isoformat(),
+                    datetime.combine(due, COLOCADORA_CLOSE, TZ).isoformat(), received.isoformat(),
+                    amount, minimum, Decimal(1), 365, "MATURITY", NATIVE_SOURCE_PREFIX + pin,
+                    paper_fill_policy=NATIVE_FILL_POLICY, fee_authority=NATIVE_FEE_AUTHORITY,
+                    paper_model_evidence=evidence))
+            except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError) as exc:
+                code = str(exc)
+                errors.add(code if re.fullmatch(r"[A-Z][A-Z0-9_]{1,125}", code)
+                           else "IOL_REPO_REFERENCE_INPUT_INVALID")
+        return offers, sorted(errors)
+    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error):
+        return [], ["IOL_REPO_REFERENCE_UNAVAILABLE"]
 
 
 def _qualified_offers(connection, claims, at):

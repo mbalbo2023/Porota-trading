@@ -20,11 +20,14 @@ ZERO = Decimal('0')
 def _paper_tariff_authorized(offer):
     from au_fee_schedule import CAUCION_PAPER_FEE_AUTHORITY
     from rc6_caucion_fee_model import PAPER_FEE_AUTHORITY_V2
+    from rc6_caucion_repo_book import NATIVE_FILL_POLICY, NATIVE_FEE_AUTHORITY
     return (offer.currency == "ARS"
             and ((offer.paper_fill_policy == "CONSERVATIVE_NOTIONAL_CAP"
                   and offer.fee_authority == CAUCION_PAPER_FEE_AUTHORITY)
                  or (offer.paper_fill_policy == "LIVE_PPI_BID_PARTICIPATION_CAP"
-                     and offer.fee_authority == PAPER_FEE_AUTHORITY_V2)))
+                     and offer.fee_authority == PAPER_FEE_AUTHORITY_V2)
+                 or (offer.paper_fill_policy == NATIVE_FILL_POLICY
+                     and offer.fee_authority == NATIVE_FEE_AUTHORITY)))
 
 
 def encoded(value):
