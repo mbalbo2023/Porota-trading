@@ -13,6 +13,7 @@ import rc6_validation_dynamic as dynamic
 import rc6_validation_projection as projection
 import rc6_validation_runtime as runtime
 from rc6_validation_operational_daily import OperationalDailyEvidenceError, collect
+from rc6_scheduler_snapshot import instant
 from scripts.rc6_source_cycle_dispatch import phase_status
 
 
@@ -36,7 +37,8 @@ def _campaign_days(ledger):
                 "evidence_ref": row.get("session_evidence_ref") or "",
             }
         day["records"] += 1
-        day["milestones_current"] += int(row.get("claim_status") == "VERIFIED_CURRENT"
+        day["milestones_current"] += int(row["milestone"] not in dynamic.FUTURE_MILESTONES
+                                          and row.get("claim_status") == "VERIFIED_CURRENT"
                                           and row.get("state") == "GREEN")
     return list(days.values())
 
@@ -45,10 +47,12 @@ def _action4_report(path, db, now, release, day):
     previous = runtime.read_object(path)
     origin = previous.get("origin")
     daily = previous.get("dashboard_daily_report")
+    observed = instant(previous.get("generated_at_utc"))
     if (action4.published_audit_is_safe(previous) and isinstance(origin, dict)
             and origin.get("deployment_sha") == release["deployment_sha"]
             and origin.get("commit") == release["candidate_sha"]
             and isinstance(daily, dict) and daily.get("periodo") == day
+            and observed and observed <= now and observed.astimezone(projection.TZ_AR).date().isoformat() == day
             and daily.get("closure_state") == "POSTCLOSE_VERIFIED"):
         return previous
     if path.exists():
@@ -63,12 +67,31 @@ def _action4_report(path, db, now, release, day):
     return report
 
 
+def _report_evidence(row, report, report_ref, release):
+    observed = instant(report["generated_at_utc"])
+    observed_report = runtime.criterion("PUBLISHED", source=report_ref, observed_at=observed,
+                                        release=release, detail="Informe Action 4 de la rueda emitido.")
+    row["context_evidence"]["action4_report"] = observed_report
+    row["context_evidence"]["daily_review"] = runtime.criterion(
+        "PENDIENTE", detail="Revisión y firma pendientes.")
+    report_criteria = {
+        "daily objectives": runtime.criterion("NO_VERIFICADO", detail="Falta un recibo de objetivos de la rueda."),
+        "results": {**observed_report, "status": "VERIFICADO", "detail": "Resultados publicados en Action 4."},
+        "lessons": {**observed_report, "status": "OBSERVADO",
+                    "detail": "El informe publicó un resumen para la revisión de la rueda."},
+        "daily sign-off": runtime.criterion("PENDIENTE", detail="Falta la firma de revisión humana."),
+    }
+    dynamic.grade(row, report_criteria, evidence_ref=report_ref)
+    row.update(implementation_status="IMPLEMENTED", observed_evidence="Informe Action 4 emitido.",
+               next_action="Revisar resultados y lecciones sobre el recibo de cierre.")
+
+
 def publish(proof, *, now=None, db_path=None, root=None):
     now = now or datetime.now(timezone.utc)
     due, reason = phase_status(now, "postclose_snapshot")
     if not due:
         return {"state": "NOT_DUE", "reason": reason}
-    db = Path(db_path or database_path())
+    db = Path(db_path or database_path()).absolute()
     observer = dynamic._observer_evidence(db)
     if (observer.get("mode") != "PRODUCTION_PAPER"
             or type(observer.get("real_orders_sent")) is not int or observer["real_orders_sent"] != 0
@@ -78,7 +101,9 @@ def publish(proof, *, now=None, db_path=None, root=None):
                                     build=os.getenv("POROTA_BUILD_SHA"),
                                     tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"), now=now)
     release = evidence["release"]
-    if not release:
+    marker = runtime.bind_deploy(db.parent.parent, build=os.getenv("POROTA_BUILD_SHA"),
+                                 tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"), now=now)
+    if not release or any(marker.get(key) != value for key, value in release.items()):
         raise ValueError("CAMPAIGN_DEPLOY_RECEIPT_UNVERIFIED")
 
     root = projection.snapshot_path(root).parent
@@ -104,31 +129,23 @@ def publish(proof, *, now=None, db_path=None, root=None):
         operational = collect(db_path=db, limit_days=10)
         activity = [row for row in operational["days"] if row["date_ar"] <= day]
         if not completed:
-            rows = dynamic.evaluate(ledger, runtime=evidence, observer=observer)
-            rows = projection._apply_daily_operational_audit(rows, now=now,
-                                                             operational={"days": activity},
-                                                             published_only=True)
-            rows["M8"].update(
-                state="YELLOW", implementation_status="IMPLEMENTED", work_status="IN_PROGRESS",
-                observed_evidence="Action 4 de la rueda publicada. Firmas humanas pendientes.",
-                blocker="Registrar revisión y decisión por jornada.",
-                next_action="Revisar resultados y lecciones sobre el recibo de cierre.",
-                evidence_ref=report_ref,
-            )
+            rows = dynamic.evaluate(ledger, runtime=evidence, observer=observer, now=now)
+            projection._apply_daily_operational_audit(rows, now=now, root=root, db=db, release=marker,
+                                                      operational={"days": activity}, postclose=True)
+            _report_evidence(rows["M8"], report, report_ref, release)
             payloads = [{**rows[m.code], "milestone": m.code, "date_ar": day,
                          "commit_release": release["candidate_sha"], "deployment_sha": release["deployment_sha"],
                          "source": _LEDGER_SOURCE, "decision": rows[m.code]["work_status"],
                          "lesson": " · ".join(report["dashboard_daily_report"]["lessons"]) if m.code == "M8" else "",
-                         "session_evidence_ref": report_ref, "evaluated_at": now.isoformat(),
-                         "evidence_at": rows[m.code].get("evidence_at") or now.isoformat(),
-                         "evidence_ref": rows[m.code]["evidence_ref"] or report_ref}
+                         "session_evidence_ref": report_ref}
                         for m in MILESTONES]
             completed, ledger = append_records(payloads, root, idempotent=True, now=now)
         if {row["milestone"] for row in completed} != {m.code for m in MILESTONES}:
             raise ValueError("CAMPAIGN_DAILY_RECORDS_INCOMPLETE")
         rows = {row["milestone"]: row for row in completed}
+        attributed = all("criteria_evidence" in row for row in rows.values())
         latest = {
-            "schema_version": projection.SCHEMA_VERSION, "generated_at": now.isoformat(),
+            "schema_version": projection.SCHEMA_VERSION if attributed else 3, "generated_at": now.isoformat(),
             "source": "rc6-validation-projection-worker", "audit_kind": "POSTCLOSE_READ_ONLY",
             "ledger_status": "FULLY_VERIFIED", "ledger_head_sha256": ledger[-1]["record_hash"],
             "session_date": day, "release": release, "action4_ref": report_ref,

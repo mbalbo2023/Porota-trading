@@ -29,6 +29,7 @@ SOURCE_AUTHENTICATED = False
 REAL_ROUTES_USED = ()
 SCHEMA = "rc6-fci-exact-class-quarantine-v1"
 SETTLEMENT_SCHEMA = "rc6-fci-paper-settlement-attestation-v1"
+REDEMPTION_SCHEMA = "rc6-fci-paper-redemption-request-v1"
 SETTLEMENT_SOURCE_REQUIRED = "FCI_RUNTIME_SETTLEMENT_SOURCE_PIN_MISSING"
 SETTLEMENT_RECEIPT_REQUIRED = "FCI_RUNTIME_ATTESTED_SETTLEMENT_RECEIPT_REQUIRED"
 SETTLEMENT_AUTHORITY_SCHEMA = "rc6-fci-paper-settlement-authority-v1"
@@ -96,8 +97,13 @@ def verify_settlement_attestation(proof, *, at):
         raise ValueError("FCI_SETTLEMENT_ATTESTATION_REQUIRED")
     try:
         claims = proof["claims"]
-        if (not isinstance(claims, dict) or set(claims) != _SETTLEMENT_FIELDS
-                or claims["schema"] != SETTLEMENT_SCHEMA
+        redemption = isinstance(claims, dict) and claims.get("schema") == REDEMPTION_SCHEMA
+        fields = _SETTLEMENT_FIELDS | {"redemption_channel"} if redemption else _SETTLEMENT_FIELDS
+        if (not isinstance(claims, dict) or set(claims) != fields
+                or (not redemption and claims["schema"] != SETTLEMENT_SCHEMA)
+                or (redemption and (not isinstance(claims["transitions"], list)
+                    or len(claims["transitions"]) != 1 or not isinstance(claims["transitions"][0], list)
+                    or claims["transitions"][0][1:] != ["REDEEM_REQUESTED"]))
                 or claims["account_scope_sha256"] != account_pin):
             raise ValueError("FCI_SETTLEMENT_ATTESTATION_SCOPE_MISMATCH")
         raw = settlement_attestation_bytes(claims)

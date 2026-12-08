@@ -339,3 +339,57 @@ def test_inconsistent_dollar_series_or_payment_venue_cannot_supply_a_schedule():
         debt._schedule([wrong], "IOL_MCP", key, None, AT)
     wrong = {**r, "fixed_income_analytics": {**financial, "model_tir":0.23}}
     assert debt._schedule([wrong], "IOL_MCP", key, None, AT)["tir"] is None
+
+
+def test_future_sweep_cannot_hide_the_book_known_at_the_cut():
+    current = quote("AL30", AT, 84400, 84410)
+    later = quote("AL30", AT + timedelta(minutes=1), 90000, 91000)
+    sources = {"IOL_FAMILY_REFERENCE": {"fixed_income_shadow_books": {"AL30": current}},
+               "IOL_MCP": {"symbols": [later]}}
+    result = next(x for x in debt.evaluate(sources, AT)
+                  if x["basis"] == debt.OBSERVED and x["instrument"] == "AL30")
+    assert result == live(current)
+    assert live(later)["reason"] == "FI_SHADOW_BOOK_CLOCK_INVALID"
+
+
+@pytest.mark.parametrize("field,value", [("units_per_lot", 1), ("source_state", "SOURCE_UNAVAILABLE")])
+def test_same_clock_different_nominal_or_source_health_cannot_depend_on_list_order(field, value):
+    row = quote("AL30", AT, 84400, 84410)
+    other = {**row, field: value}
+    for first, second in ((row, other), (other, row)):
+        sources = {"IOL_FAMILY_REFERENCE": {"fixed_income_shadow_books": {"AL30": first}},
+                   "IOL_MCP": {"symbols": [second]}}
+        result = next(x for x in debt.evaluate(sources, AT)
+                      if x["basis"] == debt.OBSERVED and x["instrument"] == "AL30")
+        assert result["state"] == "HOLD" and result["reason"] == "FI_SHADOW_BOOK_AMBIGUOUS"
+        assert "entry_cash" not in result
+
+
+def test_bad_note_flow_is_local_and_does_not_hide_a_fresh_bond():
+    record = new_note_record()
+    record["fixed_income_analytics"]["flows"]["value"] = [None]
+    bond = quote("AL30", AT, 84400, 84410)
+    result = debt.evaluate({"IOL_FAMILY_REFERENCE": {
+        "fixed_income_shadow_books": {"AL30": bond}, "records": [record]}}, AT)
+    rows = {x["instrument"]: x for x in result if x["basis"] == debt.OBSERVED}
+    assert rows["AL30"] == live(bond)
+    assert rows["QANOTE"]["reason"] == "FI_SHADOW_FLOW_CONFLICT"
+    assert rows["QANOTE"]["state"] == "HOLD" and not rows["QANOTE"]["events"]
+
+
+def test_later_residual_conflict_cannot_be_hidden_by_an_older_archived_schedule():
+    bond = quote("AL30", AT, 84400, 84410)
+    receipt = {"ticker": "AL30", "instrument_type": "BONOS", "market": "BYMA", "currency": "ARS",
+               "settlement": "A-24HS", "source": "IOL_COMPLEMENTARY", "transport": "IOL_MCP",
+               "observed_at": (AT - timedelta(seconds=10)).isoformat(), "fixed_income_analytics": {
+                   "provider_flow_status": "NO_VERIFICADO",
+                   "provider_flow_reason": "TERMINAL_PRINCIPAL_RESIDUAL_MISMATCH",
+                   "provider_flow_received_at": (AT + timedelta(seconds=1)).isoformat()}}
+    assert live(bond, records=[receipt]) == live(bond)
+    receipt["fixed_income_analytics"]["provider_flow_received_at"] = AT.isoformat()
+    blocked = live(bond, records=[receipt])
+    assert blocked["reason"] == "FI_SHADOW_IOL_PRINCIPAL_RESIDUAL_MISMATCH"
+    assert blocked["state"] == "HOLD" and not blocked["events"]
+    assert blocked["detail"]["projected_payment"] is None
+    assert blocked["evidence"]["flow_review_received_at"] == AT.isoformat()
+    assert live(quote("AO29", AT, 123000, 123010), records=[receipt])["state"] == "OPEN"

@@ -178,6 +178,23 @@ def test_stop_sin_profundidad_no_se_olvida_cuando_recupera_precio(position):
     assert broker.store.recent_closed()[0]["close_reason"] == "STOP_PAPER"
 
 
+def test_ronda_antigua_no_sustituye_una_intencion_vigente(position):
+    broker, p, _ = position
+    pending_at = "2026-08-28T11:02:00-03:00"
+    stale_at = "2026-08-28T11:01:00-03:00"
+    supervisor = PositionExitSupervisor(broker, clock_fn=lambda: pending_at,
+                                        close_fn=lambda *args, **kwargs: pytest.fail("Ronda anterior intentó ejecutar"))
+    pending = quote(price="90", bid_size="0", at=pending_at)
+    assert supervisor.supervise(p, pending, pending_at).state == "EXIT_PENDING_NO_LIQUIDITY"
+    older = supervisor.supervise(p, quote(at=stale_at), stale_at)
+    assert (older.state, older.cause) == ("WATCH_OUT_OF_ORDER_EVALUATION", "STOP_PAPER")
+    with broker.store.connect() as db:
+        intent = db.execute("SELECT state,due_at,supervised_at FROM paper_exit_intents WHERE paper_id=?",
+                            (p["paper_id"],)).fetchone()
+        assert tuple(intent) == ("EXIT_PENDING_NO_LIQUIDITY", pending_at, pending_at)
+        assert {r[0] for r in db.execute("SELECT evaluated_at FROM paper_exit_assessments")} == {pending_at}
+
+
 @pytest.mark.parametrize("mode", ["false","true_without_fill","exception"])
 def test_callback_sin_fill_nunca_se_declara_cerrado(position,mode):
     broker,p,_ = position

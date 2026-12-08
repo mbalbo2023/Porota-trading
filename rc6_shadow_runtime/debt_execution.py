@@ -64,7 +64,10 @@ def _market():
 
 
 def _source_date(raw):
-    return aware_datetime(raw).astimezone(timezone.utc)
+    try:
+        return aware_datetime(raw).astimezone(timezone.utc)
+    except OverflowError:
+        raise ValueError("FI_SHADOW_CLOCK_OUT_OF_RANGE") from None
 
 
 @lru_cache(maxsize=1)
@@ -155,6 +158,27 @@ def collect_debt_book(client, catalog, prior, rotation, now=None):
     return existing
 
 
+class _RejectedSchedule(ValueError):
+    """An explicit provider conflict supersedes an older, positive schedule."""
+
+    def __init__(self, reason, received):
+        super().__init__(reason)
+        self.received = received
+
+
+_FLOW_CONFLICTS = {
+    "TERMINAL_PRINCIPAL_RESIDUAL_MISMATCH": "FI_SHADOW_IOL_PRINCIPAL_RESIDUAL_MISMATCH",
+    "TERMINAL_FLOW_UNVERIFIED": "FI_SHADOW_IOL_FINAL_PAYMENT_MATURITY_MISMATCH",
+    "MATURITY_MISMATCH": "FI_SHADOW_IOL_MATURITY_MISMATCH",
+    "FLOW_UNIT_MISMATCH": "FI_SHADOW_FLOW_UNITS_UNVERIFIED",
+    "FLOW_BALANCE_CONSERVATION_INVALID": "FI_SHADOW_IOL_BALANCE_CONSERVATION_INVALID",
+    "FLOW_COMPONENT_MISMATCH": "FI_SHADOW_IOL_FLOW_COMPONENT_MISMATCH",
+    "FLOW_TOTAL_MISMATCH": "FI_SHADOW_IOL_FLOW_TOTAL_MISMATCH",
+    "FLOW_DATE_OR_PERIOD_MISMATCH": "FI_SHADOW_IOL_FLOW_DATE_OR_PERIOD_MISMATCH",
+    "FLOW_PERIOD_SEQUENCE_INVALID": "FI_SHADOW_IOL_FLOW_PERIOD_SEQUENCE_INVALID",
+}
+
+
 def _schedule(matched, source, key, fallback, at):
     """Prefer an exact, later reconciled MCP schedule when the mounted collector supplies one."""
     if not matched:
@@ -163,11 +187,25 @@ def _schedule(matched, source, key, fallback, at):
         return fallback
     if len(matched) != 1:
         raise ValueError("FI_SHADOW_SCHEDULE_AMBIGUOUS")
+    observed = None
+    if matched[0].get("observed_at") is not None:
+        try:
+            observed = _source_date(matched[0]["observed_at"])
+        except ValueError:
+            raise ValueError("FI_SHADOW_CONTRACT_CLOCK_REQUIRED") from None
     analytics = matched[0].get("fixed_income_analytics") or {}
     if not isinstance(analytics, dict):
         raise ValueError("FI_SHADOW_FLOW_UNITS_UNVERIFIED")
     flows = analytics.get("flows") or {}
     if not flows:
+        conflict = _FLOW_CONFLICTS.get(analytics.get("provider_flow_reason"))
+        if conflict and analytics.get("provider_flow_status") == "NO_VERIFICADO":
+            if (matched[0].get("source") != "IOL_COMPLEMENTARY" or
+                    matched[0].get("transport", source) != "IOL_MCP"):
+                raise ValueError("FI_SHADOW_FLOW_PROVENANCE_UNVERIFIED")
+            received = _source_date(analytics.get("provider_flow_received_at") or observed)
+            if received <= at and (not fallback or received >= _source_date(fallback["known_at"])):
+                raise _RejectedSchedule(conflict, received)
         if fallback is None:
             raise ValueError("FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED")
         return fallback
@@ -179,7 +217,8 @@ def _schedule(matched, source, key, fallback, at):
             flows.get("unit") != "CASH_PER_NOMINAL" or flows.get("entry_authority") is not False):
         raise ValueError("FI_SHADOW_FLOW_UNITS_UNVERIFIED")
     received = _source_date(flows.get("received_at"))
-    if received > at:
+    known = max(observed, received) if observed else received
+    if known > at:
         if fallback is None:
             raise ValueError("FI_SHADOW_TERMS_NOT_KNOWN")
         return fallback
@@ -199,11 +238,8 @@ def _schedule(matched, source, key, fallback, at):
             or (provider_currency is not None and iol_payment_currency(provider_currency) != currency)):
         raise ValueError("FI_SHADOW_FLOW_CURRENCY_UNVERIFIED")
     if fallback is None:
-        if not matched[0].get("observed_at"):
+        if observed is None:
             raise ValueError("FI_SHADOW_CONTRACT_CLOCK_REQUIRED")
-        observed = _source_date(matched[0]["observed_at"])
-        if observed > at:
-            raise ValueError("FI_SHADOW_TERMS_NOT_KNOWN")
         if not isinstance(matched[0].get("financial_contract_v17"), dict) or not matched[0]["financial_contract_v17"]:
             raise ValueError("FI_SHADOW_QUOTE_BASIS_UNVERIFIED")
         if stated != currency:
@@ -213,13 +249,15 @@ def _schedule(matched, source, key, fallback, at):
         if lot != lot.to_integral_value() or lot > 1000000:
             raise ValueError("FI_SHADOW_LOT_MISMATCH")
         fallback = {"lot": lot, "maturity": maturity, "flows": [{"currency": currency}]}
-        received = max(observed, received)
-    days = [date.fromisoformat(row["payment_date"]) for row in rows]
+    try:
+        days = [date.fromisoformat(row["payment_date"]) for row in rows]
+    except (TypeError, KeyError, ValueError):
+        raise ValueError("FI_SHADOW_FLOW_CONFLICT") from None
     if (days != sorted(set(days)) or days[-1].isoformat() != fallback["maturity"] or
             currency != fallback["flows"][0]["currency"] or
             any(row.get("currency") != currency or _number(row["amount"]) <= 0 for row in rows)):
         raise ValueError("FI_SHADOW_FLOW_CONFLICT")
-    result = {**fallback, "flows": rows, "known_at": received.isoformat(), "source_at": earliest.isoformat(),
+    result = {**fallback, "flows": rows, "known_at": known.isoformat(), "source_at": earliest.isoformat(),
               "reference": "IOL_FAMILY_REFERENCE:" + key[0] + ":" + received.isoformat()}
     # Coupon geography and yields belong to their source trading series.
     # Drop any dated yield when the new observation does not support it.
@@ -272,7 +310,7 @@ def _archived_schedule(receipt, key, at):
     return terms
 
 
-def _book(sources, snapshot, key):
+def _book(sources, snapshot, key, at):
     direct = snapshot.get("fixed_income_shadow_books") or {}
     candidates = [direct[key[0]]] if isinstance(direct, dict) and isinstance(direct.get(key[0]), dict) else []
     sweep = sources.get("IOL_MCP") or {}
@@ -282,14 +320,27 @@ def _book(sources, snapshot, key):
     eligible = [row for row in candidates if row.get("source") == "IOL_REST" and _exact(key, row)]
     if not eligible:
         raise ValueError("FI_SHADOW_BOOK_MISSING")
-    latest = max(eligible, key=lambda row: _source_date(row.get("captured_at")))
-    same_time = [row for row in eligible if _source_date(row.get("captured_at")) == _source_date(latest["captured_at"])]
+    # A later sweep must not displace a receipt available at this decision.
+    try:
+        dated = [(_source_date(row.get("captured_at")), row) for row in eligible]
+    except ValueError:
+        raise ValueError("FI_SHADOW_BOOK_CLOCK_INVALID") from None
+    latest_at = max((clock for clock, _ in dated if clock <= at), default=None)
+    if latest_at is None:
+        raise ValueError("FI_SHADOW_BOOK_CLOCK_INVALID")
+    same_time = [row for clock, row in dated if clock == latest_at]
+    latest = same_time[0]
     if any(not isinstance(row.get("quote"), dict) for row in same_time):
         raise ValueError("FI_SHADOW_BOOK_MISSING")
-    if any(tuple(row["quote"].get(k) for k in BOOK_FIELDS)
+    unavailable = {"SOURCE_UNAVAILABLE", "EMPTY_UNEXPECTED"}
+    if any((row.get("source_state") in unavailable) != (latest.get("source_state") in unavailable)
+           or row.get("units_per_lot") != latest.get("units_per_lot")
+           or (not latest["quote"].get("provider_book_at") and
+               row.get("capture_kind") != latest.get("capture_kind"))
+           or tuple(row["quote"].get(k) for k in BOOK_FIELDS)
            != tuple(latest["quote"].get(k) for k in BOOK_FIELDS) for row in same_time):
         raise ValueError("FI_SHADOW_BOOK_AMBIGUOUS")
-    if latest.get("source_state") in {"SOURCE_UNAVAILABLE", "EMPTY_UNEXPECTED"}:
+    if latest.get("source_state") in unavailable:
         raise ValueError("FI_SHADOW_BOOK_MISSING")
     return latest
 
@@ -602,7 +653,7 @@ def evaluate(sources, as_of):
                 raise ValueError("FI_SHADOW_OPEN_CASE_AMBIGUOUS")
             if not byma_paper_spot_open(at):
                 raise ValueError("FI_SHADOW_SESSION_CLOSED")
-            book = _book(sources, snapshot, key)
+            book = _book(sources, snapshot, key, at)
             received = _source_date(book.get("captured_at"))
             if received <= at:
                 case["detail"]["captured_at"] = received.isoformat()
@@ -612,6 +663,10 @@ def evaluate(sources, as_of):
             case = _step(case, key, terms, at, book, opened[0] if opened else None)
         except (TypeError, KeyError, ValueError, ArithmeticError) as exc:
             reason = str(exc) if str(exc).startswith("FI_SHADOW_") else "FI_SHADOW_EVIDENCE_INVALID"
+            if isinstance(exc, _RejectedSchedule):
+                case = _row(key, day, OBSERVED, missing)
+                case["source_at"] = exc.received.isoformat()
+                case["evidence"].update(flow_review_received_at=case["source_at"], flow_review_source="IOL_MCP")
             if (reason == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED" and receipt and receipt.get("reason")
                     and _source_date(receipt["known_at"]) <= at):
                 reason = receipt["reason"]

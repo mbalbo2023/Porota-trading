@@ -8,10 +8,10 @@ import rc6_validation_projection as projection
 
 
 def test_historical_green_is_not_current_green():
-    row = dynamic.evaluate([{"milestone": "M4", "state": "GREEN", "compliance_pct": 100, "observed_evidence": "old proof"}])["M4"]
+    row = dynamic.evaluate([{"milestone": "M5", "state": "GREEN", "compliance_pct": 100, "observed_evidence": "old proof"}])["M5"]
     assert row["claim_status"] == "VERIFIED_HISTORICAL"
     assert row["state"] == "YELLOW"
-    assert dynamic.summary({"M4": row})["milestones_green"] == 0
+    assert dynamic.summary({"M5": row})["milestones_green"] == 0
 
 
 def test_policy_block_is_not_critical_failure():
@@ -22,7 +22,7 @@ def test_policy_block_is_not_critical_failure():
 
 
 def test_daily_projection_latches_only_verified_history(tmp_path):
-    snapshot = {"schema_version": 3, "ledger_status": "FULLY_VERIFIED", "milestones": {"M4": {"state": "GREEN", "compliance_pct": 100, "observed_evidence": "proof"}}}
+    snapshot = {"schema_version": 3, "ledger_status": "FULLY_VERIFIED", "milestones": {"M5": {"state": "GREEN", "compliance_pct": 100, "observed_evidence": "proof"}}}
     projection.snapshot_path(tmp_path).write_text(json.dumps(snapshot), encoding="utf-8")
     payload = projection.refresh(tmp_path, full_verify=False)
-    assert payload["milestones"]["M4"]["claim_status"] == "VERIFIED_HISTORICAL"
+    assert payload["milestones"]["M5"]["claim_status"] == "VERIFIED_HISTORICAL"

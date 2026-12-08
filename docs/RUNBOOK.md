@@ -170,3 +170,22 @@ Cerrar con un delta breve en la fuente de continuidad vigente: resultado,
 SHA/PR/run/artefacto/recibo aplicables, pruebas reutilizadas o nuevas, incertidumbre
 material y próximo paso. Liberar ownership y preservar trabajo en Git antes de
 cambiar de chat. No acumular nuevos runbooks ni duplicar ese estado en archivos.
+
+## 9. Aprendizaje de cierre PAPER
+
+El cierre de decisiones publica los criterios SHADOW sobre el input congelado
+de cada variante. `BASELINE_CONSERVATIVE_V1` identifica la referencia factual
+histórica. `SHADOW_CONSERVATIVE_V1` es la hipótesis independiente derivada del
+perfil agresivo: aplica los recíprocos de sus factores de puntaje y spread
+(1,25 y 0,8) y cambia el delta de confirmaciones de −1 a +1. El recibo conserva
+la huella del input, la política, sus umbrales efectivos y su fundamento. La
+evaluación de criterios conserva las compuertas de seguridad del corte.
+
+Rendimiento real lee el corte mensual de ARS que publica ese mismo cierre. El
+retorno exige marcas de patrimonio válidas de ambos extremos y la base de
+capital fija del dataset. El histórico anterior guardaba una única fila de
+calidad por moneda, reemplazada en cada valuación. Por eso una cifra antigua de
+patrimonio sola no acredita un retorno, aun con capital conocido. La caja, las
+posiciones y los cobros pendientes pertenecen a la misma valuación. La cohorte
+de win rate concilia entradas, cierres y ventas parciales por posición. Cada
+mes distingue el IPC observado de la edición y fecha de conocimiento del REM.

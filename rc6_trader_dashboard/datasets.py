@@ -9,7 +9,7 @@ from bs_instrument_contracts import FAMILIES
 from co_market_sessions_hf6 import byma_paper_spot_phase
 from rc6_scheduler_snapshot import freshness_budget, instant, scheduled_export_published, systemd_clock
 
-from .projection import Page, UNKNOWN, age, freshness, json_object, contract_labels, validated_metrics
+from .projection import Page, UNKNOWN, age, freshness, json_object, contract_labels, utc_clock, validated_metrics
 
 
 SELECTION_REASONS = {
@@ -285,7 +285,68 @@ def open_capacity_gap(p, plan, capacity):
     return "Venció el plazo de la recomendación OPEN." if p.now >= expires else ""
 
 
+def _signal_lab_rows(p):
+    """Read a measured SHADOW sample without treating an archive as live selection."""
+    phase = byma_paper_spot_phase(p.now)
+    cut = p.shadow
+    live = (phase != "CLOSED" and p.shadow_fresh and cut.get("report", {}).get("phase") == phase
+            and isinstance(cut["report"].get("entry_signal_lab"), dict))
+    if not live:
+        cut = p.shadow_history
+    expected = "COMMITTED_COHERENT_SHADOW" if live else "HISTORICAL_COHERENT_SHADOW"
+    source = "CURRENT.json · laboratorio de entrada SHADOW"
+    report = cut.get("report") or {}
+    if cut["state"] != expected or age(report.get("as_of"), p.now) is None:
+        reason = ("La lectura rechazó la generación SHADOW."
+                  if cut.get("reason") == "COMMITTED_GENERATION_REJECTED"
+                  else "Falta una generación SHADOW íntegra con reloj verificable.")
+        return Page(source, offset=p.offset, reason="Sin publicación verificable. " + reason)
+    if phase == "CLOSED":
+        source += " · Mercado cerrado · corte histórico"
+    else:
+        source += " · corte vigente" if live else " · corte histórico"
+    entry = report.get("entry_signal_lab")
+    if not isinstance(entry, dict) or not isinstance(entry.get("cohorts"), list):
+        return Page(source, offset=p.offset, as_of=report["as_of"],
+                    reason="Sin publicación verificable del laboratorio en este corte SHADOW.")
+    stamp = utc_clock(entry.get("as_of"))
+    if not stamp or stamp > utc_clock(report["as_of"]):
+        return Page(source, offset=p.offset, as_of=report["as_of"],
+                    reason="El laboratorio requiere un reloj propio válido anterior o igual al de la generación.")
+    rows = []
+    cohorts = entry["cohorts"]
+    for row in cohorts:
+        if not isinstance(row, dict):
+            continue
+        measures = {
+            "family": row.get("family"), "currency": row.get("currency"),
+            "strategy": row.get("strategy_id"), "cohort": row.get("variant"), "regime": row.get("regime"),
+            "horizon_seconds": row.get("horizon_seconds"), "entry_hour_art": row.get("entry_hour_art"),
+            "registry_version": row.get("registry_sha256"), "native_strategy_version": row.get("native_strategy_version"),
+            "state": UNKNOWN, "sample_size": row.get("observations"), "as_of": entry["as_of"],
+            "entry_authority": False, "promotion": "Deshabilitada",
+            "generation_id": cut.get("pointer", {}).get("generation_id"), "cut_state": expected, "source": source,
+            "reason": "Cohorte SHADOW observada. Falta una muestra independiente para acreditar OOS.",
+            "state_reason": "Falta validación fuera de muestra.",
+            "score_bucket_reason": "La publicación conserva la variante de la cohorte y su denominador.",
+            "depth_reason": "La cohorte no publica una medición acreditada de profundidad por instrumento.",
+        }
+        if all(not p.filters.get(key) or str(measures[key]).upper() == p.filters[key].upper()
+               for key in ("family", "currency", "strategy")):
+            rows.append(measures)
+    count = entry.get("cohort_total")
+    denominator = str(count) if type(count) is int and count >= len(cohorts) else "sin total acreditado"
+    reason = (f"Cohortes del corte: {len(cohorts)}/{denominator}. "
+              "Los filtros de esta tabla son familia, moneda y estrategia.")
+    if not rows:
+        reason = "" if not cohorts or any(p.filters.get(k) for k in ("family", "currency", "strategy")) else reason
+    return Page(source, rows[p.offset:p.offset + 10], len(rows), "AVAILABLE", p.offset, entry["as_of"],
+                reason, empty_message="El corte verificable no contiene cohortes en este alcance.")
+
+
 def shadow_rows(p, kind):
+    if kind in {"signals", "experiments"}:
+        return _signal_lab_rows(p)
     live = None
     if (getattr(p, "market_provider", None) == "IOL_REST"
             and kind in {"opportunities", "discovery", "tradeability", "exclusions", "events", "capacity", "families", "strategies"}):
@@ -438,30 +499,8 @@ def shadow_rows(p, kind):
             rows.sort(key=lambda row: row.get("as_of") or "", reverse=True)
         elif kind not in {"capacity"}:
             rows.sort(key=lambda row: ({"HOT": 0, "WARM": 1, "DISCOVERY": 2}.get(row.get("state"), 3), row.get("rank") or 10**9, row.get("symbol", "")))
-    elif kind in {"signals", "experiments"}:
-        entry = report.get("entry_signal_lab")
-        if not isinstance(entry, dict):
-            return Page("CURRENT.json · entry_signal_lab", state=UNKNOWN,
-                        reason="ENTRY_SIGNAL_SUMMARY_NOT_PUBLISHED")
-        cohorts = entry.get("cohorts") if isinstance(entry.get("cohorts"), list) else []
-        rows = [{"family": row.get("family"), "currency": row.get("currency"),
-                 "strategy": row.get("strategy_id"), "registry_version": row.get("registry_sha256"),
-                 "state": UNKNOWN, "sample_size": row.get("observations"), "score": None,
-                 "entry_authority": False, "as_of": entry.get("as_of"),
-                 "observations": row.get("observations"),
-                 "reason": "Cohorte SHADOW medida; score no es probabilidad ni edge validado",
-                 "cohort_total": entry.get("cohort_total"),
-                 "cohorts_truncated": entry.get("cohorts_truncated")}
-                for row in cohorts if isinstance(row, dict)]
-        return Page("CURRENT.json · entry_signal_lab · top 10 cohortes",
-                    rows[p.offset:p.offset + 10], len(rows),
-                    "AVAILABLE" if rows else UNKNOWN,
-                    p.offset, entry.get("as_of"),
-                    "Publicadas " + str(len(rows)) + "/" + str(entry.get("cohort_total")) +
-                    " cohortes; registros de evaluador=" + str(entry.get("registry_total")) +
-                    "; decisiones nativas observadas=" + str(entry.get("native_decisions_observed")))
     else:
-        name = {"families": "family_routing", "experiments": "entry_signal_lab", "signals": "entry_signal_lab",
+        name = {"families": "family_routing",
                 "exits": "economic_exit_lab", "event-risk": "event_risk", "strategies": "family_routing"}[kind]
         payload = report.get(name)
         if isinstance(payload, dict):

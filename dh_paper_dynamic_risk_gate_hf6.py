@@ -173,6 +173,27 @@ def portfolio_capacity(broker, currency, at, *, candidate_risk=ZERO,
         raise ConcurrentRiskGateError("CONCURRENT_RISK_BASELINE_UNAVAILABLE")
     realized_loss = realized_losing_fills_today(broker, currency, at, connection=c)
     open_risk = open_stop_risk(broker, currency, at, connection=c)
+    # A PAPER cash-parking subscription has no executable stop. DailyRisk
+    # already verified the signed payment and includes net P&L in equity.
+    # Capacity reserves principal until that payment, then only losing lots
+    # from today's session. Do not debit settled cash a second time.
+    from rc6_paper_family_lifecycle import FCI_PARKING_PREFIX
+    for entry, paid_at, payout in c.execute("""
+            SELECT e.amount,p.occurred_at,p.amount FROM paper_family_lifecycle l
+            JOIN paper_family_lifecycle_events e ON e.lifecycle_id=l.lifecycle_id
+              AND e.to_state='SUBSCRIBE_REQUESTED'
+            LEFT JOIN paper_family_lifecycle_events p ON p.lifecycle_id=l.lifecycle_id
+              AND p.to_state='REDEEMED' AND rc6_instant_us(p.occurred_at)<=rc6_instant_us(?)
+            WHERE l.family='FCI' AND l.currency=? AND l.lifecycle_id GLOB ?
+              AND rc6_instant_us(e.occurred_at)<=rc6_instant_us(?)""",
+            (at.isoformat(), currency, FCI_PARKING_PREFIX + "*", at.isoformat())):
+        principal = -decimal_value(entry, "FCI compromiso")
+        if principal <= ZERO:
+            raise ConcurrentRiskGateError("FCI_PARKING_PRINCIPAL_INVALID")
+        if paid_at is None:
+            open_risk += principal
+        elif aware_datetime(paid_at) >= _day_start(at):
+            realized_loss += max(ZERO, principal - decimal_value(payout, "FCI pago", positive=True))
     from rc6_paper_family_lifecycle import future_positions, future_position_contract
     for position in future_positions(broker.store, currency, connection=c, as_of=at):
         if aware_datetime(position['opened_at']) > at:

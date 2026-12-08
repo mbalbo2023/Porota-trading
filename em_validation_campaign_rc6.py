@@ -226,6 +226,13 @@ def _new_record(payload, *, seq, previous, stamp):
         body["claim_status"] = str(payload.get("claim_status") or "PENDING")
         body["criteria_status"] = dict(payload.get("criteria_status") or {})
         body["evaluated_at"] = str(payload.get("evaluated_at") or stamp.isoformat())
+        if "criteria_evidence" in payload:
+            # In an attributed receipt, a missing evidence clock is meaningful.
+            # The ledger creation clock records publication only.
+            body["evidence_at"] = payload.get("evidence_at")
+            body["criteria_evidence"] = dict(payload["criteria_evidence"])
+            body["context_evidence"] = dict(payload.get("context_evidence") or {})
+            body["last_check"] = payload.get("last_check")
     return {**body, "record_hash": _record_hash(body)}
 
 

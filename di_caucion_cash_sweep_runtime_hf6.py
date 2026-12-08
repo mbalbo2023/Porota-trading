@@ -566,9 +566,11 @@ def run_worker(store, stop, *, clock_fn):
     interval = max(15, int(os.getenv("PAPER_CAUCION_SWEEP_INTERVAL_SECONDS", "30")))
     iol = iol_primary_enabled()
     broker = None if iol else broker_from_environment(store, clock_fn=clock_fn)
+    next_fund_tick = None
     try:
         while not stop.is_set():
             at = aware_datetime(clock_fn())
+            schedule = None
             try:
                 schedule = configured_paper_schedule(at)
                 if schedule is None:
@@ -643,6 +645,13 @@ def run_worker(store, stop, *, clock_fn):
                 _persist_runtime(store, at=at, state="ERROR",
                                  code=type(exc).__name__,
                                  detail=str(exc)[:500] + "; paper_only=true")
+            # Local PAPER receipts only, after the sweep and outside its
+            # time-critical book window. No additional scheduler or provider.
+            if iol and not stop.is_set() and (next_fund_tick is None or at >= next_fund_tick):
+                from rc6_fund_paper_runtime import run_tick
+                if not schedule or not schedule["sweep_start_at"] <= at < schedule["order_cutoff_at"]:
+                    run_tick(store, at)
+                    next_fund_tick = at + timedelta(minutes=5)
             stop.wait(interval)
     finally:
         _persist_runtime(store, at=clock_fn(), state="STOPPED", code="STOPPED",

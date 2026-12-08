@@ -115,6 +115,63 @@ def test_empty_operational_catalog_blocks_configured_fallback_symbols(monkeypatc
     assert runtime._operational_universe_with_source() == ([], "OPERATIONAL_CATALOG_EMPTY")
 
 
+def test_validation_counts_same_generation_exact_scope_and_excludes_extra_rows(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    import json
+
+    import rc6_validation_dynamic as validation
+
+    market = tmp_path / "market"
+    market.mkdir()
+    monkeypatch.setattr(runtime, "DEFAULT_ROOT", market)
+    monkeypatch.delenv("POROTA_IOL_SHADOW_CACHE_PATH", raising=False)
+    now = datetime(2026, 12, 9, 20, 10, tzinfo=timezone.utc)
+    start = now - timedelta(minutes=2)
+    current = (now - timedelta(seconds=10)).isoformat()
+    old = (start - timedelta(seconds=1)).isoformat()
+    future = (now + timedelta(seconds=1)).isoformat()
+    release = {"candidate_sha": 'a' * 40, "candidate_tree_sha": 'b' * 40, "deployment_sha": 'c' * 40,
+               "image_id": "sha256:" + 'd' * 64, "download_receipt_sha256": 'e' * 64}
+    scope = [f"ISS{index:05d}" for index in range(12060)]
+
+    def row(symbol, **changes):
+        return {"symbol": symbol, "market": "BCBA", "term": "t1", "currency": "ARS", "asset_type": "ACCIONES",
+                "state": "READY", "source": "IOL_REST", "captured_at": current,
+                "quote": {"last": 10, "provider_observed_at": current}, **changes}
+
+    rows = [row(symbol) for symbol in scope]
+    rows += [row(f"EXTRA{i}") for i in range(5)]
+    path = market / "iol_shadow_latest.json"
+    payload = {"source": "IOL_REST", "mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
+               "market": "BCBA", "term": "t1", "refreshed_at": now.isoformat(), "symbols": rows}
+    cycle = {"seen": scope, "cycle_id": 3, "generation_started_at": start.isoformat(), "release": release}
+    path.write_text(json.dumps(payload))
+    runtime._publish_progress(scope, [], "ALL_AUDITABLE_CATALOG", runtime._fingerprint(scope), cycle, {})
+    installed = dict(release, recorded_at=(start - timedelta(minutes=1)).isoformat())
+    exact = validation._iol_coverage(tmp_path, now=now, release=installed)
+    assert (exact["observed"], exact["target"], exact["extra_keys"]) == (12060, 12060, 5)
+
+    rows[0] = row(scope[0], captured_at=old)
+    rows[1] = row(scope[1], captured_at=future)
+    rows[2] = row(scope[2], currency="")
+    # A duplicate for one key cannot make up for the missing symbol 3.
+    rows[3] = row(scope[4])
+    path.write_text(json.dumps(payload))
+    receipt = runtime._publish_progress(scope, [], "ALL_AUDITABLE_CATALOG", runtime._fingerprint(scope), cycle, {})
+    assert len(receipt["symbols"]) == 12065
+    result = validation._iol_coverage(tmp_path, now=now, release=installed)
+    assert result["status"] == "OBSERVADO"
+    assert (result["observed"], result["target"]) == (12055, 12060)
+    assert (result["extra_keys"], result["previous_keys"], result["ambiguous_keys"], result["unresolved_keys"]) == (5, 1, 1, 1)
+    foreign = validation._iol_coverage(tmp_path, now=now, release={**installed, "deployment_sha": 'f' * 40})
+    assert foreign["status"] == "STALE" and foreign["deployment_sha"] == release["deployment_sha"]
+    assert validation._iol_coverage(tmp_path, now=now - timedelta(seconds=1), release=installed)["status"] == "NO_VERIFICADO"
+    receipt["progress"].pop("scheduled_symbols")
+    path.write_text(json.dumps(receipt))
+    legacy = validation._iol_coverage(tmp_path, now=now, release=installed)
+    assert legacy["status"] == "NO_VERIFICADO" and "observed" not in legacy
+
+
 def test_rotation_cycle_resets_seen_and_advances_cursor(monkeypatch, tmp_path):
     import json
     monkeypatch.setattr(runtime, "DEFAULT_ROOT", tmp_path)

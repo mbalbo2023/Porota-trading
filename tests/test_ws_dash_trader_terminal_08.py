@@ -132,7 +132,12 @@ def test_every_canonical_subview_is_authenticated_and_dark(client, path):
     assert close is not None and close.get('type') == 'button'
     assert close.get_text(strip=True) == 'Cerrar menú'
     assert soup.select_one("#trader-terminal-tokens")
-    assert soup.select_one("nav.subnav [aria-current=page]")
+    destination, tab = resolve(path)
+    active = soup.select_one("nav.subnav [aria-current=page]")
+    if tab in destination.hidden_tabs:
+        assert active is None and not soup.select_one("nav.subnav a[href='/analitica/anual']")
+    else:
+        assert active is not None
     assert len(soup.select(".terminal-table")) <= 1
     assert len(soup.select(".terminal-table tr[data-row]")) <= 10
     assert response.headers["Cache-Control"].startswith("no-store")
@@ -286,8 +291,8 @@ def test_operator_lists_show_recorded_operation_dates(database):
     for path, label, timestamp in (
             ("/en-vivo/decisiones", "Decisión", "05/10/2026 13:00:00 ART"),
             ("/en-vivo/posiciones", "Apertura", "05/10/2026 13:00:00 ART"),
-            ("/analitica", "Primera apertura", "05/10/2026 12:50:00 ART"),
-            ("/analitica/salidas", "Cierre", "05/10/2026 13:00:00 ART")):
+            ("/analitica", "Último cierre ART", "05/10/2026 13:00:00 ART"),
+            ("/analitica/salidas", "Cierre ART", "05/10/2026 13:00:00 ART")):
         by_column = f"td[data-label='{label}']:not(.secondary) time"
         assert page(path).select_one(by_column).get_text(strip=True) == timestamp
     assert page("/en-vivo").select_one(".preview-list time").get_text(strip=True) == "05/10/2026 13:00:00 ART"
@@ -295,6 +300,119 @@ def test_operator_lists_show_recorded_operation_dates(database):
     assert strip.select_one(".order-status .badge").get_text(strip=True) == "0"
     assert "Deploy V2 acreditó" not in strip.get_text(" ", strip=True)
     assert page("/sistema/evidencia").select_one("#evidencia-ordenes-reales") is not None
+
+
+def test_performance_to_salidas_reconciles_same_art_period_filters_and_all_costs(client, database, monkeypatch):
+    from decimal import Decimal
+    from rc6_trader_dashboard import routes
+
+    cut = datetime.fromisoformat("2026-12-08T16:00:00+00:00")
+    monkeypatch.setattr(routes, "Store", lambda path: Store(path, now=cut))
+    # Regression for the 4 December relationship: four winners from seven yet negative net.
+    cases = [("2026-12-04T03:00:00Z", "1000", "400"), ("2026-12-04T12:04:57-03:00", "-1500", "400"),
+             ("2026-12-04T12:11:00-03:00", "-1400", "400"), ("2026-12-04T13:45:29-03:00", "2000", "400"),
+             ("2026-12-04T16:00:04-03:00", "-993", "400"), ("2026-12-04T16:50:19-03:00", "700", "400"),
+             ("2026-12-04T16:52:05-03:00", "100", "292.78")]
+    with sqlite3.connect(database) as connection:
+        for idx, (closed, net, costs) in enumerate(cases):
+            connection.execute("""INSERT INTO paper_positions
+                (paper_id,symbol,asset_class,market,currency,settlement,source,strategy_version,
+                 status,opened_at,closed_at,gross_pnl,entry_cost,exit_cost,net_pnl,close_reason)
+                VALUES (?,'T000','ACCIONES','BYMA','ARS','A-24HS','PRODUCTION_PAPER','S-DEC','CLOSED',
+                '2026-08-31T15:00:00Z',?,?,?,?,?,'EOD')""",
+                (str(idx), closed, str(Decimal(net) + Decimal(costs)), "0", costs, net))
+        for idx, (closed, currency, strategy, source) in enumerate((
+                ("2026-12-04T02:59:59.999999Z", "ARS", "S-DEC", "PRODUCTION_PAPER"),
+                ("2026-12-05T03:00:00Z", "ARS", "S-DEC", "PRODUCTION_PAPER"),
+                ("2026-12-04T18:00:00Z", "USD", "S-DEC", "PRODUCTION_PAPER"),
+                ("2026-12-04T18:00:00Z", "ARS", "S-AUG", "PRODUCTION_PAPER"),
+                ("2026-12-04T18:00:00Z", "ARS", "S-DEC", "TEST"),
+                ("2026-12-04T18:00:00", "ARS", "S-DEC", "PRODUCTION_PAPER"),
+                ("2026-12-29T18:00:00Z", "ARS", "S-DEC", "PRODUCTION_PAPER"))):
+            connection.execute("""INSERT INTO paper_positions
+                (paper_id,symbol,asset_class,market,currency,settlement,source,strategy_version,status,opened_at,
+                 closed_at,gross_pnl,entry_cost,exit_cost,net_pnl)
+                VALUES (?,'T000','ACCIONES','BYMA',?,'A-24HS',?,?,'CLOSED','2026-08-31T15:00:00Z',
+                ?,'500','0','0','500')""",
+                ("outside-" + str(idx), currency, source, strategy, closed))
+    filters = {"desde": "2026-12-04", "hasta": "2026-12-04", "q": "T000", "family": "ACCIONES",
+               "market": "BYMA", "currency": "ARS", "settlement": "A-24HS", "strategy": "S-DEC"}
+    html = client.get("/analitica", params=filters)
+    performance = BeautifulSoup(html.text, "html.parser")
+    button = performance.find("a", string="Ver salidas de este período")
+    path = urlsplit(button["href"])
+    assert path.path == "/analitica/salidas"
+    assert parse_qs(path.query) == {key: [value] for key, value in filters.items()}
+    scope = performance.select_one("tr[data-row]")
+    cell = lambda key: scope.select_one(f"td[data-label='{key}']").get_text(" ", strip=True)
+    assert cell("Último cierre ART") == "04/12/2026 16:52:05 ART"
+    assert cell("Cierres") == "7" and cell("Win rate") == "57,14 %"
+    assert cell("PnL neto").endswith("-93,00 ARS") and cell("Costos") == "2.692,78 ARS"
+    assert "4 ganadoras de 7 cierres PAPER" in performance.get_text()
+    exits = BeautifulSoup(client.get(button["href"]).text, "html.parser")
+    assert len(exits.select("tr[data-row]")) == 7
+    assert exits.select_one("td[data-label='Cierre ART']").get_text(strip=True) == "04/12/2026 16:52:05 ART"
+    for value in ("Cierres", "PnL neto", "Costos", "Win rate"):
+        assert "secondary" not in scope.select_one(f"td[data-label='{value}']")["class"]
+    with Store(database, now=cut) as store:
+        p = Projection(store, filters)
+        period, _ = p.analytics_period()
+        before = p.performance(period=period, by_currency=True).rows[0]
+        selected = p.positions(closed=True, period=period)
+        assert Decimal(before["net_pnl"]) == sum(Decimal(row["net_pnl"]) for row in selected.rows)
+        assert Decimal(before["costs"]) == sum(Decimal(row["exit_cost"]) + Decimal(row["entry_cost"]) for row in selected.rows)
+        assert p.performance(today=True, session=period[0]).total == 3
+    month = BeautifulSoup(client.get("/analitica", params={**filters, "desde": "2026-12-01", "hasta": "2026-12-08",
+                                                          "strategy": ""}).text, "html.parser")
+    assert [x.get_text(strip=True) for x in month.select("td[data-label='Estrategia']")] == ["S-DEC", "S-AUG"]
+    assert month.select_one("tr[data-row] time")["datetime"].startswith("2026-12-05T03:00")
+
+
+def test_historico_keeps_history_variants_and_canonical_annual_drilldown(client, database):
+    with sqlite3.connect(database) as connection:
+        connection.execute("""CREATE TABLE history_canonical_v2(symbol TEXT,instrument_type TEXT,market TEXT,currency TEXT,
+            settlement TEXT,price_basis TEXT,adjustment_basis TEXT,date TEXT,observed_at TEXT,source TEXT,quality_state TEXT)""")
+        connection.executemany("""INSERT INTO history_canonical_v2 VALUES('T000','ACCIONES','BYMA',?,
+             'A-24HS','RAW','RAW_NO_ADJUSTMENT',?,?,'FIXTURE',?)""",
+                               [("ARS", "2026-09-28", STAMP, "FULL_OHLC"), ("USD", "2026-09-29", STAMP, "CLOSE_ONLY")])
+    page = BeautifulSoup(client.get("/analitica/historico").text, "html.parser")
+    assert page.find("a", string="Abrir análisis anual por instrumento")["href"] == "/analitica/anual"
+    assert page.find("a", string="Consultar historial de cierres PAPER")["href"] == "/analitica/salidas"
+    assert not page.select_one("nav.subnav a[href='/analitica/anual']")
+    assert [cell.get_text(strip=True) for cell in page.select("td[data-label='Moneda']")] == ["ARS", "USD"]
+    assert [cell.get_text(strip=True) for cell in page.select("td[data-label='Última sesión ART']")] == ["2026-09-28", "2026-09-29"]
+    assert "1 de 1 filas con OHLC completo" in page.get_text()
+    assert "0 de 1 filas con OHLC completo" in page.get_text()
+    link = page.find("a", string="Abrir serie anual de T000 · ACCIONES · BYMA · USD · A-24HS · RAW · RAW_NO_ADJUSTMENT")
+    parts = parse_qs(urlsplit(link["href"]).query)
+    assert json.loads(parts["identity"][0]) == ["T000", "ACCIONES", "BYMA", "USD", "A-24HS"]
+    assert client.get(link["href"]).status_code == 200 and len(CANONICAL_PATHS) == 53
+
+
+def test_learning_monthly_cards_preserve_benchmarks_when_portfolio_publication_is_missing(client, monkeypatch):
+    from rc6_trader_dashboard import routes
+
+    now = datetime.fromisoformat("2026-12-08T16:00:00+00:00")
+    monkeypatch.setattr(routes, "Store", lambda path: Store(path, now=now))
+    landing = BeautifulSoup(client.get("/aprendizaje").text, "html.parser")
+    link = landing.select_one("nav[aria-label='Aprendizaje']").find("a", string="Rendimiento real")
+    page = BeautifulSoup(client.get(link["href"]).text, "html.parser")
+    assert page.select_one("nav[aria-label='Aprendizaje'] a[aria-current='page']").get_text(strip=True) == "Rendimiento real"
+    main = page.select_one("main")
+    cards = main.select("article.panel")
+    assert [card.h3.get_text(strip=True) for card in cards] == ["Diciembre 2026", "Noviembre 2026"]
+    assert "Mes en curso" in cards[0].get_text() and "1,90 %" in cards[0].get_text()
+    assert "1,80 %" in cards[1].get_text() and "15/12/2026 16:00:00 ART" in cards[1].get_text()
+    for card in cards:
+        assert "No disponible" in card.get_text()
+        assert "Falta la publicación del cierre PAPER ARS" in card.get_text()
+    assert main.find("h3", string="Acumulado desde noviembre de 2026")
+    selector = main.select_one("input[type='month']")
+    assert selector["min"] == "2026-11" and selector["max"] == "2026-12"
+    november = BeautifulSoup(client.get(link["href"] + "&mes=2026-11").text, "html.parser")
+    assert [card.h3.get_text(strip=True) for card in november.select("main article.panel")] == ["Noviembre 2026"]
+    october = client.get(link["href"] + "&mes=2026-10")
+    assert october.status_code == 200 and "El mes debe estar entre noviembre de 2026 y el mes en curso." in october.text
 
 
 def test_exact_identity_ignores_same_ticker_currency_and_history(database):
@@ -443,7 +561,7 @@ def test_canonical_reports_exposes_only_published_paper_action4(database):
     assert "no cumple el contrato de seguridad PAPER" in rejected_boolean and "/api/reports/action4" not in rejected_boolean
 
 
-def test_counterfactual_profiles_show_three_verified_lanes_without_extra_table(database):
+def test_counterfactual_profiles_render_one_decision_table_and_hide_unverified_actions(database):
     from cg_paper_workspace import artifact_root
     from rc6_trader_dashboard.counterfactuals import profile_decisions
     from rc6_trader_dashboard.views_analytics import _profile_decisions_panel
@@ -460,9 +578,15 @@ def test_counterfactual_profiles_show_three_verified_lanes_without_extra_table(d
         page = profile_decisions(Projection(s))
         html = _profile_decisions_panel(page)
     assert page.total == 1 and page.rows[0]["aggressive"] is None
-    assert "Conservador" in html and "Balanceado" in html and "Agresivo" in html
-    assert "CANDIDATE_OPEN" in html and "private" not in html
-    assert "<table" not in html and "autoridad de entrada: No" in html
+    soup = BeautifulSoup(html, "html.parser")
+    assert [th.get_text(strip=True) for th in soup.select("thead th")] == [
+        "Variante", "Decisión ART", "Motor actual", "Agresivo", "Conservador", "Detalle"]
+    assert soup.select_one("td[data-label='Motor actual']").get_text(strip=True) == "HOLD"
+    assert soup.select_one("td[data-label='Conservador']").get_text(strip=True) == "Sin evaluación independiente"
+    assert soup.select_one("td[data-label='Agresivo']").get_text(strip=True) == "Sin evaluación acreditada"
+    assert soup.select_one("button.detail-trigger").get_text(strip=True) == "Ver evidencia YPFD · 1"
+    assert "Balanceado" in html and "Consideraría abrir" in html and "private" not in html
+    assert len(soup.select("table")) == 1 and "Autoridad de entrada" in html
     payload["generated_at"] = (NOW + timedelta(seconds=1)).isoformat()
     target.write_text(json.dumps(payload))
     with Store(database, now=NOW) as s:
@@ -658,6 +782,52 @@ def test_canonical_reader_rejection_has_no_legacy_fallback(tmp_path):
     result = generation.read_shadow(tmp_path, rejected)
     assert result["report"] == {} and result["state"] == "NO_VERIFICADO"
     assert "private-token" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("tab,kind", [("senales", "signals"), ("experimentos", "experiments")])
+def test_analytics_reuses_verified_archive_only_for_historical_signal_receipts(database, tab, kind):
+    from rc6_trader_dashboard import views_analytics
+
+    cut = coherent_cut()
+    cut["report"]["phase"] = "OPEN"
+    cut["report"]["entry_signal_lab"] = {
+        "as_of": STAMP, "cohort_total": 11, "cohorts": [{"family": "ACCIONES", "currency": "ARS",
+            "strategy_id": "S1", "variant": "observada", "observations": 9, "registry_sha256": "b" * 64,
+            "auc_modeled_net": "0.99", "depth": "999", "entry_authority": True}],
+    }
+    seal_cut(cut)
+    open_now = NOW
+    closed_now = datetime.fromisoformat("2026-10-05T22:00:00+00:00")
+
+    def archived_only(root, *, require_current_status=True, **kwargs):
+        if require_current_status:
+            raise ValueError("GENERATION_IDLE_MARKET_CLOSED")
+        return cut
+
+    with Store(database, now=open_now) as store:
+        fresh = Projection(store, generation_reader=lambda *_, **__: cut)
+        page = shadow_rows(fresh, kind)
+        assert page.rows[0]["cut_state"] == "COMMITTED_COHERENT_SHADOW" and "corte vigente" in page.source
+    with Store(database, now=closed_now) as store:
+        projection = Projection(store, generation_reader=archived_only)
+        page = shadow_rows(projection, kind)
+        assert len(page.rows) == 1 and "Mercado cerrado" in page.source
+        assert "Cohortes del corte: 1/11" in page.reason
+        assert page.as_of == STAMP and page.rows[0]["entry_authority"] is False
+        assert page.rows[0]["cut_state"] == "HISTORICAL_COHERENT_SHADOW"
+        assert page.rows[0]["state"] == "NO_VERIFICADO" and page.rows[0].get("depth") is None
+        assert shadow_rows(projection, "opportunities").rows == []
+        assert shadow_rows(projection, "capacity").rows == []
+        rendered = views_analytics.render(projection, BY_KEY["analitica"], tab)
+        assert "Mercado cerrado · corte histórico" in rendered and "05/10 13:00:00 ART" in rendered
+        assert "0.99" not in rendered and "999" not in rendered
+    cut["report"]["entry_signal_lab"]["cohorts"][0]["observations"] = 1000
+    with Store(database, now=closed_now) as store:
+        rejected = shadow_rows(Projection(store, generation_reader=archived_only), kind)
+        assert not rejected.rows and rejected.state == "NO_VERIFICADO"
+        assert "rechazó la generación SHADOW" in rejected.reason
+        unavailable = shadow_rows(Projection(store, generation_reader=lambda *_a, **_k: {}), kind)
+        assert not unavailable.rows and "Sin publicación verificable" in unavailable.reason
 
 
 def test_funnel_uses_one_committed_cohort_not_current_ready_or_other_currency(database):

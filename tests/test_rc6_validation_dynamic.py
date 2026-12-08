@@ -20,5 +20,7 @@ def test_summary_is_descriptive_only():
     }
     summary = dynamic.summary(rows)
     assert summary["milestones_green"] == 1
-    assert summary["milestones_total"] == 3
+    assert summary["milestones_total"] == 12
+    assert summary["paper_milestones_total"] == 10
+    assert summary["excluded_from_paper"] == ["M10", "M11"]
     assert summary["critical_red"] == []

@@ -20,6 +20,9 @@ EXIT_REASONS = {
     "MAX_HOLD_PAPER": "Se cumplió el plazo máximo de permanencia",
     "SCALPING_MAX_HOLD_PAPER": "Se cumplió el plazo máximo de scalping",
 }
+EXIT_PRICE_STATE = {**EXIT_REASONS, "WITHIN_THRESHOLDS": "Bid dentro de los umbrales",
+                    "BOOK_UNAVAILABLE": "La ronda no acreditó un libro válido",
+                    "THRESHOLDS_UNVERIFIED": "Umbrales sin verificar"}
 HOLD_REASONS = {
     "EXIT_READER_UNAVAILABLE": "El lector de salidas no estaba disponible para admitir nuevas posiciones",
     "EXIT_READER_STALE": "Venció el latido del lector de salidas",
@@ -397,7 +400,7 @@ def financial_rows(store, rows):
     from rc6_trader_dashboard.projection import json_object
     keys = [r["paper_id"] for r in rows]
     if not keys:
-        return {}, {}, {}, {}
+        return {}, {}, {}, {}, {}
     fills = {}
     if {"id", "side", "quantity", "price", "costs", "paper_id", "source", "filled_at"} <= store.columns("paper_fills"):
         book = {"fill_id", "book_at", "book_json"} <= store.columns("paper_book_consumption")
@@ -425,10 +428,60 @@ def financial_rows(store, rows):
             lookup.append(key)
     receipts = receipts_by_key(store, lookup)
     triggers = {r["paper_id"]:r for r in store.by_keys("paper_exit_triggers","paper_id",keys)}
-    return fills, samples, receipts, triggers
+    assessments = defaultdict(dict)
+    for assessment in store.by_keys("paper_exit_assessments", "paper_id", keys):
+        assessments[assessment["paper_id"]][assessment.get("phase")] = assessment
+    return fills, samples, receipts, triggers, assessments
 
 
-def position_terms(row, fills, sample, receipts, trigger, store, now, *, detailed, deadline, closed, partial_source):
+def exit_details(row, assessments, sellers, final, side, now):
+    from rc6_trader_dashboard.projection import json_object
+
+    cause = row.get("exit_cause")
+    row["exit_original_cause"] = cause
+    due = clock(row.get("exit_due_at")) if cause else None
+    if due and due > now:
+        due = None
+    observations = {}
+    for phase in ("ORIGINAL", "LATEST"):
+        receipt = assessments.get(phase, {})
+        evaluated = clock(receipt.get("evaluated_at"))
+        evidence = json_object(receipt.get("evidence_json"))
+        if due and evaluated and due <= evaluated <= now and (phase == "LATEST" or evaluated == due) and evidence:
+            book_at, received_at = clock(evidence.get("book_at")), clock(evidence.get("received_at"))
+            if not (book_at and received_at and book_at <= received_at <= evaluated):
+                for key in ("book_at", "received_at", "bid", "bid_size", "threshold_price", "market_source"):
+                    evidence.pop(key, None)
+            observations[phase] = {**evidence, "evaluated_at": receipt["evaluated_at"]}
+    for phase in ("ORIGINAL", "LATEST"):
+        key = f"exit_{phase.lower()}_assessment"
+        row[key + "_reason"] = "El ledger de esta posición carece de un recibo para esta ronda de EXIT."
+        evidence = observations.get(phase)
+        if not evidence:
+            continue
+        temporal = [key for key in ("EOD_PAPER" if evidence.get("eod_due") is True else None,
+                                   evidence.get("hold_cause")) if key in EXIT_REASONS]
+        time_rules = " · ".join(temporal) if temporal else "Ninguna vencida" if evidence.get("eod_due") is False else None
+        row[key] = {**evidence, "price_state": EXIT_PRICE_STATE.get(evidence.get("price_state")),
+                    "time_rules": time_rules, "currency": row.get("currency")}
+        if evidence.get("book_at"):
+            received_at = clock(evidence["received_at"])
+            row[key]["book_to_receipt_ms"] = (received_at - clock(evidence["book_at"])).total_seconds() * 1000
+            row[key]["receipt_to_exit_ms"] = (clock(evidence["evaluated_at"]) - received_at).total_seconds() * 1000
+    latest = observations.get("LATEST", {})
+    row["exit_remaining_before"] = latest.get("remaining_before")
+    originated_by_supervisor = bool(observations.get("ORIGINAL") or row.get("trigger"))
+    for key, fill in (("first", sellers[0] if sellers else None), ("final", final)):
+        filled = clock(fill.get("filled_at")) if fill else None
+        if filled and due and due <= filled <= now and (due < filled or originated_by_supervisor):
+            row[f"exit_{key}_fill_latency_ms"] = (filled - due).total_seconds() * 1000
+    original, sold = number(row.get("quantity")), [number(fill.get("quantity")) for fill in sellers]
+    if final and side and original is not None and all(value is not None and value > 0 for value in sold):
+        if original == sum(sold):
+            row["remaining_quantity"] = "0"
+
+
+def position_terms(row, fills, sample, receipts, trigger, assessments, store, now, *, detailed, deadline, closed, partial_source):
     from rc6_trader_dashboard.projection import json_object, freshness, UNKNOWN
     features = row["features"]
     side = entry_side(row, fills)
@@ -484,6 +537,7 @@ def position_terms(row, fills, sample, receipts, trigger, store, now, *, detaile
     row["trigger_reason"] = ("La intención histórica conserva la causa; falta el libro del primer cruce."
                              if cause in {"STOP_PAPER","TAKE_PROFIT_PAPER"} else
                              "La regla de salida registrada no depende de un cruce de precio.")
+    exit_details(row, assessments, sellers, final, side, now)
     if not detailed:
         return
     end = final_at if closed else now

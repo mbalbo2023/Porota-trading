@@ -22,16 +22,15 @@ def test_old_preopen_receipt_cannot_promote_history_green(tmp_path, monkeypatch)
     assert projection._freshness_pulse()["available"] is False
 
 
-def test_old_operational_day_remains_historical(monkeypatch):
-    rows = {code: {} for code in ("M2", "M3", "M4")}
-    monkeypatch.setattr(projection.dynamic, "_iol_coverage", lambda: (0, 0))
-    monkeypatch.setattr(projection, "_operational_pulse", lambda: {"days": [
-        {"date_ar": "2026-09-10", "decisions": 1, "fills": 1, "closed": 1}]})
-    monkeypatch.setattr(projection, "_freshness_pulse", lambda: {"available": False})
-    result = projection._apply_daily_operational_audit(rows)
-    assert result["M4"]["claim_status"] == "VERIFIED_HISTORICAL"
-    assert result["M4"]["evidence_status"] == "HISTORICAL"
-    assert projection.dynamic.summary(result)["milestones_green"] == 0
+def test_old_operational_day_remains_historical_and_future_day_is_excluded():
+    now = datetime(2026, 9, 11, 18, tzinfo=timezone.utc)
+    result = projection._activity_check({"days": [
+        {"date_ar": "2026-09-12", "decisions": 2},
+        {"date_ar": "2026-09-10", "decisions": 1, "fills": 1, "closed": 1},
+    ]}, now)
+    assert result["status"] == "HISTORICAL"
+    assert result["session_date"] == "2026-09-10"
+    assert result["sessions_observed"] == 1
 
 
 def test_daily_projection_latches_only_fully_verified_snapshot(tmp_path):
@@ -53,9 +52,9 @@ def test_daily_projection_latches_only_fully_verified_snapshot(tmp_path):
     payload = projection.refresh(tmp_path, full_verify=False)
 
     assert payload["ledger_status"] == "DAILY_COMPACT"
-    assert payload["milestones"]["M2"]["state"] == "YELLOW"
-    assert payload["milestones"]["M2"]["claim_status"] == "VERIFIED_HISTORICAL"
-    assert payload["milestones"]["M2"]["observed_evidence"] == "evidence"
+    assert payload["milestones"]["M2"]["state"] == "GRAY"
+    assert payload["milestones"]["M2"]["last_check"] is None
+    assert projection._read_raw(tmp_path)["milestones"]["M2"]["observed_evidence"] == "evidence"
 
 
 def test_daily_projection_does_not_trust_unverified_snapshot(tmp_path):

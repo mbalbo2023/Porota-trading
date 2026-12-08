@@ -213,6 +213,8 @@ class RootlessContracts(unittest.TestCase):
         self.assertEqual(observer["REAL_ORDER_CAPABILITY"], "BLOCKED")
         self.assertEqual(observer["POROTA_FI_HISTORICAL_PAPER_SALE"], "1")
         self.assertEqual(dashboard["DASHBOARD_OPERATION_MODE"], "PRODUCTION_PAPER")
+        self.assertEqual(observer["PAPER_T1_FULL_DATE_RELEASE"], dashboard["PAPER_T1_FULL_DATE_RELEASE"])
+        self.assertEqual(dashboard["PAPER_T1_FULL_DATE_RELEASE"], "true")
         self.assertEqual(dashboard["DASHBOARD_ACCESS_TOKEN"], "auth")
         self.assertNotIn("PPI_TOKEN", dashboard)
         self.assertNotIn("TELEGRAM_BOT_TOKEN", dashboard)
@@ -746,11 +748,14 @@ class RootlessContracts(unittest.TestCase):
         kwargs = {"marker_path": self.base / "data/deploy/CURRENT_STATE_V2.json",
                   "frozen_path": self.base / "data/deploy/porota-frozen-candidate.json", "context": "runtime",
                   "candidate_sha": SHA, "candidate_tree_sha": TREE}
-        host.publish_release_marker(self.base, release, validated=False)
+        physical = {"startup_verified": True, "data_free_bytes": 50, "docker_free_bytes": 100}
+        host.publish_release_marker(self.base, release, validated=False, physical_evidence=physical)
+        self.assertNotIn("physical_evidence", json.loads(kwargs["marker_path"].read_text()))
         with self.assertRaisesRegex(ValueError, "OPERATOR_REARM_RUNTIME_NOT_VALIDATED_PAPER0"):
             _validated_paper_release(**kwargs)
-        host.publish_release_marker(self.base, release, validated=True)
+        host.publish_release_marker(self.base, release, validated=True, physical_evidence=physical)
         self.assertEqual(_validated_paper_release(**kwargs), (SHA, TREE, IMAGE))
+        self.assertEqual(json.loads(kwargs["marker_path"].read_text())["physical_evidence"], physical)
         frozen = json.loads(kwargs["frozen_path"].read_text())
         self.assertEqual(frozen["image_tar_sha256"], "e" * 64)
         self.assertEqual(frozen["real_orders_sent_required"], 0)

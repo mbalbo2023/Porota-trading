@@ -4,7 +4,7 @@ import ez_iol_shadow_validation_view_rc6 as iol
 import rc6_validation_projection as projection
 from scripts.rc6_source_cycle_dispatch import next_postclose_window
 
-from .components import badge, clock_text, detail, e, fields, metric, notice, table, unknown_value
+from .components import badge, clock_text, definition_list, e, fields, metric, notice, operator_text, sanitized, table
 from .projection import Page
 from .views_analytics import _action4_card
 
@@ -18,41 +18,157 @@ CLAIMS = {
 }
 STATUS = {"GREEN": "VERDE", "YELLOW": "AMARILLO", "RED": "ROJO", "GRAY": "GRIS"}
 DETAIL = fields(
-    "objective|Objetivo;expected_evidence|Criterios de salida;criteria_status|Chequeos por criterio;"
+    "objective|Objetivo;"
     "observed_evidence|Evidencia observada;deviation|Brecha;blocker|Bloqueante;next_action|Próxima acción;"
     "implementation_status|Implementación;work_status|Trabajo;evidence_status|Estado de evidencia;"
-    "evidence_ref|Referencia;evidence_at|Fecha de la evidencia|time;evaluated_at|Evaluado|time;owner|Responsable;"
+    "evidence_ref|Referencia;evaluated_at|Evaluación de campaña|time;owner|Responsable;"
     "campaign_session|Rueda de este recibo;campaign_release|Release del recibo;campaign_scope|Vigencia del recibo;"
     "next_window|Siguiente ventana programada"
 )
 
 
-def _milestone_cards(rows, context=None):
+EVIDENCE_LABELS = {
+    "VERIFICADO": "Verificado",
+    "OBSERVADO": "Observado",
+    "STALE": "Evidencia vencida",
+    "DEGRADADO": "Degradado",
+    "INCUMPLIDO": "Incumplido",
+    "PENDIENTE": "Pendiente",
+    "CONFIGURADO": "Configurado",
+    "PUBLISHED": "Informe emitido",
+    "SUSPENDIDO_POR_OPERADOR": "Suspendido por el operador",
+    "NOT_DUE": "Sin rueda normal",
+    "HISTORICAL": "Histórico",
+    "PARCIAL": "Parcial",
+    "FUERA_DE_PERFIL": "Fuera del perfil operativo",
+}
+CONTEXT_LABELS = {
+    "iol_coverage": "Cobertura de la rotación IOL SHADOW",
+    "market_profile": "Perfil de mercado instalado",
+    "preopen": "Preapertura de históricos",
+    "postclose": "Publicación de la fuente al cierre",
+    "paper_activity": "Actividad atribuida a ruedas PAPER",
+    "action4_report": "Informe Action 4",
+    "daily_review": "Revisión de la rueda",
+}
+SCOPES = {"LOCAL_RUNTIME": "Lectura local de runtime", "INSTALLATION": "Al instalar el release",
+          "POLICY": "Política", "IOL_SHADOW": "IOL SHADOW", "PREOPEN": "Preapertura"}
+
+
+def _evidence_item(name, check, kind, *, key=None):
+    check = check if isinstance(check, dict) else {}
+    status = check.get("status") or "NO_VERIFICADO"
+    source, clock = check.get("source"), check.get("observed_at")
+    sha, deploy = check.get("source_sha"), check.get("deployment_sha")
+    note = check.get("detail")
+    if status == "NO_VERIFICADO":
+        if not note:
+            note = ("Falta el recibo técnico para acreditar este criterio."
+                    if kind == "technical-criterion" else "Falta un recibo de campaña para este criterio.")
+        fields_html = [note]
+    else:
+        fields_html = [EVIDENCE_LABELS.get(status, status), note]
+    expected = check.get("expected_session_date")
+    if expected:
+        fields_html.append(f"Sesión esperada {expected}")
+    if check.get("date_ar"):
+        fields_html.append(f"Pulso de rueda {check['date_ar']}")
+    if check.get("session_date"):
+        fields_html.append(f"Última rueda observada {check['session_date']}")
+    if type(check.get("sessions_observed")) is int:
+        fields_html.append(f"{check['sessions_observed']} sesiones observadas")
+    if type(check.get("observed")) is int and type(check.get("target")) is int:
+        fields_html.append(f"{check['observed']}/{check['target']} claves acreditadas")
+    if isinstance(check.get("depth_counts"), dict):
+        fields_html.append(", ".join(f"{key} {value}" for key, value in check["depth_counts"].items()))
+    if check.get("evaluated_at"):
+        fields_html.append(f"Evaluación {clock_text(check['evaluated_at'])}")
+    if kind.endswith("context") and key == "iol_coverage" and type(check.get("target")) is int:
+        fields_html.extend((f"{check.get('extra_keys', 0)} claves fuera de alcance",
+                            f"{check.get('previous_keys', 0)} anteriores de la lista programada",
+                            f"{check.get('ambiguous_keys', 0)} claves programadas ambiguas",
+                            f"{check.get('unresolved_keys', 0)} claves sin familia o moneda acreditada",
+                            f"Generación {check.get('generation', '')} desde {clock_text(check.get('generation_started_at'))}",
+                            check.get("universe_source")))
+    scope = check.get("scope")
+    fields_html.extend((SCOPES.get(scope, scope), f"Fuente {source}" if source else "Fuente sin publicar",
+                        clock_text(clock, missing="Reloj sin acreditar"),
+                        f"SHA de fuente {sha}" if sha else None,
+                        f"SHA de deploy {deploy}" if deploy else None))
+    fields_text = " · ".join(operator_text(sanitized(value)) for value in fields_html if value)
+    return (f"<div data-evidence-kind='{e(kind)}' data-criterion='{e(key or name)}'"
+            f" data-status='{e(status)}' data-observed-at='{e(clock or '')}' data-source='{e(source or '')}'"
+            f" data-source-sha='{e(sha or '')}' data-deployment-sha='{e(deploy or '')}'>"
+            f"<dt>{e(name)}</dt><dd>{e(fields_text)}</dd></div>")
+
+
+def _evidence_section(title, checks, kind):
+    if not checks:
+        return ""
+    return f"<h4>{e(title)}</h4><dl class='facts'>" + "".join(
+        _evidence_item(CONTEXT_LABELS.get(key, key) if kind.endswith("context") else key,
+                       check, kind, key=key) for key, check in checks.items()) + "</dl>"
+
+
+def _last_check_html(checked):
+    if not isinstance(checked, dict):
+        return ""
+    pct = checked.get("compliance_pct")
+    return ("<h4>Último cumplimiento registrado</h4>" + definition_list(checked, fields(
+        "compliance_pct|Porcentaje histórico;session_date|Rueda del chequeo;"
+        "evidence_at|Reloj del chequeo|time;evaluated_at|Evaluación histórica|time;"
+        "source|Referencia histórica;source_sha|SHA de fuente;deployment_sha|SHA de deploy;"
+        "observation|Observación histórica"
+    )) + _evidence_section("Criterios de ese chequeo", checked.get("criteria") or {}, "historical-criterion")
+            if type(pct) is int else "")
+
+
+def _milestone_cards(rows, context, technical, live_preopen):
     cards = []
-    for index, milestone in enumerate(MILESTONES, start=1):
-        row = rows.get(milestone.code, {})
-        title = f"{milestone.code} · {milestone.name}"
-        criteria = row.get("criteria_status")
-        criteria = criteria if isinstance(criteria, dict) else {}
-        shown_criteria = " · ".join(
-            f"{name} · {criteria[name]}" if criteria.get(name) not in (None, "") and not unknown_value(criteria[name])
-            else f"{name} · El ledger de validación no publicó el resultado de este criterio"
-            for name in milestone.exit_criteria)
-        facts = {**row, **(context or {}), "objective": row.get("objective") or milestone.goal,
-                 "expected_evidence": ", ".join(milestone.exit_criteria), "criteria_status": shown_criteria,
-                 "_dataset": f"validation_milestones_rc6.json · {milestone.code}",
-                 "blocker": row.get("blocker") or ("Política PAPER/SHADOW prohíbe órdenes reales." if milestone.code == "M11"
-                                                else "El ledger no publicó un bloqueante para este hito.")}
-        default = "Bloqueado por política" if milestone.code == "M11" else "Pendiente"
+    for milestone in MILESTONES:
+        code = milestone.code
+        row = rows.get(code, {})
+        title = f"{code} · {milestone.name}"
+        criteria = row.get("criteria_evidence") or {}
+        exits = {name: criteria.get(name) for name in milestone.exit_criteria}
+        checks = _evidence_section("Criterios de campaña", exits, "campaign-criterion")
+        technical_milestone = technical.get(code)
+        if technical_milestone:
+            checks += _evidence_section("Evidencia técnica de instalación y runtime", technical_milestone,
+                                        "technical-criterion")
+        context_checks = row.get("context_evidence") or {}
+        checks += _evidence_section("Recibos de la rueda registrada", context_checks, "campaign-context")
+        if code == "M3" and live_preopen and live_preopen != context_checks.get("preopen"):
+            checks += _evidence_section("Evidencia de la fecha consultada", {"preopen": live_preopen}, "live-context")
+        checks += _last_check_html(row.get("last_check"))
+        facts = {**row, **context, "objective": row.get("objective") or milestone.goal,
+                 "blocker": row.get("blocker") or ("Política PAPER/SHADOW prohíbe órdenes reales." if code == "M11"
+                                                else "Falta una observación que acredite los criterios de la rueda.")}
+        default = "Bloqueado por política" if code == "M11" else "Pendiente"
         label = CLAIMS.get(row.get("claim_status"), default)
         pct = row.get("compliance_pct")
-        score = f" · {pct} %" if type(pct) is int and 0 <= pct <= 100 else ""
+        score = ""
+        if code not in {"M10", "M11"} and row.get("evidence_status") == "CURRENT" and type(pct) is int:
+            verified = sum((check or {}).get("status") == "VERIFICADO" for check in exits.values())
+            score = f" · <span data-current-compliance='{pct}'>{verified}/{len(exits)} criterios acreditados en la rueda</span>"
+        elif code in {"M10", "M11"}:
+            score = " · Fuera del avance PAPER"
+        last = row.get("last_check") or {}
+        if type(last.get("compliance_pct")) is int and row.get("evidence_status") != "CURRENT":
+            value = last['compliance_pct']
+            score += f" · <span data-historical-compliance='{value}'>Último cumplimiento {value} %</span>"
         light = STATUS.get(row.get("state"))
         light_html = " " + badge(light) if light else ""
+        dialog_id = f"validation-{code}-dialog"
+        dialog_title = f"Detalle {title}"
         cards.append(
             f"<article class='panel'><h3>{e(title)}</h3><p>{badge(label)}{light_html}{score}</p>"
-            + detail(facts, DETAIL, f"validation-{milestone.code}", index, label=f"Detalle {title}")
-            + "</article>"
+            f"<button class='button detail-trigger' type='button' data-detail-dialog='{dialog_id}' "
+            f"aria-haspopup='dialog' aria-controls='{dialog_id}'>{e(dialog_title)}</button>"
+            f"<dialog id='{dialog_id}' class='row-dialog' aria-labelledby='{dialog_id}-title'>"
+            f"<div class='dialog-heading'><h3 id='{dialog_id}-title'>{e(dialog_title)}</h3>"
+            "<form method='dialog'><button class='button' type='submit'>Cerrar detalle</button></form></div>"
+            f"<div class='dialog-body'>{definition_list(facts, DETAIL)}{checks}</div></dialog></article>"
         )
     return "<section aria-label='Hitos de validación'><h2>Recibos M0 a M11</h2>" + "".join(cards) + "</section>"
 
@@ -84,22 +200,26 @@ def _journeys(snapshot, *, campaign):
 def render_receipts(p, *, activity_url, campaign_url, campaign):
     """Use the same release-bound publication for both dashboard entry points."""
     snapshot = projection.read(now=p.now)
-    if snapshot is None:
+    if not snapshot or snapshot.get("snapshot_status") == "UNAVAILABLE":
         title = notice("Proyección de validación pendiente de publicación.")
-        snapshot = {}
+        snapshot = snapshot or {}
     else:
         release = snapshot.get("release")
         release = release if isinstance(release, dict) else {}
-        summary = snapshot["summary"]
         grade = snapshot.get("snapshot_status") == "CURRENT"
         title = notice(f"Proyección {snapshot.get('session_date') or 'sin rueda informada'} · "
                        f"{clock_text(snapshot.get('generated_at'))} · "
                        f"{'vigente al corte' if grade else 'evidencia histórica o no vinculada'} · "
                        f"deploy {release.get('deployment_sha') or 'sin SHA acreditado en este corte'} · "
                        f"{snapshot.get('source') or 'sin fuente publicada en el recibo'}")
-        title += ("<div class='metric-grid'>"
-                  + metric("Hitos completos al corte", f"{summary['milestones_green']}/{len(MILESTONES)}")
-                  + "</div>")
+    summary = snapshot.get("summary") or {}
+    title += ("<div class='metric-grid'>"
+              + metric("Hitos PAPER completos al corte",
+                       f"{summary.get('milestones_green', 0)}/{summary.get('paper_milestones_total', 10)}",
+                       "M0 a M9. M10 y M11 quedan fuera del avance PAPER.")
+              + "</div>")
+    if snapshot.get("calendar_state") == "NON_TRADING_DAY":
+        title += notice("Sin rueda PAPER normal en la fecha ART.")
     grade = snapshot.get("snapshot_status") == "CURRENT"
     day = snapshot.get("session_date")
     interval = next_postclose_window(p.now, completed_day=day if grade else None)
@@ -123,7 +243,8 @@ def render_receipts(p, *, activity_url, campaign_url, campaign):
            f"<a class='button' href='{activity_url}'{'' if campaign else current}>Estado por hito</a>"
            f"<a class='button' href='{campaign_url}'{current if campaign else ''}>Avance por rueda</a>"
            "</nav>")
-    cards = _milestone_cards(snapshot.get("milestones", {}), context)
+    cards = _milestone_cards(snapshot.get("milestones", {}), context,
+                             snapshot.get("technical_evidence") or {}, snapshot.get("live_preopen"))
     journeys = _journeys(snapshot, campaign=campaign)
     return title + rule + nav + (journeys + cards if campaign else cards + journeys)
 

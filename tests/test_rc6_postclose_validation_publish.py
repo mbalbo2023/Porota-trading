@@ -40,14 +40,16 @@ class Campaign(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
         self.now = datetime(2026, 11, 20, 21, 10, tzinfo=timezone.utc)
+        installed_at = (self.now - timedelta(hours=2)).isoformat()
         self.write_json(self.data / "deploy" / "CURRENT_STATE_V2.json", {
-            **RELEASE, "recorded_at": (self.now - timedelta(hours=2)).isoformat(),
+            **RELEASE, "recorded_at": installed_at,
             "validation_status": "VALIDATED_RUNTIME", "deployment_backend": "ROOTLESS_SPLIT",
             "mode": "PRODUCTION_PAPER", "real_orders_sent": 0, "real_order_capability": "BLOCKED",
             "real_order_routes": "NOT_CALLED",
         })
         self.write_json(self.data / "operation_mode.json", {
             "mode": "PRODUCTION_PAPER", "execution": "SIMULATED", "apis": {"PPI_ORDERS": "BLOCKED"},
+            "changed_at": installed_at,
         })
         self.mark_session(self.now)
 
@@ -65,7 +67,8 @@ class Campaign(unittest.TestCase):
         self.write_json(self.data / "scheduler" / "systemd_timers.json", {
             "schema": "porota-scheduler-systemd-v1", "state": "OK", "recorded_at": now.isoformat(),
             "timers": [{"unit": unit, "enabled_state": "enabled", "active_state": "active",
-                        "last_result": "success", "last_trigger": "t", "exec_main_status": "0"}
+                        "last_result": "success", "last_trigger": now.strftime("%a %Y-%m-%d %H:%M:%S UTC"),
+                        "exec_main_status": "0"}
                        for unit in (scheduler.EXPORT_UNIT, "porota-snapshot-postclose-rc6.timer")],
         })
 
@@ -122,7 +125,7 @@ class Campaign(unittest.TestCase):
         self.mark_session(self.now, heartbeat=self.now - timedelta(minutes=10))
         self.publish(self.now)
         latest = projection.read(self.root, now=self.now)
-        self.assertEqual(latest["milestones"]["M1"]["compliance_pct"], 0)
+        self.assertIsNone(latest["milestones"]["M1"]["compliance_pct"])
 
         path = projection.snapshot_path(self.root)
         legacy = json.loads(path.read_text())
@@ -139,6 +142,113 @@ class Campaign(unittest.TestCase):
         tomorrow = projection.read(self.root, now=self.now + timedelta(days=1))
         self.assertIn("La campaña pertenece a otra rueda", tomorrow["freshness_reasons"])
         self.assertEqual(tomorrow["milestones"]["M11"]["claim_status"], "BLOCKED_BY_POLICY")
+
+    def test_december_campaign_clocks_holidays_and_report_before_review(self):
+        from scripts.rc6_source_cycle_dispatch import next_postclose_window
+
+        dec4 = datetime(2026, 12, 4, 21, 10, tzinfo=timezone.utc)
+        dec5 = dec4 + timedelta(days=1)
+        dec7 = dec4 + timedelta(days=3)
+        dec8 = dec4 + timedelta(days=4)
+        dec9 = dec4 + timedelta(days=5)
+        self.mark_session(dec4, heartbeat=dec4 - timedelta(seconds=13))
+        self.assertEqual(self.publish(dec4)["state"], "PUBLISHED")
+        stale_check = projection.read(self.root, now=dec4)["milestones"]["M1"]
+        self.assertEqual(stale_check["compliance_pct"], 100)
+        self.assertIsNone(stale_check["evidence_at"])  # Two independently observed clocks.
+        self.assertEqual(stale_check["criteria_evidence"]["real_orders_sent=0"]["observed_at"],
+                         (dec4 - timedelta(seconds=13)).isoformat())
+        self.assertEqual(stale_check["criteria_evidence"]["order routing blocked"]["observed_at"], dec4.isoformat())
+
+        for holiday in (dec5, dec7, dec8):
+            self.mark_session(holiday)
+            self.assertEqual(self.publish(holiday), {"state": "NOT_DUE", "reason": "NON_TRADING_DAY"})
+            shown = projection.read(self.root, now=holiday)
+            self.assertEqual(shown["calendar_state"], "NON_TRADING_DAY")
+            self.assertEqual(shown["session_date"], "2026-12-04")
+            self.assertEqual(shown["milestones"]["M1"]["claim_status"], "STALE")
+            self.assertIsNone(shown["milestones"]["M1"]["compliance_pct"])
+            self.assertEqual(shown["milestones"]["M1"]["last_check"]["compliance_pct"], 100)
+            technical = shown["technical_evidence"]["M1"]["real_orders_sent=0"]
+            self.assertEqual(technical["observed_at"], holiday.isoformat())
+            self.assertEqual(technical["detail"], "real_orders_sent=0")
+            self.assertEqual(next_postclose_window(holiday)[0].date().isoformat(), "2026-12-09")
+
+        generated = dec9 - timedelta(hours=8)
+        self.write_json(self.root / "preopen_freshness_rc6.json", {
+            **RELEASE, "source": "rc6-preopen-freshness-audit/read-only", "state": "READY",
+            "generated_at": generated.isoformat(), "session_date_ar": "2026-12-09",
+            "expected_session_date": "2026-12-04",
+            "metrics": {"available": True, "expected_session_date": "2026-12-04",
+                        "fresh_total": 2, "target_total": 2, "stale_ge90_count": 0},
+        })
+        before = projection.read(self.root, now=generated + timedelta(minutes=1))
+        self.assertEqual(before["live_preopen"]["status"], "VERIFICADO")
+        self.assertEqual(before["live_preopen"]["expected_session_date"], "2026-12-04")
+        self.mark_session(dec9)
+        with patch.dict("os.environ", {"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"}):
+            self.assertEqual(self.publish(dec9)["state"], "PUBLISHED")
+        after = projection.read(self.root, now=dec9)
+        m3, m8 = after["milestones"]["M3"], after["milestones"]["M8"]
+        self.assertEqual(m3["context_evidence"]["preopen"]["expected_session_date"], "2026-12-04")
+        self.assertEqual(m3["criteria_evidence"]["freshness"]["observed_at"], generated.isoformat())
+        self.assertEqual(m3["context_evidence"]["postclose"]["expected_session_date"], "2026-12-09")
+        self.assertEqual(m3["context_evidence"]["postclose"]["status"], "PENDIENTE")
+        self.assertEqual(m8["context_evidence"]["action4_report"]["observed_at"], dec9.isoformat())
+        self.assertEqual(m8["context_evidence"]["daily_review"]["status"], "PENDIENTE")
+        self.assertIsNone(m8["context_evidence"]["daily_review"]["observed_at"])
+        self.assertEqual(m8["claim_status"], "PENDING")
+        self.assertEqual(after["summary"]["paper_milestones_total"], 10)
+        self.assertEqual(len(load_records(self.root)), 24)
+
+    def test_future_criterion_and_foreign_build_cannot_grade_current(self):
+        self.publish(self.now)
+        raw = projection._read_raw(self.root)
+        raw["milestones"]["M1"]["criteria_evidence"]["order routing blocked"]["observed_at"] = (
+            self.now + timedelta(minutes=1)).isoformat()
+        raw["milestones"]["M1"]["criteria_evidence"]["real_orders_sent=0"]["source_sha"] = "f" * 40
+        raw["milestones"]["M11"].update(state="GREEN", claim_status="VERIFIED_CURRENT", compliance_pct=100)
+        projection._write_atomic(projection.snapshot_path(self.root), raw)
+        active = projection.read(self.root, now=self.now)
+        current = active["milestones"]["M1"]
+        self.assertEqual(current["criteria_status"]["order routing blocked"], "NO_VERIFICADO")
+        self.assertEqual(current["criteria_status"]["real_orders_sent=0"], "NO_VERIFICADO")
+        self.assertEqual(current["claim_status"], "PENDING")
+        self.assertEqual(current["compliance_pct"], 50)
+        self.assertEqual(active["milestones"]["M11"]["claim_status"], "BLOCKED_BY_POLICY")
+        self.assertEqual(active["summary"]["milestones_green"], 0)
+        with patch.dict("os.environ", {"POROTA_BUILD_SHA": "e" * 40}):
+            foreign = projection.read(self.root, now=self.now)
+        self.assertIsNone(foreign["installed_deployment_sha"])
+        self.assertIsNone(foreign["milestones"]["M1"]["compliance_pct"])
+        self.assertEqual(foreign["technical_evidence"]["M1"]["real_orders_sent=0"]["status"], "NO_VERIFICADO")
+
+    def test_both_routes_render_the_same_attributed_receipts(self):
+        from bs4 import BeautifulSoup
+        from rc6_trader_dashboard.routes import build_page
+
+        self.publish(self.now)
+        load_projection = projection.read
+        paths = (("/sistema/validacion", {}), ("/analitica/contrafactuales", {"channel": "receipts"}))
+        expected = ("VERIFICADO", "STALE", "NO_VERIFICADO")
+        for index, status in enumerate(expected):
+            cut = self.now if index == 0 else self.now + timedelta(days=1)
+            if index == 2:
+                projection.snapshot_path(self.root).unlink()
+            with patch.object(projection, "read", side_effect=lambda *, now: load_projection(self.root, now=cut)):
+                pages = [BeautifulSoup(build_page(path, query, str(self.db))[0], "html.parser") for path, query in paths]
+            snapshots = []
+            for page in pages:
+                self.assertEqual(len(page.select("dialog[id^='validation-M']")), 12)
+                evidence = page.select_one("#validation-M1-dialog [data-evidence-kind='campaign-criterion']"
+                                           "[data-criterion='real_orders_sent=0']")
+                self.assertEqual(evidence["data-status"], status)
+                self.assertEqual(evidence["data-observed-at"], self.now.isoformat() if index < 2 else "")
+                self.assertEqual(evidence["data-source-sha"], RELEASE["candidate_sha"] if index < 2 else "")
+                self.assertEqual(evidence["data-deployment-sha"], RELEASE["deployment_sha"] if index < 2 else "")
+                self.assertTrue("Fuera del avance PAPER" in page.select_one("#validation-M11-dialog").parent.get_text())
+                snapshots.append([node.attrs for node in page.select("dialog[id^='validation-M'] [data-evidence-kind]")])
+            self.assertEqual(snapshots[0], snapshots[1])
 
 
 class Scheduler(unittest.TestCase):

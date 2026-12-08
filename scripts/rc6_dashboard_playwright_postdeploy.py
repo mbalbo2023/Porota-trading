@@ -41,7 +41,8 @@ PROXY_SECONDS = 420
 PRIMARY_ROUTES = tuple(item.path for item in DESTINATIONS)
 NAVIGATION_LABELS = {item.path: item.label for item in DESTINATIONS} | {
     view_path(item, tab): label for item in DESTINATIONS for tab, label in item.tabs if view_path(item, tab) != item.path}
-SUBROUTES = {item.key: tuple(view_path(item, tab) for tab, _ in item.tabs) for item in DESTINATIONS}
+SUBROUTES = {item.key: tuple(view_path(item, tab) for tab, _ in item.visible_tabs) for item in DESTINATIONS}
+HISTORICAL_ANNUAL_PATH = "/analitica/anual"
 DETAIL_LIMIT = 60
 SECONDARY_ROUTES = {"/validacion": "sistema/validacion", "/sistema/validacion?channel=campaign": "sistema/validacion",
                     "/sistema/scheduler?offset=20": "sistema/scheduler",
@@ -273,7 +274,8 @@ def audit_menus(page, view):
             "primary_destinations_match": tuple(primary.evaluate_all(destinations)) == PRIMARY_ROUTES,
             "subview_destinations_match": tuple(secondary.evaluate_all(destinations)) == SUBROUTES[view[0]],
             "active_primary": tuple(primary_active.evaluate_all(destinations)) == (SUBROUTES[view[0]][0],),
-            "active_subview": len(active_subviews) == 1 and CANONICAL_PATHS.get(active_subviews[0]) == view}
+            "active_subview": (not active_subviews if view == CANONICAL_PATHS[HISTORICAL_ANNUAL_PATH] else
+                               len(active_subviews) == 1 and CANONICAL_PATHS.get(active_subviews[0]) == view)}
 
 
 def audit_row_details(page, deadline):
@@ -351,7 +353,17 @@ def audit_route(page, base_url, path, view, row):
 
     target = base_url + path
     selector = "#porota-canonical-nav" if path in PRIMARY_ROUTES else ".subnav"
-    link = page.locator(selector).get_by_role("link", name=NAVIGATION_LABELS[path], exact=True)
+    navigation = "PRIMARY_MENU" if path in PRIMARY_ROUTES else "SUBMENU"
+    if path == HISTORICAL_ANNUAL_PATH:
+        if urlsplit(page.url).path != "/analitica/historico":
+            page.goto(base_url + "/analitica/historico", wait_until="domcontentloaded", timeout=8_000)
+        require(page.locator(".subnav a[href^='/analitica/anual']").count() == 0,
+                "DASHBOARD_ANNUAL_TAB_STILL_VISIBLE")
+        link = page.locator("#terminal-content").get_by_role(
+            "link", name="Abrir análisis anual por instrumento", exact=True)
+        navigation = "HISTORICAL_CONTENT_LINK"
+    else:
+        link = page.locator(selector).get_by_role("link", name=NAVIGATION_LABELS[path], exact=True)
     response = None
     expected_url = target
     row["menu_click_verified"] = False
@@ -366,7 +378,7 @@ def audit_route(page, base_url, path, view, row):
             try:
                 response = click_document(page, link, clicked_url, proof)
                 expected_url = clicked_url
-                row["navigation"] = "PRIMARY_MENU" if path in PRIMARY_ROUTES else "SUBMENU"
+                row["navigation"] = navigation
             except Error:
                 row["menu_navigation_failure"] = "MENU_" + proof["stage"] + "_UNVERIFIED"
         else:
@@ -387,7 +399,7 @@ def audit_route(page, base_url, path, view, row):
     row["verified"] = all(checks.values())
     if not row["verified"]:
         row["failed_checks"] = [key for key, passed in checks.items() if not passed]
-    row["menu_click_verified"] = row["verified"] and row["navigation"] in {"PRIMARY_MENU", "SUBMENU"}
+    row["menu_click_verified"] = row["verified"] and row["navigation"] == navigation
     if row["verified"]:
         row["menus"] = audit_menus(page, view)
         row["horizontal_overflow_px"] = page.evaluate("() => Math.max(0, document.documentElement.scrollWidth - innerWidth)")
@@ -462,9 +474,9 @@ def audit_controls(page, row, deadline):
             break
         row["filter_stage"] = "APPLY"
         search = "RC6_AUDIT_FILTER"
-        form.locator("#filter-q").fill(search)
+        form.locator("input[name='q']").fill(search)
         began = time.monotonic()
-        apply = form.get_by_role("button", name="Aplicar filtros", exact=True)
+        apply = form.get_by_role("button", name=re.compile(r"^Aplicar (?:período y )?filtros$"))
         if (not _filter_navigation(page, apply, path, search=search, deadline=deadline)
                 or scope.get_attribute("data-view") != "/".join(CANONICAL_PATHS[path])):
             continue
@@ -472,7 +484,7 @@ def audit_controls(page, row, deadline):
         findings.append(scope.evaluate(UNKNOWN_AUDIT))
         row["filter_stage"] = "CLEAR"
         began = time.monotonic()
-        clear = scope.get_by_role("link", name="Limpiar filtros", exact=True)
+        clear = scope.get_by_role("link", name=re.compile(r"^(?:Limpiar|Restablecer) filtros$"))
         if _filter_navigation(page, clear, path, search=None, deadline=deadline):
             counts["filters_checked"] += 1
             row.pop("filter_stage")
@@ -597,6 +609,24 @@ def audit_milestones(page, receipt):
             require(dialog.evaluate("element => element.open && element.matches(':modal')"), "DASHBOARD_MILESTONE_NOT_MODAL")
             phase = "VISIBLE_LABELS"
             findings.append(dialog.evaluate(UNKNOWN_AUDIT))
+            phase = "EVIDENCE_CLOCKS"
+            campaign = dialog.locator("[data-evidence-kind='campaign-criterion']")
+            require(campaign.count() > 0, "DASHBOARD_MILESTONE_CAMPAIGN_CRITERIA_MISSING")
+            current_pct = panel.locator("[data-current-compliance]")
+            historic_pct = panel.locator("[data-historical-compliance]")
+            require(not (current_pct.count() and historic_pct.count()), "DASHBOARD_MILESTONE_STALE_SCORE_MIXED")
+            if code == "M1":
+                selector = "[data-criterion='real_orders_sent=0']"
+                require(dialog.locator("[data-evidence-kind='campaign-criterion']" + selector).count() == 1,
+                        "DASHBOARD_MILESTONE_SAFETY_CRITERION_MISSING")
+                counter = dialog.locator("[data-evidence-kind='technical-criterion']" + selector)
+                if counter.count() == 1:
+                    status = counter.get_attribute("data-status")
+                    source = counter.get_attribute("data-source")
+                    stamp = counter.get_attribute("data-observed-at")
+                    if status == "VERIFICADO":
+                        require(bool(stamp and source), "DASHBOARD_MILESTONE_SAFETY_CLOCK_MISSING")
+                    receipt["milestone_m1_local_counter"] = {"status": status, "observed_at": stamp, "source": source}
             phase = "DIALOG_CLOSE"
             dialog.get_by_role("button", name="Cerrar detalle", exact=True).click()
             expect(dialog).to_be_hidden()
@@ -610,7 +640,7 @@ def audit_milestones(page, receipt):
     receipt["milestone_unverified_labels"] = unknown_rollup(findings)
 
 
-def audit_learning_receipts(page, base_url, receipt):
+def audit_learning_receipts(page, base_url, receipt, *, installed=False):
     from playwright.sync_api import expect
 
     learning = receipt["learning_receipts"] = {}
@@ -619,8 +649,28 @@ def audit_learning_receipts(page, base_url, receipt):
     tab = page.locator("nav.subnav").get_by_role("link", name="Aprendizaje", exact=True)
     response = click_document(page, tab, path, learning.setdefault("menu_navigation", {}))
     require(response.status == 200, "DASHBOARD_LEARNING_NAVIGATION_FAILED")
-    link = page.get_by_role("navigation", name="Aprendizaje", exact=True).get_by_role(
-        "link", name="Recibos M0 a M11", exact=True)
+    comparison = page.get_by_role("table", name="Comparación por decisión", exact=True)
+    for label in ("Motor actual", "Agresivo", "Conservador"):
+        expect(comparison.get_by_role("columnheader", name=label, exact=True)).to_be_visible()
+    learning["decision_comparison_visible"] = True
+    navigation = page.get_by_role("navigation", name="Aprendizaje", exact=True)
+    returns = navigation.get_by_role("link", name="Rendimiento real", exact=True)
+    response = click_document(page, returns, path + "?channel=rendimiento", learning.setdefault("returns_navigation", {}))
+    require(response.status == 200, "DASHBOARD_LEARNING_RETURNS_NAVIGATION_FAILED")
+    expect(page.get_by_role("heading", name="Rendimiento real", exact=True)).to_be_visible()
+    month = page.get_by_label("Mes de rendimiento")
+    expect(month).to_have_attribute("min", "2026-11")
+    max_month = month.get_attribute("max") or ""
+    require(re.fullmatch(r"\d{4}-\d\d", max_month), "DASHBOARD_LEARNING_MONTHLY_CUT_INVALID")
+    if installed or max_month >= "2026-11":
+        november = page.get_by_role("article").filter(has=page.get_by_role("heading", name="Noviembre 2026", exact=True))
+        for label in ("IPC nacional INDEC", "Estimación REM BCRA", "Win rate"):
+            expect(november.get_by_text(label, exact=True)).to_be_visible()
+        learning["november_return_benchmarks_visible"] = True
+    else:
+        learning["monthly_fixture_cut"] = max_month
+
+    link = navigation.get_by_role("link", name="Recibos M0 a M11", exact=True)
     response = click_document(page, link, path + "?channel=receipts", learning.setdefault("receipt_navigation", {}))
     require(response.status == 200, "DASHBOARD_LEARNING_RECEIPTS_NAVIGATION_FAILED")
     audit_milestones(page, learning)
@@ -630,6 +680,47 @@ def audit_learning_receipts(page, base_url, receipt):
     require(response.status == 200, "DASHBOARD_LEARNING_HISTORY_NAVIGATION_FAILED")
     expect(page.get_by_role("heading", name="Historial de avances por rueda y versión", exact=True)).to_be_visible()
     learning["history_visible"] = True
+
+
+def audit_analytics_history(page, base_url, receipt):
+    from playwright.sync_api import expect
+
+    path = base_url + "/analitica"
+    observed = receipt["analytics_history"] = {}
+    page.goto(path, wait_until="domcontentloaded", timeout=8_000)
+    link = page.get_by_role("link", name="Ver salidas de este período", exact=True)
+    href = link.get_attribute("href")
+    filters = parse_qs(urlsplit(href).query)
+    require(urlsplit(href).path == "/analitica/salidas" and {"desde", "hasta"} <= filters.keys(),
+            "DASHBOARD_PERFORMANCE_PERIOD_UNVERIFIED")
+    response = click_document(page, link, urljoin(base_url, href), observed.setdefault("period_exits", {}))
+    require(response.ok, "DASHBOARD_PERIOD_EXITS_FAILED")
+    expect(page.get_by_label("Desde ART")).to_have_value(filters["desde"][0])
+    expect(page.get_by_label("Hasta ART")).to_have_value(filters["hasta"][0])
+    page.goto(path + "/historico", wait_until="domcontentloaded", timeout=8_000)
+    link = page.get_by_role("link", name="Consultar historial de cierres PAPER", exact=True)
+    response = click_document(page, link, path + "/salidas", observed.setdefault("historical_exits", {}))
+    require(response.ok, "DASHBOARD_HISTORICAL_EXITS_FAILED")
+    expect(page.get_by_role("heading", name="Salidas factuales PAPER", exact=True)).to_be_visible()
+
+
+def audit_cash_receipts(page, base_url, receipt):
+    from playwright.sync_api import expect
+
+    path = base_url + "/riesgo"
+    page.goto(path, wait_until="domcontentloaded", timeout=8_000)
+    observations = receipt["cash_ledger"] = {}
+    balances = page.get_by_role("table", name="Patrimonio y caja PAPER por moneda", exact=True)
+    for label in ("Patrimonio PAPER", "Caja disponible", "Cobros a liquidar", "Corte del ledger"):
+        expect(balances.get_by_role("columnheader", name=label, exact=True)).to_be_visible()
+    link = page.get_by_role("link", name="Ver recibos ARS", exact=True)
+    response = click_document(page, link, path + "?caja=cobros&currency=ARS", observations.setdefault("ars_receipts", {}))
+    require(response.ok, "DASHBOARD_CASH_RECEIPTS_FAILED")
+    expect(page.get_by_label("Fecha de venta ART", exact=True)).to_be_visible()
+    sales = page.get_by_role("table", name="Cobros de ventas PAPER", exact=True)
+    for label in ("Fecha hábil esperada", "Disponibilidad modelada PAPER", "Estado al corte"):
+        expect(sales.get_by_role("columnheader", name=label, exact=True)).to_be_visible()
+    observations["receipt_clocks_visible"] = True
 
 
 def audit_family_sources(page, base_url):
@@ -920,6 +1011,12 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
                             else:
                                 expect(page.get_by_role("link", name="Resultados SHADOW por familia", exact=True)).to_have_attribute(
                                     "href", path + "?family_view=motores")
+                        if path == "/trading/tesoreria":
+                            fund = page.locator("[data-fci-paper]")
+                            expect(fund.get_by_role("heading", name="FCI · última evaluación PAPER", exact=True)).to_be_visible()
+                            state = fund.get_attribute("data-fci-paper")
+                            require(state in {"FRESH", "STALE", "NO_VERIFICADO"}, "DASHBOARD_FCI_RECEIPT_STATE_INVALID")
+                            receipt["fci_paper"] = {"state": state, "code": fund.get_attribute("data-fci-code")}
                         row["first_page_details"] = audit_row_details(page, deadline - 30)
                         audit_controls(page, row, deadline - 30)
                 except Error:
@@ -964,7 +1061,10 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
             page.locator("#refresh-data").click()
             expect(page.locator("#refresh-status")).to_contain_text("Datos actualizados")
             receipt["mobile_navigation_and_refresh"] = True
-            audit_learning_receipts(page, base_url, receipt)
+            audit_learning_receipts(page, base_url, receipt, installed=installed)
+            page.set_viewport_size({"width": 1440, "height": 900})
+            audit_analytics_history(page, base_url, receipt)
+            audit_cash_receipts(page, base_url, receipt)
             receipt["javascript_error_count"] = len(errors)
             require(all(secondary_results.values()) and not errors, "DASHBOARD_ROUTES_FAILED")
 

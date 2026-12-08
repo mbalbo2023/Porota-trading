@@ -48,12 +48,16 @@ def render(destination, tab, projection, content):
     def tab_href(key):
         params = {k: v for k, v in projection.filters.items() if v and k not in {"offset", "history_cursor"}}
         path = view_path(destination, key)
+        if destination.key == "analitica" and key not in {"performance", "salidas"}:
+            params.pop("desde", None)
+            params.pop("hasta", None)
         if destination.key == "riesgo" and key != tab and "exposicion" in (key, tab):
             params.pop("currency", None)
         params = desk_query(path, params)
         return path + ("?" + urlencode(params) if params else "")
 
-    tabs = "".join(f"<a href='{e(tab_href(key))}' {current(key == tab)}>{label}</a>" for key, label in destination.tabs)
+    tabs = "".join(f"<a href='{e(tab_href(key))}' {current(key == tab)}>{label}</a>"
+                   for key, label in destination.visible_tabs)
     real_order_count = state.get("real_orders_sent")
     _, real_order_alert = _real_order_receipt(state)
     if type(real_order_count) is int and real_order_count >= 0:

@@ -77,14 +77,15 @@ def test_full_session_uses_existing_job_and_both_dashboard_panels(source, monkey
     assert report["counterfactual_closure"]["release_sha"] == "a"*40
     assert (path.read_bytes(), path.with_name(path.name+"-wal").read_bytes()) == before
     assert not (path.parent / "artifacts" / path.name / "sqlite-read-scratch").exists()
-    rows = read_bounded(as_of=NOW, offset=1020)
-    assert len(rows["rows"]) == 2 and rows["total"] == rows["counts"]["WOULD_CONFIRM"] == 1022
+    rows = read_bounded(as_of=NOW, offset=510)
+    assert len(rows["decision_rows"]) == 1 and len(rows["rows"]) == 3
+    assert rows["total"] == 1533 and rows["counts"]["WOULD_CONFIRM"] == 1022
     assert all(row["original_decision"] == "HOLD" and row["entry_authority"] is False for row in rows["rows"])
     with Store(path, now=NOW) as store:
         p = Projection(store)
         main, counts = profiles(p)
         first = profile_decisions(p)
-        assert main.total == sum(counts.values()) == 1022 and first.total == 511
+        assert main.total == sum(counts.values()) == 1533 and first.total == 511
         assert first.rows and all(r["balanced"] == "CANDIDATE_OPEN" for r in first.rows)
 
 
@@ -108,18 +109,18 @@ def test_manifest_late_input_failure_retry_and_hash_divergence(source, monkeypat
     with pytest.raises(sqlite3.OperationalError):
         close.materialize(at=NOW+timedelta(seconds=1))
     after = read_bounded(as_of=NOW+timedelta(seconds=1))
-    assert after["total"] == 150 and "INTERRUPTED_TEST" in after["reason"]
+    assert after["total"] == 225 and "INTERRUPTED_TEST" in after["reason"]
     monkeypatch.setattr(close, "_insert_result", original)
     retry = close.materialize(at=NOW+timedelta(seconds=2))
     assert (retry["decisions"], retry["revision"]) == (76, 2)
     assert close.materialize(at=NOW+timedelta(seconds=3))["revision"] == 2
-    assert read_bounded(as_of=NOW+timedelta(seconds=3))["total"] == 152
-    assert read_bounded(as_of=NOW)["total"] == 150
+    assert read_bounded(as_of=NOW+timedelta(seconds=3))["total"] == 228
+    assert read_bounded(as_of=NOW)["total"] == 225
     db.execute("UPDATE decision_evidence_snapshots SET payload_sha256='different' WHERE decision_key='002'")
     db.commit()
     with pytest.raises(ValueError, match="IMMUTABLE_DECISION_DIVERGED"):
         close.materialize(at=NOW+timedelta(seconds=4))
-    assert read_bounded(as_of=NOW+timedelta(seconds=4))["total"] == 152
+    assert read_bounded(as_of=NOW+timedelta(seconds=4))["total"] == 228
 
 
 def test_empty_session_is_measured_and_bad_inputs_have_reasons(source):
@@ -135,8 +136,8 @@ def test_empty_session_is_measured_and_bad_inputs_have_reasons(source):
     when = NOW+timedelta(seconds=1)
     close.materialize(at=when)
     page = read_bounded(as_of=when)
-    assert page["total"] == 8 and page["counts"]["INSUFFICIENT_EVIDENCE"] == 6
-    assert page["counts"]["WOULD_REJECT"] == 2
+    assert page["total"] == 12 and page["counts"]["INSUFFICIENT_EVIDENCE"] == 9
+    assert page["counts"]["WOULD_REJECT"] == 3
     assert {r["reason"] for r in page["rows"] if r["outcome"] == "INSUFFICIENT_EVIDENCE"} == {
         "DECISION_HASH_MISMATCH", "CONTRACT_IDENTITY_INCOMPLETE", "DECISION_INPUT_AFTER_CAPTURE"}
     with pytest.raises(ValueError, match="POSTCLOSE_SESSION_REQUIRED"):
@@ -159,8 +160,8 @@ def test_previous_close_reconciles_late_decision_without_mixing_next_day(source)
     second = close.materialize(at=tomorrow)
     previous = read_bounded(as_of=tomorrow, session=first["session"])
     assert second["decisions"] == 1 and second["previous_session"]["revision"] == 2
-    assert previous["decision_total"] == 2 and previous["total"] == 4
-    assert read_bounded(as_of=tomorrow)["total"] == 2
+    assert previous["decision_total"] == 2 and previous["total"] == 6
+    assert read_bounded(as_of=tomorrow)["total"] == 3
     assert read_bounded(as_of=tomorrow, session="2026-11-26")["total"] is None
 
 
@@ -211,7 +212,7 @@ def test_native_spot_uses_signal_and_decision_without_lookahead(source):
     close.materialize(at=NOW)
     rows = close.read_page(as_of=NOW, offset=0, limit=20)
     assert rows["counts"]["WOULD_CONFIRM"] == 2
-    assert {r["decision_key"]:r["reason"] for r in rows["rows"]} == {
+    assert {r["decision_key"]:r["reason"] for r in rows["rows"] if r["profile"] == "SHADOW_AGGRESSIVE_V1"} == {
         "eligible":"PROFILE_ENTRY_CRITERIA_MET", "late_book":"DECISION_INPUT_AFTER_DECISION",
         "after_signal":"DECISION_INPUT_AFTER_SIGNAL", "contradiction":"DECISION_NATIVE_CLOCK_MISMATCH",
         "future_sample":"DECISION_INPUT_AFTER_SIGNAL",
@@ -232,6 +233,8 @@ def test_previous_rules_remain_visible_and_next_closure_recomputes_last_session(
     original = close.read_page(as_of=NOW, session=NOW.date().isoformat(), offset=0)
     revised = close.read_page(as_of=tomorrow, session=NOW.date().isoformat(), offset=0)
     assert (original["rules"], original["counts"]["INSUFFICIENT_EVIDENCE"]) == (close.PREVIOUS_RULES, 2)
+    assert original["decision_rows"][0]["conservative"] is None
+    assert original["decision_rows"][0]["conservative_reason"] == "LEGACY_FACTUAL_REFERENCE_NOT_EVALUATED"
     assert (revised["rules"], revised["counts"]["WOULD_CONFIRM"]) == (close.RULES, 2)
     assert original["manifest"] == revised["manifest"]
     assert close.materialize(at=tomorrow)["previous_session"]["revision"] == 1
@@ -281,8 +284,59 @@ def test_scalping_identity_binds_the_exact_old_contract_and_preserves_future_quo
     db.commit()
     close.materialize(at=NOW)
     rows=close.read_page(as_of=NOW,offset=0)
-    assert rows["counts"]["INSUFFICIENT_EVIDENCE"]==10
+    assert rows["counts"]["INSUFFICIENT_EVIDENCE"]==15
     from collections import Counter
     assert Counter(r["reason"] for r in rows["rows"])=={
-        "SCALPING_ENTRY_PROFILE_NOT_APPLICABLE":4, "CONTRACT_IDENTITY_INCOMPLETE":4,
-        "DECISION_INPUT_AFTER_DECISION":2}
+        "SCALPING_ENTRY_PROFILE_NOT_APPLICABLE":6, "CONTRACT_IDENTITY_INCOMPLETE":6,
+        "DECISION_INPUT_AFTER_DECISION":3}
+
+
+def test_independent_conservative_policy_exact_variant_and_revision_pagination(source):
+    _, db = source
+
+    def variant(payload):
+        payload["quote_used"].update(settlement="A-CI")
+        payload["inputs_used"]["candidate"].update(score=".85", confirmation_count=9)
+
+    for key in range(12):
+        add(db, str(key).zfill(2), change=variant if key % 2 == 0 else None)
+    db.commit()
+    first = close.materialize(at=NOW)
+    result = read_bounded(as_of=NOW, offset=0, limit=10)
+    next_page = read_bounded(as_of=NOW, offset=10, limit=10)
+    assert len(result["decision_rows"]) == 10 and len(next_page["decision_rows"]) == 2
+    assert {row["decision_key"] for row in result["decision_rows"]}.isdisjoint(
+        row["decision_key"] for row in next_page["decision_rows"])
+    eligible, hold = result["decision_rows"][:2]
+    assert eligible["factual_decision"] == hold["factual_decision"] == "HOLD"
+    assert eligible["conservative"] == eligible["aggressive"] == "CANDIDATE_OPEN"
+    assert hold["conservative"] == "HOLD" and hold["aggressive"] == "CANDIDATE_OPEN"
+    assert eligible["conservative_policy"] == "SHADOW_CONSERVATIVE_V1"
+    conservative = eligible["conservative_evidence"]
+    assert conservative["thresholds"] == {"score": "0.8125", "max_spread_bps": "160.0", "required_confirmations": 9}
+    assert conservative["policy"]["derived_from"] == "SHADOW_AGGRESSIVE_V1"
+    assert len(conservative["policy"]["policy_sha256"]) == 64
+    assert eligible["source_hash"] != hold["source_hash"] and eligible["entry_authority"] is False
+    ci = read_bounded(as_of=NOW, filters={"symbol": "GGAL", "settlement": "A-CI"})
+    assert ci["decision_total"] == 6 and ci["total"] == 18
+    assert {row["settlement"] for row in ci["decision_rows"]} == {"A-CI"}
+    add(db, "late", FIRST + timedelta(seconds=4))
+    db.commit()
+    assert close.materialize(at=NOW)["revision"] == 2
+    pinned = read_bounded(as_of=NOW, session=first["session"], rules=first["rules"], revision=1)
+    assert pinned["decision_total"] == 12 and pinned["decision_rows"][0]["decision_key"] == "00"
+    assert read_bounded(as_of=NOW)["decision_rows"][0]["decision_key"] == "late"
+
+
+def test_learning_rerun_rejects_policy_change_under_published_version(source, monkeypatch):
+    _, db = source
+    add(db, "first")
+    db.commit()
+    close.materialize(at=NOW)
+    before = read_bounded(as_of=NOW)["decision_rows"][0]["conservative_evidence"]["policy"]
+    producer = close.policy_parameters
+    monkeypatch.setattr(close, "policy_parameters", lambda name: producer(name) | {"confirmation_delta": 42})
+    with pytest.raises(ValueError, match="LEARNING_POLICY_VERSION_DIVERGED"):
+        close.materialize(at=NOW + timedelta(seconds=1))
+    after = read_bounded(as_of=NOW + timedelta(seconds=1))
+    assert after["revision"] == 1 and after["decision_rows"][0]["conservative_evidence"]["policy"] == before

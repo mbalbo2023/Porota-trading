@@ -10,6 +10,8 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+import json
 from typing import Any, Mapping
 
 
@@ -17,6 +19,7 @@ MODE = "SHADOW_DUAL_EVALUATION"
 BASELINE_CONSERVATIVE_V1 = "BASELINE_CONSERVATIVE_V1"
 SHADOW_BALANCED_V1 = "SHADOW_BALANCED_V1"
 SHADOW_AGGRESSIVE_V1 = "SHADOW_AGGRESSIVE_V1"
+SHADOW_CONSERVATIVE_V1 = "SHADOW_CONSERVATIVE_V1"
 PROFILE_ORDER = (
     BASELINE_CONSERVATIVE_V1,
     SHADOW_BALANCED_V1,
@@ -39,12 +42,33 @@ _POLICIES = {
     SHADOW_BALANCED_V1: _Policy(Decimal("0.90"), Decimal("1.10"), -1),
     SHADOW_AGGRESSIVE_V1: _Policy(Decimal("0.80"), Decimal("1.25"), -1),
 }
+# Reflect the existing aggressive hypothesis around each frozen BASE input.
+# Reciprocal scales reverse the threshold moves and the opposite confirmation
+# delta reverses the additive move. No factual threshold changes.
+_aggressive = _POLICIES[SHADOW_AGGRESSIVE_V1]
+_POLICIES[SHADOW_CONSERVATIVE_V1] = _Policy(
+    Decimal(1) / _aggressive.score_threshold_scale,
+    Decimal(1) / _aggressive.max_spread_scale,
+    -_aggressive.confirmation_delta,
+)
+
+
+def policy_parameters(profile: str) -> dict[str, Any]:
+    policy = _POLICIES[profile]
+    values = {"profile": profile, "score_threshold_scale": str(policy.score_threshold_scale),
+              "max_spread_scale": str(policy.max_spread_scale), "confirmation_delta": policy.confirmation_delta,
+              "scope": "FROZEN_ENTRY_CRITERIA_ONLY", "mode": MODE}
+    if profile == SHADOW_CONSERVATIVE_V1:
+        values.update(derived_from=SHADOW_AGGRESSIVE_V1,
+                      derivation="RECIPROCAL_SCALES_AND_OPPOSITE_CONFIRMATION_DELTA")
+    fingerprint = sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return values | {"policy_sha256": fingerprint}
 
 
 def _decimal(value: Any) -> Decimal | None:
     try:
         result = Decimal(str(value))
-        return result if result.is_finite() else None
+        return result if result.is_finite() and abs(result.adjusted()) <= 100 else None
     except (InvalidOperation, TypeError, ValueError):
         return None
 
@@ -131,6 +155,12 @@ def _evaluate(profile: str, snapshot: Mapping[str, Any], factual: Mapping[str, A
         missing.append("CONFIRMATION_EVIDENCE_MISSING")
     if missing:
         return _insufficient(profile, factual, missing)
+    if profile == SHADOW_CONSERVATIVE_V1 and (
+            not 0 <= score <= 1 or not 0 < score_threshold <= 1
+            or spread_bps < 0 or max_spread_bps <= 0
+            or type(confirmations) is not int or type(required_confirmations) is not int
+            or confirmations < 0 or required_confirmations < 0):
+        return _insufficient(profile, factual, ["CANDIDATE_EVIDENCE_OUT_OF_RANGE"])
     policy = _POLICIES[profile]
     thresholds = {
         "score": score_threshold * policy.score_threshold_scale,
@@ -162,7 +192,7 @@ def _evaluate(profile: str, snapshot: Mapping[str, Any], factual: Mapping[str, A
     }
 
 
-def evaluate_profiles(frozen_snapshot: Mapping[str, Any]) -> dict[str, Any]:
+def evaluate_profiles(frozen_snapshot: Mapping[str, Any], *, include_conservative: bool = False) -> dict[str, Any]:
     """Evaluate versioned shadow profiles without mutating the snapshot.
 
     A missing input is reported as ``INSUFFICIENT_EVIDENCE``. Hard-safety gates
@@ -172,10 +202,11 @@ def evaluate_profiles(frozen_snapshot: Mapping[str, Any]) -> dict[str, Any]:
         frozen_snapshot = {}
     snapshot = deepcopy(dict(frozen_snapshot))
     factual = _factual(snapshot)
+    names = (*PROFILE_ORDER, SHADOW_CONSERVATIVE_V1) if include_conservative else PROFILE_ORDER
     profiles = {
         name: _baseline(factual) if name == BASELINE_CONSERVATIVE_V1
         else _evaluate(name, snapshot, factual)
-        for name in PROFILE_ORDER
+        for name in names
     }
     return {
         "mode": MODE,
