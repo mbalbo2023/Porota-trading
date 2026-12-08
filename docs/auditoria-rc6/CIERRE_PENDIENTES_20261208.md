@@ -27,7 +27,7 @@ Un resultado sintético indicado aquí no es una operación de rueda.
 | P1. FCI continúa bloqueado por inventario e historia | El colector y el Gateway subordinaban las lecturas diarias de fondos a la ventana spot; el último archivo tampoco tenía el mapa que exigía el lector. | Obligación diaria por fondo antes de OAuth; misma rotación y cuota del Gateway, rama exclusiva de identidad/NAV fuera de spot. Conserva el NAV fechado si un GET devuelve cero barras. Fallos de cuota compartida se difieren al siguiente tick; no se convierten en invalidez del fondo durante una hora. | `test_rc6_iol_native_fund_history`, `test_rc6_fund_refresh_wiring`; comprobar mapa, fecha NAV, primera recepción y última consulta en el archivo del Droplet. |
 | P2. FCI PAPER sin camino de entrada/liquidación utilizable | El tick exigía mandato, autoridad de liquidación y rescate Ed25519; no existía productor nativo de esos archivos. Era una dependencia de implementación, no un requisito de la API de mercado. | Modelo nativo PAPER V2 con identidad IOL, NAV causal y plazo de rescate publicado para el símbolo/moneda. Conserva el camino externo V1 cuando está presente. Riesgo y obligaciones comunes; débito y unidades bajo bloqueo; NAV posterior, rescate y pago idempotentes. Supuestos de mínimos, costos y corte se publican como modelo, sin fabricar documentos de una cuenta real. | `test_rc6_fund_native_paper` recorre el rearmado real, entrada, valuación, rescate, reinicio y caja. Replay obligatorio UID0 del namespace rootless, sin red ni montajes operativos, con ejecutadas=recogidas y cero skips. |
 | P3. Aprendizaje sin cierre posterior al deploy | Las nuevas tablas/materializadores no tenían una publicación sobre la fuente nativa después de instalar #252. Un feriado usaba la fecha civil en lugar del último cierre terminado. | Inicialización normal de esquema y materialización del último cierre auditado durante la promoción; nuevo `known_at` real. Lectura WAL acotada y sidecar propio, sin copiar la DB. | `test_rc6_counterfactual_close`, `test_rc6_learning_release_refresh`; recibo con sesión, decisiones, revisión y manifiesto. |
-| P3. Noviembre, retorno e inflación sin valores acreditados | Faltaban valuaciones históricas comprobables y conexión entre el refresco macro y el lector mensual. No se puede obtener retorno dividiendo el P&L por una caja elegida arbitrariamente. | Reconstruir marcas previas sólo si capital, fills, cobros pendientes, ausencia de exposición/márgenes y límites del ledger concilian. Mostrar el rechazo concreto cuando no alcanzan. Importar versiones IPC recibidas por el refresco financiero existente, también con caché, conservando `known_at` y correcciones. | `test_rc6_monthly_learning`, `test_rc6_financial_benchmark_refresh`; contrastar neto realizado y retorno de patrimonio por separado. IPC no publicado sigue sin dato. |
+| P3. Noviembre, retorno e inflación sin valores acreditados | Faltaban valuaciones históricas comprobables y conexión entre el refresco macro y el lector mensual. No se puede obtener retorno dividiendo el P&L por una caja elegida arbitrariamente. | Reconstruir marcas previas sólo si capital, fills, cobros pendientes, ausencia de exposición/márgenes y límites del ledger concilian. Mostrar el rechazo concreto cuando no alcanzan. Importar versiones IPC recibidas por el refresco financiero existente, también con caché, conservando `known_at` y correcciones. | `test_rc6_monthly_learning`, `test_rc6_monthly_macro_publication`; contrastar neto realizado y retorno de patrimonio por separado. IPC no publicado sigue sin dato. |
 | P4. Bonos/ON/Letras bloqueados por adaptadores | La ejecución PAPER pedía pines externos sin productor, incluso disponiendo de observación y cronograma fechados. Letras no estaba incluida en el despachador de deuda completo. | Adaptador intradiario nativo versionado; identidad, escala VN, moneda y cronograma explícitos. Mantiene Book1 → ACK → primer Book2, costos y liquidación. No acredita pagos futuros desde un fixing. Letras comparte el recorrido sin ocultar faltantes del contrato. | `test_rc6_native_fixed_income_paper_model` abre y cierra las tres familias con reinicio; regresiones del ledger/reducer, estrategia y autoridad de venta. |
 | P4. Cauciones y mínimos inconsistentes | El consumidor requería un publicador firmado ausente. El cálculo SHADOW también aplicaba un piso PPI a una oferta IOL con mínimo distinto. | Modelo PAPER de la referencia IOL recibida y sus términos, con reloj HTTP distinguido del reloj nativo no disponible. Relee y reserva bajo bloqueo; respeta mínimo de la oferta, interés ACT/365 y costos modelados, con fuentes y supuestos visibles. | `test_rc6_native_caucion_paper_model` prueba principal pequeño y completo, worker normal, reinicio y vencimiento; regresiones de book, allocator y ledger. |
 | P4. ETF, opciones, futuros y resto de familias | No es correcto deducir que todo el catálogo es ejecutable. Algunas series carecen de escala/contrato y el acceso IOL spot no es una fuente de futuros A3. | Conservar la ruta nativa disponible y publicar primer faltante por variante. Ejercitar escenarios y ciclos causales por familia. No sustituir una identidad ambigua ni una fuente ausente con valores inventados. | Matriz [por familia](FAMILIAS_ESPECIALIZADAS_20261208.md), replay y censo de fuentes del release. |
@@ -81,3 +81,34 @@ sesión. No se publican hoy como medidos. La disponibilidad de una fuente extern
 la publicación de IPC y un primer cruce histórico nunca conservado tampoco se
 pueden corregir fabricando registros. El cierre de #1093 distingue esos límites
 de cualquier defecto de código que siga sin corregir.
+
+## Escape de contrato detectado antes de instalar: Promote #253
+
+El [Promote #253](https://github.com/mbalbo2023/Porota-trading/actions/runs/48151568151)
+rechazó el candidato `315b1884b56a9f4fc73b3f0758ff1dd25ba975d2` en
+`IOL_UNIT_PREFLIGHT / IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED`, antes de
+staging o instalación. Recibo 16210353320, ZIP SHA256
+`c32cc59137ab6b777cab82481d89e482809909d2df6488b523d091ebed8e69da`.
+
+**RCA.** El escritor canónico `SchedulerPlan.fragment()` preserva un servicio
+raíz/vacío y usa `runuser` para ejecutar el despachador como la cuenta sin
+privilegios; también admite el perfil directo de esa cuenta. El nuevo lector
+M3 sólo modelaba este último. Su fixture de CI no se construyó con el escritor
+real, y agregó un nombre obligatorio de drop-in que el bootstrap no impone.
+Los censos anteriores acreditan un despachador y un drop-in, pero no exportan
+el argv literal; ese detalle físico no se infiere de la clase del comando.
+
+**Fix y defensa.** Verificar los perfiles exactos producidos por el bootstrap,
+con ruta/custodia, User/Group, directorio y argv completo; preservar el servicio
+y aplicar únicamente el timer revisado. Para los drop-ins existentes, usar
+las mismas restricciones de custodia, comando y dependencias del escritor.
+La regresión debe construir el fragmento con `SchedulerPlan.fragment()` y
+rechazar argumentos extra, identidad incorrecta y overrides de ExecStart.
+Los rechazos conservan en Actions únicamente predicados booleanos de una
+lista cerrada, sin copiar argv, entorno, stderr o valores privados.
+
+El fallo del preflight no acredita una instalación nueva ni invalida los
+resultados FCI del artefacto anterior: impide promover ese paquete. La
+corrección genera un candidato/artefacto nuevo y exige el mismo postflight
+físico y visual. El resultado final se publica en #1093 con coordenadas
+exactas, sin atribuir evidencia del #252 a un SHA nuevo.

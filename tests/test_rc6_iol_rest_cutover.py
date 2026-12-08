@@ -253,3 +253,101 @@ def test_postclose_timer_rejects_unreviewed_dropin_and_calendar_drift(tmp_path, 
         units.postclose_timer_plan(state)
     with pytest.raises(ValueError, match="IOL_POSTCLOSE_TIMER_DROPIN_UNREVIEWED"):
         units.postclose_timer_plan(state | {"DropInPaths":str(path.with_name("unreviewed.conf"))})
+
+
+def _writer_postclose_properties(tmp_path, account, user, group):
+    """Reconstruct the real bootstrap writer, including its retained root User."""
+    from scripts.porota_rootless_setup import SchedulerPlan
+
+    plan = SchedulerPlan.__new__(SchedulerPlan)
+    home = units.Path(account.pw_dir)
+    plan.identity = SimpleNamespace(name=account.pw_name, home=home, state=home / ".local/state/porota-rc6")
+    source = (units.Path(__file__).resolve().parents[1] / "systemd" / units.POSTCLOSE).read_bytes()
+    source = source.replace(b"[Service]\n", (f"[Service]\nUser={user}\nGroup={group}\n").encode())
+    row = {"name": units.POSTCLOSE, "runtime_properties": {"User": user}, "source_fragment": source}
+    fragment = plan.fragment(row)
+    command = next(line.removeprefix("ExecStart=") for line in fragment.decode().splitlines() if line.startswith("ExecStart="))
+    path = tmp_path / units.POSTCLOSE
+    path.write_bytes(fragment)
+    return {"LoadState":"loaded", "FragmentPath":str(path), "NeedDaemonReload":"no",
+            "User":user, "Group":group, "WorkingDirectory":str(units.PRODUCT_ROOT), "DropInPaths":"",
+            "ExecStart":"{ argv[]=" + command + " ; }"}
+
+
+@pytest.mark.parametrize(("user", "group"), [("", ""), ("root", "root"), ("root", "0"),
+                                                  ("porotaadmin", "1000"), ("porotaadmin", "")])
+def test_postclose_accepts_both_exact_real_scheduler_writer_profiles(tmp_path, monkeypatch, user, group):
+    monkeypatch.setattr(units, "UNIT_ROOT", tmp_path)
+    checked = []
+    monkeypatch.setattr(units, "checked_path", lambda path, owner, **_: checked.append((path, owner)))
+    account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name="porotaadmin", pw_dir="/home/porotaadmin")
+    service = _writer_postclose_properties(tmp_path, account, user, group)
+    before = (tmp_path / units.POSTCLOSE).read_bytes()
+    monkeypatch.setattr(units, "properties", lambda *_: service)
+    assert units.verified_postclose_service(account) == service
+    assert checked == [(tmp_path / units.POSTCLOSE, 0)]
+    assert (tmp_path / units.POSTCLOSE).read_bytes() == before
+
+
+@pytest.mark.parametrize("mutation", ["root_direct", "account_wrapped", "other_account", "extra_argument", "two_commands", "other_group"])
+def test_postclose_rejects_noncanonical_execution_profiles_with_boolean_diagnostics(tmp_path, monkeypatch, mutation):
+    monkeypatch.setattr(units, "UNIT_ROOT", tmp_path)
+    monkeypatch.setattr(units, "checked_path", lambda *_args, **_kwargs: None)
+    account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name="porotaadmin", pw_dir="/home/porotaadmin")
+    service = _writer_postclose_properties(tmp_path, account, "root", "")
+    direct = units.launcher_command(account, units.POSTCLOSE)
+    command = f"/usr/sbin/runuser -u {account.pw_name} -- " + direct
+    if mutation == "root_direct":
+        command = direct
+    elif mutation == "account_wrapped":
+        service.update(User=account.pw_name, Group="1000")
+    elif mutation == "other_account":
+        command = command.replace("runuser -u porotaadmin", "runuser -u other")
+    elif mutation == "extra_argument":
+        command += " --unsafe-option"
+    elif mutation == "other_group":
+        service["Group"] = "other"
+    service["ExecStart"] = "{ argv[]=" + command + " ; }"
+    if mutation == "two_commands":
+        service["ExecStart"] += service["ExecStart"]
+    monkeypatch.setattr(units, "properties", lambda *_: service)
+    with pytest.raises(units.UnitVerificationError, match="IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED") as error:
+        units.verified_postclose_service(account)
+    assert error.value.checks["canonical_execution_profile"] is False
+    assert all(type(value) is bool for value in error.value.checks.values())
+
+
+@pytest.mark.parametrize("content", [b"[Service]\nEnvironment=PYTHONDONTWRITEBYTECODE=1\nTimeoutStartSec=5min\n",
+                                     b"[Service]\nExecStart=/bin/true\n",
+                                     b"[Unit]\nRequires=docker.service\n"])
+def test_postclose_preserves_named_bootstrap_dropins_with_writer_contract(tmp_path, monkeypatch, content):
+    monkeypatch.setattr(units, "UNIT_ROOT", tmp_path)
+    checked = []
+    monkeypatch.setattr(units, "checked_path", lambda path, owner, **_: checked.append((path, owner)))
+    account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name="porotaadmin", pw_dir="/home/porotaadmin")
+    service = _writer_postclose_properties(tmp_path, account, "root", "")
+    dropin = tmp_path / (units.POSTCLOSE + ".d") / "90-postclose.conf"
+    dropin.parent.mkdir()
+    dropin.write_bytes(content)
+    service["DropInPaths"] = str(dropin)
+    monkeypatch.setattr(units, "properties", lambda *_: service)
+    if b"ExecStart=" in content or b"docker.service" in content:
+        with pytest.raises(units.UnitVerificationError, match="IOL_POSTCLOSE_SERVICE_DROPIN_UNREVIEWED"):
+            units.verified_postclose_service(account)
+    else:
+        assert units.verified_postclose_service(account) == service
+    assert checked == [(tmp_path / units.POSTCLOSE, 0), (dropin, 0)]
+    assert dropin.read_bytes() == content
+
+
+def test_unit_failure_receipt_contains_only_safe_boolean_predicates(monkeypatch, capsys):
+    monkeypatch.setattr(units.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(units.sys, "argv", ["installer", "preflight"])
+    monkeypatch.setenv("SUDO_UID", "1000")
+    monkeypatch.setattr(units.pwd, "getpwuid", lambda _: SimpleNamespace())
+    def rejected(*_args, **_kwargs):
+        raise units.UnitVerificationError("IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED", {"canonical_execution_profile":False})
+    monkeypatch.setattr(units, "reconcile", rejected)
+    assert units.main() == 1
+    assert json.loads(capsys.readouterr().out) == {"state":"BLOQUEADO", "reason":"IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED",
+                                               "checks":{"canonical_execution_profile":False}}

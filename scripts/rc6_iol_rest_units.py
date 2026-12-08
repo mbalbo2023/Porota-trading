@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import grp
 import os
 from pathlib import Path
 import pwd
@@ -33,6 +34,12 @@ TIMER_KEYS = "LoadState,ActiveState,UnitFileState,Triggers,TimersCalendar,Timers
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
+
+
+class UnitVerificationError(ValueError):
+    def __init__(self, reason, checks):
+        super().__init__(reason)
+        self.checks = {key: bool(value) for key, value in checks.items()}
 
 
 def checked_path(path, owner, *, directory=False):
@@ -81,17 +88,49 @@ def verified_postclose_service(account):
     service = properties(POSTCLOSE, SERVICE_KEYS)
     fragment = UNIT_ROOT / POSTCLOSE
     checked_path(fragment, 0)
-    match = re.search(r"argv\[\]=([^;]+);", service.get("ExecStart", ""))
-    require(service.get("LoadState") == "loaded" and service.get("FragmentPath") == str(fragment)
-            and service.get("User") == account.pw_name and service.get("Group") == str(account.pw_gid)
-            and service.get("WorkingDirectory") == str(PRODUCT_ROOT) and service.get("NeedDaemonReload") == "no"
-            and match is not None and match[1].strip() == launcher_command(account, POSTCLOSE),
-            "IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED")
+    matches = re.findall(r"argv\[\]=([^;]+);", service.get("ExecStart", ""))
+    command = matches[0].strip() if len(matches) == 1 else None
+    direct = launcher_command(account, POSTCLOSE)
+    # SchedulerPlan.fragment preserves the original User. Root-owned units
+    # use this exact runuser command; account-owned units use the direct one.
+    wrapped = f"/usr/sbin/runuser -u {account.pw_name} -- " + direct
+    primary_groups = {"", str(account.pw_gid)}
+    try:
+        primary_groups.add(grp.getgrgid(account.pw_gid).gr_name)
+    except KeyError:
+        pass
+    direct_identity = service.get("User") == account.pw_name and service.get("Group") in primary_groups
+    root_identity = service.get("User") in {"", "root"} and service.get("Group") in {"", "root", "0"}
+    checks = {"loaded": service.get("LoadState") == "loaded",
+              "fragment_path": service.get("FragmentPath") == str(fragment),
+              "working_directory": service.get("WorkingDirectory") == str(PRODUCT_ROOT),
+              "daemon_reloaded": service.get("NeedDaemonReload") == "no",
+              "single_execstart": len(matches) == 1,
+              "direct_identity": direct_identity, "direct_command": command == direct,
+              "root_wrapper_identity": root_identity, "root_wrapper_command": command == wrapped,
+              "canonical_execution_profile": (direct_identity and command == direct) or (root_identity and command == wrapped)}
+    if not all(checks[key] for key in ("loaded", "fragment_path", "working_directory", "daemon_reloaded",
+                                     "single_execstart", "canonical_execution_profile")):
+        raise UnitVerificationError("IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED", checks)
     for item in service.get("DropInPaths", "").split():
         dropin = Path(item)
-        require(dropin.parent == UNIT_ROOT / (POSTCLOSE + ".d")
-                and dropin.name == "90-porota-rootless.conf", "IOL_POSTCLOSE_SERVICE_DROPIN_UNREVIEWED")
+        require(dropin.parent == UNIT_ROOT / (POSTCLOSE + ".d"), "IOL_POSTCLOSE_SERVICE_DROPIN_UNREVIEWED")
         checked_path(dropin, 0)
+        require(dropin.stat().st_size <= 65536, "IOL_POSTCLOSE_SERVICE_DROPIN_READ_BUDGET")
+        raw = dropin.read_bytes()
+        try:
+            lines = raw.decode().splitlines()
+        except UnicodeError:
+            raise ValueError("IOL_POSTCLOSE_SERVICE_DROPIN_ENCODING") from None
+        # Same preserved-drop-in contract as SchedulerPlan: no executable
+        # override and no dependency on the retired rootful Docker service.
+        checks = {"no_execstart_override": not any(line.strip().startswith("ExecStart=") for line in lines),
+                  "no_rootful_docker_dependency": not any(
+                      line.split("=", 1)[0].strip() in {"After", "Wants", "Requires", "BindsTo", "PartOf"}
+                      and set(line.split("=", 1)[1].split()) & {"docker.service", "docker.socket"}
+                      for line in lines if "=" in line)}
+        if not all(checks.values()):
+            raise UnitVerificationError("IOL_POSTCLOSE_SERVICE_DROPIN_UNREVIEWED", checks)
     return service
 
 
@@ -234,8 +273,11 @@ def main():
         result = reconcile(pwd.getpwuid(int(os.environ["SUDO_UID"])), install=sys.argv[1] == "install")
     except (ValueError, OSError, subprocess.SubprocessError, KeyError) as exc:
         reason = str(exc)
-        print(json.dumps({"state": "BLOQUEADO", "reason": reason if re.fullmatch(r"IOL_[A-Z_]+", reason)
-                          else "IOL_UNIT_INSPECTION_FAILED"}))
+        result = {"state": "BLOQUEADO", "reason": reason if re.fullmatch(r"IOL_[A-Z_]+", reason)
+                  else "IOL_UNIT_INSPECTION_FAILED"}
+        if isinstance(exc, UnitVerificationError):
+            result["checks"] = exc.checks
+        print(json.dumps(result))
         return 1
     print(json.dumps(result, sort_keys=True))
     return 0

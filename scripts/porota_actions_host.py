@@ -27,6 +27,17 @@ class HostFailure(ValueError):
         self.receipt = receipt
 
 
+class IOLUnitFailure(ValueError):
+    def __init__(self, reason, checks):
+        super().__init__(reason)
+        allowed = {'loaded', 'fragment_path', 'working_directory', 'daemon_reloaded',
+                   'single_execstart', 'direct_identity', 'direct_command', 'root_wrapper_identity',
+                   'root_wrapper_command', 'canonical_execution_profile', 'no_execstart_override',
+                   'no_rootful_docker_dependency'}
+        self.checks = {key: value for key, value in checks.items()
+                       if key in allowed and type(value) is bool} if type(checks) is dict else {}
+
+
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
@@ -235,9 +246,12 @@ def iol_rest_units(ssh, installer, mode):
     result = ssh_run(ssh, ['/usr/bin/sudo', '-n', '--', '/usr/bin/python3', '-I', '-B', '-', mode],
                      data=installer, timeout=120)
     receipt = decode_receipt(result.stdout) if result.stdout else {}
-    require(result.returncode == 0 and receipt.get('source') == 'IOL_REST'
-            and receipt.get('state') == ('EFFECTIVE' if mode == 'install' else 'PREFLIGHT_OK'),
-            receipt.get('reason', 'IOL_UNIT_' + mode.upper() + '_UNVERIFIED'))
+    if not (result.returncode == 0 and receipt.get('source') == 'IOL_REST'
+            and receipt.get('state') == ('EFFECTIVE' if mode == 'install' else 'PREFLIGHT_OK')):
+        reason = receipt.get('reason')
+        if not isinstance(reason, str) or not re.fullmatch(r'IOL_[A-Z_]+', reason):
+            reason = 'IOL_UNIT_' + mode.upper() + '_UNVERIFIED'
+        raise IOLUnitFailure(reason, receipt.get('checks'))
     return receipt
 
 
@@ -392,8 +406,11 @@ def execute(operation, repository, release_dir=None, *, env=None):
                     try:
                         iol_rest_units(ssh, iol_installer, 'preflight')
                     except ValueError as exc:
-                        raise HostFailure(str(exc), {'state': 'BLOQUEADO', 'phase': 'IOL_UNIT_PREFLIGHT',
-                                                     'failure_signature': str(exc)}) from exc
+                        blocked = {'state': 'BLOQUEADO', 'phase': 'IOL_UNIT_PREFLIGHT',
+                                   'failure_signature': str(exc)}
+                        if isinstance(exc, IOLUnitFailure) and exc.checks:
+                            blocked['iol_unit_checks'] = exc.checks
+                        raise HostFailure(str(exc), blocked) from exc
                 required = (release['members']['porota-predeploy-image.tar.gz']['bytes']
                             + 2*release['image_size_bytes']
                             + 2*release['members']['porota-deploy-bundle-v2.tgz']['bytes']
@@ -457,6 +474,8 @@ def execute(operation, repository, release_dir=None, *, env=None):
                             result['iol_rest'] = iol_rest_units(ssh, iol_installer, 'install')
                             result['iol_rest']['collector'] = {'state': 'TIMER_MANAGED'}
                         except ValueError as exc:
+                            if isinstance(exc, IOLUnitFailure) and exc.checks:
+                                result['iol_unit_checks'] = exc.checks
                             raise HostFailure(str(exc), result) from exc
                     if operation == 'deploy' and result.get('market_provider') == 'IOL_REST':
                         result['installed_inventory'] = installed_iol_postflight(ssh, stage, release, attempt,

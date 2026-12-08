@@ -170,6 +170,46 @@ class HostTransportTests(unittest.TestCase):
         self.assertEqual(phases, ['preflight', 'install', 'inventory', 'replay', 'release_evidence',
                                   'paper_opening', 'health'])
 
+        phases.clear()
+        failure = host.IOLUnitFailure('IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED',
+                                      {'canonical_execution_profile': False, 'loaded': True,
+                                       'unknown': True, 'direct_command': 'private argv'})
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / 'source/scripts').mkdir(parents=True)
+            (repo / 'source/scripts/rc6_iol_rest_units.py').write_text('pass\n')
+            release_dir = repo / 'release'
+            release_dir.mkdir()
+            (release_dir / 'release.json').write_text(json.dumps(release))
+            (repo / 'download.json').write_bytes(raw)
+            with patch.object(host, 'connection', return_value=nullcontext(([], [], 'user@host'))), \
+                 patch.object(host, 'ssh_run', side_effect=AssertionError('must not stage after preflight rejection')), \
+                 patch('scripts.porota_release.verify_release', return_value=release), \
+                 patch('scripts.porota_actions_release.promotion_source', return_value=(release['source_sha'], release['source_tree'])), \
+                 patch('scripts.porota_actions_release.git', return_value=download['deployment_sha']), \
+                 patch.object(host, 'iol_rest_units', side_effect=failure):
+                with self.assertRaises(host.HostFailure) as caught:
+                    host.execute('deploy', repo, release_dir, env={'GITHUB_RUN_ID': '99', 'GITHUB_RUN_ATTEMPT': '1'})
+        self.assertEqual(caught.exception.receipt['phase'], 'IOL_UNIT_PREFLIGHT')
+        self.assertEqual(caught.exception.receipt['iol_unit_checks'],
+                         {'canonical_execution_profile': False, 'loaded': True})
+
+    def test_iol_unit_failure_keeps_only_safe_boolean_checks(self):
+        receipt = {'state': 'BLOQUEADO', 'reason': 'IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED',
+                   'checks': {'loaded': True, 'canonical_execution_profile': False,
+                              'direct_command': 1, 'unknown': True, 'private': 'credential'}}
+        response = subprocess.CompletedProcess([], 1, json.dumps(receipt).encode(), b'private stderr')
+        with patch.object(host, 'ssh_run', return_value=response):
+            with self.assertRaises(host.IOLUnitFailure) as caught:
+                host.iol_rest_units([], b'installer', 'preflight')
+        self.assertEqual(str(caught.exception), 'IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED')
+        self.assertEqual(caught.exception.checks, {'loaded': True, 'canonical_execution_profile': False})
+        receipt['reason'] = 'private exception text'
+        response.stdout = json.dumps(receipt).encode()
+        with patch.object(host, 'ssh_run', return_value=response):
+            with self.assertRaisesRegex(host.IOLUnitFailure, '^IOL_UNIT_PREFLIGHT_UNVERIFIED$'):
+                host.iol_rest_units([], b'installer', 'preflight')
+
     def test_closed_market_keeps_technical_audit_valid_with_complete_evidence(self):
         runtime, dashboard = self.promotion_evidence()
         self.assertTrue(host.audit_promotion(runtime, dashboard, operation='deploy', host_succeeded=True,
