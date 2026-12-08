@@ -287,24 +287,30 @@ def open_capacity_gap(p, plan, capacity):
 
 def _signal_lab_rows(p):
     """Read a measured SHADOW sample without treating an archive as live selection."""
-    phase = byma_paper_spot_phase(p.now)
+    now = getattr(p, "now", None)
+    phase = byma_paper_spot_phase(now) if now is not None else None
     cut = p.shadow
-    live = (phase != "CLOSED" and p.shadow_fresh and cut.get("report", {}).get("phase") == phase
+    live = (phase not in {None, "CLOSED"} and p.shadow_fresh and cut.get("report", {}).get("phase") == phase
             and isinstance(cut["report"].get("entry_signal_lab"), dict))
-    if not live:
+    if now is not None and not live:
         cut = p.shadow_history
-    expected = "COMMITTED_COHERENT_SHADOW" if live else "HISTORICAL_COHERENT_SHADOW"
     source = "CURRENT.json · laboratorio de entrada SHADOW"
     report = cut.get("report") or {}
-    if cut["state"] != expected or age(report.get("as_of"), p.now) is None:
+    if now is None:
+        # Other readers can supply an already observed cut without projection clocks.
+        expected = "OBSERVE_ONLY"
+        accepted = p.shadow_fresh and utc_clock(report.get("as_of")) is not None
+        source += " · muestra observada"
+    else:
+        expected = "COMMITTED_COHERENT_SHADOW" if live else "HISTORICAL_COHERENT_SHADOW"
+        accepted = cut.get("state") == expected and age(report.get("as_of"), now) is not None
+        source += (" · Mercado cerrado · corte histórico" if phase == "CLOSED" else
+                   " · corte vigente" if live else " · corte histórico")
+    if not accepted:
         reason = ("La lectura rechazó la generación SHADOW."
                   if cut.get("reason") == "COMMITTED_GENERATION_REJECTED"
                   else "Falta una generación SHADOW íntegra con reloj verificable.")
         return Page(source, offset=p.offset, reason="Sin publicación verificable. " + reason)
-    if phase == "CLOSED":
-        source += " · Mercado cerrado · corte histórico"
-    else:
-        source += " · corte vigente" if live else " · corte histórico"
     entry = report.get("entry_signal_lab")
     if not isinstance(entry, dict) or not isinstance(entry.get("cohorts"), list):
         return Page(source, offset=p.offset, as_of=report["as_of"],
@@ -315,6 +321,14 @@ def _signal_lab_rows(p):
                     reason="El laboratorio requiere un reloj propio válido anterior o igual al de la generación.")
     rows = []
     cohorts = entry["cohorts"]
+    filters = getattr(p, "filters", {})
+    count = entry.get("cohort_total")
+    measured = entry.get("native_decisions_observed")
+    if not cohorts and (type(count) is not int or count != 0 or (type(measured) is int and measured > 0)):
+        declared = ((f"Decisiones nativas observadas: {measured}. " if type(measured) is int else "")
+                    + (f"Total declarado de cohortes: {count}. " if type(count) is int else ""))
+        return Page(source, offset=p.offset, as_of=entry["as_of"],
+                    reason=declared + "Faltan las filas de cohortes publicadas para este corte.")
     for row in cohorts:
         if not isinstance(row, dict):
             continue
@@ -323,7 +337,9 @@ def _signal_lab_rows(p):
             "strategy": row.get("strategy_id"), "cohort": row.get("variant"), "regime": row.get("regime"),
             "horizon_seconds": row.get("horizon_seconds"), "entry_hour_art": row.get("entry_hour_art"),
             "registry_version": row.get("registry_sha256"), "native_strategy_version": row.get("native_strategy_version"),
-            "state": UNKNOWN, "sample_size": row.get("observations"), "as_of": entry["as_of"],
+            "state": UNKNOWN, "sample_size": row.get("observations"), "as_of": entry["as_of"], "score": None,
+            "observations": row.get("observations"), "cohort_total": count,
+            "cohorts_truncated": entry.get("cohorts_truncated"),
             "entry_authority": False, "promotion": "Deshabilitada",
             "generation_id": cut.get("pointer", {}).get("generation_id"), "cut_state": expected, "source": source,
             "reason": "Cohorte SHADOW observada. Falta una muestra independiente para acreditar OOS.",
@@ -331,15 +347,14 @@ def _signal_lab_rows(p):
             "score_bucket_reason": "La publicación conserva la variante de la cohorte y su denominador.",
             "depth_reason": "La cohorte no publica una medición acreditada de profundidad por instrumento.",
         }
-        if all(not p.filters.get(key) or str(measures[key]).upper() == p.filters[key].upper()
+        if all(not filters.get(key) or str(measures[key]).upper() == filters[key].upper()
                for key in ("family", "currency", "strategy")):
             rows.append(measures)
-    count = entry.get("cohort_total")
     denominator = str(count) if type(count) is int and count >= len(cohorts) else "sin total acreditado"
     reason = (f"Cohortes del corte: {len(cohorts)}/{denominator}. "
               "Los filtros de esta tabla son familia, moneda y estrategia.")
     if not rows:
-        reason = "" if not cohorts or any(p.filters.get(k) for k in ("family", "currency", "strategy")) else reason
+        reason = "" if not cohorts or any(filters.get(k) for k in ("family", "currency", "strategy")) else reason
     return Page(source, rows[p.offset:p.offset + 10], len(rows), "AVAILABLE", p.offset, entry["as_of"],
                 reason, empty_message="El corte verificable no contiene cohortes en este alcance.")
 
