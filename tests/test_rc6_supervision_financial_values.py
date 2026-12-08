@@ -326,6 +326,7 @@ def test_timer_request_profile_and_runner_allow_verified_old_installation(monkey
     monkeypatch.setattr(host, "connection", lambda env: nullcontext(([], [], "unused")))
     monkeypatch.setattr(host, "ssh_run", transport)
     monkeypatch.setattr(probe.sys, "argv", ["probe", PRODUCT, tree, str(output)])
+    monkeypatch.setattr(probe, "request_slot", lambda _at: (TIMER_REQUEST["slot"], "20", TIMER_REQUEST))
     assert probe.main() == 0
     actual = json.loads(output.read_text())
     assert actual["product_sha"] == TIMER_REQUEST["product_sha"] != actual["requested_product_sha"]

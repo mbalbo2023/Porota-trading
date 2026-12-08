@@ -59,6 +59,9 @@ TIMER_PROPERTIES_BYTES = 16 * 1024
 LOCK_CUSTODY_DETAIL = "LOCK_CUSTODY_READONLY"
 LOCK_CUSTODY_BYTES = 16 * 1024
 SOURCE_CYCLE_LOCK = "iol-source-cycle.lock"
+NATIVE_SOURCE_DETAIL = "NATIVE_SOURCE_STATE_READONLY"
+NATIVE_SOURCE_BYTES = 128 * 1024
+NATIVE_SOURCE_ROWS = 64
 TIMER_PROPERTY_UNITS = ("porota-iol-shadow-collector-rc6.timer", "porota-iol-oauth-health-rc6.timer",
                         "porota-snapshot-postclose-rc6.timer")
 TIMER_PROPERTY_NAMES = ("TimersCalendar", "TimersMonotonic")
@@ -3154,6 +3157,205 @@ def lock_custody_diagnostic(product, tree, slot, request):
         return receipt
 
 
+def native_source_request(request, standard):
+    require(isinstance(request, dict) and set(request) == set(standard) | {"detail", "product_sha", "source_sha", "source_tree", "image_id"}
+            and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == NATIVE_SOURCE_DETAIL
+            and all(REVISION.fullmatch(str(request.get(key, ""))) for key in ("product_sha", "source_sha", "source_tree"))
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", str(request.get("image_id", ""))), "NATIVE_SOURCE_REQUEST_INVALID")
+
+
+def native_source_fields(value, *, codes=(), clocks=(), dates=(), hashes=(), numbers=(), flags=(), schemas=(), symbols=()):
+    """Unknown fields and free text cannot leave the fixed-file diagnostic."""
+    value = value if isinstance(value, dict) else {}
+    output = {}
+    for key in codes:
+        if key in value:
+            item = value[key]
+            output[key] = item if isinstance(item, str) and re.fullmatch(r"[A-Z0-9_]{1,100}", item) else None
+    for key in clocks:
+        if key in value:
+            output[key] = clock(value[key])
+    for key in dates:
+        if key in value:
+            item = value[key]
+            try:
+                output[key] = item if isinstance(item, str) and date.fromisoformat(item).isoformat() == item else None
+            except ValueError:
+                output[key] = None
+    for key in hashes:
+        if key in value:
+            item = value[key]
+            size = 40 if key in {"source_sha", "candidate_sha", "candidate_tree_sha", "deployment_sha"} else 64
+            output[key] = item if isinstance(item, str) and re.fullmatch(r"[0-9a-f]{" + str(size) + "}", item) else None
+    for key in numbers:
+        if key in value:
+            item = value[key]
+            output[key] = item if type(item) is int and 0 <= item <= 10**12 else None
+    for key in flags:
+        if key in value:
+            output[key] = value[key] if type(value[key]) is bool else None
+    for key in schemas:
+        if key in value:
+            item = value[key]
+            output[key] = item if isinstance(item, str) and re.fullmatch(r"(?:rc6|porota)[a-z0-9_.-]{0,123}", item) else None
+    for key in symbols:
+        if key in value:
+            item = value[key]
+            output[key] = item if isinstance(item, str) and re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,39}", item) else None
+    return output
+
+
+def native_source_file(path, limit):
+    """Read a fixed source object, enforcing aliases, size and stable identity."""
+    path = Path(path).absolute()
+    require(not any(item.is_symlink() for item in (path, *path.parents)), "NATIVE_SOURCE_ALIAS")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "NATIVE_SOURCE_NOT_REGULAR")
+        require(before.st_size <= limit, "NATIVE_SOURCE_READ_BUDGET")
+        raw = stream.read(limit + 1)
+        require(len(raw) <= limit, "NATIVE_SOURCE_READ_BUDGET")
+        after = os.fstat(stream.fileno())
+        named = path.lstat()
+        keys = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        require(all(getattr(before, key) == getattr(after, key) == getattr(named, key) for key in keys),
+                "NATIVE_SOURCE_CHANGED_DURING_SAMPLE")
+    body = json.loads(raw)
+    require(isinstance(body, dict), "NATIVE_SOURCE_OBJECT_REQUIRED")
+    return body, {"state": "OBSERVED", "bytes": len(raw), "maximum_bytes": limit,
+                  "sha256": sha256(raw).hexdigest(), "device": before.st_dev, "inode": before.st_ino,
+                  "mtime_ns": before.st_mtime_ns, "uid": before.st_uid, "gid": before.st_gid,
+                  "mode": oct(stat.S_IMODE(before.st_mode)), "stable_during_sample": True,
+                  "observed_at": datetime.now(timezone.utc).isoformat()}
+
+
+def native_fund_source_state(body):
+    maps = {name: mapping(body.get(name)) for name in ("fci_asset_references", "fci_nav_histories", "fci_nav_reads")}
+    require(all(len(items) <= 256 for items in maps.values()), "NATIVE_FCI_SYMBOL_BUDGET")
+    symbols = sorted(set().union(*maps.values()))
+    eligible = [item for item in symbols if isinstance(item, str) and re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,39}", item)]
+    result = native_source_fields(body, schemas=("schema",), codes=("source", "decision_effect"),
+        clocks=("refreshed_at", "observed_at"), flags=("real_money_authorized",))
+    rows = []
+    for symbol in eligible[:NATIVE_SOURCE_ROWS]:
+        asset, history, read = (items.get(symbol) for items in maps.values())
+        row = {"symbol": symbol, "asset_present": isinstance(asset, dict), "history_present": isinstance(history, dict),
+               "read_present": isinstance(read, dict)}
+        row["asset"] = native_source_fields(asset, codes=("market", "currency", "transport"), clocks=("observed_at",))
+        row["asset"]["description_present"] = isinstance(asset, dict) and isinstance(asset.get("description"), str) and bool(asset["description"])
+        row["read"] = native_source_fields(read, codes=("market", "state", "stage", "reason", "scope", "retry_policy", "currency", "requested_currency"),
+            clocks=("attempted_at", "retry_after"), hashes=("response_sha256",), numbers=("http_status", "status_code"))
+        row["history"] = native_source_fields(history, schemas=("schema",), symbols=("symbol",), codes=("source", "market", "currency", "asset_type", "last_read_state"),
+            clocks=("last_read_at",), dates=("requested_from", "requested_to"), hashes=("last_response_sha256",), numbers=("last_read_bar_count",))
+        marks = mapping(mapping(history).get("marks"))
+        require(len(marks) <= 1024, "NATIVE_FCI_MARK_BUDGET")
+        nav_dates = sorted(key for key in marks if isinstance(key, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", key))
+        row["history"].update(nav_date_count=len(nav_dates), invalid_nav_date_keys=len(marks)-len(nav_dates),
+            nav_dates=nav_dates[-64:], nav_dates_truncated=len(nav_dates)>64)
+        rows.append(row)
+    return result | {"symbols": rows, "symbol_count": len(eligible), "invalid_symbol_keys": len(symbols)-len(eligible),
+        "symbol_limit": NATIVE_SOURCE_ROWS, "truncated": len(eligible)>NATIVE_SOURCE_ROWS,
+        "map_counts": {name: len(items) for name, items in maps.items()}}
+
+
+def native_eod_source_state(body):
+    result = native_source_fields(body, schemas=("schema",), codes=("source", "scope", "state", "coverage_state", "reference_coverage_state", "required_cohort_state"),
+        dates=("session",), clocks=("known_at",), hashes=("source_sha", "source_cohort_sha256", "receipt_sha256"),
+        numbers=("required_native_series", "verified_native_series", "reference_required_native_series", "reference_verified_native_series", "pending_series", "attempted_this_run", "target_exact_keys"),
+        flags=("density_authority", "paper_entry_authority", "all_families_approved"))
+    targets, entries = mapping(body.get("targets")), mapping(body.get("entries"))
+    require(len(targets) <= 4096 and len(entries) <= 4096, "NATIVE_EOD_TARGET_BUDGET")
+    keys = sorted(set(targets) | set(entries))
+    eligible = [key for key in keys if isinstance(key, str) and re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,39}\|[A-Z0-9_]{1,20}", key)]
+    rows = []
+    for key in eligible[:NATIVE_SOURCE_ROWS]:
+        target, entry = mapping(targets.get(key)), mapping(entries.get(key))
+        parts = key.split("|")
+        row = {"symbol": parts[0], "market": parts[1], "target_present": key in targets, "entry_present": key in entries,
+               "required": target.get("required") if type(target.get("required")) is bool else None}
+        identities = target.get("keys") if isinstance(target.get("keys"), list) else []
+        row["identity_count"] = len(identities)
+        row["identities"] = [checked for value in identities[:8] if (checked := exact_contract(value))]
+        row["identities_truncated"] = len(identities)>8
+        row.update(native_source_fields(entry, codes=("state", "reason"), clocks=("last_query_at", "retry_after", "first_known_at"), hashes=("capture_sha256",)))
+        capture = entry.get("capture")
+        row["capture_present"] = isinstance(capture, dict)
+        row["capture"] = native_source_fields(capture, schemas=("schema",), symbols=("symbol",), codes=("state", "source", "type", "currency", "market", "settlement", "readiness", "price_basis", "adjustment_basis"),
+            dates=("session",), clocks=("known_at", "asset_observed_at"), hashes=("asset_sha256", "response_sha256"), flags=("density_authority",))
+        bar = mapping(mapping(capture).get("bar"))
+        row["capture"]["bar_fields_present"] = [name for name in ("open", "high", "low", "close", "volume", "provider_bar_at") if name in bar]
+        row["capture"].update(native_source_fields(bar, clocks=("provider_bar_at",)))
+        rows.append(row)
+    for name in ("reason_counts", "reference_reason_counts"):
+        raw = mapping(body.get(name))
+        result[name] = {key: count(raw[key]) for key in sorted(raw)[:64] if code(key)}
+    return result | {"entries": rows, "target_count": len(targets), "entry_count": len(entries), "native_series_count": len(eligible),
+        "invalid_series_keys": len(keys)-len(eligible), "row_limit": NATIVE_SOURCE_ROWS, "truncated": len(eligible)>NATIVE_SOURCE_ROWS}
+
+
+def native_technical_source_state(body):
+    result = native_source_fields(body, schemas=("source",), codes=("audit_kind", "ledger_status", "real_money_state"),
+                                  clocks=("generated_at",), numbers=("schema_version",))
+    release = mapping(body.get("release"))
+    result["release"] = native_source_fields(release, hashes=("candidate_sha", "candidate_tree_sha", "deployment_sha", "download_receipt_sha256"))
+    image = release.get("image_id")
+    result["release"]["image_id"] = image if isinstance(image, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", image) else None
+    milestones = mapping(body.get("milestones"))
+    result["milestones"] = {}
+    for key in ("M" + str(number) for number in range(12)):
+        if key in milestones and isinstance(milestones[key], dict):
+            row = milestones[key]
+            result["milestones"][key] = native_source_fields(row, codes=("state", "claim_status", "implementation_status", "work_status", "evidence_state", "evidence_status"),
+                clocks=("evaluated_at", "observed_at", "evidence_at", "last_check")) | {
+                    "criteria_count": len(mapping(row.get("criteria_evidence"))), "context_count": len(mapping(row.get("context_evidence")))}
+    return result
+
+
+def native_source_diagnostic(product, tree, slot, request):
+    native_source_request(request, {"schema": REQUEST, "slot": slot})
+    candidate, source = locate_installed_source()
+    sys.path.insert(0, str(source))
+    from cg_paper_workspace import artifact_root
+    from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot, no_alias
+    from scripts.porota_rootless_jobs import scheduler_lock, verified_host
+
+    identity = Identity.current()
+    with scheduler_lock(identity):
+        _manager, current, _release = verified_host(ROOT, identity)
+        require((current["deployment_sha"], current["source_sha"], current["source_tree"], current["image_id"])
+                == (request["product_sha"], request["source_sha"], request["source_tree"], request["image_id"])
+                and candidate == request["source_sha"], "NATIVE_SOURCE_INSTALLED_RELEASE_MISMATCH")
+        database = no_alias(ROOT / DB_RELATIVE)
+        before = database_snapshot(database)
+        require(before == current["database"] and current["health"]["orders_guard"] == "BLOCKED"
+                and type(before.get("real_orders_sent")) is int and before["real_orders_sent"] == 0, "PAPER_DATABASE_SAFETY")
+        probes = (("fci", ROOT / "data/market/iol_family_reference_latest.json", 8*1024**2, native_fund_source_state),
+                  ("eod", artifact_root(database) / "iol_daily_eod_latest.json", 4*1024**2, native_eod_source_state),
+                  ("daily_technical", ROOT / "data/validation/validation_milestones_compact_rc6.json", 256*1024, native_technical_source_state))
+        observations = {}
+        for name, path, ceiling, project in probes:
+            try:
+                body, metadata = native_source_file(path, ceiling)
+                observations[name] = {"file": metadata, "data": project(body)}
+            except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+                observations[name] = {"file": {"state": "NO_VERIFICADO", "reason": code(str(exc)) or "NATIVE_SOURCE_READ_UNAVAILABLE"}}
+        after = database_snapshot(database)
+        require(after == before and type(after.get("real_orders_sent")) is int and after["real_orders_sent"] == 0,
+                "NATIVE_SOURCE_DATABASE_OR_GUARD_CHANGED")
+        receipt = {"schema": SCHEMA, "state": "OBSERVED", "slot": slot,
+            "observed_at": datetime.now(timezone.utc).isoformat(), "requested_product_sha": product,
+            "requested_source_tree": tree, "product_sha": current["deployment_sha"], "source_sha": candidate,
+            "source_tree": current["source_tree"], "image_id": current["image_id"], "release_attempt": current["attempt"],
+            "native_source_state": {"scope": NATIVE_SOURCE_DETAIL, **observations, "maximum_rows_per_source": NATIVE_SOURCE_ROWS,
+                "raw_provider_payload_exported": False, "prices_exported": False,
+                "cross_file_atomic_snapshot": False}, "database_identity": before,
+            "orders_guard": "BLOCKED", "real_orders_sent": before["real_orders_sent"], "real_orders_sent_after": after["real_orders_sent"],
+            "read_only": True, "provider_requests_generated": 0, "ppi_watch_queried": False, "host_db_writes": 0, "browser_used": False}
+        require(len(json.dumps(receipt, allow_nan=False).encode()) <= NATIVE_SOURCE_BYTES, "NATIVE_SOURCE_RECEIPT_LIMIT")
+        return receipt
+
+
 def financial_request(request, standard, product=None):
     """One manual census, never a supervisor, provider call or deployment.
 
@@ -3522,6 +3724,9 @@ def request_slot(now):
     standard = {"schema": REQUEST, "slot": slot}
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
+    if isinstance(request, dict) and request.get("detail") == NATIVE_SOURCE_DETAIL:
+        native_source_request(request, standard)
+        return slot, "22", request
     if isinstance(request, dict) and request.get("detail") == LOCK_CUSTODY_DETAIL:
         lock_custody_request(request, standard)
         return slot, "21", request
@@ -3596,22 +3801,23 @@ def main():
         require(REVISION.fullmatch(product) and REVISION.fullmatch(tree), "SUPERVISION_PRODUCT_IDENTITY_INVALID")
         slot, profile, census = request_slot(datetime.now(ART))
         args = ("/usr/bin/python3", "-I", "-B", "-", "--remote", product, tree, slot, profile)
-        if profile in {"19", "20", "21"}:
+        if profile in {"19", "20", "21", "22"}:
             args = ("/usr/bin/timeout", "--kill-after=1s", "25s" if profile == "20" else "15s", *args)
         if census is not None:
-            if profile in {"20", "21"}:
-                validator = timer_properties_request if profile == "20" else lock_custody_request
+            if profile in {"20", "21", "22"}:
+                validator = {"20": timer_properties_request, "21": lock_custody_request, "22": native_source_request}[profile]
                 validator(census, {"schema": REQUEST, "slot": slot})
             else:
                 require(census["product_sha"] == product, "SESSION_AUDIT_PRODUCT_CHANGED")
             args += (base64.urlsafe_b64encode(json.dumps(census).encode()).decode(),)
         with connection(os.environ) as (ssh, _scp, _target):
             proc = ssh_run(ssh, args,
-                           data=host_probe_source(profile), timeout={"12": 965, "16": 115, "17": 115, "18": 155, "19": 20, "20": 30, "21": 20}.get(profile, 60))
+                           data=host_probe_source(profile), timeout={"12": 965, "16": 115, "17": 115, "18": 155, "19": 20, "20": 30, "21": 20, "22": 20}.get(profile, 60))
         require(proc.returncode == 0, "SUPERVISION_HOST_READ_FAILED")
         require(profile != "19" or len(proc.stdout) <= FINANCIAL_BYTES, "FINANCIAL_RECEIPT_LIMIT")
         require(profile != "20" or len(proc.stdout) <= TIMER_PROPERTIES_BYTES, "TIMER_PROPERTIES_RECEIPT_LIMIT")
         require(profile != "21" or len(proc.stdout) <= LOCK_CUSTODY_BYTES, "LOCK_CUSTODY_RECEIPT_LIMIT")
+        require(profile != "22" or len(proc.stdout) <= NATIVE_SOURCE_BYTES, "NATIVE_SOURCE_RECEIPT_LIMIT")
         receipt = decode_receipt(proc.stdout)
         if profile in {"16", "17"} and receipt.get("encoding") == "gzip+base64":
             from io import BytesIO
@@ -3623,9 +3829,9 @@ def main():
         require(receipt.get("schema") == SCHEMA and receipt.get("slot") == slot, "SUPERVISION_RECEIPT_INVALID")
         if receipt.get("state") != "OBSERVED":
             raise ValueError(code(receipt.get("reason")) or "SUPERVISION_HOST_READ_UNAVAILABLE")
-        verified_tree = (receipt.get("source_tree") == tree if profile not in {"10", "11", "20", "21"} else
+        verified_tree = (receipt.get("source_tree") == tree if profile not in {"10", "11", "20", "21", "22"} else
                          receipt.get("requested_source_tree") == tree and REVISION.fullmatch(receipt.get("source_tree", "")))
-        expected_product = census["product_sha"] if profile in {"20", "21"} else product
+        expected_product = census["product_sha"] if profile in {"20", "21", "22"} else product
         require(receipt.get("product_sha") == expected_product and verified_tree
                 and receipt.get("read_only") is True and receipt.get("ppi_watch_queried") is False
                 and receipt.get("orders_guard") == "BLOCKED"
@@ -3660,11 +3866,20 @@ def main():
                     and type(receipt.get("real_orders_sent_after")) is int and receipt["real_orders_sent_after"] == 0
                     and receipt.get("host_db_writes") == 0 and receipt.get("browser_used") is False,
                     "LOCK_CUSTODY_RECEIPT_SAFETY_MISMATCH")
-        if profile in {"19", "20", "21"}:
+        if profile == "22":
+            require(receipt.get("requested_product_sha") == product
+                    and all(receipt.get(key) == census[key] for key in ("source_sha", "source_tree", "image_id"))
+                    and receipt["native_source_state"]["scope"] == NATIVE_SOURCE_DETAIL
+                    and receipt["native_source_state"].get("raw_provider_payload_exported") is False
+                    and receipt["native_source_state"].get("prices_exported") is False
+                    and type(receipt.get("real_orders_sent_after")) is int and receipt["real_orders_sent_after"] == 0
+                    and receipt.get("host_db_writes") == 0 and receipt.get("browser_used") is False,
+                    "NATIVE_SOURCE_RECEIPT_SAFETY_MISMATCH")
+        if profile in {"19", "20", "21", "22"}:
             receipt["audit_script_sha256"] = sha256(host_probe_source(profile)).hexdigest()
             audit_commit = os.getenv("GITHUB_SHA", "")
             receipt["audit_commit_sha"] = audit_commit if REVISION.fullmatch(audit_commit) else None
-            ceiling = {"19": FINANCIAL_BYTES, "20": TIMER_PROPERTIES_BYTES, "21": LOCK_CUSTODY_BYTES}[profile]
+            ceiling = {"19": FINANCIAL_BYTES, "20": TIMER_PROPERTIES_BYTES, "21": LOCK_CUSTODY_BYTES, "22": NATIVE_SOURCE_BYTES}[profile]
             require(len(json.dumps(receipt, allow_nan=False).encode()) <= ceiling, "SUPERVISION_RECEIPT_SIZE_LIMIT")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         receipt = {"schema": SCHEMA, "state": "NO_VERIFICADO", "slot": slot,
@@ -3680,11 +3895,12 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile, *extra = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21"},
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22"},
                     "SUPERVISION_PROFILE_INVALID")
-            require(len(extra) == int(profile in {"2", "14", "15", "16", "17", "19", "20", "21"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
+            require(len(extra) == int(profile in {"2", "14", "15", "16", "17", "19", "20", "21", "22"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
             census = json.loads(base64.urlsafe_b64decode(extra[0])) if extra else None
-            receipt = (lock_custody_diagnostic(product, tree, slot, census) if profile == "21" else
+            receipt = (native_source_diagnostic(product, tree, slot, census) if profile == "22" else
+                       lock_custody_diagnostic(product, tree, slot, census) if profile == "21" else
                        timer_properties_diagnostic(product, tree, slot, census) if profile == "20" else
                        financial_values_diagnostic(product, tree, slot, census) if profile == "19" else
                        full_database_diagnostic(product, tree, slot, source_counts=profile == "18") if profile in {"12", "18"} else
