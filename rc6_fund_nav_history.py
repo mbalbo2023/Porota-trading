@@ -17,6 +17,7 @@ from rc6_cafci_fci_reference import FCI_COMPARISON_SHA256, dated_iol_fund_compar
 SCHEMA = "rc6.fci.daily-nav-history.v2"
 LEGACY_SCHEMA = "rc6.fci.daily-nav-history.v1"
 MAX_MARKS = 64
+NATIVE_NAV_REFERENCE_POLICY = "LAST_KNOWN_NAV_PAPER_MODEL"
 ARCHIVE_FILE = Path(__file__).parent / "rc6_shadow_runtime/fci_iol_history_20261205.json"
 # The independent IOL receipt is also recorded in the dated IOL/CAFCI comparison.
 ARCHIVE_SHA256 = "7a7b28f59c58ff17009bd87205f9af273e2bf2552791c982bebaae8cde64f562"
@@ -202,9 +203,38 @@ def required_valuation_date(at):
     return business_date(day, -1)
 
 
+def latest_eligible_nav(marks, at, *, minimum_date=None):
+    """Select one causal native NAV above the settlement model's age floor.
+
+    Consumers first use observed_history to verify exact symbol/currency and
+    capture provenance. This shared selection still checks valuation/knowledge
+    clocks and known conflicts, so a newer nonsettlement-date NAV never needs
+    an artificial bar on the BYMA floor, or a same-day/future substitute.
+    """
+    at = aware_datetime(at)
+    floor = required_valuation_date(at)
+    if minimum_date is not None:
+        if type(minimum_date) is not date:
+            raise ValueError("FCI_NAV_REFERENCE_FLOOR_INVALID")
+        floor = max(floor, minimum_date)
+    today = at.astimezone(TZ).date()
+    eligible = []
+    for key, mark in marks.items():
+        day = date.fromisoformat(key)
+        known, native = aware_datetime(mark["known_at"]), aware_datetime(mark["provider_bar_at"])
+        if (mark["valuation_date"] != key or native.astimezone(TZ).date() != day or native > known):
+            raise ValueError("FCI_DAILY_NAV_PROVENANCE_INVALID")
+        nav_text(mark["nav"])
+        conflict = mark.get("conflict_known_at")
+        if (floor <= day < today and known <= at
+                and (not conflict or aware_datetime(conflict) > at)):
+            eligible.append(key)
+    return marks[max(eligible)] if eligible else None
+
+
 def daily_read_due(history, now):
     now = aware_datetime(now)
-    required = required_valuation_date(now).isoformat()
+    required_valuation_date(now)  # Keep the audited-calendar guard on empty history.
     if not history:
         return True
     last = aware_datetime(history["last_read_at"])
@@ -212,7 +242,7 @@ def daily_read_due(history, now):
     if last > now:
         raise ValueError("FCI_DAILY_HISTORY_CAPTURE_REWIND")
     marks = observed_history(history, history["symbol"], history["currency"], now)
-    if required in marks:
+    if latest_eligible_nav(marks, now) is not None:
         return False
     return (last.astimezone(TZ).date() < day or
             (now - last).total_seconds() >= 3600)

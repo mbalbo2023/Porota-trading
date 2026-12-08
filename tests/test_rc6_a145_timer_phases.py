@@ -153,6 +153,8 @@ def test_source_lock_is_global_and_nonblocking(tmp_path, monkeypatch):
     market.mkdir()
     runner = StubRunner(market)
     lock = tmp_path / "source.lock"
+    # A busy-lock test must satisfy the shared private custody contract first.
+    lock.touch(mode=0o600)
     with lock.open("w") as stream:
         fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(dispatch.SourceCycleBlocked, match="SOURCE_CYCLE_LOCK_BUSY"):

@@ -40,7 +40,8 @@ def _paper_guard(source):
 
 def _fci_metadata(store, now):
     """Inspect the already received typed FCI reference; never construct a client."""
-    from rc6_fund_nav_history import observed_history, observed_iol_redemption_terms, required_valuation_date
+    from rc6_fund_nav_history import (NATIVE_NAV_REFERENCE_POLICY, latest_eligible_nav, observed_history,
+                                      observed_iol_redemption_terms, required_valuation_date)
     from rc6_fund_paper_runtime import _reference
     from rc6_iol_family_reference import _fund_asset_reference_valid
 
@@ -71,11 +72,14 @@ def _fci_metadata(store, now):
                 history = histories.get(symbol)
                 marks = observed_history(history, symbol, asset["currency"], now)
                 valid_histories += 1
-                required_ready += int(required in marks)
+                selected = latest_eligible_nav(marks, now)
+                required_ready += int(selected is not None)
                 last = max(marks, default=None)
                 row.update(latest_nav_date=last, nav_known_at=marks[last]["known_at"] if last else None,
+                           selected_native_nav_date=selected["valuation_date"] if selected else None,
+                           selected_native_nav_known_at=selected["known_at"] if selected else None,
                            last_read_at=history["last_read_at"], last_read_state=history.get("last_read_state"),
-                           nav_freshness=("REQUIRED_NAV_AVAILABLE" if required in marks else
+                           nav_freshness=("REQUIRED_NAV_AVAILABLE" if selected is not None else
                                           "NAV_STALE" if last else "NO_DATED_NAV"))
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 row["reason"] = _error(exc)
@@ -84,11 +88,15 @@ def _fci_metadata(store, now):
         return {"state": "OBSERVED" if valid_assets else "UNAVAILABLE", "native_assets": valid_assets, "nav_histories": valid_histories,
                 "dated_terms_ready": terms_ready, "required_nav_ready": required_ready,
                 "availability": "AVAILABLE" if required_ready else "UNAVAILABLE", "required_nav_date": required, "symbols": rows,
+                "minimum_nav_date": required, "availability_scope": "CAUSAL_NATIVE_NAV_ONLY", "paper_entry_authority": False,
+                "nav_reference_policy": NATIVE_NAV_REFERENCE_POLICY, "nav_reference_evaluated_at": now.isoformat(),
                 "sample_truncated": len(assets) > 64, "symbol_limit": 64}
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return {"state": "NO_VERIFICADO", "reason": _error(exc), "native_assets": None,
                 "nav_histories": None, "dated_terms_ready": None, "required_nav_ready": None,
                 "availability": "UNAVAILABLE", "required_nav_date": required,
+                "minimum_nav_date": required, "availability_scope": "CAUSAL_NATIVE_NAV_ONLY", "paper_entry_authority": False,
+                "nav_reference_policy": NATIVE_NAV_REFERENCE_POLICY, "nav_reference_evaluated_at": now.isoformat(),
                 "symbols": [], "symbol_limit": 64}
 
 

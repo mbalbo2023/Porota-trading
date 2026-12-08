@@ -286,7 +286,11 @@ def test_shared_source_deferred_does_not_refresh_or_invalidate_known_fund_nav(na
 
 def test_native_entry_keeps_more_recent_native_nav_separate_from_settlement_floor(native):
     store, broker, clock, path, publish, tick, _ = native
-    publish("2026-12-07", "13")
+    ref = publish("2026-12-07", "13")
+    # No synthetic/exact BYMA-floor bar is required when a more recent
+    # causal native NAV is the only valuation the provider actually returned.
+    del ref["fci_nav_histories"][SYMBOL]["marks"]["2026-12-04"]
+    path.write_text(json.dumps(ref))
     result = tick()
     assert result["state"] == "SUBSCRIBE_REQUESTED", result
     with store.connect() as db:

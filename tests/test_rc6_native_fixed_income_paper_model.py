@@ -147,6 +147,120 @@ def test_versioned_model_starts_exit_signer_without_private_policy_file(model_en
     assert model["quantity_model"] == "VERSIONED_IOL_INTRADAY_PAPER_ASSUMPTIONS"
 
 
+def test_native_letter_partial_and_final_sales_reconcile_in_historical_consumers(
+        tmp_path, tmp_path_factory, monkeypatch, model_env):
+    """A native sale is never a generic spot fill, including a partial LETRA."""
+    from pathlib import Path
+    from cd_spot_ledger import partition
+    from cg_paper_workspace import runtime_store
+    import rc6_fixed_income_paper_market_sale as sale
+    import rc6_monthly_learning as monthly
+    import rc6_paper_retrospective as retrospective
+
+    path = tmp_path / "letter-partials.sqlite"
+    monkeypatch.setenv("PAPER_INITIAL_CAPITAL_ARS", "10000000")
+    spec = contract("S29E7", "LETRAS")
+    signer = Ed25519PrivateKey.generate()
+    public = signer.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    monkeypatch.setattr(causal, "PINNED_RELEASE_SHA256", model_env)
+    monkeypatch.setattr(causal, "PINNED_DECISION_SIGNER_KEY_SHA256", causal._sha(public))
+    store = runtime_store(path)
+    actual_sale = sale.apply_paper_market_sale
+    partials = []
+
+    def sell_half_first(*args, **kwargs):
+        if not partials:
+            kwargs["nominal"] = "5"
+        result = actual_sale(*args, **kwargs)
+        partials.append(result)
+        return result
+
+    monkeypatch.setattr(sale, "apply_paper_market_sale", sell_half_first)
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, spec.key) as (server, client, http, _):
+        http.price = 99
+        q = current_quote(server, client, http, spec, AT)
+        broker = PaperBroker(store, initial_cash="10000000", risk_pct=".01",
+                             economics_mode="BINDING", clock_fn=lambda: http.now.isoformat())
+        store.add_quote(q)
+        broker.on_quote(q)
+        positions = store.open_positions()
+        with store.connect() as db:
+            last = db.execute("SELECT reason,features_json FROM paper_decisions ORDER BY id DESC LIMIT 1").fetchone()
+        assert len(positions) == 1, (last[0], json.loads(last[1]))
+        position, = positions
+        register(client, "exit_reader")
+        reader = IOLGatewayMarketReader(client, consumer="exit_reader", clock=lambda: http.now)
+        monkeypatch.setattr(gateway, "IOLGatewayClient", type(client))
+        monkeypatch.setattr(gateway, "iol_gateway_socket_path", lambda _: server.socket_path)
+        witness = ExitReaderSaleWitness(store, exit_signer=signer)
+        supervisor = PositionExitSupervisor(broker, clock_fn=lambda: http.now.isoformat())
+        monkeypatch.setattr(causal, "_now", lambda: http.now.isoformat())
+
+        def collect():
+            return _collect_iol_exit_round(reader, store, PaperSessionPolicy(), http.now.isoformat(),
+                Event(), beat=lambda: None, deadline_seconds=120, sale_witness=witness)[0]
+
+        http.now = AT + timedelta(minutes=35)
+        cuts = []
+        for expected in ("EXIT_PARTIAL", "CLOSED"):
+            assert collect() == "READY"
+            pending = supervisor.supervise(position, store.latest_quote(position), http.now.isoformat())
+            assert pending.reason == "FI_NATIVE_SIGNED_BOOK2_PENDING", pending
+            http.now += timedelta(milliseconds=10)
+            witness.acknowledge(position["paper_id"])
+            http.now += timedelta(seconds=2)
+            http.price = 100 if expected == "EXIT_PARTIAL" else 101
+            assert collect() == "READY"
+            result = supervisor.supervise(position, store.latest_quote(position), http.now.isoformat())
+            assert result.state == expected, result
+            cuts.append(http.now)
+            if expected == "EXIT_PARTIAL":
+                position, = PaperStore(str(path)).open_positions()
+                assert Decimal(position["quantity"]) == 5
+                http.now += timedelta(seconds=2)
+
+    # Select this isolated fixture as the historical reader's native source;
+    # the trading fixture above uses its ordinary explicit-store constructor.
+    monkeypatch.setenv("PAPER_V17_DB_PATH", str(path))
+    with store.connect() as db:
+        db.execute("BEGIN")
+        root = db.execute("SELECT * FROM paper_positions").fetchone()
+        fills = [dict(row) for row in db.execute("SELECT * FROM paper_fills ORDER BY id")]
+        before = tuple(db.execute("SELECT COUNT(*),SUM(id) FROM paper_fills").fetchone())
+        assert [row["side"] for row in fills] == ["BUY_SIMULATED", "SELL_SIMULATED", "SELL_SIMULATED"]
+        assert db.execute("SELECT COUNT(*) FROM paper_spot_sales").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM paper_fi_native_sales").fetchone()[0] == 2
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+        expected_gross = sum((Decimal(row["quantity"]) * (Decimal(row["price"]) - Decimal(root["entry_price"]))
+                              * spec.cash_multiplier for row in fills[1:]), Decimal(0))
+        expected_fees = sum((Decimal(row["costs"]) for row in fills), Decimal(0))
+        for cut, quantity, realized in ((cuts[0] - timedelta(microseconds=1), 10, 0),
+                                        (cuts[0], 5, 1), (cuts[1], 0, 2)):
+            remaining, slices = partition(db, root, cut)
+            assert (Decimal(remaining["quantity"]) if remaining else Decimal(0)) == quantity
+            assert len(slices) == realized
+            assert sum((Decimal(row["quantity"]) for row in slices), Decimal(0)) + quantity == 10
+            if realized == 2:
+                assert sum((Decimal(row["entry_cost"]) for row in slices), Decimal(0)) == Decimal(root["entry_cost"])
+                assert sum((Decimal(row["gross_pnl"]) for row in slices), Decimal(0)) == expected_gross
+                assert sum((Decimal(row["net_pnl"]) for row in slices), Decimal(0)) == expected_gross - expected_fees
+        assert tuple(db.execute("SELECT COUNT(*),SUM(id) FROM paper_fills").fetchone()) == before
+    for cut, quantity, realized in ((cuts[0], 5, 1), (cuts[1], 0, 2)):
+        summary = retrospective.materialize(at=cut)
+        report = json.loads(Path(summary["path"]).read_text())
+        row, = report["operations"]
+        assert report["state"] == "COMPLETE" and row["ledger_state"] == "RECONCILED"
+        assert Decimal(row["remaining_quantity"]) == quantity and row["realized_slices"] == realized
+        assert report["totals"]["unreconciled_spot_positions"] == 0
+    with store.connect() as db:
+        db.executescript(monthly.SOURCE_SCHEMA)
+        result = monthly._position_totals(db, AT - timedelta(days=1), cuts[-1] + timedelta(days=1))
+        assert result["close_state"] == "RECONCILED" and result["sample_size"] == 1
+        assert Decimal(result["costs"]) == expected_fees
+        assert Decimal(result["net_pnl"]) == expected_gross - expected_fees
+        assert tuple(db.execute("SELECT COUNT(*),SUM(id) FROM paper_fills").fetchone()) == before
+
+
 def test_recorded_buy_cannot_extend_model_horizon_before_cash_commit(
         tmp_path, tmp_path_factory, monkeypatch, model_env):
     spec = contract("AL30", "BONOS")
