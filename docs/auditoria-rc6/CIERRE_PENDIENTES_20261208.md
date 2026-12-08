@@ -112,3 +112,21 @@ resultados FCI del artefacto anterior: impide promover ese paquete. La
 corrección genera un candidato/artefacto nuevo y exige el mismo postflight
 físico y visual. El resultado final se publica en #1093 con coordenadas
 exactas, sin atribuir evidencia del #252 a un SHA nuevo.
+
+La revisión independiente agregó una defensa contra otro falso rechazo: el
+control posterior del servicio compara su configuración y los bytes de los
+archivos, no `ActiveState` ni los PID/tiempos/códigos transitorios que systemd
+incluye en ExecStart. Una activación legítima no modifica el contrato. La
+regresión acepta ese cambio de estado y sigue rechazando drift de configuración.
+El recibo publica el perfil exacto observado sin exportar el comando completo.
+
+## Evidencia física del ejecutor de salida FI nativo
+
+El probe leía `runtime-health.json.fixed_income_sale`, pero su clasificador
+conservaba el objeto sólo si se solicitaba el modelo histórico PPI. Ese flag
+no representa el nuevo modelo nativo IOL. El postflight ahora contrasta el
+modelo IOL esperado del release con el estado del signer, su PID del child
+EXIT y hashes públicos de política/release/clave. Exporta únicamente campos
+tipados permitidos, sin claves privadas ni texto libre de errores. Mantiene
+las verificaciones del camino PPI. Este recibo acredita el signer instalado,
+no la disponibilidad de fuente, VN, flujo ni entrada de un instrumento.

@@ -184,11 +184,22 @@ def test_source_dispatch_requires_release_database_identity_before_children(tmp_
 
 
 @pytest.mark.parametrize("already_installed", [False, True])
-def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypatch, already_installed):
+@pytest.mark.parametrize("postclose_user", ["porotaadmin", "root"])
+@pytest.mark.parametrize("postclose_drift", [None, "fragment", "dropin"])
+def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypatch, already_installed,
+                                                           postclose_user, postclose_drift):
     monkeypatch.setattr(units, "UNIT_ROOT", tmp_path)
     monkeypatch.setattr(units, "checked_path", lambda *a, **kw: None)
     account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name="porotaadmin", pw_dir="/home/porotaadmin")
     health = "porota-iol-oauth-health-rc6.service"
+    postclose_base = _writer_postclose_properties(tmp_path, account, postclose_user,
+                                                "1000" if postclose_user == account.pw_name else "")
+    postclose_fragment = tmp_path / units.POSTCLOSE
+    fragment_before = postclose_fragment.read_bytes()
+    postclose_dropin = tmp_path / (units.POSTCLOSE + ".d") / "90-postclose.conf"
+    postclose_dropin.parent.mkdir()
+    postclose_dropin.write_bytes(b"[Service]\nTimeoutStartSec=5min\n")
+    postclose_base["DropInPaths"] = str(postclose_dropin)
     if already_installed:
         for unit in units.LEGACY:
             path = tmp_path / (unit + ".d") / units.OVERRIDE
@@ -203,6 +214,10 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
         commands.append(args)
         if args == ("daemon-reload",):
             updated = True
+            if postclose_drift == "fragment":
+                postclose_fragment.write_bytes(fragment_before + b"\n# unexpected source drift\n")
+            elif postclose_drift == "dropin":
+                postclose_dropin.write_bytes(b"[Service]\nTimeoutStartSec=7min\n")
     def properties(unit, keys):
         if keys == units.TIMER_KEYS:
             state = {"LoadState": "loaded", "ActiveState": "active", "Triggers": unit.removesuffix(".timer") + ".service"}
@@ -214,9 +229,11 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
                              NeedDaemonReload="no", TimersCalendar=" ".join("{ OnCalendar=" + value + " ; }" for value in sorted(calendar)))
             return state
         if unit == units.POSTCLOSE:
-            return {"LoadState":"loaded", "FragmentPath":str(tmp_path / unit), "NeedDaemonReload":"no",
-                    "User":account.pw_name, "Group":"1000", "WorkingDirectory":"/opt/porota-trading", "DropInPaths":"",
-                    "ExecStart":"{ argv[]=" + units.launcher_command(account, unit) + " ; }"}
+            # Activation and execution traces can change while a timer is
+            # legitimately firing; neither is persistent service configuration.
+            trace = " ; pid=456 ; start_time=new ; code=exited ; status=0 ; }" if updated else " ; pid=123 ; start_time=old ; code=(null) ; }"
+            return postclose_base | {"ActiveState":"active" if updated else "inactive",
+                                     "ExecStart":postclose_base["ExecStart"].replace(" ; }", trace)}
         path = tmp_path / (unit + ".d") / units.OVERRIDE
         installed = updated or already_installed
         directory = "/opt/porota-trading" if unit != health or updated else "/fixture/restricted"
@@ -229,7 +246,17 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
     monkeypatch.setattr(units, "properties", properties)
     assert units.reconcile(account, install=False)["state"] == "PREFLIGHT_OK"
     assert commands == []
-    assert units.reconcile(account, install=True)["state"] == "EFFECTIVE"
+    if postclose_drift:
+        with pytest.raises(units.UnitVerificationError, match="IOL_POSTCLOSE_SERVICE_CHANGED") as error:
+            units.reconcile(account, install=True)
+        assert error.value.checks == {"same_service_config":False}
+        return
+    receipt = units.reconcile(account, install=True)
+    assert receipt["state"] == "EFFECTIVE"
+    assert receipt["postclose_timer"]["same_service_config"] is True
+    assert receipt["postclose_timer"]["execution_profile"] == ("ROOT_RUNUSER" if postclose_user == "root" else "DIRECT_ACCOUNT")
+    assert postclose_fragment.read_bytes() == fragment_before
+    assert postclose_dropin.read_bytes() == b"[Service]\nTimeoutStartSec=5min\n"
     changing = (health,) if already_installed else tuple(units.LEGACY)
     assert commands == [("stop", *changing), ("daemon-reload",)] + ([] if already_installed else [("restart", units.POSTCLOSE_TIMER)])
     assert not (tmp_path / (units.POSTCLOSE + ".d") / units.OVERRIDE).exists()

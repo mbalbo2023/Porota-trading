@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import grp
+from hashlib import sha256
 import os
 from pathlib import Path
 import pwd
@@ -84,7 +85,7 @@ def working_directory_effective(service, unit):
     return unit != IOL_HEALTH or service.get("WorkingDirectory") == str(PRODUCT_ROOT)
 
 
-def verified_postclose_service(account):
+def verified_postclose_service(account, *, configuration=False):
     service = properties(POSTCLOSE, SERVICE_KEYS)
     fragment = UNIT_ROOT / POSTCLOSE
     checked_path(fragment, 0)
@@ -112,6 +113,7 @@ def verified_postclose_service(account):
     if not all(checks[key] for key in ("loaded", "fragment_path", "working_directory", "daemon_reloaded",
                                      "single_execstart", "canonical_execution_profile")):
         raise UnitVerificationError("IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED", checks)
+    dropin_hashes = []
     for item in service.get("DropInPaths", "").split():
         dropin = Path(item)
         require(dropin.parent == UNIT_ROOT / (POSTCLOSE + ".d"), "IOL_POSTCLOSE_SERVICE_DROPIN_UNREVIEWED")
@@ -131,6 +133,19 @@ def verified_postclose_service(account):
                       for line in lines if "=" in line)}
         if not all(checks.values()):
             raise UnitVerificationError("IOL_POSTCLOSE_SERVICE_DROPIN_UNREVIEWED", checks)
+        dropin_hashes.append((str(dropin), sha256(raw).hexdigest()))
+    if configuration:
+        require(fragment.stat().st_size <= 65536, "IOL_POSTCLOSE_SERVICE_FRAGMENT_READ_BUDGET")
+        raw = fragment.read_bytes()
+        require(len(raw) <= 65536, "IOL_POSTCLOSE_SERVICE_FRAGMENT_READ_BUDGET")
+        profile = "DIRECT_ACCOUNT" if direct_identity and command == direct else "ROOT_RUNUSER"
+        # systemctl ExecStart also contains PID/time/result fields. Only the
+        # validated argv and persistent configuration belong in this seal.
+        stable = {key: service.get(key) for key in ("FragmentPath", "User", "Group", "WorkingDirectory")}
+        stable.update(command_sha256=sha256(command.encode()).hexdigest(), execution_profile=profile,
+                      fragment_sha256=sha256(raw).hexdigest(), dropin_sha256=dropin_hashes)
+        fingerprint = sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return {"execution_profile": profile, "sha256": fingerprint}
     return service
 
 
@@ -218,7 +233,7 @@ def reconcile(account, *, install):
         change = not already_effective or installed_content != content or not working_directory_effective(service, unit)
         if change:
             plans[unit] = (path, content)
-    postclose_service = verified_postclose_service(account)
+    postclose_service = verified_postclose_service(account, configuration=True)
     timer_state = properties(POSTCLOSE_TIMER, TIMER_KEYS)
     require(timer_state.get("LoadState") == "loaded" and timer_state.get("Triggers") == POSTCLOSE,
             "IOL_TIMER_IDENTITY_UNVERIFIED")
@@ -246,7 +261,6 @@ def reconcile(account, *, install):
             path = UNIT_ROOT / (unit + ".d") / OVERRIDE
             require(effective(service, account, unit, path) and working_directory_effective(service, unit),
                     "IOL_REST_UNIT_NOT_EFFECTIVE")
-        require(verified_postclose_service(account) == postclose_service, "IOL_POSTCLOSE_SERVICE_CHANGED")
         for timer, state in timers.items():
             current = properties(timer, TIMER_KEYS)
             if timer == POSTCLOSE_TIMER:
@@ -257,12 +271,15 @@ def reconcile(account, *, install):
                 require(all(current.get(key) == state.get(key) for key in retained), "IOL_TIMER_STATE_CHANGED")
             else:
                 require(current == state, "IOL_TIMER_STATE_CHANGED")
+    if verified_postclose_service(account, configuration=True) != postclose_service:
+        raise UnitVerificationError("IOL_POSTCLOSE_SERVICE_CHANGED", {"same_service_config": False})
     return {"state": "EFFECTIVE" if install else "PREFLIGHT_OK", "source": "IOL_REST",
             "services": {unit: {"configured": install, "uid": account.pw_uid} for unit in LEGACY},
             "timers": {unit: state.get("ActiveState") for unit, state in timers.items()},
             "postclose_timer": {"unit": POSTCLOSE_TIMER, "configured": install,
                 "calendar": sorted(POSTCLOSE_CALENDARS), "effective": install,
                 "active_state": timers[POSTCLOSE_TIMER].get("ActiveState"),
+                "execution_profile": postclose_service["execution_profile"], "same_service_config": True,
                 "service_changed": False}}
 
 
