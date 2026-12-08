@@ -1,0 +1,9 @@
+{
+  "schema": "porota.rc6.supervision.request.v1",
+  "slot": "2026-12-08T18-12",
+  "detail": "SYSTEMD_TIMER_PROPERTIES_READONLY",
+  "product_sha": "2c633aab9333879f0d6a808eaaf8b857aee1a843",
+  "source_sha": "6921ccd8b5f8a3430103e026f6f9ce81a5290969",
+  "source_tree": "fc33369230f7dfa8503929f89ccde54aafc9f64e",
+  "image_id": "sha256:5fe7cc0bb10fae9503431e1d5701a02ff73654356e9d1ecbd9565af5ace22a27"
+}
