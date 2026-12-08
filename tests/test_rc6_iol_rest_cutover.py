@@ -18,6 +18,23 @@ from scripts import rc6_source_cycle_dispatch as dispatch
 from scripts.porota_rootless_host import database_snapshot
 
 
+def test_systemctl_multiline_timer_properties_preserve_all_declared_rules(monkeypatch):
+    calendars = sorted(units.POSTCLOSE_CALENDARS)
+    raw = "LoadState=loaded\n" + "\n".join(
+        "TimersCalendar={ OnCalendar=" + value + " ; next_elapse=Wed 2026-12-09 21:23:00 UTC }"
+        for value in calendars)
+    raw += ("\nTimersMonotonic={ OnBootUSec=2min ; next_elapse=2min }"
+            "\nTimersMonotonic={ OnUnitActiveUSec=10min ; next_elapse=12min }\n")
+    monkeypatch.setattr(units, "systemctl", lambda *args: raw)
+    state = units.properties(units.POSTCLOSE_TIMER, units.TIMER_KEYS)
+    assert units.postclose_calendar_effective(state)
+    assert units.timer_declarations(state["TimersMonotonic"], {"OnBootUSec", "OnUnitActiveUSec"}) == [
+        ("OnBootUSec", "2min"), ("OnUnitActiveUSec", "10min")]
+    monkeypatch.setattr(units, "systemctl", lambda *args: "User=root\nUser=porotaadmin\n")
+    with pytest.raises(ValueError, match="IOL_SYSTEMD_DUPLICATE_PROPERTY"):
+        units.properties(units.POSTCLOSE, units.SERVICE_KEYS)
+
+
 NOW = datetime(2026, 11, 24, 14, 0, tzinfo=timezone.utc)
 QUOTE_AT = "2026-11-24T13:59:48+00:00"
 BOOK_AT = "2026-11-24T13:59:50+00:00"
@@ -184,11 +201,31 @@ def test_source_dispatch_requires_release_database_identity_before_children(tmp_
 
 
 @pytest.mark.parametrize("already_installed", [False, True])
-def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypatch, already_installed):
+@pytest.mark.parametrize("postclose_user", ["porotaadmin", "root"])
+@pytest.mark.parametrize("postclose_drift", [None, "fragment", "dropin", "iol_calendar", "iol_monotonic", "iol_fragment", "iol_dropin"])
+def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypatch, already_installed,
+                                                           postclose_user, postclose_drift):
     monkeypatch.setattr(units, "UNIT_ROOT", tmp_path)
     monkeypatch.setattr(units, "checked_path", lambda *a, **kw: None)
     account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name="porotaadmin", pw_dir="/home/porotaadmin")
     health = "porota-iol-oauth-health-rc6.service"
+    postclose_base = _writer_postclose_properties(tmp_path, account, postclose_user,
+                                                "1000" if postclose_user == account.pw_name else "")
+    postclose_fragment = tmp_path / units.POSTCLOSE
+    fragment_before = postclose_fragment.read_bytes()
+    postclose_dropin = tmp_path / (units.POSTCLOSE + ".d") / "90-postclose.conf"
+    postclose_dropin.parent.mkdir()
+    postclose_dropin.write_bytes(b"[Service]\nTimeoutStartSec=5min\n")
+    postclose_base["DropInPaths"] = str(postclose_dropin)
+    iol_timers = {}
+    for service_unit in units.LEGACY:
+        timer = service_unit.removesuffix(".service") + ".timer"
+        fragment = tmp_path / timer
+        fragment.write_bytes((units.Path(__file__).resolve().parents[1] / "systemd" / timer).read_bytes())
+        dropin = tmp_path / (timer + ".d") / "90-preserved.conf"
+        dropin.parent.mkdir()
+        dropin.write_bytes(b"[Timer]\nAccuracySec=30s\n")
+        iol_timers[timer] = (fragment, dropin)
     if already_installed:
         for unit in units.LEGACY:
             path = tmp_path / (unit + ".d") / units.OVERRIDE
@@ -203,6 +240,14 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
         commands.append(args)
         if args == ("daemon-reload",):
             updated = True
+            if postclose_drift == "fragment":
+                postclose_fragment.write_bytes(fragment_before + b"\n# unexpected source drift\n")
+            elif postclose_drift == "dropin":
+                postclose_dropin.write_bytes(b"[Service]\nTimeoutStartSec=7min\n")
+            elif postclose_drift == "iol_fragment":
+                next(iter(iol_timers.values()))[0].write_bytes(b"[Timer]\nOnBootSec=7min\n")
+            elif postclose_drift == "iol_dropin":
+                next(iter(iol_timers.values()))[1].write_bytes(b"[Timer]\nAccuracySec=60s\n")
     def properties(unit, keys):
         if keys == units.TIMER_KEYS:
             state = {"LoadState": "loaded", "ActiveState": "active", "Triggers": unit.removesuffix(".timer") + ".service"}
@@ -212,11 +257,26 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
                 calendar = units.POSTCLOSE_CALENDARS if installed else {"Mon..Fri *-*-* 17:08:00 America/Argentina/Buenos_Aires", "Mon..Fri *-*-* 18:08:00 America/Argentina/Buenos_Aires"}
                 state.update(FragmentPath=str(tmp_path / unit), DropInPaths=str(path) if installed else "",
                              NeedDaemonReload="no", TimersCalendar=" ".join("{ OnCalendar=" + value + " ; }" for value in sorted(calendar)))
+            else:
+                fragment, dropin = iol_timers[unit]
+                calendar = "Mon..Fri *-*-* 10:30..59:00 America/Argentina/Buenos_Aires"
+                if updated and postclose_drift == "iol_calendar":
+                    calendar = calendar.replace("10:30..59", "10:31..59")
+                monotonic = ""
+                if unit == health.removesuffix(".service") + ".timer":
+                    offset = "11min" if updated and postclose_drift == "iol_monotonic" else "10min"
+                    monotonic = "{ OnUnitActiveUSec=" + offset + " ; next_elapse=" + ("1h 20min" if updated else "1h 10min") + " } { OnBootUSec=2min ; next_elapse=2min }"
+                state.update(FragmentPath=str(fragment), DropInPaths=str(dropin), NeedDaemonReload="no",
+                             UnitFileState="enabled", AccuracyUSec="30s", Persistent="no", TimersMonotonic=monotonic,
+                             TimersCalendar="{ OnCalendar=" + calendar + " ; next_elapse=" +
+                                ("Tue 2026-12-08 10:31:00 -03" if updated else "Tue 2026-12-08 10:30:00 -03") + " }")
             return state
         if unit == units.POSTCLOSE:
-            return {"LoadState":"loaded", "FragmentPath":str(tmp_path / unit), "NeedDaemonReload":"no",
-                    "User":account.pw_name, "Group":"1000", "WorkingDirectory":"/opt/porota-trading", "DropInPaths":"",
-                    "ExecStart":"{ argv[]=" + units.launcher_command(account, unit) + " ; }"}
+            # Activation and execution traces can change while a timer is
+            # legitimately firing; neither is persistent service configuration.
+            trace = " ; pid=456 ; start_time=new ; code=exited ; status=0 ; }" if updated else " ; pid=123 ; start_time=old ; code=(null) ; }"
+            return postclose_base | {"ActiveState":"active" if updated else "inactive",
+                                     "ExecStart":postclose_base["ExecStart"].replace(" ; }", trace)}
         path = tmp_path / (unit + ".d") / units.OVERRIDE
         installed = updated or already_installed
         directory = "/opt/porota-trading" if unit != health or updated else "/fixture/restricted"
@@ -229,7 +289,21 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
     monkeypatch.setattr(units, "properties", properties)
     assert units.reconcile(account, install=False)["state"] == "PREFLIGHT_OK"
     assert commands == []
-    assert units.reconcile(account, install=True)["state"] == "EFFECTIVE"
+    if postclose_drift:
+        reason = "IOL_TIMER_STATE_CHANGED" if postclose_drift.startswith("iol_") else "IOL_POSTCLOSE_SERVICE_CHANGED"
+        check = "same_timer_config" if postclose_drift.startswith("iol_") else "same_service_config"
+        with pytest.raises(units.UnitVerificationError, match=reason) as error:
+            units.reconcile(account, install=True)
+        assert error.value.checks == {check:False}
+        return
+    receipt = units.reconcile(account, install=True)
+    assert receipt["state"] == "EFFECTIVE"
+    assert receipt["postclose_timer"]["same_service_config"] is True
+    assert receipt["postclose_timer"]["execution_profile"] == ("ROOT_RUNUSER" if postclose_user == "root" else "DIRECT_ACCOUNT")
+    assert set(receipt["iol_timer_configuration"]) == set(iol_timers)
+    assert all(item["same_timer_config"] and len(item["sha256"]) == 64 for item in receipt["iol_timer_configuration"].values())
+    assert postclose_fragment.read_bytes() == fragment_before
+    assert postclose_dropin.read_bytes() == b"[Service]\nTimeoutStartSec=5min\n"
     changing = (health,) if already_installed else tuple(units.LEGACY)
     assert commands == [("stop", *changing), ("daemon-reload",)] + ([] if already_installed else [("restart", units.POSTCLOSE_TIMER)])
     assert not (tmp_path / (units.POSTCLOSE + ".d") / units.OVERRIDE).exists()
@@ -253,3 +327,101 @@ def test_postclose_timer_rejects_unreviewed_dropin_and_calendar_drift(tmp_path, 
         units.postclose_timer_plan(state)
     with pytest.raises(ValueError, match="IOL_POSTCLOSE_TIMER_DROPIN_UNREVIEWED"):
         units.postclose_timer_plan(state | {"DropInPaths":str(path.with_name("unreviewed.conf"))})
+
+
+def _writer_postclose_properties(tmp_path, account, user, group):
+    """Reconstruct the real bootstrap writer, including its retained root User."""
+    from scripts.porota_rootless_setup import SchedulerPlan
+
+    plan = SchedulerPlan.__new__(SchedulerPlan)
+    home = units.Path(account.pw_dir)
+    plan.identity = SimpleNamespace(name=account.pw_name, home=home, state=home / ".local/state/porota-rc6")
+    source = (units.Path(__file__).resolve().parents[1] / "systemd" / units.POSTCLOSE).read_bytes()
+    source = source.replace(b"[Service]\n", (f"[Service]\nUser={user}\nGroup={group}\n").encode())
+    row = {"name": units.POSTCLOSE, "runtime_properties": {"User": user}, "source_fragment": source}
+    fragment = plan.fragment(row)
+    command = next(line.removeprefix("ExecStart=") for line in fragment.decode().splitlines() if line.startswith("ExecStart="))
+    path = tmp_path / units.POSTCLOSE
+    path.write_bytes(fragment)
+    return {"LoadState":"loaded", "FragmentPath":str(path), "NeedDaemonReload":"no",
+            "User":user, "Group":group, "WorkingDirectory":str(units.PRODUCT_ROOT), "DropInPaths":"",
+            "ExecStart":"{ argv[]=" + command + " ; }"}
+
+
+@pytest.mark.parametrize(("user", "group"), [("", ""), ("root", "root"), ("root", "0"),
+                                                  ("porotaadmin", "1000"), ("porotaadmin", "")])
+def test_postclose_accepts_both_exact_real_scheduler_writer_profiles(tmp_path, monkeypatch, user, group):
+    monkeypatch.setattr(units, "UNIT_ROOT", tmp_path)
+    checked = []
+    monkeypatch.setattr(units, "checked_path", lambda path, owner, **_: checked.append((path, owner)))
+    account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name="porotaadmin", pw_dir="/home/porotaadmin")
+    service = _writer_postclose_properties(tmp_path, account, user, group)
+    before = (tmp_path / units.POSTCLOSE).read_bytes()
+    monkeypatch.setattr(units, "properties", lambda *_: service)
+    assert units.verified_postclose_service(account) == service
+    assert checked == [(tmp_path / units.POSTCLOSE, 0)]
+    assert (tmp_path / units.POSTCLOSE).read_bytes() == before
+
+
+@pytest.mark.parametrize("mutation", ["root_direct", "account_wrapped", "other_account", "extra_argument", "two_commands", "other_group"])
+def test_postclose_rejects_noncanonical_execution_profiles_with_boolean_diagnostics(tmp_path, monkeypatch, mutation):
+    monkeypatch.setattr(units, "UNIT_ROOT", tmp_path)
+    monkeypatch.setattr(units, "checked_path", lambda *_args, **_kwargs: None)
+    account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name="porotaadmin", pw_dir="/home/porotaadmin")
+    service = _writer_postclose_properties(tmp_path, account, "root", "")
+    direct = units.launcher_command(account, units.POSTCLOSE)
+    command = f"/usr/sbin/runuser -u {account.pw_name} -- " + direct
+    if mutation == "root_direct":
+        command = direct
+    elif mutation == "account_wrapped":
+        service.update(User=account.pw_name, Group="1000")
+    elif mutation == "other_account":
+        command = command.replace("runuser -u porotaadmin", "runuser -u other")
+    elif mutation == "extra_argument":
+        command += " --unsafe-option"
+    elif mutation == "other_group":
+        service["Group"] = "other"
+    service["ExecStart"] = "{ argv[]=" + command + " ; }"
+    if mutation == "two_commands":
+        service["ExecStart"] += service["ExecStart"]
+    monkeypatch.setattr(units, "properties", lambda *_: service)
+    with pytest.raises(units.UnitVerificationError, match="IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED") as error:
+        units.verified_postclose_service(account)
+    assert error.value.checks["canonical_execution_profile"] is False
+    assert all(type(value) is bool for value in error.value.checks.values())
+
+
+@pytest.mark.parametrize("content", [b"[Service]\nEnvironment=PYTHONDONTWRITEBYTECODE=1\nTimeoutStartSec=5min\n",
+                                     b"[Service]\nExecStart=/bin/true\n",
+                                     b"[Unit]\nRequires=docker.service\n"])
+def test_postclose_preserves_named_bootstrap_dropins_with_writer_contract(tmp_path, monkeypatch, content):
+    monkeypatch.setattr(units, "UNIT_ROOT", tmp_path)
+    checked = []
+    monkeypatch.setattr(units, "checked_path", lambda path, owner, **_: checked.append((path, owner)))
+    account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name="porotaadmin", pw_dir="/home/porotaadmin")
+    service = _writer_postclose_properties(tmp_path, account, "root", "")
+    dropin = tmp_path / (units.POSTCLOSE + ".d") / "90-postclose.conf"
+    dropin.parent.mkdir()
+    dropin.write_bytes(content)
+    service["DropInPaths"] = str(dropin)
+    monkeypatch.setattr(units, "properties", lambda *_: service)
+    if b"ExecStart=" in content or b"docker.service" in content:
+        with pytest.raises(units.UnitVerificationError, match="IOL_POSTCLOSE_SERVICE_DROPIN_UNREVIEWED"):
+            units.verified_postclose_service(account)
+    else:
+        assert units.verified_postclose_service(account) == service
+    assert checked == [(tmp_path / units.POSTCLOSE, 0), (dropin, 0)]
+    assert dropin.read_bytes() == content
+
+
+def test_unit_failure_receipt_contains_only_safe_boolean_predicates(monkeypatch, capsys):
+    monkeypatch.setattr(units.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(units.sys, "argv", ["installer", "preflight"])
+    monkeypatch.setenv("SUDO_UID", "1000")
+    monkeypatch.setattr(units.pwd, "getpwuid", lambda _: SimpleNamespace())
+    def rejected(*_args, **_kwargs):
+        raise units.UnitVerificationError("IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED", {"canonical_execution_profile":False})
+    monkeypatch.setattr(units, "reconcile", rejected)
+    assert units.main() == 1
+    assert json.loads(capsys.readouterr().out) == {"state":"BLOQUEADO", "reason":"IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED",
+                                               "checks":{"canonical_execution_profile":False}}

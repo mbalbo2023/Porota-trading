@@ -771,6 +771,26 @@ def controller_roles(provider, *, shadow_isolated=False):
     return tuple(role for role in roles if role != "dynamic_shadow") if shadow_isolated else roles
 
 
+def fixed_income_sale_evidence(value):
+    """Typed public signer coordinates; never export key material or errors."""
+    if not isinstance(value, dict):
+        return None
+    if (not isinstance(value.get("state"), str) or not isinstance(value.get("model"), str)
+            or value.get("state") not in {"ACTIVE_PAPER", "SIGNER_PENDING"}
+            or value.get("model") not in {"NORMALIZED_HISTORICAL_PPI_VN",
+                "VERSIONED_IOL_INTRADAY_PAPER_ASSUMPTIONS", "RELEASE_REVIEWED_IOL_REST_VN"}):
+        return None
+    variants, pid, key = (value.get(name) for name in ("variants", "signer_pid", "signer_key_sha256"))
+    if ((variants is not None and (type(variants) is not int or variants < 0))
+            or (pid is not None and (type(pid) is not int or pid <= 0))
+            or (key is not None and (not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key)))
+            or any(not isinstance(value.get(name), str) or not re.fullmatch(r"[0-9a-f]{64}", value[name])
+                   for name in ("release_sha256", "policy_sha256"))):
+        return None
+    return {name: value.get(name) for name in ("state", "model", "variants", "release_sha256",
+                "policy_sha256", "signer_key_sha256", "signer_pid")}
+
+
 def read_controller_health(path, *, provider="PPI", shadow_isolated=False):
     """Observe bounded controller evidence and live child PIDs inside its container."""
     try:
@@ -781,11 +801,9 @@ def read_controller_health(path, *, provider="PPI", shadow_isolated=False):
         return None
     result = {key: health.get(key) for key in (
         "schema", "source_sha", "candidate_tree_sha", "recorded_at", "market_provider")}
-    sale = health.get("fixed_income_sale")
-    if isinstance(sale, dict):
-        result["fixed_income_sale"] = {key: sale.get(key) for key in (
-            "state", "model", "variants", "release_sha256", "policy_sha256",
-            "signer_key_sha256", "signer_pid")}
+    sale = fixed_income_sale_evidence(health.get("fixed_income_sale"))
+    if sale is not None:
+        result["fixed_income_sale"] = sale
     roles = controller_roles(provider, shadow_isolated=shadow_isolated)
     result["roles_match"] = set(health["children"]) == set(roles)
     result["children"] = {}
@@ -849,17 +867,22 @@ def classify_controller(health, *, source_sha, source_tree, now, started, expect
         return pending("CONTROLLER_CHILDREN_NOT_RUNNING", children=sorted(waiting))
     result = {"status": "READY", "entrypoint": "bv_paper_runtime.py", "recorded_at": stamp.isoformat(),
               "source_sha": source_sha, "source_tree": source_tree, "children": sorted(children)}
+    sale = fixed_income_sale_evidence(health.get("fixed_income_sale"))
+    if sale is not None:
+        result["fixed_income_sale"] = sale
+        result["fixed_income_sale_scope"] = "SIGNER_ONLY_INSTRUMENT_SOURCE_NOT_ATTESTED"
     if expected_sale is not None:
-        sale = health.get("fixed_income_sale")
-        if (not isinstance(sale, dict) or not expected_sale
+        expected_model = expected_sale.get("model", "NORMALIZED_HISTORICAL_PPI_VN") if isinstance(expected_sale, dict) else None
+        models = ({"VERSIONED_IOL_INTRADAY_PAPER_ASSUMPTIONS", "RELEASE_REVIEWED_IOL_REST_VN"}
+                  if provider == "IOL_REST" else {"NORMALIZED_HISTORICAL_PPI_VN"})
+        if (sale is None or not expected_sale or not isinstance(expected_model, str) or expected_model not in models
                 or sale.get("state") != "ACTIVE_PAPER"
-                or sale.get("model") != "NORMALIZED_HISTORICAL_PPI_VN"
+                or sale.get("model") != expected_model
                 or sale.get("signer_pid") != children["exit_reader"]["pid"]
                 or not re.fullmatch(r"[0-9a-f]{64}", str(sale.get("signer_key_sha256") or ""))
                 or any(sale.get(key) != expected_sale.get(key) for key in (
                     "release_sha256", "policy_sha256", "variants"))):
-            return pending("FI_PAPER_SALE_ACTIVATION_PENDING")
-        result["fixed_income_sale"] = sale
+            return pending("FI_PAPER_SALE_ACTIVATION_PENDING", fixed_income_sale=sale)
     return result
 
 
@@ -1110,12 +1133,17 @@ result=dict(rows[0])
 health_path='/app/data/paper_v17/artifacts/observer_v17.db/runtime-health.json'
 if provider=='IOL_REST':
     from iol_rest_readonly_rc6 import IOLRestError,IOLRestReadOnly
+    from rc6_fixed_income_sale_authority import deployed_exit_signing_model
     result['controller']=read_controller_health(health_path,provider=provider,**controller_options)
     try: IOLRestReadOnly('/tmp').call('create_order',{})
     except IOLRestError as exc: assert str(exc)=='IOL_REST_CAPABILITY_UNVERIFIED'
     else: raise SystemExit(21)
     result['iol_gateway']=observe_iol_owner('/app/data/paper_v17/observer_v17.db')
     result['performance_capture']=read_performance_capture('/app/data/paper_v17/observer_v17.db.performance.sqlite.latest.json')
+    sale=deployed_exit_signing_model()
+    result['expected_fixed_income_sale']=({'release_sha256':sale['release'],
+        'policy_sha256':sale['policy'],'variants':len(sale['rows']) if 'rows' in sale else None,
+        'model':sale['quantity_model']} if sale is not None else {})
 else:
     result['controller']=read_controller_health(health_path,**controller_options)
 if os.getenv('POROTA_FI_HISTORICAL_PAPER_SALE')=='1':
@@ -1265,7 +1293,8 @@ class Host:
         configured = observer["POROTA_IOL_READS_PER_MINUTE"]
         self.receipt["iol_read_rate_mode"] = "AUTO" if configured == "AUTO" else "FIXED"
         self.receipt["iol_reads_per_minute"] = None if configured == "AUTO" else int(configured)
-        self.receipt["fixed_income_sale_requested"] = observer.get("POROTA_FI_HISTORICAL_PAPER_SALE") == "1"
+        self.receipt["fixed_income_sale_requested"] = (self.receipt["market_provider"] == "IOL_REST"
+            or observer.get("POROTA_FI_HISTORICAL_PAPER_SALE") == "1")
         environments = {"observer": observer, "dashboard": dashboard}
         if self.receipt.get("shadow_isolated"):
             shadow_keys = {"POROTA_BUILD_SHA", "POROTA_CANDIDATE_TREE_SHA", MARKET_PROVIDER_ENV,
@@ -1356,7 +1385,7 @@ class Host:
             now = datetime.now(timezone.utc)
             status = classify_runtime(row, now=now, started=started, provider=provider)
             expected_sale = (row.get("expected_fixed_income_sale") or {}
-                             if document.get("fixed_income_sale_requested") else None)
+                             if provider == "IOL_REST" or document.get("fixed_income_sale_requested") else None)
             controller = classify_controller(row.get("controller"), source_sha=document["source_sha"],
                 source_tree=document["source_tree"], now=now, started=started, expected_sale=expected_sale,
                 provider=provider, shadow_isolated=isolated)

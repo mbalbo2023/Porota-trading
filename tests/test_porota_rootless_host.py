@@ -649,11 +649,17 @@ class RootlessContracts(unittest.TestCase):
         children = {role: {"state": "RUNNING", "pid": number + 10, "alive": True,
                            "started_at": now.isoformat()}
                     for number, role in enumerate(host.controller_roles("IOL_REST", shadow_isolated=True))}
+        expected_sale = {"release_sha256": "a" * 64, "policy_sha256": "b" * 64, "variants": None,
+                         "model": "VERSIONED_IOL_INTRADAY_PAPER_ASSUMPTIONS"}
+        observed_sale = dict(expected_sale, state="ACTIVE_PAPER", signer_key_sha256="c" * 64,
+                             signer_pid=children["exit_reader"]["pid"])
         row = {"mode": "PRODUCTION_PAPER", "real_orders_sent": 0, "ppi_auth": "NOT_ATTEMPTED",
                "process_state": "WAITING_MARKET", "session_state": "MARKET_CLOSED", "heartbeat_at": now.isoformat(),
                "controller": {"schema": "rc6.runtime-child-health.v1", "source_sha": SHA,
                               "candidate_tree_sha": TREE, "market_provider": "IOL_REST",
-                              "recorded_at": now.isoformat(), "roles_match": True, "children": children},
+                              "recorded_at": now.isoformat(), "roles_match": True, "children": children,
+                              "fixed_income_sale": observed_sale},
+               "expected_fixed_income_sale": expected_sale,
                "iol_gateway": {"owner_pid": children["iol_gateway"]["pid"], "reads_per_minute": 120,
                                "registered": {role: children[role]["pid"] for role in ("scanner", "exit_reader")}},
                "performance_capture": {"source_sha": SHA, "source_tree": TREE, "observed_at": now.isoformat(),
@@ -683,6 +689,7 @@ class RootlessContracts(unittest.TestCase):
         self.assertEqual(result["resources"], resources)
         self.assertEqual(result["orders_guard"], "BLOCKED")
         self.assertEqual(manager.receipt["performance_capture"], row["performance_capture"])
+        self.assertEqual(manager.receipt["controller"]["fixed_income_sale"], observed_sale)
 
     def test_postflight_zero_eligible_waits_for_delayed_controller_children(self):
         """Regression: initial controller grace must not turn 0/0 into a fatal deploy.

@@ -9,6 +9,8 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import time
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -172,6 +174,60 @@ def test_controller_accepts_only_current_live_topology():
     assert "real_orders_sent" not in result  # The database remains the counter authority.
 
 
+def iol_controller_snapshot():
+    health = controller_snapshot()
+    health["market_provider"] = "IOL_REST"
+    health["children"] = {role: {"state": "RUNNING", "pid": 100 + index,
+        "started_at": (STARTED + timedelta(seconds=1)).isoformat(), "alive": True}
+        for index, role in enumerate(host.controller_roles("IOL_REST"))}
+    return health
+
+
+def native_sale_snapshot(health):
+    return {"state": "ACTIVE_PAPER", "model": "VERSIONED_IOL_INTRADAY_PAPER_ASSUMPTIONS",
+            "release_sha256": "a" * 64, "policy_sha256": "b" * 64,
+            "variants": None, "signer_key_sha256": "c" * 64,
+            "signer_pid": health["children"]["exit_reader"]["pid"]}
+
+
+def test_iol_native_signer_evidence_is_retained_without_ppi_model_flag():
+    health = iol_controller_snapshot()
+    sale = native_sale_snapshot(health)
+    health["fixed_income_sale"] = dict(sale, private_key="DO_NOT_EXPORT", last_error="PRIVATE_ERROR")
+    result = host.classify_controller(health, source_sha=SHA, source_tree=TREE, now=NOW,
+        started=STARTED, provider="IOL_REST")
+    assert result["status"] == "READY" and result["fixed_income_sale"] == sale
+    assert result["fixed_income_sale_scope"] == "SIGNER_ONLY_INSTRUMENT_SOURCE_NOT_ATTESTED"
+    assert "PRIVATE" not in json.dumps(result) and "private_key" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("change", [
+    {"model": "NORMALIZED_HISTORICAL_PPI_VN"}, {"release_sha256": "d" * 64},
+    {"policy_sha256": "d" * 64}, {"signer_pid": 1}, {"signer_pid": True},
+    {"signer_key_sha256": None}, {"state": "SIGNER_PENDING"}, {"variants": True},
+])
+def test_requested_native_iol_signer_must_match_exit_child_and_model(change):
+    health = iol_controller_snapshot()
+    expected = native_sale_snapshot(health)
+    health["fixed_income_sale"] = dict(expected, **change)
+    result = host.classify_controller(health, source_sha=SHA, source_tree=TREE, now=NOW,
+        started=STARTED, provider="IOL_REST", expected_sale=expected)
+    assert result["status"] == "PENDING" and result["reason"] == "FI_PAPER_SALE_ACTIVATION_PENDING"
+
+
+def test_controller_reader_drops_untyped_signer_metadata_and_private_fields(tmp_path):
+    path = tmp_path / "runtime-health.json"
+    health = iol_controller_snapshot()
+    health["fixed_income_sale"] = dict(native_sale_snapshot(health), private_key="DO_NOT_EXPORT")
+    path.write_text(json.dumps(health))
+    result = host.read_controller_health(path, provider="IOL_REST")
+    assert "private_key" not in json.dumps(result)
+    assert result["fixed_income_sale"] == native_sale_snapshot(health)
+    health["fixed_income_sale"]["model"] = {"private_key": "DO_NOT_EXPORT"}
+    path.write_text(json.dumps(health))
+    assert "fixed_income_sale" not in host.read_controller_health(path, provider="IOL_REST")
+
+
 def test_isolated_controller_rejects_a_second_shadow_inside_the_observer():
     health = controller_snapshot()
     params = dict(source_sha=SHA, source_tree=TREE, now=NOW, started=STARTED, shadow_isolated=True)
@@ -282,6 +338,85 @@ def test_real_runtime_probe_connects_controller_evidence_without_overriding_data
     assert observed["real_orders_sent"] == 7
     with pytest.raises(host.Hold, match="PAPER_RUNTIME_SAFETY"):
         host.classify_runtime(observed, now=NOW, started=STARTED)
+
+
+def test_real_iol_probe_requests_native_signer_without_source_or_private_publisher(tmp_path, monkeypatch):
+    from rc6_fixed_income_sale_authority import deployed_exit_signing_model
+    database = tmp_path / "paper.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE observer_state(id,mode,real_orders_sent,ppi_auth,process_state,session_state,last_market_data_at,heartbeat_at,detail)")
+        connection.execute("INSERT INTO observer_state VALUES(1,'PRODUCTION_PAPER',0,'NOT_ATTEMPTED','WAITING_MARKET','MARKET_CLOSED',NULL,?,'')", (NOW.isoformat(),))
+    environment, _ = host.runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "fixture"}, SHA, TREE, provider="IOL_REST")
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    for name in ("POROTA_FI_IOL_MARKET_POLICY_SHA256", "POROTA_FI_HISTORICAL_PAPER_SALE"):
+        monkeypatch.delenv(name, raising=False)
+    model = deployed_exit_signing_model()
+    health = iol_controller_snapshot()
+    health["fixed_income_sale"] = dict(native_sale_snapshot(health), release_sha256=model["release"],
+                                       policy_sha256=model["policy"])
+    path = tmp_path / "runtime-health.json"
+    path.write_text(json.dumps(health))
+    connect, read = sqlite3.connect, host.read_controller_health
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(database.as_uri() + "?mode=ro", uri=True))
+    monkeypatch.setattr(host, "read_controller_health", lambda *args, **kwargs: read(path, provider="IOL_REST"))
+    monkeypatch.setattr(host, "observe_iol_owner", lambda _: {"authenticated": False, "wire_attempts": 0})
+    monkeypatch.setattr(host, "read_performance_capture", lambda _: None)
+    output = io.StringIO()
+    with redirect_stdout(output):
+        exec(compile(host.RUNTIME_PROBE, "runtime-probe", "exec"), {})
+    observed = json.loads(output.getvalue())
+    assert observed["expected_fixed_income_sale"] == {"model": model["quantity_model"],
+        "release_sha256": model["release"], "policy_sha256": model["policy"], "variants": None}
+    assert observed["controller"]["fixed_income_sale"]["state"] == "ACTIVE_PAPER"
+    assert observed["iol_gateway"]["wire_attempts"] == 0
+    assert observed["real_orders_sent"] == 0
+
+
+def test_actual_iol_controller_child_publishes_ready_native_signer_receipt(tmp_path, monkeypatch):
+    import bv_paper_runtime as runtime
+    import rc6_paper_causal_decision_receipt as causal
+    from cg_paper_workspace import artifact_root
+    environment, _ = host.runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "fixture"}, SHA, TREE, provider="IOL_REST")
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    for name in ("POROTA_FI_IOL_MARKET_POLICY_SHA256", "POROTA_FI_HISTORICAL_PAPER_SALE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(causal, "PINNED_RELEASE_SHA256", None)
+    monkeypatch.setattr(causal, "PINNED_DECISION_SIGNER_KEY_SHA256", None)
+    wait = [sys.executable, "-c", "import sys;sys.stdin.buffer.read(1)"]
+    commands = {role: wait for role in host.controller_roles("IOL_REST")}
+    commands["exit_reader"] = [sys.executable, "-c", (
+        "from rc6_fixed_income_sale_witness import exit_reader_witness_from_environment\n"
+        "import sys\n"
+        "witness=exit_reader_witness_from_environment(None)\n"
+        "assert witness.key_file is None and witness.exit_signer is not None\n"
+        "sys.stdin.buffer.read(1)\n")]
+    started = datetime.now(timezone.utc)
+    children = runtime.ChildProcesses(commands, startup_grace_seconds=0,
+        spawn=lambda *args, **kwargs: subprocess.Popen(*args, **kwargs, stdin=subprocess.PIPE))
+    # No provider or broker is needed to establish the protected child/FD
+    # authority. Other roles are live inert processes, never source fixtures.
+    monkeypatch.setattr(children, "_register_gateway_clients", lambda _: None)
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            children.poll()
+            if children.exit_sale.status()["state"] == "ACTIVE_PAPER":
+                break
+            time.sleep(.01)
+        status = children.exit_sale.status()
+        assert status["state"] == "ACTIVE_PAPER" and status["variants"] is None
+        assert status["signer_pid"] == children.processes["exit_reader"].pid
+        store = SimpleNamespace(path=str(tmp_path / "data" / "paper_v17" / "paper.db"))
+        runtime.publish_child_health(store, children, recorded_at=datetime.now(timezone.utc).isoformat())
+        observed = host.read_controller_health(artifact_root(store.path) / "runtime-health.json", provider="IOL_REST")
+        result = host.classify_controller(observed, source_sha=SHA, source_tree=TREE,
+            now=datetime.now(timezone.utc), started=started, expected_sale=status, provider="IOL_REST")
+        assert result["status"] == "READY" and result["fixed_income_sale"] == status
+        assert result["fixed_income_sale_scope"] == "SIGNER_ONLY_INSTRUMENT_SOURCE_NOT_ATTESTED"
+    finally:
+        children.close()
 
 
 def postflight_fixture(tmp_path, monkeypatch, samples):
