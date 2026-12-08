@@ -62,6 +62,10 @@ SOURCE_CYCLE_LOCK = "iol-source-cycle.lock"
 NATIVE_SOURCE_DETAIL = "NATIVE_SOURCE_STATE_READONLY"
 NATIVE_SOURCE_BYTES = 128 * 1024
 NATIVE_SOURCE_ROWS = 64
+MONTHLY_BOUNDARY_DETAIL = "MONTHLY_BOUNDARY_PROOF_READONLY"
+MONTHLY_BOUNDARY_BYTES = 128 * 1024
+MONTHLY_BOUNDARY_DATES = ("2026-10-30", "2026-11-30", "2026-12-04")
+MONTHLY_ADMIN_CASE = "PAPER-3822cde968fe4e39a46644b0ca64338b"
 TIMER_PROPERTY_UNITS = ("porota-iol-shadow-collector-rc6.timer", "porota-iol-oauth-health-rc6.timer",
                         "porota-snapshot-postclose-rc6.timer")
 TIMER_PROPERTY_NAMES = ("TimersCalendar", "TimersMonotonic")
@@ -3356,6 +3360,177 @@ def native_source_diagnostic(product, tree, slot, request):
         return receipt
 
 
+def monthly_boundary_request(request, standard):
+    require(isinstance(request, dict) and set(request) == set(standard) | {"detail", "product_sha", "source_sha", "source_tree", "image_id"}
+            and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == MONTHLY_BOUNDARY_DETAIL
+            and all(REVISION.fullmatch(str(request.get(key, ""))) for key in ("product_sha", "source_sha", "source_tree"))
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", str(request.get("image_id", ""))), "MONTHLY_BOUNDARY_REQUEST_INVALID")
+
+
+def monthly_admin_case_proof(db, cutoffs):
+    """One historical native void; the existing partition owns its authority."""
+    from cd_spot_ledger import partition
+
+    raw = db.execute("""SELECT paper_id,source,status,currency,currency_source,asset_class,market,settlement,
+        opened_at,closed_at,close_reason,quantity,entry_price,entry_cost,exit_price,exit_cost,gross_pnl,net_pnl,
+        CASE WHEN length(CAST(features_json AS BLOB))<=65536 THEN features_json END features_json
+        FROM paper_positions WHERE paper_id=? LIMIT 2""", (MONTHLY_ADMIN_CASE,)).fetchall()
+    if not raw:
+        return {"paper_id": MONTHLY_ADMIN_CASE, "state": "NOT_FOUND"}
+    require(len(raw) == 1 and raw[0]["features_json"] is not None, "MONTHLY_ADMIN_SOURCE_INVALID")
+    position = raw[0]
+    receipt = db.execute("SELECT * FROM paper_admin_cancellations WHERE paper_id=? LIMIT 2", (MONTHLY_ADMIN_CASE,)).fetchall()
+    buys = db.execute("SELECT id,source,side,filled_at,quantity,price,costs FROM paper_fills WHERE paper_id=? LIMIT 3",
+                      (MONTHLY_ADMIN_CASE,)).fetchall()
+    events = db.execute("""SELECT event_type,CASE WHEN length(CAST(detail AS BLOB))<=4096 THEN detail END detail
+        FROM paper_events WHERE paper_id=? AND event_type='PAPER_ADMIN_CANCELLED_NO_MARKET' LIMIT 3""",
+        (MONTHLY_ADMIN_CASE,)).fetchall()
+    require(len(receipt) <= 1 and len(buys) <= 2 and len(events) <= 2
+            and all(row["detail"] is not None for row in events), "MONTHLY_ADMIN_READ_BUDGET")
+    result = {"paper_id": MONTHLY_ADMIN_CASE, "state": "OBSERVED", "position": native_source_fields(dict(position),
+        codes=("source", "status", "currency", "asset_class", "close_reason"), clocks=("opened_at", "closed_at")),
+        "fill_count": len(buys), "event_count": len(events), "fills": [], "cuts": []}
+    if receipt:
+        record = dict(receipt[0])
+        result["receipt"] = native_source_fields(record, codes=("authority", "reason"), clocks=("cancelled_at",))
+        for name in ("original_quantity", "original_entry_price", "original_entry_cost"):
+            result["receipt"][name] = financial_number(record[name])
+        result["receipt_sha256"] = sha256(json.dumps(record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    for row in buys:
+        result["fills"].append({"id": row["id"], **native_source_fields(dict(row), codes=("source", "side"), clocks=("filled_at",)),
+            **{name: financial_number(row[name]) for name in ("quantity", "price", "costs")}})
+    result["event_detail_sha256"] = [sha256(row["detail"].encode()).hexdigest() for row in events]
+    checks = list(cutoffs)
+    canceled = instant(position["closed_at"])
+    if canceled:
+        checks.insert(0, ("IMMEDIATELY_BEFORE_CANCEL", canceled-timedelta(microseconds=1)))
+    for label, at in checks:
+        try:
+            remaining, slices = partition(db, position, at)
+            after = bool(canceled and at >= canceled)
+            verified = after and remaining is None and not slices and position["status"] == "CANCELLED_ADMIN"
+            result["cuts"].append({"cut": label, "as_of": at.isoformat(),
+                "partition_state": "OPEN" if remaining is not None else "VOID_ZERO_CASH" if verified else "NO_VERIFICADO",
+                "realized_slices": len(slices), "net_cash_effect": "0" if verified else None,
+                "market_sale_created": False if verified else None})
+        except (ValueError, TypeError, KeyError, ArithmeticError):
+            result["cuts"].append({"cut": label, "as_of": at.isoformat(), "partition_state": "NO_VERIFICADO",
+                                   "reason": "NATIVE_ADMIN_PARTITION_UNVERIFIED"})
+    return result
+
+
+def monthly_boundary_values(database, at):
+    """Three fixed closing windows and their native specialized cash proofs."""
+    from decimal import Decimal
+    from cg_paper_workspace import identity_from_connection
+    from bt_caucion_paper import CaucionBook, caucion_cash_amounts, paper_caucion_economic_projection
+    from rc6_monthly_learning import _close_window
+
+    deadline = monotonic() + 2
+    with closing(sqlite3.connect(database.as_uri()+"?mode=ro", uri=True, timeout=.15)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 500)
+        db.execute("BEGIN")
+        workspace = identity_from_connection(db)
+        guard = db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+        require(guard and guard[0] == "PRODUCTION_PAPER" and type(guard[1]) is int and guard[1] == 0,
+                "MONTHLY_BOUNDARY_PAPER_GUARD_INVALID")
+        result = {"scope": MONTHLY_BOUNDARY_DETAIL, "dataset_sha256": sha256(workspace["dataset_id"].encode()).hexdigest(),
+            "initial_capital_ars": financial_number(json.loads(workspace["initial_capital_json"])["ARS"]),
+            "workspace_created_at": clock(workspace["created_at"]), "windows": [], "specialized_counts": {},
+            "limits": {"fixed_windows": 3, "rows_per_window": 256, "exported_marks_per_window": 2,
+                       "cauciones": 64, "terms_bytes": 65536, "sql_seconds": 2},
+            "native_equity_receipts_created": 0, "retrospective_reconstruction_performed": False}
+        queries = {
+            "paper_cauciones": "SELECT COUNT(*) FROM (SELECT 1 FROM paper_cauciones LIMIT 1025)",
+            "family_lifecycles": "SELECT COUNT(*) FROM (SELECT 1 FROM paper_family_lifecycle LIMIT 1025)",
+            "family_events": "SELECT COUNT(*) FROM (SELECT 1 FROM paper_family_lifecycle_events LIMIT 1025)",
+            "fixed_income_cash_entries": "SELECT COUNT(*) FROM (SELECT 1 FROM paper_fi_cash_entries LIMIT 1025)",
+            "future_positions": "SELECT COUNT(*) FROM (SELECT 1 FROM paper_future_positions LIMIT 1025)"}
+        for name, sql in queries.items():
+            n = db.execute(sql).fetchone()[0]
+            result["specialized_counts"][name] = {"count": n if n <= 1024 else None, "lower_bound": n, "truncated": n > 1024}
+        require(result["specialized_counts"]["paper_cauciones"]["lower_bound"] <= 64, "MONTHLY_BOUNDARY_CAUCION_BUDGET")
+        require(not db.execute("SELECT 1 FROM paper_cauciones WHERE typeof(terms_json)<>'text' OR length(CAST(terms_json AS BLOB))>65536 LIMIT 1").fetchone(),
+                "MONTHLY_BOUNDARY_TERMS_BUDGET")
+        cauciones = db.execute("SELECT * FROM paper_cauciones ORDER BY paper_id LIMIT 65").fetchall()
+        cutoffs = []
+        for day in MONTHLY_BOUNDARY_DATES:
+            begin, finish = _close_window(date.fromisoformat(day))
+            require(finish <= at, "MONTHLY_BOUNDARY_FUTURE_CUT")
+            cutoffs.append((day, begin))
+            bounds = [(start.strftime("%Y-%m-%dT%H:%M:%S"), (end+timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S"))
+                      for start, end in ((begin, finish), (begin.astimezone(timezone.utc), finish.astimezone(timezone.utc)))]
+            raw = db.execute("""SELECT * FROM (
+                SELECT * FROM paper_equity_by_currency INDEXED BY idx_learning_equity_clock WHERE currency='ARS' AND measured_at>=? AND measured_at<?
+                UNION ALL SELECT * FROM paper_equity_by_currency INDEXED BY idx_learning_equity_clock WHERE currency='ARS' AND measured_at>=? AND measured_at<?)
+                ORDER BY measured_at,id LIMIT 257""", (*bounds[0], *bounds[1])).fetchall()
+            valid = sorted((row for row in raw[:256] if instant(row["measured_at"]) and begin <= instant(row["measured_at"]) <= finish),
+                           key=lambda row: (instant(row["measured_at"]), row["id"]))
+            selected = [valid[0]] + ([valid[-1]] if valid[-1]["id"] != valid[0]["id"] else []) if valid else []
+            window = {"session": day, "begin": begin.isoformat(), "finish": finish.isoformat(),
+                      "rows_observed": len(valid), "truncated": len(raw)>256, "marks": []}
+            for row in selected:
+                mark = {"id": row["id"], "measured_at": clock(row["measured_at"]), "currency": "ARS"}
+                for name in ("cash", "exposure", "pending_proceeds", "caucion_principal", "caucion_accrued", "unrealized_pnl", "realized_pnl", "equity"):
+                    mark[name] = financial_number(row[name])
+                stamp = instant(row["measured_at"])
+                projected = paper_caucion_economic_projection(db, cauciones, as_of=stamp)
+                cash, settled_net = Decimal(0), Decimal(0)
+                proof_rows = []
+                for item in projected:
+                    if item["currency"] != "ARS":
+                        continue
+                    state = CaucionBook.state_at(item, stamp)
+                    debit, net = caucion_cash_amounts(Decimal(item["principal"]), Decimal(item["gross_interest"]), Decimal(item["total_fees"]), item["fee_payment"])
+                    cash += net if state == "MATURED" else -debit if state == "OPEN" else Decimal(0)
+                    settled_net += net if state == "MATURED" else Decimal(0)
+                    proof_rows.append({"paper_id_sha256": sha256(item["paper_id"].encode()).hexdigest(), "state": state,
+                        "opened_at": clock(item["opened_at"]), "maturity_at": clock(item["maturity_at"]), "settled_at": clock(item["settled_at"]),
+                        "principal": financial_number(item["principal"]), "gross_interest": financial_number(item["gross_interest"]),
+                        "total_fees": financial_number(item["total_fees"]), "net_interest": str(net),
+                        "fee_evidence_scope": code(item["fee_evidence_scope"]), "fee_known_at": clock(item.get("fee_known_at_utc")),
+                        "original_total_fees": financial_number(item.get("original_total_fees")),
+                        "terms_sha256": sha256(item["terms_json"].encode()).hexdigest(), "request_fingerprint": item["request_fingerprint"]})
+                mark["caucion_proof"] = {"state": "RECONCILED", "as_of": stamp.isoformat(), "rows": proof_rows,
+                    "cash_effect_ars": str(cash), "matured_net_ars": str(settled_net),
+                    "all_past_positions_matured": all(item["state"] in {"MATURED", "FUTURE"} for item in proof_rows)}
+                window["marks"].append(mark)
+            result["windows"].append(window)
+        result["administrative_case"] = monthly_admin_case_proof(db, cutoffs)
+        require(len(json.dumps(result, allow_nan=False).encode()) <= MONTHLY_BOUNDARY_BYTES, "MONTHLY_BOUNDARY_RECEIPT_LIMIT")
+        return result
+
+
+def monthly_boundary_diagnostic(product, tree, slot, request):
+    monthly_boundary_request(request, {"schema": REQUEST, "slot": slot})
+    candidate, source = locate_installed_source()
+    sys.path.insert(0, str(source))
+    from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot, no_alias
+    from scripts.porota_rootless_jobs import scheduler_lock, verified_host
+    identity = Identity.current()
+    with scheduler_lock(identity):
+        _manager, current, _release = verified_host(ROOT, identity)
+        require((current["deployment_sha"], current["source_sha"], current["source_tree"], current["image_id"])
+                == (request["product_sha"], request["source_sha"], request["source_tree"], request["image_id"])
+                and candidate == request["source_sha"], "MONTHLY_BOUNDARY_INSTALLED_RELEASE_MISMATCH")
+        database = no_alias(ROOT / DB_RELATIVE)
+        before = database_snapshot(database)
+        require(before == current["database"] and current["health"]["orders_guard"] == "BLOCKED", "PAPER_DATABASE_SAFETY")
+        observed = monthly_boundary_values(database, datetime.now(timezone.utc))
+        after = database_snapshot(database)
+        require(after == before, "MONTHLY_BOUNDARY_DATABASE_OR_GUARD_CHANGED")
+        receipt = {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": datetime.now(timezone.utc).isoformat(),
+            "requested_product_sha": product, "requested_source_tree": tree, "product_sha": current["deployment_sha"],
+            "source_sha": candidate, "source_tree": current["source_tree"], "image_id": current["image_id"], "release_attempt": current["attempt"],
+            "monthly_boundary_proof": observed, "database_identity": before, "orders_guard": "BLOCKED",
+            "real_orders_sent": before["real_orders_sent"], "real_orders_sent_after": after["real_orders_sent"],
+            "read_only": True, "provider_requests_generated": 0, "ppi_watch_queried": False, "host_db_writes": 0, "browser_used": False}
+        require(len(json.dumps(receipt, allow_nan=False).encode()) <= MONTHLY_BOUNDARY_BYTES, "MONTHLY_BOUNDARY_RECEIPT_LIMIT")
+        return receipt
+
+
 def financial_request(request, standard, product=None):
     """One manual census, never a supervisor, provider call or deployment.
 
@@ -3393,6 +3568,7 @@ def financial_fields(body):
     numbers = ("sample_size wins losses breakeven unreconciled win_rate net_pnl costs expectancy return_pct "
                "drawdown_pct baseline_equity_id closing_equity_id baseline_equity_ars closing_equity_ars "
                "initial_capital_ars cash_ars pending_proceeds_ars positions fills source_positions_inspected "
+               "matured_cauciones caucion_net_ars administrative_voids administrative_void_net_cash_ars "
                "source_position_limit source_fills_per_position_limit").split()
     clocks = ("as_of period_start period_end last_closed_at baseline_at closing_at first_fill_at last_fill_at flat_at").split()
     codes = ("currency period_state close_state close_reason return_state return_reason return_method "
@@ -3408,7 +3584,7 @@ def financial_fields(body):
         if key in body:
             require(body[key] in (None, "") or code(body[key]) is not None, "FINANCIAL_LABEL_INVALID")
             result[key] = body[key]
-    for key in ("close_evidence_sha256", "ledger_sha256", "baseline_release", "closing_release", "reconstruction_release_sha"):
+    for key in ("close_evidence_sha256", "ledger_sha256", "caucion_ledger_sha256", "administrative_void_sha256", "baseline_release", "closing_release", "reconstruction_release_sha"):
         if key in body:
             value = body[key]
             size = 64 if key.endswith("sha256") else 40
@@ -3724,6 +3900,9 @@ def request_slot(now):
     standard = {"schema": REQUEST, "slot": slot}
     at = datetime.strptime(slot, "%Y-%m-%dT%H-%M").replace(tzinfo=ART)
     require(timedelta(0) <= now - at <= timedelta(minutes=90), "SUPERVISION_REQUEST_OUTSIDE_WINDOW")
+    if isinstance(request, dict) and request.get("detail") == MONTHLY_BOUNDARY_DETAIL:
+        monthly_boundary_request(request, standard)
+        return slot, "23", request
     if isinstance(request, dict) and request.get("detail") == NATIVE_SOURCE_DETAIL:
         native_source_request(request, standard)
         return slot, "22", request
@@ -3801,23 +3980,24 @@ def main():
         require(REVISION.fullmatch(product) and REVISION.fullmatch(tree), "SUPERVISION_PRODUCT_IDENTITY_INVALID")
         slot, profile, census = request_slot(datetime.now(ART))
         args = ("/usr/bin/python3", "-I", "-B", "-", "--remote", product, tree, slot, profile)
-        if profile in {"19", "20", "21", "22"}:
+        if profile in {"19", "20", "21", "22", "23"}:
             args = ("/usr/bin/timeout", "--kill-after=1s", "25s" if profile == "20" else "15s", *args)
         if census is not None:
-            if profile in {"20", "21", "22"}:
-                validator = {"20": timer_properties_request, "21": lock_custody_request, "22": native_source_request}[profile]
+            if profile in {"20", "21", "22", "23"}:
+                validator = {"20": timer_properties_request, "21": lock_custody_request, "22": native_source_request, "23": monthly_boundary_request}[profile]
                 validator(census, {"schema": REQUEST, "slot": slot})
             else:
                 require(census["product_sha"] == product, "SESSION_AUDIT_PRODUCT_CHANGED")
             args += (base64.urlsafe_b64encode(json.dumps(census).encode()).decode(),)
         with connection(os.environ) as (ssh, _scp, _target):
             proc = ssh_run(ssh, args,
-                           data=host_probe_source(profile), timeout={"12": 965, "16": 115, "17": 115, "18": 155, "19": 20, "20": 30, "21": 20, "22": 20}.get(profile, 60))
+                           data=host_probe_source(profile), timeout={"12": 965, "16": 115, "17": 115, "18": 155, "19": 20, "20": 30, "21": 20, "22": 20, "23": 20}.get(profile, 60))
         require(proc.returncode == 0, "SUPERVISION_HOST_READ_FAILED")
         require(profile != "19" or len(proc.stdout) <= FINANCIAL_BYTES, "FINANCIAL_RECEIPT_LIMIT")
         require(profile != "20" or len(proc.stdout) <= TIMER_PROPERTIES_BYTES, "TIMER_PROPERTIES_RECEIPT_LIMIT")
         require(profile != "21" or len(proc.stdout) <= LOCK_CUSTODY_BYTES, "LOCK_CUSTODY_RECEIPT_LIMIT")
         require(profile != "22" or len(proc.stdout) <= NATIVE_SOURCE_BYTES, "NATIVE_SOURCE_RECEIPT_LIMIT")
+        require(profile != "23" or len(proc.stdout) <= MONTHLY_BOUNDARY_BYTES, "MONTHLY_BOUNDARY_RECEIPT_LIMIT")
         receipt = decode_receipt(proc.stdout)
         if profile in {"16", "17"} and receipt.get("encoding") == "gzip+base64":
             from io import BytesIO
@@ -3829,9 +4009,9 @@ def main():
         require(receipt.get("schema") == SCHEMA and receipt.get("slot") == slot, "SUPERVISION_RECEIPT_INVALID")
         if receipt.get("state") != "OBSERVED":
             raise ValueError(code(receipt.get("reason")) or "SUPERVISION_HOST_READ_UNAVAILABLE")
-        verified_tree = (receipt.get("source_tree") == tree if profile not in {"10", "11", "20", "21", "22"} else
+        verified_tree = (receipt.get("source_tree") == tree if profile not in {"10", "11", "20", "21", "22", "23"} else
                          receipt.get("requested_source_tree") == tree and REVISION.fullmatch(receipt.get("source_tree", "")))
-        expected_product = census["product_sha"] if profile in {"20", "21", "22"} else product
+        expected_product = census["product_sha"] if profile in {"20", "21", "22", "23"} else product
         require(receipt.get("product_sha") == expected_product and verified_tree
                 and receipt.get("read_only") is True and receipt.get("ppi_watch_queried") is False
                 and receipt.get("orders_guard") == "BLOCKED"
@@ -3875,11 +4055,20 @@ def main():
                     and type(receipt.get("real_orders_sent_after")) is int and receipt["real_orders_sent_after"] == 0
                     and receipt.get("host_db_writes") == 0 and receipt.get("browser_used") is False,
                     "NATIVE_SOURCE_RECEIPT_SAFETY_MISMATCH")
-        if profile in {"19", "20", "21", "22"}:
+        if profile == "23":
+            require(receipt.get("requested_product_sha") == product
+                    and all(receipt.get(key) == census[key] for key in ("source_sha", "source_tree", "image_id"))
+                    and receipt["monthly_boundary_proof"]["scope"] == MONTHLY_BOUNDARY_DETAIL
+                    and receipt["monthly_boundary_proof"].get("native_equity_receipts_created") == 0
+                    and receipt["monthly_boundary_proof"].get("retrospective_reconstruction_performed") is False
+                    and type(receipt.get("real_orders_sent_after")) is int and receipt["real_orders_sent_after"] == 0
+                    and receipt.get("host_db_writes") == 0 and receipt.get("browser_used") is False,
+                    "MONTHLY_BOUNDARY_RECEIPT_SAFETY_MISMATCH")
+        if profile in {"19", "20", "21", "22", "23"}:
             receipt["audit_script_sha256"] = sha256(host_probe_source(profile)).hexdigest()
             audit_commit = os.getenv("GITHUB_SHA", "")
             receipt["audit_commit_sha"] = audit_commit if REVISION.fullmatch(audit_commit) else None
-            ceiling = {"19": FINANCIAL_BYTES, "20": TIMER_PROPERTIES_BYTES, "21": LOCK_CUSTODY_BYTES, "22": NATIVE_SOURCE_BYTES}[profile]
+            ceiling = {"19": FINANCIAL_BYTES, "20": TIMER_PROPERTIES_BYTES, "21": LOCK_CUSTODY_BYTES, "22": NATIVE_SOURCE_BYTES, "23": MONTHLY_BOUNDARY_BYTES}[profile]
             require(len(json.dumps(receipt, allow_nan=False).encode()) <= ceiling, "SUPERVISION_RECEIPT_SIZE_LIMIT")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         receipt = {"schema": SCHEMA, "state": "NO_VERIFICADO", "slot": slot,
@@ -3895,11 +4084,12 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--remote"]:
         product, tree, slot, profile, *extra = sys.argv[2:]
         try:
-            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22"},
+            require(profile in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23"},
                     "SUPERVISION_PROFILE_INVALID")
-            require(len(extra) == int(profile in {"2", "14", "15", "16", "17", "19", "20", "21", "22"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
+            require(len(extra) == int(profile in {"2", "14", "15", "16", "17", "19", "20", "21", "22", "23"}), "SUPERVISION_PROFILE_ARGUMENTS_INVALID")
             census = json.loads(base64.urlsafe_b64decode(extra[0])) if extra else None
-            receipt = (native_source_diagnostic(product, tree, slot, census) if profile == "22" else
+            receipt = (monthly_boundary_diagnostic(product, tree, slot, census) if profile == "23" else
+                       native_source_diagnostic(product, tree, slot, census) if profile == "22" else
                        lock_custody_diagnostic(product, tree, slot, census) if profile == "21" else
                        timer_properties_diagnostic(product, tree, slot, census) if profile == "20" else
                        financial_values_diagnostic(product, tree, slot, census) if profile == "19" else
