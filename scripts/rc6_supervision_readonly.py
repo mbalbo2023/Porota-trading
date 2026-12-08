@@ -2897,6 +2897,7 @@ def full_database_diagnostic(product, tree, slot):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from co_market_sessions_hf6 import byma_paper_spot_phase
+    from iol_shadow_collector_rc6 import exact_t1_observation_phase
     from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot, decode, no_alias
     from scripts.porota_rootless_jobs import scheduler_lock, verified_host
     from scripts.rc6_iol_installed_inventory import HISTORY_TABLES
@@ -2907,11 +2908,13 @@ def full_database_diagnostic(product, tree, slot):
         require((current["deployment_sha"], current["source_tree"], current["source_sha"]) == (product, tree, candidate),
                 "INSTALLED_RELEASE_OR_PRODUCT_TREE_MISMATCH")
         now = datetime.now(timezone.utc)
-        require(byma_paper_spot_phase(now) == "CLOSED", "FULL_DB_CHECK_REQUIRES_MARKET_CLOSED")
+        require(byma_paper_spot_phase(now) == "CLOSED" and exact_t1_observation_phase(now) is None,
+                "FULL_DB_CHECK_REQUIRES_MARKET_CLOSED")
         database = ROOT / DB_RELATIVE
         before = database_snapshot(database)
         require(before == current["database"] and current["health"]["orders_guard"] == "BLOCKED", "PAPER_DATABASE_SAFETY")
         cold = no_alias(ROOT / "data/market_history.db")
+        started = monotonic()
         with closing(sqlite3.connect(cold.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as connection:
             connection.execute("PRAGMA query_only=ON")
             connection.execute("BEGIN")
@@ -2920,8 +2923,21 @@ def full_database_diagnostic(product, tree, slot):
                 deadline = monotonic() + 12
                 connection.set_progress_handler(lambda: int(monotonic() >= deadline), 2000)
                 counts[table] = connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            # Preserve a single snapshot for the cold counts and integrity result.
+            deadline = started + 450
+            try:
+                require(connection.execute("PRAGMA quick_check(1)").fetchone() == ("ok",),
+                        "COLD_FULL_DB_CHECK_FAILED")
+            except sqlite3.OperationalError as error:
+                if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                    raise ValueError("COLD_FULL_DB_CHECK_DEADLINE") from None
+                raise
+            cold_elapsed = monotonic() - started
+        seconds_left = int(900 - (monotonic() - started))
+        require(seconds_left > 0, "FULL_DB_CHECK_DEADLINE")
         process = manager.docker.command_result("container", "exec", current["roles"]["observer"],
-            "timeout", "--kill-after=2s", "900s", "python", "-B", "-m", "rc6_full_db_integrity", timeout=905)
+            "timeout", "--kill-after=2s", f"{seconds_left}s", "python", "-B", "-m", "rc6_full_db_integrity",
+            timeout=seconds_left + 5)
         require(process.returncode == 0, "FULL_DB_CHECK_PROCESS_FAILED")
         hot = decode(process.stdout)
         require(hot.get("schema") == "POROTA_RC6_FULL_DB_INTEGRITY_V1" and hot.get("read_only") is True
@@ -2930,7 +2946,10 @@ def full_database_diagnostic(product, tree, slot):
                 and hot["real_orders_sent"] == 0 and database_snapshot(database) == before, "FULL_DB_CHECK_UNVERIFIED")
         return {"schema": SCHEMA, "state": "OBSERVED", "slot": slot, "observed_at": datetime.now(timezone.utc).isoformat(),
                 "product_sha": product, "source_tree": tree, "source_sha": candidate, "image_id": current["image_id"],
-                "release_attempt": current["attempt"], "phase": "CLOSED", "hot": hot, "history_table_counts": counts,
+                "release_attempt": current["attempt"], "phase": "CLOSED", "hot": hot,
+                "cold": {"check": "PRAGMA quick_check(1)", "quick_check": "ok",
+                         "elapsed_seconds": round(cold_elapsed, 3), "read_only": True},
+                "history_table_counts": counts,
                 "read_only": True, "ppi_watch_queried": False, "provider_requests_generated": 0,
                 "orders_guard": "BLOCKED", "real_orders_sent": hot["real_orders_sent"]}
 
