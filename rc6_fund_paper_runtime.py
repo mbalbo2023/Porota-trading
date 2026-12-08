@@ -19,7 +19,8 @@ import stat
 from bs_instrument_contracts import aware_datetime, decimal_value
 from cg_paper_workspace import artifact_root, identity_from_connection, read_identity
 from co_market_sessions_hf6 import TZ
-from rc6_fund_nav_history import business_date, digest, observed_history, same_fund_description
+from rc6_fund_nav_history import (business_date, digest, latest_eligible_nav, observed_history,
+                                 required_valuation_date, same_fund_description)
 from rc6_fund_paper_allocator import FundAllocationBudget, FundAllocationEvidence, FundNavMark
 from rc6_fund_paper_reconciler import FundClassEvidence, FundReceipt, fund_evidence_digest
 from rc6_fund_paper_strategy import (
@@ -371,10 +372,7 @@ def _native_gate(at):
 
 def _latest_native_mark(marks, minimum_day, at):
     """Model age uses its settlement floor; a newer native close keeps its date."""
-    minimum = minimum_day.isoformat()
-    maximum = (at.astimezone(TZ).date() - timedelta(days=1)).isoformat()
-    eligible = [day for day in marks if minimum <= day <= maximum]
-    return marks[max(eligible)] if eligible else None
+    return latest_eligible_nav(marks, at, minimum_date=minimum_day)
 
 
 def _native_source(ref, symbol, at):
@@ -406,7 +404,7 @@ def _native_source(ref, symbol, at):
     if terms is None:
         raise ValueError("FCI_NATIVE_REDEMPTION_TERM_UNPUBLISHED")
     marks = observed_history(history, symbol, "ARS", at)
-    day = business_date(at.astimezone(TZ).date(), -1)
+    day = required_valuation_date(at)
     mark = _latest_native_mark(marks, day, at)
     if mark is None:
         raise ValueError("FCI_NAV_REQUIRED_VALUATION_DAY_MISSING")

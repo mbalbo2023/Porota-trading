@@ -277,7 +277,7 @@ def partition(c, p, at=None):
             return dict(p, status='OPEN', closed_at=None, exit_price=None,
                         exit_cost=None, gross_pnl=None, net_pnl=None, close_reason=None), []
         return None, [p]
-    if p['asset_class'] in {'BONOS', 'OBLIGACIONES', 'ON'}:
+    if p['asset_class'] in {'BONOS', 'LETRAS', 'OBLIGACIONES', 'ON'}:
         from rc6_fixed_income_paper_market_sale import REASON, _sales, native_partition
         if p['close_reason'] == REASON or _sales(c, p['paper_id']):
             return native_partition(c, p, at)

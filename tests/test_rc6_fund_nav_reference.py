@@ -1,0 +1,143 @@
+"""One causal NAV policy for capture due dates, PAPER entry and release display."""
+from copy import deepcopy
+from datetime import date, datetime, timedelta, timezone
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from rc6_fund_nav_history import (NATIVE_NAV_REFERENCE_POLICY, daily_read_due, latest_eligible_nav,
+                                 market_capture, observed_history, required_valuation_date)
+from rc6_fund_paper_runtime import _latest_native_mark
+from rc6_iol_family_reference import _fund_due
+from scripts.rc6_learning_release_refresh import _fci_metadata
+
+
+AT = datetime.fromisoformat("2026-12-08T16:00:00+00:00")
+SYMBOL = "IOLCAMA"
+
+
+def mark(day, *, known=None, native=None):
+    native = native or datetime.fromisoformat(day + "T12:00:00-03:00")
+    return {"valuation_date": day, "nav": "12.825083", "provider_bar_at": native.isoformat(),
+            "known_at": (known or AT - timedelta(hours=1)).isoformat(),
+            "reference": "a" * 64 + ":" + SYMBOL + ":" + day}
+
+
+def reference():
+    known = AT - timedelta(hours=1)
+    native = datetime.fromisoformat("2026-12-07T12:00:00-03:00")
+    asset = {"symbol": SYMBOL, "market": "BCBA", "type": "FCI", "currency": "ARS", "description": "IOL Cash Management"}
+    raw = {"symbol": SYMBOL, "market": "BCBA", "currency": "ARS", "total_bars": 1,
+           "bars": [{"timestamp": native.timestamp(), "datetime": native.isoformat(), "close": "12.825083"}]}
+    history = market_capture(asset, raw, date(2026, 11, 28), date(2026, 12, 7), received_at=known)
+    return {"schema": "rc6-iol-family-reference-v1", "source": "IOL_REST", "real_money_authorized": False,
+            "decision_effect": "OBSERVE_ONLY", "fci_asset_references": {SYMBOL: {
+                "asset": SYMBOL, "market": "BCBA", "currency": "ARS", "transport": "IOL_REST",
+                "description": asset["description"], "observed_at": known.isoformat()}},
+            "fci_nav_histories": {SYMBOL: history}, "fci_nav_reads": {SYMBOL: {
+                "symbol": SYMBOL, "market": "BCBA", "currency": "ARS", "state": "BARS_OBSERVED",
+                "response_sha256": history["last_response_sha256"], "attempted_at": history["last_read_at"]}}}
+
+
+def test_dec7_only_native_nav_is_accepted_by_due_runtime_and_release_without_dec4_bar(tmp_path, monkeypatch):
+    ref = reference()
+    history = ref["fci_nav_histories"][SYMBOL]
+    assert set(history["marks"]) == {"2026-12-07"}
+    floor = required_valuation_date(AT)
+    assert floor == date(2026, 12, 4)
+    marks = observed_history(history, SYMBOL, "ARS", AT)
+    selected = latest_eligible_nav(marks, AT)
+    assert selected is marks["2026-12-07"]
+    assert _latest_native_mark(marks, floor, AT) is selected
+    assert not daily_read_due(history, AT + timedelta(hours=3))
+    assert not _fund_due(ref, SYMBOL, {("ARS", None)}, AT)
+    root = tmp_path / "market"
+    root.mkdir()
+    (root / "iol_family_reference_latest.json").write_text(json.dumps(ref))
+    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(root))
+    summary = _fci_metadata(SimpleNamespace(path=str(tmp_path / "paper.db")), AT)
+    assert summary["native_assets"] == summary["nav_histories"] == summary["required_nav_ready"] == 1
+    assert summary["dated_terms_ready"] == 1
+    assert summary["minimum_nav_date"] == summary["required_nav_date"] == "2026-12-04"
+    assert summary["availability"] == "AVAILABLE" and summary["availability_scope"] == "CAUSAL_NATIVE_NAV_ONLY"
+    assert summary["paper_entry_authority"] is False
+    assert summary["nav_reference_policy"] == NATIVE_NAV_REFERENCE_POLICY
+    assert summary["nav_reference_evaluated_at"] == AT.isoformat()
+    row = summary["symbols"][0]
+    assert row["nav_freshness"] == "REQUIRED_NAV_AVAILABLE"
+    assert row["selected_native_nav_date"] == row["latest_nav_date"] == "2026-12-07"
+    assert row["selected_native_nav_known_at"] == row["nav_known_at"] == selected["known_at"]
+    assert row["last_read_at"] == history["last_read_at"]
+
+
+@pytest.mark.parametrize("bad", ["same_day", "future_day", "future_known", "conflict", "stale"])
+def test_selector_does_not_replace_eligible_floor_with_noncausal_or_conflicting_nav(bad):
+    floor = mark("2026-12-04")
+    candidate = mark("2026-12-07")
+    if bad == "same_day":
+        candidate = mark("2026-12-08", native=AT - timedelta(hours=2))
+    elif bad == "future_day":
+        candidate = mark("2026-12-09", known=AT + timedelta(days=2))
+    elif bad == "future_known":
+        candidate["known_at"] = (AT + timedelta(seconds=1)).isoformat()
+    elif bad == "conflict":
+        candidate["conflict_known_at"] = (AT - timedelta(seconds=1)).isoformat()
+    else:
+        candidate = mark("2026-12-03")
+    marks = {floor["valuation_date"]: floor, candidate["valuation_date"]: candidate}
+    assert latest_eligible_nav(marks, AT) is floor
+    assert latest_eligible_nav({candidate["valuation_date"]: candidate}, AT) is None
+
+
+def test_future_conflict_does_not_retroactively_erase_first_known_value():
+    first = mark("2026-12-07")
+    first["conflict_known_at"] = (AT + timedelta(seconds=1)).isoformat()
+    assert latest_eligible_nav({"2026-12-07": first}, AT) is first
+    assert latest_eligible_nav({"2026-12-07": first}, AT + timedelta(seconds=1)) is None
+
+
+def test_an_explicit_minimum_can_tighten_but_cannot_weaken_the_model_age_floor():
+    stale, newer = mark("2026-12-03"), mark("2026-12-07")
+    marks = {"2026-12-03": stale, "2026-12-07": newer}
+    assert latest_eligible_nav(marks, AT, minimum_date=date(2026, 12, 1)) is newer
+    assert latest_eligible_nav(marks, AT, minimum_date=date(2026, 12, 8)) is None
+    with pytest.raises(ValueError, match="FCI_NAV_REFERENCE_FLOOR_INVALID"):
+        latest_eligible_nav(marks, AT, minimum_date="2026-12-01")
+
+
+@pytest.mark.parametrize("fault", ["native_date", "valuation_date", "native_after_known", "negative_nav"])
+def test_selector_rejects_incoherent_provenance_instead_of_manufacturing_a_date(fault):
+    value = mark("2026-12-07")
+    if fault == "native_date":
+        value["provider_bar_at"] = "2026-12-06T12:00:00-03:00"
+    elif fault == "valuation_date":
+        value["valuation_date"] = "2026-12-06"
+    elif fault == "native_after_known":
+        value["known_at"] = "2026-12-06T12:00:00-03:00"
+    else:
+        value["nav"] = "-1"
+    with pytest.raises(ValueError):
+        latest_eligible_nav({"2026-12-07": value}, AT)
+
+
+def test_nav_availability_does_not_authorize_a_symbol_with_unpublished_redemption_terms(tmp_path, monkeypatch):
+    ref = reference()
+    symbol = "BAVPESA"
+    for section in ("fci_asset_references", "fci_nav_histories", "fci_nav_reads"):
+        value = ref[section].pop(SYMBOL)
+        ref[section][symbol] = value
+        if "asset" in value:
+            value["asset"] = symbol
+        if "symbol" in value:
+            value["symbol"] = symbol
+        if "marks" in value:
+            for row in value["marks"].values():
+                row["reference"] = row["reference"].replace(SYMBOL, symbol)
+    (tmp_path / "iol_family_reference_latest.json").write_text(json.dumps(ref))
+    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    result = _fci_metadata(SimpleNamespace(path=str(tmp_path / "paper.db")), AT)
+    assert result["required_nav_ready"] == 1 and result["availability"] == "AVAILABLE"
+    assert result["dated_terms_ready"] == 0 and result["symbols"][0]["dated_terms_ready"] is False
+    assert result["paper_entry_authority"] is False
