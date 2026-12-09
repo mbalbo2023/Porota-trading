@@ -47,6 +47,7 @@ jobs:
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
           detail=$(jq -r '.detail // ""' "$request")
           echo "detail=$detail" >> "$GITHUB_OUTPUT"
+          echo "cold_runtime=$(jq -r '.cold_runtime == true' "$request")" >> "$GITHUB_OUTPUT"
           reuse=false
           if [[ $(jq -r '.detail' "$request") == "COUNTERFACTUAL_VISUAL_RECHECK" ]]; then
             artifact=$(jq -er '.artifact_id' "$request")
@@ -86,7 +87,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Check out the product renderer at the audited SHA
-        if: steps.plan.outputs.detail == 'MONTHLY_FINANCIAL_VALUES_READONLY' || (steps.plan.outputs.detail != 'PAPER_SESSION_GAPS' && steps.plan.outputs.detail != 'CLOSED_FULL_DB_INTEGRITY_20261201' && steps.plan.outputs.detail != 'CLOSED_ARCHIVE_SOURCE_COUNTS' && steps.plan.outputs.detail != 'MONTHLY_FINANCIAL_VALUES_READONLY' && steps.plan.outputs.detail != 'SYSTEMD_TIMER_PROPERTIES_READONLY' && steps.plan.outputs.detail != 'LOCK_CUSTODY_READONLY' && steps.plan.outputs.detail != 'NATIVE_SOURCE_STATE_READONLY' && steps.plan.outputs.detail != 'MONTHLY_BOUNDARY_PROOF_READONLY')
+        if: steps.plan.outputs.cold_runtime == 'true' || steps.plan.outputs.detail == 'MONTHLY_FINANCIAL_VALUES_READONLY' || (steps.plan.outputs.detail != 'PAPER_SESSION_GAPS' && steps.plan.outputs.detail != 'CLOSED_FULL_DB_INTEGRITY_20261201' && steps.plan.outputs.detail != 'CLOSED_ARCHIVE_SOURCE_COUNTS' && steps.plan.outputs.detail != 'MONTHLY_FINANCIAL_VALUES_READONLY' && steps.plan.outputs.detail != 'SYSTEMD_TIMER_PROPERTIES_READONLY' && steps.plan.outputs.detail != 'LOCK_CUSTODY_READONLY' && steps.plan.outputs.detail != 'NATIVE_SOURCE_STATE_READONLY' && steps.plan.outputs.detail != 'MONTHLY_BOUNDARY_PROOF_READONLY')
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ steps.plan.outputs.product }}
@@ -94,7 +95,7 @@ jobs:
           persist-credentials: false
 
       - name: Compare the authenticated dashboard with the SQL receipt
-        if: steps.plan.outputs.detail != 'PAPER_SESSION_GAPS' && steps.plan.outputs.detail != 'CLOSED_FULL_DB_INTEGRITY_20261201' && steps.plan.outputs.detail != 'CLOSED_ARCHIVE_SOURCE_COUNTS' && steps.plan.outputs.detail != 'MONTHLY_FINANCIAL_VALUES_READONLY' && steps.plan.outputs.detail != 'SYSTEMD_TIMER_PROPERTIES_READONLY' && steps.plan.outputs.detail != 'LOCK_CUSTODY_READONLY' && steps.plan.outputs.detail != 'NATIVE_SOURCE_STATE_READONLY' && steps.plan.outputs.detail != 'MONTHLY_BOUNDARY_PROOF_READONLY'
+        if: steps.plan.outputs.cold_runtime == 'true' || (steps.plan.outputs.detail != 'PAPER_SESSION_GAPS' && steps.plan.outputs.detail != 'CLOSED_FULL_DB_INTEGRITY_20261201' && steps.plan.outputs.detail != 'CLOSED_ARCHIVE_SOURCE_COUNTS' && steps.plan.outputs.detail != 'MONTHLY_FINANCIAL_VALUES_READONLY' && steps.plan.outputs.detail != 'SYSTEMD_TIMER_PROPERTIES_READONLY' && steps.plan.outputs.detail != 'LOCK_CUSTODY_READONLY' && steps.plan.outputs.detail != 'NATIVE_SOURCE_STATE_READONLY' && steps.plan.outputs.detail != 'MONTHLY_BOUNDARY_PROOF_READONLY')
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -111,7 +112,7 @@ jobs:
             "$RUNNER_TEMP/rc6-supervision.json" "$RUNNER_TEMP/rc6-census-dashboard.json"
 
       - name: Preserve the authenticated browser receipt
-        if: always() && steps.plan.outputs.detail != 'PAPER_SESSION_GAPS' && steps.plan.outputs.detail != 'CLOSED_FULL_DB_INTEGRITY_20261201' && steps.plan.outputs.detail != 'CLOSED_ARCHIVE_SOURCE_COUNTS' && steps.plan.outputs.detail != 'MONTHLY_FINANCIAL_VALUES_READONLY' && steps.plan.outputs.detail != 'SYSTEMD_TIMER_PROPERTIES_READONLY' && steps.plan.outputs.detail != 'LOCK_CUSTODY_READONLY' && steps.plan.outputs.detail != 'NATIVE_SOURCE_STATE_READONLY' && steps.plan.outputs.detail != 'MONTHLY_BOUNDARY_PROOF_READONLY'
+        if: always() && (steps.plan.outputs.cold_runtime == 'true' || (steps.plan.outputs.detail != 'PAPER_SESSION_GAPS' && steps.plan.outputs.detail != 'CLOSED_FULL_DB_INTEGRITY_20261201' && steps.plan.outputs.detail != 'CLOSED_ARCHIVE_SOURCE_COUNTS' && steps.plan.outputs.detail != 'MONTHLY_FINANCIAL_VALUES_READONLY' && steps.plan.outputs.detail != 'SYSTEMD_TIMER_PROPERTIES_READONLY' && steps.plan.outputs.detail != 'LOCK_CUSTODY_READONLY' && steps.plan.outputs.detail != 'NATIVE_SOURCE_STATE_READONLY' && steps.plan.outputs.detail != 'MONTHLY_BOUNDARY_PROOF_READONLY'))
         uses: actions/upload-artifact@v4
         with:
           name: rc6-census-dashboard-${{ github.run_id }}-${{ github.run_attempt }}
