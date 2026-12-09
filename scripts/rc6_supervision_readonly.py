@@ -5281,7 +5281,10 @@ def main():
             receipt = json.loads(raw)
         require(receipt.get("schema") == SCHEMA and receipt.get("slot") == slot, "SUPERVISION_RECEIPT_INVALID")
         if receipt.get("state") != "OBSERVED":
-            raise ValueError(code(receipt.get("reason")) or "SUPERVISION_HOST_READ_UNAVAILABLE")
+            reason = code(receipt.get("reason")) or "SUPERVISION_HOST_READ_UNAVAILABLE"
+            if reason == "SUPERVISION_HOST_READ_UNAVAILABLE" and code(receipt.get("diagnostic")):
+                reason = receipt["diagnostic"]
+            raise ValueError(reason)
         verified_tree = (receipt.get("source_tree") == tree if profile not in {"10", "11", "20", "21", "22", "23"} else
                          receipt.get("requested_source_tree") == tree and REVISION.fullmatch(receipt.get("source_tree", "")))
         expected_product = census["product_sha"] if profile in {"20", "21", "22", "23"} else product
@@ -5389,8 +5392,21 @@ if __name__ == "__main__":
                              architecture=profile == "9", postclose=profile == "13", census=census,
                              learning_followup=profile == "14"))
         except Exception as exc:
+            # Public Actions output can identify a bounded stage and exception
+            # class without emitting exception messages, paths or raw SQLite.
+            trace = exc.__traceback__
+            stage = None
+            stages = {"closed_session_audit", "session_spot_execution_evidence", "host_session_audit",
+                      "native_campaign_receipt", "specialized_session_audit", "postclose_session_receipts"}
+            while trace is not None:
+                name = trace.tb_frame.f_code.co_name
+                if name in stages:
+                    stage = name.upper()
+                trace = trace.tb_next
             receipt = {"schema": SCHEMA, "slot": slot, "state": "NO_VERIFICADO",
                        "reason": code(str(exc)) or "SUPERVISION_HOST_READ_UNAVAILABLE"}
+            if stage:
+                receipt["diagnostic"] = stage + "_" + type(exc).__name__.upper()
         if profile in {"16", "17"} and receipt.get("state") == "OBSERVED":
             # One bounded transport envelope for the complete day's projected fields.
             body = json.dumps(receipt, separators=(",", ":"), allow_nan=False).encode()
