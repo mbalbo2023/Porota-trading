@@ -4150,10 +4150,23 @@ def cold_1318_runtime_receipts(db, current, at):
         stats[key] = {"from": start.isoformat(), "through": end.isoformat(),
                       **dict(zip(("decisions","hold","cold_hold","buy","sell"), (value or 0 for value in counts))),
                       "range_anchor_precedes": not lower or bool(anchor and instant(anchor[0]) and instant(anchor[0]) < start)}
-    cases = db.execute("""SELECT id,decided_at,symbol,action,reason,
-        CASE WHEN json_valid(features_json) THEN json_extract(features_json,'$.asset_class') END,
-        CASE WHEN json_valid(features_json) THEN json_extract(features_json,'$.settlement') END""" + select
-        + " ORDER BY id DESC LIMIT 40", (lower,capture.isoformat(),captured_end.isoformat())).fetchall()
+    rows = db.execute("""SELECT d.id,d.decided_at,d.symbol,d.action,d.reason,
+        CASE WHEN length(CAST(e.payload_json AS BLOB))<=262144 AND json_valid(e.payload_json)
+          THEN json_extract(e.payload_json,'$.quote_used.symbol','$.quote_used.asset_class',
+                            '$.quote_used.market','$.quote_used.currency','$.quote_used.settlement') END
+        FROM paper_decisions d LEFT JOIN decision_evidence_snapshots e USING(decision_key)
+        WHERE d.source='PRODUCTION_PAPER' AND d.id>=?
+        AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<julianday(?)
+        ORDER BY d.id DESC LIMIT 40""", (lower,capture.isoformat(),captured_end.isoformat())).fetchall()
+    cases = []
+    for ident, decided, symbol, action, reason, raw_identity in rows:
+        ticker, family, market, currency, settlement = json.loads(raw_identity) if raw_identity else (None,) * 5
+        tags = native_source_fields({"symbol": symbol, "settlement": settlement}, symbols=("symbol", "settlement"))
+        if not tags["symbol"]:
+            continue
+        identity = (tags["symbol"], code(family), code(market), code(currency), tags["settlement"])
+        exact = identity if ticker == symbol and all(identity) else None
+        cases.append((ident, decided, tags["symbol"], action, reason, exact))
     lots = db.execute("""SELECT started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
         FROM universe_cycle_metrics WHERE julianday(started_at)<=julianday(?) AND julianday(finished_at)>=julianday(?)
         ORDER BY id DESC LIMIT 8""", (captured_end.isoformat(),capture.isoformat())).fetchall()
@@ -4169,15 +4182,19 @@ def cold_1318_runtime_receipts(db, current, at):
         scopes = {tuple(row["request"]): row for row in plan.get("read_scopes",[])
                   if isinstance(row,dict) and isinstance(row.get("request"),list) and len(row["request"])==3}
         pairs = mapping(result.get("iol_capacity_cycle")).get("pairs") or []
-        keys = {(row[0][0],row[0][1],row[0][4]) for row in pairs if isinstance(row,list) and row
-                and isinstance(row[0],list) and len(row[0])==5}
+        pair_identities = {tuple(row[0]) for row in pairs if isinstance(row,list) and row
+                           and isinstance(row[0],list) and len(row[0])==5}
+        keys = {(identity[0],identity[1],identity[4]) for identity in pair_identities}
         start_at, end_at = instant(start), instant(end)
-        for ident, decided, symbol, action, reason, family, settlement in cases:
+        for ident, decided, _, _, _, identity in cases:
             decided_at = instant(decided)
-            request = (symbol,family,settlement)
-            if decided_at and start_at and end_at and start_at <= decided_at <= end_at:
+            if identity and decided_at and start_at and end_at and start_at <= decided_at <= end_at:
+                request = (identity[0],identity[1],identity[4])
+                scope = mapping(scopes.get(request))
+                exact_scope = tuple(scope.get("identity") or ()) == identity
                 marks[ident] = {"lot_started_at": clock(start), "in_opening_basket": request in opening,
-                    "read_priority": code(mapping(scopes.get(request)).get("priority")), "fresh_pair": request in keys}
+                    "read_priority": code(scope.get("priority")) if exact_scope else None,
+                    "fresh_pair": identity in pair_identities if exact_scope else None}
         summaries.append({"start":clock(start),"end":clock(end),"planned_opening":len(opening),
             "selected_total":len(scopes),"selected_in_opening":len(scopes.keys() & opening),
             "selected_outside_opening":len(scopes.keys() - opening),"paired_in_opening":len(keys & opening),
@@ -4188,8 +4205,8 @@ def cold_1318_runtime_receipts(db, current, at):
                 "funded_per_batch","window_slots","dispatch_limit","fresh_candidates","candidate_demand")),
             "retained_cold_slots":len(plan.get("cold",[]))})
     stats["exact_rows"] = [{"symbol":symbol,"at":clock(decided),"action":code(action),"reason":code(reason),
-                           "family":code(family),"settlement":code(settlement),**marks.get(ident,{})}
-                          for ident,decided,symbol,action,reason,family,settlement in cases if code(symbol)]
+                            "identity":list(identity) if identity else None,**marks.get(ident,{})}
+                           for ident,decided,symbol,action,reason,identity in cases]
     stats["lots"] = summaries
     return stats
 
