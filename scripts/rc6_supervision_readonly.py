@@ -3430,6 +3430,8 @@ def native_source_request(request, standard):
             and request["session_gate_evidence"] is True or
             set(request) == required | {"coverage_cuts", "screen_1238"} and coverage
             and request["screen_1238"] is True or
+            set(request) == required | {"coverage_cuts", "cold_1318"} and coverage
+            and request["cold_1318"] is True or
             set(request) == required | {"session_gate_evidence"} and request["session_gate_evidence"] is True or
             set(request) == required | {"signal_lab_detail"} and request["signal_lab_detail"] is True)
             and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == NATIVE_SOURCE_DETAIL
@@ -4127,7 +4129,72 @@ def screen_1238_runtime_receipts(db, database, current, points):
     return output
 
 
-def live_coverage_observation(manager, current, database, cuts, at, *, screen_1238=False):
+def cold_1318_runtime_receipts(db, current, at):
+    """Count factual decisions and bind the captured COLD cases to their scanner lots."""
+    installed = instant(mapping(mapping(current.get("deployment_phases")).get("physical_installation")).get("containers_started_at"))
+    require(installed is not None and installed <= at, "COLD_RELEASE_INSTALL_CLOCK_UNAVAILABLE")
+    upper = db.execute("SELECT MAX(id) FROM paper_decisions").fetchone()[0] or 0
+    lower = max(0, upper - 12000)
+    anchor = db.execute("SELECT decided_at FROM paper_decisions WHERE id<=? ORDER BY id DESC LIMIT 1",
+                        (lower,)).fetchone() if lower else None
+    capture = datetime(2026, 12, 9, 13, 17, 30, tzinfo=ART)
+    captured_end = capture + timedelta(seconds=35)
+    select = """ FROM paper_decisions WHERE source='PRODUCTION_PAPER' AND id>=?
+        AND julianday(decided_at)>=julianday(?) AND julianday(decided_at)<julianday(?)"""
+    stats = {}
+    for key, start, end in (("installed", installed, at), ("last_15m", max(installed, at - timedelta(minutes=15)), at),
+                            ("capture", capture, captured_end)):
+        counts = db.execute("""SELECT COUNT(*),SUM(action='HOLD'),
+            SUM(action='HOLD' AND reason='COLD_DISCOVERY_NO_SIGNAL_BUDGET'),
+            SUM(action='BUY'),SUM(action='SELL')""" + select, (lower, start.isoformat(), end.isoformat())).fetchone()
+        stats[key] = {"from": start.isoformat(), "through": end.isoformat(),
+                      **dict(zip(("decisions","hold","cold_hold","buy","sell"), (value or 0 for value in counts))),
+                      "range_anchor_precedes": not lower or bool(anchor and instant(anchor[0]) and instant(anchor[0]) < start)}
+    cases = db.execute("""SELECT id,decided_at,symbol,action,reason,
+        CASE WHEN json_valid(features_json) THEN json_extract(features_json,'$.asset_class') END,
+        CASE WHEN json_valid(features_json) THEN json_extract(features_json,'$.settlement') END""" + select
+        + " ORDER BY id DESC LIMIT 40", (lower,capture.isoformat(),captured_end.isoformat())).fetchall()
+    lots = db.execute("""SELECT started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
+        FROM universe_cycle_metrics WHERE julianday(started_at)<=julianday(?) AND julianday(finished_at)>=julianday(?)
+        ORDER BY id DESC LIMIT 8""", (captured_end.isoformat(),capture.isoformat())).fetchall()
+    marks, summaries = {}, []
+    for start,end,raw in reversed(lots):
+        if not isinstance(raw,str) or "{" not in raw:
+            continue
+        result = payload(raw[raw.index("{"):])
+        plan, scan = mapping(result.get("active_plan")), mapping(result.get("paper_family_scan"))
+        if (scan.get("source_sha"), scan.get("source_tree")) != (current["source_sha"], current["source_tree"]):
+            continue
+        opening = {tuple(row) for row in plan.get("opening_identities",[]) if isinstance(row,list) and len(row)==3}
+        scopes = {tuple(row["request"]): row for row in plan.get("read_scopes",[])
+                  if isinstance(row,dict) and isinstance(row.get("request"),list) and len(row["request"])==3}
+        pairs = mapping(result.get("iol_capacity_cycle")).get("pairs") or []
+        keys = {(row[0][0],row[0][1],row[0][4]) for row in pairs if isinstance(row,list) and row
+                and isinstance(row[0],list) and len(row[0])==5}
+        start_at, end_at = instant(start), instant(end)
+        for ident, decided, symbol, action, reason, family, settlement in cases:
+            decided_at = instant(decided)
+            request = (symbol,family,settlement)
+            if decided_at and start_at and end_at and start_at <= decided_at <= end_at:
+                marks[ident] = {"lot_started_at": clock(start), "in_opening_basket": request in opening,
+                    "read_priority": code(mapping(scopes.get(request)).get("priority")), "fresh_pair": request in keys}
+        summaries.append({"start":clock(start),"end":clock(end),"planned_opening":len(opening),
+            "selected_total":len(scopes),"selected_in_opening":len(scopes.keys() & opening),
+            "selected_outside_opening":len(scopes.keys() - opening),"paired_in_opening":len(keys & opening),
+            "paired_outside_opening":len(keys - opening),"scope_priorities":dict(Counter(
+                code(scope.get("priority")) or "UNAVAILABLE" for scope in scopes.values())),
+            "plan_feasible":plan.get("feasible") is True,
+            "adaptive":native_source_fields(mapping(plan.get("iol_adaptive_batch")),numbers=(
+                "funded_per_batch","window_slots","dispatch_limit","fresh_candidates","candidate_demand")),
+            "retained_cold_slots":len(plan.get("cold",[]))})
+    stats["exact_rows"] = [{"symbol":symbol,"at":clock(decided),"action":code(action),"reason":code(reason),
+                           "family":code(family),"settlement":code(settlement),**marks.get(ident,{})}
+                          for ident,decided,symbol,action,reason,family,settlement in cases if code(symbol)]
+    stats["lots"] = summaries
+    return stats
+
+
+def live_coverage_observation(manager, current, database, cuts, at, *, screen_1238=False, cold_1318=False):
     from cg_paper_workspace import artifact_root
     from rc6_dynamic_universe.iol_capacity import read_cycles, safe_iol_capacity
     from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
@@ -4190,6 +4257,8 @@ def live_coverage_observation(manager, current, database, cuts, at, *, screen_12
         fci = paper_fci_session_subscriptions(db, at, current["source_sha"], current["source_tree"])
         if screen_1238:
             screen["screen_1238"] = screen_1238_runtime_receipts(db, database, current, points)
+        if cold_1318:
+            screen["cold_1318"] = cold_1318_runtime_receipts(db, current, at)
 
     roles, failures = {}, {}
     try:
@@ -4298,7 +4367,8 @@ def native_source_diagnostic(product, tree, slot, request):
         if coverage_requested:
             observations["live_coverage"] = live_coverage_observation(
                 _manager, current, database, request["coverage_cuts"], datetime.now(timezone.utc),
-                screen_1238=request.get("screen_1238") is True)
+                screen_1238=request.get("screen_1238") is True,
+                cold_1318=request.get("cold_1318") is True)
         if request.get("session_gate_evidence") is True:
             observations["session_gates"] = paper_session_gate_evidence(
                 identity, current, database, candidate, tree, datetime.now(timezone.utc))
