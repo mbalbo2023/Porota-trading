@@ -12,13 +12,15 @@ from bs_instrument_contracts import aware_datetime
 from co_market_sessions_hf6 import TZ
 from iol_rest_readonly_rc6 import CURRENCIES, SYMBOL
 from rc6_cafci_fci_reference import FCI_COMPARISON_SHA256, dated_iol_fund_comparison, fund_class_observation
-from rc6_iol_daily_bar import MAX_DAILY_SOURCE_ROWS, daily_rows_in_window, valid_daily_selection
+from rc6_iol_daily_bar import (MAX_DAILY_SOURCE_ROWS, daily_rows_in_window, valid_daily_selection,
+                               valid_normalization_diagnostic)
 
 
 SCHEMA = "rc6.fci.daily-nav-history.v2"
 LEGACY_SCHEMA = "rc6.fci.daily-nav-history.v1"
 MAX_MARKS = 64
 NATIVE_NAV_REFERENCE_POLICY = "LAST_KNOWN_NAV_PAPER_MODEL"
+SAME_DAY_NAV_CONFLICT = "FCI_DAILY_NAV_CONFLICTING_SAME_DATE"
 ARCHIVE_FILE = Path(__file__).parent / "rc6_shadow_runtime/fci_iol_history_20261205.json"
 # The independent IOL receipt is also recorded in the dated IOL/CAFCI comparison.
 ARCHIVE_SHA256 = "7a7b28f59c58ff17009bd87205f9af273e2bf2552791c982bebaae8cde64f562"
@@ -45,6 +47,22 @@ def nav_text(value):
 def same_fund_description(first, second):
     return (isinstance(first, str) and isinstance(second, str)
             and first.casefold().split() == second.casefold().split())
+
+
+def same_day_nav_conflict(read, symbol, currency, at):
+    """Recognize a causal normalization failure for this exact native fund."""
+    if (not isinstance(read, dict)
+            or (read.get("symbol"), read.get("market"), read.get("currency")) != (symbol, "BCBA", currency)
+            or (read.get("state"), read.get("stage"), read.get("reason")) != (
+                "READ_FAILED", "DAILY_BARS", "IOL_FUND_DAILY_BARS_UNVERIFIED")):
+        return False
+    diagnostic = read.get("normalization_diagnostic")
+    if not valid_normalization_diagnostic(diagnostic) or diagnostic["specific_validation_reason"] != SAME_DAY_NAV_CONFLICT:
+        return False
+    try:
+        return aware_datetime(read["attempted_at"]) <= at
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 @lru_cache(maxsize=1)
@@ -183,7 +201,7 @@ def market_capture(asset, raw, start, end, *, received_at):
         candidate = (native, value)
         group = groups.setdefault(key, {"representative": candidate, "clocks": set(), "rows": 0})
         if Decimal(group["representative"][1]) != Decimal(value):
-            raise ValueError("FCI_DAILY_NAV_CONFLICTING_SAME_DATE")
+            raise ValueError(SAME_DAY_NAV_CONFLICT)
         group["representative"] = min(group["representative"], candidate)
         group["clocks"].add(native)
         group["rows"] += 1

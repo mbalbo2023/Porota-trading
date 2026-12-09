@@ -137,6 +137,53 @@ def test_collector_prioritizes_the_exact_older_nav_of_a_pending_native_subscript
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("conflict_on_required_date", [False, True])
+def test_native_conflicting_history_retries_only_the_required_valuation_date(
+    iol_gateway, tmp_path, monkeypatch, conflict_on_required_date,
+):
+    from types import SimpleNamespace
+
+    from rc6_fund_paper_runtime import _native_source
+    from scripts.rc6_learning_release_refresh import _fci_metadata
+
+    transport, args, tick = setup_collector(iol_gateway, tmp_path)
+    symbol = args["symbol"]
+    old_conflict = [bar(EARLIER), bar(EARLIER + timedelta(minutes=1), "10.80")]
+    transport.responses["bars"] = {**args, "total_bars": len(old_conflict), "bars": old_conflict}
+    rejected = tick(AT, funds_only=True)
+    assert rejected["fci_nav_reads"][symbol]["state"] == "READ_FAILED"
+    assert symbol not in rejected["fci_nav_histories"]
+    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    store = SimpleNamespace(path=str(tmp_path / "absent.db"))
+    summary = _fci_metadata(store, AT)
+    assert summary["nav_histories"] == 0
+    assert summary["symbols"][0]["reason"] == "FCI_DAILY_NAV_CONFLICTING_SAME_DATE"
+    with pytest.raises(ValueError, match="FCI_DAILY_NAV_CONFLICTING_SAME_DATE"):
+        _native_source(rejected, symbol, AT)
+
+    # The normal retry interval still applies after the wide-range failure.
+    assert tick(AT + timedelta(minutes=1), funds_only=True)["fci_nav_reads"][symbol] == rejected["fci_nav_reads"][symbol]
+    tomorrow, day = AT + timedelta(days=1), AT.date().isoformat()
+    provider_bars = [*old_conflict, bar(AT, "10.90")]
+    if conflict_on_required_date:
+        provider_bars.append(bar(AT + timedelta(minutes=1), "11.20"))
+    transport.responses["bars"] = {**args, "total_bars": len(provider_bars), "bars": provider_bars}
+    retry = tick(tomorrow, funds_only=True)
+    read = retry["fci_nav_reads"][symbol]
+    assert read["requested_valuation_date"] == day
+    assert transport.calls.count("bars") == 2
+    if conflict_on_required_date:
+        assert read["state"] == "READ_FAILED" and symbol not in retry["fci_nav_histories"]
+    else:
+        assert read["state"] == "BARS_OBSERVED"
+        history = retry["fci_nav_histories"][symbol]
+        assert history["requested_from"] == history["requested_to"] == day
+        marks = observed_history(history, symbol, "ARS", tomorrow)
+        assert set(marks) == {day}
+        assert marks[day]["known_at"] == tomorrow.isoformat()
+        assert marks[day]["nav"] == "10.90"
+
+
 @pytest.mark.parametrize("symbol", UNMATCHED)
 def test_native_fund_without_class_yields_dated_series_and_does_not_refresh_marks(iol_gateway, tmp_path, symbol):
     transport, args, tick = setup_collector(iol_gateway, tmp_path, symbol)

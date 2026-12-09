@@ -377,10 +377,15 @@ def _latest_native_mark(marks, minimum_day, at):
 
 def _native_source(ref, symbol, at):
     """Verify a native symbol without inventing a PPI/CAFCI class crosswalk."""
-    from rc6_fund_nav_history import observed_iol_redemption_terms
+    from rc6_fund_nav_history import SAME_DAY_NAV_CONFLICT, observed_iol_redemption_terms, same_day_nav_conflict
     asset = ref.get("fci_asset_references", {}).get(symbol)
     history = ref.get("fci_nav_histories", {}).get(symbol)
     read = ref.get("fci_nav_reads", {}).get(symbol)
+    if (history is None and isinstance(asset, dict)
+            and (asset.get("asset"), asset.get("market"), asset.get("currency"), asset.get("transport")) ==
+                (symbol, "BCBA", "ARS", "IOL_REST")
+            and same_day_nav_conflict(read, symbol, "ARS", at)):
+        raise ValueError(SAME_DAY_NAV_CONFLICT)
     if (not re.fullmatch(r"[A-Z0-9._-]{1,40}", symbol) or not isinstance(asset, dict)
             or not isinstance(history, dict) or not isinstance(read, dict)):
         raise ValueError("FCI_NATIVE_IDENTITY_OR_HISTORY_MISSING")
