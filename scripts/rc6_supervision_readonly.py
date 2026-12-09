@@ -3044,10 +3044,10 @@ def timer_properties_request(request, standard):
             and re.fullmatch(r"sha256:[0-9a-f]{64}", str(request.get("image_id", ""))), "TIMER_PROPERTIES_REQUEST_INVALID")
 
 
-def literal_timer_properties(*, run=subprocess.run):
-    """Six fixed systemctl reads, two seconds each, only two property names."""
+def literal_timer_properties(*, run=subprocess.run, units=TIMER_PROPERTY_UNITS):
+    """Read the two schedule properties of the selected fixed units."""
     results, total = [], 0
-    for unit in TIMER_PROPERTY_UNITS:
+    for unit in units:
         entry = {"unit": unit}
         for include_all, tag in ((False, "without_all"), (True, "with_all")):
             command = ("/usr/bin/systemctl", "show", unit, "--no-pager",
@@ -3069,7 +3069,7 @@ def literal_timer_properties(*, run=subprocess.run):
         results.append(entry)
     result = {"scope": TIMER_PROPERTIES_DETAIL, "units": results, "property_names": list(TIMER_PROPERTY_NAMES),
             "literal_stdout_bytes": total, "maximum_receipt_bytes": TIMER_PROPERTIES_BYTES,
-            "maximum_stdout_bytes_per_command": 8192, "commands": 6,
+            "maximum_stdout_bytes_per_command": 8192, "commands": 2 * len(units),
             "timeout_seconds_per_command": 2, "provider_requests_generated": 0}
     require(len(json.dumps(result, allow_nan=False).encode()) <= TIMER_PROPERTIES_BYTES, "TIMER_PROPERTIES_RECEIPT_LIMIT")
     return result
@@ -3491,6 +3491,8 @@ def native_source_request(request, standard):
             and request["cold_runtime"] is True or
             set(request) == required | {"session_gate_evidence", "postclose_receipt"}
             and request["session_gate_evidence"] is True and request["postclose_receipt"] is True or
+            set(request) == required | {"session_gate_evidence", "prewheel_evidence"}
+            and request["session_gate_evidence"] is True and request["prewheel_evidence"] is True or
             set(request) == required | {"session_gate_evidence"} and request["session_gate_evidence"] is True or
             set(request) == required | {"signal_lab_detail"} and request["signal_lab_detail"] is True)
             and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == NATIVE_SOURCE_DETAIL
@@ -4546,6 +4548,17 @@ def live_coverage_observation(manager, current, database, cuts, at, *, screen_12
             "gateway_control": observer.get("gateway_control"), "dynamic_funnel": observer.get("dynamic_shadow")}
 
 
+def prewheel_candle_state(body):
+    from scripts.rc6_candle_inmarket_evidence import IOL_SAMPLE_SOURCE, journal_evidence
+
+    error = body.get("collection_error")
+    reason = "SQLITE_INTERRUPT" if error == "OperationalError:interrupted" else (
+        error.split(":", 2)[1] if isinstance(error, str) and ":" in error else None)
+    result = journal_evidence({**body, "collection_failure": reason}, IOL_SAMPLE_SOURCE)
+    require(result is not None, "INMARKET_CANDLE_RECEIPT_UNVERIFIED")
+    return result
+
+
 def native_source_diagnostic(product, tree, slot, request):
     native_source_request(request, {"schema": REQUEST, "slot": slot})
     candidate, source = locate_installed_source()
@@ -4585,9 +4598,14 @@ def native_source_diagnostic(product, tree, slot, request):
             subscriptions = mapping(gates.get("fci_subscriptions")).get("rows", [])
             required_dates = {row["symbol"]: stamp.astimezone(ART).date().isoformat()
                               for row in subscriptions if row.get("symbol") and (stamp := instant(row.get("requested_at")))}
-            probes = tuple((name, path, ceiling,
-                            (lambda body: native_fund_source_state(body, required_dates)) if name == "fci" else project)
-                           for name, path, ceiling, project in probes)
+            if request.get("prewheel_evidence") is not True:
+                probes = tuple((name, path, ceiling, (lambda body: native_fund_source_state(body, required_dates))
+                                if name == "fci" else project) for name, path, ceiling, project in probes)
+        if request.get("prewheel_evidence") is True:
+            probes += (("inmarket_candles", ROOT / "data/validation/candle_inmarket_latest.json",
+                        32 * 1024, prewheel_candle_state),)
+            observations["prewheel_timer_properties"] = literal_timer_properties(
+                units=("porota-preopen-rc6.timer", "porota-snapshot-postclose-rc6.timer"))
         if coverage_requested:
             probes = tuple(probe for probe in probes if probe[0] in {"eod", "daily_technical"}) \
                 if request.get("session_gate_evidence") is True else ()
