@@ -4308,7 +4308,7 @@ def live_coverage_observation(manager, current, database, cuts, at, *, screen_12
         try:
             log = log_reader.command_result("container", "logs", "--since", opening.isoformat(),
                                             "--tail", "400", "--timestamps", cid, timeout=3)
-            notes, trace, traces = [], [], []
+            notes, trace, traces, sqlite_failures = [], [], [], []
             if log.returncode == 0:
                 for line in log.stdout.splitlines()[-800:]:
                     stamp = clock(line.split(" ", 1)[0])
@@ -4318,13 +4318,26 @@ def live_coverage_observation(manager, current, database, cuts, at, *, screen_12
                     for signal in signatures:
                         if signal in line:
                             notes.append([stamp, signal])
+                            if signal == "OperationalError":
+                                phase = re.search(r"\b((?:IOL|EXIT|FI|PAPER|SCANNER|SCALPING|FCI|CAUCION|CANDLE|RUNTIME)_[A-Z0-9_]{2,74})\b", line)
+                                sqlite_code = re.search(r"\bSQLITE_(?:BUSY(?:_[A-Z]+)?|LOCKED(?:_[A-Z]+)?|INTERRUPT|ERROR|IOERR(?:_[A-Z]+)?|CANTOPEN(?:_[A-Z]+)?|FULL|READONLY(?:_[A-Z]+)?)\b", line)
+                                lower = line.lower()
+                                cause = next((label for phrase, label in (
+                                    ("database table is locked", "TABLE_LOCKED"),
+                                    ("database is locked", "DATABASE_LOCKED"),
+                                    ("no such table", "MISSING_TABLE"), ("no such column", "MISSING_COLUMN"),
+                                    ("database disk image is malformed", "MALFORMED_DATABASE"),
+                                    ("interrupted", "QUERY_INTERRUPTED"),
+                                ) if phrase in lower), None)
+                                sqlite_failures.append({"at": stamp, "phase": phase[1] if phase else None,
+                                                       "sqlite_code": sqlite_code[0] if sqlite_code else None, "cause": cause})
                             if signal == "Traceback":
                                 trace = []
                             elif trace:
                                 traces.append({"at": stamp, "class": signal, "frames": trace[-8:]})
                                 trace = []
             failures[role] = {"log_exit_status": log.returncode, "events": notes[-40:],
-                              "exception_frames": traces[-8:]}
+                              "exception_frames": traces[-8:], "sqlite_operational_errors": sqlite_failures[-20:]}
         except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
             failures[role] = {"state": "NO_VERIFICADO", "reason": "CONTAINER_LOG_READ_UNAVAILABLE"}
 
