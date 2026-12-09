@@ -3428,6 +3428,8 @@ def native_source_request(request, standard):
             set(request) == required | {"coverage_cuts"} and coverage or
             set(request) == required | {"coverage_cuts", "session_gate_evidence"} and coverage
             and request["session_gate_evidence"] is True or
+            set(request) == required | {"coverage_cuts", "screen_1238"} and coverage
+            and request["screen_1238"] is True or
             set(request) == required | {"session_gate_evidence"} and request["session_gate_evidence"] is True or
             set(request) == required | {"signal_lab_detail"} and request["signal_lab_detail"] is True)
             and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == NATIVE_SOURCE_DETAIL
@@ -4014,7 +4016,118 @@ def current_shadow_selection(database, current, at):
     return live
 
 
-def live_coverage_observation(manager, current, database, cuts, at):
+def screen_1238_scanner_receipts(db, points):
+    from math import isfinite
+    from rc6_dynamic_universe.iol_capacity import _configuration, _follows, _rate_receipt, read_cycles
+
+    def controls(raw):
+        rate = _rate_receipt(raw)
+        if rate is None:
+            return None
+        window = mapping(rate.get("last_rate_window"))
+        out = native_source_fields(rate, codes=("rate_mode", "rate_reason"), numbers=(
+            "capacity_per_minute", "initial_calls_per_minute", "rate_changes_total"))
+        out["last_rate_window"] = native_source_fields(window, numbers=(
+            "before_per_minute", "after_per_minute", "successful_reads", "paced_successful_reads", "unfunded_ws_read_demand"))
+        for key, data, output in (("cooldown_seconds", rate, out), ("mean_service_ms", window, out["last_rate_window"])):
+            value = data.get(key)
+            if type(value) in (float, int) and isfinite(value) and 0 <= value <= 10**9:
+                output[key] = value
+        return out
+
+    result = []
+    for point in points:
+        raw_rows = db.execute("""SELECT finished_at, CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
+            FROM universe_cycle_metrics WHERE julianday(finished_at)<=julianday(?) ORDER BY id DESC LIMIT 3""",
+            (point.isoformat(),)).fetchall()
+        checks, previous = [], None
+        for cycle in read_cycles(db, through=point):
+            check = {"finished_at": clock(cycle.get("finished_at")), "follows_previous": None}
+            try:
+                validated = _configuration(cycle)
+                check["configuration"] = "VALID"
+                check["follows_previous"] = _follows(previous, validated) if previous else None
+                previous = validated
+            except (ValueError, TypeError, KeyError) as exc:
+                check["configuration"] = code(str(exc)) or "COMPACT_RECEIPT_INVALID"
+                previous = None
+            checks.append(check)
+        rows = []
+        for finished, raw in reversed(raw_rows):
+            if not isinstance(raw, str) or "{" not in raw:
+                continue
+            row = payload(raw[raw.index("{"):])
+            capacity = mapping(row.get("iol_capacity_cycle"))
+            compact, full = controls(capacity.get("rate_control")), controls(row.get("iol_wire_budget"))
+            rows.append({"finished_at": clock(finished),
+                         "planned": native_source_fields(mapping(capacity.get("budget")), numbers=(
+                             "calls_per_minute", "scanner_batch_limit", "scanner_calls_per_instrument",
+                             "batches_per_minute", "planned_exit_calls", "planned_auth_calls", "planned_collector_calls")),
+                         "rate_at_end": compact, "full_rate_at_end": full if full != compact else None,
+                         "paired_keys": len(capacity["pairs"]) if isinstance(capacity.get("pairs"), list) else None})
+        result.append({"cut": point.isoformat(), "checks": checks, "rates": rows})
+    return result
+
+
+def screen_1238_runtime_receipts(db, database, current, points):
+    from cg_paper_workspace import artifact_root
+    from rc6_dynamic_universe.common import digest
+    from scripts.porota_rootless_host import no_alias
+
+    first = datetime(2026, 12, 9, 12, 37, 43, tzinfo=ART)
+    last = first + timedelta(seconds=9)
+    db.row_factory = sqlite3.Row
+    rows = db.execute("""SELECT id,decided_at,symbol,action,score,reason,
+        EXISTS(SELECT 1 FROM trade_gate_evaluations g WHERE g.decision_key=d.decision_key) has_entry_gate
+        FROM paper_decisions d WHERE id>=(SELECT MAX(id)-3000 FROM paper_decisions)
+        AND source='PRODUCTION_PAPER' AND symbol IN ('ALUA','AAPL','AAL')
+        AND julianday(decided_at)>=julianday(?) AND julianday(decided_at)<julianday(?)
+        ORDER BY id DESC LIMIT 12""", (first.isoformat(), last.isoformat())).fetchall()
+    decision_rows = [{"id": row["id"], "symbol": row["symbol"], "decided_at": clock(row["decided_at"]),
+                      "action": code(row["action"]), "reason": code(row["reason"]),
+                      "score": row["score"] if re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", str(row["score"])) else None,
+                      "has_entry_gate": bool(row["has_entry_gate"])} for row in rows]
+    catalog = db.execute("""SELECT COUNT(*), SUM(CASE WHEN can_simulate=1 AND upper(status)='AVAILABLE' THEN 1 ELSE 0 END)
+        FROM candidate_identity_v2""").fetchone()
+    output = {"paper_decisions": decision_rows, "catalog": {"total": catalog[0], "ready": catalog[1] or 0},
+              "rates": screen_1238_scanner_receipts(db, points), "committed_shadow": []}
+    local = first.astimezone(timezone.utc)
+    journal = artifact_root(database) / "dynamic-shadow" / f"live-receipts-{local.weekday()}" / (
+        f"quarter-{local.hour * 4 + local.minute // 15:02}.json.gz")
+    path = no_alias(journal)
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            before = os.fstat(stream.fileno())
+            require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size <= 2 * 1024**2,
+                    "SCREEN_SHADOW_RECEIPT_CUSTODY")
+            with gzip.GzipFile(fileobj=stream) as compressed:
+                raw = compressed.read(2 * 1024**2 + 1)
+            after = os.fstat(stream.fileno())
+            require(len(raw) <= 2 * 1024**2 and before.st_mtime_ns == after.st_mtime_ns and before.st_size == after.st_size,
+                    "SCREEN_SHADOW_RECEIPT_SIZE_OR_DRIFT")
+        for row in json.loads(raw).get("entries", [])[-80:]:
+            moment = instant(row.get("as_of"))
+            if (not moment or not first <= moment <= first + timedelta(minutes=2, seconds=17) or
+                (row.get("source_sha"), row.get("source_tree")) != (current["source_sha"], current["source_tree"]) or
+                row.get("receipt_sha256") != digest({k: v for k, v in row.items() if k != "receipt_sha256"})):
+                continue
+            plans = {}
+            for name, plan in mapping(row.get("plans")).items():
+                if name in ("SCALPING", "EQUITY_SPOT"):
+                    plans[name] = {"capacity": {**native_source_fields(mapping(plan.get("capacity")), codes=("status",), numbers=("safe_limit",)),
+                        "reason_codes": [code(value) for value in mapping(plan.get("capacity")).get("reason_codes", []) if code(value)]},
+                        "rejections": {key: value for key, value in mapping(plan.get("reason_counts")).items()
+                                       if code(key) and count(value) is not None}}
+            output["committed_shadow"].append({"as_of": moment.isoformat(), "sha256": row["receipt_sha256"], "plans": plans,
+                "ars": native_source_fields(mapping(mapping(row.get("by_currency")).get("ARS")), numbers=(
+                    "evaluated", "eligible", "tradeable", "hot", "warm", "signal_evaluated"))})
+        output["shadow_receipt_state"] = "OBSERVED" if output["committed_shadow"] else "NO_MATCHING_RETAINED_RECEIPT"
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        output["shadow_receipt_state"] = code(str(exc)) or "SCREEN_SHADOW_RECEIPT_UNAVAILABLE"
+    return output
+
+
+def live_coverage_observation(manager, current, database, cuts, at, *, screen_1238=False):
     from cg_paper_workspace import artifact_root
     from rc6_dynamic_universe.iol_capacity import read_cycles, safe_iol_capacity
     from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
@@ -4024,6 +4137,7 @@ def live_coverage_observation(manager, current, database, cuts, at):
     points = [instant(value) for value in cuts]
     require(all(opening <= point <= at for point in points), "COVERAGE_CUT_OUTSIDE_SESSION")
     families, unique = {}, {}
+    screen = {}
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
@@ -4074,6 +4188,8 @@ def live_coverage_observation(manager, current, database, cuts, at):
         for name, data in families.items():
             data["distinct_pairs"] = len(unique.get(name, ()))
         fci = paper_fci_session_subscriptions(db, at, current["source_sha"], current["source_tree"])
+        if screen_1238:
+            screen["screen_1238"] = screen_1238_runtime_receipts(db, database, current, points)
 
     roles, failures = {}, {}
     try:
@@ -4129,7 +4245,7 @@ def live_coverage_observation(manager, current, database, cuts, at):
     live = observe_runtime_metrics(manager, current)
     require(live["real_orders_sent"] == 0 and live["provider_traffic_generated"] == 0, "LIVE_PATH_SAFETY_MISMATCH")
     observer = live["containers"]["observer"]
-    return {"from": opening.isoformat(), "through": at.isoformat(), "cycle_rows_in_scope": min(len(rows), 64),
+    return {**screen, "from": opening.isoformat(), "through": at.isoformat(), "cycle_rows_in_scope": min(len(rows), 64),
             "cycle_scope_truncated": len(rows) > 64, "matched_release_cycles": matched_cycles,
             "coverage_by_family": families,
             "latest_cycle_reports": observations, "capacity_rechecks": checks,
@@ -4181,7 +4297,8 @@ def native_source_diagnostic(product, tree, slot, request):
                 observations[name] = {"file": {"state": "NO_VERIFICADO", "reason": code(str(exc)) or "NATIVE_SOURCE_READ_UNAVAILABLE"}}
         if coverage_requested:
             observations["live_coverage"] = live_coverage_observation(
-                _manager, current, database, request["coverage_cuts"], datetime.now(timezone.utc))
+                _manager, current, database, request["coverage_cuts"], datetime.now(timezone.utc),
+                screen_1238=request.get("screen_1238") is True)
         if request.get("session_gate_evidence") is True:
             observations["session_gates"] = paper_session_gate_evidence(
                 identity, current, database, candidate, tree, datetime.now(timezone.utc))
