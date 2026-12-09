@@ -1006,7 +1006,11 @@ class DeploymentFailureTests(unittest.TestCase):
         with sqlite3.connect(self.root / host.DB_RELATIVE) as connection:
             connection.executescript("CREATE TABLE observer_state(id,mode,real_orders_sent);"
                 "INSERT INTO observer_state VALUES(1,'PRODUCTION_PAPER',0);"
-                "CREATE TABLE paper_workspace(id,dataset_id);INSERT INTO paper_workspace VALUES(1,'existing');")
+                "CREATE TABLE paper_workspace(id,dataset_id);INSERT INTO paper_workspace VALUES(1,'existing');"
+                "CREATE TABLE paper_positions(status TEXT NOT NULL);"
+                "CREATE TABLE paper_cauciones(status TEXT NOT NULL);"
+                "CREATE TABLE paper_future_positions(status TEXT NOT NULL);"
+                "CREATE TABLE paper_family_lifecycle(family TEXT NOT NULL,state TEXT NOT NULL);")
         manifest = b'{"schema_version":1,"status":"GREEN","files":[]}'
         (self.root / "porota-deploy-bundle-v2-manifest.json").write_bytes(manifest)
         self.release = {"source_sha": SHA, "source_tree": TREE, "image_id": IMAGE, "image_size_bytes": 1,
@@ -1282,6 +1286,48 @@ class DeploymentFailureTests(unittest.TestCase):
         result = manager.deploy(self.root, SHA, TREE, "retry", transition=quiesce)
         self.assertEqual(result["state"], "VALIDADO_RUNTIME")
         self.assertEqual(produced, [True])
+
+    def test_cutover_preserves_active_observer_and_marker_when_exit_is_outstanding(self):
+        with sqlite3.connect(self.root / host.DB_RELATIVE) as ledger:
+            ledger.execute("INSERT INTO paper_family_lifecycle VALUES('FCI', 'REDEEM_REQUESTED')")
+        manager = self.manager(previous=True, failure="postflight")
+        current = self.identity.state / "current.json"
+        previous = current.read_bytes()
+        marker = self.root / "data/deploy/CURRENT_STATE_V2.json"
+        marker.parent.mkdir()
+        marker.write_text('{"validation_status":"VALIDADO_RUNTIME"}\n')
+        with self.assertRaisesRegex(host.Hold, "PAPER_EXIT_CONTINUITY_OPEN_FUND"):
+            manager.deploy(self.root, SHA, TREE, "next")
+        self.assertEqual(current.read_bytes(), previous)
+        self.assertEqual(marker.read_text(), '{"validation_status":"VALIDADO_RUNTIME"}\n')
+        self.assertFalse(manager.receipt["transition_started"])
+        self.assertTrue(manager.docker.containers["3" * 64]["State"]["Running"])
+
+    def test_flat_cutover_holds_paper_writer_reservation_until_observer_stops(self):
+        manager = self.manager(previous=True)
+        original = manager.docker.call
+
+        def check_reservation(*args, **kwargs):
+            if args[:2] == ("container", "stop") and args[-1] == "3" * 64:
+                with sqlite3.connect(self.root / host.DB_RELATIVE, timeout=0) as concurrent:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                        concurrent.execute("BEGIN IMMEDIATE")
+            return original(*args, **kwargs)
+
+        with patch.object(manager.docker, "call", side_effect=check_reservation):
+            receipt = manager.deploy(self.root, SHA, TREE, "next")
+        self.assertEqual(receipt["state"], "VALIDADO_RUNTIME")
+        with sqlite3.connect(self.root / host.DB_RELATIVE, timeout=0) as ledger:
+            ledger.execute("BEGIN IMMEDIATE")
+
+    def test_fix_forward_can_recover_a_stopped_observer_with_open_exposure(self):
+        manager = self.manager(previous=True)
+        manager.docker.containers["3" * 64]["State"]["Running"] = False
+        with sqlite3.connect(self.root / host.DB_RELATIVE) as ledger:
+            ledger.execute("INSERT INTO paper_positions VALUES('OPEN')")
+        receipt = manager.deploy(self.root, SHA, TREE, "next")
+        self.assertEqual(receipt["state"], "VALIDADO_RUNTIME")
+        self.assertEqual(receipt["real_orders_sent"], 0)
 
     def test_failed_postflight_invalidates_previous_marker_and_does_not_rollback(self):
         manager = self.manager(failure="postflight", previous=True)

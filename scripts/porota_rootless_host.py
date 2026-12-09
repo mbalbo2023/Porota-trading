@@ -7,7 +7,7 @@ available here.  Initial legacy quiescence belongs to porota_rootless_setup.
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -670,6 +670,35 @@ def database_snapshot(path):
     return {"device": before.st_dev, "inode": before.st_ino,
             "dataset_sha256": hashlib.sha256(str(identity[0][0]).encode()).hexdigest(),
             "paper_mode": "PRODUCTION_PAPER", "real_orders_sent": 0}
+
+
+@contextmanager
+def paper_exit_handoff(path, database):
+    """Protect the live EXIT owner through cutover while the PAPER book is flat."""
+    from scripts.rc6_paper_deploy_preflight import EXPOSURES
+
+    path = no_alias(path)
+    try:
+        connection = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=3)
+    except sqlite3.Error as exc:
+        raise Hold("PAPER_EXIT_CONTINUITY_LEDGER_UNVERIFIED") from exc
+    with closing(connection):
+        try:
+            # Hold a writer reservation without changing rows so a late entry
+            # cannot commit between the exposure check and retiring its owner.
+            connection.execute("BEGIN IMMEDIATE")
+            require(database_snapshot(path) == database, "DATABASE_CHANGED_IDENTITY")
+            deadline = time.monotonic() + 3
+            connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            for family, table, active in EXPOSURES:
+                row = connection.execute(f"SELECT 1 FROM {table} WHERE status=? LIMIT 1", (active,)).fetchone()
+                require(row is None, f"PAPER_EXIT_CONTINUITY_OPEN_{family.upper()}")
+            fund = connection.execute("SELECT 1 FROM paper_family_lifecycle "
+                                      "WHERE family='FCI' AND state<>'REDEEMED' LIMIT 1").fetchone()
+            require(fund is None, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+        except sqlite3.Error as exc:
+            raise Hold("PAPER_EXIT_CONTINUITY_LEDGER_UNVERIFIED") from exc
+        yield
 
 
 def required_free_bytes(release):
@@ -1529,22 +1558,30 @@ class Host:
                     guard()
                 if first_iol:
                     require_iol_cutover_flat(self.root / DB_RELATIVE)
-                self.receipt["phase"] = "QUIESCE"
-                transitioned = True  # A partially failed transition is still a mutation attempt.
-                write_json(journal, self.receipt)
-                provider = self.receipt.get("market_provider", "PPI")
-                publish_release_marker(self.root, release, validated=False, manifest=manifest, provider=provider)
-                if transition:
-                    # Producer and consumer share this process, user lock and
-                    # the bootstrap's root-owned global lock. No supplied flag.
-                    self.receipt["legacy_quiescence"] = transition()
+                protect_exit = False
+                if transition is None and current and "observer" in current["roles"]:
+                    self.receipt["phase"] = "PAPER_EXIT_CONTINUITY"
+                    predecessor = self.check_role(current, "observer")["State"]
+                    running = predecessor.get("Running")
+                    require(type(running) is bool, "PAPER_EXIT_CONTINUITY_OBSERVER_UNVERIFIED")
+                    protect_exit = running or predecessor.get("Restarting") is True
+                handoff = paper_exit_handoff(self.root / DB_RELATIVE, before) if protect_exit else nullcontext()
+                with handoff:
+                    self.receipt["phase"] = "QUIESCE"
+                    transitioned = True  # A partially failed transition is still a mutation attempt.
+                    write_json(journal, self.receipt)
+                    provider = self.receipt.get("market_provider", "PPI")
+                    publish_release_marker(self.root, release, validated=False, manifest=manifest, provider=provider)
+                    if transition:
+                        # Producer and consumer share this process, user lock and
+                        # the bootstrap's root-owned global lock. No supplied flag.
+                        self.receipt["legacy_quiescence"] = transition()
                     if current:
-                        # A resumed migration may have a validated private pair
-                        # but unrestored timers. Fix forward retires that exact
-                        # pair before starting its replacement, never two writers.
                         self.retire(current)
-                elif current:
-                    self.retire(current)
+                    if protect_exit:
+                        self.receipt["paper_exit_continuity"] = {
+                            "paper_book_flat": True, "writer_reserved_through_retire": True,
+                        }
                 self.receipt["phase"] = "START"
                 write_json(journal, self.receipt)
                 started = datetime.now(timezone.utc)
