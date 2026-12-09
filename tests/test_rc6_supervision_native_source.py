@@ -189,8 +189,12 @@ def test_source_diagnostic_binds_installed_coordinates_before_any_source_read(mo
         receipt = probe.native_source_diagnostic("a" * 40, "b" * 40, REQUEST["slot"], REQUEST)
         assert [path.relative_to(tmp_path).as_posix() for path, _ in calls] == [
             "data/market/iol_family_reference_latest.json", "artifacts/iol_daily_eod_latest.json", "data/validation/validation_milestones_compact_rc6.json",
+            "data/scheduler/systemd_timers.json",
             "artifacts/reports/rc6_paper_retrospective_latest.json", "artifacts/reports/scalping_retrospective_latest.json"]
-        assert [ceiling for _, ceiling in calls] == [8*1024**2, 4*1024**2, 256*1024, 8*1024**2, 16*1024**2]
+        assert receipt["native_source_state"]["scheduler_runtime"]["file"] == {
+            "state": "NO_VERIFICADO", "reason": "NATIVE_SCHEDULER_INSTALLATION_UNVERIFIED"
+        }
+        assert [ceiling for _, ceiling in calls] == [8*1024**2, 4*1024**2, 256*1024, 256*1024, 8*1024**2, 16*1024**2]
         assert receipt["read_only"] and receipt["real_orders_sent"] == receipt["real_orders_sent_after"] == 0
         assert receipt["native_source_state"]["prices_exported"] is False
         assert len(json.dumps(receipt).encode()) < probe.NATIVE_SOURCE_BYTES

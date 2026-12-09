@@ -3375,6 +3375,32 @@ def native_technical_source_state(body):
     return result
 
 
+def native_scheduler_snapshot_state(body, marker, now):
+    """Apply the installed M0 clock rule to the current host snapshot."""
+    from rc6_scheduler_snapshot import EXPORT_UNIT, systemd_clock
+    from rc6_validation_runtime import POSTCLOSE_UNIT, _scheduler_check
+
+    require(marker, "NATIVE_SCHEDULER_INSTALLATION_UNVERIFIED")
+    evidence = _scheduler_check(body, now, marker, marker, scope="LOCAL_RUNTIME")
+    result = native_source_fields(evidence, codes=("status", "scope"), clocks=("observed_at",),
+                                  hashes=("source_sha", "deployment_sha"))
+    rows = body.get("timers")
+    require(isinstance(rows, list) and len(rows) <= 256, "NATIVE_SCHEDULER_TIMER_SCOPE_INVALID")
+    result["timer_count"] = len(rows)
+    result["installed_at"] = clock(marker.get("recorded_at"))
+    result["units"] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("unit") not in (EXPORT_UNIT, POSTCLOSE_UNIT):
+            continue
+        name = row["unit"]
+        require(name not in result["units"], "NATIVE_SCHEDULER_UNIT_DUPLICATE")
+        result["units"][name] = native_source_fields(row,
+            codes=("active_state", "enabled_state", "execution_state", "last_result"))
+        trigger = systemd_clock(row.get("last_trigger"))
+        result["units"][name]["last_trigger_at"] = trigger.isoformat() if trigger else None
+    return result
+
+
 def native_learning_report_state(body):
     """Summarize the two fixed reports without tickets, prices or free text."""
     result = native_source_fields(body, schemas=("schema", "algorithm"), codes=("state", "source", "reason"),
@@ -3603,6 +3629,7 @@ def native_source_diagnostic(product, tree, slot, request):
     candidate, source = locate_installed_source()
     sys.path.insert(0, str(source))
     from cg_paper_workspace import artifact_root
+    from rc6_validation_runtime import bind_deploy
     from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot, no_alias
     from scripts.porota_rootless_jobs import scheduler_lock, verified_host
 
@@ -3616,9 +3643,14 @@ def native_source_diagnostic(product, tree, slot, request):
         before = database_snapshot(database)
         require(before == current["database"] and current["health"]["orders_guard"] == "BLOCKED"
                 and type(before.get("real_orders_sent")) is int and before["real_orders_sent"] == 0, "PAPER_DATABASE_SAFETY")
+        marker = bind_deploy(ROOT / "data", build=candidate, tree=tree, now=datetime.now(timezone.utc))
+        if marker.get("deployment_sha") != product or marker.get("image_id") != current["image_id"]:
+            marker = {}
         probes = (("fci", ROOT / "data/market/iol_family_reference_latest.json", 8*1024**2, native_fund_source_state),
                   ("eod", artifact_root(database) / "iol_daily_eod_latest.json", 4*1024**2, native_eod_source_state),
                   ("daily_technical", ROOT / "data/validation/validation_milestones_compact_rc6.json", 256*1024, native_technical_source_state),
+                  ("scheduler_runtime", ROOT / "data/scheduler/systemd_timers.json", 256*1024,
+                   lambda body: native_scheduler_snapshot_state(body, marker, datetime.now(timezone.utc))),
                   ("paper_retrospective", artifact_root(database) / "reports/rc6_paper_retrospective_latest.json", 8*1024**2, native_learning_report_state),
                   ("scalping_retrospective", artifact_root(database) / "reports/scalping_retrospective_latest.json", 16*1024**2, native_learning_report_state))
         observations = {}
