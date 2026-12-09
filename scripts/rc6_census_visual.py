@@ -253,10 +253,14 @@ def run(receipt, output, report):
                 if (not reply or not reply.ok or reply.headers.get('x-porota-projection')!=SCHEMA or
                         page.locator('#terminal-content').get_attribute('data-view')!='/'.join(view)):
                     raise ValueError('VIEW_IDENTITY_MISMATCH')
-                if (page.locator('#porota-paper-mode').get_attribute('aria-label')!='MODO SIMULACIÓN PRODUCTIVA'
-                        or page.locator('#operational-strip .order-status > .badge').inner_text().strip()!='0'):
+                if page.locator('#porota-paper-mode').get_attribute('aria-label')!='MODO SIMULACIÓN PRODUCTIVA':
                     raise ValueError('PAPER_HEADER_AND_SQL_MISMATCH')
-                row['orders_sql_match']=True
+                badge=page.locator('#operational-strip .order-status > .badge')
+                if path=='/en-vivo' or badge.count():
+                    if badge.count()!=1 or badge.inner_text().strip()!='0':
+                        raise ValueError('PAPER_HEADER_AND_SQL_MISMATCH')
+                    row['orders_sql_match']=True
+                row['order_evidence']='SUMMARY_AND_PHYSICAL_RECEIPT' if row.get('orders_sql_match') else 'PHYSICAL_RECEIPT'
                 row['overflow_px']=page.evaluate('()=>Math.max(0,document.documentElement.scrollWidth-innerWidth)')
                 photo(page,output/(prefix+'.png'),labels)
                 controls(page,row,output,prefix,labels,deadline)

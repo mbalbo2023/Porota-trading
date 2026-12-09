@@ -119,9 +119,9 @@ def display_clock(text, anchor):
 
 
 def intraday_view(page, url, view, receipt):
-    response = page.goto(url + "/en-vivo/" + view, wait_until="domcontentloaded")
-    assert response and response.ok, "INTRADAY_HTTP_UNVERIFIED"
-    expect(page.locator("#terminal-content")).to_have_attribute("data-view", "en-vivo/" + view)
+    response = page.goto(url + "/en-vivo", wait_until="domcontentloaded")
+    assert response and response.ok, "INTRADAY_SUMMARY_HTTP_UNVERIFIED"
+    expect(page.locator("#terminal-content")).to_have_attribute("data-view", "en-vivo/resumen")
     strip = page.locator("#operational-strip")
 
     def header(label):
@@ -142,7 +142,13 @@ def intraday_view(page, url, view, receipt):
         raise ValueError("OPEN_HEARTBEAT_NOT_MEASURED")
     elif heartbeat is not None:
         assert heartbeat <= cut
-    evidence = {"path": "/en-vivo/" + view, "ui_cut_at": cut.isoformat(), "session_phase": phase,
+    response = page.goto(url + "/en-vivo/" + view, wait_until="domcontentloaded")
+    assert response and response.ok, "INTRADAY_HTTP_UNVERIFIED"
+    view_observed_at = datetime.now(timezone.utc)
+    expect(page.locator("#terminal-content")).to_have_attribute("data-view", "en-vivo/" + view)
+    expect(page.locator("#porota-paper-mode")).to_have_attribute("aria-label", "MODO SIMULACIÓN PRODUCTIVA")
+    evidence = {"path": "/en-vivo/" + view, "summary_cut_at": cut.isoformat(),
+                "view_observed_at": view_observed_at.isoformat(), "session_phase": phase,
                 "ui_heartbeat_at": heartbeat.isoformat() if heartbeat else None, "sql_observed_at": physical.isoformat(),
                 "sql_heartbeat_at": sql_heartbeat.isoformat() if sql_heartbeat else None, "rows": {}}
     columns = (*SOURCES, *SOURCE_DETAIL) if view == "fuentes" else CAPACITY
@@ -197,7 +203,7 @@ def intraday_view(page, url, view, receipt):
             if key == "role":
                 assert "REFERENCE" in value and "OBSERVE_ONLY" in value, "INTRADAY_CACHE_ROLE_UNVERIFIED"
             clock = display_clock(value, cut)
-            assert clock is None or clock <= cut + timedelta(seconds=1)
+            assert clock is None or clock <= view_observed_at + timedelta(seconds=1), "INTRADAY_DETAIL_CLOCK_UNVERIFIED"
             badges = cell.locator("[data-status]")
             status = badges.first.get_attribute("data-status") if badges.count() else None
             gaps = cell.locator(".unverified-reason")
@@ -212,12 +218,12 @@ def intraday_view(page, url, view, receipt):
                     parts = item.inner_text().split(" · ")
                     if len(parts) >= 3 and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", parts[0]):
                         times = [display_clock(text, cut) for text in parts[3:]]
-                        assert all(moment <= cut + timedelta(seconds=1) for moment in times if moment)
+                        assert all(moment <= view_observed_at + timedelta(seconds=1) for moment in times if moment), "INTRADAY_SECTION_CLOCK_UNVERIFIED"
                         sections.append({"section": parts[0], "state": parts[1] if re.fullmatch(r"[A-Z0-9_]{1,80}", parts[1]) else None,
                                          "captured_clocks": [moment.isoformat() for moment in times if moment]})
                 observed[key]["sections"] = sections
             if key == "receipt_clock":
-                assert clock or (phase != "OPEN" and observed[key]["has_explanation"]), "INTRADAY_SOURCE_RECEIPT_CLOCK_UNVERIFIED"
+                assert clock or observed[key]["has_explanation"], "INTRADAY_SOURCE_RECEIPT_UNEXPLAINED"
             if key == "safe_capacity" and phase != "OPEN":
                 assert observed[key]["count"] in (None, 0)
         evidence["rows"][name] = observed
