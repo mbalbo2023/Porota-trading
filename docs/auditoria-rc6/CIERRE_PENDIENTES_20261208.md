@@ -427,3 +427,12 @@ los relojes de todas las filas equivalentes. Las contradicciones siguen
 en HOLD. Las regresiones comprueban compatibilidad del NAV en SHADOW,
 estabilidad con orden de filas invertido, escala de origen y precisión
 decimal. El run 1474 quedó descartado para promoción.
+
+El [Predeploy 1475](https://github.com/mbalbo2023/Porota-trading/actions/runs/48208786439)
+confirmó 900 casos de replay aislado con `AF_UNIX_PEERCRED` y cuatro
+rutas HTTP PAPER en 200, con integridad SQLite y órdenes reales
+bloqueadas en la prueba funcional. La colección general se detuvo con
+`COLLECTION_NODEID_CHAR_LENGTH`. Pytest 9.1.1 incorporaba dos entradas
+sobredimensionadas del test del recibo en los ID de caso. Se agregan
+identificadores cortos explícitos a los ocho parámetros del test,
+con los mismos cuerpos y aserciones. El límite del ejecutor sigue vigente.

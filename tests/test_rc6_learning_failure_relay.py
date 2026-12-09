@@ -176,12 +176,14 @@ def test_provider_strings_unknown_keys_and_untyped_counters_never_cross_boundary
 
 
 @pytest.mark.parametrize("raw,status", [
-    ('{"state": "PARTIAL", "st\\u0061te": "COMPLETE"}', "DUPLICATE_KEY"),
-    ('{"x": NaN}', "NONFINITE"), ('{"x": Infinity}', "NONFINITE"),
-    ('{"x": 1e999}', "NONFINITE"), ('[1,2]', "NOT_OBJECT"),
-    ('{"secret":"'+PRIVATE+'"', "INVALID_JSON"),
-    ("x"*(jobs.LEARNING_CHILD_MAX_BYTES+1), "OVERSIZE"),
-    ("é"*(jobs.LEARNING_CHILD_MAX_BYTES//2+1), "OVERSIZE"),
+    pytest.param('{"state": "PARTIAL", "st\\u0061te": "COMPLETE"}', "DUPLICATE_KEY", id="duplicate-key"),
+    pytest.param('{"x": NaN}', "NONFINITE", id="nan"),
+    pytest.param('{"x": Infinity}', "NONFINITE", id="infinity"),
+    pytest.param('{"x": 1e999}', "NONFINITE", id="exponent-overflow"),
+    pytest.param('[1,2]', "NOT_OBJECT", id="array"),
+    pytest.param('{"secret":"'+PRIVATE+'"', "INVALID_JSON", id="unfinished-object"),
+    pytest.param("x"*(jobs.LEARNING_CHILD_MAX_BYTES+1), "OVERSIZE", id="ascii-overflow"),
+    pytest.param("é"*(jobs.LEARNING_CHILD_MAX_BYTES//2+1), "OVERSIZE", id="utf8-overflow"),
 ])
 def test_bad_or_oversized_json_keeps_parser_status_and_stays_blocked(relay, capsys, raw, status):
     current, child, _ = relay
