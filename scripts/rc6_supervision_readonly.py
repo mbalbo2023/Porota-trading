@@ -4559,6 +4559,41 @@ def prewheel_candle_state(body):
     return result
 
 
+def prewheel_candle_drain(database, receipt):
+    cut = instant(receipt.get("observed_at"))
+    if cut is None or not receipt.get("checks", {}).get("schema_collected"):
+        return {"state": "NO_VERIFICADO", "reason": "CANDLE_OBSERVATION_CUT_MISSING"}
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        deadline = monotonic() + 1.5
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 500)
+        current_due = db.execute("SELECT COUNT(*) FROM candle_dirty WHERE bar_end<=?",
+                                 (datetime.now(timezone.utc).isoformat(),)).fetchone()[0]
+        worker = db.execute("SELECT state,heartbeat_at,cursor FROM candle_worker_state WHERE id=1").fetchone()
+        rows = db.execute("""WITH recent AS (
+            SELECT series_id,bar_start,bar_end FROM candle_versions ORDER BY id DESC LIMIT 4096
+        ), cohort AS (
+            SELECT DISTINCT series_id,bar_start,bar_end FROM recent WHERE bar_end<=?
+        )
+        SELECT bar_end, (SELECT MIN(v.known_at) FROM candle_versions v
+                           WHERE v.series_id=cohort.series_id AND v.bar_start=cohort.bar_start)
+        FROM cohort""", (cut.isoformat(),)).fetchall()
+    bars = Counter()
+    after = []
+    for bar_end, first_known in rows:
+        end, known = instant(bar_end), instant(first_known)
+        if end is not None and known is not None and end <= cut < known:
+            bars[end.isoformat()] += 1
+            after.append(known)
+    return {"state": "OBSERVED", "cut": cut.isoformat(), "maximum_latest_versions": 4096,
+            "closed_bar_keys_in_sample": len(rows), "first_published_after_cut_by_end": dict(sorted(bars.items())),
+            "first_after": min(after).isoformat() if after else None,
+            "last_after": max(after).isoformat() if after else None, "due_now": current_due,
+            "worker": {"state": code(worker[0]), "heartbeat_at": clock(worker[1]), "cursor": count(worker[2])}
+            if worker else None}
+
+
 def native_source_diagnostic(product, tree, slot, request):
     native_source_request(request, {"schema": REQUEST, "slot": slot})
     candidate, source = locate_installed_source()
@@ -4598,9 +4633,10 @@ def native_source_diagnostic(product, tree, slot, request):
             subscriptions = mapping(gates.get("fci_subscriptions")).get("rows", [])
             required_dates = {row["symbol"]: stamp.astimezone(ART).date().isoformat()
                               for row in subscriptions if row.get("symbol") and (stamp := instant(row.get("requested_at")))}
-            if request.get("prewheel_evidence") is not True:
-                probes = tuple((name, path, ceiling, (lambda body: native_fund_source_state(body, required_dates))
-                                if name == "fci" else project) for name, path, ceiling, project in probes)
+            if request.get("prewheel_evidence") is True:
+                required_dates.update(dict.fromkeys(("ADCUSAD", "ADRDOLA"), gates["session_date_ar"]))
+            probes = tuple((name, path, ceiling, (lambda body: native_fund_source_state(body, required_dates))
+                            if name == "fci" else project) for name, path, ceiling, project in probes)
         if request.get("prewheel_evidence") is True:
             probes += (("inmarket_candles", ROOT / "data/validation/candle_inmarket_latest.json",
                         32 * 1024, prewheel_candle_state),)
@@ -4615,6 +4651,13 @@ def native_source_diagnostic(product, tree, slot, request):
                 observations[name] = {"file": metadata, "data": project(body)}
             except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
                 observations[name] = {"file": {"state": "NO_VERIFICADO", "reason": code(str(exc)) or "NATIVE_SOURCE_READ_UNAVAILABLE"}}
+        if request.get("prewheel_evidence") is True:
+            candle = observations.get("inmarket_candles", {}).get("data", {})
+            try:
+                observations["candle_drain"] = prewheel_candle_drain(database, candle)
+            except (OSError, sqlite3.Error) as exc:
+                observations["candle_drain"] = {"state": "NO_VERIFICADO",
+                                                "reason": code(getattr(exc, "sqlite_errorname", None))}
         if coverage_requested:
             observations["live_coverage"] = live_coverage_observation(
                 _manager, current, database, request["coverage_cuts"], datetime.now(timezone.utc),
