@@ -11,10 +11,12 @@ import time
 
 from playwright.sync_api import Error, sync_playwright
 
-from rc6_trader_dashboard import SCHEMA, view_common
+from em_validation_campaign_rc6 import MILESTONE_BY_CODE
+from rc6_trader_dashboard import view_common
 from rc6_trader_dashboard.components import Field, number, operator_text
 from rc6_trader_dashboard.navigation import CANONICAL_PATHS, DESTINATIONS
-from scripts.rc6_dashboard_playwright_postdeploy import dashboard_tunnel
+from rc6_trader_dashboard.paper_evidence import EXIT_REASONS, HOLD_REASONS
+from scripts.rc6_dashboard_playwright_postdeploy import audit_route, dashboard_tunnel
 
 
 # The browser removes every non-allowlisted string before taking a screenshot. Native
@@ -78,6 +80,14 @@ def safe_labels():
                    'Heartbeat', 'Hora del corte', 'Operaciones abiertas', 'Cerradas hoy', 'PRODUCTION_PAPER',
                    'PAPER', 'SHADOW', 'MARKET_CLOSED', 'MARKET_OPEN', 'FRESH', 'STALE', 'HOLD', 'BLOCKED',
                    'PAPER / SHADOW ONLY', 'Mostrar 10 más', 'Mostrar menos', 'Consultar rueda'))
+    labels.update(EXIT_REASONS.values())
+    labels.update(HOLD_REASONS.values())
+    labels.update(("Sin evaluar", "Sin datos", "Pendiente", "No verificado", "VERDE", "AMARILLO", "ROJO", "GRIS",
+                   "Bloqueado por política", "Fuera del avance PAPER", "Evidencia histórica", "Criterios de campaña",
+                   "Criterios revisados por el productor diario", "Evidencia técnica de instalación y runtime"))
+    for milestone in MILESTONE_BY_CODE.values():
+        title = f"{milestone.code} · {milestone.name}"
+        labels.update((title, f"Detalle {title}", milestone.goal, *milestone.exit_criteria))
     return sorted(labels)
 
 
@@ -103,11 +113,45 @@ def physical(receipt):
     return {key: receipt[key] for key in ('source_sha','source_tree','image_id','dashboard_cid')} | {'attempt':receipt['release_attempt']}
 
 
+def safe_photo(page, target, labels):
+    try:
+        photo(page, target, labels)
+        return 'REDACTED'
+    except ValueError as error:
+        if str(error) != 'CAPTURE_REDACTION_UNVERIFIED':
+            raise
+        return 'REDACTION_CHANGED_NO_IMAGE'
+
+
+def visible_copy(rendered, allowed):
+    lines = [' '.join(line.split()) for line in rendered.splitlines() if line.strip()]
+    selected = [line for line in lines if line in allowed]
+    return {'lines_read': len(lines), 'public_copy': selected, 'private_or_unlisted_lines': len(lines)-len(selected)}
+
+
+def milestone_readout(target, dialog):
+    match = re.fullmatch(r'validation-(M[0-9]{1,2})-dialog', target)
+    if not match or match[1] not in MILESTONE_BY_CODE:
+        return None
+    panel = dialog.locator('xpath=..')
+    fields = {}
+    for kind in ('current', 'historical'):
+        label = f'data-{kind}-compliance'
+        marker = panel.locator(f'[{label}]')
+        raw = marker.get_attribute(label) if marker.count() == 1 else None
+        fields[kind] = int(raw) if raw and raw.isdigit() and 0 <= int(raw) <= 100 else None
+    status = [value.rsplit(' ', 1)[-1] for value in panel.locator('p .badge').all_inner_texts()]
+    colors = {'VERDE', 'AMARILLO', 'ROJO', 'GRIS'}
+    return {'milestone': match[1], 'visible_colors': [value.strip() for value in status if value.strip() in colors],
+            'visible_scores': fields}
+
+
 def controls(page, result, output, prefix, labels, deadline):
     from playwright.sync_api import expect
     buttons = page.locator('#terminal-content button[data-detail-dialog]:visible')
     result.update(available=buttons.count(), opened=0, closed=0, focused=0, matched_row=0, rows=0,
-                  labeled=0, fits=0)
+                  labeled=0, fits=0, visible_details=[])
+    allowed = set(labels)
     for index, button in enumerate(buttons.all()):
         if time.monotonic()>=deadline:
             raise ValueError('BOUNDED_WINDOW_ENDED')
@@ -124,8 +168,13 @@ def controls(page, result, output, prefix, labels, deadline):
         result['rows']+=int(facts['row'])
         result['matched_row']+=int(facts['row'] and facts['fields'])
         result['labeled']+=int(facts['title']); result['fits']+=int(facts['dialog_fits'])
+        detail = {'ordinal':index+1, 'row':facts['row'], 'row_fields_match':facts['fields'],
+                  **visible_copy(dialog.inner_text(), allowed)}
+        if milestone := milestone_readout(target, dialog):
+            detail.update(milestone)
+        result['visible_details'].append(detail)
         if index==0:
-            photo(page,output/(prefix+'-detail.png'),labels)
+            detail['screenshot'] = safe_photo(page,output/(prefix+'-detail.png'),labels)
         dialog.get_by_role('button',name='Cerrar detalle',exact=True).click(timeout=2500)
         expect(dialog).to_be_hidden(timeout=1500); result['closed']+=1
         result['focused']+=int(button.evaluate('b=>document.activeElement===b'))
@@ -240,6 +289,7 @@ def run(receipt, output, report):
         context.route('**/*',lambda r: r.continue_() if r.request.method=='GET' and r.request.url.startswith(url+'/') else r.abort())
         page=context.new_page();page.set_default_timeout(7500)
         page.on('pageerror',lambda _error:report.__setitem__('javascript_errors',report['javascript_errors']+1))
+        page.goto(url+'/',wait_until='domcontentloaded')
         review_history = bool(receipt["runtime"].get("closed_session_audit"))
         report["scope"] = "LIVE_AND_CLOSED_SESSION" if review_history else "LIVE_ROUTES"
         if review_history:
@@ -249,9 +299,10 @@ def run(receipt, output, report):
             if time.monotonic()>=deadline: break
             row={'path':path};report['routes'].append(row); prefix=f'view-{index:02}'
             try:
-                reply=page.goto(url+path,wait_until='domcontentloaded')
-                if (not reply or not reply.ok or reply.headers.get('x-porota-projection')!=SCHEMA or
-                        page.locator('#terminal-content').get_attribute('data-view')!='/'.join(view)):
+                navigation = {}
+                audit_route(page, url, path, view, navigation)
+                row['menu_click_verified'] = navigation.get('menu_click_verified', False)
+                if not navigation.get('verified'):
                     raise ValueError('VIEW_IDENTITY_MISMATCH')
                 if page.locator('#porota-paper-mode').get_attribute('aria-label')!='MODO SIMULACIÓN PRODUCTIVA':
                     raise ValueError('PAPER_HEADER_AND_SQL_MISMATCH')
@@ -262,7 +313,7 @@ def run(receipt, output, report):
                     row['orders_sql_match']=True
                 row['order_evidence']='SUMMARY_AND_PHYSICAL_RECEIPT' if row.get('orders_sql_match') else 'PHYSICAL_RECEIPT'
                 row['overflow_px']=page.evaluate('()=>Math.max(0,document.documentElement.scrollWidth-innerWidth)')
-                photo(page,output/(prefix+'.png'),labels)
+                row['screenshot'] = safe_photo(page,output/(prefix+'.png'),labels)
                 controls(page,row,output,prefix,labels,deadline)
                 row['state']='OBSERVED'
             except (Error,ValueError,AssertionError) as exc:

@@ -98,6 +98,28 @@ def test_source_row_caps_are_explicit_without_losing_total_denominator():
         probe.native_fund_source_state({"fci_nav_reads": {str(i): {} for i in range(257)}})
 
 
+def test_subscriptions_are_scoped_even_when_the_reference_has_more_than_256_reads():
+    body = fund_body()
+    body["fci_nav_reads"].update({f"F{i:03}": {} for i in range(257)})
+    result = probe.native_fund_source_state(body, {"IOLCAMA": "2026-12-07", "MISSING": "2026-12-07"})
+    first, missing = result["symbols"]
+    assert result["map_counts"]["fci_nav_reads"] == 258
+    assert first["required_mark"] == {"valuation_date": "2026-12-07", "present_in_source": True,
+                                      "known_at": AT.isoformat()}
+    assert not missing["required_mark"]["present_in_source"]
+    assert "PRIVATE_" not in json.dumps(result)
+
+
+def test_capture_request_requires_a_bounded_same_session_window():
+    window = ["2026-12-09T16:12:04-03:00", "2026-12-09T16:12:16-03:00"]
+    request = REQUEST | {"session_gate_evidence": True, "decision_window": window}
+    standard = {key: REQUEST[key] for key in ("schema", "slot")}
+    probe.native_source_request(request, standard)
+    for end in ("2026-12-09T16:13:15-03:00", "2026-12-09T16:12:04-03:00", "2026-12-09T16:12:16"):
+        with pytest.raises(ValueError, match="DECISION_WINDOW_INVALID"):
+            probe.native_source_request(request | {"decision_window": [window[0], end]}, standard)
+
+
 def test_daily_technical_projects_only_status_clock_and_release_metadata():
     body = {"schema_version": 4, "source": "rc6-validation-projection-worker", "audit_kind": "DAILY_READ_ONLY",
         "generated_at": AT.isoformat(), "ledger_status": "EMPTY", "real_money_state": "BLOCKED",

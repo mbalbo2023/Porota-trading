@@ -7,7 +7,7 @@ import unittest
 
 from playwright.sync_api import sync_playwright
 from rc6_census_journal import expected_cohorts, verify_journal
-from rc6_census_visual import END_MASK, START_MASK, photo
+from rc6_census_visual import END_MASK, START_MASK, photo, safe_photo, visible_copy
 from rc6_trader_dashboard.components import fields, table
 from rc6_trader_dashboard.projection import Page
 
@@ -77,6 +77,19 @@ class CapturePrivacy(unittest.TestCase):
             self.assertFalse(page.evaluate(END_MASK,[]))
         finally:
             page.close()
+
+    def test_capture_refusal_preserves_the_visible_review_without_a_png(self):
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as root:
+            to = Path(root) / 'deferred.png'
+            with patch('rc6_census_visual.photo', side_effect=ValueError('CAPTURE_REDACTION_UNVERIFIED')):
+                self.assertEqual(safe_photo(None, to, []), 'REDACTION_CHANGED_NO_IMAGE')
+            self.assertFalse(to.exists())
+        readout = visible_copy('Motivo\n  Sin evaluar\n  cuenta privada', {'Motivo', 'Sin evaluar'})
+        self.assertEqual(readout['public_copy'], ['Motivo', 'Sin evaluar'])
+        self.assertEqual(readout['lines_read'], 3)
+        self.assertEqual(readout['private_or_unlisted_lines'], 1)
 
 
     def test_selected_journal_reads_each_currency_and_rejects_amount_drift(self):

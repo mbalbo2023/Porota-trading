@@ -3462,7 +3462,11 @@ def native_source_request(request, standard):
     cuts = request.get("coverage_cuts") if isinstance(request, dict) else None
     coverage = (isinstance(cuts, list) and 1 <= len(cuts) <= 4
                 and all(instant(value) is not None for value in cuts))
+    if isinstance(request, dict) and "decision_window" in request:
+        decision_window(request["decision_window"])
     require(isinstance(request, dict) and (set(request) == required or
+            set(request) == required | {"decision_window", "session_gate_evidence"}
+            and request["session_gate_evidence"] is True or
             set(request) == required | {"exit_case"} and request["exit_case"] == BBAR_EXIT_CASE or
             set(request) == required | {"coverage_cuts"} and coverage or
             set(request) == required | {"coverage_cuts", "session_gate_evidence"} and coverage
@@ -3546,10 +3550,14 @@ def native_source_file(path, limit):
                   "observed_at": datetime.now(timezone.utc).isoformat()}
 
 
-def native_fund_source_state(body):
+def native_fund_source_state(body, required_dates=None):
     maps = {name: mapping(body.get(name)) for name in ("fci_asset_references", "fci_nav_histories", "fci_nav_reads")}
-    require(all(len(items) <= 256 for items in maps.values()), "NATIVE_FCI_SYMBOL_BUDGET")
-    symbols = sorted(set().union(*maps.values()))
+    if required_dates is None:
+        require(all(len(items) <= 256 for items in maps.values()), "NATIVE_FCI_SYMBOL_BUDGET")
+        symbols = sorted(set().union(*maps.values()))
+    else:
+        require(len(required_dates) <= NATIVE_SOURCE_ROWS, "NATIVE_FCI_SYMBOL_BUDGET")
+        symbols = sorted(required_dates)
     eligible = [item for item in symbols if isinstance(item, str) and re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,39}", item)]
     native = [symbol for symbol in eligible if isinstance(asset := maps["fci_asset_references"].get(symbol), dict)
               and (asset.get("asset"), asset.get("market"), asset.get("transport")) == (symbol, "BCBA", "IOL_REST")
@@ -3578,8 +3586,14 @@ def native_fund_source_state(body):
         nav_dates = sorted(key for key in marks if isinstance(key, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", key))
         row["history"].update(nav_date_count=len(nav_dates), invalid_nav_date_keys=len(marks)-len(nav_dates),
             nav_dates=nav_dates[-64:], nav_dates_truncated=len(nav_dates)>64)
+        if required_dates is not None:
+            required_day = required_dates[symbol]
+            item = mapping(marks.get(required_day))
+            row["required_mark"] = {"valuation_date": required_day, "present_in_source": required_day in marks,
+                **native_source_fields(item, clocks=("known_at", "provider_bar_at"))}
         rows.append(row)
     return result | {"symbols": rows, "symbol_count": len(eligible), "invalid_symbol_keys": len(symbols)-len(eligible),
+        "scope": "SUBSCRIPTION_VALUATION_DATES" if required_dates is not None else "SOURCE_SYMBOLS",
         "symbol_limit": NATIVE_SOURCE_ROWS, "truncated": len(eligible)>NATIVE_SOURCE_ROWS,
         "sample_order": "NATIVE_IOL_ASSET_REFERENCES_THEN_OTHER_SYMBOLS", "native_asset_symbols": len(native),
         "native_asset_symbols_returned": min(len(native), NATIVE_SOURCE_ROWS),
@@ -4180,7 +4194,15 @@ def screen_1238_runtime_receipts(db, database, current, points):
     return output
 
 
-def cold_1318_runtime_receipts(db, current, at):
+def decision_window(values):
+    require(isinstance(values, list) and len(values) == 2, "DECISION_WINDOW_INVALID")
+    start, end = (instant(value) for value in values)
+    require(start and end and timedelta(0) < end - start <= timedelta(seconds=60)
+            and start.astimezone(ART).date() == end.astimezone(ART).date(), "DECISION_WINDOW_INVALID")
+    return start, end
+
+
+def cold_1318_runtime_receipts(db, current, at, *, window=None):
     """Count factual decisions and bind the captured COLD cases to their scanner lots."""
     installed = instant(mapping(mapping(current.get("deployment_phases")).get("physical_installation")).get("containers_started_at"))
     require(installed is not None and installed <= at, "COLD_RELEASE_INSTALL_CLOCK_UNAVAILABLE")
@@ -4190,6 +4212,9 @@ def cold_1318_runtime_receipts(db, current, at):
                         (lower,)).fetchone() if lower else None
     capture = datetime(2026, 12, 9, 13, 17, 30, tzinfo=ART)
     captured_end = capture + timedelta(seconds=35)
+    if window is not None:
+        capture, captured_end = decision_window(window)
+        require(installed <= capture < captured_end <= at, "DECISION_WINDOW_NOT_IN_INSTALLED_RELEASE")
     select = """ FROM paper_decisions WHERE source='PRODUCTION_PAPER' AND id>=?
         AND julianday(decided_at)>=julianday(?) AND julianday(decided_at)<julianday(?)"""
     stats = {}
@@ -4230,6 +4255,7 @@ def cold_1318_runtime_receipts(db, current, at):
         if (scan.get("source_sha"), scan.get("source_tree")) != (current["source_sha"], current["source_tree"]):
             continue
         opening = {tuple(row) for row in plan.get("opening_identities",[]) if isinstance(row,list) and len(row)==3}
+        assigned = {tuple(row) for row in plan.get("iol_signal_observation", []) if isinstance(row, list) and len(row) == 3}
         scopes = {tuple(row["request"]): row for row in plan.get("read_scopes",[])
                   if isinstance(row,dict) and isinstance(row.get("request"),list) and len(row["request"])==3}
         pairs = mapping(result.get("iol_capacity_cycle")).get("pairs") or []
@@ -4243,9 +4269,10 @@ def cold_1318_runtime_receipts(db, current, at):
                 request = (identity[0],identity[1],identity[4])
                 scope = mapping(scopes.get(request))
                 exact_scope = tuple(scope.get("identity") or ()) == identity
-                marks[ident] = {"lot_started_at": clock(start), "in_opening_basket": request in opening,
+                marks.setdefault(ident, []).append({"lot_started_at": clock(start), "in_opening_basket": request in opening,
                     "read_priority": code(scope.get("priority")) if exact_scope else None,
-                    "fresh_pair": identity in pair_identities if exact_scope else None}
+                    "observation_slot_assigned": request in assigned,
+                    "fresh_pair": identity in pair_identities if exact_scope else None})
         summaries.append({"start":clock(start),"end":clock(end),"planned_opening":len(opening),
             "selected_total":len(scopes),"selected_in_opening":len(scopes.keys() & opening),
             "selected_outside_opening":len(scopes.keys() - opening),"paired_in_opening":len(keys & opening),
@@ -4254,9 +4281,12 @@ def cold_1318_runtime_receipts(db, current, at):
             "plan_feasible":plan.get("feasible") is True,
             "adaptive":native_source_fields(mapping(plan.get("iol_adaptive_batch")),numbers=(
                 "funded_per_batch","window_slots","dispatch_limit","fresh_candidates","candidate_demand")),
-            "retained_cold_slots":len(plan.get("cold",[]))})
+            "retained_cold_slots":len(plan.get("cold",[])), "observation_slots_assigned":len(assigned),
+            "wire_budget": rate_snapshot(mapping(result.get("iol_wire_budget")))})
     stats["exact_rows"] = [{"symbol":symbol,"at":clock(decided),"action":code(action),"reason":code(reason),
-                            "identity":list(identity) if identity else None,**marks.get(ident,{})}
+                            "identity":list(identity) if identity else None,
+                            **(marks[ident][0] if len(marks.get(ident, ())) == 1 else
+                               {"matching_lots": len(marks.get(ident, ()))})}
                            for ident,decided,symbol,action,reason,identity in cases]
     stats["lots"] = summaries
     return stats
@@ -4520,6 +4550,15 @@ def native_source_diagnostic(product, tree, slot, request):
                   ("scalping_retrospective", artifact_root(database) / "reports/scalping_retrospective_latest.json", 16*1024**2, native_learning_report_state))
         observations = {}
         coverage_requested = "coverage_cuts" in request
+        if request.get("session_gate_evidence") is True:
+            gates = paper_session_gate_evidence(identity, current, database, candidate, tree, datetime.now(timezone.utc))
+            observations["session_gates"] = gates
+            subscriptions = mapping(gates.get("fci_subscriptions")).get("rows", [])
+            required_dates = {row["symbol"]: stamp.astimezone(ART).date().isoformat()
+                              for row in subscriptions if row.get("symbol") and (stamp := instant(row.get("requested_at")))}
+            probes = tuple((name, path, ceiling,
+                            (lambda body: native_fund_source_state(body, required_dates)) if name == "fci" else project)
+                           for name, path, ceiling, project in probes)
         if coverage_requested:
             probes = tuple(probe for probe in probes if probe[0] in {"eod", "daily_technical"}) \
                 if request.get("session_gate_evidence") is True else ()
@@ -4535,9 +4574,14 @@ def native_source_diagnostic(product, tree, slot, request):
                 screen_1238=request.get("screen_1238") is True,
                 cold_1318=request.get("cold_1318") is True,
                 cold_runtime=request.get("cold_runtime") is True)
-        if request.get("session_gate_evidence") is True:
-            observations["session_gates"] = paper_session_gate_evidence(
-                identity, current, database, candidate, tree, datetime.now(timezone.utc))
+        if "decision_window" in request:
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                deadline = monotonic() + 2
+                db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+                observations["cold_decisions"] = cold_1318_runtime_receipts(
+                    db, current, datetime.now(timezone.utc), window=request["decision_window"])
         if not coverage_requested:
             observations["scalping_working_state"] = native_scalping_working_state(database, observations.get("scalping_retrospective"))
         if request.get("exit_case") == BBAR_EXIT_CASE:
