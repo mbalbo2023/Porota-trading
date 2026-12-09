@@ -41,7 +41,7 @@ jobs:
           set -Eeuo pipefail
           request=ops/supervision/recovery/2026-12-09-promote-262.json
           [[ $(git diff-tree --no-commit-id --name-status -r HEAD) == M$'\t'"$request" ]]
-          jq -e --arg release "$RC6_PRODUCT" '.product_sha==$release and .operation=="RESUME_POSTFLIGHT_ONLY" and .request_revision==2' "$request" >/dev/null
+          jq -e --arg release "$RC6_PRODUCT" '.product_sha==$release and .operation=="RESUME_POSTFLIGHT_ONLY" and .request_revision==3' "$request" >/dev/null
           [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/deploy/rc6-pr69-isolated-20260915" --jq '.object.sha') == "$RC6_PRODUCT" ]]
           RC6_RECOVERY_DIR="$RUNNER_TEMP/rc6-262"
           echo "RC6_RECOVERY_DIR=$RC6_RECOVERY_DIR" >> "$GITHUB_ENV"
