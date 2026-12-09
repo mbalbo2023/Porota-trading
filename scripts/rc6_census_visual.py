@@ -186,6 +186,12 @@ def controls(page, result, output, prefix, labels, deadline):
         detail = {'ordinal':index+1, 'row':facts['row'], 'row_fields_match':facts['fields'],
                   **visible_copy(dialog.inner_text(), allowed),
                   'unverified_labels':dialog.evaluate(UNKNOWN_AUDIT)}
+        if result.get('path') == '/trading/cauciones?caucion_view=decisiones':
+            reason = dialog.locator('dt:text-is("Código del motivo") + dd')
+            if reason.count() == 1:
+                code = reason.inner_text().strip()
+                if re.fullmatch(r'[A-Z][A-Z0-9_]{2,100}', code):
+                    detail['recorded_reason'] = code
         if milestone := milestone_readout(target, dialog):
             detail.update(milestone)
         result['visible_details'].append(detail)
@@ -213,6 +219,21 @@ def disclosures(page, allowed, deadline):
         items.append({'label':visible_copy(summary.inner_text(), allowed),
                       **visible_copy(panel.inner_text(), allowed)})
     return items
+
+
+def fund_details(page):
+    cases = []
+    for row in page.locator('li[data-fci-symbol][data-fci-reason]:visible').all():
+        symbol = row.get_attribute('data-fci-symbol')
+        if symbol not in {'ADBAICA', 'ADBARFA', 'CNXPOPA', 'CONIOLA', 'CONRETO'}:
+            continue
+        reason = row.get_attribute('data-fci-reason')
+        pending = row.locator('dt:text-is("Fecha de valuación pendiente") + dd')
+        day = pending.inner_text().strip() if pending.count() == 1 else None
+        if re.fullmatch(r'[A-Z][A-Z0-9_]{2,100}', reason or ''):
+            cases.append({'symbol':symbol,'decision_code':reason,
+                          'visible_required_valuation_date':day if re.fullmatch(r'\d{4}-\d{2}-\d{2}',day or '') else None})
+    return cases
 
 
 def selected_session(page, url, receipt, result, output, labels):
@@ -382,6 +403,12 @@ def run(receipt, output, report):
                     row['orders_sql_match']=True
                 row['order_evidence']='SUMMARY_AND_PHYSICAL_RECEIPT' if row.get('orders_sql_match') else 'PHYSICAL_RECEIPT'
                 row['disclosures'] = disclosures(page, allowed, deadline)
+                if path == '/':
+                    card = page.locator('.metric-card').filter(has=page.get_by_role('heading',name='Cierre de rueda PAPER',exact=True))
+                    row['paper_close_visible'] = (card.count()==1 and 'Rueda PAPER cerrada' in card.inner_text()
+                                                  and '17:00:00 ART' in card.inner_text())
+                if path == '/trading/tesoreria':
+                    row['fund_valuation_on_screen'] = fund_details(page)
                 row['overflow_px']=page.evaluate('()=>Math.max(0,document.documentElement.scrollWidth-innerWidth)')
                 row['visible_content'] = visible_copy(page.locator('body').inner_text(), allowed)
                 row['unverified_labels'] = page.locator('body').evaluate(UNKNOWN_AUDIT)
@@ -398,6 +425,9 @@ def run(receipt, output, report):
                         'visible_content':visible_copy(page.locator('#terminal-content').inner_text(),allowed),
                         'screenshot':safe_photo(page,output/'caucion-held-decisions.png',labels)}
                     controls(page,decisions,output,'caucion-held-decisions',labels,deadline)
+                    repo_ledger = receipt['runtime'].get('specialized_session_audit', {}).get('caucion_attempts', [])
+                    codes = {d.get('recorded_reason') for d in decisions['visible_details']}
+                    decisions['sql_hold_codes_visible'] = sorted({r[1] for r in repo_ledger if r[0]=='HOLD'} & codes)
                     report['repo_decisions'] = decisions
             except (Error,ValueError,AssertionError) as exc:
                 row['state']='NO_VERIFICADO'
