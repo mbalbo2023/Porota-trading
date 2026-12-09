@@ -47,7 +47,7 @@ def capture(symbol, currency, bars, at=AT, *, description=None, market="BCBA"):
     return market_capture(asset, raw, end - timedelta(days=9), end, received_at=at)
 
 
-def setup_collector(iol_gateway, tmp_path, symbol="BAVPESA"):
+def setup_collector(iol_gateway, tmp_path, symbol="BAVPESA", db_path=None):
     server, client, transport, _ = iol_gateway
     collector, _ = _scheduled_reference_clients(server, client)
     transport.now = AT
@@ -62,7 +62,7 @@ def setup_collector(iol_gateway, tmp_path, symbol="BAVPESA"):
     path.write_text(json.dumps({"fci": [{"asset": symbol, "currency": currency}]}))
     def tick(at, *, funds_only=False):
         transport.now = at
-        return collect(collector, root=tmp_path, db_path=str(tmp_path / "absent.db"), now=at,
+        return collect(collector, root=tmp_path, db_path=str(db_path or tmp_path / "absent.db"), now=at,
                        funds_only=funds_only)
     return transport, args, tick
 
@@ -89,6 +89,47 @@ def test_native_nav_on_dec7_is_preserved_independently_of_the_settlement_model(i
     terms = observed_iol_redemption_terms("IOLCAMA", "ARS", received)
     assert business_date(native.date(), terms["business_days"]).isoformat() == "2026-12-09"
     assert not daily_read_due(history, received)
+
+
+def test_collector_prioritizes_the_exact_older_nav_of_a_pending_native_subscription(iol_gateway, tmp_path):
+    from be_paper_engine import PaperStore
+    from rc6_fund_paper_runtime import NATIVE_SCHEMA
+    from rc6_paper_family_lifecycle import init_schema
+
+    symbol, path = "IOLCAMA", tmp_path / "paper.sqlite"
+    transport, args, tick = setup_collector(iol_gateway, tmp_path, symbol, path)
+    store = PaperStore(path)
+    init_schema(store)
+    as_of = datetime.fromisoformat("2026-12-14T12:00:00-03:00")
+    existing_bar = datetime.fromisoformat("2026-12-11T12:00:00-03:00")
+    transport.responses["bars"] = {**args, "total_bars": 1, "bars": [bar(existing_bar)]}
+    cached = tick(as_of, funds_only=True)["fci_nav_histories"][symbol]
+    assert not daily_read_due(cached, as_of)
+
+    with store.connect() as db:
+        db.execute("""INSERT INTO paper_family_lifecycle(lifecycle_id,family,instrument,currency,state,updated_at)
+            VALUES('native','FCI',?,'ARS','SUBSCRIBE_REQUESTED',?)""", (symbol, AT.isoformat()))
+        db.execute("""INSERT INTO paper_family_lifecycle_events(event_id,lifecycle_id,family,to_state,amount,occurred_at,detail_json)
+            VALUES('entry','native','FCI','SUBSCRIBE_REQUESTED','-100',?,?)""",
+            (AT.isoformat(), json.dumps({"fci_entry_v1": {"schema": NATIVE_SCHEMA, "symbol": symbol,
+                                                        "currency": "ARS", "market": "BCBA"}})))
+
+    day = AT.date().isoformat()
+    current = as_of + timedelta(minutes=1)
+    due = fund_daily_read_due(root=tmp_path, db_path=str(path), now=current)
+    assert (due["reason"], due["symbol"], due["required_valuation_date"]) == ("FCI_PAPER_EXACT_VALUATION_DUE", symbol, day)
+    transport.responses["bars"] = {**args, "total_bars": 2, "bars": [bar(AT, "10.80"), bar(existing_bar)]}
+    collected = tick(current, funds_only=True)
+    assert collected["fci_collection"]["required_valuation_date"] == day
+    history = collected["fci_nav_histories"][symbol]
+    assert history["requested_to"] == day
+    marks = observed_history(history, symbol, "ARS", current)
+    assert marks[day]["known_at"] == current.isoformat()
+    assert marks[existing_bar.date().isoformat()] == cached["marks"][existing_bar.date().isoformat()]
+    assert fund_daily_read_due(root=tmp_path, db_path=str(path), now=current)["reason"] != "FCI_PAPER_EXACT_VALUATION_DUE"
+    with store.connect() as db:
+        assert db.execute("SELECT state FROM paper_family_lifecycle").fetchone()[0] == "SUBSCRIBE_REQUESTED"
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("symbol", UNMATCHED)

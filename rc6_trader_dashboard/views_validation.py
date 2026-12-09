@@ -162,10 +162,18 @@ def _milestone_cards(rows, context, technical, live_preopen, daily=None, live_po
         if code == "M3" and live_postclose and live_postclose != context_checks.get("postclose"):
             checks += _evidence_section("Publicación de la fuente consultada", {"postclose": live_postclose}, "live-context")
         daily_row = (daily or {}).get("milestones", {}).get(code)
-        if isinstance(daily_row, dict):
-            checks += _evidence_section("Criterios revisados por el productor diario", daily_row.get("criteria_evidence"),
+        daily_progress = ""
+        if isinstance(daily_row, dict) and (daily or {}).get("status") == "OBSERVADO" and code not in {"M10", "M11"}:
+            daily_checks = daily_row.get("criteria_evidence") or {}
+            checks += _evidence_section("Criterios revisados por el productor diario", daily_checks,
                                         "daily-criterion")
             checks += _evidence_section("Recibos del productor diario", daily_row.get("context_evidence"), "daily-context")
+            daily_verified = sum((daily_checks.get(name) or {}).get("status") == "VERIFICADO"
+                                 for name in milestone.exit_criteria)
+            daily_state = STATUS.get(daily_row.get("state"))
+            daily_status = f" {badge(daily_state)}" if daily_state else ""
+            daily_progress = (f"<p data-daily-progress='{code}'>Lectura diaria: "
+                              f"{daily_verified}/{len(exits)} criterios acreditados{daily_status}</p>")
         checks += _last_check_html(row.get("last_check"))
         facts = {**row, **context, "objective": row.get("objective") or milestone.goal,
                  "blocker": row.get("blocker") or ("Política PAPER/SHADOW prohíbe órdenes reales." if code == "M11"
@@ -176,19 +184,19 @@ def _milestone_cards(rows, context, technical, live_preopen, daily=None, live_po
         score = ""
         if code not in {"M10", "M11"} and row.get("evidence_status") == "CURRENT" and type(pct) is int:
             verified = sum((check or {}).get("status") == "VERIFICADO" for check in exits.values())
-            score = f" · <span data-current-compliance='{pct}'>{verified}/{len(exits)} criterios acreditados en la rueda</span>"
+            score = f" · <span data-current-compliance='{pct}'>{verified}/{len(exits)} criterios acreditados en campaña</span>"
         elif code in {"M10", "M11"}:
             score = " · Fuera del avance PAPER"
         last = row.get("last_check") or {}
         if type(last.get("compliance_pct")) is int and row.get("evidence_status") != "CURRENT":
             value = last['compliance_pct']
-            score += f" · <span data-historical-compliance='{value}'>Último cumplimiento {value} %</span>"
+            score += f" · <span data-historical-compliance='{value}'>Última lectura de campaña: {value} %</span>"
         light = STATUS.get(row.get("state"))
         light_html = " " + badge(light) if light else ""
         dialog_id = f"validation-{code}-dialog"
         dialog_title = f"Detalle {title}"
         cards.append(
-            f"<article class='panel'><h3>{e(title)}</h3><p>{badge(label)}{light_html}{score}</p>"
+            f"<article class='panel'><h3>{e(title)}</h3><p>Campaña: {badge(label)}{light_html}{score}</p>{daily_progress}"
             f"<button class='button detail-trigger' type='button' data-detail-dialog='{dialog_id}' "
             f"aria-haspopup='dialog' aria-controls='{dialog_id}'>{e(dialog_title)}</button>"
             f"<dialog id='{dialog_id}' class='row-dialog' aria-labelledby='{dialog_id}-title'>"

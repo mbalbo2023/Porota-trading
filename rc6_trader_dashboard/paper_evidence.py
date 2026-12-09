@@ -33,7 +33,8 @@ HOLD_REASONS = {
     "EXIT_READER_PORTFOLIO_CHANGED": "La cartera cambió desde la última ronda de salidas",
     "SIGNAL_EVENT_SPAN_INSUFFICIENT": "Los negocios observados cubrieron menos tiempo del requerido",
     "BASELINE_SCORE_THRESHOLD": "El puntaje quedó debajo del umbral de la estrategia",
-    "COLD_DISCOVERY_NO_SIGNAL_BUDGET": "La variante se muestreó en descubrimiento. El lote no le asignó cupo de señal.",
+    "COLD_DISCOVERY_NO_SIGNAL_BUDGET": "El motor registró un HOLD de cupo de señal para esta variante.",
+    "IOL_SIGNAL_OBSERVATION_PAIR_UNVERIFIED": "El lote asignó cupo de observación. Faltó confirmar un par fresco de negocio y libro para evaluar la señal.",
     "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY": "El par fresco recibió evaluación de señal en observación. La entrada PAPER queda retenida.",
 }
 

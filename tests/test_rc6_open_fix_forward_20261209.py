@@ -127,8 +127,15 @@ def test_funded_observation_requires_a_confirmed_pair_and_keeps_paper_buy_blocke
             assert tuple(decision)[:2] == ("HOLD", "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY")
             assert json.loads(decision["features_json"])["observed_signal"]["action"] == "BUY"
         else:
-            assert tuple(decision)[:2] == ("HOLD", "COLD_DISCOVERY_NO_SIGNAL_BUDGET")
+            expected = "IOL_SIGNAL_OBSERVATION_PAIR_UNVERIFIED" if planned else "COLD_DISCOVERY_NO_SIGNAL_BUDGET"
+            assert tuple(decision)[:2] == ("HOLD", expected)
             assert "observed_signal" not in json.loads(decision["features_json"])
+    if planned and not confirmed:
+        with Store(store.path, now=AT) as dashboard:
+            display = Projection(dashboard).decisions().rows[0]
+            assert display["economics"] == "NOT_EVALUATED"
+            assert "asignó cupo de observación" in display["first_filter"]
+            assert "Faltó confirmar un par fresco" in display["first_filter"]
 
 
 def test_signal_observation_leaves_the_native_entry_decision_key_available(tmp_path, monkeypatch):

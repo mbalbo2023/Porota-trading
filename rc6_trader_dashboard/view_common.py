@@ -51,7 +51,7 @@ _CAPACITY_RECOMMENDATION = fields(
 _CAPACITY_SAMPLE = fields(
     "scanner.observed_at|Último ciclo observado del scanner IOL|datetime;scanner.age_seconds|Antigüedad de la medición (s)|number;"
     "scanner.freshness|Vigencia del último ciclo observado|status;scanner.completed_cycles|Ciclos completos en la ventana observada|count;scanner.latest_pair_count|Pares de negocio y libro en el último ciclo|count;"
-    "scanner.scanner_batch_limit|Cupo de scanner por lote|count;scanner.planned_exit_calls|Llamadas planificadas para salidas por minuto|count;"
+    "scanner.scanner_batch_limit|Techo calculado del scanner por lote|count;scanner.planned_exit_calls|Llamadas planificadas para salidas por minuto|count;"
     "scanner.planned_collector_calls|Llamadas asignadas al colector por minuto|count;scanner.calls_per_minute|Presupuesto REST usado para el plan por minuto|count;"
     "scanner.rate_mode|Control de frecuencia REST;scanner.capacity_per_minute|Ritmo REST efectivo al cierre del ciclo por minuto|count;"
     "scanner.rate_reason|Motivo del ritmo vigente;scanner.rate_changes_total|Ajustes de frecuencia en esta sesión del Gateway|count;"
