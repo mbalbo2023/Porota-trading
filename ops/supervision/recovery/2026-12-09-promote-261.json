@@ -3,5 +3,12 @@
   "operation": "RESUME_POSTFLIGHT_ONLY",
   "product_sha": "8c4394c0fa193b0204d3e5343fbd4e3f3cc81619",
   "attempt": "48333331914-1",
-  "request_revision": 2
+  "request_revision": 2,
+  "resumed_report": {
+    "audit_artifact_id": 16302831147,
+    "sha256": "sha256:bc823f139b3747e15adce39e41a3ce82526620f6a51e4f3fe89caf2cdf4e00e2",
+    "run_id": 2,
+    "source_rows_scanned": 95466,
+    "source_rows_expected": 99431
+  }
 }
