@@ -158,6 +158,10 @@ def decision_terms(row, facts, gate, pit, *, frozen_quote=None):
     gate_reason = (gate.get("reason") or row.get("reason") or "")
     code = facts.get("reason_code") or gate_reason
     row["first_filter"] = HOLD_REASONS.get(code, HOLD_REASONS.get(gate_reason, gate_reason))
+    if trusted and code == "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY":
+        observed = object_terms(object_terms(pit.get("inputs_used")).get("observed_signal"))
+        if observed.get("action") in ("BUY", "HOLD", "SELL"):
+            row.update(signal=observed["action"], score=observed.get("score"))
     retained = facts.get("exit_admission") or object_terms(pit.get("inputs_used")).get("exit_admission")
     row["exit_admission_reason"] = "El primer filtro de esta decisión fue otro."
     if isinstance(retained, dict) and retained.get("reason") == gate_reason:

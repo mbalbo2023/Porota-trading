@@ -3023,8 +3023,8 @@ def _route_scanner_quote(broker, quote, request, *, focus, feasibility, confirme
     broker.on_quote(
         quote, allow_new_openings=allow_openings,
         opening_block_reason="IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY" if funded_observation else reason,
-        evaluate_when_blocked=(not allow_openings and
-                               (funded_observation or request in map(tuple, focus["matched"]))),
+        evaluate_when_blocked=not allow_openings and request in map(tuple, focus["matched"]),
+        observation_only=funded_observation,
     )
 
 

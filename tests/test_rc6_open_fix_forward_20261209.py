@@ -9,6 +9,7 @@ from rc6_dynamic_universe.iol_capacity import safe_iol_capacity
 from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
 from rc6_dynamic_universe.runtime import read_runtime
 import rc6_fund_paper_runtime as funds
+from rc6_trader_dashboard.projection import Projection, Store
 from tests.test_rc6_iol_exit_wire_capacity import adaptive_window
 from tests.test_rc6_iol_migration_offhost import AT, GGAL
 from tests.test_rc6_shadow_runtime_wiring import make_store
@@ -119,14 +120,48 @@ def test_funded_observation_requires_a_confirmed_pair_and_keeps_paper_buy_blocke
     with store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
-        decision = db.execute("SELECT action,reason FROM paper_decisions").fetchone()
-        gate = db.execute("SELECT final_result,reason FROM trade_gate_evaluations").fetchone()
+        decision = db.execute("SELECT action,reason,features_json FROM paper_decisions").fetchone()
+        assert db.execute("SELECT COUNT(*) FROM trade_gate_evaluations").fetchone()[0] == 0
         if planned and confirmed:
-            assert decision[0] == "BUY"
-            assert tuple(gate) == ("BLOCKED", "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY")
+            assert tuple(decision)[:2] == ("HOLD", "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY")
+            assert json.loads(decision["features_json"])["observed_signal"]["action"] == "BUY"
         else:
-            assert tuple(decision) == ("HOLD", "COLD_DISCOVERY_NO_SIGNAL_BUDGET")
-            assert gate is None
+            assert tuple(decision)[:2] == ("HOLD", "COLD_DISCOVERY_NO_SIGNAL_BUDGET")
+            assert "observed_signal" not in json.loads(decision["features_json"])
+
+
+def test_signal_observation_leaves_the_native_entry_decision_key_available(tmp_path, monkeypatch):
+    store = PaperStore(tmp_path / "paper.sqlite")
+    quote = Quote("GGAL", "ACCIONES", "A-24HS", Decimal("100"), Decimal("99"), Decimal("101"),
+                  Decimal("100"), Decimal("100"), AT.isoformat(), currency="ARS", market="BYMA")
+    broker = PaperBroker(store)
+    monkeypatch.setattr(broker, "decide", lambda _quote: ("BUY", Decimal("0.8"), "fixture", {}))
+    economics_keys = []
+
+    def economics(_quote, features):
+        economics_keys.append(features["native_decision_key"])
+        raise ValueError("fixture economy rejection")
+
+    monkeypatch.setattr(broker, "_candidate_economics", economics)
+    request = (quote.symbol, quote.asset_class, quote.settlement)
+    scanner._route_scanner_quote(broker, quote, request, focus={"matched": []}, confirmed_pair=True,
+                                 feasibility={"feasible": True, "active_plan": {
+                                     "opening_identities": [], "iol_signal_observation": [request]}})
+    scanner._route_scanner_quote(broker, quote, request, focus={"matched": [request]}, confirmed_pair=True,
+                                 feasibility={"feasible": True, "active_plan": {"opening_identities": [request]}})
+    with store.connect() as db:
+        observed, native = db.execute("""SELECT action,reason,decision_key,features_json
+            FROM paper_decisions ORDER BY id""").fetchall()
+        assert tuple(observed)[:2] == ("HOLD", "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY")
+        assert json.loads(observed["features_json"])["observed_signal"]["action"] == "BUY"
+        assert native["action"] == "BUY" and economics_keys == [native["decision_key"]]
+        assert observed["decision_key"] != native["decision_key"]
+        assert db.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
+    with Store(store.path, now=AT) as dashboard:
+        decision = next(row for row in Projection(dashboard).decisions().rows
+                        if row["decision_key"] == observed["decision_key"])
+        assert (decision["result_display"], decision["signal"], decision["economics"]) == (
+            "HOLD", "BUY", "NOT_EVALUATED")
 
 
 def test_live_shadow_does_not_scan_the_trade_archive_when_capacity_is_unaccredited(tmp_path, monkeypatch):
