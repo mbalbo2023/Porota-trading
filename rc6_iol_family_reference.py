@@ -1019,7 +1019,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
             symbol, variants = _fund_asset_candidate(catalog, seeds, state,
                 due=(lambda symbol, variants: _fund_due(prior, symbol, variants, clock)) if funds_only else None)
         if symbol:
-            from rc6_fund_nav_history import daily_read_due, same_fund_description
+            from rc6_fund_nav_history import daily_read_due, required_valuation_date, same_day_nav_conflict, same_fund_description
 
             section = "fci:" + symbol
             nav_section = "fci_nav:" + symbol
@@ -1051,8 +1051,12 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                         daily_due = True
                 if daily_due and not retry_pending:
                     try:
+                        currency = fund_assets[symbol]["currency"]
+                        if valuation_date is None and same_day_nav_conflict(prior_read, symbol, currency, clock):
+                            # The preceding range was ambiguous. Qualify the needed NAV through the same gateway.
+                            valuation_date = required_valuation_date(clock).isoformat()
                         fund_history[symbol], fund_reads[symbol] = _fund_daily_reference(
-                            client, symbol, fund_assets[symbol]["currency"], history, valuation_date)
+                            client, symbol, currency, history, valuation_date)
                         section_observed_at[nav_section] = fund_reads[symbol]["attempted_at"]
                     except Exception as exc:
                         fund_reads[symbol] = _fund_error_read(symbol, "DAILY_BARS", exc, now or datetime.now(timezone.utc),
