@@ -3477,6 +3477,8 @@ def native_source_request(request, standard):
             and request["cold_1318"] is True or
             set(request) == required | {"coverage_cuts", "cold_runtime"} and coverage
             and request["cold_runtime"] is True or
+            set(request) == required | {"session_gate_evidence", "postclose_receipt"}
+            and request["session_gate_evidence"] is True and request["postclose_receipt"] is True or
             set(request) == required | {"session_gate_evidence"} and request["session_gate_evidence"] is True or
             set(request) == required | {"signal_lab_detail"} and request["signal_lab_detail"] is True)
             and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == NATIVE_SOURCE_DETAIL
@@ -4551,8 +4553,9 @@ def native_source_diagnostic(product, tree, slot, request):
         before = database_snapshot(database)
         require(before == current["database"] and current["health"]["orders_guard"] == "BLOCKED"
                 and type(before.get("real_orders_sent")) is int and before["real_orders_sent"] == 0, "PAPER_DATABASE_SAFETY")
-        marker = bind_deploy(ROOT / "data", build=candidate, tree=tree, now=datetime.now(timezone.utc))
-        if marker.get("deployment_sha") != product or marker.get("image_id") != current["image_id"]:
+        installed_tree = current["source_tree"]
+        marker = bind_deploy(ROOT / "data", build=candidate, tree=installed_tree, now=datetime.now(timezone.utc))
+        if marker.get("deployment_sha") != current["deployment_sha"] or marker.get("image_id") != current["image_id"]:
             marker = {}
         probes = (("fci", ROOT / "data/market/iol_family_reference_latest.json", 8*1024**2, native_fund_source_state),
                   ("eod", artifact_root(database) / "iol_daily_eod_latest.json", 4*1024**2, native_eod_source_state),
@@ -4564,7 +4567,8 @@ def native_source_diagnostic(product, tree, slot, request):
         observations = {}
         coverage_requested = "coverage_cuts" in request
         if request.get("session_gate_evidence") is True:
-            gates = paper_session_gate_evidence(identity, current, database, candidate, tree, datetime.now(timezone.utc))
+            gates = paper_session_gate_evidence(identity, current, database, candidate, installed_tree,
+                                                datetime.now(timezone.utc))
             observations["session_gates"] = gates
             subscriptions = mapping(gates.get("fci_subscriptions")).get("rows", [])
             required_dates = {row["symbol"]: stamp.astimezone(ART).date().isoformat()
@@ -4605,16 +4609,20 @@ def native_source_diagnostic(product, tree, slot, request):
                     "case": BBAR_EXIT_CASE, "paper_id": BBAR_PAPER_ID, "query_only": None}
         if request.get("exit_case") == BBAR_EXIT_CASE or request.get("signal_lab_detail") is True:
             try:
-                detail_release = (candidate, tree) if request.get("signal_lab_detail") is True else None
+                detail_release = (candidate, installed_tree) if request.get("signal_lab_detail") is True else None
                 observations["entry_signal_lab"] = native_signal_lab_state(database, detail_release=detail_release)
             except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, sqlite3.Error):
                 observations["entry_signal_lab"] = {"state": "NO_VERIFICADO", "reason": "SIGNAL_LAB_READ_UNAVAILABLE",
                     "raw_rows_exported": False}
+        at = datetime.now(timezone.utc)
+        if request.get("postclose_receipt") is True:
+            postclose = postclose_session_receipts(database, current, at)
+            campaign = native_campaign_receipt(database, current, current["deployment_sha"], postclose["session"])
         after = database_snapshot(database)
         require(after == before and type(after.get("real_orders_sent")) is int and after["real_orders_sent"] == 0,
                 "NATIVE_SOURCE_DATABASE_OR_GUARD_CHANGED")
         receipt = {"schema": SCHEMA, "state": "OBSERVED", "slot": slot,
-            "observed_at": datetime.now(timezone.utc).isoformat(), "requested_product_sha": product,
+            "observed_at": at.isoformat(), "requested_product_sha": product,
             "requested_source_tree": tree, "product_sha": current["deployment_sha"], "source_sha": candidate,
             "source_tree": current["source_tree"], "image_id": current["image_id"], "release_attempt": current["attempt"],
             "native_source_state": {"scope": NATIVE_SOURCE_DETAIL, **observations, "maximum_rows_per_source": NATIVE_SOURCE_ROWS,
@@ -4624,6 +4632,9 @@ def native_source_diagnostic(product, tree, slot, request):
             "read_only": True, "provider_requests_generated": 0, "ppi_watch_queried": False, "host_db_writes": 0, "browser_used": False}
         if request.get("cold_runtime") is True:
             receipt["dashboard_cid"] = current["roles"]["dashboard"]
+        if request.get("postclose_receipt") is True:
+            receipt.update(dashboard_cid=current["roles"]["dashboard"], phase=gates["market_phase"],
+                           runtime={"postclose_session_receipts": postclose, "native_campaign": campaign})
         require(len(json.dumps(receipt, allow_nan=False).encode()) <= NATIVE_SOURCE_BYTES, "NATIVE_SOURCE_RECEIPT_LIMIT")
         return receipt
 
