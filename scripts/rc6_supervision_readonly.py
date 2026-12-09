@@ -3259,6 +3259,8 @@ def native_fund_source_state(body):
             row["read"]["normalization_diagnostic"] = native_normalization_state(read["normalization_diagnostic"])
         row["history"] = native_source_fields(history, schemas=("schema",), symbols=("symbol",), codes=("source", "market", "currency", "asset_type", "last_read_state"),
             clocks=("last_read_at",), dates=("requested_from", "requested_to"), hashes=("last_response_sha256",), numbers=("last_read_bar_count",))
+        if isinstance(mapping(history).get("response_selection"), dict):
+            row["history"]["response_selection"] = native_daily_selection_state(history["response_selection"])
         marks = mapping(mapping(history).get("marks"))
         require(len(marks) <= 1024, "NATIVE_FCI_MARK_BUDGET")
         nav_dates = sorted(key for key in marks if isinstance(key, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", key))
@@ -3294,7 +3296,25 @@ def native_normalization_state(value):
     profile = flags.get("clock_profile")
     output["clock_flags"]["clock_profile"] = profile if type(profile) is str and profile in {
         "UNVERIFIED", "BOTH_PAIRS", "LEGACY_TIMESTAMP_DATETIME", "NATIVE_TIME_DATE"} else None
+    layout = value.get("bar_layout")
+    if isinstance(layout, dict):
+        counts = native_source_fields(layout, numbers=("scanned_rows", "invalid_clock_rows", "unique_native_dates"),
+                                      flags=("truncated",))
+        dates = layout.get("dates")
+        if isinstance(dates, list):
+            counts["dates"] = [native_source_fields(row, dates=("valuation_date",),
+                numbers=("rows", "unique_source_clocks", "distinct_nav_values", "distinct_ohlcv_values"))
+                for row in dates[:12]]
+            counts["dates_truncated"] = len(dates) > 12
+        output["bar_layout"] = counts
     return output
+
+
+def native_daily_selection_state(value):
+    """Keep counts for the exact session selection and export no market values."""
+    return native_source_fields(value, schemas=("schema", "policy"), dates=("requested_from", "requested_to"),
+        codes=("representative_clock_policy",), numbers=("raw_rows", "in_window_rows", "outside_window_rows",
+                 "unique_selected_dates", "equivalent_rows_coalesced"))
 
 
 def native_eod_source_state(body):
@@ -3324,6 +3344,8 @@ def native_eod_source_state(body):
         row["capture_present"] = isinstance(capture, dict)
         row["capture"] = native_source_fields(capture, schemas=("schema",), symbols=("symbol",), codes=("state", "source", "type", "currency", "market", "settlement", "readiness", "price_basis", "adjustment_basis"),
             dates=("session",), clocks=("known_at", "asset_observed_at"), hashes=("asset_sha256", "response_sha256"), flags=("density_authority",))
+        if isinstance(mapping(capture).get("response_selection"), dict):
+            row["capture"]["response_selection"] = native_daily_selection_state(capture["response_selection"])
         bar = mapping(mapping(capture).get("bar"))
         row["capture"]["bar_fields_present"] = [name for name in ("open", "high", "low", "close", "volume", "provider_bar_at") if name in bar]
         row["capture"].update(native_source_fields(bar, clocks=("provider_bar_at",)))
@@ -3357,6 +3379,8 @@ def native_learning_report_state(body):
     """Summarize the two fixed reports without tickets, prices or free text."""
     result = native_source_fields(body, schemas=("schema", "algorithm"), codes=("state", "source", "reason"),
         clocks=("known_at", "source_cutoff_at"), hashes=("processing_module_sha256",), numbers=("real_orders_sent",))
+    if "failure_phase" in body:
+        result["failure_phase"] = code(body["failure_phase"])
     for key in ("release_sha", "capture_release_sha"):
         value = body.get(key)
         result[key] = value if type(value) is str and REVISION.fullmatch(value) else None
@@ -3371,6 +3395,17 @@ def native_learning_report_state(body):
         hashes=("captured_cycle_manifest",))
     result["coverage"]["continuation"] = native_source_fields(mapping(mapping(body.get("coverage")).get("continuation")),
         codes=("stage",), numbers=("run_id", "candidate_cursor", "cycle_cursor"), flags=("resumable",))
+    tables = mapping(mapping(body.get("coverage")).get("tables"))
+    known_tables = ("paper_positions", "paper_fills", "paper_decisions", "trade_gate_evaluations",
+        "paper_exit_assessments", "paper_exit_triggers", "paper_cauciones", "paper_family_lifecycle",
+        "paper_family_lifecycle_events", "paper_future_positions", "paper_fi_cash_entries")
+    result["coverage"]["tables"] = {}
+    for name in known_tables:
+        if name in tables:
+            row = mapping(tables[name])
+            missing = row.get("missing_columns")
+            result["coverage"]["tables"][name] = native_source_fields(row, codes=("state",), numbers=("count",)) | {
+                "missing_columns_count": len(missing) if isinstance(missing, list) and len(missing) <= 128 else None}
     result["counts"] = native_source_fields(mapping(body.get("counts")), numbers=("candidate_rows", "cycle_rows", "reported_cycle_evaluations",
         "exactly_linked_candidates", "ambiguous_cycle_claims", "unlinked_candidate_rows", "invalid_candidate_identity_rows",
         "candidate_linkage_not_assessed", "comparable_candidate_rows", "candidate_comparison_unavailable",
@@ -3387,6 +3422,180 @@ def native_learning_report_state(body):
         "EXACT_CYCLE_CLAIM_WITHOUT_CANDIDATE"}
     result["issues"] = {key: count(issues[key]) for key in sorted(issues.keys() & allowed)}
     return result
+
+
+def native_scalping_working_state(database, report):
+    """One bounded RO snapshot of the existing scalping checkpoint journal."""
+    from cg_paper_workspace import artifact_root
+    from rc6_counterfactual_close import DB_NAME
+
+    deadline = monotonic() + 2
+    run_limit, summary_limit, case_limit = 8, 65536, 5000
+    working = ("scalping_audit_cycles", "scalping_audit_claims", "scalping_audit_evaluations", "scalping_audit_details")
+    required = (*working, "scalping_audit_runs", "scalping_audit_publications")
+    result = {"state": "UNAVAILABLE", "scope": "DERIVED_SCALPING_WORKING_STATE_ONLY",
+        "read_only": True, "host_db_writes": 0, "full_database_hash_computed": False,
+        "raw_rows_exported": False, "cross_file_atomic_snapshot": False,
+        "limits": {"runs": run_limit, "summary_bytes": summary_limit, "case_clocks_per_run": case_limit,
+                   "sql_seconds": 2, "receipt_bytes": 32768}}
+
+    def check():
+        require(monotonic() < deadline, "NATIVE_SCALPING_WORKING_SQL_BUDGET")
+
+    def metadata(path, *, optional=False):
+        require(not any(item.is_symlink() for item in (path, *path.parents)), "NATIVE_SCALPING_WORKING_ALIAS")
+        try:
+            value = path.lstat()
+        except FileNotFoundError:
+            if optional:
+                return None
+            raise
+        require(stat.S_ISREG(value.st_mode) and value.st_nlink == 1, "NATIVE_SCALPING_WORKING_NOT_REGULAR")
+        return value
+
+    def summary(raw, size):
+        if raw is None:
+            return {"state": "UNAVAILABLE", "reason": "SUMMARY_BYTE_BUDGET_OR_ABSENT", "bytes": count(size)}
+        require(type(raw) is str and len(raw.encode()) <= summary_limit, "NATIVE_SCALPING_SUMMARY_BUDGET")
+        body = json.loads(raw)
+        require(isinstance(body, dict), "NATIVE_SCALPING_SUMMARY_OBJECT_REQUIRED")
+        days_present = isinstance(body.get("days"), dict)
+        days = mapping(body.get("days"))
+        valid = []
+        for key in days:
+            check()
+            try:
+                if type(key) is str and len(key) == 10 and date.fromisoformat(key).isoformat() == key:
+                    valid.append(key)
+            except ValueError:
+                pass
+        projected = native_learning_report_state(body)
+        return {"state": "OBSERVED", "bytes": size, "sha256": sha256(raw.encode()).hexdigest(),
+            "report_state": projected.get("state"), "known_at": projected.get("known_at"),
+            "counts": projected["counts"], "captured_cycle_manifest": projected["coverage"].get("captured_cycle_manifest"),
+            "aggregate_days": {"state": "OBSERVED" if days_present else "UNAVAILABLE",
+                "count": len(valid) if days_present else None, "invalid_keys": len(days)-len(valid) if days_present else None,
+                "minimum": min(valid) if valid else None, "maximum": max(valid) if valid else None}}
+
+    try:
+        path = Path(artifact_root(database) / "reports" / DB_NAME).absolute()
+        before = metadata(path)
+        source_meta = database.stat()
+        require((before.st_dev, before.st_ino) != (source_meta.st_dev, source_meta.st_ino), "NATIVE_SCALPING_WORKING_SOURCE_ALIAS")
+        sidecars = {suffix: metadata(Path(str(path)+suffix), optional=True) for suffix in ("-wal", "-shm", "-journal")}
+        wal = sidecars["-wal"]
+        require(sidecars["-journal"] is None or sidecars["-journal"].st_size == 0, "NATIVE_SCALPING_WORKING_RECOVERY_REQUIRED")
+        live_wal = wal is not None and wal.st_size > 0
+        require(not live_wal or sidecars["-shm"] is not None, "NATIVE_SCALPING_WORKING_WAL_INDEX_UNAVAILABLE")
+        # Without a live WAL, immutable RO avoids creating SQLite sidecars.
+        # Its file/sidecar stability is checked again before accepting the cut.
+        immutable = not live_wal
+        expected = mapping(report)
+        expected_meta, expected_data = mapping(expected.get("file")), mapping(expected.get("data"))
+        expected_hash = expected_meta.get("sha256")
+        expected_hash = expected_hash if type(expected_hash) is str and re.fullmatch(r"[0-9a-f]{64}", expected_hash) else None
+        expected_run = count(mapping(mapping(expected_data.get("coverage")).get("continuation")).get("run_id"))
+        result["file"] = {"bytes": before.st_size, "device": before.st_dev, "inode": before.st_ino,
+                          "mode": oct(stat.S_IMODE(before.st_mode)), "live_wal": live_wal}
+        result["read_mode"] = "CHECKPOINTED_IMMUTABLE_READ_ONLY" if immutable else "READ_ONLY_WAL"
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro"+("&immutable=1" if immutable else ""), uri=True, timeout=.15)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            require(db.execute("PRAGMA query_only").fetchone()[0] == 1, "NATIVE_SCALPING_QUERY_ONLY_REQUIRED")
+            db.set_progress_handler(lambda: int(monotonic() >= deadline), 500)
+            db.execute("BEGIN")
+            placeholders = ",".join("?" for _ in required)
+            present = {row[0] for row in db.execute(f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})", required)}
+            missing = [name for name in required if name not in present]
+            if missing:
+                return result | {"reason": "NATIVE_SCALPING_TABLES_UNAVAILABLE", "missing_tables": missing}
+            table_counts = {}
+            working_ids = set()
+            complete_counts = True
+            for table in working:
+                check()
+                rows = db.execute(f"SELECT CASE WHEN typeof(run_id)='integer' THEN run_id END run_id,COUNT(*) rows FROM {table} GROUP BY run_id ORDER BY run_id DESC LIMIT ?", (run_limit+1,)).fetchall()
+                truncated = len(rows) > run_limit
+                complete_counts &= not truncated
+                returned = [{"run_id": count(row[0]), "rows": count(row[1])} for row in rows[:run_limit]]
+                require(all(row["run_id"] is not None and row["rows"] is not None for row in returned), "NATIVE_SCALPING_COUNT_INVALID")
+                working_ids.update(row["run_id"] for row in returned)
+                table_counts[table] = {"state": "OBSERVED", "by_run": returned, "truncated": truncated,
+                    "total_rows": sum(row["rows"] for row in returned) if not truncated else None}
+            result["working_tables"] = table_counts
+            integers = ("id", "source_dev", "source_inode", "candidate_expected", "cycle_expected", "candidate_scanned", "cycle_scanned")
+            scalar_columns = ",".join(f"CASE WHEN typeof(r.{name})='integer' THEN r.{name} END AS {name}" for name in integers)
+            text_columns = {"r.dataset": 256, "r.algorithm": 128, "r.release_sha": 40, "r.processing_sha256": 64,
+                "r.cutoff": 80, "r.stage": 32, "r.manifest": 64, "p.working_state": 32,
+                "p.prepared_sha256": 64, "p.published_sha256": 64, "p.prepared_at": 80, "p.published_at": 80}
+            scalar_columns += "," + ",".join(f"CASE WHEN typeof({name})='text' AND length(CAST({name} AS BLOB))<={maximum} THEN {name} END AS {name.split('.')[1]}"
+                for name, maximum in text_columns.items())
+            rows = db.execute(f"""SELECT {scalar_columns},
+                length(CAST(p.prepared_summary AS BLOB)) prepared_bytes,
+                CASE WHEN length(CAST(p.prepared_summary AS BLOB))<=? THEN p.prepared_summary END prepared_summary,
+                length(CAST(p.published_summary AS BLOB)) published_bytes,
+                CASE WHEN length(CAST(p.published_summary AS BLOB))<=? THEN p.published_summary END published_summary
+                FROM scalping_audit_runs r LEFT JOIN scalping_audit_publications p ON p.run_id=r.id
+                ORDER BY r.id DESC LIMIT ?""", (summary_limit, summary_limit, run_limit+1)).fetchall()
+            result["journal_truncated"] = len(rows) > run_limit
+            result["journal"] = []
+            for row in rows[:run_limit]:
+                check()
+                item = {"run_id": count(row["id"]), "dataset_sha256": sha256(row["dataset"].encode()).hexdigest()
+                    if type(row["dataset"]) is str and 0 < len(row["dataset"]) <= 256 else None,
+                    "source_coordinates_match": (row["source_dev"], row["source_inode"]) == (source_meta.st_dev, source_meta.st_ino)}
+                item.update(native_source_fields(dict(row), schemas=("algorithm",), codes=("stage", "working_state"),
+                    hashes=("processing_sha256", "prepared_sha256", "published_sha256", "manifest"),
+                    clocks=("cutoff", "prepared_at", "published_at"),
+                    numbers=("candidate_expected", "cycle_expected", "candidate_scanned", "cycle_scanned")))
+                release = row["release_sha"]
+                item["capture_release_sha"] = release if type(release) is str and REVISION.fullmatch(release) else None
+                item["prepared_summary"] = summary(row["prepared_summary"], row["prepared_bytes"])
+                item["published_summary"] = summary(row["published_summary"], row["published_bytes"])
+                detail_count = next((value["rows"] for value in table_counts["scalping_audit_details"]["by_run"] if value["run_id"] == item["run_id"]), 0)
+                case_clocks = {"state": "UNAVAILABLE", "reason": "CASE_CLOCK_ROW_BUDGET", "count": detail_count}
+                if detail_count <= case_limit:
+                    stamps = db.execute("""SELECT CASE WHEN typeof(evaluated_at)='text' AND length(CAST(evaluated_at AS BLOB))<=80
+                        THEN evaluated_at END FROM scalping_audit_details WHERE run_id=? LIMIT ?""", (row["id"], case_limit+1)).fetchall()
+                    require(len(stamps) <= case_limit, "NATIVE_SCALPING_CASE_CLOCK_BUDGET")
+                    valid = []
+                    for stamp in stamps:
+                        check()
+                        value = instant(stamp[0])
+                        if value is not None:
+                            valid.append(value)
+                    case_clocks = {"state": "OBSERVED", "count": len(stamps), "valid_clocks": len(valid),
+                        "invalid_clocks": len(stamps)-len(valid), "minimum": min(valid).isoformat() if valid else None,
+                        "maximum": max(valid).isoformat() if valid else None, "scope": "STORED_DERIVED_CASE_CLOCKS_ONLY"}
+                item["case_clocks"] = case_clocks
+                result["journal"].append(item)
+            match = next((row for row in result["journal"] if row["run_id"] == expected_run), None)
+            result["sampled_report"] = {"run_id": expected_run, "sha256": expected_hash, "journal_run_returned": match is not None,
+                "prepared_hash_matches": match["prepared_sha256"] == expected_hash if match and expected_hash else None,
+                "published_hash_matches": match["published_sha256"] == expected_hash if match and expected_hash else None}
+            result["working_counts_complete"] = complete_counts
+            result["working_cohort_count"] = len(working_ids) if complete_counts else None
+            result["working_cohort_count_lower_bound"] = max(len(working_ids), run_limit+1 if not complete_counts else 0)
+        after = metadata(path)
+        require((before.st_dev, before.st_ino) == (after.st_dev, after.st_ino), "NATIVE_SCALPING_WORKING_SOURCE_CHANGED")
+        if immutable:
+            keys = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+            require(all(getattr(before, key) == getattr(after, key) for key in keys), "NATIVE_SCALPING_WORKING_CHANGED_DURING_SAMPLE")
+            for suffix, earlier in sidecars.items():
+                later = metadata(Path(str(path)+suffix), optional=True)
+                require((earlier is None) == (later is None) and (earlier is None or
+                    all(getattr(earlier, key) == getattr(later, key) for key in keys)), "NATIVE_SCALPING_WORKING_CHANGED_DURING_SAMPLE")
+        check()
+        result["state"] = "OBSERVED"
+        require(len(json.dumps(result, allow_nan=False).encode()) <= 32768, "NATIVE_SCALPING_WORKING_RECEIPT_BUDGET")
+        return result
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, sqlite3.Error) as exc:
+        reason = "NATIVE_SCALPING_WORKING_SQL_BUDGET" if getattr(exc, "sqlite_errorname", None) == "SQLITE_INTERRUPT" else code(str(exc))
+        if isinstance(exc, FileNotFoundError):
+            reason = "NATIVE_SCALPING_WORKING_NOT_PUBLISHED"
+        return {key: value for key, value in result.items() if key in {"scope", "limits", "read_only", "host_db_writes",
+            "full_database_hash_computed", "raw_rows_exported", "cross_file_atomic_snapshot"}} | {
+                "state": "UNAVAILABLE", "reason": reason or "NATIVE_SCALPING_WORKING_READ_UNAVAILABLE"}
 
 
 def native_source_diagnostic(product, tree, slot, request):
@@ -3419,6 +3628,7 @@ def native_source_diagnostic(product, tree, slot, request):
                 observations[name] = {"file": metadata, "data": project(body)}
             except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
                 observations[name] = {"file": {"state": "NO_VERIFICADO", "reason": code(str(exc)) or "NATIVE_SOURCE_READ_UNAVAILABLE"}}
+        observations["scalping_working_state"] = native_scalping_working_state(database, observations.get("scalping_retrospective"))
         after = database_snapshot(database)
         require(after == before and type(after.get("real_orders_sent")) is int and after["real_orders_sent"] == 0,
                 "NATIVE_SOURCE_DATABASE_OR_GUARD_CHANGED")

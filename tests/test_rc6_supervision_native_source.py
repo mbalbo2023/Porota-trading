@@ -260,6 +260,23 @@ def test_normalization_policy_and_diagnostic_survive_fci_and_eod_projection_with
     assert set(diagnostic["first_bar_field_types"]) == {"timestamp", "datetime", "close"}
 
 
+def test_daily_window_and_duplicate_diagnostics_leave_only_dates_and_counts():
+    layout = {"scanned_rows": 3, "invalid_clock_rows": 0, "unique_native_dates": 2, "truncated": False,
+              "dates": [{"valuation_date": "2026-12-04", "rows": 2, "unique_source_clocks": 2,
+                         "distinct_nav_values": 1, "distinct_ohlcv_values": 1, "close": "PRIVATE_PRICE"}]}
+    diagnostic = probe.native_normalization_state(normalization() | {"bar_layout": layout})
+    assert diagnostic["bar_layout"]["dates"] == [
+        {"valuation_date": "2026-12-04", "rows": 2, "unique_source_clocks": 2,
+         "distinct_nav_values": 1, "distinct_ohlcv_values": 1}]
+    assert diagnostic["bar_layout"]["scanned_rows"] == 3
+    selection = {"schema": "rc6.iol.daily-window-selection.v1", "policy": "rc6.iol.daily-bar-clock.v3",
+                 "raw_rows": 3, "in_window_rows": 2, "outside_window_rows": 1,
+                 "unique_selected_dates": 1, "equivalent_rows_coalesced": 1, "bar": "PRIVATE_PAYLOAD"}
+    output = probe.native_daily_selection_state(selection)
+    assert output["in_window_rows"] == 2 and output["equivalent_rows_coalesced"] == 1
+    assert "PRIVATE_" not in json.dumps([output, diagnostic])
+
+
 def test_learning_report_summary_keeps_state_cause_cursor_and_hash_binding_without_ledgers():
     body = {"schema": "rc6.scalping-retrospective.v1", "algorithm": "rc6.scalping-retained-audit.v2",
         "source": "RETAINED_NATIVE_PAPER_SQLITE", "state": "PARTIAL", "reason": "SCALPING_RECORDED_READ_BUDGET",
