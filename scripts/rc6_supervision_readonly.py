@@ -3432,6 +3432,8 @@ def native_source_request(request, standard):
             and request["screen_1238"] is True or
             set(request) == required | {"coverage_cuts", "cold_1318"} and coverage
             and request["cold_1318"] is True or
+            set(request) == required | {"coverage_cuts", "cold_runtime"} and coverage
+            and request["cold_runtime"] is True or
             set(request) == required | {"session_gate_evidence"} and request["session_gate_evidence"] is True or
             set(request) == required | {"signal_lab_detail"} and request["signal_lab_detail"] is True)
             and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == NATIVE_SOURCE_DETAIL
@@ -3989,7 +3991,7 @@ def live_gateway_catalog_validation(database, at):
             "examples": examples}
 
 
-def current_shadow_selection(database, current, at):
+def current_shadow_selection(database, current, at, *, include_archive=False):
     from cg_paper_workspace import artifact_root
     from rc6_shadow_runtime.persistence import read_last_selection_failure, read_live_selection
 
@@ -4000,6 +4002,16 @@ def current_shadow_selection(database, current, at):
         os.environ.update(binding)
         live = read_live_selection(root, as_of=at.isoformat())
         failed = read_last_selection_failure(root, as_of=at.isoformat())
+        if include_archive:
+            from rc6_trader_dashboard.projection import Projection, Store
+
+            with Store(database, now=at) as store:
+                projection = Projection(store)
+                cut = projection.shadow if projection.shadow_fresh else projection.shadow_history
+                pointer = cut.get("pointer", {})
+                live["archive"] = {"state": code(cut.get("state")),
+                    "as_of": clock(mapping(cut.get("report")).get("as_of")),
+                    **native_source_fields(pointer, hashes=("manifest_sha256",))}
     finally:
         for key, value in original.items():
             if value is None:
@@ -4211,7 +4223,73 @@ def cold_1318_runtime_receipts(db, current, at):
     return stats
 
 
-def live_coverage_observation(manager, current, database, cuts, at, *, screen_1238=False, cold_1318=False):
+def cold_runtime_receipts(db, current, at, rows):
+    from rc6_decision_evidence_report import _canonical_hash
+
+    reason = "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY"
+    installed = instant(mapping(mapping(current.get("deployment_phases")).get("physical_installation")).get("containers_started_at"))
+    require(installed is not None and installed <= at, "COLD_RELEASE_INSTALL_CLOCK_UNAVAILABLE")
+    lower = max(0, (db.execute("SELECT MAX(id) FROM paper_decisions").fetchone()[0] or 0) - 12000)
+    bounds = (lower, installed.isoformat(), at.isoformat())
+    window = """ WHERE d.source='PRODUCTION_PAPER' AND d.id>=?
+        AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<=julianday(?)"""
+    total, cold, observed, observed_hold = db.execute("""SELECT COUNT(*),
+        SUM(d.action='HOLD' AND d.reason='COLD_DISCOVERY_NO_SIGNAL_BUDGET'),
+        SUM(d.reason=?), SUM(d.reason=? AND d.action='HOLD')
+        FROM paper_decisions d""" + window, (reason, reason, *bounds)).fetchone()
+    require(observed == observed_hold, "OBSERVATION_WITHOUT_PAPER_HOLD")
+    anchor = db.execute("SELECT decided_at FROM paper_decisions WHERE id<=? ORDER BY id DESC LIMIT 1",
+                        (lower,)).fetchone() if lower else None
+
+    requests, paired, lots = 0, set(), 0
+    for _, _, raw in rows[:64]:
+        data = payload(raw)
+        scan, plan = mapping(data.get("paper_family_scan")), mapping(data.get("active_plan"))
+        if (scan.get("source_sha"), scan.get("source_tree")) != (current["source_sha"], current["source_tree"]):
+            continue
+        assigned = {tuple(key) for key in plan.get("iol_signal_observation", [])}
+        if not assigned:
+            continue
+        lots += 1
+        requests += len(assigned)
+        ordinary = {tuple(key) for key in plan.get("opening_identities", [])}
+        discovery = {tuple(key) for key in plan.get("cold", [])}
+        scopes = {tuple(s["request"]): s for s in plan.get("read_scopes", [])}
+        used = sum(key in ordinary and s.get("priority") != "OPENED_CRITICAL" for key, s in scopes.items())
+        require(plan["feasible"] is True and len(assigned) + used <= plan["warm_slots"]
+                and not (assigned & (ordinary | discovery))
+                and all(scopes.get(key, {}).get("priority") in {"WARM", "HOT"} for key in assigned),
+                "IOL_OBSERVATION_BUDGET_MISMATCH")
+        for row in mapping(data.get("iol_capacity_cycle")).get("pairs") or []:
+            identity = exact_contract(row[0]) if isinstance(row, list) and len(row) == 5 else None
+            if identity and (identity[0], identity[1], identity[4]) in assigned and instant(row[3]):
+                paired.add((tuple(identity), instant(row[3])))
+
+    sample = db.execute("""SELECT d.decision_key,d.decided_at,d.symbol,e.payload_sha256,e.payload_json,
+        EXISTS(SELECT 1 FROM trade_gate_evaluations g WHERE g.decision_key=d.decision_key)
+        FROM paper_decisions d JOIN decision_evidence_snapshots e USING(decision_key)""" + window +
+        " AND d.reason=? ORDER BY d.id DESC LIMIT 24", (*bounds, reason)).fetchall()
+    witnesses = []
+    for key, when, symbol, digest, raw, has_gate in sample:
+        evidence = payload(raw)
+        quote, details = mapping(evidence.get("quote_used")), mapping(evidence.get("inputs_used"))
+        identity = exact_contract([quote.get(k) for k in ("symbol", "asset_class", "market", "currency", "settlement")])
+        action = mapping(details.get("observed_signal")).get("action")
+        require(evidence and _canonical_hash(evidence) == digest and not has_gate and identity
+                and identity[0] == symbol and key == evidence.get("decision_key")
+                and ':OBSERVATION_REJECTED:' in key and mapping(evidence.get("decision")).get("action") == "HOLD"
+                and action in {"BUY", "HOLD", "SELL"} and details.get("pre_signal_rejection") is False
+                and mapping(details.get("entry_gate_trace")).get("stage") == "OBSERVATION_ONLY",
+                "IOL_OBSERVED_DECISION_RECEIPT_MISMATCH")
+        witnesses.append({"key_sha256": sha256(key.encode()).hexdigest(), "at": clock(when),
+                          "observed_action": action, "confirmed_pair": (tuple(identity), instant(when)) in paired})
+    return {"installed_at": installed.isoformat(), "decisions": total, "cold_holds": cold or 0,
+            "observation_holds": observed_hold or 0, "lots_with_observation": lots,
+            "funded_requests": requests, "confirmed_pairs": len(paired), "witnesses": witnesses,
+            "range_anchor_precedes": not lower or bool(anchor and instant(anchor[0]) and instant(anchor[0]) < installed)}
+
+
+def live_coverage_observation(manager, current, database, cuts, at, *, screen_1238=False, cold_1318=False, cold_runtime=False):
     from cg_paper_workspace import artifact_root
     from rc6_dynamic_universe.iol_capacity import read_cycles, safe_iol_capacity
     from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
@@ -4288,6 +4366,8 @@ def live_coverage_observation(manager, current, database, cuts, at, *, screen_12
             screen["screen_1238"] = screen_1238_runtime_receipts(db, database, current, points)
         if cold_1318:
             screen["cold_1318"] = cold_1318_runtime_receipts(db, current, at)
+        if cold_runtime:
+            screen["cold_runtime"] = cold_runtime_receipts(db, current, at, rows)
 
     roles, failures = {}, {}
     try:
@@ -4365,7 +4445,8 @@ def live_coverage_observation(manager, current, database, cuts, at, *, screen_12
             "latest_cycle_reports": observations, "capacity_rechecks": checks,
             "controller": roles, "failure_signatures": failures, "fci_subscriptions": fci,
             "gateway_catalog": live_gateway_catalog_validation(database, at),
-            "shadow_live_selection": current_shadow_selection(database, current, datetime.now(timezone.utc)),
+            "shadow_live_selection": current_shadow_selection(database, current, datetime.now(timezone.utc),
+                                                               include_archive=cold_runtime),
             "gateway_control": observer.get("gateway_control"), "dynamic_funnel": observer.get("dynamic_shadow")}
 
 
@@ -4413,7 +4494,8 @@ def native_source_diagnostic(product, tree, slot, request):
             observations["live_coverage"] = live_coverage_observation(
                 _manager, current, database, request["coverage_cuts"], datetime.now(timezone.utc),
                 screen_1238=request.get("screen_1238") is True,
-                cold_1318=request.get("cold_1318") is True)
+                cold_1318=request.get("cold_1318") is True,
+                cold_runtime=request.get("cold_runtime") is True)
         if request.get("session_gate_evidence") is True:
             observations["session_gates"] = paper_session_gate_evidence(
                 identity, current, database, candidate, tree, datetime.now(timezone.utc))
@@ -4444,6 +4526,8 @@ def native_source_diagnostic(product, tree, slot, request):
                 "cross_file_atomic_snapshot": False}, "database_identity": before,
             "orders_guard": "BLOCKED", "real_orders_sent": before["real_orders_sent"], "real_orders_sent_after": after["real_orders_sent"],
             "read_only": True, "provider_requests_generated": 0, "ppi_watch_queried": False, "host_db_writes": 0, "browser_used": False}
+        if request.get("cold_runtime") is True:
+            receipt["dashboard_cid"] = current["roles"]["dashboard"]
         require(len(json.dumps(receipt, allow_nan=False).encode()) <= NATIVE_SOURCE_BYTES, "NATIVE_SOURCE_RECEIPT_LIMIT")
         return receipt
 
