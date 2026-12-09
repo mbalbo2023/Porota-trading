@@ -1752,6 +1752,8 @@ def test_fund_reference_uses_the_gateway_catalog_without_refreshing_the_old_inve
     assert detail["provider_trading_info"] == {"minimum_investment":100}
     assert "operable" not in detail and "nav" not in detail and "cafci_class_id" not in detail
     assert result["section_observed_at"] == {"fci":prior, "fci:IOLCAMA":AT.isoformat()}
+    assert {result["section_states"][f"caucion:{currency}"] for currency in ("ARS", "USD")} == {
+        "REST_NO_VERIFIED_REPO_TERMS"}
     assert result["section_states"]["fci:IOLCAMA"] == "REST_ASSET_REFERENCE_ONLY"
     assert result["decision_effect"] == "OBSERVE_ONLY"
     primary = {"ticker":fund[0],"instrument_type":fund[1],"market":fund[2],"currency":fund[3],

@@ -1104,7 +1104,6 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
             elif rest and isinstance(response, dict) and response.get("observation") in {
                     "REST_NO_VERIFIED_REPO_TERMS", "REST_NO_REPO_BOOK"}:
                 section_states[key]=response["observation"]
-                section_observed_at[key]=at
             else:
                 errors.append("CAUCION_"+currency+":EMPTY_UNEXPECTED");section_states[key]="EMPTY_UNEXPECTED"
         except Exception as exc:
