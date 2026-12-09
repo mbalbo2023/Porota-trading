@@ -3013,15 +3013,15 @@ def _scanner_opening_capacity(request, *, focus, feasibility):
     return True, ""
 
 
-def _route_scanner_quote(broker, quote, request, *, focus, feasibility, confirmed_pair):
+def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair, cedear_window):
     allow_openings, reason = _scanner_opening_capacity(request, focus=focus, feasibility=feasibility)
-    cedear_allowed, cedear_reason = cedear_opening_gate(request[1], datetime.now(TZ))
+    cedear_allowed, cedear_reason = cedear_window
     if not cedear_allowed:
         allow_openings, reason = False, cedear_reason
     funded_observation = (confirmed_pair and reason == "COLD_DISCOVERY_NO_SIGNAL_BUDGET" and
                           request in map(tuple, feasibility["active_plan"].get("iol_signal_observation", ())))
-    broker.on_quote(
-        quote, allow_new_openings=allow_openings,
+    return dict(
+        allow_new_openings=allow_openings,
         opening_block_reason="IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY" if funded_observation else reason,
         evaluate_when_blocked=not allow_openings and request in map(tuple, focus["matched"]),
         observation_only=funded_observation,
@@ -4338,8 +4338,11 @@ def run():
                     # persisted Book without granting a new entry or cash.
                     if not observation_hold:
                         failure_phase = "PAPER_ENTRY"
-                        _route_scanner_quote(broker, q, request_key, focus=focus,
-                                             feasibility=feasibility, confirmed_pair=bool(pair))
+                        cedear_window = cedear_opening_gate(asset_class, datetime.now(TZ))
+                        entry_options = _scanner_quote_entry_options(
+                            request_key, focus=focus, feasibility=feasibility, confirmed_pair=bool(pair),
+                            cedear_window=cedear_window)
+                        broker.on_quote(q, **entry_options)
                     cycle_ok += 1
                     failure_phase = "STATE_WRITE"
                     store.state(last_market_data_at=q.observed_at)

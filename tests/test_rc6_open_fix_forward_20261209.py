@@ -115,8 +115,9 @@ def test_funded_observation_requires_a_confirmed_pair_and_keeps_paper_buy_blocke
     feasibility = {"feasible": True, "active_plan": {
         "opening_identities": [], "iol_signal_observation": [request] if planned else [],
     }}
-    scanner._route_scanner_quote(broker, quote, request, focus={"matched": []}, feasibility=feasibility,
-                                 confirmed_pair=confirmed)
+    broker.on_quote(quote, **scanner._scanner_quote_entry_options(
+        request, focus={"matched": []}, feasibility=feasibility,
+        confirmed_pair=confirmed, cedear_window=(True, "")))
     with store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
@@ -144,11 +145,13 @@ def test_signal_observation_leaves_the_native_entry_decision_key_available(tmp_p
 
     monkeypatch.setattr(broker, "_candidate_economics", economics)
     request = (quote.symbol, quote.asset_class, quote.settlement)
-    scanner._route_scanner_quote(broker, quote, request, focus={"matched": []}, confirmed_pair=True,
-                                 feasibility={"feasible": True, "active_plan": {
-                                     "opening_identities": [], "iol_signal_observation": [request]}})
-    scanner._route_scanner_quote(broker, quote, request, focus={"matched": [request]}, confirmed_pair=True,
-                                 feasibility={"feasible": True, "active_plan": {"opening_identities": [request]}})
+    broker.on_quote(quote, **scanner._scanner_quote_entry_options(
+        request, focus={"matched": []}, confirmed_pair=True, cedear_window=(True, ""),
+        feasibility={"feasible": True, "active_plan": {
+            "opening_identities": [], "iol_signal_observation": [request]}}))
+    broker.on_quote(quote, **scanner._scanner_quote_entry_options(
+        request, focus={"matched": [request]}, confirmed_pair=True, cedear_window=(True, ""),
+        feasibility={"feasible": True, "active_plan": {"opening_identities": [request]}}))
     with store.connect() as db:
         observed, native = db.execute("""SELECT action,reason,decision_key,features_json
             FROM paper_decisions ORDER BY id""").fetchall()
