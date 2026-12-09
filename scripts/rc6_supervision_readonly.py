@@ -3161,8 +3161,148 @@ def lock_custody_diagnostic(product, tree, slot, request):
         return receipt
 
 
+BBAR_EXIT_CASE = "BBAR_20260914"
+BBAR_PAPER_ID = "PAPER-38a2bbea395e4646bc9688b155a3b8e0"
+BBAR_IDENTITY = ("BBAR", "ACCIONES", "BYMA", "ARS", "A-24HS")
+BBAR_EXIT_WINDOW = ("2026-09-14T16:40:00-03:00", "2026-09-14T17:00:00-03:00")
+
+
+def native_bbar_exit_case(database):
+    """Read one published PAPER case and the indexed final minutes of its original session."""
+    gaps = {}
+    deadline = monotonic() + 1.5
+    output = {"case": BBAR_EXIT_CASE, "paper_id": BBAR_PAPER_ID, "session_art": "2026-09-14",
+              "identity": list(BBAR_IDENTITY), "window_art": list(BBAR_EXIT_WINDOW),
+              "query_only": True, "sql_seconds": 1.5, "event_row_limit": 64, "book_row_limit": 512,
+              "gaps": gaps}
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        if db.execute("PRAGMA query_only").fetchone()[0] != 1:
+            raise ValueError("BBAR_CASE_QUERY_ONLY_REQUIRED")
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 500)
+
+        def sample(key, sql, args=()):
+            if monotonic() >= deadline:
+                gaps[key] = "BBAR_CASE_SQL_BUDGET"
+                return []
+            try:
+                return [dict(row) for row in db.execute(sql, args)]
+            except sqlite3.Error as exc:
+                gaps[key] = code(getattr(exc, "sqlite_errorname", None)) or "BBAR_CASE_QUERY_UNAVAILABLE"
+                return []
+
+        case = sample("position", """SELECT source,symbol,asset_class,market,currency,settlement,
+            opened_at,closed_at,status,close_reason,CASE WHEN length(CAST(features_json AS BLOB))<=65536
+                THEN features_json END AS features
+            FROM paper_positions WHERE paper_id=?""", (BBAR_PAPER_ID,))
+        position = case[0] if case else {}
+        fields = ("symbol", "asset_class", "market", "currency", "settlement")
+        opened, closed = instant(position.get("opened_at")), instant(position.get("closed_at"))
+        if (position.get("source") != "PRODUCTION_PAPER" or
+                tuple(position.get(key) for key in fields) != BBAR_IDENTITY or not opened or not closed or
+                opened.astimezone(ART).date().isoformat() != output["session_art"] or
+                closed.astimezone(ART).date().isoformat() != output["session_art"]):
+            gaps.setdefault("position", "BBAR_POSITION_IDENTITY_OR_SESSION_UNAVAILABLE")
+        position_terms = native_source_fields(position, codes=("status", "close_reason"), clocks=("opened_at", "closed_at"))
+        policy = mapping(payload(position.get("features")).get("exit_policy"))
+        hold = policy.get("max_hold_minutes")
+        if isinstance(hold, str) and re.fullmatch(r"[1-9][0-9]{0,3}", hold):
+            hold = int(hold)
+        position_terms["recorded_max_hold_minutes"] = hold if type(hold) is int and 0 < hold <= 1440 else None
+        position_terms["recorded_eod_at"] = clock(policy.get("eod_at"))
+        output["position"] = position_terms if "position" not in gaps else None
+        due = None
+
+        if output["position"] is not None:
+            intent_rows = sample("intent", """SELECT state,cause,due_at,supervised_at,attempts
+                FROM paper_exit_intents WHERE paper_id=?""", (BBAR_PAPER_ID,))
+            intent = intent_rows[0] if intent_rows else {}
+            due = instant(intent.get("due_at"))
+            output["intent"] = native_source_fields(intent, codes=("state", "cause"), numbers=("attempts",),
+                                                    clocks=("due_at", "supervised_at"))
+            fills = sample("sell_fills", """SELECT f.filled_at,b.book_at FROM paper_fills f
+                INDEXED BY idx_spot_fills_position_side LEFT JOIN paper_book_consumption b ON b.fill_id=f.id
+                WHERE f.paper_id=? AND f.side='SELL_SIMULATED' AND f.source='PRODUCTION_PAPER' LIMIT 65""", (BBAR_PAPER_ID,))
+            output["sell_fills"] = {"row_count": min(len(fills), 64), "truncated": len(fills) > 64,
+                "clocks": sorted([native_source_fields(row, clocks=("filled_at", "book_at")) for row in fills[:64]],
+                                 key=lambda row: row.get("filled_at") or "")}
+            rounds = sample("assessment", """SELECT phase,evaluated_at,CASE WHEN length(CAST(evidence_json AS BLOB))<=8192
+                THEN evidence_json END AS evidence FROM paper_exit_assessments WHERE paper_id=? LIMIT 2""", (BBAR_PAPER_ID,))
+            output["assessments"] = [{**native_source_fields(row, codes=("phase",), clocks=("evaluated_at",)),
+                **native_source_fields(payload(row.get("evidence")), codes=("state", "hold_cause", "price_state"),
+                                       flags=("eod_due",), clocks=("book_at", "received_at"))} for row in rounds]
+            triggers = sample("triggers", """SELECT cause,evaluated_at,book_at,received_at
+                FROM paper_exit_triggers WHERE paper_id=?""", (BBAR_PAPER_ID,))
+            output["trigger"] = (native_source_fields(triggers[0], codes=("cause",),
+                clocks=("evaluated_at", "book_at", "received_at")) if triggers else None)
+            events = sample("events", """SELECT event_at,event_type,CASE WHEN event_type='PAPER_EXIT_STATE'
+                THEN substr(detail,1,instr(detail,';')-1) END AS exit_state
+                FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                WHERE event_type IN ('PAPER_EXIT_STATE','PAPER_FILLED_SELL','EXIT_BOOK_ERROR',
+                                     'EXIT_PENDING_NO_LIQUIDITY','EXIT_PENDING_COST_CONTRACT','EXIT_PENDING_IDENTITY_MISMATCH')
+                  AND julianday(event_at)>=julianday(?) AND julianday(event_at)<julianday(?)
+                  AND source='PRODUCTION_PAPER' AND paper_id=? ORDER BY id LIMIT 65""", (*BBAR_EXIT_WINDOW, BBAR_PAPER_ID))
+            output["events"] = {"row_count": min(len(events), 64), "truncated": len(events) > 64,
+                "clocks": [native_source_fields(row, codes=("event_type", "exit_state"), clocks=("event_at",))
+                           for row in events[:64]]}
+
+        books = sample("book_window", """SELECT observed_at,book_at,market,currency,
+            CAST(bid AS REAL)>0 AND CAST(bid_size AS REAL)>0 AS positive_bid_depth
+            FROM market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd
+            WHERE julianday(observed_at)>=julianday(?) AND julianday(observed_at)<julianday(?)
+              AND source='PRODUCTION_PAPER' AND symbol=? AND asset_class=? AND settlement=?
+            ORDER BY julianday(observed_at),id LIMIT 513""", (*BBAR_EXIT_WINDOW, BBAR_IDENTITY[0], BBAR_IDENTITY[1], BBAR_IDENTITY[4]))
+        exact = [row for row in books[:512] if (row["market"], row["currency"]) == BBAR_IDENTITY[2:4]]
+        causal = [row for row in exact if (source_at := instant(row["book_at"])) and
+                  (received_at := instant(row["observed_at"])) and source_at <= received_at]
+        positive = [row for row in causal if row["positive_bid_depth"] == 1]
+        after_intent = next((row for row in positive
+                             if due and closed and due <= instant(row["observed_at"]) <= closed), None)
+        output["books"] = {"row_count_symbol_family_settlement": min(len(books), 512),
+            "exact_identity_rows": len(exact), "causal_book_clock_rows": len(causal),
+            "positive_bid_depth_rows": len(positive), "truncated": len(books) > 512,
+            "first_with_positive_depth": native_source_fields(positive[0], clocks=("book_at", "observed_at")) if positive else None,
+            "last_with_positive_depth": native_source_fields(positive[-1], clocks=("book_at", "observed_at")) if positive else None,
+            "first_positive_between_intent_and_close": native_source_fields(after_intent, clocks=("book_at", "observed_at")) if after_intent else None}
+        oldest = sample("book_retention", """SELECT observed_at FROM market_snapshots
+            INDEXED BY idx_shadow_snapshot_observed_jd WHERE julianday(observed_at)>0
+            ORDER BY julianday(observed_at),id LIMIT 1""")
+        output["oldest_book_receipt_at"] = clock(oldest[0]["observed_at"]) if oldest else None
+        output["oldest_event_by_type"] = {}
+        for kind in ("PAPER_EXIT_STATE", "PAPER_FILLED_SELL", "EXIT_BOOK_ERROR"):
+            earliest = sample("event_retention_" + kind, """SELECT event_at FROM paper_events
+                INDEXED BY idx_shadow_event_type_at_jd WHERE event_type=? AND julianday(event_at)>0
+                ORDER BY julianday(event_at) LIMIT 1""", (kind,))
+            output["oldest_event_by_type"][kind] = clock(earliest[0]["event_at"]) if earliest else None
+    output["state"] = "OBSERVED" if output["position"] is not None else "NO_VERIFICADO"
+    return output
+
+
+def native_signal_lab_state(database):
+    """Read the same SHADOW cut as Signals and Experiments, returning only the denominator and explanation."""
+    from rc6_trader_dashboard.datasets import _signal_lab_rows
+    from rc6_trader_dashboard.projection import Projection, Store
+
+    with Store(database) as store:
+        projection = Projection(store)
+        page = _signal_lab_rows(projection)
+        cut = projection.__dict__.get("shadow_history", projection.shadow)
+        report = mapping(cut.get("report"))
+        lab = mapping(report.get("entry_signal_lab"))
+        return {"state": page.state, "as_of": clock(page.as_of), "visible_total": count(page.total),
+                "reason": (page.reason or (page.empty_message if page.total == 0 else ""))[:350],
+                "cut_state": code(cut.get("state")), "cut_reason": code(cut.get("reason")),
+                "cut_as_of": clock(report.get("as_of")), "producer_status": code(lab.get("status")),
+                "declared_cohorts": count(lab.get("cohort_total")),
+                "native_decisions_observed": count(lab.get("native_decisions_observed")), "raw_rows_exported": False}
+
+
 def native_source_request(request, standard):
-    require(isinstance(request, dict) and set(request) == set(standard) | {"detail", "product_sha", "source_sha", "source_tree", "image_id"}
+    required = set(standard) | {"detail", "product_sha", "source_sha", "source_tree", "image_id"}
+    require(isinstance(request, dict) and (set(request) == required or
+            set(request) == required | {"exit_case"} and request["exit_case"] == BBAR_EXIT_CASE)
             and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == NATIVE_SOURCE_DETAIL
             and all(REVISION.fullmatch(str(request.get(key, ""))) for key in ("product_sha", "source_sha", "source_tree"))
             and re.fullmatch(r"sha256:[0-9a-f]{64}", str(request.get("image_id", ""))), "NATIVE_SOURCE_REQUEST_INVALID")
@@ -3661,6 +3801,17 @@ def native_source_diagnostic(product, tree, slot, request):
             except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
                 observations[name] = {"file": {"state": "NO_VERIFICADO", "reason": code(str(exc)) or "NATIVE_SOURCE_READ_UNAVAILABLE"}}
         observations["scalping_working_state"] = native_scalping_working_state(database, observations.get("scalping_retrospective"))
+        if request.get("exit_case") == BBAR_EXIT_CASE:
+            try:
+                observations["paper_exit_case"] = native_bbar_exit_case(database)
+            except (OSError, ValueError, sqlite3.Error):
+                observations["paper_exit_case"] = {"state": "NO_VERIFICADO", "reason": "BBAR_CASE_DB_READ_UNAVAILABLE",
+                    "case": BBAR_EXIT_CASE, "paper_id": BBAR_PAPER_ID, "query_only": None}
+            try:
+                observations["entry_signal_lab"] = native_signal_lab_state(database)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, sqlite3.Error):
+                observations["entry_signal_lab"] = {"state": "NO_VERIFICADO", "reason": "SIGNAL_LAB_READ_UNAVAILABLE",
+                    "raw_rows_exported": False}
         after = database_snapshot(database)
         require(after == before and type(after.get("real_orders_sent")) is int and after["real_orders_sent"] == 0,
                 "NATIVE_SOURCE_DATABASE_OR_GUARD_CHANGED")
@@ -4377,6 +4528,14 @@ def main():
                     and type(receipt.get("real_orders_sent_after")) is int and receipt["real_orders_sent_after"] == 0
                     and receipt.get("host_db_writes") == 0 and receipt.get("browser_used") is False,
                     "NATIVE_SOURCE_RECEIPT_SAFETY_MISMATCH")
+            if census.get("exit_case") == BBAR_EXIT_CASE:
+                observations = receipt["native_source_state"]
+                case = observations["paper_exit_case"]
+                require(case.get("case") == BBAR_EXIT_CASE and case.get("paper_id") == BBAR_PAPER_ID
+                        and (case.get("query_only") is True or
+                             case.get("state") == "NO_VERIFICADO" and case.get("query_only") is None)
+                        and observations["entry_signal_lab"].get("raw_rows_exported") is False,
+                        "NATIVE_SOURCE_EXIT_CASE_RECEIPT_INVALID")
         if profile == "23":
             require(receipt.get("requested_product_sha") == product
                     and all(receipt.get(key) == census[key] for key in ("source_sha", "source_tree", "image_id"))
