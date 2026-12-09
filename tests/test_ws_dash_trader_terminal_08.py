@@ -133,6 +133,10 @@ def test_every_canonical_subview_is_authenticated_and_dark(client, path):
     assert close.get_text(strip=True) == 'Cerrar menú'
     assert soup.select_one("#trader-terminal-tokens")
     destination, tab = resolve(path)
+    strip = soup.select("#terminal-header #operational-strip")
+    assert len(strip) == int(path == "/en-vivo")
+    if strip:
+        assert "ART" in strip[0].get_text()
     active = soup.select_one("nav.subnav [aria-current=page]")
     if tab in destination.hidden_tabs:
         assert active is None and not soup.select_one("nav.subnav a[href='/analitica/anual']")
@@ -141,7 +145,6 @@ def test_every_canonical_subview_is_authenticated_and_dark(client, path):
     assert len(soup.select(".terminal-table")) <= 1
     assert len(soup.select(".terminal-table tr[data-row]")) <= 10
     assert response.headers["Cache-Control"].startswith("no-store")
-    assert "ART" in response.text
     assert "Server-Timing" in response.headers
 
 
@@ -152,6 +155,7 @@ def test_legacy_urls_keep_shell_and_corresponding_subview(client, path):
     soup = BeautifulSoup(response.text, "html.parser")
     assert soup.select_one("#terminal-content")["data-view"] == "/".join(LEGACY[path])
     assert len(soup.select(".primary-nav > a")) == 8
+    assert bool(soup.select_one("#operational-strip")) == (LEGACY[path] == ("en-vivo", "resumen"))
 
 
 def test_validation_milestones_are_native_and_keep_bookmarks(client, database):
@@ -438,7 +442,7 @@ def test_missing_candidate_contract_and_database_fail_closed(database, tmp_path)
         assert "READY" not in p.counts()
         assert p.shadow["state"] == generation.AWAITING
     missing = tmp_path / "never-create.db"
-    html, _ = build_page("/", {}, missing)
+    html, _ = build_page("/en-vivo", {}, missing)
     assert not missing.exists()
     visible = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
     assert "NO_VERIFICADO" not in visible
@@ -1390,7 +1394,7 @@ def test_iol_profile_displays_live_authority_and_ppi_historical_provenance(datab
         assert sources["PPI_PRODUCTION_MARKETDATA"]["role"] == "HISTORICAL_CONTEXT"
         assert sources["PPI_PRODUCTION_MARKETDATA"]["state"] == "OPERATIONAL_ACCESS_DISABLED"
         assert projection.iol_authentication["state"] == "NO_VERIFICADO"
-    html, _ = build_page("/sistema/integraciones", {}, database)
+    html, _ = build_page("/en-vivo", {}, database)
     doc = BeautifulSoup(html, "html.parser")
     strip = doc.select_one("#operational-strip")
     assert "Autenticación IOL REST" in strip.get_text(" ", strip=True)

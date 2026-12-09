@@ -256,6 +256,7 @@ def deadlines(row, features, now):
     for prefix in ("maxhold", "eod"):
         end = clock(row.get(prefix + "_at"))
         row[prefix + "_remaining"] = max(0, (end - at).total_seconds()) if end else None
+        row[prefix + "_remaining_reason"] = row[prefix + "_at_reason"]
 
 
 def book_source(record, contract_identity):
@@ -519,6 +520,7 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
     row["exit_fills"] = [{"asiento":f["id"],"hora":f["filled_at"],"cantidad":f["quantity"],"precio":f["price"],
                           "costo":f["costs"],"reloj del libro":f.get("book_at"),
                           "bid de ejecución":json_object(f.get("book_json")).get("bid")} for f in sellers]
+    row["exit_fills_reason"] = "El ledger no acredita ventas simuladas para esta posición."
     if not closed:
         fees = [number(f.get("costs")) for f in sellers]
         if side and all(v is not None for v in fees):
@@ -534,9 +536,12 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
         row["realized_net_return_reason"] = "El cierre carece de una etiqueta de retorno neto al reloj del último fill."
     row["trigger"] = ({k:trigger[k] for k in ("cause","evaluated_at","book_at","received_at","threshold_price","bid","bid_size","market_source")
                        if trigger.get(k) is not None} if trigger and trigger.get("cause") == cause else None)
-    row["trigger_reason"] = ("La intención histórica conserva la causa; falta el libro del primer cruce."
-                             if cause in {"STOP_PAPER","TAKE_PROFIT_PAPER"} else
-                             "La regla de salida registrada no depende de un cruce de precio.")
+    if cause in {"STOP_PAPER", "TAKE_PROFIT_PAPER"}:
+        row["trigger_reason"] = "La intención histórica conserva la causa; falta el libro del primer cruce."
+    elif cause in {"EOD_PAPER", "MAX_HOLD_PAPER", "SCALPING_MAX_HOLD_PAPER"}:
+        row["trigger_reason"] = "La regla de salida registrada no depende de un cruce de precio."
+    else:
+        row["trigger_reason"] = "El ledger no acredita un libro disparador para esta posición."
     exit_details(row, assessments, sellers, final, side, now)
     if not detailed:
         return
@@ -546,7 +551,6 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
     else:
         row.update(book_window(store,row,side,end,budget,deadline))
     row["mfe_reason"] = row["mae_reason"] = row.get("trajectory_reason")
-    row["exit_fills_reason"] = "No se encontraron ventas simuladas para esta posición."
     row["bid_depth_reason"] = row.get("executable_mark_reason")
     row["estimated_exit_cost_reason"] = "Sin libro fresco y contrato de costos validado para estimar la salida."
     book_price = number(row.get("exit_quote_price"))

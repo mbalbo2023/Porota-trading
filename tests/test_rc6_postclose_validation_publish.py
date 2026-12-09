@@ -445,6 +445,131 @@ class Campaign(unittest.TestCase):
         self.assertTrue(all(status == "NO_VERIFICADO" for status in foreign["criteria_status"].values()))
         self.assertNotEqual(foreign["claim_status"], "VERIFIED_CURRENT")
 
+    def test_rootless_preopen_snapshot_refreshes_the_new_art_days_compact_reading(self):
+        import io
+        import subprocess
+        import sys
+        from contextlib import redirect_stdout
+
+        import az_maintenance_job
+        import rc6_snapshot
+        from scripts.porota_rootless_jobs import DOCKER_JOBS
+
+        previous = datetime(2026, 12, 4, 21, 25, tzinfo=timezone.utc)
+        prior_release_cut = datetime(2026, 12, 9, 2, 34, tzinfo=timezone.utc)
+        preopen = datetime(2026, 12, 9, 13, 10, tzinfo=timezone.utc)
+        self.mark_session(previous)
+        self.publish(previous)
+        campaign = projection.snapshot_path(self.root).read_bytes()
+        ledger = ledger_path(self.root).read_bytes()
+        with patch.object(projection, "datetime") as clock:
+            clock.now.return_value = prior_release_cut
+            projection.refresh(self.root, full_verify=False, daily_audit=True)
+        self.mark_session(preopen)
+        self.assertEqual(projection.read(self.root, now=preopen)["daily_evidence"]["status"], "NO_VERIFICADO")
+
+        compact = projection.snapshot_path(self.root).with_name(projection.COMPACT_NAME)
+        foreign = json.loads(compact.read_text())
+        foreign.update(generated_at=preopen.isoformat(), release={**RELEASE, "deployment_sha": "f" * 40})
+        self.write_json(compact, foreign)
+        self.assertEqual(projection.read(self.root, now=preopen)["daily_evidence"]["status"], "NO_VERIFICADO")
+
+        role, (command,) = DOCKER_JOBS["porota-snapshot-preopen-rc6.service"]
+        self.assertEqual(role, "dashboard")
+        self.assertEqual(command, ("python", "/app/rc6_snapshot.py", "--phase", "preopen"))
+        stdout = io.StringIO()
+        observed_at = preopen + timedelta(seconds=1)
+        published_at = preopen + timedelta(seconds=2)
+
+        def worker(args, **kwargs):
+            if args[-1] == "validation_projection":
+                self.assertEqual(Path(args[-2]).name, "az_maintenance_job.py")
+                self.assertLessEqual(kwargs["timeout"], 45)
+                with patch.object(projection, "datetime") as clock:
+                    clock.now.side_effect = [observed_at, published_at]
+                    az_maintenance_job.run("validation_projection")
+            else:
+                self.assertEqual(args[-2:], ["-m", "rc6_preopen_freshness_audit"])
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.object(sys, "argv", list(command[1:])), \
+             patch.dict("os.environ", {"POROTA_VALIDATION_ROOT": str(self.root)}), \
+             patch.object(rc6_snapshot, "datetime") as clock, \
+             patch.object(rc6_snapshot, "_request_state", return_value={"state": {"mode": "PRODUCTION_PAPER", "real_orders_sent": 0}}), \
+             patch.object(rc6_snapshot, "write_snapshot"), \
+             patch.object(rc6_snapshot.subprocess, "run", side_effect=worker), redirect_stdout(stdout):
+            clock.now.return_value = preopen
+            self.assertEqual(rc6_snapshot.main(), 0)
+
+        daily = projection.read(self.root, now=published_at)["daily_evidence"]
+        self.assertEqual(daily["status"], "OBSERVADO")
+        self.assertEqual(daily["observed_at"], published_at.isoformat())
+        self.assertEqual(daily["release"], RELEASE)
+        timers = daily["milestones"]["M0"]["criteria_evidence"]["timers"]
+        self.assertEqual(timers["status"], "VERIFICADO")
+        self.assertEqual(timers["observed_at"], preopen.isoformat())
+        self.assertEqual(daily["milestones"]["M1"]["criteria_evidence"]["real_orders_sent=0"]["observed_at"],
+                         preopen.isoformat())
+        self.assertEqual(json.loads(stdout.getvalue())["validation_projection_worker"], "COMPLETED")
+        self.assertEqual(projection.snapshot_path(self.root).read_bytes(), campaign)
+        self.assertEqual(ledger_path(self.root).read_bytes(), ledger)
+
+    def test_live_m0_accepts_renewed_export_without_changing_the_earlier_daily_receipt(self):
+        self.mark_session(self.now)
+        self.publish(self.now)
+        scheduler_path = self.data / "scheduler" / "systemd_timers.json"
+        value = json.loads(scheduler_path.read_text())
+        value["recorded_at"] = (self.now - timedelta(hours=3)).isoformat()
+        self.write_json(scheduler_path, value)
+        with patch.object(projection, "datetime") as clock:
+            clock.now.return_value = self.now
+            projection.refresh(self.root, full_verify=False, daily_audit=True)
+        compact = projection.snapshot_path(self.root).with_name(projection.COMPACT_NAME)
+        previous = compact.read_bytes()
+
+        renewed = self.now + timedelta(minutes=11)
+        self.mark_session(renewed)
+        shown = projection.read(self.root, now=renewed)
+        technical = shown["technical_evidence"]["M0"]["timers"]
+        daily = shown["daily_evidence"]["milestones"]["M0"]["criteria_evidence"]["timers"]
+        self.assertEqual((technical["status"], technical["observed_at"], technical["deployment_sha"]),
+                         ("VERIFICADO", renewed.isoformat(), RELEASE["deployment_sha"]))
+        self.assertEqual((daily["status"], daily["observed_at"]), ("STALE", value["recorded_at"]))
+        self.assertEqual(compact.read_bytes(), previous)
+
+    def test_preopen_validation_timeout_or_unsafe_state_cannot_replace_snapshot_result(self):
+        import io
+        import subprocess
+        import sys
+        from contextlib import redirect_stdout
+
+        import rc6_snapshot
+
+        preopen = datetime(2026, 12, 9, 13, 10, tzinfo=timezone.utc)
+        cases = ((preopen, 0, "VERIFIED", 0, "NO_VERIFICADO", 2),
+                 (preopen, 1, "INSUFFICIENT_EVIDENCE", 2, "BLOQUEADO", 1),
+                 (preopen + timedelta(hours=1), 0, "VERIFIED", 0, "NOT_DUE", 0))
+
+        def worker(args, **kwargs):
+            if args[-1] == "validation_projection":
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            return subprocess.CompletedProcess(args, 0)
+
+        for stamp, real_orders, snapshot_status, exit_code, publication, children in cases:
+            with self.subTest(stamp=stamp, real_orders=real_orders):
+                json_output = io.StringIO()
+                state = {"state": {"mode": "PRODUCTION_PAPER", "real_orders_sent": real_orders}}
+                with patch.object(sys, "argv", ["rc6_snapshot.py", "--phase", "preopen"]), \
+                     patch.object(rc6_snapshot, "datetime") as clock, \
+                     patch.object(rc6_snapshot, "_request_state", return_value=state), \
+                     patch.object(rc6_snapshot, "write_snapshot") as write, \
+                     patch.object(rc6_snapshot.subprocess, "run", side_effect=worker) as run, redirect_stdout(json_output):
+                    clock.now.return_value = stamp
+                    self.assertEqual(rc6_snapshot.main(), exit_code)
+                self.assertEqual(write.call_args.args[0]["status"], snapshot_status)
+                self.assertEqual(json.loads(json_output.getvalue())["validation_projection_worker"], publication)
+                self.assertEqual(run.call_count, children)
+
 
 class Scheduler(unittest.TestCase):
     def test_actual_cadence_and_closed_reuse(self):

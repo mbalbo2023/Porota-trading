@@ -205,7 +205,7 @@ def field_reason(row, field, value):
     if field.kind in {"time", "datetime"}:
         return (f"Falta el reloj de {field.label}{scope}." if missing else
                 f"El reloj de {field.label}{scope} aporta una fecha con zona horaria inválida o ausente.")
-    if field.kind in {"money", "exact_cash", "count", "number", "percent", "score"}:
+    if field.kind in {"money", "exact_cash", "exact_number", "count", "number", "percent", "score"}:
         return (f"Falta el valor numérico de {field.label}{scope}." if missing else
                 f"El valor de {field.label}{scope} no es un número finito válido.")
     if field.key == "entry_authority":
@@ -217,18 +217,31 @@ def field_reason(row, field, value):
 
 def value_html(row, field):
     value = lookup(row, field.key)
-    if field.kind == "exact_cash":
-        from bs_instrument_contracts import CASH_CURRENCIES
+    if field.kind in {"exact_cash", "exact_number"}:
         from .projection import decimal_amount
         amount = decimal_amount(value)
         if amount is None or abs(amount.adjusted()) > 80 or len(amount.as_tuple().digits) > 80:
             return unverified(field_reason(row, field, value))
+        raw = format(amount, "f")
+        digits = -amount.as_tuple().exponent
+        if field.kind == "exact_number":
+            return f"<data value='{e(raw)}'>{number(amount, max(0, digits))}</data>"
+        from bs_instrument_contracts import CASH_CURRENCIES
         if row.get("currency") not in CASH_CURRENCIES:
             return unverified("El recibo no identifica la moneda de este importe.")
-        raw = format(amount, "f")
-        rendered = (f"<data value='{e(raw)}'>{number(amount, max(2, -amount.as_tuple().exponent))}</data> "
+        rendered = (f"<data value='{e(raw)}'>{number(amount, max(2, digits))}</data> "
                     f"<span class='currency'>{e(row['currency'])}</span>")
         return result_html(amount, rendered) if field.key == "net_pnl" else rendered
+    if field.kind == "paper_exit_fills":
+        if not isinstance(value, list) or not value:
+            return unverified(field_reason(row, field, value))
+        fill_fields = fields("asiento|Asiento del ledger;hora|Hora de ejecución|datetime;"
+                             "cantidad|Cantidad ejecutada|exact_number;precio|Precio de ejecución|exact_cash;"
+                             "costo|Costo de la venta|exact_cash;reloj del libro|Hora del libro|datetime;"
+                             "bid de ejecución|Bid del libro|exact_cash")
+        return "<ol>" + "".join(
+            f"<li>{definition_list({**fill, 'currency': row.get('currency')}, fill_fields)}</li>" for fill in value
+        ) + "</ol>"
     if field.kind == "lines" and isinstance(value, list):
         return "<ul>" + "".join(f"<li>{e(operator_text(sanitized(item)))}</li>" for item in value) + "</ul>"
     if field.kind == "variant_results" and isinstance(value, list):
@@ -341,7 +354,11 @@ AGGREGATE_EVIDENCE = fields("source|Fuente;as_of|Reloj del agregado|time;scope|G
 
 
 def definition_list(row, columns):
-    return "<dl class='facts'>" + "".join(f"<div><dt>{e(f.label)}</dt><dd>{value_html(row, f)}</dd></div>" for f in columns) + "</dl>"
+    parts = []
+    for field in columns:
+        wide = " class='exit-fills-fact'" if field.kind == "paper_exit_fills" and lookup(row, field.key) else ""
+        parts.append(f"<div{wide}><dt>{e(field.label)}</dt><dd>{value_html(row, field)}</dd></div>")
+    return "<dl class='facts'>" + "".join(parts) + "</dl>"
 
 
 def detail(row, columns, row_id, index, *, label=None):
@@ -393,6 +410,8 @@ CHOOSE_INSTRUMENT = "<a class='button' href='/instrumentos'>Elegir instrumento</
 
 def table(page, title, columns, extra=(), *, path="", filters=None, table_id="main-table", aggregate=False,
           identity=True, evidence=True, keep_columns=False, detail_label=None):
+    column_keys = {field.key for field in columns}
+    identity_fields = tuple(field for field in IDENTITY if field.key not in column_keys) if identity and not aggregate else ()
     column_classes = [
         " ".join(name for name, enabled in (
             ("secondary", not keep_columns and i > 2 and f.kind != "datetime"),
@@ -417,7 +436,7 @@ def table(page, title, columns, extra=(), *, path="", filters=None, table_id="ma
         # Keep their factual check/source fields without adding inapplicable keys.
         evidence_fields = (AGGREGATE_EVIDENCE if aggregate else EVIDENCE) if evidence else ()
         row_extra = extra(row) if callable(extra) else extra
-        drawer_fields = tuple(dict.fromkeys((*(() if aggregate or not identity else IDENTITY), *columns, *row_extra, *evidence_fields)))
+        drawer_fields = tuple(dict.fromkeys((*identity_fields, *columns, *row_extra, *evidence_fields)))
         if not identity and row.get("grain") == "REFERENCE_CACHE":
             drawer_fields = tuple(f for f in drawer_fields if f.key not in {"entry_authority", "provider_clock", "conflicts", "next_check", "last_success_at"})
             drawer_fields = tuple(dict.fromkeys((*drawer_fields, *fields(

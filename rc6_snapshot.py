@@ -160,12 +160,10 @@ def write_snapshot(snapshot: dict, output: Path = OUTPUT) -> None:
             os.unlink(temporary)
 
 
-def _publish_preopen_freshness(now):
-    if now.astimezone(TZ).time() >= BYMA_PAPER_SPOT_OPEN:
-        return "NOT_DUE"
+def _run_read_only_worker(arguments, *, timeout):
     try:
-        result = subprocess.run([sys.executable, "-B", "-m", "rc6_preopen_freshness_audit"],
-                                capture_output=True, timeout=15, check=False)
+        result = subprocess.run([sys.executable, "-B", *arguments],
+                                capture_output=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return "NO_VERIFICADO"
     return "COMPLETED" if result.returncode == 0 else "NO_VERIFICADO"
@@ -180,14 +178,25 @@ def main() -> int:
         print(json.dumps({"schema_version": 1, "phase": args.phase, "status": "NOT_DUE", "read_only": True}, sort_keys=True))
         return 0
     try:
-        preopen_freshness = _publish_preopen_freshness(now) if args.phase == "preopen" else "NOT_DUE"
+        preopen = args.phase == "preopen" and now.astimezone(TZ).time() < BYMA_PAPER_SPOT_OPEN
+        preopen_freshness = (_run_read_only_worker(("-m", "rc6_preopen_freshness_audit"), timeout=15)
+                             if preopen else "NOT_DUE")
         eod_receipt = (postclose_eod_receipt(now) if args.phase == "postclose"
                        and now.date() >= COM19031_EFFECTIVE else None)
         snapshot = build_snapshot(args.phase, now, _request_state(), eod_source=eod_receipt)
         write_snapshot(snapshot)
+        daily_validation = "NOT_DUE"
+        if preopen:
+            # Rootless RC6 runs this preopen job without the maintenance scheduler
+            # from entrypoint.py. Reuse the same bounded daily producer.
+            daily_validation = "BLOQUEADO"
+            if snapshot["paper_safety_status"] == "VERIFIED":
+                maintenance = Path(__file__).with_name("az_maintenance_job.py")
+                daily_validation = _run_read_only_worker((str(maintenance), "validation_projection"), timeout=45)
         print(json.dumps({"schema_version": 1, "phase": args.phase, "status": snapshot["status"], "read_only": True,
                           "real_orders_sent": snapshot["real_orders_sent"],
-                          "preopen_freshness_worker": preopen_freshness}, sort_keys=True))
+                          "preopen_freshness_worker": preopen_freshness,
+                          "validation_projection_worker": daily_validation}, sort_keys=True))
         # Source AMBER degrades report truth, not operational PAPER health.
         return 0 if snapshot["status"] in {"VERIFIED", EOD_PENDING} else 2
     except Exception as exc:
