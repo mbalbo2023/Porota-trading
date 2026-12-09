@@ -1,0 +1,6 @@
+{
+  "schema": "porota.rc6.postflight-recovery.request.v1",
+  "operation": "RESUME_POSTFLIGHT_ONLY",
+  "product_sha": "8c4394c0fa193b0204d3e5343fbd4e3f3cc81619",
+  "attempt": "48333331914-1"
+}
