@@ -143,12 +143,6 @@ def _financial_tuple(row, fields):
     return tuple(values)
 
 
-def exact_decimal_text(value):
-    """Remove redundant decimal zeros without applying a Decimal context."""
-    text = format(value, "f")
-    return text.rstrip("0").rstrip(".") if "." in text else text
-
-
 def daily_bar_layout(raw):
     """Bounded cardinality diagnostics: dates/counts only, no quote values."""
     rows = raw.get("bars") if isinstance(raw, dict) else None

@@ -7,7 +7,6 @@ Synthetic padding, duplicates and conflicts test each safe interpretation.
 """
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
 import json
 from pathlib import Path
 
@@ -15,7 +14,7 @@ import pytest
 
 import rc6_iol_daily_eod as eod
 from rc6_fund_nav_history import market_capture, observed_history
-from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION, daily_bar_layout, exact_decimal_text
+from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION, daily_bar_layout
 from tests.test_rc6_iol_daily_eod import database
 from tests.test_rc6_iol_migration_offhost import GGAL, _scheduled_reference_clients, iol_gateway
 from tests.test_rc6_iol_native_fund_history import setup_collector
@@ -139,7 +138,9 @@ def test_eod_duplicates_require_equal_full_ohlcv_not_only_a_matching_close(iol_g
     source = database(tmp_path, monkeypatch, keys=(GGAL,))
     transport.now = AT
     first = rows("GGAL")[0]
+    first["open"] = "4660.00"
     second = shifted_clock(first, 1)
+    second["open"] = "4660.0"
     if conflicting:
         second["volume"] += 1
     raw = {"symbol": "GGAL", "market": "BCBA", "total_bars": 2, "bars": [second, first]}
@@ -157,6 +158,7 @@ def test_eod_duplicates_require_equal_full_ohlcv_not_only_a_matching_close(iol_g
         capture = entry["capture"]
         assert len(capture["source_bar_clocks"]) == 2
         assert capture["bar"]["provider_bar_at"] == capture["source_bar_clocks"][0]
+        assert capture["bar"]["open"] == "4660.00"
         assert capture["response_selection"]["equivalent_rows_coalesced"] == 1
         target = {"symbol": "GGAL", "market": "BCBA", "keys": [list(GGAL)]}
         bad = deepcopy(capture)
@@ -169,9 +171,18 @@ def test_eod_duplicates_require_equal_full_ohlcv_not_only_a_matching_close(iol_g
 
 
 def test_equivalent_values_do_not_round_high_precision_decimal_navs():
-    precise = "123456789012345678.1234567890123456"
-    assert exact_decimal_text(Decimal(precise)) == precise
-    assert exact_decimal_text(Decimal("13.0000")) == "13"
+    precise = "123456789012345678.1234567890123450"
+    first = rows("IOLCAMA")[-1] | {"close": precise}
+    later = shifted_clock(first, 1) | {"close": precise[:-1]}
+    asset = {"symbol": "IOLCAMA", "market": "BCBA", "currency": "ARS", "type": "FCI"}
+    start, end = date(2026, 11, 28), date(2026, 12, 7)
+    raw = {"symbol": "IOLCAMA", "market": "BCBA", "total_bars": 2}
+    for bars in ([first, later], [later, first]):
+        result = market_capture(asset, raw | {"bars": bars}, start, end, received_at=AT)
+        mark = result["marks"]["2026-12-04"]
+        assert mark["nav"] == precise
+        assert mark["provider_bar_at"] == first["datetime"]
+        assert mark["equivalent_source_rows"] == 2
 
 
 def test_layout_counts_are_bounded_and_do_not_export_market_values():

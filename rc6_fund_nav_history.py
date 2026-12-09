@@ -12,7 +12,7 @@ from bs_instrument_contracts import aware_datetime
 from co_market_sessions_hf6 import TZ
 from iol_rest_readonly_rc6 import CURRENCIES, SYMBOL
 from rc6_cafci_fci_reference import FCI_COMPARISON_SHA256, dated_iol_fund_comparison, fund_class_observation
-from rc6_iol_daily_bar import MAX_DAILY_SOURCE_ROWS, daily_rows_in_window, exact_decimal_text, valid_daily_selection
+from rc6_iol_daily_bar import MAX_DAILY_SOURCE_ROWS, daily_rows_in_window, valid_daily_selection
 
 
 SCHEMA = "rc6.fci.daily-nav-history.v2"
@@ -177,16 +177,20 @@ def market_capture(asset, raw, start, end, *, received_at):
     selected, selection = daily_rows_in_window(raw["bars"], start, end, at)
     groups = {}
     for key, native, bar in selected:
-        value = exact_decimal_text(Decimal(nav_text(bar["close"])))
-        group = groups.setdefault(key, {"nav": value, "clocks": set(), "rows": 0})
-        if Decimal(group["nav"]) != Decimal(value):
+        value = nav_text(bar["close"])
+        # Keep a representation actually received with the earliest clock.
+        # A lexical tie-break only applies after checking economic equality.
+        candidate = (native, value)
+        group = groups.setdefault(key, {"representative": candidate, "clocks": set(), "rows": 0})
+        if Decimal(group["representative"][1]) != Decimal(value):
             raise ValueError("FCI_DAILY_NAV_CONFLICTING_SAME_DATE")
+        group["representative"] = min(group["representative"], candidate)
         group["clocks"].add(native)
         group["rows"] += 1
     marks = {}
     for key, group in sorted(groups.items()):
         clocks = [stamp.isoformat() for stamp in sorted(group["clocks"])]
-        marks[key] = {"valuation_date": key, "nav": group["nav"], "provider_bar_at": clocks[0],
+        marks[key] = {"valuation_date": key, "nav": group["representative"][1], "provider_bar_at": clocks[0],
                       "provider_bar_clocks": clocks, "equivalent_source_rows": group["rows"],
                       "known_at": at.isoformat(), "reference": f"{response_sha}:{symbol}:{key}"}
     description = asset.get("description") if isinstance(asset.get("description"), str) else ""

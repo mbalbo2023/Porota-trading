@@ -410,3 +410,20 @@ rutas y los hitos del 257 conservan su estado de validación pendiente.
   histórica, con la identidad de SQLite verificada. Si el aprendizaje falla,
   el cierre integral sigue BLOQUEADO y los hitos conservan su observación
   diaria del release instalado.
+
+### Compatibilidad SHADOW detectada en Predeploy 1474
+
+El [run 48206834233](https://github.com/mbalbo2023/Porota-trading/actions/runs/48206834233)
+compiló la imagen y detuvo el candidato antes del artefacto. El replay
+aislado reprodujo tres fallos en `test_rc6_shadow_fund_execution.py`.
+Dos comprobaciones detectaron la pérdida de escala del NAV publicado
+(`173.70` y `1.10`). La tercera esperaba que se rechazaran incluso
+los duplicados con el mismo valor.
+
+FCI y EOD conservan la representación publicada en la fila válida
+con el reloj de origen más temprano. Sólo se elige esa fila después
+de comprobar igualdad exacta del NAV o del OHLCV completo. Se conservan
+los relojes de todas las filas equivalentes. Las contradicciones siguen
+en HOLD. Las regresiones comprueban compatibilidad del NAV en SHADOW,
+estabilidad con orden de filas invertido, escala de origen y precisión
+decimal. El run 1474 quedó descartado para promoción.

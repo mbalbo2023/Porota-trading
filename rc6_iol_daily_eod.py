@@ -26,7 +26,7 @@ from bs_instrument_contracts import aware_datetime
 from cg_paper_workspace import artifact_root, checked_path, identity_from_connection
 from co_market_sessions_hf6 import TZ, byma_eod_publication_floor
 from rc6_iol_daily_bar import (DAILY_BAR_POLICY_VERSION, MAX_DAILY_SOURCE_ROWS, daily_rows_in_window,
-                               exact_decimal_text, valid_daily_selection, valid_normalization_diagnostic)
+                               valid_daily_selection, valid_normalization_diagnostic)
 
 
 CAPTURE_SCHEMA = "rc6.iol.daily-eod.capture.v1"
@@ -114,21 +114,23 @@ def market_capture(asset, raw, session, *, received_at):
         "state": "NO_BARS_RETURNED", "readiness": "NONE", "density_authority": False,
         "price_basis":"SOURCE_REPORTED", "adjustment_basis":"UNREPORTED",
         "response_selection": selection, "source_bar_clocks": []}
-    expected, clocks = None, set()
+    representative, representative_key, clocks = None, None, set()
     for _day, provider_at, row in selected:
         values = {key: _amount(row.get(key), positive=key != "volume")
                   for key in ("open", "high", "low", "close", "volume")}
         if (values["high"] < max(values["open"], values["close"], values["low"])
                 or values["low"] > min(values["open"], values["close"])):
             raise ValueError("IOL_EOD_BAR_RANGE_UNVERIFIED")
-        if expected is not None and expected != values:
+        if representative is not None and representative != values:
             raise ValueError("IOL_EOD_CONFLICTING_SAME_SESSION_BARS")
-        expected = values
+        key = (provider_at, tuple(str(value) for value in values.values()))
+        if representative_key is None or key < representative_key:
+            representative, representative_key = values, key
         clocks.add(provider_at)
-    if expected is not None:
+    if representative is not None:
         source_clocks = [stamp.isoformat() for stamp in sorted(clocks)]
         capture.update(state="NATIVE_BAR_OBSERVED", source_bar_clocks=source_clocks,
-            bar={**{k: exact_decimal_text(v) for k, v in expected.items()}, "provider_bar_at": source_clocks[0]})
+            bar={**{k: str(v) for k, v in representative.items()}, "provider_bar_at": source_clocks[0]})
     return capture
 
 
