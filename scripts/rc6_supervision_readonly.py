@@ -3162,6 +3162,7 @@ def lock_custody_diagnostic(product, tree, slot, request):
                 and type(before.get("real_orders_sent")) is int and before["real_orders_sent"] == 0,
                 "PAPER_DATABASE_SAFETY")
         observed = lock_custody_values(identity.state, identity.uid)
+        observed["holder_sample"] = source_cycle_holder_sample(observed["lock_lstat"], identity.uid)
         after = database_snapshot(ROOT / DB_RELATIVE)
         require(after == before and type(after.get("real_orders_sent")) is int and after["real_orders_sent"] == 0,
                 "LOCK_CUSTODY_DATABASE_OR_GUARD_CHANGED")
@@ -3175,6 +3176,44 @@ def lock_custody_diagnostic(product, tree, slot, request):
             "provider_requests_generated": 0, "ppi_watch_queried": False, "host_db_writes": 0, "browser_used": False}
         require(len(json.dumps(receipt, allow_nan=False).encode()) <= LOCK_CUSTODY_BYTES, "LOCK_CUSTODY_RECEIPT_LIMIT")
         return receipt
+
+
+def source_cycle_holder_sample(meta, uid):
+    """Read kernel lock metadata for this inode and identify only known same-user jobs."""
+    if not meta.get("matches_user_lock_custody"):
+        return {"state": "UNAVAILABLE", "reason": "LOCK_CUSTODY_UNVERIFIED"}
+    try:
+        with Path("/proc/locks").open("r", encoding="ascii") as stream:
+            snapshot = stream.read(1024 * 1024 + 1)
+        if len(snapshot) > 1024 * 1024:
+            return {"state": "UNAVAILABLE", "reason": "LOCK_TABLE_READ_LIMIT"}
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError):
+        return {"state": "UNAVAILABLE", "reason": "KERNEL_LOCK_TABLE_UNAVAILABLE"}
+    device = (os.major(meta["device"]), os.minor(meta["device"]), meta["inode"])
+    holders = []
+    for line in snapshot.splitlines():
+        match = re.fullmatch(r"\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+(\d+)\s+([\da-f]+):([\da-f]+):(\d+)\s+0\s+EOF", line)
+        if not match or (int(match[2], 16), int(match[3], 16), int(match[4])) != device:
+            continue
+        pid = int(match[1])
+        proc = Path("/proc") / str(pid)
+        holder = {"pid": pid, "role": "UNCLASSIFIED", "process_age_seconds": None}
+        try:
+            if proc.stat().st_uid == uid:
+                start = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
+                holder["process_age_seconds"] = round(max(0, uptime - start / os.sysconf("SC_CLK_TCK")), 1)
+                with (proc / "cmdline").open("rb") as command:
+                    args = command.read(8192).split(b"\0")
+                if any(value.rsplit(b"/", 1)[-1] in (b"rc6_source_cycle_dispatch.py", b"scripts.rc6_source_cycle_dispatch")
+                       for value in args):
+                    holder["role"] = "IOL_SOURCE_CYCLE_DISPATCH"
+                elif b"--refresh-release-evidence" in args:
+                    holder["role"] = "RC6_RELEASE_EVIDENCE"
+        except (OSError, IndexError, ValueError):
+            pass
+        holders.append(holder)
+    return {"state": "OBSERVED", "locked": bool(holders), "holders": holders}
 
 
 BBAR_EXIT_CASE = "BBAR_20260914"
