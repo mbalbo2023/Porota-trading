@@ -364,6 +364,9 @@ def apply_paper_market_sale(store, broker, *, paper_id, request_id=None, nominal
     symbol, family, market, currency, settlement = identity
     contract = contract_from_metadata(symbol, family, json.loads(row["features_json"])["financial_contract"])
     is_iol = proof["book2"]["source"] == "IOL_REST"
+    if is_iol:
+        from rc6_fixed_income_iol_evidence import iol_book_contract_units
+        iol_book_contract_units(proof["book2"], contract)
     provider = "IOL_REST" if is_iol else "PPI"
     policy, costs, policy_pin = market_sale_policy(store, identity, contract, applied_at, provider=provider)
     if policy_pin != intent["policy_sha256"] or policy["minimum_post_ack_ms"] != intent["minimum_post_ack_ms"]:

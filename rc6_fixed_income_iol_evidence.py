@@ -58,6 +58,10 @@ def create_iol_book(identity, *, asset, asset_at, depth, depth_at, depth_monoton
             "raw_depth_sha256": depth_sha256, "paper_ready": False, "order_route": "NOT_PRESENT",
             "depth": {key: depth.get(key) for key in (
                 "symbol", "market", "settlement_term", "currency", "last_updated")}}
+    # Preserve a published quote basis rather than replacing it with the
+    # expected contract unit. Absence remains an explicit PAPER assumption.
+    if asset.get("units_per_lot") is not None:
+        book["asset"]["units_per_lot"] = asset["units_per_lot"]
     book["depth"].update(_level_fields(depth))
     if len(_canonical_bytes(book)) > MAX_BOOK_BYTES:
         raise ValueError("FI_IOL_GATEWAY_BOOK_OVERSIZE")
@@ -90,6 +94,8 @@ def iol_native_book_fields(book, identity):
     if ((asset["symbol"], asset["market"], asset["currency"]) != (*venue[:2], currency)
             or canonical_family(asset["type"]) != family):
         raise ValueError("FI_IOL_GATEWAY_BOOK_ASSET_MISMATCH")
+    if "units_per_lot" in asset:
+        _observed_units(asset["units_per_lot"])
     seen, asset_seen = (aware_datetime(book[key]) for key in
                         ("received_at_utc", "asset_received_at_utc"))
     ns = book.get("receive_monotonic_ns")
@@ -110,9 +116,28 @@ def iol_native_book_fields(book, identity):
             "bid": bid, "ask": ask, "bid_size": bid_size, "ask_size": ask_size}
 
 
+def _observed_units(value):
+    try:
+        if type(value) is bool:
+            raise ValueError("boolean unit")
+        return decimal_value(value, "IOL native nominal lot", positive=True)
+    except (TypeError, ValueError, ArithmeticError):
+        raise ValueError("FI_IOL_NATIVE_NOMINAL_UNITS_INVALID") from None
+
+
+def iol_book_contract_units(book, contract):
+    """A known native quote basis must agree with the immutable held contract."""
+    asset = book["asset"]
+    if "units_per_lot" in asset:
+        observed = _observed_units(asset["units_per_lot"])
+        if contract is None or observed * contract.cash_multiplier != 1:
+            raise ValueError("FI_SHADOW_LOT_MISMATCH")
+
+
 def iol_quote_book_fields(quote, identity, *, consumer):
     receipt = quote.iol_native_rest_book
     fields = iol_native_book_fields(receipt, identity)
+    iol_book_contract_units(receipt, quote.contract)
     if (quote.metadata_source != PROVIDER or receipt["consumer"] != consumer or
             any(aware_datetime(getattr(quote, key)) != aware_datetime(fields[key])
                 for key in ("book_at", "observed_at")) or

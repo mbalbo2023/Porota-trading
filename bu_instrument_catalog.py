@@ -1137,9 +1137,17 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
                    AND f.currency='ARS' AND f.settlement='INMEDIATA'))
               AND f.market='BYMA'
               AND f.currency IN ('ARS','USD') AND f.settlement IN ('INMEDIATA','A-24HS')
-              AND p.status='AVAILABLE'
-              AND (p.can_simulate=1 OR (p.can_simulate=0 AND f.instrument_type IN ({equity_slots})
-                   AND f.settlement_source IN ('PPI_FIELD','REQUEST_CANDIDATE')))
+              AND (p.status='AVAILABLE' OR (p.can_simulate=0 AND (
+                   (f.instrument_type='OBLIGACIONES' AND p.status='PAUSED_EXPLICIT'
+                    AND p.detail LIKE 'PAUSED_EXPLICIT:ON_CONTRACT_UNRESOLVED;%') OR
+                   (f.instrument_type='OPCIONES' AND p.status='PAUSED_EXPLICIT'
+                    AND p.detail LIKE 'PAUSED_EXPLICIT:OPTION_CONTRACT_UNRESOLVED;%'))))
+              AND (p.can_simulate=1 OR (p.can_simulate=0
+                   AND f.settlement_source IN ('PPI_FIELD','REQUEST_CANDIDATE')
+                   AND (f.instrument_type IN ({equity_slots}) OR
+                        (CASE WHEN json_valid(f.metadata_json)
+                              THEN json_type(f.metadata_json,'$.financial_contract_v17')='object'
+                              ELSE 0 END))))
               {scope} ORDER BY f.instrument_type,f.ticker,f.settlement""",
             (*wire_parameters, *parameters)).fetchall() if has_ledger else ()
         ambiguities = _candidate_retry_ambiguities(c, instrument)
@@ -1165,10 +1173,32 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
             record["raw"] = json.loads(record.pop("metadata_json"))
         except (ValueError, TypeError):
             continue
+        reasons = str(record["ledger_detail"] or "").split(";")
+        if record["ledger_allowed"] == 0 and record["instrument_type"] not in EQUITY_FAMILIES:
+            # ON/options project every unresolved reason as PAUSED_EXPLICIT.
+            # Only the exact generated wrapper for a missing PPI settlement
+            # may be replaced by a current IOL observation. An operator pause,
+            # missing contract, ambiguity or any other reason remains closed.
+            if record["ledger_status"] == "PAUSED_EXPLICIT":
+                wrapper = {"OBLIGACIONES": "PAUSED_EXPLICIT:ON_CONTRACT_UNRESOLVED",
+                           "OPCIONES": "PAUSED_EXPLICIT:OPTION_CONTRACT_UNRESOLVED"}.get(
+                               record["instrument_type"])
+                if not reasons or reasons.pop(0) != wrapper:
+                    continue
+            if not reasons or not set(reasons) <= replaceable:
+                continue
+            try:
+                spec = contract_for(record)
+                if record["instrument_type"] != "OPCIONES":
+                    from rc6_fixed_income_iol_evidence import iol_contract_reason
+                    if iol_contract_reason(key, spec):
+                        continue
+            except (KeyError, TypeError, ValueError):
+                continue
         if not _iol_spot_primary(record):
             continue
         ledger_proved = record["ledger_allowed"] == 1
-        reasons = set(str(record["ledger_detail"] or "").split(";"))
+        reasons = set(reasons)
         awaiting_iol = record["ledger_allowed"] == 0 and bool(reasons) and reasons <= replaceable
         if ledger_proved or awaiting_iol:
             result[key] = record
@@ -1183,11 +1213,15 @@ def quote_terms(record, *, now=None, iol_live_settlement=False):
         return {"currency": None, "market": None, "metadata_source": None,
                 "opening_block_reason": "Falta catálogo confirmado o la identidad es ambigua"}
     if iol_live_settlement and record.get("raw", {}).get("iol_local_etf_reference") is True:
+        from rc6_etf_native_paper_model import available
         contract = InstrumentContract(record["ticker"], "ETFS", record["currency"], record["market"],
                                       record["settlement"], Decimal(1), Decimal(1),
                                       "BYMA_FIMA_MERV_REFERENCE", minimum_quantity=Decimal(1))
+        model_ready = (record.get("capability") == "IOL_ETF_EXECUTION_TARIFF_UNVERIFIED"
+                       and available(contract.key, now or datetime.now(ZoneInfo("UTC"))))
         return {"currency": contract.currency, "market": contract.market, "contract": contract,
-                "metadata_source": contract.metadata_source, "opening_block_reason": record["capability"]}
+                "metadata_source": contract.metadata_source,
+                "opening_block_reason": "" if model_ready else record["capability"]}
     spec = None
     try:
         spec = contract_for(record)

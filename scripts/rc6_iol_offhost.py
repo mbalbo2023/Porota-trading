@@ -48,19 +48,30 @@ FCI_NATIVE_REQUIRED = (
     FCI_NATIVE + "::test_native_cash_nav_rescue_maturity_and_restart_are_idempotent",
     FCI_NATIVE + "::test_holiday_payment_waits_for_business_day_and_verified_redemption_nav",
 )
+ETF_NATIVE = "tests/test_rc6_etf_native_paper_model.py"
+ETF_NATIVE_REQUIRED = tuple(
+    ETF_NATIVE + "::test_native_merv_scanner_entry_partial_restart_exit_without_test_fee_override[" + case + "]"
+    for case in ("T0_SAME_DAY", "T1_SAME_DAY", "T0_NEXT_DAY", "T1_NEXT_DAY"))
+FI_CATALOG_NATIVE = "tests/test_rc6_native_fi_catalog_path.py"
+FI_CATALOG_NATIVE_REQUIRED = tuple(
+    FI_CATALOG_NATIVE + "::test_regular_catalog_scanner_guard_buy_signed_partial_restart_final[" + family + "]"
+    for family in ("BONOS", "LETRAS", "OBLIGACIONES"))
 PAPER_CYCLES = {
     "ACCIONES": ("BUY_SELL_SIMULATED", (NATIVE_CASE + "[ACCIONES]",)),
     "CEDEARS": ("BUY_SELL_SIMULATED", (NATIVE_CASE + "[CEDEARS]",)),
-    "ETFS": ("BUY_SELL_WITH_TEST_FEES_UNVERIFIED_COST_HOLD",
-             (NATIVE_CASE + "[ETFS]", NATIVE_CASE + "[MERV_TEST_FEE_CYCLE]")),
+    "ETFS": ("NATIVE_MERV_MODEL_AND_SYNTHETIC_GENERIC_ETF",
+             (NATIVE_CASE + "[ETFS]", NATIVE_CASE + "[MERV_TEST_FEE_CYCLE]", *ETF_NATIVE_REQUIRED)),
     "BONOS": ("BUY_AND_SIGNED_BOOK2_SALE_SIMULATED", (
         FI_ROUNDTRIP + "[BONOS]",
+        FI_CATALOG_NATIVE_REQUIRED[0],
         FI_RUNTIME + "::test_engine_reports_precise_input_blocker_then_keeps_event_exit_unbound[BONOS]",
         FI_EXIT + "[GD30]")),
     "LETRAS": ("BUY_AND_REDEMPTION_SIMULATED", (
-        FI_RUNTIME + "::test_reviewed_letter_opens_exact_vn_and_closes_only_after_the_matched_payment",)),
+        FI_RUNTIME + "::test_reviewed_letter_opens_exact_vn_and_closes_only_after_the_matched_payment",
+        FI_CATALOG_NATIVE_REQUIRED[1])),
     "OBLIGACIONES": ("BUY_AND_SIGNED_BOOK2_SALE_SIMULATED", (
         FI_ROUNDTRIP + "[OBLIGACIONES]",
+        FI_CATALOG_NATIVE_REQUIRED[2],
         FI_RUNTIME + "::test_engine_reports_precise_input_blocker_then_keeps_event_exit_unbound[OBLIGACIONES]",
         FI_EXIT + "[YMCJO]")),
     "OPCIONES": ("BUY_SELL_SIMULATED", (NATIVE_CASE + "[OPCIONES]",)),
@@ -140,6 +151,8 @@ DOMAINS = {
     "connected_family_models": (FAMILY_WORKER, *sorted(set(FAMILY_MODELS.values()))),
     "native_fund_history": ("tests/test_rc6_iol_native_fund_history.py",),
     "native_fund_paper": (FCI_NATIVE,),
+    "native_local_etf_paper": (ETF_NATIVE,),
+    "native_fi_regular_catalog_paper": (FI_CATALOG_NATIVE,),
     "cold_fixture_storage": (
         "tests/test_rc6_shadow_cold_audit.py::test_mutable_capture_has_no_path_and_seal_links_same_inode",
         "tests/test_rc6_shadow_cold_audit.py::test_worker_deferred_full_sha_checkpoint_and_business_parity",
@@ -272,6 +285,30 @@ def summarize_focus(junit, exit_code, *, gateway_ipc):
                     "skipped": native_skipped, "owner_gate": "REAL_NAMESPACE_OWNER_FILES",
                     "real_routes_used": []}
     domains["native_fund_paper"] = native_proof["status"]
+    etf_cases = {name: passed for name, passed in tests.items() if _selected(name, ETF_NATIVE)}
+    etf_skipped = sum(name in skipped for name in etf_cases)
+    etf_proof = {
+        "status": "PASS" if passed_patterns(ETF_NATIVE_REQUIRED) and etf_cases
+                  and all(etf_cases.values()) and not etf_skipped else "FAIL",
+        "collected": len(etf_cases), "executed": len(etf_cases) - etf_skipped,
+        "failed": sum(not passed and name not in skipped for name, passed in etf_cases.items()),
+        "skipped": etf_skipped, "source": "NORMAL_IOL_SCANNER_FROZEN_MODEL_LEDGER",
+        "instrument": "MERV", "currency": "ARS", "market": "BYMA",
+        "tariff_scope": "EXPLICIT_PAPER_MODEL_NOT_ACCOUNT_TARIFF", "real_routes_used": [],
+    }
+    domains["native_local_etf_paper"] = etf_proof["status"]
+    fi_cases = {name: passed for name, passed in tests.items() if _selected(name, FI_CATALOG_NATIVE)}
+    fi_skipped = sum(name in skipped for name in fi_cases)
+    fi_proof = {
+        "status": "PASS" if passed_patterns(FI_CATALOG_NATIVE_REQUIRED) and fi_cases
+                  and all(fi_cases.values()) and not fi_skipped else "FAIL",
+        "collected": len(fi_cases), "executed": len(fi_cases) - fi_skipped,
+        "failed": sum(not passed and name not in skipped for name, passed in fi_cases.items()),
+        "skipped": fi_skipped, "source": "REGULAR_CATALOG_IOL_SCANNER_GUARD_SIGNED_NATIVE_LEDGER",
+        "families": ["BONOS", "LETRAS", "OBLIGACIONES"],
+        "scope": "SYNTHETIC_MARKET_RELEASED_PAPER_MODEL_NOT_LIVE_READINESS", "real_routes_used": [],
+    }
+    domains["native_fi_regular_catalog_paper"] = fi_proof["status"]
     multi = _summarize_instrument_cases(tests, elapsed)
     domains["multi_instrument_paper"] = multi["status"]
     families = {}
@@ -302,7 +339,8 @@ def summarize_focus(junit, exit_code, *, gateway_ipc):
             "iol_gateway_transport": ("AF_UNIX_PEERCRED" if gateway_ipc and
                                       domains["iol_gateway_scanner_exit"] == "PASS" else "IN_PROCESS"),
             "domains": domains, "families": families, "multi_instrument_replay": multi,
-            "native_fund_paper": native_proof}
+            "native_fund_paper": native_proof, "native_local_etf_paper": etf_proof,
+            "native_fi_regular_catalog_paper": fi_proof}
 
 
 def run_focus(output):
