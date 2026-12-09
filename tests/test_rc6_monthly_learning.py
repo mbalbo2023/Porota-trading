@@ -308,3 +308,129 @@ def test_equity_budget_does_not_discard_completed_native_close_totals(paper, mon
     nov = _read(paper[0], at, {"mes":"2026-11"})[0][0]
     assert nov["sample_size"] == 1 and nov["net_pnl"] == "7" and nov.get("return_pct") is None
     assert nov["return_error"] == "SQLITE_INTERRUPT"
+
+
+@pytest.fixture
+def flat_with_settled_cauciones(paper, tmp_path):
+    """Native six-row/sealed-fee authority; no broker-fee attestation is invented."""
+    import json
+    import sqlite3
+    from test_rc6_a150_caucion_ro_provenance import _six_legacy_matured, LEGACY_AUTHORITY
+    from scripts.rc6_caucion_fee_restatement_apply import apply_restatement
+    from bt_caucion_paper import CaucionBook
+    from cd_spot_ledger import ADMIN_CANCEL_AUTHORITY, cancel_open_paper_position
+
+    legacy_root = tmp_path / "legacy"
+    legacy_root.mkdir()
+    legacy = _six_legacy_matured(legacy_root)
+    with sqlite3.connect(legacy) as seed:
+        rows = seed.execute("SELECT * FROM paper_cauciones").fetchall()
+    path, store = paper
+    with store.connect() as db:
+        db.executemany("INSERT INTO paper_cauciones VALUES(" + ",".join("?" for _ in range(18)) + ")", rows)
+        for row in db.execute("SELECT * FROM paper_cauciones").fetchall():
+            body = {"paper_id": row["paper_id"], "mode": "PAPER_CAUCION_PLAN", "promotion_allowed": False,
+                    "data_certified": False, "status": "PLACED_SIMULATED",
+                    "selected": {"principal": row["principal"], "gross_interest": row["gross_interest"], "fees": row["total_fees"]},
+                    "manifest": {"offers": [{"instrument_id": row["instrument_id"], "fee_authority": LEGACY_AUTHORITY}]}}
+            db.execute("INSERT INTO paper_caucion_allocations VALUES(?,?,?,?,?)",
+                       (row["request_id"], "fixture-only", row["opened_at"], json.dumps(body), row["paper_id"]))
+    known = _clock("2026-10-28T05:00:00+00:00")
+    origin = {"candidate_sha": "a" * 40, "candidate_tree": "c" * 40, "deploy_sha": "d" * 40,
+              "run_id": "40700000000", "run_attempt": "1", "quiescence_mode": "CLOSED",
+              "owner_approval_comment_id": 1001, "owner_deferred_comment_id": 1002, "owner_intraday_comment_id": None}
+    apply_restatement(path, "a" * 40, now=known, origin=origin)
+    with store.connect() as db:
+        net = CaucionBook(None).cash_effect("ARS", _clock("2026-10-30T20:00:30+00:00"), connection=db)
+        _historical_flat_month(db)
+        db.execute("UPDATE paper_workspace SET created_at='2026-08-01T00:00:00+00:00'")
+        for row in db.execute("SELECT id,cash,equity,realized_pnl FROM paper_equity_by_currency").fetchall():
+            db.execute("UPDATE paper_equity_by_currency SET cash=?,equity=?,realized_pnl=? WHERE id=?",
+                       (str(Decimal(row["cash"])+net), str(Decimal(row["equity"])+net),
+                        str(Decimal(row["realized_pnl"])+net), row["id"]))
+        _position(db, "admin-void", "2026-10-20T04:34:28+00:00", 0, sell=False)
+        db.execute("""UPDATE paper_positions SET opened_at='2026-10-19T18:51:58+00:00',status='OPEN',closed_at=NULL,
+                   exit_price=NULL,exit_cost=NULL,gross_pnl=NULL,net_pnl=NULL,close_reason=NULL WHERE paper_id='admin-void'""")
+        db.execute("UPDATE paper_fills SET filled_at='2026-10-19T18:51:58+00:00' WHERE paper_id='admin-void'")
+        db.execute("INSERT INTO paper_exit_intents VALUES('admin-void','EXIT_PENDING_MARKET_CLOSED','EOD_PAPER',"
+                   "'2026-10-19T21:00:00+00:00','OUTSIDE_PAPER_EXECUTION_WINDOW','2026-10-19T21:00:00+00:00',0)")
+        cancel_open_paper_position(db, "admin-void", "2026-10-20T04:34:28+00:00", ADMIN_CANCEL_AUTHORITY)
+    return path, store, net
+
+
+def test_monthly_flat_boundaries_include_only_sealed_matured_caucion_net_once(flat_with_settled_cauciones):
+    path, store, net = flat_with_settled_cauciones
+    with store.connect() as db:
+        original = [tuple(row) for row in db.execute("SELECT * FROM paper_cauciones ORDER BY paper_id")]
+        marks = [tuple(row) for row in db.execute("SELECT * FROM paper_equity_by_currency ORDER BY id")]
+    at = _clock("2026-12-08T13:00:00-03:00")
+    materialize(at=at, session=date(2026, 12, 4))
+    nov = _read(path, at, {"mes": "2026-11"})[0][0]
+    assert nov["return_state"] == "LEDGER_RECONSTRUCTED"
+    assert Decimal(nov["baseline_equity_ars"]) == 1000 + net
+    assert Decimal(nov["closing_equity_ars"]) == 1020 + net
+    assert Decimal(nov["return_pct"]) == 100 * (Decimal(1020 + net)/Decimal(1000 + net)-1)
+    assert nov["net_pnl"] == "20" and nov["sample_size"] == 1
+    assert nov["baseline_evidence"]["matured_cauciones"] == nov["closing_evidence"]["matured_cauciones"] == 6
+    assert Decimal(nov["closing_evidence"]["caucion_net_ars"]) == net
+    assert Decimal(nov["closing_evidence"]["cash_ars"]) == 899 + net
+    assert nov["closing_evidence"]["pending_proceeds_ars"] == "121"
+    assert len(nov["closing_evidence"]["caucion_ledger_sha256"]) == 64
+    assert nov["closing_evidence"]["administrative_voids"] == 1
+    assert nov["closing_evidence"]["administrative_void_net_cash_ars"] == "0"
+    assert len(nov["closing_evidence"]["administrative_void_sha256"]) == 64
+    with store.connect() as db:
+        assert [tuple(row) for row in db.execute("SELECT * FROM paper_cauciones ORDER BY paper_id")] == original
+        assert [tuple(row) for row in db.execute("SELECT * FROM paper_equity_by_currency ORDER BY id")] == marks
+        assert db.execute("SELECT COUNT(*) FROM paper_learning_equity_closes").fetchone()[0] == 0
+
+
+def test_caucion_boundary_projection_keeps_original_fees_before_later_restatement(flat_with_settled_cauciones):
+    import rc6_monthly_learning as monthly
+    from bt_caucion_paper import CaucionBook
+    _, store, net = flat_with_settled_cauciones
+    with store.connect() as db:
+        before = _clock("2026-09-01T12:00:00-03:00")
+        old, old_proof = monthly._matured_caucion_cash(db, before)
+        assert old == Decimal("16.80") and old > net
+        assert old == CaucionBook(None).cash_effect("ARS", before, connection=db)
+        later, new_proof = monthly._matured_caucion_cash(db, _clock("2026-10-30T17:00:00-03:00"))
+        assert later == net and old_proof["caucion_ledger_sha256"] != new_proof["caucion_ledger_sha256"]
+
+
+@pytest.mark.parametrize("damage", ["missing_fee_receipt", "unsettled_at_boundary", "wrong_historical_body", "other_family_cash",
+                                   "cancel_receipt", "cancel_buy", "cancel_event"])
+def test_matured_caucion_extension_still_rejects_unproven_cash(flat_with_settled_cauciones, damage):
+    path, store, _ = flat_with_settled_cauciones
+    with store.connect() as db:
+        if damage == "missing_fee_receipt":
+            db.execute("DROP TRIGGER paper_caucion_fee_restatements_no_delete")
+            db.execute("DELETE FROM paper_caucion_fee_restatements WHERE paper_id=(SELECT paper_id FROM paper_cauciones LIMIT 1)")
+        elif damage == "unsettled_at_boundary":
+            db.execute("UPDATE paper_cauciones SET settled_at='2026-12-01T20:00:00+00:00'")
+        elif damage == "wrong_historical_body":
+            db.execute("UPDATE paper_equity_by_currency SET cash='999' WHERE realized_pnl>'20'")
+        elif damage == "cancel_receipt":
+            db.execute("DELETE FROM paper_admin_cancellations WHERE paper_id='admin-void'")
+        elif damage == "cancel_buy":
+            db.execute("UPDATE paper_fills SET costs='0' WHERE paper_id='admin-void'")
+        elif damage == "cancel_event":
+            db.execute("DELETE FROM paper_events WHERE paper_id='admin-void'")
+        else:
+            db.execute("INSERT INTO paper_family_lifecycle VALUES('future','FUTUROS','DLR','ARS','CLOSED','2026-10-20T18:00:00+00:00','0','{}')")
+            db.execute("INSERT INTO paper_family_lifecycle_events VALUES('e','future','FUTUROS',NULL,'CLOSED','0','2026-10-20T18:00:00+00:00','{}')")
+    at = _clock("2026-12-08T13:00:00-03:00")
+    materialize(at=at, session=date(2026, 12, 4))
+    nov = _read(path, at, {"mes": "2026-11"})[0][0]
+    assert nov.get("return_pct") is None and nov["return_state"] == "NO_VERIFICADO"
+
+
+def test_administrative_void_is_still_exposure_before_its_actual_clock(flat_with_settled_cauciones):
+    import rc6_monthly_learning as monthly
+    _, store, _ = flat_with_settled_cauciones
+    with store.connect() as db:
+        profile = db.execute("SELECT initial_capital_json FROM paper_workspace").fetchone()[0]
+        mark = dict(db.execute("SELECT * FROM paper_equity_by_currency ORDER BY id LIMIT 1").fetchone())
+        mark["measured_at"] = "2026-10-19T20:00:00+00:00"
+        with pytest.raises(ValueError, match="ARS_FLAT_OPEN_POSITION"):
+            monthly._flat_equity_receipt(db, mark, profile)

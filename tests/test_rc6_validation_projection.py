@@ -72,14 +72,21 @@ def test_daily_projection_does_not_trust_unverified_snapshot(tmp_path):
     assert payload["milestones"]["M2"]["state"] == "GRAY"
 
 def test_explicit_full_verify_is_the_only_path_that_requests_deep_db_check(tmp_path, monkeypatch):
-    captured = {}
-    monkeypatch.setattr(projection.dynamic, "evaluate",
-                        lambda records, *, deep_db_check: captured.setdefault("deep", deep_db_check) or {})
+    captured = []
+    evaluate = projection.dynamic.evaluate
+
+    def record_depth(records, *, deep_db_check, **observations):
+        captured.append(deep_db_check)
+        return evaluate(records, deep_db_check=deep_db_check, **observations)
+
+    monkeypatch.setattr(projection.dynamic, "evaluate", record_depth)
     monkeypatch.setattr(projection.dynamic, "summary", lambda rows: {"milestones_green": 0, "milestones_total": 0, "critical_red": [], "dynamic": True})
 
     projection.refresh(tmp_path, full_verify=False)
 
-    assert captured["deep"] is False
+    assert captured == [False]
+    projection.refresh(tmp_path, full_verify=True)
+    assert captured == [False, True]
 
 
 @pytest.mark.parametrize("observed,status", [(0, "PENDIENTE"), (2, "OBSERVADO"), (4, "VERIFICADO")])

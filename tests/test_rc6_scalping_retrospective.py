@@ -1,5 +1,10 @@
 from datetime import datetime, timedelta, timezone
 import json
+from hashlib import sha256
+from pathlib import Path
+import sqlite3
+
+import pytest
 
 from be_paper_engine import PaperStore
 import cf_intraday_scalping as scalping
@@ -86,3 +91,535 @@ def test_cost_diagnostic_with_different_clock_is_unavailable_without_changing_ca
     assert result["counts"]["comparable_candidate_rows"] == 1
     assert result["issues"]["COMPARISON_INVALID_OR_OVERSIZE"] == 1
     assert result["counts"]["exactly_linked_candidates"] == 2
+
+
+def body(result):
+    return json.loads(Path(result["path"]).read_text())
+
+
+def materialize(store, root, **kwargs):
+    return retrospective.materialize(db_path=store.path, at=AT + timedelta(minutes=1), root=root, **kwargs)
+
+
+def assert_accounted(report):
+    accounting = report["coverage"]["row_accounting"]
+    assert accounting["candidate_source_rows_visited"] == accounting["candidate_source_rows_accounted"]
+    assert accounting["cycle_source_rows_visited"] == accounting["cycle_source_rows_accounted"]
+    if report["coverage"]["all_retained_rows_scanned"]:
+        assert accounting["candidate_linkage_partition"] == report["counts"]["candidate_rows"]
+
+
+def append_candidate(store, number):
+    with store.connect() as db:
+        db.execute("""INSERT INTO scalping_candidates(evaluated_at,symbol,asset_class,market,currency,settlement,
+            action,score,price,volume,points,reason,economics_json)
+            SELECT ?,symbol,asset_class,market,currency,settlement,action,score,price,volume,points,reason,economics_json
+            FROM scalping_candidates ORDER BY id LIMIT 1""", (scalping._stamp(AT + timedelta(seconds=10 * number)),))
+
+
+def working_run_ids(db):
+    return {row[0] for table in ("cycles", "claims", "evaluations", "details")
+            for row in db.execute(f"SELECT DISTINCT run_id FROM scalping_audit_{table}")}
+
+
+def test_bounded_chunks_resume_cycle_first_and_do_not_repeat_oldest_prefix(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(retrospective, "MAX_ROWS", 2)
+    root = tmp_path / "reports"
+    first = body(materialize(store, root))
+    assert first["counts"]["cycle_rows"] == 2 and first["counts"]["candidate_rows"] == 0
+    assert first["coverage"]["cycle_capture_complete"]
+    assert first["coverage"]["continuation"]["stage"] == "CANDIDATES"
+    second = body(materialize(store, root))
+    assert second["counts"]["candidate_rows"] == 2
+    assert not second["coverage"]["candidate_linkage_finalized"]
+    assert second["counts"]["candidate_linkage_not_assessed"] == 2
+    assert second["counts"]["unlinked_candidate_rows"] == 0
+    assert all(row["linkage_state"] == "NOT_ASSESSED" for row in second["candidate_records"])
+    final = body(materialize(store, root))
+    assert final["state"] == "OBSERVED" and final["counts"]["candidate_rows"] == 3
+    assert final["counts"]["exactly_linked_candidates"] == 2 and final["counts"]["unlinked_candidate_rows"] == 1
+    assert final["coverage"]["continuation"]["run_id"] == first["coverage"]["continuation"]["run_id"]
+    repeated = body(materialize(store, root))
+    assert repeated["counts"] == final["counts"] and repeated["days"] == final["days"]
+    assert repeated["coverage"]["continuation"] == final["coverage"]["continuation"]
+    assert all(report["coverage"]["maximum_rows_per_chunk"] == 2 for report in (first, second, final))
+    for report in (first, second, final, repeated):
+        assert_accounted(report)
+
+
+def test_same_instant_with_different_iso_offsets_is_ambiguous_without_losing_source_row(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    with store.connect() as db:
+        source = db.execute("SELECT * FROM scalping_candidates WHERE symbol='GGAL' ORDER BY id LIMIT 1").fetchone()
+        alternate = source["evaluated_at"].replace("+00:00", "Z")
+        db.execute("""INSERT INTO scalping_candidates(evaluated_at,symbol,asset_class,market,currency,settlement,
+            action,score,price,volume,points,reason,economics_json)
+            SELECT ?,symbol,asset_class,market,currency,settlement,action,score,price,volume,points,reason,economics_json
+            FROM scalping_candidates WHERE id=?""", (alternate, source["id"]))
+    monkeypatch.setattr(retrospective, "MAX_ROWS", 2)
+    result = retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=1), root=tmp_path / "reports")
+    report = body(result)
+    assert report["counts"]["candidate_rows"] == 4
+    assert report["counts"]["exactly_linked_candidates"] == 1
+    assert report["counts"]["ambiguous_cycle_claims"] == 2
+    assert report["counts"]["unlinked_candidate_rows"] == 1
+    assert report["issues"]["CANONICAL_DUPLICATE_CANDIDATE_ROWS"] == 2
+    assert len(report["candidate_records"]) == 4
+    assert {row["linkage_state"] for row in report["candidate_records"] if row["identity"][0] == "GGAL" and row["day"] == "2026-12-04"} == {"AMBIGUOUS"}
+    assert_accounted(report)
+
+
+def test_duplicate_canonical_candidates_without_cycle_claims_are_also_explicitly_ambiguous(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    with store.connect() as db:
+        source = db.execute("SELECT * FROM scalping_candidates WHERE id=3").fetchone()
+        db.execute("""INSERT INTO scalping_candidates(evaluated_at,symbol,asset_class,market,currency,settlement,
+            action,score,price,volume,points,reason,economics_json)
+            SELECT ?,symbol,asset_class,market,currency,settlement,action,score,price,volume,points,reason,economics_json
+            FROM scalping_candidates WHERE id=3""", (source["evaluated_at"].replace("+00:00", "Z"),))
+    monkeypatch.setattr(retrospective, "MAX_ROWS", 2)
+    report = body(retrospective.materialize_until_complete(
+        db_path=store.path, at=AT + timedelta(minutes=1), root=tmp_path / "reports"))
+    assert report["counts"]["candidate_rows"] == 4
+    assert report["counts"]["exactly_linked_candidates"] == 2
+    assert report["counts"]["ambiguous_cycle_claims"] == 2
+    assert report["counts"]["unlinked_candidate_rows"] == 0
+    assert report["issues"]["CANONICAL_DUPLICATE_CANDIDATE_ROWS"] == 2
+    assert all(row["linkage_state"] == "AMBIGUOUS" for row in report["candidate_records"] if row["id"] in {3, 4})
+    assert_accounted(report)
+
+
+def test_linked_candidate_day_uses_evaluation_clock_when_cycle_crosses_art_midnight(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    evaluated = datetime(2026, 12, 4, 3, 0, 1, tzinfo=timezone.utc)
+    with store.connect() as db:
+        db.execute("DELETE FROM intraday_scalping_iol_cycles")
+        db.execute("UPDATE scalping_candidates SET evaluated_at=? WHERE id IN (1,2)", (scalping._stamp(evaluated),))
+        db.execute("""INSERT INTO intraday_scalping_iol_cycles VALUES(?,?,2,?)""",
+            (scalping._stamp(evaluated - timedelta(seconds=2)), scalping._stamp(evaluated + timedelta(seconds=1)),
+             json.dumps({"evaluated_at": scalping._stamp(evaluated), "evaluated": KEYS, "evaluated_count": 2})))
+    report = body(materialize(store, tmp_path / "reports"))
+    assert report["days"]["2026-12-04"]["exactly_linked_candidates"] == 2
+    assert report["days"]["2026-12-04"]["unlinked_candidate_rows"] == 0
+    assert report["days"]["2026-12-03"]["unlinked_candidate_rows"] == 1
+    assert_accounted(report)
+
+
+def test_captured_cycle_claims_survive_postcut_retention_without_restarting_candidate_progress(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(retrospective, "MAX_ROWS", 2)
+    root = tmp_path / "reports"
+    first = body(materialize(store, root))
+    manifest = first["coverage"]["captured_cycle_manifest"]
+    with store.connect() as db:
+        db.execute("DELETE FROM intraday_scalping_iol_cycles")
+    result = retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=1), root=root)
+    report = body(result)
+    assert report["state"] == "OBSERVED" and report["counts"]["exactly_linked_candidates"] == 2
+    assert report["coverage"]["captured_cycle_manifest"] == manifest
+    assert report["coverage"]["cycle_source_rows"] == report["coverage"]["cycle_rows_scanned"] == 2
+    assert_accounted(report)
+
+
+def test_append_after_frozen_upper_id_is_deferred_to_a_new_cohort(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(retrospective, "MAX_ROWS", 2)
+    root = tmp_path / "reports"
+    first = body(materialize(store, root))
+    with store.connect() as db:
+        db.execute("""INSERT INTO scalping_candidates(evaluated_at,symbol,asset_class,market,currency,settlement,
+            action,score,price,volume,points,reason,economics_json)
+            SELECT ?,symbol,asset_class,market,currency,settlement,action,score,price,volume,points,reason,economics_json
+            FROM scalping_candidates ORDER BY id LIMIT 1""", (scalping._stamp(AT + timedelta(seconds=10)),))
+    old = body(retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=1), root=root))
+    assert old["counts"]["candidate_rows"] == 3 and old["coverage"]["candidate_upper_id"] == 3
+    new = body(retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=2), root=root))
+    assert new["counts"]["candidate_rows"] == 4 and new["coverage"]["candidate_upper_id"] == 4
+    assert new["coverage"]["continuation"]["run_id"] != first["coverage"]["continuation"]["run_id"]
+    assert old["source_cutoff_at"] < new["source_cutoff_at"]
+    assert_accounted(old)
+    assert_accounted(new)
+
+
+def test_later_wallclock_wrapper_resumes_frozen_cohort_before_new_source_revision(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(retrospective, "MAX_ROWS", 2)
+    root = tmp_path / "reports"
+    first_at = AT + timedelta(minutes=1)
+    first = body(retrospective.materialize_until_complete(
+        db_path=store.path, at=first_at, root=root, budget_seconds=5))
+    assert first["state"] == "PARTIAL"
+    assert first["coverage"]["cycle_capture_complete"]
+    with store.connect() as db:
+        db.execute("DELETE FROM intraday_scalping_iol_cycles")
+        db.execute("""INSERT INTO scalping_candidates(evaluated_at,symbol,asset_class,market,currency,settlement,
+            action,score,price,volume,points,reason,economics_json)
+            SELECT ?,symbol,asset_class,market,currency,settlement,action,score,price,volume,points,reason,economics_json
+            FROM scalping_candidates ORDER BY id LIMIT 1""", (scalping._stamp(first_at + timedelta(seconds=10)),))
+    later_at = first_at + timedelta(minutes=1)
+    resumed = body(retrospective.materialize_until_complete(db_path=store.path, at=later_at, root=root))
+    assert resumed["state"] == "OBSERVED"
+    assert resumed["source_cutoff_at"] == first["source_cutoff_at"]
+    assert resumed["known_at"] == retrospective._clock(later_at)
+    assert resumed["coverage"]["continuation"]["run_id"] == first["coverage"]["continuation"]["run_id"]
+    assert resumed["coverage"]["candidate_upper_id"] == 3
+    assert resumed["counts"]["candidate_rows"] == 3
+    assert resumed["counts"]["exactly_linked_candidates"] == 2
+    assert resumed["coverage"]["captured_cycle_manifest"] == first["coverage"]["captured_cycle_manifest"]
+    revised = body(retrospective.materialize_until_complete(
+        db_path=store.path, at=later_at + timedelta(minutes=1), root=root))
+    assert revised["coverage"]["continuation"]["run_id"] != resumed["coverage"]["continuation"]["run_id"]
+    assert revised["coverage"]["candidate_upper_id"] == 4
+    assert revised["counts"]["candidate_rows"] == 4
+    assert revised["source_cutoff_at"] > resumed["source_cutoff_at"]
+    for report in (first, resumed, revised):
+        assert_accounted(report)
+
+
+def test_deleted_unread_candidate_prevents_false_completion(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(retrospective, "MAX_ROWS", 2)
+    root = tmp_path / "reports"
+    first = materialize(store, root)
+    with store.connect() as db:
+        db.execute("DELETE FROM scalping_candidates WHERE id=3")
+    with pytest.raises(ValueError, match="SCALPING_RETROSPECTIVE_CANDIDATE_COHORT_CHANGED"):
+        materialize(store, root)
+    assert body(first)["state"] == "PARTIAL"
+
+
+def test_resume_rechecks_paper_guard_and_does_not_reclassify_invalid_or_future_rows(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    with store.connect() as db:
+        db.execute("UPDATE scalping_candidates SET currency=? WHERE id=1", ("X" * 81,))
+        db.execute("UPDATE scalping_candidates SET evaluated_at=? WHERE id=2", (scalping._stamp(AT + timedelta(days=1)),))
+        db.execute("UPDATE scalping_candidates SET evaluated_at='bad-clock' WHERE id=3")
+        db.execute("UPDATE intraday_scalping_iol_cycles SET completed_at='bad-clock' WHERE evaluated_count=0")
+    report = body(materialize(store, tmp_path / "reports"))
+    assert report["counts"]["invalid_candidate_identity_rows"] == 1
+    assert report["counts"]["future_candidate_rows_excluded"] == 1
+    assert report["counts"]["invalid_candidate_clock_rows"] == 1
+    assert report["counts"]["invalid_cycle_rows"] == 1
+    assert_accounted(report)
+    with store.connect() as db:
+        db.execute("UPDATE observer_state SET real_orders_sent=1 WHERE id=1")
+    with pytest.raises(ValueError, match="SCALPING_RETROSPECTIVE_PAPER_STATE_UNVERIFIED"):
+        materialize(store, tmp_path / "reports")
+
+
+def test_missing_cycle_table_never_calls_candidates_unlinked_or_complete(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    with store.connect() as db:
+        db.execute("DROP TABLE intraday_scalping_iol_cycles")
+    report = body(retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=1), root=tmp_path / "reports"))
+    assert report["state"] == "PARTIAL" and not report["coverage"]["continuation"]["resumable"]
+    assert report["counts"]["candidate_linkage_not_assessed"] == 3
+    assert report["counts"]["unlinked_candidate_rows"] == 0
+    assert not report["coverage"]["candidate_linkage_finalized"]
+    assert_accounted(report)
+
+
+def test_more_than_actual_global_limit_is_drained_and_recent_cases_are_kept(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    old = AT - timedelta(days=60)
+    with store.connect() as db:
+        db.executemany("INSERT INTO scalping_candidates VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ((scalping._stamp(old + timedelta(microseconds=i)), *KEYS[0], "HOLD", "0.8", "100", "1", 15,
+              "OLD_RETAINED_SAMPLE", "{}") for i in range(retrospective.MAX_ROWS + 3)))
+    report = body(retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=1), root=tmp_path / "reports"))
+    assert report["state"] == "OBSERVED" and report["counts"]["candidate_rows"] == retrospective.MAX_ROWS + 6
+    assert report["coverage"]["scanned_rows"] == retrospective.MAX_ROWS + 8
+    assert report["coverage"]["maximum_rows_per_chunk"] == 50000
+    assert report["coverage"]["maximum_seconds"] == 5
+    assert report["counts"]["exactly_linked_candidates"] == 2
+    assert len(report["candidate_records"]) <= retrospective.MAX_DETAIL
+    assert {row["identity"][0] for row in report["candidate_records"] if row["day"] == "2026-12-04"} == {"GGAL", "YPFD"}
+    assert_accounted(report)
+    append_candidate(store, 1)
+    next_report = body(retrospective.materialize_until_complete(
+        db_path=store.path, at=AT + timedelta(minutes=2), root=tmp_path / "reports"))
+    assert next_report["state"] == "OBSERVED"
+    assert next_report["counts"]["candidate_rows"] == retrospective.MAX_ROWS + 7
+    with sqlite3.connect(tmp_path / "reports" / "counterfactual_learning.sqlite") as db:
+        assert working_run_ids(db) == {next_report["coverage"]["continuation"]["run_id"]}
+        assert db.execute("SELECT COUNT(*) FROM scalping_audit_runs").fetchone()[0] == 2
+        assert db.execute("SELECT COUNT(*) FROM scalping_audit_publications WHERE published_sha256 IS NOT NULL").fetchone()[0] == 2
+    assert_accounted(next_report)
+
+
+@pytest.mark.parametrize("budget", [0, 1, -1, 46, True, float("nan"), float("inf")])
+def test_completion_budget_is_bounded(budget):
+    with pytest.raises(ValueError, match="SCALPING_RETROSPECTIVE_COMPLETION_BUDGET_INVALID"):
+        retrospective.materialize_until_complete(at=AT, budget_seconds=budget)
+
+
+def test_retention_of_unread_cycle_is_a_gap_not_a_complete_cohort(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(retrospective, "MAX_ROWS", 1)
+    root = tmp_path / "reports"
+    first = body(materialize(store, root))
+    assert first["coverage"]["continuation"]["stage"] == "CYCLES"
+    with store.connect() as db:
+        db.execute("DELETE FROM intraday_scalping_iol_cycles WHERE rowid=2")
+    with pytest.raises(ValueError, match="SCALPING_RETROSPECTIVE_SOURCE_ROSTER_CHANGED"):
+        materialize(store, root)
+    assert first["state"] == "PARTIAL"
+
+
+def test_checkpoint_contains_only_claims_aggregates_and_derived_cases_not_source_features(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    private = "SOURCE_FEATURE_MUST_NOT_BE_COPIED_" + "x" * 1000
+    with store.connect() as db:
+        db.execute("UPDATE scalping_candidates SET economics_json=? WHERE id=3", (json.dumps({"unused_raw_feature": private}),))
+    root = tmp_path / "reports"
+    report = body(materialize(store, root))
+    assert report["state"] == "OBSERVED"
+    checkpoint = root / "counterfactual_learning.sqlite"
+    with sqlite3.connect(checkpoint) as db:
+        records = db.execute("SELECT record FROM scalping_audit_details").fetchall()
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "scalping_candidates" not in tables
+        assert private not in json.dumps(records)
+    assert private not in json.dumps(report)
+    assert private.encode() not in checkpoint.read_bytes()
+
+
+def test_candidate_cycle_reference_details_are_bounded_while_claim_counts_are_exact(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    extra = retrospective.MAX_CYCLE_LINK_DETAIL + 1
+    with store.connect() as db:
+        detail = json.dumps({"evaluated_at": scalping._stamp(AT), "evaluated": KEYS, "evaluated_count": 2})
+        db.executemany("INSERT INTO intraday_scalping_iol_cycles VALUES(?,?,2,?)",
+            ((scalping._stamp(AT - timedelta(microseconds=i + 1)), scalping._stamp(AT + timedelta(seconds=1)), detail)
+             for i in range(extra)))
+    report = body(materialize(store, tmp_path / "reports"))
+    linked = [row for row in report["candidate_records"] if row["day"] == "2026-12-04"]
+    assert report["counts"]["ambiguous_cycle_claims"] == 2
+    assert all(row["cycle_attempt_count"] == extra + 1 for row in linked)
+    assert all(len(row["cycle_attempts"]) == retrospective.MAX_CYCLE_LINK_DETAIL for row in linked)
+    assert all(row["cycle_attempts_truncated"] for row in linked)
+    assert_accounted(report)
+
+
+def test_detail_byte_budget_includes_expanded_linkage_metadata(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    materialize(store, root)
+    with sqlite3.connect(root / "counterfactual_learning.sqlite") as db:
+        raw = db.execute("SELECT record FROM scalping_audit_details ORDER BY evaluated_at DESC,source_id DESC LIMIT 1").fetchone()[0]
+    monkeypatch.setattr(retrospective, "DETAIL_BYTES", len(raw.encode()))
+    report = body(materialize(store, root))
+    assert report["candidate_records"] == []
+    assert report["coverage"]["detail_truncated"]
+    actual_bytes = sum(len(retrospective._encode(row).encode()) for row in report["candidate_records"] + report["cycle_records"])
+    assert report["coverage"]["detail_bytes"] == actual_bytes
+    assert actual_bytes <= 2 * retrospective.DETAIL_BYTES
+
+
+def test_busy_checkpoint_lock_does_not_change_report_or_counts(tmp_path, monkeypatch):
+    import fcntl
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    result = materialize(store, root)
+    before = Path(result["path"]).read_bytes()
+    with (root / ".scalping-retrospective.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(ValueError, match="SCALPING_RETROSPECTIVE_BUSY"):
+            materialize(store, root)
+    assert Path(result["path"]).read_bytes() == before
+
+
+def test_expired_chunk_checkpoints_progress_and_next_call_resumes(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    original = retrospective._candidate
+    def interrupt_after_one(out, run, row, aggregate):
+        if run["candidate_scanned"] == 1:
+            error = sqlite3.OperationalError("interrupted")
+            error.sqlite_errorname = "SQLITE_INTERRUPT"
+            raise error
+        return original(out, run, row, aggregate)
+    monkeypatch.setattr(retrospective, "_candidate", interrupt_after_one)
+    first = body(materialize(store, root))
+    assert first["coverage"]["candidate_rows_scanned"] == 1
+    assert first["issues"]["TIME_BUDGET"] == 1
+    monkeypatch.setattr(retrospective, "_candidate", original)
+    final = body(materialize(store, root))
+    assert final["state"] == "OBSERVED" and final["counts"]["candidate_rows"] == 3
+    assert_accounted(first)
+    assert_accounted(final)
+
+
+def test_completed_revisions_keep_one_working_cohort_and_all_historical_aggregates(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    reports = []
+    for number in range(4):
+        if number:
+            append_candidate(store, number)
+        report = body(retrospective.materialize_until_complete(
+            db_path=store.path, at=AT + timedelta(minutes=number + 1), root=root))
+        reports.append(report)
+        with sqlite3.connect(root / "counterfactual_learning.sqlite") as db:
+            current = report["coverage"]["continuation"]["run_id"]
+            assert working_run_ids(db) == {current}
+            assert db.execute("SELECT COUNT(*) FROM scalping_audit_runs").fetchone()[0] == number + 1
+            assert db.execute("SELECT COUNT(*) FROM scalping_audit_publications WHERE working_state='RETAINED'").fetchone()[0] == 1
+            if number == 0:
+                db.execute("INSERT INTO attempts VALUES(1,'CF_SENTINEL','unchanged','KEEP')")
+            else:
+                assert db.execute("SELECT * FROM attempts").fetchall() == [(1, "CF_SENTINEL", "unchanged", "KEEP")]
+    with sqlite3.connect(root / "counterfactual_learning.sqlite") as db:
+        for report, row in zip(reports, db.execute("""SELECT r.aggregates,r.manifest,p.prepared_sha256,p.published_sha256,
+                p.published_summary FROM scalping_audit_runs r JOIN scalping_audit_publications p ON p.run_id=r.id ORDER BY r.id""")):
+            assert json.loads(row[0])["counts"]["candidate_rows"] == report["counts"]["candidate_rows"]
+            assert row[1] == report["coverage"]["captured_cycle_manifest"]
+            assert row[2] == row[3] == sha256(retrospective._encode(report).encode()).hexdigest()
+            archived = json.loads(row[4])
+            assert archived["counts"] == report["counts"] and archived["days"] == report["days"]
+            assert "candidate_records" not in archived and "cycle_records" not in archived
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM scalping_candidates").fetchone()[0] == 6
+        assert db.execute("SELECT COUNT(*) FROM intraday_scalping_iol_cycles").fetchone()[0] == 2
+        assert db.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()[0] == 0
+
+
+def test_partial_revision_keeps_only_current_and_last_published_complete_working_cohort(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    previous = body(materialize(store, root))
+    append_candidate(store, 1)
+    monkeypatch.setattr(retrospective, "MAX_ROWS", 1)
+    current = body(materialize(store, root))
+    previous_id, current_id = [report["coverage"]["continuation"]["run_id"] for report in (previous, current)]
+    assert current["state"] == "PARTIAL"
+    with sqlite3.connect(root / "counterfactual_learning.sqlite") as db:
+        assert working_run_ids(db) == {previous_id, current_id}
+    final = body(retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=2), root=root))
+    with sqlite3.connect(root / "counterfactual_learning.sqlite") as db:
+        assert working_run_ids(db) == {current_id}
+        assert db.execute("SELECT working_state FROM scalping_audit_publications WHERE run_id=?", (previous_id,)).fetchone()[0] == "COMPACTED"
+    assert final["counts"]["candidate_rows"] == 4
+
+
+def test_cross_release_resume_requires_same_processing_module_hash(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(retrospective, "MAX_ROWS", 2)
+    monkeypatch.setenv("POROTA_BUILD_SHA", "capture-release")
+    root = tmp_path / "reports"
+    first = body(materialize(store, root))
+    monkeypatch.setenv("POROTA_BUILD_SHA", "publisher-release")
+    resumed = body(retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=2), root=root))
+    assert resumed["coverage"]["continuation"]["run_id"] == first["coverage"]["continuation"]["run_id"]
+    assert resumed["capture_release_sha"] == "capture-release"
+    assert resumed["release_sha"] == "publisher-release"
+    assert resumed["processing_module_sha256"] == first["processing_module_sha256"]
+    monkeypatch.setattr(retrospective, "PROCESSING_SHA256", "different-processing-module-hash")
+    changed = body(materialize(store, root))
+    assert changed["coverage"]["continuation"]["run_id"] != resumed["coverage"]["continuation"]["run_id"]
+    assert changed["processing_module_sha256"] != resumed["processing_module_sha256"]
+
+
+@pytest.mark.parametrize("failure_point", ["BEFORE_REPLACE", "AFTER_DURABLE_REPLACE"])
+def test_publication_failure_preserves_history_and_resumes_prepared_cohort(tmp_path, monkeypatch, failure_point):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    old_result = materialize(store, root)
+    old = body(old_result)
+    append_candidate(store, 1)
+    hook = "_publish_report" if failure_point == "BEFORE_REPLACE" else "_confirm_publication"
+    original = getattr(retrospective, hook)
+    def fail(*args):
+        raise OSError("simulated publication crash")
+    monkeypatch.setattr(retrospective, hook, fail)
+    with pytest.raises(OSError, match="simulated publication crash"):
+        materialize(store, root)
+    visible = body(old_result)
+    assert visible["counts"]["candidate_rows"] == (3 if failure_point == "BEFORE_REPLACE" else 4)
+    with sqlite3.connect(root / "counterfactual_learning.sqlite") as db:
+        rows = db.execute("SELECT run_id,prepared_sha256,published_sha256,working_state FROM scalping_audit_publications ORDER BY run_id").fetchall()
+        assert len(rows) == 2
+        assert rows[0][1] == rows[0][2] == old_result["sha256"]
+        assert rows[1][1] and rows[1][2] is None
+        assert all(row[3] == "RETAINED" for row in rows)
+        assert working_run_ids(db) == {row[0] for row in rows}
+        prepared_id = rows[1][0]
+    append_candidate(store, 2)
+    monkeypatch.setattr(retrospective, hook, original)
+    resumed = body(retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=2), root=root))
+    assert resumed["coverage"]["continuation"]["run_id"] == prepared_id
+    assert resumed["counts"]["candidate_rows"] == 4
+    assert resumed["coverage"]["candidate_upper_id"] == 4
+    with sqlite3.connect(root / "counterfactual_learning.sqlite") as db:
+        assert working_run_ids(db) == {prepared_id}
+        assert db.execute("SELECT published_sha256 FROM scalping_audit_publications WHERE run_id=?", (old["coverage"]["continuation"]["run_id"],)).fetchone()[0] == old_result["sha256"]
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_compaction_transaction_rolls_back_and_can_be_retried_idempotently(tmp_path, monkeypatch, interrupt):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    old = body(materialize(store, root))
+    old_id = old["coverage"]["continuation"]["run_id"]
+    append_candidate(store, 1)
+    original = retrospective._compact_working
+    def fail(out):
+        out.execute("DELETE FROM scalping_audit_claims WHERE run_id=?", (old_id,))
+        if interrupt:
+            error = sqlite3.OperationalError("interrupted")
+            error.sqlite_errorname = "SQLITE_INTERRUPT"
+            raise error
+        raise RuntimeError("simulated compaction crash")
+    monkeypatch.setattr(retrospective, "_compact_working", fail)
+    error_type, message = (ValueError, "SCALPING_RETROSPECTIVE_TIME_BUDGET") if interrupt else (RuntimeError, "simulated compaction crash")
+    with pytest.raises(error_type, match=message):
+        materialize(store, root)
+    with sqlite3.connect(root / "counterfactual_learning.sqlite") as db:
+        assert db.execute("SELECT COUNT(*) FROM scalping_audit_claims WHERE run_id=?", (old_id,)).fetchone()[0] == 2
+        assert db.execute("SELECT working_state FROM scalping_audit_publications WHERE run_id=?", (old_id,)).fetchone()[0] == "RETAINED"
+        assert db.execute("SELECT published_sha256 FROM scalping_audit_publications ORDER BY run_id DESC LIMIT 1").fetchone()[0] is None
+    monkeypatch.setattr(retrospective, "_compact_working", original)
+    final = body(retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=2), root=root))
+    repeated = body(retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=3), root=root))
+    assert final["counts"] == repeated["counts"]
+    with sqlite3.connect(root / "counterfactual_learning.sqlite") as db:
+        assert working_run_ids(db) == {final["coverage"]["continuation"]["run_id"]}
+        assert db.execute("SELECT COUNT(*) FROM scalping_audit_runs").fetchone()[0] == 2
+
+
+def test_lock_is_held_until_json_publication_and_compaction_finish(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    original = retrospective._publish_report
+    observed = []
+    def publish(target, encoded):
+        with pytest.raises(ValueError, match="SCALPING_RETROSPECTIVE_BUSY"):
+            materialize(store, root)
+        observed.append(True)
+        return original(target, encoded)
+    monkeypatch.setattr(retrospective, "_publish_report", publish)
+    assert materialize(store, root)["state"] == "OBSERVED"
+    assert observed == [True]
+
+
+def test_old_checkpoint_schema_migrates_additively_without_reusing_unknown_processing_code(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    first = body(materialize(store, root))
+    first_id = first["coverage"]["continuation"]["run_id"]
+    with sqlite3.connect(root / "counterfactual_learning.sqlite") as db:
+        historical = db.execute("SELECT aggregates,manifest FROM scalping_audit_runs WHERE id=?", (first_id,)).fetchone()
+        db.execute("ALTER TABLE scalping_audit_runs DROP COLUMN processing_sha256")
+        db.execute("DROP TABLE scalping_audit_publications")
+        db.execute("INSERT INTO attempts VALUES(1,'LEGACY_CF','unchanged','KEEP')")
+    current = body(retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=2), root=root))
+    assert current["coverage"]["continuation"]["run_id"] != first_id
+    with sqlite3.connect(root / "counterfactual_learning.sqlite") as db:
+        assert db.execute("SELECT aggregates,manifest FROM scalping_audit_runs WHERE id=?", (first_id,)).fetchone() == historical
+        row = db.execute("SELECT prepared_sha256,published_sha256,prepared_summary,working_state FROM scalping_audit_publications WHERE run_id=?", (first_id,)).fetchone()
+        assert row[0] is row[1] is None
+        assert json.loads(row[2])["state"] == "CHECKPOINT_ONLY_NO_PUBLISHED_REPORT"
+        assert row[3] == "COMPACTED"
+        assert working_run_ids(db) == {current["coverage"]["continuation"]["run_id"]}
+        assert db.execute("SELECT * FROM attempts").fetchall() == [(1, "LEGACY_CF", "unchanged", "KEEP")]

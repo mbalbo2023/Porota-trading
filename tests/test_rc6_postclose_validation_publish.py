@@ -348,6 +348,103 @@ class Campaign(unittest.TestCase):
         self.assertIsNone(check["observed_at"])
         self.assertEqual(check, row["context_evidence"]["postclose"])
 
+    def test_new_release_daily_producer_credits_measured_safety_on_a_holiday(self):
+        from bs4 import BeautifulSoup
+        from rc6_trader_dashboard.routes import build_page
+
+        dec4 = datetime(2026, 12, 4, 21, 25, tzinfo=timezone.utc)
+        cut = datetime(2026, 12, 8, 22, 48, tzinfo=timezone.utc)
+        published = cut + timedelta(seconds=1)
+        self.mark_session(dec4)
+        self.publish(dec4)
+        campaign = projection.snapshot_path(self.root).read_bytes()
+        ledger = ledger_path(self.root).read_bytes()
+        release = {"candidate_sha": "1" * 40, "candidate_tree_sha": "2" * 40,
+                   "deployment_sha": "3" * 40, "image_id": "sha256:" + "4" * 64,
+                   "download_receipt_sha256": "5" * 64}
+        installed = cut - timedelta(minutes=5)
+        self.write_json(self.data / "deploy" / "CURRENT_STATE_V2.json", {
+            **release, "recorded_at": installed.isoformat(), "validation_status": "VALIDATED_RUNTIME",
+            "deployment_backend": "ROOTLESS_SPLIT", "mode": "PRODUCTION_PAPER", "real_orders_sent": 0,
+            "real_order_capability": "BLOCKED", "real_order_routes": "NOT_CALLED",
+            "physical_evidence": {"startup_verified": True, "data_free_bytes": 20 * 2**30,
+                                  "docker_free_bytes": 20 * 2**30},
+        })
+        self.write_json(self.data / "operation_mode.json", {
+            "mode": "PRODUCTION_PAPER", "execution": "SIMULATED", "apis": {"PPI_ORDERS": "BLOCKED"},
+            "changed_at": installed.isoformat(),
+        })
+        self.mark_session(cut)
+        with patch.dict("os.environ", {"POROTA_BUILD_SHA": release["candidate_sha"],
+                                        "POROTA_CANDIDATE_TREE_SHA": release["candidate_tree_sha"]}):
+            with patch.object(projection, "datetime") as clock:
+                clock.now.side_effect = [cut, published]
+                daily = projection.refresh(self.root, full_verify=False, daily_audit=True)
+            self.assertEqual(daily["release"], release)
+            self.assertEqual(daily["generated_at"], published.isoformat())
+            self.assertEqual(daily["milestones"]["M1"]["evaluated_at"], cut.isoformat())
+            m0, m1 = (daily["milestones"][code] for code in ("M0", "M1"))
+            self.assertEqual(m0["compliance_pct"], 80)
+            self.assertEqual(m0["criteria_status"]["backups/restore"], "SUSPENDIDO_POR_OPERADOR")
+            self.assertEqual(m1["claim_status"], "VERIFIED_CURRENT")
+            self.assertEqual(m1["criteria_evidence"]["real_orders_sent=0"]["observed_at"], cut.isoformat())
+            self.assertEqual(m1["criteria_evidence"]["order routing blocked"]["observed_at"], installed.isoformat())
+            for check in m1["criteria_evidence"].values():
+                self.assertEqual(check["source_sha"], release["candidate_sha"])
+                self.assertEqual(check["deployment_sha"], release["deployment_sha"])
+
+            shown = projection.read(self.root, now=published)
+            self.assertEqual(shown["daily_evidence"]["status"], "OBSERVADO")
+            self.assertEqual(shown["daily_evidence"]["milestones"]["M1"]["compliance_pct"], 100)
+            self.assertEqual(shown["daily_evidence"]["milestones"]["M0"]["compliance_pct"], 80)
+            self.assertNotIn("M10", shown["daily_evidence"]["milestones"])
+            self.assertNotIn("M11", shown["daily_evidence"]["milestones"])
+            self.assertEqual(shown["milestones"]["M11"]["claim_status"], "BLOCKED_BY_POLICY")
+            self.assertIsNone(shown["milestones"]["M1"]["compliance_pct"])
+            self.assertEqual(shown["summary"]["milestones_green"], 0)
+
+            load_projection = projection.read
+            with patch.object(projection, "read", side_effect=lambda *, now: load_projection(self.root, now=published)):
+                pages = [BeautifulSoup(build_page(path, query, str(self.db))[0], "html.parser")
+                         for path, query in (("/sistema/validacion", {}),
+                                             ("/analitica/contrafactuales", {"channel": "receipts"}))]
+            groups = []
+            for page in pages:
+                node = page.select_one("#validation-M1-dialog [data-evidence-kind='daily-criterion']"
+                                       "[data-criterion='real_orders_sent=0']")
+                self.assertEqual(node["data-status"], "VERIFICADO")
+                self.assertEqual(node["data-observed-at"], cut.isoformat())
+                self.assertEqual(node["data-source-sha"], release["candidate_sha"])
+                self.assertEqual(node["data-deployment-sha"], release["deployment_sha"])
+                groups.append([n.attrs for n in page.select("[data-evidence-kind^='daily-']")])
+            self.assertEqual(*groups)
+        self.assertEqual(projection.snapshot_path(self.root).read_bytes(), campaign)
+        self.assertEqual(ledger_path(self.root).read_bytes(), ledger)
+
+    def test_daily_producer_does_not_credit_nonzero_stale_or_foreign_safety(self):
+        cut = datetime(2026, 12, 8, 22, 48, tzinfo=timezone.utc)
+
+        def refresh():
+            with patch.object(projection, "datetime") as clock:
+                clock.now.return_value = cut
+                return projection.refresh(self.root, full_verify=False, daily_audit=True)
+
+        self.mark_session(cut, real_orders=1)
+        bad = refresh()["milestones"]["M1"]
+        self.assertEqual(bad["criteria_status"]["real_orders_sent=0"], "INCUMPLIDO")
+        self.assertEqual(bad["state"], "RED")
+        self.assertNotEqual(bad["claim_status"], "VERIFIED_CURRENT")
+        self.mark_session(cut, heartbeat=cut - timedelta(minutes=10))
+        stale = refresh()["milestones"]["M1"]
+        self.assertEqual(stale["criteria_status"]["real_orders_sent=0"], "NO_VERIFICADO")
+        self.assertEqual(stale["criteria_status"]["PRODUCTION_PAPER"], "NO_VERIFICADO")
+        self.assertNotEqual(stale["claim_status"], "VERIFIED_CURRENT")
+        self.mark_session(cut)
+        with patch.dict("os.environ", {"POROTA_BUILD_SHA": "f" * 40}):
+            foreign = refresh()["milestones"]["M1"]
+        self.assertTrue(all(status == "NO_VERIFICADO" for status in foreign["criteria_status"].values()))
+        self.assertNotEqual(foreign["claim_status"], "VERIFIED_CURRENT")
+
 
 class Scheduler(unittest.TestCase):
     def test_actual_cadence_and_closed_reuse(self):

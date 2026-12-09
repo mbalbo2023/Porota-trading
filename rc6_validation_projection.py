@@ -247,21 +247,29 @@ def refresh(root=None, *, full_verify=None, daily_audit=False):
             records, ledger_status, error = _latched_rows(previous), "VERIFY_ERROR", type(exc).__name__
     else:
         records, ledger_status = _latched_rows(previous), "DAILY_COMPACT"
-    now = datetime.now(timezone.utc)
-    marker = {}
-    rows = dynamic.evaluate(records, deep_db_check=bool(full_verify))
+    marker, observer, runtime, activity = {}, None, None, None
     if full_verify or daily_audit:
         db = Path(dynamic._db_path()).absolute()
         try:
             activity = collect_operational_daily(db_path=str(db), limit_days=30)
         except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
             activity = {"reason": type(exc).__name__}
+        # Read the heartbeat before choosing its evaluation cut. The daily
+        # producer credits the existing measured facts; a new publication is
+        # neither a new campaign nor permission to invent a current heartbeat.
+        observer = dynamic._observer_evidence(db)
+    now = datetime.now(timezone.utc)
+    if full_verify or daily_audit:
         marker = bind_deploy(db.parent.parent, build=os.getenv("POROTA_BUILD_SHA"),
                              tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"), now=now)
+        runtime = technical_observations(db.parent.parent, observer, marker, now)
+    rows = dynamic.evaluate(records, deep_db_check=bool(full_verify), runtime=runtime,
+                            observer=observer, now=now)
+    if full_verify or daily_audit:
         _apply_daily_operational_audit(rows, now=now, root=root, db=db, release=marker,
                                      operational=activity, postclose=True)
     payload = {
-        "schema_version": SCHEMA_VERSION, "generated_at": now.isoformat(), "source": "rc6-validation-projection-worker",
+        "schema_version": SCHEMA_VERSION, "generated_at": datetime.now(timezone.utc).isoformat(), "source": "rc6-validation-projection-worker",
         "audit_kind": "DEEP_READ_ONLY" if full_verify else "DAILY_READ_ONLY" if daily_audit else "LIMITED_PROJECTION",
         "ledger_status": ledger_status, "ledger_error": error, "milestones": rows, "summary": dynamic.summary(rows),
         "real_money_state": "BLOCKED", "release": {key: marker.get(key) for key in IDENTITY},

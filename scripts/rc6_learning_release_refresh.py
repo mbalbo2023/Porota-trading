@@ -156,9 +156,9 @@ def refresh():
     except (OSError, ValueError, sqlite3.Error) as exc:
         result["paper_retrospective"] = {"state": "BLOCKED", "reason": _error(exc)}
         result["state"] = "PARTIAL"
-    from rc6_scalping_retrospective import materialize as scalping_retrospective
+    from rc6_scalping_retrospective import materialize_until_complete as scalping_retrospective
     try:
-        result["scalping"] = scalping_retrospective(at=now, db_path=source)
+        result["scalping"] = scalping_retrospective(at=now, db_path=source, budget_seconds=45)
         if result["scalping"]["state"] == "PARTIAL" and result["state"] == "COMPLETE":
             result["state"] = "PARTIAL_SCOPE"
     except (OSError, ValueError, sqlite3.Error) as exc:

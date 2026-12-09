@@ -6,6 +6,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,19 @@ import tempfile
 
 REPO = Path(__file__).resolve().parent.parent
 RELEASE_COORDINATES = ('source_sha', 'source_tree', 'image_id', 'attempt')
+DASHBOARD_RECEIPT_SCHEMA = 'porota.dashboard.playwright.v1'
+# The browser aggregates 53 route summaries, up to 500 family cases and two
+# M0--M11 source comparisons. Its receipt is not a single host-command reply.
+# Keep that aggregate bounded independently; #256 produced 173,567 bytes.
+DASHBOARD_RECEIPT_MAX_BYTES = 1024 * 1024
+DASHBOARD_RECEIPT_ERRORS = frozenset({
+    'DASHBOARD_RECEIPT_UNAVAILABLE', 'DASHBOARD_RECEIPT_OVERSIZE',
+    'DASHBOARD_RECEIPT_DUPLICATE_KEY', 'DASHBOARD_RECEIPT_NONFINITE',
+    'DASHBOARD_RECEIPT_NOT_OBJECT', 'DASHBOARD_RECEIPT_INVALID_JSON',
+    'DASHBOARD_RECEIPT_TYPE',
+    'DASHBOARD_RECEIPT_SCHEMA_OR_STATE', 'DASHBOARD_RECEIPT_COORDINATES',
+    'DASHBOARD_RECEIPT_PAPER_SAFETY', 'DASHBOARD_RECEIPT_NOT_SERIALIZABLE',
+})
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
@@ -52,19 +66,61 @@ def connection_values(env):
     return host, user, key, known
 
 
-def decode_receipt(raw):
-    require(len(raw) <= 131072, 'HOST_RECEIPT_OVERSIZE')
+def _decode_receipt_object(raw, *, limit, prefix):
+    require(len(raw) <= limit, prefix + '_RECEIPT_OVERSIZE')
     def distinct(items):
         result = {}
         for key, value in items:
-            require(key not in result, 'HOST_RECEIPT_DUPLICATE_KEY')
+            require(key not in result, prefix + '_RECEIPT_DUPLICATE_KEY')
             result[key] = value
         return result
     def reject(_):
-        raise ValueError('HOST_RECEIPT_NONFINITE')
-    result = json.loads(raw, object_pairs_hook=distinct, parse_constant=reject)
-    require(type(result) is dict, 'HOST_RECEIPT_NOT_OBJECT')
+        raise ValueError(prefix + '_RECEIPT_NONFINITE')
+    def number(value):
+        result = float(value)
+        require(math.isfinite(result), prefix + '_RECEIPT_NONFINITE')
+        return result
+    result = json.loads(raw, object_pairs_hook=distinct, parse_constant=reject, parse_float=number)
+    require(type(result) is dict, prefix + '_RECEIPT_NOT_OBJECT')
     return result
+
+
+def decode_receipt(raw):
+    return _decode_receipt_object(raw, limit=131072, prefix='HOST')
+
+
+def decode_dashboard_receipt(raw):
+    """Decode the bounded browser aggregate without relaxing host replies."""
+    require(type(raw) is bytes, 'DASHBOARD_RECEIPT_TYPE')
+    try:
+        result = _decode_receipt_object(raw, limit=DASHBOARD_RECEIPT_MAX_BYTES, prefix='DASHBOARD')
+    except RecursionError:
+        raise ValueError('DASHBOARD_RECEIPT_INVALID_JSON') from None
+    require(result.get('schema') == DASHBOARD_RECEIPT_SCHEMA
+            and type(result.get('state')) is str
+            and result['state'] in {'VERIFICADO', 'NO_VERIFICADO'}, 'DASHBOARD_RECEIPT_SCHEMA_OR_STATE')
+    if result['state'] == 'VERIFICADO':
+        require(all(isinstance(result.get(key), str) and re.fullmatch(r'[0-9a-f]{40}', result[key])
+                    for key in ('source_sha', 'source_tree'))
+                and isinstance(result.get('image_id'), str)
+                and re.fullmatch(r'sha256:[0-9a-f]{64}', result['image_id'])
+                and isinstance(result.get('attempt'), str)
+                and re.fullmatch(r'[1-9][0-9]*-[1-9][0-9]*', result['attempt'])
+                and isinstance(result.get('dashboard_cid'), str)
+                and re.fullmatch(r'[0-9a-f]{64}', result['dashboard_cid']), 'DASHBOARD_RECEIPT_COORDINATES')
+        require(result.get('read_only') is True and type(result.get('real_orders_sent')) is int
+                and result['real_orders_sent'] == 0, 'DASHBOARD_RECEIPT_PAPER_SAFETY')
+    return result
+
+
+def encode_dashboard_receipt(value):
+    """The producer and consumer share schema, size and JSON safety checks."""
+    try:
+        raw = (json.dumps(value, sort_keys=True, allow_nan=False) + '\n').encode('utf-8')
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError('DASHBOARD_RECEIPT_NOT_SERIALIZABLE') from None
+    decode_dashboard_receipt(raw)
+    return raw
 
 
 def validate_stage(path):
@@ -173,6 +229,9 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
             state, reason = 'BLOQUEADO', 'INTEGRAL_POSTFLIGHT_INCOMPLETE'
     phases['integral_audit'] = {'state': state, 'reason': reason, 'scope': 'DEPLOY_V2_POSTFLIGHT',
                                 'observed_at': datetime.now(timezone.utc).isoformat(), 'checks': checks}
+    decode_error = dashboard.get('receipt_decode_error', dashboard.get('reason'))
+    if isinstance(decode_error, str) and decode_error in DASHBOARD_RECEIPT_ERRORS:
+        phases['integral_audit']['diagnostics'] = {'dashboard_receipt': decode_error}
     return state != 'BLOQUEADO'
 
 
@@ -527,6 +586,18 @@ def read_local_receipt(path):
         return {}
 
 
+def read_local_dashboard_receipt(path):
+    try:
+        with path.open('rb') as stream:
+            raw = stream.read(DASHBOARD_RECEIPT_MAX_BYTES + 1)
+        return decode_dashboard_receipt(raw)
+    except OSError:
+        reason = 'DASHBOARD_RECEIPT_UNAVAILABLE'
+    except (ValueError, RecursionError) as exc:
+        reason = str(exc) if str(exc) in DASHBOARD_RECEIPT_ERRORS else 'DASHBOARD_RECEIPT_INVALID_JSON'
+    return {'schema': DASHBOARD_RECEIPT_SCHEMA, 'state': 'NO_VERIFICADO', 'receipt_decode_error': reason}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=('inspect', 'prepare', 'deploy', 'migrate', 'audit-promotion'))
@@ -542,7 +613,7 @@ def main():
         if args.dashboard_receipt is None or args.promotion_operation is None:
             parser.error('audit-promotion requires --dashboard-receipt and --promotion-operation')
         result = read_local_receipt(args.receipt) or {'state': 'NO_VERIFICADO', 'real_orders_sent': None}
-        dashboard = read_local_receipt(args.dashboard_receipt)
+        dashboard = read_local_dashboard_receipt(args.dashboard_receipt)
         ok = audit_promotion(result, dashboard, operation=args.promotion_operation,
             host_succeeded=args.host_outcome == 'success' and result.get('state') == 'VALIDADO_RUNTIME',
             dashboard_succeeded=args.dashboard_outcome == 'success')

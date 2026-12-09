@@ -234,10 +234,10 @@ def _flat_equity_receipt(read, mark, profile):
             or any(_decimal(mark[k]) != 0 for k in
                    ("exposure", "unrealized_pnl", "caucion_principal", "caucion_accrued"))):
         raise ValueError("ARS_FLAT_BOUNDARY_NOT_PROVEN")
-    # These ledgers have their own cash authority. Do not approximate them
-    # with closed spot PnL or assume an absent margin from an equity total.
+    # Closed cauciones have a native, sealed PIT cash projector. Other family
+    # authorities remain outside this deliberately flat reconstruction.
+    caucion_cash, caucion_proof = _matured_caucion_cash(read, stamp)
     for sql in (
-        "SELECT opened_at FROM paper_cauciones WHERE currency='ARS' LIMIT 1025",
         "SELECT e.occurred_at FROM paper_family_lifecycle_events e JOIN paper_family_lifecycle l USING(lifecycle_id) WHERE l.currency='ARS' LIMIT 1025",
         "SELECT booked_at FROM paper_fi_cash_entries WHERE currency='ARS' LIMIT 1025",
     ):
@@ -248,9 +248,10 @@ def _flat_equity_receipt(read, mark, profile):
                     WHERE p.paper_id IS NULL LIMIT 1""").fetchone():
         raise ValueError("ARS_FLAT_ORPHAN_FILL")
     seed = _decimal(json.loads(profile)["ARS"])
-    cash, pending = seed, Decimal(0)
+    cash, pending = seed + caucion_cash, Decimal(0)
     digest = sha256()
-    count = fills = inspected = 0
+    count = fills = inspected = administrative_voids = 0
+    administrative_digest = sha256()
     first_fill = last_fill = None
     # The full small native ledger is bounded; SQL never loads large features.
     rows = read.execute("""SELECT paper_id,source,status,currency,currency_source,asset_class,market,settlement,
@@ -276,7 +277,20 @@ def _flat_equity_receipt(read, mark, profile):
         if remaining is not None:
             raise ValueError("ARS_FLAT_OPEN_POSITION")
         if row["status"] == "CANCELLED_ADMIN":
-            raise ValueError("ARS_FLAT_ADMINISTRATIVE_FLOW_NOT_PROVEN")
+            # partition has already proved the immutable authority, original
+            # single BUY, zero sales/FI sidecars and exact EOD cancellation.
+            # Before the cancellation clock it returns OPEN above. Afterwards
+            # the original commitment is fully void: no sale, income or fee.
+            cancellation = read.execute("SELECT * FROM paper_admin_cancellations WHERE paper_id=?",
+                                        (row["paper_id"],)).fetchone()
+            proof = json.dumps(list(cancellation), separators=(",", ":")).encode()
+            administrative_digest.update(proof + b"\n")
+            digest.update(b"VERIFIED_ADMIN_VOID_ZERO_CASH:" + proof + b"\n")
+            administrative_voids += 1
+            fills += 1
+            first_fill = min(first_fill, opened) if first_fill else opened
+            last_fill = max(last_fill, opened) if last_fill else opened
+            continue
         qty, fee, price, factor = entry_terms(row)
         buys = read.execute("""SELECT id,source,filled_at,quantity,price,costs FROM paper_fills
                               WHERE paper_id=? AND side='BUY_SIMULATED' LIMIT 2""", (row["paper_id"],)).fetchall()
@@ -323,7 +337,54 @@ def _flat_equity_receipt(read, mark, profile):
                     "flat_at": stamp.isoformat(), "source_positions_inspected": inspected,
                     "source_position_limit": MAX_POSITIONS, "source_fills_per_position_limit": MAX_FILLS_PER_POSITION,
                     "reconstruction_release_sha": os.environ.get("POROTA_BUILD_SHA"),
+                    **caucion_proof,
+                    "administrative_voids": administrative_voids, "administrative_void_net_cash_ars": "0",
+                    "administrative_void_sha256": administrative_digest.hexdigest(),
                     "external_flows": "FIXED_SEED_NO_EXTERNAL_FLOW_SOURCE"}
+
+
+def _matured_caucion_cash(read, at):
+    """Prove booked net interest only after actual native PAPER settlement.
+
+    The shared economic projector validates original contracts and every sealed
+    fee restatement. Its as-of clock keeps later cost knowledge out of an old
+    mark. Returning principal never becomes income, and an unsettled or canceled
+    position cannot qualify a flat historical equity boundary.
+    """
+    from bt_caucion_paper import CaucionBook, paper_caucion_economic_projection
+
+    if read.execute("SELECT count(*) FROM (SELECT 1 FROM paper_cauciones LIMIT 1025)").fetchone()[0] > 1024:
+        raise ValueError("ARS_FLAT_CAUCION_READ_BUDGET")
+    if read.execute("""SELECT 1 FROM paper_cauciones WHERE typeof(terms_json)<>'text'
+                       OR length(CAST(terms_json AS BLOB))>65536 LIMIT 1""").fetchone():
+        raise ValueError("ARS_FLAT_CAUCION_TERMS_READ_BUDGET")
+    rows = read.execute("SELECT * FROM paper_cauciones ORDER BY paper_id LIMIT 1025").fetchall()
+    total = Decimal(0)
+    matured = 0
+    digest = sha256()
+    try:
+        projected = paper_caucion_economic_projection(read, rows, as_of=at)
+        for row in projected:
+            if row["currency"] != "ARS":
+                continue
+            state = CaucionBook.state_at(row, at)
+            if state == "FUTURE":
+                continue
+            if state != "MATURED":
+                raise ValueError("ARS_FLAT_CAUCION_NOT_SETTLED_AT_BOUNDARY")
+            net = _decimal(row["gross_interest"]) - _decimal(row["total_fees"])
+            total += net
+            matured += 1
+            proof = [row["paper_id"], row["request_fingerprint"], sha256(row["terms_json"].encode()).hexdigest(),
+                     row["opened_at"], row["maturity_at"], row["settled_at"], str(net), row["fee_evidence_scope"],
+                     row.get("fee_known_at_utc"), row.get("fee_model")]
+            digest.update(json.dumps(proof, separators=(",", ":")).encode() + b"\n")
+    except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
+        if str(exc) == "ARS_FLAT_CAUCION_NOT_SETTLED_AT_BOUNDARY":
+            raise
+        raise ValueError("ARS_FLAT_CAUCION_LEDGER_NOT_PROVEN") from None
+    return total, {"matured_cauciones": matured, "caucion_net_ars": str(total),
+                   "caucion_ledger_sha256": digest.hexdigest()}
 
 
 def _reconstructed_mark(read, day, cutoff, profile, problems):
