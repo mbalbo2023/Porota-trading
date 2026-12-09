@@ -2421,9 +2421,9 @@ def _iol_batch_service(metrics, previous, checked_at, wire_seconds, calls, catal
         age = (aware_datetime(checked_at) - aware_datetime(timing["measured_at"])).total_seconds()
         if (timing["generation"] == metrics["session_generation"] and 0 <= age <= FRESH_SECONDS):
             observed = timing["stages"]["dispatched_key_ms"]["p95"] / 1000
-            readiness = timing["readiness"] / 1000
-            if math.isfinite(observed) and observed > 0 and math.isfinite(readiness) and readiness >= 0:
-                per_key, setup = max(per_key, observed), max(setup, readiness)
+            dispatch_setup = timing.get("dispatch_setup", timing["readiness"]) / 1000
+            if math.isfinite(observed) and observed > 0 and math.isfinite(dispatch_setup) and dispatch_setup >= 0:
+                per_key, setup = max(per_key, observed), max(setup, dispatch_setup)
     except (KeyError, TypeError, ValueError, OverflowError):
         pass
     return per_key, setup
@@ -2434,14 +2434,19 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     """Existing catalog/quote authority, with a durable feasible active basket."""
     from rc6_performance.scanner import sampling_plan
     catalog_error = None
+    gateway_rejections = {}
     checked_at = now_iso()
     catalog_started, catalog_cpu = perf_counter(), process_time()
     try:
         if iol:
             from bs_instrument_contracts import aware_datetime
+            from rc6_iol_market_gateway import iol_gateway_identities
+
             iol_keys = financial_catalog.iol_spot_catalog(
                 store, now=aware_datetime(checked_at), include_contracts=True)
-            identities = {(key[0], key[1], key[4]): key for key in iol_keys}
+            supported = iol_gateway_identities(iol_keys)
+            identities = {(key[0], key[1], key[4]): key for key in iol_keys if key in supported}
+            gateway_rejections = dict(Counter(key[1] for key in iol_keys if key not in supported))
         else:
             identities = _eligible_scanner_identities(store)
     except sqlite3.Error as exc:
@@ -2478,7 +2483,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     adaptive_batch = None
     if iol:
         from iol_shadow_collector_rc6 import CollectionPolicy
-        from rc6_iol_market_gateway import ROLE_ENDPOINTS, scanner_exit_budget
+        from rc6_iol_market_gateway import ROLE_ENDPOINTS, exit_scope_digest, scanner_exit_budget
 
         policy = CollectionPolicy()
         reported = iol_metrics.get("wire_budget") if isinstance(iol_metrics, dict) else None
@@ -2493,6 +2498,10 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         # Size the minute's plan from all EXIT rounds. Live dispatch also
         # checks the Gateway's remaining room in the current rolling window.
         exit_calls, exit_proof = scanner_exit_budget(positions, iol_metrics)
+        if not positions:
+            # The SQLite book establishes this exact empty EXIT scope. Keep
+            # the gateway's fallback reservation for its control reads.
+            exit_proof = {"exit_scope_sha256": exit_scope_digest(()), "uncached_exit_calls": exit_calls}
         auth_reserve = reported.get("reserved_auth")
         auth_calls = auth_reserve if type(auth_reserve) is int and auth_reserve >= 1 else 1
         stream_status = iol_metrics.get("trade_coverage") if isinstance(iol_metrics, dict) else None
@@ -2574,6 +2583,11 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         plan["catalog_status"] = "ELIGIBLE_INSTRUMENTS" if exact else "NO_ELIGIBLE_INSTRUMENTS"
     if iol:
         plan["iol_catalog_timings_ms"] = {"wall": round(catalog_ms, 3), "cpu": round(catalog_cpu_ms, 3)}
+        if gateway_rejections:
+            plan["iol_catalog_identity_rejections"] = {
+                "reason": "IOL_GATEWAY_EXACT_IDENTITY_UNSUPPORTED",
+                "by_family": gateway_rejections,
+            }
         plan["cadence_seconds"] = cadence
         if dispatch_limit is not None:
             plan["iol_dispatch_limit"] = dispatch_limit
@@ -2681,6 +2695,9 @@ def _advance_iol_discovery(reader, coverage, *, active_plan=None, recent_rows=No
     for items in requested:
         try:
             scheduled += reader.prepare_trades(items)
+        except ValueError:
+            coverage["preparation_hold_reason"] = "IOL_GATEWAY_PREPARATION_UNVERIFIED"
+            break
         except (IOLRestError, SharedFeedUnavailable) as exc:
             coverage["preparation_hold_reason"] = _scanner_iol_error(exc)
             # A lost connection is retried at the same cursor. A rejected
@@ -4222,6 +4239,7 @@ def run():
                 for p in store.open_positions():
                     opened_identities.setdefault((p["symbol"], p["asset_class"], p["settlement"]), set()).add(
                         (p["symbol"], p["asset_class"], p["market"], p["currency"], p["settlement"]))
+            dispatch_setup_ms = (time.monotonic() - dispatch_started) * 1000
             for symbol, asset_class, settlement in symbols:
                 if STOP:
                     break
@@ -4444,6 +4462,7 @@ def run():
                     "generation": (metrics or {}).get("session_generation"), "measured_at": cycle_finished,
                     "ws_priority_read": round(ws_elapsed_ms, 3) if ws_elapsed_ms is not None else None,
                     "readiness": round(readiness_ms, 3),
+                    "dispatch_setup": round(dispatch_setup_ms, 3),
                     "stages": {name: {"n": len(values), "p95": round(
                         sorted(values)[math.ceil(len(values) * .95) - 1], 3)}
                         for name, values in iol_stages.items()},

@@ -71,9 +71,12 @@ def render(p, destination, tab):
         return summary + render_table(p, destination, tab, p.positions(closed=True, today=True),
                                       "Cierres de la rueda · ART", CLOSES, CLOSE_DETAIL)
     if tab == "capacidad":
-        return render_table(p, destination, tab, shadow_rows(p, "capacity"), "Capacidad & Coverage", CAPACITY, CAPACITY_DETAIL,
-                            identity=False, evidence=False,
-                            note="Mediciones OPEN por motor de selección SHADOW. Las decisiones y ejecuciones por instrumento se consultan en Decisiones y Posiciones.")
+        coverage = ("<p class='source-line'><a class='button' href='/universo/familias'>"
+                    "Cobertura PAPER por familia</a></p>")
+        return coverage + render_table(
+            p, destination, tab, shadow_rows(p, "capacity"), "Capacidad & Coverage", CAPACITY, CAPACITY_DETAIL,
+            identity=False, evidence=False,
+            note="Mediciones OPEN por motor de selección SHADOW. Las decisiones y ejecuciones por instrumento se consultan en Decisiones y Posiciones.")
     if tab == "workers":
         return render_table(p, destination, tab, p.workers(), "Workers críticos de la rueda", WORKERS, worker_detail,
                             identity=False, evidence=False)

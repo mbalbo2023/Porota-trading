@@ -672,9 +672,39 @@ def database_snapshot(path):
             "paper_mode": "PRODUCTION_PAPER", "real_orders_sent": 0}
 
 
+def pending_native_fund_handoff(connection, at):
+    """Verify same-session subscription liabilities under the candidate ledger contract."""
+    from bs_instrument_contracts import aware_datetime
+    from co_market_sessions_hf6 import TZ, byma_paper_spot_open
+    from rc6_fund_paper_runtime import validate_native_lifecycle
+    from scripts.rc6_paper_deploy_preflight import MAX_OPEN_PER_FAMILY
+
+    require(byma_paper_spot_open(at), "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+    session = at.astimezone(TZ).date()
+    connection.row_factory = sqlite3.Row
+    liabilities = connection.execute("""SELECT lifecycle_id,state FROM paper_family_lifecycle
+        WHERE family='FCI' AND state<>'REDEEMED' LIMIT ?""", (MAX_OPEN_PER_FAMILY + 1,)).fetchall()
+    require(0 < len(liabilities) <= MAX_OPEN_PER_FAMILY, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+    for fund in liabilities:
+        require(fund["state"] == "SUBSCRIBE_REQUESTED", "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+        events = connection.execute("""SELECT occurred_at,to_state FROM paper_family_lifecycle_events
+            WHERE lifecycle_id=? LIMIT 2""", (fund["lifecycle_id"],)).fetchall()
+        require(len(events) == 1 and events[0]["to_state"] == "SUBSCRIBE_REQUESTED",
+                "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+        try:
+            require(aware_datetime(events[0]["occurred_at"]).astimezone(TZ).date() == session,
+                    "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+            # The native settlement contract requires the subscription day's
+            # NAV and rejects its publication on that same local date.
+            validate_native_lifecycle(connection, fund["lifecycle_id"], at)
+        except (ValueError, TypeError, KeyError, ArithmeticError) as error:
+            raise Hold("PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED") from error
+    return len(liabilities)
+
+
 @contextmanager
-def paper_exit_handoff(path, database):
-    """Protect the live EXIT owner through cutover while the PAPER book is flat."""
+def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False):
+    """Reserve the ledger through retirement of its previous writer."""
     from scripts.rc6_paper_deploy_preflight import EXPOSURES
 
     path = no_alias(path)
@@ -683,6 +713,7 @@ def paper_exit_handoff(path, database):
     except sqlite3.Error as exc:
         raise Hold("PAPER_EXIT_CONTINUITY_LEDGER_UNVERIFIED") from exc
     with closing(connection):
+        pending_funds = 0
         try:
             # Hold a writer reservation without changing rows so a late entry
             # cannot commit between the exposure check and retiring its owner.
@@ -695,10 +726,12 @@ def paper_exit_handoff(path, database):
                 require(row is None, f"PAPER_EXIT_CONTINUITY_OPEN_{family.upper()}")
             fund = connection.execute("SELECT 1 FROM paper_family_lifecycle "
                                       "WHERE family='FCI' AND state<>'REDEEMED' LIMIT 1").fetchone()
-            require(fund is None, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+            if fund is not None:
+                require(allow_native_fund_handoff, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+                pending_funds = pending_native_fund_handoff(connection, datetime.now(timezone.utc))
         except sqlite3.Error as exc:
             raise Hold("PAPER_EXIT_CONTINUITY_LEDGER_UNVERIFIED") from exc
-        yield
+        yield pending_funds
 
 
 def required_free_bytes(release):
@@ -1565,8 +1598,14 @@ class Host:
                     running = predecessor.get("Running")
                     require(type(running) is bool, "PAPER_EXIT_CONTINUITY_OBSERVER_UNVERIFIED")
                     protect_exit = running or predecessor.get("Restarting") is True
-                handoff = paper_exit_handoff(self.root / DB_RELATIVE, before) if protect_exit else nullcontext()
-                with handoff:
+                same_iol = bool(current and current.get("market_provider") == self.receipt.get("market_provider")
+                                == "IOL_REST")
+                handoff = (paper_exit_handoff(self.root / DB_RELATIVE, before, allow_native_fund_handoff=same_iol)
+                           if protect_exit else nullcontext())
+                with handoff as carried_funds:
+                    if carried_funds is not None:
+                        self.receipt["paper_exit_continuity"] = {"pending_native_fund_subscriptions": carried_funds,
+                            "checked_at": datetime.now(timezone.utc).isoformat()}
                     self.receipt["phase"] = "QUIESCE"
                     transitioned = True  # A partially failed transition is still a mutation attempt.
                     write_json(journal, self.receipt)

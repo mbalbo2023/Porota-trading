@@ -802,6 +802,8 @@ def _tick(store, at, report):
 
 def run_tick(store, at):
     """Isolate any source, DB or reporting fault from the caucion worker."""
+    from be_paper_engine import FCI_PAPER_TICK_DETAIL_LIMIT
+
     report = {"evaluated_at": at.isoformat(), "state": "HOLD", "real_routes_used": [],
               "worker": "caucion_cash_sweep", "release": release_coordinates()}
     try:
@@ -812,7 +814,7 @@ def run_tick(store, at):
                           else "FCI_RUNTIME_INPUT_OR_LEDGER_INVALID")
     try:
         raw = json.dumps(report, separators=(",", ":"))
-        while len(raw.encode("utf-8")) > 32768 and report.get("instrument_results"):
+        while len(raw.encode("utf-8")) > FCI_PAPER_TICK_DETAIL_LIMIT and report.get("instrument_results"):
             report["instrument_results"].pop()
             report["truncated_instruments"] = report.get("truncated_instruments", 0) + 1
             raw = json.dumps(report, separators=(",", ":"))
