@@ -112,13 +112,13 @@ def test_parametros_de_riesgo_rc6_siguen_congelados():
 
 def test_lector_refresca_latido_durante_el_recorrido(monkeypatch):
     import types
+    import bd_ppi_readonly_guard as guard
     import bv_paper_runtime as runtime
     fake_observer = types.SimpleNamespace(normalize_quote=lambda *a, **k: None)
-    fake_guard = types.SimpleNamespace(retry_read=lambda fn, retries=1: fn(),
-                                       session_invalid=lambda exc: False)
     fake_catalog = types.SimpleNamespace(lookup=lambda *a, **k: {})
     monkeypatch.setitem(sys.modules, "bf_production_paper_observer", fake_observer)
-    monkeypatch.setitem(sys.modules, "bd_ppi_readonly_guard", fake_guard)
+    monkeypatch.setattr(guard, "retry_read", lambda fn, retries=1: fn())
+    monkeypatch.setattr(guard, "session_invalid", lambda exc: False)
     monkeypatch.setitem(sys.modules, "bu_instrument_catalog", fake_catalog)
     class Store:
         def exit_positions(self):
