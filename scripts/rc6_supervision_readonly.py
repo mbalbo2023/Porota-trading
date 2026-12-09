@@ -3420,8 +3420,12 @@ def native_signal_lab_state(database, *, detail_release=None):
 
 def native_source_request(request, standard):
     required = set(standard) | {"detail", "product_sha", "source_sha", "source_tree", "image_id"}
+    cuts = request.get("coverage_cuts") if isinstance(request, dict) else None
+    coverage = (isinstance(cuts, list) and 1 <= len(cuts) <= 4
+                and all(instant(value) is not None for value in cuts))
     require(isinstance(request, dict) and (set(request) == required or
             set(request) == required | {"exit_case"} and request["exit_case"] == BBAR_EXIT_CASE or
+            set(request) == required | {"coverage_cuts"} and coverage or
             set(request) == required | {"session_gate_evidence"} and request["session_gate_evidence"] is True or
             set(request) == required | {"signal_lab_detail"} and request["signal_lab_detail"] is True)
             and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == NATIVE_SOURCE_DETAIL
@@ -3945,6 +3949,107 @@ def paper_session_gate_evidence(identity, current, database, candidate, tree, at
             "database_query_only": True}
 
 
+def live_coverage_observation(manager, current, database, cuts, at):
+    from cg_paper_workspace import artifact_root
+    from rc6_dynamic_universe.iol_capacity import read_cycles, safe_iol_capacity
+    from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
+
+    opening = at.astimezone(ART).replace(hour=10, minute=30, second=0, microsecond=0)
+    points = [instant(value) for value in cuts]
+    require(all(opening <= point <= at for point in points), "COVERAGE_CUT_OUTSIDE_SESSION")
+    families, unique = {}, {}
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        deadline = monotonic() + 2
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 500)
+        checks = []
+        for point in [*points, at]:
+            evidence = read_cycles(db, through=point)
+            result = safe_iol_capacity(evidence, as_of=point)
+            checks.append({"as_of": point.isoformat(), "state": result["status"], "reasons": result["reason_codes"],
+                           "cycles": [{"start": clock(row.get("started_at")), "end": clock(row.get("finished_at")),
+                                       "complete": row.get("complete"), "authenticated": row.get("authenticated"),
+                                       "subscribed": row.get("subscribed")} for row in evidence]})
+        rows = db.execute("""SELECT started_at,finished_at,
+            CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
+            FROM universe_cycle_metrics WHERE julianday(started_at)>=julianday(?)
+            ORDER BY id DESC LIMIT 65""", (opening.isoformat(),)).fetchall()
+        observations = []
+        for started, ended, raw in rows[:64]:
+            if not isinstance(raw, str) or "{" not in raw:
+                continue
+            data = payload(raw[raw.index("{"):])
+            scan = mapping(data.get("paper_family_scan"))
+            if (scan.get("source_sha"), scan.get("source_tree")) != (current["source_sha"], current["source_tree"]):
+                continue
+            pairs = mapping(data.get("iol_capacity_cycle")).get("pairs")
+            for item in pairs[:256] if isinstance(pairs, list) else ():
+                key = exact_contract(item[0]) if isinstance(item, list) and item else None
+                if key:
+                    unique.setdefault(key[1], set()).add(key)
+            scoped = {}
+            for field in ("eligible", "selected", "fresh_pairs"):
+                scoped[field] = {family: total for family, total in mapping(scan.get(field)).items()
+                                 if code(family) and count(total) is not None}
+                for name, total in scoped[field].items():
+                    family = families.setdefault(name, {"eligible_latest": None, "selected": 0, "fresh_pairs": 0})
+                    if field == "eligible":
+                        if family["eligible_latest"] is None:
+                            family["eligible_latest"] = total
+                    else:
+                        family[field] += total
+            if len(observations) < 8:
+                observations.append({"started_at": clock(started), "finished_at": clock(ended),
+                                     "complete": scan.get("complete") is True, "hold_reason": code(scan.get("hold_reason")),
+                                     **scoped})
+        for name, data in families.items():
+            data["distinct_pairs"] = len(unique.get(name, ()))
+        fci = paper_fci_session_subscriptions(db, at, current["source_sha"], current["source_tree"])
+
+    roles, failures = {}, {}
+    try:
+        health, _ = native_source_file(artifact_root(database) / "runtime-health.json", 65536)
+        require((health.get("source_sha"), health.get("candidate_tree_sha")) ==
+                (current["source_sha"], current["source_tree"]), "CONTROLLER_RELEASE_MISMATCH")
+        roles = {role: native_source_fields(row, codes=("state", "last_error"),
+            clocks=("started_at", "last_exit_at"), numbers=("pid", "restarts", "spawn_failures"))
+            for role, row in mapping(health.get("children")).items() if role in
+            {"scanner", "iol_gateway", "intraday_scalping", "exit_reader", "candles", "caucion_cash_sweep"}}
+        roles["recorded_at"] = clock(health.get("recorded_at"))
+    except (OSError, ValueError, TypeError) as error:
+        roles["reason"] = code(str(error)) or "CONTROLLER_READ_UNAVAILABLE"
+    signatures = ("database is locked", "database table is locked", "No space left on device",
+                  "database or disk is full", "IOL_GATEWAY_REATTACH_REQUIRED", "IOL_HTTP_401", "IOL_HTTP_429",
+                  "SHADOW_TICK_FAILED", "MemoryError", "OperationalError", "Traceback", "SHADOW_COMMIT")
+    for role in ("observer", "shadow"):
+        cid = current["roles"].get(role)
+        if not cid:
+            continue
+        try:
+            log = manager.docker.command_result("container", "logs", "--since", opening.isoformat(),
+                                                "--tail", "220", "--timestamps", cid, timeout=3)
+            notes = []
+            if log.returncode == 0:
+                for line in (log.stdout + "\n" + log.stderr).splitlines()[-440:]:
+                    stamp = clock(line.split(" ", 1)[0])
+                    for signal in signatures:
+                        if signal in line:
+                            notes.append([stamp, signal])
+            failures[role] = {"log_exit_status": log.returncode, "events": notes[-40:]}
+        except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+            failures[role] = {"state": "NO_VERIFICADO", "reason": "CONTAINER_LOG_READ_UNAVAILABLE"}
+
+    live = observe_runtime_metrics(manager, current)
+    require(live["real_orders_sent"] == 0 and live["provider_traffic_generated"] == 0, "LIVE_PATH_SAFETY_MISMATCH")
+    observer = live["containers"]["observer"]
+    return {"from": opening.isoformat(), "through": at.isoformat(), "cycle_rows_in_scope": min(len(rows), 64),
+            "cycle_scope_truncated": len(rows) > 64, "coverage_by_family": families,
+            "latest_cycle_reports": observations, "capacity_rechecks": checks,
+            "controller": roles, "failure_signatures": failures, "fci_subscriptions": fci,
+            "gateway_control": observer.get("gateway_control"), "dynamic_funnel": observer.get("dynamic_shadow")}
+
+
 def native_source_diagnostic(product, tree, slot, request):
     native_source_request(request, {"schema": REQUEST, "slot": slot})
     candidate, source = locate_installed_source()
@@ -3975,16 +4080,23 @@ def native_source_diagnostic(product, tree, slot, request):
                   ("paper_retrospective", artifact_root(database) / "reports/rc6_paper_retrospective_latest.json", 8*1024**2, native_learning_report_state),
                   ("scalping_retrospective", artifact_root(database) / "reports/scalping_retrospective_latest.json", 16*1024**2, native_learning_report_state))
         observations = {}
+        coverage_requested = "coverage_cuts" in request
+        if coverage_requested:
+            probes = ()
         for name, path, ceiling, project in probes:
             try:
                 body, metadata = native_source_file(path, ceiling)
                 observations[name] = {"file": metadata, "data": project(body)}
             except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
                 observations[name] = {"file": {"state": "NO_VERIFICADO", "reason": code(str(exc)) or "NATIVE_SOURCE_READ_UNAVAILABLE"}}
+        if coverage_requested:
+            observations["live_coverage"] = live_coverage_observation(
+                _manager, current, database, request["coverage_cuts"], datetime.now(timezone.utc))
         if request.get("session_gate_evidence") is True:
             observations["session_gates"] = paper_session_gate_evidence(
                 identity, current, database, candidate, tree, datetime.now(timezone.utc))
-        observations["scalping_working_state"] = native_scalping_working_state(database, observations.get("scalping_retrospective"))
+        if not coverage_requested:
+            observations["scalping_working_state"] = native_scalping_working_state(database, observations.get("scalping_retrospective"))
         if request.get("exit_case") == BBAR_EXIT_CASE:
             try:
                 observations["paper_exit_case"] = native_bbar_exit_case(database)
