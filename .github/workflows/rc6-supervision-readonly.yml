@@ -86,7 +86,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Check out the product renderer at the audited SHA
-        if: steps.plan.outputs.detail != 'PAPER_SESSION_GAPS' && steps.plan.outputs.detail != 'CLOSED_FULL_DB_INTEGRITY_20261201' && steps.plan.outputs.detail != 'CLOSED_ARCHIVE_SOURCE_COUNTS' && steps.plan.outputs.detail != 'MONTHLY_FINANCIAL_VALUES_READONLY' && steps.plan.outputs.detail != 'SYSTEMD_TIMER_PROPERTIES_READONLY' && steps.plan.outputs.detail != 'LOCK_CUSTODY_READONLY' && steps.plan.outputs.detail != 'NATIVE_SOURCE_STATE_READONLY' && steps.plan.outputs.detail != 'MONTHLY_BOUNDARY_PROOF_READONLY'
+        if: steps.plan.outputs.detail == 'MONTHLY_FINANCIAL_VALUES_READONLY' || (steps.plan.outputs.detail != 'PAPER_SESSION_GAPS' && steps.plan.outputs.detail != 'CLOSED_FULL_DB_INTEGRITY_20261201' && steps.plan.outputs.detail != 'CLOSED_ARCHIVE_SOURCE_COUNTS' && steps.plan.outputs.detail != 'MONTHLY_FINANCIAL_VALUES_READONLY' && steps.plan.outputs.detail != 'SYSTEMD_TIMER_PROPERTIES_READONLY' && steps.plan.outputs.detail != 'LOCK_CUSTODY_READONLY' && steps.plan.outputs.detail != 'NATIVE_SOURCE_STATE_READONLY' && steps.plan.outputs.detail != 'MONTHLY_BOUNDARY_PROOF_READONLY')
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ steps.plan.outputs.product }}
@@ -116,6 +116,33 @@ jobs:
         with:
           name: rc6-census-dashboard-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rc6-census-dashboard.json
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Compare November and December cards with their native monthly SQL values
+        if: steps.plan.outputs.detail == 'MONTHLY_FINANCIAL_VALUES_READONLY'
+        env:
+          PRODUCT_SHA: ${{ steps.plan.outputs.product }}
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -m venv "$RUNNER_TEMP/rc6-monthly-browser"
+          "$RUNNER_TEMP/rc6-monthly-browser/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome >/dev/null
+          PYTHONPATH="$GITHUB_WORKSPACE/audited-product:$GITHUB_WORKSPACE" \
+          "$RUNNER_TEMP/rc6-monthly-browser/bin/python" -B scripts/rc6_census_monthly_dashboard.py \
+            "$RUNNER_TEMP/rc6-supervision.json" "$RUNNER_TEMP/rc6-census-monthly-dashboard.json"
+
+      - name: Preserve the bounded monthly SQL and HTML comparison
+        if: always() && steps.plan.outputs.detail == 'MONTHLY_FINANCIAL_VALUES_READONLY'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-census-monthly-dashboard-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-census-monthly-dashboard.json
           retention-days: 30
           if-no-files-found: warn
 
