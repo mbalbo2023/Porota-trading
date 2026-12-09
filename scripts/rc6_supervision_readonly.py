@@ -3239,6 +3239,11 @@ def native_fund_source_state(body):
     require(all(len(items) <= 256 for items in maps.values()), "NATIVE_FCI_SYMBOL_BUDGET")
     symbols = sorted(set().union(*maps.values()))
     eligible = [item for item in symbols if isinstance(item, str) and re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,39}", item)]
+    native = [symbol for symbol in eligible if isinstance(asset := maps["fci_asset_references"].get(symbol), dict)
+              and (asset.get("asset"), asset.get("market"), asset.get("transport")) == (symbol, "BCBA", "IOL_REST")
+              and asset.get("currency") in {"ARS", "USD", "USD_MEP", "USD_CCL"}]
+    native_set = set(native)
+    eligible = native + [symbol for symbol in eligible if symbol not in native_set]
     result = native_source_fields(body, schemas=("schema",), codes=("source", "decision_effect"),
         clocks=("refreshed_at", "observed_at"), flags=("real_money_authorized",))
     rows = []
@@ -3249,7 +3254,9 @@ def native_fund_source_state(body):
         row["asset"] = native_source_fields(asset, codes=("market", "currency", "transport"), clocks=("observed_at",))
         row["asset"]["description_present"] = isinstance(asset, dict) and isinstance(asset.get("description"), str) and bool(asset["description"])
         row["read"] = native_source_fields(read, codes=("market", "state", "stage", "reason", "scope", "retry_policy", "currency", "requested_currency"),
-            clocks=("attempted_at", "retry_after"), hashes=("response_sha256",), numbers=("http_status", "status_code"))
+            clocks=("attempted_at", "retry_after"), hashes=("response_sha256",), numbers=("http_status", "status_code"), schemas=("normalization_policy",))
+        if "normalization_diagnostic" in mapping(read):
+            row["read"]["normalization_diagnostic"] = native_normalization_state(read["normalization_diagnostic"])
         row["history"] = native_source_fields(history, schemas=("schema",), symbols=("symbol",), codes=("source", "market", "currency", "asset_type", "last_read_state"),
             clocks=("last_read_at",), dates=("requested_from", "requested_to"), hashes=("last_response_sha256",), numbers=("last_read_bar_count",))
         marks = mapping(mapping(history).get("marks"))
@@ -3260,7 +3267,34 @@ def native_fund_source_state(body):
         rows.append(row)
     return result | {"symbols": rows, "symbol_count": len(eligible), "invalid_symbol_keys": len(symbols)-len(eligible),
         "symbol_limit": NATIVE_SOURCE_ROWS, "truncated": len(eligible)>NATIVE_SOURCE_ROWS,
+        "sample_order": "NATIVE_IOL_ASSET_REFERENCES_THEN_OTHER_SYMBOLS", "native_asset_symbols": len(native),
+        "native_asset_symbols_returned": min(len(native), NATIVE_SOURCE_ROWS),
+        "native_asset_symbols_omitted": max(0, len(native)-NATIVE_SOURCE_ROWS),
         "map_counts": {name: len(items) for name, items in maps.items()}}
+
+
+def native_normalization_state(value):
+    """Only the fixed diagnostic's type names, cause code, flags and hash leave."""
+    value = mapping(value)
+    output = native_source_fields(value, schemas=("schema",), codes=("specific_validation_reason", "hash_scope"),
+                                  hashes=("response_sha256",), numbers=("row_count", "declared_row_count"))
+    kinds = {"NULL", "BOOLEAN", "INTEGER", "FLOAT", "STRING", "OBJECT", "ARRAY", "OTHER", "ABSENT"}
+    fields = {
+        "root_field_types": ("symbol", "market", "currency", "total_bars", "bars"),
+        "first_bar_field_types": ("symbol", "market", "currency", "timestamp", "datetime", "time", "date",
+                                  "open", "high", "low", "close", "volume"),
+    }
+    for name, keys in fields.items():
+        types = mapping(value.get(name))
+        output[name] = {key: types[key] if type(types[key]) is str and types[key] in kinds else None
+                        for key in keys if key in types}
+    flags = mapping(value.get("clock_flags"))
+    output["clock_flags"] = native_source_fields(flags, flags=("epoch_aliases_agree", "datetime_matches_epoch",
+        "date_matches_epoch_art", "datetime_has_timezone", "close_finite_positive", "zero_open", "zero_high", "zero_low"))
+    profile = flags.get("clock_profile")
+    output["clock_flags"]["clock_profile"] = profile if type(profile) is str and profile in {
+        "UNVERIFIED", "BOTH_PAIRS", "LEGACY_TIMESTAMP_DATETIME", "NATIVE_TIME_DATE"} else None
+    return output
 
 
 def native_eod_source_state(body):
@@ -3282,7 +3316,10 @@ def native_eod_source_state(body):
         row["identity_count"] = len(identities)
         row["identities"] = [checked for value in identities[:8] if (checked := exact_contract(value))]
         row["identities_truncated"] = len(identities)>8
-        row.update(native_source_fields(entry, codes=("state", "reason"), clocks=("last_query_at", "retry_after", "first_known_at"), hashes=("capture_sha256",)))
+        row.update(native_source_fields(entry, codes=("state", "reason"), clocks=("last_query_at", "retry_after", "first_known_at"),
+                                       hashes=("capture_sha256",), schemas=("normalization_policy",)))
+        if "normalization_diagnostic" in entry:
+            row["normalization_diagnostic"] = native_normalization_state(entry["normalization_diagnostic"])
         capture = entry.get("capture")
         row["capture_present"] = isinstance(capture, dict)
         row["capture"] = native_source_fields(capture, schemas=("schema",), symbols=("symbol",), codes=("state", "source", "type", "currency", "market", "settlement", "readiness", "price_basis", "adjustment_basis"),
@@ -3316,6 +3353,42 @@ def native_technical_source_state(body):
     return result
 
 
+def native_learning_report_state(body):
+    """Summarize the two fixed reports without tickets, prices or free text."""
+    result = native_source_fields(body, schemas=("schema", "algorithm"), codes=("state", "source", "reason"),
+        clocks=("known_at", "source_cutoff_at"), hashes=("processing_module_sha256",), numbers=("real_orders_sent",))
+    for key in ("release_sha", "capture_release_sha"):
+        value = body.get(key)
+        result[key] = value if type(value) is str and REVISION.fullmatch(value) else None
+    dataset = body.get("dataset_id", body.get("paper_dataset_id"))
+    result["dataset_sha256"] = sha256(dataset.encode()).hexdigest() if type(dataset) is str and 0 < len(dataset) <= 256 else None
+    result["coverage"] = native_source_fields(mapping(body.get("coverage")),
+        codes=("count_scope", "cycle_join", "budget_scope", "legacy_cycle_clocks", "candidate_fill_attribution", "snapshot_consistency"),
+        numbers=("positions", "fills", "simulated_order_intents", "scanned_rows", "maximum_rows", "maximum_rows_per_chunk",
+                 "maximum_seconds", "candidate_source_rows", "candidate_rows_scanned", "cycle_source_rows", "cycle_rows_scanned",
+                 "candidate_upper_id", "cycle_upper_rowid", "detail_bytes"),
+        flags=("all_retained_rows_read", "all_retained_rows_scanned", "cycle_capture_complete", "candidate_linkage_finalized", "detail_truncated"),
+        hashes=("captured_cycle_manifest",))
+    result["coverage"]["continuation"] = native_source_fields(mapping(mapping(body.get("coverage")).get("continuation")),
+        codes=("stage",), numbers=("run_id", "candidate_cursor", "cycle_cursor"), flags=("resumable",))
+    result["counts"] = native_source_fields(mapping(body.get("counts")), numbers=("candidate_rows", "cycle_rows", "reported_cycle_evaluations",
+        "exactly_linked_candidates", "ambiguous_cycle_claims", "unlinked_candidate_rows", "invalid_candidate_identity_rows",
+        "candidate_linkage_not_assessed", "comparable_candidate_rows", "candidate_comparison_unavailable",
+        "future_candidate_rows_excluded", "invalid_candidate_clock_rows", "future_cycle_rows_excluded", "invalid_cycle_rows"))
+    result["totals"] = native_source_fields(mapping(body.get("totals")), codes=("account_net_state", "account_net_reason"),
+        numbers=("reconciled_spot_positions", "unreconciled_spot_positions", "open_positions", "original_exit_assessments", "first_triggers"),
+        flags=("no_optimality_claim",))
+    result["safety"] = native_source_fields(mapping(body.get("safety")), codes=("mode", "real_order_source", "counter_scope"),
+                                            numbers=("native_real_orders_sent",))
+    issues = mapping(body.get("issues"))
+    allowed = {"ROW_OR_TIME_BUDGET", "FUTURE_ROWS_EXCLUDED", "LEGACY_FAILURE_CYCLES_UNRESOLVED",
+        "CYCLE_EVALUATION_CLOCK_OR_KEYS_UNRECORDED", "CYCLE_COUNT_KEY_MISMATCH", "CYCLE_EXACT_JOIN_INVALID",
+        "INVALID_RECORDED_ROW", "COMPARISON_INVALID_OR_OVERSIZE", "CANONICAL_DUPLICATE_CANDIDATE_ROWS",
+        "EXACT_CYCLE_CLAIM_WITHOUT_CANDIDATE"}
+    result["issues"] = {key: count(issues[key]) for key in sorted(issues.keys() & allowed)}
+    return result
+
+
 def native_source_diagnostic(product, tree, slot, request):
     native_source_request(request, {"schema": REQUEST, "slot": slot})
     candidate, source = locate_installed_source()
@@ -3336,7 +3409,9 @@ def native_source_diagnostic(product, tree, slot, request):
                 and type(before.get("real_orders_sent")) is int and before["real_orders_sent"] == 0, "PAPER_DATABASE_SAFETY")
         probes = (("fci", ROOT / "data/market/iol_family_reference_latest.json", 8*1024**2, native_fund_source_state),
                   ("eod", artifact_root(database) / "iol_daily_eod_latest.json", 4*1024**2, native_eod_source_state),
-                  ("daily_technical", ROOT / "data/validation/validation_milestones_compact_rc6.json", 256*1024, native_technical_source_state))
+                  ("daily_technical", ROOT / "data/validation/validation_milestones_compact_rc6.json", 256*1024, native_technical_source_state),
+                  ("paper_retrospective", artifact_root(database) / "reports/rc6_paper_retrospective_latest.json", 8*1024**2, native_learning_report_state),
+                  ("scalping_retrospective", artifact_root(database) / "reports/scalping_retrospective_latest.json", 16*1024**2, native_learning_report_state))
         observations = {}
         for name, path, ceiling, project in probes:
             try:
@@ -3810,6 +3885,11 @@ def financial_values_diagnostic(product, tree, slot, request):
             "orders_guard": "BLOCKED", "real_orders_sent": before["real_orders_sent"],
             "real_orders_sent_after": after["real_orders_sent"], "host_db_writes": 0,
             "monthly_publications_performed": 0, "browser_used": False}
+        dashboard = current.get("roles", {}).get("dashboard")
+        if isinstance(dashboard, str) and re.fullmatch(r"[0-9a-f]{64}", dashboard):
+            # Bind the optional runner-side visual check to this exact role.
+            # No token, environment or new host operation leaves the census.
+            receipt["dashboard_cid"] = dashboard
         require(len(json.dumps(receipt, allow_nan=False).encode()) <= FINANCIAL_BYTES, "FINANCIAL_RECEIPT_LIMIT")
         return receipt
 

@@ -188,8 +188,9 @@ def test_source_diagnostic_binds_installed_coordinates_before_any_source_read(mo
     else:
         receipt = probe.native_source_diagnostic("a" * 40, "b" * 40, REQUEST["slot"], REQUEST)
         assert [path.relative_to(tmp_path).as_posix() for path, _ in calls] == [
-            "data/market/iol_family_reference_latest.json", "artifacts/iol_daily_eod_latest.json", "data/validation/validation_milestones_compact_rc6.json"]
-        assert [ceiling for _, ceiling in calls] == [8*1024**2, 4*1024**2, 256*1024]
+            "data/market/iol_family_reference_latest.json", "artifacts/iol_daily_eod_latest.json", "data/validation/validation_milestones_compact_rc6.json",
+            "artifacts/reports/rc6_paper_retrospective_latest.json", "artifacts/reports/scalping_retrospective_latest.json"]
+        assert [ceiling for _, ceiling in calls] == [8*1024**2, 4*1024**2, 256*1024, 8*1024**2, 16*1024**2]
         assert receipt["read_only"] and receipt["real_orders_sent"] == receipt["real_orders_sent_after"] == 0
         assert receipt["native_source_state"]["prices_exported"] is False
         assert len(json.dumps(receipt).encode()) < probe.NATIVE_SOURCE_BYTES
@@ -215,3 +216,68 @@ def test_transport_checks_scope_and_limits_before_preserving_receipt(monkeypatch
     assert probe.main() == 0
     assert calls[0][0][:3] == ("/usr/bin/timeout", "--kill-after=1s", "15s") and calls[0][1]["timeout"] == 20
     assert json.loads(output.read_text())["audit_script_sha256"]
+
+
+def normalization():
+    return {"schema": "rc6.iol.daily-normalization-diagnostic.v1",
+        "specific_validation_reason": "IOL_DAILY_BAR_DATETIME_EPOCH_MISMATCH",
+        "hash_scope": "CANONICAL_DECODED_DAILY_RESPONSE", "response_sha256": "f" * 64,
+        "row_count": 4, "declared_row_count": 4,
+        "root_field_types": {"bars": "ARRAY", "symbol": "STRING", "private": "PRIVATE_TYPE_SENTINEL"},
+        "first_bar_field_types": {"timestamp": "INTEGER", "datetime": "STRING", "close": "FLOAT", "private": "PRIVATE_TYPE_SENTINEL"},
+        "clock_flags": {"clock_profile": "LEGACY_TIMESTAMP_DATETIME", "datetime_has_timezone": True,
+            "datetime_matches_epoch": False, "epoch_aliases_agree": True, "close_finite_positive": True,
+            "zero_high": False, "private": "PRIVATE_FLAG_SENTINEL"},
+        "raw": "PRIVATE_RAW_BODY_SENTINEL", "exception": "PRIVATE_EXCEPTION_SENTINEL"}
+
+
+def test_native_assets_are_sampled_before_the_alias_prefix_that_formerly_hid_iolcama():
+    body = fund_body()
+    body["fci_nav_reads"].update({f"AAA.{i:03}": {"stage": "ASSET_INFO", "state": "SYMBOL_NOT_FOUND"}
+                                 for i in range(80)})
+    result = probe.native_fund_source_state(body)
+    assert result["symbol_count"] == 81 and result["truncated"]
+    assert len(result["symbols"]) == 64 and result["symbols"][0]["symbol"] == "IOLCAMA"
+    assert result["native_asset_symbols"] == result["native_asset_symbols_returned"] == 1
+    assert result["native_asset_symbols_omitted"] == 0
+    assert result["sample_order"] == "NATIVE_IOL_ASSET_REFERENCES_THEN_OTHER_SYMBOLS"
+
+
+def test_normalization_policy_and_diagnostic_survive_fci_and_eod_projection_without_values():
+    body = fund_body()
+    body["fci_nav_reads"]["IOLCAMA"].update(normalization_policy="rc6.iol.daily-bar-clock.v2", normalization_diagnostic=normalization())
+    fci = probe.native_fund_source_state(body)["symbols"][0]["read"]
+    eod = eod_body()
+    eod["entries"]["YPFD|BCBA"].update(normalization_policy="rc6.iol.daily-bar-clock.v2", normalization_diagnostic=normalization())
+    entry = probe.native_eod_source_state(eod)["entries"][1]
+    assert fci["normalization_policy"] == entry["normalization_policy"] == "rc6.iol.daily-bar-clock.v2"
+    assert fci["normalization_diagnostic"] == entry["normalization_diagnostic"]
+    diagnostic = fci["normalization_diagnostic"]
+    assert diagnostic["row_count"] == 4 and diagnostic["response_sha256"] == "f" * 64
+    assert diagnostic["clock_flags"]["datetime_matches_epoch"] is False
+    assert diagnostic["first_bar_field_types"]["timestamp"] == "INTEGER"
+    assert "PRIVATE_" not in json.dumps(diagnostic)
+    assert set(diagnostic["first_bar_field_types"]) == {"timestamp", "datetime", "close"}
+
+
+def test_learning_report_summary_keeps_state_cause_cursor_and_hash_binding_without_ledgers():
+    body = {"schema": "rc6.scalping-retrospective.v1", "algorithm": "rc6.scalping-retained-audit.v2",
+        "source": "RETAINED_NATIVE_PAPER_SQLITE", "state": "PARTIAL", "reason": "SCALPING_RECORDED_READ_BUDGET",
+        "known_at": AT.isoformat(), "source_cutoff_at": AT.isoformat(), "paper_dataset_id": "PRIVATE_DATASET_SENTINEL",
+        "release_sha": "2" * 40, "capture_release_sha": "1" * 40, "processing_module_sha256": "a" * 64,
+        "real_orders_sent": 0, "coverage": {"candidate_source_rows": 100001, "candidate_rows_scanned": 50000,
+            "all_retained_rows_scanned": False, "captured_cycle_manifest": "b" * 64,
+            "continuation": {"stage": "CANDIDATES", "run_id": 8, "candidate_cursor": 50000, "resumable": True,
+                             "raw": "PRIVATE_CURSOR_SENTINEL"}},
+        "counts": {"candidate_rows": 50000, "private_account": 123},
+        "issues": {"ROW_OR_TIME_BUDGET": 1, "PRIVATE_ISSUE_SENTINEL": 17},
+        "totals": {"unreconciled_spot_positions": 0, "spot_realized_net_by_currency": {"ARS": "PRIVATE_MONEY_SENTINEL"}},
+        "candidate_records": [{"private": "PRIVATE_CANDIDATE_SENTINEL"}], "operations": [{"private": "PRIVATE_TICKET_SENTINEL"}]}
+    result = probe.native_learning_report_state(body)
+    assert result["state"] == "PARTIAL" and result["reason"] == body["reason"]
+    assert result["release_sha"] == "2" * 40 and result["processing_module_sha256"] == "a" * 64
+    assert result["dataset_sha256"] == sha256(body["paper_dataset_id"].encode()).hexdigest()
+    assert result["coverage"]["continuation"] == {"stage": "CANDIDATES", "run_id": 8, "candidate_cursor": 50000, "resumable": True}
+    assert result["counts"] == {"candidate_rows": 50000} and result["issues"] == {"ROW_OR_TIME_BUDGET": 1}
+    assert result["totals"] == {"unreconciled_spot_positions": 0}
+    assert "PRIVATE_" not in json.dumps(result)
