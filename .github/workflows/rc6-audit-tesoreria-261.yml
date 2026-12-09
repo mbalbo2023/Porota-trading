@@ -24,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: '8c4394c0fa193b0204d3e5343fbd4e3f3cc81619'
+          ref: 'd38968065618cb8990137208373b268c469ddf2a'
           persist-credentials: false
 
       - name: Verify the recovered postflight evidence
@@ -52,45 +52,118 @@ jobs:
         run: |
           "$RUNNER_TEMP/tesoreria-venv/bin/python" -B - <<'PY'
           from datetime import datetime, timezone
+          from inspect import getsource
           import json
           import os
           from pathlib import Path
           import re
           from playwright.sync_api import Error, sync_playwright
           from scripts import rc6_dashboard_playwright_postdeploy as visual
+          from scripts import porota_actions_host as host
 
           folder = Path(os.environ["RUNNER_TEMP"]) / "tesoreria-261"
-          runtime = json.loads((folder / "runtime.json").read_text())
+          runtime = host.decode_receipt((folder / "runtime.json").read_bytes())
           expected = visual.coordinates(runtime)
-          report = {**expected, "observed_at": datetime.now(timezone.utc).isoformat(),
-                    "state": "BLOQUEADO", "read_only": True, "real_orders_sent": 0, "probes": []}
+          host.validate_runtime_receipt(runtime, expected, 0)
+          observed = {key: runtime[key] for key in ("source_sha", "source_tree", "image_id", "attempt",
+                                                    "deployment_sha", "roles", "database")}
+          scan = """
+          import json, os, pathlib, re, sys
+          expected=json.loads(sys.argv[1])
+          sha=expected["source_sha"]
+          assert os.getuid()==os.geteuid()>0 and re.fullmatch("[a-f0-9]{40}",sha)
+          source=pathlib.Path.home()/".local/state/porota-rc6/releases"/sha/"source"
+          assert not any(p.is_symlink() for p in (source,*source.parents))
+          sys.path.insert(0,str(source))
+          from scripts.porota_rootless_host import Identity, DB_RELATIVE, database_snapshot
+          from scripts.porota_rootless_jobs import scheduler_lock, verified_host
+          from pathlib import Path
+          root=Path("/opt/porota-trading")
+          identity=Identity.current()
+          with scheduler_lock(identity):
+              manager,current,_=verified_host(root,identity)
+              assert all(current[k]==v for k,v in expected.items())
+              assert database_snapshot(root/DB_RELATIVE)==expected["database"]
+              answer=manager.docker.call("container","exec",current["roles"]["dashboard"],
+                                       "python","-B","-c",sys.argv[2],timeout=25)
+              print(answer)
+          """
+          sql = """
+          import json,sqlite3
+          from cg_paper_workspace import database_path
+          with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.2) as conn:
+              conn.execute("PRAGMA query_only=ON")
+              rows=conn.execute('''SELECT event_at,length(CAST(detail AS BLOB)),
+                  CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END
+                  FROM paper_events INDEXED BY idx_shadow_event_type_at_jd WHERE event_type='FCI_PAPER_TICK'
+                  AND julianday(event_at)<=julianday('2026-12-09T15:43:09.097165+00:00')
+                  ORDER BY julianday(event_at) DESC,id DESC LIMIT 12''').fetchall()
+              result=[]
+              for observed,size,raw in rows:
+                  try:
+                      value=json.loads(raw) if raw is not None else None
+                  except (ValueError,RecursionError):
+                      result.append({"event_at":observed,"bytes":size,"shape":"TRUNCATED_OR_INVALID_JSON"})
+                      continue
+                  result.append({"event_at":observed,"bytes":size,"shape":"VALID_OBJECT" if isinstance(value,dict)
+                                 else "NOT_A_JSON_OBJECT",
+                                 "release_matches":isinstance(value,dict) and
+                                    value.get("release")==[__SOURCE_SHA__,__SOURCE_TREE__]})
+              print(json.dumps(result))
+          """
+          sql = sql.replace("__SOURCE_SHA__", repr(expected["source_sha"])).replace("__SOURCE_TREE__", repr(expected["source_tree"]))
+          with host.connection(os.environ) as (ssh, _, __):
+              probe = host.ssh_run(ssh, ["/usr/bin/python3", "-I", "-B", "-c", scan, json.dumps(observed), sql], timeout=40)
+          host.require(probe.returncode==0, "FCI_LEGACY_READ_DIAGNOSTIC_FAILED")
+          legacy = json.loads(probe.stdout)
+          (folder / "fci-sql-shapes.json").write_text(json.dumps(legacy, sort_keys=True) + "\n")
+
+          # Run the fixed decoder from the reviewed Actions checkout. The
+          # tunnel, dashboard, database and release checks remain installed #261.
+          shared_import = "from cg_paper_workspace import database_path\n"
+          fixed_source = visual.SOURCE_PROBE.replace("fci_source_receipt, ", "", 1).replace(
+              shared_import, shared_import + getsource(visual.fci_source_receipt) + "\n", 1)
+          bootstrap = visual.REMOTE_INIT.split("sys.argv = [str(script)", 1)[0]
+          visual.REMOTE_INIT = bootstrap + (
+              "import json\nsys.path.insert(0,str(script.parents[1]))\n"
+              "from scripts import rc6_dashboard_playwright_postdeploy as browser_audit\n"
+              "browser_audit.SOURCE_PROBE = " + repr(fixed_source) + "\n"
+              "browser_audit.serve(json.loads(sys.argv[2]),pathlib.Path(sys.argv[3]))\n")
+          report = {"schema": visual.SCHEMA, "state": "NO_VERIFICADO", "routes": [], **expected}
+          isolated = {**expected, "observed_at": datetime.now(timezone.utc).isoformat(),
+                      "state": "BLOQUEADO", "read_only": True, "real_orders_sent": 0, "probes": []}
           try:
-              with visual.dashboard_tunnel(expected, os.environ) as base, sync_playwright() as playwright:
-                  with playwright.chromium.launch(channel="chrome") as browser:
-                      page = browser.new_page(viewport={"width": 1440, "height": 900}, service_workers="block")
-                      page.set_default_timeout(5000)
-                      report["probes"].append({"http_status": page.goto(base + "/trading/tesoreria",
-                                              wait_until="domcontentloaded").status})
-                      panel = page.locator("[data-fci-paper]")
-                      report["probes"].append({"panels": panel.count(), "headings": panel.get_by_role("heading").count(),
-                          "disclosures": panel.locator("details").count(), "summary_matches_by_disclosure": [
-                              element.locator("summary").count() for element in panel.locator("details").all()]})
-                      visual.audit_fci_paper(page, base, report, installed=True)
-              report["state"] = "OBSERVED"
+              with visual.dashboard_tunnel(expected, os.environ) as base:
+                  with sync_playwright() as playwright:
+                      with playwright.chromium.launch(channel="chrome") as browser:
+                          page = browser.new_page(viewport={"width": 1440, "height": 900}, service_workers="block")
+                          page.set_default_timeout(5000)
+                          page.goto(base + "/trading/tesoreria", wait_until="domcontentloaded")
+                          visual.audit_fci_paper(page, base, isolated, installed=True)
+                          isolated["state"] = "OBSERVED"
+                          (folder / "fci-browser.json").write_text(json.dumps(isolated, sort_keys=True) + "\n")
+                  report["retrospective_reports"] = visual.export_release_reports(base, runtime, folder / "reports")
+                  visual.navigate(base, report, installed=True)
+              visual.require_full_coverage(report)
+              report.update(state="VERIFICADO", real_orders_sent=0, browser="chromium", read_only=True)
           except Error as exc:
               message = str(exc)
               location = re.match(r"(Locator|APIRequestContext|Page)\.([a-z_]+):", message)
-              report.update(playwright_origin=location.group(0)[:-1] if location else "PLAYWRIGHT_ERROR",
-                  strict_match="strict mode violation" in message, timeout="Timeout" in message,
-                  disconnected="Target page, context or browser has been closed" in message,
-                  clicked_intercepted="intercepts pointer events" in message,
-                  fci_symbol_selector="data-fci-symbol" in message, fci_policy_selector="data-fci-policy" in message,
-                  device_summary_selector="summary" in message, source_endpoint="__rc6_readonly_source_evidence" in message)
+              isolated.update(playwright_origin=location.group(0)[:-1] if location else "PLAYWRIGHT_ERROR",
+                  socket_closed="socket hang up" in message or "ECONNRESET" in message,
+                  strict_match="strict mode violation" in message, timeout="Timeout" in message)
+              report["reason"] = "FCI_OR_DASHBOARD_PLAYWRIGHT_ERROR"
           except ValueError as exc:
               report["reason"] = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,96}", str(exc)) else "FCI_DIAGNOSTIC_VALUE_ERROR"
-          (folder / "fci-browser.json").write_text(json.dumps(report, sort_keys=True) + "\n")
-          print({key: value for key, value in report.items() if key not in {"fci_paper", "dashboard_cid"}})
-          raise SystemExit(0 if report["state"] == "OBSERVED" else 1)
+          (folder / "fci-browser.json").write_text(json.dumps(isolated, sort_keys=True) + "\n")
+          report = visual.write_receipt(folder / "dashboard-fixed-browser.json", report)
+          passed = host.audit_promotion(runtime, report, operation="deploy",
+                                        host_succeeded=True, dashboard_succeeded=report["state"] == "VERIFICADO")
+          (folder / "revalidated-runtime.json").write_text(json.dumps(runtime, sort_keys=True) + "\n")
+          print({"legacy_shapes": {shape: sum(r["shape"]==shape for r in legacy) for shape in {r["shape"] for r in legacy}},
+                 "fci": isolated["state"], "visual": report["state"], "reason": report.get("reason"),
+                 "integral": passed}, flush=True)
+          raise SystemExit(0 if passed else 1)
           PY
 
       - name: Preserve the exact read-only browser receipt
@@ -98,6 +171,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rc6-fci-browser-261
-          path: ${{ runner.temp }}/tesoreria-261/fci-browser.json
+          path: |
+            ${{ runner.temp }}/tesoreria-261/fci-browser.json
+            ${{ runner.temp }}/tesoreria-261/fci-sql-shapes.json
+            ${{ runner.temp }}/tesoreria-261/dashboard-fixed-browser.json
+            ${{ runner.temp }}/tesoreria-261/revalidated-runtime.json
           if-no-files-found: warn
           retention-days: 30
