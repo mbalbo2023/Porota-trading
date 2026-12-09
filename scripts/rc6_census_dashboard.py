@@ -12,13 +12,13 @@ from zoneinfo import ZoneInfo
 
 from playwright.sync_api import Error, expect, sync_playwright
 
+from rc6_counterfactual_close import RULES
 from rc6_trader_dashboard.components import number, operator_text
 from rc6_trader_dashboard.view_common import CAPACITY, SOURCES, SOURCE_DETAIL
 from scripts.rc6_dashboard_playwright_postdeploy import dashboard_tunnel
 
 
 PATH = "/analitica/contrafactuales"
-RULES = "rc6.entry-profile-comparison.v2"
 
 
 def choose_session(page, session):
@@ -32,32 +32,56 @@ def verify_rows(page, sample):
     rows = page.locator("#main-table tbody tr[data-row]")
     expect(rows).to_have_count(len(sample))
     matched_reasons = 0
-    for row, (symbol, profile, outcome, reason) in zip(rows.all(), sample):
-        if symbol:
-            expect(row.locator('td[data-label="Ticker"]')).to_have_text(symbol)
-        expect(row.locator('td[data-label="Comparación"] [data-status]')).to_have_attribute("data-status", outcome)
+    observed_lines = 0
+    for row, decision in zip(rows.all(), sample):
+        if decision["factual_action"]:
+            expect(row.locator('td[data-label="Motor actual"]')).to_have_text(operator_text(decision["factual_action"]))
         button = row.locator("button[data-detail-dialog]")
         button.click()
         dialog = row.get_by_role("dialog")
         expect(dialog).to_be_visible()
-        expect(dialog.locator("dt", has_text="Perfil SHADOW").locator("xpath=following-sibling::dd[1]")).to_have_text(operator_text(profile))
-        if reason:
-            expect(dialog.locator("dt", has_text="Límite / fundamento").locator("xpath=following-sibling::dd[1]")).to_have_text(operator_text(reason))
+        observed_lines += sum(bool(line.strip()) for line in dialog.inner_text().splitlines())
+        if decision["source_hash"]:
+            expect(detail_value(dialog, "Huella de la evidencia congelada")).to_have_text(decision["source_hash"])
+        if decision["factual_reason"]:
+            expect(detail_value(dialog, "Motivo del motor")).to_have_text(operator_text(decision["factual_reason"]))
             matched_reasons += 1
+        for label, displayed, description in (("aggressive", "Agresivo", "agresivo"),
+                                                ("conservative", "Conservador", "conservador"),
+                                                ("balanced", "Balanceado", "balanceado")):
+            profile = decision["profiles"][label]
+            action = profile["action"] if profile["state"] == "VERIFIED" else None
+            display = ("Consideraría abrir" if action == "CANDIDATE_OPEN" else action or
+                       ("Sin evaluación independiente" if label == "conservative" else "Sin evaluación acreditada"))
+            cell = (detail_value(dialog, displayed) if label == "balanced"
+                    else row.locator(f'td[data-label="{displayed}"]'))
+            expect(cell).to_have_text(operator_text(display))
+            reason = profile["reason"]
+            if reason:
+                expect(detail_value(dialog, f"Motivo del perfil {description}")).to_have_text(operator_text(reason))
+                matched_reasons += 1
         page.keyboard.press("Escape")
         expect(dialog).to_be_hidden()
         expect(button).to_be_focused()
-    return {"rows_matched": len(sample), "reason_codes_matched": matched_reasons}
+    return {"rows_matched": len(sample), "reason_codes_matched": matched_reasons,
+            "visible_detail_lines_read": observed_lines}
+
+
+def detail_value(dialog, label):
+    return dialog.locator("dt", has_text=re.compile(r"^" + re.escape(label) + r"$")).locator("xpath=following-sibling::dd[1]")
 
 
 def verify_totals(page, entry):
-    for outcome, count in entry["comparison_counts"].items():
-        card = page.locator(".metric-card").filter(has=page.get_by_role("heading", name=outcome, exact=True))
-        expect(card.locator(".metric-value")).to_have_text(number(count, 2))
-        expect(card).to_contain_text(entry["rules"])
-        expect(card).to_contain_text(f"revisión {entry['revision']}")
-    total = sum(entry["comparison_counts"].values())
+    total = entry["decisions"]
     expect(page.locator('nav[aria-label="Paginación de main-table"]')).to_contain_text(f"de {number(total, 0)}")
+    panel = page.locator("#main-table-panel")
+    button = panel.get_by_role("button", name="Estado de lectura", exact=True)
+    button.click()
+    dialog = panel.get_by_role("dialog")
+    expect(dialog).to_be_visible()
+    expect(dialog).to_contain_text(f"Rueda {entry['session']} · revisión {entry['revision']} · {entry['rules']}")
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
     return total
 
 
@@ -79,7 +103,7 @@ def audit(url, entries, result):
                         result["stage"] = f"FILTER_{width}_{day}"
                         choose_session(page, day)
                         total = verify_totals(page, entry)
-                        sample = entry["comparison_sample"]
+                        sample = entry["decision_sample"]
                         result["stage"] = f"DETAILS_{width}_{day}"
                         first = verify_rows(page, sample[:10])
                         result["checks"].append({"viewport_width": viewport["width"], "session": day,
@@ -88,7 +112,9 @@ def audit(url, entries, result):
                             result["stage"] = f"PAGINATION_{width}_{day}"
                             with page.expect_navigation(wait_until="domcontentloaded"):
                                 page.get_by_role("link", name="Mostrar 10 más", exact=True).click()
-                            assert parse_qs(urlsplit(page.url).query) == {"rueda": [day], "offset": ["10"]}
+                            query = parse_qs(urlsplit(page.url).query)
+                            assert query == {"rueda": [day], "rules": [entry["rules"]],
+                                             "revision": [str(entry["revision"])], "offset": ["10"]}
                             assert verify_totals(page, entry) == total
                             second = verify_rows(page, sample[10:])
                             result["checks"].append({"viewport_width": viewport["width"], "session": day,
@@ -96,7 +122,7 @@ def audit(url, entries, result):
                     result["stage"] = f"UNPUBLISHED_SESSION_{width}"
                     choose_session(page, "1999-01-01")
                     expect(page.locator("#main-table tbody tr[data-row]")).to_have_count(0)
-                    expect(page.locator(".metric-value", has_text="Sin medición")).to_have_count(4)
+                    expect(page.locator("#main-table td.empty")).to_be_visible()
     assert result["javascript_errors"] == 0
 
 

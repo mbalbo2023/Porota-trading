@@ -266,10 +266,11 @@ def selected_session(page, url, receipt, result, output, labels):
         if path=='/analitica/contrafactuales':
             from rc6_census_dashboard import RULES, verify_rows, verify_totals
             entries=(runtime.get('postclose_session_receipts') or {}).get('learning_store',{}).get('closures',[])
-            entries=[e for e in entries if e.get('session')==day and e.get('rules')==RULES and e.get('reconciled')]
+            entries=[e for e in entries if e.get('session')==day and e.get('rules')==RULES and e.get('reconciled')
+                     and isinstance(e.get('decision_sample'), list)]
             if len(entries)==1:
                 out.update(sql_total_matched=verify_totals(page,entries[0]),
-                           **verify_rows(page,entries[0].get('comparison_sample',[])[:10]))
+                           **verify_rows(page,entries[0]['decision_sample'][:10]))
             else:
                 out['sql']='NO_UNIQUE_RECONCILED_COHORT'
 

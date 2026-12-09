@@ -1608,7 +1608,7 @@ def source_wheel_audit(database, observer, operator):
 def learning_store_receipt(database, at, *, target_session=None):
     """Reconcile the installed PAPER dataset with already-committed learning rows."""
     from cg_paper_workspace import artifact_root
-    from rc6_counterfactual_close import DB_NAME, OUTCOMES, PREVIOUS_RULES, RULES
+    from rc6_counterfactual_close import DB_NAME, OUTCOMES, PREVIOUS_RULES, PROFILE_LABELS, RULES, _decision_page
     from scripts.porota_rootless_host import Hold, no_alias
 
     session = target_session or at.astimezone(ART).date().isoformat()
@@ -1668,19 +1668,31 @@ def learning_store_receipt(database, at, *, target_session=None):
                     actual = dict.fromkeys(OUTCOMES, 0)
                     actual.update(dict(db.execute("SELECT outcome,count(*) FROM comparisons WHERE closure_id=? GROUP BY outcome",
                                                   (row["id"],)).fetchall()))
+                    profiles = dict(db.execute("""SELECT r.profile,count(*) FROM comparisons r
+                        JOIN evidence e USING(closure_id,decision_key)
+                        WHERE r.closure_id=? AND e.kind='DECISION' AND r.evaluated_at<=? GROUP BY r.profile""",
+                                               (row["id"], row["completed_at"])))
+                    decisions = evidence.get("DECISION", 0)
+                    expected_profiles = dict.fromkeys(PROFILE_LABELS, decisions) if decisions else {}
+                    projected["comparisons_by_profile"] = profiles
                     projected["reconciled"] = (
                         bool(projected["manifest"]) and actual == totals
-                        and evidence.get("DECISION", 0) == projected["decisions"]
+                        and decisions == projected["decisions"]
                         and evidence.get("AUXILIARY", 0) == projected["auxiliary"]
                         and sum(evidence.values()) == projected["receipts"]
-                        and sum(actual.values()) == 2 * evidence.get("DECISION", 0))
+                        and profiles == expected_profiles
+                        and sum(actual.values()) == sum(profiles.values()))
+                    if target_session and projected["reconciled"]:
+                        _, sample, _, _ = _decision_page(db, row, 0, 20, {})
+                        projected["decision_sample"] = [{
+                            "source_hash": item["source_hash"] if re.fullmatch(r"[a-f0-9]{64}", item["source_hash"] or "") else None,
+                            "factual_action": code(item["factual_decision"]),
+                            "factual_reason": learning_reason(item["factual_reason"]),
+                            "profiles": {label: {"action": code(item.get(label)), "state": code(item.get(label + "_state")),
+                                                  "reason": learning_reason(item.get(label + "_reason"))}
+                                         for label in PROFILE_LABELS.values()},
+                        } for item in sample]
                     if target_session:
-                        projected["comparison_sample"] = [[symbol, profile, outcome, learning_reason(reason)]
-                                                          for symbol, profile, outcome, reason in db.execute("""
-                            SELECT e.symbol,r.profile,r.outcome,substr(r.reason,1,120)
-                            FROM comparisons r JOIN evidence e USING(closure_id,decision_key)
-                            WHERE r.closure_id=? AND r.evaluated_at<=?
-                            ORDER BY r.decision_key,r.profile LIMIT 20""", (row["id"], row["completed_at"]))]
                         grouped_insufficient = Counter()
                         for producer, reason, amount in db.execute("""
                             SELECT CASE WHEN decision_key LIKE 'scalping-native:%' OR decision_key LIKE 'SCALPING:%'
