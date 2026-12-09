@@ -674,15 +674,22 @@ def database_snapshot(path):
 
 def pending_native_fund_handoff(connection, at):
     """Verify same-session subscription liabilities under the candidate ledger contract."""
+    from ak_byma_calendar import es_dia_habil_operativo
     from bs_instrument_contracts import aware_datetime
-    from co_market_sessions_hf6 import TZ, byma_paper_spot_open
+    from co_market_sessions_hf6 import BYMA_PAPER_SPOT, TZ
     from rc6_fund_paper_runtime import validate_native_lifecycle
+    from scripts.porota_release import ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS
     from scripts.rc6_paper_deploy_preflight import MAX_OPEN_PER_FAMILY
 
-    require(byma_paper_spot_open(at), "PAPER_EXIT_CONTINUITY_OPEN_FUND")
-    session = at.astimezone(TZ).date()
+    local = aware_datetime(at).astimezone(TZ)
+    session = local.date()
+    # Same-day NAV cannot be applied. The writer may be replaced after close
+    # while the entire Actions host-command budget still fits before midnight.
+    command_deadline = local + timedelta(seconds=ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS)
+    require(es_dia_habil_operativo(session) and local.time() >= BYMA_PAPER_SPOT.regular_open
+            and command_deadline.date() == session, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
     connection.row_factory = sqlite3.Row
-    liabilities = connection.execute("""SELECT lifecycle_id,state FROM paper_family_lifecycle
+    liabilities = connection.execute("""SELECT lifecycle_id,state,updated_at FROM paper_family_lifecycle
         WHERE family='FCI' AND state<>'REDEEMED' LIMIT ?""", (MAX_OPEN_PER_FAMILY + 1,)).fetchall()
     require(0 < len(liabilities) <= MAX_OPEN_PER_FAMILY, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
     for fund in liabilities:
@@ -692,8 +699,10 @@ def pending_native_fund_handoff(connection, at):
         require(len(events) == 1 and events[0]["to_state"] == "SUBSCRIBE_REQUESTED",
                 "PAPER_EXIT_CONTINUITY_OPEN_FUND")
         try:
-            require(aware_datetime(events[0]["occurred_at"]).astimezone(TZ).date() == session,
-                    "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+            opened_at = aware_datetime(events[0]["occurred_at"])
+            require(opened_at.astimezone(TZ).date() == session, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+            require(opened_at <= local and aware_datetime(fund["updated_at"]) == opened_at,
+                    "PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED")
             # The native settlement contract requires the subscription day's
             # NAV and rejects its publication on that same local date.
             validate_native_lifecycle(connection, fund["lifecycle_id"], at)

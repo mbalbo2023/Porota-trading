@@ -29,6 +29,8 @@ FIELDS = frozenset({"schema", "source_sha", "source_tree", "image_id", "image_si
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+# The Actions host command allows for image loading, startup and receipts.
+ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS = 2400
 
 
 def _require(condition, reason):

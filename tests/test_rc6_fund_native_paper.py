@@ -9,6 +9,8 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
 import os
+from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -17,7 +19,7 @@ from bv_paper_runtime import broker_from_environment
 import rc6_fund_paper_runtime as runtime
 import rc6_paper_family_lifecycle as lifecycle
 import rc6_paper_admission_gate as spot_gate
-from rc6_fund_nav_history import merge_history
+from rc6_fund_nav_history import frozen_histories, frozen_native_assets, merge_history
 from scripts import rc6_operator_paper_rearm as operator
 from tests.test_rc6_a180_operator_rearm import prepared
 from tests.test_rc6_iol_native_fund_history import capture, bar
@@ -95,6 +97,89 @@ def test_same_session_native_fund_carries_the_original_unpriced_liability(native
         with pytest.raises(host.Hold, match="PAPER_EXIT_CONTINUITY_OPEN_FUND"):
             host.pending_native_fund_handoff(connection, at + timedelta(days=1))
     assert states(store) == ["SUBSCRIBE_REQUESTED"]
+
+
+def test_postclose_native_fund_handoff_preserves_and_resumes_all_five_liabilities(native, monkeypatch):
+    from scripts import porota_rootless_host as host
+
+    store, broker, clock, reference, publish, tick, _ = native
+    funds = ("ADBAICA", "ADBARFA", "CNXPOPA", "CONIOLA", "CONRETO")
+    assets = frozen_native_assets()
+    marks = frozen_histories()
+    monkeypatch.setenv("PAPER_RISK_PER_TRADE", "0.002")
+    reference.unlink()
+    for symbol in funds:
+        publish(price=marks[symbol]["2026-12-04"]["nav"], symbol=symbol, description=assets[symbol]["description"])
+    opened = tick()
+    statuses = {row["symbol"]: row["state"] for row in opened["instrument_results"]}
+    reasons = {row["symbol"]: row["code"] for row in opened["instrument_results"]}
+    assert statuses == dict.fromkeys(funds, "SUBSCRIBE_REQUESTED"), reasons
+    lifecycle_ids = [runtime.PREFIX + OPEN[:10] + ":" + symbol for symbol in funds]
+    opening_cash = broker._cash(OPEN, "ARS")
+    assert opening_cash < Decimal("1000000")
+    clock[0] = "2026-12-09T18:23:00-03:00"
+    assert tick()["code"] == "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING"
+    cutoff = datetime.fromisoformat(clock[0])
+
+    class HostClock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cutoff.astimezone(tz)
+
+    monkeypatch.setattr(host, "datetime", HostClock)
+    path = Path(store.path)
+    before = host.database_snapshot(path)
+    with host.paper_exit_handoff(path, before, allow_native_fund_handoff=True) as carried:
+        assert carried == len(funds)
+        assert all(states(store, key) == ["SUBSCRIBE_REQUESTED"] for key in lifecycle_ids)
+        with store.connect() as writer:
+            writer.execute("PRAGMA busy_timeout=0")
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                writer.execute("BEGIN IMMEDIATE")
+    assert host.database_snapshot(path) == before
+    assert broker._cash(clock[0], "ARS") == opening_cash
+
+    clock[0] = "2026-12-10T12:00:00-03:00"
+    for symbol in funds:
+        publish("2026-12-09", "10", symbol=symbol, description=assets[symbol]["description"])
+    restarted = PaperStore(store.path)
+    resumed = runtime.run_tick(restarted, datetime.fromisoformat(clock[0]))
+    assert {row["symbol"]: row["state"] for row in resumed["instrument_results"]} == dict.fromkeys(funds, "SETTLED")
+    assert all(states(restarted, key) == ["SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED"]
+               for key in lifecycle_ids)
+    assert broker._cash(clock[0], "ARS") == opening_cash
+    assert host.database_snapshot(path) == before
+
+
+@pytest.mark.parametrize("when,settled", [
+    ("2026-12-09T23:20:00-03:00", False),
+    ("2026-12-10T18:23:00-03:00", False),
+    ("2026-12-10T18:23:00-03:00", True),
+])
+def test_postclose_handoff_blocks_day_rollover_older_and_priced_positions(native, when, settled):
+    from scripts import porota_rootless_host as host
+
+    store, _, clock, _, publish, tick, _ = native
+    tick()
+    if settled:
+        clock[0] = "2026-12-10T12:00:00-03:00"
+        publish("2026-12-09", "10")
+        assert tick()["state"] == "SETTLED"
+    with store.connect() as connection:
+        with pytest.raises(host.Hold, match="PAPER_EXIT_CONTINUITY_OPEN_FUND"):
+            host.pending_native_fund_handoff(connection, datetime.fromisoformat(when))
+
+
+def test_postclose_handoff_rejects_a_ledger_clock_after_the_current_instant(native):
+    from scripts import porota_rootless_host as host
+
+    store, _, _, _, _, tick, _ = native
+    tick()
+    with store.connect() as connection:
+        connection.execute("UPDATE paper_family_lifecycle SET updated_at=? WHERE lifecycle_id=?",
+                           ("2026-12-09T20:00:00-03:00", KEY))
+        with pytest.raises(host.Hold, match="PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED"):
+            host.pending_native_fund_handoff(connection, datetime.fromisoformat("2026-12-09T18:23:00-03:00"))
 
 
 def test_native_entry_uses_real_owner_release_gate_without_spot_go_or_signer(native):
