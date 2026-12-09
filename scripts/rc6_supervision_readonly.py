@@ -4616,7 +4616,8 @@ def native_source_diagnostic(product, tree, slot, request):
                     "raw_rows_exported": False}
         at = datetime.now(timezone.utc)
         if request.get("postclose_receipt") is True:
-            postclose = postclose_session_receipts(database, current, at)
+            postclose = postclose_session_receipts(database, current, at,
+                                                  target_session=at.astimezone(ART).date().isoformat())
             campaign = native_campaign_receipt(database, current, current["deployment_sha"], postclose["session"])
         after = database_snapshot(database)
         require(after == before and type(after.get("real_orders_sent")) is int and after["real_orders_sent"] == 0,
