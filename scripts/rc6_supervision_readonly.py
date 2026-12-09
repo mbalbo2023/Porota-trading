@@ -4272,6 +4272,18 @@ def live_coverage_observation(manager, current, database, cuts, at, *, screen_12
         for name, data in families.items():
             data["distinct_pairs"] = len(unique.get(name, ()))
         fci = paper_fci_session_subscriptions(db, at, current["source_sha"], current["source_tree"])
+        sqlite_rows = db.execute("""SELECT event_at,event_type,
+            CASE WHEN instr(detail,'SQLITE_BUSY')>0 THEN 'SQLITE_BUSY'
+                 WHEN instr(detail,'SQLITE_LOCKED')>0 THEN 'SQLITE_LOCKED'
+                 WHEN instr(detail,'SQLITE_INTERRUPT')>0 THEN 'SQLITE_INTERRUPT'
+                 ELSE 'OperationalError' END
+            FROM paper_events WHERE id>=(SELECT MAX(id)-3000 FROM paper_events)
+            AND julianday(event_at)>=julianday(?) AND julianday(event_at)<=julianday(?)
+            AND (instr(detail,'OperationalError')>0 OR instr(detail,'SQLITE_BUSY')>0
+                OR instr(detail,'SQLITE_LOCKED')>0 OR instr(detail,'SQLITE_INTERRUPT')>0)
+            ORDER BY id DESC LIMIT 40""", (opening.isoformat(),at.isoformat())).fetchall()
+        screen["sqlite_events"] = [{"at": clock(when), "event": code(event), "class": error}
+                                  for when, event, error in sqlite_rows if code(event)]
         if screen_1238:
             screen["screen_1238"] = screen_1238_runtime_receipts(db, database, current, points)
         if cold_1318:
@@ -4329,8 +4341,11 @@ def live_coverage_observation(manager, current, database, cuts, at, *, screen_12
                                     ("database disk image is malformed", "MALFORMED_DATABASE"),
                                     ("interrupted", "QUERY_INTERRUPTED"),
                                 ) if phrase in lower), None)
+                                message = line.partition(" ")[2]
+                                structured = payload(message)
+                                shape = native_source_fields(structured, codes=("event", "event_type", "stage", "reason_code"))
                                 sqlite_failures.append({"at": stamp, "phase": phase[1] if phase else None,
-                                                       "sqlite_code": sqlite_code[0] if sqlite_code else None, "cause": cause})
+                                    "sqlite_code": sqlite_code[0] if sqlite_code else None, "cause": cause, **shape})
                             if signal == "Traceback":
                                 trace = []
                             elif trace:
