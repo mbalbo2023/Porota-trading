@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import sqlite3
 
 import pytest
 
@@ -141,3 +142,164 @@ def test_legacy_buy_reason_presence_and_hash_do_not_relabel_a_human_reason(nativ
     assert case["original_reason_present"] is True and case["reason_sha256"] == sha256(reason.encode()).hexdigest()
     assert case["original_reason_code"] is None and case["projected_reason_class"] == "PATRIMONIAL_ADMISSION_REJECTED"
     assert case["projected_class_is_original_code"] is False and reason not in json.dumps(report)
+
+
+@pytest.mark.parametrize(("passed", "expected"), [
+    ([True], "RECORDED_GATE_PASSED"),
+    ([False], "RECORDED_GATE_FAILED"),
+    ([False, False], "RECORDED_GATE_FAILED"),
+    ([True, False], "RECORDED_GATE_CONFLICT"),
+    ([False, True], "RECORDED_GATE_CONFLICT"),
+    ([0, 1, "false", None], "HISTORICAL_ECONOMIC_EXPECTATION_NOT_RETAINED"),
+    ([], "HISTORICAL_ECONOMIC_EXPECTATION_NOT_RETAINED"),
+])
+def test_mutable_economic_gate_distinguishes_false_conflict_and_absence(native, passed, expected):
+    _, store = native
+    with store.connect() as db:
+        position(db, "economic", opened="2026-08-31T14:09:12+00:00", closed="2026-08-31T17:09:12+00:00")
+        for index, value in enumerate(passed):
+            db.execute("""INSERT INTO trade_gate_evaluations VALUES(NULL,'2026-08-31T14:09:12+00:00',?,
+                'GGAL','APPROVE','NOT_USED','APPROVE','OPENED_SIMULATED','RECORDED','economic',?)""",
+                ("economic-" + str(index), json.dumps({"economics": {"passed": value}})))
+    report = read_report(retrospective.materialize(at=AT))
+    row, = report["operations"]
+    assessment = row["entry_assessment"]
+    assert assessment["economic_correctness"] == expected
+    assert assessment["state"] == ("RECORDED_GATE_ADMISSION" if passed else "HISTORICAL_INPUTS_NOT_RETAINED")
+    assert assessment["edge_state"] == assessment["correctness"] == "NO_VERIFICADO"
+    assert row["ledger_state"] == "RECONCILED"
+
+
+def test_six_retained_august_false_bits_remain_false_without_recreating_unretained_binding_mode(native):
+    """Regression of the six old RC3-HF1 false receipts documented in P7."""
+    _, store = native
+    with store.connect() as db:
+        for index in range(6):
+            key = "rc3-hf1-false-" + str(index)
+            position(db, key, opened="2026-08-31T14:09:12+00:00", closed="2026-08-31T17:09:12+00:00")
+            db.execute("UPDATE paper_positions SET strategy_version='paper-momentum-v17.0-rc3-hf1' WHERE paper_id=?", (key,))
+            db.execute("""INSERT INTO trade_gate_evaluations VALUES(NULL,'2026-08-31T14:09:12+00:00',?,
+                'GGAL','APPROVE','NOT_USED','APPROVE','OPENED_SIMULATED','RECORDED',?,?)""",
+                (key, key, json.dumps({"economics": {"passed": False}})))
+    report = read_report(retrospective.materialize(at=AT))
+    assert len(report["operations"]) == 6
+    for row in report["operations"]:
+        evidence = row["entry_assessment"]
+        assert evidence["recorded_economics"]["passed"] is False
+        assert evidence["economic_correctness"] == "RECORDED_GATE_FAILED"
+        assert evidence["state"] == "RECORDED_GATE_ADMISSION"
+        assert evidence["edge_state"] == evidence["correctness"] == "NO_VERIFICADO"
+        assert "economics_mode" not in evidence
+
+
+@pytest.mark.parametrize("mutation", ["absent", "wrong_predicate", "wrong_columns"])
+def test_decision_partial_index_is_a_read_requirement_not_reader_owned_ddl(native, mutation):
+    path, store = native
+    with store.connect() as db:
+        position(db, "p", opened="2026-10-01T17:00:00+00:00", closed="2026-10-02T19:00:00+00:00")
+        db.execute("DROP INDEX " + retrospective.DECISION_INDEX)
+        if mutation != "absent":
+            columns = "symbol" if mutation == "wrong_columns" else "id"
+            predicate = retrospective.DECISION_PREDICATE if mutation == "wrong_columns" else "action='BUY'"
+            db.execute("CREATE INDEX " + retrospective.DECISION_INDEX + " ON paper_decisions(" + columns + ") WHERE " + predicate)
+        before = tuple(db.execute("SELECT count(*),sum(id) FROM paper_fills").fetchone())
+    inode = path.stat().st_ino
+    summary = retrospective.materialize(at=AT)
+    report = read_report(summary)
+    assert report["state"] == "NO_VERIFICADO" and report["totals"] is None
+    assert report["reason"] == "RETROSPECTIVE_DECISION_INDEX_REQUIRED"
+    assert report["failure_phase"] == summary["failure_phase"] == "PAPER_DECISIONS"
+    assert set(report["coverage"]["tables"]) == {"paper_positions", "paper_fills"}
+    with store.connect() as db:
+        assert tuple(db.execute("SELECT count(*),sum(id) FROM paper_fills").fetchone()) == before
+        if mutation == "absent":
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (retrospective.DECISION_INDEX,)).fetchone() is None
+    assert path.stat().st_ino == inode
+    if mutation == "absent":
+        # Migration is the normal startup path invoked by the release hook;
+        # the reader neither changes the source schema nor copies the source.
+        store.init_db()
+        assert read_report(retrospective.materialize(at=AT))["state"] == "COMPLETE"
+
+
+def test_native_sqlite_interrupt_reports_failed_decision_phase_without_partial_totals(native, monkeypatch):
+    _, store = native
+    with store.connect() as db:
+        position(db, "p", opened="2026-10-01T17:00:00+00:00", closed="2026-10-02T19:00:00+00:00")
+    rows = retrospective.Reader.rows
+
+    def interrupted_decisions(reader, table, *args, **kwargs):
+        if table == "paper_decisions":
+            reader.conn.set_progress_handler(lambda: 1, 1)
+        return rows(reader, table, *args, **kwargs)
+
+    monkeypatch.setattr(retrospective.Reader, "rows", interrupted_decisions)
+    summary = retrospective.materialize(at=AT)
+    report = read_report(summary)
+    assert report["reason"] == "RETROSPECTIVE_QUERY_TIME_BUDGET"
+    assert report["failure_phase"] == summary["failure_phase"] == "PAPER_DECISIONS"
+    assert report["totals"] is None and report["coverage"]["all_retained_rows_read"] is False
+    assert set(report["coverage"]["tables"]) == {"paper_positions", "paper_fills"}
+
+
+def test_sparse_intent_index_avoids_dense_hold_feature_scan_under_same_vm_budget(native):
+    """117534 source decisions / 706 intents reproduce the installed density.
+
+    SQLite VM work gives a deterministic scan budget; this test does not rely
+    on the CI machine's cache or pretend that a wall-time increase is a fix.
+    """
+    path, store = native
+    # Small payloads retain the real row density and planner work while keeping
+    # the regression inexpensive inside the immutable replay container.
+    features = json.dumps({"retained_hold_input": "fixture_only"})
+    with store.connect() as db:
+        db.execute("DROP INDEX " + retrospective.DECISION_INDEX)
+        db.executemany("""INSERT INTO paper_decisions VALUES(?,'PRODUCTION_PAPER','DENSITY',?,
+            '2026-12-04T15:00:00+00:00','GGAL',?,'.5','RECORDED',?)""",
+            ((identifier, "density-" + str(identifier),
+              "BUY" if identifier % 332 == 0 else "SELL" if identifier % 166 == 0 and identifier <= 117196 else "HOLD",
+              features) for identifier in range(1, 117535)))
+        # Keep exactly the retained 706 actionable rows, dispersed throughout
+        # the source; newer HOLD rows must not shrink the native denominator.
+        db.execute("UPDATE paper_decisions SET action='HOLD' WHERE id>117196")
+        assert db.execute("SELECT count(*) FROM paper_decisions WHERE " + retrospective.DECISION_PREDICATE).fetchone()[0] == 706
+    fields = "id source strategy_version decision_key decided_at symbol action score reason"
+    expressions = [f"CASE WHEN length(CAST({name} AS BLOB))<={1000 if name == 'reason' else 256} THEN {name} END AS {name}"
+                   for name in fields.split()]
+    legacy_sql = "SELECT " + ",".join(expressions) + " FROM paper_decisions WHERE " + retrospective.DECISION_PREDICATE + " LIMIT ?"
+    vm_calls = 0
+    vm_limit = 200
+
+    def bounded_vm():
+        nonlocal vm_calls
+        vm_calls += 1
+        return int(vm_calls > vm_limit)
+
+    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+        assert any(row[3] == "SCAN paper_decisions" for row in db.execute("EXPLAIN QUERY PLAN " + legacy_sql, (200001,)))
+        db.set_progress_handler(bounded_vm, 1000)
+        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+            db.execute(legacy_sql, (200001,)).fetchall()
+    store.init_db()  # The canonical additive migration creates the sparse index.
+    statements = []
+    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        read = retrospective.Reader(db)
+        vm_calls = 0
+        db.set_progress_handler(bounded_vm, 1000)
+        db.set_trace_callback(statements.append)
+        rows = read.rows("paper_decisions", fields, 200000, where=retrospective.DECISION_PREDICATE)
+        assert len(rows) == 706 and len({row["id"] for row in rows}) == 706
+        assert all(row["action"] in {"BUY", "SELL"} for row in rows)
+        assert db.total_changes == 0 and vm_calls < vm_limit
+        plan = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + legacy_sql, (200001,))]
+        assert any("USING INDEX " + retrospective.DECISION_INDEX in row for row in plan)
+        assert any(" INDEXED BY " + retrospective.DECISION_INDEX in sql for sql in statements)
+        assert not any(sql.lstrip().upper().startswith(("CREATE ", "INSERT ", "UPDATE ", "DELETE ", "ALTER ")) for sql in statements)
+    report = read_report(retrospective.materialize(at=AT))
+    assert report["state"] == "COMPLETE"
+    assert report["coverage"]["simulated_order_intents"] == 706
+    assert report["limits"]["query_seconds"] == 5
+    assert report["totals"]["unreconciled_spot_positions"] == 0

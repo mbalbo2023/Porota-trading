@@ -310,3 +310,103 @@ multiplicadores de los SELL reales. No halló un error demostrado de signo o
 unidad. La relación estática objetivo/stop/costos no es expectativa estadística
 ni edge fuera de muestra. No corresponde optimizar retrospectivamente los
 parámetros sólo porque una alternativa habría ganado más después.
+
+## Promote 257 y evidencia de la causa física
+
+El 8/12 a las 21:58 ART, [Promote 257](https://github.com/mbalbo2023/Porota-trading/actions/runs/48199859822)
+instaló la fuente `7c9a55e5e9a36e495b2b4b250613a4512fd9735f`. El
+[recibo físico](https://github.com/mbalbo2023/Porota-trading/actions/runs/48199859822/artifacts/16237345299)
+acredita instalación, salud inicial, signer FI `ACTIVE_PAPER` y 900 replays
+aislados en 20 dominios. Conservó la DB dev64769/inode789823, modo
+`PRODUCTION_PAPER / SIMULATION`, guard `BLOCKED` y `real_orders_sent=0`.
+El ZIP verificado tiene SHA256
+`9313b1aa452c15ade872af0169b4667a96d2a6da76d1319ab6c904ca4c061ccb`.
+
+El workflow quedó **BLOQUEADO** antes de Playwright con
+`LEARNING_RELEASE_REFRESH_INCOMPLETE`. El
+[censo 123](https://github.com/mbalbo2023/Porota-trading/actions/runs/48203317728)
+encontró el reporte P7 del corte instalado en `NO_VERIFICADO` por
+`RETROSPECTIVE_QUERY_TIME_BUDGET`. Ese estado hace fallar el refresh.
+El relay descartó el motivo del productor y dejó sólo el código global.
+Artefacto 16237367775, ZIP SHA256
+`e11c503952c41814b256a9eaace6cbd0c6cbb1f07177ee4d9a69662f94abbc0f`.
+
+El mismo censo encontró 21 identidades FCI nativas. Hubo 18 rechazos del
+histórico, dos consultas vacías y una serie con NAV. Las 18 muestras
+rechazadas tenían `timestamp` y `datetime` compatibles en la primera
+barra. Dieciséis rechazaron fecha duplicada o fuera de ventana y dos
+devolvieron 14 filas para diez fechas. En EOD, el guard de cardinalidad
+rechazó dos barras de GGAL, PAMP y SUPV y tres de YPFD antes de evaluar
+la fecha. BMA conservó su captura válida. AL30 y AL35 mostraron el
+mismo rechazo en la cohorte de referencia.
+
+La [especificación REST de IOL](https://developers.iolinversiones.com/api/llms)
+describe una barra diaria y los campos `timestamp` y `datetime`.
+La consulta primaria conectada para 28/11–7/12 devolvió cinco barras
+para IOLCAMA y ADBARFA, y la del 4/12 devolvió una para GGAL y YPFD.
+Los conteos distintos del Droplet se acreditan por su diagnóstico
+tipado. Se conserva la incertidumbre sobre el contenido económico de
+las filas adicionales. La aceptación exige NAV y plazo coincidentes por
+fondo y una barra EOD inequívoca para las cinco series obligatorias.
+
+P8 publicó un corte completo de **100.201 filas**, con 99.332 candidatos y
+869 ciclos. La partición contabiliza cada candidato. Los 869 ciclos
+carecen del reloj o las claves explícitas necesarias para vincularlos.
+El resultado acredita cobertura del histórico retenido y conserva el
+límite de atribución causal. El censo del journal comprueba por separado
+los hashes publicados y las tablas de trabajo.
+
+El [censo 122](https://github.com/mbalbo2023/Porota-trading/actions/runs/48202452826)
+confirmó la publicación de las revisiones 2 del 8/12 a las 22:03:41 ART.
+El código instalado concilió las marcas de ambos meses con seis cauciones
+maduras y la anulación SUPV de efecto cero. El
+[censo 124](https://github.com/mbalbo2023/Porota-trading/actions/runs/48204593001)
+comparó el SQL con el dashboard autenticado en escritorio y tablet.
+Coincidieron los valores, las muestras, los cortes y el estado de
+reconstrucción. Noviembre obtuvo +0,0237067338% con un cierre y muestra
+REM de 1,8%, equivalente a −1,7448853303% real estimado. Diciembre parcial
+hasta el 4/12 obtuvo −1,0876455026% y conserva la separación del REM del
+mes completo. El IPC observado sigue sin publicarse.
+
+Los dos recibos del contraste son 16237616274 (SQL, ZIP SHA256
+`68b81f5d7f50d05ddb7a3cc8f3e0fce0e6d84debaf5c6b777fd61cc57d4ec9a2`)
+y 16238105211 (Playwright, ZIP SHA256
+`f6ca9093610226ecc751455ee0bf6952d8033c0f8d6dbd005c3defbae02a3ac5`).
+La comparación vinculó el hash del SQL a la evidencia visual y registró
+dos GET, cero errores JS y cero consultas a proveedores. El resto de las
+rutas y los hitos del 257 conservan su estado de validación pendiente.
+
+### Corrección de la causa y defensas
+
+- **P7.** La reconstrucción canónica del cuerpo de fallo, con la misma
+  identidad, corte y tablas completadas, coincide con el SHA256 físico
+  `8b325a58f138a48c72fbf7fa082afe44e739b6a446ce8a10a7331a1548ae7c37`.
+  Alcanzó 160 posiciones y 365 fills y se detuvo durante la lectura de
+  `paper_decisions`. El arranque normal crea un índice parcial para las
+  intenciones BUY y SELL de PAPER. El lector utiliza ese índice en
+  SQLite de solo lectura, conserva el presupuesto de cinco segundos y
+  registra la fase exacta de un fallo. La regresión compara la lectura
+  anterior y el índice con 117.534 decisiones y 706 intenciones.
+  Una evaluación económica registrada en `false` queda visible como
+  rechazo del gate. Dos evaluaciones contradictorias quedan identificadas.
+- **FCI y EOD.** El parser v3 separa cantidad de filas de cantidad de fechas.
+  Valida identidad y reloj de cada fila, selecciona la ventana exacta ART
+  y conserva el hash de la respuesta completa. Sólo agrupa NAV u OHLCV
+  económicamente idénticos. Guarda los relojes del grupo y la cantidad de
+  filas de borde excluidas. Una contradicción mantiene el HOLD y deja
+  diagnóstico por fecha sin valores del proveedor. La regresión usa datos
+  primarios del rango exacto y casos sintéticos para las cardinalidades
+  observadas. El cambio reintenta una vez los negativos del parser v2 con
+  el dueño y el presupuesto de IOL vigentes.
+- **Acreditación FCI.** El recibo del release usa el mismo binding nativo
+  del motor PAPER para los fondos ARS con NAV y plazo. Acredita la lectura
+  del mismo símbolo, sus relojes y el plazo publicado. El conteo de estos
+  fondos se mantiene separado del conteo de NAVs. Esto acredita insumos
+  del motor. La admisión de rueda depende de sus propios controles.
+- **Postflight y hitos.** El host conserva un resumen tipado del hijo fallido
+  con origen, hash, fase, razón y predicados fallidos. El capturador de
+  Actions valida los campos antes de adjuntarlos al recibo. El productor
+  existente de M0/M1 corre después de FCI/EOD y antes de la auditoría
+  histórica, con la identidad de SQLite verificada. Si el aprendizaje falla,
+  el cierre integral sigue BLOQUEADO y los hitos conservan su observación
+  diaria del release instalado.

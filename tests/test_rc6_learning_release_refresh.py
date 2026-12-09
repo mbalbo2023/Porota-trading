@@ -14,6 +14,7 @@ def native(tmp_path, monkeypatch):
     monkeypatch.setenv("PAPER_V17_DB_PATH", str(path))
     monkeypatch.setenv("PAPER_INITIAL_CAPITAL_ARS", "1000")
     monkeypatch.setenv("POROTA_BUILD_SHA", "c" * 40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "d" * 40)
     monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path / "market"))
     store = runtime_store(path)
     with store.connect() as db:
@@ -89,7 +90,10 @@ def test_fci_summary_reads_received_history_and_preserves_nav_first_knowledge(na
     ref = {"schema":"rc6-iol-family-reference-v1", "source":"IOL_REST", "real_money_authorized":False,
            "decision_effect":"OBSERVE_ONLY", "fci_asset_references":{symbol:{"asset":symbol,"currency":"ARS",
            "market":"BCBA","transport":"IOL_REST","description":"Test fund", "term":"A-24HS", "observed_at":first_at.isoformat()}},
-           "fci_nav_histories":{symbol:history}}
+           "fci_nav_histories":{symbol:history},
+           "fci_nav_reads":{symbol:{"symbol":symbol, "market":"BCBA", "currency":"ARS",
+           "state":history["last_read_state"], "response_sha256":history["last_response_sha256"],
+           "attempted_at":history["last_read_at"]}}}
     root = Path(release.os.environ["POROTA_IOL_SHADOW_ROOT"])
     root.mkdir()
     (root / "iol_family_reference_latest.json").write_text(json.dumps(ref))
@@ -99,6 +103,22 @@ def test_fci_summary_reads_received_history_and_preserves_nav_first_knowledge(na
     row = result["symbols"][0]
     assert row["nav_freshness"] == "REQUIRED_NAV_AVAILABLE" and row["last_read_state"] == "NO_BARS_RETURNED"
     assert row["nav_known_at"] == first_at.isoformat() and row["last_read_at"] == retry_at.isoformat()
+    assert result["native_ars_inputs_verified"] == 1
+    assert result["paper_entry_authority"] is False
+    native_proof = row["native_paper_source"]
+    assert native_proof["provider_bar_at"] == bar_at.isoformat()
+    assert native_proof["nav_response_sha256"] == first["last_response_sha256"]
+    assert native_proof["terms_source"] == "IOL_PUBLIC_CHANNEL_DATED"
+    assert native_proof["redemption_business_days"] in (0, 1, 2)
+
+    # The aggregates alone can still be positive when the source-read receipt
+    # belongs to a different symbol. The normal PAPER binding must reject it.
+    ref["fci_nav_reads"][symbol]["symbol"] = "ADBARFA"
+    (root / "iol_family_reference_latest.json").write_text(json.dumps(ref))
+    rejected = release._fci_metadata(store, datetime(2026, 12, 8, 16, tzinfo=timezone.utc))
+    assert rejected["dated_terms_ready"] == rejected["required_nav_ready"] == 1
+    assert rejected["native_ars_inputs_verified"] == 0
+    assert rejected["symbols"][0]["reason"] == "FCI_NATIVE_IDENTITY_OR_READ_AMBIGUOUS"
 
 
 def test_active_session_defers_postclose_learning_and_still_publishes_native_retrospectives(native):

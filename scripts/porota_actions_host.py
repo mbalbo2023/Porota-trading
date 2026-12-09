@@ -400,7 +400,17 @@ def scheduler_postflight(ssh, release, role, source):
         return evidence
     reason = (failure if isinstance(failure, str) and re.fullmatch(r'[A-Z_0-9]{1,96}', failure)
               else 'SCHEDULER_PROBE_CONTRACT_UNVERIFIED')
-    return {**unverified, 'reason': reason, 'exit_code': proc.returncode}
+    evidence = {**unverified, 'reason': reason, 'exit_code': proc.returncode}
+    if role == 'release_evidence' and reason in {
+            'LEARNING_RELEASE_REFRESH_INCOMPLETE', 'LEARNING_RELEASE_RECEIPT_INVALID',
+            'LEARNING_RELEASE_RECEIPT_OVERSIZE'} and 'learning_failure' in receipt:
+        from scripts.porota_rootless_jobs import learning_failure_receipt_valid
+        diagnostics = receipt['learning_failure']
+        if learning_failure_receipt_valid(diagnostics, release):
+            evidence['learning_failure'] = diagnostics
+        else:
+            evidence['diagnostic_error'] = 'LEARNING_FAILURE_RECEIPT_INVALID'
+    return evidence
 
 
 def installed_iol_postflight(ssh, stage, release, attempt, operation, *, timeout):

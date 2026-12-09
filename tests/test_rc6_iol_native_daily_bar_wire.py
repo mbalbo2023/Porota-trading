@@ -61,7 +61,7 @@ def test_connected_native_rows_reach_owner_writer_and_joint_nav_terms_without_fa
     assert source["paper_policy"]["nav_reference_model"] == "LAST_KNOWN_NAV_PAPER_MODEL"
 
 
-@pytest.mark.parametrize("bad", ["alias", "date", "timezone", "nan", "boolean", "future", "duplicate", "identity"])
+@pytest.mark.parametrize("bad", ["alias", "date", "timezone", "nan", "boolean", "future", "conflict", "identity"])
 def test_bad_native_rows_fail_closed_and_keep_sanitized_specific_diagnostics(
         iol_gateway, tmp_path, bad):
     transport, args, tick = setup_collector(iol_gateway, tmp_path, "IOLCAMA")
@@ -80,8 +80,8 @@ def test_bad_native_rows_fail_closed_and_keep_sanitized_specific_diagnostics(
         first["time"] = True
     elif bad == "future":
         first.update(date="2026-12-09", time=int((AT + timedelta(days=1)).timestamp()))
-    elif bad == "duplicate":
-        rows.append(deepcopy(first))
+    elif bad == "conflict":
+        rows.append({**first, "close": first["close"] + 1})
     else:
         first["currency"] = "USD"
     # Unknown keys/strings must not escape through the error diagnostic.

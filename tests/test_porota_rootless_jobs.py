@@ -253,7 +253,7 @@ class DispatcherTests(unittest.TestCase):
         with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
              patch.object(jobs, "database_snapshot", return_value=self.current["database"]) as identity:
             result = jobs.run_release_evidence(root=self.root, identity=self.identity)
-        self.assertEqual(identity.call_count, 2)
+        self.assertEqual(identity.call_count, 3)
         self.assertEqual(path.stat().st_ino, inode)
         self.assertEqual(path.stat().st_mode & 0o7777, 0o600)
         self.assertEqual(result["commands"][0]["details"], {**details, "native_eod": eod_details(self.current["source_sha"])})
@@ -295,7 +295,7 @@ class DispatcherTests(unittest.TestCase):
              patch.object(jobs, "database_snapshot", return_value=self.current["database"]), \
              self.assertRaisesRegex(host.Hold, "LEARNING_RELEASE_REFRESH_INCOMPLETE"):
             jobs.run_release_evidence(root=self.root, identity=self.identity)
-        self.assertFalse(any("validation_projection" in cmd for cmd in self.calls))
+        self.assertEqual(sum("validation_projection" in cmd for cmd in self.calls), 1)
 
     def test_release_evidence_preserves_intraday_deferred_scope_and_zero_source_availability(self):
         details = release_details(self.current["source_sha"])
