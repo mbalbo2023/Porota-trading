@@ -214,6 +214,35 @@ def test_position_stop_first_crossing_partial_fills_rebound_and_historical_measu
     assert [f["hora"] for f in closed["exit_fills"]] == [partial.observed_at,final.observed_at]
     assert sum(Decimal(f["cantidad"]) for f in closed["exit_fills"]) == Decimal(initial["quantity"])
     assert len({f.label for f in view_common.CLOSES}) == len(view_common.CLOSES)
+
+    from bs4 import BeautifulSoup
+    from rc6_trader_dashboard.components import value_html
+    from rc6_trader_dashboard.navigation import BY_KEY
+    from rc6_trader_dashboard.views_live import render
+
+    with Store(ledger.path, now=at(160)) as store:
+        document = render(Projection(store), BY_KEY["en-vivo"], "cierres")
+    dialog = BeautifulSoup(document, "html.parser").select_one("tr[data-row] dialog")
+    details = {group.dt.get_text(): group.dd for group in dialog.select(".dialog-body > .facts > div")}
+    assert details["Instrumento"].get_text() == closed["symbol"] and "Ticker" not in details
+    assert all(label in details for label in ("Familia", "Mercado", "Moneda", "Settlement"))
+    assert details["Permanencia máxima registrada al abrir"].time["datetime"] == closed["maxhold_at"]
+    assert details["Salida de fin de rueda registrada al abrir"].time["datetime"] == closed["eod_at"]
+    sales = details["Ventas simuladas"].select("ol > li")
+    assert len(sales) == len(closed["exit_fills"])
+    assert details["Ventas simuladas"].parent.get("class") == ["exit-fills-fact"]
+    for recorded, sale in zip(closed["exit_fills"], sales):
+        shown = {group.dt.get_text(): group.dd for group in sale.select("dl.facts > div")}
+        assert shown["Asiento del ledger"].get_text() == str(recorded["asiento"])
+        assert shown["Hora de ejecución"].time["datetime"] == recorded["hora"]
+        assert shown["Hora de ejecución"].time.get_text().endswith(" ART")
+        for label, amount in (("Cantidad ejecutada", "cantidad"), ("Precio de ejecución", "precio"),
+                              ("Costo de la venta", "costo")):
+            assert Decimal(shown[label].data["value"]) == Decimal(recorded[amount])
+        assert shown["Precio de ejecución"].select_one(".currency").get_text() == closed["currency"]
+        assert shown["Costo de la venta"].select_one(".currency").get_text() == closed["currency"]
+    fills_field = next(field for field in view_common.CLOSE_DETAIL(closed) if field.key == "exit_fills")
+    assert closed["exit_fills_reason"] in value_html({**closed, "exit_fills": []}, fills_field)
     assert closed["entry_authority"] and closed["expected_economics"] and closed["admission_at"]
     assert Decimal(closed["realized_net_return"]).is_finite()
     assert closed["trajectory_coverage"]["libros válidos"] == 3 and Decimal(closed["mfe"]) < 3

@@ -146,7 +146,7 @@ def test_capacity_remains_unverified_outside_open_or_without_current_evidence():
 
 
 def test_header_preserves_factual_off_baseline_for_measured_live_cut():
-    destination = DESTINATIONS[0]
+    destination = next(item for item in DESTINATIONS if item.key == "en-vivo")
     runtime = {"mode": "PRODUCTION_PAPER", "session_state": "MARKET_CLOSED",
                "ppi_auth": "OK", "real_orders_sent": 0,
                "heartbeat_freshness": "FRESH", "market_freshness": "STALE"}

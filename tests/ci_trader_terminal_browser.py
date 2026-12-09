@@ -109,13 +109,16 @@ def serve_fixture(database, *, slow_navigation=False, validation_script_sent=Non
 
 
 def trading_case(page, database, provider, auth_status, *, shadow=False):
-    html, _ = build_page("/trading", {"family_view": "shadow"} if shadow else {}, database)
+    html, _ = build_page("/en-vivo", {}, database)
     page.set_content(html)
     label = "Autenticación IOL REST" if provider == RELEASE_PROVIDER else "Autenticación PPI"
     auth = page.locator("#operational-strip .strip-item").filter(has=page.get_by_text(label, exact=True))
-    assert auth.count() == 1 and auth.is_visible(), f"Trading did not display {label}"
+    assert auth.count() == 1 and auth.is_visible(), f"En Vivo did not display {label}"
     status = auth.locator("[data-status]").get_attribute("data-status")
     assert status == auth_status, f"{label}: {status!r} instead of {auth_status!r}"
+    html, _ = build_page("/trading", {"family_view": "shadow"} if shadow else {}, database)
+    page.set_content(html)
+    assert page.locator("#operational-strip").count() == 0
     return {"market_provider": provider, "authentication_label": label, "authentication_status": status}
 
 

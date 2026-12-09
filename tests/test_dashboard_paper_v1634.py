@@ -170,7 +170,7 @@ def test_vivo_esta_enrutado_al_panel_consolidado(tmp_path, monkeypatch):
             assert respuesta.text.count("id='porota-canonical-nav'") == 1
             assert respuesta.text.count("id='porota-paper-mode'") == 1
             assert "MODO SIMULACIÓN PRODUCTIVA" in respuesta.text
-            assert "href='/sistema/evidencia#evidencia-ordenes-reales'" in respuesta.text
+            assert "id='operational-strip'" not in respuesta.text
             assert "estado actual NO_VERIFICADO" not in respuesta.text
             assert "órdenes reales: NINGUNA" not in respuesta.text
             assert "R" * 40 not in respuesta.text

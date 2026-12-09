@@ -28,7 +28,7 @@ def _real_order_receipt(state, release=None):
             " · Falta un recibo independiente para el corte actual.", "")
 
 
-def render(destination, tab, projection, content):
+def _operational_strip(projection):
     state = projection.runtime
     live = getattr(projection, "live_selection", {"state": "UNAVAILABLE"})
     active_report = live["report"] if live["state"] == "LIVE_SELECTION" else projection.shadow["report"]
@@ -42,24 +42,7 @@ def render(destination, tab, projection, content):
     # clock incorrectly hides a fresh selector during normal native cycles.
     if live["state"] != "LIVE_SELECTION" and (getattr(projection, "selection_due", False) or not projection.shadow_fresh or not active_report.get("as_of")):
         selector = UNKNOWN
-    def current(active):
-        return "aria-current='page'" if active else ""
-    links = "".join(f"<a href='{item.path}' {current(item.key == destination.key)}><span class='nav-icon' aria-hidden='true'>{item.icon}</span>{item.label}</a>" for item in DESTINATIONS)
-    def tab_href(key):
-        params = {k: v for k, v in projection.filters.items() if v and k not in {"offset", "history_cursor"}}
-        path = view_path(destination, key)
-        if destination.key == "analitica" and key not in {"performance", "salidas"}:
-            params.pop("desde", None)
-            params.pop("hasta", None)
-        if destination.key == "riesgo" and key != tab and "exposicion" in (key, tab):
-            params.pop("currency", None)
-        params = desk_query(path, params)
-        return path + ("?" + urlencode(params) if params else "")
-
-    tabs = "".join(f"<a href='{e(tab_href(key))}' {current(key == tab)}>{label}</a>"
-                   for key, label in destination.visible_tabs)
     real_order_count = state.get("real_orders_sent")
-    _, real_order_alert = _real_order_receipt(state)
     if type(real_order_count) is int and real_order_count >= 0:
         order_status = str(real_order_count)
         order_class = " badge-blocked" if real_order_count else ""
@@ -121,7 +104,32 @@ def render(destination, tab, projection, content):
     for label, value in values:
         aria = " role='status' aria-live='polite'" if label == "Órdenes reales" else ""
         strip_parts.append(f"<div class='strip-item'{aria}><b>{e(label)}</b><span>{value}</span></div>")
-    strip = "".join(strip_parts)
+    return "<div class='status-strip' id='operational-strip'>" + "".join(strip_parts) + "</div>"
+
+
+def render(destination, tab, projection, content):
+    state = projection.runtime
+
+    def current(active):
+        return "aria-current='page'" if active else ""
+
+    links = "".join(f"<a href='{item.path}' {current(item.key == destination.key)}><span class='nav-icon' aria-hidden='true'>{item.icon}</span>{item.label}</a>" for item in DESTINATIONS)
+
+    def tab_href(key):
+        params = {k: v for k, v in projection.filters.items() if v and k not in {"offset", "history_cursor"}}
+        path = view_path(destination, key)
+        if destination.key == "analitica" and key not in {"performance", "salidas"}:
+            params.pop("desde", None)
+            params.pop("hasta", None)
+        if destination.key == "riesgo" and key != tab and "exposicion" in (key, tab):
+            params.pop("currency", None)
+        params = desk_query(path, params)
+        return path + ("?" + urlencode(params) if params else "")
+
+    tabs = "".join(f"<a href='{e(tab_href(key))}' {current(key == tab)}>{label}</a>"
+                   for key, label in destination.visible_tabs)
+    strip = _operational_strip(projection) if (destination.key, tab) == ("en-vivo", "resumen") else ""
+    _, real_order_alert = _real_order_receipt(state)
     warning = (f"<div class='notice critical' role='alert'>{e(real_order_alert)}</div>"
                if real_order_alert else "")
     title = dict(destination.tabs)[tab]
@@ -139,7 +147,7 @@ def render(destination, tab, projection, content):
             f"<strong>POROTA TRADING RC6 <span class='muted'>/ {e(destination.label)}</span></strong><span id='porota-paper-mode' aria-label='{e(mode_label)}'>{badge('PAPER / SHADOW ONLY')}<span class='sr-only'>{e(mode_label)}</span></span>"
             "<div class='header-actions'><button class='button menu-button' id='terminal-menu' aria-expanded='false' aria-controls='terminal-sidebar'>Menú</button>"
             "<button class='button' id='refresh-data'>Actualizar datos</button><button class='button' id='auto-refresh' aria-pressed='false'>Activar actualización</button></div></div>"
-            f"<div class='status-strip' id='operational-strip'>{strip}</div></header><nav class='subnav' aria-label='Subvistas de {e(destination.label)}'>{tabs}</nav>"
+            f"{strip}</header><nav class='subnav' aria-label='Subvistas de {e(destination.label)}'>{tabs}</nav>"
             f"<main class='content' id='terminal-content' tabindex='-1' data-view='{destination.key}/{tab}'><div class='page-heading'><h1>{e(destination.label)} <span class='muted'>/ {e(title)}</span></h1><p>{e(destination.question)}</p></div>{warning}{content}</main>"
             "<footer class='footer'><span id='refresh-status' role='status' aria-live='polite'>Actualización manual · pausa durante interacción.</span><a href='#terminal-content'>Arriba</a></footer></div>"
             f"<script>{SCRIPT}</script></body></html>")

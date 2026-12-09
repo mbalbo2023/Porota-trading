@@ -24,6 +24,9 @@ CSS = """
 .result-positive{color:var(--pass);font-weight:800}.result-negative{color:var(--blocked);font-weight:800}.result-neutral{color:var(--muted);font-weight:700}
 .row-dialog{position:fixed;inset:0;width:min(760px,calc(100vw - 24px));max-width:760px;max-height:min(85dvh,850px);margin:auto;padding:0;color:var(--ink);background:var(--panel);border:1px solid #6380a6;border-radius:12px;box-shadow:0 20px 70px #000b;overflow:hidden}
 .row-dialog::backdrop{background:#020817c9}.dialog-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:15px 18px;border-bottom:1px solid var(--line);background:var(--panel2)}.dialog-heading h3{overflow-wrap:anywhere}.dialog-heading form{flex:none}.dialog-body{padding:10px 18px 20px;max-height:calc(min(85dvh,850px) - 76px);overflow:auto;overscroll-behavior:contain}.dialog-body .facts{grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr))}
+.dialog-body > .facts > .exit-fills-fact{grid-column:1/-1}
+.exit-fills-fact ol{margin:4px 0;padding-inline-start:20px}
+.exit-fills-fact li+li{border-top:1px solid var(--line);margin-top:8px;padding-top:4px}
 @media(max-width:600px){.row-dialog{width:calc(100vw - 12px);max-height:90dvh}.dialog-heading{padding:12px;align-items:flex-start}.dialog-heading .button{min-height:44px}.dialog-body{max-height:calc(90dvh - 78px);padding:10px 12px 16px}.dialog-body .facts{grid-template-columns:1fr}}
 """
 
@@ -100,8 +103,9 @@ SCRIPT = r"""
       if(manual && interactionVersion !== requestInteractionVersion) { status.textContent = 'Lectura disponible; se conserva la interacción en curso.'; return; }
       document.getElementById('terminal-content').replaceChildren(...incoming.childNodes);
       for(const id of openDetails) { const el = document.getElementById(id); if(el) el.open = true; }
-      const strip = next.getElementById('operational-strip');
-      if(strip) document.getElementById('operational-strip').replaceChildren(...strip.childNodes);
+      const strip = document.getElementById('operational-strip');
+      const incomingStrip = next.getElementById('operational-strip');
+      if(strip && incomingStrip) strip.replaceChildren(...incomingStrip.childNodes);
       if(focusId) document.getElementById(focusId)?.focus({preventScroll:true});
       window.scrollTo(x,y); status.textContent = 'Datos actualizados; estado de interacción conservado.';
     } catch(_) { status.textContent = 'Lectura no disponible; se conserva la pantalla anterior.'; }

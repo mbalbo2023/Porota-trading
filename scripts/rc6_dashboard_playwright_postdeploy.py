@@ -46,6 +46,7 @@ NAVIGATION_LABELS = {item.path: item.label for item in DESTINATIONS} | {
 SUBROUTES = {item.key: tuple(view_path(item, tab) for tab, _ in item.visible_tabs) for item in DESTINATIONS}
 HISTORICAL_ANNUAL_PATH = "/analitica/anual"
 DETAIL_LIMIT = 60
+DETAIL_CHECKS = ("attempted", "opened", "labels_match", "fields_match", "layout_match", "focus_restored")
 SEMANTIC_PATH = "/__rc6_readonly_source_evidence"
 REPORT_LIMIT = 16 * 1024 * 1024
 RELEASE_REPORTS = {
@@ -403,8 +404,7 @@ def audit_row_details(page, deadline):
     from playwright.sync_api import Error
 
     buttons = page.locator("#terminal-content tr[data-row='true'] button[data-detail-dialog]")
-    observed = {"available": buttons.count(), "attempted": 0, "opened": 0, "labels_match": 0,
-                "fields_match": 0, "focus_restored": 0}
+    observed = {"available": buttons.count(), **dict.fromkeys(DETAIL_CHECKS, 0)}
     findings = []
     for button in buttons.all()[:DETAIL_LIMIT]:
         if time.monotonic() >= deadline:
@@ -423,15 +423,22 @@ def audit_row_details(page, deadline):
                 const dialog = document.getElementById(button.getAttribute('aria-controls'));
                 const normalize = text => (text || '').replace(/\s+/g, ' ').trim();
                 const title = document.getElementById(dialog.getAttribute('aria-labelledby'));
-                const facts = [...dialog.querySelectorAll('dl.facts > div')].map(d => [
-                    normalize(d.querySelector('dt')?.textContent), normalize(d.querySelector('dd')?.textContent)]);
+                const withinViewport = element => {
+                    const box = element?.getBoundingClientRect();
+                    return !!box && box.width > 0 && box.height > 0 && box.left >= -1 && box.top >= -1 &&
+                        box.right <= innerWidth + 1 && box.bottom <= innerHeight + 1;
+                };
+                const facts = [...dialog.querySelectorAll('.dialog-body > dl.facts > div')].map(d => [
+                    normalize(d.querySelector(':scope > dt')?.textContent), normalize(d.querySelector(':scope > dd')?.textContent)]);
                 const rows = [...button.closest('tr').querySelectorAll('td[data-label]:not([data-label="Detalle"])')];
                 return {label: !!title && normalize(button.textContent) === normalize(title.textContent),
+                    layout: withinViewport(dialog) && withinViewport(dialog.querySelector('.dialog-heading button')),
                     fields: facts.length > 0 && rows.every(cell => facts.some(([field, value]) =>
                         field === normalize(cell.dataset.label) && value === normalize(cell.textContent)))};
             }""")
             observed["labels_match"] += int(parity["label"])
             observed["fields_match"] += int(parity["fields"])
+            observed["layout_match"] += int(parity["layout"])
             findings.append(dialog.evaluate(UNKNOWN_AUDIT))
         except Error:
             pass
@@ -512,16 +519,20 @@ def audit_route(page, base_url, path, view, row):
         response = page.goto(target, wait_until="domcontentloaded", timeout=8_000)
     row["http_status"] = response.status if response is not None else None
     content = page.locator("#terminal-content")
+    strip = page.locator("#terminal-header #operational-strip")
+    strip_expected = view == ("en-vivo", "resumen")
     checks = {"HTTP": response is not None and response.status == 200,
               "URL": response is not None and response.url == expected_url and page.url == expected_url,
               "PROJECTION": response is not None and response.headers.get("x-porota-projection") == PROJECTION_SCHEMA,
               "VIEW": content.is_visible() and content.get_attribute("data-view") == "/".join(view),
-              "PAPER": page.locator("#porota-paper-mode").get_attribute("aria-label") == "MODO SIMULACIÓN PRODUCTIVA"}
+              "PAPER": page.locator("#porota-paper-mode").get_attribute("aria-label") == "MODO SIMULACIÓN PRODUCTIVA",
+              "OPERATIONAL_STRIP": (strip.count() == 1 and strip.is_visible()) if strip_expected else strip.count() == 0}
     row["verified"] = all(checks.values())
     if not row["verified"]:
         row["failed_checks"] = [key for key, passed in checks.items() if not passed]
     row["menu_click_verified"] = row["verified"] and row["navigation"] == navigation
     if row["verified"]:
+        row["operational_strip_visible"] = strip_expected
         row["menus"] = audit_menus(page, view)
         row["horizontal_overflow_px"] = page.evaluate("() => Math.max(0, document.documentElement.scrollWidth - innerWidth)")
         row["unverified_labels"] = page.locator("body").evaluate(UNKNOWN_AUDIT)
@@ -1259,9 +1270,11 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
             route.abort()
 
     deadline = time.monotonic() + PROXY_SECONDS - 25
+    desktop = {"width": 1440, "height": 900}
+    tablet = {"width": 800, "height": 1100}
     with sync_playwright() as playwright:
         with playwright.chromium.launch(channel=channel) as browser:
-            context = browser.new_context(viewport={"width": 1440, "height": 900}, service_workers="block")
+            context = browser.new_context(viewport=desktop, service_workers="block")
             context.route("**/*", restrict)
             page = context.new_page()
             page.set_default_timeout(5_000)
@@ -1298,19 +1311,25 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
                         if path == "/trading/tesoreria":
                             audit_fci_paper(page, base_url, receipt, installed=installed)
                         row["first_page_details"] = audit_row_details(page, deadline - 30)
+                        page.set_viewport_size(tablet)
+                        try:
+                            row["tablet_first_page_details"] = audit_row_details(page, deadline - 30)
+                        finally:
+                            page.set_viewport_size(desktop)
                         audit_controls(page, row, deadline - 30)
                 except Error:
                     row.update(verified=False, reason="DASHBOARD_VIEW_UNVERIFIED")
                 row["elapsed_ms"] = round((time.monotonic() - started) * 1000)
 
             details = [row["first_page_details"] for row in receipt["routes"] if "first_page_details" in row]
-            receipt["first_page_details"] = {key: sum(row[key] for row in details)
-                                             for key in ("available", "attempted", "opened", "labels_match",
-                                                         "fields_match", "focus_restored")}
+            tablet_details = [row["tablet_first_page_details"] for row in receipt["routes"] if "tablet_first_page_details" in row]
+            for name, observations in (("first_page_details", details), ("tablet_first_page_details", tablet_details)):
+                receipt[name] = {key: sum(row[key] for row in observations) for key in ("available", *DETAIL_CHECKS)}
             checks = [row["unverified_labels"] for row in receipt["routes"] if "unverified_labels" in row]
             checks += [row["controls_unverified_labels"] for row in receipt["routes"]
                        if "controls_unverified_labels" in row]
             receipt["unverified_labels"] = unknown_rollup(checks + [row["unverified_labels"] for row in details])
+            receipt["tablet_detail_labels"] = unknown_rollup([row["unverified_labels"] for row in tablet_details])
             receipt["menu_navigation_count"] = sum(row.get("menu_click_verified", False) for row in receipt["routes"])
             receipt["javascript_error_count"] = len(errors)
             require(all(row["verified"] for row in receipt["routes"]), "DASHBOARD_ROUTES_FAILED")
@@ -1334,16 +1353,24 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
             milestone_expected = source_evidence(page, base_url, "validation") if installed else None
             audit_milestones(page, receipt, expected=milestone_expected)
 
-            page.set_viewport_size({"width": 800, "height": 1100})
+            page.set_viewport_size(tablet)
             page.locator("#terminal-menu").click()
             expect(page.locator("#porota-canonical-nav")).to_be_visible()
             page.locator("#porota-canonical-nav a[href='/']").click()
             expect(page.locator("#terminal-content")).to_have_attribute("data-view", "inicio/resumen")
             page.locator("#refresh-data").click()
             expect(page.locator("#refresh-status")).to_contain_text("Datos actualizados")
+            expect(page.locator("#operational-strip")).to_have_count(0)
+            page.locator("#terminal-menu").click()
+            page.locator("#porota-canonical-nav a[href='/en-vivo']").click()
+            expect(page.locator("#terminal-content")).to_have_attribute("data-view", "en-vivo/resumen")
+            expect(page.locator("#operational-strip")).to_be_visible()
+            page.locator("#refresh-data").click()
+            expect(page.locator("#refresh-status")).to_contain_text("Datos actualizados")
+            expect(page.locator("#operational-strip")).to_be_visible()
             receipt["mobile_navigation_and_refresh"] = True
             audit_learning_receipts(page, base_url, receipt, installed=installed, milestone_expected=milestone_expected)
-            page.set_viewport_size({"width": 1440, "height": 900})
+            page.set_viewport_size(desktop)
             audit_analytics_history(page, base_url, receipt)
             audit_cash_receipts(page, base_url, receipt)
             receipt["javascript_error_count"] = len(errors)
@@ -1356,13 +1383,14 @@ def require_full_coverage(receipt):
         ("primary_destinations_match", "subview_destinations_match", "active_primary", "active_subview")),
         "DASHBOARD_MENU_COVERAGE_INCOMPLETE")
     detail_counts = receipt["first_page_details"]
+    tablet_details = receipt["tablet_first_page_details"]
+    require(tablet_details["available"] == detail_counts["available"], "DASHBOARD_TABLET_DETAIL_COVERAGE_INCOMPLETE")
     later = [row["later_page_details"] for row in receipt["routes"] if "later_page_details" in row]
     selection = receipt["selected_identity"]
     require(selection["state"] == "CHECKED" and len(selection["routes"]) == 4,
             "DASHBOARD_EXACT_IDENTITY_UNVERIFIED")
-    for counts in (detail_counts, *later, *(row["details"] for row in selection["routes"])):
-        require(all(counts[key] == counts["available"] for key in
-                    ("attempted", "opened", "labels_match", "fields_match", "focus_restored")),
+    for counts in (detail_counts, tablet_details, *later, *(row["details"] for row in selection["routes"])):
+        require(all(counts[key] == counts["available"] for key in DETAIL_CHECKS),
                 "DASHBOARD_DETAIL_COVERAGE_INCOMPLETE")
     require(all(row["controls"]["filters"] == 0 for row in receipt["routes"] if row["path"] in UNFILTERED_DESKS),
             "DASHBOARD_RETIRED_SEARCH_CONTROLS_VISIBLE")
@@ -1373,7 +1401,7 @@ def require_full_coverage(receipt):
                 and controls["filters"] == controls["filters_checked"] and controls["pagination"] != "BLOQUEADO",
                 "DASHBOARD_CONTROL_COVERAGE_INCOMPLETE")
     require(sum(receipt[key]["total"] for key in ("unverified_labels", "milestone_unverified_labels",
-                                                "secondary_unverified_labels"))
+                                                "secondary_unverified_labels", "tablet_detail_labels"))
             + selection["unverified_labels"]["total"]
             + receipt["learning_receipts"]["milestone_unverified_labels"]["total"] == 0,
             "DASHBOARD_GENERIC_LABELS_VISIBLE")
