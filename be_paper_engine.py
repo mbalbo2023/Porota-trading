@@ -51,6 +51,7 @@ def _family_operable(family: str) -> bool:
 
 
 SOURCE = "PRODUCTION_PAPER"
+FCI_PAPER_TICK_DETAIL_LIMIT = 32768
 STRATEGY_VERSION = f"paper-momentum-v{VERSION}"
 # Snapshot contemporáneo de evidencia por decisión. No es un replay, no consulta
 # fuentes externas y no tiene autoridad para modificar la acción PAPER.
@@ -920,9 +921,16 @@ class PaperStore:
             return False
 
     def event(self, kind: str, detail: str, paper_id=None):
+        if kind == "FCI_PAPER_TICK":
+            # The FCI detail is a bounded, release-bound JSON receipt.
+            # A partial document cannot attest the tick or its outcomes.
+            if len(detail.encode("utf-8")) > FCI_PAPER_TICK_DETAIL_LIMIT:
+                raise ValueError("FCI_PAPER_TICK_DETAIL_LIMIT")
+        else:
+            detail = detail[:1000]
         with self.connect() as c:
             c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
-                      (now_iso(), SOURCE, kind, paper_id, detail[:1000]))
+                      (now_iso(), SOURCE, kind, paper_id, detail))
 
     def record_ai(self, q: Quote, result: dict, features: dict):
         with self.connect() as c:

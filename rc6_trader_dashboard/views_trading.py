@@ -186,6 +186,11 @@ def fund_paper_status(p):
         return missing
     row = rows[0]
     tick = json_object(row["detail"])
+    if not tick:
+        return ("<section class='panel' data-fci-paper='NO_VERIFICADO'>" + heading
+                + notice("El último recibo de evaluación FCI quedó incompleto o inválido. "
+                         "Los asientos de suscripción y rescate se consultan en el ledger PAPER.")
+                + "</section>")
     at = tick.get("evaluated_at")
     release = [os.getenv("POROTA_BUILD_SHA", ""), os.getenv("POROTA_CANDIDATE_TREE_SHA", "")]
     code, state = tick.get("code"), tick.get("state")

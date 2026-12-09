@@ -119,8 +119,12 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
             from .iol_capacity import read_cycles, safe_iol_capacity
 
             capacity = safe_iol_capacity(read_cycles(connection, through=at), as_of=at)
-            identities = (capacity["measured_identities"]
-                          if capacity["status"] == "SHADOW_RECOMMENDATION" else None)
+            identities = capacity.get("measured_identities")
+            if live_selection and identities is None:
+                # No identity can enter the live selector using an
+                # unaccredited capacity cut. Keep the catalogue and reasons
+                # visible without a wholesale trade archive read.
+                identities = ()
             for key, window in read_windows(connection, at, identities=identities).items():
                 points, _ = inputs(window)
                 if not event_window_contract(points, at)["passed"]:

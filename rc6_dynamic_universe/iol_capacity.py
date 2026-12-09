@@ -38,7 +38,7 @@ def _rate_receipt(wire):
     if isinstance(window, dict):
         receipt["last_rate_window"] = {key: window[key] for key in (
             "before_per_minute", "after_per_minute", "successful_reads", "paced_successful_reads",
-            "unfunded_ws_read_demand") if key in window}
+            "unfunded_ws_read_demand", "mean_service_ms") if key in window}
     return receipt
 
 
@@ -137,6 +137,8 @@ def _configuration(cycle):
             valid = ((revisions == 0 and effective == seed and reason == "INITIAL_PROFILE") or
                      (revisions > 0 and reason in _GROWTH_REASONS | {"MEASURED_SERVICE_LATENCY"}))
             if effective != calls:
+                # A completed batch may have used the preceding, smaller
+                # budget while its owner proved a one-window increase.
                 valid = valid and "exit_scope_sha256" in budget and _proven_increase(rate, calls)
         else:
             valid = False
@@ -164,12 +166,35 @@ def _follows(previous, current):
     if not rate or rate["rate_mode"] != "AUTO":
         return True
     prior = previous["rate_control"]
-    if not prior or current["budget"]["calls_per_minute"] < prior["capacity_per_minute"]:
+    if not prior:
         return False
+    before = prior["capacity_per_minute"]
+    after = rate["capacity_per_minute"]
     revision = rate["rate_changes_total"] - prior["rate_changes_total"]
-    if rate["capacity_per_minute"] == prior["capacity_per_minute"]:
+    if after < before:
+        return revision == 1 and _proven_service_reduction(rate, before)
+    if current["budget"]["calls_per_minute"] < before:
+        return False
+    if after == before:
         return revision == 0 and rate["rate_reason"] == prior["rate_reason"]
-    return revision == 1 and _proven_increase(rate, prior["capacity_per_minute"])
+    return revision == 1 and _proven_increase(rate, before)
+
+
+def _proven_service_reduction(rate, before):
+    window = rate.get("last_rate_window")
+    if rate.get("rate_reason") != "MEASURED_SERVICE_LATENCY" or not isinstance(window, dict):
+        return False
+    mean = window.get("mean_service_ms")
+    if type(mean) not in (float, int) or not math.isfinite(mean) or mean < .001:
+        return False
+    after = rate["capacity_per_minute"]
+    # The governor reports the mean rounded to three decimals in milliseconds.
+    lower = max(1, math.floor(60000 / (mean + .0005)))
+    upper = max(1, math.floor(60000 / (mean - .0005)))
+    return (window.get("before_per_minute") == before and window.get("after_per_minute") == after
+            and 0 < _wire_count(window["successful_reads"])
+            and _wire_count(window["paced_successful_reads"]) <= window["successful_reads"]
+            and lower <= after <= upper)
 
 
 def _policy_basis(config):

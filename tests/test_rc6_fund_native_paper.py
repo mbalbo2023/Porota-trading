@@ -84,6 +84,19 @@ def states(store, key=KEY):
         return [row[0] for row in db.execute("SELECT to_state FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid", (key,))]
 
 
+def test_same_session_native_fund_carries_the_original_unpriced_liability(native):
+    from scripts import porota_rootless_host as host
+
+    store, _, _, _, _, tick, _ = native
+    tick()
+    at = datetime.fromisoformat(OPEN)
+    with store.connect() as connection:
+        assert host.pending_native_fund_handoff(connection, at) == 1
+        with pytest.raises(host.Hold, match="PAPER_EXIT_CONTINUITY_OPEN_FUND"):
+            host.pending_native_fund_handoff(connection, at + timedelta(days=1))
+    assert states(store) == ["SUBSCRIBE_REQUESTED"]
+
+
 def test_native_entry_uses_real_owner_release_gate_without_spot_go_or_signer(native):
     store, broker, clock, path, publish, tick, directory = native
     assert operator.evaluate_rearm(now=datetime.fromisoformat(OPEN))[0]

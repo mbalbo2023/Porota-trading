@@ -7,7 +7,7 @@ available here.  Initial legacy quiescence belongs to porota_rootless_setup.
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -670,6 +670,68 @@ def database_snapshot(path):
     return {"device": before.st_dev, "inode": before.st_ino,
             "dataset_sha256": hashlib.sha256(str(identity[0][0]).encode()).hexdigest(),
             "paper_mode": "PRODUCTION_PAPER", "real_orders_sent": 0}
+
+
+def pending_native_fund_handoff(connection, at):
+    """Verify same-session subscription liabilities under the candidate ledger contract."""
+    from bs_instrument_contracts import aware_datetime
+    from co_market_sessions_hf6 import TZ, byma_paper_spot_open
+    from rc6_fund_paper_runtime import validate_native_lifecycle
+    from scripts.rc6_paper_deploy_preflight import MAX_OPEN_PER_FAMILY
+
+    require(byma_paper_spot_open(at), "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+    session = at.astimezone(TZ).date()
+    connection.row_factory = sqlite3.Row
+    liabilities = connection.execute("""SELECT lifecycle_id,state FROM paper_family_lifecycle
+        WHERE family='FCI' AND state<>'REDEEMED' LIMIT ?""", (MAX_OPEN_PER_FAMILY + 1,)).fetchall()
+    require(0 < len(liabilities) <= MAX_OPEN_PER_FAMILY, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+    for fund in liabilities:
+        require(fund["state"] == "SUBSCRIBE_REQUESTED", "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+        events = connection.execute("""SELECT occurred_at,to_state FROM paper_family_lifecycle_events
+            WHERE lifecycle_id=? LIMIT 2""", (fund["lifecycle_id"],)).fetchall()
+        require(len(events) == 1 and events[0]["to_state"] == "SUBSCRIBE_REQUESTED",
+                "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+        try:
+            require(aware_datetime(events[0]["occurred_at"]).astimezone(TZ).date() == session,
+                    "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+            # The native settlement contract requires the subscription day's
+            # NAV and rejects its publication on that same local date.
+            validate_native_lifecycle(connection, fund["lifecycle_id"], at)
+        except (ValueError, TypeError, KeyError, ArithmeticError) as error:
+            raise Hold("PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED") from error
+    return len(liabilities)
+
+
+@contextmanager
+def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False):
+    """Reserve the ledger through retirement of its previous writer."""
+    from scripts.rc6_paper_deploy_preflight import EXPOSURES
+
+    path = no_alias(path)
+    try:
+        connection = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=3)
+    except sqlite3.Error as exc:
+        raise Hold("PAPER_EXIT_CONTINUITY_LEDGER_UNVERIFIED") from exc
+    with closing(connection):
+        pending_funds = 0
+        try:
+            # Hold a writer reservation without changing rows so a late entry
+            # cannot commit between the exposure check and retiring its owner.
+            connection.execute("BEGIN IMMEDIATE")
+            require(database_snapshot(path) == database, "DATABASE_CHANGED_IDENTITY")
+            deadline = time.monotonic() + 3
+            connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            for family, table, active in EXPOSURES:
+                row = connection.execute(f"SELECT 1 FROM {table} WHERE status=? LIMIT 1", (active,)).fetchone()
+                require(row is None, f"PAPER_EXIT_CONTINUITY_OPEN_{family.upper()}")
+            fund = connection.execute("SELECT 1 FROM paper_family_lifecycle "
+                                      "WHERE family='FCI' AND state<>'REDEEMED' LIMIT 1").fetchone()
+            if fund is not None:
+                require(allow_native_fund_handoff, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+                pending_funds = pending_native_fund_handoff(connection, datetime.now(timezone.utc))
+        except sqlite3.Error as exc:
+            raise Hold("PAPER_EXIT_CONTINUITY_LEDGER_UNVERIFIED") from exc
+        yield pending_funds
 
 
 def required_free_bytes(release):
@@ -1529,22 +1591,36 @@ class Host:
                     guard()
                 if first_iol:
                     require_iol_cutover_flat(self.root / DB_RELATIVE)
-                self.receipt["phase"] = "QUIESCE"
-                transitioned = True  # A partially failed transition is still a mutation attempt.
-                write_json(journal, self.receipt)
-                provider = self.receipt.get("market_provider", "PPI")
-                publish_release_marker(self.root, release, validated=False, manifest=manifest, provider=provider)
-                if transition:
-                    # Producer and consumer share this process, user lock and
-                    # the bootstrap's root-owned global lock. No supplied flag.
-                    self.receipt["legacy_quiescence"] = transition()
+                protect_exit = False
+                if transition is None and current and "observer" in current["roles"]:
+                    self.receipt["phase"] = "PAPER_EXIT_CONTINUITY"
+                    predecessor = self.check_role(current, "observer")["State"]
+                    running = predecessor.get("Running")
+                    require(type(running) is bool, "PAPER_EXIT_CONTINUITY_OBSERVER_UNVERIFIED")
+                    protect_exit = running or predecessor.get("Restarting") is True
+                same_iol = bool(current and current.get("market_provider") == self.receipt.get("market_provider")
+                                == "IOL_REST")
+                handoff = (paper_exit_handoff(self.root / DB_RELATIVE, before, allow_native_fund_handoff=same_iol)
+                           if protect_exit else nullcontext())
+                with handoff as carried_funds:
+                    if carried_funds is not None:
+                        self.receipt["paper_exit_continuity"] = {"pending_native_fund_subscriptions": carried_funds,
+                            "checked_at": datetime.now(timezone.utc).isoformat()}
+                    self.receipt["phase"] = "QUIESCE"
+                    transitioned = True  # A partially failed transition is still a mutation attempt.
+                    write_json(journal, self.receipt)
+                    provider = self.receipt.get("market_provider", "PPI")
+                    publish_release_marker(self.root, release, validated=False, manifest=manifest, provider=provider)
+                    if transition:
+                        # Producer and consumer share this process, user lock and
+                        # the bootstrap's root-owned global lock. No supplied flag.
+                        self.receipt["legacy_quiescence"] = transition()
                     if current:
-                        # A resumed migration may have a validated private pair
-                        # but unrestored timers. Fix forward retires that exact
-                        # pair before starting its replacement, never two writers.
                         self.retire(current)
-                elif current:
-                    self.retire(current)
+                    if protect_exit:
+                        self.receipt["paper_exit_continuity"] = {
+                            "paper_book_flat": True, "writer_reserved_through_retire": True,
+                        }
                 self.receipt["phase"] = "START"
                 write_json(journal, self.receipt)
                 started = datetime.now(timezone.utc)
