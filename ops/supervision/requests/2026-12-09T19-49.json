@@ -1,0 +1,11 @@
+{
+  "schema": "porota.rc6.supervision.request.v1",
+  "slot": "2026-12-09T19-49",
+  "detail": "NATIVE_SOURCE_STATE_READONLY",
+  "product_sha": "42975c516bf7df2420807fd23f7988e7ecffe873",
+  "source_sha": "94883a0d1b9c3b7aa0133a226e1d004b069dd172",
+  "source_tree": "34a0c925ce523570bc1f64d87363278b25b63455",
+  "image_id": "sha256:e57751c6830270dab1434342fd6dc556cfdb29531428bb1ce7005e01fb3567ed",
+  "session_gate_evidence": true,
+  "prewheel_evidence": true
+}
