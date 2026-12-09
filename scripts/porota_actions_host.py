@@ -446,6 +446,8 @@ def installed_iol_postflight(ssh, stage, release, attempt, operation, *, timeout
 
 
 def execute(operation, repository, release_dir=None, *, env=None):
+    from scripts.porota_release import ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS
+
     env = env or os.environ
     require(operation in {'inspect', 'prepare', 'deploy', 'migrate'}, 'HOST_OPERATION_INVALID')
     repository = Path(repository)
@@ -537,7 +539,7 @@ def execute(operation, repository, release_dir=None, *, env=None):
                 try:
                     # The host permits 10 minutes for image loading and 20 for
                     # startup. Leave time for verification and final receipts.
-                    proc = ssh_run(ssh, command, timeout=2400)
+                    proc = ssh_run(ssh, command, timeout=ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS)
                     if proc.returncode == 255:
                         raise ValueError('SSH_TRANSPORT_FAILED')
                 except ValueError as exc:
