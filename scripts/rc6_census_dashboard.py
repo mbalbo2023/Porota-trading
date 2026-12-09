@@ -1,6 +1,7 @@
 """Compare rendered evidence with a release-bound SQLite census in its own session phase."""
 
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -250,6 +251,106 @@ def audit_intraday(url, receipt, result):
     assert result["javascript_errors"] == 0
 
 
+def decision_field(scope, name):
+    return scope.locator("dt:text-is(" + json.dumps(name, ensure_ascii=False) + ") + dd")
+
+
+def close_detail(page, dialog, trigger):
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    expect(trigger).to_be_focused()
+
+
+def cold_shadow_view(page, url, source):
+    cold = source["cold_runtime"]
+    selection = source["shadow_live_selection"]
+    witness = {item["key_sha256"]: item for item in cold["witnesses"]}
+    result = {}
+    assert page.goto(url + "/sistema/evidencia", wait_until="domcontentloaded").ok
+    selector = page.locator("#evidencia-selector-shadow")
+    archive = page.locator("#evidencia-archivo-shadow")
+    expect(selector.get_by_role("heading", name="Selector SHADOW")).to_be_visible()
+    expect(archive.get_by_role("heading", name="Archivo integral SHADOW")).to_be_visible()
+    assert "real_orders_sent=0" in page.locator("#evidencia-ordenes-reales").inner_text()
+    selector_clock = decision_field(selector, "Reloj del selector").locator("time").get_attribute("datetime")
+    assert selector_clock, "COLD_SHADOW_SELECTOR_CLOCK_MISSING"
+    selector_at = datetime.fromisoformat(selector_clock)
+    assert datetime.fromisoformat(cold["installed_at"]) <= selector_at <= datetime.now(timezone.utc) + timedelta(seconds=2)
+    selector_button = selector.get_by_role("button", name="Recibo del selector SHADOW")
+    selector_button.click()
+    selector_dialog = page.get_by_role("dialog", name="Recibo del selector SHADOW")
+    expect(selector_dialog).to_be_visible()
+    digest = decision_field(selector_dialog, "Huella del recibo de selección").inner_text().strip()
+    published = decision_field(selector_dialog, "Última publicación de selección").locator("time").get_attribute("datetime")
+    assert re.fullmatch(r"[0-9a-f]{64}", digest) and published, "COLD_SHADOW_SELECTOR_RECEIPT_INVALID"
+    published_at = datetime.fromisoformat(published)
+    same_cut = published_at == datetime.fromisoformat(selection["last_success_at"])
+    assert published_at <= selector_at and published_at >= datetime.fromisoformat(selection["last_success_at"])
+    if same_cut:
+        assert digest == selection["retained_receipt"]["sha256"], "COLD_SHADOW_SELECTOR_DIGEST_MISMATCH"
+    result["selector"] = {"clock": selector_at.isoformat(), "published_at": published_at.isoformat(),
+                          "sha256": digest, "matches_runtime_cut": same_cut}
+    close_detail(page, selector_dialog, selector_button)
+
+    archive_info = selection["archive"]
+    archive_clock = decision_field(archive, "Reloj de la generación integral").locator("time")
+    if archive_info["as_of"]:
+        captured = datetime.fromisoformat(archive_clock.get_attribute("datetime"))
+        assert captured == datetime.fromisoformat(archive_info["as_of"]), "COLD_SHADOW_ARCHIVE_CLOCK_MISMATCH"
+        archive_button = archive.get_by_role("button", name="Detalle de la generación integral")
+        archive_button.click()
+        archive_dialog = page.get_by_role("dialog", name="Detalle de la generación integral")
+        expect(archive_dialog).to_be_visible()
+        assert decision_field(archive_dialog, "Manifest digest").inner_text().strip() == archive_info["manifest_sha256"]
+        result["archive"] = {"clock": captured.isoformat(), "state": archive_info["state"], "matches_runtime_cut": True}
+        close_detail(page, archive_dialog, archive_button)
+    else:
+        expect(archive.get_by_text("No hay un manifiesto íntegro", exact=False)).to_be_visible()
+        result["archive"] = {"state": archive_info["state"], "reason_visible": True}
+
+    checked = set()
+    for offset in range(0, 50, 10):
+        assert page.goto(url + "/en-vivo/decisiones?offset=" + str(offset), wait_until="domcontentloaded").ok
+        rows = page.get_by_role("row").filter(has_text="IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY")
+        for row in rows.all()[:5]:
+            trigger = row.get_by_role("button", name=re.compile(r"^Detalle fila"))
+            trigger.click()
+            detail = page.get_by_role("dialog")
+            expect(detail).to_be_visible()
+            expect(detail.get_by_text("El par fresco recibió evaluación de señal en observación.", exact=False)).to_be_visible()
+            expect(decision_field(detail, "Estado de la decisión").locator("[data-status='HOLD']")).to_be_visible()
+            expect(decision_field(detail, "Economía").locator("[data-status='NOT_EVALUATED']")).to_be_visible()
+            key = sha256(decision_field(detail, "ID de evidencia").inner_text().strip().encode()).hexdigest()
+            action = decision_field(detail, "Señal").locator("[data-status]").get_attribute("data-status")
+            item = witness.get(key)
+            if item:
+                assert action == item["observed_action"], "COLD_SHADOW_OBSERVED_SIGNAL_MISMATCH"
+            checked.add(key)
+            close_detail(page, detail, trigger)
+            if item and item["confirmed_pair"]:
+                result["cold"] = {"observations_seen": len(checked), "observed_signal": action,
+                                  "paper_decision": "HOLD", "economics": "NOT_EVALUATED",
+                                  "native_pair_and_sql_match": True, "decision_clock": item["at"]}
+                return result
+    result["cold"] = {"observations_seen": len(checked), "native_pair_and_sql_match": False}
+    return result
+
+
+def audit_cold_shadow(url, receipt, result):
+    source = receipt["native_source_state"]["live_coverage"]
+    with sync_playwright() as playwright, playwright.chromium.launch(channel="chrome") as browser:
+        for width in (1536, 800):
+            with browser.new_context(viewport={"width": width, "height": 960}, service_workers="block") as context:
+                context.route("**/*", lambda request: request.continue_() if request.request.method == "GET"
+                              and request.request.url.startswith(url + "/") else request.abort())
+                page = context.new_page()
+                page.set_default_timeout(8000)
+                page.on("pageerror", lambda _exc: result.__setitem__("javascript_errors", result["javascript_errors"] + 1))
+                result["stage"] = f"COLD_SHADOW_{width}"
+                result["checks"].append({"viewport_width": width, **cold_shadow_view(page, url, source)})
+    assert result["javascript_errors"] == 0, "COLD_SHADOW_JAVASCRIPT_ERROR"
+
+
 def main():
     source, output = (Path(arg) for arg in sys.argv[1:])
     result = {"state": "NO_VERIFICADO", "stage": "SQL_RECEIPT", "read_only": True,
@@ -259,7 +360,10 @@ def main():
         assert receipt["state"] == "OBSERVED" and receipt["read_only"] is True
         assert receipt["real_orders_sent"] == 0 and receipt["orders_guard"] == "BLOCKED"
         assert receipt["provider_requests_generated"] == 0
-        if "postclose_session_receipts" in receipt["runtime"]:
+        native = receipt.get("native_source_state", {}).get("live_coverage", {})
+        if isinstance(native.get("cold_runtime"), dict):
+            result["profile"] = "COLD_SHADOW"
+        elif "postclose_session_receipts" in receipt["runtime"]:
             store = receipt["runtime"]["postclose_session_receipts"]["learning_store"]
             entries = [entry for entry in store["closures"] if entry["rules"] == RULES and entry.get("reconciled")]
             assert store["state"] == "OBSERVED" and any(entry["session"] == store["session"] for entry in entries)
@@ -275,6 +379,8 @@ def main():
         with dashboard_tunnel(expected, os.environ) as url:
             if result["profile"] == "POSTCLOSE_LEARNING":
                 audit(url, entries, result)
+            elif result["profile"] == "COLD_SHADOW":
+                audit_cold_shadow(url, receipt, result)
             else:
                 audit_intraday(url, receipt, result)
         result.update(state="OBSERVED", stage="COMPLETE")
