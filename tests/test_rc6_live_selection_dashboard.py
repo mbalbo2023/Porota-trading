@@ -275,6 +275,29 @@ def test_universe_shows_catalog_denominator_and_explains_held_market_filters(wor
         assert "IOL_CAPACITY_RATE_CONTROL_UNVERIFIED" in coverage
 
 
+def test_system_evidence_binds_selector_clock_to_the_selection_receipt(workspace):
+    from bs4 import BeautifulSoup
+    from rc6_trader_dashboard.views_system import render as render_system
+
+    root, database = workspace
+    retained = publish(root, make_live(iol_capacity()))
+    with Store(database, now=OPEN) as store:
+        html = render_system(Projection(store), BY_KEY["sistema"], "evidencia")
+    document = BeautifulSoup(html, "html.parser")
+    selector = document.select_one("#evidencia-selector-shadow")
+    archive = document.select_one("#evidencia-archivo-shadow")
+    assert selector.select_one("[data-status='LIVE_SELECTION']") is not None
+    assert retained["sha256"] in selector.get_text()
+    assert OPEN.isoformat() in str(selector) and CLOSED.isoformat() not in str(selector)
+    assert archive.select_one("[data-status='HISTORICAL_COHERENT_SHADOW']") is not None
+    assert CLOSED.isoformat() in str(archive) and OPEN.isoformat() not in str(archive)
+    with Store(database, now=OPEN + timedelta(seconds=121)) as store:
+        expired = render_system(Projection(store), BY_KEY["sistema"], "evidencia")
+    selector = BeautifulSoup(expired, "html.parser").select_one("#evidencia-selector-shadow")
+    assert selector.select_one("[data-status='LIVE_SELECTION_STALE']") is not None
+    assert CLOSED.isoformat() not in str(selector)
+
+
 @pytest.mark.parametrize("scenario", ["current", "partial", "legacy", "future_start", "stale", "disconnected"])
 def test_scalping_drawer_shows_only_current_ws_scope_totals_and_preserves_cycle(workspace, scenario):
     from rc6_trader_dashboard.views_live import render as render_live

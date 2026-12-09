@@ -34,6 +34,7 @@ HOLD_REASONS = {
     "SIGNAL_EVENT_SPAN_INSUFFICIENT": "Los negocios observados cubrieron menos tiempo del requerido",
     "BASELINE_SCORE_THRESHOLD": "El puntaje quedó debajo del umbral de la estrategia",
     "COLD_DISCOVERY_NO_SIGNAL_BUDGET": "La variante se muestreó en descubrimiento. El lote no le asignó cupo de señal.",
+    "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY": "El par fresco recibió evaluación de señal en observación. La entrada PAPER queda retenida.",
 }
 
 

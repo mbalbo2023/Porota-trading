@@ -1604,8 +1604,11 @@ class Host:
                            if protect_exit else nullcontext())
                 with handoff as carried_funds:
                     if carried_funds is not None:
-                        self.receipt["paper_exit_continuity"] = {"pending_native_fund_subscriptions": carried_funds,
-                            "checked_at": datetime.now(timezone.utc).isoformat()}
+                        self.receipt["paper_exit_continuity"] = {
+                            "pending_native_fund_subscriptions": carried_funds,
+                            "paper_book_flat": carried_funds == 0,
+                            "checked_at": datetime.now(timezone.utc).isoformat(),
+                        }
                     self.receipt["phase"] = "QUIESCE"
                     transitioned = True  # A partially failed transition is still a mutation attempt.
                     write_json(journal, self.receipt)
@@ -1617,10 +1620,8 @@ class Host:
                         self.receipt["legacy_quiescence"] = transition()
                     if current:
                         self.retire(current)
-                    if protect_exit:
-                        self.receipt["paper_exit_continuity"] = {
-                            "paper_book_flat": True, "writer_reserved_through_retire": True,
-                        }
+                    if carried_funds is not None:
+                        self.receipt["paper_exit_continuity"]["writer_reserved_through_retire"] = True
                 self.receipt["phase"] = "START"
                 write_json(journal, self.receipt)
                 started = datetime.now(timezone.utc)

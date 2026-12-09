@@ -50,11 +50,13 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
               and tuple(row["identity"]) in ordered}
     cold = set(map(tuple, plan["cold"]))
     reserved = set(map(tuple, plan["pinned"])) | cold
+    adaptive = bool(plan.get("iol_adaptive_batch"))
+    opening = set(map(tuple, plan.get("opening_identities", ()))) if adaptive else set()
     pinned = [request for request in symbols if request in opened]
     protected = [request for request in symbols if request in reserved and request not in pinned]
     free = len(symbols) - len(pinned) - len(protected)
     ranked = sorted((r for r in matched if r not in reserved),
-                    key=lambda r: (matched[r] != "HOT", ordered[identities[r]]))
+                    key=lambda r: (adaptive and r not in opening, matched[r] != "HOT", ordered[identities[r]]))
     # Use the existing normal slot for the mature window nearest its freshness
     # deadline. Its WS receipt still has no authority to open a position.
     preferred = min((r for r in ranked if identities[r] in mature),
@@ -75,10 +77,18 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
     selected = {request: matched[request] for request in chosen if request in matched
                 and request not in cold and request not in pinned}
     ordered_chosen = tuple(sorted(chosen, key=lambda r: (
-        r not in pinned, r != preferred, selected.get(r) != "HOT", selected.get(r) != "WARM")))
+        r not in pinned, r != preferred, adaptive and r not in opening,
+        selected.get(r) != "HOT", selected.get(r) != "WARM")))
     plan["read_scopes"] = [{"request": request, "identity": identities[request],
         "priority": ("OPENED_CRITICAL" if request in pinned else selected.get(request, "DISCOVERY"))}
         for request in ordered_chosen if request in identities]
+    if adaptive and plan.get("feasible") is True:
+        used = sum(request in opening and request not in opened for request in ordered_chosen)
+        spare = max(0, plan["warm_slots"] - used)
+        # Assign only unused signal work from this batch. A WARM or HOT stream
+        # hint still needs the exact REST pair before the observer can use it.
+        plan["iol_signal_observation"] = [request for request in ordered_chosen
+                                          if request in selected and request not in opening][:spare]
     plan["iol_dynamic_selection"] = {"status": "APPLIED" if selected else "BASELINE",
         "source": "IOL_WEBSOCKET", "warm_slots": sum(p == "WARM" for p in selected.values()),
         "hot_slots": sum(p == "HOT" for p in selected.values()), "promoted_slots": len(selected),

@@ -65,7 +65,16 @@ def render(p, destination, tab):
         cut = live if p.shadow_fresh else p.shadow_history
         pointer, manifest = cut.get("pointer", {}), cut.get("manifest", {})
         report, status = cut.get("report", {}), cut.get("status", {})
-        selector = next((r for r in p.workers().rows if r["worker"] == "Selector dinámico SHADOW"), {})
+        selector = p.shadow_worker()
+        selector_evidence = definition_list(selector, fields(
+            "state|Estado del selector|status;source|Fuente del selector;as_of|Reloj del selector|datetime;"
+            "age_seconds|Edad del recibo del selector (s)|number;freshness|Vigencia del selector|status"))
+        if selector.get("detail", {}).get("recibo_selección"):
+            selector_evidence += detail(selector, fields(
+                "last_success_at|Última publicación de selección|datetime;"
+                "detail.recibo_selección.sha256|Huella del recibo de selección;"
+                "detail.recibo_selección.file|Archivo del recibo de selección"),
+                "sistema-selector-shadow", 1, label="Recibo del selector SHADOW")
         if pointer and manifest and age(report.get("as_of"), p.now) is not None:
             quality = report.get("input_quality")
             truncated = quality.get("observation_read_truncated") if isinstance(quality, dict) else None
@@ -80,8 +89,10 @@ def render(p, destination, tab):
                    "ack": "El manifiesto de selección no publica pins ni acuses de lectura.",
                    "preopen_file": report.get("preopen_file") or "Este corte no referencia un archivo de preapertura.",
                    "preopen_digests": status.get("preopen_digests") or "El estado del corte no publica huellas por carril."}
-            integrity = definition_list(row, fields("state|Alcance del manifiesto|status;as_of|Reloj del corte|datetime;age_seconds|Edad del corte (s)|number"))
-            integrity += detail(row, fields("observation_coverage|Cobertura de observaciones;generation_id|Generation ID;sequence|Sequence|count;manifest_digest|Manifest digest;source_watermark|Source watermark;configuration_fingerprint|Configuration fingerprint;members|Hashes del informe y del estado;retention|Retención del escritor;ack|Pins y acuses;preopen_file|Archivo de preapertura;preopen_digests|Huellas de preapertura por carril"), "sistema-evidencia", 1)
+            integrity = definition_list(row, fields("state|Alcance del manifiesto integral|status;"
+                "as_of|Reloj de la generación integral|datetime;age_seconds|Edad de la generación integral (s)|number"))
+            integrity += detail(row, fields("observation_coverage|Cobertura de observaciones;generation_id|Generation ID;sequence|Sequence|count;manifest_digest|Manifest digest;source_watermark|Source watermark;configuration_fingerprint|Configuration fingerprint;members|Hashes del informe y del estado;retention|Retención del escritor;ack|Pins y acuses;preopen_file|Archivo de preapertura;preopen_digests|Huellas de preapertura por carril"),
+                                "sistema-evidencia", 1, label="Detalle de la generación integral")
         else:
             integrity = notice("No hay un manifiesto íntegro que acredite los metadatos de esta generación. "
                                + str(cut.get("reason") or "Sin recibo del lector."))
@@ -89,8 +100,9 @@ def render(p, destination, tab):
                 f"<p>{e(receipt)}</p></section>"
                 "<section class='panel'><h2>Validación — Camino a Producción</h2>"
                 "<a class='text-link' href='/sistema/validacion'>Ver hitos M0–M11</a></section>"
-                "<section class='panel'><h2>Integridad de generación SHADOW</h2>"
-                + definition_list(selector, fields("state|Selector vigente|status;source|Fuente del selector"))
+                "<section class='panel' id='evidencia-selector-shadow'><h2>Selector SHADOW</h2>"
+                + selector_evidence + "</section>"
+                "<section class='panel' id='evidencia-archivo-shadow'><h2>Archivo integral SHADOW</h2>"
                 + integrity + "</section>")
     if tab == "validacion":
         from .views_validation import render as render_validation

@@ -1,8 +1,12 @@
 import json
+from decimal import Decimal
 
-from be_paper_engine import FCI_PAPER_TICK_DETAIL_LIMIT, PaperStore
+import pytest
+
+from be_paper_engine import FCI_PAPER_TICK_DETAIL_LIMIT, PaperBroker, PaperStore, Quote
 import bf_production_paper_observer as scanner
 from rc6_dynamic_universe.iol_capacity import safe_iol_capacity
+from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
 from rc6_dynamic_universe.runtime import read_runtime
 import rc6_fund_paper_runtime as funds
 from tests.test_rc6_iol_exit_wire_capacity import adaptive_window
@@ -78,6 +82,51 @@ def test_iol_batch_reserves_measured_startup_before_dispatching_symbols():
         AT.isoformat(), .1, 3, 200)
     assert per_key == .95
     assert setup == 2.4
+
+
+def test_adaptive_dispatch_preserves_funded_signals_and_cold_without_expanding_the_batch():
+    identities = [(symbol, *GGAL[1:]) for symbol in ("GGAL", "YPFD", "BMA", "PAMP", "SUPV")]
+    requests = [(key[0], key[1], key[4]) for key in identities]
+    exit_position, funded, observation, overflow, discovery = requests
+    exact = dict(zip(requests, identities))
+    evidence = [{"identity": exact[request], "state": "TRADE_OBSERVED", "trade_at": AT, "received_at": AT,
+                 **({"quote_at": AT, "spread_bps": 10} if request != funded else {})}
+                for request in (observation, overflow, funded)]
+    plan = {"pinned": [exit_position], "cold": [discovery], "opening_identities": [exit_position, funded],
+            "warm_slots": 2, "feasible": True, "iol_adaptive_batch": {"dispatch_limit": 4}}
+    result = prioritize_ws_reads((exit_position, observation, overflow, discovery),
+                                plan, exact, [exit_position], evidence, at=AT)
+    assert result == (exit_position, funded, observation, discovery)
+    assert plan["opening_identities"] == [exit_position, funded]
+    assert plan["iol_signal_observation"] == [observation]
+    assert {row["request"]: row["priority"] for row in plan["read_scopes"]} == {
+        exit_position: "OPENED_CRITICAL", funded: "WARM", observation: "HOT", discovery: "DISCOVERY"}
+
+
+@pytest.mark.parametrize("planned,confirmed", [(True, True), (False, True), (True, False)])
+def test_funded_observation_requires_a_confirmed_pair_and_keeps_paper_buy_blocked(tmp_path, monkeypatch, planned, confirmed):
+    store = PaperStore(tmp_path / "paper.sqlite")
+    quote = Quote("GGAL", "ACCIONES", "A-24HS", Decimal("100"), Decimal("99"), Decimal("101"),
+                  Decimal("100"), Decimal("100"), AT.isoformat(), currency="ARS", market="BYMA")
+    broker = PaperBroker(store)
+    monkeypatch.setattr(broker, "decide", lambda _quote: ("BUY", Decimal("0.8"), "fixture", {}))
+    request = (quote.symbol, quote.asset_class, quote.settlement)
+    feasibility = {"feasible": True, "active_plan": {
+        "opening_identities": [], "iol_signal_observation": [request] if planned else [],
+    }}
+    scanner._route_scanner_quote(broker, quote, request, focus={"matched": []}, feasibility=feasibility,
+                                 confirmed_pair=confirmed)
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+        decision = db.execute("SELECT action,reason FROM paper_decisions").fetchone()
+        gate = db.execute("SELECT final_result,reason FROM trade_gate_evaluations").fetchone()
+        if planned and confirmed:
+            assert decision[0] == "BUY"
+            assert tuple(gate) == ("BLOCKED", "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY")
+        else:
+            assert tuple(decision) == ("HOLD", "COLD_DISCOVERY_NO_SIGNAL_BUDGET")
+            assert gate is None
 
 
 def test_live_shadow_does_not_scan_the_trade_archive_when_capacity_is_unaccredited(tmp_path, monkeypatch):
