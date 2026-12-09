@@ -1,4 +1,5 @@
-"""Inspect first-page tablet dialogs through the installed read-only dashboard tunnel."""
+"""Walk the installed tablet dashboard and inspect its visible copy and dialogs."""
+import ast
 from datetime import datetime, timezone
 import json
 import os
@@ -16,7 +17,7 @@ from rc6_trader_dashboard import view_common
 from rc6_trader_dashboard.components import Field, number, operator_text
 from rc6_trader_dashboard.navigation import CANONICAL_PATHS, DESTINATIONS
 from rc6_trader_dashboard.paper_evidence import EXIT_REASONS, HOLD_REASONS
-from scripts.rc6_dashboard_playwright_postdeploy import audit_route, dashboard_tunnel
+from scripts.rc6_dashboard_playwright_postdeploy import PRIMARY_ROUTES, UNKNOWN_AUDIT, audit_route, dashboard_tunnel
 
 
 # The browser removes every non-allowlisted string before taking a screenshot. Native
@@ -88,6 +89,21 @@ def safe_labels():
     for milestone in MILESTONE_BY_CODE.values():
         title = f"{milestone.code} · {milestone.name}"
         labels.update((title, f"Detalle {title}", milestone.goal, *milestone.exit_criteria))
+    labels.update(destination.question for destination in DESTINATIONS)
+    labels.update(("Menú", "Cerrar menú", "Actualizar datos", "Activar actualización", "Arriba",
+                   "Actualización manual · pausa durante interacción."))
+    # Only literal copy from the checked-out product may leave the browser.
+    # Runtime text and values are read in place, and never added to this allowlist.
+    for source in Path(view_common.__file__).parent.glob("*.py"):
+        if not (source.stem.startswith("view") or source.stem in {"paper_evidence", "shell"}):
+            continue
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                continue
+            value = " ".join(node.value.split())
+            if (12 <= len(value) <= 360 and " " in value
+                    and all(char.isalnum() or char in " .,:;¡!¿?·/()%+–—-_&−" for char in value)):
+                labels.add(value)
     return sorted(labels)
 
 
@@ -169,7 +185,8 @@ def controls(page, result, output, prefix, labels, deadline):
         result['matched_row']+=int(facts['row'] and facts['fields'])
         result['labeled']+=int(facts['title']); result['fits']+=int(facts['dialog_fits'])
         detail = {'ordinal':index+1, 'row':facts['row'], 'row_fields_match':facts['fields'],
-                  **visible_copy(dialog.inner_text(), allowed)}
+                  **visible_copy(dialog.inner_text(), allowed),
+                  'unverified_labels':dialog.evaluate(UNKNOWN_AUDIT)}
         if milestone := milestone_readout(target, dialog):
             detail.update(milestone)
         result['visible_details'].append(detail)
@@ -290,6 +307,7 @@ def run(receipt, output, report):
         page=context.new_page();page.set_default_timeout(7500)
         page.on('pageerror',lambda _error:report.__setitem__('javascript_errors',report['javascript_errors']+1))
         page.goto(url+'/',wait_until='domcontentloaded')
+        allowed = set(labels)
         review_history = bool(receipt["runtime"].get("closed_session_audit"))
         report["scope"] = "LIVE_AND_CLOSED_SESSION" if review_history else "LIVE_ROUTES"
         if review_history:
@@ -299,9 +317,18 @@ def run(receipt, output, report):
             if time.monotonic()>=deadline: break
             row={'path':path};report['routes'].append(row); prefix=f'view-{index:02}'
             try:
+                if path in PRIMARY_ROUTES:
+                    menu = page.get_by_role('button', name='Menú', exact=True)
+                    if menu.is_visible():
+                        menu.click(timeout=2500)
+                        if menu.get_attribute('aria-expanded') != 'true':
+                            raise ValueError('TABLET_MENU_DID_NOT_OPEN')
+                        if index == 1:
+                            report['tablet_menu_screenshot'] = safe_photo(page,output/'tablet-menu.png',labels)
                 navigation = {}
                 audit_route(page, url, path, view, navigation)
                 row['menu_click_verified'] = navigation.get('menu_click_verified', False)
+                row['navigation'] = navigation.get('navigation')
                 if not navigation.get('verified'):
                     raise ValueError('VIEW_IDENTITY_MISMATCH')
                 if page.locator('#porota-paper-mode').get_attribute('aria-label')!='MODO SIMULACIÓN PRODUCTIVA':
@@ -313,6 +340,8 @@ def run(receipt, output, report):
                     row['orders_sql_match']=True
                 row['order_evidence']='SUMMARY_AND_PHYSICAL_RECEIPT' if row.get('orders_sql_match') else 'PHYSICAL_RECEIPT'
                 row['overflow_px']=page.evaluate('()=>Math.max(0,document.documentElement.scrollWidth-innerWidth)')
+                row['visible_content'] = visible_copy(page.locator('body').inner_text(), allowed)
+                row['unverified_labels'] = navigation['unverified_labels']
                 row['screenshot'] = safe_photo(page,output/(prefix+'.png'),labels)
                 controls(page,row,output,prefix,labels,deadline)
                 row['state']='OBSERVED'
@@ -322,7 +351,8 @@ def run(receipt, output, report):
                 if row['reason'] in {'CAPTURE_REDACTION_UNVERIFIED','PAPER_HEADER_AND_SQL_MISMATCH','BOUNDED_WINDOW_ENDED'}: break
         context.close()
     complete=(len(report['routes'])==report['expected_routes'] and not report['javascript_errors'] and all(
-        r.get('state')=='OBSERVED' and r['overflow_px']==0 and r['rows']==r['matched_row'] and
+        r.get('state')=='OBSERVED' and r['menu_click_verified'] and r['overflow_px']==0 and
+        r['visible_content']['lines_read']>0 and r['rows']==r['matched_row'] and
         all(r[k]==r['available'] for k in ('opened','closed','focused','labeled','fits')) for r in report['routes']))
     journal_complete=not review_history or any(d.get('journal',{}).get('state')=='MATCHED' for d in report['dated'])
     report['state']='OBSERVED' if complete and journal_complete else 'NO_VERIFICADO'
