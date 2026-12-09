@@ -244,7 +244,7 @@ def test_capacity_drawer_keeps_scanner_and_paper_worker_receipts_when_open_is_bl
         html = render_live(p, BY_KEY["en-vivo"], "capacidad")
         assert "IOL_CAPACITY_BUDGET_UNVERIFIED" in html and "Ampliación automática del cupo base" in html
         assert "Pares de negocio y libro en el último ciclo</dt><dd>1</dd>" in html
-        assert "Cupo de scanner por lote</dt><dd>0</dd>" in html and "1.080,00" in html
+        assert "Techo calculado del scanner por lote</dt><dd>0</dd>" in html and "1.080,00" in html
         assert html.count("Estado del worker PAPER de scalping") == 1 and "RUNNING" in html
         assert "Hora de la recomendación OPEN" not in html
         assert "Falta el valor numérico de Pares" not in html

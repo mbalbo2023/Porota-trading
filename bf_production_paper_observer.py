@@ -3018,13 +3018,16 @@ def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair,
     cedear_allowed, cedear_reason = cedear_window
     if not cedear_allowed:
         allow_openings, reason = False, cedear_reason
-    funded_observation = (confirmed_pair and reason == "COLD_DISCOVERY_NO_SIGNAL_BUDGET" and
+    funded_observation = (reason == "COLD_DISCOVERY_NO_SIGNAL_BUDGET" and
                           request in map(tuple, feasibility["active_plan"].get("iol_signal_observation", ())))
+    if funded_observation:
+        reason = ("IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY" if confirmed_pair
+                  else "IOL_SIGNAL_OBSERVATION_PAIR_UNVERIFIED")
     return dict(
         allow_new_openings=allow_openings,
-        opening_block_reason="IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY" if funded_observation else reason,
-        evaluate_when_blocked=not allow_openings and request in map(tuple, focus["matched"]),
-        observation_only=funded_observation,
+        opening_block_reason=reason,
+        evaluate_when_blocked=(not allow_openings and not funded_observation and request in map(tuple, focus["matched"])),
+        observation_only=funded_observation and confirmed_pair,
     )
 
 

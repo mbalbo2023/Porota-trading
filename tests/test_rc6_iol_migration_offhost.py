@@ -1683,7 +1683,35 @@ def test_repo_reference_selects_offered_business_maturities_across_december_holi
     with pytest.raises(IOLRestError, match="IOL_GATEWAY_REPO_TERM_UNVERIFIED"):
         collector.call("get_caucion_rate", {**arguments, "term_days": "3"})
     transport.responses["terms"] = [term(5), term(5, 405), term(6, 206), term(7, 206), term(10, due="2026-12-13")]
-    assert collector.call("get_caucion_rates", arguments) == {"rates": []}
+    assert collector.call("get_caucion_rates", arguments) == {
+        "rates": [], "observation": "REST_NO_VERIFIED_REPO_TERMS"}
+
+
+def test_repo_quote_disappearance_preserves_its_sibling_and_shared_errors(monkeypatch):
+    from rc6_iol_market_gateway import IOLGatewayReferenceClient
+
+    collector = IOLGatewayReferenceClient("unused.db", consumer="collector")
+    arguments = {"currency": "ARS", "caucion_type": "colocadora"}
+    quote, calls = {"term_days": 2}, []
+    error = 404
+
+    def reference(method, args):
+        calls.append((method, args.get("term_days")))
+        if method == "get_caucion_terms":
+            return {"term_days": [1, 2]}
+        if args["term_days"] == "1":
+            raise IOLRestError("IOL_REST_HTTP_ERROR", status_code=error)
+        return {"rate": quote}
+
+    monkeypatch.setattr(collector, "_read_reference", reference)
+    assert collector.call("get_caucion_rates", arguments) == {"rates": [quote]}
+    quote = None
+    assert collector.call("get_caucion_rates", arguments) == {"rates": [], "observation": "REST_NO_REPO_BOOK"}
+    error = 429
+    with pytest.raises(IOLRestError) as blocked:
+        collector.call("get_caucion_rates", arguments)
+    assert blocked.value.status_code == 429
+    assert calls[-2:] == [("get_caucion_terms", None), ("get_caucion_rate", "1")]
 
 
 def test_fund_reference_uses_the_gateway_catalog_without_refreshing_the_old_inventory(iol_gateway, tmp_path, monkeypatch):
@@ -1724,6 +1752,8 @@ def test_fund_reference_uses_the_gateway_catalog_without_refreshing_the_old_inve
     assert detail["provider_trading_info"] == {"minimum_investment":100}
     assert "operable" not in detail and "nav" not in detail and "cafci_class_id" not in detail
     assert result["section_observed_at"] == {"fci":prior, "fci:IOLCAMA":AT.isoformat()}
+    assert {result["section_states"][f"caucion:{currency}"] for currency in ("ARS", "USD")} == {
+        "REST_NO_VERIFIED_REPO_TERMS"}
     assert result["section_states"]["fci:IOLCAMA"] == "REST_ASSET_REFERENCE_ONLY"
     assert result["decision_effect"] == "OBSERVE_ONLY"
     primary = {"ticker":fund[0],"instrument_type":fund[1],"market":fund[2],"currency":fund[3],

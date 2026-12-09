@@ -137,6 +137,27 @@ def test_native_reference_cannot_launder_side_clock_or_exact_term(
         assert connection.execute("SELECT COUNT(*) FROM paper_cauciones").fetchone()[0] == 0
 
 
+def test_fund_only_write_preserves_repo_proof_but_never_refreshes_the_book(
+        runtime, tmp_path, tmp_path_factory, monkeypatch):
+    import rc6_iol_family_reference as family
+
+    store, source = runtime
+    rows = native_rows(tmp_path, tmp_path_factory)
+    publish(source, rows)
+    monkeypatch.setattr(family, "_fund_asset_candidate", lambda *a, **k: (None, set()))
+    client = type("FundReader", (), {"source": "IOL_REST"})()
+    current = AT + timedelta(seconds=20)
+    updated = family.collect(client, root=source, db_path=store.path, now=current, funds_only=True)
+    assert updated["collection_scope"] == "FCI_ONLY"
+    assert updated["cauciones"]["ARS"] == rows
+    assert updated["section_states"]["caucion:ARS"] == "REST_BOOK_REFERENCE_ONLY"
+    assert updated["section_observed_at"]["caucion:ARS"] == AT.isoformat()
+    offers, errors = repo.iol_offers_from_store(store, at=current)
+    assert len(offers) == 1 and errors == []
+    assert repo.iol_offers_from_store(store, at=AT + timedelta(seconds=91)) == (
+        [], ["IOL_REPO_REFERENCE_STALE_OR_FUTURE"])
+
+
 def test_native_costs_are_frozen_and_modified_ledger_fees_cannot_settle(
         runtime, tmp_path, tmp_path_factory, monkeypatch):
     store, source = runtime

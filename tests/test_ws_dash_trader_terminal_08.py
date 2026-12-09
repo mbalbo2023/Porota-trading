@@ -1113,6 +1113,38 @@ def test_cauciones_have_visible_navigation_and_separate_paper_decisions(client, 
     assert "PPI es identidad primaria" in decisions.text
 
 
+def test_caucion_decisions_show_hold_attempts_and_preserve_legacy_history(client, database):
+    with sqlite3.connect(database) as connection:
+        connection.execute("""CREATE TABLE paper_caucion_cash_sweep_attempts(
+            attempt_id TEXT PRIMARY KEY,request_id TEXT,evaluated_at TEXT,evidence_hash TEXT,
+            status TEXT,code TEXT,result_json TEXT)""")
+        hold = "IOL_REPO_NO_BOOK_FOR_VERIFIED_TERMS"
+        placed = {"allocation": {"paper_id": "CAU-PAPER-1", "selected": {"principal": "100000"}}}
+        connection.executemany("INSERT INTO paper_caucion_cash_sweep_attempts VALUES(?,?,?,?,?,?,?)", [
+            ("a-hold", "today", STAMP, "", "HOLD", hold, json.dumps({"offer_rejections": [hold]})),
+            ("a-placement", "req-1", STAMP, "", "PLACED_SIMULATED", "CANDIDATE_SELECTED", json.dumps(placed)),
+        ])
+    with Store(database, now=NOW) as store:
+        page = Projection(store).cauciones(decisions=True)
+    assert page.state == "AVAILABLE" and page.total == 3
+    assert {item["request_id"] for item in page.rows} == {"req-1", "req-hold", "today"}
+    decisions = client.get("/trading/cauciones?caucion_view=decisiones")
+    assert decisions.status_code == 200
+    assert "IOL confirmó los plazos" in decisions.text and hold in decisions.text
+    assert "NO_ELIGIBLE_OFFER" in decisions.text
+
+
+def test_home_close_card_uses_the_audited_paper_clock():
+    from rc6_trader_dashboard.views_home import paper_close_card
+
+    before = paper_close_card(datetime.fromisoformat("2026-12-09T16:35:00-03:00"))
+    assert "0 h 25 min" in before and "17:00" in before
+    closed = paper_close_card(datetime.fromisoformat("2026-12-09T17:00:00-03:00"))
+    assert "Rueda PAPER cerrada" in closed and "17:00" in closed
+    holiday = paper_close_card(datetime.fromisoformat("2026-12-08T16:35:00-03:00"))
+    assert "Sin rueda" in holiday and "17:00" not in holiday
+
+
 def test_caucion_fingerprint_is_in_approved_ro_projection_and_valid_costs_render(client, database):
     # A valid modern PAPER position exercises the projection's named-column
     # allowlist. Without request_fingerprint, validate_position rejects it

@@ -410,6 +410,9 @@ class Campaign(unittest.TestCase):
                                              ("/analitica/contrafactuales", {"channel": "receipts"}))]
             groups = []
             for page in pages:
+                self.assertIn("4/5 criterios acreditados", page.select_one('[data-daily-progress="M0"]').get_text())
+                self.assertIn("4/4 criterios acreditados", page.select_one('[data-daily-progress="M1"]').get_text())
+                self.assertIsNone(page.select_one('[data-daily-progress="M11"]'))
                 node = page.select_one("#validation-M1-dialog [data-evidence-kind='daily-criterion']"
                                        "[data-criterion='real_orders_sent=0']")
                 self.assertEqual(node["data-status"], "VERIFICADO")

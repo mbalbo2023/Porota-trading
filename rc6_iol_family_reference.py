@@ -5,6 +5,7 @@ Persists evidence with provenance; missing terms remain missing.
 """
 from __future__ import annotations
 import json, os, sqlite3, math, re, time
+from contextlib import closing
 from decimal import Decimal, InvalidOperation
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
@@ -332,6 +333,74 @@ def _fund_due(prior, symbol, variants, at):
         return True
 
 
+def _fund_valuation_obligation(db_path, prior, at):
+    """Prefer the missing official mark of an open native PAPER obligation."""
+    from bs_instrument_contracts import aware_datetime
+    from rc6_fund_nav_history import observed_history
+    from rc6_fund_paper_runtime import NATIVE_SCHEMA
+
+    zone = ZoneInfo("America/Argentina/Buenos_Aires")
+    today = at.astimezone(zone).date()
+    try:
+        uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=.2)) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            rows = connection.execute("""SELECT l.instrument, e.occurred_at
+                FROM paper_family_lifecycle l
+                JOIN paper_family_lifecycle_events opening ON opening.lifecycle_id=l.lifecycle_id
+                    AND opening.family='FCI' AND opening.to_state='SUBSCRIBE_REQUESTED'
+                JOIN paper_family_lifecycle_events e ON e.lifecycle_id=l.lifecycle_id AND e.family='FCI'
+                    AND e.to_state=CASE WHEN l.state='REDEEM_REQUESTED'
+                        THEN 'REDEEM_REQUESTED' ELSE 'SUBSCRIBE_REQUESTED' END
+                WHERE l.family='FCI' AND l.currency='ARS'
+                    AND l.state IN ('SUBSCRIBE_REQUESTED','PENDING','REDEEM_REQUESTED')
+                    AND CASE WHEN json_valid(opening.detail_json)
+                        THEN json_extract(opening.detail_json,'$.fci_entry_v1.schema') = ?
+                            AND json_extract(opening.detail_json,'$.fci_entry_v1.symbol') = l.instrument
+                            AND json_extract(opening.detail_json,'$.fci_entry_v1.currency') = l.currency
+                            AND json_extract(opening.detail_json,'$.fci_entry_v1.market') = 'BCBA' END
+                ORDER BY e.occurred_at, l.lifecycle_id LIMIT 64""", (NATIVE_SCHEMA,)).fetchall()
+    except (OSError, sqlite3.Error):
+        return None
+
+    histories = prior.get("fci_nav_histories") or {}
+    reads = prior.get("fci_nav_reads") or {}
+    due = []
+    for symbol, requested_at in rows:
+        try:
+            requested = aware_datetime(requested_at).astimezone(zone).date()
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(symbol, str) or not REST_SYMBOL.fullmatch(symbol) or requested >= today:
+            continue
+        day = requested.isoformat()
+        read = reads.get(symbol) if isinstance(reads, dict) else None
+        attempted = ""
+        if isinstance(read, dict):
+            try:
+                if _fund_retry_pending(read, at):
+                    continue
+                if read.get("requested_valuation_date") == day:
+                    last = aware_datetime(read["attempted_at"])
+                    if last > at or (read.get("state") != "DEFERRED" and (at - last).total_seconds() < 3600):
+                        continue
+                    attempted = last.astimezone(timezone.utc).isoformat()
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass
+        history = histories.get(symbol) if isinstance(histories, dict) else None
+        if history:
+            try:
+                if day in observed_history(history, symbol, "ARS", at):
+                    continue
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass
+        due.append((attempted, day, symbol))
+    if due:
+        _, day, symbol = min(due)
+        return symbol, day
+    return None
+
+
 def fund_daily_read_due(*, root:Path|str|None=None, db_path:str|None=None, now=None):
     """Plan one existing collector turn locally, before constructing a gateway client."""
     from rc6_fund_nav_history import required_valuation_date
@@ -343,12 +412,19 @@ def fund_daily_read_due(*, root:Path|str|None=None, db_path:str|None=None, now=N
         return {"due": False, "status": "BLOCKED", "reason": "FCI_VALUATION_CALENDAR_UNVERIFIED"}
     base = Path(root) if root is not None else DEFAULT_ROOT
     prior = _load(base / "iol_family_reference_latest.json")
+    db = db_path or DEFAULT_DB
+    obligation = _fund_valuation_obligation(db, prior, at)
     inventory = prior.get("fci") if isinstance(prior.get("fci"), list) else []
-    seeds = inventory or _prior_fund_seeds(at)
-    symbol, variants = _fund_asset_candidate(_catalog(db_path or DEFAULT_DB), seeds,
-        dict(prior.get("rotation") or {}), due=lambda symbol, variants: _fund_due(prior, symbol, variants, at))
+    if obligation:
+        symbol, required = obligation
+        reason = "FCI_PAPER_EXACT_VALUATION_DUE"
+    else:
+        seeds = inventory or _prior_fund_seeds(at)
+        symbol, _ = _fund_asset_candidate(_catalog(db), seeds, dict(prior.get("rotation") or {}),
+            due=lambda symbol, variants: _fund_due(prior, symbol, variants, at))
+        reason = "FCI_NATIVE_IDENTITY_OR_VALUATION_DUE" if symbol else "FCI_NATIVE_VALUATION_RETAINED_OR_RETRY_PENDING"
     return {"due": symbol is not None, "status": "DUE" if symbol else "NOT_DUE",
-            "reason": "FCI_NATIVE_IDENTITY_OR_VALUATION_DUE" if symbol else "FCI_NATIVE_VALUATION_RETAINED_OR_RETRY_PENDING",
+            "reason": reason,
             "symbol": symbol, "required_valuation_date": required, "maximum_symbols": 1,
             "maximum_market_calls": 3, "retry_interval_seconds": 3600}
 
@@ -386,11 +462,14 @@ def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
     return read
 
 
-def _fund_daily_reference(client, symbol, currency, history):
+def _fund_daily_reference(client, symbol, currency, history, valuation_date=None):
     from rc6_fund_nav_history import merge_history
 
     # The gateway binds this single GET to the preceding exact fund read.
-    fresh = client.call("get_fci_daily_closes", {"symbol": symbol, "market": "BCBA"})
+    arguments = {"symbol": symbol, "market": "BCBA"}
+    if valuation_date is not None:
+        arguments["valuation_date"] = valuation_date
+    fresh = client.call("get_fci_daily_closes", arguments)
     if (fresh.get("symbol"), fresh.get("market"), fresh.get("currency")) != (symbol, "BCBA", currency):
         raise ValueError("FCI_DAILY_HISTORY_IDENTITY_CHANGED")
     combined = merge_history(history, fresh)
@@ -810,7 +889,10 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     prior=_load(path)
     prior_transport = prior.get("source", "IOL_MCP")
     state=dict(prior.get("rotation") or {})
-    section_states={}
+    # A fund-only publication must not erase a different family's original
+    # source proof. Its observation clock remains the one from that read.
+    section_states=(dict(prior.get("section_states") or {})
+                    if funds_only and prior_transport == transport else {})
     section_observed_at=dict(prior.get("section_observed_at") or {})
     catalog=_catalog(db)
     fixed_rows=[r for r in catalog if not funds_only
@@ -871,7 +953,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     successful_sections = []
     debt_books = dict(prior.get("fixed_income_shadow_books") or {})
     if funds_only:
-        section_states["fixed_income"] = "NOT_REQUESTED_FCI_ONLY"
+        section_states.setdefault("fixed_income", "NOT_REQUESTED_FCI_ONLY")
     elif rest:
         section_states["fixed_income"] = "REST_ANALYTICS_UNVERIFIED"
         # A dated schedule can be projected in SHADOW against a fresh market
@@ -926,22 +1008,28 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                    for currency, rows in cauciones.items() if isinstance(rows, list)}
     if rest:
         section_states["fci"] = "REST_CATALOGUE_UNVERIFIED"
-        seeds = fci or _prior_fund_seeds(now or datetime.now(timezone.utc))
-        symbol, variants = _fund_asset_candidate(catalog, seeds, state,
-            due=(lambda symbol, variants: _fund_due(prior, symbol, variants, now or datetime.now(timezone.utc)))
-                if funds_only else None)
+        clock = now or datetime.now(timezone.utc)
+        obligation = _fund_valuation_obligation(db, prior, clock)
+        valuation_date = None
+        if obligation:
+            symbol, valuation_date = obligation
+            variants = {("ARS", None)}
+        else:
+            seeds = fci or _prior_fund_seeds(clock)
+            symbol, variants = _fund_asset_candidate(catalog, seeds, state,
+                due=(lambda symbol, variants: _fund_due(prior, symbol, variants, clock)) if funds_only else None)
         if symbol:
             from rc6_fund_nav_history import daily_read_due, same_fund_description
 
             section = "fci:" + symbol
             nav_section = "fci_nav:" + symbol
-            clock = now or datetime.now(timezone.utc)
             prior_read = fund_reads.get(symbol)
             history = fund_history.get(symbol) or {}
             try:
                 retry_pending = _fund_retry_pending(prior_read, clock)
                 try:
-                    daily_due = daily_read_due(history, clock) or _fund_read_reference_due(prior_read, history)
+                    daily_due = (valuation_date is not None or daily_read_due(history, clock)
+                                 or _fund_read_reference_due(prior_read, history))
                     prior_asset = fund_assets.get(symbol)
                     if history and isinstance(prior_asset, dict) and not same_fund_description(
                             prior_asset.get("description"), history.get("broker_description")):
@@ -964,7 +1052,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                 if daily_due and not retry_pending:
                     try:
                         fund_history[symbol], fund_reads[symbol] = _fund_daily_reference(
-                            client, symbol, fund_assets[symbol]["currency"], history)
+                            client, symbol, fund_assets[symbol]["currency"], history, valuation_date)
                         section_observed_at[nav_section] = fund_reads[symbol]["attempted_at"]
                     except Exception as exc:
                         fund_reads[symbol] = _fund_error_read(symbol, "DAILY_BARS", exc, now or datetime.now(timezone.utc),
@@ -976,6 +1064,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                 section_states[section] = _lkg_section_state(
                     prior, section, symbol in fund_assets, now or datetime.now(timezone.utc))
             if symbol in fund_reads:
+                if valuation_date is not None:
+                    fund_reads[symbol]["requested_valuation_date"] = valuation_date
                 section_states[nav_section] = fund_reads[symbol]["state"]
         latest_read = fund_reads.get(symbol) if symbol else None
         fund_collection = {"symbol": symbol, "maximum_symbols": 1,
@@ -985,6 +1075,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                       "OBSERVED" if symbol else "NOT_DUE")}
         if isinstance(latest_read, dict) and latest_read.get("reason"):
             fund_collection.update(reason=latest_read["reason"], stage=latest_read.get("stage"))
+        if valuation_date is not None:
+            fund_collection["required_valuation_date"] = valuation_date
     else:
         try:
             fresh=_response_rows(_brief_call(client,"get_fci_funds",{}))
@@ -998,7 +1090,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                 prior,"fci",bool(fci),now or datetime.now(timezone.utc))
     for currency in (() if funds_only else ("ARS","USD")):
         try:
-            fresh=_response_rows(_brief_call(client,"get_caucion_rates",{"currency":currency,"caucion_type":"colocadora"}))
+            response=_brief_call(client,"get_caucion_rates",{"currency":currency,"caucion_type":"colocadora"})
+            fresh=_response_rows(response)
             key="caucion:"+currency
             if fresh:
                 cauciones[currency]=fresh
@@ -1008,6 +1101,9 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                 else:
                     successful_sections.append(key)
                     section_states[key]="LIVE_FRESH"
+            elif rest and isinstance(response, dict) and response.get("observation") in {
+                    "REST_NO_VERIFIED_REPO_TERMS", "REST_NO_REPO_BOOK"}:
+                section_states[key]=response["observation"]
             else:
                 errors.append("CAUCION_"+currency+":EMPTY_UNEXPECTED");section_states[key]="EMPTY_UNEXPECTED"
         except Exception as exc:

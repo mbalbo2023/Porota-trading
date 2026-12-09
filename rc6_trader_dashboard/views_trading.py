@@ -1,7 +1,7 @@
 """Family-specific fields never fall back to an equity signal."""
 from .components import PAGE_REASONS, Field, clock_text, definition_list, e, fields, metric, notice, unverified
 from .projection import UNKNOWN, freshness, json_object
-from .datasets import shadow_rows, family_summary, paper_family_activity
+from .datasets import PAPER_FAMILY_REASONS, shadow_rows, family_summary, paper_family_activity
 from .navigation import view_path
 from .view_common import render_table, CATALOG, CATALOG_DETAIL, OPPORTUNITIES, OPPORTUNITY_DETAIL
 
@@ -229,7 +229,7 @@ def fund_paper_status(p):
         "FCI_RUNTIME_OUTSIDE_CONSERVATIVE_MARKET_WINDOW": "Fuera de la ventana de suscripción PAPER.",
         "FCI_RUNTIME_SETTLEMENT_SOURCE_PIN_MISSING": "Falta acreditar la autoridad de liquidación.",
         "FCI_RUNTIME_ATTESTED_SETTLEMENT_RECEIPT_REQUIRED": "Se espera el siguiente comprobante firmado.",
-        "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING": "Falta la cuotaparte de la sesión de valuación exigida.",
+        "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING": "La liquidación espera la cuotaparte de la fecha de valuación que figura en el detalle.",
         "FCI_PAPER_SUBSCRIPTION_RECORDED": "El ledger registró la solicitud de suscripción simulada.",
         "FCI_ATTESTED_SETTLEMENT": "El ledger incorporó un comprobante firmado.",
         "FCI_RUNTIME_INPUT_OR_LEDGER_INVALID": "El worker no pudo acreditar la lectura de fuente o el ledger de FCI en este ciclo.",
@@ -292,7 +292,14 @@ def fund_paper_status(p):
         }
         attrs = "".join(f" data-fci-{key.replace('_', '-')}='{e(item.get('source') if key == 'source' else value)}'" for key, value in values.items()
                         if not key.endswith("_reason") and value is not None)
-        return (f"<div{attrs}>" + definition_list(values, fields(
+        expected = item.get("expected_valuation_date")
+        lifecycle = state_labels.get(item.get("lifecycle_state"))
+        waiting = ""
+        if (item.get("code") == "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING" and lifecycle
+                and isinstance(expected, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", expected)):
+            waiting = definition_list({"expected": expected, "lifecycle": lifecycle},
+                                      fields("expected|Fecha de valuación pendiente;lifecycle|Estado en el ledger PAPER"))
+        return (f"<div{attrs}>" + waiting + definition_list(values, fields(
             "source|Fuente de la cuotaparte;nav_valuation_date|Fecha de valuación;nav_known_at|Primera recepción del valor|time;"
             "last_read_at|Última consulta del histórico|time;redemption_business_days|Plazo de rescate IOL (días hábiles)|count;"
             "redemption_known_at|Plazo de rescate conocido desde|time")) + "</div>")
@@ -400,14 +407,18 @@ def render(p, destination, tab):
                 + (execution_link("/trading", "CAUCIONES") if getattr(p, "market_provider", None) == "IOL_REST" else "")
                 + "<p class='source-line'>Catálogo y contrato · <a href='/instrumentos?family=CAUCIONES'>CAUCIONES</a> "
                   "· <a href='/instrumentos?family=CAUCION'>CAUCION</a>. " +
-                  ("IOL REST es la fuente operativa. La decisión exige una tasa y un reloj de libro acreditados."
+                  ("IOL REST aporta tasa, monto y plazo. El modelo PAPER mide la vigencia con el reloj de recepción local del libro."
                    if getattr(p, "market_provider", "PPI") == "IOL_REST" else
                    "PPI es identidad primaria. IOL aporta referencia complementaria.") + "</p>")
         if decisions:
+            decision_page = p.cauciones(decisions=True)
+            for row in decision_page.rows:
+                row["observation"] = PAPER_FAMILY_REASONS.get(row["reason"], row["reason"])
             return lead + render_table(
-                p, destination, tab, p.cauciones(decisions=True), "Decisiones de asignación · incluso HOLD",
-                fields("evaluated_at|Evaluado|time;status|Resultado PAPER|status;reason|Motivo;principal|Principal seleccionado|money;paper_id|Colocación PAPER"),
-                fields("request_id|Solicitud;selected|Oferta seleccionada;candidates|Ofertas evaluadas;entry_authority|Autoridad"),
+                p, destination, tab, decision_page, "Decisiones de asignación · incluso HOLD",
+                fields("evaluated_at|Evaluado|time;status|Resultado PAPER|status;observation|Motivo;principal|Principal seleccionado|money;paper_id|Colocación PAPER"),
+                fields("request_id|Solicitud;reason|Código del motivo;selected|Oferta seleccionada;candidates|Ofertas evaluadas;"
+                       "offer_rejections|Motivos de descarte;entry_authority|Autoridad"),
                 note="HOLD es una decisión durable; no equivale a una colocación ni a una falla de proveedor.")
         return lead + render_table(
             p, destination, tab, p.cauciones(), "Colocaciones caución · ledger PAPER",

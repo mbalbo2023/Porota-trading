@@ -147,6 +147,14 @@ def _reference_arguments(role, method, arguments):
     if method in {"get_fci_asset_info", "get_fci_daily_closes"} and fields == {"symbol", "market"}:
         if arguments["market"] == "BCBA" and SYMBOL.fullmatch(arguments["symbol"]):
             return dict(arguments)
+    if method == "get_fci_daily_closes" and fields == {"symbol", "market", "valuation_date"}:
+        try:
+            day = date.fromisoformat(arguments["valuation_date"])
+        except ValueError:
+            day = None
+        if (arguments["market"] == "BCBA" and SYMBOL.fullmatch(arguments["symbol"])
+                and day is not None and day.isoformat() == arguments["valuation_date"]):
+            return dict(arguments)
     if method == "get_daily_eod_reference" and fields == {"symbol", "market", "session"}:
         try:
             session = date.fromisoformat(arguments["session"])
@@ -508,6 +516,9 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 required_valuation_date(now)
             except (KeyError, TypeError, ValueError, OSError) as exc:
                 raise IOLRestError("IOL_FUND_VALUATION_CALENDAR_UNVERIFIED", failure_class="WIRE_WINDOW") from exc
+            if (method == "get_fci_daily_closes" and "valuation_date" in arguments
+                    and date.fromisoformat(arguments["valuation_date"]) >= now.astimezone(TZ).date()):
+                raise IOLRestError("IOL_FUND_VALUATION_DAY_NOT_COMPLETE", failure_class="WIRE_WINDOW")
             return
         if consumer == "health":
             # This role only authenticates or performs the explicit release probe.
@@ -592,8 +603,9 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             asset = pinned[0]
             if (asset["symbol"], asset["market"]) != (symbol, market):
                 raise IOLRestError("IOL_FUND_DAILY_ASSET_IDENTITY_MISMATCH")
-            end = at.astimezone(TZ).date() - timedelta(days=1)
-            start = end - timedelta(days=9)
+            end = (date.fromisoformat(arguments["valuation_date"]) if "valuation_date" in arguments
+                   else at.astimezone(TZ).date() - timedelta(days=1))
+            start = end if "valuation_date" in arguments else end - timedelta(days=9)
             try:
                 raw = self._rest.read_daily_bars(symbol, market, start, end)
             except IOLRestError as exc:
@@ -1498,10 +1510,17 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
             terms = self._read_reference("get_caucion_terms", arguments)["term_days"]
             rates = []
             for days in terms:
-                rate = self._read_reference("get_caucion_rate", {**arguments, "term_days": str(days)})["rate"]
+                try:
+                    rate = self._read_reference("get_caucion_rate", {**arguments, "term_days": str(days)})["rate"]
+                except IOLRestError as exc:
+                    if exc.status_code != 404:
+                        raise  # Keep auth, rate and shared source failures on the existing circuit.
+                    continue  # A vanished tenor does not void the other exact books.
                 if rate is not None:
                     rates.append(rate)
-            return {"rates": rates}
+            if rates:
+                return {"rates": rates}
+            return {"rates": [], "observation": "REST_NO_REPO_BOOK" if terms else "REST_NO_VERIFIED_REPO_TERMS"}
         payload = self._read_reference(method, arguments)
         if self.consumer == "collector" and method == "get_asset_quote":
             try:

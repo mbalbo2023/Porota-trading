@@ -233,8 +233,14 @@ def _native_reference_offers(store, connection, at):
         snapshot = reference_snapshot(store)
         if not snapshot:
             return [], ["IOL_REPO_REFERENCE_MISSING"]
-        if (snapshot.get("schema") != "rc6-iol-family-reference-v1" or snapshot.get("source") != "IOL_REST"
-                or snapshot.get("section_states", {}).get("caucion:ARS") != "REST_BOOK_REFERENCE_ONLY"):
+        if snapshot.get("schema") != "rc6-iol-family-reference-v1" or snapshot.get("source") != "IOL_REST":
+            return [], ["IOL_REPO_REFERENCE_SOURCE_UNVERIFIED"]
+        state = snapshot.get("section_states", {}).get("caucion:ARS")
+        if state == "REST_NO_VERIFIED_REPO_TERMS":
+            return [], ["IOL_REPO_NO_VERIFIED_TERMS"]
+        if state == "REST_NO_REPO_BOOK":
+            return [], ["IOL_REPO_NO_BOOK_FOR_VERIFIED_TERMS"]
+        if state != "REST_BOOK_REFERENCE_ONLY":
             return [], ["IOL_REPO_REFERENCE_SOURCE_UNVERIFIED"]
         section = aware_datetime(snapshot.get("section_observed_at", {}).get("caucion:ARS"))
         rows = snapshot.get("cauciones", {}).get("ARS")

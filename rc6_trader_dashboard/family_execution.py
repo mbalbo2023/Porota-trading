@@ -55,6 +55,8 @@ REASONS = {
     "REPO_SHADOW_PLACED": "El modelo registró una colocación.",
     "REPO_SHADOW_MATURED": "La colocación venció y el modelo acreditó capital e interés.",
     "REPO_REFERENCE_UNAVAILABLE": "Falta un libro de cauciones de IOL para esta moneda.",
+    "IOL_REPO_NO_VERIFIED_TERMS": "La consulta no acreditó plazos de caución con vencimiento hábil para esta rueda.",
+    "IOL_REPO_NO_BOOK_FOR_VERIFIED_TERMS": "IOL confirmó los plazos, pero la consulta no devolvió una punta de libro utilizable.",
     "REPO_BID_RATE_MISSING": "El libro no acredita la tasa para colocar.",
     "REPO_BID_AMOUNT_MISSING": "El libro no acredita el monto disponible para colocar.",
     "REPO_COLOCADORA_BID_MISSING": "Falta una punta tomadora para modelar la colocación.",
