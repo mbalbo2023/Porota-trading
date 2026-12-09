@@ -2951,9 +2951,11 @@ def fci_paper_inventory_diagnostic(database, path, candidate, tree, *, include_t
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
             db.execute("PRAGMA query_only=ON")
+            deadline = monotonic() + .6
+            db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
             event = db.execute("""SELECT event_at,source,
                 CASE WHEN length(CAST(detail AS BLOB))<=? THEN detail END
-                FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                FROM paper_events
                 WHERE event_type='FCI_PAPER_TICK' ORDER BY julianday(event_at) DESC,id DESC LIMIT 1""",
                 (32768 if include_tick else 1000,)).fetchone()
         if not event or event[1] != "PRODUCTION_PAPER" or not isinstance(event[2], str):
@@ -3009,7 +3011,10 @@ def fci_paper_inventory_diagnostic(database, path, candidate, tree, *, include_t
             if reasons and len(samples) < 8 and re.fullmatch(r"[A-Z0-9._-]{1,40}", symbol):
                 samples.append({"instrument": symbol, "reasons": reasons})
         return {**result, "symbols": len(assets), "violations": dict(problems), "examples": samples}
-    except (OSError, TypeError, ValueError, sqlite3.Error, AttributeError, KeyError):
+    except (OSError, TypeError, ValueError, sqlite3.Error, AttributeError, KeyError) as error:
+        if include_tick:
+            return {"state": "NO_VERIFICADO", "reason": "FCI_TICK_READ_UNAVAILABLE",
+                    "failure_type": type(error).__name__, "sqlite_error": code(getattr(error, "sqlite_errorname", None))}
         return {"state": "NO_VERIFICADO", "reason": "FCI_INVENTORY_READ_UNAVAILABLE"}
 
 
@@ -3886,6 +3891,33 @@ def native_scalping_working_state(database, report):
                 "state": "UNAVAILABLE", "reason": reason or "NATIVE_SCALPING_WORKING_READ_UNAVAILABLE"}
 
 
+def paper_fci_session_subscriptions(db, at, candidate, tree):
+    session = at.astimezone(ART).date()
+    since = datetime.combine(session, datetime.min.time(), ART)
+    cutoff = monotonic() + .8
+    db.set_progress_handler(lambda: int(monotonic() >= cutoff), 1000)
+    try:
+        rows = db.execute("""SELECT l.instrument,l.state,e.occurred_at,
+            CASE WHEN length(CAST(e.detail_json AS BLOB))<=32768 THEN e.detail_json END
+            FROM paper_family_lifecycle_events e JOIN paper_family_lifecycle l USING(lifecycle_id)
+            WHERE e.family='FCI' AND l.family='FCI' AND e.to_state='SUBSCRIBE_REQUESTED'
+                AND julianday(e.occurred_at)>=julianday(?) AND julianday(e.occurred_at)<=julianday(?)
+            ORDER BY julianday(e.occurred_at), e.event_id LIMIT 65""", (since.isoformat(), at.isoformat())).fetchall()
+    except sqlite3.Error as error:
+        return {"state": "NO_VERIFICADO", "reason": code(getattr(error, "sqlite_errorname", None))}
+    finally:
+        db.set_progress_handler(None, 0)
+    checked = []
+    for symbol, state, stamp, raw in rows[:64]:
+        entry = mapping(payload(raw).get("fci_entry_v1"))
+        checked.append({"symbol": symbol if isinstance(symbol, str) and re.fullmatch(r"[A-Z0-9._-]{1,40}", symbol) else None,
+                        "lifecycle_state": code(state), "requested_at": clock(stamp),
+                        "release_matches": entry.get("release") == [candidate, tree],
+                        "session_matches": entry.get("calendar_date") == session.isoformat(),
+                        "zero_real_routes": entry.get("real_routes_used") == []})
+    return {"state": "OBSERVED", "session": session.isoformat(), "rows": checked, "truncated": len(rows)>64}
+
+
 def paper_session_gate_evidence(identity, current, database, candidate, tree, at):
     from co_market_sessions_hf6 import byma_paper_spot_phase
     from scripts.porota_rootless_jobs import PREOPEN
@@ -3905,9 +3937,11 @@ def paper_session_gate_evidence(identity, current, database, candidate, tree, at
                                       "AND state<>'REDEEMED' LIMIT 1").fetchone() is not None
         fund_states = db.execute("SELECT state,COUNT(*) FROM paper_family_lifecycle WHERE family='FCI' "
                                  "AND state<>'REDEEMED' GROUP BY state LIMIT 12").fetchall()
+        fci_subscriptions = paper_fci_session_subscriptions(db, at, candidate, tree)
     return {"session_date_ar": at.astimezone(ART).date().isoformat(), "market_phase": byma_paper_spot_phase(at),
             "scheduled_t10": scheduled_t10_evidence(t10), "fci_paper": fci, "open_exposure": exposure,
             "fci_open_states": {code(state): total for state, total in fund_states if code(state)},
+            "fci_subscriptions": fci_subscriptions,
             "database_query_only": True}
 
 
