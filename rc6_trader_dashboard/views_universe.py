@@ -1,7 +1,7 @@
 """Readiness, eligibility, tradeability and discovery remain separate."""
-from .components import PAGE_REASONS, fields, metric
+from .components import fields, metric, number
 from .datasets import shadow_rows, family_summary
-from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, CAPACITY, CAPACITY_DETAIL, committed_funnel, selection_scope
+from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, CAPACITY, CAPACITY_DETAIL, committed_funnel
 from .views_trading import (FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, STRATEGIES, STRATEGY_DETAIL,
                             family_catalog_note, family_view_link, render_paper_family_status)
 
@@ -12,17 +12,13 @@ def render(p, destination, tab):
         # default NATIVE_FACTUAL group only measures signal evaluations.
         p.filters.setdefault("channel", "UNIVERSE_SHADOW")
         counts = p.counts()
-        group = p.funnel_group
-        scope = f"{group['currency']} / {group['channel']} · corte SHADOW" if group else "Corte SHADOW"
-        scope = selection_scope(p) or scope
-        gap = PAGE_REASONS.get(p.shadow.get("reason"), "El corte SHADOW no acredita esta cohorte.")
-        cards = "".join(metric(label, counts.get(key), source, kind="count", reason=gap if key != "READY" else None)
-                        for key, label, source in (
-            ("READY", "Aptas en catálogo", "candidate_identity_v2"), ("ELIGIBLE", "Elegibles por estrategia", scope),
-            ("TRADEABLE", "Cumplen filtros de mercado", scope), ("HOT", "HOT · prioridad de observación", scope)))
+        total = counts.get("catalog_candidates")
+        catalog = metric("Variantes aptas en catálogo", counts.get("READY"),
+                         f"{number(total, 0)} variantes del registro de aptitud" if type(total) is int else "Registro de aptitud del catálogo",
+                         kind="count")
         columns = (*FAMILY_CATALOG[:2], *fields("ledger_rows|Variantes con evaluación de catálogo|count"),
                    FAMILY_CATALOG[2])
-        return "<div class='metric-grid'>" + cards + "</div>" + committed_funnel(p) + render_table(
+        return committed_funnel(p) + "<div class='metric-grid'>" + catalog + "</div>" + render_table(
             p, destination, tab, family_summary(p), "Inventario y aptitud de catálogo por familia", columns,
             FAMILY_CATALOG_DETAIL, aggregate=True,
             note="El registro de aptitud cuenta variantes evaluadas en catálogo. Las decisiones y posiciones de la rueda se consultan en En Vivo.")
@@ -40,9 +36,12 @@ def render(p, destination, tab):
                             aggregate=True,
                             note="Canal SHADOW experimental de observación. Las decisiones y posiciones del observer PAPER están en En Vivo.")
     if tab == "coverage":
-        return render_table(p, destination, tab, shadow_rows(p, "capacity"), "Coverage causal", CAPACITY, CAPACITY_DETAIL,
-                            identity=False, evidence=False,
-                            note="Untouched/late se informa sólo con evidencia causal. No se certifica detección completa ni capacidad por benchmark fuera de rueda.")
+        coverage = ("<p class='source-line'><a class='button' href='/universo/familias'>"
+                    "Cobertura PAPER por familia</a></p>")
+        return coverage + render_table(
+            p, destination, tab, shadow_rows(p, "capacity"), "Coverage causal", CAPACITY, CAPACITY_DETAIL,
+            identity=False, evidence=False,
+            note="El cupo de apertura se mide en rueda para Equity Spot y Scalping. La detección tardía requiere evidencia causal.")
     kind = {"discovery": "discovery", "tradeability": "tradeability", "excluidos": "exclusions"}[tab]
     page = shadow_rows(p, kind)
     note = "Cada fila identifica un contrato y una estrategia de observación. El detalle muestra la prioridad y los motivos."

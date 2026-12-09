@@ -1,10 +1,15 @@
 import json
+from decimal import Decimal
 
-from be_paper_engine import FCI_PAPER_TICK_DETAIL_LIMIT, PaperStore
+import pytest
+
+from be_paper_engine import FCI_PAPER_TICK_DETAIL_LIMIT, PaperBroker, PaperStore, Quote
 import bf_production_paper_observer as scanner
 from rc6_dynamic_universe.iol_capacity import safe_iol_capacity
+from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
 from rc6_dynamic_universe.runtime import read_runtime
 import rc6_fund_paper_runtime as funds
+from rc6_trader_dashboard.projection import Projection, Store
 from tests.test_rc6_iol_exit_wire_capacity import adaptive_window
 from tests.test_rc6_iol_migration_offhost import AT, GGAL
 from tests.test_rc6_shadow_runtime_wiring import make_store
@@ -78,6 +83,88 @@ def test_iol_batch_reserves_measured_startup_before_dispatching_symbols():
         AT.isoformat(), .1, 3, 200)
     assert per_key == .95
     assert setup == 2.4
+
+
+def test_adaptive_dispatch_preserves_funded_signals_and_cold_without_expanding_the_batch():
+    identities = [(symbol, *GGAL[1:]) for symbol in ("GGAL", "YPFD", "BMA", "PAMP", "SUPV")]
+    requests = [(key[0], key[1], key[4]) for key in identities]
+    exit_position, funded, observation, overflow, discovery = requests
+    exact = dict(zip(requests, identities))
+    evidence = [{"identity": exact[request], "state": "TRADE_OBSERVED", "trade_at": AT, "received_at": AT,
+                 **({"quote_at": AT, "spread_bps": 10} if request != funded else {})}
+                for request in (observation, overflow, funded)]
+    plan = {"pinned": [exit_position], "cold": [discovery], "opening_identities": [exit_position, funded],
+            "warm_slots": 2, "feasible": True, "iol_adaptive_batch": {"dispatch_limit": 4}}
+    result = prioritize_ws_reads((exit_position, observation, overflow, discovery),
+                                plan, exact, [exit_position], evidence, at=AT)
+    assert result == (exit_position, funded, observation, discovery)
+    assert plan["opening_identities"] == [exit_position, funded]
+    assert plan["iol_signal_observation"] == [observation]
+    assert {row["request"]: row["priority"] for row in plan["read_scopes"]} == {
+        exit_position: "OPENED_CRITICAL", funded: "WARM", observation: "HOT", discovery: "DISCOVERY"}
+
+
+@pytest.mark.parametrize("planned,confirmed", [(True, True), (False, True), (True, False)])
+def test_funded_observation_requires_a_confirmed_pair_and_keeps_paper_buy_blocked(tmp_path, monkeypatch, planned, confirmed):
+    store = PaperStore(tmp_path / "paper.sqlite")
+    quote = Quote("GGAL", "ACCIONES", "A-24HS", Decimal("100"), Decimal("99"), Decimal("101"),
+                  Decimal("100"), Decimal("100"), AT.isoformat(), currency="ARS", market="BYMA")
+    broker = PaperBroker(store)
+    monkeypatch.setattr(broker, "decide", lambda _quote: ("BUY", Decimal("0.8"), "fixture", {}))
+    request = (quote.symbol, quote.asset_class, quote.settlement)
+    feasibility = {"feasible": True, "active_plan": {
+        "opening_identities": [], "iol_signal_observation": [request] if planned else [],
+    }}
+    broker.on_quote(quote, **scanner._scanner_quote_entry_options(
+        request, focus={"matched": []}, feasibility=feasibility,
+        confirmed_pair=confirmed, cedear_window=(True, "")))
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+        decision = db.execute("SELECT action,reason,features_json FROM paper_decisions").fetchone()
+        assert db.execute("SELECT COUNT(*) FROM trade_gate_evaluations").fetchone()[0] == 0
+        if planned and confirmed:
+            assert tuple(decision)[:2] == ("HOLD", "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY")
+            assert json.loads(decision["features_json"])["observed_signal"]["action"] == "BUY"
+        else:
+            assert tuple(decision)[:2] == ("HOLD", "COLD_DISCOVERY_NO_SIGNAL_BUDGET")
+            assert "observed_signal" not in json.loads(decision["features_json"])
+
+
+def test_signal_observation_leaves_the_native_entry_decision_key_available(tmp_path, monkeypatch):
+    store = PaperStore(tmp_path / "paper.sqlite")
+    quote = Quote("GGAL", "ACCIONES", "A-24HS", Decimal("100"), Decimal("99"), Decimal("101"),
+                  Decimal("100"), Decimal("100"), AT.isoformat(), currency="ARS", market="BYMA")
+    broker = PaperBroker(store)
+    monkeypatch.setattr(broker, "decide", lambda _quote: ("BUY", Decimal("0.8"), "fixture", {}))
+    economics_keys = []
+
+    def economics(_quote, features):
+        economics_keys.append(features["native_decision_key"])
+        raise ValueError("fixture economy rejection")
+
+    monkeypatch.setattr(broker, "_candidate_economics", economics)
+    request = (quote.symbol, quote.asset_class, quote.settlement)
+    broker.on_quote(quote, **scanner._scanner_quote_entry_options(
+        request, focus={"matched": []}, confirmed_pair=True, cedear_window=(True, ""),
+        feasibility={"feasible": True, "active_plan": {
+            "opening_identities": [], "iol_signal_observation": [request]}}))
+    broker.on_quote(quote, **scanner._scanner_quote_entry_options(
+        request, focus={"matched": [request]}, confirmed_pair=True, cedear_window=(True, ""),
+        feasibility={"feasible": True, "active_plan": {"opening_identities": [request]}}))
+    with store.connect() as db:
+        observed, native = db.execute("""SELECT action,reason,decision_key,features_json
+            FROM paper_decisions ORDER BY id""").fetchall()
+        assert tuple(observed)[:2] == ("HOLD", "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY")
+        assert json.loads(observed["features_json"])["observed_signal"]["action"] == "BUY"
+        assert native["action"] == "BUY" and economics_keys == [native["decision_key"]]
+        assert observed["decision_key"] != native["decision_key"]
+        assert db.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
+    with Store(store.path, now=AT) as dashboard:
+        decision = next(row for row in Projection(dashboard).decisions().rows
+                        if row["decision_key"] == observed["decision_key"])
+        assert (decision["result_display"], decision["signal"], decision["economics"]) == (
+            "HOLD", "BUY", "NOT_EVALUATED")
 
 
 def test_live_shadow_does_not_scan_the_trade_archive_when_capacity_is_unaccredited(tmp_path, monkeypatch):

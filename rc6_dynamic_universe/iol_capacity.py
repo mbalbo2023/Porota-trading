@@ -122,6 +122,7 @@ def _configuration(cycle):
                 or _wire_count(budget["uncached_exit_calls"]) < exit_calls):
             raise ValueError("IOL_CAPACITY_BUDGET_UNVERIFIED")
     rate = cycle.get("rate_control")
+    effective = calls
     if rate is not None:
         effective = _wire_count(rate["capacity_per_minute"])
         seed = _wire_count(rate["initial_calls_per_minute"])
@@ -137,14 +138,17 @@ def _configuration(cycle):
             valid = ((revisions == 0 and effective == seed and reason == "INITIAL_PROFILE") or
                      (revisions > 0 and reason in _GROWTH_REASONS | {"MEASURED_SERVICE_LATENCY"}))
             if effective != calls:
-                # A completed batch may have used the preceding, smaller
-                # budget while its owner proved a one-window increase.
-                valid = valid and "exit_scope_sha256" in budget and _proven_increase(rate, calls)
+                # A completed batch can straddle one proven owner adjustment.
+                valid = valid and "exit_scope_sha256" in budget and (
+                    _proven_service_reduction(rate, calls) if effective < calls else _proven_increase(rate, calls))
         else:
             valid = False
         if not valid:
             raise ValueError("IOL_CAPACITY_RATE_CONTROL_UNVERIFIED")
-    return {"schema": SCHEMA, "generation": generation, "budget": budget, "rate_control": rate}
+    remaining = max(0, effective - exit_calls - auth_calls - collector_calls)
+    funded_limit = min(limit, remaining // (cost * batch_count))
+    return {"schema": SCHEMA, "generation": generation, "budget": budget,
+            "rate_control": rate, "funded_batch_limit": funded_limit}
 
 
 def _proven_increase(rate, before):
@@ -307,7 +311,7 @@ def safe_iol_capacity(cycles, *, as_of):
         no_rate_limits = _wire_count(cycles[0]["rate_limited_attempts"])
         tracked = None
         previous_config = None
-        common_limit = config["budget"]["scanner_batch_limit"]
+        common_limit = config["funded_batch_limit"]
         max_gap = 0
         for cycle in cycles:
             current = _configuration(cycle)
@@ -316,7 +320,7 @@ def safe_iol_capacity(cycles, *, as_of):
                     or cycle["authenticated"] is not True or cycle["subscribed"] is not True):
                 raise ValueError("IOL_CAPACITY_CYCLE_UNVERIFIED")
             previous_config = current
-            common_limit = min(common_limit, current["budget"]["scanner_batch_limit"])
+            common_limit = min(common_limit, current["funded_batch_limit"])
             start, end = stamp(cycle["started_at"]), stamp(cycle["finished_at"])
             if (not start <= end <= now or not byma_paper_spot_open(start)
                     or not byma_paper_spot_open(end) or (end-start).total_seconds() > CADENCE_SECONDS
@@ -349,6 +353,8 @@ def safe_iol_capacity(cycles, *, as_of):
         expires = previous_end + timedelta(seconds=CADENCE_SECONDS)
         if now > expires:
             raise ValueError("IOL_CAPACITY_STALE_OR_FUTURE")
+        if common_limit == 0:
+            raise ValueError("IOL_CAPACITY_NO_SCANNER_SLOT")
         safe = min(common_limit, math.floor(len(tracked) * 0.75))
         if safe < 1:
             raise ValueError("IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS")
@@ -377,7 +383,7 @@ def paper_capacity(cycles, metrics, budget, *, as_of):
         live_rate = _rate_receipt(metrics.get("wire_budget")) if isinstance(metrics, dict) else None
         live = _configuration({**latest, "budget": budget, "rate_control": live_rate})
         same_budget = (_policy_basis(live) == _policy_basis(measured) and _follows(measured, live)
-                       and budget["scanner_batch_limit"] >= capacity["safe_limit"])
+                       and live["funded_batch_limit"] >= capacity["safe_limit"])
         if live_rate and live_rate["rate_mode"] == "AUTO":
             wire = metrics["wire_budget"]
             room = wire.get("available_scanner") if budget.get("planned_collector_calls", 0) else wire.get(

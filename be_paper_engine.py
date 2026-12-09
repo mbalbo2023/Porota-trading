@@ -1159,8 +1159,8 @@ class PaperBroker:
         return ledger_leg_rate(family, currency=currency,
                                rebated=rebated and self.intraday_fee_rebate)
 
-    def record_observation_rejection(self, q, reason_code):
-        """Persist a pre-signal rejection through the existing decision writer."""
+    def record_observation_rejection(self, q, reason_code, *, observed_signal=None):
+        """Record a withheld PAPER entry without reserving the native decision key."""
         if str(q.asset_class).upper() == "FUTUROS":
             return
         from rc6_performance.lineage import frozen_source, resolved_configuration
@@ -1168,13 +1168,23 @@ class PaperBroker:
                    "strategy_id": "SPOT_MOMENTUM_BASELINE",
                    "decision_at": native_clock(self), "signal_at": None,
                    "clock_mode": "NATIVE" if self.clock_fn else "EVENT_TIME_SIMULATION_UNVERIFIED"}
-        features = {"performance_lineage": lineage, "pre_signal_rejection": True,
+        features = {"performance_lineage": lineage, "pre_signal_rejection": observed_signal is None,
                     "reason_code": reason_code,
                     "entry_gate_trace": {
-                        "stage": "PRE_SIGNAL", "first_veto": reason_code,
+                        "stage": "PRE_SIGNAL" if observed_signal is None else "OBSERVATION_ONLY",
+                        "first_veto": reason_code,
                         "checks": [{"gate": "OPENING_AUTHORITY", "passed": False,
                                     "inputs": {"opening_block_reason": reason_code}}],
                     }}
+        if observed_signal is not None:
+            action, score, reason, detail = observed_signal
+            lineage["signal_at"] = detail.get("performance_lineage", {}).get("signal_at")
+            if "entry_signal_inputs" in detail:
+                features["entry_signal_inputs"] = detail["entry_signal_inputs"]
+            features["observed_signal"] = _evidence_safe({
+                "action": action, "score": str(score), "reason": reason,
+                "entry_gate_trace": detail.get("entry_gate_trace"),
+            })
         key = f"{STRATEGY_VERSION}:{q.symbol}:{q.asset_class}:{q.settlement}:{q.currency}:{q.market}:{q.observed_at[:16]}:OBSERVATION_REJECTED:{reason_code}"
         self.store.record_decision(key, q, "HOLD", ZERO, reason_code, features)
 
@@ -2336,11 +2346,12 @@ class PaperBroker:
         }
 
     def on_quote(self, q: Quote, *, allow_new_openings=True,
-                 opening_block_reason="", evaluate_when_blocked=False):
+                 opening_block_reason="", evaluate_when_blocked=False, observation_only=False):
         try:
             family = family_name(q.asset_class)
         except ValueError:
             return
+        allow_new_openings = allow_new_openings and not observation_only
         if family == "FUTUROS":
             return self._on_future_quote(
                 q, allow_new_openings=allow_new_openings,
@@ -2350,8 +2361,10 @@ class PaperBroker:
             return
         if self.store.open_position(q.symbol):
             return
-        if not allow_new_openings and not evaluate_when_blocked:
-            self.record_observation_rejection(q, opening_block_reason or "OPENING_NOT_AUTHORIZED")
+        if observation_only or (not allow_new_openings and not evaluate_when_blocked):
+            signal = self.decide(q) if observation_only else None
+            self.record_observation_rejection(q, opening_block_reason or "OPENING_NOT_AUTHORIZED",
+                                              observed_signal=signal)
             return
         action, score, reason, features = self.decide(q)
         signal_strategy = STRATEGY_VERSION

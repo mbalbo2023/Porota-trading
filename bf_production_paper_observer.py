@@ -3013,6 +3013,21 @@ def _scanner_opening_capacity(request, *, focus, feasibility):
     return True, ""
 
 
+def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair, cedear_window):
+    allow_openings, reason = _scanner_opening_capacity(request, focus=focus, feasibility=feasibility)
+    cedear_allowed, cedear_reason = cedear_window
+    if not cedear_allowed:
+        allow_openings, reason = False, cedear_reason
+    funded_observation = (confirmed_pair and reason == "COLD_DISCOVERY_NO_SIGNAL_BUDGET" and
+                          request in map(tuple, feasibility["active_plan"].get("iol_signal_observation", ())))
+    return dict(
+        allow_new_openings=allow_openings,
+        opening_block_reason="IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY" if funded_observation else reason,
+        evaluate_when_blocked=not allow_openings and request in map(tuple, focus["matched"]),
+        observation_only=funded_observation,
+    )
+
+
 def _gemini_context(store, symbol):
     """Contexto compacto: historico PPI y fase BYMA, sin red adicional."""
     result = {"market_phase": _market_phase(), "source": "PPI_PRODUCTION_READ_ONLY"}
@@ -4313,7 +4328,8 @@ def run():
                         cycle_temporal_rejections += 1
                         continue
                     failure_phase = "PAIR_EVIDENCE"
-                    if iol and asset_class in PAPER_SPOT_FAMILIES and (pair := paired_sample(q, scope_identity)):
+                    pair = paired_sample(q, scope_identity) if iol and asset_class in PAPER_SPOT_FAMILIES else None
+                    if pair:
                         iol_pairs.append(pair)
                         confirmed_trades[tuple(scope_identity)] = (
                             datetime.fromisoformat(q.trade_at),
@@ -4322,20 +4338,11 @@ def run():
                     # persisted Book without granting a new entry or cash.
                     if not observation_hold:
                         failure_phase = "PAPER_ENTRY"
-                        allow_openings, opening_reason = _scanner_opening_capacity(
-                            request_key, focus=focus, feasibility=feasibility)
-                        # La apertura de CEDEAR exige rueda regular de su subyacente.
-                        cedear_allowed, cedear_reason = cedear_opening_gate(asset_class, datetime.now(TZ))
-                        if not cedear_allowed:
-                            allow_openings = False
-                            opening_reason = cedear_reason
-                        broker.on_quote(
-                            q, allow_new_openings=allow_openings,
-                            opening_block_reason=opening_reason,
-                            evaluate_when_blocked=(
-                                not allow_openings and request_key in set(map(tuple, focus["matched"]))
-                            ),
-                        )
+                        cedear_window = cedear_opening_gate(asset_class, datetime.now(TZ))
+                        entry_options = _scanner_quote_entry_options(
+                            request_key, focus=focus, feasibility=feasibility, confirmed_pair=bool(pair),
+                            cedear_window=cedear_window)
+                        broker.on_quote(q, **entry_options)
                     cycle_ok += 1
                     failure_phase = "STATE_WRITE"
                     store.state(last_market_data_at=q.observed_at)

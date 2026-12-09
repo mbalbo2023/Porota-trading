@@ -137,11 +137,20 @@ def committed_funnel(p):
     scope_live = selection_scope(p)
     if scope_live and p.filters.get("channel") in {None, "UNIVERSE_SHADOW"}:
         from .components import metric
+        from .projection import json_object
         current = p.live_cohort
         items = (("Elegibles por estrategia", "eligible"), ("Con filtros de mercado cumplidos", "tradeable"),
                  ("WARM", "warm"), ("HOT prospectivos", "hot"), ("Con prioridad de salida", "exit_priority"))
-        cards = "".join(metric(label, current.get(key), kind="count",
-                               reason="La selección no midió esta cohorte.") for label, key in items)
+        plans = json_object(json_object(p.live_selection.get("report")).get("engines"))
+        capacities = [json_object(json_object(plans.get(engine)).get("capacity"))
+                      for engine in ("EQUITY_SPOT", "SCALPING")]
+        held = all(capacity.get("source") == "IOL_REST" and capacity.get("status") != "SHADOW_RECOMMENDATION"
+                   for capacity in capacities)
+        cards = "".join(
+            metric(label, "Pendiente", "La selección sigue esperando un cupo de apertura acreditado.")
+            if held and key in {"tradeable", "warm", "hot"} and current.get(key) == 0
+            else metric(label, current.get(key), kind="count", reason="La selección no midió esta cohorte.")
+            for label, key in items)
         return "<section class='panel'><h2>Embudo de observación en rueda</h2><p>" + e(scope_live) + "</p><div class='metric-grid'>" + cards + "</div></section>"
     if getattr(p, "selection_due", False) and p.filters.get("channel") in {None, "UNIVERSE_SHADOW"}:
         return notice("Embudo sin un corte verificable. " + PAGE_REASONS.get(p.live_selection.get("reason"), "La selección de rueda no publicó los conteos de esta moneda."))

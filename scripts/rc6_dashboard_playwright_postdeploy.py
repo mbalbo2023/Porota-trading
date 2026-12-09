@@ -59,7 +59,7 @@ EVIDENCE_FIELDS = ("status", "observed_at", "source", "source_sha", "deployment_
                    "reference_verified_native_series", "reference_required_native_series")
 SOURCE_PROBE = """import json,sys,sqlite3
 from rc6_validation_projection import read
-from scripts.rc6_dashboard_playwright_postdeploy import milestone_source_contract
+from scripts.rc6_dashboard_playwright_postdeploy import fci_source_receipt, milestone_source_contract
 from cg_paper_workspace import database_path
 if sys.argv[1] in {'paper_retrospective','scalping'}:
  from scripts.rc6_dashboard_playwright_postdeploy import read_release_report
@@ -69,10 +69,26 @@ elif sys.argv[1]=='validation':
 else:
  with sqlite3.connect(database_path().as_uri()+'?mode=ro',uri=True,timeout=.2) as db:
   db.execute('PRAGMA query_only=ON')
-  rows=db.execute(\"SELECT detail FROM paper_events INDEXED BY idx_shadow_event_type_at_jd WHERE event_type='FCI_PAPER_TICK' ORDER BY julianday(event_at) DESC,id DESC LIMIT 12\").fetchall()
-  found=[value for row in rows if len(row[0].encode())<=32768 for value in [json.loads(row[0])] if value.get('evaluated_at')==sys.argv[2]]
-  print(json.dumps(found[0] if len(found)==1 else {},separators=(',',':')))
+  print(json.dumps(fci_source_receipt(db,sys.argv[2]),separators=(',',':')))
 """
+
+
+def fci_source_receipt(db, evaluated_at):
+    """Find one exact current receipt alongside older incomplete events."""
+    rows = db.execute("""SELECT CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END
+        FROM paper_events INDEXED BY idx_shadow_event_type_at_jd WHERE event_type='FCI_PAPER_TICK'
+        ORDER BY julianday(event_at) DESC,id DESC LIMIT 12""")
+    matches = []
+    for (raw,) in rows:
+        if not isinstance(raw, str):
+            continue
+        try:
+            value = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, dict) and value.get("evaluated_at") == evaluated_at:
+            matches.append(value)
+    return matches[0] if len(matches) == 1 else {}
 
 
 def semantic_request(target):
@@ -237,7 +253,7 @@ def coordinates(receipt):
 
 
 def serve(expected, socket_path):
-    from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot, parse_env
+    from scripts.porota_rootless_host import DB_RELATIVE, Hold, Identity, database_snapshot, parse_env
     from scripts.porota_rootless_jobs import scheduler_lock, verified_host
 
     root = Path("/opt/porota-trading")
@@ -284,7 +300,7 @@ def serve(expected, socket_path):
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
-                    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+                    except (Hold, OSError, ValueError, TypeError, subprocess.SubprocessError):
                         self.send_error(502)
                     return
                 if (target.netloc or target.scheme or "token" in parse_qs(target.query, keep_blank_values=True) or

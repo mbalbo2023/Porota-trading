@@ -33,6 +33,8 @@ HOLD_REASONS = {
     "EXIT_READER_PORTFOLIO_CHANGED": "La cartera cambió desde la última ronda de salidas",
     "SIGNAL_EVENT_SPAN_INSUFFICIENT": "Los negocios observados cubrieron menos tiempo del requerido",
     "BASELINE_SCORE_THRESHOLD": "El puntaje quedó debajo del umbral de la estrategia",
+    "COLD_DISCOVERY_NO_SIGNAL_BUDGET": "La variante se muestreó en descubrimiento. El lote no le asignó cupo de señal.",
+    "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY": "El par fresco recibió evaluación de señal en observación. La entrada PAPER queda retenida.",
 }
 
 
@@ -156,6 +158,10 @@ def decision_terms(row, facts, gate, pit, *, frozen_quote=None):
     gate_reason = (gate.get("reason") or row.get("reason") or "")
     code = facts.get("reason_code") or gate_reason
     row["first_filter"] = HOLD_REASONS.get(code, HOLD_REASONS.get(gate_reason, gate_reason))
+    if trusted and code == "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY":
+        observed = object_terms(object_terms(pit.get("inputs_used")).get("observed_signal"))
+        if observed.get("action") in ("BUY", "HOLD", "SELL"):
+            row.update(signal=observed["action"], score=observed.get("score"))
     retained = facts.get("exit_admission") or object_terms(pit.get("inputs_used")).get("exit_admission")
     row["exit_admission_reason"] = "El primer filtro de esta decisión fue otro."
     if isinstance(retained, dict) and retained.get("reason") == gate_reason:
