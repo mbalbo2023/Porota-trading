@@ -3426,6 +3426,8 @@ def native_source_request(request, standard):
     require(isinstance(request, dict) and (set(request) == required or
             set(request) == required | {"exit_case"} and request["exit_case"] == BBAR_EXIT_CASE or
             set(request) == required | {"coverage_cuts"} and coverage or
+            set(request) == required | {"coverage_cuts", "session_gate_evidence"} and coverage
+            and request["session_gate_evidence"] is True or
             set(request) == required | {"session_gate_evidence"} and request["session_gate_evidence"] is True or
             set(request) == required | {"signal_lab_detail"} and request["signal_lab_detail"] is True)
             and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == NATIVE_SOURCE_DETAIL
@@ -4040,6 +4042,7 @@ def live_coverage_observation(manager, current, database, cuts, at):
             FROM universe_cycle_metrics WHERE julianday(started_at)>=julianday(?)
             ORDER BY id DESC LIMIT 65""", (opening.isoformat(),)).fetchall()
         observations = []
+        matched_cycles = 0
         for started, ended, raw in rows[:64]:
             if not isinstance(raw, str) or "{" not in raw:
                 continue
@@ -4047,6 +4050,7 @@ def live_coverage_observation(manager, current, database, cuts, at):
             scan = mapping(data.get("paper_family_scan"))
             if (scan.get("source_sha"), scan.get("source_tree")) != (current["source_sha"], current["source_tree"]):
                 continue
+            matched_cycles += 1
             pairs = mapping(data.get("iol_capacity_cycle")).get("pairs")
             for item in pairs[:256] if isinstance(pairs, list) else ():
                 key = exact_contract(item[0]) if isinstance(item, list) and item else None
@@ -4126,7 +4130,8 @@ def live_coverage_observation(manager, current, database, cuts, at):
     require(live["real_orders_sent"] == 0 and live["provider_traffic_generated"] == 0, "LIVE_PATH_SAFETY_MISMATCH")
     observer = live["containers"]["observer"]
     return {"from": opening.isoformat(), "through": at.isoformat(), "cycle_rows_in_scope": min(len(rows), 64),
-            "cycle_scope_truncated": len(rows) > 64, "coverage_by_family": families,
+            "cycle_scope_truncated": len(rows) > 64, "matched_release_cycles": matched_cycles,
+            "coverage_by_family": families,
             "latest_cycle_reports": observations, "capacity_rechecks": checks,
             "controller": roles, "failure_signatures": failures, "fci_subscriptions": fci,
             "gateway_catalog": live_gateway_catalog_validation(database, at),
@@ -4166,7 +4171,8 @@ def native_source_diagnostic(product, tree, slot, request):
         observations = {}
         coverage_requested = "coverage_cuts" in request
         if coverage_requested:
-            probes = ()
+            probes = tuple(probe for probe in probes if probe[0] in {"eod", "daily_technical"}) \
+                if request.get("session_gate_evidence") is True else ()
         for name, path, ceiling, project in probes:
             try:
                 body, metadata = native_source_file(path, ceiling)
