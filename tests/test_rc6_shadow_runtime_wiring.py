@@ -450,4 +450,6 @@ def test_entry_signal_cut_bounds_cohorts_without_inventing_oos_or_entry_authorit
     full["entry_signal_lab"]["cohorts"] = []
     view.shadow["report"] = durable_report_view(full, catalog_ready_count=0)
     empty = shadow_rows(view, "signals")
-    assert empty.state == "NO_VERIFICADO" and "12" in empty.reason
+    assert (empty.state, empty.total, empty.rows) == ("AVAILABLE", 0, [])
+    assert "12 decisiones nativas" in empty.empty_message
+    assert "registró 12 decisiones para evaluación prospectiva" in empty.empty_message

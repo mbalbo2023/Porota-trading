@@ -286,7 +286,10 @@ def open_capacity_gap(p, plan, capacity):
 
 
 def _published_empty_signal_lab(entry):
-    return isinstance(entry, dict) and "cohorts" not in entry and entry.get("rows") == []
+    if not isinstance(entry, dict):
+        return False
+    count = entry.get("cohort_total", 0)
+    return "cohorts" not in entry and entry.get("rows") == [] and type(count) is int and count == 0
 
 
 def _signal_lab_rows(p):
@@ -322,26 +325,40 @@ def _signal_lab_rows(p):
     if _published_empty_signal_lab(entry):
         return Page(source, total=0, state="AVAILABLE", offset=p.offset, as_of=report["as_of"],
                     empty_message="El corte verificable no contiene cohortes en este alcance.")
-    if not isinstance(entry, dict) or not isinstance(entry.get("cohorts"), list):
+    if not isinstance(entry, dict):
         return Page(source, offset=p.offset, as_of=report["as_of"],
                     reason="Sin publicación verificable del laboratorio en este corte SHADOW.")
     stamp = utc_clock(entry.get("as_of"))
     if not stamp or stamp > utc_clock(report["as_of"]):
         return Page(source, offset=p.offset, as_of=report["as_of"],
                     reason="El laboratorio requiere un reloj propio válido anterior o igual al de la generación.")
-    rows = []
-    cohorts = entry["cohorts"]
-    filters = getattr(p, "filters", {})
+    cohorts = entry.get("cohorts")
     count = entry.get("cohort_total")
-    measured = entry.get("native_decisions_observed")
-    if not cohorts and (type(count) is not int or count != 0 or (type(measured) is int and measured > 0)):
-        declared = ((f"Decisiones nativas observadas: {measured}. " if type(measured) is int else "")
-                    + (f"Total declarado de cohortes: {count}. " if type(count) is int else ""))
+    if not isinstance(cohorts, list) or any(not isinstance(row, dict) or not row for row in cohorts):
         return Page(source, offset=p.offset, as_of=entry["as_of"],
-                    reason=declared + "Faltan las filas de cohortes publicadas para este corte.")
+                    reason="El laboratorio no publicó una lista válida de cohortes para este corte.")
+    if type(count) is int and count < len(cohorts):
+        return Page(source, offset=p.offset, as_of=entry["as_of"],
+                    reason="El total declarado de cohortes es menor que la cantidad de filas publicadas.")
+    if not cohorts:
+        if type(count) is not int or count != 0:
+            reason = (f"El corte declara {count} cohortes y faltan sus filas." if type(count) is int else
+                      "Falta un total entero de cohortes que acredite la publicación vacía.")
+            return Page(source, offset=p.offset, as_of=entry["as_of"],
+                        reason=reason)
+        message = ["El corte publicó cero cohortes con medición."]
+        observed = entry.get("native_decisions_observed")
+        registered = entry.get("registered")
+        if type(observed) is int and observed >= 0:
+            message.append(f"Se observaron {observed} decisiones nativas.")
+        if type(registered) is int and registered >= 0:
+            message.append(f"El laboratorio registró {registered} decisiones para evaluación prospectiva.")
+        message.append("Cada cohorte requiere una variante evaluada y una etiqueta de resultado con un libro posterior válido.")
+        return Page(source, total=0, state="AVAILABLE", offset=p.offset, as_of=entry["as_of"],
+                    empty_message=" ".join(message))
+    rows = []
+    filters = getattr(p, "filters", {})
     for row in cohorts:
-        if not isinstance(row, dict):
-            continue
         measures = {
             "family": row.get("family"), "currency": row.get("currency"),
             "strategy": row.get("strategy_id"), "cohort": row.get("variant"), "regime": row.get("regime"),
