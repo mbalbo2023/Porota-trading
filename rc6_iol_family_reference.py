@@ -259,6 +259,8 @@ def _fund_asset_reference(client, symbol, variants, now):
 
 
 def _fund_retry_pending(read, at):
+    from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION
+
     if not isinstance(read, dict) or read.get("state") not in {"SYMBOL_NOT_FOUND", "HISTORY_NOT_FOUND", "READ_FAILED"}:
         return False
     last = datetime.fromisoformat(read["attempted_at"])
@@ -270,6 +272,12 @@ def _fund_retry_pending(read, at):
     if read["state"] in {"SYMBOL_NOT_FOUND", "HISTORY_NOT_FOUND"}:
         zone = ZoneInfo("America/Argentina/Buenos_Aires")
         return last.astimezone(zone).date() == at.astimezone(zone).date()
+    if (read.get("stage") == "DAILY_BARS" and read.get("reason") in _FUND_NORMALIZATION_FAILURES
+            and read.get("normalization_policy") != DAILY_BAR_POLICY_VERSION):
+        # A previous parser's rejection is not a new parser's negative source
+        # observation. Retry once through the same owner/quota; any new failure
+        # is stamped below and keeps the existing one-hour suppression.
+        return False
     return (at - last).total_seconds() < 3600
 
 
@@ -350,7 +358,12 @@ def funds_reference_due(*, root:Path|str|None=None, db_path:str|None=None, now=N
     return fund_daily_read_due(root=root, db_path=db_path, now=now)["due"]
 
 
+_FUND_NORMALIZATION_FAILURES = frozenset({"IOL_FUND_DAILY_BARS_UNVERIFIED", "IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH",
+    "IOL_REST_HISTORICAL_IDENTITY_MISMATCH", "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"})
+
+
 def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
+    from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION, valid_normalization_diagnostic
     reason = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,100}", str(exc)) else type(exc).__name__
     deferred = reason in _FUND_SOURCE_HOLDS or _transient(exc) or _auth_failure(exc)
     state = ("DEFERRED" if deferred else
@@ -358,6 +371,11 @@ def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
              "HISTORY_NOT_FOUND" if stage == "DAILY_BARS" and _http_status(exc) == 404 else "READ_FAILED")
     read = {"symbol": symbol, "market": "BCBA", "attempted_at": at.isoformat(),
             "state": state, "stage": stage, "reason": reason}
+    if state == "READ_FAILED" and stage == "DAILY_BARS" and reason in _FUND_NORMALIZATION_FAILURES:
+        read["normalization_policy"] = DAILY_BAR_POLICY_VERSION
+    diagnostic = getattr(exc, "normalization_diagnostic", None)
+    if valid_normalization_diagnostic(diagnostic):
+        read["normalization_diagnostic"] = diagnostic
     requested_currencies = {c for c, _ in variants}
     if len(requested_currencies) == 1:
         read["requested_currency"] = requested_currencies.pop()

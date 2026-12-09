@@ -133,7 +133,8 @@ def strategy_inputs(store, quote, at):
     # The model does not pass historical books to the broker. Its top, trade
     # and both clocks below are the same authenticated current IOL observation.
     book = {"symbol": key[0], "asset_type": key[1], "market": "BCBA", "currency": key[3],
-            "term": "T1", "source": "IOL_REST", "units_per_lot": terms["lot"],
+            "term": "T1", "source": "IOL_REST",
+            "units_per_lot": quote.iol_native_rest_book["asset"].get("units_per_lot"),
             "captured_at": quote.observed_at,
             "quote": {"bid": quote.bid, "ask": quote.ask, "bid_size": quote.bid_size,
                       "ask_size": quote.ask_size, "last": quote.last,

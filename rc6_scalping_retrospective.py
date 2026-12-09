@@ -4,6 +4,10 @@ The recorded visible-lot fee comparison is a candidate screen. It supplies
 neither a fill, a counterfactual price path, nor realized trading performance.
 """
 from collections import Counter, defaultdict
+from contextlib import closing, contextmanager
+import fcntl
+import sqlite3
+import stat
 from datetime import timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -16,7 +20,7 @@ import time
 from bs_instrument_contracts import aware_datetime
 from cg_paper_workspace import artifact_root, checked_path, database_path, identity_from_connection
 from co_market_sessions_hf6 import TZ
-from rc6_counterfactual_close import source_reader
+from rc6_counterfactual_close import DB_NAME, _writer, source_reader
 
 
 SCHEMA = "rc6.scalping-retrospective.v1"
@@ -75,161 +79,457 @@ def _comparison(encoded, evaluated, currency):
             "realized_pnl": None}
 
 
-def materialize(*, at, db_path=None, root=None):
-    at = aware_datetime(at)
-    source = database_path()
-    if db_path is not None and Path(db_path).absolute() != source:
-        raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_UNVERIFIED")
-    before = source.stat()
-    deadline = time.monotonic() + MAX_SECONDS
-    counts, issues, days = Counter(), Counter(), defaultdict(Counter)
-    comparisons = defaultdict(Counter)
-    candidates, cycles = {}, []
-    consumed = 0
-    complete = True
-    scanned = 0
-    tables = set()
-    with source_reader(source) as read:
-        read.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-        read.execute("BEGIN")
-        dataset = identity_from_connection(read)["dataset_id"]
-        guard = read.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        if guard is None or tuple(guard) != ("PRODUCTION_PAPER", 0) or type(guard[1]) is not int:
-            raise ValueError("SCALPING_RETROSPECTIVE_PAPER_STATE_UNVERIFIED")
-        tables = {row[0] for row in read.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for table, cell, columns, order in (
-                ("scalping_candidates", "economics_json", "id,evaluated_at,symbol,asset_class,market,currency,settlement,action,reason", "evaluated_at,id"),
-                ("intraday_scalping_iol_cycles", "detail", "attempted_at,completed_at,evaluated_count", "attempted_at")):
-            if table not in tables:
-                issues["MISSING_" + table.upper()] += 1
-                complete = False
-                continue
-            remaining = MAX_ROWS - scanned
-            sql = (f"SELECT {columns},CASE WHEN length({cell})<=? THEN {cell} ELSE NULL END AS payload "
-                   f"FROM {table} ORDER BY {order} LIMIT ?")
-            for row in read.execute(sql, (MAX_CELL, remaining + 1)):
-                if scanned >= MAX_ROWS or time.monotonic() > deadline:
-                    issues["ROW_OR_TIME_BUDGET"] += 1
-                    complete = False
-                    break
-                scanned += 1
-                encoded = row["payload"]
-                consumed += len(encoded.encode()) if isinstance(encoded, str) else 0
-                if consumed > MAX_INPUT_BYTES:
-                    issues["INPUT_BYTE_BUDGET"] += 1
-                    complete = False
-                    break
-                try:
-                    instant = aware_datetime(row["evaluated_at"] if table == "scalping_candidates" else row["attempted_at"])
-                    completed = aware_datetime(row["completed_at"]) if table == "intraday_scalping_iol_cycles" else None
-                    if instant > at or completed is not None and completed > at:
-                        issues["FUTURE_ROWS_EXCLUDED"] += 1
-                        continue
-                    if completed is not None and completed < instant:
-                        raise ValueError("SCALPING_CYCLE_CLOCK_INVALID")
-                    day = instant.astimezone(TZ).date().isoformat()
-                    counts["candidate_rows" if table == "scalping_candidates" else "cycle_rows"] += 1
-                    daily = days[day]
-                    if table == "scalping_candidates":
-                        daily["candidate_rows"] += 1
-                        key = _identity(row[name] for name in ("symbol", "asset_class", "market", "currency", "settlement"))
-                        evaluated = _clock(instant)
-                        item = {"id": row["id"], "identity": key, "evaluated_at": evaluated,
-                                "day": day, "action": row["action"], "reason": row["reason"], "cycle_attempts": []}
-                        try:
-                            item["cost_comparison"] = _comparison(encoded, evaluated, key[3]) if encoded is not None else None
-                        except (KeyError, ValueError, TypeError, AttributeError, InvalidOperation):
-                            item["cost_comparison"] = None
-                            issues["COMPARISON_INVALID_OR_OVERSIZE"] += 1
-                        comparison = item["cost_comparison"]
-                        if comparison:
-                            counts["comparable_candidate_rows"] += 1
-                            daily["comparable_candidate_rows"] += 1
-                            daily["rebate_changes_range_screen"] += int(comparison["rebate_changes_range_screen"])
-                            comparison_counts = comparisons[(day, key[3])]
-                            comparison_counts["comparable_candidates"] += 1
-                            for flag in ("full_range_above_cost", "intraday_range_above_cost", "rebate_changes_range_screen"):
-                                comparison_counts[flag] += int(comparison[flag])
-                        else:
-                            counts["candidate_comparison_unavailable"] += 1
-                        candidates[(*key, evaluated)] = item
-                    else:
-                        daily["cycle_rows"] += 1
-                        stored = row["evaluated_count"]
-                        if type(stored) is not int or stored < 0:
-                            raise ValueError("SCALPING_RECORDED_COUNT_INVALID")
-                        counts["reported_cycle_evaluations"] += stored
-                        daily["reported_cycle_evaluations"] += stored
-                        detail = json.loads(encoded) if encoded is not None else {}
-                        if not isinstance(detail, dict):
-                            raise ValueError("SCALPING_CYCLE_DETAIL_INVALID")
-                        cycle = {"attempted_at": _clock(instant), "completed_at": _clock(completed),
-                            "day": day, "evaluated_count": stored, "evaluated_at": detail.get("evaluated_at"),
-                            "incomplete": detail.get("incomplete"), "reason": detail.get("reason"),
-                            "evaluated": detail.get("evaluated")}
-                        if detail.get("evaluated_count", stored) != stored:
-                            issues["CYCLE_TABLE_DETAIL_COUNT_MISMATCH"] += 1
-                        if cycle["reason"] == "IOL_SCALPING_SAMPLE_READ_UNAVAILABLE":
-                            issues["LEGACY_FAILURE_CYCLES_UNRESOLVED"] += 1
-                            daily["legacy_failure_cycles_unresolved"] += 1
-                        cycles.append(cycle)
-                except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
-                    issues["INVALID_RECORDED_ROW"] += 1
-            if (not complete and issues["ROW_OR_TIME_BUDGET"]) or consumed > MAX_INPUT_BYTES:
-                break
-    for cycle in cycles:
-        if time.monotonic() > deadline:
-            raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
-        keys, evaluated = cycle["evaluated"], cycle["evaluated_at"]
-        if not evaluated or not isinstance(keys, list):
-            issues["CYCLE_EVALUATION_CLOCK_OR_KEYS_UNRECORDED"] += 1
-            days[cycle["day"]]["cycle_evaluation_clock_or_keys_unrecorded"] += 1
-            continue
+ALGORITHM = "rc6.scalping-stream-reconciliation.v2"
+PROCESSING_SHA256 = sha256(Path(__file__).read_bytes()).hexdigest()
+BATCH = 128
+DETAIL_BYTES = 4 * 1024 * 1024
+MAX_CYCLE_LINK_DETAIL = 32
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS scalping_audit_runs(
+ id INTEGER PRIMARY KEY, dataset TEXT NOT NULL, source_dev INTEGER NOT NULL,
+ source_inode INTEGER NOT NULL, algorithm TEXT NOT NULL, release_sha TEXT,
+ cutoff TEXT NOT NULL, candidate_upper INTEGER NOT NULL, candidate_expected INTEGER NOT NULL,
+ cycle_upper INTEGER NOT NULL, cycle_expected INTEGER NOT NULL,
+ candidate_cursor INTEGER NOT NULL DEFAULT 0, cycle_cursor INTEGER NOT NULL DEFAULT 0,
+ candidate_scanned INTEGER NOT NULL DEFAULT 0, cycle_scanned INTEGER NOT NULL DEFAULT 0,
+ stage TEXT NOT NULL, aggregates TEXT NOT NULL, manifest TEXT NOT NULL DEFAULT '',
+ cycle_table INTEGER NOT NULL, candidate_table INTEGER NOT NULL, processing_sha256 TEXT);
+CREATE INDEX IF NOT EXISTS scalping_audit_current
+ ON scalping_audit_runs(dataset,source_dev,source_inode,algorithm,id DESC);
+CREATE TABLE IF NOT EXISTS scalping_audit_cycles(
+ run_id INTEGER NOT NULL, source_id INTEGER NOT NULL, attempted_at TEXT NOT NULL,
+ record TEXT NOT NULL, source_sha256 TEXT NOT NULL,
+ PRIMARY KEY(run_id,source_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS scalping_audit_evaluations(
+ run_id INTEGER NOT NULL, k TEXT NOT NULL, day TEXT NOT NULL,
+ claim_count INTEGER NOT NULL, candidate_count INTEGER NOT NULL DEFAULT 0,
+ invalid_claim_count INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(run_id,k)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS scalping_audit_claims(
+ run_id INTEGER NOT NULL, k TEXT NOT NULL, cycle_id INTEGER NOT NULL,
+ PRIMARY KEY(run_id,k,cycle_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS scalping_audit_details(
+ run_id INTEGER NOT NULL, source_id INTEGER NOT NULL, evaluated_at TEXT NOT NULL,
+ k TEXT NOT NULL, record TEXT NOT NULL,
+ PRIMARY KEY(run_id,source_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS scalping_audit_recent
+ ON scalping_audit_details(run_id,evaluated_at DESC,source_id DESC);
+CREATE TABLE IF NOT EXISTS scalping_audit_publications(
+ run_id INTEGER PRIMARY KEY, prepared_sha256 TEXT, prepared_summary TEXT NOT NULL,
+ prepared_at TEXT NOT NULL, published_sha256 TEXT, published_summary TEXT,
+ published_at TEXT, working_state TEXT NOT NULL DEFAULT 'RETAINED');
+"""
+
+
+def _key(identity, evaluated):
+    return json.dumps([*identity, evaluated], separators=(",", ":"), ensure_ascii=False)
+
+
+def _aggregate(raw=None):
+    raw = json.loads(raw) if raw else {}
+    return {"counts": Counter(raw.get("counts", {})), "issues": Counter(raw.get("issues", {})),
+            "days": defaultdict(Counter, {k: Counter(v) for k, v in raw.get("days", {}).items()}),
+            "comparisons": defaultdict(Counter, {k: Counter(v) for k, v in raw.get("comparisons", {}).items()})}
+
+
+def _encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _roster(read, table, exists):
+    if not exists:
+        return 0, 0
+    key = "id" if table == "scalping_candidates" else "rowid"
+    row = read.execute(f"SELECT COALESCE(MAX({key}),0),COUNT(*) FROM {table}").fetchone()
+    return row[0], row[1]
+
+
+def _guard(read):
+    dataset = identity_from_connection(read)["dataset_id"]
+    value = read.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+    if value is None or tuple(value) != ("PRODUCTION_PAPER", 0) or type(value[1]) is not int:
+        raise ValueError("SCALPING_RETROSPECTIVE_PAPER_STATE_UNVERIFIED")
+    return dataset
+
+
+@contextmanager
+def _checkpoint_writer(directory, source):
+    # checked_path's one-link condition belongs to regular files, not to an
+    # existing directory (which normally has two or more links).
+    directory = checked_path(Path(directory) / ".scalping-retrospective.lock").parent
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(directory / ".scalping-retrospective.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        meta = os.fstat(fd)
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != os.getuid()
+                or stat.S_IMODE(meta.st_mode) != 0o600):
+            raise ValueError("SCALPING_RETROSPECTIVE_LOCK_UNSAFE")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("SCALPING_RETROSPECTIVE_BUSY") from None
+        target = checked_path(directory / DB_NAME)
+        if target.exists() and (target.stat().st_dev, target.stat().st_ino) == (source.stat().st_dev, source.stat().st_ino):
+            raise ValueError("SCALPING_RETROSPECTIVE_LEARNING_SOURCE_ALIAS")
+        with closing(_writer(target)) as out:
+            out.executescript(_SCHEMA)
+            if "processing_sha256" not in {row["name"] for row in out.execute("PRAGMA table_info(scalping_audit_runs)")}:
+                out.execute("ALTER TABLE scalping_audit_runs ADD COLUMN processing_sha256 TEXT")
+                out.commit()
+            with out:
+                yield out
+    finally:
+        os.close(fd)
+
+
+def _save(out, run, aggregate):
+    out.execute("""UPDATE scalping_audit_runs SET candidate_cursor=?,cycle_cursor=?,candidate_scanned=?,
+        cycle_scanned=?,stage=?,aggregates=?,manifest=? WHERE id=?""",
+        (run["candidate_cursor"], run["cycle_cursor"], run["candidate_scanned"], run["cycle_scanned"],
+         run["stage"], _encode(aggregate), run["manifest"], run["id"]))
+
+
+def _run(out, read, source_meta, dataset, at):
+    tables = {row[0] for row in read.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    found = {"candidate_table": int("scalping_candidates" in tables),
+             "cycle_table": int("intraday_scalping_iol_cycles" in tables)}
+    previous = out.execute("""SELECT r.* FROM scalping_audit_runs r WHERE dataset=? AND source_dev=?
+        AND source_inode=? AND algorithm=? AND processing_sha256=? AND NOT EXISTS
+        (SELECT 1 FROM scalping_audit_publications p WHERE p.run_id=r.id AND p.working_state='COMPACTED')
+        ORDER BY id DESC LIMIT 1""",
+        (dataset, source_meta.st_dev, source_meta.st_ino, ALGORITHM, PROCESSING_SHA256)).fetchone()
+    if previous is not None:
+        run = dict(previous)
+        if aware_datetime(run["cutoff"]) > at:
+            raise ValueError("SCALPING_RETROSPECTIVE_CAPTURE_REWIND")
+        if any(found[k] != run[k] for k in found):
+            raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_ROSTER_CHANGED")
+        # A normal cycle replacement/retention after capture cannot erase the
+        # already frozen claim receipt. Candidate rows are append-only in the
+        # native producer; deletion of unread source rows is never completion.
+        if run["candidate_table"]:
+            retained = read.execute("SELECT COUNT(*) FROM scalping_candidates WHERE id<=?", (run["candidate_upper"],)).fetchone()[0]
+            if retained != run["candidate_expected"]:
+                raise ValueError("SCALPING_RETROSPECTIVE_CANDIDATE_COHORT_CHANGED")
+        if run["stage"] not in {"DONE", "MISSING"}:
+            return run
+        prepared = out.execute("SELECT prepared_sha256,published_sha256 FROM scalping_audit_publications WHERE run_id=?",
+                               (run["id"],)).fetchone()
+        if prepared is not None and prepared[0] != prepared[1]:
+            # Finish publication/compaction before allocating another full
+            # working cohort, including after a crash just after replace().
+            return run
+        upper, count = _roster(read, "scalping_candidates", found["candidate_table"])
+        cycle_upper, cycle_count = _roster(read, "intraday_scalping_iol_cycles", found["cycle_table"])
+        if (upper, count, cycle_upper, cycle_count, found) == (run["candidate_upper"], run["candidate_expected"],
+                run["cycle_upper"], run["cycle_expected"], {k: run[k] for k in found}):
+            return run
+    candidate_upper, candidate_expected = _roster(read, "scalping_candidates", found["candidate_table"])
+    cycle_upper, cycle_expected = _roster(read, "intraday_scalping_iol_cycles", found["cycle_table"])
+    aggregate = _aggregate()
+    for field, table in (("candidate_table", "SCALPING_CANDIDATES"), ("cycle_table", "INTRADAY_SCALPING_IOL_CYCLES")):
+        if not found[field]:
+            aggregate["issues"]["MISSING_" + table] += 1
+    stage = "CYCLES" if found["cycle_table"] else "CANDIDATES"
+    cursor = out.execute("""INSERT INTO scalping_audit_runs(dataset,source_dev,source_inode,algorithm,release_sha,
+        cutoff,candidate_upper,candidate_expected,cycle_upper,cycle_expected,stage,aggregates,cycle_table,candidate_table,processing_sha256)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (dataset, source_meta.st_dev, source_meta.st_ino, ALGORITHM,
+        os.getenv("POROTA_BUILD_SHA"), _clock(at), candidate_upper, candidate_expected, cycle_upper, cycle_expected,
+        stage, _encode(aggregate), found["cycle_table"], found["candidate_table"], PROCESSING_SHA256))
+    return dict(out.execute("SELECT * FROM scalping_audit_runs WHERE id=?", (cursor.lastrowid,)).fetchone())
+
+
+def _cycle(out, run, row, aggregate):
+    counts, issues, days = (aggregate[k] for k in ("counts", "issues", "days"))
+    instant, completed = aware_datetime(row["attempted_at"]), aware_datetime(row["completed_at"])
+    if instant > aware_datetime(run["cutoff"]) or completed > aware_datetime(run["cutoff"]):
+        counts["future_cycle_rows_excluded"] += 1
+        issues["FUTURE_ROWS_EXCLUDED"] += 1
+        return
+    if completed < instant:
+        raise ValueError("SCALPING_CYCLE_CLOCK_INVALID")
+    day = instant.astimezone(TZ).date().isoformat()
+    stored = row["evaluated_count"]
+    if type(stored) is not int or stored < 0:
+        raise ValueError("SCALPING_RECORDED_COUNT_INVALID")
+    encoded = row["payload"]
+    detail = json.loads(encoded) if encoded is not None else {}
+    if not isinstance(detail, dict):
+        raise ValueError("SCALPING_CYCLE_DETAIL_INVALID")
+    counts["cycle_rows"] += 1
+    days[day]["cycle_rows"] += 1
+    counts["reported_cycle_evaluations"] += stored
+    days[day]["reported_cycle_evaluations"] += stored
+    record = {"attempted_at": _clock(instant), "completed_at": _clock(completed), "day": day,
+              "evaluated_count": stored, "evaluated_at": detail.get("evaluated_at"),
+              "incomplete": detail.get("incomplete") if type(detail.get("incomplete")) is bool else None,
+              "reason": detail.get("reason") if isinstance(detail.get("reason"), str) and len(detail["reason"]) <= 256 else None,
+              "evaluated": []}
+    if record["reason"] == "IOL_SCALPING_SAMPLE_READ_UNAVAILABLE":
+        issues["LEGACY_FAILURE_CYCLES_UNRESOLVED"] += 1
+        days[day]["legacy_failure_cycles_unresolved"] += 1
+    keys, evaluated = detail.get("evaluated"), detail.get("evaluated_at")
+    if not evaluated or not isinstance(keys, list):
+        issues["CYCLE_EVALUATION_CLOCK_OR_KEYS_UNRECORDED"] += 1
+        days[day]["cycle_evaluation_clock_or_keys_unrecorded"] += 1
+    else:
         try:
             evaluated = _clock(evaluated)
-            if aware_datetime(evaluated) > at or not cycle["attempted_at"] <= evaluated <= cycle["completed_at"]:
+            if not record["attempted_at"] <= evaluated <= record["completed_at"]:
                 raise ValueError("SCALPING_CYCLE_EVALUATION_CLOCK_INVALID")
             exact = {_identity(key) for key in keys}
-            if len(exact) != len(keys) or len(exact) != cycle["evaluated_count"]:
+            invalid = int(len(exact) != len(keys) or len(exact) != stored or detail.get("evaluated_count", stored) != stored)
+            if invalid:
                 issues["CYCLE_COUNT_KEY_MISMATCH"] += 1
+            record.update(evaluated_at=evaluated, evaluated=sorted(exact))
+            evaluated_day = aware_datetime(evaluated).astimezone(TZ).date().isoformat()
             for key in exact:
-                item = candidates.get((*key, evaluated))
-                if item is None:
-                    issues["EXACT_CYCLE_CLAIM_WITHOUT_CANDIDATE"] += 1
-                    days[cycle["day"]]["exact_cycle_claim_without_candidate"] += 1
-                else:
-                    item["cycle_attempts"].append(cycle["attempted_at"])
+                out.execute("INSERT INTO scalping_audit_claims VALUES(?,?,?)", (run["id"], _key(key, evaluated), row["source_id"]))
+                out.execute("""INSERT INTO scalping_audit_evaluations(run_id,k,day,claim_count,invalid_claim_count)
+                    VALUES(?,?,?,1,?) ON CONFLICT(run_id,k) DO UPDATE SET
+                    claim_count=claim_count+1,invalid_claim_count=invalid_claim_count+excluded.invalid_claim_count""",
+                    (run["id"], _key(key, evaluated), evaluated_day, invalid))
         except (ValueError, TypeError):
             issues["CYCLE_EXACT_JOIN_INVALID"] += 1
-    for item in candidates.values():
-        if time.monotonic() > deadline:
-            raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
-        linked = len(item["cycle_attempts"])
-        key = "exactly_linked_candidates" if linked == 1 else "unlinked_candidate_rows" if not linked else "ambiguous_cycle_claims"
-        counts[key] += 1
-        days[item["day"]][key] += 1
-    if (source.stat().st_dev, source.stat().st_ino) != (before.st_dev, before.st_ino):
-        raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_REPLACED")
-    report = {"schema": SCHEMA, "known_at": _clock(at), "paper_dataset_id": dataset,
-        "release_sha": os.getenv("POROTA_BUILD_SHA"), "state": "OBSERVED" if complete else "PARTIAL",
-        "source": "RETAINED_NATIVE_PAPER_SQLITE", "real_orders_sent": guard[1],
-        "counts": dict(counts), "issues": dict(issues), "days": {day: dict(days[day]) for day in sorted(days)},
-        "cost_comparison_by_day_currency": [{"day": day, "currency": currency, **dict(comparisons[(day, currency)])}
-                                             for day, currency in sorted(comparisons)],
-        "coverage": {"all_retained_rows_scanned": complete, "scanned_rows": scanned, "maximum_rows": MAX_ROWS,
-            "maximum_seconds": MAX_SECONDS, "cycle_join": "EXACT_FIVE_KEY_AND_EXPLICIT_EVALUATED_AT",
+    fingerprint = sha256(_encode([row["source_id"], row["attempted_at"], row["completed_at"], stored, encoded]).encode()).hexdigest()
+    out.execute("INSERT INTO scalping_audit_cycles VALUES(?,?,?,?,?)",
+                (run["id"], row["source_id"], record["attempted_at"], _encode(record), fingerprint))
+
+
+def _candidate(out, run, row, aggregate):
+    counts, issues, days = (aggregate[k] for k in ("counts", "issues", "days"))
+    instant = aware_datetime(row["evaluated_at"])
+    if instant > aware_datetime(run["cutoff"]):
+        counts["future_candidate_rows_excluded"] += 1
+        issues["FUTURE_ROWS_EXCLUDED"] += 1
+        return
+    day = instant.astimezone(TZ).date().isoformat()
+    counts["candidate_rows"] += 1
+    days[day]["candidate_rows"] += 1
+    try:
+        identity = _identity(row[name] for name in ("symbol", "asset_class", "market", "currency", "settlement"))
+    except ValueError:
+        counts["invalid_candidate_identity_rows"] += 1
+        days[day]["invalid_candidate_identity_rows"] += 1
+        issues["INVALID_RECORDED_ROW"] += 1
+        return
+    evaluated = _clock(instant)
+    k = _key(identity, evaluated)
+    item = {"id": row["source_id"], "identity": identity, "evaluated_at": evaluated,
+            "day": day, "action": row["action"], "reason": row["reason"], "cycle_attempts": []}
+    try:
+        item["cost_comparison"] = _comparison(row["payload"], evaluated, identity[3]) if row["payload"] is not None else None
+    except (KeyError, ValueError, TypeError, AttributeError, InvalidOperation):
+        item["cost_comparison"] = None
+        issues["COMPARISON_INVALID_OR_OVERSIZE"] += 1
+    comparison = item["cost_comparison"]
+    if comparison:
+        counts["comparable_candidate_rows"] += 1
+        days[day]["comparable_candidate_rows"] += 1
+        days[day]["rebate_changes_range_screen"] += int(comparison["rebate_changes_range_screen"])
+        totals = aggregate["comparisons"][_encode([day, identity[3]])]
+        totals["comparable_candidates"] += 1
+        for flag in ("full_range_above_cost", "intraday_range_above_cost", "rebate_changes_range_screen"):
+            totals[flag] += int(comparison[flag])
+    else:
+        counts["candidate_comparison_unavailable"] += 1
+    out.execute("""INSERT INTO scalping_audit_evaluations(run_id,k,day,claim_count,candidate_count)
+        VALUES(?,?,?,0,1) ON CONFLICT(run_id,k) DO UPDATE SET candidate_count=candidate_count+1""",
+        (run["id"], k, day))
+    out.execute("INSERT INTO scalping_audit_details VALUES(?,?,?,?,?)",
+                (run["id"], row["source_id"], evaluated, k, _encode(item)))
+
+
+def _trim_details(out, run):
+    boundary = out.execute("""SELECT evaluated_at,source_id FROM scalping_audit_details
+        WHERE run_id=? ORDER BY evaluated_at DESC,source_id DESC LIMIT 1 OFFSET ?""", (run["id"], MAX_DETAIL - 1)).fetchone()
+    if boundary is not None:
+        out.execute("""DELETE FROM scalping_audit_details WHERE run_id=? AND
+            (evaluated_at<? OR (evaluated_at=? AND source_id<?))""", (run["id"], boundary[0], boundary[0], boundary[1]))
+
+
+def _chunk(out, read, run, aggregate, deadline):
+    scanned = consumed = 0
+    while run["stage"] in {"CYCLES", "CANDIDATES"} and scanned < MAX_ROWS and time.monotonic() < deadline:
+        cycles = run["stage"] == "CYCLES"
+        label = "cycle" if cycles else "candidate"
+        exists = run[label + "_table"]
+        if not exists:
+            run["stage"] = "CANDIDATES" if cycles else "MISSING"
+            continue
+        key = "rowid" if cycles else "id"
+        table = "intraday_scalping_iol_cycles" if cycles else "scalping_candidates"
+        names = ("attempted_at", "completed_at") if cycles else ("evaluated_at", "symbol", "asset_class", "market", "currency", "settlement", "action", "reason")
+        columns = ",".join(f"CASE WHEN typeof({name})='text' AND length(CAST({name} AS BLOB))<={256 if name == 'reason' else 80} THEN {name} END AS {name}" for name in names)
+        if cycles:
+            columns += ",CASE WHEN typeof(evaluated_count)='integer' AND evaluated_count>=0 THEN evaluated_count END AS evaluated_count"
+        cell = "detail" if cycles else "economics_json"
+        limit = min(BATCH, MAX_ROWS - scanned)
+        rows = read.execute(f"""SELECT {key} AS source_id,{columns},
+            length(CAST({cell} AS BLOB)) AS payload_bytes,
+            CASE WHEN length(CAST({cell} AS BLOB))<=? THEN {cell} END AS payload FROM {table}
+            WHERE {key}>? AND {key}<=? ORDER BY {key} LIMIT ?""",
+            (MAX_CELL, run[label + "_cursor"], run[label + "_upper"], limit)).fetchall()
+        if not rows:
+            if run[label + "_scanned"] != run[label + "_expected"]:
+                raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_ROSTER_CHANGED")
+            run["stage"] = "CANDIDATES" if cycles else "DONE" if run["cycle_table"] else "MISSING"
+            continue
+        for row in rows:
+            encoded = row["payload"]
+            consumed += len(encoded.encode()) if isinstance(encoded, str) else 0
+            if consumed > MAX_INPUT_BYTES or time.monotonic() >= deadline:
+                return scanned, "INPUT_BYTE_BUDGET" if consumed > MAX_INPUT_BYTES else "TIME_BUDGET"
+            if row["payload_bytes"] > MAX_CELL:
+                aggregate["issues"]["CYCLE_PAYLOAD_OVERSIZE" if cycles else "COMPARISON_INVALID_OR_OVERSIZE"] += 1
+            if cycles:
+                fingerprint = sha256(_encode([row["source_id"], row["attempted_at"], row["completed_at"],
+                    row["evaluated_count"], row["payload_bytes"], encoded]).encode()).hexdigest()
+                run["manifest"] = sha256((run["manifest"] + fingerprint).encode()).hexdigest()
+            try:
+                (_cycle if cycles else _candidate)(out, run, row, aggregate)
+            except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+                aggregate["issues"]["INVALID_RECORDED_ROW"] += 1
+                aggregate["counts"]["invalid_cycle_rows" if cycles else "invalid_candidate_clock_rows"] += 1
+            run[label + "_cursor"] = row["source_id"]
+            run[label + "_scanned"] += 1
+            scanned += 1
+        _trim_details(out, run)
+        if run[label + "_cursor"] == run[label + "_upper"]:
+            if run[label + "_scanned"] != run[label + "_expected"]:
+                raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_ROSTER_CHANGED")
+            run["stage"] = "CANDIDATES" if cycles else "DONE" if run["cycle_table"] else "MISSING"
+    return scanned, "ROW_OR_TIME_BUDGET" if run["stage"] in {"CYCLES", "CANDIDATES"} else None
+
+
+def _records(out, run, table, order):
+    records, consumed = [], 0
+    for row in out.execute(f"SELECT * FROM {table} WHERE run_id=? ORDER BY {order} LIMIT ?", (run["id"], MAX_DETAIL)):
+        encoded = row["record"]
+        size = len(encoded.encode())
+        if consumed + size > DETAIL_BYTES:
+            break
+        value = json.loads(encoded)
+        if table == "scalping_audit_details":
+            linked = out.execute("SELECT claim_count,candidate_count,invalid_claim_count FROM scalping_audit_evaluations WHERE run_id=? AND k=?",
+                                 (run["id"], row["k"])).fetchone()
+            value["linkage_state"] = ("NOT_ASSESSED" if run["stage"] != "DONE" else
+                "UNLINKED_RETAINED_EVIDENCE" if linked is None or linked[0] == 0 and linked[1] == 1 else
+                "EXACT" if linked[0] == linked[1] == 1 and not linked[2] else "AMBIGUOUS")
+            if linked is not None:
+                # The receipt list remains bounded; the authoritative count is
+                # in the evaluation registry, not a dict that can overwrite rows.
+                value["cycle_attempt_count"] = linked[0]
+                for cycle in out.execute("""SELECT c.record FROM scalping_audit_claims j
+                    JOIN scalping_audit_cycles c ON c.run_id=j.run_id AND c.source_id=j.cycle_id
+                    WHERE j.run_id=? AND j.k=? ORDER BY c.source_id LIMIT ?""", (run["id"], row["k"], MAX_CYCLE_LINK_DETAIL)):
+                    record = json.loads(cycle[0])
+                    if record.get("evaluated_at") == value["evaluated_at"] and tuple(value["identity"]) in {tuple(k) for k in record.get("evaluated", [])}:
+                        value["cycle_attempts"].append(record["attempted_at"])
+                value["cycle_attempts_truncated"] = len(value["cycle_attempts"]) < linked[0]
+        else:
+            value.update(source_rowid=row["source_id"], source_sha256=row["source_sha256"])
+        size = len(_encode(value).encode())
+        if consumed + size > DETAIL_BYTES:
+            break
+        records.append(value)
+        consumed += size
+    return records, consumed
+
+
+def _report(out, run, aggregate, at, reason):
+    counts, days, issues = aggregate["counts"].copy(), {d: c.copy() for d, c in aggregate["days"].items()}, aggregate["issues"].copy()
+    cycle_complete = bool(run["cycle_table"] and run["cycle_scanned"] == run["cycle_expected"] and run["stage"] != "CYCLES")
+    if run["stage"] == "DONE":
+        matched = Counter()
+        by_day = defaultdict(Counter)
+        for row in out.execute("SELECT day,claim_count,candidate_count,invalid_claim_count FROM scalping_audit_evaluations WHERE run_id=?", (run["id"],)):
+            if row[2]:
+                if row[1] or row[2] > 1:
+                    label = "exactly_linked_candidates" if row[1] == row[2] == 1 and not row[3] else "ambiguous_cycle_claims"
+                    matched[label] += row[2]
+                    by_day[row[0]][label] += row[2]
+                if row[2] > 1:
+                    issues["CANONICAL_DUPLICATE_CANDIDATE_ROWS"] += row[2]
+            elif run["stage"] == "DONE":
+                issues["EXACT_CYCLE_CLAIM_WITHOUT_CANDIDATE"] += row[1]
+        counts.update(matched)
+        for day in days:
+            days[day].update(by_day[day])
+            days[day]["unlinked_candidate_rows"] = (days[day]["candidate_rows"] - days[day]["invalid_candidate_identity_rows"]
+                - by_day[day]["exactly_linked_candidates"] - by_day[day]["ambiguous_cycle_claims"])
+        counts["unlinked_candidate_rows"] = (counts["candidate_rows"] - counts["invalid_candidate_identity_rows"]
+            - matched["exactly_linked_candidates"] - matched["ambiguous_cycle_claims"])
+    elif counts["candidate_rows"]:
+        counts["candidate_linkage_not_assessed"] = counts["candidate_rows"]
+    for name in ("candidate_rows", "cycle_rows", "reported_cycle_evaluations", "exactly_linked_candidates",
+                 "ambiguous_cycle_claims", "unlinked_candidate_rows", "invalid_candidate_identity_rows"):
+        counts.setdefault(name, 0)
+    if reason:
+        issues[reason] += 1
+    candidates, candidate_bytes = _records(out, run, "scalping_audit_details", "evaluated_at DESC,source_id DESC")
+    cycles, cycle_bytes = _records(out, run, "scalping_audit_cycles", "source_id DESC")
+    complete = run["stage"] == "DONE"
+    raw_candidates = counts["candidate_rows"] + counts["future_candidate_rows_excluded"] + counts["invalid_candidate_clock_rows"]
+    raw_cycles = counts["cycle_rows"] + counts["future_cycle_rows_excluded"] + counts["invalid_cycle_rows"]
+    classified = counts["exactly_linked_candidates"] + counts["ambiguous_cycle_claims"] + counts["unlinked_candidate_rows"] + counts["invalid_candidate_identity_rows"]
+    if (raw_candidates != run["candidate_scanned"] or raw_cycles != run["cycle_scanned"]
+            or complete and classified != counts["candidate_rows"]):
+        raise ValueError("SCALPING_RETROSPECTIVE_ROW_ACCOUNTING_FAILED")
+    comparisons = []
+    for key in sorted(aggregate["comparisons"]):
+        day, currency = json.loads(key)
+        comparisons.append({"day": day, "currency": currency, **aggregate["comparisons"][key]})
+    return {"schema": SCHEMA, "algorithm": ALGORITHM, "known_at": _clock(at), "source_cutoff_at": run["cutoff"],
+        "paper_dataset_id": run["dataset"], "release_sha": os.getenv("POROTA_BUILD_SHA"),
+        "capture_release_sha": run["release_sha"], "processing_module_sha256": run["processing_sha256"],
+        "state": "OBSERVED" if complete else "PARTIAL", "source": "RETAINED_NATIVE_PAPER_SQLITE", "real_orders_sent": 0,
+        "counts": dict(counts), "issues": dict(issues), "days": {d: dict(days[d]) for d in sorted(days)},
+        "cost_comparison_by_day_currency": comparisons, "candidate_records": candidates, "cycle_records": cycles,
+        "coverage": {"all_retained_rows_scanned": complete, "scanned_rows": run["candidate_scanned"] + run["cycle_scanned"],
+            "maximum_rows": MAX_ROWS, "maximum_rows_per_chunk": MAX_ROWS, "maximum_seconds": MAX_SECONDS,
+            "budget_scope": "PER_RESUMABLE_CHUNK", "cycle_join": "EXACT_FIVE_KEY_AND_EXPLICIT_EVALUATED_AT",
             "count_scope": "ALL_RETAINED_ROWS_AT_CUTOFF" if complete else "SCANNED_ROWS_LOWER_BOUND",
+            "cycle_capture_complete": cycle_complete, "captured_cycle_manifest": run["manifest"],
+            "manifest_scope": "BOUNDED_TYPED_CYCLE_PROJECTION_AND_CAPTURED_PAYLOAD",
+            "candidate_linkage_finalized": complete,
+            "candidate_upper_id": run["candidate_upper"], "candidate_source_rows": run["candidate_expected"],
+            "source_coordinates": {"device": run["source_dev"], "inode": run["source_inode"]},
+            "snapshot_consistency": "PINNED_UPPER_IDS_AND_FROZEN_CYCLE_CLAIMS",
+            "working_state_retention": "CURRENT_COHORT_AND_LAST_PUBLISHED_COMPLETE_ONLY",
+            "historical_summary_retention": "RUN_AGGREGATES_MANIFESTS_AND_PUBLICATION_HASHES",
+            "candidate_rows_scanned": run["candidate_scanned"], "cycle_upper_rowid": run["cycle_upper"],
+            "cycle_source_rows": run["cycle_expected"], "cycle_rows_scanned": run["cycle_scanned"],
+            "row_accounting": {
+                "candidate_source_rows_visited": run["candidate_scanned"],
+                "candidate_source_rows_accounted": counts["candidate_rows"] + counts["future_candidate_rows_excluded"] + counts["invalid_candidate_clock_rows"],
+                "cycle_source_rows_visited": run["cycle_scanned"],
+                "cycle_source_rows_accounted": counts["cycle_rows"] + counts["future_cycle_rows_excluded"] + counts["invalid_cycle_rows"],
+                "candidate_linkage_partition": (counts["exactly_linked_candidates"] + counts["ambiguous_cycle_claims"]
+                    + counts["unlinked_candidate_rows"] + counts["invalid_candidate_identity_rows"]) if complete else None},
+            "continuation": {"run_id": run["id"], "stage": run["stage"], "candidate_cursor": run["candidate_cursor"],
+                             "cycle_cursor": run["cycle_cursor"], "resumable": run["stage"] in {"CYCLES", "CANDIDATES"}},
             "legacy_cycle_clocks": "UNRESOLVED", "candidate_fill_attribution": "NOT_ASSESSED",
             "unlinked_candidate_interpretation": "UNRESOLVED_LINKAGE_NOT_PROOF_OF_LOST_EVALUATIONS",
-            "cycle_retention": "BOUNDED_BY_WORKER_RETENTION",
+            "cycle_retention": "FROZEN_CLAIMS_THEN_NATIVE_WORKER_RETENTION",
             "cost_model": "RECORDED_SAME_VISIBLE_LOT_COMPARISON_ONLY", "strategy_parameters_changed": False,
-            "detail_truncated": len(candidates) > MAX_DETAIL or len(cycles) > MAX_DETAIL},
-        "candidate_records": list(candidates.values())[:MAX_DETAIL], "cycle_records": cycles[:MAX_DETAIL]}
-    target = checked_path((Path(root) if root is not None else artifact_root(source) / "reports") / FILENAME)
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    encoded = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    if time.monotonic() > deadline:
-        raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
+            "maximum_cycle_links_per_case_detail": MAX_CYCLE_LINK_DETAIL,
+            "detail_scope": "LATEST_EVALUATION_CLOCKS_NOT_OLDEST_PREFIX", "detail_bytes": candidate_bytes + cycle_bytes,
+            "detail_truncated": counts["candidate_rows"] > len(candidates) or counts["cycle_rows"] > len(cycles)}}
+
+
+def _prepare_publication(out, run, report, digest):
+    # Keep the latest prepared and the last durably published summaries in
+    # separate fields. Failure before replace() cannot erase a published hash.
+    summary = _encode({key: value for key, value in report.items()
+                       if key not in {"candidate_records", "cycle_records"}})
+    out.execute("""INSERT INTO scalping_audit_publications(run_id,prepared_sha256,prepared_summary,prepared_at)
+        VALUES(?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET
+        prepared_sha256=excluded.prepared_sha256,prepared_summary=excluded.prepared_summary,
+        prepared_at=excluded.prepared_at""", (run["id"], digest, summary, report["known_at"]))
+
+
+def _publish_report(target, encoded):
     descriptor, temporary = tempfile.mkstemp(prefix=".scalping-retrospective-", dir=target.parent)
     try:
         with os.fdopen(descriptor, "wb") as output:
@@ -237,7 +537,141 @@ def materialize(*, at, db_path=None, root=None):
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, target)
+        directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     finally:
         Path(temporary).unlink(missing_ok=True)
-    return {"state": report["state"], "path": str(target), "sha256": sha256(encoded).hexdigest(),
+
+
+def _compact_working(out):
+    # This selector is indexed by the leading run_id in all four working
+    # tables. Native history and counterfactual tables are never selected.
+    for table in ("scalping_audit_claims", "scalping_audit_details", "scalping_audit_evaluations", "scalping_audit_cycles"):
+        out.execute(f"""DELETE FROM {table} WHERE run_id IN
+            (SELECT run_id FROM scalping_audit_publications WHERE working_state='COMPACTED')""")
+
+
+def _confirm_publication(out, run, report, digest, deadline):
+    """Retire obsolete working rows only after durable JSON publication."""
+    if time.monotonic() >= deadline:
+        raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
+    out.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+    try:
+        out.execute("BEGIN")
+        updated = out.execute("""UPDATE scalping_audit_publications SET published_sha256=?,
+            published_summary=prepared_summary,published_at=? WHERE run_id=? AND prepared_sha256=?""",
+            (digest, report["known_at"], run["id"], digest))
+        if updated.rowcount != 1:
+            raise ValueError("SCALPING_RETROSPECTIVE_PREPARED_REPORT_UNVERIFIED")
+        keep = [run["id"]]
+        if run["stage"] != "DONE":
+            previous = out.execute("""SELECT MAX(r.id) FROM scalping_audit_runs r
+                JOIN scalping_audit_publications p ON p.run_id=r.id
+                WHERE r.stage='DONE' AND p.published_sha256 IS NOT NULL
+                AND p.working_state='RETAINED' AND r.id<>?""", (run["id"],)).fetchone()[0]
+            if previous is not None:
+                keep.append(previous)
+        # An additive migration never invents a historical publication. Old
+        # checkpoints without a prepared summary retain their original
+        # aggregates and manifest, explicitly labelled as unpublished.
+        for old in out.execute("""SELECT r.* FROM scalping_audit_runs r WHERE NOT EXISTS
+            (SELECT 1 FROM scalping_audit_publications p WHERE p.run_id=r.id)"""):
+            snapshot = {"state": "CHECKPOINT_ONLY_NO_PUBLISHED_REPORT", "algorithm": old["algorithm"],
+                "capture_release_sha": old["release_sha"], "processing_module_sha256": old["processing_sha256"],
+                "source_cutoff_at": old["cutoff"], "paper_dataset_id": old["dataset"],
+                "aggregates": json.loads(old["aggregates"]), "captured_cycle_manifest": old["manifest"],
+                "stage": old["stage"], "candidate_source_rows": old["candidate_expected"],
+                "cycle_source_rows": old["cycle_expected"]}
+            out.execute("""INSERT INTO scalping_audit_publications(run_id,prepared_summary,prepared_at)
+                VALUES(?,?,?)""", (old["id"], _encode(snapshot), old["cutoff"]))
+        placeholders = ",".join("?" for _ in keep)
+        out.execute(f"UPDATE scalping_audit_publications SET working_state='COMPACTED' WHERE run_id NOT IN ({placeholders})", keep)
+        _compact_working(out)
+        out.commit()
+        return {"retained_run_ids": keep, "compaction": "COMPLETE",
+                "history": "AGGREGATES_MANIFESTS_AND_PUBLICATION_HASHES_PRESERVED"}
+    except sqlite3.OperationalError as exc:
+        out.rollback()
+        if getattr(exc, "sqlite_errorname", None) == "SQLITE_INTERRUPT":
+            raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET") from None
+        raise
+    except BaseException:
+        out.rollback()
+        raise
+    finally:
+        out.set_progress_handler(None, 0)
+
+
+def materialize(*, at, db_path=None, root=None):
+    """Advance one bounded chunk; resume only the pinned native source cohort."""
+    at = aware_datetime(at)
+    source = database_path()
+    if db_path is not None and Path(db_path).absolute() != source:
+        raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_UNVERIFIED")
+    before = source.stat()
+    with source_reader(source) as initial:
+        initial_dataset = _guard(initial)
+    directory = checked_path((Path(root) if root is not None else artifact_root(source) / "reports") / FILENAME).parent
+    deadline = time.monotonic() + MAX_SECONDS
+    with _checkpoint_writer(directory, source) as out:
+        with source_reader(source) as read:
+            read.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            read.execute("BEGIN")
+            dataset = _guard(read)
+            if dataset != initial_dataset:
+                raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_REPLACED")
+            run = _run(out, read, before, dataset, at)
+            aggregate = _aggregate(run["aggregates"])
+            try:
+                _, reason = _chunk(out, read, run, aggregate, deadline)
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorname", None) != "SQLITE_INTERRUPT":
+                    raise
+                # Only rows already processed advance the cursor. A repeated
+                # chunk starts at that committed boundary, never at row one.
+                reason = "TIME_BUDGET"
+            _save(out, run, aggregate)
+        after = source.stat()
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_REPLACED")
+        with source_reader(source) as check:
+            if _guard(check) != dataset:
+                raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_REPLACED")
+        report = _report(out, run, aggregate, at, reason)
+        target = checked_path(directory / FILENAME)
+        encoded = _encode(report).encode()
+        if len(encoded) > 16 * 1024 * 1024:
+            raise ValueError("SCALPING_RETROSPECTIVE_REPORT_BYTE_BUDGET")
+        digest = sha256(encoded).hexdigest()
+        _prepare_publication(out, run, report, digest)
+        out.commit()
+        if time.monotonic() > deadline:
+            raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
+        _publish_report(target, encoded)
+        storage = _confirm_publication(out, run, report, digest, deadline)
+    return {"state": report["state"], "path": str(target), "sha256": digest, "working_storage": storage,
             "counts": report["counts"], "coverage": report["coverage"], "issues": report["issues"]}
+
+
+def materialize_until_complete(*, at, db_path=None, root=None, budget_seconds=45):
+    """Drain existing five-second chunks within the close producer's budget."""
+    if type(budget_seconds) not in (int, float) or not MAX_SECONDS <= budget_seconds <= 45:
+        raise ValueError("SCALPING_RETROSPECTIVE_COMPLETION_BUDGET_INVALID")
+    deadline = time.monotonic() + budget_seconds
+    previous = None
+    while True:
+        try:
+            result = materialize(at=at, db_path=db_path, root=root)
+        except ValueError as exc:
+            if str(exc) != "SCALPING_RETROSPECTIVE_TIME_BUDGET" or time.monotonic() + MAX_SECONDS >= deadline:
+                raise
+            continue
+        cursor = result["coverage"]["continuation"]
+        progress = tuple(cursor[k] for k in ("run_id", "stage", "candidate_cursor", "cycle_cursor"))
+        if (result["state"] == "OBSERVED" or not result["coverage"]["continuation"]["resumable"]
+                or progress == previous or time.monotonic() + MAX_SECONDS >= deadline):
+            return result
+        previous = progress

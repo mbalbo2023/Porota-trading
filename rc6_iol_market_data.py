@@ -58,6 +58,34 @@ def validate_asset_identity(asset, identity):
         raise IOLRestError("IOL_ASSET_CURRENCY_UNVERIFIED")
     if canonical_family(asset.get("type")) != family:
         raise IOLRestError("IOL_ASSET_FAMILY_UNVERIFIED")
+    from rc6_etf_native_paper_model import exact_variant
+    if exact_variant(identity):
+        # The complementary local contract models one fund unit per quoted
+        # lot. Bind that quantity basis to the current asset response; a
+        # missing/changing unit must not silently keep the released model.
+        try:
+            value = asset.get("units_per_lot")
+            if type(value) is bool or decimal_value(value, "MERV units per lot", positive=True) != 1:
+                raise ValueError("unit conflict")
+        except (ValueError, TypeError, ArithmeticError):
+            raise IOLRestError("IOL_LOCAL_ETF_UNIT_UNVERIFIED") from None
+        trading = asset.get("provider_trading_info", {})
+        try:
+            if not isinstance(trading, dict):
+                raise ValueError("trading terms")
+            for field in ("lot_size", "minimum_quantity"):
+                if field in trading:
+                    raw = trading[field]
+                    value = decimal_value(raw, "MERV native quantity", positive=True)
+                    if type(raw) is bool or (field == "lot_size" and 1 % value != 0) or (
+                            field == "minimum_quantity" and value > 1):
+                        raise ValueError("quantity conflict")
+            if "minimum_investment" in trading:
+                # The unit-only contract does not represent a cash minimum.
+                # Do not discard a published constraint or call it zero.
+                raise ValueError("published amount minimum not modeled")
+        except (ValueError, TypeError, ArithmeticError):
+            raise IOLRestError("IOL_LOCAL_ETF_QUANTITY_TERMS_NOT_MODELED") from None
 
 
 def iol_trade_stream_key(identity):

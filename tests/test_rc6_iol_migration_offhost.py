@@ -102,6 +102,8 @@ class ReplayHTTP:
             elif url.path.startswith("/broker/assets/"):
                 assert parse_qs(url.query) == {"market": ["BCBA"]}
                 row = {**base, "currency": self.currency, "asset_type": self.family}
+                if self.symbol == "MERV" and self.family == "ETFS":
+                    row["units_per_lot"] = 1
             elif path in {"quote", "depth"}:
                 assert parse_qs(url.query) == {"market": ["BCBA"], "term": [self.term]}
                 row = {**base, "last_updated": (self.now - timedelta(seconds=1)).isoformat()}

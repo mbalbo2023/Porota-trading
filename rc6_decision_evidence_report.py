@@ -1,8 +1,8 @@
 """Post-close read-only publication of immutable RC6 decision evidence.
 
-This module is a projection only: it reads the PAPER database, verifies the
-stored snapshot hash and writes one atomic dashboard artifact.  It never calls
-IOL/PPI, writes decisions, changes profiles or sends orders.
+This module reads the PAPER database, verifies stored snapshot hashes and
+publishes dashboard evidence with bounded postclose learning reports. It never
+calls IOL/PPI, writes decisions, changes profiles or sends orders.
 """
 from __future__ import annotations
 
@@ -30,6 +30,8 @@ OUTPUT_NAME = "decision_evidence_latest.json"
 COUNTERFACTUAL_NAME = "decision_evidence_counterfactual_latest.json"
 MAX_ROWS = 500
 COUNTERFACTUAL_MAX_BYTES = 1024 * 1024
+LEARNING_RECEIPT_MAX_BYTES = 16 * 1024
+LEARNING_PRODUCERS = ("counterfactual_closure", "monthly_performance", "paper_retrospective", "scalping")
 POSTCLOSE_SNAPSHOT = Path(os.getenv(
     "RC6_SNAPSHOT_OUTPUT", "data/paper_v17/snapshots/latest.json"))
 
@@ -284,6 +286,30 @@ def publish(**kwargs) -> dict[str, Any]:
                 at=at, db_path=kwargs.get("db_path"), root=root, snapshot_red=snapshot_paper_red)
         except (OSError, ValueError, sqlite3.Error) as exc:
             payload["monthly_performance"] = {"state": "BLOCKED", "reason": learning_error(exc)}
+        # Reuse the normal postclose producer and its exact cutoff. Installation
+        # refresh is not a substitute for publishing each subsequent rueda.
+        # The producers own native PAPER guards, bounded reads and atomic files.
+        if snapshot_paper_red:
+            for key in ("paper_retrospective", "scalping"):
+                payload[key] = {"state": "BLOCKED", "reason": "POSTCLOSE_SNAPSHOT_PAPER_RED"}
+        else:
+            from rc6_paper_retrospective import materialize as paper_retrospective
+            from rc6_scalping_retrospective import materialize_until_complete as scalping_retrospective
+            for key, producer, options in (("paper_retrospective", paper_retrospective, {}),
+                                           ("scalping", scalping_retrospective, {"budget_seconds": 45})):
+                try:
+                    published = producer(at=at, db_path=kwargs.get("db_path"), root=root, **options)
+                    summary = {name: published[name] for name in
+                               ("state", "path", "sha256", "bytes", "reason", "counts", "coverage", "issues")
+                               if name in published}
+                    if len(json.dumps(summary, allow_nan=False).encode()) > LEARNING_RECEIPT_MAX_BYTES:
+                        raise ValueError("POSTCLOSE_LEARNING_RECEIPT_BYTE_BUDGET")
+                    payload[key] = summary
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    payload[key] = {"state": "BLOCKED", "reason": learning_error(exc)}
+        states = [(payload.get(key) or {}).get("state") for key in LEARNING_PRODUCERS]
+        payload["learning_production_state"] = ("BLOCKED" if "BLOCKED" in states else
+            "COMPLETE" if all(state in {"COMPLETE", "OBSERVED", "NOT_APPLICABLE"} for state in states) else "PARTIAL")
     write(payload, root=root)
     write_counterfactual(payload, root=root)
     return payload
@@ -295,8 +321,11 @@ def main() -> int:
     print(json.dumps({"status": status,
                       "decisions": len(result["decisions"]), "counterfactual_closure": result.get("counterfactual_closure"),
                       "monthly_performance": result.get("monthly_performance"),
+                      "paper_retrospective": result.get("paper_retrospective"), "scalping": result.get("scalping"),
+                      "learning_state": result.get("learning_production_state"),
                       "read_only": True}, sort_keys=True))
-    return 2 if status == "INSUFFICIENT_EVIDENCE" or (result.get("counterfactual_closure") or {}).get("state") == "BLOCKED" else 0
+    return 2 if (status == "INSUFFICIENT_EVIDENCE" or
+                 any((result.get(key) or {}).get("state") == "BLOCKED" for key in LEARNING_PRODUCERS)) else 0
 
 
 if __name__ == "__main__":

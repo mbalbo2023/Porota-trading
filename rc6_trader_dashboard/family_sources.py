@@ -37,7 +37,7 @@ CONDITIONS = {
     "CURRENT_EXACT_UNDERLYING": "subyacente vigente de la serie",
     "SERIES_ADJUSTMENTS_AND_CONTRACT": "ajustes y términos de cada serie",
     "EXACT_CONTEMPORANEOUS_QUOTE": "cotización contemporánea de la serie y el plazo",
-    "IOL_A3_MARKET_UNVERIFIED": "acceso de la cuenta al mercado A3",
+    "IOL_A3_MARKET_UNVERIFIED": "fuente intradiaria y libro A3 sin integrar al motor IOL",
     "A3_NATIVE_BOOK_AND_DYNAMIC_MARGIN": "libro nativo A3 y margen vigente",
     "CAUCION_REPO_BOOK_AUTHORITY_MISSING": "fuente autorizada del libro de cauciones",
     "IOL_REPO_BOOK_CLOCK_UNVERIFIED": "hora del libro de cauciones",
@@ -192,7 +192,8 @@ def render_references(p, path):
     cutoff = clock_text(record["source_collection_through_utc"])
     receipt = record["runtime_wheel_receipt"]
     header = (f"<section class='panel'><h2>Fuentes por familia</h2><p>Referencias de la rueda del {e(record['date_art'])} "
-              f"recopiladas hasta {e(cutoff)}. La admisión PAPER actual se consulta en el seguimiento del motor. "
+              f"recopiladas hasta {e(cutoff)}. Las brechas enumeradas corresponden a ese corte histórico. "
+              "La admisión PAPER actual se consulta en el seguimiento del motor. "
               f"<a href='{e(RECORD_URL)}'>Registro completo</a></p>")
     if family not in FAMILIES:
         links = "".join(f"<a class='button' href='{e(path + '?' + urlencode(dict(family_view='fuentes', family=key)))}'>"
@@ -200,7 +201,7 @@ def render_references(p, path):
         return header + "<nav class='pager' aria-label='Elegir familia'>" + links + "</nav></section>"
     data = record["families"][family]
     conditions = data.get("release_requirements_pending") or data["decision_conditions_observed"]
-    condition_label = "Datos pendientes para admisión" if "release_requirements_pending" in data else "Condiciones de decisión observadas"
+    condition_label = "Brechas registradas en ese corte" if "release_requirements_pending" in data else "Condiciones de decisión observadas"
     status = ", ".join(CONDITIONS.get(code, code) for code in conditions)
     summary = _summary(family, data)
     header += (f"<p><a href='{e(path)}?family_view=fuentes'>Elegir otra familia</a></p>"

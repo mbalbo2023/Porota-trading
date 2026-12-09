@@ -1,0 +1,111 @@
+{
+  "scope": "CONNECTED_IOL_NORMALIZED_RESPONSE_NOT_DROPLET_WIRE",
+  "tool": "get_price_history",
+  "market": "BCBA",
+  "from_date": "2026-12-01",
+  "to_date": "2026-12-07",
+  "samples": [
+    {
+      "symbol": "IOLCAMA",
+      "result": {
+        "bars": [
+          {
+            "date": "2026-12-01",
+            "time": 1796162410,
+            "open": 0,
+            "close": 12.759713,
+            "high": 0,
+            "low": 0,
+            "volume": 0
+          },
+          {
+            "date": "2026-12-02",
+            "time": 1796247816,
+            "open": 0,
+            "close": 12.761155,
+            "high": 0,
+            "low": 0,
+            "volume": 0
+          },
+          {
+            "date": "2026-12-03",
+            "time": 1796334592,
+            "open": 0,
+            "close": 12.769453,
+            "high": 0,
+            "low": 0,
+            "volume": 0
+          },
+          {
+            "date": "2026-12-04",
+            "time": 1796429968,
+            "open": 0,
+            "close": 12.815083,
+            "high": 0,
+            "low": 0,
+            "volume": 0
+          }
+        ]
+      }
+    },
+    {
+      "symbol": "ADBARFA",
+      "result": {
+        "bars": [
+          {
+            "date": "2026-12-01",
+            "time": 1796157486,
+            "open": 0,
+            "close": 6.382148,
+            "high": 0,
+            "low": 0,
+            "volume": 0
+          },
+          {
+            "date": "2026-12-02",
+            "time": 1796244745,
+            "open": 0,
+            "close": 6.387489,
+            "high": 0,
+            "low": 0,
+            "volume": 0
+          },
+          {
+            "date": "2026-12-03",
+            "time": 1796330289,
+            "open": 0,
+            "close": 6.388603,
+            "high": 0,
+            "low": 0,
+            "volume": 0
+          },
+          {
+            "date": "2026-12-04",
+            "time": 1796429968,
+            "open": 0,
+            "close": 6.395641,
+            "high": 0,
+            "low": 0,
+            "volume": 0
+          }
+        ]
+      }
+    },
+    {
+      "symbol": "GGAL",
+      "result": {
+        "bars": [
+          {
+            "date": "2026-12-04",
+            "time": 1796418003,
+            "open": 4660,
+            "close": 4802.5,
+            "high": 4822.5,
+            "low": 4482.5,
+            "volume": 3260479
+          }
+        ]
+      }
+    }
+  ]
+}

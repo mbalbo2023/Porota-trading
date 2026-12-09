@@ -30,6 +30,7 @@ from rc6_iol_market_data import (
     IOLMarketReader, MARKETS, SPOT, TERMS, iol_trade_stream_key, read_iol_market_payload, validate_asset_identity,
 )
 from rc6_iol_trade_stream import MAX_CONNECTIONS, MAX_TRADES, TRADE_EVIDENCE, TRADE_STATUS, WINDOW_BUCKETS, matched_trade
+from rc6_iol_daily_bar import normalization_diagnostic, valid_normalization_diagnostic
 from rc6_ppi_shared_feed import (
     NATIVE_RPC_WAIT_SECONDS, ReadOnlyUnixFeedClient, ReadOnlyUnixFeedServer,
     SharedFeedUnavailable, _canonical_bytes, _sha,
@@ -83,6 +84,12 @@ RECENT_TRADE_ROW = {"identity", "state", "trade_at", "received_at"}
 BBO_RANKING_FIELDS = {"quote_at", "spread_bps"}
 _REASON = re.compile(r"IOL_[A-Z0-9_]{1,100}\Z")
 PROFILE_ENV = "POROTA_RC6_MARKET_PROVIDER"
+
+
+def _normalization_proof(generation, consumer, method, arguments, state, diagnostic):
+    return {"provider": SOURCE, "session_generation": generation, "consumer": consumer,
+            "method": method, "arguments": arguments, "state": state,
+            "normalization_diagnostic": diagnostic}
 
 
 def iol_primary_enabled():
@@ -558,7 +565,11 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             asset = {**asset, "observed_at": aware_datetime(self._clock()).isoformat()}
             session = date.fromisoformat(arguments["session"])
             raw = self._rest.read_daily_bars(symbol, market, session, session)
-            return market_capture(asset, raw, session, received_at=self._clock())
+            try:
+                return market_capture(asset, raw, session, received_at=self._clock())
+            except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
+                raise IOLRestError("IOL_EOD_DAILY_BARS_UNVERIFIED",
+                    normalization_diagnostic=normalization_diagnostic(raw, str(exc))) from exc
         if method == "get_fci_asset_info":
             self._reference_fund_asset = None
             try:
@@ -589,14 +600,17 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 if exc.status_code == 404:
                     raise IOLRestError("IOL_FUND_HISTORY_ENDPOINT_NOT_FOUND", status_code=404) from exc
                 if str(exc) == "IOL_REST_HISTORICAL_IDENTITY_MISMATCH":
-                    raise IOLRestError("IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH") from exc
+                    raise IOLRestError("IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH",
+                        normalization_diagnostic=exc.normalization_diagnostic) from exc
                 raise
             try:
                 return market_capture(asset, raw, start, end, received_at=self._clock())
             except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
                 if str(exc) in {"FCI_DAILY_HISTORY_IDENTITY_MISMATCH", "FCI_DAILY_BAR_IDENTITY_MISMATCH"}:
-                    raise IOLRestError("IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH") from exc
-                raise IOLRestError("IOL_FUND_DAILY_BARS_UNVERIFIED") from exc
+                    raise IOLRestError("IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH",
+                        normalization_diagnostic=normalization_diagnostic(raw, str(exc))) from exc
+                raise IOLRestError("IOL_FUND_DAILY_BARS_UNVERIFIED",
+                    normalization_diagnostic=normalization_diagnostic(raw, str(exc))) from exc
         keys = self._scope.reference_symbols.get((symbol, market), ())
         if method in ("get_asset_quote", "get_asset_depth"):
             matches = [key for key in keys if TERMS[key[4]] == arguments["term"]]
@@ -821,8 +835,15 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             if status == 404 and state == "IOL_REST_HTTP_ERROR":
                 state = "IOL_HTTP_404_" + endpoint.upper()
             retry = exc.retry_after if type(exc.retry_after) is int and exc.retry_after >= 0 else None
+            diagnostics = {}
+            value = exc.normalization_diagnostic
+            if (reference and endpoint in {"get_fci_daily_closes", "get_daily_eod_reference"}
+                    and valid_normalization_diagnostic(value)):
+                diagnostics = {"normalization_diagnostic": value,
+                    "normalization_diagnostic_sha256": _sha(_normalization_proof(
+                        self._generation, consumer, endpoint, arguments, state, value))}
             return wire_response(state if _REASON.fullmatch(state) else "IOL_GATEWAY_READ_FAILED",
-                                 http_status=status, retry_after_seconds=retry)
+                                 http_status=status, retry_after_seconds=retry, **diagnostics)
         except (ValueError, TypeError, OSError):
             return wire_response("IOL_GATEWAY_MARKET_PAYLOAD_INVALID")
         finally:
@@ -1521,10 +1542,17 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
             self.calls_429 += status == 429
         if response.get("state") != "OK":
             reason = response.get("state")
+            diagnostic = response.get("normalization_diagnostic")
+            if "normalization_diagnostic" in response or "normalization_diagnostic_sha256" in response:
+                if (method not in {"get_fci_daily_closes", "get_daily_eod_reference"}
+                        or not valid_normalization_diagnostic(diagnostic)
+                        or response.get("normalization_diagnostic_sha256") != _sha(_normalization_proof(
+                            generation, self.consumer, method, arguments, reason, diagnostic))):
+                    raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED")
             raise IOLRestError(reason if isinstance(reason, str) and _REASON.fullmatch(reason)
                                else "IOL_GATEWAY_RECEIPT_UNVERIFIED",
                                status_code=status if type(status) is int else None,
-                               retry_after=response.get("retry_after_seconds"))
+                               retry_after=response.get("retry_after_seconds"), normalization_diagnostic=diagnostic)
         try:
             body = {key: response[key] for key in ("consumer", "method", "arguments", "received_at", "payload")}
             aware_datetime(body["received_at"])

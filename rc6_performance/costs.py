@@ -22,7 +22,7 @@ _COST_COMPONENTS = ("commission", "rights", "clearing", "premium_rights", "vat",
                     "fee_quantum", "rounding")
 _IOL_DATA_CHANNEL = "IOL_REST"
 _IOL_PAPER_FEE_BASES = frozenset({"HISTORICAL_PPI_PUBLIC_ASSUMPTIONS", "PAPER_COMPONENT_OVERRIDES",
-                                "LOCAL_ETF_TARIFF_UNVERIFIED"})
+                                "LOCAL_ETF_TARIFF_UNVERIFIED", "NATIVE_LOCAL_ETF_PAPER_GOLD_MODEL_V1"})
 
 
 def _policy_digest(payload):
@@ -170,6 +170,9 @@ class VersionedPaperCostContract:
                     or self.fee_assumption_basis not in _IOL_PAPER_FEE_BASES
                     or self.account_terms != "NO_VERIFICADO"):
                 raise ValueError("COST_PROVENANCE_CONTEXT_INVALID")
+        if self.fee_assumption_basis == "NATIVE_LOCAL_ETF_PAPER_GOLD_MODEL_V1":
+            from rc6_etf_native_paper_model import validate_contract
+            validate_contract(self)
 
     def binding_error(self, decision_at):
         if self.scope != "EXPLICIT_PAPER_ASSUMPTIONS" or not self.policy_version or not self.source:
@@ -313,6 +316,13 @@ class VersionedPaperCostContract:
                     "tariff_channel": "PUBLIC_TARIFF" if public else "NO_VERIFICADO",
                     "simulation_channel": "PAPER", "iol_tariff_evidence": "NO_VERIFICADO",
                     "account_segment": "NO_VERIFICADO", "account_channel": "NO_VERIFICADO"})
+            if self.fee_assumption_basis == "NATIVE_LOCAL_ETF_PAPER_GOLD_MODEL_V1":
+                from rc6_etf_native_paper_model import manifest
+                result["paper_model"] = manifest()
+                result["tariff_provenance"].update(
+                    tariff_provider="IOL_PUBLIC_COMMISSION_SCENARIO",
+                    tariff_channel="PAPER_MODEL_NOT_ACCOUNT_TARIFF",
+                    iol_tariff_evidence="PUBLIC_GOLD_COMMISSION_ONLY_OTHER_COMPONENTS_MODELED")
         result["policy_sha256"] = _policy_digest(result)
         return result
 
@@ -365,6 +375,10 @@ def paper_cost_contract(family, currency, decision_at, *, symbol=None, market=No
     # Select its economic class separately from PPI's instrument/search key.
     local_ars_etf = is_local_merv_listing(family, currency, symbol=symbol, market=market,
                                        settlement=settlement)
+    if local_ars_etf and observed_identity is not None:
+        from rc6_etf_native_paper_model import available, cost_contract
+        if available(observed_identity, at):
+            return cost_contract(observed_identity, at)
     if local_ars_etf:
         family = "ETFS"
     fee = None if local_ars_etf else schedule.arancel_de(family, currency=currency)

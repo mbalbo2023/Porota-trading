@@ -33,10 +33,11 @@ if str(SOURCE) not in sys.path:
 from rc6_trader_dashboard import SCHEMA as PROJECTION_SCHEMA
 from rc6_trader_dashboard.navigation import CANONICAL_PATHS, DESTINATIONS, UNFILTERED_DESKS, view_path
 from bs_instrument_contracts import FAMILIES
-from scripts.porota_actions_host import connection, decode_receipt, require, validate_runtime_receipt
+from scripts.porota_actions_host import (DASHBOARD_RECEIPT_ERRORS, DASHBOARD_RECEIPT_SCHEMA,
+    connection, decode_receipt, encode_dashboard_receipt, require, validate_runtime_receipt)
 
 
-SCHEMA = "porota.dashboard.playwright.v1"
+SCHEMA = DASHBOARD_RECEIPT_SCHEMA
 BODY_LIMIT = 2 * 1024**2
 PROXY_SECONDS = 420
 PRIMARY_ROUTES = tuple(item.path for item in DESTINATIONS)
@@ -1378,6 +1379,20 @@ def require_full_coverage(receipt):
             "DASHBOARD_GENERIC_LABELS_VISIBLE")
 
 
+def write_receipt(path, receipt):
+    """Publish the same bounded contract the integral audit will consume."""
+    try:
+        raw = encode_dashboard_receipt(receipt)
+    except ValueError as error:
+        reason = str(error) if str(error) in DASHBOARD_RECEIPT_ERRORS else "DASHBOARD_RECEIPT_NOT_SERIALIZABLE"
+        receipt = {"schema": SCHEMA, "state": "NO_VERIFICADO", "reason": reason}
+        raw = encode_dashboard_receipt(receipt)
+    pending = path.with_suffix(path.suffix + ".tmp")
+    pending.write_bytes(raw)
+    pending.replace(path)
+    return receipt
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-receipt", type=Path)
@@ -1408,7 +1423,7 @@ def main():
     except Exception as error:
         receipt["reason"] = (str(error) if isinstance(error, ValueError) and
                              re.fullmatch(r"[A-Z0-9_]{1,80}", str(error)) else "DASHBOARD_PLAYWRIGHT_UNVERIFIED")
-    args.receipt.write_text(json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8")
+    receipt = write_receipt(args.receipt, receipt)
     return 0 if receipt["state"] == "VERIFICADO" else 1
 
 

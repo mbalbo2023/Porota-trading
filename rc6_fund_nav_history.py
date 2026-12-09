@@ -12,6 +12,7 @@ from bs_instrument_contracts import aware_datetime
 from co_market_sessions_hf6 import TZ
 from iol_rest_readonly_rc6 import CURRENCIES, SYMBOL
 from rc6_cafci_fci_reference import FCI_COMPARISON_SHA256, dated_iol_fund_comparison, fund_class_observation
+from rc6_iol_daily_bar import daily_bar_clock
 
 
 SCHEMA = "rc6.fci.daily-nav-history.v2"
@@ -167,13 +168,13 @@ def market_capture(asset, raw, start, end, *, received_at):
     response_sha = digest(raw)
     marks = {}
     for bar in raw["bars"]:
-        if not isinstance(bar, dict) or type(bar.get("timestamp")) not in (int, float):
+        if not isinstance(bar, dict):
             raise ValueError("FCI_DAILY_BAR_CLOCK_UNVERIFIED")
         if any(key in bar and bar[key] != expected for key, expected in (
                 ("symbol", symbol), ("market", "BCBA"), ("currency", currency))):
             raise ValueError("FCI_DAILY_BAR_IDENTITY_MISMATCH")
-        native = datetime.fromtimestamp(bar["timestamp"], tz=timezone.utc)
-        if aware_datetime(bar["datetime"]) != native or native > at:
+        native = daily_bar_clock(bar)
+        if native > at:
             raise ValueError("FCI_DAILY_BAR_CLOCK_UNVERIFIED")
         day = native.astimezone(TZ).date()
         key = day.isoformat()

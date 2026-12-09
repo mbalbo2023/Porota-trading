@@ -26,15 +26,16 @@ SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,39}\Z")
 MARKETS = frozenset({"BCBA", "NYSE", "NASDAQ"})
 CURRENCIES = frozenset({"ARS", "USD", "USD_MEP", "USD_CCL"})
 ASSET_TYPES = {"TIT. PUBLICOS": "BONOS", "OBLIGACIONES NEGOCIABLES": "OBLIGACIONES",
-               "FONDO COMÚN DE INVERSIÓN": "FCI"}
+               "FONDO COMÚN DE INVERSIÓN": "FCI", "FONDOS COTIZ.": "ETFS"}
 
 
 class IOLRestError(RuntimeError):
-    def __init__(self, reason, *, status_code=None, retry_after=None, failure_class=None):
+    def __init__(self, reason, *, status_code=None, retry_after=None, failure_class=None, normalization_diagnostic=None):
         super().__init__(reason)
         self.status_code = status_code
         self.retry_after = retry_after
         self.failure_class = failure_class
+        self.normalization_diagnostic = normalization_diagnostic
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -316,17 +317,20 @@ class IOLRestReadOnly:
                          {"market": market, "term": term})
 
     def read_daily_bars(self, symbol, market, start, end):
+        from rc6_iol_daily_bar import normalization_diagnostic
         if (not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol) or market not in MARKETS
                 or type(start) is not date or type(end) is not date or not 0 <= (end - start).days <= 365):
             raise IOLRestError("IOL_REST_HISTORICAL_QUERY_UNSUPPORTED")
         result = self._get(f"/broker/market-data/{quote(symbol, safe='')}/bars",
                            {"market": market, "from": f"{start} 00:00:00", "to": f"{end} 23:59:59"})
         if isinstance(result, dict) and (result.get("symbol"), result.get("market")) != (symbol, market):
-            raise IOLRestError("IOL_REST_HISTORICAL_IDENTITY_MISMATCH")
+            reason = "IOL_REST_HISTORICAL_IDENTITY_MISMATCH"
+            raise IOLRestError(reason, normalization_diagnostic=normalization_diagnostic(result, reason))
         if (not isinstance(result, dict) or not isinstance(result.get("bars"), list)
                 or type(result.get("total_bars")) is not int
                 or result["total_bars"] != len(result["bars"]) or len(result["bars"]) > 366):
-            raise IOLRestError("IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED")
+            reason = "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"
+            raise IOLRestError(reason, normalization_diagnostic=normalization_diagnostic(result, reason))
         return result
 
     def _quote(self, symbol, market, term, *, include_depth=True):

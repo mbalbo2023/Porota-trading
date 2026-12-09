@@ -25,6 +25,7 @@ import ak_byma_calendar as calendar
 from bs_instrument_contracts import aware_datetime
 from cg_paper_workspace import artifact_root, checked_path, identity_from_connection
 from co_market_sessions_hf6 import TZ, byma_eod_publication_floor
+from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION, daily_bar_clock, valid_normalization_diagnostic
 
 
 CAPTURE_SCHEMA = "rc6.iol.daily-eod.capture.v1"
@@ -38,6 +39,8 @@ MAX_KEYS = 2048
 MAX_STEPS = 16
 FILE_LIMIT = 4 * 1024 * 1024
 RETRY_SECONDS = 30 * 60
+NORMALIZATION_FAILURES = frozenset({"IOL_GATEWAY_MARKET_PAYLOAD_INVALID", "IOL_EOD_DAILY_BARS_UNVERIFIED",
+    "IOL_REST_HISTORICAL_IDENTITY_MISMATCH", "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED", "IOL_EOD_CAPTURE_UNVERIFIED"})
 FILENAME = "iol_daily_eod_latest.json"
 CAPTURE_FIELDS = frozenset({"schema", "source", "scope", "symbol", "market", "type", "currency",
     "settlement", "session", "asset_observed_at", "known_at", "asset_sha256", "response_sha256", "bar",
@@ -104,10 +107,10 @@ def market_capture(asset, raw, session, *, received_at):
         "price_basis":"SOURCE_REPORTED", "adjustment_basis":"UNREPORTED"}
     if bars:
         row = bars[0]
-        if not isinstance(row, dict) or type(row.get("timestamp")) not in (int, float):
+        if not isinstance(row, dict):
             raise ValueError("IOL_EOD_BAR_CLOCK_UNVERIFIED")
-        provider_at = datetime.fromtimestamp(row["timestamp"], timezone.utc)
-        if (aware_datetime(row["datetime"]) != provider_at or provider_at > at
+        provider_at = daily_bar_clock(row)
+        if (provider_at > at
                 or provider_at.astimezone(TZ).date() != session):
             raise ValueError("IOL_EOD_BAR_SESSION_OR_CLOCK_UNVERIFIED")
         if any(key in row and row[key] != expected for key, expected in (
@@ -295,7 +298,9 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
             if capture.get("state") == "NATIVE_BAR_OBSERVED" and capture.get("bar"):
                 continue
         try:
-            if old.get("retry_after") and aware_datetime(old["retry_after"]) > at:
+            old_parser_failure = (old.get("state") == "HOLD" and old.get("reason") in NORMALIZATION_FAILURES
+                                  and old.get("normalization_policy") != DAILY_BAR_POLICY_VERSION)
+            if old.get("retry_after") and aware_datetime(old["retry_after"]) > at and not old_parser_failure:
                 continue
         except (TypeError, ValueError):
             pass
@@ -334,6 +339,11 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
                 break
             entries[key] = {"state": "HOLD", "reason": reason, "last_query_at": at.isoformat(),
                            "retry_after": (at + timedelta(seconds=RETRY_SECONDS)).isoformat()}
+            if reason in NORMALIZATION_FAILURES:
+                entries[key]["normalization_policy"] = DAILY_BAR_POLICY_VERSION
+            diagnostic = getattr(exc, "normalization_diagnostic", None)
+            if valid_normalization_diagnostic(diagnostic):
+                entries[key]["normalization_diagnostic"] = diagnostic
             if getattr(exc, "status_code", None) in (401, 403, 429) or reason == "IOL_GATEWAY_IPC_UNAVAILABLE":
                 break
     at = aware_datetime(clock())

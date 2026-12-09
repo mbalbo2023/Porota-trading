@@ -184,3 +184,129 @@ propiedades repetidas y omitidas. La representación de un vector vacío en
 la CLI no se puede deducir de su tipo D-Bus ni de fixtures con claves completas.
 El nuevo candidato requiere artefacto propio y validación física; los
 recibos de 253/254 no acreditan instalaciones.
+
+## Postflight 255/256 y continuación verificada del mismo ciclo
+
+El [Promote 256](https://github.com/mbalbo2023/Porota-trading/actions/runs/48178176454)
+instaló fuente `03626fdc10a53be40aa2d5292617853b7f52ad06`, árbol
+`003fede3756f8fb52e2fda71ee0d8f1ac4a953ce`, producto
+`747303f20945d9d87723e95e4714540b3850a902` e imagen
+`sha256:12b4a900b9da7e267131a0e7ae326915ab022c8fd51c15d1a0a17ddb4b1a3afe`.
+El paquete pasó 10.238 pruebas y 818 replays aislados. El host quedó
+VALIDADO_RUNTIME y Playwright abrió 53 rutas y 295 detalles, sin errores JS.
+Su veredicto integral fue BLOQUEADO: no se convierte ese fallo en éxito ni
+se reescribe el recibo original.
+
+| Incidente | RCA demostrado | Fix y defensa del candidato de continuación |
+| --- | --- | --- |
+| Lock de fuente en 255 | El escritor legado dejaba su archivo propio vacío en 0644, pero el consumidor exigía 0600. | Contrato privado compartido y adopción limitada a ese archivo regular, propio, vacío y sin enlaces extra. Conserva inode y flock. El censo físico 119 acredita 0600, UID1000 e inode3145787, igual al de 115. |
+| Veredicto browser en 256 | El recibo real ocupa173567 bytes; el decoder genérico admite131072 y devolvía un objeto vacío. | Contrato browser específico de1MiB compartido por escritor y lector, lectura bounded, JSON estricto, coordenadas y PAPER0 obligatorios; errores explícitos y escritura atómica. El límite genérico del host no cambia. |
+| M0/M1 técnicos sin resultados | El productor omitía pasar las observaciones medidas al evaluador. Además elegía generated_at antes de la evaluación y podía publicar evidencia cuyo evaluated_at era posterior. | Leer heartbeat y hechos antes del corte, pasar runtime/observer/now explícitos y publicar después de evaluar. No renueva una campaña ni transforma evidencia vieja en observación actual. |
+| Historial nativo FCI/EOD | El parser sólo admitía timestamp+datetime consciente de zona. La respuesta primaria conectada observada usa time Unix+date. En 256 sólo1de5 series EOD y ningún fondo con NAV y plazo conjuntos quedaron acreditados. | Adaptador compartido de los dos perfiles con alias, fecha ART, identidad, ventana y causalidad exactos. FCI admite NAV positivo con OHLC cero; EOD mantiene OHLCV completo. Diagnóstico saneado por el mismo Gateway y cuota. Reintento único de negativos de normalización de un parser anterior; 404 y cuota conservan sus controles. |
+| Auditoría Scalping truncada | El prefijo de50000 candidatos consumía el presupuesto antes de leer ciclos. Reiniciar repetía ese prefijo y presentaba enlace no evaluado como filas sin vínculo. | Progreso durable en el SQLite de aprendizaje, ciclos primero, roster/corte congelados y cursor por PK. Tramos de50000filas/5s dentro de45s, denominadores exactos, ambigüedad explícita y detalle acotado. Nunca atribuye un candidato a un fill ni declara oportunidades perdidas sin prueba. |
+| Retorno mensual sin patrimonio verificable | La reconstrucción rechazaba cualquier caución anterior al corte, incluidas seis MATURED ya liquidadas en octubre. | Probar por fecha el ciclo, costos y caja de cauciones nativas vencidas; conservar HOLD ante posición abierta, recibo inválido u otra autoridad de caja sin prueba. No sustituir retorno patrimonial por PnL/semilla. |
+| ETF local sin camino PAPER | Los componentes de costos MERV quedaban siempre None, por lo que el binding no podía aprobar ninguna simulación. | Modelo explícito y versionado para identidad local exacta MERV/BYMA/ARS/T0–T1. Fuentes públicas y supuestos del simulador separados, sin extrapolar a ETF extranjero ni certificar tarifa de cuenta. El corte del modelo es su creación real de hoy; no se aplica retrospectivamente. |
+| FI fuera del scanner regular | La consulta permitía recertificar plazo pendiente de PPI sólo para equity; ON además quedaba en un wrapper PAUSED derivado de esa dependencia. Los replays con quote directo no recorrían esa exclusión. | Recertificación exacta contra IOL sólo para motivos de plazo reemplazables, con contrato nominal válido. Pausa humana, identidad ambigua, flujo/costos/riesgo y fuente ausente conservan sus guards. La regresión debe comenzar en el catálogo normal y pasar por scanner y admisión. |
+| Unidad FI descartada | El adaptador eliminaba units_per_lot nativo y la estrategia lo sustituía por su supuesto estático, haciendo inalcanzable un guard existente de contradicción. | El recibo conserva el campo publicado con hash; el scanner y el escritor final de Book2 firmado lo contrastan con el contrato congelado. AL30 nativo100 es compatible; un cambio conocido a1 se rechaza. Ausencia legada permanece modelada y no se completa como observación. |
+
+Los reportes P7/P8 se conectan también al productor poscierre existente. No
+deben depender de otro deploy para actualizarse tras la rueda siguiente.
+El mismo corte y los límites de lectura/publicación se conservan, sin agregar
+timers, workers o supervisores. La seguridad PAPER contradictoria bloquea el
+productor; un reporte parcial no se presenta como completado.
+
+La retención P8 conserva resúmenes, agregados, manifiestos y hashes históricos,
+pero no replica sin límite las claves de cada cohorte. Un journal distingue
+PREPARED de publicación durable; sólo después de fsync/replace/fsync del
+directorio se compactan las cuatro tablas de trabajo obsoletas. Mientras una
+cohorte avanza quedan current y el último DONE publicado; al completar queda
+sólo current. Reanudar entre releases exige mismo algoritmo, hash del módulo,
+dataset, device e inode. Un fallo revierte la compactación y reintenta la
+misma cohorte; nunca borra fuente, ledger ni tablas contrafácticas.
+
+El panel de fuentes por familia etiqueta sus brechas como históricas, para no
+confundir el registro del4/12 con bloqueos actuales. La falta de feed intradiario
+A3 no acredita falta de acceso de la cuenta: FUTUROS conserva su motor SHADOW y
+pruebas de margen/salida, pero el release IOL no tiene libro/margen nativos A3
+integrados que permitan declararlo READY. No se reutiliza un Book PPI a través
+del cambio de proveedor ni se fabrican cotizaciones.
+
+La integración local final ejecutó543pruebas,0fallos/errores/omitidas. Incluye
+las16PAPER nativas FCI obligatorias en namespace UID0, las tres familias FI
+por catálogo/scanner regular con parcial/reinicio/Book2, MERV sin sobrescribir
+costos desde tests, mensual, P8, productores diarios y consumidores del host.
+Revisiones independientes: FI39nuevas+11compatibilidad, MERV43, mensual35,
+retenciónP8 36 y conexión poscierre12, todas PASS. Son conjuntos solapados,
+no una suma de casos únicos. Los ensayos ampliados que importan ppi_client
+registraron seis errores por ausencia local de esa dependencia; no se declaran
+verdes ni se deseleccionan para el paquete. La imagen canónica de Predeploy
+con requirements.lock debe ejecutar la suite completa y el IPC autorizado.
+
+La compatibilidad de barras está DESARROLLADA y probada con respuestas
+primarias conectadas, no con el cuerpo HTTP crudo del Droplet. La causa exacta
+del rechazo físico y su corrección sólo se acreditan con el próximo recibo
+real: debe mostrar por símbolo NAV y plazo juntos, y cobertura EOD obligatoria.
+Sumar fondos con NAV por un lado y fondos con plazo por otro no prueba readiness.
+Los nuevos fixes de browser, hitos, barras, Scalping, retorno y ETF requieren
+un único candidato y postflight propios antes de llamarlos DESPLEGADOS.
+
+El [censo119](https://github.com/mbalbo2023/Porota-trading/actions/runs/48187850622)
+es sólo metadatos del lock, sin abrirlo ni alterar permisos: artefacto16228734701,
+ZIP SHA256 `a4eeb28ffdfac1008670edd0e4b24d59168d9e44e08c257c991669a703b70903`.
+El [censo118](https://github.com/mbalbo2023/Porota-trading/actions/runs/48185924666)
+acredita ARS592901.5413 disponibles +315363.2885 por cobrar =908264.8298 de
+patrimonio, exposición0 y delta0.0000. Las tarjetas mensuales revisadas existen:
+noviembre1cierre/+217.6360 netos/costos422.52; diciembre parcial21cierres,
+5ganadores/16perdedores/−9987.3283 netos/costos6789.26. El recibo conserva
+return_state=NO_VERIFICADO hasta conciliar las marcas de cada período.
+Su artefacto es16228498046, ZIP SHA256
+`9ea2f79303974d7119565fb2eafd0726dcbeea2093e6350d6af87feb07a2655b`.
+
+El [censo120](https://github.com/mbalbo2023/Porota-trading/actions/runs/48189900733)
+exportó las tres ventanas históricas reales, las seis cauciones y la anulación
+SUPV. Artefacto16231456137, ZIP SHA256
+`99a3b292cc9dba09688c005cce15b1eb08d27bfdc23c7d1721529112ea44fadd`.
+Los primeros cuerpos retenidos son656009 (30/10),897073 (30/11) y954769 (4/12):
+patrimonios918034.5221,918252.1581 y908264.8298ARS. Todos tienen exposición,
+interés devengado y principal de caución cero; los seis contratos aportan
+1985.19ARS netos ya liquidados en cada corte. No hay otro lifecycle, evento
+de familia, asiento FI ni posición futura retenidos. La anulación conserva
+BUY y evento originales, queda OPEN un microsegundo antes de su fecha y
+VOID_ZERO_CASH después, sin venta ficticia. El fix mensual reutiliza esa
+prueba nativa, conserva su hash y nunca le atribuye ganancia.
+
+Los cocientes patrimoniales de esas bases son +0.023706733762272751% para
+noviembre y −1.087645502588881963% para diciembre hasta4/12. No son una
+publicación nueva del productor instalado en256. El próximo postflight debe
+acreditar la reconstrucción íntegra y los importes visibles del mismo período.
+El IPC de noviembre sigue sin publicarse; REM es estimación y el período
+parcial de diciembre no es comparable con la inflación de todo el mes.
+
+## Auditoría PAPER completa publicada
+
+La [auditoría por instrumento y su índice](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7534416651)
+reconstruye160posiciones,365fills y706intentos retenidos en51sesiones del31/8
+al4/12, con cero posiciones sin conciliar. Cada ID aparece exactamente una
+vez en los casos:159cierres de mercado y1cancelación administrativa.
+Se preservan23posiciones con ventas parciales y205fillsSELL.
+
+94cierres EOD y13MaxHold representan67.30% de los159cierres de mercado.
+Eso describe la distribución, no prueba que las salidas hayan sido óptimas.
+ARS151cierres: bruto−33365.3302, costos60355.03 y neto−93720.3602,26ganadores.
+USD_MEP8cierres: neto−5.5479 y costos3.37; no se mezclan monedas.
+Las seis cauciones aportan +1985.19ARS netos, lo que concilia con el realizado
+ARS−91735.1702 del patrimonio actual. No equivale a retorno mensual.
+
+Se documentaron dos EOD que cruzaron20→21/10 (SUPV/BMA), sin libro archivado
+que pruebe la causa;13MaxHold con horizonte histórico de aproximadamente3h
+en agosto y6h después. Todos los160casos tienen gates mutables previos al BUY,
+pero no se conservaron exportaciones atómicas de admisión ni evaluaciones
+ORIGINAL de salida para ellos. Sólo seis primeros triggers tienen el reloj
+causal y bid archivados necesarios. Seis filas del31/8 conservan
+economics.passed=false; no se presentan como dato ausente.
+
+La revisión financiera reprodujo los159brutos con cantidades, precios y
+multiplicadores de los SELL reales. No halló un error demostrado de signo o
+unidad. La relación estática objetivo/stop/costos no es expectativa estadística
+ni edge fuera de muestra. No corresponde optimizar retrospectivamente los
+parámetros sólo porque una alternativa habría ganado más después.
