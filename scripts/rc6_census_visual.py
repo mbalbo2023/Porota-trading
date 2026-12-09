@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 import re
 import sys
@@ -256,6 +255,7 @@ def selected_session(page, url, receipt, result, output, labels):
 
 def historical_closures(page, url, receipt, output, result, labels, deadline):
     from playwright.sync_api import expect
+    from urllib.parse import parse_qs, urlsplit
     ledger=receipt['runtime'].get('spot_execution') or {}
     target=ledger.get('session')
     if not target:
@@ -266,6 +266,14 @@ def historical_closures(page, url, receipt, output, result, labels, deadline):
             closing.append(item)
     out={'path':'/analitica/salidas','session':target,'expected':len(closing),'cases':[],
          'sql_state':ledger.get('state','NO_VERIFICADO')};result['spot_closes']=out
+    live_clocks = set()
+    if target == datetime.now(ZoneInfo('America/Argentina/Buenos_Aires')).date().isoformat():
+        if page.goto(url+'/en-vivo/cierres',wait_until='domcontentloaded').ok:
+            for row in page.locator('#main-table tr[data-row]').all():
+                marks = [row.locator(f'td[data-label="{key}"] time').get_attribute('datetime',timeout=1200)
+                         for key in ('Apertura','Cierre')]
+                live_clocks.add((row.locator('td[data-label="Instrumento"]').inner_text().strip(),
+                                 *(datetime.fromisoformat(mark) for mark in marks if mark)))
     for index,item in enumerate(closing):
         if time.monotonic()>=deadline-240:
             break
@@ -275,38 +283,53 @@ def historical_closures(page, url, receipt, output, result, labels, deadline):
             case['reason']='INCOMPLETE_IDENTITY'; continue
         symbol=ident[0]
         opened=datetime.fromisoformat(item['opened_at']); closed=datetime.fromisoformat(item['closed_at'])
+        filters = dict(zip(('q','family','market','currency','settlement'), ident))
+        filters.update(desde=target,hasta=target)
+        page.goto(url+'/analitica/salidas',wait_until='domcontentloaded')
+        form=page.get_by_role('form',name='Período y filtros de cierres')
+        for key,value in filters.items():
+            if key in {'family','currency'}:
+                form.locator(f'select[name="{key}"]').select_option(value)
+            else:
+                form.locator(f'input[name="{key}"]').fill(value)
+        with page.expect_navigation(wait_until='domcontentloaded') as navigation:
+            form.get_by_role('button',name='Aplicar período y filtros').click()
+        query = parse_qs(urlsplit(page.url).query)
+        if not navigation.value or not navigation.value.ok or any(
+                query.get(key)!=[value] for key,value in filters.items()):
+            case['reason']='EXACT_EXIT_FILTER_UNVERIFIED'
+            continue
         candidates=0
         for offset in (0,10,20):
-            params={'q':symbol,'offset':offset}
-            r=page.goto(url+'/analitica/salidas?'+urlencode(params),wait_until='domcontentloaded')
-            if not r or not r.ok: break
+            if offset:
+                with page.expect_navigation(wait_until='domcontentloaded') as navigation:
+                    page.get_by_role('link',name='Mostrar 10 más',exact=True).click()
+                if not navigation.value or not navigation.value.ok:
+                    break
             rows=page.locator('#main-table tr[data-row]')
             for row in rows.all():
                 if row.locator('td[data-label="Instrumento"]').text_content().strip()!=symbol:
                     continue
-                shown=[]
-                for key in ('Apertura','Cierre'):
-                    marker=row.locator('td[data-label="'+key+'"] time')
-                    shown.append(datetime.fromisoformat(marker.get_attribute('datetime')) if marker.count()==1 else None)
-                if shown!=[opened,closed]: continue
+                marker=row.locator('td[data-label="Cierre ART"] time')
+                if marker.count()!=1 or datetime.fromisoformat(marker.get_attribute('datetime'))!=closed:
+                    continue
                 button=row.locator('button[data-detail-dialog]'); button.click()
                 dialog=row.get_by_role('dialog'); expect(dialog).to_be_visible()
                 facts=dialog.locator('dl.facts > div').evaluate_all("""divs=>Object.fromEntries(divs.map(x=>{
                   const val=x.querySelector('dd').cloneNode(true); val.querySelectorAll('.sr-only').forEach(n=>n.remove());
                   return [x.querySelector('dt').textContent.trim(),val.textContent.replace(/\\s+/g,' ').trim()];}))""")
-                identity_matches=all(facts.get(k)==v for k,v in zip(('Ticker','Familia','Mercado','Moneda','Settlement'),ident))
-                if identity_matches:
-                    candidates+=1
-                    checks={}
-                    pairs=(('close_reason','Código de salida'),('net_pnl','PnL neto'),('gross_pnl','PnL bruto'),('entry_cost','Costo de entrada'),('exit_cost','Costo de salida'))
-                    for key,label in pairs:
-                        val=item.get(key)
-                        if val is None: continue
-                        expected=operator_text(val) if key=='close_reason' else number(val,2)+' '+ident[3]
-                        checks[key]=facts.get(label)==expected
-                    case.update(exact_identity=True, opened_closed_clocks=True, matching_fields=checks,
-                                state='OBSERVED' if checks and all(checks.values()) else 'NO_VERIFICADO')
-                    if candidates==1: photo(page,output/f'close-{index+1:02}.png',labels)
+                candidates+=1
+                checks={}
+                pairs=(('close_reason','Código de salida'),('net_pnl','PnL neto'),('gross_pnl','PnL bruto'),('entry_cost','Costo de entrada'),('exit_cost','Costo de salida'))
+                for key,label in pairs:
+                    val=item.get(key)
+                    if val is None: continue
+                    expected=operator_text(val) if key=='close_reason' else number(val,2)+' '+ident[3]
+                    checks[key]=facts.get(label)==expected
+                case.update(exact_identity_filter=True, closed_clock=True,
+                            opened_closed_clocks=(symbol,opened,closed) in live_clocks, matching_fields=checks,
+                            state='OBSERVED' if checks and all(checks.values()) else 'NO_VERIFICADO')
+                if candidates==1: case['screenshot']=safe_photo(page,output/f'close-{index+1:02}.png',labels)
                 page.keyboard.press('Escape'); expect(dialog).to_be_hidden(); expect(button).to_be_focused()
             if candidates or not page.get_by_role('link',name='Mostrar 10 más',exact=True).count(): break
         case['matches']=candidates

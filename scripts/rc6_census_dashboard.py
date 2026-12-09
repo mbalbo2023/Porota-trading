@@ -364,10 +364,17 @@ def main():
         if isinstance(native.get("cold_runtime"), dict):
             result["profile"] = "COLD_SHADOW"
         elif "postclose_session_receipts" in receipt["runtime"]:
-            store = receipt["runtime"]["postclose_session_receipts"]["learning_store"]
+            postclose = receipt["runtime"]["postclose_session_receipts"]
+            store = postclose["learning_store"]
             entries = [entry for entry in store["closures"] if entry["rules"] == RULES and entry.get("reconciled")]
-            assert store["state"] == "OBSERVED" and any(entry["session"] == store["session"] for entry in entries)
-            result["profile"] = "POSTCLOSE_LEARNING"
+            if store["state"] == "OBSERVED" and any(entry["session"] == store["session"] for entry in entries):
+                result["profile"] = "POSTCLOSE_LEARNING"
+            elif (store.get("reason") == "LEARNING_V2_FOR_SESSION_NOT_COMMITTED"
+                  and datetime.fromisoformat(receipt["observed_at"]) < datetime.fromisoformat(postclose["window_floor"])):
+                result.update(profile="INTRADAY_SOURCES_CAPACITY",session_phase=receipt["phase"],
+                              learning={"state":"WAITING_NATURAL_POSTCLOSE","eligible_after":postclose["window_floor"]})
+            else:
+                raise ValueError("POSTCLOSE_LEARNING_RECEIPT_NOT_COMMITTED")
         else:
             assert receipt["phase"] in {"OPEN", "PRE_CLOSE", "POST", "POST_CLOSE", "CLOSED", "PREOPEN"}
             result["profile"] = "INTRADAY_SOURCES_CAPACITY"
