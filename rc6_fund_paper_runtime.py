@@ -698,7 +698,11 @@ def _native_tick(store, at, ref, report):
     executor = FamilyPaperExecutor(store)
     assets = ref.get("fci_asset_references", {})
     with store.connect() as db:
-        existing = db.execute("""SELECT l.lifecycle_id,l.instrument,l.state,e.detail_json
+        existing = db.execute("""SELECT l.lifecycle_id,l.instrument,l.state,e.detail_json,
+            e.occurred_at AS opening_at,
+            (SELECT r.occurred_at FROM paper_family_lifecycle_events r
+             WHERE r.lifecycle_id=l.lifecycle_id AND r.to_state='REDEEM_REQUESTED'
+             ORDER BY r.rowid DESC LIMIT 1) AS redemption_at
             FROM paper_family_lifecycle l JOIN paper_family_lifecycle_events e USING(lifecycle_id)
             WHERE l.family='FCI' AND e.to_state='SUBSCRIBE_REQUESTED'
               AND (l.state<>'REDEEMED' OR l.lifecycle_id GLOB ?)""",
@@ -744,6 +748,13 @@ def _native_tick(store, at, ref, report):
         except Exception as exc:
             code = str(exc).split(" ", 1)[0]
             item["code"] = code if isinstance(exc, ValueError) and re.fullmatch(r"[A-Z][A-Z0-9_]{2,100}", code) else "FCI_RUNTIME_INPUT_OR_LEDGER_INVALID"
+            if item["code"] == "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING" and active:
+                lifecycle = active[0]
+                event_at = (lifecycle["redemption_at"] if lifecycle["state"] == "REDEEM_REQUESTED"
+                            else lifecycle["opening_at"] if lifecycle["state"] in {"SUBSCRIBE_REQUESTED", "PENDING"} else None)
+                if event_at:
+                    item.update(lifecycle_state=lifecycle["state"],
+                                expected_valuation_date=aware_datetime(event_at).astimezone(TZ).date().isoformat())
         results.append(item)
     report.update(instrument_results=results, paper_policy=NATIVE_PAPER_POLICY["schema"], mandated_classes=0,
                   unevaluated_instruments=max(0, len(symbols) - 64))

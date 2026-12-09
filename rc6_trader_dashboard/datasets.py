@@ -89,6 +89,11 @@ PAPER_FAMILY_REASONS = {
     "IOL_ETF_EXECUTION_TARIFF_UNVERIFIED": "Falta acreditar el arancel de ejecución del ETF",
     "OPTION_CURRENT_IDENTITY_UNVERIFIED": "Falta acreditar el contrato vigente de la opción",
     "SIGNAL_WARMUP": "La señal sigue reuniendo muestras",
+    "IOL_REPO_NO_VERIFIED_TERMS": "La consulta no acreditó plazos de caución con vencimiento hábil para esta rueda.",
+    "IOL_REPO_NO_BOOK_FOR_VERIFIED_TERMS": "IOL confirmó los plazos, pero la consulta no devolvió una punta de libro utilizable.",
+    "IOL_REPO_REFERENCE_SOURCE_UNVERIFIED": "La publicación disponible no acredita el estado de la sección de cauciones de IOL.",
+    "IOL_REPO_REFERENCE_STALE_OR_FUTURE": "El reloj de la última consulta del libro está vencido o queda después del corte de evaluación.",
+    "SWEEP_WINDOW_CLOSED": "Ya pasó el corte de colocaciones PAPER de esta rueda.",
     "SWEEP_WINDOW_NOT_OPEN": "La ventana de colocación está cerrada",
 }
 

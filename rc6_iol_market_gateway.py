@@ -605,7 +605,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 raise IOLRestError("IOL_FUND_DAILY_ASSET_IDENTITY_MISMATCH")
             end = (date.fromisoformat(arguments["valuation_date"]) if "valuation_date" in arguments
                    else at.astimezone(TZ).date() - timedelta(days=1))
-            start = end - timedelta(days=9)
+            start = end if "valuation_date" in arguments else end - timedelta(days=9)
             try:
                 raw = self._rest.read_daily_bars(symbol, market, start, end)
             except IOLRestError as exc:
@@ -1510,10 +1510,17 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
             terms = self._read_reference("get_caucion_terms", arguments)["term_days"]
             rates = []
             for days in terms:
-                rate = self._read_reference("get_caucion_rate", {**arguments, "term_days": str(days)})["rate"]
+                try:
+                    rate = self._read_reference("get_caucion_rate", {**arguments, "term_days": str(days)})["rate"]
+                except IOLRestError as exc:
+                    if exc.status_code != 404:
+                        raise  # Keep auth, rate and shared source failures on the existing circuit.
+                    continue  # A vanished tenor does not void the other exact books.
                 if rate is not None:
                     rates.append(rate)
-            return {"rates": rates}
+            if rates:
+                return {"rates": rates}
+            return {"rates": [], "observation": "REST_NO_REPO_BOOK" if terms else "REST_NO_VERIFIED_REPO_TERMS"}
         payload = self._read_reference(method, arguments)
         if self.consumer == "collector" and method == "get_asset_quote":
             try:

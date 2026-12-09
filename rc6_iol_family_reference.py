@@ -889,7 +889,10 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     prior=_load(path)
     prior_transport = prior.get("source", "IOL_MCP")
     state=dict(prior.get("rotation") or {})
-    section_states={}
+    # A fund-only publication must not erase a different family's original
+    # source proof. Its observation clock remains the one from that read.
+    section_states=(dict(prior.get("section_states") or {})
+                    if funds_only and prior_transport == transport else {})
     section_observed_at=dict(prior.get("section_observed_at") or {})
     catalog=_catalog(db)
     fixed_rows=[r for r in catalog if not funds_only
@@ -950,7 +953,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     successful_sections = []
     debt_books = dict(prior.get("fixed_income_shadow_books") or {})
     if funds_only:
-        section_states["fixed_income"] = "NOT_REQUESTED_FCI_ONLY"
+        section_states.setdefault("fixed_income", "NOT_REQUESTED_FCI_ONLY")
     elif rest:
         section_states["fixed_income"] = "REST_ANALYTICS_UNVERIFIED"
         # A dated schedule can be projected in SHADOW against a fresh market
@@ -1087,7 +1090,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                 prior,"fci",bool(fci),now or datetime.now(timezone.utc))
     for currency in (() if funds_only else ("ARS","USD")):
         try:
-            fresh=_response_rows(_brief_call(client,"get_caucion_rates",{"currency":currency,"caucion_type":"colocadora"}))
+            response=_brief_call(client,"get_caucion_rates",{"currency":currency,"caucion_type":"colocadora"})
+            fresh=_response_rows(response)
             key="caucion:"+currency
             if fresh:
                 cauciones[currency]=fresh
@@ -1097,6 +1101,10 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                 else:
                     successful_sections.append(key)
                     section_states[key]="LIVE_FRESH"
+            elif rest and isinstance(response, dict) and response.get("observation") in {
+                    "REST_NO_VERIFIED_REPO_TERMS", "REST_NO_REPO_BOOK"}:
+                section_states[key]=response["observation"]
+                section_observed_at[key]=at
             else:
                 errors.append("CAUCION_"+currency+":EMPTY_UNEXPECTED");section_states[key]="EMPTY_UNEXPECTED"
         except Exception as exc:

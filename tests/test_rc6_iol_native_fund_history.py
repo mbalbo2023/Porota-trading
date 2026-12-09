@@ -118,11 +118,16 @@ def test_collector_prioritizes_the_exact_older_nav_of_a_pending_native_subscript
     current = as_of + timedelta(minutes=1)
     due = fund_daily_read_due(root=tmp_path, db_path=str(path), now=current)
     assert (due["reason"], due["symbol"], due["required_valuation_date"]) == ("FCI_PAPER_EXACT_VALUATION_DUE", symbol, day)
+    transport.responses["bars"] = {**args, "total_bars": 1, "bars": [bar(existing_bar)]}
+    empty = tick(current, funds_only=True)
+    assert empty["fci_nav_reads"][symbol]["state"] == "NO_BARS_RETURNED"
+    assert empty["fci_nav_histories"][symbol]["marks"] == cached["marks"]
+    current += timedelta(hours=1)
     transport.responses["bars"] = {**args, "total_bars": 2, "bars": [bar(AT, "10.80"), bar(existing_bar)]}
     collected = tick(current, funds_only=True)
     assert collected["fci_collection"]["required_valuation_date"] == day
     history = collected["fci_nav_histories"][symbol]
-    assert history["requested_to"] == day
+    assert history["requested_from"] == history["requested_to"] == day
     marks = observed_history(history, symbol, "ARS", current)
     assert marks[day]["known_at"] == current.isoformat()
     assert marks[existing_bar.date().isoformat()] == cached["marks"][existing_bar.date().isoformat()]

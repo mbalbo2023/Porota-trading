@@ -310,8 +310,14 @@ def _new_cases(snapshot, currency, at):
     rates = snapshot.get("cauciones") or {}
     rows = rates.get(currency) if isinstance(rates, dict) else None
     states = snapshot.get("section_states")
-    if (snapshot.get("source") != "IOL_REST" or not isinstance(states, dict)
-            or states.get(section_key) != "REST_BOOK_REFERENCE_ONLY" or not rows):
+    if snapshot.get("source") != "IOL_REST" or not isinstance(states, dict):
+        return [_hold(currency, "REPO_REFERENCE_UNAVAILABLE")]
+    state = states.get(section_key)
+    if state == "REST_NO_VERIFIED_REPO_TERMS":
+        return [_hold(currency, "IOL_REPO_NO_VERIFIED_TERMS")]
+    if state == "REST_NO_REPO_BOOK":
+        return [_hold(currency, "IOL_REPO_NO_BOOK_FOR_VERIFIED_TERMS")]
+    if state != "REST_BOOK_REFERENCE_ONLY" or not rows:
         return [_hold(currency, "REPO_REFERENCE_UNAVAILABLE")]
     if not isinstance(rows, list) or len(rows) > 32 or any(not isinstance(row, dict) for row in rows):
         return [_hold(currency, "REPO_REFERENCE_ROWS_INVALID")]

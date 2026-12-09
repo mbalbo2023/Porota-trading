@@ -182,6 +182,7 @@ TABLE_FIELDS = {
     "paper_family_lifecycle_events": "event_id lifecycle_id family from_state to_state amount occurred_at detail_json",
     "paper_cauciones": "paper_id request_id request_fingerprint source instrument_id currency principal annual_rate_fraction interest_days day_count_basis opened_at maturity_at settled_at status total_fees gross_interest fee_payment terms_json",
     "paper_caucion_allocations": "request_id evaluated_at decision_json paper_id",
+    "paper_caucion_cash_sweep_attempts": "attempt_id request_id evaluated_at status code result_json",
     "production_history": "symbol instrument_type settlement date_from date_to downloaded_at row_count",
     "history_canonical_v2": "ticker symbol family instrument_type market currency settlement date price_basis adjustment_basis trading_date quality_state source_class source_ref source status row_count rows first_at last_at downloaded_at observed_at known_at",
     "paper_learning_samples": "paper_id source strategy_version feature_timestamp label_timestamp net_return_pct outcome duration_minutes features_json",
@@ -872,17 +873,47 @@ class Projection:
         """Read recorded PAPER placements or decisions, never calculate a live quote."""
         s = self.store
         if decisions:
-            page = s.page("paper_caucion_allocations", order="evaluated_at DESC,request_id DESC", offset=self.offset)
+            attempts = "paper_caucion_cash_sweep_attempts"
+            if set(TABLE_FIELDS[attempts].split()) <= s.columns(attempts):
+                errors = len(s.errors)
+                rows = f"""SELECT attempt_id AS record_id,request_id,evaluated_at,status,code,
+                    CASE WHEN length(CAST(result_json AS BLOB)) <= {JSON_LIMIT} THEN result_json END AS decision_json,
+                    NULL AS paper_id,'{attempts}' AS source
+                    FROM paper_caucion_cash_sweep_attempts"""
+                legacy = "paper_caucion_allocations"
+                if set(TABLE_FIELDS[legacy].split()) <= s.columns(legacy):
+                    rows += f""" UNION ALL
+                        SELECT a.request_id,a.request_id,a.evaluated_at,NULL,NULL,
+                            CASE WHEN length(CAST(a.decision_json AS BLOB)) <= {JSON_LIMIT} THEN a.decision_json END,
+                            a.paper_id,'{legacy}'
+                        FROM paper_caucion_allocations a
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM paper_caucion_cash_sweep_attempts t
+                            WHERE t.request_id=a.request_id AND (
+                                (a.paper_id IS NOT NULL AND t.status='PLACED_SIMULATED')
+                                OR (a.paper_id IS NULL AND t.evaluated_at=a.evaluated_at)))"""
+                count = s.query(f"SELECT COUNT(*) n FROM ({rows})")
+                items = s.query(f"""SELECT * FROM ({rows})
+                    ORDER BY utc_clock(evaluated_at) DESC,request_id DESC,record_id DESC LIMIT ? OFFSET ?""",
+                    (ROW_LIMIT, self.offset))
+                if len(s.errors) != errors:
+                    return Page(attempts, offset=self.offset, reason="DATASET_SCHEMA_OR_READ_ERROR")
+                page = Page(attempts, items, count[0]["n"], "AVAILABLE", self.offset)
+            else:
+                page = s.page("paper_caucion_allocations", order="evaluated_at DESC,request_id DESC", offset=self.offset)
             for row in page.rows:
-                decision = json_object(row.pop("decision_json", None))
+                result = json_object(row.pop("decision_json", None))
+                decision = result["allocation"] if isinstance(result.get("allocation"), dict) else result
                 selected = decision.get("selected") if isinstance(decision.get("selected"), dict) else {}
-                row.update(status=decision.get("status") or UNKNOWN,
+                status = row.get("status") or decision.get("status") or UNKNOWN
+                paper_id = row.get("paper_id") or (decision.get("paper_id") if status == "PLACED_SIMULATED" else None)
+                row.update(status=status, paper_id=paper_id,
                            currency=decision.get("currency") or selected.get("currency"),
-                           reason=decision.get("code") or UNKNOWN,
+                           reason=row.pop("code", None) or decision.get("code") or UNKNOWN,
                            principal=selected.get("principal"), selected=selected,
-                           candidates=decision.get("candidates"),
-                           source="paper_caucion_allocations", as_of=row.get("evaluated_at"),
-                           entry_authority="PAPER / SIMULATED" if row.get("paper_id") else "HOLD / NO ORDER")
+                           candidates=decision.get("candidates"), offer_rejections=result.get("offer_rejections"),
+                           source=row.get("source") or "paper_caucion_allocations", as_of=row.get("evaluated_at"),
+                           entry_authority="PAPER / SIMULATED" if paper_id else "HOLD / NO ORDER")
             return page
         page = s.page("paper_cauciones", order="opened_at DESC,paper_id DESC", offset=self.offset)
         # A page is not sufficient evidence for six legacy fee receipts.  The
