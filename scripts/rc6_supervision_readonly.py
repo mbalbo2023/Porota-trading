@@ -2964,6 +2964,16 @@ def fci_paper_inventory_diagnostic(database, path, candidate, tree, *, include_t
         if (not at or not event_at or event_at < at or tick.get("release") != [candidate, tree]
                 or tick.get("real_routes_used") != []):
             return {"state": "NO_VERIFICADO", "reason": "FCI_TICK_NOT_BOUND"}
+        if include_tick:
+            outcomes = Counter((code(mapping(row).get("state")), code(mapping(row).get("code")))
+                               for row in (tick.get("instrument_results") or [])[:64])
+            return {"state": "OBSERVED", "clock": at.isoformat(), "event_at": event_at.isoformat(),
+                    "session_date_ar": at.astimezone(ART).date().isoformat(), "tick_state": code(tick.get("state")),
+                    "code": code(tick.get("code")), "real_routes_used": 0,
+                    "instrument_outcomes": [[state, why, total] for (state, why), total in outcomes.items()]} | (
+                        native_source_fields(tick, codes=("worker",), schemas=("paper_policy",),
+                            numbers=("native_symbols", "native_ars", "mandated_classes", "unevaluated_instruments",
+                                     "truncated_instruments")))
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
             metadata = os.fstat(stream.fileno())
             require(stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1 and 0 < metadata.st_size <= 8*1024**2,
@@ -2979,15 +2989,6 @@ def fci_paper_inventory_diagnostic(database, path, candidate, tree, *, include_t
         result = {"state": "OBSERVED", "clock": clock(tick["evaluated_at"]), "code": code(tick.get("code")),
                   "market_cache_clock": clock(ref.get("refreshed_at")), "file_clock": seen.isoformat(),
                   "file_predates_tick": seen <= at}
-        if include_tick:
-            result.update(native_source_fields(tick, codes=("worker",), schemas=("paper_policy",),
-                numbers=("native_symbols", "native_ars", "mandated_classes", "unevaluated_instruments", "truncated_instruments")))
-            result["tick_state"] = code(tick.get("state"))
-            result["event_at"] = event_at.isoformat()
-            result["session_date_ar"] = at.astimezone(ART).date().isoformat()
-            outcomes = Counter((code(mapping(row).get("state")), code(mapping(row).get("code")))
-                               for row in (tick.get("instrument_results") or [])[:64])
-            result["instrument_outcomes"] = [[state, why, total] for (state, why), total in outcomes.items()]
         assets = ref.get("fci_asset_references")
         if not isinstance(assets, dict):
             return {**result, "symbols": None, "violations": {"MISSING_OR_NON_OBJECT_ASSET_INVENTORY": 1}}
@@ -3902,8 +3903,11 @@ def paper_session_gate_evidence(identity, current, database, candidate, tree, at
                     for name, table, state in EXPOSURES}
         exposure["fund"] = db.execute("SELECT 1 FROM paper_family_lifecycle WHERE family='FCI' "
                                       "AND state<>'REDEEMED' LIMIT 1").fetchone() is not None
+        fund_states = db.execute("SELECT state,COUNT(*) FROM paper_family_lifecycle WHERE family='FCI' "
+                                 "AND state<>'REDEEMED' GROUP BY state LIMIT 12").fetchall()
     return {"session_date_ar": at.astimezone(ART).date().isoformat(), "market_phase": byma_paper_spot_phase(at),
             "scheduled_t10": scheduled_t10_evidence(t10), "fci_paper": fci, "open_exposure": exposure,
+            "fci_open_states": {code(state): total for state, total in fund_states if code(state)},
             "database_query_only": True}
 
 
