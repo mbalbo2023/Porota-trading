@@ -1,0 +1,103 @@
+name: RC6 #261 Tesorería visual READ_ONLY
+
+on:
+  push:
+    branches: [audit/rc6-session-census-20261203]
+    paths: ['ops/supervision/recovery/2026-12-09-tesoreria-261.json']
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+
+jobs:
+  tesoreria:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: '8c4394c0fa193b0204d3e5343fbd4e3f3cc81619'
+          persist-credentials: false
+
+      - name: Verify the recovered postflight evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/tesoreria-261"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16303001647/zip" > "$RUNNER_TEMP/tesoreria-261.zip"
+          echo "2a858dbe3ee3bb51b001dc4717c7a1876cba8b289c3d8b4b78c39eb94d74a7cc  $RUNNER_TEMP/tesoreria-261.zip" | sha256sum --check --status
+          unzip -p "$RUNNER_TEMP/tesoreria-261.zip" runtime-recovery.json > "$RUNNER_TEMP/tesoreria-261/runtime.json"
+          jq -e '.deployment_sha=="8c4394c0fa193b0204d3e5343fbd4e3f3cc81619" and .attempt=="48333331914-1" and .real_orders_sent==0
+             and .deployment_phases.integral_audit.checks.release_evidence==true' "$RUNNER_TEMP/tesoreria-261/runtime.json" >/dev/null
+          python3 -m venv "$RUNNER_TEMP/tesoreria-venv"
+          "$RUNNER_TEMP/tesoreria-venv/bin/pip" install --disable-pip-version-check playwright==1.55.0
+
+      - name: Check the FCI receipt and its visible controls on the installed dashboard
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/tesoreria-venv/bin/python" -B - <<'PY'
+          from datetime import datetime, timezone
+          import json
+          import os
+          from pathlib import Path
+          import re
+          from playwright.sync_api import Error, sync_playwright
+          from scripts import rc6_dashboard_playwright_postdeploy as visual
+
+          folder = Path(os.environ["RUNNER_TEMP"]) / "tesoreria-261"
+          runtime = json.loads((folder / "runtime.json").read_text())
+          expected = visual.coordinates(runtime)
+          report = {**expected, "observed_at": datetime.now(timezone.utc).isoformat(),
+                    "state": "BLOQUEADO", "read_only": True, "real_orders_sent": 0, "probes": []}
+          try:
+              with visual.dashboard_tunnel(expected, os.environ) as base, sync_playwright() as playwright:
+                  with playwright.chromium.launch(channel="chrome") as browser:
+                      page = browser.new_page(viewport={"width": 1440, "height": 900}, service_workers="block")
+                      page.set_default_timeout(5000)
+                      report["probes"].append({"http_status": page.goto(base + "/trading/tesoreria",
+                                              wait_until="domcontentloaded").status})
+                      panel = page.locator("[data-fci-paper]")
+                      report["probes"].append({"panels": panel.count(), "headings": panel.get_by_role("heading").count(),
+                          "disclosures": panel.locator("details").count(), "summary_matches_by_disclosure": [
+                              element.locator("summary").count() for element in panel.locator("details").all()]})
+                      visual.audit_fci_paper(page, base, report, installed=True)
+              report["state"] = "OBSERVED"
+          except Error as exc:
+              message = str(exc)
+              location = re.match(r"(Locator|APIRequestContext|Page)\.([a-z_]+):", message)
+              report.update(playwright_origin=location.group(0)[:-1] if location else "PLAYWRIGHT_ERROR",
+                  strict_match="strict mode violation" in message, timeout="Timeout" in message,
+                  disconnected="Target page, context or browser has been closed" in message,
+                  clicked_intercepted="intercepts pointer events" in message,
+                  fci_symbol_selector="data-fci-symbol" in message, fci_policy_selector="data-fci-policy" in message,
+                  device_summary_selector="summary" in message, source_endpoint="__rc6_readonly_source_evidence" in message)
+          except ValueError as exc:
+              report["reason"] = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,96}", str(exc)) else "FCI_DIAGNOSTIC_VALUE_ERROR"
+          (folder / "fci-browser.json").write_text(json.dumps(report, sort_keys=True) + "\n")
+          print({key: value for key, value in report.items() if key not in {"fci_paper", "dashboard_cid"}})
+          raise SystemExit(0 if report["state"] == "OBSERVED" else 1)
+          PY
+
+      - name: Preserve the exact read-only browser receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-fci-browser-261
+          path: ${{ runner.temp }}/tesoreria-261/fci-browser.json
+          if-no-files-found: warn
+          retention-days: 30
