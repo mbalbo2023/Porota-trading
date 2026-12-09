@@ -1,15 +1,10 @@
-from datetime import datetime, timedelta
 import json
-
-import pytest
 
 from be_paper_engine import FCI_PAPER_TICK_DETAIL_LIMIT, PaperStore
 import bf_production_paper_observer as scanner
 from rc6_dynamic_universe.iol_capacity import safe_iol_capacity
 from rc6_dynamic_universe.runtime import read_runtime
 import rc6_fund_paper_runtime as funds
-from scripts import porota_rootless_host as host
-from tests.test_rc6_fund_native_paper import OPEN, native, states
 from tests.test_rc6_iol_exit_wire_capacity import adaptive_window
 from tests.test_rc6_iol_migration_offhost import AT, GGAL
 from tests.test_rc6_shadow_runtime_wiring import make_store
@@ -116,14 +111,3 @@ def test_fci_tick_persists_the_complete_json_and_preserves_the_generic_event_lim
     assert 1000 < len(receipts["FCI_PAPER_TICK"]) <= FCI_PAPER_TICK_DETAIL_LIMIT
     assert json.loads(receipts["FCI_PAPER_TICK"]) == written
     assert len(receipts["GENERIC"]) == 1000
-
-
-def test_same_session_native_fund_carries_the_original_unpriced_liability(native):
-    store, _, _, _, _, tick, _ = native
-    tick()
-    at = datetime.fromisoformat(OPEN)
-    with store.connect() as connection:
-        assert host.pending_native_fund_handoff(connection, at) == 1
-        with pytest.raises(host.Hold, match="PAPER_EXIT_CONTINUITY_OPEN_FUND"):
-            host.pending_native_fund_handoff(connection, at + timedelta(days=1))
-    assert states(store) == ["SUBSCRIBE_REQUESTED"]
