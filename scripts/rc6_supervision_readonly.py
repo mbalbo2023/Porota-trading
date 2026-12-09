@@ -2946,15 +2946,16 @@ def archive_source_counts(database, cold, deadline):
             "history_canonical": total, "canonical_by_source": canonical}
 
 
-def fci_paper_inventory_diagnostic(database, path, candidate, tree):
+def fci_paper_inventory_diagnostic(database, path, candidate, tree, *, include_tick=False):
     """Read only the latest PAPER receipt and aggregate invalid cached identities."""
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
             db.execute("PRAGMA query_only=ON")
             event = db.execute("""SELECT event_at,source,
-                CASE WHEN length(CAST(detail AS BLOB))<=1000 THEN detail END
+                CASE WHEN length(CAST(detail AS BLOB))<=? THEN detail END
                 FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
-                WHERE event_type='FCI_PAPER_TICK' ORDER BY julianday(event_at) DESC,id DESC LIMIT 1""").fetchone()
+                WHERE event_type='FCI_PAPER_TICK' ORDER BY julianday(event_at) DESC,id DESC LIMIT 1""",
+                (32768 if include_tick else 1000,)).fetchone()
         if not event or event[1] != "PRODUCTION_PAPER" or not isinstance(event[2], str):
             return {"state": "NO_VERIFICADO", "reason": "FCI_TICK_UNAVAILABLE"}
         tick = json.loads(event[2])
@@ -2978,6 +2979,15 @@ def fci_paper_inventory_diagnostic(database, path, candidate, tree):
         result = {"state": "OBSERVED", "clock": clock(tick["evaluated_at"]), "code": code(tick.get("code")),
                   "market_cache_clock": clock(ref.get("refreshed_at")), "file_clock": seen.isoformat(),
                   "file_predates_tick": seen <= at}
+        if include_tick:
+            result.update(native_source_fields(tick, codes=("worker",), schemas=("paper_policy",),
+                numbers=("native_symbols", "native_ars", "mandated_classes", "unevaluated_instruments", "truncated_instruments")))
+            result["tick_state"] = code(tick.get("state"))
+            result["event_at"] = event_at.isoformat()
+            result["session_date_ar"] = at.astimezone(ART).date().isoformat()
+            outcomes = Counter((code(mapping(row).get("state")), code(mapping(row).get("code")))
+                               for row in (tick.get("instrument_results") or [])[:64])
+            result["instrument_outcomes"] = [[state, why, total] for (state, why), total in outcomes.items()]
         assets = ref.get("fci_asset_references")
         if not isinstance(assets, dict):
             return {**result, "symbols": None, "violations": {"MISSING_OR_NON_OBJECT_ASSET_INVENTORY": 1}}
@@ -3406,6 +3416,7 @@ def native_source_request(request, standard):
     required = set(standard) | {"detail", "product_sha", "source_sha", "source_tree", "image_id"}
     require(isinstance(request, dict) and (set(request) == required or
             set(request) == required | {"exit_case"} and request["exit_case"] == BBAR_EXIT_CASE or
+            set(request) == required | {"session_gate_evidence"} and request["session_gate_evidence"] is True or
             set(request) == required | {"signal_lab_detail"} and request["signal_lab_detail"] is True)
             and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == NATIVE_SOURCE_DETAIL
             and all(REVISION.fullmatch(str(request.get(key, ""))) for key in ("product_sha", "source_sha", "source_tree"))
@@ -3616,6 +3627,12 @@ def native_technical_source_state(body):
             result["milestones"][key] = native_source_fields(row, codes=("state", "claim_status", "implementation_status", "work_status", "evidence_state", "evidence_status"),
                 clocks=("evaluated_at", "observed_at", "evidence_at", "last_check")) | {
                     "criteria_count": len(mapping(row.get("criteria_evidence"))), "context_count": len(mapping(row.get("context_evidence")))}
+            if key in {"M0", "M1"}:
+                result["milestones"][key]["criteria"] = {
+                    label: native_source_fields(evidence, codes=("status", "reason"), clocks=("observed_at",))
+                    for label, evidence in mapping(row.get("criteria_evidence")).items()
+                    if re.fullmatch(r"[a-zA-Z0-9_=/ -]{1,48}", label)
+                }
     return result
 
 
@@ -3868,6 +3885,28 @@ def native_scalping_working_state(database, report):
                 "state": "UNAVAILABLE", "reason": reason or "NATIVE_SCALPING_WORKING_READ_UNAVAILABLE"}
 
 
+def paper_session_gate_evidence(identity, current, database, candidate, tree, at):
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+    from scripts.porota_rootless_jobs import PREOPEN
+    from scripts.rc6_iol_installed_inventory import _scheduled_t10, _service, _show_unit
+    from scripts.rc6_paper_deploy_preflight import EXPOSURES
+
+    service, error = _show_unit(PREOPEN)
+    t10 = _scheduled_t10(identity, current, {"service": _service(service, "PREOPEN") if not error else {}}, at)
+    fci = fci_paper_inventory_diagnostic(database, ROOT / "data/market/iol_family_reference_latest.json",
+                                         candidate, tree, include_tick=True)
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        exposure = {name: db.execute(f"SELECT 1 FROM {table} WHERE status=? LIMIT 1", (state,)).fetchone() is not None
+                    for name, table, state in EXPOSURES}
+        exposure["fund"] = db.execute("SELECT 1 FROM paper_family_lifecycle WHERE family='FCI' "
+                                      "AND state<>'REDEEMED' LIMIT 1").fetchone() is not None
+    return {"session_date_ar": at.astimezone(ART).date().isoformat(), "market_phase": byma_paper_spot_phase(at),
+            "scheduled_t10": scheduled_t10_evidence(t10), "fci_paper": fci, "open_exposure": exposure,
+            "database_query_only": True}
+
+
 def native_source_diagnostic(product, tree, slot, request):
     native_source_request(request, {"schema": REQUEST, "slot": slot})
     candidate, source = locate_installed_source()
@@ -3904,6 +3943,9 @@ def native_source_diagnostic(product, tree, slot, request):
                 observations[name] = {"file": metadata, "data": project(body)}
             except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
                 observations[name] = {"file": {"state": "NO_VERIFICADO", "reason": code(str(exc)) or "NATIVE_SOURCE_READ_UNAVAILABLE"}}
+        if request.get("session_gate_evidence") is True:
+            observations["session_gates"] = paper_session_gate_evidence(
+                identity, current, database, candidate, tree, datetime.now(timezone.utc))
         observations["scalping_working_state"] = native_scalping_working_state(database, observations.get("scalping_retrospective"))
         if request.get("exit_case") == BBAR_EXIT_CASE:
             try:
