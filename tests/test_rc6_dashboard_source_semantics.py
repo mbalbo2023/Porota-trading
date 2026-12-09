@@ -1,13 +1,34 @@
 """Postflight checks source values rather than merely opening twelve dialogs."""
 from copy import deepcopy
+import json
+import sqlite3
 
 import pytest
 
 from em_validation_campaign_rc6 import MILESTONES
 from rc6_validation_dynamic import pending_criteria
 from scripts.rc6_dashboard_playwright_postdeploy import (
-    criterion_source_contract, milestone_source_contract, validate_fci_receipt_contract, validate_milestone_contract,
+    criterion_source_contract, fci_source_receipt, milestone_source_contract, validate_fci_receipt_contract, validate_milestone_contract,
 )
+
+
+def test_fci_source_uses_the_exact_valid_event_alongside_old_truncated_events():
+    at = "2026-12-09T15:39:21+00:00"
+    event = {"evaluated_at": at, "state": "HOLD", "instrument_results": []}
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""CREATE TABLE paper_events(id INTEGER PRIMARY KEY, event_type, event_at, detail);
+            CREATE INDEX idx_shadow_event_type_at_jd ON paper_events(event_type, julianday(event_at), id);""")
+        db.executemany("INSERT INTO paper_events(event_type,event_at,detail) VALUES('FCI_PAPER_TICK',?,?)", (
+            ("2026-12-09T15:38:00+00:00", '{"instrument_results": ['),
+            ("2026-12-09T15:39:23+00:00", json.dumps(event)),
+            ("2026-12-09T15:40:00+00:00", "[]"),
+            ("2026-12-09T15:41:00+00:00", "x" * 32769),
+        ))
+        assert fci_source_receipt(db, at) == event
+        assert fci_source_receipt(db, "2026-12-09T15:42:00+00:00") == {}
+        db.execute("INSERT INTO paper_events(event_type,event_at,detail) VALUES('FCI_PAPER_TICK',?,?)",
+                   (at, json.dumps(event)))
+        assert fci_source_receipt(db, at) == {}
 
 
 def test_milestone_source_comparison_preserves_zero_and_rejects_changed_source_or_missing_exit():
