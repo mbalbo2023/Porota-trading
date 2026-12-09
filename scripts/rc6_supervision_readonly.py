@@ -3280,7 +3280,107 @@ def native_bbar_exit_case(database):
     return output
 
 
-def native_signal_lab_state(database):
+def native_signal_lab_checkpoint(root, cut, source_sha, tree):
+    """Read one indexed role from the current worker checkpoint without opening a writer."""
+    from types import SimpleNamespace
+    from zlib import error as DeflateError
+    from rc6_shadow_runtime.checkpoint_parts import DeflateRole, HEADER_BYTES, PREFIX, TAIL_BYTES, _index
+    from rc6_shadow_runtime.entry_signals import MAX_ACTIVE, MAX_ARCHIVED, SCHEMA as ENTRY_SCHEMA, _fingerprint
+    from rc6_shadow_runtime.persistence import EvidenceFiles
+    from rc6_shadow_runtime.timing import (PUBLICATION_COORDINATES, PUBLICATION_HISTORY_FILE,
+        PUBLICATION_HISTORY_LIMIT, PUBLICATION_HISTORY_SCHEMA)
+    from scripts.porota_rootless_host import no_alias
+
+    limit = 4 * 1024**2
+    deadline = monotonic() + 2
+    result = {"state": "NO_VERIFICADO", "role": "entry_signals", "read_only": True,
+              "raw_rows_exported": False, "maximum_role_bytes": limit}
+    try:
+        pointer = mapping(cut.get("pointer"))
+        manifest = mapping(cut.get("manifest"))
+        report = mapping(cut.get("report"))
+        lab = mapping(report.get("entry_signal_lab"))
+        as_of = clock(lab.get("as_of"))
+        require(as_of and as_of == clock(report.get("as_of")) and pointer,
+                "SIGNAL_LAB_PUBLISHED_CLOCK_UNBOUND")
+        files = EvidenceFiles(no_alias(root), payload_limit=256 * 1024)
+        history = mapping(files.read(PUBLICATION_HISTORY_FILE))
+        observations = history.get("observations")
+        require(history.get("schema") == PUBLICATION_HISTORY_SCHEMA and history.get("source_sha") == source_sha
+                and history.get("source_tree") == tree and isinstance(observations, list)
+                and 0 < len(observations) <= PUBLICATION_HISTORY_LIMIT, "SIGNAL_LAB_PUBLICATION_RELEASE_UNBOUND")
+        observed = mapping(observations[-1])
+        require(all(pointer.get(key) == observed.get(key) for key in PUBLICATION_COORDINATES)
+                and clock(observed.get("source_as_of")) == as_of and files.read("CURRENT.json") == pointer,
+                "SIGNAL_LAB_PUBLICATION_ADVANCED")
+
+        path = files.path("checkpoint.json.gz")
+        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "SIGNAL_LAB_CHECKPOINT_FILE_INVALID")
+            layout = _index(stream)
+            require(layout is not None, "SIGNAL_LAB_CHECKPOINT_INDEX_MISSING")
+            info = mapping(layout["roles"].get("entry_signals"))
+            require(all(type(info.get(key)) is int for key in ("compressed_start", "compressed_bytes", "raw_start", "raw_bytes"))
+                    and 0 < info["compressed_bytes"] <= limit and 0 < info["raw_bytes"] <= limit
+                    and HEADER_BYTES <= info["compressed_start"] <= before.st_size - 8 - info["compressed_bytes"]
+                    and len(PREFIX) <= info["raw_start"]
+                    and type(layout.get("raw_envelope_bytes")) is int
+                    and info["raw_start"] + info["raw_bytes"] <= layout["raw_envelope_bytes"] - TAIL_BYTES
+                    and re.fullmatch(r"[0-9a-f]{64}", str(info.get("sha256", ""))), "SIGNAL_LAB_ROLE_RANGE_UNVERIFIED")
+            # DeflateRole validates the raw byte count and SHA256 of this one role.
+            # CheckpointParts.__enter__ would decompress the full checkpoint and can write a legacy tempfile.
+            raw = bytearray()
+            for block in DeflateRole(SimpleNamespace(_fd=stream.fileno), info).iter_bytes():
+                require(monotonic() < deadline, "SIGNAL_LAB_ROLE_READ_BUDGET")
+                raw.extend(block)
+            role = mapping(json.loads(raw))
+            identity = lambda meta: (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns, meta.st_nlink)
+            require(identity(before) == identity(os.fstat(stream.fileno())) == identity(path.lstat()),
+                    "SIGNAL_LAB_CHECKPOINT_CHANGED")
+
+        role_fingerprint = role.get("configuration_fingerprint")
+        cut_fingerprint = manifest.get("configuration_fingerprint")
+        require(role.get("schema") == ENTRY_SCHEMA and role.get("checkpoint_sha256") == _fingerprint(role)
+                and re.fullmatch(r"[0-9a-f]{64}", str(role_fingerprint))
+                and re.fullmatch(r"[0-9a-f]{64}", str(cut_fingerprint)), "SIGNAL_LAB_CHECKPOINT_FINGERPRINT_MISMATCH")
+        native = count(role.get("native_decisions_observed"))
+        registered, retired, censored = (count(role.get(key)) for key in ("registered", "retired", "censored"))
+        require(clock(role.get("last_as_of")) == as_of and native is not None
+                and native == count(lab.get("native_decisions_observed")) and registered is not None
+                and registered == count(lab.get("registered")) and retired is not None and censored is not None,
+                "SIGNAL_LAB_CHECKPOINT_CLOCK_OR_COUNTER_MISMATCH")
+        active, archive, rejected = (role.get(key) for key in ("active", "archive", "rejections"))
+        require(isinstance(active, dict) and len(active) <= MAX_ACTIVE and isinstance(archive, list)
+                and len(archive) <= MAX_ARCHIVED and registered == len(active) + retired and len(archive) <= retired
+                and isinstance(rejected, dict) and all(count(value) is not None for value in rejected.values()),
+                "SIGNAL_LAB_CHECKPOINT_COUNTERS_INVALID")
+        labels = Counter()
+        for record in (*active.values(), *archive):
+            values = mapping(record).get("labels")
+            require(isinstance(values, list) and len(values) <= 4, "SIGNAL_LAB_CHECKPOINT_LABELS_INVALID")
+            for item in values:
+                status = code(mapping(item).get("status"))
+                labels[status if status in {"MEDIDO", "NO_VERIFICADO"} else "OTHER_STATUS"] += 1
+        rejection_codes = Counter()
+        for reason, n in rejected.items():
+            key = code(reason)
+            rejection_codes[key if key and key.startswith(("NATIVE_", "ENTRY_", "FUTURE_", "STRATEGY_", "IMMUTABLE_",
+                                                           "EXACT_", "FROZEN_", "UNREGISTERED_", "OUTCOME_", "INVALID_"))
+                            else "OTHER_REJECTION"] += n
+        require(files.read("CURRENT.json") == pointer and monotonic() < deadline, "SIGNAL_LAB_PUBLICATION_ADVANCED_OR_BUDGET")
+        return {**result, "state": "OBSERVED", "cut_as_of": as_of, "native_decisions_observed": native,
+                "generation_id": pointer["generation_id"], "configuration_fingerprint": cut_fingerprint,
+                "entry_configuration_fingerprint": role_fingerprint, "checkpoint_fingerprint": role["checkpoint_sha256"],
+                "role_sha256": info["sha256"], "role_raw_bytes": info["raw_bytes"], "registered": registered,
+                "retired": retired, "censored": censored, "active": len(active), "archived_retained": len(archive),
+                "labels_by_status": dict(labels), "rejections": dict(rejection_codes)}
+    except (OSError, EOFError, DeflateError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+        return {**result, "reason": code(str(exc)) or "SIGNAL_LAB_CHECKPOINT_READ_UNAVAILABLE"}
+
+
+def native_signal_lab_state(database, *, detail_release=None):
     """Read the same SHADOW cut as Signals and Experiments, returning only the denominator and explanation."""
     from rc6_trader_dashboard.datasets import _signal_lab_rows
     from rc6_trader_dashboard.projection import Projection, Store
@@ -3291,18 +3391,22 @@ def native_signal_lab_state(database):
         cut = projection.__dict__.get("shadow_history", projection.shadow)
         report = mapping(cut.get("report"))
         lab = mapping(report.get("entry_signal_lab"))
-        return {"state": page.state, "as_of": clock(page.as_of), "visible_total": count(page.total),
+        observation = {"state": page.state, "as_of": clock(page.as_of), "visible_total": count(page.total),
                 "reason": (page.reason or (page.empty_message if page.total == 0 else ""))[:350],
                 "cut_state": code(cut.get("state")), "cut_reason": code(cut.get("reason")),
                 "cut_as_of": clock(report.get("as_of")), "producer_status": code(lab.get("status")),
                 "declared_cohorts": count(lab.get("cohort_total")),
                 "native_decisions_observed": count(lab.get("native_decisions_observed")), "raw_rows_exported": False}
+        if detail_release is not None:
+            observation["checkpoint"] = native_signal_lab_checkpoint(projection.shadow_root, cut, *detail_release)
+        return observation
 
 
 def native_source_request(request, standard):
     required = set(standard) | {"detail", "product_sha", "source_sha", "source_tree", "image_id"}
     require(isinstance(request, dict) and (set(request) == required or
-            set(request) == required | {"exit_case"} and request["exit_case"] == BBAR_EXIT_CASE)
+            set(request) == required | {"exit_case"} and request["exit_case"] == BBAR_EXIT_CASE or
+            set(request) == required | {"signal_lab_detail"} and request["signal_lab_detail"] is True)
             and all(request.get(k) == v for k, v in standard.items()) and request.get("detail") == NATIVE_SOURCE_DETAIL
             and all(REVISION.fullmatch(str(request.get(key, ""))) for key in ("product_sha", "source_sha", "source_tree"))
             and re.fullmatch(r"sha256:[0-9a-f]{64}", str(request.get("image_id", ""))), "NATIVE_SOURCE_REQUEST_INVALID")
@@ -3807,8 +3911,10 @@ def native_source_diagnostic(product, tree, slot, request):
             except (OSError, ValueError, sqlite3.Error):
                 observations["paper_exit_case"] = {"state": "NO_VERIFICADO", "reason": "BBAR_CASE_DB_READ_UNAVAILABLE",
                     "case": BBAR_EXIT_CASE, "paper_id": BBAR_PAPER_ID, "query_only": None}
+        if request.get("exit_case") == BBAR_EXIT_CASE or request.get("signal_lab_detail") is True:
             try:
-                observations["entry_signal_lab"] = native_signal_lab_state(database)
+                detail_release = (candidate, tree) if request.get("signal_lab_detail") is True else None
+                observations["entry_signal_lab"] = native_signal_lab_state(database, detail_release=detail_release)
             except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, sqlite3.Error):
                 observations["entry_signal_lab"] = {"state": "NO_VERIFICADO", "reason": "SIGNAL_LAB_READ_UNAVAILABLE",
                     "raw_rows_exported": False}
@@ -4536,6 +4642,12 @@ def main():
                              case.get("state") == "NO_VERIFICADO" and case.get("query_only") is None)
                         and observations["entry_signal_lab"].get("raw_rows_exported") is False,
                         "NATIVE_SOURCE_EXIT_CASE_RECEIPT_INVALID")
+            if census.get("signal_lab_detail") is True:
+                observations = receipt["native_source_state"]
+                lab = observations["entry_signal_lab"]
+                require("paper_exit_case" not in observations and lab.get("raw_rows_exported") is False
+                        and mapping(lab.get("checkpoint")).get("raw_rows_exported", False) is False,
+                        "NATIVE_SOURCE_SIGNAL_LAB_RECEIPT_INVALID")
         if profile == "23":
             require(receipt.get("requested_product_sha") == product
                     and all(receipt.get(key) == census[key] for key in ("source_sha", "source_tree", "image_id"))
