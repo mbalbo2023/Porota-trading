@@ -248,7 +248,9 @@ def session_spot_execution_evidence(database, session, at, *, decisions_only=Fal
                 **clocks(a, "decided_at evaluated_at"), **numbers(a,"score")})
 
         guard(2)
-        fill_rows, learning, snapshots, triggers = evidence.financial_rows(store, pos)
+        # Newer product releases append exit assessments to this projection.
+        # The historical census still consumes the same first four records.
+        fill_rows, learning, snapshots, triggers, *_ = evidence.financial_rows(store, pos)
         for p in pos:
             pid = p["paper_id"]
             if not position_id(pid):
