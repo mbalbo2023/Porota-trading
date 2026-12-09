@@ -33,6 +33,7 @@ HOLD_REASONS = {
     "EXIT_READER_PORTFOLIO_CHANGED": "La cartera cambió desde la última ronda de salidas",
     "SIGNAL_EVENT_SPAN_INSUFFICIENT": "Los negocios observados cubrieron menos tiempo del requerido",
     "BASELINE_SCORE_THRESHOLD": "El puntaje quedó debajo del umbral de la estrategia",
+    "COLD_DISCOVERY_NO_SIGNAL_BUDGET": "La variante se muestreó en descubrimiento. El lote no le asignó cupo de señal.",
 }
 
 

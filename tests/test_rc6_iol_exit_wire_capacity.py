@@ -175,6 +175,32 @@ def test_auto_plan_bridges_wire_rate_change_inside_first_cycle_and_before_live_p
                           {**live_budget, "calls_per_minute": 560}, as_of=at) == shadow
 
 
+@pytest.mark.parametrize("case, expected", [
+    ("measured", "SHADOW_RECOMMENDATION"),
+    ("reserved", "IOL_CAPACITY_NO_SCANNER_SLOT"),
+    ("invalid_measurement", "IOL_CAPACITY_RATE_CONTROL_UNVERIFIED"),
+])
+def test_auto_plan_bridges_proven_service_reduction_inside_a_batch(case, expected):
+    cycles, _ = adaptive_window()
+    for cycle in cycles:
+        cycle["budget"]["calls_per_minute"] = 635
+        cycle["rate_control"].update(capacity_per_minute=635, rate_changes_total=17)
+        if case == "reserved":
+            cycle["budget"].update(scanner_batch_limit=2, planned_exit_calls=586, uncached_exit_calls=586)
+    cycles[-1]["rate_control"].update(
+        capacity_per_minute=592, rate_changes_total=18, rate_reason="MEASURED_SERVICE_LATENCY",
+        last_rate_window={"before_per_minute": 635, "after_per_minute": 592,
+                          "successful_reads": 203, "paced_successful_reads": 78,
+                          "mean_service_ms": 101.351 if case != "invalid_measurement" else 90.0},
+    )
+    result = safe_iol_capacity(cycles, as_of=cycles[-1]["finished_at"])
+    if expected == "SHADOW_RECOMMENDATION":
+        assert result["status"] == expected
+        assert result["safe_limit"] == 1 and result["completed_cycles"] == 3
+    else:
+        assert result["safe_limit"] == 0 and result["reason_codes"] == [expected]
+
+
 @pytest.mark.parametrize("case", ["fixed", "legacy", "no_scope", "different_scope", "different_seed",
                                   "generation", "lost_step", "counter_reset", "unproven_growth", "cooldown",
                                   "latency_drop", "transport_backoff", "429", "overcommitted"])

@@ -285,6 +285,15 @@ def open_capacity_gap(p, plan, capacity):
     return "Venció el plazo de la recomendación OPEN." if p.now >= expires else ""
 
 
+CAPACITY_BLOCKER_TEXT = {
+    "IOL_CAPACITY_RATE_CONTROL_UNVERIFIED": "El ajuste de ritmo REST no quedó acreditado.",
+    "IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS": "Faltan pares frescos sostenidos en tres ciclos.",
+    "IOL_CAPACITY_CYCLE_UNVERIFIED": "Un ciclo de la ventana no acreditó sus lecturas.",
+    "IOL_CAPACITY_NO_SCANNER_SLOT": "El presupuesto vigente quedó asignado a las reservas.",
+    "IOL_CAPACITY_STALE_OR_FUTURE": "El reloj de la medición quedó fuera de la ventana.",
+}
+
+
 def _published_empty_signal_lab(entry):
     if not isinstance(entry, dict):
         return False
@@ -432,6 +441,11 @@ def shadow_rows(p, kind):
                 capacity = json_object(plan.get("capacity", {}))
                 gap = open_capacity_gap(p, plan, capacity)
                 open_verified = not gap
+                codes = capacity.get("reason_codes")
+                blocker = gap
+                if gap and plan.get("phase") == "OPEN" and byma_paper_spot_phase(p.now) == "OPEN" and isinstance(codes, list):
+                    blocker = next((CAPACITY_BLOCKER_TEXT[code] for code in codes
+                                    if isinstance(code, str) and code in CAPACITY_BLOCKER_TEXT), gap)
                 # The detail must not expose a historical limit as if it were
                 # usable now merely because the committed report retains it.
                 capacity_detail = (capacity if open_verified else {
@@ -449,6 +463,7 @@ def shadow_rows(p, kind):
                             ("as_of", "selected", "successful", "evaluated_count", "code") if worker.get(key) is not None})
                 rows.append({**discovery, "engine": engine, "source": source_scope + " · engines.capacity",
                              "state": "SHADOW_RECOMMENDATION" if open_verified else UNKNOWN, "as_of": report.get("as_of"),
+                             "state_reason": blocker,
                              "safe_capacity": capacity.get("safe_limit") if open_verified else None,
                              "safe_capacity_reason": "" if open_verified else "Sin cupo OPEN acreditado en este corte.",
                              **capacity_baseline(report.get("capacity_policy"), engine),

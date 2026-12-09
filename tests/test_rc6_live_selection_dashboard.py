@@ -250,6 +250,31 @@ def test_capacity_drawer_keeps_scanner_and_paper_worker_receipts_when_open_is_bl
         assert "Falta el valor numérico de Pares" not in html
 
 
+def test_universe_shows_catalog_denominator_and_explains_held_market_filters(workspace):
+    root, database = workspace
+    capacity = {"source": "IOL_REST", "status": "NO_VERIFICADO", "safe_limit": 0,
+                "reason_codes": ["IOL_CAPACITY_RATE_CONTROL_UNVERIFIED"]}
+    live = make_live(capacity)
+    for plan in live["engines"].values():
+        plan.update(selected=[], opened_priority=[], hot_count=0, warm_count=0)
+        for row in plan["telemetry"]:
+            row.update(state="DISCOVERY", prospective_hot=False, exit_priority=False)
+            row.pop("signal_shadow", None)
+    live["selection_measurements"] = selection_measurements(live)
+    publish(root, live)
+    with Store(database, now=OPEN) as store:
+        p = Projection(store)
+        overview = render(p, BY_KEY["universo"], "resumen")
+        assert p.counts()["TRADEABLE"] == 0
+        assert overview.count("La selección sigue esperando un cupo de apertura acreditado.") == 3
+        assert "2 variantes del registro de aptitud" in overview
+        assert overview.index("Embudo de observación en rueda") < overview.index("Variantes aptas en catálogo")
+        coverage = render(p, BY_KEY["universo"], "coverage")
+        assert "/universo/familias" in coverage
+        assert "El ajuste de ritmo REST no quedó acreditado." in coverage
+        assert "IOL_CAPACITY_RATE_CONTROL_UNVERIFIED" in coverage
+
+
 @pytest.mark.parametrize("scenario", ["current", "partial", "legacy", "future_start", "stale", "disconnected"])
 def test_scalping_drawer_shows_only_current_ws_scope_totals_and_preserves_cycle(workspace, scenario):
     from rc6_trader_dashboard.views_live import render as render_live
