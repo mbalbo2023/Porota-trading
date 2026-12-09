@@ -834,6 +834,49 @@ def test_analytics_reuses_verified_archive_only_for_historical_signal_receipts(d
         assert not unavailable.rows and "Sin publicación verificable" in unavailable.reason
 
 
+@pytest.mark.parametrize("declared, published, valid", [
+    (0, [], True),
+    (1, [], False),
+    (1, None, False),
+    (1, [None], False),
+    (0, [{"strategy_id": "S1"}], False),
+    (False, [], False),
+])
+def test_signal_lab_distinguishes_zero_measured_cohorts_from_unpublished_rows(database, declared, published, valid):
+    from rc6_trader_dashboard import views_analytics
+
+    # Reproduce the #128 denominator at the exact archived lab clock.
+    stamp = "2026-12-09T04:05:40.021972+00:00"
+    now = datetime.fromisoformat("2026-12-09T04:09:12.706720+00:00")
+    cut = coherent_cut()
+    for role in ("report", "manifest", "checkpoint", "status"):
+        cut[role].update(as_of=stamp, source_watermark={"as_of": stamp})
+    lab = {"as_of": stamp, "cohort_total": declared, "native_decisions_observed": 12880}
+    if published is not None:
+        lab["cohorts"] = published
+    cut["report"]["entry_signal_lab"] = lab
+    seal_cut(cut)
+
+    def archived_only(root, *, require_current_status=True, **kwargs):
+        if require_current_status:
+            raise ValueError("GENERATION_IDLE_MARKET_CLOSED")
+        return cut
+
+    with Store(database, now=now) as store:
+        projection = Projection(store, generation_reader=archived_only)
+        for tab, kind in (("senales", "signals"), ("experimentos", "experiments")):
+            page = shadow_rows(projection, kind)
+            assert page.as_of == stamp and "corte histórico" in page.source
+            if valid:
+                assert (page.state, page.total, page.rows) == ("AVAILABLE", 0, [])
+                html = views_analytics.render(projection, BY_KEY["analitica"], tab)
+                assert "cero cohortes con medición" in html and "12880 decisiones nativas" in html
+                assert "libro posterior válido" in html and "Faltan las filas" not in html
+            else:
+                assert (page.state, page.total, page.rows) == ("NO_VERIFICADO", None, [])
+                assert "cero cohortes con medición" not in page.empty_message
+
+
 def test_funnel_uses_one_committed_cohort_not_current_ready_or_other_currency(database):
     cut = coherent_cut()
     cut["report"]["operational_funnel"] = {"as_of": STAMP, "by_currency_channel": [
