@@ -1134,6 +1134,17 @@ def test_caucion_decisions_show_hold_attempts_and_preserve_legacy_history(client
     assert "NO_ELIGIBLE_OFFER" in decisions.text
 
 
+def test_home_close_card_uses_the_audited_paper_clock():
+    from rc6_trader_dashboard.views_home import paper_close_card
+
+    before = paper_close_card(datetime.fromisoformat("2026-12-09T16:35:00-03:00"))
+    assert "0 h 25 min" in before and "17:00" in before
+    closed = paper_close_card(datetime.fromisoformat("2026-12-09T17:00:00-03:00"))
+    assert "Rueda PAPER cerrada" in closed and "17:00" in closed
+    holiday = paper_close_card(datetime.fromisoformat("2026-12-08T16:35:00-03:00"))
+    assert "Sin rueda" in holiday and "17:00" not in holiday
+
+
 def test_caucion_fingerprint_is_in_approved_ro_projection_and_valid_costs_render(client, database):
     # A valid modern PAPER position exercises the projection's named-column
     # allowlist. Without request_fingerprint, validate_position rejects it

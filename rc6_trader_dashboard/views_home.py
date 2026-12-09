@@ -1,4 +1,5 @@
 """Home is state and attention, with five-item previews instead of inventories."""
+from datetime import datetime
 import os
 
 from .components import PAGE_REASONS, Field, badge, clock, clock_text, e, metric, notice, number, fields, definition_list, operator_text, unverified, value_html
@@ -47,6 +48,28 @@ def admission_card(now):
     release = os.getenv("POROTA_BUILD_SHA", "")
     reference = f" · Release {release[:12]}" if SHA.fullmatch(release) else ""
     return metric("Admisión PAPER de rueda", status, f"Sesión {phase}{reference} · {when} · {reason}", kind="status")
+
+
+def paper_close_card(now):
+    from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
+    from co_market_sessions_hf6 import BYMA_PAPER_SPOT, TZ
+
+    title = "Cierre de rueda PAPER"
+    local = now.astimezone(TZ)
+    day = local.date()
+    if day.year not in ANIOS_AUDITADOS:
+        return metric(title, None, reason="El calendario PAPER no acredita el año de esta rueda.")
+    if not es_dia_habil_operativo(day):
+        return metric(title, "Sin rueda", "Día inhábil para el simulador spot.")
+    closing = datetime.combine(day, BYMA_PAPER_SPOT.regular_close, TZ)
+    stamp = clock_text(closing)
+    if local >= closing:
+        return metric(title, "Rueda PAPER cerrada", stamp)
+    opening = datetime.combine(day, BYMA_PAPER_SPOT.regular_open, TZ)
+    if local < opening:
+        return metric(title, "Rueda PAPER pendiente", stamp)
+    minutes = int((closing - local).total_seconds()) // 60
+    return metric(title, f"{minutes // 60} h {minutes % 60:02d} min", stamp)
 
 
 def preview(page, title, path, *, key="symbol", clocks=()):
@@ -150,7 +173,7 @@ def render(p, destination, tab):
                   metric("HOT observados", counts.get("HOT"), "Alta prioridad de análisis · HOT ≠ BUY", kind="number"),
                   metric("Señales candidatas", counts.get("SIGNAL"), "Signal no implica economics/risk PASS", kind="number"),
                   metric("Alertas para revisar", count, "Hasta cinco alertas priorizadas", kind="number"),
-                  metric("Tiempo a cierre / EOD", None, reason="Falta un reloj de cierre publicado para la rueda.")))
+                  paper_close_card(p.now)))
     performance = p.performance(today=True)
     result_cards = "".join(metric("PnL de cierres PAPER hoy · " + r["currency"] + " · " + r["strategy"], r.get("net_pnl"),
                                 f"Cerradas: {r.get('sample_size')} · Costos: {r.get('costs')}", kind="money", currency=r["currency"], result=True) for r in performance.rows)
