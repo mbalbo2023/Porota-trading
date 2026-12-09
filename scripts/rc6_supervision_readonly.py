@@ -3949,6 +3949,69 @@ def paper_session_gate_evidence(identity, current, database, candidate, tree, at
             "database_query_only": True}
 
 
+def live_gateway_catalog_validation(database, at):
+    from types import SimpleNamespace
+    from bu_instrument_catalog import iol_spot_catalog
+    from rc6_iol_market_gateway import _identity
+
+    def connect():
+        db = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.2)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        deadline = monotonic() + 2
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 500)
+        return db
+
+    try:
+        keys = iol_spot_catalog(SimpleNamespace(connect=connect), now=at, include_contracts=True)
+    except (sqlite3.Error, ValueError, OSError) as error:
+        return {"state": "NO_VERIFICADO", "reason": code(str(error)) or
+                code(getattr(error, "sqlite_errorname", None)) or "CATALOG_READ_FAILED"}
+    invalid = Counter()
+    examples = []
+    for key in keys:
+        try:
+            _identity(key)
+        except ValueError as error:
+            invalid[key[1]] += 1
+            if len(examples) < 12:
+                examples.append({"family": code(key[1]), "reason": code(str(error)),
+                                 "identity": [part if re.fullmatch(r"[A-Z0-9._/+() -]{1,64}", part)
+                                              else None for part in key]})
+    return {"state": "OBSERVED", "checked": len(keys), "unsupported_by_family": dict(invalid),
+            "examples": examples}
+
+
+def current_shadow_selection(database, current, at):
+    from cg_paper_workspace import artifact_root
+    from rc6_shadow_runtime.persistence import read_last_selection_failure, read_live_selection
+
+    root = artifact_root(database) / "dynamic-shadow"
+    binding = {"POROTA_BUILD_SHA": current["source_sha"], "POROTA_CANDIDATE_TREE_SHA": current["source_tree"]}
+    original = {key: os.getenv(key) for key in binding}
+    try:
+        os.environ.update(binding)
+        live = read_live_selection(root, as_of=at.isoformat())
+        failed = read_last_selection_failure(root, as_of=at.isoformat())
+    finally:
+        for key, value in original.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    report = mapping(live.pop("report", {}))
+    measurements = mapping(report.get("selection_measurements"))
+    fields = ("evaluated", "eligible", "tradeable", "hot", "warm", "exit_priority", "signal_evaluated", "signals")
+    live["measurement_by_family"] = {family: native_source_fields(row, numbers=fields)
+                                     for family, row in mapping(measurements.get("by_family")).items() if code(family)}
+    live["measurement_by_currency"] = {currency: native_source_fields(row, numbers=fields)
+                                       for currency, row in mapping(measurements.get("by_currency")).items()
+                                       if currency in {"ARS", "USD"}}
+    live["last_failure"] = failed
+    return live
+
+
 def live_coverage_observation(manager, current, database, cuts, at):
     from cg_paper_workspace import artifact_root
     from rc6_dynamic_universe.iol_capacity import read_cycles, safe_iol_capacity
@@ -4027,6 +4090,8 @@ def live_coverage_observation(manager, current, database, cuts, at):
     log_reader = Docker(manager.identity, run=run_with_combined_output)
     signatures = ("database is locked", "database table is locked", "No space left on device",
                   "database or disk is full", "IOL_GATEWAY_REATTACH_REQUIRED", "IOL_HTTP_401", "IOL_HTTP_429",
+                  "IOL_GATEWAY_EXACT_IDENTITY_UNSUPPORTED",
+                  "DYNAMIC_SHADOW_LIVE_SELECTION status=SHADOW_OBSERVING phase=OPEN real_orders_sent=0",
                   "SHADOW_TICK_FAILED", "MemoryError", "OperationalError", "Traceback", "SHADOW_COMMIT",
                   "NameError", "KeyError", "TypeError", "ValueError", "TimeoutError", "BrokenPipeError",
                   "ConnectionError", "IntegrityError", "RecursionError", "AttributeError", "SIGKILL")
@@ -4064,6 +4129,8 @@ def live_coverage_observation(manager, current, database, cuts, at):
             "cycle_scope_truncated": len(rows) > 64, "coverage_by_family": families,
             "latest_cycle_reports": observations, "capacity_rechecks": checks,
             "controller": roles, "failure_signatures": failures, "fci_subscriptions": fci,
+            "gateway_catalog": live_gateway_catalog_validation(database, at),
+            "shadow_live_selection": current_shadow_selection(database, current, datetime.now(timezone.utc)),
             "gateway_control": observer.get("gateway_control"), "dynamic_funnel": observer.get("dynamic_shadow")}
 
 
