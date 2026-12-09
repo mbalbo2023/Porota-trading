@@ -11,7 +11,7 @@ import tempfile
 import types
 import tarfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 
@@ -1126,6 +1126,18 @@ class DeploymentFailureTests(unittest.TestCase):
         for record in (result, marker):
             self.assertEqual(record["deployment_sha"], download["deployment_sha"])
             self.assertEqual(record["download_receipt_sha256"], hashlib.sha256(raw).hexdigest())
+
+    def test_committed_receipt_keeps_pending_funds_after_retiring_previous_writer(self):
+        manager = self.manager(previous=True)
+        with patch.object(host, "paper_exit_handoff", return_value=nullcontext(5)):
+            result = manager.deploy(self.root, SHA, TREE, "next")
+        recorded = json.loads((self.identity.state / "current.json").read_text())
+        continuity = result["paper_exit_continuity"]
+        self.assertEqual(recorded["paper_exit_continuity"], continuity)
+        self.assertEqual(continuity["pending_native_fund_subscriptions"], 5)
+        self.assertFalse(continuity["paper_book_flat"])
+        self.assertTrue(continuity["writer_reserved_through_retire"])
+        self.assertIsNotNone(datetime.fromisoformat(continuity["checked_at"]).utcoffset())
 
     def test_partial_creation_is_cleaned_without_touching_legacy_runtime(self):
         manager = self.manager(failure="partial_create")
