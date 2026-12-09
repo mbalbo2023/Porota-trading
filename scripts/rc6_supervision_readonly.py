@@ -3953,6 +3953,7 @@ def live_coverage_observation(manager, current, database, cuts, at):
     from cg_paper_workspace import artifact_root
     from rc6_dynamic_universe.iol_capacity import read_cycles, safe_iol_capacity
     from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
+    from scripts.porota_rootless_host import Docker
 
     opening = at.astimezone(ART).replace(hour=10, minute=30, second=0, microsecond=0)
     points = [instant(value) for value in cuts]
@@ -4019,24 +4020,40 @@ def live_coverage_observation(manager, current, database, cuts, at):
         roles["recorded_at"] = clock(health.get("recorded_at"))
     except (OSError, ValueError, TypeError) as error:
         roles["reason"] = code(str(error)) or "CONTROLLER_READ_UNAVAILABLE"
+    def run_with_combined_output(command, **kwargs):
+        kwargs["stderr"] = subprocess.STDOUT
+        return subprocess.run(command, **kwargs)
+
+    log_reader = Docker(manager.identity, run=run_with_combined_output)
     signatures = ("database is locked", "database table is locked", "No space left on device",
                   "database or disk is full", "IOL_GATEWAY_REATTACH_REQUIRED", "IOL_HTTP_401", "IOL_HTTP_429",
-                  "SHADOW_TICK_FAILED", "MemoryError", "OperationalError", "Traceback", "SHADOW_COMMIT")
+                  "SHADOW_TICK_FAILED", "MemoryError", "OperationalError", "Traceback", "SHADOW_COMMIT",
+                  "NameError", "KeyError", "TypeError", "ValueError", "TimeoutError", "BrokenPipeError",
+                  "ConnectionError", "IntegrityError", "RecursionError", "AttributeError", "SIGKILL")
     for role in ("observer", "shadow"):
         cid = current["roles"].get(role)
         if not cid:
             continue
         try:
-            log = manager.docker.command_result("container", "logs", "--since", opening.isoformat(),
-                                                "--tail", "220", "--timestamps", cid, timeout=3)
-            notes = []
+            log = log_reader.command_result("container", "logs", "--since", opening.isoformat(),
+                                            "--tail", "400", "--timestamps", cid, timeout=3)
+            notes, trace, traces = [], [], []
             if log.returncode == 0:
-                for line in (log.stdout + "\n" + log.stderr).splitlines()[-440:]:
+                for line in log.stdout.splitlines()[-800:]:
                     stamp = clock(line.split(" ", 1)[0])
+                    frame = re.search(r'File "/app/([a-zA-Z0-9_/]+\.py)", line ([0-9]+), in ([a-zA-Z0-9_]+)', line)
+                    if frame:
+                        trace.append([frame[1], int(frame[2]), frame[3]])
                     for signal in signatures:
                         if signal in line:
                             notes.append([stamp, signal])
-            failures[role] = {"log_exit_status": log.returncode, "events": notes[-40:]}
+                            if signal == "Traceback":
+                                trace = []
+                            elif trace:
+                                traces.append({"at": stamp, "class": signal, "frames": trace[-8:]})
+                                trace = []
+            failures[role] = {"log_exit_status": log.returncode, "events": notes[-40:],
+                              "exception_frames": traces[-8:]}
         except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
             failures[role] = {"state": "NO_VERIFICADO", "reason": "CONTAINER_LOG_READ_UNAVAILABLE"}
 
