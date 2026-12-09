@@ -3566,6 +3566,19 @@ def native_fund_source_state(body, required_dates=None):
     eligible = native + [symbol for symbol in eligible if symbol not in native_set]
     result = native_source_fields(body, schemas=("schema",), codes=("source", "decision_effect"),
         clocks=("refreshed_at", "observed_at"), flags=("real_money_authorized",))
+    repo_states = mapping(body.get("section_states"))
+    repo_clocks = mapping(body.get("section_observed_at"))
+    repo_rows = mapping(body.get("cauciones")).get("ARS")
+    repo_errors = body.get("errors")
+    result["caucion_ars_reference"] = {
+        "section_state": code(repo_states.get("caucion:ARS")),
+        "section_observed_at": clock(repo_clocks.get("caucion:ARS")),
+        "collection_scope": code(body.get("collection_scope")),
+        "cached_rows": len(repo_rows) if isinstance(repo_rows, list) else None,
+        "error_types": [error.split(":", 1)[1] for error in repo_errors[:512]
+                        if isinstance(error, str) and re.fullmatch(r"CAUCION_ARS:[A-Za-z][A-Za-z0-9_]{0,63}", error)]
+                        if isinstance(repo_errors, list) else [],
+    }
     rows = []
     for symbol in eligible[:NATIVE_SOURCE_ROWS]:
         asset, history, read = (items.get(symbol) for items in maps.values())
