@@ -26,7 +26,6 @@ jobs:
       RC6_PROMOTION: '48333331914-1'
       RC6_RUNTIME_ARTIFACT: '16299743660'
       RC6_RUNTIME_DIGEST: '4e5ff0fbfd9b50814725f89b1a02d5ee5b7f70bbd3667005e8b97fe50209d026'
-      RC6_RECOVERY_DIR: ${{ runner.temp }}/rc6-261
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -41,9 +40,11 @@ jobs:
         run: |
           set -Eeuo pipefail
           request=ops/supervision/recovery/2026-12-09-promote-261.json
-          [[ $(git diff-tree --no-commit-id --name-status -r HEAD) == A$'\t'"$request" ]]
-          jq -e --arg release "$RC6_PRODUCT" '.product_sha==$release and .operation=="RESUME_POSTFLIGHT_ONLY"' "$request" >/dev/null
+          [[ $(git diff-tree --no-commit-id --name-status -r HEAD) == M$'\t'"$request" ]]
+          jq -e --arg release "$RC6_PRODUCT" '.product_sha==$release and .operation=="RESUME_POSTFLIGHT_ONLY" and .request_revision==2' "$request" >/dev/null
           [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/deploy/rc6-pr69-isolated-20260915" --jq '.object.sha') == "$RC6_PRODUCT" ]]
+          RC6_RECOVERY_DIR="$RUNNER_TEMP/rc6-261"
+          echo "RC6_RECOVERY_DIR=$RC6_RECOVERY_DIR" >> "$GITHUB_ENV"
           mkdir -p "$RC6_RECOVERY_DIR"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$RC6_RUNTIME_ARTIFACT/zip" > "$RUNNER_TEMP/original-261.zip"
           echo "$RC6_RUNTIME_DIGEST  $RUNNER_TEMP/original-261.zip" | sha256sum --check --status
@@ -204,7 +205,7 @@ jobs:
         with:
           name: rc6-postflight-recovery-${{ github.run_id }}
           path: |
-            ${{ env.RC6_RECOVERY_DIR }}/runtime-recovery.json
-            ${{ env.RC6_RECOVERY_DIR }}/dashboard-playwright.json
+            ${{ runner.temp }}/rc6-261/runtime-recovery.json
+            ${{ runner.temp }}/rc6-261/dashboard-playwright.json
           retention-days: 30
           if-no-files-found: warn
