@@ -15,9 +15,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 REPO = Path(__file__).resolve().parent.parent
 RELEASE_COORDINATES = ('source_sha', 'source_tree', 'image_id', 'attempt')
+# The existing collector holds its lock for stages bounded by 110, 50 and 25
+# seconds. Give a single running cycle time to finish during postflight.
+SOURCE_CYCLE_WAIT_SECONDS = 200
+SOURCE_CYCLE_WAIT_INTERVAL = 5
 DASHBOARD_RECEIPT_SCHEMA = 'porota.dashboard.playwright.v1'
 # The browser aggregates 53 route summaries, up to 500 family cases and two
 # M0--M11 source comparisons. Its receipt is not a single host-command reply.
@@ -413,6 +418,20 @@ def scheduler_postflight(ssh, release, role, source):
     return evidence
 
 
+def release_evidence_postflight(ssh, release):
+    deadline = time.monotonic() + SOURCE_CYCLE_WAIT_SECONDS
+    while True:
+        result = scheduler_postflight(ssh, release, 'release_evidence', 'RC6_RELEASE_EVIDENCE')
+        if (result.get('state'), result.get('reason'), result.get('exit_code')) != (
+                'NO_VERIFICADO', 'OWNER_BUSY', 1):
+            return result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return result
+        # OWNER_BUSY is emitted before any evidence producer runs.
+        time.sleep(min(SOURCE_CYCLE_WAIT_INTERVAL, remaining))
+
+
 def installed_iol_postflight(ssh, stage, release, attempt, operation, *, timeout):
     command = ['python3', '-B', stage+'/source/scripts/porota_rootless_host.py', operation,
                '--source-sha', release['source_sha'], '--source-tree', release['source_tree'], '--attempt', attempt]
@@ -554,8 +573,7 @@ def execute(operation, repository, release_dir=None, *, env=None):
                     try:
                         if operation == 'deploy':
                             if result.get('market_provider') == 'IOL_REST':
-                                result['release_evidence'] = scheduler_postflight(
-                                    ssh, release, 'release_evidence', 'RC6_RELEASE_EVIDENCE')
+                                result['release_evidence'] = release_evidence_postflight(ssh, release)
                                 require(result['release_evidence'].get('state') == 'OBSERVED'
                                         and result['release_evidence'].get('result') == 'REFRESHED',
                                         'RELEASE_EVIDENCE_REFRESH_INCOMPLETE')

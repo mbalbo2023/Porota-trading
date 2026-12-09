@@ -293,6 +293,28 @@ class HostTransportTests(unittest.TestCase):
         self.assertEqual(outcome['checked_at_ar'], '2026-11-30T16:56:00-03:00')
         self.assertNotIn('SENSITIVE_PROVIDER_RESPONSE', json.dumps(outcome))
 
+    def test_release_evidence_retries_only_contention_before_the_producer_runs(self):
+        busy = {'state': 'NO_VERIFICADO', 'reason': 'OWNER_BUSY', 'exit_code': 1}
+        for result in ({'state': 'OBSERVED', 'result': 'REFRESHED'},
+                       {'state': 'NO_VERIFICADO', 'reason': 'LEARNING_RELEASE_REFRESH_INCOMPLETE'}):
+            with self.subTest(result=result), \
+                    patch.object(host, 'scheduler_postflight', side_effect=[busy, result]) as probe, \
+                    patch.object(host.time, 'monotonic', side_effect=[0, 1]), \
+                    patch.object(host.time, 'sleep') as wait:
+                self.assertIs(host.release_evidence_postflight([], self.release), result)
+                self.assertEqual(probe.call_count, 2)
+                probe.assert_called_with([], self.release, 'release_evidence', 'RC6_RELEASE_EVIDENCE')
+                wait.assert_called_once_with(host.SOURCE_CYCLE_WAIT_INTERVAL)
+
+    def test_release_evidence_stays_busy_after_bounded_wait(self):
+        busy = {'state': 'NO_VERIFICADO', 'reason': 'OWNER_BUSY', 'exit_code': 1}
+        with patch.object(host, 'scheduler_postflight', return_value=busy) as probe, \
+                patch.object(host.time, 'monotonic', side_effect=[0, 199, 200]), \
+                patch.object(host.time, 'sleep') as wait:
+            self.assertIs(host.release_evidence_postflight([], self.release), busy)
+            self.assertEqual(probe.call_count, 2)
+            wait.assert_called_once_with(1)
+
     def test_credentials_validate_without_echoing_their_values(self):
         env = {'DO_HOST': 'host.example.com', 'DO_USER': 'porotaadmin',
                'DO_SSH_KEY': 'private key', 'DO_KNOWN_HOSTS': 'host ssh-ed25519 test'}
