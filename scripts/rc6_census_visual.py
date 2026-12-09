@@ -197,6 +197,25 @@ def controls(page, result, output, prefix, labels, deadline):
         result['focused']+=int(button.evaluate('b=>document.activeElement===b'))
 
 
+def disclosures(page, allowed, deadline):
+    from playwright.sync_api import expect
+
+    items = []
+    summaries = page.locator('#terminal-content details > summary').all()
+    for summary in summaries:
+        if time.monotonic() >= deadline:
+            raise ValueError('BOUNDED_WINDOW_ENDED')
+        if not summary.is_visible():
+            continue
+        panel = summary.locator('xpath=..')
+        if panel.get_attribute('open') is None:
+            summary.click(timeout=2500)
+        expect(panel).to_have_attribute('open', '')
+        items.append({'label':visible_copy(summary.inner_text(), allowed),
+                      **visible_copy(panel.inner_text(), allowed)})
+    return items
+
+
 def selected_session(page, url, receipt, result, output, labels):
     from urllib.parse import parse_qs, urlsplit
     runtime=receipt['runtime']; scope=runtime.get('closed_session_audit') or {}
@@ -219,7 +238,7 @@ def selected_session(page, url, receipt, result, output, labels):
         if path=='/analitica/cierre-diario':
             from rc6_census_journal import verify_journal
             panel=view.locator('#main-table-panel'); panel.scroll_into_view_if_needed()
-            photo(page,output/'dated-journal.png',labels)
+            out['screenshot'] = safe_photo(page,output/'dated-journal.png',labels)
             try:
                 out['journal']=verify_journal(page,runtime,day)
             except ValueError as exc:
@@ -339,12 +358,24 @@ def run(receipt, output, report):
                         raise ValueError('PAPER_HEADER_AND_SQL_MISMATCH')
                     row['orders_sql_match']=True
                 row['order_evidence']='SUMMARY_AND_PHYSICAL_RECEIPT' if row.get('orders_sql_match') else 'PHYSICAL_RECEIPT'
+                row['disclosures'] = disclosures(page, allowed, deadline)
                 row['overflow_px']=page.evaluate('()=>Math.max(0,document.documentElement.scrollWidth-innerWidth)')
                 row['visible_content'] = visible_copy(page.locator('body').inner_text(), allowed)
-                row['unverified_labels'] = navigation['unverified_labels']
+                row['unverified_labels'] = page.locator('body').evaluate(UNKNOWN_AUDIT)
                 row['screenshot'] = safe_photo(page,output/(prefix+'.png'),labels)
                 controls(page,row,output,prefix,labels,deadline)
                 row['state']='OBSERVED'
+                if path == '/trading/cauciones':
+                    link = page.get_by_role('link',name='Decisiones / HOLD',exact=True)
+                    with page.expect_navigation(wait_until='domcontentloaded') as event:
+                        link.click(timeout=2500)
+                    if not (event.value and event.value.ok and page.url == url + path + '?caucion_view=decisiones'):
+                        raise ValueError('REPO_DECISIONS_TAB_UNVERIFIED')
+                    decisions = {'path':path+'?caucion_view=decisiones',
+                        'visible_content':visible_copy(page.locator('#terminal-content').inner_text(),allowed),
+                        'screenshot':safe_photo(page,output/'caucion-held-decisions.png',labels)}
+                    controls(page,decisions,output,'caucion-held-decisions',labels,deadline)
+                    report['repo_decisions'] = decisions
             except (Error,ValueError,AssertionError) as exc:
                 row['state']='NO_VERIFICADO'
                 row['reason']=str(exc) if isinstance(exc,ValueError) and re.fullmatch('[A-Z_]{1,70}',str(exc)) else 'BROWSER_ASSERTION'
