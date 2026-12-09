@@ -120,7 +120,7 @@ def display_clock(text, anchor):
 
 def intraday_view(page, url, view, receipt):
     response = page.goto(url + "/en-vivo/" + view, wait_until="domcontentloaded")
-    assert response and response.ok
+    assert response and response.ok, "INTRADAY_HTTP_UNVERIFIED"
     expect(page.locator("#terminal-content")).to_have_attribute("data-view", "en-vivo/" + view)
     strip = page.locator("#operational-strip")
 
@@ -131,13 +131,13 @@ def intraday_view(page, url, view, receipt):
     expect(header("Órdenes reales").locator(".order-status > .badge")).to_have_text("0")
     physical = datetime.fromisoformat(receipt["observed_at"])
     cut = display_clock(header("Hora del corte").inner_text(), physical)
-    assert cut and physical - timedelta(seconds=1) <= cut <= datetime.now(timezone.utc) + timedelta(seconds=1)
+    assert cut and physical - timedelta(seconds=1) <= cut <= datetime.now(timezone.utc) + timedelta(seconds=1), "INTRADAY_CUT_CLOCK_UNVERIFIED"
     phase = receipt["phase"]
     heartbeat = display_clock(header("Heartbeat").inner_text(), cut)
     raw_heartbeat = receipt["runtime"]["observer"].get("heartbeat_at")
     sql_heartbeat = datetime.fromisoformat(raw_heartbeat) if raw_heartbeat else None
     if sql_heartbeat is not None:
-        assert heartbeat and sql_heartbeat.replace(microsecond=0) <= heartbeat <= cut
+        assert heartbeat and sql_heartbeat.replace(microsecond=0) <= heartbeat <= cut, "INTRADAY_HEARTBEAT_CLOCK_UNVERIFIED"
     elif phase == "OPEN":
         raise ValueError("OPEN_HEARTBEAT_NOT_MEASURED")
     elif heartbeat is not None:
@@ -195,7 +195,7 @@ def intraday_view(page, url, view, receipt):
             expect(cell).to_be_visible()
             value = cell.inner_text().strip()
             if key == "role":
-                assert "REFERENCE" in value and "OBSERVE_ONLY" in value
+                assert "REFERENCE" in value and "OBSERVE_ONLY" in value, "INTRADAY_CACHE_ROLE_UNVERIFIED"
             clock = display_clock(value, cut)
             assert clock is None or clock <= cut + timedelta(seconds=1)
             badges = cell.locator("[data-status]")
@@ -217,7 +217,7 @@ def intraday_view(page, url, view, receipt):
                                          "captured_clocks": [moment.isoformat() for moment in times if moment]})
                 observed[key]["sections"] = sections
             if key == "receipt_clock":
-                assert clock or (phase != "OPEN" and observed[key]["has_explanation"])
+                assert clock or (phase != "OPEN" and observed[key]["has_explanation"]), "INTRADAY_SOURCE_RECEIPT_CLOCK_UNVERIFIED"
             if key == "safe_capacity" and phase != "OPEN":
                 assert observed[key]["count"] in (None, 0)
         evidence["rows"][name] = observed
@@ -274,6 +274,8 @@ def main():
         result.update(state="OBSERVED", stage="COMPLETE")
     except (OSError, AssertionError, ValueError, KeyError, TypeError, Error) as exc:
         result["error_type"] = type(exc).__name__
+        if isinstance(exc, (AssertionError, ValueError)) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,80}", str(exc)):
+            result["reason"] = str(exc)
     output.write_text(json.dumps(result, sort_keys=True) + "\n")
     return 0 if result["state"] == "OBSERVED" else 1
 

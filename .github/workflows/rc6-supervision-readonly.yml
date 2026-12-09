@@ -147,7 +147,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Inspect the tablet dashboard and its details for the requested session
-        if: always() && steps.plan.outputs.detail == 'PAPER_SESSION_RECONSTRUCTION'
+        if: always() && (steps.plan.outputs.detail == 'PAPER_SESSION_RECONSTRUCTION' || steps.plan.outputs.detail == 'WHEEL_INTROSPECTION')
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -162,7 +162,7 @@ jobs:
             "$RUNNER_TEMP/rc6-supervision.json" "$RUNNER_TEMP/rc6-visual"
 
       - name: Preserve the redacted tablet evidence
-        if: always() && steps.plan.outputs.detail == 'PAPER_SESSION_RECONSTRUCTION'
+        if: always() && (steps.plan.outputs.detail == 'PAPER_SESSION_RECONSTRUCTION' || steps.plan.outputs.detail == 'WHEEL_INTROSPECTION')
         uses: actions/upload-artifact@v4
         with:
           name: rc6-tablet-evidence-${{ github.run_id }}-${{ github.run_attempt }}

@@ -240,8 +240,11 @@ def run(receipt, output, report):
         context.route('**/*',lambda r: r.continue_() if r.request.method=='GET' and r.request.url.startswith(url+'/') else r.abort())
         page=context.new_page();page.set_default_timeout(7500)
         page.on('pageerror',lambda _error:report.__setitem__('javascript_errors',report['javascript_errors']+1))
-        selected_session(page,url,receipt,report,output,labels)
-        historical_closures(page,url,receipt,output,report,labels,deadline)
+        review_history = bool(receipt["runtime"].get("closed_session_audit"))
+        report["scope"] = "LIVE_AND_CLOSED_SESSION" if review_history else "LIVE_ROUTES"
+        if review_history:
+            selected_session(page,url,receipt,report,output,labels)
+            historical_closures(page,url,receipt,output,report,labels,deadline)
         for index,(path,view) in enumerate(CANONICAL_PATHS.items(),1):
             if time.monotonic()>=deadline: break
             row={'path':path};report['routes'].append(row); prefix=f'view-{index:02}'
@@ -266,7 +269,7 @@ def run(receipt, output, report):
     complete=(len(report['routes'])==report['expected_routes'] and not report['javascript_errors'] and all(
         r.get('state')=='OBSERVED' and r['overflow_px']==0 and r['rows']==r['matched_row'] and
         all(r[k]==r['available'] for k in ('opened','closed','focused','labeled','fits')) for r in report['routes']))
-    journal_complete=any(d.get('journal',{}).get('state')=='MATCHED' for d in report['dated'])
+    journal_complete=not review_history or any(d.get('journal',{}).get('state')=='MATCHED' for d in report['dated'])
     report['state']='OBSERVED' if complete and journal_complete else 'NO_VERIFICADO'
 
 
