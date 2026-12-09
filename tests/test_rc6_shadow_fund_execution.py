@@ -162,8 +162,11 @@ def test_unknown_stale_future_duplicate_revision_and_wrong_source_block_new_cash
     held = view(symbol, at, {symbol: changed})
     assert held["reason"] == "FCI_SHADOW_NAV_REVISION_REVIEW" and held["nav_conflict_dates"] == ["2026-12-04"]
     assert held["valuation_date"] == "2026-12-03"
-    with pytest.raises(ValueError, match="DUPLICATE_OR_INVALID"):
-        native_history(symbol, "2026-12-09", [("2026-12-04", "19.85"), ("2026-12-04", "19.85")])
+    equivalent = native_history(symbol, "2026-12-09", [("2026-12-04", "19.85"), ("2026-12-04", "19.85")])
+    assert equivalent["marks"]["2026-12-04"]["equivalent_source_rows"] == 2
+    assert equivalent["last_read_bar_count"] == 1
+    with pytest.raises(ValueError, match="CONFLICTING_SAME_DATE"):
+        native_history(symbol, "2026-12-09", [("2026-12-04", "19.85"), ("2026-12-04", "19.86")])
 
 
 def test_scheduled_fund_daily_history_requires_same_gateway_asset_and_own_calendar(iol_gateway):

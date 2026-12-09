@@ -30,6 +30,8 @@ MAX_SECONDS = 5
 MAX_JSON_BYTES = 65536
 MAX_BODY_BYTES = 24 * 1024 * 1024
 MAX_REPORT_BYTES = 128 * 1024 * 1024
+DECISION_INDEX = "idx_paper_retrospective_intents"
+DECISION_PREDICATE = "source='PRODUCTION_PAPER' AND action IN ('BUY','SELL')"
 CURRENCIES = {"ARS", "USD", "USD_MEP", "USD_CCL"}
 CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,159}\Z")
 
@@ -92,6 +94,7 @@ class Reader:
         self.deadline = time.monotonic() + MAX_SECONDS
         self.body_bytes = 0
         self.coverage = {}
+        self.phase = "SCHEMA_TABLES"
         self.tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         conn.set_progress_handler(lambda: int(time.monotonic() > self.deadline), 1000)
 
@@ -100,6 +103,7 @@ class Reader:
             raise ReadBudget("RETROSPECTIVE_QUERY_TIME_BUDGET")
 
     def rows(self, table, columns, limit, *, where="", parameters=()):
+        self.phase = table.upper()
         self.check()
         if table not in self.tables:
             self.coverage[table] = {"state": "NOT_RETAINED", "count": None}
@@ -114,7 +118,20 @@ class Reader:
                 size = MAX_JSON_BYTES if column.endswith("_json") else 1000 if column == "reason" else 256
                 fields.append(f"CASE WHEN length(CAST({column} AS BLOB))<={size} THEN {column} END AS {column}")
         output = []
-        sql = "SELECT " + ",".join(fields) + " FROM " + table + (" WHERE " + where if where else "") + " LIMIT ?"
+        index = ""
+        if table == "paper_decisions" and where == DECISION_PREDICATE:
+            # The native decision table also retains high-volume HOLD inputs.
+            # Its normal startup owns this small partial index; this RO reader
+            # neither builds it nor falls back to scanning large feature rows.
+            definition = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=? AND tbl_name=?",
+                                           (DECISION_INDEX, table)).fetchone()
+            names = [row[2] for row in self.conn.execute("PRAGMA index_info(" + DECISION_INDEX + ")")]
+            predicate = (re.sub(r"\s+", "", definition[0]).upper().partition("WHERE")[2]
+                         if definition and isinstance(definition[0], str) else "")
+            if names != ["id"] or predicate != re.sub(r"\s+", "", DECISION_PREDICATE).upper():
+                raise ReadBudget("RETROSPECTIVE_DECISION_INDEX_REQUIRED")
+            index = " INDEXED BY " + DECISION_INDEX
+        sql = "SELECT " + ",".join(fields) + " FROM " + table + index + (" WHERE " + where if where else "") + " LIMIT ?"
         for row in self.conn.execute(sql, (*parameters, limit + 1)):
             if len(output) >= limit:
                 raise ReadBudget("RETROSPECTIVE_" + table.upper() + "_ROW_BUDGET")
@@ -176,9 +193,15 @@ def _entry(read, position, features, gates, buys):
                 and gate["technical_gate"] == "APPROVE" and gate["patrimonial_gate"] == "APPROVE"]
     if approved and result["state"] == "HISTORICAL_INPUTS_NOT_RETAINED":
         result.update(state="RECORDED_GATE_ADMISSION", reason="MUTABLE_GATE_RECEIPT_ONLY")
-    result["economic_correctness"] = ("RECORDED_GATE_PASSED" if any(
-        _object(gate["detail_json"]).get("economics", {}).get("passed") is True
-        for gate in linked if isinstance(_object(gate["detail_json"]).get("economics"), dict)) else
+    outcomes = set()
+    for gate in linked:
+        economics = _object(gate["detail_json"]).get("economics")
+        if isinstance(economics, dict) and type(economics.get("passed")) is bool:
+            outcomes.add(economics["passed"])
+    result["economic_correctness"] = (
+        "RECORDED_GATE_CONFLICT" if len(outcomes) == 2 else
+        "RECORDED_GATE_PASSED" if True in outcomes else
+        "RECORDED_GATE_FAILED" if False in outcomes else
         "HISTORICAL_ECONOMIC_EXPECTATION_NOT_RETAINED")
     # A correct local ledger/admission does not establish expected profitability.
     result["edge_state"] = "NO_VERIFICADO"
@@ -220,6 +243,7 @@ def _exit(position, originals, triggers):
 def _operation(reader, position, fills, gates, originals, triggers, at):
     from cd_spot_ledger import partition
 
+    reader.phase = "OPERATION_RECONCILIATION"
     reader.check()
     key = position["paper_id"]
     legs = fills.get(key, [])
@@ -345,6 +369,7 @@ def _legacy_gate_reasons(reader):
     Hash and presence describe the original native reason. A safe derived
     class stays explicitly separate from an absent or human-written code.
     """
+    reader.phase = "LEGACY_GATE_REASONS"
     output = []
     for identifier in (108796, 109326, 111113, 112960):
         reader.check()
@@ -392,7 +417,7 @@ def _build(reader, identity, at, source):
     positions = reader.rows("paper_positions", "paper_id source strategy_version symbol asset_class market currency currency_source settlement status quantity entry_price entry_cost stop_price target_price opened_at closed_at exit_price exit_cost gross_pnl net_pnl close_reason features_json", MAX_POSITIONS)
     fills = reader.rows("paper_fills", "id paper_id source side filled_at quantity price costs slippage", MAX_FILLS)
     decisions = reader.rows("paper_decisions", "id source strategy_version decision_key decided_at symbol action score reason", MAX_DECISIONS,
-        where="source='PRODUCTION_PAPER' AND action IN ('BUY','SELL')")
+        where=DECISION_PREDICATE)
     gates = reader.rows("trade_gate_evaluations", "id evaluated_at decision_key symbol technical_gate ai_gate patrimonial_gate final_result reason paper_id detail_json", MAX_POSITIONS * 4, where="paper_id IS NOT NULL")
     originals = reader.rows("paper_exit_assessments", "paper_id phase evaluated_at clock_us evidence_json", MAX_POSITIONS, where="phase='ORIGINAL'")
     triggers = reader.rows("paper_exit_triggers", "paper_id cause evaluated_at book_at received_at threshold_price bid bid_size market_source", MAX_POSITIONS)
@@ -411,6 +436,7 @@ def _build(reader, identity, at, source):
         raise ReadBudget("RETROSPECTIVE_TOTAL_POSITION_BUDGET")
     if len(fills) + len(specialized["family_events"]) + len(specialized["fixed_income_cash_entries"]) > MAX_FILLS:
         raise ReadBudget("RETROSPECTIVE_TOTAL_EVENT_BUDGET")
+    reader.phase = "ROSTER"
     roster, bounds, invalid = _roster(positions, fills, decisions, specialized)
     ids = {row["paper_id"] for row in positions}
     orphans = [row for row in fills if row["paper_id"] not in ids]
@@ -501,6 +527,7 @@ def materialize(*, at, db_path=None, root=None):
                 raise
             reason = _error(exc) if isinstance(exc, ReadBudget) else "RETROSPECTIVE_QUERY_TIME_BUDGET"
             payload = {"schema": SCHEMA, "state": "NO_VERIFICADO", "reason": reason,
+                "failure_phase": reader.phase,
                 "source": "NATIVE_PAPER_WAL", "known_at": at.isoformat(), "dataset_id": identity["dataset_id"],
                 "coverage": {"all_retained_rows_read": False, "tables": reader.coverage}, "totals": None}
     after = source.stat()
@@ -515,4 +542,5 @@ def materialize(*, at, db_path=None, root=None):
                          "sessions": len(payload.get("roster", [])),
                          "first_session": payload["roster"][0]["session_date_art"] if payload.get("roster") else None,
                          "last_session": payload["roster"][-1]["session_date_art"] if payload.get("roster") else None,
-                         "unreconciled_positions": payload["totals"]["unreconciled_spot_positions"] if payload.get("totals") else None}}
+                         "unreconciled_positions": payload["totals"]["unreconciled_spot_positions"] if payload.get("totals") else None},
+            **({"failure_phase": payload["failure_phase"]} if "failure_phase" in payload else {})}

@@ -42,7 +42,7 @@ def _fci_metadata(store, now):
     """Inspect the already received typed FCI reference; never construct a client."""
     from rc6_fund_nav_history import (NATIVE_NAV_REFERENCE_POLICY, latest_eligible_nav, observed_history,
                                       observed_iol_redemption_terms, required_valuation_date)
-    from rc6_fund_paper_runtime import _reference
+    from rc6_fund_paper_runtime import _native_source, _reference
     from rc6_iol_family_reference import _fund_asset_reference_valid
 
     required = None
@@ -56,7 +56,7 @@ def _fci_metadata(store, now):
         if len(assets) > 256 or len(histories) > 256:
             raise ValueError("FCI_RELEASE_REFERENCE_READ_BUDGET")
         rows = []
-        valid_assets = valid_histories = terms_ready = required_ready = 0
+        valid_assets = valid_histories = terms_ready = required_ready = native_ars_inputs_verified = 0
         for symbol in sorted(assets):
             asset = assets[symbol]
             row = {"symbol": symbol, "nav_freshness": "NO_VERIFICADO"}
@@ -81,12 +81,28 @@ def _fci_metadata(store, now):
                            last_read_at=history["last_read_at"], last_read_state=history.get("last_read_state"),
                            nav_freshness=("REQUIRED_NAV_AVAILABLE" if selected is not None else
                                           "NAV_STALE" if last else "NO_DATED_NAV"))
+                if asset["currency"] == "ARS" and selected is not None and terms is not None:
+                    # Verify the same identity, source read, NAV and dated term
+                    # as the normal PAPER worker, without checking admission or
+                    # running any order or provider method.
+                    source = _native_source(ref, symbol, now)
+                    native_ars_inputs_verified += 1
+                    row["native_paper_source"] = {
+                        "state": "VERIFIED",
+                        "provider_bar_at": source["mark"]["provider_bar_at"],
+                        "nav_response_sha256": source["mark"]["reference"].split(":", 1)[0],
+                        "redemption_business_days": terms["business_days"],
+                        "terms_known_at": terms["known_at"],
+                        "terms_source": terms["source"],
+                        "terms_sha256": terms["source_sha256"],
+                    }
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 row["reason"] = _error(exc)
             if len(rows) < 64:
                 rows.append(row)
         return {"state": "OBSERVED" if valid_assets else "UNAVAILABLE", "native_assets": valid_assets, "nav_histories": valid_histories,
                 "dated_terms_ready": terms_ready, "required_nav_ready": required_ready,
+                "native_ars_inputs_verified": native_ars_inputs_verified,
                 "availability": "AVAILABLE" if required_ready else "UNAVAILABLE", "required_nav_date": required, "symbols": rows,
                 "minimum_nav_date": required, "availability_scope": "CAUSAL_NATIVE_NAV_ONLY", "paper_entry_authority": False,
                 "nav_reference_policy": NATIVE_NAV_REFERENCE_POLICY, "nav_reference_evaluated_at": now.isoformat(),
@@ -94,6 +110,7 @@ def _fci_metadata(store, now):
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return {"state": "NO_VERIFICADO", "reason": _error(exc), "native_assets": None,
                 "nav_histories": None, "dated_terms_ready": None, "required_nav_ready": None,
+                "native_ars_inputs_verified": None,
                 "availability": "UNAVAILABLE", "required_nav_date": required,
                 "minimum_nav_date": required, "availability_scope": "CAUSAL_NATIVE_NAV_ONLY", "paper_entry_authority": False,
                 "nav_reference_policy": NATIVE_NAV_REFERENCE_POLICY, "nav_reference_evaluated_at": now.isoformat(),

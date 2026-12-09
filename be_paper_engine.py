@@ -440,6 +440,9 @@ class PaperStore:
               strategy_version TEXT NOT NULL, decision_key TEXT NOT NULL UNIQUE,
               decided_at TEXT NOT NULL, symbol TEXT NOT NULL, action TEXT NOT NULL,
               score TEXT NOT NULL, reason TEXT NOT NULL, features_json TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS idx_paper_retrospective_intents
+              ON paper_decisions(id)
+              WHERE source='PRODUCTION_PAPER' AND action IN ('BUY','SELL');
             CREATE TABLE IF NOT EXISTS paper_positions(
               paper_id TEXT PRIMARY KEY, source TEXT NOT NULL, strategy_version TEXT NOT NULL,
               symbol TEXT NOT NULL, asset_class TEXT NOT NULL, settlement TEXT NOT NULL,

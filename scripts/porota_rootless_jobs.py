@@ -10,11 +10,14 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import re
 from shutil import disk_usage
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -34,6 +37,94 @@ from scripts.porota_rootless_host import (
 from scripts.rc6_candle_inmarket_evidence import JOURNAL_SCHEMA, PPI_SAMPLE_SOURCE, SAMPLE_SOURCE_BY_PROVIDER, journal_evidence
 
 POSTCLOSE = "porota-snapshot-postclose-rc6.service"
+LEARNING_COMPONENTS = ("counterfactual", "monthly", "paper_retrospective", "scalping", "fci")
+LEARNING_FAILURE_SCHEMA = "rc6.learning-release-failure.v1"
+LEARNING_CHILD_MAX_BYTES = 65536
+LEARNING_FAILURE_MAX_BYTES = 16384
+LEARNING_STATES = frozenset({"COMPLETE", "PARTIAL_SCOPE", "PARTIAL", "BLOCKED", "DEFERRED_ACTIVE_SESSION",
+                             "NOT_APPLICABLE", "OBSERVED", "NO_VERIFICADO", "UNAVAILABLE"})
+LEARNING_RESULTS = frozenset({"REFRESHED", "REFRESH_PARTIAL", "BLOCKED"})
+LEARNING_DECODE_STATES = frozenset({"DECODED", "UNAVAILABLE", "OVERSIZE", "INVALID_JSON", "NOT_OBJECT",
+                                    "DUPLICATE_KEY", "NONFINITE"})
+# Only local public guard codes cross this boundary. A provider message, even
+# if it happens to be uppercase, is never a diagnostic reason authority.
+LEARNING_REASON_CODES = frozenset("""
+UNCLASSIFIED_COMPONENT_REASON RUNTIME_SESSION_NOT_CLOSED
+VALUEERROR TYPEERROR KEYERROR OSERROR FILENOTFOUNDERROR PERMISSIONERROR OVERFLOWERROR
+OPERATIONALERROR DATABASEERROR INTEGRITYERROR INVALIDOPERATION SNAPSHOTERROR
+SQLITE_BUSY SQLITE_LOCKED SQLITE_INTERRUPT SQLITE_ERROR SQLITE_CORRUPT SQLITE_NOTADB
+SQLITE_READONLY SQLITE_FULL SQLITE_IOERR SQLITE_CANTOPEN SQLITE_CONSTRAINT SQLITE_SCHEMA
+LEARNING_RELEASE_PAPER_STATE_UNVERIFIED LEARNING_RELEASE_SOURCE_REPLACED
+LEARNING_RELEASE_PAPER_SAFETY_CONTRADICTION LEARNING_RELEASE_NATIVE_SOURCE_REQUIRED
+LEARNING_CUT_CLOCK_ROLLBACK LEARNING_POLICY_VERSION_DIVERGED LEARNING_WRITER_BUSY
+LEARNING_POLICY_RECEIPT_MISSING IMMUTABLE_DECISION_DIVERGED SESSION_COMPARISONS_DO_NOT_RECONCILE
+PAPER_SOURCE_DATABASE_UNVERIFIED PAPER_WAL_INDEX_UNAVAILABLE PAPER_SOURCE_REPLACED
+POSTCLOSE_CALENDAR_SESSION_UNAVAILABLE POSTCLOSE_PAPER_STATE_UNVERIFIED
+POSTCLOSE_PAPER_SAFETY_CONTRADICTION POSTCLOSE_SESSION_REQUIRED
+DECISION_TIMEZONE_MISSING DECISION_SESSION_INDEX_REQUIRED DECISION_CLOCK_AFTER_CLOSE_CUT
+DECISION_KEY_MISSING DECISION_SESSION_READ_BUDGET DECISION_PAYLOAD_READ_BUDGET
+MONTHLY_CLOCK_UNVERIFIED MONTHLY_AMOUNT_UNVERIFIED MONTHLY_POSITION_FILL_READ_BUDGET
+MONTHLY_POSITION_FILL_SIDE_UNVERIFIED MONTHLY_POSITION_CURRENCY_UNVERIFIED
+MONTHLY_CLOSE_POSITION_FEATURES_UNVERIFIED MONTHLY_ENTRY_FILL_UNVERIFIED MONTHLY_CLOSE_NOT_RECONCILED
+MONTHLY_CLOSE_AMOUNT_UNVERIFIED MONTHLY_PAPER_SOURCE_UNVERIFIED MONTHLY_POSTCLOSE_PAPER_REQUIRED
+MONTHLY_PAPER_SAFETY_CONTRADICTION MONTHLY_PAPER_STATE_UNVERIFIED MONTHLY_PAPER_SOURCE_REPLACED
+MONTHLY_CUT_CLOCK_ROLLBACK IPC_PUBLICATION_READ_BUDGET IPC_PUBLICATION_CLOCK_ROLLBACK
+RETROSPECTIVE_NATIVE_SOURCE_UNVERIFIED RETROSPECTIVE_PAPER_SAFETY_CONTRADICTION
+RETROSPECTIVE_PAPER_STATE_UNVERIFIED RETROSPECTIVE_NATIVE_SOURCE_REPLACED
+RETROSPECTIVE_NATIVE_LEDGER_TABLES_REQUIRED RETROSPECTIVE_QUERY_TIME_BUDGET
+RETROSPECTIVE_DECISION_INDEX_REQUIRED
+RETROSPECTIVE_TOTAL_POSITION_BUDGET RETROSPECTIVE_TOTAL_EVENT_BUDGET RETROSPECTIVE_JSON_READ_BUDGET
+RETROSPECTIVE_REPORT_BYTE_BUDGET RETROSPECTIVE_AMOUNT_UNVERIFIED
+RETROSPECTIVE_PAPER_POSITIONS_ROW_BUDGET RETROSPECTIVE_PAPER_FILLS_ROW_BUDGET
+RETROSPECTIVE_PAPER_DECISIONS_ROW_BUDGET RETROSPECTIVE_TRADE_GATE_EVALUATIONS_ROW_BUDGET
+RETROSPECTIVE_PAPER_EXIT_ASSESSMENTS_ROW_BUDGET RETROSPECTIVE_PAPER_EXIT_TRIGGERS_ROW_BUDGET
+RETROSPECTIVE_PAPER_CAUCIONES_ROW_BUDGET RETROSPECTIVE_PAPER_FAMILY_LIFECYCLE_ROW_BUDGET
+RETROSPECTIVE_PAPER_FAMILY_LIFECYCLE_EVENTS_ROW_BUDGET RETROSPECTIVE_PAPER_FUTURE_POSITIONS_ROW_BUDGET
+RETROSPECTIVE_PAPER_FI_CASH_ENTRIES_ROW_BUDGET
+SCALPING_RETROSPECTIVE_IDENTITY_INVALID SCALPING_RECORDED_COMPARISON_INVALID
+SCALPING_RECORDED_COMPARISON_SCOPE_MISMATCH SCALPING_RECORDED_COMPARISON_INCONSISTENT
+SCALPING_RETROSPECTIVE_PAPER_STATE_UNVERIFIED SCALPING_RETROSPECTIVE_LOCK_UNSAFE
+SCALPING_RETROSPECTIVE_BUSY SCALPING_RETROSPECTIVE_LEARNING_SOURCE_ALIAS
+SCALPING_RETROSPECTIVE_CAPTURE_REWIND SCALPING_RETROSPECTIVE_SOURCE_ROSTER_CHANGED
+SCALPING_RETROSPECTIVE_CANDIDATE_COHORT_CHANGED SCALPING_CYCLE_CLOCK_INVALID
+SCALPING_RECORDED_COUNT_INVALID SCALPING_CYCLE_DETAIL_INVALID SCALPING_CYCLE_EVALUATION_CLOCK_INVALID
+SCALPING_RETROSPECTIVE_ROW_ACCOUNTING_FAILED SCALPING_RETROSPECTIVE_TIME_BUDGET
+SCALPING_RETROSPECTIVE_PREPARED_REPORT_UNVERIFIED SCALPING_RETROSPECTIVE_SOURCE_UNVERIFIED
+SCALPING_RETROSPECTIVE_SOURCE_REPLACED SCALPING_RETROSPECTIVE_REPORT_BYTE_BUDGET
+SCALPING_RETROSPECTIVE_COMPLETION_BUDGET_INVALID
+FCI_NATIVE_IDENTITY_OR_HISTORY_MISSING FCI_RELEASE_REFERENCE_READ_BUDGET FCI_NATIVE_IDENTITY_UNVERIFIED
+""".split())
+# Extended SQLite errors (for example SQLITE_IOERR_FSYNC) are enumerated by
+# the local driver, rather than accepted from a free-form error string.
+LEARNING_REASON_CODES |= frozenset(name for name, value in vars(sqlite3).items()
+                                   if name.startswith("SQLITE_") and type(value) is int)
+LEARNING_COUNTERS = {
+    "counterfactual": ("inspected", "decisions", "auxiliary", "revision"), "monthly": (),
+    "paper_retrospective": ("positions", "fills", "simulated_order_intents"),
+    "scalping": ("candidate_rows", "cycle_rows", "reported_cycle_evaluations", "exactly_linked_candidates",
+                 "ambiguous_cycle_claims", "unlinked_candidate_rows", "invalid_candidate_identity_rows",
+                 "invalid_candidate_clock_rows", "invalid_cycle_rows", "future_candidate_rows_excluded",
+                 "future_cycle_rows_excluded", "comparable_candidate_rows", "candidate_comparison_unavailable",
+                 "candidate_linkage_not_assessed"),
+    "fci": ("native_assets", "nav_histories", "dated_terms_ready", "required_nav_ready", "native_ars_inputs_verified"),
+}
+LEARNING_P7_FAILURE_PHASES = frozenset({
+    "PAPER_POSITIONS", "PAPER_FILLS", "PAPER_DECISIONS", "TRADE_GATE_EVALUATIONS", "PAPER_EXIT_ASSESSMENTS",
+    "PAPER_EXIT_TRIGGERS", "PAPER_CAUCIONES", "PAPER_FAMILY_LIFECYCLE", "PAPER_FAMILY_LIFECYCLE_EVENTS",
+    "PAPER_FUTURE_POSITIONS", "PAPER_FI_CASH_ENTRIES", "OPERATION_RECONCILIATION", "ROSTER", "LEGACY_GATE_REASONS",
+})
+LEARNING_COVERAGE_BOOLS = frozenset({"all_retained_rows_read", "all_retained_rows_scanned", "cycle_capture_complete",
+                                      "candidate_linkage_finalized"})
+LEARNING_COVERAGE_INTS = frozenset({"sessions", "unreconciled_positions", "candidate_source_rows",
+                                    "candidate_rows_scanned", "cycle_source_rows", "cycle_rows_scanned",
+                                    "candidate_upper_id", "cycle_upper_rowid", "scanned_rows",
+                                    "continuation_run_id", "continuation_candidate_cursor", "continuation_cycle_cursor"})
+
+
+class LearningReleaseFailure(Hold):
+    def __init__(self, reason, diagnostics):
+        super().__init__(reason)
+        self.diagnostics = diagnostics
 
 DOCKER_JOBS = {
     "porota-candle-integrity-rc6.service": ("observer", (("python", "/app/rc6_candle_integrity.py"),)),
@@ -416,33 +507,25 @@ def fund_collection_receipt(raw):
     return result
 
 
-def learning_release_receipt_valid(details, source_sha):
-    """A refreshed hook is technical evidence; per-source availability stays explicit."""
-    if (not isinstance(details, dict) or details.get("schema") != "rc6.learning-release-refresh.v1"
-            or details.get("source") != "RC6_RELEASE_EVIDENCE" or details.get("release_sha") != source_sha
-            or details.get("state") not in {"COMPLETE", "PARTIAL_SCOPE"} or details.get("result") != "REFRESHED"
-            or type(details.get("exit_code")) is not int or details["exit_code"] != 0
-            or type(details.get("real_orders_sent")) is not int or details["real_orders_sent"] != 0
-            or instant(details.get("known_at")) is None):
+def _learning_component_valid(key, value):
+    if not isinstance(value, dict) or not isinstance(value.get("state"), str):
         return False
-    for key in ("counterfactual", "monthly"):
-        value = details.get(key)
-        if not isinstance(value, dict) or value.get("state") not in {"COMPLETE", "DEFERRED_ACTIVE_SESSION", "NOT_APPLICABLE"}:
+    if key in {"counterfactual", "monthly"}:
+        if value.get("state") not in {"COMPLETE", "DEFERRED_ACTIVE_SESSION", "NOT_APPLICABLE"}:
             return False
         if value["state"] == "DEFERRED_ACTIVE_SESSION" and value.get("reason") != "RUNTIME_SESSION_NOT_CLOSED":
             return False
-        if key == "counterfactual" and value["state"] == "COMPLETE" and any(
-                type(value.get(name)) is not int or value[name] < 0 for name in ("inspected", "decisions", "auxiliary")):
-            return False
-        if key == "monthly" and value["state"] == "COMPLETE" and (not isinstance(value.get("revisions"), dict)
-                or any(type(number) is not int or number < 1 for number in value["revisions"].values())):
-            return False
-    for key, states in (("paper_retrospective", {"COMPLETE"}), ("scalping", {"OBSERVED", "PARTIAL"})):
-        value = details.get(key)
-        if (not isinstance(value, dict) or value.get("state") not in states or not isinstance(value.get("counts"), dict)
-                or any(number is not None and (type(number) is not int or number < 0) for number in value["counts"].values())):
-            return False
-    fci = details.get("fci")
+        if key == "counterfactual" and value["state"] == "COMPLETE":
+            return all(type(value.get(name)) is int and value[name] >= 0
+                       for name in ("inspected", "decisions", "auxiliary"))
+        return not (key == "monthly" and value["state"] == "COMPLETE" and
+                    (not isinstance(value.get("revisions"), dict) or
+                     any(type(number) is not int or number < 1 for number in value["revisions"].values())))
+    if key in {"paper_retrospective", "scalping"}:
+        states = {"COMPLETE"} if key == "paper_retrospective" else {"OBSERVED", "PARTIAL"}
+        return (value.get("state") in states and isinstance(value.get("counts"), dict) and
+                all(number is None or type(number) is int and number >= 0 for number in value["counts"].values()))
+    fci = value
     names = ("native_assets", "nav_histories", "dated_terms_ready", "required_nav_ready")
     if (not isinstance(fci, dict) or not all(name in fci for name in names)
             or fci.get("state") not in {"OBSERVED", "UNAVAILABLE", "NO_VERIFICADO"}
@@ -455,6 +538,211 @@ def learning_release_receipt_valid(details, source_sha):
             and fci["dated_terms_ready"] <= fci["native_assets"]
             and fci.get("availability") == ("AVAILABLE" if fci["required_nav_ready"] else "UNAVAILABLE")
             and (fci["native_assets"] > 0 if fci["state"] == "OBSERVED" else fci["native_assets"] == 0))
+
+
+def learning_release_receipt_checks(details, source_sha):
+    """Name the existing acceptance predicates without changing their meaning."""
+    row = details if isinstance(details, dict) else {}
+    checks = {
+        "object": isinstance(details, dict), "schema": row.get("schema") == "rc6.learning-release-refresh.v1",
+        "source": row.get("source") == "RC6_RELEASE_EVIDENCE", "release_sha": row.get("release_sha") == source_sha,
+        "state": isinstance(row.get("state"), str) and row["state"] in {"COMPLETE", "PARTIAL_SCOPE"},
+        "result": row.get("result") == "REFRESHED",
+        "exit_code": type(row.get("exit_code")) is int and row["exit_code"] == 0,
+        "real_orders_sent": type(row.get("real_orders_sent")) is int and row["real_orders_sent"] == 0,
+        "known_at": instant(row.get("known_at")) is not None,
+    }
+    checks.update({key: _learning_component_valid(key, row.get(key)) for key in LEARNING_COMPONENTS})
+    return checks
+
+
+def learning_release_receipt_valid(details, source_sha):
+    """A refreshed hook is technical evidence; per-source availability stays explicit."""
+    return all(learning_release_receipt_checks(details, source_sha).values())
+
+
+def _learning_child(raw):
+    """Decode one bounded child reply; return public parser status, never text."""
+    if not isinstance(raw, str):
+        return None, "UNAVAILABLE", None
+    if len(raw) > LEARNING_CHILD_MAX_BYTES:
+        return None, "OVERSIZE", None
+    try:
+        encoded = raw.encode("utf-8")
+    except UnicodeError:
+        return None, "INVALID_JSON", None
+    if len(encoded) > LEARNING_CHILD_MAX_BYTES:
+        return None, "OVERSIZE", encoded
+    def distinct(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("DUPLICATE_KEY")
+            result[key] = value
+        return result
+    def reject(_):
+        raise ValueError("NONFINITE")
+    def number(value):
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError("NONFINITE")
+        return result
+    try:
+        value = json.loads(encoded, object_pairs_hook=distinct, parse_constant=reject, parse_float=number)
+    except (ValueError, RecursionError) as exc:
+        reason = str(exc) if str(exc) in {"DUPLICATE_KEY", "NONFINITE"} else "INVALID_JSON"
+        return None, reason, encoded
+    return (value, "DECODED", encoded) if type(value) is dict else (None, "NOT_OBJECT", encoded)
+
+
+def _learning_integer(value, *, signed=False):
+    return type(value) is int and (-255 if signed else 0) <= value <= (255 if signed else 2**63 - 1)
+
+
+def _learning_clock(value):
+    parsed = instant(value) if isinstance(value, str) and len(value) <= 80 else None
+    return parsed.astimezone(timezone.utc).isoformat() if parsed is not None else None
+
+
+def _learning_reason(value):
+    return value if isinstance(value, str) and value in LEARNING_REASON_CODES else (
+        None if value is None else "UNCLASSIFIED_COMPONENT_REASON")
+
+
+def _learning_component_summary(key, value):
+    row = value if isinstance(value, dict) else {}
+    state = row.get("state")
+    phase = row.get("failure_phase")
+    result = {"state": state if isinstance(state, str) and state in LEARNING_STATES else "NO_VERIFICADO",
+              "state_recognized": isinstance(state, str) and state in LEARNING_STATES,
+              "reason": _learning_reason(row.get("reason")), "counts": {}, "invalid_counters": [], "coverage": {},
+              "failure_phase": (phase if key == "paper_retrospective" and isinstance(phase, str)
+                                and phase in LEARNING_P7_FAILURE_PHASES else None)}
+    counts = row.get("counts") if isinstance(row.get("counts"), dict) else row
+    for name in LEARNING_COUNTERS[key]:
+        if name not in counts:
+            continue
+        value = counts[name]
+        if value is None or _learning_integer(value):
+            result["counts"][name] = value
+        else:
+            result["invalid_counters"].append(name)
+    coverage = row.get("coverage") if isinstance(row.get("coverage"), dict) else {}
+    for name in LEARNING_COVERAGE_BOOLS:
+        if type(coverage.get(name)) is bool:
+            result["coverage"][name] = coverage[name]
+    for name in LEARNING_COVERAGE_INTS:
+        if _learning_integer(coverage.get(name)):
+            result["coverage"][name] = coverage[name]
+    continuation = coverage.get("continuation")
+    if isinstance(continuation, dict):
+        for name in ("run_id", "candidate_cursor", "cycle_cursor"):
+            if _learning_integer(continuation.get(name)):
+                result["coverage"]["continuation_" + name] = continuation[name]
+        if isinstance(continuation.get("stage"), str) and continuation["stage"] in {"CYCLES", "CANDIDATES", "DONE", "MISSING"}:
+            result["coverage"]["continuation_stage"] = continuation["stage"]
+    return result
+
+
+def learning_failure_diagnostic(current, learned, details, decode_state, encoded):
+    """Keep the failed component and exact fixed guard through the host relay."""
+    row = details if isinstance(details, dict) else {}
+    checks = {"child_exit": type(learned.returncode) is int and learned.returncode == 0,
+              "receipt_decode": decode_state == "DECODED", **learning_release_receipt_checks(details, current["source_sha"])}
+    observed_sha = row.get("release_sha")
+    state, result = row.get("state"), row.get("result")
+    return {"schema": LEARNING_FAILURE_SCHEMA, "source": "RC6_RELEASE_EVIDENCE",
+            **{name: current.get(name) for name in ("source_sha", "source_tree", "image_id", "attempt")},
+            "child_exit_code": learned.returncode if _learning_integer(learned.returncode, signed=True) else None,
+            "child_stdout_bytes": len(encoded) if encoded is not None else None,
+            "child_stdout_sha256": sha256(encoded).hexdigest() if encoded is not None else None,
+            "decode_state": decode_state, "known_at": _learning_clock(row.get("known_at")),
+            "receipt_source_sha": observed_sha if isinstance(observed_sha, str) and re.fullmatch(r"[0-9a-f]{40}", observed_sha) else None,
+            "receipt_state": state if isinstance(state, str) and state in LEARNING_STATES else None,
+            "receipt_result": result if isinstance(result, str) and result in LEARNING_RESULTS else None,
+            "receipt_exit_code": row["exit_code"] if _learning_integer(row.get("exit_code"), signed=True) else None,
+            "receipt_real_orders_sent": row["real_orders_sent"] if _learning_integer(row.get("real_orders_sent")) else None,
+            "reason": _learning_reason(row.get("reason")), "checks": checks,
+            "failed_checks": sorted(name for name, valid in checks.items() if not valid),
+            "components": {key: _learning_component_summary(key, row.get(key)) for key in LEARNING_COMPONENTS}}
+
+
+def _learning_failure_receipt_valid(value, release):
+    """Independent bounded contract used again by the Actions host reader."""
+    keys = {"schema", "source", "source_sha", "source_tree", "image_id", "attempt", "child_exit_code",
+            "child_stdout_bytes", "child_stdout_sha256", "decode_state", "known_at", "receipt_source_sha",
+            "receipt_state", "receipt_result", "receipt_exit_code", "receipt_real_orders_sent", "reason", "checks", "failed_checks", "components"}
+    if not isinstance(value, dict) or set(value) != keys:
+        return False
+    try:
+        encoded = json.dumps(value, allow_nan=False).encode()
+    except (ValueError, TypeError, RecursionError):
+        return False
+    if (len(encoded) > LEARNING_FAILURE_MAX_BYTES or value["schema"] != LEARNING_FAILURE_SCHEMA
+            or value["source"] != "RC6_RELEASE_EVIDENCE" or any(value[name] != release.get(name)
+               for name in ("source_sha", "source_tree", "image_id"))):
+        return False
+    if release.get("attempt") is not None and value["attempt"] != release["attempt"]:
+        return False
+    for name, pattern in (("source_sha", r"[0-9a-f]{40}"), ("source_tree", r"[0-9a-f]{40}"),
+                          ("image_id", r"sha256:[0-9a-f]{64}"), ("attempt", r"[0-9]{1,20}-[0-9]{1,6}"),
+                          ("receipt_source_sha", r"[0-9a-f]{40}"), ("child_stdout_sha256", r"[0-9a-f]{64}")):
+        raw = value[name]
+        if raw is None and name in {"attempt", "receipt_source_sha", "child_stdout_sha256"}:
+            continue
+        if not isinstance(raw, str) or not re.fullmatch(pattern, raw):
+            return False
+    if any(value[name] is not None and not _learning_integer(value[name], signed=True)
+           for name in ("child_exit_code", "receipt_exit_code")):
+        return False
+    if value["receipt_real_orders_sent"] is not None and not _learning_integer(value["receipt_real_orders_sent"]):
+        return False
+    size = value["child_stdout_bytes"]
+    if (size is not None and (not _learning_integer(size) or size > 4 * LEARNING_CHILD_MAX_BYTES)
+            or (size is None) != (value["child_stdout_sha256"] is None)
+            or not isinstance(value["decode_state"], str) or value["decode_state"] not in LEARNING_DECODE_STATES
+            or value["known_at"] is not None and _learning_clock(value["known_at"]) != value["known_at"]
+            or value["receipt_state"] is not None and value["receipt_state"] not in LEARNING_STATES
+            or value["receipt_result"] is not None and value["receipt_result"] not in LEARNING_RESULTS
+            or value["reason"] is not None and value["reason"] not in LEARNING_REASON_CODES):
+        return False
+    checks = value["checks"]
+    expected = {"child_exit", "receipt_decode", *learning_release_receipt_checks(None, release["source_sha"])}
+    if (not isinstance(checks, dict) or set(checks) != expected or any(type(v) is not bool for v in checks.values())
+            or value["failed_checks"] != sorted(name for name, valid in checks.items() if not valid) or not value["failed_checks"]):
+        return False
+    components = value["components"]
+    if not isinstance(components, dict) or set(components) != set(LEARNING_COMPONENTS):
+        return False
+    for key, row in components.items():
+        if (not isinstance(row, dict) or set(row) != {"state", "state_recognized", "reason", "counts", "invalid_counters", "coverage", "failure_phase"}
+                or not isinstance(row["state"], str) or row["state"] not in LEARNING_STATES
+                or type(row["state_recognized"]) is not bool
+                or row["reason"] is not None and row["reason"] not in LEARNING_REASON_CODES):
+            return False
+        if row["failure_phase"] is not None and (key != "paper_retrospective"
+                or row["failure_phase"] not in LEARNING_P7_FAILURE_PHASES):
+            return False
+        counts, invalid, coverage = row["counts"], row["invalid_counters"], row["coverage"]
+        if (not isinstance(counts, dict) or not set(counts) <= set(LEARNING_COUNTERS[key])
+                or any(v is not None and not _learning_integer(v) for v in counts.values())
+                or not isinstance(invalid, list) or len(invalid) != len(set(invalid))
+                or any(not isinstance(v, str) or v not in LEARNING_COUNTERS[key] for v in invalid)
+                or not isinstance(coverage, dict) or not set(coverage) <= LEARNING_COVERAGE_BOOLS | LEARNING_COVERAGE_INTS | {"continuation_stage"}):
+            return False
+        for name, raw in coverage.items():
+            if (name in LEARNING_COVERAGE_BOOLS and type(raw) is not bool
+                    or name in LEARNING_COVERAGE_INTS and not _learning_integer(raw)
+                    or name == "continuation_stage" and raw not in {"CYCLES", "CANDIDATES", "DONE", "MISSING"}):
+                return False
+    return True
+
+
+def learning_failure_receipt_valid(value, release):
+    try:
+        return _learning_failure_receipt_valid(value, release)
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return False
 
 
 def native_eod_receipt(raw, source_sha):
@@ -523,18 +811,24 @@ def run_release_evidence(*, root=Path("/opt/porota-trading"), identity=None):
                      "python", "-B", "/app/rc6_iol_daily_eod.py", timeout=30)
         require(native.returncode == 0, "NATIVE_EOD_RELEASE_REFRESH_FAILED")
         native_eod = native_eod_receipt(native.stdout, current["source_sha"])
-        learned = manager.docker.command_result("container", "exec", current["roles"]["observer"],
-                    "python", "-B", "-m", "scripts.rc6_learning_release_refresh", timeout=150)
-        try:
-            require(len(learned.stdout or "") <= 65536, "LEARNING_RELEASE_RECEIPT_OVERSIZE")
-            details = json.loads(learned.stdout)
-        except (ValueError, TypeError):
-            raise Hold("LEARNING_RELEASE_RECEIPT_INVALID") from None
-        require(learned.returncode == 0 and learning_release_receipt_valid(details, current["source_sha"]),
-                "LEARNING_RELEASE_REFRESH_INCOMPLETE")
-        details["native_eod"] = native_eod
+        # Technical M0/M1 evidence does not depend on P7/P8 reconstruction.
+        # Publish the same existing daily producer even when learning later
+        # fails; that failure still blocks the integral release acceptance.
+        require(database_snapshot(root / DB_RELATIVE) == before, "PAPER_RELEASE_DATABASE_IDENTITY_CHANGED")
         execute_commands(manager, current, "dashboard",
                          (("python", "-B", "/app/az_maintenance_job.py", "validation_projection"),), timeout=90)
+        learned = manager.docker.command_result("container", "exec", current["roles"]["observer"],
+                    "python", "-B", "-m", "scripts.rc6_learning_release_refresh", timeout=150)
+        details, decode_state, encoded = _learning_child(learned.stdout)
+        if (decode_state != "DECODED" or type(learned.returncode) is not int or learned.returncode != 0
+                or not learning_release_receipt_valid(details, current["source_sha"])):
+            reason = ("LEARNING_RELEASE_RECEIPT_OVERSIZE" if decode_state == "OVERSIZE" else
+                      "LEARNING_RELEASE_RECEIPT_INVALID" if decode_state != "DECODED" else
+                      "LEARNING_RELEASE_REFRESH_INCOMPLETE")
+            diagnostic = learning_failure_diagnostic(current, learned, details, decode_state, encoded)
+            require(learning_failure_receipt_valid(diagnostic, current), "LEARNING_FAILURE_DIAGNOSTIC_INVALID")
+            raise LearningReleaseFailure(reason, diagnostic)
+        details["native_eod"] = native_eod
         require(database_snapshot(root / DB_RELATIVE) == before, "PAPER_RELEASE_DATABASE_IDENTITY_CHANGED")
         return {"schema": "porota.rootless.job.v1", "state": "EXECUTED",
                 "source_sha": current["source_sha"], "source_tree": current["source_tree"],
@@ -764,6 +1058,8 @@ def main(argv=None):
         return result["exit_code"]
     except Exception as exc:
         evidence = failure_evidence(exc) if isinstance(exc, Hold) else {"failure_signature": "UNCLASSIFIED_SCHEDULER_FAILURE"}
+        if isinstance(exc, LearningReleaseFailure):
+            evidence["learning_failure"] = exc.diagnostics
         reason = evidence["failure_signature"]
         print(json.dumps({"schema": "porota.rootless.job.v1", "state": "SKIPPED" if reason == "DEPLOY_IN_PROGRESS" else "BLOQUEADO",
                           **evidence, "unit": args.unit}))

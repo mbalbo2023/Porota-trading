@@ -1,5 +1,6 @@
 """Native daily-bar clocks and bounded diagnostics, without market authority."""
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
 import math
@@ -10,7 +11,8 @@ from co_market_sessions_hf6 import TZ
 
 
 DIAGNOSTIC_SCHEMA = "rc6.iol.daily-normalization-diagnostic.v1"
-DAILY_BAR_POLICY_VERSION = "rc6.iol.daily-bar-clock.v2"
+DAILY_BAR_POLICY_VERSION = "rc6.iol.daily-bar-clock.v3"
+MAX_DAILY_SOURCE_ROWS = 366
 ROOT_FIELDS = ("symbol", "market", "currency", "total_bars", "bars")
 BAR_FIELDS = ("symbol", "market", "currency", "timestamp", "datetime", "time", "date",
               "open", "high", "low", "close", "volume")
@@ -64,6 +66,127 @@ def daily_bar_clock(row):
         if type(raw) is not str or raw != day.isoformat() or day != stamp.astimezone(TZ).date():
             raise ValueError("IOL_DAILY_BAR_DATE_EPOCH_MISMATCH")
     return stamp
+
+
+def daily_rows_in_window(rows, start, end, received_at):
+    """Validate every source clock, then select the requested ART dates.
+
+    A provider's envelope count is not the number of distinct requested days.
+    Identity must be checked by the caller for all rows before this selection.
+    No row is re-dated and a future or malformed clock still rejects the read.
+    """
+    at = aware_datetime(received_at)
+    if (not isinstance(rows, list) or len(rows) > MAX_DAILY_SOURCE_ROWS
+            or type(start) is not date or type(end) is not date or not start <= end):
+        raise ValueError("IOL_DAILY_BAR_ROW_OR_WINDOW_BUDGET")
+    selected, outside = [], {}
+    for row in rows:
+        stamp = daily_bar_clock(row)
+        if stamp > at:
+            raise ValueError("IOL_DAILY_BAR_FUTURE_SOURCE_CLOCK")
+        day = stamp.astimezone(TZ).date()
+        if start <= day <= end:
+            selected.append((day.isoformat(), stamp, row))
+        else:
+            key = day.isoformat()
+            outside[key] = outside.get(key, 0) + 1
+    dates = {day for day, _, _ in selected}
+    summary = {"schema": "rc6.iol.daily-window-selection.v1", "policy": DAILY_BAR_POLICY_VERSION,
+        "requested_from": start.isoformat(), "requested_to": end.isoformat(), "raw_rows": len(rows),
+        "in_window_rows": len(selected), "outside_window_rows": len(rows)-len(selected),
+        "unique_selected_dates": len(dates), "equivalent_rows_coalesced": len(selected)-len(dates),
+        "outside_dates": dict(sorted(outside.items())),
+        "representative_clock_policy": "EARLIEST_SOURCE_CLOCK_OF_IDENTICAL_DAILY_VALUES"}
+    return selected, summary
+
+
+def valid_daily_selection(value, *, start, end, selected_dates):
+    if not isinstance(value, dict) or set(value) != {"schema", "policy", "requested_from", "requested_to",
+            "raw_rows", "in_window_rows", "outside_window_rows", "unique_selected_dates", "equivalent_rows_coalesced",
+            "outside_dates", "representative_clock_policy"}:
+        return False
+    if (value["schema"] != "rc6.iol.daily-window-selection.v1" or value["policy"] != DAILY_BAR_POLICY_VERSION
+            or value["requested_from"] != start or value["requested_to"] != end
+            or value["representative_clock_policy"] != "EARLIEST_SOURCE_CLOCK_OF_IDENTICAL_DAILY_VALUES"):
+        return False
+    keys = ("raw_rows", "in_window_rows", "outside_window_rows", "unique_selected_dates", "equivalent_rows_coalesced")
+    if any(type(value[k]) is not int or not 0 <= value[k] <= MAX_DAILY_SOURCE_ROWS for k in keys):
+        return False
+    outside = value["outside_dates"]
+    if not isinstance(outside, dict) or len(outside) > MAX_DAILY_SOURCE_ROWS:
+        return False
+    try:
+        if any(date.fromisoformat(k).isoformat() != k or start <= k <= end or type(v) is not int or v < 1
+               for k, v in outside.items()):
+            return False
+    except (ValueError, TypeError):
+        return False
+    return (value["raw_rows"] == value["in_window_rows"] + value["outside_window_rows"]
+        and sum(outside.values()) == value["outside_window_rows"]
+        and value["unique_selected_dates"] == selected_dates
+        and value["equivalent_rows_coalesced"] == value["in_window_rows"] - selected_dates)
+
+
+def _financial_tuple(row, fields):
+    values = []
+    try:
+        for key in fields:
+            raw = row[key]
+            if isinstance(raw, bool):
+                return None
+            number = Decimal(str(raw))
+            if not number.is_finite() or abs(number.adjusted()) > 100:
+                return None
+            values.append(number)
+    except (KeyError, InvalidOperation, TypeError, ValueError):
+        return None
+    return tuple(values)
+
+
+def daily_bar_layout(raw):
+    """Bounded cardinality diagnostics: dates/counts only, no quote values."""
+    rows = raw.get("bars") if isinstance(raw, dict) else None
+    rows = rows if isinstance(rows, list) else []
+    groups, invalid = {}, 0
+    for row in rows[:MAX_DAILY_SOURCE_ROWS]:
+        try:
+            stamp = daily_bar_clock(row)
+        except (ValueError, TypeError, KeyError, OverflowError):
+            invalid += 1
+            continue
+        key = stamp.astimezone(TZ).date().isoformat()
+        group = groups.setdefault(key, {"rows": 0, "clocks": set(), "nav": set(), "ohlcv": set()})
+        group["rows"] += 1
+        group["clocks"].add(stamp.isoformat())
+        for name, fields in (("nav", ("close",)), ("ohlcv", ("open", "high", "low", "close", "volume"))):
+            values = _financial_tuple(row, fields)
+            if values is not None:
+                group[name].add(values)
+    return {"scanned_rows": min(len(rows), MAX_DAILY_SOURCE_ROWS), "invalid_clock_rows": invalid,
+        "unique_native_dates": len(groups), "truncated": len(rows) > MAX_DAILY_SOURCE_ROWS or len(groups) > 12,
+        "dates": [{"valuation_date": key, "rows": group["rows"], "unique_source_clocks": len(group["clocks"]),
+                   "distinct_nav_values": len(group["nav"]), "distinct_ohlcv_values": len(group["ohlcv"])}
+                  for key, group in sorted(groups.items())[:12]]}
+
+
+def valid_bar_layout(value):
+    if not isinstance(value, dict) or set(value) != {"scanned_rows", "invalid_clock_rows", "unique_native_dates", "truncated", "dates"}:
+        return False
+    if (any(type(value[k]) is not int or not 0 <= value[k] <= MAX_DAILY_SOURCE_ROWS
+            for k in ("scanned_rows", "invalid_clock_rows", "unique_native_dates")) or type(value["truncated"]) is not bool
+            or not isinstance(value["dates"], list) or len(value["dates"]) > 12):
+        return False
+    for row in value["dates"]:
+        if not isinstance(row, dict) or set(row) != {"valuation_date", "rows", "unique_source_clocks", "distinct_nav_values", "distinct_ohlcv_values"}:
+            return False
+        try:
+            if date.fromisoformat(row["valuation_date"]).isoformat() != row["valuation_date"]:
+                return False
+        except (TypeError, ValueError):
+            return False
+        if any(type(v) is not int or not 0 <= v <= MAX_DAILY_SOURCE_ROWS for k, v in row.items() if k != "valuation_date"):
+            return False
+    return True
 
 
 def _kind(value):
@@ -127,12 +250,15 @@ def normalization_diagnostic(raw, reason):
         "declared_row_count": count if type(count) is int and 0 <= count <= 1048576 else None,
         "root_field_types": {key: _kind(source[key]) if key in source else "ABSENT" for key in ROOT_FIELDS},
         "first_bar_field_types": {key: _kind(sample[key]) if key in sample else "ABSENT" for key in BAR_FIELDS},
-        "clock_flags": _clock_flags(sample)}
+        "clock_flags": _clock_flags(sample), "bar_layout": daily_bar_layout(raw)}
 
 
 def valid_normalization_diagnostic(value):
-    if not isinstance(value, dict) or set(value) != {"schema", "specific_validation_reason", "hash_scope", "response_sha256",
-            "row_count", "declared_row_count", "root_field_types", "first_bar_field_types", "clock_flags"}:
+    base = {"schema", "specific_validation_reason", "hash_scope", "response_sha256",
+            "row_count", "declared_row_count", "root_field_types", "first_bar_field_types", "clock_flags"}
+    if not isinstance(value, dict) or set(value) not in (base, base | {"bar_layout"}):
+        return False
+    if "bar_layout" in value and not valid_bar_layout(value["bar_layout"]):
         return False
     if (value["schema"] != DIAGNOSTIC_SCHEMA or value["hash_scope"] != "CANONICAL_DECODED_DAILY_RESPONSE"
             or type(value["specific_validation_reason"]) is not str or not REASON.fullmatch(value["specific_validation_reason"])

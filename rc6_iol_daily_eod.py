@@ -25,7 +25,8 @@ import ak_byma_calendar as calendar
 from bs_instrument_contracts import aware_datetime
 from cg_paper_workspace import artifact_root, checked_path, identity_from_connection
 from co_market_sessions_hf6 import TZ, byma_eod_publication_floor
-from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION, daily_bar_clock, valid_normalization_diagnostic
+from rc6_iol_daily_bar import (DAILY_BAR_POLICY_VERSION, MAX_DAILY_SOURCE_ROWS, daily_rows_in_window,
+                               valid_daily_selection, valid_normalization_diagnostic)
 
 
 CAPTURE_SCHEMA = "rc6.iol.daily-eod.capture.v1"
@@ -96,33 +97,40 @@ def market_capture(asset, raw, session, *, received_at):
         raise ValueError("IOL_EOD_ASSET_CLOCK_UNVERIFIED")
     bars = raw.get("bars")
     if (not isinstance(bars, list) or type(raw.get("total_bars")) is not int
-            or raw["total_bars"] != len(bars) or len(bars) > 1):
+            or raw["total_bars"] != len(bars) or len(bars) > MAX_DAILY_SOURCE_ROWS):
         raise ValueError("IOL_EOD_BAR_COUNT_UNVERIFIED")
+    for row in bars:
+        if not isinstance(row, dict):
+            raise ValueError("IOL_EOD_BAR_CLOCK_UNVERIFIED")
+        if any(key in row and row[key] != expected for key, expected in (
+                ("symbol", asset["symbol"]), ("market", "BCBA"), ("currency", asset["currency"]))):
+            raise ValueError("IOL_EOD_BAR_IDENTITY_MISMATCH")
+    selected, selection = daily_rows_in_window(bars, session, session, at)
     native = {key: asset[key] for key in ("symbol", "market", "type", "currency")}
     capture = {"schema": CAPTURE_SCHEMA, "source": "IOL_REST", "scope": SCOPE,
         **native, "settlement": "UNREPORTED", "session": session.isoformat(),
         "asset_observed_at": asset_at.isoformat(), "known_at": at.isoformat(),
         "asset_sha256": digest(native), "response_sha256": digest(raw), "bar": None,
         "state": "NO_BARS_RETURNED", "readiness": "NONE", "density_authority": False,
-        "price_basis":"SOURCE_REPORTED", "adjustment_basis":"UNREPORTED"}
-    if bars:
-        row = bars[0]
-        if not isinstance(row, dict):
-            raise ValueError("IOL_EOD_BAR_CLOCK_UNVERIFIED")
-        provider_at = daily_bar_clock(row)
-        if (provider_at > at
-                or provider_at.astimezone(TZ).date() != session):
-            raise ValueError("IOL_EOD_BAR_SESSION_OR_CLOCK_UNVERIFIED")
-        if any(key in row and row[key] != expected for key, expected in (
-                ("symbol", asset["symbol"]), ("market", "BCBA"), ("currency", asset["currency"]))):
-            raise ValueError("IOL_EOD_BAR_IDENTITY_MISMATCH")
+        "price_basis":"SOURCE_REPORTED", "adjustment_basis":"UNREPORTED",
+        "response_selection": selection, "source_bar_clocks": []}
+    representative, representative_key, clocks = None, None, set()
+    for _day, provider_at, row in selected:
         values = {key: _amount(row.get(key), positive=key != "volume")
                   for key in ("open", "high", "low", "close", "volume")}
         if (values["high"] < max(values["open"], values["close"], values["low"])
                 or values["low"] > min(values["open"], values["close"])):
             raise ValueError("IOL_EOD_BAR_RANGE_UNVERIFIED")
-        capture.update(state="NATIVE_BAR_OBSERVED", bar={**{k: str(v) for k, v in values.items()},
-            "provider_bar_at": provider_at.isoformat()})
+        if representative is not None and representative != values:
+            raise ValueError("IOL_EOD_CONFLICTING_SAME_SESSION_BARS")
+        key = (provider_at, tuple(str(value) for value in values.values()))
+        if representative_key is None or key < representative_key:
+            representative, representative_key = values, key
+        clocks.add(provider_at)
+    if representative is not None:
+        source_clocks = [stamp.isoformat() for stamp in sorted(clocks)]
+        capture.update(state="NATIVE_BAR_OBSERVED", source_bar_clocks=source_clocks,
+            bar={**{k: str(v) for k, v in representative.items()}, "provider_bar_at": source_clocks[0]})
     return capture
 
 
@@ -232,7 +240,7 @@ def _cohort(database, session):
 
 
 def _valid_capture(capture, target, session, at):
-    if not isinstance(capture, dict) or set(capture) != CAPTURE_FIELDS:
+    if not isinstance(capture, dict) or set(capture) not in (CAPTURE_FIELDS, CAPTURE_FIELDS | {"response_selection", "source_bar_clocks"}):
         return False
     try:
         pairs = {(key[1], key[3]) for key in target["keys"]}
@@ -249,6 +257,22 @@ def _valid_capture(capture, target, session, at):
         if not valid:
             return False
         bar = capture.get("bar")
+        if "response_selection" in capture:
+            if not valid_daily_selection(capture["response_selection"], start=session, end=session,
+                                         selected_dates=0 if capture.get("state") == "NO_BARS_RETURNED" else 1):
+                return False
+            clocks = capture["source_bar_clocks"]
+            if not isinstance(clocks, list) or len(clocks) > MAX_DAILY_SOURCE_ROWS:
+                return False
+            instants = [aware_datetime(value) for value in clocks]
+            if (instants != sorted(set(instants)) or any(stamp > aware_datetime(capture["known_at"])
+                    or stamp.astimezone(TZ).date().isoformat() != session for stamp in instants)):
+                return False
+            if bar is not None and (not clocks or clocks[0] != bar.get("provider_bar_at")
+                    or len(clocks) > capture["response_selection"]["in_window_rows"]):
+                return False
+            if bar is None and clocks:
+                return False
         if capture.get("state") == "NO_BARS_RETURNED":
             return bar is None
         if capture.get("state") != "NATIVE_BAR_OBSERVED" or not isinstance(bar, dict) or set(bar) != {

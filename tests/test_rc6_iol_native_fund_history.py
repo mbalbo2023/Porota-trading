@@ -240,7 +240,7 @@ def test_empty_cache_rotates_all_21_native_funds_one_per_tick(iol_gateway, tmp_p
     ({"symbol": "GESESTRA"}, "IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH"),
     ({"currency": "USD"}, "IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH"),
     ({"bars": [{**bar(), "symbol": "GESESTRA"}]}, "IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH"),
-    ({"bars": [bar(), bar()], "total_bars": 2}, "IOL_FUND_DAILY_BARS_UNVERIFIED"),
+    ({"bars": [bar(), bar(price="12")], "total_bars": 2}, "IOL_FUND_DAILY_BARS_UNVERIFIED"),
     ({"total_bars": 20}, "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"),
 ])
 def test_bad_wire_history_retains_date_and_distinguishes_identity_from_invalid_bars(iol_gateway, tmp_path, change, reason):
@@ -400,10 +400,13 @@ def test_per_bar_echo_cannot_cross_a_native_symbol(edition):
         capture("BAVPESA", "ARS", [{**bar(), **edition}])
 
 
-def test_unclosed_future_or_duplicate_bar_never_enters_native_cache():
-    for bars in ([bar(AT)], [bar(AT + timedelta(days=1))], [bar(), bar()]):
-        with pytest.raises(ValueError, match="CLOCK_UNVERIFIED|DATE_DUPLICATE_OR_INVALID"):
-            capture("BAVPESA", "ARS", bars)
+def test_unclosed_future_or_conflicting_bar_never_enters_native_cache():
+    same_day = capture("BAVPESA", "ARS", [bar(AT)])
+    assert same_day["marks"] == {} and same_day["response_selection"]["outside_window_rows"] == 1
+    with pytest.raises(ValueError, match="FUTURE_SOURCE_CLOCK"):
+        capture("BAVPESA", "ARS", [bar(AT + timedelta(days=1))])
+    with pytest.raises(ValueError, match="CONFLICTING_SAME_DATE"):
+        capture("BAVPESA", "ARS", [bar(), bar(price="12")])
     with pytest.raises(ValueError, match="HISTORY_IDENTITY"):
         capture("BAVPESA", "ARS", [bar()], market="NYSE")
     history = capture("BAVPESA", "ARS", [bar()])

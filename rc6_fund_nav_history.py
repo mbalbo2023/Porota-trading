@@ -12,7 +12,7 @@ from bs_instrument_contracts import aware_datetime
 from co_market_sessions_hf6 import TZ
 from iol_rest_readonly_rc6 import CURRENCIES, SYMBOL
 from rc6_cafci_fci_reference import FCI_COMPARISON_SHA256, dated_iol_fund_comparison, fund_class_observation
-from rc6_iol_daily_bar import daily_bar_clock
+from rc6_iol_daily_bar import MAX_DAILY_SOURCE_ROWS, daily_rows_in_window, valid_daily_selection
 
 
 SCHEMA = "rc6.fci.daily-nav-history.v2"
@@ -163,26 +163,35 @@ def market_capture(asset, raw, start, end, *, received_at):
         raise ValueError("FCI_DAILY_HISTORY_IDENTITY_MISMATCH")
     if (not isinstance(raw.get("bars"), list) or type(raw.get("total_bars")) is not int or raw["total_bars"] != len(raw["bars"])
             or not 0 <= (end - start).days <= 14 or end >= at.astimezone(TZ).date()
-            or len(raw["bars"]) > (end - start).days + 1):
+            or len(raw["bars"]) > MAX_DAILY_SOURCE_ROWS):
         raise ValueError("FCI_DAILY_HISTORY_WINDOW_OR_COUNT_INVALID")
     response_sha = digest(raw)
-    marks = {}
+    # Validate identities across the full envelope, including rows outside
+    # the requested dates. Window padding cannot conceal another instrument.
     for bar in raw["bars"]:
         if not isinstance(bar, dict):
             raise ValueError("FCI_DAILY_BAR_CLOCK_UNVERIFIED")
         if any(key in bar and bar[key] != expected for key, expected in (
                 ("symbol", symbol), ("market", "BCBA"), ("currency", currency))):
             raise ValueError("FCI_DAILY_BAR_IDENTITY_MISMATCH")
-        native = daily_bar_clock(bar)
-        if native > at:
-            raise ValueError("FCI_DAILY_BAR_CLOCK_UNVERIFIED")
-        day = native.astimezone(TZ).date()
-        key = day.isoformat()
-        # A native NAV date is an observed provider fact. The model's BYMA
-        # settlement calendar cannot establish whether IOL publishes that NAV.
-        if not start <= day <= end or key in marks:
-            raise ValueError("FCI_DAILY_BAR_DATE_DUPLICATE_OR_INVALID")
-        marks[key] = {"valuation_date": key, "nav": nav_text(bar["close"]), "provider_bar_at": native.isoformat(),
+    selected, selection = daily_rows_in_window(raw["bars"], start, end, at)
+    groups = {}
+    for key, native, bar in selected:
+        value = nav_text(bar["close"])
+        # Keep a representation actually received with the earliest clock.
+        # A lexical tie-break only applies after checking economic equality.
+        candidate = (native, value)
+        group = groups.setdefault(key, {"representative": candidate, "clocks": set(), "rows": 0})
+        if Decimal(group["representative"][1]) != Decimal(value):
+            raise ValueError("FCI_DAILY_NAV_CONFLICTING_SAME_DATE")
+        group["representative"] = min(group["representative"], candidate)
+        group["clocks"].add(native)
+        group["rows"] += 1
+    marks = {}
+    for key, group in sorted(groups.items()):
+        clocks = [stamp.isoformat() for stamp in sorted(group["clocks"])]
+        marks[key] = {"valuation_date": key, "nav": group["representative"][1], "provider_bar_at": clocks[0],
+                      "provider_bar_clocks": clocks, "equivalent_source_rows": group["rows"],
                       "known_at": at.isoformat(), "reference": f"{response_sha}:{symbol}:{key}"}
     description = asset.get("description") if isinstance(asset.get("description"), str) else ""
     # The optional comparison returns None when its static receipt, date or class is unavailable.
@@ -193,7 +202,7 @@ def market_capture(asset, raw, start, end, *, received_at):
             "broker_description": description, "last_read_at": at.isoformat(),
             "last_read_state": "BARS_OBSERVED" if marks else "NO_BARS_RETURNED",
             "last_read_bar_count": len(marks), "last_response_sha256": response_sha,
-            "requested_from": start.isoformat(), "requested_to": end.isoformat(), "marks": marks}
+            "requested_from": start.isoformat(), "requested_to": end.isoformat(), "response_selection": selection, "marks": marks}
 
 
 def required_valuation_date(at):
@@ -308,6 +317,10 @@ def observed_history(history, symbol, currency, at):
                 or history.get("last_read_state") != ("BARS_OBSERVED" if count else "NO_BARS_RETURNED")
                 or not _SHA.fullmatch(str(history.get("last_response_sha256", "")))):
             raise ValueError("FCI_DAILY_HISTORY_CAPTURE_INVALID")
+        selection = history.get("response_selection")
+        if selection is not None and not valid_daily_selection(selection, start=history.get("requested_from"),
+                end=history.get("requested_to"), selected_dates=count):
+            raise ValueError("FCI_DAILY_HISTORY_SELECTION_INVALID")
     output = {}
     for key, mark in marks.items():
         day = date.fromisoformat(key)
@@ -318,6 +331,15 @@ def observed_history(history, symbol, currency, at):
                 or native > known or day >= known.astimezone(TZ).date() or known > read_at):
             raise ValueError("FCI_DAILY_NAV_PROVENANCE_INVALID")
         nav_text(mark["nav"])
+        if "provider_bar_clocks" in mark or "equivalent_source_rows" in mark:
+            clocks, rows = mark.get("provider_bar_clocks"), mark.get("equivalent_source_rows")
+            if (not isinstance(clocks, list) or not 1 <= len(clocks) <= MAX_DAILY_SOURCE_ROWS
+                    or type(rows) is not int or not len(clocks) <= rows <= MAX_DAILY_SOURCE_ROWS):
+                raise ValueError("FCI_DAILY_NAV_PROVENANCE_INVALID")
+            instants = [aware_datetime(value) for value in clocks]
+            if (instants != sorted(set(instants)) or instants[0] != native
+                    or any(stamp > known or stamp.astimezone(TZ).date() != day for stamp in instants)):
+                raise ValueError("FCI_DAILY_NAV_PROVENANCE_INVALID")
         conflict = mark.get("conflict_known_at")
         if conflict and aware_datetime(conflict) <= at:
             continue
