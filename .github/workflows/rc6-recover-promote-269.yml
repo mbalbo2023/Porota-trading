@@ -1,4 +1,4 @@
-name: RC6 #269 revalidación posdeploy
+name: "RC6 #269 · continuar publicación posdeploy"
 
 on:
   push:
@@ -40,7 +40,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           workflow=.github/workflows/rc6-recover-promote-269.yml
-          [[ $(git diff-tree --no-commit-id --name-status -r HEAD) == A$'\t'"$workflow" ]]
+          [[ $(git diff-tree --no-commit-id --name-status -r HEAD) == M$'\t'"$workflow" ]]
           [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/deploy/rc6-pr69-isolated-20260915" --jq '.object.sha') == "$RC6_PRODUCT" ]]
           RC6_RECOVERY_DIR="$RUNNER_TEMP/rc6-269"
           echo "RC6_RECOVERY_DIR=$RC6_RECOVERY_DIR" >> "$GITHUB_ENV"
@@ -49,6 +49,9 @@ jobs:
           echo "$RC6_RUNTIME_DIGEST  $RUNNER_TEMP/original-269.zip" | sha256sum --check --status
           unzip -p "$RUNNER_TEMP/original-269.zip" runtime.json > "$RC6_RECOVERY_DIR/original-runtime.json"
           unzip -p "$RUNNER_TEMP/original-269.zip" download.json > "$RC6_RECOVERY_DIR/download.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16445826145/zip" > "$RUNNER_TEMP/first-recovery-269.zip"
+          echo "01aa5ba6513ee0ce78699ef01030540d4618b19819d3a46f8788201cf3bf5300  $RUNNER_TEMP/first-recovery-269.zip" | sha256sum --check --status
+          unzip -p "$RUNNER_TEMP/first-recovery-269.zip" runtime-recovery.json > "$RC6_RECOVERY_DIR/first-recovery.json"
 
       - name: Check out the reviewed Actions retry and its regression
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -82,6 +85,18 @@ jobs:
           download = host.decode_receipt(download_raw)
           fields = ("source_sha", "source_tree", "image_id", "attempt", "deployment_sha", "roles", "database")
           expected = {key: original[key] for key in fields}
+          first = host.decode_receipt((folder / "first-recovery.json").read_bytes())
+          host.require(all(first[key] == value for key, value in expected.items())
+                       and first["postflight_recovery"]["original_artifact_id"] == 16442398594
+                       and first["real_orders_sent"] == 0
+                       and first["paper_opening"]["result"] == "GO_PAPER_SCALPING"
+                       and first["paper_opening"]["exit_code"] == 0
+                       and first["paper_opening"]["source_sha"] == original["source_sha"]
+                       and first["paper_opening"]["image_id"] == original["image_id"]
+                       and first["iol_rest"]["health"]["result"] == "REFERENCE_GD30_VERIFIED"
+                       and first["release_evidence"]["learning_failure"]["components"]["scalping"]["reason"]
+                           == "SCALPING_RETROSPECTIVE_TIME_BUDGET",
+                       "PRECISION_RECOVERY_CHECKPOINT_UNVERIFIED")
           phases = original["deployment_phases"]
           host.require(original["state"] == "BLOQUEADO"
                        and original["transport_failure"] == "RELEASE_EVIDENCE_REFRESH_INCOMPLETE"
@@ -100,14 +115,17 @@ jobs:
                        and all(download[key] == original[key] for key in ("source_sha", "source_tree", "image_id", "deployment_sha")),
                        "RECOVERY_ORIGINAL_RECEIPT_INVALID")
           remote = """
-          import json, os, pathlib, re, sys
+          import json, os, pathlib, re, sqlite3, sys
+          from contextlib import closing
           expected = json.loads(sys.argv[1])
           sha = expected['source_sha']
           assert re.fullmatch('[a-f0-9]{40}', sha) and os.getuid() == os.geteuid() > 0
           source = pathlib.Path.home()/'.local/state/porota-rc6/releases'/sha/'source'
           assert not any(path.is_symlink() for path in (source,*source.parents))
           sys.path.insert(0, str(source))
-          from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot
+          from cg_paper_workspace import artifact_root
+          from rc6_counterfactual_close import DB_NAME
+          from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot, no_alias
           from scripts.porota_rootless_jobs import scheduler_lock, verified_host
           root=pathlib.Path('/opt/porota-trading')
           identity=Identity.current()
@@ -117,6 +135,16 @@ jobs:
               assert manager.check_role(current, "shadow")["State"]["Running"] is True
               assert current["health"]["orders_guard"] == "BLOCKED"
               assert database_snapshot(root / DB_RELATIVE) == expected["database"]
+              journal = no_alias(artifact_root(root / DB_RELATIVE) / "reports" / DB_NAME)
+              with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+                  db.execute("PRAGMA query_only=ON")
+                  pending = db.execute(
+                      "SELECT r.id,r.release_sha,r.candidate_expected,r.candidate_scanned,r.stage,"
+                      "p.prepared_sha256,p.published_sha256 FROM scalping_audit_runs r "
+                      "LEFT JOIN scalping_audit_publications p ON p.run_id=r.id ORDER BY r.id DESC LIMIT 1"
+                  ).fetchone()
+                  assert pending and pending[:3] == (5, sha, 100905) and pending[3] >= 100815
+                  assert pending[4] in {"CANDIDATES", "DONE"} and pending[5] != pending[6]
               print(json.dumps({key: current[key] for key in expected}))
           """
           with host.connection(os.environ) as (ssh, _, __):
@@ -124,6 +152,8 @@ jobs:
           host.require(probe.returncode == 0 and host.decode_receipt(probe.stdout) == expected,
                        "RECOVERY_INSTALLED_RELEASE_MISMATCH")
           runtime = dict(original, state="VALIDADO_RUNTIME")
+          runtime["paper_opening"] = first["paper_opening"]
+          runtime["iol_rest"]["health"] = first["iol_rest"]["health"]
           runtime["postflight_recovery"] = {
               "original_artifact_id": int(os.environ["RC6_RUNTIME_ARTIFACT"]),
               "original_zip_sha256": os.environ["RC6_RUNTIME_DIGEST"],
@@ -132,6 +162,8 @@ jobs:
               "operation": "RESUME_POSTFLIGHT_ONLY",
               "observed_at": datetime.now(timezone.utc).isoformat(),
               "physical_deployment_repeated": False,
+              "prior_revalidation_artifact": 16445826145,
+              "resume_working_run_id": 5,
           }
           del runtime["transport_failure"]
           host.validate_runtime_receipt(runtime, expected, 0)
@@ -139,7 +171,7 @@ jobs:
           print("RECOVERY_EXACT_INSTALLED_PAPER_RELEASE_VERIFIED")
           PY
 
-      - name: Refresh the original producers and revalidate this session
+      - name: Resume the canonical publisher from its verified checkpoint
         id: refresh
         working-directory: rc6-postflight
         env:
@@ -163,9 +195,6 @@ jobs:
           host.SOURCE_CYCLE_WAIT_INTERVAL = 2
           with host.connection(os.environ) as (ssh, _, __):
               current["release_evidence"] = host.release_evidence_postflight(ssh, current)
-              current["paper_opening"] = host.scheduler_postflight(
-                  ssh, current, "paper_opening", "PAPER_RELEASE_REVALIDATION")
-              current["iol_rest"]["health"] = host.scheduler_postflight(ssh, current, "health", "IOL_REST")
           path.write_text(json.dumps(current, sort_keys=True) + "\n")
           for label, value in (("release_evidence", current["release_evidence"]),
                                ("paper_opening", current["paper_opening"]),
