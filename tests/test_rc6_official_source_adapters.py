@@ -37,3 +37,16 @@ def test_collect_persists_each_source_and_handles_http_error(tmp_path):
     assert all(item["status"] == "REACHABLE_STRUCTURED" for item in result["sources"])
     with store.connect() as c:
         assert c.execute("SELECT COUNT(*) FROM official_source_evidence").fetchone()[0] == 3
+
+
+def test_default_official_collection_excludes_a3(tmp_path):
+    calls = []
+
+    def opener(request, timeout):
+        calls.append(request.full_url)
+        return opener_factory(body=b"{}")(request, timeout)
+
+    result = m.collect(Store(tmp_path / "evidence.sqlite"), opener=opener, historical_urls={"BYMA": ""})
+
+    assert [row["source"] for row in result["sources"]] == ["BYMA", "CNV"]
+    assert calls == [m.OFFICIAL_SOURCE_URLS[name] for name in ("BYMA", "CNV")]

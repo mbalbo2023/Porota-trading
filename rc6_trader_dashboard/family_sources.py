@@ -38,6 +38,7 @@ CONDITIONS = {
     "SERIES_ADJUSTMENTS_AND_CONTRACT": "ajustes y términos de cada serie",
     "EXACT_CONTEMPORANEOUS_QUOTE": "cotización contemporánea de la serie y el plazo",
     "IOL_A3_MARKET_UNVERIFIED": "fuente intradiaria y libro A3 sin integrar al motor IOL",
+    "IOL_FUTURES_BOOK_UNVERIFIED": "libro intradiario IOL del contrato pendiente de acreditar",
     "A3_NATIVE_BOOK_AND_DYNAMIC_MARGIN": "libro nativo A3 y margen vigente",
     "CAUCION_REPO_BOOK_AUTHORITY_MISSING": "fuente autorizada del libro de cauciones",
     "IOL_REPO_BOOK_CLOCK_UNVERIFIED": "hora del libro de cauciones",

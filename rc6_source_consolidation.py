@@ -21,13 +21,11 @@ from rc6_shadow_runtime.source_authority import (VERSION as AUTHORITY_VERSION, n
 
 SCHEMA = "rc6-consolidated-source-evidence-v1"
 MAX_BYTES = 2_000_000
-# These are references only until a documented technical endpoint with
-# credentials returns structured records. A3/MAE is separate from MATBA-ROFEX.
+# Production public capture is limited to BYMA and CNV. Research callers can
+# request other sources explicitly and keep their original provenance.
 SOURCE_URLS = {
     "BYMA": os.getenv("POROTA_BYMA_PUBLIC_DATA_URL", "https://open.bymadata.com.ar/"),
     "CNV": os.getenv("POROTA_CNV_PUBLIC_DATA_URL", "https://www.cnv.gov.ar/SitioWeb/HechosRelevantes"),
-    "MATBA_ROFEX": os.getenv("POROTA_MATBA_ROFEX_PUBLIC_DATA_URL", "https://matbarofex.com.ar/Indices-mtr/documentacion"),
-    "A3_MAE": os.getenv("POROTA_A3_MAE_PUBLIC_DATA_URL", "https://marketdata.mae.com.ar/swagger/api-documentacion.html"),
 }
 
 def _now() -> str:

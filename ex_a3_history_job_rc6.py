@@ -18,6 +18,10 @@ class Store:
 
 
 def main(argv=None):
+    if (os.getenv("DASHBOARD_OPERATION_MODE") == "PRODUCTION_PAPER"
+            or os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST"):
+        print(json.dumps({"ran": False, "reason": "A3_RETIRED_FROM_PRODUCTION"}))
+        return 0
     argv=list(sys.argv[1:] if argv is None else argv)
     mode=(argv[0] if argv else os.getenv('A3_HISTORY_MODE','DAILY_INCREMENTAL')).upper()
     result=runner.run(
