@@ -1,4 +1,4 @@
-name: RC6 custodia de almacenamiento del Droplet READ_ONLY
+name: RC6 detalle de almacenamiento de mercado READ_ONLY
 on:
   push:
     branches: [audit/rc6-postdeploy-disk-20261210]

@@ -46,7 +46,7 @@ def allocated(path, deadline):
     return {"state": "OBSERVED", "allocated_bytes": int(size)}
 
 
-def entries(path, deadline, prefixes=("",), *, owned_by=None, minimum_age_days=0):
+def entries(path, deadline, prefixes=("",), *, owned_by=None, minimum_age_days=0, limit=120):
     if path.is_symlink() or any(parent.is_symlink() for parent in path.parents) or not path.is_dir():
         return {"state": "UNAVAILABLE", "entries": []}
     now = time.time()
@@ -63,9 +63,9 @@ def entries(path, deadline, prefixes=("",), *, owned_by=None, minimum_age_days=0
             continue
         inventory.append((item, age_days))
     ordered = sorted(inventory, key=lambda entry: entry[0].name)
-    return {"state": "OBSERVED", "total_entries": len(ordered), "limit": 120,
+    return {"state": "OBSERVED", "total_entries": len(ordered), "limit": limit,
             "entries": [{"name": item.name, "age_days": age, **allocated(item, deadline)}
-                        for item, age in ordered[:120]]}
+                        for item, age in ordered[:limit]]}
 
 
 def mount_groups(containers, root):
@@ -87,29 +87,23 @@ def docker_inventory(host, current):
     except (OSError, KeyError, ValueError, RuntimeError):
         summary = None
     try:
-        raw = host.docker.call("image", "ls", "--no-trunc", "--format", "{{json .}}", timeout=12)
+        raw = host.docker.call("image", "ls", "--all", "--quiet", "--no-trunc", timeout=12)
+        ids = {line.strip().removeprefix("sha256:") for line in raw.splitlines()}
+        ids.add(current["image_id"].removeprefix("sha256:"))
         deadline = time.monotonic() + 15
-        images = {}
-        for row in map(json.loads, raw.splitlines()):
-            image_id = row["ID"]
-            if re.fullmatch(r"[a-f0-9]{64}", image_id):
-                image_id = "sha256:" + image_id
-            if image_id not in images and re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
-                seconds = min(5, deadline - time.monotonic())
-                containers = None
-                if seconds > 0:
-                    containers = host.docker.call("container", "ls", "-a", "-q", "--no-trunc",
-                                                 "--filter", "ancestor=" + image_id, timeout=seconds)
-                images[image_id] = {"image_id": image_id, "current_release": image_id == current["image_id"],
-                                    "container_reference_count": (len(containers.splitlines())
-                                                                  if containers is not None else None),
-                                    "size": row["Size"], "created_since": row["CreatedSince"]}
-                if len(images) >= 12:
-                    break
+        images = []
+        for digest in sorted(ids)[:12]:
+            seconds = min(5, deadline - time.monotonic())
+            if seconds <= 0 or not re.fullmatch(r"[a-f0-9]{64}", digest):
+                continue
+            image_id = "sha256:" + digest
+            containers = host.docker.call("container", "ls", "-a", "-q", "--no-trunc",
+                                          "--filter", "ancestor=" + image_id, timeout=seconds)
+            images.append({"image_id": image_id, "current_release": image_id == current["image_id"],
+                           "container_reference_count": len(containers.splitlines())})
     except (OSError, KeyError, ValueError, RuntimeError):
         images = None
-    return {"summary": summary, "images": list(images.values()) if images is not None else None,
-            "image_limit": 12}
+    return {"summary": summary, "images": images, "image_limit": 12}
 
 
 def release_reference(base, target):
@@ -179,6 +173,15 @@ def release_custody(identity, current, containers, deadline):
             "audit_retention_proven": False}
 
 
+def market_storage(root, deadline):
+    top = entries(root, min(deadline, time.monotonic() + 14), limit=60)
+    measured = [row for row in top["entries"] if row.get("allocated_bytes", 0) >= 16 * 1024**2
+                and (root / row["name"]).is_dir()]
+    largest = sorted(measured, key=lambda row: -row["allocated_bytes"])[:4]
+    return {"market_root": top, "details": {row["name"]: entries(root / row["name"], deadline, limit=30)
+                                           for row in largest}}
+
+
 def inventory(source, tree, image, product, attempt):
     if not all(HEX.fullmatch(value) for value in (source, tree, product)):
         raise ValueError("AUDIT_REVISION_INVALID")
@@ -214,11 +217,12 @@ def inventory(source, tree, image, product, attempt):
         if not roles.get("observer") or not roles.get("dashboard"):
             raise ValueError("AUDIT_RUNTIME_NOT_RUNNING")
 
-        deadline = time.monotonic() + 65
+        deadline = time.monotonic() + 70
         database = ROOT / DB_RELATIVE
         protected = {item.name: allocated(item, deadline) for item in
                      (database, database.with_name(database.name + "-wal"), database.with_name(database.name + "-shm"))}
         data = entries(ROOT / "data", min(deadline, time.monotonic() + 14))
+        market = market_storage(ROOT / "data/market", min(deadline, time.monotonic() + 25))
         paper = entries(ROOT / "data/paper_v17", min(deadline, time.monotonic() + 8))
         evidence = entries(ROOT / "data/paper_v17/artifacts/observer_v17.db",
                            min(deadline, time.monotonic() + 8))
@@ -240,7 +244,7 @@ def inventory(source, tree, image, product, attempt):
                 "observed_at": datetime.now(timezone.utc).isoformat(), "paper_release_orders": current["real_orders_sent"],
                 "roles_running": roles, "read_only": True, "root_filesystem": filesystem(Path("/")),
                 "docker_filesystem": filesystem(identity.store), "data": data, "paper_data": paper,
-                "tracked_evidence_storage": evidence,
+                "tracked_evidence_storage": evidence, "market_storage": market,
                 "protected_active_database": protected,
                 "mounted_data_groups": mount_groups(containers, ROOT), "rootless_layers": layers,
                 "local_release_storage": local, "docker": docker}
