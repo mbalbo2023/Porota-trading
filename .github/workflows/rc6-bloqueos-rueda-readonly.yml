@@ -25,7 +25,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify BYMA, FCI lifecycle and catalogue evidence
+      - name: Verify BYMA, FCI, catalogue, exit signer and patrimonial decisions
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}

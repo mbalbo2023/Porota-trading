@@ -125,6 +125,40 @@ def catalog(db):
     }
 
 
+
+def patrimonial_gates(db):
+    start = "2026-12-10T13:30:00+00:00"
+    rows = select(db, """SELECT symbol,evaluated_at,reason,
+        CASE WHEN json_valid(detail_json) THEN json_extract(detail_json,'$.reason_code') END
+        FROM trade_gate_evaluations WHERE evaluated_at>=? AND final_result='BLOCKED'
+          AND patrimonial_gate='BLOCKED' ORDER BY evaluated_at DESC LIMIT 160""", (start,))
+    result = []
+    def reason_code(reason):
+        if isinstance(reason,str) and re.fullmatch(r"[A-Z][A-Z0-9_]{2,100}", reason):
+            return reason
+        if isinstance(reason,str) and reason.startswith("Sin capital asignado en "):
+            return "NO_ALLOCATED_CAPITAL"
+        return "REASON_TEXT_NOT_EXPORTED"
+    for symbol, at, reason, classification in rows:
+        result.append({"symbol":safe(symbol),"at":safe(at),"reason":reason_code(reason),
+                       "classification":safe(classification)})
+    return {"window_from":start,"events":result,"truncated":len(rows)==160}
+
+
+def exit_authority(database):
+    from cg_paper_workspace import artifact_root
+    receipt = read_json(artifact_root(database) / "runtime-health.json", 65536)
+    if (receipt.get("source_sha"),receipt.get("candidate_tree_sha"),receipt.get("real_orders_sent")) != (SOURCE,TREE,0):
+        return {"state":"NO_VERIFICADO"}
+    model = receipt.get("fixed_income_sale") or {}
+    children = receipt.get("children") or {}
+    return {"state":"OBSERVED","at":safe(receipt.get("recorded_at")),
+            "sale":document_keys(model,("state","model")),
+            "signer_pin_present":bool(re.fullmatch(r"[a-f0-9]{64}",str(model.get("signer_key_sha256","")))),
+            "scanner":document_keys(children.get("scanner") or {},("state",)),
+            "exit_reader":document_keys(children.get("exit_reader") or {},("state",))}
+
+
 def run_remote():
     account = pwd.getpwuid(os.getuid())
     if account.pw_name != "porotaadmin" or account.pw_uid != os.geteuid() or os.geteuid() == 0:
@@ -151,10 +185,11 @@ def run_remote():
     except (OSError,ValueError,TypeError,AttributeError) as error:
         report["byma"] = {"state":"NO_VERIFICADO","error_type":type(error).__name__}
     report["paper_gate"] = paper_gate(identity.operator)
+    report["exit_authority"] = exit_authority(database)
     with sqlite3.connect(database.as_uri()+"?mode=ro",uri=True,timeout=.2) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        for name, reader in (("fci",funds),("catalog",catalog)):
+        for name, reader in (("fci",funds),("catalog",catalog),("patrimonial_gates",patrimonial_gates)):
             try:
                 report[name]=reader(db)
             except (sqlite3.Error,ValueError,KeyError,TypeError) as error:
