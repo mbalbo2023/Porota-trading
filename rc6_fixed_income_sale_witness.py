@@ -2,14 +2,20 @@
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 from pathlib import Path
+from socket import AF_UNIX, SOCK_SEQPACKET, SOL_SOCKET, SO_PEERCRED, socket, socketpair
 import stat
+from struct import Struct
 
 import rc6_paper_causal_decision_receipt as causal
 
 
 KEY_FILE_ENV = "POROTA_FI_MARKET_SALE_WITNESS_KEY_FILE"
 EXIT_READER_FD = "POROTA_FI_EXIT_READER_KEY_CHANNEL"
+SCANNER_PIN_FD = "POROTA_FI_SCANNER_EXIT_PIN_CHANNEL"
+PEER_CREDENTIALS = Struct("3i")
+NO_SIGNER = bytes(32)
 ACK_RECORDED = "CAUSAL_RECEIPT_ALREADY_COMMITTED_NO_REPLAY"
 REPLAN = frozenset({
     "PPI_PIT_BOOK1_NOT_RETAINED",
@@ -34,6 +40,40 @@ class ExitReaderKeyChannel:
         self.fd = None
         self.signer_pid = None
         self.key_sha256 = None
+        self.scanner_channel = None
+        self.scanner_pin = None
+
+    def close_scanner(self):
+        if self.scanner_channel is not None:
+            self.scanner_channel.close()
+            self.scanner_channel = None
+        self.scanner_pin = None
+
+    def launch_scanner(self, spawn, command, *, cwd):
+        self.close_scanner()
+        parent, scanner = socketpair(AF_UNIX, SOCK_SEQPACKET)
+        try:
+            parent.setblocking(False)
+            with scanner:
+                fd = scanner.fileno()
+                env = dict(os.environ, **{SCANNER_PIN_FD: str(fd)})
+                child = spawn(command, cwd=cwd, env=env, pass_fds=(fd,))
+        except BaseException:
+            parent.close()
+            raise
+        self.scanner_channel = parent
+        return child
+
+    def sync_scanner_pin(self):
+        if self.scanner_channel is None or self.scanner_pin == self.key_sha256:
+            return
+        signer = bytes.fromhex(self.key_sha256) if self.key_sha256 else NO_SIGNER
+        try:
+            self.scanner_channel.send(bytes.fromhex(self.model["release"]) + signer)
+        except OSError:
+            self.close_scanner()
+        else:
+            self.scanner_pin = self.key_sha256
 
     def clear(self):
         if self.fd is not None:
@@ -90,6 +130,68 @@ class ExitReaderKeyChannel:
                 "variants": len(self.model["rows"]) if "rows" in self.model else None,
                 "release_sha256": self.model["release"], "policy_sha256": self.model["policy"],
                 "signer_key_sha256": self.key_sha256, "signer_pid": self.signer_pid}
+
+
+class ScannerExitPin:
+    """Read public release/key pins from the direct runtime parent."""
+
+    def __init__(self, channel, release):
+        self.channel = channel
+        self.release = release
+        self.key = None
+
+    def read(self):
+        if self.channel is None:
+            return None
+        try:
+            while True:
+                packet = self.channel.recv(65)
+                if len(packet) != 64 or packet[:32].hex() != self.release:
+                    break
+                signer = packet[32:]
+                self.key = None if signer == NO_SIGNER else signer.hex()
+        except BlockingIOError:
+            return self.key
+        except OSError:
+            pass
+        self.channel.close()
+        self.channel = None
+        self.key = None
+        return None
+
+
+@lru_cache(maxsize=1)
+def _scanner_exit_pin():
+    from rc6_fixed_income_sale_authority import deployed_exit_signing_model
+
+    descriptor = os.environ.pop(SCANNER_PIN_FD, "")
+    if not descriptor.isdecimal() or int(descriptor) <= 2:
+        return None
+    try:
+        channel = socket(fileno=int(descriptor))
+    except OSError:
+        return None
+    try:
+        credentials = channel.getsockopt(SOL_SOCKET, SO_PEERCRED, PEER_CREDENTIALS.size)
+        pid, uid, _ = PEER_CREDENTIALS.unpack(credentials)
+        model = deployed_exit_signing_model()
+        if (channel.family == AF_UNIX and channel.type == SOCK_SEQPACKET
+                and pid == os.getppid() and uid == os.geteuid() and model):
+            channel.setblocking(False)
+            return ScannerExitPin(channel, model["release"])
+    except (OSError, ValueError):
+        pass
+    channel.close()
+    return None
+
+
+def refresh_scanner_exit_pin():
+    """Refresh authority before checking a native fixed-income entry."""
+    pin = _scanner_exit_pin()
+    if pin is not None:
+        key = pin.read()
+        causal.PINNED_RELEASE_SHA256 = pin.release if key else None
+        causal.PINNED_DECISION_SIGNER_KEY_SHA256 = key
 
 
 def _start_exit_reader_signer(model, fd):

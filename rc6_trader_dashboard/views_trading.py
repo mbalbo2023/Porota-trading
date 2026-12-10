@@ -27,10 +27,16 @@ FAMILY_CATALOG = fields("family|Familia;candidates|Variantes en catálogo|count;
 FAMILY_CATALOG_DETAIL = fields("ledger_rows|Variantes en el registro de aptitud|count;paused|En pausa explícita|count;catalog_as_of|Último inventario de catálogo|time;readiness_as_of|Último chequeo de aptitud|time")
 TRADING_CATALOG = (*CATALOG[:2], Field("contract_readiness", "Aptitud de catálogo"), *CATALOG[3:])
 TRADING_CATALOG_DETAIL = (
-    *fields("capability|Capacidad contractual publicada;readiness|Estado del registro de candidatos|status;"
+    *fields("capability|Capacidad contractual publicada;candidate_evaluation|Estado del registro de candidatos;"
             "catalog_reason|Motivo en el registro de candidatos;readiness_as_of|Fecha del registro de candidatos|time"),
     *(field for field in CATALOG_DETAIL if field.key not in {"catalog_reason", "readiness_as_of"}),
 )
+CANDIDATE_EVALUATION = {
+    "CATALOG_ELIGIBLE": "Candidato disponible para simulación",
+    "CATALOG_BLOCKED": "Candidato con impedimento registrado",
+    "CATALOG_PENDING": "Evaluación pendiente de publicación",
+    "CATALOG_AMBIGUOUS": "Identidad ambigua en el registro",
+}
 PAPER_FAMILY = fields("family|Familia;state|Estado PAPER;eligible|Variantes IOL|count;fresh_pairs|Pares frescos|count;reason|Motivo")
 PAPER_FAMILY_DETAIL = (*fields("selected|Seleccionadas en el ciclo|count;catalog_variants|Variantes en catálogo|count;ready|Aptas en el registro de catálogo|count;as_of|Corte del escáner|time"),
                        *FAMILY_CATALOG_DETAIL)
@@ -473,6 +479,7 @@ def render(p, destination, tab):
     page = p.catalog(families=FAMILY_GROUPS[tab])
     for row in page.rows:
         row["contract_readiness"] = contract_readiness(row)
+        row["candidate_evaluation"] = CANDIDATE_EVALUATION.get(row.get("readiness"))
     note += (" La aptitud de la ficha contractual, el registro de candidatos y la admisión en rueda "
              "tienen evidencias propias en el detalle.")
     title = dict(destination.tabs)[tab]

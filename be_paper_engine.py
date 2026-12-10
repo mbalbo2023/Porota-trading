@@ -1830,8 +1830,10 @@ class PaperBroker:
     def _fixed_income_market_exit_ready(self, connection, q, plan, at):
         from rc6_fixed_income_portfolio_bridge import _required_schema
         from rc6_fixed_income_sale_authority import market_sale_policy
+        from rc6_fixed_income_sale_witness import refresh_scanner_exit_pin
         import rc6_paper_causal_decision_receipt as causal
 
+        refresh_scanner_exit_pin()
         if not (causal._digest_or_none(causal.PINNED_RELEASE_SHA256)
                 and causal._digest_or_none(causal.PINNED_DECISION_SIGNER_KEY_SHA256)):
             return False

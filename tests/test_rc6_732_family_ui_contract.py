@@ -146,7 +146,8 @@ class FamilyUiContractTests(unittest.TestCase):
         self.assertIn("Capacidad contractual publicada", markup)
         self.assertIn("Estado del registro de candidatos", markup)
         self.assertIn("Pausa de candidato", markup)
-        self.assertIn("Sin aptitud de catálogo", markup)
+        self.assertIn("Candidato con impedimento registrado", markup)
+        self.assertNotIn("Sin aptitud de catálogo", markup)
 
     def test_home_preserves_current_iol_trade_when_market_control_reports_red(self):
         now = datetime(2026, 12, 10, 15, 2, 42, tzinfo=timezone.utc)
