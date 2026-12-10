@@ -25,6 +25,12 @@ STRATEGIES = fields("family|Familia;strategy|Estrategia;status|Estado de estrate
 STRATEGY_DETAIL = fields("ledger_rows|Variantes evaluadas por el registro de aptitud|count;paused|Variantes con pausa explícita|count;catalog_as_of|Inventario de catálogo|time;readiness_as_of|Registro de aptitud|time;evaluated|Variantes distintas en el planificador|count;exit_priority|Variantes priorizadas por posición|count;signal_evaluated|Señales nativas evaluadas en selección|count;lifecycle_owner|Lifecycle owner;eligible|Eligible|number;tradeable|Tradeable|number;hot|HOT|number;cadence|Cadencia;as_of|Última evaluación|time;open_positions|Posiciones abiertas|number;trades_today|Operaciones hoy|number;net_pnl|PnL neto|money;blocker|Principal bloqueo;source_authority|Autoridad de fuente")
 FAMILY_CATALOG = fields("family|Familia;candidates|Variantes en catálogo|count;ready|Aptas en catálogo|count")
 FAMILY_CATALOG_DETAIL = fields("ledger_rows|Variantes en el registro de aptitud|count;paused|En pausa explícita|count;catalog_as_of|Último inventario de catálogo|time;readiness_as_of|Último chequeo de aptitud|time")
+TRADING_CATALOG = (*CATALOG[:2], Field("contract_readiness", "Aptitud de catálogo"), *CATALOG[3:])
+TRADING_CATALOG_DETAIL = (
+    *fields("capability|Capacidad contractual publicada;readiness|Estado del registro de candidatos|status;"
+            "catalog_reason|Motivo en el registro de candidatos;readiness_as_of|Fecha del registro de candidatos|time"),
+    *(field for field in CATALOG_DETAIL if field.key not in {"catalog_reason", "readiness_as_of"}),
+)
 PAPER_FAMILY = fields("family|Familia;state|Estado PAPER;eligible|Variantes IOL|count;fresh_pairs|Pares frescos|count;reason|Motivo")
 PAPER_FAMILY_DETAIL = (*fields("selected|Seleccionadas en el ciclo|count;catalog_variants|Variantes en catálogo|count;ready|Aptas en el registro de catálogo|count;as_of|Corte del escáner|time"),
                        *FAMILY_CATALOG_DETAIL)
@@ -43,6 +49,22 @@ def family_catalog_note(shadow):
         return "El corte SHADOW publicó el enrutamiento sin filas. Se muestra la aptitud del catálogo."
     reason = PAGE_REASONS.get(shadow.reason, "El corte SHADOW no acredita el enrutamiento por familia.")
     return reason + " Se muestra la aptitud del catálogo."
+
+
+def contract_readiness(row):
+    status = row.get("status")
+    if status == "OBSERVED_SHADOW":
+        return "Ficha de observación SHADOW"
+    if status == "STALE" or row.get("freshness") == "STALE":
+        return "Ficha de catálogo vencida"
+    if status != "AVAILABLE" or row.get("freshness") != "FRESH":
+        return "Vigencia de la ficha pendiente"
+    capability = row.get("capability")
+    if not isinstance(capability, str) or not capability:
+        return "Capacidad contractual pendiente"
+    if capability.startswith("READY_PAPER_"):
+        return "Ficha disponible para evaluación PAPER"
+    return "Requisito contractual pendiente"
 
 
 def render_paper_family_status(p, destination, tab):
@@ -240,7 +262,8 @@ def fund_paper_status(p):
         "FCI_NATIVE_PAPER_NAV_APPLIED": "La cuotaparte observada se aplicó a la solicitud simulada.",
         "FCI_NATIVE_PAPER_NAV_MARKED": "La tenencia simulada conserva su marca diaria de cuotaparte observada.",
         "FCI_NATIVE_PAPER_SETTLED": "La suscripción quedó liquidada dentro del modelo PAPER.",
-        "FCI_NATIVE_PAPER_REDEEM_REQUESTED": "El modelo PAPER solicitó el rescate y conserva el plazo de IOL.",
+        "FCI_NATIVE_PAPER_REDEEM_REQUESTED": "El modelo PAPER registró la solicitud de rescate y su plazo.",
+        "FCI_NATIVE_PAPER_REDEMPTION_WAITING_WINDOW": "El rescate PAPER espera la ventana de acreditación del modelo.",
         "FCI_NATIVE_PAPER_REDEEMED": "El rescate quedó acreditado dentro del modelo PAPER.",
         "FCI_NATIVE_OPENING_REQUIRED": "Falta una apertura PAPER nativa verificable para continuar el ciclo del fondo.",
         "FCI_NATIVE_CLOCK_REWIND": "El reloj de avance precede al último evento del fondo.",
@@ -292,12 +315,26 @@ def fund_paper_status(p):
         }
         attrs = "".join(f" data-fci-{key.replace('_', '-')}='{e(item.get('source') if key == 'source' else value)}'" for key, value in values.items()
                         if not key.endswith("_reason") and value is not None)
-        expected = item.get("expected_valuation_date")
+        def day_field(key):
+            try:
+                return date.fromisoformat(item.get(key))
+            except (TypeError, ValueError):
+                return None
+
+        expected = day_field("expected_valuation_date")
+        due = day_field("redemption_due_date")
+        earliest = day_field("redemption_earliest_settlement_date")
         lifecycle = state_labels.get(item.get("lifecycle_state"))
         waiting = ""
-        if (item.get("code") == "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING" and lifecycle
-                and isinstance(expected, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", expected)):
-            waiting = definition_list({"expected": expected, "lifecycle": lifecycle},
+        if expected and due and expected <= due:
+            schedule = {"expected": expected.isoformat(), "due": due.isoformat(),
+                        "earliest": earliest.isoformat() if earliest and earliest >= due and earliest > expected else None,
+                        "earliest_reason": "Falta la primera ventana acreditada por el calendario PAPER."}
+            waiting = definition_list(schedule, fields(
+                "expected|Fecha de valuación del rescate;due|Fecha prevista por el plazo observado;"
+                "earliest|Primera fecha posible de acreditación PAPER"))
+        elif item.get("code") == "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING" and lifecycle and expected:
+            waiting = definition_list({"expected": expected.isoformat(), "lifecycle": lifecycle},
                                       fields("expected|Fecha de valuación pendiente;lifecycle|Estado en el ledger PAPER"))
         return (f"<div{attrs}>" + waiting + definition_list(values, fields(
             "source|Fuente de la cuotaparte;nav_valuation_date|Fecha de valuación;nav_known_at|Primera recepción del valor|time;"
@@ -313,6 +350,7 @@ def fund_paper_status(p):
                        or item.get("real_routes_used") != []
                        or item.get("state") not in ("HOLD", "SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "NAV_MARKED",
                                                     "SETTLED", "REDEEM_REQUESTED", "REDEEMED")
+                       or (item.get("lifecycle_state") is not None and item["lifecycle_state"] not in tuple(state_labels))
                        or not re.fullmatch(r"[A-Z][A-Z0-9_]{2,100}", str(item.get("code", ""))) for item in results)
                 or len({item["symbol"] for item in results}) != len(results)):
             return missing
@@ -323,7 +361,8 @@ def fund_paper_status(p):
                        "Los resultados pueden incluir tenencias anteriores o fichas pendientes de identidad.</p>"
                        "<ul class='preview-list'>" + "".join(
                            f"<li data-fci-symbol='{e(item['symbol'])}' data-fci-reason='{e(item['code'])}'>"
-                           f"<strong>{e(item['symbol'])}</strong> · {e(state_labels[item['state']])} · "
+                           f"<strong>{e(item['symbol'])}</strong> · "
+                           f"{e(state_labels.get(item.get('lifecycle_state'), state_labels[item['state']]))} · "
                            f"{e(reasons.get(item['code'], PAGE_REASONS.get(item['code'], fallback)))}"
                            + symbol_details(item) + "</li>" for item in results) +
                        "</ul></details>")
@@ -341,6 +380,7 @@ def fund_paper_status(p):
                       e(NATIVE_PAPER_POLICY["cutoff_hhmm"]) +
                       " ART · permanencia " + e(NATIVE_PAPER_POLICY["holding_horizon_business_days"]) +
                       " día hábil más el plazo de rescate observado. Son supuestos PAPER, no términos comerciales del bróker. "
+                      "El valor diario de la fecha de rescate se acredita desde la siguiente rueda hábil cuando IOL lo publica. "
                       "La identidad, cuotaparte y plazo de rescate conservan su fuente y fecha IOL.</p></details>")
         else:
             policy = notice("El recibo declara una política PAPER que esta versión no puede interpretar.")
@@ -431,14 +471,18 @@ def render(p, destination, tab):
             "derivados": "Opciones y futuros requieren el contrato exacto y un lifecycle especializado. Los datos derivados requieren un recibo propio vigente.",
             "tesoreria": "FCI usa NAV y plazos de suscripción/rescate; no se enruta por momentum scanner. Cauciones tiene su vista propia."}[tab]
     page = p.catalog(families=FAMILY_GROUPS[tab])
+    for row in page.rows:
+        row["contract_readiness"] = contract_readiness(row)
+    note += (" La aptitud de la ficha contractual, el registro de candidatos y la admisión en rueda "
+             "tienen evidencias propias en el detalle.")
     title = dict(destination.tabs)[tab]
-    lead, columns = "", CATALOG
+    lead, columns = "", TRADING_CATALOG
     if tab == "scalping":
         title = "Catálogo de referencia para SCALPING"
         if p.market_provider == "IOL_REST":
             lead = scalping_status(p)
     elif tab == "renta-fija":
-        columns = (Field("symbol", "Símbolo del catálogo"), *CATALOG[1:])
+        columns = (Field("symbol", "Símbolo del catálogo"), *TRADING_CATALOG[1:])
     if p.market_provider == "IOL_REST":
         if tab == "tesoreria":
             lead += fund_paper_status(p)
@@ -452,5 +496,5 @@ def render(p, destination, tab):
     receipts = (fields("routing_evidence|Estrategia y alcance de selección;market_evidence|Lectura de mercado observada;admission_evidence|Admisión PAPER observada")
                 if p.market_provider == "IOL_REST" else ())
     return lead + render_table(p, destination, tab, page, title, columns,
-                        lambda row: (*family_detail_fields(row.get("family"), tab), *CATALOG_DETAIL, *receipts),
+                        lambda row: (*family_detail_fields(row.get("family"), tab), *TRADING_CATALOG_DETAIL, *receipts),
                         note=note)

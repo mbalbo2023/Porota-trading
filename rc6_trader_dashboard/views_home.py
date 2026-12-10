@@ -101,9 +101,22 @@ def attention(p, positions, daily_risk=None):
     iol_profile = getattr(p, "market_provider", "PPI") == "IOL_REST"
     market = p.store.query("SELECT state,checked_at FROM api_health WHERE component=? LIMIT 1",
                            ("IOL_REST_MARKETDATA" if iol_profile else "PPI_PRODUCTION_MARKETDATA",))
-    if not market or market[0].get("state") != "VERDE" or freshness(market[0].get("checked_at"), p.now, 180) != "FRESH":
-        alerts.append(("IOL REST sin observación de mercado vigente" if iol_profile else "PPI market data sin verificación fresca",
-                       "IOL REST" if iol_profile else "PPI", "/sistema/integraciones"))
+    health = market[0] if market else {}
+    check_current = freshness(health.get("checked_at"), p.now, 180) == "FRESH"
+    if iol_profile:
+        sample = p.iol_scanner_sample
+        sample_current = sample.get("data_freshness") == "FRESH"
+        state = health.get("state")
+        if not check_current or state not in {"VERDE", "AMARILLO", "ROJO"}:
+            health_label = "chequeo de mercado sin vigencia acreditada"
+        else:
+            health_label = f"control de mercado {state}"
+        if not sample_current or not check_current or state != "VERDE":
+            data_label = (f"último negocio fresco · {clock_text(sample.get('provider_clock'))}"
+                          if sample_current else "último negocio sin vigencia acreditada")
+            alerts.append((f"IOL REST · {health_label} · {data_label}", "IOL REST", "/en-vivo/fuentes"))
+    elif not check_current or health.get("state") != "VERDE":
+        alerts.append(("PPI market data sin verificación fresca", "PPI", "/sistema/integraciones"))
     if iol_profile and p.iol_authentication.get("state") != "VERDE":
         alerts.append((p.iol_authentication.get("reason") or "Autenticación IOL REST sin vigencia acreditada",
                        "IOL REST", "/sistema/integraciones"))

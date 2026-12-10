@@ -6,12 +6,13 @@ from pathlib import Path
 import re
 import sqlite3
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import da_dashboard_ux_hf6 as legacy_ux
 import bg_paper_dashboard as legacy_dashboard
 from er_dashboard_truth_projection_rc6 import normalize_family
-from rc6_trader_dashboard import components, view_common, views_analytics, views_instruments, views_trading, views_universe
+from rc6_trader_dashboard import components, view_common, views_analytics, views_home, views_instruments, views_trading, views_universe
 from rc6_trader_dashboard.datasets import paper_family_activity
 from rc6_trader_dashboard.projection import Page, Projection, Store
 
@@ -118,6 +119,47 @@ class FamilyUiContractTests(unittest.TestCase):
         self.assertIn("REQUIERE_IDENTIDAD", markup)
         self.assertNotIn("NO_VERIFICADO · SELECT_EXACT_IDENTITY_FOR_MARKET", markup)
         self.assertNotIn("data-status='NO_VERIFICADO'", markup)
+
+    def test_trading_renders_current_inventory_capability_alongside_a_paused_candidate(self):
+        now = datetime(2026, 12, 10, 15, 13, tzinfo=timezone.utc)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "catalog.db"
+            with sqlite3.connect(path) as db:
+                db.executescript("""
+                  CREATE TABLE financial_instrument_catalog(
+                    ticker,instrument_type,market,currency,settlement,status,capability,last_seen_at);
+                  CREATE TABLE candidate_identity_v2(
+                    ticker,instrument_type,market,currency,settlement,can_simulate,status,detail,checked_at);
+                  INSERT INTO financial_instrument_catalog VALUES
+                    ('YMCIO','OBLIGACIONES','BYMA','ARS','A-24HS','AVAILABLE','READY_PAPER_SPOT','2026-12-10T14:00:00Z'),
+                    ('YMCIO','OBLIGACIONES','BYMA','USD','A-24HS','STALE','READY_PAPER_SPOT','2026-11-11T14:00:00Z');
+                  INSERT INTO candidate_identity_v2 VALUES
+                    ('YMCIO','OBLIGACIONES','BYMA','ARS','A-24HS',0,'PAUSED_EXPLICIT','Pausa de candidato','2026-11-10T14:00:00Z');
+                """)
+            with Store(path, now=now) as store:
+                projection = Projection(store)
+                projection.market_provider = "PPI"
+                destination = SimpleNamespace(path="/trading", tabs=(("resumen", "Resumen"), ("renta-fija", "Renta fija")))
+                markup = views_trading.render(projection, destination, "renta-fija")
+        self.assertIn("Ficha disponible para evaluación PAPER", markup)
+        self.assertIn("Ficha de catálogo vencida", markup)
+        self.assertIn("Capacidad contractual publicada", markup)
+        self.assertIn("Estado del registro de candidatos", markup)
+        self.assertIn("Pausa de candidato", markup)
+        self.assertIn("Sin aptitud de catálogo", markup)
+
+    def test_home_preserves_current_iol_trade_when_market_control_reports_red(self):
+        now = datetime(2026, 12, 10, 15, 2, 42, tzinfo=timezone.utc)
+        projection = SimpleNamespace(
+            now=now, market_provider="IOL_REST", shadow_fresh=True,
+            store=SimpleNamespace(query=lambda *_: [{"state": "ROJO", "checked_at": now.isoformat()}]),
+            iol_scanner_sample={"data_freshness": "FRESH", "provider_clock": "2026-12-10T15:01:52Z"},
+            iol_authentication={"state": "VERDE"}, runtime={"heartbeat_freshness": "FRESH"},
+        )
+        markup, _ = views_home.attention(projection, Page("positions"), Page("risk"))
+        self.assertIn("control de mercado ROJO · último negocio fresco", markup)
+        self.assertIn("12:01:52", markup)
+        self.assertIn("/en-vivo/fuentes", markup)
         real_error = components.table(Page("market_snapshots", reason="CATALOG_READ_ERROR"),
                                       "Mercado", components.fields("symbol|Ticker"), table_id="market")
         self.assertIn("Falló la lectura del catálogo para resolver la identidad exacta.", real_error)

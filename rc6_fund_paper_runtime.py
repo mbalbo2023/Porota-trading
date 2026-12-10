@@ -538,6 +538,20 @@ def _native_value(allocation, mark):
         return Decimal(allocation["units"]) * Decimal(mark["nav"]) + Decimal(allocation["residual_cash_ars"])
 
 
+def _native_redemption_schedule(opening_detail, requested_at):
+    request_day = aware_datetime(requested_at).astimezone(TZ).date()
+    days = json.loads(opening_detail)["fci_entry_v1"]["redemption_terms"]["business_days"]
+    schedule = {"expected_valuation_date": request_day.isoformat(),
+                "redemption_due_date": business_date(request_day, days).isoformat()}
+    # IOL daily bars are only eligible after their valuation date has ended.
+    # Compute the first audited settlement session on which both clocks can pass.
+    try:
+        earliest = business_date(request_day, max(1, days))
+    except ValueError:
+        return schedule
+    return {**schedule, "redemption_earliest_settlement_date": earliest.isoformat()}
+
+
 def native_advancement(store, db, lifecycle_id, at, ref):
     """Produce deterministic model transitions under the existing ledger lock."""
     rows = [dict(row) for row in db.execute("SELECT * FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid",
@@ -584,7 +598,7 @@ def native_advancement(store, db, lifecycle_id, at, ref):
         request_day = aware_datetime(requested["occurred_at"]).astimezone(TZ).date()
         due = business_date(request_day, entry["redemption_terms"]["business_days"])
         local = at.astimezone(TZ)
-        if (local.date() < due or _native_session_error(at, policy, entry=False)
+        if (local.date() <= request_day or local.date() < due or _native_session_error(at, policy, entry=False)
                 or local.strftime("%H:%M") < policy["settlement_hhmm"]):
             return []
         mark = _native_mark(ref, entry, request_day, at)
@@ -749,8 +763,18 @@ def _native_tick(store, at, ref, report):
             if len(active) > 1:
                 raise ValueError("FCI_AMBIGUOUS_ACTIVE_LIFECYCLE")
             if active:
-                result = executor.advance_native_fund(active[0]["lifecycle_id"])
-                item.update(state=result["state"], lifecycle_id=active[0]["lifecycle_id"], code="FCI_NATIVE_PAPER_" + result["state"])
+                lifecycle = active[0]
+                result = executor.advance_native_fund(lifecycle["lifecycle_id"])
+                state = result["state"]
+                item.update(state=state, lifecycle_id=lifecycle["lifecycle_id"], code="FCI_NATIVE_PAPER_" + state)
+                if state in {"REDEEM_REQUESTED", "REDEEMED"}:
+                    requested_at = lifecycle["redemption_at"]
+                    if state == "REDEEM_REQUESTED":
+                        requested_at = requested_at or result["updated_at"]
+                        if result["idempotent"]:
+                            item["code"] = "FCI_NATIVE_PAPER_REDEMPTION_WAITING_WINDOW"
+                    if requested_at:
+                        item.update(_native_redemption_schedule(lifecycle["detail_json"], requested_at))
             elif any(row["lifecycle_id"] == key for row in native):
                 item.update(state="REDEEMED", lifecycle_id=key, code="FCI_SESSION_ALREADY_COMPLETED")
             else:
@@ -766,6 +790,8 @@ def _native_tick(store, at, ref, report):
                 if event_at:
                     item.update(lifecycle_state=lifecycle["state"],
                                 expected_valuation_date=aware_datetime(event_at).astimezone(TZ).date().isoformat())
+                if lifecycle["state"] == "REDEEM_REQUESTED" and event_at:
+                    item.update(_native_redemption_schedule(lifecycle["detail_json"], event_at))
         results.append(item)
     report.update(instrument_results=results, paper_policy=NATIVE_PAPER_POLICY["schema"], mandated_classes=0,
                   unevaluated_instruments=max(0, len(symbols) - 64))

@@ -156,6 +156,36 @@ def test_postclose_native_fund_handoff_preserves_and_resumes_all_five_liabilitie
     assert broker._cash(clock[0], "ARS") == opening_cash
     assert host.database_snapshot(path) == before
 
+    requested = {row["symbol"]: row for row in tick()["instrument_results"]}
+    waiting = {row["symbol"]: row for row in tick()["instrument_results"]}
+    for symbol in funds:
+        assert requested[symbol]["state"] == "REDEEM_REQUESTED"
+        assert waiting[symbol]["code"] == "FCI_NATIVE_PAPER_REDEMPTION_WAITING_WINDOW"
+        assert waiting[symbol]["expected_valuation_date"] == "2026-12-10"
+        assert waiting[symbol]["redemption_due_date"] == ("2026-12-10" if symbol == "ADBARFA" else "2026-12-11")
+        assert waiting[symbol]["redemption_earliest_settlement_date"] == "2026-12-11"
+    assert broker._cash(clock[0], "ARS") == opening_cash
+
+    clock[0] = "2026-12-11T10:00:00-03:00"
+    missing = {row["symbol"]: row for row in tick()["instrument_results"]}
+    for symbol in funds:
+        assert missing[symbol]["code"] == "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING"
+        assert missing[symbol]["lifecycle_state"] == "REDEEM_REQUESTED"
+        assert missing[symbol]["expected_valuation_date"] == "2026-12-10"
+        publish("2026-12-10", "11", symbol=symbol, description=assets[symbol]["description"])
+    assert broker._cash(clock[0], "ARS") == opening_cash
+
+    credited = {row["symbol"]: row for row in tick()["instrument_results"]}
+    paid = Decimal("1000000") - opening_cash
+    closing_cash = opening_cash + (paid * Decimal("1.10")).quantize(Decimal("0.01"))
+    assert broker._cash(clock[0], "ARS") == closing_cash
+    executor = lifecycle.FamilyPaperExecutor(PaperStore(store.path))
+    for symbol, key in zip(funds, lifecycle_ids):
+        assert credited[symbol]["state"] == "REDEEMED"
+        assert executor.advance_native_fund(key)["idempotent"]
+        assert states(store, key).count("REDEEMED") == 1
+    assert broker._cash(clock[0], "ARS") == closing_cash
+
 
 @pytest.mark.parametrize("when,settled", [
     ("2026-12-10T09:10:00-03:00", False),
