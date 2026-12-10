@@ -1,0 +1,9 @@
+{
+  "schema": "porota.rc6.supervision.request.v1",
+  "slot": "2026-12-10T16-19",
+  "detail": "WHEEL_INTROSPECTION",
+  "product_sha": "29c3a71e8df2ab55d38fbc66f9d9dbdc9aa8ccb6",
+  "cycle_cuts": [
+    "2026-12-10T19:19:00.000Z"
+  ]
+}
