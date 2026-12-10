@@ -99,7 +99,13 @@ def test_same_session_native_fund_carries_the_original_unpriced_liability(native
     assert states(store) == ["SUBSCRIBE_REQUESTED"]
 
 
-def test_postclose_native_fund_handoff_preserves_and_resumes_all_five_liabilities(native, monkeypatch):
+@pytest.mark.parametrize("handoff_at", [
+    "2026-12-09T18:23:00-03:00",
+    "2026-12-09T23:57:38-03:00",
+    "2026-12-10T00:32:00-03:00",
+])
+def test_postclose_native_fund_handoff_preserves_and_resumes_all_five_liabilities(
+        native, monkeypatch, handoff_at):
     from scripts import porota_rootless_host as host
 
     store, broker, clock, reference, publish, tick, _ = native
@@ -117,7 +123,7 @@ def test_postclose_native_fund_handoff_preserves_and_resumes_all_five_liabilitie
     lifecycle_ids = [runtime.PREFIX + OPEN[:10] + ":" + symbol for symbol in funds]
     opening_cash = broker._cash(OPEN, "ARS")
     assert opening_cash < Decimal("1000000")
-    clock[0] = "2026-12-09T18:23:00-03:00"
+    clock[0] = handoff_at
     assert tick()["code"] == "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING"
     cutoff = datetime.fromisoformat(clock[0])
 
@@ -152,17 +158,18 @@ def test_postclose_native_fund_handoff_preserves_and_resumes_all_five_liabilitie
 
 
 @pytest.mark.parametrize("when,settled", [
-    ("2026-12-09T23:20:00-03:00", False),
+    ("2026-12-10T09:10:00-03:00", False),
     ("2026-12-10T18:23:00-03:00", False),
-    ("2026-12-10T18:23:00-03:00", True),
+    ("2026-12-11T00:32:00-03:00", False),
+    ("2026-12-10T00:32:00-03:00", True),
 ])
-def test_postclose_handoff_blocks_day_rollover_older_and_priced_positions(native, when, settled):
+def test_postclose_handoff_blocks_preopen_older_and_priced_positions(native, when, settled):
     from scripts import porota_rootless_host as host
 
     store, _, clock, _, publish, tick, _ = native
     tick()
     if settled:
-        clock[0] = "2026-12-10T12:00:00-03:00"
+        clock[0] = "2026-12-10T00:12:00-03:00"
         publish("2026-12-09", "10")
         assert tick()["state"] == "SETTLED"
     with store.connect() as connection:
