@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 ROOT = Path("/opt/porota-trading")
 HEX = re.compile(r"[a-f0-9]{40}\Z")
-LABEL = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,79}\Z")
+LABEL = re.compile(r"\.?[A-Za-z0-9_-][A-Za-z0-9_.-]{0,143}\Z")
 
 
 def filesystem(path):
