@@ -3060,9 +3060,12 @@ def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair,
     cedear_allowed, cedear_reason = cedear_window
     if not cedear_allowed:
         allow_openings, reason = False, cedear_reason
-    funded_observation = (reason == "COLD_DISCOVERY_NO_SIGNAL_BUDGET" and
-                          request in map(tuple, feasibility["active_plan"].get("iol_signal_observation", ())))
-    if funded_observation and confirmed_pair and request[1] in SPECIALIZED_SCANNER_FAMILIES:
+    plan = feasibility["active_plan"]
+    funded_observation = (reason in {"COLD_DISCOVERY_NO_SIGNAL_BUDGET", "SCANNER_INFEASIBLE"}
+                          and request in map(tuple, plan.get("iol_signal_observation", ())))
+    native_turn = request in map(tuple, plan.get("iol_specialized_openings", ()))
+    if (funded_observation and confirmed_pair and native_turn and feasibility["feasible"]
+            and request[1] in SPECIALIZED_SCANNER_FAMILIES):
         # Native models can evaluate the confirmed instrument in an existing
         # funded turn. The broker still owns GO, exact contract, risk and EXIT.
         allow_openings, reason, funded_observation = True, "", False

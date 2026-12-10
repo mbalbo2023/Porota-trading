@@ -228,7 +228,7 @@ def test_stream_trade_reuses_the_cold_rest_slot_without_opening_authority(monkey
     assert book_followup("bad", book_at, cut)["trade_to_capture_seconds"] is None
 
 
-def test_cold_trade_can_use_only_an_unspent_signal_slot():
+def test_cold_trade_can_be_observed_without_claiming_a_warm_opening_slot():
     from rc6_dynamic_universe.iol_coverage import follow_fresh_discovery
 
     original, observed = key(1, "BONOS"), key(2, "BONOS")
@@ -244,7 +244,8 @@ def test_cold_trade_can_use_only_an_unspent_signal_slot():
         assert follow_fresh_discovery(plan, coverage, {observed: "TRADE_FRESH"}) == (original_request, observed_request)
         assert plan["opening_identities"] == []
         assert plan["cold"] == [observed_request]
-        assert plan["iol_signal_observation"] == ([observed_request] if room else [])
+        assert plan["iol_signal_observation"] == [observed_request]
+        assert plan["iol_specialized_openings"] == ([observed_request] if room else [])
 
 
 def test_acknowledged_stream_shrinks_dispatch_interval_at_same_rest_rate(tmp_path, monkeypatch):

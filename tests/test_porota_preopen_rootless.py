@@ -585,6 +585,10 @@ def test_current_iol_t10_reports_the_issued_clock(operator, monkeypatch):
     daily = operator["identity"].operator / gate.HOST_V2_RECEIPT.name
     result = {**live_iol_preopen(issued), "phase": "T_MINUS_10"}
     assert gate.publish_preopen(result, now=issued)["status"] == "GO_PAPER_SCALPING"
+    original = daily.read_bytes()
+    late = gate.publish_preopen({**result, "status": "RED"}, now=now)
+    assert late["reason"] == "PAPER_T10_OUTSIDE_SCHEDULE"
+    assert daily.read_bytes() == original
 
     read_gate = gate._read_gate
     monkeypatch.setattr(gate, "_read_gate", lambda path, **kwargs: read_gate(path, root_owned=False))
@@ -594,6 +598,29 @@ def test_current_iol_t10_reports_the_issued_clock(operator, monkeypatch):
     check = gate.paper_admission_check(now=now, candidate_sha=SHA)
     assert check == gate.PaperAdmissionCheck(True, "PREOPEN_GREEN_RELEASE_PAPER_ZERO", "T_MINUS_10", issued, "T10_CURRENT")
     assert gate.admission_status(now=now, candidate_sha=SHA) == (True, "")
+
+
+def test_iol_recovery_rechecks_provider_after_missing_observer_evidence_at_t10(operator, monkeypatch):
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    directory = operator["identity"].operator
+    now = AT.replace(hour=11)
+    t10 = {**live_iol_preopen(AT), "phase": "T_MINUS_10", "checks": {}}
+    receipt = gate.publish_preopen(t10, now=AT)
+    assert (receipt["status"], receipt["reason"]) == (
+        "NO_GO_PAPER_SCALPING", "PAPER_PREOPEN_PROVIDER_UNAVAILABLE")
+    assert gate.iol_recovery_due(directory, now=now)
+
+    proof = live_iol_preopen(now)
+    observer = proof["checks"]["observer_db"]
+    observer["iol_owner_authenticated"] = False
+    rejected = gate.publish_release_revalidation(proof, now=now, expected_source_sha=SHA)
+    assert rejected["status"] == "NO_GO_PAPER_SCALPING"
+    assert gate.iol_recovery_due(directory, now=now)
+
+    observer["iol_owner_authenticated"] = True
+    recovered = gate.publish_release_revalidation(proof, now=now, expected_source_sha=SHA)
+    assert (recovered["status"], recovered["t10_state"]) == ("GO_PAPER_SCALPING", "T10_TECHNICAL_HOLD")
+    assert not gate.iol_recovery_due(directory, now=now)
 
 
 @pytest.mark.parametrize("recorded_provider", ["IOL_REST", None])
@@ -680,9 +707,15 @@ def test_iol_proof_restores_the_current_session_with_an_incomplete_t10(operator,
     raw = None
     if kind != "absent":
         source_time = {"late": AT.replace(minute=30), "prior_session": AT.replace(day=13)}.get(kind, AT)
-        phase = "MANUAL_OR_OUTSIDE_SCHEDULE" if kind == "late" else "T_MINUS_10"
-        result = {**live_iol_preopen(source_time), "phase": phase}
-        original = gate.publish_preopen(result, now=source_time)
+        result = {**live_iol_preopen(source_time), "phase": "T_MINUS_10"}
+        if kind == "late":
+            # A late receipt left by the previous release can still be recovered.
+            original = {"schema": "RC6_PAPER_PREOPEN_GATE_V2", "status": "NO_GO_PAPER_SCALPING",
+                        "reason": gate.TECHNICAL_T10_HOLD, "candidate_sha": SHA,
+                        "market_provider": gate.IOL_PROVIDER, "trade_day_ar": source_time.date().isoformat(),
+                        "issued_at_ar": source_time.isoformat(), "phase": "MANUAL_OR_OUTSIDE_SCHEDULE"}
+        else:
+            original = gate.publish_preopen(result, now=source_time)
         if kind == "other_release":
             original["candidate_sha"] = "f" * 40
         raw = write_private(daily, original)

@@ -106,6 +106,17 @@ def test_busy_capture_never_changes_or_replaces_the_lock(private_lock, mode, mon
         assert stat.S_IMODE(private_lock.stat().st_mode) == mode
 
 
+def test_release_waits_for_capture_to_finish_and_reuses_its_inode(private_lock, monkeypatch):
+    original = create_lock(private_lock, 0o600)
+    with private_lock.open("r+b") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(dispatch.time, "sleep", lambda _: fcntl.flock(holder, fcntl.LOCK_UN))
+        with dispatch.source_cycle_lock(private_lock, wait_seconds=1):
+            assert private_lock.stat().st_ino == original.st_ino
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def test_nonempty_file_and_hardlink_are_not_migrated(private_lock, tmp_path):
     create_lock(private_lock, content=b"not a lock")
     with pytest.raises(dispatch.SourceCycleBlocked, match="^SOURCE_CYCLE_LOCK_UNSAFE$"):

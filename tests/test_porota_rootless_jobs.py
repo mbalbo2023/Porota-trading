@@ -194,13 +194,15 @@ class DispatcherTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0)
 
         health = {"source": "IOL_REST", "result": "AUTHENTICATED", "exit_code": 0}
+        delayed_health = {"source": "IOL_REST", "result": "IOL_GATEWAY_HEALTH_TIMEOUT", "exit_code": 2}
         with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
              patch.object(jobs, "database_snapshot", return_value=self.current["database"]), \
-             patch.object(jobs, "run_iol_job", return_value=health), \
+             patch.object(jobs, "run_iol_job", side_effect=[delayed_health, health, health]), \
              patch.object(jobs, "iol_recovery_due", side_effect=[True, False]) as retry:
             live = jobs.run_job(jobs.IOL_HEALTH, root=self.root, identity=self.identity, run=live_preopen)
             self.assertEqual(live["paper_recovery"]["result"], "GO_PAPER_SCALPING")
-            self.assertEqual(live["commands"], [health])
+            self.assertEqual(live["commands"], [delayed_health])
+            self.assertEqual(live["exit_code"], 2)
             repeated = jobs.run_job(jobs.IOL_HEALTH, root=self.root, identity=self.identity, run=live_preopen)
             self.assertNotIn("paper_recovery", repeated)
             reference = jobs.run_job(jobs.IOL_HEALTH, root=self.root, identity=self.identity, run=live_preopen,

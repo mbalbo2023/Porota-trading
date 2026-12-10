@@ -40,6 +40,22 @@ def stream_priorities(rows, *, at, confirmed=None):
     return priorities
 
 
+def _assign_signal_observations(plan, fresh_requests):
+    opening = set(map(tuple, plan["opening_identities"]))
+    pinned = set(map(tuple, plan["pinned"]))
+    requests = [tuple(scope["request"]) for scope in plan["read_scopes"]]
+    fresh = set(fresh_requests)
+    observations = [request for request in requests if request in fresh and request not in opening
+                    and request not in pinned]
+    # A read already funded by the owner can produce a diagnostic signal
+    # even when all recurring WARM slots belong to the opening basket.
+    plan["iol_signal_observation"] = observations
+    used = len(set(requests) & (opening - pinned))
+    spare_warm = max(0, plan["warm_slots"] - used) if plan["feasible"] is True else 0
+    plan["iol_specialized_openings"] = [request for request in observations[:spare_warm]
+                                       if request[1] in SPECIALIZED_SCANNER_FAMILIES]
+
+
 def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirmed=None,
                         previous_specialized_family=None, option_underlyings=None):
     """Spend existing scanner slots on fresh activity, preserving EXIT and discovery."""
@@ -107,14 +123,8 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
     plan["read_scopes"] = [{"request": request, "identity": identities[request],
         "priority": ("OPENED_CRITICAL" if request in pinned else selected.get(request, "DISCOVERY"))}
         for request in ordered_chosen if request in identities]
-    if adaptive and plan.get("feasible") is True:
-        used = sum(request in opening and request not in opened for request in ordered_chosen)
-        spare = max(0, plan["warm_slots"] - used)
-        # Assign only unused signal work from this batch. A WARM or HOT stream
-        # hint still needs the exact REST pair before the observer can use it.
-        plan["iol_signal_observation"] = [request for request in ordered_chosen
-                                          if request in matched and request not in opening
-                                          and request not in pinned][:spare]
+    if adaptive:
+        _assign_signal_observations(plan, matched)
     plan["iol_dynamic_selection"] = {"status": "APPLIED" if selected else "BASELINE",
         "source": "IOL_WEBSOCKET", "warm_slots": sum(p == "WARM" for p in selected.values()),
         "hot_slots": sum(p == "HOT" for p in selected.values()), "promoted_slots": len(selected),
@@ -230,14 +240,9 @@ def follow_fresh_discovery(active_plan, coverage, states):
         active_plan["cold"] = [request, *active_plan["cold"][1:]]
         if identity not in coverage["discovery"]:
             coverage["priority"] = tuple(identity if key == original else key for key in coverage["priority"])
-        if active_plan.get("iol_adaptive_batch") and active_plan.get("feasible") is True:
-            opening = set(map(tuple, active_plan["opening_identities"]))
-            pinned = set(map(tuple, active_plan["pinned"]))
-            charged = opening - pinned
-            spent = sum(tuple(s["request"]) in charged for s in scopes)
-            observations = active_plan.setdefault("iol_signal_observation", [])
-            if spent + len(observations) < active_plan["warm_slots"]:
-                observations.append(request)
+        if active_plan.get("iol_adaptive_batch"):
+            observations = active_plan.get("iol_signal_observation", ())
+            _assign_signal_observations(active_plan, (*observations, request))
         coverage["rest_followed_trade"] = identity
         return cold, request
 

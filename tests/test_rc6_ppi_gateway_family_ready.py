@@ -123,9 +123,13 @@ def _preopen(tmp_path, monkeypatch, *, iol=False):
     result = {"status": "GREEN", "phase": "T_MINUS_10"}
     if iol:
         rejected = admission.publish_preopen(result, now=preopen, state_path=state_path, receipt_path=receipt_path)
+        assert rejected["reason"] == "PAPER_PREOPEN_PROVIDER_UNAVAILABLE"
+        assert not admission.admission_status()[0]
+        result["checks"] = {"observer_db": {"market_provider": "PPI"}}
+        rejected = admission.publish_preopen(result, now=preopen, state_path=state_path, receipt_path=receipt_path)
         assert rejected["reason"] == "PAPER_PREOPEN_PROVIDER_MISMATCH"
         assert not admission.admission_status()[0]
-        result["checks"] = {"observer_db": {"market_provider": "IOL_REST"}}
+        result["checks"]["observer_db"]["market_provider"] = "IOL_REST"
     receipt = admission.publish_preopen(result, now=preopen, state_path=state_path, receipt_path=receipt_path)
     assert receipt["status"] == "GO_PAPER_SCALPING"
     assert observer._market_phase(AT.astimezone(admission.TZ)) == "OPEN"
