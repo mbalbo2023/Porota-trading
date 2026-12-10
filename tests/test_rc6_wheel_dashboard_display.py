@@ -77,7 +77,8 @@ class WheelDashboardTest(unittest.TestCase):
         self.assertNotIn("id='operational-strip'", universe)
         live = self.page("/en-vivo")
         self.assertIn("11:59:52 ART", live)
-        self.assertIn("aún no acredita la vigencia del dato de mercado", live)
+        self.assertRegex(live, r"Última recepción de mercado del scanner</b><span>11:59:52 ART.*?"
+                               r"data-status='FRESH'.*?Control IOL .*?data-status='AMARILLO'")
         self.assertIn("Autenticación IOL REST", live)
         self.assertIn("Hora del corte", live)
         signals = self.page("/analitica/senales")

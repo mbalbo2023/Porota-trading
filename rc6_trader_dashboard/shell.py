@@ -60,21 +60,18 @@ def _operational_strip(projection):
     market_age = state.get("market_age")
     market_freshness = state["market_freshness"]
     market_gap = "El observer no publica un reloj de mercado utilizable para este corte."
-    market_check_gap = ""
+    market_check_html = ""
     if iol_profile:
         from .projection import freshness
         row = projection.store.one("api_health", "component=?", ("IOL_REST_MARKETDATA",))
         check = freshness(row.get("checked_at"), projection.now, 180)
-        market_gap = ("api_health no publicó un chequeo IOL_REST_MARKETDATA." if not row else
-                      "Venció el chequeo IOL REST de mercado (180 s)." if check == "STALE" else
-                      "El chequeo IOL REST carece de reloj válido." if check == UNKNOWN else
-                      row.get("detail") or "El chequeo IOL REST aún no acredita la vigencia del dato de mercado.")
+        control = row.get("state")
+        check_gap = ("Venció el chequeo de mercado de IOL (180 s)." if check == "STALE"
+                     else "Falta un chequeo de mercado de IOL vigente con estado publicado.")
+        market_check_html = (" · Control IOL " +
+                             (badge(control) if check == "FRESH" and control in {"VERDE", "AMARILLO", "ROJO"}
+                              else unverified(check_gap)))
         market_freshness = freshness(market_clock, projection.now, 120)
-        if row.get("state") != "VERDE" or check != "FRESH":
-            if market_freshness == "STALE":
-                market_check_gap = " " + unverified(market_gap)
-            else:
-                market_freshness = UNKNOWN
     def clock_value(label, timestamp, seconds, state, reason):
         if clock(timestamp) == UNKNOWN or seconds is None:
             return unverified(reason)
@@ -97,7 +94,7 @@ def _operational_strip(projection):
                                   state["heartbeat_freshness"], "El observer no aporta un heartbeat utilizable para este corte.")),
         ("Última recepción de mercado del scanner" if iol_profile else "Último reloj de mercado registrado",
          clock_value("Antigüedad de la recepción de mercado", market_clock, market_age, market_freshness,
-                     market_gap) + market_check_gap),
+                     market_gap) + market_check_html),
         ("Hora del corte", e(clock(projection.now.isoformat()))),
     )
     strip_parts = []
