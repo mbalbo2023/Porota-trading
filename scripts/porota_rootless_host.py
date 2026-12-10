@@ -673,21 +673,37 @@ def database_snapshot(path):
 
 
 def pending_native_fund_handoff(connection, at):
-    """Verify same-session subscription liabilities under the candidate ledger contract."""
-    from ak_byma_calendar import es_dia_habil_operativo
+    """Verify unpriced subscription liabilities under the candidate ledger contract."""
+    from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
     from bs_instrument_contracts import aware_datetime
     from co_market_sessions_hf6 import BYMA_PAPER_SPOT, TZ
-    from rc6_fund_paper_runtime import validate_native_lifecycle
+    from rc6_fund_nav_history import business_date
+    from rc6_fund_paper_runtime import NATIVE_PAPER_POLICY, validate_native_lifecycle
     from scripts.porota_release import ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS
     from scripts.rc6_paper_deploy_preflight import MAX_OPEN_PER_FAMILY
 
     local = aware_datetime(at).astimezone(TZ)
     session = local.date()
-    # Same-day NAV cannot be applied. The writer may be replaced after close
-    # while the entire Actions host-command budget still fits before midnight.
     command_deadline = local + timedelta(seconds=ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS)
-    require(es_dia_habil_operativo(session) and local.time() >= BYMA_PAPER_SPOT.regular_open
-            and command_deadline.date() == session, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+    window_error = "PAPER_EXIT_CONTINUITY_OPEN_FUND_WINDOW"
+    require(session.year in ANIOS_AUDITADOS and command_deadline.year in ANIOS_AUDITADOS,
+            window_error)
+    fund_open = datetime.strptime(NATIVE_PAPER_POLICY["open_hhmm"], "%H:%M").time()
+    next_preopen = (datetime.combine(command_deadline.date(), BYMA_PAPER_SPOT.regular_open, TZ)
+                    - timedelta(minutes=45))
+    first_work = min(next_preopen, datetime.combine(command_deadline.date(), fund_open, TZ))
+    if local.time() < BYMA_PAPER_SPOT.regular_open:
+        # After midnight carry only the previous audited session, and only
+        # when the whole host command still fits before the next preopen.
+        require(command_deadline < first_work, window_error)
+        try:
+            session = business_date(session, -1)
+        except ValueError as error:
+            raise Hold(window_error) from error
+    else:
+        require(es_dia_habil_operativo(session)
+                and (command_deadline.date() == session or command_deadline < first_work),
+                window_error)
     connection.row_factory = sqlite3.Row
     liabilities = connection.execute("""SELECT lifecycle_id,state,updated_at FROM paper_family_lifecycle
         WHERE family='FCI' AND state<>'REDEEMED' LIMIT ?""", (MAX_OPEN_PER_FAMILY + 1,)).fetchall()
