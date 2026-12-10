@@ -29,6 +29,9 @@ def allocated(path, deadline):
         return {"state": "ALIAS"}
     if not path.exists():
         return {"state": "ABSENT"}
+    info = path.stat()
+    if stat.S_ISREG(info.st_mode):
+        return {"state": "OBSERVED", "allocated_bytes": info.st_blocks * 512}
     seconds = min(8, deadline - time.monotonic())
     if seconds <= 0:
         return {"state": "TIME_BUDGET"}
@@ -43,7 +46,7 @@ def allocated(path, deadline):
     return {"state": "OBSERVED", "allocated_bytes": int(size)}
 
 
-def entries(path, deadline, prefixes=("",), *, owned_by=None, minimum_age_days=0, pinned=()):
+def entries(path, deadline, prefixes=("",), *, owned_by=None, minimum_age_days=0):
     if path.is_symlink() or any(parent.is_symlink() for parent in path.parents) or not path.is_dir():
         return {"state": "UNAVAILABLE", "entries": []}
     now = time.time()
@@ -59,11 +62,10 @@ def entries(path, deadline, prefixes=("",), *, owned_by=None, minimum_age_days=0
         if (owned_by is not None and meta.st_uid != owned_by) or age_days < minimum_age_days:
             continue
         inventory.append((item, age_days))
-    oldest_first = sorted(inventory, key=lambda entry: (-entry[1], entry[0].name))
-    return {"state": "OBSERVED", "total_entries": len(inventory), "limit": 24,
-            "entries": [{"name": item.name, "age_days": age,
-                         "current_release": item.name in pinned, **allocated(item, deadline)}
-                        for item, age in oldest_first[:24]]}
+    ordered = sorted(inventory, key=lambda entry: entry[0].name)
+    return {"state": "OBSERVED", "total_entries": len(ordered), "limit": 120,
+            "entries": [{"name": item.name, "age_days": age, **allocated(item, deadline)}
+                        for item, age in ordered[:120]]}
 
 
 def mount_groups(containers, root):
@@ -90,6 +92,8 @@ def docker_inventory(host, current):
         images = {}
         for row in map(json.loads, raw.splitlines()):
             image_id = row["ID"]
+            if re.fullmatch(r"[a-f0-9]{64}", image_id):
+                image_id = "sha256:" + image_id
             if image_id not in images and re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
                 seconds = min(5, deadline - time.monotonic())
                 containers = None
@@ -106,6 +110,73 @@ def docker_inventory(host, current):
         images = None
     return {"summary": summary, "images": list(images.values()) if images is not None else None,
             "image_limit": 12}
+
+
+def release_reference(base, target):
+    try:
+        name = Path(target.removesuffix(" (deleted)")).relative_to(base).parts[0]
+    except (ValueError, IndexError):
+        return None
+    return name if HEX.fullmatch(name) else None
+
+
+def process_release_references(base, uid, deadline):
+    references = set()
+    processes = uninspected = 0
+    for path in Path("/proc").iterdir():
+        if not path.name.isdecimal():
+            continue
+        if time.monotonic() > deadline:
+            return {"state": "TIME_BUDGET", "references": sorted(references),
+                    "processes": processes, "uninspected": uninspected}
+        try:
+            if path.stat().st_uid != uid:
+                continue
+            processes += 1
+            links = [path / "cwd", path / "exe", *(path / "fd").iterdir()]
+            for link in links:
+                try:
+                    revision = release_reference(base, os.readlink(link))
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                if revision:
+                    references.add(revision)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            uninspected += 1
+    return {"state": "PARTIAL" if uninspected else "OBSERVED", "references": sorted(references),
+            "processes": processes, "uninspected": uninspected}
+
+
+def release_custody(identity, current, containers, deadline):
+    base = identity.state / "releases"
+    observed = entries(base, min(deadline, time.monotonic() + 12), owned_by=identity.uid)
+    protected = {current["source_sha"]}
+    pending = (current.get("cleanup_pending") or {}).get("source_sha")
+    if isinstance(pending, str) and HEX.fullmatch(pending):
+        protected.add(pending)
+    for role in containers.values():
+        for mount in role.get("Mounts", []):
+            revision = release_reference(base, mount["Source"])
+            if revision:
+                protected.add(revision)
+    processes = process_release_references(base, identity.uid, min(deadline, time.monotonic() + 4))
+    protected.update(processes["references"])
+    previous = []
+    for row in observed["entries"]:
+        revision = row["name"]
+        if revision in protected or row["state"] != "OBSERVED" or not HEX.fullmatch(revision):
+            continue
+        manifest = base / revision / "release.json"
+        has_manifest = not manifest.is_symlink() and manifest.is_file()
+        row["has_local_manifest"] = has_manifest
+        if has_manifest:
+            previous.append(row)
+    return {"records": observed, "observed_live_references": sorted(protected),
+            "process_reference_scope": processes, "older_manifest_directories_without_live_reference": len(previous),
+            "older_manifest_directory_bytes": sum(row["allocated_bytes"] for row in previous),
+            "audit_retention_proven": False}
 
 
 def inventory(source, tree, image, product, attempt):
@@ -143,17 +214,20 @@ def inventory(source, tree, image, product, attempt):
         if not roles.get("observer") or not roles.get("dashboard"):
             raise ValueError("AUDIT_RUNTIME_NOT_RUNNING")
 
-        deadline = time.monotonic() + 52
+        deadline = time.monotonic() + 65
         database = ROOT / DB_RELATIVE
         protected = {item.name: allocated(item, deadline) for item in
                      (database, database.with_name(database.name + "-wal"), database.with_name(database.name + "-shm"))}
         data = entries(ROOT / "data", min(deadline, time.monotonic() + 14))
         paper = entries(ROOT / "data/paper_v17", min(deadline, time.monotonic() + 8))
+        evidence = entries(ROOT / "data/paper_v17/artifacts/observer_v17.db",
+                           min(deadline, time.monotonic() + 8))
         layers = {name: allocated(identity.store / name, min(deadline, time.monotonic() + 5))
                   for name in ("overlay2", "buildkit", "containerd", "containers", "volumes")}
         local = {"current_release": allocated(release.parent, deadline),
                  "all_releases": allocated(identity.state / "releases", deadline),
-                 "release_entries": entries(identity.state / "releases", deadline, pinned=(source,)),
+                 "private_attempts": allocated(identity.state / "attempts", deadline),
+                 "release_custody": release_custody(identity, current, containers, deadline),
                  "staging": entries(identity.state, deadline, ("stage.",), owned_by=uid),
                  "old_porota_temporaries": entries(Path("/tmp"), deadline, ("porota", "rc6"),
                                                  owned_by=uid, minimum_age_days=7),
@@ -166,6 +240,7 @@ def inventory(source, tree, image, product, attempt):
                 "observed_at": datetime.now(timezone.utc).isoformat(), "paper_release_orders": current["real_orders_sent"],
                 "roles_running": roles, "read_only": True, "root_filesystem": filesystem(Path("/")),
                 "docker_filesystem": filesystem(identity.store), "data": data, "paper_data": paper,
+                "tracked_evidence_storage": evidence,
                 "protected_active_database": protected,
                 "mounted_data_groups": mount_groups(containers, ROOT), "rootless_layers": layers,
                 "local_release_storage": local, "docker": docker}
