@@ -1,0 +1,200 @@
+name: "RC6 #269 · contrastar presupuesto COLD"
+
+on:
+  push:
+    branches: [audit/rc6-postflight-269-20261210]
+    paths: ['.github/workflows/rc6-cold-269-readonly.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+
+jobs:
+  sample:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      RC6_PRODUCT: '29c3a71e8df2ab55d38fbc66f9d9dbdc9aa8ccb6'
+      RC6_ATTEMPT: '48621074486-1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Pin the physical installation and preserve its receipt identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ $(git diff-tree --no-commit-id --name-status -r HEAD) == A$'\t'.github/workflows/rc6-cold-269-readonly.yml ]]
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/deploy/rc6-pr69-isolated-20260915" --jq '.object.sha') == "$RC6_PRODUCT" ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16442398594/zip" > "$RUNNER_TEMP/rc6-original-269.zip"
+          echo "8bc1f6249576bc43b28259c38f3cdb3a562e8d5ec32ca700152abe29c2a3636c  $RUNNER_TEMP/rc6-original-269.zip" | sha256sum --check --status
+          unzip -p "$RUNNER_TEMP/rc6-original-269.zip" runtime.json > "$RUNNER_TEMP/rc6-original-269.json"
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: '19c0d356705abafe33fba6f8c7056abcff3527b0'
+          path: reviewed-audit
+          persist-credentials: false
+
+      - name: Verify the candidate COLD contract and read the pending learning checkpoint
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          from scripts import porota_actions_host as host
+
+          output = Path(os.environ["RUNNER_TEMP"])
+          original = host.decode_receipt((output / "rc6-original-269.json").read_bytes())
+          fields = ("deployment_sha", "source_sha", "source_tree", "image_id", "attempt", "roles", "database")
+          expected = {key: original[key] for key in fields}
+          installation = original["deployment_phases"]["physical_installation"]
+          host.require(installation["state"] == "DESPLEGADO"
+                       and expected["deployment_sha"] == os.environ["RC6_PRODUCT"]
+                       and expected["attempt"] == os.environ["RC6_ATTEMPT"], "CENSO_ORIGINAL_RELEASE_MISMATCH")
+          helper_path = Path("reviewed-audit/scripts/rc6_supervision_readonly.py")
+          helpers, separator, _ = helper_path.read_text(encoding="utf-8").rpartition('\nif __name__ == "__main__":')
+          host.require(bool(separator), "CENSO_HELPERS_UNAVAILABLE")
+          # The earlier audit only allowed WARM/HOT to fund observations. #1372
+          # allows a confirmed DISCOVERY key to keep its COLD discovery index.
+          old_guard = '\n'.join((
+              '        require(plan["feasible"] is True and len(assigned) + used <= plan["warm_slots"]',
+              '                and not (assigned & (ordinary | discovery))',
+              '                and all(scopes.get(key, {}).get("priority") in {"WARM", "HOT"} for key in assigned),',
+              '                "IOL_OBSERVATION_BUDGET_MISMATCH")',
+          ))
+          new_guard = '\n'.join((
+              '        cold_assigned = assigned & discovery',
+              '        pinned = {tuple(key) for key in plan.get("pinned", [])}',
+              '        scope_counts = Counter(tuple(scope["request"]) for scope in plan.get("read_scopes", []))',
+              '        observed_cold_requests += len(cold_assigned)',
+              '        lots_with_cold += bool(cold_assigned)',
+              '        remaining_slots = plan["warm_slots"] - used - len(assigned)',
+              '        minimum_spare = remaining_slots if minimum_spare is None else min(minimum_spare, remaining_slots)',
+              '        require(plan["feasible"] is True and remaining_slots >= 0 and',
+              '                len(assigned) == len(plan.get("iol_signal_observation", [])),',
+              '                "IOL_OBSERVATION_BUDGET_MISMATCH")',
+              '        require(not (assigned & (ordinary | pinned)) and all(scope_counts[key] == 1 and (',
+              '                    scopes[key]["priority"] == "DISCOVERY" if key in discovery',
+              '                    else scopes[key]["priority"] in {"WARM", "HOT"}',
+              '                ) for key in assigned), "IOL_OBSERVATION_SCOPE_MISMATCH")',
+          ))
+          host.require(helpers.count(old_guard) == 1, "COLD_REVIEWED_GUARD_NOT_FOUND")
+          helpers = helpers.replace(old_guard, new_guard, 1)
+          beginning = "    requests, paired, lots = 0, set(), 0"
+          host.require(helpers.count(beginning) == 1, "COLD_REVIEWED_COUNTERS_NOT_FOUND")
+          helpers = helpers.replace(beginning, beginning + "\n    observed_cold_requests, lots_with_cold, minimum_spare, cold_pairs = 0, 0, None, set()", 1)
+          pair = '                paired.add((tuple(identity), instant(row[3])))'
+          host.require(helpers.count(pair) == 1, "COLD_REVIEWED_PAIR_NOT_FOUND")
+          helpers = helpers.replace(pair, pair + '\n                if (identity[0], identity[1], identity[4]) in cold_assigned:\n                    cold_pairs.add((tuple(identity), instant(row[3])))', 1)
+          output_fields = '"funded_requests": requests, "confirmed_pairs": len(paired), "witnesses": witnesses,'
+          host.require(helpers.count(output_fields) == 1, "COLD_REVIEWED_OUTPUT_NOT_FOUND")
+          helpers = helpers.replace(output_fields, output_fields + '\n            "cold_funded_requests": observed_cold_requests, "lots_with_cold": lots_with_cold,\n            "cold_confirmed_pairs": len(cold_pairs), "minimum_spare_slots": minimum_spare,', 1)
+          remote = '''
+          expected, installation = json.loads(sys.argv[2])
+          _, source = locate_installed_source()
+          sys.path.insert(0, str(source))
+          from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot, no_alias
+          from scripts.porota_rootless_jobs import scheduler_lock, verified_host
+
+          identity = Identity.current()
+          with scheduler_lock(identity):
+              manager, current, _ = verified_host(ROOT, identity)
+              require(all(current[key] == value for key, value in expected.items()), "CENSO_INSTALLED_RELEASE_MISMATCH")
+              require(current["health"]["orders_guard"] == "BLOCKED" and current["shadow_isolated"] is True,
+                      "CENSO_REAL_GUARD_UNVERIFIED")
+              require(manager.check_role(current, "shadow")["State"]["Running"] is True, "CENSO_SHADOW_NOT_RUNNING")
+              database = no_alias(ROOT / DB_RELATIVE)
+              before = database_snapshot(database)
+              at = datetime.now(timezone.utc)
+              installed = instant(installation["containers_started_at"])
+              require(installed is not None and installed < at and before == expected["database"], "CENSO_DB_UNVERIFIED")
+              gaps = {}
+              with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.4)) as db:
+                  db.execute("PRAGMA query_only=ON")
+                  db.execute("BEGIN")
+                  require(db.execute("PRAGMA query_only").fetchone() == (1,), "CENSO_DB_QUERY_ONLY_UNVERIFIED")
+                  deadline = monotonic() + 2.0
+                  db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+                  rows = read_rows(db, gaps, "scanner", """SELECT started_at,finished_at,
+                      CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
+                      FROM universe_cycle_metrics ORDER BY id DESC LIMIT 64""")
+                  matching = []
+                  since_install = 0
+                  for start, end, raw in rows:
+                      started = instant(start)
+                      if started is None or started < installed:
+                          continue
+                      since_install += 1
+                      scan = mapping(payload(raw).get("paper_family_scan"))
+                      if (scan.get("source_sha"), scan.get("source_tree")) == (current["source_sha"], current["source_tree"]):
+                          matching.append((start, end, raw))
+                  try:
+                      cold = cold_runtime_receipts(db, {**current, "deployment_phases": {"physical_installation": installation}},
+                                                   at, matching)
+                  except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError) as exc:
+                      cold = {"state": "NO_VERIFICADO", "reason": code(str(exc)) or "CENSO_COLD_UNAVAILABLE"}
+              working = native_scalping_working_state(database, {})
+              journal_fields = ("run_id", "capture_release_sha", "stage", "candidate_expected", "candidate_scanned",
+                                "cycle_expected", "cycle_scanned", "prepared_at", "published_at",
+                                "prepared_sha256", "published_sha256", "source_coordinates_match")
+              checkpoint = {"state": working.get("state"), "reason": working.get("reason"),
+                            "journal": [{key: row.get(key) for key in journal_fields}
+                                        for row in working.get("journal", [])[:2]]}
+              after = database_snapshot(database)
+              require(after == before and after["real_orders_sent"] == 0, "CENSO_PAPER_ZERO_CHANGED")
+              receipt = {"schema": "rc6.focal-postflight-readonly.v1", "state": "OBSERVED",
+                         "observed_at": at.isoformat(), "installed_at": installed.isoformat(),
+                         **{key: expected[key] for key in ("deployment_sha", "source_sha", "source_tree", "image_id", "attempt")},
+                         "orders_guard": "BLOCKED", "real_orders_sent": 0, "shadow_isolated": True,
+                         "read_only": True, "provider_requests_generated": 0,
+                         "scanner_rows_sampled": len(rows), "scanner_rows_since_install": since_install,
+                         "scanner_rows_bound": len(matching), "cold": cold,
+                         "scalping_checkpoint": checkpoint, "query_gaps": gaps}
+          raw = json.dumps(receipt, sort_keys=True, allow_nan=False).encode()
+          require(len(raw) <= 32768, "CENSO_FOCAL_OUTPUT_LIMIT")
+          print(raw.decode())
+          '''
+          with host.connection(os.environ) as (ssh, _, __):
+              proc = host.ssh_run(ssh, ["/usr/bin/timeout", "--kill-after=1s", "20s", "/usr/bin/python3", "-I", "-B", "-",
+                                      "--remote", json.dumps([expected, installation], separators=(",", ":"))],
+                                  data=(helpers + "\n" + remote).encode(), timeout=26)
+          host.require(proc.returncode == 0, "CENSO_FOCAL_HOST_READ_FAILED")
+          receipt = host.decode_receipt(proc.stdout)
+          host.require(receipt["state"] == "OBSERVED" and receipt["read_only"] is True
+                       and receipt["real_orders_sent"] == 0
+                       and all(receipt[key] == expected[key] for key in ("deployment_sha", "source_sha", "source_tree", "image_id", "attempt")),
+                       "CENSO_FOCAL_INTEGRITY_UNVERIFIED")
+          (output / "rc6-cold-269.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")
+          print(json.dumps({key: receipt[key] for key in ("state", "observed_at", "read_only", "real_orders_sent", "query_gaps")}, sort_keys=True))
+          PY
+
+      - name: Preserve the bounded live evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-cold-269-${{ github.run_id }}
+          path: ${{ runner.temp }}/rc6-cold-269.json
+          retention-days: 30
+          if-no-files-found: warn
