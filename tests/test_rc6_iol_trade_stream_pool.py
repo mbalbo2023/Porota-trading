@@ -300,6 +300,49 @@ def test_540_acknowledged_trades_are_simultaneous_with_stable_assignments_and_ex
         stream.IOLTradeStreamPool(lambda: None, max_connections=13)
 
 
+def test_gateway_sweeps_every_overflow_key_after_acks_without_scanner_cycles(monkeypatch):
+    ticks = [100.]
+    monkeypatch.setattr(stream.time, "monotonic", lambda: ticks[0])
+    pool = stream.IOLTradeStreamPool(lambda: "demo", clock=lambda: RECEIVED, max_connections=2)
+    keys = catalogue(166)
+    pool.sync_catalog(keys)
+    pool._rotation_enabled = True
+    pool._advance_rotation()
+    rotating = pool._streams[pool._rotating_slot]
+    assert rotating._keys() == set(keys[50:100])
+    pool.want_many([*keys[:50], keys[-1]])
+    ticks[0] += stream.HEARTBEAT_SECONDS * 2
+    pool._advance_rotation()
+    assert rotating._keys() == set(keys[50:100])
+    assert pool.coverage_metrics()["rotating_sweep_acknowledged"] == 0
+
+    def complete_slice():
+        rotating._set_state("SUBSCRIBED", "demo", rotating._keys())
+        pool._advance_rotation()
+        ticks[0] += stream.HEARTBEAT_SECONDS
+        pool._advance_rotation()
+
+    key = keys[50]
+    evidence = {"trade_at": AT.isoformat(), "received_at": RECEIVED.isoformat(),
+                "price": WIRE_PRICE, "shares": "1"}
+    pool.record_trade_activity(key, evidence, RECEIVED, 0, token="demo",
+                               slot=pool._rotating_slot, revision=rotating._wanted[key])
+    complete_slice()
+    assert key not in rotating._keys() and keys[-1] in rotating._keys()
+    assert pool.evidence(key)["trade_at"] == AT.isoformat()
+    assert dict(pool.recent_trades())[key]["scalping_span"] is False
+    assert pool.coverage_metrics()["rotating_sweep_acknowledged"] == 50
+    complete_slice()
+    complete_slice()
+    status = pool.coverage_metrics()
+    assert status["rotating_sweeps_completed"] == 1
+    assert status["rotating_last_full_acknowledged"] == status["rotating_eligible"] == 116
+    assert status["continuous_desired"] == 50
+    pool.sync_catalog(keys[:50] + keys[51:])
+    pool.sync_catalog(keys)
+    assert pool.evidence(key) is None
+
+
 def test_rate_limit_pauses_pool_opens_and_keeps_previously_acked_keys(monkeypatch):
     monkeypatch.setattr(stream, "RATE_LIMIT_SECONDS", 0.6)
     market = Market(auth_errors={1: 429})

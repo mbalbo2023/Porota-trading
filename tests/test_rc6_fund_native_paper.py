@@ -158,6 +158,10 @@ def test_postclose_native_fund_handoff_preserves_and_resumes_all_five_liabilitie
 
     requested = {row["symbol"]: row for row in tick()["instrument_results"]}
     waiting = {row["symbol"]: row for row in tick()["instrument_results"]}
+    with store.connect() as connection:
+        assert host.pending_native_fund_handoff(connection, datetime.fromisoformat(clock[0])) == 5
+        with pytest.raises(host.Hold, match="PAPER_EXIT_CONTINUITY_OPEN_FUND_WINDOW"):
+            host.pending_native_fund_handoff(connection, datetime.fromisoformat("2026-12-11T10:30:00-03:00"))
     for symbol in funds:
         assert requested[symbol]["state"] == "REDEEM_REQUESTED"
         assert waiting[symbol]["code"] == "FCI_NATIVE_PAPER_REDEMPTION_WAITING_WINDOW"

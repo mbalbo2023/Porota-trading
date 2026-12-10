@@ -228,6 +228,25 @@ def test_stream_trade_reuses_the_cold_rest_slot_without_opening_authority(monkey
     assert book_followup("bad", book_at, cut)["trade_to_capture_seconds"] is None
 
 
+def test_cold_trade_can_use_only_an_unspent_signal_slot():
+    from rc6_dynamic_universe.iol_coverage import follow_fresh_discovery
+
+    original, observed = key(1, "BONOS"), key(2, "BONOS")
+    original_request = original[0], original[1], original[4]
+    observed_request = observed[0], observed[1], observed[4]
+    for room in (0, 1):
+        coverage = {"priority": (original,), "discovery": (observed,)}
+        plan = {"cold": [original_request], "warm": [], "pinned": [], "opening_identities": [],
+                "read_scopes": [{"request": original_request, "identity": original,
+                                 "priority": "DISCOVERY"}], "next_iol_subscriptions": [],
+                "iol_adaptive_batch": {"dispatch_limit": 1}, "feasible": True,
+                "warm_slots": room}
+        assert follow_fresh_discovery(plan, coverage, {observed: "TRADE_FRESH"}) == (original_request, observed_request)
+        assert plan["opening_identities"] == []
+        assert plan["cold"] == [observed_request]
+        assert plan["iol_signal_observation"] == ([observed_request] if room else [])
+
+
 def test_acknowledged_stream_shrinks_dispatch_interval_at_same_rest_rate(tmp_path, monkeypatch):
     import bf_production_paper_observer as observer
     from be_paper_engine import PaperStore
