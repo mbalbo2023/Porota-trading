@@ -2429,6 +2429,29 @@ def _iol_batch_service(metrics, previous, checked_at, wire_seconds, calls, catal
     return per_key, setup
 
 
+def _iol_option_dependencies(catalog, exact, priorities):
+    """Find exact ARS underlying reads for fresh option candidates in this lot."""
+    from rc6_ppi_option_contract_policy import (
+        OPTION_LOT_BY_UNDERLYING_FAMILY, PPI_OPTION_UNDERLYING_SETTLEMENT,
+    )
+
+    dependencies = {}
+    for key in priorities:
+        if key[1] != "OPCIONES":
+            continue
+        record = catalog.get(key, {})
+        spec = record.get("raw", {}).get("financial_contract_v17", {})
+        underlying = spec.get("underlying") if isinstance(spec, dict) else None
+        if not isinstance(underlying, str) or not underlying:
+            continue
+        term = PPI_OPTION_UNDERLYING_SETTLEMENT
+        parents = [(underlying, family, term) for family in OPTION_LOT_BY_UNDERLYING_FAMILY
+                   if exact.get((underlying, family, term)) == (underlying, family, "BYMA", "ARS", term)]
+        if len(parents) == 1:
+            dependencies[(key[0], key[1], key[4])] = parents[0]
+    return dependencies
+
+
 def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, iol=False, iol_metrics=None,
                 iol_trades=(), iol_confirmed=None):
     """Existing catalog/quote authority, with a durable feasible active basket."""
@@ -2619,8 +2642,13 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         if exact and not catalog_error:
             from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
 
+            dependencies = (_iol_option_dependencies(iol_keys, exact, priorities)
+                            if adaptive_batch is not None and isinstance(iol_keys, dict) else {})
+            prior_specialized = (previous or {}).get("iol_specialized_turn") or {}
             symbols = prioritize_ws_reads(symbols, plan, exact, opened, iol_trades,
-                                          at=checked_at, confirmed=iol_confirmed)
+                                          at=checked_at, confirmed=iol_confirmed,
+                                          previous_specialized_family=prior_specialized.get("family"),
+                                          option_underlyings=dependencies)
             next_symbols, _, _, _ = sampling_plan(
                 universe, opened, focus, **budget, now=checked_at, cursor=after, previous=plan)
             plan["next_iol_subscriptions"] = [exact[request] for request in next_symbols if request in exact]
@@ -2634,6 +2662,9 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         from rc6_iol_trade_stream import MAX_TRADES
 
         priority_keys = [scope["identity"] for scope in plan["read_scopes"]]
+        specialist = plan.get("iol_specialized_turn")
+        if specialist and (dependency := dependencies.get(specialist["candidate"])):
+            priority_keys.append(exact[dependency])
         priority_keys.extend(plan.get("next_iol_subscriptions", []))
         prior_coverage = previous.get("iol_stream_coverage") if isinstance(previous, dict) else None
         coverage = plan_stream_coverage(exact.values(), priority_keys, prior_coverage, slots=MAX_TRADES,
@@ -3014,13 +3045,19 @@ def _scanner_opening_capacity(request, *, focus, feasibility):
 
 
 def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair, cedear_window):
+    from rc6_dynamic_universe.iol_coverage import SPECIALIZED_SCANNER_FAMILIES
+
     allow_openings, reason = _scanner_opening_capacity(request, focus=focus, feasibility=feasibility)
     cedear_allowed, cedear_reason = cedear_window
     if not cedear_allowed:
         allow_openings, reason = False, cedear_reason
     funded_observation = (reason == "COLD_DISCOVERY_NO_SIGNAL_BUDGET" and
                           request in map(tuple, feasibility["active_plan"].get("iol_signal_observation", ())))
-    if funded_observation:
+    if funded_observation and confirmed_pair and request[1] in SPECIALIZED_SCANNER_FAMILIES:
+        # Native models can evaluate the confirmed instrument in an existing
+        # funded turn. The broker still owns GO, exact contract, risk and EXIT.
+        allow_openings, reason, funded_observation = True, "", False
+    elif funded_observation:
         reason = ("IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY" if confirmed_pair
                   else "IOL_SIGNAL_OBSERVATION_PAIR_UNVERIFIED")
     return dict(
@@ -4230,6 +4267,8 @@ def run():
             cycle_session_invalid = False
             latencies = []
             iol_pairs = []
+            capacity_pairs = []
+            family_reads = Counter()
             iol_stages = {}
             if iol:
                 from rc6_dynamic_universe.iol_capacity import cycle_evidence, paired_sample
@@ -4298,6 +4337,8 @@ def run():
                             cycle_stream_expired += int(stream_result == "TRADE_OUTSIDE_WINDOW")
                             continue
                     cycle_requested += 1
+                    if iol:
+                        family_reads[asset_class] += 1
                     if iol and priority in {"WARM", "HOT"} and tuple(scope_identity) in ws_receipt_times:
                         elapsed = (datetime.now(timezone.utc) - ws_receipt_times[tuple(scope_identity)]).total_seconds()
                         if elapsed >= 0:
@@ -4331,9 +4372,11 @@ def run():
                         cycle_temporal_rejections += 1
                         continue
                     failure_phase = "PAIR_EVIDENCE"
-                    pair = paired_sample(q, scope_identity) if iol and asset_class in PAPER_SPOT_FAMILIES else None
+                    pair = paired_sample(q, scope_identity) if iol else None
                     if pair:
                         iol_pairs.append(pair)
+                        if asset_class in PAPER_SPOT_FAMILIES:
+                            capacity_pairs.append(pair)
                         confirmed_trades[tuple(scope_identity)] = (
                             datetime.fromisoformat(q.trade_at),
                             datetime.fromisoformat(q.iol_trade_evidence["received_at"]))
@@ -4464,7 +4507,9 @@ def run():
                     "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA"),
                     "eligible": (coverage or {}).get("eligible_by_family", {}) if not catalog_read_error else None,
                     "selected": dict(Counter(request[1] for request in symbols)),
+                    "reads_started": dict(family_reads),
                     "fresh_pairs": dict(Counter(pair[0][1] for pair in iol_pairs)),
+                    "fresh_pair_identities": [pair[0] for pair in iol_pairs],
                     "complete": not (cycle_session_invalid or observation_hold or STOP),
                     "hold_reason": observation_hold or None,
                 }
@@ -4478,14 +4523,14 @@ def run():
                         for name, values in iol_stages.items()},
                 }
                 feasibility["iol_capacity_cycle"] = cycle_evidence(
-                    metrics, iol_pairs, active_plan.get("iol_rest_budget", {}),
+                    metrics, capacity_pairs, active_plan.get("iol_rest_budget", {}),
                     complete=not (cycle_session_invalid or observation_hold or STOP or cycle_window_deferred))
                 receipt = feasibility["iol_capacity_cycle"]
                 owner = receipt["generation"] if receipt["authenticated"] and receipt["subscribed"] else None
                 if not iol_metrics or iol_metrics.get("session_generation") != owner:
                     owner = None
                 receipt["sampled_ws_events"] = sampled_coverage.update(
-                    ws_rows, iol_pairs, sampled_at=sampled_at, finished_at=cycle_finished,
+                    ws_rows, capacity_pairs, sampled_at=sampled_at, finished_at=cycle_finished,
                     generation=owner, no_slot=active_plan.get("iol_dispatch_limit") == 0,
                     prior_confirmed=prior_confirmed)
                 if metrics and isinstance(metrics.get("wire_usage"), dict):

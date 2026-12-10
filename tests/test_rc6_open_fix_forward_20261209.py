@@ -1,11 +1,12 @@
 import json
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
 
 from be_paper_engine import FCI_PAPER_TICK_DETAIL_LIMIT, PaperBroker, PaperStore, Quote
 import bf_production_paper_observer as scanner
-from rc6_dynamic_universe.iol_capacity import safe_iol_capacity
+from rc6_dynamic_universe.iol_capacity import paired_sample, safe_iol_capacity
 from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
 from rc6_dynamic_universe.runtime import read_runtime
 import rc6_fund_paper_runtime as funds
@@ -136,6 +137,62 @@ def test_funded_observation_requires_a_confirmed_pair_and_keeps_paper_buy_blocke
             assert display["economics"] == "NOT_EVALUATED"
             assert "asignó cupo de observación" in display["first_filter"]
             assert "Faltó confirmar un par fresco" in display["first_filter"]
+
+
+@pytest.mark.parametrize("family", ["BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES"])
+def test_specialized_funded_turn_reaches_the_engine_only_after_native_confirmation(family):
+    request = ("TEST", family, "INMEDIATA")
+    identity = (*request[:2], "BYMA", "ARS", request[2])
+    at = AT.isoformat()
+    quote = Quote(*request, Decimal("100"), Decimal("99"), Decimal("101"),
+                  Decimal("100"), Decimal("100"), at, currency="ARS", market="BYMA",
+                  metadata_source="IOL_REST", book_at=at, trade_at=at, last_kind="TRADE",
+                  iol_trade_evidence={"identity": list(identity), "gateway_generation": "a" * 64})
+
+    def entry_options(value, funded, feasible=True):
+        plan = {"opening_identities": [], "iol_signal_observation": [request] if funded else []}
+        return scanner._scanner_quote_entry_options(request, focus={"matched": []},
+            feasibility={"feasible": feasible, "active_plan": plan},
+            confirmed_pair=bool(paired_sample(value, identity)), cedear_window=(True, ""))
+
+    assert entry_options(quote, True)["allow_new_openings"]
+    assert not entry_options(quote, False)["allow_new_openings"]
+    assert not entry_options(quote, True, feasible=False)["allow_new_openings"]
+    for invalid in (replace(quote, opening_block_reason="CONTRACT_UNVERIFIED"),
+                    replace(quote, iol_trade_evidence={"identity": list(GGAL)}),
+                    replace(quote, bid_size=Decimal("0"))):
+        decision = entry_options(invalid, True)
+        assert decision["opening_block_reason"] == "IOL_SIGNAL_OBSERVATION_PAIR_UNVERIFIED"
+        assert not decision["allow_new_openings"]
+
+
+def test_specialized_turn_rotates_and_reads_an_option_dependency_within_the_same_budget():
+    identities = [GGAL, ("GBAC", "ACCIONES", "BYMA", "ARS", "INMEDIATA"),
+                  ("BONO", "BONOS", "BYMA", "ARS", "A-24HS"),
+                  ("LETRA", "LETRAS", "BYMA", "ARS", "A-24HS"),
+                  ("BONON", "OBLIGACIONES", "BYMA", "ARS", "A-24HS"),
+                  ("OPCION", "OPCIONES", "BYMA", "ARS", "INMEDIATA")]
+    exact = {(key[0], key[1], key[4]): key for key in identities}
+    exit_position, parent, bond, letter, obligation, option = tuple(exact)
+    rows = [{"identity": key, "state": "TRADE_OBSERVED", "trade_at": AT, "received_at": AT}
+            for key in reversed(identities)]
+    option_catalog = {identities[-1]: {"raw": {"financial_contract_v17": {"underlying": parent[0]}}}}
+    dependencies = scanner._iol_option_dependencies(option_catalog, exact, identities)
+    assert dependencies == {option: parent}
+    previous = None
+    for expected in (bond, letter, obligation, option, bond):
+        plan = {"pinned": [exit_position], "cold": [], "opening_identities": [exit_position, parent],
+                "warm_slots": 1, "feasible": True, "iol_adaptive_batch": {"dispatch_limit": 2}}
+        selected = prioritize_ws_reads((exit_position, parent), plan, exact, [exit_position], rows,
+            at=AT, option_underlyings=dependencies, previous_specialized_family=previous)
+        assert selected == (exit_position, parent if expected == option else expected)
+        assert plan["iol_specialized_turn"]["candidate"] == expected
+        if expected != option:
+            assert plan["iol_signal_observation"] == [expected]
+        previous = plan["iol_specialized_turn"]["family"]
+
+    exact[(parent[0], "CEDEARS", parent[2])] = (parent[0], "CEDEARS", *identities[1][2:])
+    assert scanner._iol_option_dependencies(option_catalog, exact, identities) == {}
 
 
 def test_signal_observation_leaves_the_native_entry_decision_key_available(tmp_path, monkeypatch):

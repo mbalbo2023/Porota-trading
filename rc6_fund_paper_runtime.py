@@ -492,6 +492,8 @@ def _native_locked_decision(broker, db, source, at):
 
 def _native_mark(ref, entry, day, at, *, latest=False):
     """Read only the required dated mark, preserving its first knowledge clock."""
+    from rc6_fund_nav_history import SAME_DAY_NAV_CONFLICT, same_day_nav_conflict
+
     symbol = entry["symbol"]
     asset = ref.get("fci_asset_references", {}).get(symbol, {})
     history = ref.get("fci_nav_histories", {}).get(symbol, {})
@@ -501,6 +503,10 @@ def _native_mark(ref, entry, day, at, *, latest=False):
             or not same_fund_description(history.get("broker_description"), entry["description"])
             or aware_datetime(asset["observed_at"]) > at):
         raise ValueError("FCI_NATIVE_IDENTITY_OR_READ_AMBIGUOUS")
+    recent = ref.get("fci_nav_reads", {}).get(symbol)
+    if (not latest and isinstance(recent, dict) and recent.get("requested_valuation_date") == day.isoformat()
+            and same_day_nav_conflict(recent, symbol, "ARS", at)):
+        raise ValueError(SAME_DAY_NAV_CONFLICT)
     marks = observed_history(history, symbol, "ARS", at)
     mark = _latest_native_mark(marks, day, at) if latest else marks.get(day.isoformat())
     if mark is None:

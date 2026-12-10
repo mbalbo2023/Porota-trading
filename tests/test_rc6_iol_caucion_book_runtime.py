@@ -109,6 +109,37 @@ def _legacy_reserve(store, amount):
             (AT.isoformat(), str(-amount), json.dumps({"due_at": MATURITY.isoformat()})))
 
 
+def test_paper_sweep_refreshes_ars_book_before_other_references_on_the_existing_tick(runtime, tmp_path, monkeypatch):
+    import rc6_iol_family_reference as reference
+
+    monkeypatch.setattr(reference, "_catalog", lambda _db: [])
+    monkeypatch.setattr(reference, "_prior_fund_seeds", lambda _at: [])
+    calls = []
+
+    class BoundedReference:
+        source = "IOL_REST"
+
+        def call(self, method, arguments):
+            calls.append((method, arguments["currency"]))
+            assert len(calls) <= 2
+            if len(calls) == 1:
+                return {"rates": [{"currency": "ARS", "term_days": 3, "received_at": AT.isoformat()}]}
+            return {"rates": [], "observation": "REST_NO_REPO_BOOK"}
+
+    original = reference._collect_debt_references
+
+    def debt(*args):
+        assert calls[0] == ("get_caucion_rates", "ARS")
+        return original(*args)
+
+    monkeypatch.setattr(reference, "_collect_debt_references", debt)
+    assert reference.cash_reference_priority(root=tmp_path, db_path=runtime.path, now=AT)
+    payload = reference.collect(BoundedReference(), root=tmp_path, db_path=runtime.path, now=AT)
+    assert calls == [("get_caucion_rates", "ARS"), ("get_caucion_rates", "USD")]
+    assert payload["section_states"]["caucion:ARS"] == "REST_BOOK_REFERENCE_ONLY"
+    assert payload["section_observed_at"]["caucion:ARS"] == AT.isoformat()
+
+
 def test_book_arrival_after_hold_places_once_and_settles_cash_once(runtime, publisher):
     assert _read_tick(runtime)["code"] == repo_book.RECEIPT_MISSING
     assert _read_tick(runtime, AT + timedelta(seconds=1))["code"] == repo_book.RECEIPT_MISSING

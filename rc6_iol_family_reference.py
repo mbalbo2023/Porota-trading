@@ -434,6 +434,57 @@ def funds_reference_due(*, root:Path|str|None=None, db_path:str|None=None, now=N
     return fund_daily_read_due(root=root, db_path=db_path, now=now)["due"]
 
 
+def _caucion_sweep_window(at):
+    from di_caucion_cash_sweep_runtime_hf6 import configured_paper_schedule
+
+    try:
+        schedule = configured_paper_schedule(at)
+    except ValueError:
+        return False  # The sweep worker reports its invalid settings.
+    return bool(schedule and schedule["sweep_start_at"] <= at < schedule["order_cutoff_at"])
+
+
+def cash_reference_priority(*, root, db_path, now):
+    """Keep an expiring book or an exact NAV obligation ahead of discovery."""
+    if _caucion_sweep_window(now):
+        return True
+    prior = _load(Path(root) / "iol_family_reference_latest.json")
+    return _fund_valuation_obligation(db_path, prior, now) is not None
+
+
+def _collect_caucion_reference(client, collection, states, clocks, errors, *, currency, at, rest):
+    key = "caucion:" + currency
+    clock = at.isoformat()
+    try:
+        response = _brief_call(client, "get_caucion_rates", {"currency": currency, "caucion_type": "colocadora"})
+        rows = _response_rows(response)
+        if rows:
+            collection[currency] = rows
+            clocks[key] = clock
+            states[key] = "REST_BOOK_REFERENCE_ONLY" if rest else "LIVE_FRESH"
+            return not rest
+        observation = response.get("observation") if isinstance(response, dict) else None
+        if rest and observation in ("REST_NO_VERIFIED_REPO_TERMS", "REST_NO_REPO_BOOK"):
+            states[key] = observation
+        else:
+            errors.append("CAUCION_" + currency + ":EMPTY_UNEXPECTED")
+            states[key] = "EMPTY_UNEXPECTED"
+    except Exception as exc:
+        errors.append("CAUCION_" + currency + ":" + type(exc).__name__)
+        states[key] = _lkg_section_state({"section_observed_at": clocks}, key, bool(collection.get(currency)), at)
+    return False
+
+
+def _collect_debt_references(client, rows, prior, state, now, errors):
+    from rc6_shadow_runtime.debt_execution import collect_debt_book
+
+    try:
+        return collect_debt_book(client, rows, prior, state, now)
+    except (ValueError, RuntimeError, OSError, TypeError, KeyError) as exc:
+        errors.append("FIXED_SHADOW_BOOK:" + type(exc).__name__)
+        return dict(prior.get("fixed_income_shadow_books") or {})
+
+
 _FUND_NORMALIZATION_FAILURES = frozenset({"IOL_FUND_DAILY_BARS_UNVERIFIED", "IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH",
     "IOL_REST_HISTORICAL_IDENTITY_MISMATCH", "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"})
 
@@ -884,7 +935,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     client=_CycleReadClient(client)
     root=Path(root) if root is not None else DEFAULT_ROOT
     db=db_path or DEFAULT_DB
-    at=(now or datetime.now(timezone.utc)).isoformat()
+    clock = now or datetime.now(timezone.utc)
+    at=clock.isoformat()
     path=root/"iol_family_reference_latest.json"
     prior=_load(path)
     prior_transport = prior.get("source", "IOL_MCP")
@@ -951,6 +1003,17 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     errors=[]
 
     successful_sections = []
+    cauciones = prior.get("cauciones", {})
+    if rest:
+        cauciones = {currency: [{**row, "transport": row.get("transport", prior_transport)}
+                                for row in rows if isinstance(row, dict)]
+                     for currency, rows in cauciones.items() if isinstance(rows, list)}
+    repo_first = rest and not funds_only and _caucion_sweep_window(clock)
+    obligation = _fund_valuation_obligation(db, prior, clock) if rest else None
+    defer_debt = not funds_only and (repo_first or obligation is not None)
+    if repo_first:
+        _collect_caucion_reference(client, cauciones, section_states, section_observed_at, errors,
+                                   currency="ARS", at=clock, rest=True)
     debt_books = dict(prior.get("fixed_income_shadow_books") or {})
     if funds_only:
         section_states.setdefault("fixed_income", "NOT_REQUESTED_FCI_ONLY")
@@ -958,11 +1021,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
         section_states["fixed_income"] = "REST_ANALYTICS_UNVERIFIED"
         # A dated schedule can be projected in SHADOW against a fresh market
         # observation. Never publish that observation as certified PAPER terms.
-        from rc6_shadow_runtime.debt_execution import collect_debt_book
-        try:
-            debt_books = collect_debt_book(client, fixed_rows, prior, state, now)
-        except (ValueError, RuntimeError, OSError, TypeError, KeyError) as exc:
-            errors.append("FIXED_SHADOW_BOOK:" + type(exc).__name__)
+        if not defer_debt:
+            debt_books = _collect_debt_references(client, fixed_rows, prior, state, now, errors)
     elif fixed_symbol:
         identity=fixed_by_identity[fixed_key]
         try:
@@ -999,17 +1059,10 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     fund_history = dict(prior["fci_nav_histories"]) if isinstance(prior.get("fci_nav_histories"), dict) else {}
     fund_reads = dict(prior["fci_nav_reads"]) if isinstance(prior.get("fci_nav_reads"), dict) else {}
     fund_collection = {"state": "NOT_REQUESTED", "symbol": None, "maximum_symbols": 1}
-    cauciones=prior.get("cauciones",{})
     if rest:
         fci=[{**row, "transport": row.get("transport", prior_transport)}
              for row in fci if isinstance(row, dict)]
-        cauciones={currency: [{**row, "transport": row.get("transport", prior_transport)}
-                             for row in rows if isinstance(row, dict)]
-                   for currency, rows in cauciones.items() if isinstance(rows, list)}
-    if rest:
         section_states["fci"] = "REST_CATALOGUE_UNVERIFIED"
-        clock = now or datetime.now(timezone.utc)
-        obligation = _fund_valuation_obligation(db, prior, clock)
         valuation_date = None
         if obligation:
             symbol, valuation_date = obligation
@@ -1092,29 +1145,13 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
         except Exception as exc:
             errors.append("FCI:"+type(exc).__name__);section_states["fci"]=_lkg_section_state(
                 prior,"fci",bool(fci),now or datetime.now(timezone.utc))
-    for currency in (() if funds_only else ("ARS","USD")):
-        try:
-            response=_brief_call(client,"get_caucion_rates",{"currency":currency,"caucion_type":"colocadora"})
-            fresh=_response_rows(response)
-            key="caucion:"+currency
-            if fresh:
-                cauciones[currency]=fresh
-                section_observed_at[key]=at
-                if rest:
-                    section_states[key] = "REST_BOOK_REFERENCE_ONLY"
-                else:
-                    successful_sections.append(key)
-                    section_states[key]="LIVE_FRESH"
-            elif rest and isinstance(response, dict) and response.get("observation") in {
-                    "REST_NO_VERIFIED_REPO_TERMS", "REST_NO_REPO_BOOK"}:
-                section_states[key]=response["observation"]
-            else:
-                errors.append("CAUCION_"+currency+":EMPTY_UNEXPECTED");section_states[key]="EMPTY_UNEXPECTED"
-        except Exception as exc:
-            errors.append("CAUCION_"+currency+":"+type(exc).__name__)
-            section="caucion:"+currency
-            section_states[section]=_lkg_section_state(
-                prior,section,bool(cauciones.get(currency)),now or datetime.now(timezone.utc))
+    if defer_debt:
+        debt_books = _collect_debt_references(client, fixed_rows, prior, state, now, errors)
+    currencies = ("USD",) if repo_first else ("ARS", "USD")
+    for currency in () if funds_only else currencies:
+        if _collect_caucion_reference(client, cauciones, section_states, section_observed_at, errors,
+                                      currency=currency, at=clock, rest=rest):
+            successful_sections.append("caucion:" + currency)
 
     # Resolve the bounded fund, debt and repo inputs before optional chains
     # request per-series metadata from the same scheduled collector budget.

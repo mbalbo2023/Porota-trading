@@ -611,13 +611,15 @@ def main(now: datetime | None = None) -> int:
     policy = CollectionPolicy(batch_size=BATCH_SIZE, retry_attempts=0)
     # Both consumers reuse one collector wire allocation. Alternate the first
     # turn so a full spot batch cannot spend every first wire start.
-    family_first = not exact_t1 and prior_cycle.get("family_first", True)
+    next_family = prior_cycle.get("family_first", True)
+    family_first = not exact_t1 and (next_family or family_reference.cash_reference_priority(
+        root=DEFAULT_ROOT, db_path=DEFAULT_DB, now=current))
     family_reference_state = _collect_family_references(client, now=now) if family_first else "NOT_DUE_LATE_T1_SCOPE"
     run_batch(batch, client, root=DEFAULT_ROOT, primary_last_by_symbol=primary, policy=policy)
     if not exact_t1:
         if not family_first:
             family_reference_state = _collect_family_references(client, now=now)
-        prior_cycle["family_first"] = not family_first
+        prior_cycle["family_first"] = not next_family
 
     cycle = _commit_rotation(universe, fingerprint, rotation_start, batch, prior_cycle)
     payload = _publish_progress(universe, batch, universe_source, fingerprint, cycle, primary_contract)

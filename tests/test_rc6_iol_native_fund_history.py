@@ -12,7 +12,7 @@ from rc6_fund_nav_history import (ARCHIVE_KNOWN_AT, LEGACY_SCHEMA, SCHEMA, daily
                                   frozen_native_assets, market_capture, merge_history, observed_history,
                                   observed_iol_redemption_terms, business_date, required_valuation_date)
 from ak_byma_calendar import es_dia_habil_operativo
-from rc6_iol_family_reference import collect, fund_daily_read_due, funds_reference_due
+from rc6_iol_family_reference import cash_reference_priority, collect, fund_daily_read_due, funds_reference_due
 from iol_shadow_collector_rc6 import CollectionPolicy
 from tests.test_rc6_iol_migration_offhost import iol_gateway, _scheduled_reference_clients
 
@@ -118,8 +118,9 @@ def test_collector_prioritizes_the_exact_older_nav_of_a_pending_native_subscript
     current = as_of + timedelta(minutes=1)
     due = fund_daily_read_due(root=tmp_path, db_path=str(path), now=current)
     assert (due["reason"], due["symbol"], due["required_valuation_date"]) == ("FCI_PAPER_EXACT_VALUATION_DUE", symbol, day)
+    assert cash_reference_priority(root=tmp_path, db_path=str(path), now=current)
     transport.responses["bars"] = {**args, "total_bars": 1, "bars": [bar(existing_bar)]}
-    empty = tick(current, funds_only=True)
+    empty = tick(current)
     assert empty["fci_nav_reads"][symbol]["state"] == "NO_BARS_RETURNED"
     assert empty["fci_nav_histories"][symbol]["marks"] == cached["marks"]
     current += timedelta(hours=1)
@@ -143,7 +144,7 @@ def test_native_conflicting_history_retries_only_the_required_valuation_date(
 ):
     from types import SimpleNamespace
 
-    from rc6_fund_paper_runtime import _native_source
+    from rc6_fund_paper_runtime import _native_mark, _native_source
     from scripts.rc6_learning_release_refresh import _fci_metadata
 
     transport, args, tick = setup_collector(iol_gateway, tmp_path)
@@ -174,6 +175,14 @@ def test_native_conflicting_history_retries_only_the_required_valuation_date(
     assert transport.calls.count("bars") == 2
     if conflict_on_required_date:
         assert read["state"] == "READ_FAILED" and symbol not in retry["fci_nav_histories"]
+        entry = {"symbol": symbol, "description": retry["fci_asset_references"][symbol]["description"]}
+        retained = capture(symbol, "ARS", [bar(AT, "10.90")], tomorrow - timedelta(seconds=1),
+                           description=entry["description"])
+        retry["fci_nav_histories"][symbol] = retained
+        with pytest.raises(ValueError, match="FCI_DAILY_NAV_CONFLICTING_SAME_DATE"):
+            _native_mark(retry, entry, AT.date(), tomorrow)
+        read["requested_valuation_date"] = EARLIER.date().isoformat()
+        assert _native_mark(retry, entry, AT.date(), tomorrow)["nav"] == "10.90"
     else:
         assert read["state"] == "BARS_OBSERVED"
         history = retry["fci_nav_histories"][symbol]
