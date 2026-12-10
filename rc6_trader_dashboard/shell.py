@@ -66,8 +66,8 @@ def _operational_strip(projection):
         row = projection.store.one("api_health", "component=?", ("IOL_REST_MARKETDATA",))
         check = freshness(row.get("checked_at"), projection.now, 180)
         control = row.get("state")
-        check_gap = ("Venció el chequeo de mercado de IOL (180 s)." if check == "STALE"
-                     else "Falta un chequeo de mercado de IOL vigente con estado publicado.")
+        check_gap = ("Venció el chequeo IOL REST de mercado (180 s)." if check == "STALE"
+                     else "Falta un chequeo de mercado de IOL REST vigente con estado publicado.")
         market_check_html = (" · Control IOL " +
                              (badge(control) if check == "FRESH" and control in {"VERDE", "AMARILLO", "ROJO"}
                               else unverified(check_gap)))
