@@ -71,6 +71,8 @@ def _operational_strip(projection):
         market_check_html = (" · Control IOL " +
                              (badge(control) if check == "FRESH" and control in {"VERDE", "AMARILLO", "ROJO"}
                               else unverified(check_gap)))
+        if check == "FRESH" and control in {"AMARILLO", "ROJO"} and row.get("detail"):
+            market_check_html += " " + unverified(f"IOL REST · chequeo de mercado · {row['detail']}")
         market_freshness = freshness(market_clock, projection.now, 120)
     def clock_value(label, timestamp, seconds, state, reason):
         if clock(timestamp) == UNKNOWN or seconds is None:
