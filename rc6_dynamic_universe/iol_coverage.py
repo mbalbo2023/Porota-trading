@@ -113,7 +113,8 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
         # Assign only unused signal work from this batch. A WARM or HOT stream
         # hint still needs the exact REST pair before the observer can use it.
         plan["iol_signal_observation"] = [request for request in ordered_chosen
-                                          if request in selected and request not in opening][:spare]
+                                          if request in matched and request not in opening
+                                          and request not in pinned][:spare]
     plan["iol_dynamic_selection"] = {"status": "APPLIED" if selected else "BASELINE",
         "source": "IOL_WEBSOCKET", "warm_slots": sum(p == "WARM" for p in selected.values()),
         "hot_slots": sum(p == "HOT" for p in selected.values()), "promoted_slots": len(selected),
@@ -229,6 +230,14 @@ def follow_fresh_discovery(active_plan, coverage, states):
         active_plan["cold"] = [request, *active_plan["cold"][1:]]
         if identity not in coverage["discovery"]:
             coverage["priority"] = tuple(identity if key == original else key for key in coverage["priority"])
+        if active_plan.get("iol_adaptive_batch") and active_plan.get("feasible") is True:
+            opening = set(map(tuple, active_plan["opening_identities"]))
+            pinned = set(map(tuple, active_plan["pinned"]))
+            charged = opening - pinned
+            spent = sum(tuple(s["request"]) in charged for s in scopes)
+            observations = active_plan.setdefault("iol_signal_observation", [])
+            if spent + len(observations) < active_plan["warm_slots"]:
+                observations.append(request)
         coverage["rest_followed_trade"] = identity
         return cold, request
 

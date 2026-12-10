@@ -310,9 +310,9 @@ def _atomic_admission_snapshot(q, features, paper_id, at, recorded_at, score, *,
 
 
 def _future_market_source_error():
-    # The IOL release still lacks an authenticated A3 futures feed. A saved
-    # PPI Book can be fresh by age across cutover without belonging to its source.
-    return "IOL_A3_MARKET_UNVERIFIED" if os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST" else ""
+    # The IOL release needs its own timestamped book for the exact contract.
+    # A book retained across the provider cutover cannot certify IOL freshness.
+    return "IOL_FUTURES_BOOK_UNVERIFIED" if os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST" else ""
 
 
 def _commit_future_quote_proof(connection, *, q, lifecycle_id, event_id, phase, at):
@@ -1830,8 +1830,10 @@ class PaperBroker:
     def _fixed_income_market_exit_ready(self, connection, q, plan, at):
         from rc6_fixed_income_portfolio_bridge import _required_schema
         from rc6_fixed_income_sale_authority import market_sale_policy
+        from rc6_fixed_income_sale_witness import refresh_scanner_exit_pin
         import rc6_paper_causal_decision_receipt as causal
 
+        refresh_scanner_exit_pin()
         if not (causal._digest_or_none(causal.PINNED_RELEASE_SHA256)
                 and causal._digest_or_none(causal.PINNED_DECISION_SIGNER_KEY_SHA256)):
             return False

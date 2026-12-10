@@ -1,6 +1,6 @@
 {
   "schema": "porota-byma-authority-review-v1",
-  "reviewed_at_utc": "2026-11-23T02:02:01Z",
+  "reviewed_at_utc": "2026-12-10T15:24:24Z",
   "reviewed_for": "2026 calendar, PAPER/SHADOW only",
   "valid_through_ar": "2026-12-31",
   "decision_effect": "OBSERVE_ONLY",
@@ -13,9 +13,9 @@
     },
     "CALENDAR": {
       "url": "https://www.byma.com.ar/mercado/calendario-bursatil",
-      "sha256": "c7505c671d8db938b593c54bb8f4912dd74f82b30626b8d61814b907e07612c2",
-      "previous_reviewed_sha256": "0528f4478e194ca394809f8a848d5327010ecd92f7faeb1ab772d161b77eb17d",
-      "review": "Cotejo del calendario oficial de 2026 con ak_byma_calendar.py, incluido el feriado del 23/11 y las jornadas de diciembre. El hash anterior conserva el respaldo de la revisión del 20/10 y coincide con la captura del 20/11."
+      "sha256": "b64d46b6658dd88c0bfc20f2a3791e9af8347c39dcd9e7342b724e772bf8b128",
+      "previous_reviewed_sha256": "c7505c671d8db938b593c54bb8f4912dd74f82b30626b8d61814b907e07612c2",
+      "review": "Calendario BYMA de diciembre 2026 cotejado con ak_byma_calendar.py. El 7 y 24 tienen negociación sin liquidación, se conserva la ventana conservadora PAPER. El 8, 25 y 31 no son ruedas PAPER y el año 2027 queda fuera del calendario auditado. El 10 y el 11 son días operativos. Huella observada por el watcher a las 08:30 ART del 10/12."
     }
   },
   "evidence": {
@@ -24,6 +24,7 @@
     "official_hours_communication": "https://www.byma.com.ar/comunicados/com19031-horarios",
     "official_hours_pdf_sha256": "fe31c7baf8c51692e4bbbcc9138455563025964e9ae7178337c3c55990df6af0",
     "diagnostic_run": "https://github.com/mbalbo2023/Porota-trading/actions/runs/45097669964",
-    "preopen_red_run": "https://github.com/mbalbo2023/Porota-trading/actions/runs/45097237720"
+    "preopen_red_run": "https://github.com/mbalbo2023/Porota-trading/actions/runs/45097237720",
+    "calendar_review_runtime_receipt": "https://github.com/mbalbo2023/Porota-trading/actions/runs/48577475343/artifacts/16418829030"
   }
 }

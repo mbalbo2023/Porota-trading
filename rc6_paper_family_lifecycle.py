@@ -531,7 +531,8 @@ class FamilyPaperExecutor:
                     to_state=state, amount=event["amount"], occurred_at=at,
                     detail=event["detail"], connection=db, _financial_authority=_FCI_LOCKED_SETTLEMENT)
             validate_native_lifecycle(db, lifecycle_id, at)
-            return {"state": state, "idempotent": not proposed, "real_routes_used": []}
+            return {"state": state, "idempotent": not proposed, "real_routes_used": [],
+                    "updated_at": at.isoformat() if proposed else root["updated_at"]}
 
     def record_fund_settlement(self, evidence, *, lifecycle_id, receipts, proof):
         """Advance an existing runtime PAPER commitment under signed source evidence.

@@ -74,7 +74,9 @@ RECENT_SCANNER_LIMIT = MAX_CONNECTIONS * MAX_TRADES  # Only a scalar is sent in 
 RECENT_TRADE_SECONDS = 120
 TRADE_POOL_COUNTS = ("catalog_transport_keys", "continuous_desired", "continuous_subscribed",
                      "rotating_desired", "rotating_subscribed", "open_connections",
-                     "accepted_trade_frames_total", "accepted_quote_frames_total")
+                     "accepted_trade_frames_total", "accepted_quote_frames_total", "rotating_eligible",
+                     "rotating_sweep_acknowledged", "rotating_sweeps_completed",
+                     "rotating_last_full_acknowledged", "rotating_last_full_seconds", "rotating_rejected")
 TRADE_POOL_STATES = frozenset({"WAITING_FOR_SESSION", "WAITING_FOR_SCANNER", "WAITING_FOR_BEARER",
                                "SUBSCRIBING", "SUBSCRIBED", "DEGRADED"})
 TRADE_POOL_REASONS = frozenset({"", "IOL_WS_ROTATION_CAPACITY", "IOL_WS_RATE_LIMITED", "IOL_WS_FORBIDDEN",

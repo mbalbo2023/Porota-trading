@@ -4,12 +4,34 @@ import json
 import sqlite3
 from zoneinfo import ZoneInfo
 
+import pytest
+
 import ew_a3_history_rc6 as a3
 from cu_history_store_v2_hf6 import SOURCE_REPORTED, init_schema, read_as_of
 from cv_history_store_adapter_hf6 import HistoricalStore
 
 TZ=ZoneInfo('America/Argentina/Buenos_Aires')
 NOW=datetime(2026,9,5,20,0,tzinfo=TZ)
+
+
+@pytest.mark.parametrize("setting,value", [
+    ("DASHBOARD_OPERATION_MODE", "PRODUCTION_PAPER"),
+    ("POROTA_RC6_MARKET_PROVIDER", "IOL_REST"),
+])
+def test_a3_history_launchers_skip_before_data_access_in_production(monkeypatch, capsys, setting, value):
+    import ex_a3_history_job_rc6 as current_job
+    import rc4_a3_cem_history_job as legacy_job
+
+    def unexpected_run(*args, **kwargs):
+        pytest.fail("A3 history job tried to access production")
+
+    monkeypatch.setenv(setting, value)
+    for job in (current_job, legacy_job):
+        monkeypatch.setattr(job.runner, "run", unexpected_run)
+        assert job.main() == 0
+        assert json.loads(capsys.readouterr().out) == {
+            "ran": False, "reason": "A3_RETIRED_FROM_PRODUCTION",
+        }
 
 
 class Store:

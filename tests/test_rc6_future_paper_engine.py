@@ -68,11 +68,11 @@ def test_iol_future_holds_legacy_entry_and_signal(tmp_path, monkeypatch):
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
 
     assert paper.admit_paper_candidate(market_quote, D("0.8"), {"samples": 8}) == (
-        False, "IOL_A3_MARKET_UNVERIFIED", None)
+        False, "IOL_FUTURES_BOOK_UNVERIFIED", None)
     paper.on_quote(market_quote)
     with paper.store.connect() as db:
         assert tuple(db.execute("SELECT action,reason FROM paper_decisions").fetchone()) == (
-            "HOLD", "IOL_A3_MARKET_UNVERIFIED")
+            "HOLD", "IOL_FUTURES_BOOK_UNVERIFIED")
         assert db.execute("SELECT COUNT(*) FROM paper_family_lifecycle_events").fetchone()[0] == 0
 
 
@@ -112,7 +112,7 @@ def test_iol_cutover_blocks_legacy_future_book_and_keeps_margin(tmp_path, monkey
             intent = db.execute("""SELECT state,cause,blocked_reason,attempts
                 FROM paper_future_exit_intents WHERE lifecycle_id=?""", (lifecycle_id,)).fetchone()
             assert tuple(intent) == ("EXIT_PENDING_MARKET_SOURCE_UNVERIFIED", "EOD_PAPER",
-                                     "IOL_A3_MARKET_UNVERIFIED", 0)
+                                     "IOL_FUTURES_BOOK_UNVERIFIED", 0)
 
 
 def test_future_open_mark_eod_close_uses_specialized_ledger_and_no_real_routes(tmp_path):

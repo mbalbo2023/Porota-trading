@@ -2674,6 +2674,15 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
             required_samples=SIGNAL_MIN_SAMPLES)
         if isinstance(stream_status, dict):
             coverage["connection_status"] = stream_status
+            eligible_rotation = stream_status.get("rotating_eligible")
+            if type(eligible_rotation) is int and eligible_rotation > 0:
+                # The Gateway rotates actual unassigned keys. The scanner's
+                # local plan is a list of read hints, not the stream roster.
+                verified = stream_status.get("rotating_last_full_acknowledged") == eligible_rotation
+                measured = stream_status.get("rotating_last_full_seconds") if verified else None
+                coverage["dispatch"].update(best_case_rotation_seconds=None,
+                    observed_rotation_seconds=measured,
+                    rotation_within_freshness=type(measured) is int and 0 < measured <= FRESH_SECONDS)
         plan["iol_stream_coverage"] = coverage
     return symbols, len(universe), before, after, plan
 

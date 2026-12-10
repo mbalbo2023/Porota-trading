@@ -1,6 +1,6 @@
 import json
 import hashlib
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import rc6_preopen as preopen
@@ -123,6 +123,33 @@ def test_non_clock_official_change_is_visible_without_global_block(tmp_path, mon
     row=preopen.byma_morning_watch(TODAY)
     assert row["state"]=="AMBER"
     assert row["reason"]=="BYMA_CHANGE_REVIEW_REQUIRED"
+
+
+def test_observed_dec10_calendar_review_accepts_only_the_reviewed_fingerprint(tmp_path, monkeypatch):
+    review = Path("ops/policy/rc6-byma-reviewed-authority-v1.json").resolve()
+    hashes = {
+        "CALENDAR": "b64d46b6658dd88c0bfc20f2a3791e9af8347c39dcd9e7342b724e772bf8b128",
+        "HOURS": "d78278d176415e433339b1a0b19e607e42a4a87d632f820612d1e54e74316c4f",
+    }
+    policy = json.loads(review.read_text())
+    pages = {name: {"status": "OK", "scope": "h1-to-footer-v2",
+                    "url": policy["pages"][name]["url"], "sha256": digest}
+             for name, digest in hashes.items()}
+    receipt = {"observed_at": "2026-12-10T11:30:09+00:00", "state": "CHANGED_REVIEW_REQUIRED",
+               "changed_components": ["CALENDAR", "OPEN_DATA", "OPTIONS"], "pages": pages,
+               "pending_review": {name: {"sha256": digest} for name, digest in hashes.items()}}
+    path = tmp_path / "byma_morning_watch_latest.json"
+    path.write_text(json.dumps(receipt))
+    monkeypatch.setattr(preopen, "BYMA_MORNING_WATCH", path)
+    monkeypatch.setattr(preopen, "BYMA_AUTHORITY_REVIEW", review)
+    at = datetime.fromisoformat("2026-12-10T10:20:24-03:00")
+    result = preopen.byma_morning_watch(at.date(), now=at)
+    assert result["reason"] == "BYMA_CRITICAL_REVIEWED_EXACT"
+    unknown = "e" * 64
+    pages["CALENDAR"]["sha256"] = unknown
+    receipt["pending_review"]["CALENDAR"]["sha256"] = unknown
+    path.write_text(json.dumps(receipt))
+    assert preopen.byma_morning_watch(at.date(), now=at)["reason"] == "BYMA_AUTHORITY_CHANGE_REVIEW_REQUIRED"
 
 
 def test_missing_or_stale_watch_is_red(tmp_path, monkeypatch):

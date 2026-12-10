@@ -488,6 +488,64 @@ def test_paper_activation_pins_only_the_spawned_reader_and_revokes_on_exit(monke
         authority.deployed_sale_model()
 
 
+def test_paper_scanner_receives_only_the_iol_exit_signer_pin_until_revocation(monkeypatch):
+    from bv_paper_runtime import ChildProcesses
+
+    configure_activated_model(monkeypatch)
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setattr(causal, "PINNED_RELEASE_SHA256", None)
+    monkeypatch.setattr(causal, "PINNED_DECISION_SIGNER_KEY_SHA256", None)
+    commands = {
+        "scanner": [sys.executable, "-c", (
+            "import os, sys\n"
+            "import rc6_paper_causal_decision_receipt as causal\n"
+            "from rc6_fixed_income_sale_witness import EXIT_READER_FD, refresh_scanner_exit_pin\n"
+            "assert EXIT_READER_FD not in os.environ\n"
+            "for _ in sys.stdin:\n"
+            "    refresh_scanner_exit_pin()\n"
+            "    print(causal.PINNED_RELEASE_SHA256, causal.PINNED_DECISION_SIGNER_KEY_SHA256, flush=True)\n")],
+        "exit_reader": [sys.executable, "-c", (
+            "import sys\n"
+            "from rc6_fixed_income_sale_witness import exit_reader_witness_from_environment\n"
+            "sys.stdin.readline()\n"
+            "witness = exit_reader_witness_from_environment(None)\n"
+            "assert witness.key_file is None and witness.exit_signer is not None\n"
+            "sys.stdin.readline()\n")],
+    }
+
+    def spawn(*args, **kwargs):
+        return subprocess.Popen(*args, **kwargs, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    children = ChildProcesses(commands, startup_grace_seconds=0, cooldown_seconds=60, spawn=spawn)
+    try:
+        children.poll()
+        scanner = children.processes["scanner"]
+        exit_reader = children.processes["exit_reader"]
+
+        def scan():
+            scanner.stdin.write("check\n")
+            scanner.stdin.flush()
+            return scanner.stdout.readline().strip().split()
+
+        assert scan() == ["None", "None"]
+        exit_reader.stdin.write("start\n")
+        exit_reader.stdin.flush()
+        deadline = time.monotonic() + 5
+        while children.exit_sale.key_sha256 is None and time.monotonic() < deadline:
+            children.poll()
+            time.sleep(.01)
+        model = authority.deployed_exit_signing_model()
+        key = children.exit_sale.key_sha256
+        assert causal._digest_or_none(key)
+        assert scan() == [model["release"], key]
+        exit_reader.communicate(input="stop\n", timeout=5)
+        assert exit_reader.returncode == 0
+        children.poll()
+        assert scan() == ["None", "None"]
+    finally:
+        children.close()
+
+
 def test_release_policy_rejects_request_only_term_and_cannot_self_attest_source(tmp_path, monkeypatch):
     store, _, _, _, _, _, _ = setup(tmp_path, monkeypatch, ticker="GD30", family="BONOS", prepare=False)
     position, = store.exit_positions()[0]

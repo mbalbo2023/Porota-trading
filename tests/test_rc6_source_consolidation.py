@@ -1,5 +1,9 @@
-import rc6_source_consolidation as m
+from contextlib import contextmanager
+from io import BytesIO
+
 import pytest
+
+import rc6_source_consolidation as m
 
 
 def _quote(**changes):
@@ -160,6 +164,28 @@ def test_bymadata_public_collection_merges_read_only_panels(monkeypatch):
         "leading-equity", "cedears", "public-bonds", "negociable-obligations", "cauciones", "options"
     }
     assert result["errors"] == []
+
+
+def test_production_public_capture_queries_only_byma_and_cnv(monkeypatch, tmp_path):
+    from scripts.rc6_public_source_capture import capture
+
+    calls = []
+
+    @contextmanager
+    def open_page(request, *, timeout):
+        calls.append(request.full_url)
+        yield BytesIO(b"<html></html>")
+
+    def byma_panels(url, *, open_request):
+        calls.append(url)
+        return {"source": "BYMA", "records": []}
+
+    monkeypatch.setattr(m, "urlopen", open_page)
+    monkeypatch.setattr(m, "_collect_byma_public", byma_panels)
+    actual = capture(tmp_path / "public.json")
+
+    assert [source["source"] for source in actual["sources"]] == ["BYMA", "CNV"]
+    assert calls == [m.SOURCE_URLS[name] for name in ("BYMA", "CNV")]
 
 
 def test_complete_multi_source_contract_stays_fail_closed_without_executor_and_cost():

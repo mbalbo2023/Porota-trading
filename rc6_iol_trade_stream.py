@@ -9,6 +9,7 @@ from threading import Condition, Lock, Thread
 import time
 
 from bs_instrument_contracts import aware_datetime, decimal_value
+from rc6_iol_intraday import FRESH_SECONDS
 from rc6_signal_contracts import SCALPING_TEMPORAL_CONTRACT
 
 
@@ -371,7 +372,8 @@ class IOLTradeStream:
                         accepted = True
             if (accepted and field == "trade_at" and pool is not None and arrived is not None
                     and token == self._bearer()):
-                pool.record_trade_activity(key, evidence, arrived, decoded_ms)
+                pool.record_trade_activity(key, evidence, arrived, decoded_ms, token=token,
+                                           slot=slot, revision=active[key])
 
         if token != self._bearer() or (pool is not None and not pool._session_allowed(token, authenticate=True)):
             return
@@ -436,6 +438,7 @@ class IOLTradeStreamPool:
                 or not isfinite(open_spacing_seconds) or open_spacing_seconds <= 0):
             raise ValueError("IOL_STREAM_POOL_INVALID_LIMITS")
         self._bearer = bearer
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._active = active or (lambda: True)
         self.open_spacing_seconds = open_spacing_seconds
         self._lock = Lock()
@@ -446,6 +449,14 @@ class IOLTradeStreamPool:
         self._catalog = set()
         self._assigned = {}
         self._rotation = OrderedDict()
+        self._rotation_enabled = False
+        self._rotation_hints = OrderedDict()
+        self._rotation_seen = set()
+        self._rotation_acked_at = None
+        self._rotation_started = None
+        self._rotation_sweeps = 0
+        self._rotation_last_full = 0
+        self._rotation_last_seconds = 0
         self._rotation_causes = {}
         self._rejected_keys = {}
         self._claims = set()
@@ -462,21 +473,28 @@ class IOLTradeStreamPool:
         self._trade_arrivals = OrderedDict()
         self._trade_timings = deque(maxlen=2048)
 
-    def record_trade_activity(self, key, evidence, arrived, decoded_ms):
+    def record_trade_activity(self, key, evidence, arrived, decoded_ms, *, token=None,
+                              slot=None, revision=None):
         """Measure native frame age before parsing and wake on distinct T events."""
         trade = aware_datetime(evidence["trade_at"])
         received = aware_datetime(evidence["received_at"])
         if not trade <= arrived <= received:
             return
         marker = (trade, evidence.get("day_nominals"), evidence["price"], evidence["shares"])
-        with self._activity:
+        with self._lock, self._activity:
+            if token is not None and token != self._token:
+                return
+            if slot is not None and (key not in self._catalog
+                    or self._assigned.get(key, self._rotating_slot) != slot
+                    or self._streams[slot]._wanted.get(key) != revision):
+                return
             previous = self._trade_arrivals.get(key)
             if previous is not None and (trade < previous[1][0] or marker == previous[1]):
                 return
             age_ms = (arrived - trade).total_seconds() * 1000
             self._trade_timings.append((age_ms, decoded_ms, (received - arrived).total_seconds() * 1000))
             self._trade_cursor += 1
-            self._trade_arrivals[key] = (self._trade_cursor, marker, received)
+            self._trade_arrivals[key] = (self._trade_cursor, marker, received, dict(evidence))
             self._trade_arrivals.move_to_end(key)
             if len(self._trade_arrivals) > MAX_CONNECTIONS * MAX_TRADES:
                 self._trade_arrivals.popitem(last=False)
@@ -526,6 +544,11 @@ class IOLTradeStreamPool:
         with self._lock:
             self._refresh_locked(self._bearer())
             if catalog != self._catalog:
+                retired = self._catalog.difference(catalog)
+                with self._activity:
+                    for key in retired:
+                        self._trade_arrivals.pop(key, None)
+                self._rotation_last_full = self._rotation_last_seconds = 0
                 self._catalog = catalog
                 self._reconcile_locked()
 
@@ -551,12 +574,16 @@ class IOLTradeStreamPool:
         for key, slot in zip(sorted(eligible.difference(self._assigned)), vacancies):
             self._assigned[key] = slot
             slots[slot].add(key)
+        previous_rotation = tuple(self._rotation)
         self._rotation = OrderedDict.fromkeys(key for key in self._rotation
                                              if key in eligible and key not in self._assigned)
+        self._rotation_seen.intersection_update(eligible.difference(self._assigned))
         self._rotation_causes = {key: reason for key, reason in self._rotation_causes.items()
                                  if key in self._catalog and key not in self._assigned}
         self._rejected_keys = {key: reason for key, reason in self._rejected_keys.items() if key in self._catalog}
         self._rotate_locked(displaced)
+        if tuple(self._rotation) != previous_rotation:
+            self._rotation_acked_at = None
         slots[self._rotating_slot] = self._rotation
         for slot, stream in enumerate(self._streams):
             stream._replace_wanted(slots.get(slot, ()))
@@ -570,13 +597,68 @@ class IOLTradeStreamPool:
         self._wire_keys(ordered)
         with self._lock:
             self._refresh_locked(self._bearer())
+            if self._rotation_enabled and not self._blocked:
+                for key in map(tuple, ordered):
+                    if key in self._catalog and key not in self._assigned and key not in self._rejected_keys:
+                        self._rotation_hints[key] = None
+                        self._rotation_hints.move_to_end(key)
+                        if len(self._rotation_hints) > MAX_TRADES:
+                            self._rotation_hints.popitem(last=False)
+                return
             self._rotate_locked(tuple(key) for key in ordered)
             self._streams[self._rotating_slot]._replace_wanted(self._rotation)
+
+    def _advance_rotation(self):
+        """Sweep the actual overflow over the reserved socket, independently of REST."""
+        with self._lock:
+            token = self._bearer()
+            self._refresh_locked(token)
+            now = time.monotonic()
+            if (not self._rotation_enabled or not token or not self._active()
+                    or self._blocked or now < self._retry_at):
+                return
+            overflow = self._catalog.difference(self._assigned, self._rejected_keys)
+            if not overflow:
+                return
+            stream = self._streams[self._rotating_slot]
+            if self._rotation:
+                acknowledged, _ = stream._snapshot(token)
+                if not self._rotation.keys() <= acknowledged:
+                    self._rotation_acked_at = None
+                    return
+                if self._rotation_acked_at is None:
+                    self._rotation_acked_at = now
+                    return
+                # Give each acknowledged slice one documented heartbeat to receive
+                # a trade. A quiet instrument can be ACKed without any price update.
+                if now - self._rotation_acked_at < HEARTBEAT_SECONDS:
+                    return
+                self._rotation_seen.update(self._rotation)
+            if self._rotation_started is None:
+                self._rotation_started = now
+            remaining = overflow.difference(self._rotation_seen)
+            if not remaining:
+                self._rotation_sweeps += 1
+                self._rotation_last_full = len(overflow)
+                self._rotation_last_seconds = round(now - self._rotation_started)
+                self._rotation_started = now
+                self._rotation_seen.clear()
+                remaining = overflow
+            preferred = [key for key in self._rotation_hints if key in remaining]
+            ordered = (*preferred, *sorted(remaining.difference(preferred)))
+            self._rotation = OrderedDict.fromkeys(ordered[:MAX_TRADES])
+            self._rotation_acked_at = None
+            stream._replace_wanted(self._rotation)
 
     def retire(self, keys):
         retired = self._wire_keys(keys)
         with self._lock:
             self._catalog.difference_update(retired)
+            self._rotation_last_full = self._rotation_last_seconds = 0
+            with self._activity:
+                for key in retired:
+                    self._trade_arrivals.pop(key, None)
+                    self._rotation_hints.pop(key, None)
             self._reconcile_locked()
 
     def _refresh_locked(self, token):
@@ -587,6 +669,7 @@ class IOLTradeStreamPool:
                 self._trade_arrivals.clear()
             self._blocked = ""
             self._rotating_slot = self._reserved
+            self._rotation_acked_at = None
             self._issues.clear()
             self._rejected_keys.clear()
             self._rotation_causes.clear()
@@ -674,7 +757,20 @@ class IOLTradeStreamPool:
             if key not in self._catalog or key in self._rejected_keys:
                 return None, "IOL_TRADE_SUBSCRIPTION_PENDING"
             slot = self._assigned.get(key, self._rotating_slot)
-            return self._streams[slot].observation(key)
+            sample, reason = self._streams[slot].observation(key)
+            if sample is None and self._rotation_enabled and key not in self._assigned:
+                with self._activity:
+                    recent = self._trade_arrivals.get(key)
+                    retained = self._retained_trade(recent, self._clock())
+                if retained is not None:
+                    return {**retained, "transport_key": list(key)}, ""
+            return sample, reason
+
+    @staticmethod
+    def _retained_trade(row, now):
+        if row is not None and 0 <= (now - row[1][0]).total_seconds() <= FRESH_SECONDS:
+            return row[3]
+        return None
 
     def evidence(self, key):
         return self.observation(key)[0]
@@ -698,7 +794,18 @@ class IOLTradeStreamPool:
         with self._lock:
             token = self._bearer()
             self._refresh_locked(token)
-            return tuple(sorted(self._read_streams_locked(token, self._active(), include_trades=True)[2].items()))
+            active = self._active()
+            trades = self._read_streams_locked(token, active, include_trades=True)[2]
+            if self._rotation_enabled and token and active and self._blocked != "IOL_WS_AUTH_REJECTED":
+                with self._activity:
+                    now = self._clock()
+                    for key, row in self._trade_arrivals.items():
+                        if (key in trades or key in self._assigned or key not in self._catalog
+                                or key in self._rejected_keys):
+                            continue
+                        if (retained := self._retained_trade(row, now)) is not None:
+                            trades[key] = {**retained, "transport_key": list(key), "scalping_span": False}
+            return tuple(sorted(trades.items()))
 
     def trade_series(self, key):
         with self._lock:
@@ -760,6 +867,13 @@ class IOLTradeStreamPool:
             frames = [stream._frame_counts() for stream in self._streams]
             counts["accepted_trade_frames_total"] = sum(trade for trade, _ in frames)
             counts["accepted_quote_frames_total"] = sum(quote for _, quote in frames)
+            if self._rotation_enabled and overflow:
+                counts.update(rotating_eligible=overflow - len(self._rejected_keys),
+                              rotating_sweep_acknowledged=len(self._rotation_seen),
+                              rotating_sweeps_completed=self._rotation_sweeps,
+                              rotating_last_full_acknowledged=self._rotation_last_full,
+                              rotating_last_full_seconds=self._rotation_last_seconds,
+                              rotating_rejected=len(self._rejected_keys))
             if include_keys:
                 counts["continuous_ack_keys"] = list(map(list, sorted(continuous)))
             return counts
@@ -772,10 +886,14 @@ class IOLTradeStreamPool:
         return counts["pool_state"]
 
     def run(self, stop):
+        with self._lock:
+            self._rotation_enabled = True
         workers = tuple(Thread(target=stream.run, args=(stop,), kwargs={"pool": self, "slot": slot},
                                name=f"iol-trade-stream-{slot + 1}", daemon=True)
                         for slot, stream in enumerate(self._streams))
         for worker in workers:
             worker.start()
+        while not stop.wait(1):
+            self._advance_rotation()
         for worker in workers:
             worker.join()

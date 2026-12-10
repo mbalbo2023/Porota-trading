@@ -496,6 +496,8 @@ class ChildProcesses:
             if process is not None and process.poll() is not None:
                 if name == "exit_reader" and self.exit_sale:
                     self.exit_sale.clear()
+                if name == "scanner" and self.exit_sale:
+                    self.exit_sale.close_scanner()
                 self.processes.pop(name)
                 self.next_start[name] = now + self.cooldown
                 self.health[name].update(state="CRASH_BACKOFF", pid=None,
@@ -503,8 +505,13 @@ class ChildProcesses:
                     last_exit_at=now_iso(), last_error="CHILD_EXITED")
             if name not in self.processes and now >= self.next_start.get(name, 0):
                 try:
-                    self.processes[name] = (self.exit_sale.launch(self.spawn, command, cwd=ROOT)
-                        if name == "exit_reader" and self.exit_sale else self.spawn(command, cwd=ROOT))
+                    launch = self.spawn
+                    if self.exit_sale and name == "exit_reader":
+                        self.processes[name] = self.exit_sale.launch(launch, command, cwd=ROOT)
+                    elif self.exit_sale and name == "scanner":
+                        self.processes[name] = self.exit_sale.launch_scanner(launch, command, cwd=ROOT)
+                    else:
+                        self.processes[name] = launch(command, cwd=ROOT)
                     self.health[name].update(state="RUNNING",
                         pid=getattr(self.processes[name], "pid", None),
                         started_at=now_iso(), last_error=None)
@@ -522,6 +529,7 @@ class ChildProcesses:
             self._register_gateway_clients(now)
         if self.exit_sale:
             self.exit_sale.poll(self.processes.get("exit_reader"))
+            self.exit_sale.sync_scanner_pin()
 
     def _register_gateway_clients(self, now):
         """Only runtime parent registers real child PID + Linux start tick.
@@ -587,6 +595,7 @@ class ChildProcesses:
 
     def close(self):
         if self.exit_sale:
+            self.exit_sale.close_scanner()
             self.exit_sale.clear()
         for process in self.processes.values():
             if process.poll() is None:

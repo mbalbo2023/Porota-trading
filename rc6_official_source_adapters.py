@@ -23,7 +23,6 @@ TIMEOUT_SECONDS = float(os.getenv("POROTA_OFFICIAL_SOURCE_TIMEOUT", "15"))
 OFFICIAL_SOURCE_URLS = {
     "BYMA": os.getenv("POROTA_BYMA_OFFICIAL_URL", "https://www.byma.com.ar/productos/productos-de-datos/market-data/apis"),
     "CNV": os.getenv("POROTA_CNV_OFFICIAL_URL", "https://www.cnv.gov.ar/sitioweb/empresas?seccion=buscador"),
-    "MATBA_ROFEX": os.getenv("POROTA_MATBA_ROFEX_OFFICIAL_URL", "https://cem.matbarofex.com.ar/"),
 }
 # Historical probes are opt-in because official providers expose different
 # authenticated/download contracts. An unset template is explicitly reported
@@ -31,7 +30,6 @@ OFFICIAL_SOURCE_URLS = {
 HISTORICAL_SOURCE_URL_TEMPLATES = {
     "BYMA": os.getenv("POROTA_BYMA_HISTORICAL_URL", ""),
     "CNV": os.getenv("POROTA_CNV_HISTORICAL_URL", ""),
-    "MATBA_ROFEX": os.getenv("POROTA_MATBA_ROFEX_HISTORICAL_URL", ""),
 }
 HISTORICAL_DATES = tuple(
     item.strip() for item in os.getenv(

@@ -673,7 +673,7 @@ def database_snapshot(path):
 
 
 def pending_native_fund_handoff(connection, at):
-    """Verify unpriced subscription liabilities under the candidate ledger contract."""
+    """Carry only verified native obligations with no cash event during the transition."""
     from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
     from bs_instrument_contracts import aware_datetime
     from co_market_sessions_hf6 import BYMA_PAPER_SPOT, TZ
@@ -709,6 +709,25 @@ def pending_native_fund_handoff(connection, at):
         WHERE family='FCI' AND state<>'REDEEMED' LIMIT ?""", (MAX_OPEN_PER_FAMILY + 1,)).fetchall()
     require(0 < len(liabilities) <= MAX_OPEN_PER_FAMILY, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
     for fund in liabilities:
+        if fund["state"] == "REDEEM_REQUESTED":
+            try:
+                verified = validate_native_lifecycle(connection, fund["lifecycle_id"], at)
+                event = connection.execute("""SELECT to_state,occurred_at FROM paper_family_lifecycle_events
+                    WHERE lifecycle_id=? ORDER BY rowid DESC LIMIT 1""", (fund["lifecycle_id"],)).fetchone()
+                request_at = aware_datetime(event["occurred_at"]).astimezone(TZ)
+                require(verified["state"] == event["to_state"] == "REDEEM_REQUESTED"
+                        and aware_datetime(fund["updated_at"]) == request_at <= local,
+                        "PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED")
+                entry = verified["entry"]
+                # The immutable NAV contract accepts a completed daily value
+                # only after its local valuation day. No credit can post while
+                # the predecessor is stopped before this audited cash window.
+                due = business_date(request_at.date(), max(1, entry["redemption_terms"]["business_days"]))
+                clock = datetime.strptime(entry["paper_policy"]["settlement_hhmm"], "%H:%M").time()
+                require(command_deadline < datetime.combine(due, clock, TZ), window_error)
+            except (ValueError, TypeError, KeyError, ArithmeticError) as error:
+                raise Hold("PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED") from error
+            continue
         require(fund["state"] == "SUBSCRIBE_REQUESTED", "PAPER_EXIT_CONTINUITY_OPEN_FUND")
         events = connection.execute("""SELECT occurred_at,to_state FROM paper_family_lifecycle_events
             WHERE lifecycle_id=? LIMIT 2""", (fund["lifecycle_id"],)).fetchall()
@@ -728,7 +747,7 @@ def pending_native_fund_handoff(connection, at):
 
 
 @contextmanager
-def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False):
+def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carried_by_state=None):
     """Reserve the ledger through retirement of its previous writer."""
     from scripts.rc6_paper_deploy_preflight import EXPOSURES
 
@@ -754,6 +773,10 @@ def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False):
             if fund is not None:
                 require(allow_native_fund_handoff, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
                 pending_funds = pending_native_fund_handoff(connection, datetime.now(timezone.utc))
+                if carried_by_state is not None:
+                    carried_by_state.update(connection.execute(
+                        "SELECT state,COUNT(*) FROM paper_family_lifecycle "
+                        "WHERE family='FCI' AND state<>'REDEEMED' GROUP BY state"))
         except sqlite3.Error as exc:
             raise Hold("PAPER_EXIT_CONTINUITY_LEDGER_UNVERIFIED") from exc
         yield pending_funds
@@ -1625,12 +1648,15 @@ class Host:
                     protect_exit = running or predecessor.get("Restarting") is True
                 same_iol = bool(current and current.get("market_provider") == self.receipt.get("market_provider")
                                 == "IOL_REST")
-                handoff = (paper_exit_handoff(self.root / DB_RELATIVE, before, allow_native_fund_handoff=same_iol)
+                carried_by_state = {}
+                handoff = (paper_exit_handoff(self.root / DB_RELATIVE, before, allow_native_fund_handoff=same_iol,
+                                              carried_by_state=carried_by_state)
                            if protect_exit else nullcontext())
                 with handoff as carried_funds:
                     if carried_funds is not None:
                         self.receipt["paper_exit_continuity"] = {
-                            "pending_native_fund_subscriptions": carried_funds,
+                            "pending_native_fund_subscriptions": carried_funds - carried_by_state.get("REDEEM_REQUESTED", 0),
+                            "pending_native_fund_redemptions": carried_by_state.get("REDEEM_REQUESTED", 0),
                             "paper_book_flat": carried_funds == 0,
                             "checked_at": datetime.now(timezone.utc).isoformat(),
                         }

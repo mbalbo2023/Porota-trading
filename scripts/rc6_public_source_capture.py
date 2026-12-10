@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-shot read-only capture of public BYMA, CNV and A3 pages.
+"""One-shot read-only capture of public BYMA and CNV pages.
 
 The market timer schedules a bounded capture. It records only what the
 public response actually contains. HTML/JavaScript landing pages remain
