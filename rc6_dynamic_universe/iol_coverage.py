@@ -1,15 +1,17 @@
 """Auditable discovery rotation that does not consume an IOL REST slot."""
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from uuid import uuid4
 
 from rc6_iol_intraday import FRESH_SECONDS
+from rc6_fixed_income_paper_strategy import FAMILIES as FIXED_INCOME_FAMILIES
 
 from .common import stamp
 from .routing import EQUITY_FAMILIES
 
 
 SCHEMA = "rc6.iol-stream-coverage.v1"
+SPECIALIZED_SCANNER_FAMILIES = FIXED_INCOME_FAMILIES | {"OPCIONES"}
 
 
 def stream_priorities(rows, *, at, confirmed=None):
@@ -38,7 +40,8 @@ def stream_priorities(rows, *, at, confirmed=None):
     return priorities
 
 
-def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirmed=None):
+def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirmed=None,
+                        previous_specialized_family=None, option_underlyings=None):
     """Spend existing scanner slots on fresh activity, preserving EXIT and discovery."""
     rows = tuple(rows or ())
     priorities = stream_priorities(rows, at=at, confirmed=confirmed)
@@ -71,13 +74,35 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
             if replaceable is not None:
                 protected.remove(replaceable)
                 free = 1
+    specialist = None
+    if adaptive and plan.get("feasible") is True and free > int(preferred is not None):
+        # Use a funded turn for a fresh native candidate. Rotate among the
+        # requesting families so a busy feed cannot monopolize these turns.
+        specialists = [request for request in ranked if request[1] in SPECIALIZED_SCANNER_FAMILIES
+                       and request != preferred]
+        families = sorted({request[1] for request in specialists})
+        if families:
+            index = bisect_right(families, previous_specialized_family or "")
+            family = families[index % len(families)]
+            target = next(request for request in specialists if request[1] == family)
+            parent = (option_underlyings or {}).get(target)
+            # Give the same turn to an exact underlying first when there is
+            # a current trade to read. Its receipt still has to pass the
+            # option strategy's independent window and generation checks.
+            specialist = target
+            if parent in ranked and identities[parent] not in (confirmed or {}):
+                specialist = parent
+            if specialist != preferred:
+                ranked.remove(specialist)
+                ranked.insert(int(preferred is not None), specialist)
+            plan["iol_specialized_turn"] = {"family": family, "candidate": target, "planned": specialist}
     chosen = tuple(dict.fromkeys((*pinned, *protected, *ranked[:free], *symbols)))[:len(symbols)]
     # A ranking changes the read order only. In particular, a freshly
     # discovered key cannot use this result as opening authority.
     selected = {request: matched[request] for request in chosen if request in matched
                 and request not in cold and request not in pinned}
     ordered_chosen = tuple(sorted(chosen, key=lambda r: (
-        r not in pinned, r != preferred, adaptive and r not in opening,
+        r not in pinned, r != preferred, r != specialist, adaptive and r not in opening,
         selected.get(r) != "HOT", selected.get(r) != "WARM")))
     plan["read_scopes"] = [{"request": request, "identity": identities[request],
         "priority": ("OPENED_CRITICAL" if request in pinned else selected.get(request, "DISCOVERY"))}
