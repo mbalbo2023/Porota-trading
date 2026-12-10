@@ -1,0 +1,221 @@
+name: RC6 #269 revalidación posdeploy
+
+on:
+  push:
+    branches: [audit/rc6-postflight-269-20261210]
+    paths: ['.github/workflows/rc6-recover-promote-269.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+
+jobs:
+  revalidate:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 27
+    env:
+      RC6_PRODUCT: '29c3a71e8df2ab55d38fbc66f9d9dbdc9aa8ccb6'
+      RC6_PROMOTION: '48621074486-1'
+      RC6_RUNTIME_ARTIFACT: '16442398594'
+      RC6_RUNTIME_DIGEST: '8bc1f6249576bc43b28259c38f3cdb3a562e8d5ec32ca700152abe29c2a3636c'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify the original Promote #269 receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          workflow=.github/workflows/rc6-recover-promote-269.yml
+          [[ $(git diff-tree --no-commit-id --name-status -r HEAD) == A$'\t'"$workflow" ]]
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/deploy/rc6-pr69-isolated-20260915" --jq '.object.sha') == "$RC6_PRODUCT" ]]
+          RC6_RECOVERY_DIR="$RUNNER_TEMP/rc6-269"
+          echo "RC6_RECOVERY_DIR=$RC6_RECOVERY_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$RC6_RECOVERY_DIR"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$RC6_RUNTIME_ARTIFACT/zip" > "$RUNNER_TEMP/original-269.zip"
+          echo "$RC6_RUNTIME_DIGEST  $RUNNER_TEMP/original-269.zip" | sha256sum --check --status
+          unzip -p "$RUNNER_TEMP/original-269.zip" runtime.json > "$RC6_RECOVERY_DIR/original-runtime.json"
+          unzip -p "$RUNNER_TEMP/original-269.zip" download.json > "$RC6_RECOVERY_DIR/download.json"
+
+      - name: Check out the reviewed Actions retry and its regression
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: '29c3a71e8df2ab55d38fbc66f9d9dbdc9aa8ccb6'
+          path: rc6-postflight
+          persist-credentials: false
+
+      - name: Verify the mounted release and exact PAPER receipt
+        id: verify
+        working-directory: rc6-postflight
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          python3 -B -m unittest discover -s tests -p test_porota_actions_host.py
+          python3 -B - <<'PY'
+          from datetime import datetime, timezone
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          from scripts import porota_actions_host as host
+
+          folder = Path(os.environ["RC6_RECOVERY_DIR"])
+          original = host.decode_receipt((folder / "original-runtime.json").read_bytes())
+          download_raw = (folder / "download.json").read_bytes()
+          download = host.decode_receipt(download_raw)
+          fields = ("source_sha", "source_tree", "image_id", "attempt", "deployment_sha", "roles", "database")
+          expected = {key: original[key] for key in fields}
+          phases = original["deployment_phases"]
+          host.require(original["state"] == "BLOQUEADO"
+                       and original["transport_failure"] == "RELEASE_EVIDENCE_REFRESH_INCOMPLETE"
+                       and original["release_evidence"]["reason"] == "OWNER_BUSY"
+                       and original["attempt"] == os.environ["RC6_PROMOTION"]
+                       and original["deployment_sha"] == os.environ["RC6_PRODUCT"]
+                       and phases["physical_installation"]["state"] == "DESPLEGADO"
+                       and phases["initial_health"]["state"] == "VALIDADO_RUNTIME"
+                       and original["operating_mode"] == "PRODUCTION_PAPER"
+                       and original["execution_mode"] == "SIMULATION"
+                       and original["shadow_isolated"] is True
+                       and original["real_orders_sent"] == 0
+                       and download["artifact_id"] == 16430503831
+                       and download["artifact_digest"] == "sha256:2f6e9fc9b674b73c9c5555cd351ee628174458678c657079d6f9f33ff10c1e79"
+                       and hashlib.sha256(download_raw).hexdigest() == original["download_receipt_sha256"]
+                       and all(download[key] == original[key] for key in ("source_sha", "source_tree", "image_id", "deployment_sha")),
+                       "RECOVERY_ORIGINAL_RECEIPT_INVALID")
+          remote = """
+          import json, os, pathlib, re, sys
+          expected = json.loads(sys.argv[1])
+          sha = expected['source_sha']
+          assert re.fullmatch('[a-f0-9]{40}', sha) and os.getuid() == os.geteuid() > 0
+          source = pathlib.Path.home()/'.local/state/porota-rc6/releases'/sha/'source'
+          assert not any(path.is_symlink() for path in (source,*source.parents))
+          sys.path.insert(0, str(source))
+          from scripts.porota_rootless_host import DB_RELATIVE, Identity, database_snapshot
+          from scripts.porota_rootless_jobs import scheduler_lock, verified_host
+          root=pathlib.Path('/opt/porota-trading')
+          identity=Identity.current()
+          with scheduler_lock(identity):
+              manager, current, _release = verified_host(root, identity)
+              assert all(current[key] == value for key,value in expected.items())
+              assert manager.check_role(current, "shadow")["State"]["Running"] is True
+              assert current["health"]["orders_guard"] == "BLOCKED"
+              assert database_snapshot(root / DB_RELATIVE) == expected["database"]
+              print(json.dumps({key: current[key] for key in expected}))
+          """
+          with host.connection(os.environ) as (ssh, _, __):
+              probe = host.ssh_run(ssh, ["/usr/bin/python3", "-I", "-B", "-c", remote, json.dumps(expected)], timeout=40)
+          host.require(probe.returncode == 0 and host.decode_receipt(probe.stdout) == expected,
+                       "RECOVERY_INSTALLED_RELEASE_MISMATCH")
+          runtime = dict(original, state="VALIDADO_RUNTIME")
+          runtime["postflight_recovery"] = {
+              "original_artifact_id": int(os.environ["RC6_RUNTIME_ARTIFACT"]),
+              "original_zip_sha256": os.environ["RC6_RUNTIME_DIGEST"],
+              "original_state": original["state"],
+              "original_failure": original["transport_failure"],
+              "operation": "RESUME_POSTFLIGHT_ONLY",
+              "observed_at": datetime.now(timezone.utc).isoformat(),
+              "physical_deployment_repeated": False,
+          }
+          del runtime["transport_failure"]
+          host.validate_runtime_receipt(runtime, expected, 0)
+          (folder / "runtime-recovery.json").write_text(json.dumps(runtime, sort_keys=True) + "\n")
+          print("RECOVERY_EXACT_INSTALLED_PAPER_RELEASE_VERIFIED")
+          PY
+
+      - name: Refresh the original producers and revalidate this session
+        id: refresh
+        working-directory: rc6-postflight
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          python3 -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from scripts import porota_actions_host as host
+
+          path = Path(os.environ["RC6_RECOVERY_DIR"]) / "runtime-recovery.json"
+          current = host.decode_receipt(path.read_bytes())
+          # The source dispatcher has three bounded stages totaling 185 seconds.
+          # Allow two consecutive cycles and a short margin, using the installed lock guard.
+          host.SOURCE_CYCLE_WAIT_SECONDS = 400
+          host.SOURCE_CYCLE_WAIT_INTERVAL = 2
+          with host.connection(os.environ) as (ssh, _, __):
+              current["release_evidence"] = host.release_evidence_postflight(ssh, current)
+              current["paper_opening"] = host.scheduler_postflight(
+                  ssh, current, "paper_opening", "PAPER_RELEASE_REVALIDATION")
+              current["iol_rest"]["health"] = host.scheduler_postflight(ssh, current, "health", "IOL_REST")
+          path.write_text(json.dumps(current, sort_keys=True) + "\n")
+          for label, value in (("release_evidence", current["release_evidence"]),
+                               ("paper_opening", current["paper_opening"]),
+                               ("iol_health", current["iol_rest"]["health"])):
+              print(json.dumps({"check": label, **{key: value[key] for key in ("state", "reason", "result")
+                                                   if key in value}}, sort_keys=True))
+          evidence = current["release_evidence"]
+          host.require(evidence.get("state") == "OBSERVED" and evidence.get("result") == "REFRESHED",
+                       "RECOVERY_RELEASE_EVIDENCE_INCOMPLETE")
+          PY
+
+      - name: Run the authenticated Promote dashboard checks
+        if: always() && steps.verify.outcome == 'success'
+        id: visual
+        working-directory: rc6-postflight
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -m venv "$RUNNER_TEMP/rc6-269-browser"
+          "$RUNNER_TEMP/rc6-269-browser/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome >/dev/null
+          "$RUNNER_TEMP/rc6-269-browser/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy \
+            --runtime-receipt "$RC6_RECOVERY_DIR/runtime-recovery.json" \
+            --receipt "$RC6_RECOVERY_DIR/dashboard-playwright.json" --require-explained
+
+      - name: Record the integral verdict for the existing installation
+        if: always() && steps.verify.outcome == 'success'
+        working-directory: rc6-postflight
+        env:
+          RC6_REFRESH_OUTCOME: ${{ steps.refresh.outcome }}
+          RC6_DASHBOARD_OUTCOME: ${{ steps.visual.outcome }}
+        shell: bash
+        run: |
+          python3 -B -m scripts.porota_actions_host audit-promotion \
+            --receipt "$RC6_RECOVERY_DIR/runtime-recovery.json" \
+            --dashboard-receipt "$RC6_RECOVERY_DIR/dashboard-playwright.json" \
+            --promotion-operation deploy --host-outcome "$RC6_REFRESH_OUTCOME" --dashboard-outcome "$RC6_DASHBOARD_OUTCOME"
+
+      - name: Preserve the revalidation evidence independently of #269
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-postflight-recovery-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/rc6-269/runtime-recovery.json
+            ${{ runner.temp }}/rc6-269/dashboard-playwright.json
+          retention-days: 30
+          if-no-files-found: warn
