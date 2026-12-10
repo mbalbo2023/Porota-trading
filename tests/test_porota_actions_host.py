@@ -167,8 +167,8 @@ class HostTransportTests(unittest.TestCase):
                  patch.object(host, 'installed_iol_postflight', side_effect=installed), \
                  patch.object(host, 'scheduler_postflight', side_effect=scheduled):
                 host.execute('deploy', repo, release_dir, env={'GITHUB_RUN_ID': '99', 'GITHUB_RUN_ATTEMPT': '1'})
-        self.assertEqual(phases, ['preflight', 'install', 'inventory', 'replay', 'release_evidence',
-                                  'paper_opening', 'health'])
+        self.assertEqual(phases, ['preflight', 'install', 'inventory', 'replay', 'paper_opening',
+                                  'release_evidence', 'health'])
 
         phases.clear()
         failure = host.IOLUnitFailure('IOL_POSTCLOSE_ROOTLESS_SERVICE_UNVERIFIED',

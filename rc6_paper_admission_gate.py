@@ -139,12 +139,20 @@ def publish_preopen(result, *, now=None, state_path=None, receipt_path=None):
     now = (now or datetime.now(TZ)).astimezone(TZ)
     canonical_state = HOST_ROOT / "data/deploy/CURRENT_STATE_V2.json"
     private = rootless_host_operator_directory()
+    iol = os.getenv("POROTA_RC6_MARKET_PROVIDER") == IOL_PROVIDER
+    scheduled_t10 = (result.get("phase") == "T_MINUS_10"
+                     and now.hour == 10 and 20 <= now.minute < 30)
     if private is not None:
         expected = private / "paper-preopen-v2.json"
         if ((receipt_path is not None and Path(receipt_path) != expected) or
                 (state_path is not None and Path(state_path) != canonical_state)):
             raise ValueError("PAPER_ROOTLESS_CANONICAL_PATH_REQUIRED")
         receipt_path = expected
+        if iol and not scheduled_t10:
+            # The daily receipt is the immutable anchor for the separate
+            # live recovery receipt. A late run must not invalidate that hash.
+            return {"status": "NO_GO_PAPER_SCALPING", "reason": "PAPER_T10_OUTSIDE_SCHEDULE",
+                    "new_receipt_written": False}
     state_path = Path(state_path or canonical_state)
     receipt_path = Path(receipt_path or (HOST_V2_RECEIPT if
                         now.date().isoformat() >= NO_GO_UNTIL_EXPLICIT_REARM_FROM_AR
@@ -168,9 +176,7 @@ def publish_preopen(result, *, now=None, state_path=None, receipt_path=None):
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         valid_release = False
     pause_reason = operator_pause_reason(now, context="host")
-    allowed = (not pause_reason and result.get("status") == "GREEN" and result.get("phase") == "T_MINUS_10"
-               and 10 * 60 + 20 <= now.hour * 60 + now.minute < 10 * 60 + 30
-               and valid_release)
+    allowed = not pause_reason and result.get("status") == "GREEN" and scheduled_t10 and valid_release
     receipt = {"schema": ("RC6_PAPER_PREOPEN_GATE_V2" if
                now.date().isoformat() >= NO_GO_UNTIL_EXPLICIT_REARM_FROM_AR
                else "RC6_PAPER_PREOPEN_GATE_V1"), "status":
@@ -179,10 +185,13 @@ def publish_preopen(result, *, now=None, state_path=None, receipt_path=None):
                "issued_at_ar": now.isoformat(timespec="seconds"), "phase": result.get("phase"),
                "reason": (pause_reason if pause_reason else
                           "PREOPEN_GREEN_RELEASE_PAPER_ZERO" if allowed else TECHNICAL_T10_HOLD)}
-    if os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST":
-        receipt["market_provider"] = "IOL_REST"
-        if result.get("checks", {}).get("observer_db", {}).get("market_provider") != "IOL_REST":
-            receipt.update(status="NO_GO_PAPER_SCALPING", reason="PAPER_PREOPEN_PROVIDER_MISMATCH")
+    if iol:
+        receipt["market_provider"] = IOL_PROVIDER
+        observed_provider = result.get("checks", {}).get("observer_db", {}).get("market_provider")
+        if observed_provider != IOL_PROVIDER and not pause_reason:
+            receipt.update(status="NO_GO_PAPER_SCALPING", reason=(
+                "PAPER_PREOPEN_PROVIDER_UNAVAILABLE" if observed_provider is None
+                else "PAPER_PREOPEN_PROVIDER_MISMATCH"))
     # A125's 27-Oct LIVE gate is an immutable link in the A138/A143 scheduler
     # recovery chain. Neither a manual preopen nor a subsequent day's T-10
     # may overwrite it while that chain is active. The separate A151 sidecar
@@ -235,7 +244,9 @@ def _gate_time(receipt, now):
 def _technical_t10_hold(receipt, provider):
     return (provider == IOL_PROVIDER and receipt.get("schema") == "RC6_PAPER_PREOPEN_GATE_V2"
             and receipt.get("status") == "NO_GO_PAPER_SCALPING"
-            and receipt.get("reason") == TECHNICAL_T10_HOLD)
+            and (receipt.get("reason") == TECHNICAL_T10_HOLD or
+                 (receipt.get("reason") == "PAPER_PREOPEN_PROVIDER_UNAVAILABLE"
+                  and receipt.get("market_provider") == IOL_PROVIDER)))
 
 
 def _daily_gate_error(receipt, issued, now, *, provider):

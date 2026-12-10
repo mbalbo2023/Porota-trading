@@ -105,6 +105,29 @@ def test_adaptive_dispatch_preserves_funded_signals_and_cold_without_expanding_t
         exit_position: "OPENED_CRITICAL", funded: "WARM", observation: "HOT", discovery: "DISCOVERY"}
 
 
+@pytest.mark.parametrize("feasible", [True, False])
+def test_a_fresh_cold_read_is_evaluated_with_the_existing_budget_without_an_opening_turn(feasible):
+    exact = {
+        (GGAL[0], GGAL[1], GGAL[4]): GGAL,
+        ("GD30", "BONOS", "A-24HS"): ("GD30", "BONOS", "BYMA", "ARS", "A-24HS"),
+    }
+    opening, cold = exact
+    plan = {"pinned": [], "cold": [cold], "opening_identities": [opening] if feasible else [],
+            "warm_slots": int(feasible), "feasible": feasible,
+            "iol_adaptive_batch": {"dispatch_limit": len(exact)}}
+    trades = [{"identity": identity, "state": "TRADE_OBSERVED", "trade_at": AT, "received_at": AT}
+              for identity in exact.values()]
+    assert prioritize_ws_reads(tuple(exact), plan, exact, [], trades, at=AT) == tuple(exact)
+    assert cold in plan["iol_signal_observation"]
+    assert plan["iol_specialized_openings"] == []
+    for confirmed in (False, True):
+        result = scanner._scanner_quote_entry_options(cold, focus={"matched": []},
+            feasibility={"feasible": feasible, "active_plan": plan}, confirmed_pair=confirmed,
+            cedear_window=(True, ""))
+        assert result["allow_new_openings"] is False
+        assert result["observation_only"] is confirmed
+
+
 @pytest.mark.parametrize("planned,confirmed", [(True, True), (False, True), (True, False)])
 def test_funded_observation_requires_a_confirmed_pair_and_keeps_paper_buy_blocked(tmp_path, monkeypatch, planned, confirmed):
     store = PaperStore(tmp_path / "paper.sqlite")
@@ -150,7 +173,8 @@ def test_specialized_funded_turn_reaches_the_engine_only_after_native_confirmati
                   iol_trade_evidence={"identity": list(identity), "gateway_generation": "a" * 64})
 
     def entry_options(value, funded, feasible=True):
-        plan = {"opening_identities": [], "iol_signal_observation": [request] if funded else []}
+        plan = {"opening_identities": [], "iol_signal_observation": [request] if funded else [],
+                "iol_specialized_openings": [request] if funded and feasible else []}
         return scanner._scanner_quote_entry_options(request, focus={"matched": []},
             feasibility={"feasible": feasible, "active_plan": plan},
             confirmed_pair=bool(paired_sample(value, identity)), cedear_window=(True, ""))

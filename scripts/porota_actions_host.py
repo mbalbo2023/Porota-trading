@@ -355,7 +355,7 @@ def scheduler_postflight(ssh, release, role, source):
     unverified = {'state': 'NO_VERIFICADO', 'source': source, 'role': role}
     try:
         proc = ssh_run(ssh, ['/usr/bin/python3', '-I', '-B', '-c', SCHEDULER_UNIT_PROBE, role],
-                       timeout=600 if role == 'release_evidence' else 220)
+                       timeout=600 + SOURCE_CYCLE_WAIT_SECONDS if role == 'release_evidence' else 220)
     except ValueError:
         return {**unverified, 'reason': 'SCHEDULER_PROBE_TRANSPORT_UNAVAILABLE'}
     try:
@@ -574,13 +574,13 @@ def execute(operation, repository, release_dir=None, *, env=None):
                                                                               'replay', timeout=420)
                     try:
                         if operation == 'deploy':
+                            result['paper_opening'] = scheduler_postflight(
+                                ssh, release, 'paper_opening', 'PAPER_RELEASE_REVALIDATION')
                             if result.get('market_provider') == 'IOL_REST':
                                 result['release_evidence'] = release_evidence_postflight(ssh, release)
                                 require(result['release_evidence'].get('state') == 'OBSERVED'
                                         and result['release_evidence'].get('result') == 'REFRESHED',
                                         'RELEASE_EVIDENCE_REFRESH_INCOMPLETE')
-                            result['paper_opening'] = scheduler_postflight(
-                                ssh, release, 'paper_opening', 'PAPER_RELEASE_REVALIDATION')
                         if iol_installer is not None:
                             result['iol_rest']['health'] = scheduler_postflight(ssh, release, 'health', 'IOL_REST')
                     except ValueError as exc:

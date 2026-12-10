@@ -26,6 +26,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from zoneinfo import ZoneInfo
 
 import ak_byma_calendar as calendar
@@ -63,6 +64,8 @@ STAGES = (
     ("evidence", "scripts/rc6_full_universe_evidence.py", 25,
      "rc6_instrument_evidence_latest.json"),
 )
+# Let the current holder finish all three existing stages and publish state.
+RELEASE_LOCK_WAIT_SECONDS = sum(stage[2] for stage in STAGES) + 15
 
 
 class SourceCycleBlocked(ValueError):
@@ -270,7 +273,7 @@ def _source_lock_named(path: Path, metadata, *, allow_legacy: bool) -> None:
 
 
 @contextmanager
-def source_cycle_lock(path: Path):
+def source_cycle_lock(path: Path, *, wait_seconds=0):
     """Share one private inode between regular capture and release refresh.
 
     Previous capture code created 0644 locks. Adopt exactly that empty owned
@@ -291,10 +294,16 @@ def source_cycle_lock(path: Path):
             metadata = os.fstat(fd)
             _source_lock_metadata(metadata, allow_legacy=legacy)
             _source_lock_named(path, metadata, allow_legacy=legacy)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise SourceCycleBlocked("SOURCE_CYCLE_LOCK_BUSY") from exc
+            deadline = time.monotonic() + wait_seconds
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as exc:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise SourceCycleBlocked("SOURCE_CYCLE_LOCK_BUSY") from exc
+                    time.sleep(min(0.1, remaining))
             # Recheck custody after acquiring the lock and again after fchmod;
             # neither a rename race nor a failed migration may enter the body.
             metadata = os.fstat(fd)

@@ -788,7 +788,7 @@ def run_release_evidence(*, root=Path("/opt/porota-trading"), identity=None):
     decisions keep their original clocks; new publications use the actual
     installation clock. This command installs no timer or background worker.
     """
-    from scripts.rc6_source_cycle_dispatch import SourceCycleBlocked, source_cycle_lock
+    from scripts.rc6_source_cycle_dispatch import RELEASE_LOCK_WAIT_SECONDS, SourceCycleBlocked, source_cycle_lock
 
     identity = identity or Identity.current()
     with scheduler_lock(identity):
@@ -799,7 +799,7 @@ def run_release_evidence(*, root=Path("/opt/porota-trading"), identity=None):
         # Share the regular source-cycle lock: the current minute's existing
         # timer cannot overwrite a newer fund map during initialization.
         try:
-            with source_cycle_lock(identity.state / "iol-source-cycle.lock"):
+            with source_cycle_lock(identity.state / "iol-source-cycle.lock", wait_seconds=RELEASE_LOCK_WAIT_SECONDS):
                 child = _observer_iol_job(manager, current,
                                           ("--funds-only", "--max-fund-steps", "64"), timeout=300)
         except SourceCycleBlocked as exc:
@@ -857,7 +857,10 @@ def run_iol_job(unit, root, identity, current, *, manager, verify_rest=False, ru
         return {"source": SOURCE, "source_cycle": cycle, "exit_code": code}
 
     args = ("--oauth-health", "--verify-rest") if verify_rest else ("--oauth-health",)
-    child = _observer_iol_job(manager, current, args, timeout=15)
+    try:
+        child = _observer_iol_job(manager, current, args, timeout=15)
+    except subprocess.TimeoutExpired:
+        return {"source": SOURCE, "result": "IOL_GATEWAY_HEALTH_TIMEOUT", "exit_code": 2}
     try:
         payload = json.loads(child.stdout)
     except (ValueError, TypeError):
@@ -934,8 +937,10 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
         elif unit in IOL_JOBS:
             result = run_iol_job(unit, root, identity, current, manager=manager, verify_rest=verify_rest, run=run)
             commands_result = [result]
+            # Revalidation verifies the live owner, clock, release and PAPER
+            # safety itself. The auxiliary OAuth result is a separate receipt.
             if (unit == IOL_HEALTH and not verify_rest and current.get("market_provider") == "IOL_REST"
-                    and result["exit_code"] == 0 and iol_recovery_due(identity.operator, now=datetime.now(timezone.utc))):
+                    and iol_recovery_due(identity.operator, now=datetime.now(timezone.utc))):
                 try:
                     paper_recovery = run_paper_revalidation(root, identity, current, run, timeout=45)
                 except subprocess.TimeoutExpired:
