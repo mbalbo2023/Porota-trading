@@ -93,6 +93,8 @@ def badge(value, *, reason=None):
     labels = {"CATALOG_ELIGIBLE": "Apta en catálogo", "CATALOG_BLOCKED": "Sin aptitud de catálogo",
               "CATALOG_PENDING": "Evaluación pendiente", "CATALOG_AMBIGUOUS": "Identidad ambigua",
               "SHADOW_RECOMMENDATION": "Medición SHADOW", "BUY_CANDIDATE": "Señal BUY · sin resultado final",
+              "OBSERVATION_ONLY": "Observación de señal", "OBSERVATION_PAIR_UNVERIFIED": "Observación sin par confirmado",
+              "ECONOMICS_UNAVAILABLE": "Cálculo no disponible",
               "OPENED_SIMULATED": "Apertura PAPER", "OBSERVING_IOL": "Observando IOL"}
     if key == "HOT":
         tone, icon = "hot", "◆"

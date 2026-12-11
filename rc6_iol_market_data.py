@@ -156,12 +156,14 @@ def _capture(data, *, received, venue_key, currency, source_time):
 class IOLMarketReader:
     """GET-only market observations for verified five-part instrument mappings."""
 
-    def __init__(self, rest, *, trade_clock=None, clock=None, capture=None, gateway_evidence=False):
+    def __init__(self, rest, *, trade_clock=None, clock=None, capture=None, gateway_evidence=False,
+                 catalog_received=None):
         self.rest = rest
         self.trade_clock = trade_clock
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.capture = capture
         self.gateway_evidence = gateway_evidence
+        self.catalog_received = catalog_received
 
     def _read(self, endpoint, identity):
         if self.capture is not None:
@@ -184,6 +186,9 @@ class IOLMarketReader:
         # asset response as well as to the symbol/market/term depth response.
         asset, _ = self._read("asset", identity)
         validate_asset_identity(asset, identity)
+        native_term = asset.get("term")
+        if self.catalog_received and isinstance(native_term, str) and native_term.strip().upper() == venue_key[2]:
+            self.catalog_received()
 
         current = None
         evidence = None
@@ -191,6 +196,10 @@ class IOLMarketReader:
             raw, received = self._read("quote", identity)
             if not isinstance(raw, dict) or raw.get("currency") != currency:
                 raise IOLRestError("IOL_QUOTE_CURRENCY_UNVERIFIED")
+            if (raw.get("symbol"), raw.get("market"), raw.get("settlement_term")) != venue_key:
+                raise IOLRestError("IOL_MARKET_IDENTITY_MISMATCH")
+            if self.catalog_received:
+                self.catalog_received()
             evidence = raw.get(TRADE_EVIDENCE) if self.gateway_evidence else None
             source_time = matched_trade(evidence, raw, received)
             if family == "OPCIONES" and evidence is not None and not iol_option_trade_binding(identity, evidence):

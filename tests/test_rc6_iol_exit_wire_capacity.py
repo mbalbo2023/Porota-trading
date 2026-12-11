@@ -13,6 +13,110 @@ from rc6_iol_market_gateway import scanner_exit_budget
 from tests.test_rc6_iol_migration_offhost import AT, GGAL, open_fixture_iol_gateway, register
 
 
+def test_equity_scanner_uses_current_funded_shadow_priority_and_reverts_on_gateway_429(tmp_path, monkeypatch):
+    import bf_production_paper_observer as scanner
+    from cg_paper_workspace import artifact_root
+    from rc6_iol_market_gateway import exit_scope_digest, exit_wire_demand
+    from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest
+
+    keys = [(f"TEST{i:02}", *GGAL[1:]) for i in range(12)]
+    requests = [(key[0], key[1], key[4]) for key in keys]
+    opened = keys[0]
+    identity_fields = ("symbol", "asset_class", "market", "currency", "settlement")
+    store = PaperStore(tmp_path / "funded.sqlite")
+    monkeypatch.setattr(store, "open_positions", lambda: [dict(zip(identity_fields, opened))])
+    monkeypatch.setattr(scanner.financial_catalog, "iol_spot_catalog", lambda *args, **kwargs: keys)
+    monkeypatch.setattr(scanner, "INTERVAL", 30)
+    monkeypatch.setattr(scanner, "ACTIVE_SYMBOL_LIMIT", 8)
+    monkeypatch.setattr(scanner, "now_iso", lambda: AT.isoformat())
+    release, tree, generation = "b" * 40, "c" * 40, "d" * 64
+    monkeypatch.setenv("POROTA_BUILD_SHA", release)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", tree)
+    reserve = exit_wire_demand(1)
+    owner = {"provider": "IOL_REST", "authenticated": True, "trade_stream_state": "SUBSCRIBED",
+             "session_generation": generation, "wire_attempts": 96, "rate_limited_attempts": 0,
+             "catalog_scope_state": "CURRENT", "planned_exit_calls_per_minute": reserve,
+             "exit_wire_plan": {"scope_sha256": exit_scope_digest((opened,)), "position_count": 1,
+                                "protected_calls": reserve, "uncached_calls": reserve},
+             "wire_budget": {"rate_mode": "FIXED", "rate_reason": "FIXED_CONFIGURATION", "cooldown_seconds": 0,
+                             "rate_changes_total": 0, "initial_calls_per_minute": 120,
+                             "capacity_per_minute": 120, "reserved_auth": 1, "collector_slots_per_minute": 20,
+                             "available_scanner": 24, "available_non_exit": 44}}
+    with store.connect() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS universe_cycle_metrics(id INTEGER PRIMARY KEY, started_at, finished_at, cursor_after, detail)")
+
+    baseline, *_, base_plan = _cycle_plan(store, iol=True, iol_metrics=owner)
+    assert base_plan["iol_shadow_selection"]["status"] == "BASELINE"
+    protected = {tuple(request) for request in base_plan["opening_identities"] + base_plan["cold"]}
+    request = next(item for item in reversed(baseline[2:]) if item in base_plan["opening_identities"])
+    target = keys[requests.index(request)]
+    budget = base_plan["iol_rest_budget"]
+    sample = [target, *[key for key in keys if key != target][:3]]
+    cycles = []
+    with store.connect() as db:
+        for step in range(4):
+            clock = (AT - timedelta(seconds=92 - 30 * step)).isoformat()
+            pairs = [[key, clock, clock, clock, generation] for key in sample]
+            receipt = cycle_evidence({**owner, "wire_attempts": 12 * (step + 1)}, pairs, budget, complete=True)
+            cycles.append({**receipt, "started_at": clock, "finished_at": clock})
+            db.execute("INSERT INTO universe_cycle_metrics(started_at,finished_at,cursor_after,detail) VALUES(?,?,?,?)",
+                       (clock, clock, 0, json.dumps({"iol_capacity_cycle": receipt})))
+    published_at = AT - timedelta(seconds=10)
+    capacity = safe_iol_capacity(cycles[:3], as_of=published_at)
+    assert capacity["safe_limit"] == 3
+    hot = {"identity": target, "state": "HOT", "signal_result": "SAMPLES_READY",
+           "strategy_source_at": published_at.isoformat(), "book_at": published_at.isoformat(),
+           "pipeline": {"STRATEGY_ELIGIBLE": True, "TRADEABLE": True, "SIGNAL_READY": True}}
+    report = {"as_of": published_at.isoformat(), "status": "SHADOW_OBSERVING", "phase": "OPEN", "mode": "SHADOW",
+              "source_database_effect": "READ_ONLY", "real_orders_sent": 0, "real_routes": "NOT_CALLED",
+              "provider_requests": 0, "factual_execution": "NOT_CALLED", "engines": {"EQUITY_SPOT": {
+                  "phase": "OPEN", "preopen_digest": "e" * 64, "capacity": capacity,
+                  "telemetry": [hot], "selected": [target]}}}
+    with EvidenceFiles(artifact_root(store.path) / "dynamic-shadow") as files:
+        files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": report, "sha256": digest(report),
+                                         "source_sha": release, "source_tree": tree})
+
+    chosen, *_, plan = _cycle_plan(store, iol=True, iol_metrics=owner)
+    applied = plan["iol_shadow_selection"]
+    assert applied["status"] == "APPLIED" and applied["promoted_slots"] == 1
+    assert applied["live_evidence_digest"] != applied["evidence_digest"]
+    assert chosen[:2] == (requests[0], request)
+    assert all(item in chosen for item in baseline if item in protected)
+    assert len(chosen) == len(baseline) <= plan["iol_dispatch_limit"]
+    assert plan["opening_identities"] == base_plan["opening_identities"]
+    assert request in plan["opening_identities"]
+    assert plan["read_scopes"][0]["priority"] == "OPENED_CRITICAL"
+    assert reserve == plan["iol_rest_budget"]["planned_exit_calls"]
+
+    fallback, *_, held = _cycle_plan(store, iol=True, iol_metrics={**owner, "rate_limited_attempts": 1})
+    assert fallback == baseline
+    assert held["iol_shadow_selection"]["status"] == "BASELINE"
+    assert held["iol_shadow_selection"]["reason_codes"] == ["IOL_CAPACITY_RATE_LIMITED"]
+    assert held["opening_identities"] == base_plan["opening_identities"]
+    expires_at = AT + timedelta(seconds=88)
+    assert capacity["expires_at"] == expires_at.isoformat()
+    monkeypatch.setattr(scanner, "now_iso", lambda: expires_at.isoformat())
+    expired, *_, expired_plan = _cycle_plan(store, iol=True, iol_metrics=owner)
+    assert expired == baseline
+    assert expired_plan["iol_shadow_selection"]["reason_codes"] == ["IOL_CAPACITY_STALE_OR_FUTURE"]
+    with store.connect() as db:
+        assert db.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()[0] == 0
+
+
+def test_repeated_trade_with_newer_books_and_wire_reads_does_not_prove_a_new_pair():
+    cycles, _ = adaptive_window()
+    first = cycles[0]["pairs"]
+    now = cycles[-1]["finished_at"]
+    for later in cycles[1:]:
+        for initial_pair, pair in zip(first, later["pairs"]):
+            pair[1] = initial_pair[1]
+    result = safe_iol_capacity(cycles, as_of=now)
+    assert result["reason_codes"] == ["IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS"]
+    assert result["observation"]["latest_pair_count"] == 2
+    assert result["observation"]["distinct_pairs_per_cycle"] == [2, 0, 0]
+    assert result["safe_limit"] == 0
+
+
 def test_physical_exit_reader_leases_release_only_backed_wire_capacity(tmp_path, tmp_path_factory, monkeypatch):
     import bf_production_paper_observer as scanner
 

@@ -126,6 +126,8 @@ def test_a_fresh_cold_read_is_evaluated_with_the_existing_budget_without_an_open
             cedear_window=(True, ""))
         assert result["allow_new_openings"] is False
         assert result["observation_only"] is confirmed
+        assert result["scanner_opening_block_reason"] == (
+            "COLD_DISCOVERY_NO_SIGNAL_BUDGET" if feasible else "SCANNER_INFEASIBLE")
 
 
 @pytest.mark.parametrize("planned,confirmed", [(True, True), (False, True), (True, False)])
@@ -154,10 +156,14 @@ def test_funded_observation_requires_a_confirmed_pair_and_keeps_paper_buy_blocke
             expected = "IOL_SIGNAL_OBSERVATION_PAIR_UNVERIFIED" if planned else "COLD_DISCOVERY_NO_SIGNAL_BUDGET"
             assert tuple(decision)[:2] == ("HOLD", expected)
             assert "observed_signal" not in json.loads(decision["features_json"])
-    if planned and not confirmed:
-        with Store(store.path, now=AT) as dashboard:
-            display = Projection(dashboard).decisions().rows[0]
-            assert display["economics"] == "NOT_EVALUATED"
+    with Store(store.path, now=AT) as dashboard:
+        display = Projection(dashboard).decisions().rows[0]
+    assert display["economics"] == "NOT_EVALUATED"
+    if planned:
+        assert "fuera del turno de entrada PAPER" in display["first_filter"]
+        assert display["evidence"]["inputs_used"]["scanner_opening_block_reason"] == "COLD_DISCOVERY_NO_SIGNAL_BUDGET"
+        if not confirmed:
+            assert display["result_display"] == "OBSERVATION_PAIR_UNVERIFIED"
             assert "asignó cupo de observación" in display["first_filter"]
             assert "Faltó confirmar un par fresco" in display["first_filter"]
 
@@ -224,7 +230,7 @@ def test_signal_observation_leaves_the_native_entry_decision_key_available(tmp_p
     quote = Quote("GGAL", "ACCIONES", "A-24HS", Decimal("100"), Decimal("99"), Decimal("101"),
                   Decimal("100"), Decimal("100"), AT.isoformat(), currency="ARS", market="BYMA")
     broker = PaperBroker(store)
-    monkeypatch.setattr(broker, "decide", lambda _quote: ("BUY", Decimal("0.8"), "fixture", {}))
+    monkeypatch.setattr(broker, "decide", lambda _quote: ("BUY", Decimal("0.8"), "Señal observada", {}))
     economics_keys = []
 
     def economics(_quote, features):
@@ -249,10 +255,15 @@ def test_signal_observation_leaves_the_native_entry_decision_key_available(tmp_p
         assert observed["decision_key"] != native["decision_key"]
         assert db.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
     with Store(store.path, now=AT) as dashboard:
-        decision = next(row for row in Projection(dashboard).decisions().rows
-                        if row["decision_key"] == observed["decision_key"])
+        rows = {row["decision_key"]: row for row in Projection(dashboard).decisions().rows}
+        decision = rows[observed["decision_key"]]
         assert (decision["result_display"], decision["signal"], decision["economics"]) == (
-            "HOLD", "BUY", "NOT_EVALUATED")
+            "OBSERVATION_ONLY", "BUY", "NOT_EVALUATED")
+        assert decision["action"] == "HOLD" and "economics_detail" not in decision
+        assert decision["observed_signal_reason"] == "Señal observada"
+        candidate = rows[native["decision_key"]]
+        assert (candidate["result_display"], candidate["economics"]) == ("BLOCKED", "ECONOMICS_UNAVAILABLE")
+        assert candidate["economics_detail"]["error"] == "fixture economy rejection"
 
 
 def test_live_shadow_does_not_scan_the_trade_archive_when_capacity_is_unaccredited(tmp_path, monkeypatch):

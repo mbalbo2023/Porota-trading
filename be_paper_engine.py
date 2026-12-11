@@ -445,6 +445,12 @@ class PaperStore:
             CREATE INDEX IF NOT EXISTS idx_snap_symbol ON market_snapshots(symbol,id);
             CREATE INDEX IF NOT EXISTS idx_shadow_snapshot_observed_jd
               ON market_snapshots(julianday(observed_at),id);
+            CREATE TABLE IF NOT EXISTS iol_catalog_receipts(
+              ticker TEXT NOT NULL, instrument_type TEXT NOT NULL, market TEXT NOT NULL,
+              currency TEXT NOT NULL, settlement TEXT NOT NULL, asset_received_at TEXT NOT NULL,
+              settlement_received_at TEXT NOT NULL, asset_sha256 TEXT NOT NULL, settlement_sha256 TEXT NOT NULL,
+              rejected_at TEXT,
+              PRIMARY KEY(ticker,instrument_type,market,currency,settlement)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS paper_decisions(
               id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL,
               strategy_version TEXT NOT NULL, decision_key TEXT NOT NULL UNIQUE,
@@ -526,6 +532,7 @@ class PaperStore:
                     "iol_trade_evidence": "TEXT",
                     "iol_native_rest_book": "TEXT",
                     "opening_block_reason": "TEXT NOT NULL DEFAULT ''"},
+                "iol_catalog_receipts": {"rejected_at": "TEXT"},
             }.items():
                 columns = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
                 for column, definition in additions.items():
@@ -613,7 +620,7 @@ class PaperStore:
                 raise RuntimeError("PAPER_REAL_ORDERS_COUNTER_REGRESSION")
 
     def add_quote(self, q: Quote, *, iol_candle_observation=None, iol_sample_as_of=None,
-                  iol_exit_observation=None):
+                  iol_exit_observation=None, iol_catalog_receipt=None):
         # Invalid latest evidence remains a tombstone for its requested identity.
         # A validation error must not move it to UNKNOWN and revive an old book.
         currency, market = str(q.currency or "UNKNOWN"), str(q.market or "UNKNOWN")
@@ -631,6 +638,24 @@ class PaperStore:
                        json.dumps(q.ppi_native_rest_book, allow_nan=False) if q.ppi_native_rest_book else None,
                        json.dumps(q.iol_trade_evidence, allow_nan=False) if q.iol_trade_evidence else None,
                        json.dumps(q.iol_native_rest_book, allow_nan=False) if q.iol_native_rest_book else None))
+            if iol_catalog_receipt is not None:
+                from rc6_iol_catalog_receipt import persist
+
+                # A diagnostic receipt shares the writer transaction and cannot block a market snapshot.
+                c.execute("SAVEPOINT iol_catalog_receipt")
+                try:
+                    if (q.metadata_source != "IOL_REST" or iol_catalog_receipt.identity !=
+                            (q.symbol, q.asset_class, market, currency, q.settlement)):
+                        raise ValueError("IOL_CATALOG_OBSERVATION_MISMATCH")
+                    persist(c, iol_catalog_receipt, q.observed_at)
+                except (ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+                    if not c.in_transaction:
+                        raise
+                    c.execute("ROLLBACK TO iol_catalog_receipt")
+                    code = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
+                    c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
+                              (q.observed_at, SOURCE, "IOL_CATALOG_RECEIPT_HOLD", None, f"{q.symbol}: {code}"))
+                c.execute("RELEASE iol_catalog_receipt")
             if iol_candle_observation is not None:
                 from bl_candle_engine import record_iol_trade_sample
 
@@ -1174,7 +1199,8 @@ class PaperBroker:
         return ledger_leg_rate(family, currency=currency,
                                rebated=rebated and self.intraday_fee_rebate)
 
-    def record_observation_rejection(self, q, reason_code, *, observed_signal=None):
+    def record_observation_rejection(self, q, reason_code, *, observed_signal=None,
+                                     scanner_opening_block_reason=""):
         """Record a withheld PAPER entry without reserving the native decision key."""
         if str(q.asset_class).upper() == "FUTUROS":
             return
@@ -1191,6 +1217,8 @@ class PaperBroker:
                         "checks": [{"gate": "OPENING_AUTHORITY", "passed": False,
                                     "inputs": {"opening_block_reason": reason_code}}],
                     }}
+        if scanner_opening_block_reason:
+            features["scanner_opening_block_reason"] = scanner_opening_block_reason
         if observed_signal is not None:
             action, score, reason, detail = observed_signal
             lineage["signal_at"] = detail.get("performance_lineage", {}).get("signal_at")
@@ -2363,7 +2391,8 @@ class PaperBroker:
         }
 
     def on_quote(self, q: Quote, *, allow_new_openings=True,
-                 opening_block_reason="", evaluate_when_blocked=False, observation_only=False):
+                 opening_block_reason="", evaluate_when_blocked=False, observation_only=False,
+                 scanner_opening_block_reason=""):
         try:
             family = family_name(q.asset_class)
         except ValueError:
@@ -2381,7 +2410,8 @@ class PaperBroker:
         if observation_only or (not allow_new_openings and not evaluate_when_blocked):
             signal = self.decide(q) if observation_only else None
             self.record_observation_rejection(q, opening_block_reason or "OPENING_NOT_AUTHORIZED",
-                                              observed_signal=signal)
+                                              observed_signal=signal,
+                                              scanner_opening_block_reason=scanner_opening_block_reason)
             return
         action, score, reason, features = self.decide(q)
         signal_strategy = STRATEGY_VERSION

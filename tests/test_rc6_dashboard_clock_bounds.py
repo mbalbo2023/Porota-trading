@@ -47,10 +47,10 @@ def test_exit_book_keeps_separate_exact_scanner_trade_clock(database, indexed):
         if indexed:
             conn.execute("CREATE INDEX idx_snapshot_identity ON market_snapshots"
                          "(symbol,asset_class,settlement,currency,market,id)")
-        trade = "2026-12-11T18:46:30+00:00"
-        trade_receipt = "2026-12-11T18:46:38+00:00"
-        book = "2026-12-11T18:47:09+00:00"
-        book_receipt = "2026-12-11T18:47:15+00:00"
+        trade = "2026-12-11T18:46:29+00:00"
+        trade_receipt = "2026-12-11T18:46:41.851221+00:00"
+        book = "2026-12-11T18:47:09.128258+00:00"
+        book_receipt = "2026-12-11T18:47:15.389698+00:00"
         conn.executemany("""INSERT INTO market_snapshots
             (id,source,observed_at,symbol,asset_class,market,currency,settlement,trade_at,
              book_at,metadata_source,opening_block_reason)

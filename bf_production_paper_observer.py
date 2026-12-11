@@ -517,7 +517,8 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
     lookup_started = perf_counter()
     # Test comparators and specialized observations can retain their legacy
     # catalog path. The installed IOL spot profile uses its exact venue terms.
-    from rc6_iol_market_gateway import iol_primary_enabled
+    from rc6_iol_market_gateway import IOLGatewayMarketReader, iol_primary_enabled
+    from rc6_ppi_shared_feed import SharedFeedUnavailable
     live_spot = iol_primary_enabled() and identity[1] in EQUITY_FAMILIES | FIXED_INCOME_FAMILIES | {"OPCIONES"}
     metadata = None
     if not catalog_read_error:
@@ -530,7 +531,30 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
     rest_started = perf_counter()
     if timings is not None:
         timings["contract_lookup_ms"] = (rest_started - lookup_started) * 1000
-    observation = reader.observe(identity, contract=terms.get("contract"), priority=priority)
+    receipts = []
+    catalog_reader = persist_iol and metadata is not None and live_spot and isinstance(reader, IOLGatewayMarketReader)
+    try:
+        if catalog_reader:
+            observation = reader.observe(identity, contract=terms.get("contract"), priority=priority,
+                                         catalog_received=receipts.append)
+        else:
+            observation = reader.observe(identity, contract=terms.get("contract"), priority=priority)
+    except (IOLRestError, SharedFeedUnavailable, ValueError) as exc:
+        if catalog_reader:
+            from rc6_iol_catalog_receipt import IDENTITY_REJECTIONS, persist, reject
+
+            contradicts = str(exc) in IDENTITY_REJECTIONS
+            try:
+                if contradicts or receipts:
+                    with closing(store.connect()) as connection, connection:
+                        if contradicts:
+                            reject(connection, identity, now_iso())
+                        else:
+                            persist(connection, receipts[-1], now_iso())
+            except (sqlite3.Error, ValueError, OSError):
+                with suppress(sqlite3.Error, OSError):
+                    store.event("IOL_CATALOG_RECEIPT_HOLD", identity[0])
+        raise
     receipt_started = perf_counter()
     if timings is not None:
         timings["rest_confirmation_ms"] = (receipt_started - rest_started) * 1000
@@ -547,7 +571,8 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
     if persist_iol:
         if observation_hold:
             quote = replace(quote, opening_block_reason=observation_hold)
-        store.add_quote(quote, iol_candle_observation=candle_observation, iol_sample_as_of=now_iso())
+        store.add_quote(quote, iol_candle_observation=candle_observation, iol_sample_as_of=now_iso(),
+                        iol_catalog_receipt=receipts[-1] if receipts else None)
     elif candle_observation is not None:
         try:
             record_iol_trade_sample(store, observation, as_of=now_iso())
@@ -2649,6 +2674,13 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
                                           at=checked_at, confirmed=iol_confirmed,
                                           previous_specialized_family=prior_specialized.get("family"),
                                           option_underlyings=dependencies)
+            if symbols:
+                from rc6_dynamic_universe.iol_capacity import prioritize_paper_equities, read_paper_selection
+
+                capacity, selection = read_paper_selection(store, iol_metrics, as_of=checked_at,
+                                                           budget=plan["iol_rest_budget"])
+                symbols, plan = prioritize_paper_equities(symbols, plan, exact, opened, capacity, selection,
+                                                          as_of=checked_at)
             next_symbols, _, _, _ = sampling_plan(
                 universe, opened, focus, **budget, now=checked_at, cursor=after, previous=plan)
             plan["next_iol_subscriptions"] = [exact[request] for request in next_symbols if request in exact]
@@ -2762,6 +2794,7 @@ def _iol_activity_order(symbols, plan, trades):
         protected.update(request for request in opening if request in hit or
                          scopes.get(request, {}).get("priority") in {"WARM", "HOT", "STRATEGY_HOT"})
         protected.update(map(tuple, plan.get("iol_specialized_openings", ())))
+        protected.update(map(tuple, plan.get("iol_shadow_priorities", ())))
         specialized = plan.get("iol_specialized_turn") or {}
         for request in (plan.get("iol_mature_turn"), specialized.get("planned")):
             if request:
@@ -3078,6 +3111,7 @@ def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair,
     plan = feasibility["active_plan"]
     funded_observation = (reason in {"COLD_DISCOVERY_NO_SIGNAL_BUDGET", "SCANNER_INFEASIBLE"}
                           and request in map(tuple, plan.get("iol_signal_observation", ())))
+    scanner_opening_block_reason = ""
     native_turn = request in map(tuple, plan.get("iol_specialized_openings", ()))
     if (funded_observation and confirmed_pair and native_turn and feasibility["feasible"]
             and request[1] in SPECIALIZED_SCANNER_FAMILIES):
@@ -3085,6 +3119,7 @@ def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair,
         # funded turn. The broker still owns GO, exact contract, risk and EXIT.
         allow_openings, reason, funded_observation = True, "", False
     elif funded_observation:
+        scanner_opening_block_reason = reason
         reason = ("IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY" if confirmed_pair
                   else "IOL_SIGNAL_OBSERVATION_PAIR_UNVERIFIED")
     return dict(
@@ -3092,6 +3127,7 @@ def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair,
         opening_block_reason=reason,
         evaluate_when_blocked=(not allow_openings and not funded_observation and request in map(tuple, focus["matched"])),
         observation_only=funded_observation and confirmed_pair,
+        scanner_opening_block_reason=scanner_opening_block_reason,
     )
 
 
@@ -4553,6 +4589,9 @@ def run():
                     metrics, capacity_pairs, active_plan.get("iol_rest_budget", {}),
                     complete=not (cycle_session_invalid or observation_hold or STOP or cycle_window_deferred))
                 receipt = feasibility["iol_capacity_cycle"]
+                equity_dispatch = active_plan.get("iol_shadow_selection")
+                if equity_dispatch:
+                    receipt["equity_dispatch"] = equity_dispatch
                 owner = receipt["generation"] if receipt["authenticated"] and receipt["subscribed"] else None
                 if not iol_metrics or iol_metrics.get("session_generation") != owner:
                     owner = None

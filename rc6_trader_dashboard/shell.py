@@ -28,9 +28,22 @@ def _real_order_receipt(state, release=None):
             " · Falta un recibo independiente para el corte actual.", "")
 
 
-def _operational_strip(projection):
-    state = projection.runtime
+def _selector_capacity(projection, *, iol_profile):
     live = getattr(projection, "live_selection", {"state": "UNAVAILABLE"})
+    if iol_profile:
+        from co_market_sessions_hf6 import byma_paper_spot_phase
+        from .datasets import iol_capacity_gaps
+
+        phase = byma_paper_spot_phase(projection.now)
+        if phase != "OPEN":
+            return "La capacidad SHADOW se mide durante OPEN."
+        if live["state"] != "LIVE_SELECTION":
+            return unverified(PAGE_REASONS.get(live.get("reason"), "Falta una selección IOL vigente."))
+        gaps = iol_capacity_gaps(projection, live["report"])
+        if not any(gaps):
+            return badge("SHADOW_RECOMMENDATION")
+        return unverified(" ".join(dict.fromkeys(gap for gap in gaps if gap)))
+
     active_report = live["report"] if live["state"] == "LIVE_SELECTION" else projection.shadow["report"]
     policy = active_report.get("capacity_policy", {})
     selector = policy.get("status", UNKNOWN) if isinstance(policy, dict) else UNKNOWN
@@ -42,6 +55,18 @@ def _operational_strip(projection):
     # clock incorrectly hides a fresh selector during normal native cycles.
     if live["state"] != "LIVE_SELECTION" and (getattr(projection, "selection_due", False) or not projection.shadow_fresh or not active_report.get("as_of")):
         selector = UNKNOWN
+    if selector == "BASELINE_FAIL_CLOSED":
+        return "<span data-status='BASELINE_FAIL_CLOSED'>Cupo base · ampliación dinámica bloqueada</span>"
+    if selector == UNKNOWN:
+        return unverified(PAGE_REASONS.get(projection.shadow.get("reason"),
+                          "El corte SHADOW no publica una política de capacidad vigente."))
+    return e(selector)
+
+
+def _operational_strip(projection):
+    state = projection.runtime
+    iol_profile = getattr(projection, "market_provider", "PPI") == "IOL_REST"
+    selector_html = _selector_capacity(projection, iol_profile=iol_profile)
     real_order_count = state.get("real_orders_sent")
     if type(real_order_count) is int and real_order_count >= 0:
         order_status = str(real_order_count)
@@ -53,7 +78,6 @@ def _operational_strip(projection):
     orders = (f"<span class='order-status'><span class='badge{order_class}'>{e(order_status)}</span>"
               "<a href='/sistema/evidencia#evidencia-ordenes-reales' "
               "aria-label='Evidencia de órdenes reales'>Evidencia</a></span>")
-    iol_profile = getattr(projection, "market_provider", "PPI") == "IOL_REST"
     auth = projection.iol_authentication if iol_profile else {"state": state.get("ppi_auth"),
             "reason": "El registro del observer no aporta estado de autenticación PPI."}
     market_clock = state.get("last_market_data_at")
@@ -79,13 +103,6 @@ def _operational_strip(projection):
             return unverified(reason)
         return (f"{e(clock(timestamp))} · {value_html({'age': seconds}, Field('age', label, 'number'))} s · " +
                 badge(state, reason=reason))
-    if selector == "BASELINE_FAIL_CLOSED":
-        selector_html = "<span data-status='BASELINE_FAIL_CLOSED'>Cupo base · ampliación dinámica bloqueada</span>"
-    elif selector == UNKNOWN:
-        selector_html = unverified(PAGE_REASONS.get(projection.shadow.get("reason"),
-                                   "El corte SHADOW no publica una política de capacidad vigente."))
-    else:
-        selector_html = e(selector)
     values = (
         ("Modo runtime", value_html(state, Field("mode", "Modo runtime"))),
         ("Sesión", value_html(state, Field("session_state", "Fase de rueda"))),

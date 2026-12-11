@@ -3,7 +3,7 @@ from .components import metric, funnel, timeline, notice, fields, definition_lis
 from .datasets import shadow_rows
 from .views_home import preview
 from .view_common import (render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, POSITIONS, POSITION_DETAIL,
-                          CLOSES, CLOSE_DETAIL, DECISIONS, DECISION_DETAIL, CAPACITY, CAPACITY_DETAIL,
+                          CLOSES, CLOSE_DETAIL, DECISIONS, decision_detail, capacity_columns, CAPACITY_DETAIL,
                           WORKERS, worker_detail, SOURCES, source_detail, committed_funnel, selection_scope)
 
 
@@ -53,8 +53,8 @@ def render(p, destination, tab):
         return (render_table(p, destination, tab, page, "Mesa de oportunidades", OPPORTUNITIES, OPPORTUNITY_DETAIL,
                              note=note) + timeline(events.rows, verified_empty=events.state == "AVAILABLE"))
     if tab == "decisiones":
-        return render_table(p, destination, tab, p.decisions(), "Decisiones factuales PAPER", DECISIONS, DECISION_DETAIL,
-                            note="Cada HOLD muestra el filtro que detuvo la decisión. La economía se evalúa al alcanzar la etapa de compra. El detalle conserva la cotización, los costos y el estado de salida acreditados al decidir.")
+        return render_table(p, destination, tab, p.decisions(), "Decisiones y señales observadas PAPER", DECISIONS, decision_detail,
+                            note="Las observaciones registran la señal y el cupo del scanner. La economía de entrada PAPER requiere llegar a la evaluación de compra.")
     if tab == "posiciones":
         return render_table(p, destination, tab, p.positions(), "Posiciones y seguridad de salida", POSITIONS, POSITION_DETAIL,
                             note="La ganancia o pérdida PAPER no realizada usa el bid fresco, la entrada, la cantidad remanente, el multiplicador y el costo histórico. Un fill ejecutable requiere evidencia vigente y coherente. MFE y MAE requieren una trayectoria validada.")
@@ -74,7 +74,7 @@ def render(p, destination, tab):
         coverage = ("<p class='source-line'><a class='button' href='/universo/familias'>"
                     "Cobertura PAPER por familia</a></p>")
         return coverage + render_table(
-            p, destination, tab, shadow_rows(p, "capacity"), "Capacidad & Coverage", CAPACITY, CAPACITY_DETAIL,
+            p, destination, tab, shadow_rows(p, "capacity"), "Capacidad & Coverage", capacity_columns(p), CAPACITY_DETAIL,
             identity=False, evidence=False,
             note="Mediciones OPEN por motor de selección SHADOW. Las decisiones y ejecuciones por instrumento se consultan en Decisiones y Posiciones.")
     if tab == "workers":

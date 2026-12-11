@@ -33,10 +33,13 @@ HOLD_REASONS = {
     "EXIT_READER_PORTFOLIO_CHANGED": "La cartera cambió desde la última ronda de salidas",
     "SIGNAL_EVENT_SPAN_INSUFFICIENT": "Los negocios observados cubrieron menos tiempo del requerido",
     "BASELINE_SCORE_THRESHOLD": "El puntaje quedó debajo del umbral de la estrategia",
-    "COLD_DISCOVERY_NO_SIGNAL_BUDGET": "El motor registró un HOLD de cupo de señal para esta variante.",
+    "COLD_DISCOVERY_NO_SIGNAL_BUDGET": "La variante quedó fuera del turno de entrada PAPER del scanner.",
+    "SCANNER_INFEASIBLE": "El plan del scanner quedó sin capacidad acreditada para entradas PAPER.",
     "IOL_SIGNAL_OBSERVATION_PAIR_UNVERIFIED": "El lote asignó cupo de observación. Faltó confirmar un par fresco de negocio y libro para evaluar la señal.",
-    "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY": "El par fresco recibió evaluación de señal en observación. La entrada PAPER queda retenida.",
+    "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY": "El par fresco se evaluó en un turno de observación IOL.",
 }
+OBSERVATION_REASONS = {"IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY", "IOL_SIGNAL_OBSERVATION_PAIR_UNVERIFIED"}
+SCANNER_OPENING_REASONS = {"COLD_DISCOVERY_NO_SIGNAL_BUDGET", "SCANNER_INFEASIBLE"}
 
 
 def object_terms(value):
@@ -159,11 +162,12 @@ def decision_terms(row, facts, gate, pit, *, frozen_quote=None):
     gate_reason = (gate.get("reason") or row.get("reason") or "")
     code = facts.get("reason_code") or gate_reason
     row["first_filter"] = HOLD_REASONS.get(code, HOLD_REASONS.get(gate_reason, gate_reason))
-    if trusted and code == "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY":
-        observed = object_terms(object_terms(pit.get("inputs_used")).get("observed_signal"))
-        if observed.get("action") in ("BUY", "HOLD", "SELL"):
-            row.update(signal=observed["action"], score=observed.get("score"))
-    retained = facts.get("exit_admission") or object_terms(pit.get("inputs_used")).get("exit_admission")
+    inputs = object_terms(pit.get("inputs_used"))
+    if row.get("action") == "HOLD" and gate_reason in OBSERVATION_REASONS:
+        _observation_terms(row, gate_reason, inputs if trusted else {})
+    elif row.get("action") == "HOLD" and values[1] in {"BONOS", "LETRAS", "OBLIGACIONES"}:
+        _fixed_income_hold_terms(row, facts, gate_reason)
+    retained = facts.get("exit_admission") or inputs.get("exit_admission")
     row["exit_admission_reason"] = "El primer filtro de esta decisión fue otro."
     if isinstance(retained, dict) and retained.get("reason") == gate_reason:
         row["exit_admission"] = retained
@@ -173,12 +177,67 @@ def decision_terms(row, facts, gate, pit, *, frozen_quote=None):
             row["signal"] = "NOT_EVALUATED"
     elif str(gate_reason).startswith("EXIT_"):
         row["exit_admission_reason"] = "La decisión histórica conserva el motivo, sin el latido ni el detalle de esa ronda."
+    _economics_terms(row, gate)
+
+
+def _observation_terms(row, reason, inputs):
+    confirmed = reason == "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY"
+    row.update(result_display="OBSERVATION_ONLY" if confirmed else "OBSERVATION_PAIR_UNVERIFIED",
+               first_filter=HOLD_REASONS[reason],
+               score=None, score_reason="La observación no acredita un puntaje de señal.")
+    blocked_by = inputs.get("scanner_opening_block_reason")
+    if isinstance(blocked_by, str) and blocked_by in SCANNER_OPENING_REASONS:
+        row["first_filter"] += " " + HOLD_REASONS[blocked_by]
+    else:
+        row["scanner_opening_reason"] = "El recibo de la observación no acredita el motivo original del scanner."
+    if not confirmed:
+        row["signal"] = "NOT_EVALUATED"
+        return
+    observed = object_terms(inputs.get("observed_signal"))
+    if observed.get("action") in ("BUY", "HOLD", "SELL"):
+        trace = object_terms(observed.get("entry_gate_trace"))
+        veto = trace.get("first_veto")
+        row.update(signal=observed["action"], score=observed.get("score"),
+                   observed_signal_reason=HOLD_REASONS.get(veto, observed.get("reason"))
+                   if isinstance(veto, str) else observed.get("reason"))
+    else:
+        row["signal_reason"] = "Falta el resultado de la señal en el recibo de esta observación."
+
+
+def _fixed_income_hold_terms(row, facts, reason):
+    prefix = "STRATEGY_NOT_VALIDATED:"
+    if not reason.startswith(prefix):
+        return
+    from .family_execution import REASONS
+
+    strategy = facts.get("strategy")
+    code = reason.removeprefix(prefix).strip()
+    row.update(strategy=(strategy if isinstance(strategy, str) and strategy else "Validación de renta fija PAPER"),
+               first_filter=REASONS.get(code, f"Se detuvo la validación de renta fija. {code}"))
+    if code == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED":
+        row["signal"] = "NOT_EVALUATED"
+
+
+def _economics_terms(row, gate):
     detail = gate.get("economics")
     if not isinstance(detail, dict) or not detail:
-        row["economics_detail_reason"] = ("Sin evaluación económica tras el filtro registrado."
-            if row.get("economics") == "NOT_EVALUATED" else "No hay un recibo de evaluación económica.")
+        gates = object_terms(row.get("gates"))
+        # The native broker writes this exact gate tuple when the BUY signal
+        # loses opening authority before calling the economic evaluator.
+        blocked_before_economics = (row.get("action") == "BUY" and len(gate) > 1 and "economics" not in gate
+            and (gates.get("technical_gate"), gates.get("ai_gate"), gates.get("patrimonial_gate"),
+                 gates.get("final_result")) == ("APPROVE", "NOT_USED", "NOT_EVALUATED", "BLOCKED"))
+        if blocked_before_economics:
+            row["economics"] = "NOT_EVALUATED"
+        if row.get("economics") == "NOT_EVALUATED":
+            row["economics_reason"] = "Este registro se detuvo antes de la evaluación económica de entrada PAPER."
+        elif not row.get("economics_reason"):
+            row["economics_reason"] = "El registro no acredita el resultado de la evaluación económica de entrada PAPER."
         return
-    if detail.get("quantity_pending") is True:
+    if detail.get("error"):
+        state = "ECONOMICS_UNAVAILABLE"
+        row["economics_reason"] = "El evaluador económico rechazó los insumos y no produjo un cálculo."
+    elif detail.get("quantity_pending") is True:
         state = "PENDING_QUANTITY"
     elif type(detail.get("passed")) is bool:
         state = "PASS" if detail["passed"] else "FAIL"

@@ -1,7 +1,7 @@
 """Readiness, eligibility, tradeability and discovery remain separate."""
 from .components import fields, metric, number
 from .datasets import shadow_rows, family_summary
-from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, CAPACITY, CAPACITY_DETAIL, committed_funnel
+from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, capacity_columns, CAPACITY_DETAIL, committed_funnel
 from .views_trading import (FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, STRATEGIES, STRATEGY_DETAIL,
                             family_catalog_note, family_view_link, render_paper_family_status)
 
@@ -39,7 +39,7 @@ def render(p, destination, tab):
         coverage = ("<p class='source-line'><a class='button' href='/universo/familias'>"
                     "Cobertura PAPER por familia</a></p>")
         return coverage + render_table(
-            p, destination, tab, shadow_rows(p, "capacity"), "Coverage causal", CAPACITY, CAPACITY_DETAIL,
+            p, destination, tab, shadow_rows(p, "capacity"), "Coverage causal", capacity_columns(p), CAPACITY_DETAIL,
             identity=False, evidence=False,
             note="El cupo de apertura se mide en rueda para Equity Spot y Scalping. La detección tardía requiere evidencia causal.")
     kind = {"discovery": "discovery", "tradeability": "tradeability", "excluidos": "exclusions"}[tab]

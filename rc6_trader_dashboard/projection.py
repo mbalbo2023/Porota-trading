@@ -18,7 +18,9 @@ import time
 from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import CASH_CURRENCIES
+from bu_instrument_catalog import PAPER_PPI_IDENTITY_LKG_SECONDS
 from rc6_futures_visor import SOURCE as VISOR_SOURCE
+from rc6_iol_catalog_receipt import KEY as CATALOG_KEY, CLOCKS as IOL_CATALOG_CLOCKS, DIGESTS as IOL_CATALOG_DIGESTS
 from .generation import read_shadow
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -30,6 +32,11 @@ POSITION_FILTERS = {"q": "symbol", "family": "asset_class", "currency": "currenc
                     "market": "market", "strategy": "strategy_version", "settlement": "settlement"}
 PERIOD_SCOPE_ERROR = "El ledger no publica los campos requeridos para los filtros de cierres de este período."
 BALANCE_COMPONENTS = ("cash", "exposure", "pending_proceeds", "caucion_principal", "caucion_accrued")
+IOL_CATALOG_UNAMBIGUOUS = """NOT EXISTS (
+    SELECT 1 FROM financial_instrument_catalog c WHERE c.ticker=i.ticker
+        AND c.instrument_type=i.instrument_type AND c.status IN ('AVAILABLE', 'STALE')
+        AND c.market NOT IN ('', 'UNKNOWN', 'NO_VERIFICADO') AND c.currency NOT IN ('', 'UNKNOWN', 'NO_VERIFICADO')
+        AND (c.market<>i.market OR c.currency<>i.currency))"""
 
 
 def contract_labels(metadata):
@@ -199,6 +206,7 @@ TABLE_FIELDS = {
     "source_sync": "source status last_attempt_at last_success_at items detail",
     "financial_instrument_catalog": "ticker instrument_type market currency settlement settlement_source description last_seen_at status capability metadata_json",
     "candidate_identity_v2": "ticker instrument_type market currency settlement can_simulate status detail checked_at",
+    "iol_catalog_receipts": " ".join(CATALOG_KEY + IOL_CATALOG_CLOCKS + IOL_CATALOG_DIGESTS + ("rejected_at",)),
     "contract_evidence_v2_current": "family ticker market currency settlement source_class snapshot_id evidence_hash observed_at",
     "contract_evidence_v2_snapshots": "snapshot_id family ticker market currency settlement source_class observed_at evidence_hash evidence_json",
     "market_snapshots": "id source observed_at symbol asset_class market currency settlement last bid ask bid_size ask_size book_at trade_at received_at metadata_source opening_block_reason",
@@ -634,7 +642,7 @@ class Projection:
 
     def catalog(self, limit=10, families=()):
         s = self.store
-        exact = {"ticker", "instrument_type", "market", "currency", "settlement"}
+        exact = set(CATALOG_KEY)
         if not exact <= s.columns("financial_instrument_catalog"):
             return Page("financial_instrument_catalog", reason="EXACT_CATALOG_IDENTITY_UNAVAILABLE")
         where, params = self.instrument_filter()
@@ -651,11 +659,11 @@ class Projection:
                     raise ValueError
             except (ValueError, TypeError):
                 return Page("financial_instrument_catalog", reason="EXACT_IDENTITY_REQUIRED")
-            where.extend(f"c.{column}=?" for column in ("ticker", "instrument_type", "market", "currency", "settlement"))
+            where.extend(f"c.{column}=?" for column in CATALOG_KEY)
             params.extend(values)
         readiness = {"RUNTIME_READY": "CATALOG_ELIGIBLE", "NO_READY": "CATALOG_BLOCKED"}.get(
             self.filters.get("state"), self.filters.get("state"))
-        exact_join = " AND ".join(f"r.{c}=c.{c}" for c in ("ticker", "instrument_type", "market", "currency", "settlement"))
+        exact_join = " AND ".join(f"r.{c}=c.{c}" for c in CATALOG_KEY)
         ready_expression = "r.can_simulate=1 AND upper(r.status)='AVAILABLE'"
         if readiness in {"CATALOG_ELIGIBLE", "CATALOG_BLOCKED"}:
             where.append(("" if readiness == "CATALOG_ELIGIBLE" else "NOT ") +
@@ -668,13 +676,13 @@ class Projection:
         rows = s.query(page_sql, (*params, min(10, limit), self.offset))
         # At most ten exact keys are joined in one query, never ticker alone.
         duplicates = set()
+        predicate = " OR ".join("(" + " AND ".join(f"{c}=?" for c in CATALOG_KEY) + ")" for _ in rows)
+        args = tuple(r[c] for r in rows for c in CATALOG_KEY)
         if rows and has_ready:
-            predicate = " OR ".join("(" + " AND ".join(f"{c}=?" for c in ("ticker", "instrument_type", "market", "currency", "settlement")) + ")" for _ in rows)
-            args = tuple(r[c] for r in rows for c in ("ticker", "instrument_type", "market", "currency", "settlement"))
             candidates = s.query(f"SELECT {s.select('candidate_identity_v2')} FROM candidate_identity_v2 WHERE {predicate} LIMIT 20", args)
             mapping = {}
             for candidate in candidates:
-                exact_key = tuple(candidate[c] for c in ("ticker", "instrument_type", "market", "currency", "settlement"))
+                exact_key = tuple(candidate[c] for c in CATALOG_KEY)
                 if exact_key in mapping:
                     duplicates.add(exact_key)
                 mapping[exact_key] = candidate
@@ -682,8 +690,14 @@ class Projection:
                 mapping.pop(ambiguous)
         else:
             mapping = {}
+        if len(s.errors) != errors:
+            return Page("financial_instrument_catalog + candidate_identity_v2", reason="CATALOG_READ_ERROR")
+        catalog_receipts = (self.iol_catalog_receipts(predicate, args)
+                            if rows and self.market_provider == "IOL_REST" else {})
+        if rows and self.market_provider == "IOL_REST":
+            catalog_receipts.update(self.iol_catalog_existing_fixed_income_receipts(rows, catalog_receipts))
         for row in rows:
-            identity = tuple(row[c] for c in ("ticker", "instrument_type", "market", "currency", "settlement"))
+            identity = tuple(row[c] for c in CATALOG_KEY)
             candidate = mapping.get(identity, {})
             if not candidate:
                 catalog_state = "CATALOG_AMBIGUOUS" if identity in duplicates else "CATALOG_PENDING"
@@ -709,12 +723,92 @@ class Projection:
                        last_seen_at_reason="El catálogo carece de un reloj verificable para esta ficha.",
                        status_reason="La ficha carece de un estado de publicación registrado.",
                        freshness_reason="La vigencia exige una fecha de catálogo válida para este corte.",
-                       freshness=freshness(row.get("last_seen_at"), self.now, 14 * 86400),
+                       freshness=freshness(row.get("last_seen_at"), self.now, PAPER_PPI_IDENTITY_LKG_SECONDS),
                        entry_authority=UNKNOWN, metadata=metadata, strategy_route=metadata.get("strategy_route"))
-        if len(s.errors) != errors:
-            return Page("financial_instrument_catalog + candidate_identity_v2", reason="CATALOG_READ_ERROR")
+            if (identity in catalog_receipts and row["identity"] and row.get("status") in {"AVAILABLE", "OBSERVED_SHADOW"}
+                    and catalog_state != "CATALOG_AMBIGUOUS" and "AMBIG" not in str(candidate.get("detail", "")).upper()):
+                row.update(catalog_receipts[identity])
+            if self.market_provider == "IOL_REST" and row["freshness"] == "STALE" and "iol_catalog_freshness" not in row:
+                row["catalog_scope_reason"] = {
+                    "FCI": "La ficha histórica tiene su propio reloj. Tesorería muestra las verificaciones IOL por símbolo y moneda, la cuotaparte y el rescate PAPER.",
+                    "FUTUROS": "La ficha histórica tiene su propio reloj. El contrato y el mercado vigente de la serie se consultan en el seguimiento A3.",
+                    "CAUCIONES": "La ficha histórica tiene su propio reloj. El identificador, el vencimiento y el libro nativo se consultan en Cauciones.",
+                }.get(row["family"], "La ficha histórica tiene su propio reloj. Falta un recibo IOL que acredite el símbolo, la familia, el mercado, la moneda y el plazo de esta variante.")
         return Page("financial_instrument_catalog + candidate_identity_v2", rows,
                     count[0]["n"] if count else None, "AVAILABLE", self.offset)
+
+    def iol_catalog_receipts(self, predicate, args):
+        """Read only visible variants and reject a now-ambiguous wire identity."""
+        from rc6_iol_catalog_receipt import clocks
+
+        store = self.store
+        table = "iol_catalog_receipts"
+        if not set(CATALOG_KEY + IOL_CATALOG_CLOCKS + IOL_CATALOG_DIGESTS) <= store.columns(table):
+            return {}
+        records = store.query(f"""SELECT {store.select(table, 'i')} FROM {table} i
+            WHERE ({predicate}) AND {IOL_CATALOG_UNAMBIGUOUS}""", args)
+        result = {}
+        seen = set()
+        for record in records:
+            key = tuple(record[part] for part in CATALOG_KEY)
+            if key in seen:
+                result[key] = {"iol_catalog_freshness": UNKNOWN}
+                continue
+            seen.add(key)
+            asset, settlement = (record[field] for field in IOL_CATALOG_CLOCKS)
+            rejected = record.get("rejected_at")
+            if rejected:
+                if age(rejected, self.now) is None:
+                    result[key] = {"iol_catalog_freshness": UNKNOWN}
+                    continue
+                asset_at = utc_clock(asset)
+                if asset_at is None or asset_at <= utc_clock(rejected):
+                    result[key] = {"iol_catalog_freshness": "BLOCKED", "iol_catalog_rejected_at": rejected}
+                    continue
+            if not clocks(record, self.now):
+                result[key] = {"iol_catalog_freshness": UNKNOWN}
+                continue
+            result[key] = self.iol_catalog_fields(asset, settlement)
+        return result
+
+    def iol_catalog_fields(self, asset, settlement):
+        # The original inventory freshness budget applies to this witness.
+        # Current market prices, books and admission have separate guards.
+        return {"iol_asset_received_at": asset, "iol_settlement_received_at": settlement,
+                "iol_catalog_freshness": freshness(asset, self.now, PAPER_PPI_IDENTITY_LKG_SECONDS)}
+
+    def iol_catalog_existing_fixed_income_receipts(self, rows, current):
+        """Use the previous release's native debt book only when all five fields reconcile."""
+        from rc6_fixed_income_iol_evidence import FAMILIES, MAX_BOOK_BYTES, iol_native_book_fields
+
+        exact = [tuple(row[part] for part in CATALOG_KEY) for row in rows if row["instrument_type"] in FAMILIES]
+        keys = [key for key in exact if key not in current]
+        store = self.store
+        required = {"id", "symbol", "asset_class", "market", "currency", "settlement", "source", "metadata_source",
+                    "iol_native_rest_book", "observed_at"}
+        if not keys or not required <= store.columns("market_snapshots"):
+            return {}
+        values = ",".join("(?,?,?,?,?)" for _ in keys)
+        records = store.query(f"""WITH visible({','.join(CATALOG_KEY)}) AS (VALUES {values})
+            SELECT i.*, m.observed_at,
+                CASE WHEN length(CAST(m.iol_native_rest_book AS BLOB)) <= ? THEN m.iol_native_rest_book END AS proof
+            FROM visible i JOIN market_snapshots m ON m.id=(
+                SELECT id FROM market_snapshots WHERE symbol=i.ticker AND asset_class=i.instrument_type
+                    AND market=i.market AND currency=i.currency AND settlement=i.settlement ORDER BY id DESC LIMIT 1)
+            WHERE m.source='PRODUCTION_PAPER' AND m.metadata_source='IOL_REST' AND {IOL_CATALOG_UNAMBIGUOUS}""",
+            (*[value for key in keys for value in key], MAX_BOOK_BYTES + 100))
+        result = {}
+        for record in records:
+            identity = tuple(record[part] for part in CATALOG_KEY)
+            proof = json_object(record.get("proof"))
+            try:
+                fields = iol_native_book_fields(proof, identity)
+                if utc_clock(fields["observed_at"]) != utc_clock(record["observed_at"]) or age(fields["observed_at"], self.now) is None:
+                    continue
+                result[identity] = self.iol_catalog_fields(proof["asset_received_at_utc"], proof["received_at_utc"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+        return result
 
     def counts(self):
         s = self.store

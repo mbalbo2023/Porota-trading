@@ -9,6 +9,7 @@ from bs_instrument_contracts import FAMILIES
 from co_market_sessions_hf6 import byma_paper_spot_phase
 from rc6_scheduler_snapshot import freshness_budget, instant, scheduled_export_published, systemd_clock
 
+from .components import PAGE_REASONS
 from .projection import Page, UNKNOWN, age, freshness, json_object, contract_labels, utc_clock, validated_metrics
 
 
@@ -223,11 +224,15 @@ def capacity_observation(capacity, report_at, now):
         return {"reason": "La medición del scanner carece de una hora válida para este corte."}
     observed = {"observed_at": raw["observed_at"], "age_seconds": age(raw["observed_at"], now),
                 "freshness": "FRESH" if (now - end).total_seconds() <= CADENCE_SECONDS else "STALE"}
-    for key in ("completed_cycles", "latest_pair_count", "scanner_batch_limit", "planned_exit_calls",
+    for key in ("completed_cycles", "latest_pair_count", "funded_batch_limit", "sustained_pair_count", "fresh_measured_identities",
+                "scanner_batch_limit", "planned_exit_calls",
                 "planned_collector_calls", "calls_per_minute", "capacity_per_minute", "rate_changes_total"):
         value = raw.get(key)
         if type(value) is int and value >= 0:
             observed[key] = value
+    counts = raw.get("distinct_pairs_per_cycle")
+    if isinstance(counts, list) and len(counts) == 3 and all(type(n) is int and n >= 0 for n in counts):
+        observed["distinct_pairs_per_cycle"] = " / ".join(map(str, counts))
     if raw.get("rate_mode") in ("AUTO", "FIXED"):
         observed["rate_mode"] = "Adaptativo" if raw["rate_mode"] == "AUTO" else "Fijo configurado"
         reasons = {"INITIAL_PROFILE": "Ritmo inicial del ensayo de la cuenta",
@@ -265,8 +270,11 @@ def open_capacity_gap(p, plan, capacity):
         return "El plan SHADOW pertenece a otro tramo de la rueda."
     if capacity.get("status") != "SHADOW_RECOMMENDATION":
         causes = capacity.get("reason_codes") or []
-        why = ", ".join(str(code) for code in causes[:5]) if isinstance(causes, list) else ""
-        return "El motor SHADOW no publicó una recomendación OPEN para este plan." + (" Motivo: " + why if why else "")
+        if capacity.get("source") == "IOL_REST" and isinstance(causes, list):
+            for code in causes:
+                if isinstance(code, str) and code in CAPACITY_BLOCKER_TEXT:
+                    return CAPACITY_BLOCKER_TEXT[code]
+        return "Falta una recomendación SHADOW vigente para este plan."
     if (capacity.get("mode") != "SHADOW" or type(capacity.get("real_orders_sent")) is not int
             or capacity["real_orders_sent"] != 0
             or capacity.get("real_routes") != "NOT_CALLED"
@@ -280,7 +288,8 @@ def open_capacity_gap(p, plan, capacity):
         return "La recomendación OPEN no aporta hash de evidencia o de configuración válido."
     evidence_clock = capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of")
     measured_at = instant(evidence_clock)
-    if measured_at is None or measured_at > p.now:
+    planned_at = instant(plan.get("as_of"))
+    if measured_at is None or measured_at > p.now or (planned_at is not None and measured_at > planned_at):
         return "La medición OPEN carece de un reloj de validación utilizable."
     if (p.now - measured_at).total_seconds() > 120:
         return "La medición OPEN venció (120 s)."
@@ -292,11 +301,25 @@ def open_capacity_gap(p, plan, capacity):
 
 CAPACITY_BLOCKER_TEXT = {
     "IOL_CAPACITY_RATE_CONTROL_UNVERIFIED": "El ajuste de ritmo REST no quedó acreditado.",
-    "IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS": "Faltan pares frescos sostenidos en tres ciclos.",
+    "IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS": "Faltan pares con negocio nuevo y libro fresco para acreditar la capacidad de los tres ciclos.",
     "IOL_CAPACITY_CYCLE_UNVERIFIED": "Un ciclo de la ventana no acreditó sus lecturas.",
-    "IOL_CAPACITY_NO_SCANNER_SLOT": "El presupuesto vigente quedó asignado a las reservas.",
+    "IOL_CAPACITY_NO_SCANNER_SLOT": "El cálculo del escáner dejó cero turnos después de aplicar el presupuesto y las reservas.",
+    "IOL_CAPACITY_BUDGET_UNVERIFIED": "Falta conciliar el presupuesto REST del escáner con las reservas y las lecturas del ciclo.",
+    "IOL_CAPACITY_RATE_LIMITED": "IOL registró una espera HTTP 429 dentro de la ventana.",
+    "IOL_CAPACITY_WARMING": "La recomendación requiere tres ciclos completos del escáner IOL.",
+    "IOL_CAPACITY_CADENCE_UNVERIFIED": "El intervalo entre ciclos quedó fuera de la cadencia exigida.",
+    "IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED": "Cambió la generación del Gateway o el presupuesto acreditado.",
     "IOL_CAPACITY_STALE_OR_FUTURE": "El reloj de la medición quedó fuera de la ventana.",
+    "IOL_PAPER_NO_VERIFIED_DYNAMIC_SLOT": "El escáner conservó el lote financiado. Faltaron prioridades SHADOW aplicables.",
+    "IOL_SCALPING_SHADOW_NO_HOT_KEYS": "El cupo medido se aplicó a las ventanas locales disponibles.",
+    "IOL_SCALPING_SHADOW_PRIORITY": "El cupo medido se aplicó al lote con prioridad HOT.",
 }
+
+
+def iol_capacity_gaps(p, report):
+    plans = json_object(report.get("engines"))
+    engines = (json_object(plans.get(name)) for name in ("EQUITY_SPOT", "SCALPING"))
+    return tuple(open_capacity_gap(p, plan, json_object(plan.get("capacity"))) for plan in engines)
 
 
 def _published_empty_signal_lab(entry):
@@ -446,11 +469,6 @@ def shadow_rows(p, kind):
                 capacity = json_object(plan.get("capacity", {}))
                 gap = open_capacity_gap(p, plan, capacity)
                 open_verified = not gap
-                codes = capacity.get("reason_codes")
-                blocker = gap
-                if gap and plan.get("phase") == "OPEN" and byma_paper_spot_phase(p.now) == "OPEN" and isinstance(codes, list):
-                    blocker = next((CAPACITY_BLOCKER_TEXT[code] for code in codes
-                                    if isinstance(code, str) and code in CAPACITY_BLOCKER_TEXT), gap)
                 # The detail must not expose a historical limit as if it were
                 # usable now merely because the committed report retains it.
                 capacity_detail = (capacity if open_verified else {
@@ -459,6 +477,20 @@ def shadow_rows(p, kind):
                 evidence = {}
                 if capacity.get("source") == "IOL_REST":
                     evidence["scanner"] = capacity_observation(capacity, report.get("as_of"), p.now)
+                    if engine == "EQUITY_SPOT" and evidence["scanner"].get("freshness") == "FRESH":
+                        native = json_object(json_object(capacity.get("observation")).get("equity_dispatch"))
+                        if native.get("status") in {"APPLIED", "BASELINE"}:
+                            dispatch = {key: native[key] for key in
+                                        ("funded_dispatch_limit", "applied_limit", "promoted_slots")
+                                        if type(native.get(key)) is int and native[key] >= 0}
+                            reasons = native.get("reason_codes")
+                            if (isinstance(reasons, list) and reasons and isinstance(reasons[0], str)
+                                    and re.fullmatch("[A-Z][A-Z0-9_]{1,95}", reasons[0])):
+                                code = reasons[0]
+                                dispatch["reason"] = CAPACITY_BLOCKER_TEXT.get(code, PAGE_REASONS.get(code, code))
+                            evidence["equity_dispatch"] = dispatch
+                if getattr(p, "market_provider", None) != "IOL_REST":
+                    evidence.update(capacity_baseline(report.get("capacity_policy"), engine))
                 if live_selection and engine == "SCALPING":
                     worker = getattr(p, "scalping_worker", {})
                     evidence["paper_worker"] = {"state": worker.get("state", UNKNOWN),
@@ -466,12 +498,19 @@ def shadow_rows(p, kind):
                     if age(worker.get("as_of"), p.now) is not None:
                         evidence["paper_worker"].update({key: worker[key] for key in
                             ("as_of", "selected", "successful", "evaluated_count", "code") if worker.get(key) is not None})
+                        detail = json_object(worker.get("detail"))
+                        if worker.get("freshness") == "FRESH":
+                            evidence["paper_worker"].update({key: detail[key] for key in
+                                ("batch_limit", "base_batch_limit", "shadow_prioritized_count")
+                                if type(detail.get(key)) is int and detail[key] >= 0})
+                            code = detail.get("capacity_reason")
+                            if isinstance(code, str) and re.fullmatch("[A-Z][A-Z0-9_]{1,95}", code):
+                                evidence["paper_worker"]["capacity_reason"] = CAPACITY_BLOCKER_TEXT.get(code, PAGE_REASONS.get(code, code))
                 rows.append({**discovery, "engine": engine, "source": source_scope + " · engines.capacity",
                              "state": "SHADOW_RECOMMENDATION" if open_verified else UNKNOWN, "as_of": report.get("as_of"),
-                             "state_reason": blocker,
+                             "state_reason": gap,
                              "safe_capacity": capacity.get("safe_limit") if open_verified else None,
                              "safe_capacity_reason": "" if open_verified else "Sin cupo OPEN acreditado en este corte.",
-                             **capacity_baseline(report.get("capacity_policy"), engine),
                              **evidence,
                              "capacity_clock": capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of"),
                              "capacity_pairs": len(capacity["measured_identities"]) if open_verified
@@ -487,7 +526,7 @@ def shadow_rows(p, kind):
                              "opened_priority": plan.get("opened_priority"), "capacity": capacity_detail,
                              "planned_revisit": metrics.get("revisit_planned_range"), "achieved_revisit": metrics.get("revisit_measured_range"),
                              "hot": plan.get("hot_count"), "warm": plan.get("warm_count"), "discovery": plan.get("discovery_count"),
-                             "reason": ("Recomendación SHADOW medida; política de admisión independiente" if open_verified
+                             "reason": ("Recomendación SHADOW medida. PAPER aplica una política de admisión independiente." if open_verified
                                         else gap)})
                 continue
             capacity = json_object(plan.get("capacity", {}))

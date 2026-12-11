@@ -687,6 +687,7 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
                                          name="porota-a3-futures-data")
         future_thread.start()
     processed_futures = {}
+    last_futures_status = None
     last_valuation = 0.0
     try:
         while not stop.is_set():
@@ -702,7 +703,14 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
                 if future_feed is not None:
                     try:
                         active = {position["symbol"] for position in store.active_future_positions()}
-                        for symbol, quote in future_feed.active_quotes(clock_fn()).items():
+                        state, quotes = future_feed.observation(clock_fn())
+                        status = (state, tuple(sorted(quotes)))
+                        if status != last_futures_status and _best_effort_runtime_event(
+                            store, "A3_FUTURES_PAPER_SOURCE",
+                            json.dumps({"state": state, "observed_contracts": status[1]}, sort_keys=True),
+                        ):
+                            last_futures_status = status
+                        for symbol, quote in quotes.items():
                             evidence = quote.a3_book_evidence
                             observation = (evidence["session"], evidence["sequence"])
                             if processed_futures.get(symbol) == observation:

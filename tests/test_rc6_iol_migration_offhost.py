@@ -576,6 +576,7 @@ def test_local_etf_reference_bootstraps_read_scope_and_holds_until_cost_is_attri
     import bf_production_paper_observer as observer
     import bu_instrument_catalog as catalog
     from bv_paper_runtime import _make_iol_gateway_owner
+    from rc6_performance.costs import MERV_LISTING_KNOWN_AT
 
     identity = ("MERV", "ETFS", "BYMA", "ARS", "A-24HS")
     request = identity[0], identity[1], identity[-1]
@@ -597,15 +598,19 @@ def test_local_etf_reference_bootstraps_read_scope_and_holds_until_cost_is_attri
         scanner = IOLGatewayMarketReader(client, consumer="scanner", clock=lambda: transport.now)
         market = observer._read_iol_scanner_quote(
             scanner, store, request=request, identity=identity, priority="DISCOVERY",
-            catalog_read_error=False)
+            catalog_read_error=False, persist_iol=True)
     assert market.monetary_identity() == ("ARS", "BYMA")
     assert market.opening_block_reason == "IOL_ETF_EXECUTION_TARIFF_UNVERIFIED"
     assert transport.calls == ["token", "MERV", "quote", "depth"]
     with store.connect() as connection:
-        observed = connection.execute("""SELECT status,capability,metadata_json
+        observed = connection.execute("""SELECT status,capability,metadata_json,last_seen_at
             FROM financial_instrument_catalog WHERE ticker='MERV'""").fetchone()
         assert tuple(observed[:2]) == ("OBSERVED_SHADOW", "IOL_ETF_EXECUTION_TARIFF_UNVERIFIED")
-        assert json.loads(observed[2])["iol_book_sha256"]
+        metadata = json.loads(observed[2])
+        assert metadata["iol_book_sha256"] and metadata["iol_market_received_at"] == AT.isoformat()
+        assert observed[3] == MERV_LISTING_KNOWN_AT
+        assert connection.execute("SELECT asset_received_at FROM iol_catalog_receipts WHERE ticker='MERV'").fetchone()[0] == (
+            AT.isoformat(timespec="microseconds"))
         assert connection.execute("SELECT count(*) FROM paper_fills").fetchone()[0] == 0
 
 

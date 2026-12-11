@@ -211,15 +211,18 @@ class VisorFuturesFeed:
             )
             self.state = "OBSERVED"
 
-    def active_quotes(self, at):
+    def observation(self, at):
         with self.lock:
-            if self.session is None:
-                return {}
-            return {
+            quotes = {
                 symbol: quote for symbol, quote in self.quotes.items()
                 if not book_clock_error(vars(quote), at, book_seconds=self.book_seconds,
                                         trade_seconds=self.trade_seconds)
-            }
+            } if self.session is not None else {}
+            state = "A3_VISOR_BOOK_OR_STREAM_STALE" if self.state == "OBSERVED" and not quotes else self.state
+            return state, quotes
+
+    def active_quotes(self, at):
+        return self.observation(at)[1]
 
     def current(self, quote, at):
         return self.active_quotes(at).get(quote.symbol) == quote

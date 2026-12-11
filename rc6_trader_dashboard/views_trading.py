@@ -58,6 +58,14 @@ def family_catalog_note(shadow):
 
 def contract_readiness(row):
     status = row.get("status")
+    if row.get("readiness") == "CATALOG_AMBIGUOUS":
+        return "Identidad de catálogo ambigua"
+    if row.get("iol_catalog_freshness") == "FRESH":
+        return "Ficha corroborada por IOL"
+    if row.get("iol_catalog_freshness") == "STALE":
+        return "Confirmación de ficha IOL vencida"
+    if row.get("iol_catalog_freshness") == "BLOCKED":
+        return "Identidad de ficha observada con conflicto"
     if status == "OBSERVED_SHADOW":
         return "Ficha de observación SHADOW"
     if status == "STALE" or row.get("freshness") == "STALE":

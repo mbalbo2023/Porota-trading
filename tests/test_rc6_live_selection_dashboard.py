@@ -8,7 +8,7 @@ import pytest
 
 from bs_instrument_contracts import FAMILIES
 from rc6_dynamic_universe.iol_capacity import cycle_evidence, safe_iol_capacity
-from rc6_dynamic_universe.promotion import DEFAULT_POLICY, resolve_capacity_policy
+from rc6_dynamic_universe.promotion import RuntimeCapacityController
 from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest, read_live_selection
 from rc6_shadow_runtime.selection_measurements import DETAIL_ROWS, retain_live_receipt, selection_measurements
 from rc6_shadow_runtime.worker import durable_report_view, publish_closed_idle
@@ -23,18 +23,19 @@ SOURCE, TREE = "a" * 40, "b" * 40
 KEYS = [[ticker, "ACCIONES", "BYMA", "ARS", "A-24HS"] for ticker in ("HELD", "HOT", "EXCLUDED", "RESERVE")]
 
 
-def iol_capacity():
+def iol_capacity(baskets=(KEYS, KEYS, KEYS), rate_limits=(0, 0, 0)):
     generation = "a" * 64
     budget = {"calls_per_minute": 60, "scanner_batch_limit": 4, "scanner_calls_per_instrument": 3,
               "batches_per_minute": 1, "planned_exit_calls": 2}
     cycles = []
-    for number in range(3):
+    for number, (keys, rate_limited) in enumerate(zip(baskets, rate_limits)):
         end = OPEN - timedelta(seconds=(2-number)*30)
         start = end - timedelta(seconds=6)
         metrics = {"provider": "IOL_REST", "authenticated": True, "trade_stream_state": "SUBSCRIBED",
-                   "session_generation": generation, "wire_attempts": 12*(number+1), "rate_limited_attempts": 0}
+                   "session_generation": generation, "wire_attempts": 12*(number+1),
+                   "rate_limited_attempts": rate_limited}
         pairs = [[key, start.isoformat(), (start+timedelta(seconds=1)).isoformat(), end.isoformat(), generation]
-                 for key in KEYS]
+                 for key in keys]
         cycles.append({**cycle_evidence(metrics, pairs, budget, complete=True),
                        "started_at": start.isoformat(), "finished_at": end.isoformat()})
     return safe_iol_capacity(cycles, as_of=OPEN)
@@ -59,7 +60,8 @@ def make_live(capacity, extra_exclusions=0):
         plans[engine] = {"phase": "OPEN", "telemetry": telemetry, "selected": KEYS[:2], "opened_priority": KEYS[:1],
                          "hot_count": 1, "warm_count": 0, "discovery_count": 2+extra_exclusions,
                          "capacity": capacity, "preopen_digest": "c"*64}
-    report = {"as_of": OPEN.isoformat(), "engines": plans, "capacity_policy": resolve_capacity_policy(DEFAULT_POLICY, as_of=OPEN),
+    policy = RuntimeCapacityController(environ={"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"}).state(OPEN)
+    report = {"as_of": OPEN.isoformat(), "engines": plans, "capacity_policy": policy,
               "status": "SHADOW_OBSERVING", "phase": "OPEN", "mode": "SHADOW", "source_database_effect": "READ_ONLY",
               "factual_execution": "NOT_CALLED", "real_routes": "NOT_CALLED", "real_orders_sent": 0, "provider_requests": 0}
     return durable_report_view(report, catalog_ready_count=len(rows)) | {"selection_measurements": selection_measurements(report)}
@@ -116,9 +118,8 @@ def test_closed_archive_and_open_selection_share_one_verified_clock_per_request(
         assert worker["detail"]["estado_publicación_integral"] == "SHADOW_IDLE_MARKET_CLOSED"
         assert worker["detail"]["recibo_selección"] == receipt
         cr = shadow_rows(p, "capacity").rows[0]
-        assert (cr["safe_capacity"], cr["baseline"], cr["hot"], cr["warm"]) == (
-            3, DEFAULT_POLICY["baseline_limits"][cr["engine"]], 1, 0)
-        assert cr["baseline_limit"] == cr["baseline"] and cr["baseline_mode"] == DEFAULT_POLICY["mode"]
+        assert (cr["safe_capacity"], cr["hot"], cr["warm"]) == (3, 1, 0)
+        assert "baseline_mode" not in cr and "baseline_limit" not in cr
         assert cr["evaluated"] == DETAIL_ROWS+4 and cr["retained"] == 2 and cr["exit_priority_count"] == 1
         counts = p.counts()
         assert (counts["HOT"], counts["EXIT_PRIORITY"], counts["SIGNAL"]) == (1, 1, 1)
@@ -197,7 +198,7 @@ def test_measured_empty_exclusions_stale_rejected_and_future_capacity(workspace)
     assert open_capacity_gap(p, plan, {**cap, "generated_at": (OPEN+timedelta(seconds=1)).isoformat()})
     assert open_capacity_gap(p, plan, {**cap, "expires_at": OPEN.isoformat()})
     rejected = safe_iol_capacity([], as_of=OPEN)
-    assert "IOL_CAPACITY_WARMING" in open_capacity_gap(p, plan, rejected)
+    assert "requiere tres ciclos completos" in open_capacity_gap(p, plan, rejected)
     assert open_capacity_gap(p, plan, {**cap, "evidence_digest": "invalid"})
     with Store(database, now=OPEN) as store:
         assert shadow_rows(Projection(store), "exclusions").total is None
@@ -242,7 +243,7 @@ def test_capacity_drawer_keeps_scanner_and_paper_worker_receipts_when_open_is_bl
                                       "latest_pair_count": 1, "scanner_batch_limit": 0,
                                       "calls_per_minute": 120, "planned_exit_calls": 96}
         html = render_live(p, BY_KEY["en-vivo"], "capacidad")
-        assert "IOL_CAPACITY_BUDGET_UNVERIFIED" in html and "Ampliación automática del cupo base" in html
+        assert "IOL_CAPACITY_BUDGET_UNVERIFIED" in html and "Ampliación automática del cupo base" not in html
         assert "Pares de negocio y libro en el último ciclo</dt><dd>1</dd>" in html
         assert "Techo calculado del scanner por lote</dt><dd>0</dd>" in html and "1.080,00" in html
         assert html.count("Estado del worker PAPER de scalping") == 1 and "RUNNING" in html
@@ -251,6 +252,8 @@ def test_capacity_drawer_keeps_scanner_and_paper_worker_receipts_when_open_is_bl
 
 
 def test_universe_shows_catalog_denominator_and_explains_held_market_filters(workspace):
+    from bs4 import BeautifulSoup
+
     root, database = workspace
     capacity = {"source": "IOL_REST", "status": "NO_VERIFICADO", "safe_limit": 0,
                 "reason_codes": ["IOL_CAPACITY_RATE_CONTROL_UNVERIFIED"]}
@@ -266,13 +269,57 @@ def test_universe_shows_catalog_denominator_and_explains_held_market_filters(wor
         p = Projection(store)
         overview = render(p, BY_KEY["universo"], "resumen")
         assert p.counts()["TRADEABLE"] == 0
-        assert overview.count("La selección sigue esperando un cupo de apertura acreditado.") == 3
+        document = BeautifulSoup(overview, "html.parser")
+        metrics = {node.h2.get_text(): node.select_one(".metric-value").get_text()
+                   for node in document.select(".metric-card")}
+        assert metrics["Con filtros de mercado cumplidos"] == metrics["WARM"] == metrics["HOT prospectivos"] == "0"
+        assert overview.count("El ajuste de ritmo REST no quedó acreditado.") == 1
         assert "2 variantes del registro de aptitud" in overview
         assert overview.index("Embudo de observación en rueda") < overview.index("Variantes aptas en catálogo")
         coverage = render(p, BY_KEY["universo"], "coverage")
         assert "/universo/familias" in coverage
         assert "El ajuste de ritmo REST no quedó acreditado." in coverage
         assert "IOL_CAPACITY_RATE_CONTROL_UNVERIFIED" in coverage
+
+
+@pytest.mark.parametrize("cases,rate_limits,reason,sustained,expected_limit", [
+    ((KEYS[:2], KEYS[1:3], KEYS[2:]), (0, 0, 0), "", 0, 1),
+    ((KEYS[:2], KEYS[1:2], KEYS[1:3]), (0, 0, 0), "IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS", 1, 0),
+    ((KEYS, KEYS, KEYS), (0, 1, 1), "IOL_CAPACITY_RATE_LIMITED", None, 0),
+    ((KEYS, KEYS, KEYS), (1, 1, 1), "", 4, 3),
+])
+def test_iol_capacity_describes_rotating_pairs_and_supplier_wait_independently_of_ppi_baseline(
+        workspace, cases, rate_limits, reason, sustained, expected_limit):
+    from rc6_trader_dashboard.shell import render as render_shell
+    from rc6_trader_dashboard.views_live import render as render_live
+
+    root, database = workspace
+    capacity = iol_capacity(cases, rate_limits)
+    publish(root, make_live(capacity))
+    destination = BY_KEY["en-vivo"]
+    with Store(database, now=OPEN) as store:
+        p = Projection(store)
+        rows = shadow_rows(p, "capacity").rows
+        header = render_shell(destination, "resumen", p, "")
+        detail = render_live(p, destination, "capacidad")
+    assert all(row["scanner"]["latest_pair_count"] == len(cases[-1]) for row in rows)
+    assert "Cupo base" not in header and "Cupo base" not in detail
+    if reason:
+        assert capacity["reason_codes"] == [reason]
+        assert all(row["safe_capacity"] is None for row in rows)
+        assert rows[0]["state_reason"] in header and reason in detail
+    else:
+        assert capacity["safe_limit"] == expected_limit
+        assert all(row["safe_capacity"] == expected_limit for row in rows)
+        assert "data-status='SHADOW_RECOMMENDATION'" in header
+    if sustained is None:
+        assert "IOL registró una espera HTTP 429 dentro de la ventana." in detail
+        assert "Identidades con pares sostenidos" not in detail
+    else:
+        assert all(row["scanner"]["sustained_pair_count"] == sustained for row in rows)
+        assert all(row["scanner"]["funded_batch_limit"] == 4 for row in rows)
+        assert rows[0]["scanner"]["distinct_pairs_per_cycle"] == " / ".join(str(len(keys)) for keys in cases)
+        assert f"Variantes con pares frescos sostenidos en tres ciclos</dt><dd>{sustained}</dd>" in detail
 
 
 def test_system_evidence_binds_selector_clock_to_the_selection_receipt(workspace):
