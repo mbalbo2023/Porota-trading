@@ -1,4 +1,4 @@
-"""Read dates and sizes from the verified quarantine, without extracting files."""
+"""Read the quarantine chronology and SQLite custody file metadata."""
 from collections import defaultdict
 from datetime import datetime, timezone
 import gzip
@@ -17,6 +17,10 @@ from zoneinfo import ZoneInfo
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 HEX = re.compile(r"[a-f0-9]{40}\Z")
 NAME = re.compile(r"\.(iol-shadow|rc6-evidence)-[a-z0-9_]{8}\.tmp\Z")
+CUSTODY_RUN = re.compile(r"(?:history_|observer_|\.partial_)([1-9][0-9]{7,14})\Z")
+CUSTODY_MEMBER = re.compile(
+    r"(?:snapshot|restore-check)\.sqlite(?:-journal|-wal|-shm)?\Z"
+)
 ROOT = Path("/opt/porota-trading")
 
 
@@ -62,22 +66,76 @@ def daily_header_totals(directory, uid, packs, expected_members, cutoff):
             "apparent_bytes": size, "archive_allocated_bytes": archive_bytes}
 
 
-def measure(source, tree, image, product, attempt):
+def file_info(info):
+    return {"allocated_bytes": info.st_blocks * 512, "apparent_bytes": info.st_size,
+            "mtime_art": datetime.fromtimestamp(info.st_mtime, ART).isoformat()}
+
+
+def custody_inventory(directory, uid, data):
+    device = data.stat().st_dev
+    history = (data / "market_history.db").lstat()
+    if not stat.S_ISREG(history.st_mode):
+        raise ValueError("HISTORY_FILE_UNVERIFIED")
+    result = {"history": file_info(history), "data_device": device, "runs": {}}
+    if any(candidate.is_symlink() for candidate in (directory, *directory.parents)):
+        raise ValueError("CUSTODY_DIRECTORY_ALIAS")
+    try:
+        base = directory.lstat()
+    except FileNotFoundError:
+        return {**result, "custody_state": "MISSING"}
+    if base.st_uid != uid or not stat.S_ISDIR(base.st_mode) or base.st_mode & 0o077:
+        raise ValueError("CUSTODY_DIRECTORY_UNVERIFIED")
+    result["custody_device"] = base.st_dev
+    result["custody_state"] = "OBSERVED"
+    result["date"] = datetime.now(ART).date().isoformat()
+    with os.scandir(directory) as candidates:
+        for candidate in candidates:
+            if not CUSTODY_RUN.fullmatch(candidate.name):
+                continue
+            info = candidate.stat(follow_symlinks=False)
+            if (info.st_uid != uid or not stat.S_ISDIR(info.st_mode)
+                    or info.st_mode & 0o077 or info.st_dev != base.st_dev):
+                raise ValueError("CUSTODY_RUN_UNVERIFIED")
+            if len(result["runs"]) >= 30:
+                raise ValueError("CUSTODY_RUN_BUDGET")
+            files = {}
+            with os.scandir(candidate.path) as members:
+                for member in members:
+                    if not CUSTODY_MEMBER.fullmatch(member.name):
+                        continue
+                    member_info = member.stat(follow_symlinks=False)
+                    if (not stat.S_ISREG(member_info.st_mode) or member_info.st_nlink != 1
+                            or member_info.st_uid != uid or member_info.st_dev != base.st_dev):
+                        raise ValueError("CUSTODY_MEMBER_UNVERIFIED")
+                    files[member.name] = file_info(member_info)
+            after = candidate.stat(follow_symlinks=False)
+            if (info.st_ino, info.st_mtime_ns) != (after.st_ino, after.st_mtime_ns):
+                raise ValueError("CUSTODY_RUN_CHANGED")
+            result["runs"][candidate.name] = files
+    after = directory.lstat()
+    if (base.st_ino, base.st_mtime_ns) != (after.st_ino, after.st_mtime_ns):
+        raise ValueError("CUSTODY_DIRECTORY_CHANGED")
+    return result
+
+
+def measure(source, tree, image, product, attempt, mode="archive"):
     uid = os.getuid()
     if (uid <= 0 or uid != os.geteuid() or not all(HEX.fullmatch(x) for x in (source, tree, product))
             or not re.fullmatch(r"sha256:[a-f0-9]{64}", image) or not re.fullmatch(r"[0-9]+-[0-9]+", attempt)):
         raise ValueError("ARCHIVE_AUDIT_IDENTITY_INVALID")
-    state = Path(pwd.getpwuid(uid).pw_dir) / ".local/state/porota-rc6"
+    home = Path(pwd.getpwuid(uid).pw_dir)
+    state = home / ".local/state/porota-rc6"
     installed = state / "releases" / source / "source"
     quarantine = state / ("market-temporaries-" + attempt)
-    for path in (installed, quarantine):
+    selected = (installed,) if mode == "custody" else (installed, quarantine)
+    for path in selected:
         if any(candidate.is_symlink() for candidate in (path, *path.parents)):
             raise ValueError("ARCHIVE_SOURCE_ALIAS")
-    for path in (installed, installed.parent, quarantine):
+    for path in (installed.parent, *selected):
         info = path.stat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
             raise ValueError("ARCHIVE_DIRECTORY_CUSTODY")
-    if quarantine.stat().st_mode & 0o077:
+    if mode == "archive" and quarantine.stat().st_mode & 0o077:
         raise ValueError("ARCHIVE_DIRECTORY_PRIVATE_REQUIRED")
     sys.path.insert(0, str(installed))
     from scripts.porota_rootless_host import Host, Identity, read_release_state, runtime_roles
@@ -93,18 +151,23 @@ def measure(source, tree, image, product, attempt):
             raise ValueError("ARCHIVE_AUDIT_RUNTIME_CHANGED")
         if not all(host.check_role(current, role)["State"]["Running"] for role in runtime_roles(current)):
             raise ValueError("ARCHIVE_AUDIT_RUNTIME_UNVERIFIED")
-        # Parameters come from the exact compaction receipt for this release.
-        cutoff = datetime.fromisoformat("2026-12-10T21:51:00.717055+00:00").timestamp()
-        summary = daily_header_totals(quarantine, uid, 16, 366, cutoff)
-        if summary["archive_allocated_bytes"] != 729317376:
-            raise ValueError("ARCHIVE_COMPACTION_RECEIPT_MISMATCH")
+        if mode == "custody":
+            summary = custody_inventory(home / ".local/share/rc6-observer-custody", uid, ROOT / "data")
+        elif mode == "archive":
+            # Parameters come from the exact compaction receipt for this release.
+            cutoff = datetime.fromisoformat("2026-12-10T21:51:00.717055+00:00").timestamp()
+            summary = daily_header_totals(quarantine, uid, 16, 366, cutoff)
+            if summary["archive_allocated_bytes"] != 729317376:
+                raise ValueError("ARCHIVE_COMPACTION_RECEIPT_MISMATCH")
+            summary.update(original_allocated_bytes=12051316736, packs=16)
+        else:
+            raise ValueError("DISK_AUDIT_MODE_INVALID")
         latest, _ = read_release_state(identity)
         if any(latest.get(k) != v for k, v in pin.items()):
             raise ValueError("ARCHIVE_AUDIT_RUNTIME_CHANGED")
         return {**pin, **summary, "state": "OBSERVED", "read_only": True,
                 "paper_release_orders": latest["real_orders_sent"],
-                "observed_at": datetime.now(timezone.utc).isoformat(),
-                "original_allocated_bytes": 12051316736, "packs": 16}
+                "observed_at": datetime.now(timezone.utc).isoformat()}
 
 
 if __name__ == "__main__":

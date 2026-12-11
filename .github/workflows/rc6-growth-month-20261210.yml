@@ -1,4 +1,4 @@
-name: RC6 cronología de temporales de mercado READ_ONLY
+name: RC6 cronología de copias SQLite READ_ONLY
 on:
   push:
     branches: [audit/rc6-growth-month-20261210]
@@ -31,7 +31,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Read timestamps and sizes from the verified compaction archive
+      - name: Read timestamps and sizes from private SQLite custody metadata
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -56,7 +56,7 @@ jobs:
               raise ValueError("DISK_AUDIT_EXPECTED_IDENTITY_INVALID")
           payload = Path("scripts/rc6_market_temp_age_audit.py").read_bytes()
           with connection(os.environ) as (ssh, _, _):
-              result = ssh_run(ssh, ("python3", "-B", "-", *expected), data=payload, timeout=225)
+              result = ssh_run(ssh, ("python3", "-B", "-", *expected, "custody"), data=payload, timeout=45)
           if len(result.stdout) > 65536:
               raise ValueError("DISK_AUDIT_RECEIPT_TOO_LARGE")
           try:
@@ -68,7 +68,7 @@ jobs:
                       and receipt.get("state") == "OBSERVED" and receipt.get("read_only") is True
                       and tuple(receipt.get(key) for key in keys) == expected
                       and type(receipt.get("paper_release_orders")) is int and receipt["paper_release_orders"] == 0)
-          path = Path(os.environ["RUNNER_TEMP"]) / "market-temp-age.json"
+          path = Path(os.environ["RUNNER_TEMP"]) / "custody-file-ages.json"
           path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
           if not observed:
               raise ValueError("DISK_AUDIT_RUNTIME_UNVERIFIED")
@@ -77,7 +77,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-market-temp-age-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/market-temp-age.json
+          name: rc6-custody-file-ages-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/custody-file-ages.json
           retention-days: 30
           if-no-files-found: warn
