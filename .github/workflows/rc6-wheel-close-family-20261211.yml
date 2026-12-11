@@ -1,4 +1,4 @@
-name: RC6 FCI receipt after deploy READ_ONLY
+name: RC6 censo de descartes Scalping READ_ONLY
 on:
   push:
     branches: [audit/rc6-wheel-close-family-20261211]
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: rc6-wheel-family-readonly
+  group: rc6-unified-paper-deploy
   cancel-in-progress: false
 jobs:
   snapshot:
@@ -19,17 +19,30 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Read exact FCI source dispositions
+      - name: Check out the exact census candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: a48ee2a2bf0577dd3e5d2cabd61739660917df74
+          path: census-candidate
+          sparse-checkout: rc6_scalping_retrospective.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Reconcile retained Scalping cycles with the candidate projection
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
           DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        run: python3 -B -m scripts.rc6_wheel_close_family_readonly "$RUNNER_TEMP/rc6-fci-source.json"
+        run: >-
+          python3 -B -m scripts.rc6_wheel_scalping_rejections_readonly
+          "$GITHUB_WORKSPACE/census-candidate/rc6_scalping_retrospective.py"
+          "$RUNNER_TEMP/rc6-scalping-rejections.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rc6-fci-source-${{ github.run_id }}
-          path: ${{ runner.temp }}/rc6-fci-source.json
+          name: rc6-scalping-rejections-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/rc6-scalping-rejections.json
+            ${{ runner.temp }}/rc6-scalping-rejections.csv
           if-no-files-found: error
           retention-days: 14
