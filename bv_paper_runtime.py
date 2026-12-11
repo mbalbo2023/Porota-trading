@@ -675,6 +675,18 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
     supervisor = PositionExitSupervisor(broker, clock_fn=clock_fn,
         session_policy=broker.session_policy,
         max_hold_minutes=int(os.getenv("PAPER_MAX_HOLD_MINUTES", "360")), telemetry=None)
+    future_feed = None
+    future_thread = None
+    if getattr(children, "gateway_role", None) == "iol_gateway":
+        from rc6_futures_visor import VisorFuturesFeed
+
+        future_feed = VisorFuturesFeed(book_seconds=broker.quote_max_age_seconds,
+                                      trade_seconds=broker.trade_max_age_seconds)
+        broker.a3_future_feed = future_feed
+        future_thread = threading.Thread(target=future_feed.serve, args=(stop,), daemon=True,
+                                         name="porota-a3-futures-data")
+        future_thread.start()
+    processed_futures = {}
     last_valuation = 0.0
     try:
         while not stop.is_set():
@@ -687,6 +699,21 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
                 LOG.warning("RUNTIME_CHILD_HEALTH_PUBLICATION_FAILED")
             try:
                 supervisor.tick()
+                if future_feed is not None:
+                    try:
+                        active = {position["symbol"] for position in store.active_future_positions()}
+                        for symbol, quote in future_feed.active_quotes(clock_fn()).items():
+                            evidence = quote.a3_book_evidence
+                            observation = (evidence["session"], evidence["sequence"])
+                            if processed_futures.get(symbol) == observation:
+                                continue
+                            store.add_quote(quote)
+                            if symbol not in active:
+                                broker.on_quote(quote)
+                            processed_futures[symbol] = observation
+                    except (OSError, ValueError, sqlite3.Error) as exc:
+                        _best_effort_runtime_event(store, "A3_FUTURES_PAPER_TICK_FAILED",
+                                                   type(exc).__name__)
                 broker.supervise_futures(clock_fn())
                 if time.monotonic() - last_valuation >= 30:
                     broker.mark_equity({}, as_of=clock_fn())
@@ -700,12 +727,15 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
             _best_effort_supervisor_heartbeat(
                 supervisor, clock_fn(), "STOPPED", "Runtime detenido; nuevas entradas bloqueadas")
         finally:
+            if future_feed is not None:
+                future_feed.invalidate("STOPPED")
+                future_thread.join(timeout=3)
             children.close()
 
 
-def _exit_portfolio(store):
+def _exit_portfolio(store, *, include_futures=True):
     positions, invalid = store.exit_positions()
-    futures = getattr(store, "active_future_positions", lambda: [])()
+    futures = getattr(store, "active_future_positions", lambda: [])() if include_futures else ()
     return [*positions, *({**future, "asset_class": "FUTUROS", "paper_id": future["lifecycle_id"]}
                          for future in futures)], invalid
 
@@ -861,7 +891,9 @@ def _collect_iol_exit_round(reader, store, policy, at, stop, *, beat, deadline_s
     from bm_exit_supervisor import exit_scope_digest, iol_exit_proof_required, iol_exit_socket_digest
     from bs_instrument_contracts import utc_microseconds
 
-    portfolio = _exit_portfolio(store)
+    # The clock supervises A3 Futures using the same live feed that admitted
+    # them. IOL neither supplies their book nor shares their read capacity.
+    portfolio = _exit_portfolio(store, include_futures=False)
     positions, invalid = portfolio
     start = time.monotonic()
     proof_required = iol_exit_proof_required()
@@ -873,7 +905,7 @@ def _collect_iol_exit_round(reader, store, policy, at, stop, *, beat, deadline_s
                                   beat=beat, portfolio=portfolio, verified=verified,
                                   sale_witness=sale_witness, book_expiries=book_expiries)
     after = reader.metrics
-    remaining, now_invalid = _exit_portfolio(store)
+    remaining, now_invalid = _exit_portfolio(store, include_futures=False)
     elapsed = time.monotonic() - start
     scoped = {p["paper_id"]: p for p in positions}
     current = {p["paper_id"]: p for p in remaining}

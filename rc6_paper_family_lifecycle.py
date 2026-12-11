@@ -234,7 +234,7 @@ def _verify_runtime_future_fill_snapshot(connection, *, detail, lifecycle_id,
                 or (quote["symbol"], quote["market"], quote["currency"], quote["settlement"])
                    != (contract.symbol, contract.market, contract.currency, contract.settlement)
                 or quote["financial_contract"] != _contract_snapshot(contract)
-                or not str(quote["metadata_source"]).startswith("PPI_CATALOG:")
+                or not _runtime_future_quote_source_valid(quote, contract, at)
                 or utc_microseconds(quote["book_at"]) != utc_microseconds(book_at)
                 or not _within_mark_age(at, quote["observed_at"], 120)):
             raise ValueError("FUTURES_RUNTIME_ADMISSION_SNAPSHOT_UNVERIFIED")
@@ -243,25 +243,42 @@ def _verify_runtime_future_fill_snapshot(connection, *, detail, lifecycle_id,
 
 
 FUTURE_QUOTE_PROOF_SCHEMA = "RC6_FUTURE_ATOMIC_PPI_QUOTE_V1"
+FUTURE_VISOR_PROOF_SCHEMA = "RC6_FUTURE_ATOMIC_A3_VISOR_QUOTE_V1"
+
+
+def _runtime_future_quote_source_valid(quote, contract, at):
+    from porota_mode_manager import PAPER_DEFAULTS
+    from rc6_futures_visor import CONTRACTS, SOURCE, book_clock_error
+
+    if quote.get("metadata_source") == SOURCE:
+        return CONTRACTS.get(contract.symbol) == contract and not book_clock_error(
+            quote, at, book_seconds=120,
+            trade_seconds=int(PAPER_DEFAULTS["PAPER_TRADE_MAX_AGE_SECONDS"]),
+        )
+    from rc6_ppi_future_contract_policy import VISOR_CONTRACT_SOURCE
+
+    return (contract.metadata_source != VISOR_CONTRACT_SOURCE
+            and str(quote.get("metadata_source", "")).startswith("PPI_CATALOG:"))
 
 
 def _verify_runtime_future_quote_proof(connection, *, event_id, lifecycle_id,
                                        contract, phase, price, book_at, at):
-    """Bind a mark/exit to a broker-recorded, same-TX PPI quote snapshot."""
+    """Bind a mark or exit to the broker's same-transaction quote snapshot."""
     key = "PAPER_FUTURE_" + phase + ":" + str(event_id)
     receipt = connection.execute("""SELECT schema_version,payload_sha256,payload_json
         FROM decision_evidence_snapshots WHERE decision_key=?""", (key,)).fetchone()
     if receipt is None:
         raise ValueError("FUTURES_RUNTIME_QUOTE_PROOF_REQUIRED")
     raw = receipt["payload_json"]
-    if (receipt["schema_version"] != FUTURE_QUOTE_PROOF_SCHEMA
+    if (receipt["schema_version"] not in {FUTURE_QUOTE_PROOF_SCHEMA, FUTURE_VISOR_PROOF_SCHEMA}
             or not isinstance(raw, str) or receipt["payload_sha256"] !=
             hashlib.sha256(raw.encode()).hexdigest()):
         raise ValueError("FUTURES_RUNTIME_QUOTE_PROOF_DIGEST_INVALID")
     try:
         proof = json.loads(raw)
         quoted = proof["quote"]
-        if (proof["schema"] != FUTURE_QUOTE_PROOF_SCHEMA
+        schema = FUTURE_VISOR_PROOF_SCHEMA if quoted.get("a3_book_evidence") is not None else FUTURE_QUOTE_PROOF_SCHEMA
+        if (proof["schema"] != schema or receipt["schema_version"] != schema
                 or proof["phase"] != phase or proof["event_id"] != str(event_id)
                 or proof["lifecycle_id"] != str(lifecycle_id)
                 or proof["real_routes_used"] != []
@@ -270,7 +287,7 @@ def _verify_runtime_future_quote_proof(connection, *, event_id, lifecycle_id,
                 or (quoted["symbol"], quoted["market"], quoted["currency"], quoted["settlement"])
                    != (contract.symbol, contract.market, contract.currency, contract.settlement)
                 or quoted["financial_contract"] != _contract_snapshot(contract)
-                or not str(quoted["metadata_source"]).startswith("PPI_CATALOG:")
+                or not _runtime_future_quote_source_valid(quoted, contract, at)
                 or utc_microseconds(proof["recorded_at"]) != utc_microseconds(at)
                 or utc_microseconds(quoted["book_at"]) != utc_microseconds(book_at)
                 or not _within_mark_age(at, quoted["observed_at"], 120)
@@ -770,7 +787,9 @@ class FamilyPaperExecutor:
                         or (effective_at and
                             utc_microseconds(effective_at) > utc_microseconds(stamp))):
                     raise ValueError("FUTURES_EXECUTION_GRID_NOT_KNOWN_AT_PIT")
-                if contract.metadata_source != "CONTRACT_EVIDENCE_V2_BOUND":
+                from rc6_ppi_future_contract_policy import VISOR_CONTRACT_SOURCE
+
+                if contract.metadata_source not in {"CONTRACT_EVIDENCE_V2_BOUND", VISOR_CONTRACT_SOURCE}:
                     raise ValueError("FUTURES_CONTRACT_PROVENANCE_UNVERIFIED")
                 if cash_guard is None:
                     raise ValueError("FUTURES_RUNTIME_CASH_GUARD_REQUIRED")
@@ -1369,8 +1388,8 @@ def _validate_future_contract(contract):
         raise ValueError("FUTURES_PAPER_MARGIN_POLICY_REQUIRED")
     if contract.paper_margin_rate != Decimal("1"):
         raise ValueError("FUTURES_FULL_NOTIONAL_RESERVE_REQUIRED")
-    from rc6_ppi_future_contract_policy import standard_dlr_terms
-    terms = standard_dlr_terms(contract.symbol)
+    from rc6_ppi_future_contract_policy import future_contract_terms
+    terms = future_contract_terms(contract)
     if (not terms or contract.currency != "ARS" or contract.settlement != "INMEDIATA"
             or contract.cash_multiplier != Decimal("1000")
             or contract.quantity_step != Decimal("1")

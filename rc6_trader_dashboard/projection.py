@@ -18,6 +18,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import CASH_CURRENCIES
+from rc6_futures_visor import SOURCE as VISOR_SOURCE
 from .generation import read_shadow
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -281,6 +282,43 @@ class Store(AbstractContextManager):
             else:
                 values.append(column)
         return ",".join(values)
+
+    @cached_property
+    def market_identity_index(self):
+        return bool(self.query("SELECT 1 FROM sqlite_master WHERE type='index' "
+                               "AND tbl_name='market_snapshots' AND name='idx_snapshot_identity'"))
+
+    def trade_clock_details(self, key, quote):
+        """An EXIT-only IOL book has a separate clock from a scanner trade."""
+        if (quote.get("metadata_source") != "IOL_REST"
+                or quote.get("opening_block_reason") != "IOL_EXIT_OBSERVATION_ONLY"
+                or quote.get("trade_at")):
+            return {"trade_at": quote.get("trade_at")}
+        missing = "El lector EXIT publica el libro. Falta una hora de negocio del scanner para esta variante."
+        result = {"trade_at": None, "trade_freshness_reason": missing, "trade_at_reason": missing}
+        required = {"id", "observed_at", "trade_at", "metadata_source", "opening_block_reason", "source",
+                    "symbol", "asset_class", "market", "currency", "settlement"}
+        if not all(key) or not required <= self.columns("market_snapshots"):
+            return result
+        identity = "symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?"
+        if self.market_identity_index:
+            sample = f"market_snapshots WHERE {identity} ORDER BY id DESC LIMIT 128"
+            scope = ""
+        else:
+            sample = "market_snapshots WHERE id>COALESCE((SELECT MAX(id) FROM market_snapshots),0)-500"
+            scope = f"AND {identity}"
+        rows = self.query(f"""SELECT observed_at,trade_at FROM (SELECT id,observed_at,trade_at,
+            source,metadata_source,opening_block_reason,symbol,asset_class,market,currency,settlement FROM {sample})
+            WHERE source='PRODUCTION_PAPER' AND metadata_source='IOL_REST'
+                AND opening_block_reason IS NOT 'IOL_EXIT_OBSERVATION_ONLY' AND trade_at IS NOT NULL
+                {scope} ORDER BY id DESC""", key)
+        now = utc_clock(self.now)
+        for row in rows:
+            origin, receipt = utc_clock(row["trade_at"]), utc_clock(row["observed_at"])
+            if origin and receipt and origin <= receipt <= now:
+                return {"trade_at": row["trade_at"], "trade_receipt_at": row["observed_at"],
+                        "trade_source": "Scanner IOL"}
+        return result
 
     def page(self, table, *, where="", params=(), order="", offset=0, limit=10):
         columns = self.select(table)
@@ -1199,19 +1237,25 @@ class Projection:
         for key in keys[:10]:
             quote = latest.get(key, {})
             received_at = quote.get('received_at') or quote.get('observed_at')
+            trade = s.trade_clock_details(key, quote)
             row = dict(zip(identity, key))
-            row.update(family=row.pop('asset_class'), source=quote.get('source'),
+            row.update(family=row.pop('asset_class'), source=quote.get('metadata_source') or quote.get('source'),
                        as_of=quote.get('observed_at'),
-                       book_at=quote.get('book_at'), trade_at=quote.get('trade_at'),
+                       book_at=quote.get('book_at'),
                        received_at=received_at,
                        book_freshness=freshness(quote.get('book_at'), self.now, 120),
-                       trade_freshness=freshness(quote.get('trade_at'), self.now, 120),
+                       trade_freshness=freshness(trade['trade_at'], self.now, 120),
                        receipt_freshness=freshness(received_at, self.now, 120),
                        entry_authority='NONE · diagnostics only')
+            row.update(trade)
+            if quote.get('opening_block_reason') == 'IOL_EXIT_OBSERVATION_ONLY':
+                row['book_clock_basis'] = 'Hora nativa de las puntas de IOL, lectura para EXIT'
+            if quote.get('metadata_source') == VISOR_SOURCE:
+                row.update(source=VISOR_SOURCE, book_clock_basis='Recepción local del libro completo sincronizado')
             rows.append(row)
         return Page('Latest500 local records /10 identities; OPEN priority', rows,
                     len(rows) if rows else None, 'OBSERVED_SAMPLE' if rows else UNKNOWN,
-                    reason='BOUNDED_COHORT_NOT_GLOBAL_COVERAGE;120s diagnostic clocks')
+                    reason='' if rows else 'Falta una muestra local para estas identidades.')
 
     def sources(self):
         # api_health is an observed record, not a live ping on every render.

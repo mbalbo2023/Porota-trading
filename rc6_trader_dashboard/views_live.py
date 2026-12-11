@@ -82,16 +82,25 @@ def render(p, destination, tab):
                             identity=False, evidence=False)
     cohort=p.market_freshness_cohort()
     panel="<section class='panel'><h2>Relojes por identidad · muestra local</h2>"+notice(
-        'Hasta 10 identidades de los últimos 500 registros locales, con prioridad para posiciones abiertas. El diagnóstico compara los relojes de libro, negocio y recepción con una vigencia de 120 s. '+cohort.reason)
+        'Hasta diez variantes con prioridad para posiciones abiertas. El libro y el último negocio '
+        'pueden provenir de lecturas distintas de la misma variante. La vista clasifica la antigüedad de cada hora con un margen de 120 s. '
+        + cohort.reason)
     for row in cohort.rows:
         identity = " / ".join(str(row[k]) if row.get(k) and row[k] != "NO_VERIFICADO" else label
                               for k, label in (("symbol", "Sin ticker"), ("family", "Sin familia"),
                                                ("market", "Sin mercado"), ("currency", "Sin moneda"),
                                                ("settlement", "Sin plazo de liquidación")))
-        panel+="<details><summary>"+e(identity)+"</summary>"+definition_list(row,fields('book_freshness|Book|status;trade_freshness|Trade|status;receipt_freshness|Recepción|status;book_at|Book|time;trade_at|Trade|time;received_at|Recepción|time;source|Fuente'))+"</details>"
+        detail = fields("book_freshness|Vigencia del libro|status;trade_freshness|Vigencia del negocio|status;"
+                        "receipt_freshness|Vigencia de la recepción|status;book_at|Hora de la muestra de libro|time;"
+                        "trade_at|Hora del negocio|time;received_at|Recepción del libro|time;source|Fuente del libro")
+        if row.get("book_clock_basis"):
+            detail += fields("book_clock_basis|Origen de la hora del libro")
+        if row.get("trade_source"):
+            detail += fields("trade_source|Fuente del negocio;trade_receipt_at|Recepción del negocio|time")
+        panel += "<details><summary>" + e(identity) + "</summary>" + definition_list(row, detail) + "</details>"
     panel+="</section>"
     return panel+render_table(p, destination, tab, p.sources(), "Fuentes relevantes a la rueda", SOURCES, source_detail,
-                        note=("IOL REST es la fuente operativa. Se conserva la procedencia histórica de PPI. "
+                        note=("IOL REST aporta los datos operativos de mercado local. Los DLR habilitados usan el Visor A3. "
                               if getattr(p, "market_provider", "PPI") == "IOL_REST" else "PPI es autoridad primaria. IOL complementa y BYMA público observa. ") +
                             "PAPER_ECONOMIC_GATE_SHADOW muestra la salud del chequeo. La entrada PAPER exige su propio recibo de admisión.",
                         identity=False, evidence=False)

@@ -47,9 +47,7 @@ def _iol_reader_proof_error(connection, store, detail, at):
     if socket != iol_exit_socket_digest(store):
         return "EXIT_READER_GATEWAY_CHANGED"
     active = connection.execute("""SELECT paper_id,symbol,asset_class,market,currency,settlement
-        FROM paper_positions WHERE status NOT IN ('CLOSED','CANCELLED_ADMIN')
-        UNION ALL SELECT lifecycle_id,symbol,'FUTUROS',market,currency,settlement
-        FROM paper_future_positions WHERE status='ACTIVE'""").fetchall()
+        FROM paper_positions WHERE status NOT IN ('CLOSED','CANCELLED_ADMIN')""").fetchall()
     return "EXIT_READER_PORTFOLIO_CHANGED" if portfolio != exit_scope_digest(active) else ""
 
 

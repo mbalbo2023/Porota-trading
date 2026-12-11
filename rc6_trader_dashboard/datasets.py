@@ -646,6 +646,8 @@ def contracts(p):
 
 
 def instrument_market(p):
+    from rc6_futures_visor import SOURCE as VISOR_SOURCE
+
     instruments = p.catalog()
     if not p.filters.get("identity") or len(instruments.rows) != 1:
         return Page("market_snapshots", reason="SELECT_EXACT_IDENTITY_FOR_MARKET")
@@ -659,17 +661,25 @@ def instrument_market(p):
         page.reason = "EXACT_QUOTE_NOT_PUBLISHED"
     for row in page.rows:
         received_at = row.get("received_at") or row.get("observed_at")
+        key = (r["symbol"], r["family"], r["market"], r["currency"], r["settlement"])
+        trade = p.store.trade_clock_details(key, row)
         row.update(family=row.get("asset_class"), as_of=row.get("book_at") or row.get("observed_at"),
                    provider_clock=row.get("book_at"), receipt_clock=received_at,
                    observation_purpose=("Libro para EXIT" if row.get("opening_block_reason") == "IOL_EXIT_OBSERVATION_ONLY"
                                         else "Observación de mercado"),
                    freshness=freshness(row.get("book_at"), p.now, 120),
                    book_freshness=freshness(row.get("book_at"), p.now, 120),
-                   trade_freshness=freshness(row.get("trade_at"), p.now, 120),
+                   trade_freshness=freshness(trade["trade_at"], p.now, 120),
                    receipt_freshness=freshness(received_at, p.now, 120), entry_authority=UNKNOWN,
                    book_freshness_reason="El snapshot de esta variante no acredita la hora nativa del libro.",
                    trade_freshness_reason="No hay una hora de negocio válida de esta variante en el snapshot.",
                    receipt_freshness_reason="El snapshot de esta variante carece de hora de recepción.")
+        row.update(trade)
+        if row.get("metadata_source") == VISOR_SOURCE:
+            row.update(source=VISOR_SOURCE, book_clock_basis="Recepción local del libro completo sincronizado",
+                       book_freshness_reason="Falta la hora de recepción del libro A3 sincronizado.")
+        elif row.get("metadata_source") == "IOL_REST":
+            row["source"] = "IOL_REST"
     return page
 
 
