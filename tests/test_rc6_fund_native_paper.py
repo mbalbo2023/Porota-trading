@@ -99,6 +99,38 @@ def test_same_session_native_fund_carries_the_original_unpriced_liability(native
     assert states(store) == ["SUBSCRIBE_REQUESTED"]
 
 
+@pytest.mark.parametrize("soft_stop,continuity_limit,opened_count,blocked", [
+    ("1.5", 32, 2, "FCI_EMERGENCY_POSITION_CAP"),
+    ("1.5", 1, 1, "FCI_CONTINUITY_POSITION_CAP"),
+    ("0.15", 32, 1, "CANDIDATE_EXCEEDS_REMAINING_CONCURRENT_RISK"),
+])
+def test_native_funds_follow_paper_risk_and_emergency_cap_over_legacy_limit(
+        native, monkeypatch, soft_stop, continuity_limit, opened_count, blocked):
+    store, broker, _, reference, publish, tick, _ = native
+    monkeypatch.setenv("PAPER_MAX_OPEN_POSITIONS", "1")
+    monkeypatch.setenv("PAPER_EMERGENCY_MAX_OPEN_POSITIONS", "2")
+    monkeypatch.setenv("PAPER_DAILY_SOFT_STOP_PCT", soft_stop)
+    monkeypatch.setattr(runtime, "MAX_OPEN_PER_FAMILY", continuity_limit)
+    funds = ("ADBAICA", "ADBARFA", "CNXPOPA")
+    assets = frozen_native_assets()
+    marks = frozen_histories()
+    reference.unlink()
+    for symbol in funds:
+        publish(price=marks[symbol]["2026-12-04"]["nav"], symbol=symbol, description=assets[symbol]["description"])
+    results = tick()["instrument_results"]
+    assert [row["state"] for row in results] == ["SUBSCRIBE_REQUESTED"] * opened_count + ["HOLD"] * (3 - opened_count)
+    assert all(row["code"] == blocked for row in results[opened_count:]), results
+    with store.connect() as db:
+        openings = db.execute("SELECT detail_json FROM paper_family_lifecycle_events WHERE to_state='SUBSCRIBE_REQUESTED'")
+        for (raw,) in openings:
+            inputs = json.loads(raw)["fci_entry_v1"]["risk_inputs"]
+            assert inputs["emergency_position_cap"] == 2
+            assert inputs["emergency_position_cap_source"] == "OVERRIDE"
+            assert inputs["fund_continuity_position_cap"] == continuity_limit
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+    assert broker._cash(OPEN, "ARS") == Decimal("1000000") - Decimal("1000") * opened_count
+
+
 @pytest.mark.parametrize("handoff_at", [
     "2026-12-09T18:23:00-03:00",
     "2026-12-09T23:57:38-03:00",
@@ -124,8 +156,17 @@ def test_postclose_native_fund_handoff_preserves_and_resumes_all_five_liabilitie
     opening_cash = broker._cash(OPEN, "ARS")
     assert opening_cash < Decimal("1000000")
     clock[0] = handoff_at
-    assert tick()["code"] == "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING"
     cutoff = datetime.fromisoformat(clock[0])
+    pending = tick()
+    same_day = cutoff.date().isoformat() == OPEN[:10]
+    expected_code = ("FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV" if same_day
+                     else "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING")
+    assert pending["code"] == expected_code
+    for row in pending["instrument_results"]:
+        assert row["state"] == ("SUBSCRIBE_REQUESTED" if same_day else "HOLD")
+        assert row["code"] == expected_code
+        assert row["lifecycle_state"] == "SUBSCRIBE_REQUESTED"
+        assert row["expected_valuation_date"] == OPEN[:10]
 
     class HostClock(datetime):
         @classmethod

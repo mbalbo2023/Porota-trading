@@ -95,6 +95,37 @@ def test_mature_ws_window_can_take_an_idle_focus_slot_while_exit_and_discovery_a
     assert [scope["priority"] for scope in plan["read_scopes"]] == ["OPENED_CRITICAL", "WARM", "DISCOVERY"]
 
 
+def test_native_turn_uses_spare_capacity_after_a_spot_observation():
+    from bf_production_paper_observer import _scanner_quote_entry_options
+
+    keys = [(symbol, *GGAL[1:]) for symbol in ("GGAL", "BMA", "PAMP", "LOMA")]
+    keys.append(("GD30", "BONOS", "BYMA", "ARS", "A-24HS"))
+    exact = {(key[0], key[1], key[4]): key for key in keys}
+    exit_position, funded_spot, mature_spot, discovery, bond = exact
+    trades = [{"identity": exact[request], "state": "TRADE_OBSERVED", "trade_at": AT,
+               "received_at": AT, "scalping_span": request == mature_spot}
+              for request in (funded_spot, mature_spot, bond)]
+    plan = {"pinned": [exit_position], "cold": [discovery],
+            "opening_identities": [exit_position, funded_spot], "warm_slots": 2,
+            "feasible": True, "iol_adaptive_batch": {"dispatch_limit": len(exact)}}
+    chosen = prioritize_ws_reads(tuple(exact), plan, exact, [exit_position], trades, at=AT)
+    assert chosen == (exit_position, mature_spot, bond, funded_spot, discovery)
+    assert plan["opening_identities"] == [exit_position, funded_spot]
+    assert plan["iol_signal_observation"] == [mature_spot, bond]
+    assert plan["iol_specialized_openings"] == [bond]
+
+    def entry(request, confirmed):
+        return _scanner_quote_entry_options(
+            request, focus={"matched": [funded_spot]},
+            feasibility={"feasible": True, "active_plan": plan},
+            confirmed_pair=confirmed, cedear_window=(True, ""))
+
+    assert entry(mature_spot, True)["observation_only"] is True
+    assert entry(mature_spot, True)["allow_new_openings"] is False
+    assert entry(bond, False)["allow_new_openings"] is False
+    assert entry(bond, True)["allow_new_openings"] is True
+
+
 def test_receipt_publishes_effective_rate_and_measured_expirations_in_capacity_detail():
     from rc6_trader_dashboard.components import lookup
     from rc6_trader_dashboard.datasets import capacity_observation

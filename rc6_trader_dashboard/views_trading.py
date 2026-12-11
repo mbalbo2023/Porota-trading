@@ -281,8 +281,9 @@ def fund_paper_status(p):
         "FCI_RUNTIME_OUTSIDE_CONSERVATIVE_MARKET_WINDOW": "Fuera de la ventana de suscripción PAPER.",
         "FCI_RUNTIME_SETTLEMENT_SOURCE_PIN_MISSING": "Falta acreditar la autoridad de liquidación.",
         "FCI_RUNTIME_ATTESTED_SETTLEMENT_RECEIPT_REQUIRED": "Se espera el siguiente comprobante firmado.",
-        "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING": "La liquidación espera la cuotaparte de la fecha de valuación que figura en el detalle.",
+        "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING": "Falta una cuotaparte con la fecha y la vigencia exigidas por este paso PAPER.",
         "FCI_PAPER_SUBSCRIPTION_RECORDED": "El ledger registró la solicitud de suscripción simulada.",
+        "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV": "La solicitud simulada espera la cuotaparte de su fecha. Se puede acreditar desde el día siguiente, una vez que IOL publique el valor.",
         "FCI_ATTESTED_SETTLEMENT": "El ledger incorporó un comprobante firmado.",
         "FCI_RUNTIME_INPUT_OR_LEDGER_INVALID": "El worker no pudo acreditar la lectura de fuente o el ledger de FCI en este ciclo.",
         "FCI_SESSION_ALREADY_COMPLETED": "La suscripción y el rescate PAPER de la sesión ya finalizaron.",
@@ -305,7 +306,10 @@ def fund_paper_status(p):
         "FCI_NATIVE_REDEMPTION_SEQUENCE_INVALID": "La secuencia de suscripción y rescate no concilia con el ledger PAPER.",
         "FCI_NATIVE_REDEMPTION_CASH_INVALID": "El efectivo, el costo o la fecha de acreditación del rescate no concilian.",
         "FCI_FULL_PRINCIPAL_RISK_LIMIT": "El capital completo a suscribir supera el riesgo PAPER permitido.",
-        "FCI_POSITION_CAP": "La cartera alcanzó su límite de posiciones PAPER.",
+        "FCI_POSITION_CAP": "Este recibo registró el tope anterior de posiciones PAPER.",
+        "FCI_EMERGENCY_POSITION_CAP": "La cartera alcanzó el límite técnico de emergencia PAPER.",
+        "FCI_EMERGENCY_POSITION_CAP_CONFIG_INVALID": "Falta una configuración válida del límite técnico de emergencia PAPER.",
+        "FCI_CONTINUITY_POSITION_CAP": "La cartera alcanzó el límite de compromisos FCI que admite la verificación de continuidad.",
         "FCI_TOTAL_EXPOSURE_CAP": "La suscripción superaría el límite de exposición PAPER.",
     }
     fallback = "El recibo dejó la admisión de FCI en espera; falta acreditar un requisito de fuente, cuenta o ledger."
@@ -363,7 +367,8 @@ def fund_paper_status(p):
             waiting = definition_list(schedule, fields(
                 "expected|Fecha de valuación del rescate;due|Fecha prevista por el plazo observado;"
                 "earliest|Primera fecha posible de acreditación PAPER"))
-        elif item.get("code") == "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING" and lifecycle and expected:
+        elif lifecycle and expected and item.get("code") in {
+                "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING", "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV"}:
             waiting = definition_list({"expected": expected.isoformat(), "lifecycle": lifecycle},
                                       fields("expected|Fecha de valuación pendiente;lifecycle|Estado en el ledger PAPER"))
         return (f"<div{attrs}>" + waiting + definition_list(values, fields(

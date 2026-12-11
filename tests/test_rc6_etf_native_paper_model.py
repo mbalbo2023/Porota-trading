@@ -251,6 +251,70 @@ def test_complementary_model_does_not_override_primary_currency_conflict(tmp_pat
         assert tuple(db.execute("SELECT * FROM financial_instrument_catalog").fetchone()) == before
 
 
+def _store_merv_stock_reference(store, at, *, attested):
+    observer._support_schema(store)
+    raw = {"ticker": "MERV", "type": "ACCIONES", "market": "BYMA", "currency": "ARS"}
+    if attested:
+        raw["settlement"] = "A-24HS"
+    record = catalog.normalize_record(raw, "A-24HS", at.isoformat(), "MERV_STOCK_FIXTURE")
+    with store.connect() as db:
+        catalog.persist(db, record)
+        catalog.sync_candidate_universe(db, at.isoformat())
+
+
+def test_unattested_merv_stock_alias_does_not_block_the_etf_transport(tmp_path, tmp_path_factory):
+    from bv_paper_runtime import _iol_gateway_scopes
+
+    store = PaperStore(tmp_path / "paper.sqlite")
+    _store_merv_stock_reference(store, AT, attested=False)
+    legacy = ("MERV", "ACCIONES", "BYMA", "ARS", "A-24HS")
+    etf = ("MERV", "ETFS", "BYMA", "ARS", "A-24HS")
+    with store.connect() as db:
+        before = tuple(db.execute("SELECT * FROM financial_instrument_catalog").fetchone())
+    allowed, opened, references, verified_t1 = _iol_gateway_scopes(store, now=AT)
+    assert legacy not in allowed["scanner"] and etf in allowed["scanner"]
+    assert legacy in references  # Preserve the original PPI catalog for reference reads.
+    assert not catalog.iol_spot_catalog(store, now=AT, identity=legacy, include_contracts=True)
+    assert legacy not in catalog.iol_spot_catalog(store, now=AT)
+
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, etf) as (server, client, http, _):
+        http.now = AT
+        transport = ("MERV", "BCBA", "T1")
+        received = []
+        source_at = (AT - timedelta(seconds=3)).isoformat()
+        tick = {"transport_key": list(transport), "trade_at": source_at,
+                "received_at": (AT - timedelta(seconds=2)).isoformat(), "price": "100", "shares": "100"}
+        server.trade_stream = SimpleNamespace(want_many=received.extend, want=lambda _: None,
+                                              observation=lambda _: (tick, ""), state="SUBSCRIBED")
+        server.refresh_scope(allowed, opened=opened, reference_allowed=references, verified_t1=verified_t1)
+        register(client, "scanner")
+        assert client.prepare_trades((etf,)) == 1
+        assert received == [transport]
+        assert client.trade_coverage((etf, legacy)) == [
+            {"identity": list(etf), "state": "TRADE_OBSERVED", "trade_at": source_at},
+            {"identity": list(legacy), "state": "SCOPE_DENIED"},
+        ]
+        reader = IOLGatewayMarketReader(client, consumer="scanner", clock=lambda: http.now)
+        assert reader.observe(etf, priority="HOT").quote.asset_class == "ETFS"
+    with store.connect() as db:
+        assert tuple(db.execute("SELECT * FROM financial_instrument_catalog").fetchone()) == before
+        assert db.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(("at", "attested"), [
+    (datetime(2026, 11, 3, 15, tzinfo=timezone.utc), False),
+    (AT, True),
+])
+def test_etf_alias_filter_preserves_proven_stock_and_requires_a_known_fund_reference(tmp_path, at, attested):
+    store = PaperStore(tmp_path / "paper.sqlite")
+    _store_merv_stock_reference(store, at, attested=attested)
+    legacy = ("MERV", "ACCIONES", "BYMA", "ARS", "A-24HS")
+    etf = ("MERV", "ETFS", "BYMA", "ARS", "A-24HS")
+    available = catalog.iol_spot_catalog(store, now=at, include_contracts=True)
+    assert legacy in available
+    assert (etf in available) == attested
+
+
 def test_model_does_not_clear_another_catalog_block_or_bind_non_iol_fees():
     from copy import deepcopy
     key = ("MERV", "ETFS", "BYMA", "ARS", "A-24HS")

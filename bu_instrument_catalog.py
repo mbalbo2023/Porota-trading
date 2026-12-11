@@ -1092,13 +1092,12 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
     from rc6_performance.costs import local_etf_reference_keys
 
     families = set(EQUITY_FAMILIES)
-    references = ()
+    references = tuple(key for key in local_etf_reference_keys(now)
+                       if identity is None or identity[0] == key[0])
     if include_contracts:
         from rc6_fixed_income_paper_strategy import FAMILIES
         families.update(FAMILIES)
         families.add("OPCIONES")
-        references = tuple(key for key in local_etf_reference_keys(now)
-                           if identity is None or tuple(identity) == key)
     slots = ",".join("?" for _ in families)
     scope = ""
     wire_scope = ""
@@ -1158,8 +1157,14 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
                       AND (market<>? OR currency<>?) LIMIT 1""",
                                            (references[0][0], *references[0][2:4])).fetchone():
             references = ()
+        if references and instrument and instrument[1] == "ACCIONES":
+            # An exact query for the stock alias must see the same ETF conflicts
+            # as the scanner's full catalog query.
+            ambiguities.update(_candidate_retry_ambiguities(c, references[0][:2]))
+    references = tuple(key for key in references if key not in ambiguities)
     result = {}
-    replaceable = {"PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED", "PPI_NATIVE_SETTLEMENT_RECEIPT_INVALID",
+    unverified_term = "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED"
+    replaceable = {unverified_term, "PPI_NATIVE_SETTLEMENT_RECEIPT_INVALID",
                    "PPI_FRESHNESS_STALE"}
     for row in rows:
         record = dict(row)
@@ -1200,11 +1205,19 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
         ledger_proved = record["ledger_allowed"] == 1
         reasons = set(reasons)
         awaiting_iol = record["ledger_allowed"] == 0 and bool(reasons) and reasons <= replaceable
+        if (awaiting_iol and key[1] == "ACCIONES" and record["settlement_source"] == "REQUEST_CANDIDATE"
+                and unverified_term in reasons and reasons <= {unverified_term, "PPI_FRESHNESS_STALE"}
+                and (key[0], "ETFS", *key[2:]) in references):
+            # MERV's old search hint and the official ETF listing use the same
+            # IOL stream key. Keep the PPI row intact and require the current IOL
+            # asset response to attest the ETF before its book can be used.
+            continue
         if ledger_proved or awaiting_iol:
             result[key] = record
-    for key in references:
-        if key not in ambiguities:
-            result.setdefault(key, _iol_local_etf_reference(key))
+    if include_contracts:
+        for key in references:
+            if identity is None or tuple(identity) == key:
+                result.setdefault(key, _iol_local_etf_reference(key))
     return result
 
 

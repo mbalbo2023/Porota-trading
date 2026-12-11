@@ -13,6 +13,10 @@ import sqlite3
 from pathlib import Path
 
 
+# Operational bound for the exact ledger snapshot used to carry open exposure.
+MAX_OPEN_PER_FAMILY = 32
+
+
 def runtime_admission_context(store, *, connection=None):
     """Return ``(is_runtime, error)``; uncertainty fails closed.
 

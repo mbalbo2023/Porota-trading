@@ -3143,6 +3143,7 @@ class PaperBroker:
                 candidate_sector=policy_context.get("candidate_sector"),
             )
             features["policy_context_source"] = policy_context.get("source")
+            features["sector_mapping"] = policy_context.get("candidate_sector_mapping")
             features["policy_evaluation"] = policy_evaluation
             if policy_evaluation.get("execute_block"):
                 self.store.event("POLICY_GATE_BLOCKED",
@@ -3464,9 +3465,10 @@ class PaperBroker:
                     })
                     locked_sector = policy_gate.sector_verdict(
                         locked_context["sectors"], locked_context["candidate_sector"])
+                    features["sector_mapping"] = locked_context["candidate_sector_mapping"]
+                    features["sector_locked"] = locked_sector
                     if locked_sector["state"] != "PASS":
                         return False, locked_sector["reason"] + "_BINDING", None
-                    features["sector_locked"] = locked_sector
                 except Exception as exc:
                     features["sector_locked_error"] = type(exc).__name__
                     return False, "SECTOR_CONTEXT_UNAVAILABLE_BINDING", None

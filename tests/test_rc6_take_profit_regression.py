@@ -4,6 +4,7 @@ These tests are isolated, deterministic and network-free. They preserve the
 sector-concentration BINDING fail-closed policy by providing explicit reviewed
 sector evidence for the known GGAL fixture; the gate is never relaxed.
 """
+import json
 from pathlib import Path
 import sys
 
@@ -46,6 +47,18 @@ def opened_position(tmp_path, monkeypatch):
     position = store.open_positions()[0]
     assert D(position["target_price"]) > D(position["entry_price"])
     return broker, position
+
+
+def test_admission_freezes_reviewed_sector_and_atomic_count(opened_position):
+    broker, _ = opened_position
+    with broker.store.connect() as connection:
+        receipt = connection.execute("SELECT payload_json FROM decision_evidence_snapshots").fetchone()
+    inputs = json.loads(receipt["payload_json"])["inputs_used"]
+    assert inputs["sector_mapping"]["source"] == "TEST_REVIEWED_FIXTURE"
+    assert inputs["sector_mapping"]["source_identity"] == ["GGAL", "ACCIONES", "BYMA", "ARS", "A-24HS"]
+    assert inputs["sector_locked"]["sector"] == "FINANCIERO"
+    assert inputs["sector_locked"]["state"] == "PASS"
+    assert inputs["sector_locked"]["open_positions"] == 0
 
 
 def target_quote(position, *, at, bid_size="1000", gap="0.20"):

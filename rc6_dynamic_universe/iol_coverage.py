@@ -52,8 +52,8 @@ def _assign_signal_observations(plan, fresh_requests):
     plan["iol_signal_observation"] = observations
     used = len(set(requests) & (opening - pinned))
     spare_warm = max(0, plan["warm_slots"] - used) if plan["feasible"] is True else 0
-    plan["iol_specialized_openings"] = [request for request in observations[:spare_warm]
-                                       if request[1] in SPECIALIZED_SCANNER_FAMILIES]
+    specialized = [request for request in observations if request[1] in SPECIALIZED_SCANNER_FAMILIES]
+    plan["iol_specialized_openings"] = specialized[:spare_warm]
 
 
 def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirmed=None,

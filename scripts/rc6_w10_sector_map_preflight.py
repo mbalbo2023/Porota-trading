@@ -12,7 +12,7 @@ from pathlib import Path
 
 import ck_policy_gate_hf6 as gate
 import porota_mode_manager as modes
-from es_policy_context_rc6 import _explicit_sector_map
+from es_policy_context_rc6 import _explicit_sector_map, _reviewed_sector_mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 MAP = ROOT / "POROTA_SECTOR_MAP_V1.csv"
@@ -87,10 +87,13 @@ def main() -> int:
     if gate.active_policies()["sector_concentration"] != "BINDING":
         raise SystemExit("W10_POLICY_NOT_BINDING: active default")
 
-    # Semantic proof: every mapped focus sector is evaluable below capacity;
+    # Every reviewed identity is evaluable below capacity;
     # an unmapped candidate still fails closed. This never routes an order.
-    for key in sorted(EXPECTED_FOCUS):
-        sector = loaded[key]["sector"]
+    for key in sorted(seen):
+        mapping = _reviewed_sector_mapping(loaded, key)
+        if not mapping:
+            raise SystemExit(f"W10_SECTOR_MAP_NOT_READY: contradictory identity {key}")
+        sector = mapping["sector"]
         result = gate.evaluate(sectors={"groups": []}, candidate_sector=sector, sector_limit=2)
         if result["execute_block"]:
             raise SystemExit(f"W10_VALID_CANDIDATE_NOT_EVALUABLE: {key}: {result['verdict']}")
