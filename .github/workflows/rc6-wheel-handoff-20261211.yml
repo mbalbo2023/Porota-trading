@@ -1,0 +1,35 @@
+name: RC6 continuidad de posiciones READ_ONLY
+on:
+  push:
+    branches: [audit/rc6-wheel-handoff-20261211]
+    paths: ['.github/workflows/rc6-wheel-handoff-20261211.yml']
+permissions:
+  contents: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Read PAPER admission and ledger
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: python3 -B -m scripts.rc6_wheel_handoff_readonly "$RUNNER_TEMP/rc6-wheel-handoff.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc6-wheel-handoff-${{ github.run_id }}
+          path: ${{ runner.temp }}/rc6-wheel-handoff.json
+          if-no-files-found: error
+          retention-days: 14
