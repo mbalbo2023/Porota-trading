@@ -17,6 +17,8 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 SCHEMA = "rc6.operator-dashboard-readonly.v1"
+CPU_SHARES = {"observer": 1024, "dashboard": 512, "shadow": 256}
+IOL_CREDENTIAL_MOUNT = "/run/secrets/rc6_iol_rest.env"
 # Only internally authored symbolic guard names may reach the receipt.
 ROOTLESS_SAFE_REASONS = frozenset({
     "ROOTLESS_SSH_IDENTITY_REQUIRED", "ROOTLESS_PRIVATE_HOME_UNVERIFIED",
@@ -535,20 +537,24 @@ def _rootless_context(*, runner=subprocess.run):
         raise ValueError("ROOTLESS_CURRENT_RELEASE_UNVERIFIED")
     sha, tree, image, attempt = (current.get(key) for key in
                                  ("source_sha", "source_tree", "image_id", "attempt"))
+    isolated = current.get("shadow_isolated", False)
+    provider = current.get("market_provider", "PPI")
+    expected_roles = ("observer", "dashboard", "shadow") if isolated is True else ("observer", "dashboard")
     roles = current.get("roles")
     if (current.get("schema") != "porota.rootless.deploy.v1" or
             current.get("state") != "VALIDADO_RUNTIME" or current.get("phase") != "COMPLETE" or
             current.get("operating_mode") != "PRODUCTION_PAPER" or
             current.get("execution_mode") != "SIMULATION" or
+            type(isolated) is not bool or provider not in ("PPI", "IOL_REST") or
             type(current.get("real_orders_sent")) is not int or current["real_orders_sent"] != 0 or
             (current.get("health") or {}).get("orders_guard") != "BLOCKED" or
             not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha) or
             not isinstance(tree, str) or not re.fullmatch(r"[0-9a-f]{40}", tree) or
             not isinstance(image, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image) or
             not isinstance(attempt, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", attempt) or
-            not isinstance(roles, dict) or set(roles) != {"observer", "dashboard"} or
+            not isinstance(roles, dict) or set(roles) != set(expected_roles) or
             any(not isinstance(cid, str) or not re.fullmatch(r"[0-9a-f]{64}", cid)
-                for cid in roles.values()) or len(set(roles.values())) != 2):
+                for cid in roles.values()) or len(set(roles.values())) != len(expected_roles)):
         raise ValueError("ROOTLESS_CURRENT_RELEASE_UNVERIFIED")
 
     socket = Path(f"/run/user/{uid}/porota-rc6-docker.sock")
@@ -583,7 +589,7 @@ def _rootless_context(*, runner=subprocess.run):
             info.get("DockerRootDir") != str(home / ".local/share/porota-rc6/docker") or
             not current.get("daemon_id") or info.get("ID") != current["daemon_id"]):
         raise ValueError("ROOTLESS_DAEMON_CHANGED")
-    for role in ("observer", "dashboard"):
+    for role in expected_roles:
         values = docker_json("container", "inspect", roles[role])
         if not isinstance(values, list) or len(values) != 1 or not isinstance(values[0], dict):
             raise ValueError("ROOTLESS_ROLE_IDENTITY_CHANGED")
@@ -615,6 +621,10 @@ def _rootless_context(*, runner=subprocess.run):
         def source_value(key):
             return parsed_env.get(key)
         state_row = item.get("State") if isinstance(item.get("State"), dict) else {}
+        iol_observer = provider == "IOL_REST" and role == "observer"
+        command = ["python", "o_dashboard.py" if role == "dashboard" else "bv_paper_runtime.py"]
+        if role == "shadow":
+            command.append("--dynamic-shadow-worker")
         if (item.get("Id") != roles[role] or
                 item.get("Name") != f"/porota-rc6-{role}-{attempt}" or
                 item.get("Image") != image or config.get("Image") != image or
@@ -626,9 +636,15 @@ def _rootless_context(*, runner=subprocess.run):
                 source_value("DASHBOARD_OPERATION_MODE") != "PRODUCTION_PAPER" or
                 source_value("EXECUTION_MODE") != "SIMULATION" or
                 source_value("REAL_ORDER_CAPABILITY") != "BLOCKED" or
+                parsed_env.get("POROTA_RC6_MARKET_PROVIDER", "PPI") != provider or
+                source_value("POROTA_RC6_SHADOW_ISOLATED") != ("1" if isolated and role == "observer" else None) or
+                source_value("POROTA_IOL_REST_CONFIG") != (IOL_CREDENTIAL_MOUNT if iol_observer else None) or
+                (provider == "IOL_REST" and {"IOL_USERNAME", "IOL_PASSWORD"}.intersection(parsed_env)) or
+                (role == "shadow" and any(key.startswith(("IOL_", "TELEGRAM_", "DASHBOARD_ACCESS_",
+                                                          "SESSION_", "COOKIE_")) for key in parsed_env)) or
                 config.get("User") != "0:0" or config.get("WorkingDir") != "/app" or
                 config.get("Entrypoint") not in (None, []) or
-                config.get("Cmd") != ["python", "o_dashboard.py" if role == "dashboard" else "bv_paper_runtime.py"] or
+                config.get("Cmd") != command or
                 state_row.get("Status") != "running" or state_row.get("Running") is not True or
                 state_row.get("OOMKilled") is not False):
             raise ValueError("ROOTLESS_ROLE_IDENTITY_CHANGED")
@@ -637,19 +653,27 @@ def _rootless_context(*, runner=subprocess.run):
         host = item.get("HostConfig") if isinstance(item.get("HostConfig"), dict) else {}
         security = host.get("SecurityOpt") if isinstance(host.get("SecurityOpt"), list) else []
         network = str(host.get("NetworkMode", ""))
+        network_valid = network == "none" if role == "shadow" else (
+            network not in {"host", "none"} and not network.startswith("container:"))
         if (host.get("ReadonlyRootfs") is not True or host.get("Privileged") is not False or
                 host.get("CapDrop") != ["ALL"] or host.get("CapAdd") or
                 not any(value in {"no-new-privileges", "no-new-privileges:true"}
-                        for value in security) or network in {"host", "none"} or
-                network.startswith("container:") or host.get("PidMode", "") == "host" or
-                any(type(host.get(key)) is not int or not 0 < host[key] <= limit
-                    for key, limit in (("Memory", 2 * 1024 ** 3),
-                                       ("NanoCpus", 2_000_000_000), ("PidsLimit", 512)))):
+                        for value in security) or not network_valid or host.get("PidMode") == "host" or
+                type(host.get("PidsLimit")) is not int or not 0 < host["PidsLimit"] <= 512):
+            raise ValueError("ROOTLESS_ROLE_ISOLATION_CHANGED")
+        if isolated:
+            if (host.get("Init") is not True or host.get("CpuShares") != CPU_SHARES[role] or
+                    any(host.get(key, 0) != 0 for key in ("Memory", "NanoCpus", "CpuQuota")) or host.get("CpusetCpus")):
+                raise ValueError("ROOTLESS_ROLE_ISOLATION_CHANGED")
+        elif any(type(host.get(key)) is not int or not 0 < host[key] <= limit
+                 for key, limit in (("Memory", 2 * 1024 ** 3), ("NanoCpus", 2_000_000_000))):
             raise ValueError("ROOTLESS_ROLE_ISOLATION_CHANGED")
         root = Path("/opt/porota-trading")
         expected_mounts = {"/app/data": (str(root / "data"), True),
                            "/app/operator": (str(home / ".config/porota-rc6/operator"), False)}
-        if role == "observer":
+        if iol_observer:
+            expected_mounts[IOL_CREDENTIAL_MOUNT] = (str(state / "attempts" / attempt / "iol-rest.env"), False)
+        elif role == "observer":
             expected_mounts["/run/secrets/ppi_production.json"] = (
                 str(root / ".secrets/ppi_production.json"), False)
         mounts = item.get("Mounts")

@@ -700,7 +700,7 @@ class MonitorContracts(unittest.TestCase):
         self.assertEqual(containers["observer"]["cid"], observer_cid)
         self.assertEqual(containers["dashboard"]["cid"], dashboard_cid)
 
-    def rootless_production_fixture(self):
+    def rootless_production_fixture(self, *, isolated_iol=False):
         """Actual deploy receipt/daemon/container shapes, no hypothetical APIs."""
         home = self.root / "porotaadmin"
         state = home / ".local/state/porota-rc6"
@@ -713,6 +713,9 @@ class MonitorContracts(unittest.TestCase):
                    "image_id": IMAGE, "attempt": "attempt-a", "roles": cids,
                    "daemon_id": "dedicated-private-daemon", "real_orders_sent": 0,
                    "operating_mode": "PRODUCTION_PAPER", "execution_mode": "SIMULATION"}
+        if isolated_iol:
+            current.update(shadow_isolated=True, market_provider="IOL_REST")
+            cids["shadow"] = "3" * 64
         marker = state / "current.json"
         marker.write_text(json.dumps(current))
         marker.chmod(0o600)
@@ -751,6 +754,19 @@ class MonitorContracts(unittest.TestCase):
                                    "EXECUTION_MODE=SIMULATION", "REAL_ORDER_CAPABILITY=BLOCKED"]},
                 "HostConfig": host_config,
                 "Mounts": mounts}
+            if isolated_iol:
+                config = items[cid]["Config"]
+                config["Env"].append("POROTA_RC6_MARKET_PROVIDER=IOL_REST")
+                host_config.update(Init=True, Memory=0, NanoCpus=0, CpuQuota=0,
+                                   CpuShares={"observer": 1024, "dashboard": 512, "shadow": 256}[role])
+                if role == "observer":
+                    config["Env"].extend(("POROTA_RC6_SHADOW_ISOLATED=1",
+                                          "POROTA_IOL_REST_CONFIG=/run/secrets/rc6_iol_rest.env"))
+                    mounts[2].update(Destination="/run/secrets/rc6_iol_rest.env",
+                                     Source=str(state / "attempts/attempt-a/iol-rest.env"))
+                elif role == "shadow":
+                    config["Cmd"].append("--dynamic-shadow-worker")
+                    host_config["NetworkMode"] = "none"
         calls = []
         def runner(argv, **kwargs):
             calls.append((argv, kwargs))
@@ -830,7 +846,36 @@ class MonitorContracts(unittest.TestCase):
                         current=current, identity=identity)
 
     def test_rootless_resolver_requires_private_current_and_two_pinned_cids(self):
-        home, marker, current, daemon, items, runner, calls, account = self.rootless_production_fixture()
+        self.check_rootless_resolver(isolated_iol=False)
+
+    def test_rootless_isolated_iol_release_checks_and_projects_all_three_cids(self):
+        self.check_rootless_resolver(isolated_iol=True)
+
+    def test_isolated_iol_profile_rejects_shadow_and_observer_drift(self):
+        home, marker, current, _, items, *_ = self.rootless_production_fixture(isolated_iol=True)
+        identity = SimpleNamespace(operator=home / ".config/porota-rc6/operator", state=marker.parent)
+        for role, section, field, value, reason in (
+            ("shadow", "HostConfig", "NetworkMode", "bridge", "ROOTLESS_CONTAINER_ISOLATION_CHANGED"),
+            ("observer", "HostConfig", "CpuShares", 512, "ROOTLESS_CONTAINER_ISOLATION_CHANGED"),
+            ("shadow", "HostConfig", "NanoCpus", 10**9, "ROOTLESS_CONTAINER_ISOLATION_CHANGED"),
+            ("shadow", "Config", "Cmd", ["python", "bv_paper_runtime.py"], "ROOTLESS_CONTAINER_COMMAND_CHANGED"),
+            ("shadow", "Config", "Image", "sha256:" + "e" * 64, "ROOTLESS_CONTAINER_IDENTITY_CHANGED"),
+        ):
+            with self.subTest(role=role, field=field):
+                cid = current["roles"][role]
+                item = json.loads(json.dumps(items[cid]))
+                item[section][field] = value
+                with self.assertRaisesRegex(ValueError, reason):
+                    monitor._verify_rootless_item(item, cid=cid, role=role, current=current, identity=identity)
+        cid = current["roles"]["observer"]
+        item = json.loads(json.dumps(items[cid]))
+        item["Mounts"][2]["RW"] = True
+        with self.assertRaisesRegex(ValueError, "ROOTLESS_CONTAINER_MOUNTS_CHANGED"):
+            monitor._verify_rootless_item(item, cid=cid, role="observer", current=current, identity=identity)
+
+    def check_rootless_resolver(self, *, isolated_iol):
+        home, marker, current, daemon, items, runner, calls, account = self.rootless_production_fixture(
+            isolated_iol=isolated_iol)
         # This source commit contains NO private copied Python helper; the
         # production Docker API has only call/json, no command_result.
         self.assertFalse((home / ".local/state/porota-rc6/releases" / SHA /
@@ -858,12 +903,14 @@ class MonitorContracts(unittest.TestCase):
             self.assertEqual(context.current["source_sha"], SHA)
             self.assertEqual(context.items["observer"]["Id"], "1" * 64)
             self.assertEqual(context.items["dashboard"]["Id"], "2" * 64)
+            if isolated_iol:
+                self.assertEqual(context.items["shadow"]["Id"], "3" * 64)
             completed = context.host.docker.command_result(
                 "container", "exec", current["roles"]["observer"],
                 "python", "-B", "-c", "print(1)", timeout=7)
             self.assertEqual(completed.returncode, 0)
             self.assertEqual(json.loads(completed.stdout)["read_only"], True)
-            self.assertEqual(len(calls), 4)  # info, two exact inspect, one exec
+            self.assertEqual(len(calls), len(current["roles"]) + 2)  # info, exact inspect, exec
             self.provenance_path.write_text(json.dumps({
                 "candidate_sha": SHA, "candidate_tree_sha": current["source_tree"],
                 "deployment_backend": "ROOTLESS_SPLIT", "image_id": IMAGE,
@@ -881,7 +928,7 @@ class MonitorContracts(unittest.TestCase):
             self.assertNotIn("CONTAINER_OR_IMAGE_UNVERIFIED", self.codes(observation))
             self.assertNotIn("DEPLOY_PROVENANCE_INVALID", self.codes(observation))
             self.assertEqual(observation["provenance_identity"], "ROOTLESS_PRODUCT_TREE_MATCHED")
-            self.assertEqual(set(observation["containers"]), {"observer", "dashboard"})
+            self.assertEqual(set(observation["containers"]), set(current["roles"]))
             # End-to-end through the real strict private current+Docker adapter:
             # a product HEAD tree ahead of this exact release is pending, not
             # a claim that the ahead tree is deployed.
