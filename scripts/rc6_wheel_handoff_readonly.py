@@ -6,6 +6,7 @@ from pathlib import Path
 import pwd
 import re
 import sys
+from time import monotonic, sleep
 
 ROOT = Path("/opt/porota-trading")
 PRODUCT = "414019275d7028f058efcc4fde6630f09f70a5bb"
@@ -53,11 +54,22 @@ def main():
     source=Path(__file__).read_text().split("def main():",1)[0]
     source+='\ntry:\n print(json.dumps(on_host(), allow_nan=False))\nexcept Exception as e:\n reason=str(e)\n print(json.dumps({"state":"NO_VERIFICADO","reason":reason if re.fullmatch("[A-Z_]{3,100}",reason) else type(e).__name__}))\n'
     try:
+        history=[]
+        until=monotonic()+440
         with connection(os.environ) as (ssh,_,_target):
-            received=ssh_run(ssh,["/usr/bin/python3","-I","-B","-"],data=source.encode(),timeout=35)
-        if received.returncode or len(received.stdout)>32768:
-            raise ValueError("REMOTE_OBSERVATION_UNAVAILABLE")
-        receipt=json.loads(received.stdout)
+            while True:
+                received=ssh_run(ssh,["/usr/bin/python3","-I","-B","-"],data=source.encode(),timeout=35)
+                if received.returncode or len(received.stdout)>32768:
+                    raise ValueError("REMOTE_OBSERVATION_UNAVAILABLE")
+                receipt=json.loads(received.stdout)
+                if receipt.get("state") != "OBSERVED":
+                    break
+                exposure=receipt["open"]
+                history.append({"at":receipt["at"],"open":exposure,"phase":receipt["phase"]})
+                if not any(exposure.values()) or monotonic() >= until:
+                    break
+                sleep(min(30,max(0,until-monotonic())))
+        receipt["handoff_samples"]=history
     except (OSError, ValueError):
         receipt={"state":"NO_VERIFICADO","reason":"REMOTE_OBSERVATION_UNAVAILABLE"}
     body=json.dumps(receipt,ensure_ascii=False,sort_keys=True,allow_nan=False)+"\n"

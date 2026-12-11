@@ -1,4 +1,4 @@
-name: RC6 continuidad de posiciones READ_ONLY
+name: RC6 espera de salida natural READ_ONLY
 on:
   push:
     branches: [audit/rc6-wheel-handoff-20261211]
@@ -14,7 +14,7 @@ jobs:
       github.repository == 'mbalbo2023/Porota-trading' &&
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
