@@ -26,7 +26,7 @@ SNAPSHOT_KEYS = ("source", "observed_at", "symbol", "asset_class", "settlement",
 FILL_KEYS = ("paper_id", "source", "side", "filled_at", "quantity", "price", "costs", "slippage")
 COUNT_TABLES = {
     "history": ("market_historical_ohlcv", "history_versions_v2", "history_canonical_v2",
-                "history_legacy_versions_v2", "history_legacy_canonical_v2",
+                "history_versions_v2_legacy", "history_canonical_v2_legacy",
                 "history_batch_rows_v2", "history_checks_v2", "history_migration_quarantine_v2",
                 "historical_raw_archive", "history_local_daily_v1"),
     "paper": ("market_snapshots", "trade_gate_evaluations", "decision_evidence_snapshots",
@@ -189,7 +189,45 @@ def inspect(path, role, *, archived=False):
     return out
 
 
-def run(source, tree, image, product, attempt):
+def focus_metrics(path, role):
+    history = {
+        "legacy_versions": "SELECT count(*) FROM history_versions_v2_legacy",
+        "legacy_canonical": "SELECT count(*) FROM history_canonical_v2_legacy",
+        "quarantine": "SELECT reason, count(*) FROM history_migration_quarantine_v2 GROUP BY reason ORDER BY reason",
+        "version_source_counts": "SELECT source, count(*) FROM history_versions_v2 GROUP BY source ORDER BY source",
+        "indexes": """SELECT name, pgsize FROM dbstat('main', 1)
+                      WHERE name IN ('idx_candle_asof','idx_local_daily_session','idx_symbol_date') ORDER BY name""",
+    }
+    paper = {
+        "decision_payloads": """SELECT count(*), count(DISTINCT payload_sha256)
+                                  FROM decision_evidence_snapshots""",
+        "decision_capture_range": """SELECT min(captured_at), max(captured_at)
+                                        FROM decision_evidence_snapshots""",
+        "universe_metrics": "SELECT count(*), sum(length(CAST(detail AS BLOB))) FROM universe_cycle_metrics",
+        "indexes": """SELECT name, pgsize FROM dbstat('main', 1)
+                      WHERE name IN ('idx_candle_asof','idx_intraday_identity_time') ORDER BY name""",
+    }
+    required(not any(p.is_symlink() for p in (path, *path.parents)) and
+             stat.S_ISREG(path.lstat().st_mode), "SQLITE_SOURCE_UNVERIFIED")
+    result = {}
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.8)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("BEGIN")
+        for name, sql in (history if role == "history" else paper).items():
+            try:
+                output = bounded(db, sql, 17 if name == "decision_payloads" else 6)
+                if name in {"indexes", "quarantine", "version_source_counts"}:
+                    output = [(key if isinstance(key, str) and NAME.fullmatch(key) else "OTHER",
+                               count) for key, count in output[:36]]
+                result[name] = {"state": "OBSERVED", "rows": output}
+            except sqlite3.OperationalError:
+                result[name] = {"state": "BOUNDED_OR_UNAVAILABLE"}
+    return result
+
+
+def run(source, tree, image, product, attempt, operation="full"):
     uid = os.getuid()
     account = pwd.getpwuid(uid)
     required(uid == os.geteuid() == 1000 and account.pw_name == "porotaadmin"
@@ -219,8 +257,11 @@ def run(source, tree, image, product, attempt):
             ("history", ROOT / "data/market_history.db", cust / "history_44917242971/restore-check.sqlite"),
             ("paper", ROOT / DB_RELATIVE, cust / "observer_44918906718/restore-check.sqlite"),
         ):
-            result["databases"][role] = {"baseline": inspect(previous, role, archived=True),
-                                          "current": inspect(live, role)}
+            if operation == "retention":
+                result["databases"][role] = focus_metrics(live, role)
+            else:
+                result["databases"][role] = {"baseline": inspect(previous, role, archived=True),
+                                              "current": inspect(live, role)}
         latest, _ = read_release_state(identity)
         required(latest == current and database_snapshot(ROOT / DB_RELATIVE) == latest["database"],
                  "AUDIT_RUNTIME_CHANGED")

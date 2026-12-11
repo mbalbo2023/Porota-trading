@@ -1,4 +1,4 @@
-name: RC6 HISTORY y PAPER crecimiento SQLite READ_ONLY
+name: RC6 SQLite alcance de retención READ_ONLY
 on:
   push:
     branches: [audit/rc6-db-growth-btree-20261210]
@@ -30,7 +30,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Attribute storage to tables and indexes and check the scoped data contracts
+      - name: Measure exact repeated payloads, legacy rows and equivalent indexes
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -49,7 +49,7 @@ jobs:
           expected = tuple(os.environ[name] for name in names)
           payload = Path("scripts/rc6_database_growth_audit.py").read_bytes()
           with connection(os.environ) as (ssh, _, _):
-              result = ssh_run(ssh, ("python3", "-B", "-", *expected), data=payload, timeout=330)
+              result = ssh_run(ssh, ("python3", "-B", "-", *expected, "retention"), data=payload, timeout=125)
           if len(result.stdout) > 262144:
               raise ValueError("POROTA_STORAGE_AUDIT_RECEIPT_TOO_LARGE")
           try:
@@ -57,7 +57,7 @@ jobs:
           except (TypeError, ValueError):
               receipt = {"state": "NO_VERIFICADO", "reason": "POROTA_STORAGE_AUDIT_RECEIPT_UNAVAILABLE"}
           keys = ("source_sha", "source_tree", "image_id", "deployment_sha", "attempt")
-          output = Path(os.environ["RUNNER_TEMP"]) / "sqlite-growth-attribution.json"
+          output = Path(os.environ["RUNNER_TEMP"]) / "sqlite-retention-focus.json"
           output.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
           observed = (isinstance(receipt, dict) and result.returncode == 0
                       and receipt.get("state") == "OBSERVED"
@@ -71,7 +71,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sqlite-growth-attribution-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/sqlite-growth-attribution.json
+          name: sqlite-retention-focus-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sqlite-retention-focus.json
           retention-days: 30
           if-no-files-found: warn
