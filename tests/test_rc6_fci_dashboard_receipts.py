@@ -113,3 +113,18 @@ def test_same_day_subscription_shows_waiting_for_its_valuation_date(receipt):
     assert "Suscripción solicitada" in detail
     assert "desde el día siguiente" in detail
     assert "Fecha de valuación pendiente 2026-12-09" in detail
+
+
+def test_due_redemption_distinguishes_waiting_for_nav_from_waiting_for_the_window(receipt):
+    code = "FCI_NATIVE_PAPER_REDEMPTION_WAITING_NAV"
+    receipt.update(state="REDEEM_REQUESTED", code=code, native_symbols=1, native_ars=1,
+                   instrument_results=[{"symbol": "FUND", "state": "REDEEM_REQUESTED",
+                                        "code": code, "real_routes_used": [],
+                                        "lifecycle_state": "REDEEM_REQUESTED",
+                                        "expected_valuation_date": "2026-12-08",
+                                        "redemption_due_date": "2026-12-08",
+                                        "redemption_earliest_settlement_date": "2026-12-09"}])
+    page = render(receipt)
+    detail = page.select_one("[data-fci-symbol='FUND']").get_text(" ", strip=True)
+    assert "El efectivo espera la cuotaparte de su fecha de valuación" in detail
+    assert "Primera fecha posible de acreditación PAPER 2026-12-09" in detail

@@ -3778,7 +3778,7 @@ class PaperBroker:
     def _mark_equity_locked(self, quotes, as_of, c):
         measured_at = as_of or now_iso()
         opened, closed = self._positions_at(aware_datetime(measured_at), c)
-        results, quality, new_marks = {}, {}, []
+        results, quality, futures_pnl, new_marks = {}, {}, {}, []
         last_marks = {r["paper_id"]: r for r in c.execute("SELECT * FROM paper_position_marks")}
         for currency in sorted(CASH_CURRENCIES):
             exposure = unrealized = ZERO
@@ -3852,6 +3852,7 @@ class PaperBroker:
                 self.store, currency, measured_at, connection=c,
                 max_mark_age_seconds=self.quote_max_age_seconds)
             funds = fund_risk_snapshot(self.store, currency, measured_at, connection=c)
+            futures_pnl[currency] = futures["unrealized"]
             unrealized += futures["unrealized"]
             unrealized += funds["unrealized"]
             realized += futures["realized"] + funds["realized"]
@@ -3872,6 +3873,10 @@ class PaperBroker:
                       (currency,measured_at,*quality[currency]))
             mark = c.execute("INSERT INTO paper_equity_by_currency VALUES(NULL,?,?,?,?,?,?,?,?,?,?)",
                              (measured_at, currency, *(str(value) for value in values.values())))
+            c.execute("""INSERT INTO paper_equity_reconciliation (currency,equity_id,futures_unrealized_pnl)
+                      VALUES(?,?,?) ON CONFLICT(currency) DO UPDATE SET
+                      equity_id=excluded.equity_id,futures_unrealized_pnl=excluded.futures_unrealized_pnl""",
+                      (currency, mark.lastrowid, str(futures_pnl[currency])))
             if currency == "ARS":
                 from rc6_monthly_learning import record_equity_close
                 record_equity_close(c, equity_id=mark.lastrowid, measured_at=measured_at,

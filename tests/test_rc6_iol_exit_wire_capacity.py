@@ -96,23 +96,28 @@ def test_mature_ws_window_can_take_an_idle_focus_slot_while_exit_and_discovery_a
 
 
 def test_native_turn_uses_spare_capacity_after_a_spot_observation():
-    from bf_production_paper_observer import _scanner_quote_entry_options
+    from bf_production_paper_observer import _iol_activity_order, _scanner_quote_entry_options
 
-    keys = [(symbol, *GGAL[1:]) for symbol in ("GGAL", "BMA", "PAMP", "LOMA")]
+    keys = [(symbol, *GGAL[1:]) for symbol in ("GGAL", "BMA", "PAMP", "LOMA", "SUPV", "TECO2")]
     keys.append(("GD30", "BONOS", "BYMA", "ARS", "A-24HS"))
     exact = {(key[0], key[1], key[4]): key for key in keys}
-    exit_position, funded_spot, mature_spot, discovery, bond = exact
+    exit_position, funded_spot, mature_spot, discovery, observation, notified, bond = exact
     trades = [{"identity": exact[request], "state": "TRADE_OBSERVED", "trade_at": AT,
-               "received_at": AT, "scalping_span": request == mature_spot}
-              for request in (funded_spot, mature_spot, bond)]
+               "received_at": AT, "scalping_span": request == mature_spot,
+               **({"quote_at": AT, "spread_bps": 10} if request == observation else {})}
+              for request in (funded_spot, mature_spot, bond, observation, notified)]
     plan = {"pinned": [exit_position], "cold": [discovery],
             "opening_identities": [exit_position, funded_spot], "warm_slots": 2,
             "feasible": True, "iol_adaptive_batch": {"dispatch_limit": len(exact)}}
     chosen = prioritize_ws_reads(tuple(exact), plan, exact, [exit_position], trades, at=AT)
-    assert chosen == (exit_position, mature_spot, bond, funded_spot, discovery)
+    assert chosen == (exit_position, mature_spot, bond, funded_spot, observation, notified, discovery)
     assert plan["opening_identities"] == [exit_position, funded_spot]
-    assert plan["iol_signal_observation"] == [mature_spot, bond]
+    assert plan["iol_signal_observation"] == [mature_spot, bond, observation, notified]
     assert plan["iol_specialized_openings"] == [bond]
+
+    ordered, hits = _iol_activity_order(chosen, plan, [{"identity": exact[notified]}])
+    assert hits == 1
+    assert ordered == (exit_position, mature_spot, bond, funded_spot, notified, observation, discovery)
 
     def entry(request, confirmed):
         return _scanner_quote_entry_options(
@@ -124,6 +129,20 @@ def test_native_turn_uses_spare_capacity_after_a_spot_observation():
     assert entry(mature_spot, True)["allow_new_openings"] is False
     assert entry(bond, False)["allow_new_openings"] is False
     assert entry(bond, True)["allow_new_openings"] is True
+
+
+def test_stream_activity_can_advance_a_funded_identity_without_prior_trade():
+    from bf_production_paper_observer import _iol_activity_order
+
+    pending, observation = [(symbol, *GGAL[1:]) for symbol in ("BMA", "YPFD")]
+    funded, unfunded = [(key[0], key[1], key[4]) for key in (pending, observation)]
+    plan = {"opening_identities": [funded], "iol_adaptive_batch": {"dispatch_limit": 2},
+            "read_scopes": [{"request": funded, "identity": pending, "priority": "DISCOVERY"},
+                            {"request": unfunded, "identity": observation, "priority": "HOT"}]}
+
+    selected = (unfunded, funded)
+    assert _iol_activity_order(selected, plan, [{"identity": observation}]) == (selected, 1)
+    assert _iol_activity_order(selected, plan, [{"identity": pending}]) == ((funded, unfunded), 1)
 
 
 def test_receipt_publishes_effective_rate_and_measured_expirations_in_capacity_detail():

@@ -19,8 +19,8 @@ import stat
 from bs_instrument_contracts import aware_datetime, decimal_value
 from cg_paper_workspace import artifact_root, identity_from_connection, read_identity
 from co_market_sessions_hf6 import TZ
-from rc6_fund_nav_history import (business_date, digest, latest_eligible_nav, observed_history,
-                                 required_valuation_date, same_fund_description)
+from rc6_fund_nav_history import (SAME_DAY_NAV_CONFLICT, business_date, digest, latest_eligible_nav, observed_history,
+                                 required_valuation_date, same_day_nav_conflict, same_fund_description)
 from rc6_fund_paper_allocator import FundAllocationBudget, FundAllocationEvidence, FundNavMark
 from rc6_fund_paper_reconciler import FundClassEvidence, FundReceipt, fund_evidence_digest
 from rc6_fund_paper_strategy import (
@@ -42,6 +42,9 @@ MAX_REFERENCE = 8 * 1024 * 1024
 LOG = logging.getLogger("paper.fci")
 NATIVE_SCHEMA = "rc6.fci.native-paper-entry.v2"
 NATIVE_EVENT = "rc6.fci.native-paper-event.v2"
+NAV_MISSING = "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING"
+SUBSCRIPTION_WAITING_NAV = "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV"
+REDEMPTION_WAITING_NAV = "FCI_NATIVE_PAPER_REDEMPTION_WAITING_NAV"
 
 
 def _read(path, limit):
@@ -401,7 +404,7 @@ def _latest_native_mark(marks, minimum_day, at):
 
 def _native_source(ref, symbol, at):
     """Verify a native symbol without inventing a PPI/CAFCI class crosswalk."""
-    from rc6_fund_nav_history import SAME_DAY_NAV_CONFLICT, observed_iol_redemption_terms, same_day_nav_conflict
+    from rc6_fund_nav_history import observed_iol_redemption_terms
     asset = ref.get("fci_asset_references", {}).get(symbol)
     history = ref.get("fci_nav_histories", {}).get(symbol)
     read = ref.get("fci_nav_reads", {}).get(symbol)
@@ -436,7 +439,7 @@ def _native_source(ref, symbol, at):
     day = required_valuation_date(at)
     mark = _latest_native_mark(marks, day, at)
     if mark is None:
-        raise ValueError("FCI_NAV_REQUIRED_VALUATION_DAY_MISSING")
+        raise ValueError(NAV_MISSING)
     release = release_coordinates()
     if not release:
         raise ValueError("FCI_NATIVE_RELEASE_UNVERIFIED")
@@ -514,8 +517,6 @@ def _native_locked_decision(broker, db, source, at):
 
 def _native_mark(ref, entry, day, at, *, latest=False):
     """Read only the required dated mark, preserving its first knowledge clock."""
-    from rc6_fund_nav_history import SAME_DAY_NAV_CONFLICT, same_day_nav_conflict
-
     symbol = entry["symbol"]
     asset = ref.get("fci_asset_references", {}).get(symbol, {})
     history = ref.get("fci_nav_histories", {}).get(symbol, {})
@@ -532,8 +533,35 @@ def _native_mark(ref, entry, day, at, *, latest=False):
     marks = observed_history(history, symbol, "ARS", at)
     mark = _latest_native_mark(marks, day, at) if latest else marks.get(day.isoformat())
     if mark is None:
-        raise ValueError("FCI_NAV_REQUIRED_VALUATION_DAY_MISSING")
+        if not latest and day.isoformat() in history["marks"]:
+            raise ValueError(SAME_DAY_NAV_CONFLICT)
+        raise ValueError(NAV_MISSING)
     return mark
+
+
+def _native_obligation_mark(ref, entry, day, at, waiting_code):
+    try:
+        return _native_mark(ref, entry, day, at)
+    except ValueError as exc:
+        if str(exc) != NAV_MISSING:
+            raise
+    symbol = entry["symbol"]
+    read = ref.get("fci_nav_reads", {}).get(symbol)
+    history = ref["fci_nav_histories"][symbol]
+    # The ledger's valuation date becomes eligible on the next local day.
+    # A confirmed absence requires the collector's exact-dated empty response.
+    day_text = day.isoformat()
+    if (isinstance(read, dict)
+            and (read.get("symbol"), read.get("market"), read.get("currency")) == (symbol, "BCBA", "ARS")
+            and (read.get("state"), read.get("stage"), read.get("requested_valuation_date")) ==
+                ("NO_BARS_RETURNED", "DAILY_BARS", day_text)
+            and (history.get("requested_from"), history.get("requested_to"), history.get("last_read_state")) ==
+                (day_text, day_text, "NO_BARS_RETURNED")
+            and (read.get("attempted_at"), read.get("response_sha256")) ==
+                (history["last_read_at"], history["last_response_sha256"])
+            and aware_datetime(history["last_read_at"]).astimezone(TZ).date() > day):
+        raise ValueError(NAV_MISSING)
+    raise ValueError(waiting_code)
 
 
 def _native_event_detail(entry, *, mark=None, **values):
@@ -597,7 +625,7 @@ def native_advancement(store, db, lifecycle_id, at, ref):
             # The native NAV only becomes eligible after its ART valuation day.
             # Keep the original cash commitment until the dated value arrives.
             return proposed
-        mark = _native_mark(ref, entry, day, at)
+        mark = _native_obligation_mark(ref, entry, day, at, SUBSCRIPTION_WAITING_NAV)
         if state == "SUBSCRIBE_REQUESTED":
             add("PENDING")
         add("NAV_APPLIED", mark=mark)
@@ -608,14 +636,22 @@ def native_advancement(store, db, lifecycle_id, at, ref):
     if state in {"SETTLED", "NAV_MARKED"}:
         today = at.astimezone(TZ).date()
         day = business_date(today, -1)
-        latest_mark = _native_mark(ref, entry, day, at, latest=True)
-        last_mark = next(json.loads(row["detail_json"])["mark"] for row in reversed(rows)
-                         if "mark" in json.loads(row["detail_json"]))
-        if latest_mark["valuation_date"] > last_mark["valuation_date"]:
-            add("NAV_MARKED", mark=latest_mark)
         request_day = business_date(aware_datetime(opening["occurred_at"]).astimezone(TZ).date(),
                                     policy["holding_horizon_business_days"])
-        if today >= request_day and not _native_session_error(at, policy):
+        request_due = today >= request_day and not _native_session_error(at, policy)
+        try:
+            latest_mark = _native_mark(ref, entry, day, at, latest=True)
+        except ValueError as exc:
+            if not request_due or str(exc) != NAV_MISSING:
+                raise
+            # The established holding supplies the units. The next step
+            # requires the exact redemption-date NAV before any cash is credited.
+            latest_mark = None
+        last_mark = next(json.loads(row["detail_json"])["mark"] for row in reversed(rows)
+                         if "mark" in json.loads(row["detail_json"]))
+        if latest_mark is not None and latest_mark["valuation_date"] > last_mark["valuation_date"]:
+            add("NAV_MARKED", mark=latest_mark)
+        if request_due:
             due = business_date(today, entry["redemption_terms"]["business_days"])
             add("REDEEM_REQUESTED", units=settled["units"], due_date=due.isoformat())
         return proposed
@@ -627,7 +663,7 @@ def native_advancement(store, db, lifecycle_id, at, ref):
         if (local.date() <= request_day or local.date() < due or _native_session_error(at, policy, entry=False)
                 or local.strftime("%H:%M") < policy["settlement_hhmm"]):
             return []
-        mark = _native_mark(ref, entry, request_day, at)
+        mark = _native_obligation_mark(ref, entry, request_day, at, REDEMPTION_WAITING_NAV)
         value = _native_value(settled, mark)
         fee = Decimal(policy["redemption_fee_ars"])
         cash = (value - fee).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -795,7 +831,7 @@ def _native_tick(store, at, ref, report):
                 item.update(state=state, lifecycle_id=lifecycle["lifecycle_id"], code="FCI_NATIVE_PAPER_" + state)
                 if state in {"SUBSCRIBE_REQUESTED", "PENDING"} and result["idempotent"]:
                     valuation_day = aware_datetime(lifecycle["opening_at"]).astimezone(TZ).date()
-                    item.update(code="FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV", lifecycle_state=state,
+                    item.update(code=SUBSCRIPTION_WAITING_NAV, lifecycle_state=state,
                                 expected_valuation_date=valuation_day.isoformat())
                 elif state in {"REDEEM_REQUESTED", "REDEEMED"}:
                     requested_at = lifecycle["redemption_at"]
@@ -813,13 +849,16 @@ def _native_tick(store, at, ref, report):
         except Exception as exc:
             code = str(exc).split(" ", 1)[0]
             item["code"] = code if isinstance(exc, ValueError) and re.fullmatch(r"[A-Z][A-Z0-9_]{2,100}", code) else "FCI_RUNTIME_INPUT_OR_LEDGER_INVALID"
-            if item["code"] == "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING" and active:
+            wait_codes = {SUBSCRIPTION_WAITING_NAV, REDEMPTION_WAITING_NAV}
+            if active and item["code"] in wait_codes | {NAV_MISSING, SAME_DAY_NAV_CONFLICT}:
                 lifecycle = active[0]
                 event_at = (lifecycle["redemption_at"] if lifecycle["state"] == "REDEEM_REQUESTED"
                             else lifecycle["opening_at"] if lifecycle["state"] in {"SUBSCRIBE_REQUESTED", "PENDING"} else None)
                 if event_at:
-                    item.update(lifecycle_state=lifecycle["state"],
+                    item.update(lifecycle_id=lifecycle["lifecycle_id"], lifecycle_state=lifecycle["state"],
                                 expected_valuation_date=aware_datetime(event_at).astimezone(TZ).date().isoformat())
+                    if item["code"] in wait_codes:
+                        item["state"] = lifecycle["state"]
                 if lifecycle["state"] == "REDEEM_REQUESTED" and event_at:
                     item.update(_native_redemption_schedule(lifecycle["detail_json"], event_at))
         results.append(item)

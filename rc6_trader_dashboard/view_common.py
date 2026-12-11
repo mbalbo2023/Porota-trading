@@ -143,8 +143,14 @@ def source_detail(row):
     ) and (row.get(field.key) is not None or row.get(field.key + "_reason")))
 
 
-BALANCES = fields("currency|Moneda;measured_at|Corte del ledger|datetime;cash|Caja disponible|money;pending_proceeds|Cobros a liquidar|exact_cash;exposure|Exposición|money;equity|Patrimonio PAPER|money;valuation_state|Calidad de valuación|status")
-BALANCE_DETAIL = fields("caucion_principal|Capital en cauciones|money;caucion_accrued|Caución devengada|money;equity_adjustment|Ajuste implícito del corte|money;realized_pnl|PnL realizado acumulado|money;unrealized_pnl|PnL no realizado|money;freshness|Frescura del corte|status;stale_positions|Posiciones con marcas vencidas|number")
+BALANCES = fields("currency|Moneda;measured_at|Corte del ledger|datetime;cash|Caja disponible|exact_cash;"
+                  "pending_proceeds|Cobros a liquidar|exact_cash;exposure|Exposición|exact_cash;"
+                  "equity|Patrimonio PAPER|exact_cash;reconciliation_state|Conciliación;"
+                  "valuation_state|Calidad de valuación|status")
+BALANCE_DETAIL = fields("caucion_principal|Capital en cauciones|exact_cash;caucion_accrued|Caución devengada|exact_cash;"
+                        "futures_unrealized_pnl|PnL no realizado de futuros|exact_cash;"
+                        "realized_pnl|PnL realizado acumulado|money;unrealized_pnl|PnL no realizado|money;"
+                        "freshness|Frescura del corte|status;stale_positions|Posiciones con marcas vencidas|number")
 DAILY_RISK = fields("currency|Moneda;state|Riesgo diario|status;daily_pnl|PnL diario de DailyRisk|money;loss_budget|Presupuesto de pérdida|money;limit_pct|Límite hard (%)|percent")
 RISK_DETAIL = fields("baseline_equity|Patrimonio base diario|money;last_equity|Patrimonio actual|money;latched_at|Latched desde|time;evaluated_at|Evaluado|time;detail|Guard / motivo;daily_consumed|Riesgo usado|money;soft_stop|Soft stop;position_cap|Position cap;emergency_cap|Emergency cap;family_guards|Guards por familia;risk_per_trade|Riesgo por operación|money")
 PERFORMANCE = fields("currency|Moneda;strategy|Estrategia;net_pnl|PnL neto|money;first_opened_at|Primera apertura|datetime;sample_size|Muestra (trades)|number;costs|Costos|money;profit_factor|Profit factor|number")

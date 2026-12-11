@@ -5,7 +5,7 @@ provider calls. Missing data never becomes a measured zero or new authority.
 """
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 from datetime import date, datetime, timedelta, timezone
 from functools import cached_property
 import json
@@ -28,6 +28,7 @@ ROW_LIMIT = 10
 POSITION_FILTERS = {"q": "symbol", "family": "asset_class", "currency": "currency",
                     "market": "market", "strategy": "strategy_version", "settlement": "settlement"}
 PERIOD_SCOPE_ERROR = "El ledger no publica los campos requeridos para los filtros de cierres de este período."
+BALANCE_COMPONENTS = ("cash", "exposure", "pending_proceeds", "caucion_principal", "caucion_accrued")
 
 
 def contract_labels(metadata):
@@ -75,6 +76,30 @@ def decimal_add(a, b):
 def decimal_sign(value):
     amount = decimal_amount(value)
     return (1 if amount > 0 else -1 if amount < 0 else 0) if amount is not None else None
+
+
+def reconcile_balance(row, receipt):
+    same_mark = receipt.get("currency") == row["currency"] and receipt.get("equity_id") == row["id"]
+    futures = decimal_amount(receipt.get("futures_unrealized_pnl")) if same_mark else None
+    missing_futures = "Falta el PnL de futuros del mismo asiento de valuación."
+    missing_amounts = "Faltan importes válidos para conciliar el patrimonio del corte."
+    row.update(reconciliation_state=UNKNOWN, reconciliation_state_reason=missing_amounts,
+               reconciliation_delta_reason=missing_amounts,
+               futures_unrealized_pnl=str(futures) if futures is not None else None,
+               futures_unrealized_pnl_reason=missing_futures)
+    equity = decimal_amount(row.get("equity"))
+    components = [decimal_amount(row.get(key)) for key in BALANCE_COMPONENTS]
+    if equity is None or any(amount is None for amount in components):
+        return
+    try:
+        subtotal = sum(components)
+        if futures is None:
+            row.update(component_gap=str(equity - subtotal), reconciliation_state_reason=missing_futures)
+            return
+        delta = equity - (subtotal + futures)
+    except DecimalException:
+        return
+    row.update(reconciliation_delta=str(delta), reconciliation_state="Con diferencia" if delta else "Conciliado")
 
 
 def utc_clock(value):
@@ -159,6 +184,7 @@ TABLE_FIELDS = {
     "paper_fi_native_sales": "fill_id paper_id applied_at net_proceeds available_at settlement_basis",
     "paper_fills": "id paper_id source side filled_at quantity price costs slippage",
     "paper_equity_by_currency": "id measured_at currency cash exposure pending_proceeds caucion_principal caucion_accrued unrealized_pnl realized_pnl equity",
+    "paper_equity_reconciliation": "currency equity_id futures_unrealized_pnl",
     "paper_valuation_quality": "currency measured_at state stale_positions",
     "paper_daily_risk": "day currency baseline_equity limit_pct loss_budget last_equity daily_pnl state latched_at evaluated_at detail",
     "paper_supervisor_state": "id heartbeat_at state detail",
@@ -844,8 +870,6 @@ class Projection:
         return page
 
     def balances(self):
-        from bs_instrument_contracts import CASH_CURRENCIES
-
         s = self.store
         if not {"id", "currency", "measured_at"} <= s.columns("paper_equity_by_currency"):
             return Page("paper_equity_by_currency", reason="CURRENCY_LEDGER_UNAVAILABLE")
@@ -861,6 +885,8 @@ class Projection:
         quality = {r["currency"]: r for r in s.page("paper_valuation_quality").rows}
         if len(s.errors) != errors:
             return Page("paper_equity_by_currency + paper_valuation_quality", reason="CURRENCY_LEDGER_READ_ERROR")
+        receipt_rows = s.by_keys("paper_equity_reconciliation", "currency", [row["currency"] for row in rows])
+        receipts = {row["currency"]: row for row in receipt_rows}
         for row in rows:
             measured = utc_clock(row["measured_at"])
             mark_quality = quality.get(row["currency"], {})
@@ -874,7 +900,11 @@ class Projection:
                        qualification_as_of=mark_quality.get("measured_at"),
                        stale_positions=mark_quality.get("stale_positions"),
                        reserved=row.get("caucion_principal"), source="paper_equity_by_currency")
-        return Page("paper_equity_by_currency + paper_valuation_quality", rows, len(rows), "AVAILABLE")
+            reconcile_balance(row, receipts.get(row["currency"], {}))
+        source = "paper_equity_by_currency + paper_valuation_quality"
+        if receipts:
+            source += " + paper_equity_reconciliation"
+        return Page(source, rows, len(rows), "AVAILABLE")
 
     def cauciones(self, decisions=False):
         """Read recorded PAPER placements or decisions, never calculate a live quote."""

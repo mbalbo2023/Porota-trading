@@ -85,7 +85,9 @@ def test_cash_uses_one_currency_cut_and_pages_partial_t1_receipts(dashboard, mon
                            (str(index), currency))
     summary = page(dashboard, "/riesgo")
     assert "Cobros a liquidar" in summary and "315.363,2885 ARS" in summary
-    assert "Corte del ledger" in summary and "Ajuste implícito del corte 2,50 ARS" in summary
+    assert "Corte del ledger" in summary and "Diferencia antes de cotejar futuros 2,5000 ARS" in summary
+    assert "Falta el PnL de futuros del mismo asiento de valuación" in summary
+    assert "Ajuste implícito del corte" not in summary
     assert "otro corte de valuación" in summary and "OTHER_CUT" not in summary
     assert not any("paper_sale_receivables" in query or "paper_spot_sales" in query for query in traces)
 
@@ -113,6 +115,41 @@ def test_cash_uses_one_currency_cut_and_pages_partial_t1_receipts(dashboard, mon
     modeled_only = page(dashboard, "/riesgo", **filters)
     assert "Frontera cumplida · liberación de caja sin verificar" in modeled_only
     assert "Disponible tras completar" not in modeled_only
+
+
+def test_equity_reconciliation_uses_the_receipt_for_the_exact_valuation(tmp_path, monkeypatch):
+    path = tmp_path / "paper.db"
+    store = PaperStore(str(path))
+    monkeypatch.setattr(routes, "Store", lambda path: Store(path, now=AT))
+    with store.connect() as db:
+        for currency, future_pnl in (("ARS", "0.020"), ("USD", "0.021"), ("USD_MEP", "0.020"), ("USD_CCL", "NaN")):
+            values = (STAMP, currency)
+            insert = """INSERT INTO paper_equity_by_currency (measured_at,currency,cash,exposure,
+              pending_proceeds,caucion_principal,caucion_accrued,unrealized_pnl,realized_pnl,equity)
+              VALUES (?,?,'1000','100','20','30','0.005','2','4','1150.025')"""
+            mark = db.execute(insert, values)
+            db.execute("INSERT INTO paper_equity_reconciliation (currency,equity_id,futures_unrealized_pnl) VALUES (?,?,?)",
+                       (currency, mark.lastrowid, future_pnl))
+            if currency == "USD_MEP":
+                db.execute(insert, values)  # Same clock, newer valuation without its own receipt.
+
+    with Store(path, now=AT) as reader:
+        balances = {row["currency"]: row for row in Projection(reader).balances().rows}
+    assert balances["ARS"]["reconciliation_state"] == "Conciliado"
+    assert balances["ARS"]["reconciliation_delta"] == "0.000"
+    assert balances["USD"]["reconciliation_state"] == "Con diferencia"
+    assert balances["USD"]["reconciliation_delta"] == "-0.001"
+    for currency in ("USD_MEP", "USD_CCL"):
+        assert balances[currency]["reconciliation_state"] == "NO_VERIFICADO"
+        assert balances[currency]["component_gap"] == "0.020"
+        assert balances[currency].get("reconciliation_delta") is None
+    summary = page(path, "/riesgo")
+    assert "Diferencia de conciliación -0,001 USD" in summary
+    assert "PnL no realizado de futuros 0,021 USD" in summary
+    home, _ = routes.build_page("/", {}, path)
+    cards = BeautifulSoup(home, "html.parser").select(".metric-card")
+    usd = next(card for card in cards if card.h2.get_text(strip=True) == "Patrimonio PAPER · USD")
+    assert "Con diferencia" in usd.get_text(" ", strip=True)
 
 
 def test_exposure_currency_bookmark_is_visible_paginated_and_local(dashboard):

@@ -112,13 +112,16 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
         intraday_rows = []
         snapshot_rows = []
         iol_windows = {}
+        iol_capacity_cycles = []
+        if market_provider == "IOL_REST":
+            from .iol_capacity import read_cycles, safe_iol_capacity
+
+            iol_capacity_cycles = read_cycles(connection, through=at)
         if market_provider == "IOL_REST" and "market_snapshots" in tables:
             from be_paper_engine import PaperStore
             from rc6_iol_intraday import FRESH_SECONDS, inputs, quote_matches, read_windows
             from rc6_signal_contracts import event_window_contract
-            from .iol_capacity import read_cycles, safe_iol_capacity
-
-            capacity = safe_iol_capacity(read_cycles(connection, through=at), as_of=at)
+            capacity = safe_iol_capacity(iol_capacity_cycles, as_of=at)
             identities = capacity.get("measured_identities")
             if live_selection and identities is None:
                 # No identity can enter the live selector using an
@@ -278,7 +281,7 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
             diagnostics["transform_elapsed_ms"] = round((monotonic()-transform_started)*1000, 3)
         return {"catalog": catalog, "full_catalog": None if live_selection else catalog_rows,
                 "opened": opened, "observations": observations,
-                "iol_windows": iol_windows,
+                "iol_windows": iol_windows, "iol_capacity_cycles": iol_capacity_cycles,
                 "catalog_view": "ALL_READY_PAPER_IDENTITIES; financial catalogue unchanged",
                 "observation_read_truncated": truncated,
                 "safety": {"mode": "PRODUCTION_PAPER", "real_orders_sent": 0,

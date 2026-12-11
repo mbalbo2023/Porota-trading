@@ -177,8 +177,12 @@ def render(p, destination, tab):
         currency = row["currency"]
         measured_at = clock(row.get("measured_at"))
         reserved = number(row.get("reserved"))
-        cards.extend((metric("Patrimonio PAPER · " + currency, row.get("equity"), "Medición " + measured_at if measured_at != UNKNOWN else "La fila no incluye una hora de medición válida.", kind="money", currency=currency),
-                      metric("Caja disponible · " + currency, row.get("cash"), "Reservada · " + reserved if reserved != UNKNOWN else "La fila no acredita el importe reservado.", kind="money", currency=currency),
+        measurement = "Medición " + measured_at if measured_at != UNKNOWN else "Hora de medición sin acreditar"
+        reconciliation = row["reconciliation_state"]
+        if reconciliation == UNKNOWN:
+            reconciliation = "Conciliación sin acreditar"
+        cards.extend((metric("Patrimonio PAPER · " + currency, row.get("equity"), f"{measurement} · {reconciliation}", kind="money", currency=currency),
+                      metric("Caja disponible · " + currency, row.get("cash"), "Reservada en cauciones · " + reserved if reserved != UNKNOWN else "El corte carece del capital en cauciones.", kind="money", currency=currency),
                       metric("Exposición · " + currency, row.get("exposure"), "Consultá el corte de límites en Riesgo.", kind="money", currency=currency)))
     if not balances.rows:
         cards.append(metric("Patrimonio / caja por moneda", None, balances.reason or "Ledger por moneda no publicado"))

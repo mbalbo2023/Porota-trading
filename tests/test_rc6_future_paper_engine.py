@@ -5,7 +5,7 @@ from decimal import Decimal
 import pytest
 
 from be_paper_engine import PaperBroker, PaperStore, Quote
-from bs_instrument_contracts import InstrumentContract
+from bs_instrument_contracts import CASH_CURRENCIES, InstrumentContract
 from rc6_paper_family_lifecycle import future_cash_effect, future_positions
 from rc6_ppi_future_contract_policy import standard_dlr_terms
 
@@ -139,6 +139,14 @@ def test_future_open_mark_eod_close_uses_specialized_ledger_and_no_real_routes(t
     assert D(active[0]["unrealized_pnl"]) > 0
     risk = b.daily_risk.evaluate(clock[0], quotes={"DLR/OCT26": quote(clock[0], bid="1520", ask="1521")})
     assert risk["ARS"]["state"] == "READY"
+    b.mark_equity({}, as_of=clock[0])
+    with b.store.connect() as c:
+        mark = c.execute("""SELECT e.id,e.currency,e.measured_at,r.futures_unrealized_pnl
+            FROM paper_equity_reconciliation r JOIN paper_equity_by_currency e ON e.id=r.equity_id
+            WHERE r.currency='ARS'""").fetchone()
+        marked_id = mark["id"]
+        assert mark["currency"] == "ARS" and mark["measured_at"] == clock[0]
+        assert D(mark["futures_unrealized_pnl"]) == D(active[0]["unrealized_pnl"])
 
     clock[0] = "2026-10-05T14:50:00-03:00"
     b._on_future_quote(quote(clock[0], bid="1520", ask="1521"))
@@ -150,7 +158,12 @@ def test_future_open_mark_eod_close_uses_specialized_ledger_and_no_real_routes(t
     assert metadata["terminal_state"] == "CLOSE"
     assert D(metadata["realized_pnl"]) != 0
 
+    b.mark_equity({}, as_of=clock[0])
     with b.store.connect() as c:
+        mark = c.execute("""SELECT equity_id,futures_unrealized_pnl FROM paper_equity_reconciliation
+            WHERE currency='ARS'""").fetchone()
+        assert mark["equity_id"] > marked_id and D(mark["futures_unrealized_pnl"]) == 0
+        assert c.execute("SELECT COUNT(*) FROM paper_equity_reconciliation").fetchone()[0] == len(CASH_CURRENCIES)
         events = [dict(row) for row in c.execute(
             "SELECT * FROM paper_family_lifecycle_events WHERE family='FUTUROS'")]
     assert events

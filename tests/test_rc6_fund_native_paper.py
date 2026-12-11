@@ -19,7 +19,7 @@ from bv_paper_runtime import broker_from_environment
 import rc6_fund_paper_runtime as runtime
 import rc6_paper_family_lifecycle as lifecycle
 import rc6_paper_admission_gate as spot_gate
-from rc6_fund_nav_history import frozen_histories, frozen_native_assets, merge_history
+from rc6_fund_nav_history import frozen_histories, frozen_native_assets, market_capture, merge_history
 from scripts import rc6_operator_paper_rearm as operator
 from tests.test_rc6_a180_operator_rearm import prepared
 from tests.test_rc6_iol_native_fund_history import capture, bar
@@ -158,12 +158,10 @@ def test_postclose_native_fund_handoff_preserves_and_resumes_all_five_liabilitie
     clock[0] = handoff_at
     cutoff = datetime.fromisoformat(clock[0])
     pending = tick()
-    same_day = cutoff.date().isoformat() == OPEN[:10]
-    expected_code = ("FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV" if same_day
-                     else "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING")
+    expected_code = "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV"
     assert pending["code"] == expected_code
     for row in pending["instrument_results"]:
-        assert row["state"] == ("SUBSCRIBE_REQUESTED" if same_day else "HOLD")
+        assert row["state"] == "SUBSCRIBE_REQUESTED"
         assert row["code"] == expected_code
         assert row["lifecycle_state"] == "SUBSCRIBE_REQUESTED"
         assert row["expected_valuation_date"] == OPEN[:10]
@@ -214,7 +212,7 @@ def test_postclose_native_fund_handoff_preserves_and_resumes_all_five_liabilitie
     clock[0] = "2026-12-11T10:00:00-03:00"
     missing = {row["symbol"]: row for row in tick()["instrument_results"]}
     for symbol in funds:
-        assert missing[symbol]["code"] == "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING"
+        assert missing[symbol]["code"] == "FCI_NATIVE_PAPER_REDEMPTION_WAITING_NAV"
         assert missing[symbol]["lifecycle_state"] == "REDEEM_REQUESTED"
         assert missing[symbol]["expected_valuation_date"] == "2026-12-10"
         publish("2026-12-10", "11", symbol=symbol, description=assets[symbol]["description"])
@@ -230,6 +228,75 @@ def test_postclose_native_fund_handoff_preserves_and_resumes_all_five_liabilitie
         assert executor.advance_native_fund(key)["idempotent"]
         assert states(store, key).count("REDEEMED") == 1
     assert broker._cash(clock[0], "ARS") == closing_cash
+
+
+def test_subscription_missing_nav_requires_a_verified_empty_read_for_its_date(native):
+    store, broker, clock, path, publish, tick, _ = native
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    clock[0] = "2026-12-10T10:00:00-03:00"
+    day = date.fromisoformat(OPEN[:10])
+    ref = publish(empty=True)
+    waiting = "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV"
+    assert tick()["code"] == waiting  # A generic refresh is separate from the exact-date lookup.
+
+    identity = {"symbol": SYMBOL, "market": "BCBA", "currency": "ARS"}
+    ref["fci_nav_reads"][SYMBOL] = {**identity, "requested_valuation_date": day.isoformat(),
+        "state": "DEFERRED", "stage": "DAILY_BARS", "attempted_at": clock[0],
+        "scope": "SHARED_SOURCE", "retry_policy": "NEXT_NORMAL_COLLECTOR_TICK"}
+    path.write_text(json.dumps(ref))
+    assert tick()["code"] == waiting
+
+    clock[0] = "2026-12-10T11:05:00-03:00"
+    exact = market_capture({**identity, "type": "FCI", "description": DESCRIPTION},
+                           {**identity, "bars": [], "total_bars": 0}, day, day,
+                           received_at=datetime.fromisoformat(clock[0]))
+    ref["fci_nav_histories"][SYMBOL] = merge_history(ref["fci_nav_histories"][SYMBOL], exact)
+    exact_read = {**identity, "requested_valuation_date": day.isoformat(), "state": "NO_BARS_RETURNED",
+                  "stage": "DAILY_BARS", "attempted_at": clock[0], "response_sha256": "0" * 64}
+    ref["fci_nav_reads"][SYMBOL] = exact_read
+    path.write_text(json.dumps(ref))
+    assert tick()["code"] == waiting  # The exact receipt must bind to the captured response.
+
+    exact_read["response_sha256"] = exact["last_response_sha256"]
+    path.write_text(json.dumps(ref))
+    result = tick()["instrument_results"][0]
+    assert result["code"] == "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING"
+    assert result["state"] == "HOLD"
+    assert result["expected_valuation_date"] == day.isoformat()
+    assert result["lifecycle_id"] == KEY
+    assert result["lifecycle_state"] == "SUBSCRIBE_REQUESTED"
+    assert result["nav_valuation_date"] == "2026-12-04"
+    assert states(store) == ["SUBSCRIBE_REQUESTED"]
+    assert broker._cash(clock[0], "ARS") == Decimal("999000")
+
+
+def test_due_redemption_intent_does_not_wait_for_an_optional_daily_mark(native):
+    store, broker, clock, _, publish, tick, _ = native
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    clock[0] = "2026-12-10T16:00:00-03:00"
+    publish("2026-12-09", "10")
+    assert tick()["state"] == "SETTLED"
+    assert tick()["state"] == "SETTLED"  # The request still has a cutoff.
+
+    clock[0] = "2026-12-11T10:00:00-03:00"
+    result = tick()
+    assert result["state"] == "REDEEM_REQUESTED"
+    assert result["expected_valuation_date"] == "2026-12-11"
+    assert "NAV_MARKED" not in states(store)
+    assert broker._cash(clock[0], "ARS") == Decimal("999000")
+
+    clock[0] = "2026-12-14T10:00:00-03:00"
+    publish("2026-12-10", "20")
+    result = tick()
+    assert result["state"] == "REDEEM_REQUESTED"
+    assert result["code"] == "FCI_NATIVE_PAPER_REDEMPTION_WAITING_NAV"
+    assert broker._cash(clock[0], "ARS") == Decimal("999000")
+    publish("2026-12-11", "11")
+    assert tick()["state"] == "REDEEMED"
+    assert broker._cash(clock[0], "ARS") == Decimal("1000100")
+    assert states(store).count("REDEEMED") == 1
+    with store.connect() as db:
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("when,settled", [

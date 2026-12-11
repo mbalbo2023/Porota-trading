@@ -734,11 +734,6 @@ class ShadowRuntime:
         return reports, errors
 
     def _capacity(self, *, as_of=None, capacity_policy=None):
-        if self.market_provider == "IOL_REST":
-            from contextlib import closing
-            from rc6_dynamic_universe.iol_capacity import read_cycles
-            with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True, timeout=.05)) as connection:
-                return read_cycles(connection)
         if (capacity_policy or {}).get("status") == "APPROVED_DYNAMIC":
             return self.capacity_controller.validated_report(
                 as_of, expected_fingerprint=capacity_policy["fingerprint"])
@@ -858,7 +853,9 @@ class ShadowRuntime:
             # checkpoint, independent of the planner's capacity fingerprint.
             started = previous.get("started_at", at.isoformat())
             context = session_context(at)
-            capacity = self._capacity(as_of=at, capacity_policy=capacity_policy)
+            iol_cycles = inputs.pop("iol_capacity_cycles")
+            capacity = (iol_cycles if self.market_provider == "IOL_REST" else
+                        self._capacity(as_of=at, capacity_policy=capacity_policy))
             measured("state_and_inputs")
             freeze_name = "preopen-" + context["session"] + ".json.gz"
             frozen = files.read(freeze_name, compact_preopen=True)

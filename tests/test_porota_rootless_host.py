@@ -1314,6 +1314,40 @@ class DeploymentFailureTests(unittest.TestCase):
         self.assertEqual(marker.read_text(), '{"validation_status":"VALIDADO_RUNTIME"}\n')
         self.assertFalse(manager.receipt["transition_started"])
         self.assertTrue(manager.docker.containers["3" * 64]["State"]["Running"])
+        self.assertEqual(manager.receipt["phase"], "PAPER_EXIT_CONTINUITY_PREFLIGHT")
+        self.assertNotIn(("image", "load"), [command[:2] for command in manager.docker.calls])
+
+    def test_open_spot_blocks_before_docker_load(self):
+        manager = self.manager(previous=True)
+        with sqlite3.connect(self.root / host.DB_RELATIVE) as ledger:
+            ledger.execute("INSERT INTO paper_positions VALUES('OPEN')")
+
+        with self.assertRaisesRegex(host.Hold, "PAPER_EXIT_CONTINUITY_OPEN_SPOT"):
+            manager.deploy(self.root, SHA, TREE, "next")
+
+        self.assertEqual(manager.receipt["phase"], "PAPER_EXIT_CONTINUITY_PREFLIGHT")
+        self.assertFalse(manager.receipt["transition_started"])
+        self.assertNotIn(("image", "load"), [command[:2] for command in manager.docker.calls])
+        self.assertTrue(manager.docker.containers["3" * 64]["State"]["Running"])
+
+    def test_spot_opening_after_read_only_preflight_still_blocks_cutover(self):
+        manager = self.manager(previous=True)
+        load = manager.docker.call
+
+        def open_spot_during_load(*args, **kwargs):
+            if args[:2] == ("image", "load"):
+                with sqlite3.connect(self.root / host.DB_RELATIVE, timeout=0) as ledger:
+                    ledger.execute("INSERT INTO paper_positions VALUES('OPEN')")
+            return load(*args, **kwargs)
+
+        with patch.object(manager.docker, "call", side_effect=open_spot_during_load):
+            with self.assertRaisesRegex(host.Hold, "PAPER_EXIT_CONTINUITY_OPEN_SPOT"):
+                manager.deploy(self.root, SHA, TREE, "next")
+
+        self.assertEqual(manager.receipt["phase"], "PAPER_EXIT_CONTINUITY")
+        self.assertFalse(manager.receipt["transition_started"])
+        self.assertTrue(manager.docker.containers["3" * 64]["State"]["Running"])
+        self.assertEqual(manager.receipt["cleanup"]["state"], "COMPLETE")
 
     def test_flat_cutover_holds_paper_writer_reservation_until_observer_stops(self):
         manager = self.manager(previous=True)

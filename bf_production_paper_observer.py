@@ -2756,9 +2756,24 @@ def _iol_activity_order(symbols, plan, trades):
     scopes = {tuple(row["request"]): row for row in plan.get("read_scopes", ())}
     hit = {request for request in symbols
            if tuple(scopes.get(request, {}).get("identity") or ()) in candidates}
-    return tuple(sorted(symbols, key=lambda request: (
-        scopes.get(request, {}).get("priority") != "OPENED_CRITICAL",
-        request not in hit, scopes.get(request, {}).get("priority") != "HOT"))), len(hit)
+    protected = set()
+    if plan.get("iol_adaptive_batch"):
+        opening = set(map(tuple, plan.get("opening_identities", ())))
+        protected.update(request for request in opening if request in hit or
+                         scopes.get(request, {}).get("priority") in {"WARM", "HOT", "STRATEGY_HOT"})
+        protected.update(map(tuple, plan.get("iol_specialized_openings", ())))
+        specialized = plan.get("iol_specialized_turn") or {}
+        for request in (plan.get("iol_mature_turn"), specialized.get("planned")):
+            if request:
+                protected.add(tuple(request))
+
+    def order(request):
+        priority = scopes.get(request, {}).get("priority")
+        reserved = request in protected
+        return (priority != "OPENED_CRITICAL", not reserved,
+                not reserved and request not in hit, not reserved and priority != "HOT")
+
+    return tuple(sorted(symbols, key=order)), len(hit)
 
 
 def _refresh_iol_trade_before_dispatch(reader, identity, state, trade_at, now):

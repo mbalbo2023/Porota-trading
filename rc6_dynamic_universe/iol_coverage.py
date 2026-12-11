@@ -125,6 +125,8 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
         for request in ordered_chosen if request in identities]
     if adaptive:
         _assign_signal_observations(plan, matched)
+        if preferred in chosen:
+            plan["iol_mature_turn"] = preferred
     plan["iol_dynamic_selection"] = {"status": "APPLIED" if selected else "BASELINE",
         "source": "IOL_WEBSOCKET", "warm_slots": sum(p == "WARM" for p in selected.values()),
         "hot_slots": sum(p == "HOT" for p in selected.values()), "promoted_slots": len(selected),

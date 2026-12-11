@@ -105,6 +105,52 @@ def test_iol_worker_keeps_native_samples_without_using_ppi_capacity(tmp_path, mo
     assert not row["entry_authority"] and report["real_orders_sent"] == 0
 
 
+@pytest.mark.parametrize("cutoff_seconds", [70, 100])
+def test_iol_worker_plans_with_the_same_capacity_cut_as_its_observation_snapshot(
+        tmp_path, monkeypatch, cutoff_seconds):
+    from rc6_dynamic_universe.iol_capacity import cycle_evidence
+    from rc6_shadow_runtime import worker as runtime
+
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    store, assets = make_store(tmp_path, count=2)
+    worker = ShadowRuntime(store.path, evidence_root=tmp_path / "shadow", source_roots=[])
+    worker.tick(PRE)
+    generation = "a" * 64
+    budget = {"calls_per_minute": 40, "scanner_batch_limit": 5, "scanner_calls_per_instrument": 3,
+              "planned_exit_calls": 2, "batches_per_minute": 2}
+
+    def record_cycle(index):
+        at = OPEN + timedelta(seconds=30 * index + 1)
+        encoded_at = at.isoformat()
+        metrics = {"provider": "IOL_REST", "authenticated": True, "trade_stream_state": "SUBSCRIBED",
+                   "session_generation": generation, "wire_attempts": 6 * index, "rate_limited_attempts": 0}
+        pairs = [[identity(a), encoded_at, encoded_at, encoded_at, generation] for a in assets]
+        receipt = cycle_evidence(metrics, pairs, budget, complete=True)
+        with store.connect() as c:
+            c.execute("""INSERT INTO universe_cycle_metrics
+                (started_at,finished_at,eligible_total,selected_count,successful_count,failed_count,
+                 duration_seconds,cursor_before,cursor_after,recommended_limit,detail)
+                VALUES (?,?,2,2,2,0,0,0,0,5,?)""",
+                (encoded_at, encoded_at, json.dumps({"iol_capacity_cycle": receipt})))
+
+    for index in range(3):
+        record_cycle(index)
+    original_read = runtime.read_runtime
+
+    def append_after_snapshot(*args, **kwargs):
+        report = original_read(*args, **kwargs)
+        record_cycle(3)
+        return report
+
+    monkeypatch.setattr(runtime, "read_runtime", append_after_snapshot)
+    at = OPEN + timedelta(seconds=cutoff_seconds)
+    report = worker.tick(at, live_selection=True)
+    for engine in report["engines"].values():
+        assert engine["capacity"]["safe_limit"] == 1
+        assert engine["capacity"]["generated_at"] == (OPEN + timedelta(seconds=61)).isoformat()
+    assert report["provider_requests"] == report["real_orders_sent"] == 0
+
+
 def test_outside_preopen_native_discovery_promotes_warm_then_hot_never_opens(tmp_path, monkeypatch):
     from rc6_dynamic_universe import live
     store, assets = make_store(tmp_path)
