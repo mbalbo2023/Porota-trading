@@ -101,6 +101,100 @@ def materialize(store, root, **kwargs):
     return retrospective.materialize(db_path=store.path, at=AT + timedelta(minutes=1), root=root, **kwargs)
 
 
+REJECTED_KEY = ("GGAL", "ACCIONES", "BYMA", "USD", "A-24HS")
+MISSING_KEY = ("AAPL", "CEDEARS", "BYMA", "ARS", "A-24HS")
+
+
+def census_receipt(at, *, prioritized=True):
+    cases = [{"identity": list(key), "result": "EVALUATED"} for key in KEYS]
+    cases.extend([
+        {"identity": list(REJECTED_KEY), "result": "IOL_CATALOG_IDENTITY_NOT_ELIGIBLE",
+         "source": "IOL_REST_TRADE_SAMPLE", "local_trade_at": scalping._stamp(at - timedelta(seconds=2))},
+        {"identity": list(MISSING_KEY), "result": "NO_LOCAL_RECEIPT_FOR_EXACT_IDENTITY",
+         "source": None, "local_trade_at": None},
+    ])
+    return {"evaluated_at": scalping._stamp(at), "evaluated": [list(key) for key in KEYS],
+            "evaluated_count": len(KEYS), "incomplete": False, "variant_results": cases,
+            "prioritized_count": len(cases) if prioritized else None,
+            "observed": [case["identity"] for case in (cases[:-1] if prioritized else cases)]}
+
+
+def add_census_receipt(store, at, detail, *, replace=False):
+    sql = "INSERT OR REPLACE" if replace else "INSERT"
+    with store.connect() as db:
+        return db.execute(f"{sql} INTO intraday_scalping_iol_cycles VALUES(?,?,?,?)",
+            (scalping._stamp(at), scalping._stamp(at + timedelta(seconds=1)), len(KEYS),
+             json.dumps(detail))).lastrowid
+
+
+def test_census_exports_exact_rejections_and_keeps_evaluated_holds(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    rowid = add_census_receipt(store, AT, census_receipt(AT), replace=True)
+    report = body(materialize(store, tmp_path / "reports"))
+    census = report["pre_evaluation_census"]
+    assert census["motor"] == "SCALPING"
+    day = census["by_art_day"]["2026-12-04"]
+    assert day["state"] == "COMPLETE" and day["excluded_total"] == 2
+    assert day["assessed"] == 4 and day["evaluation_claims"] == 2
+    assert day["excluded_by_family_and_reason"] == {
+        "ACCIONES": {"IOL_CATALOG_IDENTITY_NOT_ELIGIBLE": 1},
+        "CEDEARS": {"NO_LOCAL_RECEIPT_FOR_EXACT_IDENTITY": 1},
+    }
+    assert census["state"] == "PARTIAL" and census["excluded_total"] is None
+    assert census["by_art_day"]["2026-12-03"]["gaps"] == {"VARIANT_RESULTS_MISSING": 1}
+    assert report["counts"]["exactly_linked_candidates"] == 2
+    assert all(row["action"] == "HOLD" for row in report["candidate_records"])
+    cycle = next(row for row in report["cycle_records"] if row["source_rowid"] == rowid)
+    assert len(cycle["source_sha256"]) == 64
+    exclusions = {tuple(row["identity"]): row for row in cycle["pre_evaluation_exclusions"]}
+    assert set(exclusions) == {REJECTED_KEY, MISSING_KEY}
+    assert exclusions[REJECTED_KEY] == {
+        "identity": list(REJECTED_KEY), "at": scalping._stamp(AT), "stage": "PRE_EVALUATION",
+        "reason": "IOL_CATALOG_IDENTITY_NOT_ELIGIBLE", "data_source": "IOL_REST_TRADE_SAMPLE",
+        "local_trade_at": scalping._stamp(AT - timedelta(seconds=2)),
+    }
+    assert exclusions[MISSING_KEY]["data_source"] is None and exclusions[MISSING_KEY]["local_trade_at"] is None
+
+
+@pytest.mark.parametrize("gap", ["incomplete", "count", "duplicate", "legacy", "clock", "payload"])
+def test_census_keeps_partial_data_out_of_certified_totals(tmp_path, monkeypatch, gap):
+    store = setup(tmp_path, monkeypatch)
+    add_census_receipt(store, AT, census_receipt(AT), replace=True)
+    at = AT + timedelta(seconds=10)
+    detail = census_receipt(at)
+    if gap == "incomplete":
+        detail["incomplete"] = True
+    elif gap == "count":
+        detail["prioritized_count"] += 1
+    elif gap == "duplicate":
+        detail["variant_results"][-1]["identity"] = list(REJECTED_KEY)
+    elif gap == "legacy":
+        del detail["variant_results"]
+    elif gap == "clock":
+        detail["evaluated_at"] = scalping._stamp(at + timedelta(seconds=2))
+    else:
+        detail["ignored"] = "X" * retrospective.MAX_CELL
+    add_census_receipt(store, at, detail)
+    day = body(materialize(store, tmp_path / "reports"))["pre_evaluation_census"]["by_art_day"]["2026-12-04"]
+    assert day["state"] == "PARTIAL" and day["excluded_total"] is None
+    assert day["excluded_observed"] == 2 and day["cycles_reconciled"] == 1
+    assert sum(day["gaps"].values()) == 1
+
+
+def test_census_totals_include_repeated_keys_and_survive_detail_budget(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    add_census_receipt(store, AT, census_receipt(AT), replace=True)
+    at = AT + timedelta(seconds=10)
+    add_census_receipt(store, at, census_receipt(at, prioritized=False))
+    monkeypatch.setattr(retrospective, "MAX_DETAIL", 1)
+    report = body(materialize(store, tmp_path / "reports"))
+    day = report["pre_evaluation_census"]["by_art_day"]["2026-12-04"]
+    assert day["state"] == "COMPLETE" and day["excluded_total"] == 4
+    assert day["excluded_by_family_and_reason"]["ACCIONES"]["IOL_CATALOG_IDENTITY_NOT_ELIGIBLE"] == 2
+    assert day["exclusion_rows_exported"] == day["exclusion_rows_omitted"] == 2
+    assert report["coverage"]["detail_truncated"]
+
+
 def assert_accounted(report):
     accounting = report["coverage"]["row_accounting"]
     assert accounting["candidate_source_rows_visited"] == accounting["candidate_source_rows_accounted"]
