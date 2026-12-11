@@ -1,4 +1,4 @@
-name: RC6 confirm exact wheel evidence READ_ONLY
+name: RC6 verify the BBAR source and PAPER gate READ_ONLY
 on:
   push:
     branches: [audit/rc6-dashboard-wheel-20261211]
@@ -27,12 +27,12 @@ jobs:
           DO_USER: ${{ secrets.DO_USER }}
           DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        run: PYTHONPATH="$GITHUB_WORKSPACE" python3 -B ops/rc6_wheel_facts_20261211.py "$RUNNER_TEMP/rc6-wheel-facts.json"
+        run: PYTHONPATH="$GITHUB_WORKSPACE" python3 -B ops/rc6_bbar_gate_20261211.py "$RUNNER_TEMP/rc6-bbar-gate.json"
       - name: Preserve the minimized receipt
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-wheel-facts-${{ github.run_id }}
-          path: ${{ runner.temp }}/rc6-wheel-facts.json
+          name: rc6-bbar-gate-${{ github.run_id }}
+          path: ${{ runner.temp }}/rc6-bbar-gate.json
           retention-days: 14
           if-no-files-found: error
