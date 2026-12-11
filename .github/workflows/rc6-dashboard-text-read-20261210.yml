@@ -1,0 +1,58 @@
+name: RC6 dashboard text audit (read only)
+
+on:
+  push:
+    branches: [audit/rc6-dashboard-text-read-20261210]
+    paths: [".github/workflows/rc6-dashboard-text-read-20261210.yml", "scripts/rc6_dashboard_text_read_once.py"]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+
+jobs:
+  browser:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-dashboard-text-read-20261210' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Resolve the last attested runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          run="$(gh run list --workflow porota-deploy-v2-promote.yml --branch deploy/rc6-pr69-isolated-20260915 --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          [[ "$run" =~ ^[1-9][0-9]*$ ]]
+          gh run download "$run" --pattern "porota-runtime-$run-*" --dir "$RUNNER_TEMP/rc6-runtime"
+          mapfile -t matches < <(find "$RUNNER_TEMP/rc6-runtime" -name runtime.json)
+          [[ "${#matches[@]}" == 1 ]]
+          cp "${matches[0]}" "$RUNNER_TEMP/rc6-runtime.json"
+      - name: Read every menu and first-page detail through the authenticated proxy
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          python3 -m venv "$RUNNER_TEMP/rc6-playwright"
+          "$RUNNER_TEMP/rc6-playwright/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          "$RUNNER_TEMP/rc6-playwright/bin/python" -B -m scripts.rc6_dashboard_text_read_once \
+            "$RUNNER_TEMP/rc6-runtime.json" "$RUNNER_TEMP/rc6-dashboard-text-audit.json"
+      - name: Preserve the bounded semantic receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-dashboard-text-audit-${{ github.run_id }}
+          path: ${{ runner.temp }}/rc6-dashboard-text-audit.json
+          if-no-files-found: warn
+          retention-days: 30
