@@ -1562,17 +1562,20 @@ def _wait_iol_confirmations(store, stop, watched, deadline):
 def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
     from bu_instrument_catalog import iol_spot_catalog
     from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_dynamic_universe import iol_capacity
     from rc6_iol_market_gateway import (connect_iol_gateway_reader, iol_gateway_reader_needs_reattach)
     from rc6_ppi_shared_feed import SharedFeedUnavailable
 
     reader = None
     watched = {}
     confirmations = ()
+    evaluated_trades = {}
     try:
         while not stop.is_set():
             at = aware_datetime(clock_fn())
             if not _market_open(at):
                 watched.clear()
+                evaluated_trades.clear()
                 confirmations = ()
                 _heartbeat(store, at=at, state="WAITING_MARKET", cursor=0,
                            detail="IOL REST · espera rueda PAPER")
@@ -1581,32 +1584,66 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
             attempted = at
             if not confirmations:
                 watched.clear()
+                evaluated_trades = {key: trade for key, trade in evaluated_trades.items()
+                                    if 0 <= (at - trade).total_seconds() <= INTRADAY_SOURCE_MAX_AGE_SECONDS}
                 deadline = time.monotonic() + min(interval, 60)
+                cycle_capacity = {"batch_limit": batch_limit, "base_batch_limit": batch_limit,
+                                  "capacity_reason": "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"}
             evaluated, admitted, confirmed, candidates = [], {}, 0, 0
+            repeated = set()
             recent = []
             attempted_key = None
             phase = "GATEWAY_PRIORITY"
             try:
-                priority, priority_reason = None, "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"
+                priority, priority_source = None, "BASELINE"
+                priority_reason = "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"
+                shadow_priority = ()
                 try:
                     if reader is None:
                         reader = connect_iol_gateway_reader(store.path, consumer="scalping")
                     if confirmations:
                         priority = confirmations
+                        priority_source = "IOL_WEBSOCKET"
                         priority_reason = "IOL_NEW_REST_CONFIRMATION"
                     else:
-                        if callable(getattr(reader, "scalping_trades", None)):
-                            rows = reader.recent_trades(limit=batch_limit)
-                        else:
-                            rows = reader.recent_trades()
-                        at = aware_datetime(clock_fn())
-                        priority = _iol_scalping_priority(rows, at=at, limit=batch_limit)
-                        priority_reason = ("IOL_WS_PRIORITY" if priority else "IOL_WS_NO_HOT_CANDIDATES"
-                                           if priority is not None else "IOL_WS_NO_FRESH_CANDIDATES")
+                        metrics = getattr(reader, "metrics", None)
+                        if isinstance(metrics, dict):
+                            at = aware_datetime(clock_fn())
+                            capacity, report = iol_capacity.read_paper_selection(store, metrics, as_of=at)
+                            at = aware_datetime(clock_fn())
+                            shadow, reason = iol_capacity.paper_scalping_priority(
+                                capacity, report, as_of=at, limit=batch_limit)
+                            cycle_capacity["capacity_reason"] = reason
+                            if shadow is not None:
+                                shadow_priority = shadow
+                                cycle_capacity.update(batch_limit=min(batch_limit, capacity["safe_limit"]),
+                                                      capacity_evidence_digest=capacity["evidence_digest"],
+                                                      live_capacity_evidence_digest=capacity["live_evidence_digest"])
+                        limit = cycle_capacity["batch_limit"]
+                        if len(shadow_priority) < limit:
+                            if callable(getattr(reader, "scalping_trades", None)):
+                                rows = reader.recent_trades(limit=limit)
+                            else:
+                                rows = reader.recent_trades()
+                            at = aware_datetime(clock_fn())
+                            priority = _iol_scalping_priority(rows, at=at, limit=limit)
+                            if priority is not None:
+                                priority_source = "IOL_WEBSOCKET"
+                            priority_reason = ("IOL_WS_PRIORITY" if priority else "IOL_WS_NO_HOT_CANDIDATES"
+                                               if priority is not None else "IOL_WS_NO_FRESH_CANDIDATES")
+                        if shadow_priority:
+                            priority = tuple(dict.fromkeys((*shadow_priority, *(priority or ()))))[:limit]
+                            priority_source = "SHADOW_SCALPING"
+                            priority_reason = cycle_capacity["capacity_reason"]
                 except (IOLRestError, SharedFeedUnavailable) as exc:
                     if reader is not None and iol_gateway_reader_needs_reattach(exc):
                         reader.close()
                         reader = None
+                    if not confirmations:
+                        shadow_priority = ()
+                        cycle_capacity.update(batch_limit=batch_limit, capacity_reason=priority_reason)
+                        cycle_capacity.pop("capacity_evidence_digest", None)
+                        cycle_capacity.pop("live_capacity_evidence_digest", None)
                 rejected = {}
                 phase = "LOCAL_WINDOWS"
                 with closing(store.connect()) as connection:
@@ -1619,13 +1656,18 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                           and 0 <= (at - windows[key]["fresh_trade_at"]).total_seconds() <= INTRADAY_SOURCE_MAX_AGE_SECONDS]
                 if priority is None:
                     recent.sort(key=lambda key: (-len(windows[key]["points"]), key))
-                    recent = recent[:batch_limit]
+                    recent = recent[:cycle_capacity["batch_limit"]]
                 ready = [key for key in recent if windows[key]["points"] and key not in stream_vetoes]
                 if ready:
                     phase = "CATALOG_LOOKUP"
                     eligible = iol_spot_catalog(store, now=at)
                     for key in ready:
                         if key not in eligible:
+                            continue
+                        trade_at = windows[key]["fresh_trade_at"]
+                        previous_trade = evaluated_trades.get(key)
+                        if previous_trade is not None and trade_at <= previous_trade:
+                            repeated.add(key)
                             continue
                         attempted_key = key
                         phase = "EVALUATE_CANDIDATE"
@@ -1638,9 +1680,14 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                             candidates += 1
                             phase = "PROMOTE_PAPER_CANDIDATE"
                             admitted[key] = promote_paper_candidate(store, eligible[key], at=at)
+                        # A newer book can confirm a pending window. Once the
+                        # matched trade was evaluated, only a later trade can trigger a new signal.
+                        if key in watched:
+                            evaluated_trades[key] = trade_at
                 reason = ("IOL_SCALPING_EVALUATING" if confirmed else
                           "IOL_SCALPING_REST_CONFIRMATION_PENDING" if "IOL_SCALPING_REST_CONFIRMATION_PENDING" in stream_vetoes.values() else
                           "IOL_SCALPING_WINDOW_WARMING" if evaluated or stream_vetoes else
+                          "IOL_SCALPING_TRADE_ALREADY_EVALUATED" if repeated else
                           "IOL_INTERVAL_VOLUME_UNVERIFIED" if recent else "IOL_FRESH_TRADE_SAMPLE_UNAVAILABLE")
                 # Keep the actual prioritized identity, local clock and first unsuccessful
                 # stage. The receipt explains this selection without changing its inputs.
@@ -1658,6 +1705,8 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                         result = stream_vetoes[key]
                     elif not window["points"]:
                         result = "IOL_INTERVAL_VOLUME_UNVERIFIED"
+                    elif key in repeated:
+                        result = "IOL_SCALPING_TRADE_ALREADY_EVALUATED"
                     elif key not in evaluated:
                         result = "IOL_CATALOG_IDENTITY_NOT_ELIGIBLE"
                     else:
@@ -1667,11 +1716,11 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                                          "admission_result": admitted.get(key),
                                          "local_trade_at": _stamp(clock) if clock else None})
                 cycle = {"source": iol_intraday.SOURCE, "reason": reason,
-                         "priority_source": "BASELINE" if priority is None else "IOL_WEBSOCKET",
+                         "priority_source": priority_source,
                          "priority_reason": priority_reason, "attempted_at": _stamp(attempted),
                          "evaluated_at": _stamp(at), "incomplete": False,
                          "cycle_trigger": "REST_CONFIRMATION" if confirmations else "FULL_SELECTION",
-                         "batch_limit": batch_limit,
+                         **cycle_capacity, "shadow_prioritized_count": len(shadow_priority),
                          "prioritized_count": len(priority) if priority is not None else None,
                          "with_window_count": sum(key in windows for key in assessed),
                          "native_window_count": sum(windows.get(key, {}).get("source") == "IOL_GATEWAY_TRADE_SERIES" for key in assessed),
@@ -1696,7 +1745,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                          "sqlite_errorcode": code if type(code) is int and 0 <= code <= 2147483647 else None,
                          "sqlite_errorname": name if isinstance(name, str) and re.fullmatch(r"SQLITE_[A-Z0-9_]{1,64}", name) else None,
                          "cycle_trigger": "REST_CONFIRMATION" if confirmations else "FULL_SELECTION",
-                         "batch_limit": batch_limit}
+                         **cycle_capacity}
                 _heartbeat(store, at=clock_fn(), state="DEGRADED", cursor=0, failed=1,
                            selected=len(recent), successful=len(evaluated), confirmed=confirmed, candidates=candidates,
                            detail=json.dumps(cycle, sort_keys=True), iol_cycle=cycle)

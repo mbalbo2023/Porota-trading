@@ -5,6 +5,7 @@ from bs_instrument_contracts import aware_datetime
 
 from rc6_dynamic_universe.common import identity
 from rc6_dynamic_universe.routing import strategy_route
+from rc6_futures_visor import SOURCE as VISOR_SOURCE
 
 from .components import clock_text
 from .projection import JSON_LIMIT, age, freshness
@@ -63,23 +64,31 @@ def _market(p, key):
     if not fields <= columns:
         return "La tabla de cotizaciones no acredita todos los campos de identidad, fuente y relojes."
     blocked = "opening_block_reason" if "opening_block_reason" in columns else "NULL"
+    visor = key[1:3] == ("FUTUROS", "A3") and getattr(p, "market_provider", None) == "IOL_REST"
+    source, label = (VISOR_SOURCE, "Visor A3") if visor else ("IOL_REST", "IOL REST")
     before = len(store.errors)
     # idx_snapshot_identity seeks this exact prefix, including currency and settlement.
     rows = store.query(f"""SELECT observed_at,trade_at,book_at,{blocked} AS purpose FROM market_snapshots
         WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?
-          AND source='PRODUCTION_PAPER' AND metadata_source='IOL_REST' ORDER BY id DESC LIMIT 1""", key)
+          AND source='PRODUCTION_PAPER' AND metadata_source=? ORDER BY id DESC LIMIT 1""", (*key, source))
     if before != len(store.errors):
-        return "Falló la lectura de la cotización IOL de esta variante."
+        return f"Falló la lectura de la cotización {label} de esta variante."
     if not rows:
-        return "Sin cotización IOL persistida para esta variante exacta."
+        return f"Sin cotización {'IOL' if not visor else label} persistida para esta variante exacta."
     q = rows[0]
+    if visor:
+        return (f"{label} · última recepción local del libro sincronizado {clock_text(q['book_at'])} · "
+                f"hora de origen del negocio {clock_text(q['trade_at'])}.")
+    trade = store.trade_clock_details(key, {**q, "metadata_source": source, "opening_block_reason": q["purpose"]})
+    q.update(trade)
     states = {"FRESH": "vigente", "STALE": "vencido"}
     def observed(field):
         label = states.get(freshness(q[field], p.now, 120), "reloj no acreditado")
         return f"{clock_text(q[field], missing='sin hora')} ({label})"
     purpose = " · Observación para EXIT" if q["purpose"] == "IOL_EXIT_OBSERVATION_ONLY" else ""
+    trade_context = f" · Fuente del negocio {trade['trade_source']} · recepción {clock_text(trade['trade_receipt_at'])}" if trade.get("trade_source") else ""
     return (f"IOL REST · recepción {clock_text(q['observed_at'])} · negocio {observed('trade_at')}"
-            f" · libro {observed('book_at')}{purpose}.")
+            f" · libro {observed('book_at')}{purpose}{trade_context}.")
 
 
 def _positions(p, keys):

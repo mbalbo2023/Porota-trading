@@ -40,14 +40,35 @@ def _with_fixed_income_model(detail):
 POSITION_DETAIL = _with_fixed_income_model(POSITION_DETAIL)
 CLOSE_DETAIL = _with_fixed_income_model(CLOSE_DETAIL)
 DECISIONS = fields("decided_at|Decisión|datetime;symbol|Instrumento;result_display|Estado de la decisión|status;strategy|Estrategia;economics|Economía|status;first_filter|Primer filtro o resultado")
-DECISION_DETAIL = fields("reason|Motivo registrado;identity_reason|Fuente de la identidad;signal|Señal|status;risk|Riesgo|status;score|Puntaje|score;economics_detail|Evaluación económica y costos;exit_admission|Lector EXIT al decidir|exit_admission;provider_clock|Reloj del libro|time;receipt_clock|Cotización observada|time;liquidity|Puntas y profundidad;decision_key|ID de evidencia;evidence|Evidencia contemporánea;gates|Evaluación factual")
+_DECISION_STAGE = fields("action|Acción PAPER|status;first_filter|Primer filtro o resultado;signal|Señal|status;"
+                         "score|Puntaje|score;economics|Economía|status;risk|Riesgo|status")
+_DECISION_STAGE_DETAIL = fields("observed_signal_reason|Resultado de la señal observada;"
+                                "scanner_opening_reason|Motivo original del scanner;"
+                                "economics_reason|Alcance de la evaluación económica;"
+                                "economics_detail|Evaluación económica y costos")
+_DECISION_EVIDENCE = fields("reason|Motivo registrado;identity_reason|Fuente de la identidad;"
+                            "exit_admission|Lector EXIT al decidir|exit_admission;provider_clock|Reloj del libro|time;"
+                            "receipt_clock|Cotización observada|time;liquidity|Puntas y profundidad;"
+                            "decision_key|ID de evidencia;evidence|Evidencia contemporánea;gates|Evaluación factual")
+
+
+def decision_detail(row):
+    return (_DECISION_STAGE + tuple(field for field in _DECISION_STAGE_DETAIL if row.get(field.key))
+            + _DECISION_EVIDENCE)
+
+
 CATALOG = fields("symbol|Ticker;family|Familia;readiness|Aptitud de catálogo|status;market|Mercado;currency|Moneda;settlement|Settlement")
 CATALOG_DETAIL = fields("catalog_reason|Motivo de aptitud;identity_source|Origen de la identidad;"
                         "settlement_source|Evidencia del plazo;status|Estado del catálogo|status;"
                         "readiness_as_of|Evaluación de catálogo|datetime;last_seen_at|Último registro del catálogo|datetime;"
                         "freshness|Vigencia de la ficha|status")
 CATALOG_OPTIONAL = fields("description|Descripción;strategy_route|Ruta registrada en la ficha;"
-                          "metadata|Datos publicados en la ficha")
+                          "metadata|Datos publicados en la ficha;"
+                          "iol_asset_received_at|Recepción de la ficha IOL|datetime;"
+                          "iol_settlement_received_at|Prueba IOL del plazo exacto|datetime;"
+                          "iol_catalog_freshness|Vigencia de la confirmación IOL|status;"
+                          "iol_catalog_rejected_at|Rechazo de identidad IOL|datetime;"
+                          "catalog_scope_reason|Fuente de la ficha")
 
 
 def catalog_detail(row):
@@ -55,13 +76,24 @@ def catalog_detail(row):
 
 
 CAPACITY = fields("engine|Motor;state|Recomendación de apertura SHADOW|status;safe_capacity|Cupo OPEN demostrado (variantes)|count;baseline_mode|Ampliación automática del cupo base;baseline_limit|Cupo base configurado (variantes)|count;hot|HOT prospectivos|count;warm|WARM|count")
+
+
+def capacity_columns(projection):
+    if getattr(projection, "market_provider", None) == "IOL_REST":
+        return tuple(field for field in CAPACITY if field.key not in {"baseline_mode", "baseline_limit"})
+    return CAPACITY
+
+
 _CAPACITY_PLAN = fields("as_of|Hora del plan SHADOW|datetime;evaluated|Variantes evaluadas en este plan|count;retained|Variantes con detalle en la selección|count;exit_priority_count|Posiciones con prioridad de salida|count;discovery|DISCOVERY|count;p50_age_seconds|Discovery age p50 (s)|number;p95_age_seconds|Discovery age p95 (s)|number;max_discovery_age|Discovery age max (s)|number;touched_fraction_in_window|Touched fraction;fresh_useful_fraction|Useful observation fraction;distinct_observation_fraction|Distinct observation fraction;planned_revisit|Revisita prevista mín./máx. (s);achieved_revisit|Revisita medida mín./máx. (s);scanner_capacity_rejects|Scanner capacity rejects|number;opened_priority|Prioridad OPENED / EXIT;latency_p50|Latencia p50 (ms)|number;latency_p95|Latencia p95 (ms)|number;capacity|Evidencia de capacidad;by_family_source|Coverage por familia/fuente;missed_late_discovery|Late/missed discovery causal")
 _CAPACITY_RECOMMENDATION = fields(
-    "capacity_clock|Hora de la recomendación OPEN|datetime;capacity_pairs|Identidades con pares sostenidos en la ventana IOL|count;"
+    "capacity_clock|Hora de la recomendación OPEN|datetime;capacity_pairs|Variantes medidas en la recomendación IOL|count;"
     "capacity_cycles|Ciclos que sustentan la recomendación IOL|count;endpoint_budgets|Cupos recomendados por endpoint")
 _CAPACITY_SAMPLE = fields(
     "scanner.observed_at|Último ciclo observado del scanner IOL|datetime;scanner.age_seconds|Antigüedad de la medición (s)|number;"
     "scanner.freshness|Vigencia del último ciclo observado|status;scanner.completed_cycles|Ciclos completos en la ventana observada|count;scanner.latest_pair_count|Pares de negocio y libro en el último ciclo|count;"
+    "scanner.funded_batch_limit|Menor techo financiado por lote en los tres ciclos|count;"
+    "scanner.sustained_pair_count|Variantes con pares frescos sostenidos en tres ciclos|count;"
+    "scanner.distinct_pairs_per_cycle|Pares con negocio nuevo por ciclo, del primero al último;"
     "scanner.scanner_batch_limit|Techo calculado del scanner por lote|count;scanner.planned_exit_calls|Llamadas planificadas para salidas por minuto|count;"
     "scanner.planned_collector_calls|Llamadas asignadas al colector por minuto|count;scanner.calls_per_minute|Presupuesto REST usado para el plan por minuto|count;"
     "scanner.rate_mode|Control de frecuencia REST;scanner.capacity_per_minute|Ritmo REST efectivo al cierre del ciclo por minuto|count;"
@@ -81,11 +113,21 @@ _CAPACITY_EVENT_TOTALS = fields(
 _CAPACITY_WORKER = fields(
     "paper_worker.state|Estado del worker PAPER de scalping|status;paper_worker.as_of|Último latido del worker PAPER|datetime;"
     "paper_worker.selected|Variantes seleccionadas en su último ciclo|count;paper_worker.successful|Lecturas exitosas en ese ciclo|count;"
-    "paper_worker.evaluated_count|Variantes evaluadas en ese ciclo|count;paper_worker.code|Motivo del último ciclo PAPER")
+    "paper_worker.evaluated_count|Variantes evaluadas en ese ciclo|count;paper_worker.code|Motivo del último ciclo PAPER;"
+    "paper_worker.batch_limit|Cupo aplicado en la última selección PAPER|count;"
+    "paper_worker.base_batch_limit|Cupo habitual del worker PAPER|count;"
+    "paper_worker.shadow_prioritized_count|Prioridades SHADOW aplicadas por Scalping|count;"
+    "paper_worker.capacity_reason|Motivo del cupo aplicado por Scalping")
+_EQUITY_DISPATCH = fields(
+    "equity_dispatch.funded_dispatch_limit|Turnos financiados para el lote EQUITY PAPER|count;"
+    "equity_dispatch.applied_limit|Límite de prioridades SHADOW en ese lote|count;"
+    "equity_dispatch.promoted_slots|Prioridades SHADOW aplicadas por Equity|count;"
+    "equity_dispatch.reason|Motivo del cupo aplicado por Equity")
 
 
 def CAPACITY_DETAIL(row):
-    columns = tuple(field for field in (*_CAPACITY_WORKER, *_CAPACITY_SAMPLE) if lookup(row, field.key) is not None)
+    columns = tuple(field for field in (*_CAPACITY_WORKER, *_EQUITY_DISPATCH, *_CAPACITY_SAMPLE)
+                    if lookup(row, field.key) is not None)
     if row.get("engine") == "SCALPING":
         columns += tuple(field for field in _CAPACITY_EVENT_TOTALS if lookup(row, field.key) is not None)
     if row.get("safe_capacity") is not None:
@@ -143,8 +185,14 @@ def source_detail(row):
     ) and (row.get(field.key) is not None or row.get(field.key + "_reason")))
 
 
-BALANCES = fields("currency|Moneda;measured_at|Corte del ledger|datetime;cash|Caja disponible|money;pending_proceeds|Cobros a liquidar|exact_cash;exposure|Exposición|money;equity|Patrimonio PAPER|money;valuation_state|Calidad de valuación|status")
-BALANCE_DETAIL = fields("caucion_principal|Capital en cauciones|money;caucion_accrued|Caución devengada|money;equity_adjustment|Ajuste implícito del corte|money;realized_pnl|PnL realizado acumulado|money;unrealized_pnl|PnL no realizado|money;freshness|Frescura del corte|status;stale_positions|Posiciones con marcas vencidas|number")
+BALANCES = fields("currency|Moneda;measured_at|Corte del ledger|datetime;cash|Caja disponible|exact_cash;"
+                  "pending_proceeds|Cobros a liquidar|exact_cash;exposure|Exposición|exact_cash;"
+                  "equity|Patrimonio PAPER|exact_cash;reconciliation_state|Conciliación;"
+                  "valuation_state|Calidad de valuación|status")
+BALANCE_DETAIL = fields("caucion_principal|Capital en cauciones|exact_cash;caucion_accrued|Caución devengada|exact_cash;"
+                        "futures_unrealized_pnl|PnL no realizado de futuros|exact_cash;"
+                        "realized_pnl|PnL realizado acumulado|money;unrealized_pnl|PnL no realizado|money;"
+                        "freshness|Frescura del corte|status;stale_positions|Posiciones con marcas vencidas|number")
 DAILY_RISK = fields("currency|Moneda;state|Riesgo diario|status;daily_pnl|PnL diario de DailyRisk|money;loss_budget|Presupuesto de pérdida|money;limit_pct|Límite hard (%)|percent")
 RISK_DETAIL = fields("baseline_equity|Patrimonio base diario|money;last_equity|Patrimonio actual|money;latched_at|Latched desde|time;evaluated_at|Evaluado|time;detail|Guard / motivo;daily_consumed|Riesgo usado|money;soft_stop|Soft stop;position_cap|Position cap;emergency_cap|Emergency cap;family_guards|Guards por familia;risk_per_trade|Riesgo por operación|money")
 PERFORMANCE = fields("currency|Moneda;strategy|Estrategia;net_pnl|PnL neto|money;first_opened_at|Primera apertura|datetime;sample_size|Muestra (trades)|number;costs|Costos|money;profit_factor|Profit factor|number")
@@ -175,21 +223,16 @@ def committed_funnel(p):
     scope_live = selection_scope(p)
     if scope_live and p.filters.get("channel") in {None, "UNIVERSE_SHADOW"}:
         from .components import metric
-        from .projection import json_object
+        from .datasets import iol_capacity_gaps
         current = p.live_cohort
         items = (("Elegibles por estrategia", "eligible"), ("Con filtros de mercado cumplidos", "tradeable"),
                  ("WARM", "warm"), ("HOT prospectivos", "hot"), ("Con prioridad de salida", "exit_priority"))
-        plans = json_object(json_object(p.live_selection.get("report")).get("engines"))
-        capacities = [json_object(json_object(plans.get(engine)).get("capacity"))
-                      for engine in ("EQUITY_SPOT", "SCALPING")]
-        held = all(capacity.get("source") == "IOL_REST" and capacity.get("status") != "SHADOW_RECOMMENDATION"
-                   for capacity in capacities)
-        cards = "".join(
-            metric(label, "Pendiente", "La selección sigue esperando un cupo de apertura acreditado.")
-            if held and key in {"tradeable", "warm", "hot"} and current.get(key) == 0
-            else metric(label, current.get(key), kind="count", reason="La selección no midió esta cohorte.")
-            for label, key in items)
-        return "<section class='panel'><h2>Embudo de observación en rueda</h2><p>" + e(scope_live) + "</p><div class='metric-grid'>" + cards + "</div></section>"
+        gaps = iol_capacity_gaps(p, p.live_selection.get("report", {}))
+        reason = " ".join(dict.fromkeys(gap for gap in gaps if gap))
+        cards = "".join(metric(label, current.get(key), kind="count", reason="La selección no midió esta cohorte.")
+                        for label, key in items)
+        return ("<section class='panel'><h2>Embudo de observación en rueda</h2><p>" + e(scope_live) + "</p>"
+                + (notice(reason) if reason else "") + "<div class='metric-grid'>" + cards + "</div></section>")
     if getattr(p, "selection_due", False) and p.filters.get("channel") in {None, "UNIVERSE_SHADOW"}:
         return notice("Embudo sin un corte verificable. " + PAGE_REASONS.get(p.live_selection.get("reason"), "La selección de rueda no publicó los conteos de esta moneda."))
     if not p.shadow_fresh:

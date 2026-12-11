@@ -1,8 +1,11 @@
 """IOL capacity and scanner priority from completed cycles and SHADOW evidence."""
+from contextlib import closing
 from datetime import timedelta
 import json
 import math
+from pathlib import Path
 from re import fullmatch
+import sqlite3
 
 from co_market_sessions_hf6 import byma_paper_spot_open
 from rc6_iol_intraday import FRESH_SECONDS
@@ -220,7 +223,7 @@ def _pair_clocks(cycle, generation, start, end):
     for identity, trade, book, received, owner in cycle["pairs"]:
         key = tuple(identity)
         trade, book, received = stamp(trade), stamp(book), stamp(received)
-        if (len(key) != 5 or key[2] != "BYMA" or key in pairs or owner != generation
+        if (len(key) != 5 or key[1] not in EQUITY_FAMILIES or key[2] != "BYMA" or key in pairs or owner != generation
                 or not all(isinstance(part, str) and part for part in key)
                 or not start <= received <= end
                 or any(not 0 <= (received-clock).total_seconds() <= FRESH_SECONDS for clock in (trade, book))):
@@ -257,6 +260,8 @@ def _observed_cycles(cycles, now):
                     observation[key] = value
         if latest.get("authenticated") is True and latest.get("subscribed") is True:
             observation["latest_pair_count"] = len(_pair_clocks(latest, generation, start, end))
+        if isinstance(latest.get("equity_dispatch"), dict):
+            observation["equity_dispatch"] = latest["equity_dispatch"]
         sampled_events = latest.get("sampled_ws_events")
         if isinstance(sampled_events, dict):
             counters = ("scope_cycle", "new_events", "new_when_no_slot", "confirmed", "expired_without_pair",
@@ -290,7 +295,7 @@ def _observed_cycles(cycles, now):
 
 
 def safe_iol_capacity(cycles, *, as_of):
-    """Use only distinct paired receipts under one budget in the current session."""
+    """Measure the lowest served distinct-pair throughput across three funded cycles."""
     now = stamp(as_of)
     result = {"status": "NO_VERIFICADO", "reason_codes": [], "safe_limit": 0,
               "slots_by_endpoint": {}, "shared_global_slots": 0, "mode": "SHADOW",
@@ -309,7 +314,9 @@ def safe_iol_capacity(cycles, *, as_of):
         policy = _policy_basis(config)
         previous_start, previous_end, previous_wire, previous_reuses = None, None, None, None
         no_rate_limits = _wire_count(cycles[0]["rate_limited_attempts"])
-        tracked = None
+        sustained = None
+        last_pair = {}
+        distinct_counts = []
         previous_config = None
         common_limit = config["funded_batch_limit"]
         max_gap = 0
@@ -328,14 +335,15 @@ def safe_iol_capacity(cycles, *, as_of):
                 raise ValueError("IOL_CAPACITY_STALE_OR_FUTURE")
             wire = _wire_count(cycle["wire_attempts"])
             reuses = _wire_count(cycle[_ASSET_REUSE_COUNTER]) if _ASSET_REUSE_COUNTER in cycle else None
-            if _wire_count(cycle["rate_limited_attempts"]) != no_rate_limits:
+            rate_limits = _wire_count(cycle["rate_limited_attempts"])
+            if rate_limits < no_rate_limits:
+                raise ValueError("IOL_CAPACITY_WIRE_COUNTER_INVALID")
+            if rate_limits > no_rate_limits:
                 raise ValueError("IOL_CAPACITY_RATE_LIMITED")
             pairs = _pair_clocks(cycle, generation, start, end)
             if len(pairs) > current["budget"]["scanner_batch_limit"]:
                 raise ValueError("IOL_CAPACITY_BUDGET_UNVERIFIED")
-            if tracked is None:
-                tracked = pairs
-            else:
+            if previous_start is not None:
                 step = (start - previous_start).total_seconds()
                 if not previous_end <= start or not 0 < step <= CADENCE_SECONDS:
                     raise ValueError("IOL_CAPACITY_CADENCE_UNVERIFIED")
@@ -345,17 +353,28 @@ def safe_iol_capacity(cycles, *, as_of):
                 if confirmed_reuses < 0 or wire - previous_wire < required_wire:
                     raise ValueError("IOL_CAPACITY_WIRE_COUNTER_INVALID")
                 max_gap = max(max_gap, step)
-                tracked = {key: row for key, row in pairs.items() if key in tracked
-                           and row[0] > tracked[key][0] and row[1] >= tracked[key][1]
-                           and 0 < (row[2] - tracked[key][2]).total_seconds() <= CADENCE_SECONDS}
+            # Measure the serviced scanner even when it rotates instruments.
+            # Refreshing a book on the same trade never counts as a new pair.
+            distinct = {key: row for key, row in pairs.items() if key not in last_pair or (
+                row[0] > last_pair[key][0] and row[1] >= last_pair[key][1] and row[2] > last_pair[key][2])}
+            distinct_counts.append(len(distinct))
+            sustained = distinct if sustained is None else {
+                key: row for key, row in distinct.items() if key in sustained
+                and (row[2] - sustained[key][2]).total_seconds() <= CADENCE_SECONDS}
+            last_pair.update(distinct)
             previous_start, previous_end, previous_wire = start, end, wire
             previous_reuses = reuses
         expires = previous_end + timedelta(seconds=CADENCE_SECONDS)
-        if now > expires:
+        if now >= expires:
             raise ValueError("IOL_CAPACITY_STALE_OR_FUTURE")
+        fresh = sorted(key for key, clocks in last_pair.items()
+                       if all(0 <= (now - clock).total_seconds() <= FRESH_SECONDS for clock in clocks))
+        verified_pairs = min(distinct_counts)
+        observation.update(funded_batch_limit=common_limit, sustained_pair_count=len(sustained),
+                           distinct_pairs_per_cycle=distinct_counts, fresh_measured_identities=len(fresh))
         if common_limit == 0:
             raise ValueError("IOL_CAPACITY_NO_SCANNER_SLOT")
-        safe = min(common_limit, math.floor(len(tracked) * 0.75))
+        safe = min(common_limit, math.floor(min(verified_pairs, len(fresh)) * 0.75))
         if safe < 1:
             raise ValueError("IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS")
         result.update(status="SHADOW_RECOMMENDATION", safe_limit=safe,
@@ -363,7 +382,7 @@ def safe_iol_capacity(cycles, *, as_of):
                       shared_global_slots=safe, configuration_fingerprint=digest(policy),
                       evidence_digest=digest(cycles), generated_at=previous_end.isoformat(),
                       expires_at=expires.isoformat(), completed_cycles=len(cycles),
-                      max_cycle_gap_seconds=max_gap, measured_identities=sorted(tracked))
+                      max_cycle_gap_seconds=max_gap, measured_identities=fresh)
     except (KeyError, TypeError, ValueError, OverflowError) as error:
         code = str(error)
         result["reason_codes"] = [code if fullmatch(r"IOL_CAPACITY_[A-Z_]+", code)
@@ -377,22 +396,12 @@ def paper_capacity(cycles, metrics, budget, *, as_of):
     if capacity["status"] != "SHADOW_RECOMMENDATION":
         return capacity
     latest = cycles[-1]
-    same_budget = False
-    try:
-        measured = _configuration(latest)
-        live_rate = _rate_receipt(metrics.get("wire_budget")) if isinstance(metrics, dict) else None
-        live = _configuration({**latest, "budget": budget, "rate_control": live_rate})
-        same_budget = (_policy_basis(live) == _policy_basis(measured) and _follows(measured, live)
-                       and live["funded_batch_limit"] >= capacity["safe_limit"])
-        if live_rate and live_rate["rate_mode"] == "AUTO":
-            wire = metrics["wire_budget"]
-            room = wire.get("available_scanner") if budget.get("planned_collector_calls", 0) else wire.get(
-                "available_scanner", wire.get("available_non_exit"))
-            needed = budget["scanner_calls_per_instrument"] * capacity["safe_limit"]
-            same_budget = (same_budget and needed <= _wire_count(room) <= _wire_count(wire["available_non_exit"])
-                           <= live_rate["capacity_per_minute"])
-    except (KeyError, TypeError, ValueError, OverflowError):
-        same_budget = False
+    owner_changed = "IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED"
+
+    def hold(reason):
+        return {"status": "NO_VERIFICADO", "safe_limit": 0, "source": "IOL_REST",
+                "observation": capacity.get("observation", {}), "reason_codes": [reason]}
+
     wire_usage = metrics.get("wire_usage") if isinstance(metrics, dict) else None
     live_reuses = wire_usage.get(_ASSET_REUSE_COUNTER) if isinstance(wire_usage, dict) else None
     if (not isinstance(metrics, dict) or metrics.get("provider") != "IOL_REST"
@@ -402,26 +411,127 @@ def paper_capacity(cycles, metrics, budget, *, as_of):
             or type(metrics.get("wire_attempts")) is not int
             or metrics["wire_attempts"] < latest["wire_attempts"]
             or type(metrics.get("rate_limited_attempts")) is not int
-            or metrics["rate_limited_attempts"] != latest["rate_limited_attempts"]
+            or metrics["rate_limited_attempts"] < latest["rate_limited_attempts"]
             or (_ASSET_REUSE_COUNTER in latest and
-                (type(live_reuses) is not int or live_reuses < latest[_ASSET_REUSE_COUNTER]))
-            or not same_budget):
-        return {"status": "NO_VERIFICADO", "safe_limit": 0, "source": "IOL_REST",
-                "observation": capacity.get("observation", {}),
-                "reason_codes": ["IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED"]}
-    return capacity
+                (type(live_reuses) is not int or live_reuses < latest[_ASSET_REUSE_COUNTER]))):
+        return hold(owner_changed)
+    if metrics["rate_limited_attempts"] > latest["rate_limited_attempts"]:
+        return hold("IOL_CAPACITY_RATE_LIMITED")
+    try:
+        measured = _configuration(latest)
+        live_rate = _rate_receipt(metrics.get("wire_budget"))
+        live = _configuration({**latest, "budget": budget, "rate_control": live_rate})
+        if _policy_basis(live) != _policy_basis(measured) or not _follows(measured, live):
+            return hold(owner_changed)
+        funded = live["funded_batch_limit"]
+        if live_rate:
+            wire = metrics["wire_budget"]
+            outside_exit = _wire_count(wire["available_non_exit"])
+            room = _wire_count(wire["available_scanner"] if budget.get("planned_collector_calls", 0)
+                               else wire.get("available_scanner", outside_exit))
+            if not room <= outside_exit <= live_rate["capacity_per_minute"]:
+                return hold(owner_changed)
+            funded = min(funded, room // budget["scanner_calls_per_instrument"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return hold(owner_changed)
+    if not funded:
+        return hold("IOL_CAPACITY_NO_SCANNER_SLOT")
+    return _limit_capacity(capacity, min(funded, capacity["safe_limit"]))
+
+
+def _limit_capacity(capacity, limit):
+    if limit == capacity["safe_limit"]:
+        return capacity
+    return {**capacity, "safe_limit": limit, "shared_global_slots": limit,
+            "slots_by_endpoint": dict.fromkeys(capacity["slots_by_endpoint"], limit),
+            "recommended_limit": capacity["safe_limit"]}
+
+
+def _owner_budget(cycle, metrics):
+    """Read-only consumers use the scanner cadence and the current EXIT reserve."""
+    budget = dict(cycle["budget"])
+    wire, exits = metrics["wire_budget"], metrics["exit_wire_plan"]
+    if (exits["scope_sha256"] != budget["exit_scope_sha256"]
+            or exits["uncached_calls"] != budget["uncached_exit_calls"]):
+        raise ValueError("IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED")
+    calls = _wire_count(wire["capacity_per_minute"])
+    auth = _wire_count(wire["reserved_auth"])
+    exit_calls = _wire_count(exits["protected_calls"])
+    collector = _wire_count(wire.get("collector_slots_per_minute", 0))
+    batch_cost = budget["scanner_calls_per_instrument"] * budget["batches_per_minute"]
+    limit = max(0, (calls - exit_calls - auth - collector) // batch_cost)
+    budget.update(calls_per_minute=calls, planned_exit_calls=exit_calls,
+                  scanner_batch_limit=min(budget["scanner_batch_limit"], limit))
+    for field, value, default in (("planned_auth_calls", auth, 1), ("planned_collector_calls", collector, 0)):
+        if value == default:
+            budget.pop(field, None)
+        else:
+            budget[field] = value
+    return budget
+
+
+def read_paper_selection(store, metrics, *, as_of, budget=None):
+    """Recheck the published plan and actual funded capacity at dispatch."""
+    from cg_paper_workspace import artifact_root
+    from rc6_shadow_runtime.persistence import read_live_selection
+
+    def hold(reason):
+        return {"status": "NO_VERIFICADO", "safe_limit": 0, "source": "IOL_REST", "reason_codes": [reason]}, {}
+
+    if (not isinstance(metrics, dict) or metrics.get("provider") != "IOL_REST"
+            or metrics.get("authenticated") is not True or metrics.get("trade_stream_state") != "SUBSCRIBED"):
+        return hold("IOL_CAPACITY_GATEWAY_UNVERIFIED")
+    at = stamp(as_of)
+    path = Path(store.path).absolute()
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.05)) as connection:
+            connection.execute("BEGIN")
+            cycles = read_cycles(connection, through=at)
+            if not cycles:
+                return hold("IOL_CAPACITY_WARMING")
+            live_budget = budget if budget is not None else _owner_budget(cycles[-1], metrics)
+            current = paper_capacity(cycles, metrics, live_budget, as_of=at)
+            if current["status"] != "SHADOW_RECOMMENDATION":
+                return current, {}
+            published = read_live_selection(artifact_root(path) / "dynamic-shadow", as_of=at)
+            if published["state"] != "LIVE_SELECTION":
+                return hold(published["reason"])
+            report = published["report"]
+            plan_at = stamp(report["as_of"])
+            plan_cycles = cycles if stamp(cycles[-1]["finished_at"]) <= plan_at else read_cycles(connection, through=plan_at)
+        planned = safe_iol_capacity(plan_cycles, as_of=plan_at)
+        if planned["status"] != "SHADOW_RECOMMENDATION":
+            return planned, {}
+        if at >= stamp(planned["expires_at"]):
+            return hold("IOL_CAPACITY_STALE_OR_FUTURE")
+        if planned["configuration_fingerprint"] != current["configuration_fingerprint"]:
+            return hold("IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED")
+        current_ids = set(current["measured_identities"])
+        identities = [key for key in planned["measured_identities"] if key in current_ids]
+        effective = min(planned["safe_limit"], current["safe_limit"], len(identities))
+        if not effective:
+            return hold("IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS")
+        return {**_limit_capacity(planned, effective),
+                "measured_identities": identities, "live_evidence_digest": current["evidence_digest"]}, report
+    except (sqlite3.Error, OSError, KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
+        return hold("IOL_PAPER_SHADOW_SELECTION_UNVERIFIED")
 
 
 def _verified_shadow_engine(report, capacity, name, at):
     engine = report["engines"][name]
     evidence = engine["capacity"]
+    plan_at = stamp(report["as_of"])
     if (report.get("mode") != "SHADOW" or report.get("status") != "SHADOW_OBSERVING"
             or report.get("phase") != "OPEN" or type(report.get("real_orders_sent")) is not int
             or report["real_orders_sent"] != 0 or report.get("real_routes") != "NOT_CALLED"
-            or not 0 <= (at - stamp(report["as_of"])).total_seconds() <= CADENCE_SECONDS
+            or not 0 <= (at - plan_at).total_seconds() <= CADENCE_SECONDS
+            or not stamp(capacity["generated_at"]) <= plan_at <= at < stamp(capacity["expires_at"])
+            or engine.get("phase") != "OPEN"
+            or evidence.get("status") != "SHADOW_RECOMMENDATION"
             or not fullmatch(r"[0-9a-f]{64}", engine.get("preopen_digest") or "")
+            or evidence.get("safe_limit") != capacity.get("recommended_limit", capacity["safe_limit"])
             or any(evidence.get(field) != capacity[field] for field in
-                   ("evidence_digest", "configuration_fingerprint", "safe_limit", "expires_at"))):
+                   ("evidence_digest", "configuration_fingerprint", "expires_at"))):
         raise ValueError("IOL_PAPER_SHADOW_CAPACITY_MISMATCH")
     return engine
 
@@ -442,9 +552,10 @@ def paper_scalping_priority(capacity, report, *, as_of, limit):
         engine = _verified_shadow_engine(report, capacity, "SCALPING", at)
         telemetry = {tuple(row["identity"]): row for row in engine["telemetry"]}
         measured = set(map(tuple, capacity["measured_identities"]))
+        opened = set(map(tuple, engine.get("opened_priority", ())))
         selected = []
         for key in dict.fromkeys(map(tuple, engine["selected"])):
-            if key not in measured or key[1] not in EQUITY_FAMILIES:
+            if key not in measured or key in opened or key[1] not in EQUITY_FAMILIES:
                 continue
             row = telemetry[key]
             pipeline = row["pipeline"]
@@ -458,14 +569,12 @@ def paper_scalping_priority(capacity, report, *, as_of, limit):
 
 
 def prioritize_paper_equities(symbols, plan, identities, opened, capacity, report, *, as_of):
-    """Use a committed, same-capacity SHADOW plan to prioritize PAPER reads.
-
-    Existing open-position reads and baseline discovery remain scheduled.
-    Only HOT identities with a fresh, complete signal window get new evaluation
-    slots. The normal PAPER strategy and admission gates still run on each quote.
-    """
+    """Prioritize exact observations in the funded batch while keeping opening grants."""
     at = stamp(as_of)
-    plan["iol_dynamic_selection"] = {"status": "BASELINE", "reason_codes": capacity["reason_codes"]}
+    dispatch_limit = plan.get("iol_dispatch_limit", plan["iol_rest_budget"]["scanner_batch_limit"])
+    decision = {"status": "BASELINE", "reason_codes": capacity["reason_codes"],
+                "funded_dispatch_limit": dispatch_limit, "applied_limit": 0}
+    plan["iol_shadow_selection"] = decision
     if capacity["status"] != "SHADOW_RECOMMENDATION":
         return symbols, plan
     try:
@@ -473,12 +582,17 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
         telemetry = {tuple(row["identity"]): row for row in engine["telemetry"]}
         exact = {key: request for request, key in identities.items()}
         measured = set(map(tuple, capacity["measured_identities"]))
-        cold_candidates = set(map(tuple, plan["cold"]))
-        cold = tuple(request for request in symbols if request in cold_candidates)
-        pinned = tuple(request for request in symbols if request in opened)
-        reserved = set(pinned) | set(cold)
-        limit = plan.get("iol_dispatch_limit", plan["iol_rest_budget"]["scanner_batch_limit"])
-        free = min(capacity["safe_limit"] - len(pinned), limit - len(pinned) - len(cold))
+        cold = set(map(tuple, plan["cold"]))
+        pinned = {request for request in symbols if request in opened}
+        turns = (plan.get("iol_mature_turn"), (plan.get("iol_specialized_turn") or {}).get("planned"))
+        urgent = pinned | {tuple(turn) for turn in turns if turn}
+        opening = set(map(tuple, plan["opening_identities"]))
+        funded = urgent | cold | opening
+        retained = sum(request in funded for request in symbols)
+        limit = min(dispatch_limit, len(symbols))
+        free = limit - retained
+        reserved = urgent | cold
+        slots = min(capacity["safe_limit"] - len(pinned), limit - len(reserved))
         eligible = []
         for key in dict.fromkeys(map(tuple, engine["selected"])):
             if key not in exact or key not in measured or exact[key] in reserved:
@@ -493,23 +607,35 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
             elif _hot_signal_ready(row, at):
                 eligible.append((exact[key], "STRATEGY_HOT"))
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
-        plan["iol_dynamic_selection"]["reason_codes"] = ["IOL_PAPER_SHADOW_SELECTION_UNVERIFIED"]
+        decision["reason_codes"] = ["IOL_PAPER_SHADOW_SELECTION_UNVERIFIED"]
         return symbols, plan
 
-    priorities = dict(sorted(eligible, key=lambda item: item[1] != "STRATEGY_HOT")[:max(free, 0)])
+    priorities = {}
+    for request, priority in sorted(eligible, key=lambda item: item[1] != "STRATEGY_HOT"):
+        if len(priorities) >= slots:
+            break
+        if request not in funded or request not in symbols:
+            if free <= 0:
+                continue
+            free -= 1
+        priorities[request] = priority
     if not priorities:
-        plan["iol_dynamic_selection"]["reason_codes"] = ["IOL_PAPER_NO_VERIFIED_DYNAMIC_SLOT"]
+        decision["reason_codes"] = ["IOL_PAPER_NO_VERIFIED_DYNAMIC_SLOT"]
         return symbols, plan
-    requests = tuple(dict.fromkeys((*pinned, *priorities, *cold, *symbols)))[:limit]
-    hot = {request for request, priority in priorities.items() if priority == "STRATEGY_HOT"}
-    opening = (set(map(tuple, plan["opening_identities"])) - priorities.keys()) | hot
-    plan.update(dynamic_selection=True,
-        feasible=bool(hot) or plan["feasible"], focus_feasible=bool(hot) or plan["focus_feasible"],
-        opening_identities=[request for request in requests if request in opening],
+    scopes = {tuple(scope["request"]): scope["priority"] for scope in plan["read_scopes"]}
+    first = [request for request in symbols if request in urgent]
+    protected = [request for request in symbols if request in funded]
+    requests = tuple(dict.fromkeys((*first, *priorities, *protected, *symbols)))[:limit]
+    plan.update(
         read_scopes=[{"request": request, "identity": identities[request],
-                      "priority": "OPENED_CRITICAL" if request in pinned else priorities.get(request, "DISCOVERY")}
+                      "priority": priorities.get(request, scopes.get(request, "DISCOVERY"))}
                      for request in requests if request in identities],
-        iol_dynamic_selection={"status": "APPLIED", "reason_codes": [],
-                               "evidence_digest": capacity["evidence_digest"],
-                               "promoted_slots": len(priorities), "hot_slots": len(hot)})
+        iol_signal_observation=list(dict.fromkeys((
+            *(tuple(request) for request in plan.get("iol_signal_observation", ()) if tuple(request) in requests),
+            *(request for request in priorities if request not in opening)))),
+        iol_shadow_priorities=list(priorities))
+    decision.update(status="APPLIED", reason_codes=[], measured_limit=capacity.get("recommended_limit", capacity["safe_limit"]),
+                    applied_limit=max(0, slots), promoted_slots=len(priorities),
+                    evidence_digest=capacity["evidence_digest"],
+                    live_evidence_digest=capacity.get("live_evidence_digest"))
     return requests, plan

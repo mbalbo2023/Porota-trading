@@ -118,10 +118,11 @@ class Quote:
     ppi_native_rest_book: Optional[dict] = None
     iol_trade_evidence: Optional[dict] = None
     iol_native_rest_book: Optional[dict] = None
+    a3_book_evidence: Optional[dict] = None
 
     def time_error(self, as_of, *, require_trade=False, max_age_seconds=120,
                    max_trade_age_seconds=None):
-        """Hora del proveedor y recepción, nunca reemplazadas por la hora local.
+        """Validate native clocks or a separately qualified sequenced snapshot.
 
         Un libro fresco sirve para salir aunque el último negocio sea antiguo.
         Para una entrada por señal, también se exige último negocio fresco.
@@ -131,6 +132,17 @@ class Quote:
             received = utc_microseconds(self.observed_at)
             if not 0 <= at - received <= D(max_age_seconds) * 1_000_000:
                 return "RECEIPT_STALE_OR_FUTURE"
+            if self.metadata_source == "A3_VISOR_SEQUENCED":
+                from porota_mode_manager import PAPER_DEFAULTS
+                from rc6_futures_visor import book_clock_error
+
+                error = book_clock_error(
+                    vars(self), as_of, book_seconds=max_age_seconds,
+                    trade_seconds=(max_trade_age_seconds if max_trade_age_seconds is not None
+                                   else int(PAPER_DEFAULTS["PAPER_TRADE_MAX_AGE_SECONDS"])),
+                )
+                if error:
+                    return error
             fields = [(self.book_at, "BOOK", max_age_seconds)]
             if require_trade:
                 if self.last_kind != "TRADE":
@@ -264,6 +276,7 @@ def _decision_evidence_payload(q: Quote, decision_key: str, technical: str,
             "last_kind": q.last_kind,
             "metadata_source": q.metadata_source,
             "financial_contract": contract,
+            **({"a3_book_evidence": q.a3_book_evidence} if q.a3_book_evidence is not None else {}),
             **({"iol_trade_evidence": q.iol_trade_evidence} if q.iol_trade_evidence is not None else {}),
         },
         "runtime": {
@@ -309,17 +322,12 @@ def _atomic_admission_snapshot(q, features, paper_id, at, recorded_at, score, *,
     return evidence
 
 
-def _future_market_source_error():
-    # The IOL release needs its own timestamped book for the exact contract.
-    # A book retained across the provider cutover cannot certify IOL freshness.
-    return "IOL_FUTURES_BOOK_UNVERIFIED" if os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST" else ""
-
-
 def _commit_future_quote_proof(connection, *, q, lifecycle_id, event_id, phase, at):
-    """Record an immutable PAPER-only PPI quote binding inside the cash TX."""
-    from rc6_paper_family_lifecycle import FUTURE_QUOTE_PROOF_SCHEMA
+    """Record the exact executable PAPER quote inside the cash transaction."""
+    from rc6_paper_family_lifecycle import FUTURE_QUOTE_PROOF_SCHEMA, FUTURE_VISOR_PROOF_SCHEMA
+    schema = FUTURE_VISOR_PROOF_SCHEMA if q.a3_book_evidence is not None else FUTURE_QUOTE_PROOF_SCHEMA
     payload = _evidence_safe({
-        "schema": FUTURE_QUOTE_PROOF_SCHEMA,
+        "schema": schema,
         "phase": phase,
         "event_id": str(event_id), "lifecycle_id": str(lifecycle_id),
         "recorded_at": at,
@@ -332,6 +340,7 @@ def _commit_future_quote_proof(connection, *, q, lifecycle_id, event_id, phase, 
             "observed_at": q.observed_at, "book_at": q.book_at or q.observed_at,
             "metadata_source": q.metadata_source,
             "financial_contract": asdict(q.contract) if q.contract else None,
+            **({"a3_book_evidence": q.a3_book_evidence} if q.a3_book_evidence is not None else {}),
         },
     })
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -340,7 +349,7 @@ def _commit_future_quote_proof(connection, *, q, lifecycle_id, event_id, phase, 
         (decision_key,captured_at,schema_version,payload_sha256,payload_json)
         VALUES(?,?,?,?,?)""", (
             "PAPER_FUTURE_" + phase + ":" + str(event_id),
-            at, FUTURE_QUOTE_PROOF_SCHEMA, digest, raw))
+            at, schema, digest, raw))
 
 
 
@@ -436,6 +445,12 @@ class PaperStore:
             CREATE INDEX IF NOT EXISTS idx_snap_symbol ON market_snapshots(symbol,id);
             CREATE INDEX IF NOT EXISTS idx_shadow_snapshot_observed_jd
               ON market_snapshots(julianday(observed_at),id);
+            CREATE TABLE IF NOT EXISTS iol_catalog_receipts(
+              ticker TEXT NOT NULL, instrument_type TEXT NOT NULL, market TEXT NOT NULL,
+              currency TEXT NOT NULL, settlement TEXT NOT NULL, asset_received_at TEXT NOT NULL,
+              settlement_received_at TEXT NOT NULL, asset_sha256 TEXT NOT NULL, settlement_sha256 TEXT NOT NULL,
+              rejected_at TEXT,
+              PRIMARY KEY(ticker,instrument_type,market,currency,settlement)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS paper_decisions(
               id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL,
               strategy_version TEXT NOT NULL, decision_key TEXT NOT NULL UNIQUE,
@@ -517,6 +532,7 @@ class PaperStore:
                     "iol_trade_evidence": "TEXT",
                     "iol_native_rest_book": "TEXT",
                     "opening_block_reason": "TEXT NOT NULL DEFAULT ''"},
+                "iol_catalog_receipts": {"rejected_at": "TEXT"},
             }.items():
                 columns = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
                 for column, definition in additions.items():
@@ -604,7 +620,7 @@ class PaperStore:
                 raise RuntimeError("PAPER_REAL_ORDERS_COUNTER_REGRESSION")
 
     def add_quote(self, q: Quote, *, iol_candle_observation=None, iol_sample_as_of=None,
-                  iol_exit_observation=None):
+                  iol_exit_observation=None, iol_catalog_receipt=None):
         # Invalid latest evidence remains a tombstone for its requested identity.
         # A validation error must not move it to UNKNOWN and revive an old book.
         currency, market = str(q.currency or "UNKNOWN"), str(q.market or "UNKNOWN")
@@ -622,6 +638,24 @@ class PaperStore:
                        json.dumps(q.ppi_native_rest_book, allow_nan=False) if q.ppi_native_rest_book else None,
                        json.dumps(q.iol_trade_evidence, allow_nan=False) if q.iol_trade_evidence else None,
                        json.dumps(q.iol_native_rest_book, allow_nan=False) if q.iol_native_rest_book else None))
+            if iol_catalog_receipt is not None:
+                from rc6_iol_catalog_receipt import persist
+
+                # A diagnostic receipt shares the writer transaction and cannot block a market snapshot.
+                c.execute("SAVEPOINT iol_catalog_receipt")
+                try:
+                    if (q.metadata_source != "IOL_REST" or iol_catalog_receipt.identity !=
+                            (q.symbol, q.asset_class, market, currency, q.settlement)):
+                        raise ValueError("IOL_CATALOG_OBSERVATION_MISMATCH")
+                    persist(c, iol_catalog_receipt, q.observed_at)
+                except (ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+                    if not c.in_transaction:
+                        raise
+                    c.execute("ROLLBACK TO iol_catalog_receipt")
+                    code = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
+                    c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
+                              (q.observed_at, SOURCE, "IOL_CATALOG_RECEIPT_HOLD", None, f"{q.symbol}: {code}"))
+                c.execute("RELEASE iol_catalog_receipt")
             if iol_candle_observation is not None:
                 from bl_candle_engine import record_iol_trade_sample
 
@@ -751,6 +785,11 @@ class PaperStore:
             for row in rows:
                 if len(prices) >= limit:
                     break
+                if (q.asset_class == "FUTUROS"
+                        and (q.metadata_source == "A3_VISOR_SEQUENCED"
+                             or row["metadata_source"] == "A3_VISOR_SEQUENCED")
+                        and q.metadata_source != row["metadata_source"]):
+                    continue
                 if row["source_us"] in seen:
                     continue
                 # Record the revision before validation so rejected or retracted
@@ -1037,6 +1076,7 @@ class PaperBroker:
                  daily_loss_pct="2.5", daily_soft_stop_pct=None,
                  intraday_fee_rebate=None, admission_guard=None, market_sale_witness=None):
         self.store = store
+        self.a3_future_feed = None
         self.admission_guard = admission_guard
         self.market_sale_witness = market_sale_witness
         self.initial_cash = D(initial_cash)
@@ -1159,7 +1199,8 @@ class PaperBroker:
         return ledger_leg_rate(family, currency=currency,
                                rebated=rebated and self.intraday_fee_rebate)
 
-    def record_observation_rejection(self, q, reason_code, *, observed_signal=None):
+    def record_observation_rejection(self, q, reason_code, *, observed_signal=None,
+                                     scanner_opening_block_reason=""):
         """Record a withheld PAPER entry without reserving the native decision key."""
         if str(q.asset_class).upper() == "FUTUROS":
             return
@@ -1176,6 +1217,8 @@ class PaperBroker:
                         "checks": [{"gate": "OPENING_AUTHORITY", "passed": False,
                                     "inputs": {"opening_block_reason": reason_code}}],
                     }}
+        if scanner_opening_block_reason:
+            features["scanner_opening_block_reason"] = scanner_opening_block_reason
         if observed_signal is not None:
             action, score, reason, detail = observed_signal
             lineage["signal_at"] = detail.get("performance_lineage", {}).get("signal_at")
@@ -2348,7 +2391,8 @@ class PaperBroker:
         }
 
     def on_quote(self, q: Quote, *, allow_new_openings=True,
-                 opening_block_reason="", evaluate_when_blocked=False, observation_only=False):
+                 opening_block_reason="", evaluate_when_blocked=False, observation_only=False,
+                 scanner_opening_block_reason=""):
         try:
             family = family_name(q.asset_class)
         except ValueError:
@@ -2366,7 +2410,8 @@ class PaperBroker:
         if observation_only or (not allow_new_openings and not evaluate_when_blocked):
             signal = self.decide(q) if observation_only else None
             self.record_observation_rejection(q, opening_block_reason or "OPENING_NOT_AUTHORIZED",
-                                              observed_signal=signal)
+                                              observed_signal=signal,
+                                              scanner_opening_block_reason=scanner_opening_block_reason)
             return
         action, score, reason, features = self.decide(q)
         signal_strategy = STRATEGY_VERSION
@@ -2475,6 +2520,9 @@ class PaperBroker:
     def _future_locked_admission(self, q, at, candidate_notional, emergency_cap,
                                  candidate_risk,
                                  *, connection):
+        error = self._future_market_source_error(q, at)
+        if error:
+            return error
         error = self._runtime_preopen_error(q)
         if error:
             return error
@@ -2529,20 +2577,33 @@ class PaperBroker:
             return "FUTURES_TOTAL_EXPOSURE_CAP"
         return ""
 
+    def _future_market_source_error(self, q, at=None):
+        if os.getenv("POROTA_RC6_MARKET_PROVIDER") != "IOL_REST":
+            return "A3_VISOR_PROFILE_REQUIRED" if q and q.a3_book_evidence is not None else ""
+        if (q is not None and self.a3_future_feed is not None
+                and self.a3_future_feed.current(q, at or self.execution_time(q))):
+            return ""
+        return "IOL_FUTURES_BOOK_UNVERIFIED"
+
     def _future_quote_callback(self, q, lifecycle_id, event_id, phase, at):
-        """Use an atomic PPI quote receipt for the effective runtime only."""
+        """Fence an executable quote again under the financial transaction."""
         from rc6_paper_runtime_safety import runtime_admission_context
         runtime_book, safety_error = runtime_admission_context(self.store)
         if safety_error:
             raise ValueError(safety_error)
         if not runtime_book:
             return None
-        return lambda connection, _result: _commit_future_quote_proof(
-            connection, q=q, lifecycle_id=lifecycle_id, event_id=event_id,
-            phase=phase, at=at)
+        def commit(connection, _result):
+            error = self._future_market_source_error(q)
+            if error:
+                raise ValueError(error)
+            _commit_future_quote_proof(
+                connection, q=q, lifecycle_id=lifecycle_id, event_id=event_id, phase=phase, at=at)
+
+        return commit
 
     def _open_future(self, q: Quote, score: Decimal, features: dict):
-        source_error = _future_market_source_error()
+        source_error = self._future_market_source_error(q)
         if source_error:
             return False, source_error, None
         gate_error = self._preopen_admission_error(q)
@@ -2562,7 +2623,7 @@ class PaperBroker:
                 or contract.paper_margin_policy != "CONSERVATIVE_NOTIONAL_RATE"
                 or contract.paper_margin_rate != D("1")):
             return False, "FUTURES_EXACT_PAPER_CONTRACT_REQUIRED", None
-        if not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
+        if q.a3_book_evidence is None and not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
             return False, "FUTURES_PPI_PRIMARY_IDENTITY_REQUIRED", None
         from rc6_paper_family_lifecycle import (_validate_future_contract,
             _FUTURE_LOCKED_BROKER_COMMIT)
@@ -2706,6 +2767,9 @@ class PaperBroker:
             return error
 
         def commit_evidence(connection, result):
+            error = self._future_market_source_error(q)
+            if error:
+                raise ValueError(error)
             evidence = _atomic_admission_snapshot(q, features, lifecycle_id, at,
                 self.execution_time(q), score, financial_commit=result)
             sha = _insert_evidence_snapshot(connection, evidence)
@@ -2735,7 +2799,7 @@ class PaperBroker:
         return True, "FUTURES_PAPER_OPENED_SIMULATED", lifecycle_id
 
     def _close_future(self, q, position, reason):
-        if _future_market_source_error():
+        if self._future_market_source_error(q):
             return False
         from rc6_paper_family_lifecycle import (future_position_contract,
             _FUTURE_LOCKED_BROKER_COMMIT)
@@ -2771,7 +2835,8 @@ class PaperBroker:
                     event_id=mark_id,
                     mark_price=q.bid, book_at=q.book_at,
                     settlement=True, max_mark_age_seconds=self.quote_max_age_seconds,
-                    detail={"source": "PPI_BOOK_PAPER_EOD_VARIATION",
+                    detail={"source": (q.metadata_source if q.a3_book_evidence is not None
+                                       else "PPI_BOOK_PAPER_EOD_VARIATION"),
                             "broker_settlement": "NO_VERIFICADO", "reason": reason},
                     _runtime_broker_authority=_FUTURE_LOCKED_BROKER_COMMIT,
                     cash_guard=lambda c: self._cash(at, contract.currency, connection=c, for_execution=True),
@@ -2874,7 +2939,7 @@ class PaperBroker:
             except (ValueError,TypeError,KeyError):
                 self._future_exit_state(position,at,"WATCH_INVALID_CLOCK","Futures supervision clock invalid")
                 return
-            source_error = _future_market_source_error()
+            source_error = self._future_market_source_error(q, at)
             if source_error:
                 self._future_exit_state(position, at, "WATCH_MARKET_SOURCE_UNVERIFIED",
                                         source_error, cause=time_cause or None)
@@ -2897,7 +2962,7 @@ class PaperBroker:
                     lifecycle_id=position["lifecycle_id"],
                     event_id=mark_id, mark_price=q.bid,
                     book_at=q.book_at or q.observed_at,
-                    detail={"source": "PPI_BOOK"},
+                    detail={"source": q.metadata_source if q.a3_book_evidence is not None else "PPI_BOOK"},
                     max_mark_age_seconds=self.quote_max_age_seconds,
                     _runtime_broker_authority=_FUTURE_LOCKED_BROKER_COMMIT,
                     commit_evidence=self._future_quote_callback(
@@ -3002,12 +3067,12 @@ class PaperBroker:
         from rc6_paper_family_lifecycle import _validate_future_contract
         features = {"family": "FUTUROS", "strategy": "futures-dlr-paper-v1",
                     "execution": "SPECIALIZED_PAPER_LIFECYCLE", "score_is_probability": False}
-        source_error = _future_market_source_error()
+        source_error = self._future_market_source_error(q)
         if source_error:
             return "HOLD", ZERO, source_error, features
         try:
             _validate_future_contract(q.contract)
-            if not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
+            if q.a3_book_evidence is None and not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
                 raise ValueError("FUTURES_PPI_PRIMARY_IDENTITY_REQUIRED")
             if q.contract.key != (q.symbol, q.asset_class, q.market, q.currency, q.settlement):
                 raise ValueError("FUTURES_QUOTE_CONTRACT_IDENTITY_MISMATCH")
@@ -3052,13 +3117,16 @@ class PaperBroker:
         """Existing runtime clock services all active futures independent of scanner."""
         from rc6_paper_family_lifecycle import future_position_contract, future_positions
 
-        source_error = _future_market_source_error()
-        state = "WATCH_MARKET_SOURCE_UNVERIFIED" if source_error else "WATCH_NO_QUOTE"
+        switched = os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST"
+        live = self.a3_future_feed.active_quotes(at) if switched and self.a3_future_feed is not None else {}
         for position in future_positions(self.store, active_only=True):
-            q = None if source_error else self.store.latest_quote({**position, "asset_class": "FUTUROS"})
+            q = (live.get(position["symbol"]) if switched else
+                 self.store.latest_quote({**position, "asset_class": "FUTUROS"}))
             if q is not None:
                 self._on_future_quote(q, allow_new_openings=False)
                 continue
+            source_error = self._future_market_source_error(None)
+            state = "WATCH_MARKET_SOURCE_UNVERIFIED" if source_error else "WATCH_NO_QUOTE"
             try:
                 cause = self._future_time_exit_cause(position, future_position_contract(position), at)
                 self._future_exit_state(position, at, state, source_error or "No exact futures book",
@@ -3778,7 +3846,7 @@ class PaperBroker:
     def _mark_equity_locked(self, quotes, as_of, c):
         measured_at = as_of or now_iso()
         opened, closed = self._positions_at(aware_datetime(measured_at), c)
-        results, quality, new_marks = {}, {}, []
+        results, quality, futures_pnl, new_marks = {}, {}, {}, []
         last_marks = {r["paper_id"]: r for r in c.execute("SELECT * FROM paper_position_marks")}
         for currency in sorted(CASH_CURRENCIES):
             exposure = unrealized = ZERO
@@ -3852,6 +3920,7 @@ class PaperBroker:
                 self.store, currency, measured_at, connection=c,
                 max_mark_age_seconds=self.quote_max_age_seconds)
             funds = fund_risk_snapshot(self.store, currency, measured_at, connection=c)
+            futures_pnl[currency] = futures["unrealized"]
             unrealized += futures["unrealized"]
             unrealized += funds["unrealized"]
             realized += futures["realized"] + funds["realized"]
@@ -3872,6 +3941,10 @@ class PaperBroker:
                       (currency,measured_at,*quality[currency]))
             mark = c.execute("INSERT INTO paper_equity_by_currency VALUES(NULL,?,?,?,?,?,?,?,?,?,?)",
                              (measured_at, currency, *(str(value) for value in values.values())))
+            c.execute("""INSERT INTO paper_equity_reconciliation (currency,equity_id,futures_unrealized_pnl)
+                      VALUES(?,?,?) ON CONFLICT(currency) DO UPDATE SET
+                      equity_id=excluded.equity_id,futures_unrealized_pnl=excluded.futures_unrealized_pnl""",
+                      (currency, mark.lastrowid, str(futures_pnl[currency])))
             if currency == "ARS":
                 from rc6_monthly_learning import record_equity_close
                 record_equity_close(c, equity_id=mark.lastrowid, measured_at=measured_at,

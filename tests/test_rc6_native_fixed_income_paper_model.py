@@ -70,6 +70,36 @@ def current_quote(server, client, transport, spec, at):
     return reader.observe(spec.key, contract=spec, priority="HOT").quote
 
 
+def test_ae38_missing_exact_cashflow_stops_before_paper_economics(tmp_path, tmp_path_factory, monkeypatch, model_env):
+    from rc6_trader_dashboard.navigation import BY_KEY
+    from rc6_trader_dashboard.projection import Projection, Store
+    from rc6_trader_dashboard.views_live import render
+
+    spec = contract("AE38", "BONOS")
+    store = PaperStore(str(tmp_path / "missing-schedule.sqlite"))
+    broker = PaperBroker(store, economics_mode="BINDING", clock_fn=lambda: AT.isoformat())
+    monkeypatch.setattr(broker, "_candidate_economics", lambda *_: pytest.fail("economics reached"))
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, spec.key) as (server, client, http, _):
+        http.price = 84000
+        q = current_quote(server, client, http, spec, AT)
+        broker.on_quote(q)
+
+    with Store(store.path, now=AT) as dashboard:
+        projection = Projection(dashboard)
+        row, = projection.decisions().rows
+        html = render(projection, BY_KEY["en-vivo"], "decisiones")
+    assert row["identity"] == '["AE38","BONOS","BYMA","ARS","A-24HS"]'
+    assert (row["result_display"], row["signal"], row["economics"]) == ("HOLD", "NOT_EVALUATED", "NOT_EVALUATED")
+    assert row["reason"] == "STRATEGY_NOT_VALIDATED: FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED"
+    assert row["strategy"] == "Validación de renta fija PAPER"
+    assert "Falta un cronograma de pagos por valor nominal" in html
+    assert "Evaluación económica y costos" not in html
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM trade_gate_evaluations").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("family,symbol,price", [
     ("BONOS", "AL30", 84000), ("OBLIGACIONES", "YMCJO", 163000), ("LETRAS", "S29E7", 99),
 ])

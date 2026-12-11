@@ -370,10 +370,14 @@ def _child_environment(market_root: Path, db: Path, environment=None) -> dict[st
     return {**environment, **{key: str(value) for key, value in canonical.items()}}
 
 
-def _iol_effects(marker: str) -> dict:
+def _iol_effects(marker: str, *, funds: bool = False) -> dict:
     """Allowlist only the child's per-run counts. A process exit cannot supply them."""
-    names = {"CALLS": "wire_calls", "OAUTH": "oauth_calls", "BATCH": "batch_symbols",
-             "BATCH_READY": "batch_ready", "BATCH_FRESH": "batch_provider_fresh"}
+    names = {"CALLS": "wire_calls", "OAUTH": "oauth_calls"}
+    if funds:
+        names.update(STEPS="steps", OBSERVED="observed", UNAVAILABLE="unavailable",
+                     NAV_VALUES="nav_values", REMAINING="remaining")
+    else:
+        names.update(BATCH="batch_symbols", BATCH_READY="batch_ready", BATCH_FRESH="batch_provider_fresh")
     counts = {name: "NO_VERIFICADO" for name in names.values()}
     for field in marker.split():
         key, _, value = field.partition("=")
@@ -421,19 +425,31 @@ def run_cycle(*, now: datetime | None = None, clock=None, db: Path = DEFAULT_DB,
             markers = [line for line in (child.stdout or "").splitlines()
                        if line.startswith("IOL_FUND_COLLECTION=")]
             marker = markers[0] if len(markers) == 1 else ""
+            effects = _iol_effects(marker if child.returncode == 0 else "", funds=True)
+            prefix, separator, _ = marker.partition(" ")
+            collection = prefix.removeprefix("IOL_FUND_COLLECTION=") if separator else ""
             after = _published_file_identity(output)
-            if child.returncode == 0 and marker.startswith(("IOL_FUND_COLLECTION=UPDATED ", "IOL_FUND_COLLECTION=DEFERRED ")):
-                state = "OK" if after is not None and after != before else "OUTPUT_NOT_REPUBLISHED"
-                if state == "OK":
+            if child.returncode == 0 and collection in {"UPDATED", "DEFERRED"}:
+                if after is None or after == before:
+                    state = "OUTPUT_NOT_REPUBLISHED"
+                else:
                     _chmod_owned(output)
+                    if collection == "DEFERRED":
+                        state = "SOURCE_DEFERRED"
+                    elif (type(effects["market_calls"]) is not int or effects["market_calls"] == 0
+                          or type(effects["nav_values"]) is not int):
+                        state = "SOURCE_EFFECT_UNVERIFIED"
+                    else:
+                        state = "OBSERVED_NO_NAV" if effects["nav_values"] == 0 else "OK"
             elif child.returncode == 0 and marker.startswith("IOL_FUND_COLLECTION=NOT_DUE "):
                 state = "NOT_DUE" if after == before else "UNEXPECTED_PUBLICATION"
             elif child.returncode == 0 and marker.startswith("IOL_FUND_COLLECTION=UNAVAILABLE "):
                 state = "SOURCE_UNAVAILABLE"
             else:
                 state = "COLLECTOR_NOT_COMPLETED"
-        return {"status": "COMPLETE" if state == "OK" else "NOT_DUE" if state == "NOT_DUE" else "DEGRADED",
-                "reason": "FCI_DAILY_REFERENCE", "stages": {"fci": state}, "real_orders_sent": 0}
+        status = "COMPLETE" if state in {"OK", "OBSERVED_NO_NAV"} else "NOT_DUE" if state == "NOT_DUE" else "DEGRADED"
+        return {"status": status, "reason": "FCI_DAILY_REFERENCE", "stages": {"fci": state},
+                "fci_effects": effects, "real_orders_sent": 0}
     if os.getenv("POROTA_IOL_SHADOW_MODE", "OBSERVE_ONLY").strip() != "OBSERVE_ONLY":
         raise SourceCycleBlocked("OBSERVE_ONLY_REQUIRED")
     if not market_root.is_absolute() or market_root.is_symlink():

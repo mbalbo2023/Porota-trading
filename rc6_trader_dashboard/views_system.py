@@ -58,7 +58,11 @@ def render(p, destination, tab):
                             worker_detail,
                             identity=False, evidence=False)
     if tab == "scheduler":
-        return render_table(p, destination, tab, artifact(p, "scheduler"), "Scheduler · snapshot read-only",
+        page = artifact(p, "scheduler")
+        for row in page.rows:
+            if row.get("next_elapse_monotonic") == "infinity":
+                row["next_elapse_monotonic"] = "Sin plazo monotónico programado (systemd informa infinity)"
+        return render_table(p, destination, tab, page, "Scheduler · snapshot read-only",
                             fields("unit|Unidad / job;state|Estado|status;freshness|Vigencia de la captura|status;next_run|Próximo disparo|time;last_run|Último disparo|time"),
                             lambda row: tuple(field for field in SCHEDULER_DETAIL
                                               if row.get(field.key) not in (None, "") or row.get(field.key + "_reason")),

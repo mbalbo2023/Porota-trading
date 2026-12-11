@@ -39,6 +39,15 @@ DLR_2026_EXPIRY_DAYS = {
     "NOV": "2026-11-30",
     "DIC": "2026-12-30",
 }
+# Exact CEM reference data observed in the 11-Dec-2026 session. The
+# legacy PPI catalog policy keeps its originally reviewed 2026 scope.
+VISOR_DLR_EXPIRY_DAYS = {
+    "DLR/DIC26": "2026-12-30",
+    "DLR/ENE27": "2027-01-29",
+    "DLR/FEB27": "2027-02-26",
+}
+VISOR_CONTRACT_SOURCE = "A3_CEM:DLR_REFERENCE_20261211"
+VISOR_CONTRACT_KNOWN_AT = "2026-12-11T17:04:57.511729+00:00"
 A3_DLR_SOURCE_REF = (
     "A3_DOLAR_PRODUCT_CURRENT+A3_FUTURES_OPTIONS_CALENDAR_2026+"
     "POROTA_PAPER_FULL_NOTIONAL_RESERVE:v1"
@@ -115,12 +124,14 @@ def _upper(value):
     return str(value or "").strip().upper()
 
 
-def standard_dlr_terms(ticker):
-    """Return only the exact standard monthly 2026 DLR series we can prove."""
-    match = STANDARD_DLR.fullmatch(_upper(ticker))
-    if not match:
-        return None
-    day = DLR_2026_EXPIRY_DAYS.get(match.group("month"))
+def standard_dlr_terms(ticker, *, visor=False):
+    """Use the reviewed dates for the applicable market data contract."""
+    symbol = _upper(ticker)
+    if visor:
+        day = VISOR_DLR_EXPIRY_DAYS.get(symbol)
+    else:
+        match = STANDARD_DLR.fullmatch(symbol)
+        day = DLR_2026_EXPIRY_DAYS.get(match.group("month")) if match else None
     if not day:
         return None
     # A3 publishes the regular DLR trading window through 15:00 ART. The
@@ -134,6 +145,13 @@ def standard_dlr_terms(ticker):
         "price_tick_known_at": A3_DLR_PRICE_TICK_KNOWN_AT,
         "price_tick_effective_at": None,
     }
+
+
+def future_contract_terms(contract):
+    return standard_dlr_terms(
+        getattr(contract, "symbol", None),
+        visor=getattr(contract, "metadata_source", None) == VISOR_CONTRACT_SOURCE,
+    )
 
 
 def standard_dlr_cem_symbol(ticker):
@@ -269,7 +287,7 @@ def review_dlr_external_reference(row, reference, *, source_bytes, as_of):
 
 
 def paper_session_state(at, contract=None):
-    """Conservative A3 DLR PAPER window; caller still requires fresh PPI book."""
+    """Conservative A3 DLR PAPER window, independent of the book source."""
     value = at if isinstance(at, datetime) else datetime.fromisoformat(
         str(at).replace("Z", "+00:00"))
     if value.tzinfo is None:
@@ -285,7 +303,7 @@ def paper_session_state(at, contract=None):
     if contract is not None:
         # A session clock is not an escape hatch for unsupported yearly,
         # spread or mini series. Exact contract policy still gates opening.
-        terms = standard_dlr_terms(getattr(contract, "symbol", None))
+        terms = future_contract_terms(contract)
         if (terms is None or getattr(contract, "family", None) != "FUTUROS"
                 or getattr(contract, "market", None) != "A3"
                 or getattr(contract, "currency", None) != "ARS"

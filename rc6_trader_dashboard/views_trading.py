@@ -58,6 +58,14 @@ def family_catalog_note(shadow):
 
 def contract_readiness(row):
     status = row.get("status")
+    if row.get("readiness") == "CATALOG_AMBIGUOUS":
+        return "Identidad de catálogo ambigua"
+    if row.get("iol_catalog_freshness") == "FRESH":
+        return "Ficha corroborada por IOL"
+    if row.get("iol_catalog_freshness") == "STALE":
+        return "Confirmación de ficha IOL vencida"
+    if row.get("iol_catalog_freshness") == "BLOCKED":
+        return "Identidad de ficha observada con conflicto"
     if status == "OBSERVED_SHADOW":
         return "Ficha de observación SHADOW"
     if status == "STALE" or row.get("freshness") == "STALE":
@@ -282,6 +290,7 @@ def fund_paper_status(p):
         "FCI_RUNTIME_SETTLEMENT_SOURCE_PIN_MISSING": "Falta acreditar la autoridad de liquidación.",
         "FCI_RUNTIME_ATTESTED_SETTLEMENT_RECEIPT_REQUIRED": "Se espera el siguiente comprobante firmado.",
         "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING": "Falta una cuotaparte con la fecha y la vigencia exigidas por este paso PAPER.",
+        "FCI_DAILY_NAV_CONFLICTING_SAME_DATE": "IOL registró cuotapartes incompatibles para la fecha de valuación solicitada.",
         "FCI_PAPER_SUBSCRIPTION_RECORDED": "El ledger registró la solicitud de suscripción simulada.",
         "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV": "La solicitud simulada espera la cuotaparte de su fecha. Se puede acreditar desde el día siguiente, una vez que IOL publique el valor.",
         "FCI_ATTESTED_SETTLEMENT": "El ledger incorporó un comprobante firmado.",
@@ -295,6 +304,7 @@ def fund_paper_status(p):
         "FCI_NATIVE_PAPER_SETTLED": "La suscripción quedó liquidada dentro del modelo PAPER.",
         "FCI_NATIVE_PAPER_REDEEM_REQUESTED": "El modelo PAPER registró la solicitud de rescate y su plazo.",
         "FCI_NATIVE_PAPER_REDEMPTION_WAITING_WINDOW": "El rescate PAPER espera la ventana de acreditación del modelo.",
+        "FCI_NATIVE_PAPER_REDEMPTION_WAITING_NAV": "La ventana PAPER ya permite acreditar el rescate. El efectivo espera la cuotaparte de su fecha de valuación.",
         "FCI_NATIVE_PAPER_REDEEMED": "El rescate quedó acreditado dentro del modelo PAPER.",
         "FCI_NATIVE_OPENING_REQUIRED": "Falta una apertura PAPER nativa verificable para continuar el ciclo del fondo.",
         "FCI_NATIVE_CLOCK_REWIND": "El reloj de avance precede al último evento del fondo.",
@@ -368,7 +378,8 @@ def fund_paper_status(p):
                 "expected|Fecha de valuación del rescate;due|Fecha prevista por el plazo observado;"
                 "earliest|Primera fecha posible de acreditación PAPER"))
         elif lifecycle and expected and item.get("code") in {
-                "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING", "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV"}:
+                "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING", "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV",
+                "FCI_DAILY_NAV_CONFLICTING_SAME_DATE"}:
             waiting = definition_list({"expected": expected.isoformat(), "lifecycle": lifecycle},
                                       fields("expected|Fecha de valuación pendiente;lifecycle|Estado en el ledger PAPER"))
         return (f"<div{attrs}>" + waiting + definition_list(values, fields(

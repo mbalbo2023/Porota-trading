@@ -1440,20 +1440,28 @@ class IOLGatewayMarketReader:
             raise IOLRestError("IOL_GATEWAY_ROLE_SCOPE_DENIED")
         return self.client.wait_trade_activity(identities, after=after, wait_ms=wait_ms)
 
-    def observe(self, identity, *, contract=None, priority="DISCOVERY", exit_only=False):
+    def observe(self, identity, *, contract=None, priority="DISCOVERY", exit_only=False, catalog_received=None):
         if self.consumer not in ROLE_PRIORITIES or exit_only != (self.consumer == "exit_reader"):
             raise IOLRestError("IOL_GATEWAY_ROLE_SCOPE_DENIED")
         capture = partial(self.client.market_read, consumer=self.consumer, priority=priority)
         read_receipts = []
-        if exit_only:
+        if exit_only or catalog_received is not None:
             capture = partial(capture, read_receipts=read_receipts)
+        catalog_callback = None
+        if catalog_received is not None:
+            if self.consumer != "scanner":
+                raise IOLRestError("IOL_GATEWAY_ROLE_SCOPE_DENIED")
+            from rc6_iol_catalog_receipt import from_gateway
+
+            def catalog_callback():
+                catalog_received(from_gateway(identity, read_receipts[0], read_receipts[-1]))
         native_books = [] if identity[1] in FIXED_INCOME_FAMILIES else None
         if native_books is not None:
             capture = partial(capture, native_books=native_books)
         observed = IOLMarketReader(None, capture=capture, trade_clock=self.trade_clock,
-                                   clock=self.clock, gateway_evidence=True).observe(
+                                   clock=self.clock, gateway_evidence=True, catalog_received=catalog_callback).observe(
                                        identity, contract=contract, exit_only=exit_only)
-        if exit_only:
+        if read_receipts:
             observed = replace(observed, reads=tuple(read_receipts))
         if native_books is None:
             return observed

@@ -81,6 +81,7 @@ def test_candidate_retains_decision_quote_before_and_after_later_gate(ledger):
     ledger.record_decision("cepu", q, "BUY", Decimal(".7"), "ENTRY", {})
     candidate = decision_rows(ledger)["CEPU"]
     assert candidate["result_display"] == "BUY_CANDIDATE"
+    assert candidate["economics"] == "NO_VERIFICADO"
     assert candidate["identity"] and candidate["settlement"] == "A-24HS"
     assert candidate["receipt_clock"] == q.observed_at
     assert candidate["source"].endswith("paper_causal_decision_freezes")
@@ -91,6 +92,37 @@ def test_candidate_retains_decision_quote_before_and_after_later_gate(ledger):
     assert decided["result_display"] == "BLOCKED"
     assert decided["economics"] == "PASS" and decided["risk"] == "BLOCKED"
     assert decided["receipt_clock"] == q.observed_at
+
+
+def test_buy_blocked_by_opening_authority_reports_economics_skipped(ledger, monkeypatch):
+    broker = PaperBroker(ledger)
+    monkeypatch.setattr(broker, "decide", lambda _q: ("BUY", Decimal(".8"), "Candidata", {}))
+    monkeypatch.setattr(broker, "_candidate_economics", lambda *_: pytest.fail("economics reached"))
+    q = event()
+    broker.on_quote(q, allow_new_openings=False, evaluate_when_blocked=True,
+                    opening_block_reason="SCANNER_INFEASIBLE")
+    row = decision_rows(ledger)[q.symbol]
+    assert (row["action"], row["result_display"], row["economics"]) == ("BUY", "BLOCKED", "NOT_EVALUATED")
+    assert row["first_filter"] == paper_evidence.HOLD_REASONS["SCANNER_INFEASIBLE"]
+    assert "economics_detail" not in row
+
+
+def test_historical_observation_keeps_recorded_signal_without_inventing_scanner_reason(ledger):
+    broker = PaperBroker(ledger)
+    q = event("AAPL")
+    broker.record_observation_rejection(q, "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY", observed_signal=(
+        "HOLD", Decimal(".54"), "Puntaje insuficiente",
+        {"entry_gate_trace": {"first_veto": "BASELINE_SCORE_THRESHOLD"}}))
+    row = decision_rows(ledger)[q.symbol]
+    assert (row["result_display"], row["signal"], row["score"]) == ("OBSERVATION_ONLY", "HOLD", "0.54")
+    assert row["first_filter"] == paper_evidence.HOLD_REASONS["IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY"]
+    assert row["observed_signal_reason"] == paper_evidence.HOLD_REASONS["BASELINE_SCORE_THRESHOLD"]
+    assert "no acredita el motivo original" in row["scanner_opening_reason"]
+    with ledger.connect() as db:
+        db.execute("UPDATE decision_evidence_snapshots SET payload_sha256='invalid'")
+    row = decision_rows(ledger)[q.symbol]
+    assert row["result_display"] == "OBSERVATION_ONLY" and row["signal"] == "NO_VERIFICADO"
+    assert row["score"] is None
 
 
 def test_verifying_exit_reports_the_reader_state_and_clock_at_decision(ledger):

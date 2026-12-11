@@ -97,3 +97,32 @@ def test_dispatch_uses_fresh_demand_effective_reservations_and_service_window(tm
     hot = {tuple(row["identity"]) for row in plan["read_scopes"] if row["priority"] == "HOT"}
     assert hot and hot <= set(ranked[1:])
     assert len(hot) == min(len(ranked)-1, len(selected)-4)
+
+
+def test_warm_basket_survives_service_jitter_with_the_same_funded_capacity(tmp_path, monkeypatch):
+    store = PaperStore(tmp_path / "paper.sqlite")
+    with store.connect() as db:
+        db.execute("CREATE TABLE universe_cycle_metrics(id INTEGER PRIMARY KEY,cursor_after,detail)")
+    keys = [(f"TEST{n:03}", *GGAL[1:]) for n in range(320)]
+    monkeypatch.setattr(observer.financial_catalog, "iol_spot_catalog", lambda *args, **kwargs: keys)
+    monkeypatch.setattr(observer, "INTERVAL", 30)
+    monkeypatch.setattr(observer, "perf_counter", lambda: 0)
+    monkeypatch.setattr(observer, "now_iso", lambda: AT.isoformat())
+    metrics = {"wire_budget": {"rate_mode": "AUTO", "capacity_per_minute": 120,
+                              "available_scanner": 100, "min_interval_seconds": .5},
+               "wire_usage": {"latency_sample_count": 10, "latency_ms_p95": 520}}
+
+    _, _, _, cursor, first = observer._cycle_plan(store, iol=True, iol_metrics=metrics)
+    with store.connect() as db:
+        db.execute("INSERT INTO universe_cycle_metrics VALUES(1,?,?)",
+                   (cursor, json.dumps({"active_plan": first})))
+    metrics["wire_usage"]["latency_ms_p95"] = 525
+    monkeypatch.setattr(observer, "now_iso", lambda: (AT + timedelta(seconds=30)).isoformat())
+    _, _, _, _, second = observer._cycle_plan(store, iol=True, iol_metrics=metrics)
+
+    assert second["warm_slots"] == first["warm_slots"] > 0
+    assert first["active_budget"]["cycle_seconds"] < second["active_budget"]["cycle_seconds"]
+    assert len(first["warm"]) == len(second["warm"])
+    assert second["basket_reused"]
+    assert second["started_at"] == first["started_at"]
+    assert second["opening_identities"] == first["opening_identities"]

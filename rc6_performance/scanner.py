@@ -87,15 +87,20 @@ def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samp
     budget = ScanBudget(len(pool), len(pool), warm_slots, cycle_seconds,
                         required_samples, window_seconds).report()
     cap = min(len(pool), budget["conservative_active_limit"])
-    config = digest({"limit": limit, "slots": warm_slots, "cycle": cycle_seconds,
-                     "samples": required_samples, "window": window_seconds,
-                     "pinned": pinned})
+    basket_policy = {"limit": limit, "slots": warm_slots, "samples": required_samples,
+                     "window": window_seconds, "pinned": pinned}
+    config = digest({**basket_policy, "cycle": cycle_seconds})
     old = previous or {}
     at = stamp(now)
     warm = [tuple(x) for x in old.get("warm", [])]
     try:
         started = stamp(old["started_at"])
-        keep = (old.get("configuration_fingerprint") == config and
+        # Service latency changes on each IOL measurement. Keep the existing
+        # basket if the same policy can still fund all its members.
+        prior_config = old.get("configuration_fingerprint")
+        same_policy = (prior_config == config or
+                       prior_config == digest({**basket_policy, "cycle": old["active_budget"]["cycle_seconds"]}))
+        keep = (same_policy and
                 started <= at < started + timedelta(seconds=window_seconds) and
                 len(warm) == cap and len(set(warm)) == len(warm) and
                 set(warm) <= set(pool))

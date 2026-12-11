@@ -747,21 +747,23 @@ def pending_native_fund_handoff(connection, at):
 
 
 @contextmanager
-def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carried_by_state=None):
-    """Reserve the ledger through retirement of its previous writer."""
+def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carried_by_state=None,
+                       read_only=False):
+    """Check exit liabilities, reserving the writer for the actual handoff."""
     from scripts.rc6_paper_deploy_preflight import EXPOSURES
 
     path = no_alias(path)
     try:
-        connection = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=3)
+        mode = "ro" if read_only else "rw"
+        connection = sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=3)
     except sqlite3.Error as exc:
         raise Hold("PAPER_EXIT_CONTINUITY_LEDGER_UNVERIFIED") from exc
     with closing(connection):
         pending_funds = 0
         try:
-            # Hold a writer reservation without changing rows so a late entry
-            # cannot commit between the exposure check and retiring its owner.
-            connection.execute("BEGIN IMMEDIATE")
+            # At cutover, reserve the writer so a late entry cannot commit
+            # between the exposure check and retiring its owner.
+            connection.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
             require(database_snapshot(path) == database, "DATABASE_CHANGED_IDENTITY")
             deadline = time.monotonic() + 3
             connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
@@ -1325,6 +1327,14 @@ class Host:
                 require(self.check_role(pending, role)["State"].get("Running") is False,
                         "RETIRED_RUNTIME_RESTARTED")
 
+    def observer_owns_exit(self, current):
+        if not current or "observer" not in current["roles"]:
+            return False
+        predecessor = self.check_role(current, "observer")["State"]
+        running = predecessor.get("Running")
+        require(type(running) is bool, "PAPER_EXIT_CONTINUITY_OBSERVER_UNVERIFIED")
+        return running or predecessor.get("Restarting") is True
+
     def resume_cleanup(self, current, current_path):
         pending = current.get("cleanup_pending")
         if not pending:
@@ -1613,7 +1623,15 @@ class Host:
             image_was_present = image_present(self.docker, release["image_id"])
             transitioned = False
             committed = False
+            same_iol = bool(current and current.get("market_provider") == self.receipt.get("market_provider")
+                            == "IOL_REST")
             try:
+                if transition is None:
+                    self.receipt["phase"] = "PAPER_EXIT_CONTINUITY_PREFLIGHT"
+                    if self.observer_owns_exit(current):
+                        with paper_exit_handoff(self.root / DB_RELATIVE, before,
+                                                allow_native_fund_handoff=same_iol, read_only=True):
+                            pass
                 self.receipt["phase"] = "LOAD"
                 self.docker.call("image", "load", "--input", release_dir / "porota-predeploy-image.tar.gz", timeout=600)
                 self.receipt["phase"] = "IMAGE_INSPECT"
@@ -1640,14 +1658,9 @@ class Host:
                 if first_iol:
                     require_iol_cutover_flat(self.root / DB_RELATIVE)
                 protect_exit = False
-                if transition is None and current and "observer" in current["roles"]:
+                if transition is None:
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY"
-                    predecessor = self.check_role(current, "observer")["State"]
-                    running = predecessor.get("Running")
-                    require(type(running) is bool, "PAPER_EXIT_CONTINUITY_OBSERVER_UNVERIFIED")
-                    protect_exit = running or predecessor.get("Restarting") is True
-                same_iol = bool(current and current.get("market_provider") == self.receipt.get("market_provider")
-                                == "IOL_REST")
+                    protect_exit = self.observer_owns_exit(current)
                 carried_by_state = {}
                 handoff = (paper_exit_handoff(self.root / DB_RELATIVE, before, allow_native_fund_handoff=same_iol,
                                               carried_by_state=carried_by_state)

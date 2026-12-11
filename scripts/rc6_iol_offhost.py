@@ -42,6 +42,7 @@ FCI_CALENDAR = ("tests/test_rc6_a232_fund_caucion_market_entry.py"
 FCI_SETTLEMENT = ("tests/test_rc6_fund_attested_settlement.py"
                   "::test_runtime_settlement_applies_signed_receipts_once_and_credits_exact_payment")
 FCI_NATIVE = "tests/test_rc6_fund_native_paper.py"
+FUTURES_VISOR = "tests/test_rc6_visor_futures.py"
 FCI_NATIVE_MIN_CASES = 14
 FCI_NATIVE_REQUIRED = (
     FCI_NATIVE + "::test_native_entry_uses_real_owner_release_gate_without_spot_go_or_signer",
@@ -75,7 +76,7 @@ PAPER_CYCLES = {
         FI_RUNTIME + "::test_engine_reports_precise_input_blocker_then_keeps_event_exit_unbound[OBLIGACIONES]",
         FI_EXIT + "[YMCJO]")),
     "OPCIONES": ("BUY_SELL_SIMULATED", (NATIVE_CASE + "[OPCIONES]",)),
-    "FUTUROS": ("OPEN_MARGIN_CLOSE_SIMULATED", (NATIVE_CASE + "[FUTUROS]",)),
+    "FUTUROS": ("OPEN_MARGIN_CLOSE_SIMULATED", (NATIVE_CASE + "[FUTUROS]", FUTURES_VISOR)),
     "CAUCIONES": ("PLACEMENT_AND_MATURITY_SIMULATED", (CAUCION_SWEEP + "[CURRENT_STATIC-None]",)),
     "FCI": ("NATIVE_SUBSCRIBE_NAV_REDEEM_CASH_PAPER", FCI_NATIVE_REQUIRED + (FCI_CALENDAR, FCI_SETTLEMENT)),
 }
@@ -99,6 +100,7 @@ REPLAY_CASE_ID = re.compile(r"\[(\w+)[-:]([A-Z0-9][A-Z0-9./_-]{0,39})\]\Z")
 IOL_SPOT = frozenset({"ACCIONES", "CEDEARS", "ETFS"})
 IOL_SPECIALIZED = frozenset({"BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES"})
 DOMAINS = {
+    "a3_sequenced_futures": (FUTURES_VISOR,),
     "timers": ("tests/test_rc6_a145_timer_phases.py::test_verified_art_phases_and_com19024_snapshot_switch",
                "tests/test_rc6_a145_timer_phases.py::test_nontrading_holiday_closed_2027_never_launch_provider",
                "tests/test_rc6_iol_session_boundaries.py::test_slow_iol_completion_does_not_start_a_new_public_sweep",

@@ -5,6 +5,20 @@ from .view_common import render_table, CATALOG, catalog_detail
 from .views_trading import family_detail_fields as family_fields, published_family_detail
 
 
+def _market_detail(row):
+    fields_to_show = fields("observation_purpose|Uso de la observación;bid_size|Profundidad compra|number;"
+                            "ask_size|Profundidad venta|number;spread|Diferencia entre puntas;"
+                            "book_freshness|Vigencia del libro|status;trade_freshness|Vigencia del negocio|status;"
+                            "receipt_freshness|Vigencia de la recepción|status;trade_at|Último negocio|time;"
+                            "provider_clock|Hora de la muestra de libro|time;receipt_clock|Recepción del libro|time;"
+                            "historical_activity|Actividad histórica;source|Fuente")
+    if row.get("trade_source"):
+        fields_to_show += fields("trade_source|Fuente del negocio;trade_receipt_at|Recepción del negocio|time")
+    if row.get("book_clock_basis"):
+        fields_to_show += fields("book_clock_basis|Origen de la hora del libro")
+    return fields_to_show
+
+
 def render(p, destination, tab):
     iol_profile = getattr(p, "market_provider", "PPI") == "IOL_REST"
     if tab in {"buscador", "ficha"}:
@@ -23,8 +37,8 @@ def render(p, destination, tab):
     if tab == "mercado":
         return render_table(p, destination, tab, instrument_market(p), "Mercado & Liquidez · identidad exacta",
                             fields("symbol|Ticker;last|Último|money;freshness|Freshness|status;bid|Bid|money;ask|Ask|money"),
-                            fields("observation_purpose|Uso de la observación;bid_size|Bid depth|number;ask_size|Ask depth|number;spread|Spread;book_freshness|Frescura book (120s)|status;trade_freshness|Frescura trade (120s)|status;receipt_freshness|Frescura recepción (120s)|status;trade_at|Último negocio|time;provider_clock|Reloj provider|time;receipt_clock|Reloj captura|time;historical_activity|Actividad histórica;source|Fuente"),
-                            note="Seleccioná una identidad completa desde el listado. El reloj de captura no reemplaza el reloj del proveedor.")
+                            _market_detail,
+                            note="Seleccioná una identidad completa desde el listado. Cada hora conserva el origen de su lectura.")
     page = contracts(p)
     title = "Contrato" if tab == "contrato" else "Evidencia por fuente"
     if page.reason == "SELECT_EXACT_IDENTITY_FOR_CONTRACT":

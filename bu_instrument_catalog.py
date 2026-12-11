@@ -1072,8 +1072,9 @@ def persist_iol_etf_observation(store, record, observation):
             or observation.current is None or not observation.quote.iol_trade_evidence
             or record != _iol_local_etf_reference(key)):
         raise ValueError("IOL_ETF_REFERENCE_IDENTITY_MISMATCH")
-    observed = dict(record, last_seen_at=observation.quote.observed_at)
-    observed["raw"] = dict(record["raw"], iol_current_sha256=observation.current.data_sha256,
+    observed = dict(record)
+    observed["raw"] = dict(record["raw"], iol_market_received_at=observation.quote.observed_at,
+                           iol_current_sha256=observation.current.data_sha256,
                            iol_book_sha256=observation.book.data_sha256)
     with closing(store.connect()) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")

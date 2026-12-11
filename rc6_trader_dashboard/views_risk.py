@@ -6,13 +6,12 @@ from bs_instrument_contracts import CASH_CURRENCIES
 from cr_pending_settlement_diagnostics_hf6 import TZ, receipt_page
 
 from .components import e, fields
-from .paper_evidence import clock, number
+from .paper_evidence import clock
 from .projection import Page, age, utc_clock
 from .view_common import (render_table, BALANCES, BALANCE_DETAIL, DAILY_RISK,
                           POSITIONS, POSITION_DETAIL, PERFORMANCE, PERFORMANCE_DETAIL)
 
 
-BALANCE_COMPONENTS = ("cash", "pending_proceeds", "exposure", "caucion_principal", "caucion_accrued")
 RECEIPTS = fields("ticker|Instrumento;closed_at|Venta|datetime;sale_kind|Tipo de venta;net_proceeds|Neto a cobrar|exact_cash;"
                   "expected_business_date|Fecha hábil esperada;modeled_available_at|Disponibilidad modelada PAPER|datetime;"
                   "settlement_status|Estado al corte")
@@ -127,18 +126,18 @@ def render(p, destination, tab):
         balances = p.balances()
         if p.filters.get("caja") == "cobros":
             return cash_receipts(p, destination, tab, balances)
-        for row in balances.rows:
-            components = [number(row.get(key)) for key in BALANCE_COMPONENTS]
-            equity = number(row.get("equity"))
-            if equity is not None and all(value is not None for value in components):
-                row["equity_adjustment"] = str(equity - sum(components))
+        def balance_detail(row):
+            difference = ("component_gap|Diferencia antes de cotejar futuros|exact_cash"
+                          if row.get("component_gap") is not None
+                          else "reconciliation_delta|Diferencia de conciliación|exact_cash")
+            return BALANCE_DETAIL + fields(difference)
+
         links = " ".join(f"<a class='button' href='/riesgo?{e(urlencode({'caja': 'cobros', 'currency': row['currency']}))}'>"
                          f"Ver recibos {e(row['currency'])}</a>" for row in balances.rows)
-        return render_table(p, destination, tab, balances, "Patrimonio y caja PAPER por moneda", BALANCES, BALANCE_DETAIL,
+        return render_table(p, destination, tab, balances, "Patrimonio y caja PAPER por moneda", BALANCES, balance_detail,
                             identity=False, evidence=False,
-                            note="Patrimonio = caja disponible + cobros a liquidar + exposición + capital en cauciones + "
-                                 "caución devengada + ajuste implícito del corte. El motor incorpora en ese ajuste el PnL no "
-                                 "realizado de futuros. El PnL realizado acumulado se informa aparte.") + links
+                            note="Cada patrimonio se coteja con caja disponible, cobros a liquidar, exposición, capital y "
+                                 "devengamiento de cauciones y PnL no realizado de futuros del mismo asiento.") + links
     if tab == "limites":
         def detail(row):
             columns = fields("baseline_equity|Patrimonio base diario|money;last_equity|Patrimonio evaluado|money;daily_loss|Pérdida neta diaria medida|money;latch_state|Activación del límite;detail|Motivo de DailyRisk;evaluated_at|Evaluado|datetime;source|Fuente")

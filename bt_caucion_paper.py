@@ -95,6 +95,10 @@ def init_schema(store):
           realized_pnl TEXT NOT NULL, equity TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_paper_equity_currency_latest
           ON paper_equity_by_currency(currency,id DESC);
+        CREATE TABLE IF NOT EXISTS paper_equity_reconciliation(
+          currency TEXT PRIMARY KEY,
+          equity_id INTEGER NOT NULL REFERENCES paper_equity_by_currency(id) ON DELETE CASCADE,
+          futures_unrealized_pnl TEXT NOT NULL) WITHOUT ROWID;
         """)
         # Migración aditiva. Cada recibo se crea una sola vez, sin reescribir
         # una fecha que luego haya sido conciliada contra una fuente mejor.

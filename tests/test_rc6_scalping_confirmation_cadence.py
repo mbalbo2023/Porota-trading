@@ -93,9 +93,8 @@ def test_each_new_scoped_confirmation_wakes_a_mature_window_before_next_batch(tm
                 series.append(trade(clock(), 17))
             confirm(series[-1])
         elif elapsed == 15:
-            # A new row id and receipt/poll clock with exactly the preceding
-            # pair must not enqueue the same event for another evaluation.
-            confirm(series[-1], book=AT+timedelta(seconds=10))
+            # A later book still belongs to the already evaluated trade.
+            confirm(series[-1])
         if elapsed == 20:
             stop.set()
         return stop.is_set()
@@ -109,9 +108,134 @@ def test_each_new_scoped_confirmation_wakes_a_mature_window_before_next_batch(tm
         rows = [json.loads(row[0]) for row in db.execute(
             "SELECT detail FROM intraday_scalping_iol_cycles ORDER BY attempted_at")]
         assert [(row["cycle_trigger"], row["evaluated_count"]) for row in rows] == [
-            ("FULL_SELECTION", 0), ("REST_CONFIRMATION", 1), ("REST_CONFIRMATION", 1)]
+            ("FULL_SELECTION", 0), ("REST_CONFIRMATION", 1), ("REST_CONFIRMATION", 1), ("REST_CONFIRMATION", 0)]
         assert rows[0]["variant_results"][0]["result"] == "IOL_SCALPING_REST_CONFIRMATION_PENDING"
+        assert rows[-1]["variant_results"][0]["result"] == "IOL_SCALPING_TRADE_ALREADY_EVALUATED"
         assert db.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()[0] == 0
+
+
+def test_worker_applies_iol_shadow_cap_to_whole_selection_and_recovers_baseline(tmp_path, monkeypatch):
+    from cg_paper_workspace import artifact_root
+    from rc6_dynamic_universe import iol_capacity
+    from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest
+
+    store = PaperStore(tmp_path / "live-selection.sqlite")
+    scalping.init_schema(store)
+    shadow_key, ws_key, next_ws, other = ((ticker, *KEY[1:]) for ticker in ("GGAL", "YPFD", "PAMP", "BMA"))
+    all_keys = (shadow_key, ws_key, next_ws, other)
+    elapsed = 0
+    stop = Event()
+    ws_limits, checked, evaluated = [], [], []
+    monkeypatch.setattr(scalping, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    source_sha, source_tree = "f" * 40, "e" * 40
+    monkeypatch.setenv("POROTA_BUILD_SHA", source_sha)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", source_tree)
+    with store.connect() as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS universe_cycle_metrics (
+            id INTEGER PRIMARY KEY, started_at TEXT, finished_at TEXT, detail TEXT)""")
+
+    def clock():
+        return AT + timedelta(seconds=elapsed)
+
+    exit_scope = "b" * 64
+    budget = {"calls_per_minute": 60, "scanner_batch_limit": 4, "scanner_calls_per_instrument": 3,
+              "batches_per_minute": 2, "planned_exit_calls": 12, "exit_scope_sha256": exit_scope,
+              "uncached_exit_calls": 24}
+    metrics = {"provider": "IOL_REST", "session_generation": GENERATION, "authenticated": True,
+               "catalog_scope_state": "CURRENT", "trade_stream_state": "SUBSCRIBED",
+               "planned_exit_calls_per_minute": 24, "rate_limited_attempts": 0, "wire_attempts": 0,
+               "exit_wire_plan": {"scope_sha256": exit_scope, "uncached_calls": 24, "protected_calls": 12},
+               "wire_budget": {"rate_mode": "AUTO", "rate_reason": "INITIAL_PROFILE", "capacity_per_minute": 60,
+                               "initial_calls_per_minute": 60, "rate_changes_total": 0, "cooldown_seconds": 0,
+                               "reserved_auth": 1, "available_non_exit": 20, "available_scanner": 6}}
+
+    class Reader:
+        @property
+        def metrics(self):
+            checked.append(clock())
+            return metrics
+
+        def recent_trades(self, *, limit):
+            ws_limits.append(limit)
+            return [{"identity": key, "state": "TRADE_OBSERVED", "trade_at": clock().isoformat(),
+                     "received_at": clock().isoformat(), "scalping_span": True}
+                    for key in (ws_key, next_ws, shadow_key, other)[:limit]]
+
+        def scalping_trades(self, key):
+            return [], GENERATION
+
+        def close(self):
+            pass
+
+    def publish_selection():
+        as_of = clock()
+        metrics["wire_budget"]["available_scanner"] = 3 if elapsed == 60 else 6
+        with store.connect() as db:
+            for seconds in (41, 21, 1):
+                end = (as_of - timedelta(seconds=seconds)).isoformat()
+                start = (as_of - timedelta(seconds=seconds + 1)).isoformat()
+                metrics["wire_attempts"] += 12
+                if elapsed == 120 and seconds == 21:
+                    metrics["rate_limited_attempts"] += 1
+                pairs = [[list(key), end, end, end, GENERATION] for key in all_keys]
+                receipt = iol_capacity.cycle_evidence(metrics, pairs, budget, complete=True)
+                db.execute("INSERT INTO universe_cycle_metrics(started_at,finished_at,detail) VALUES(?,?,?)",
+                           (start, end, json.dumps({"iol_capacity_cycle": receipt})))
+            capacity = iol_capacity.safe_iol_capacity(iol_capacity.read_cycles(db, through=as_of), as_of=as_of)
+        hot = {"identity": shadow_key, "state": "HOT", "signal_result": "SAMPLES_READY",
+               "strategy_source_at": as_of.isoformat(), "book_at": as_of.isoformat(),
+               "pipeline": {"SIGNAL_READY": True, "STRATEGY_ELIGIBLE": True, "TRADEABLE": True}}
+        engine = {"capacity": capacity, "phase": "OPEN", "preopen_digest": "a" * 64,
+                  "selected": [shadow_key] if elapsed != 60 else [], "telemetry": [hot]}
+        report = {"mode": "SHADOW", "status": "SHADOW_OBSERVING", "phase": "OPEN", "as_of": as_of.isoformat(),
+                  "real_orders_sent": 0, "real_routes": "NOT_CALLED", "source_database_effect": "READ_ONLY",
+                  "factual_execution": "NOT_CALLED", "provider_requests": 0, "engines": {"SCALPING": engine}}
+        with EvidenceFiles(artifact_root(store.path) / "dynamic-shadow") as files:
+            files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": report,
+                        "sha256": digest(report), "source_sha": source_sha, "source_tree": source_tree})
+
+    def window_rows(_connection, at, *, identities, rejections):
+        return {key: {"fresh_trade_at": at, "points": [None]} for key in identities}
+
+    def evaluate(_store, key, *, at, iol_windows):
+        evaluated.append((at, key))
+        return "HOLD"
+
+    def next_cycle(*args):
+        nonlocal elapsed
+        elapsed += 60
+        if elapsed == 240:
+            stop.set()
+        else:
+            publish_selection()
+        return ()
+
+    monkeypatch.setattr("rc6_iol_market_gateway.connect_iol_gateway_reader", lambda *a, **k: Reader())
+    monkeypatch.setattr(scalping.iol_intraday, "read_windows", window_rows)
+    monkeypatch.setattr(scalping.iol_intraday, "inputs", lambda _: ([], {}))
+    monkeypatch.setattr("bu_instrument_catalog.iol_spot_catalog", lambda *a, **k: {key: key for key in all_keys})
+    monkeypatch.setattr(scalping, "evaluate_candidate", evaluate)
+    monkeypatch.setattr(scalping, "_wait_iol_confirmations", next_cycle)
+    publish_selection()
+    scalping._run_iol_scalping(store, stop, clock_fn=clock, interval=60, batch_limit=3)
+
+    with store.connect() as db:
+        cycles = [json.loads(row[0]) for row in db.execute(
+            "SELECT detail FROM intraday_scalping_iol_cycles ORDER BY attempted_at")]
+        assert db.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()[0] == 0
+    assert checked == [AT + timedelta(seconds=step) for step in (0, 60, 120, 180)]
+    assert ws_limits == [2, 1, 3, 2]
+    assert [row["batch_limit"] for row in cycles] == [2, 1, 3, 2]
+    assert [row["base_batch_limit"] for row in cycles] == [3, 3, 3, 3]
+    assert [row["priority_source"] for row in cycles] == [
+        "SHADOW_SCALPING", "IOL_WEBSOCKET", "IOL_WEBSOCKET", "SHADOW_SCALPING"]
+    assert [row["capacity_reason"] for row in cycles] == [
+        "IOL_SCALPING_SHADOW_PRIORITY", "IOL_SCALPING_SHADOW_NO_HOT_KEYS",
+        "IOL_CAPACITY_RATE_LIMITED", "IOL_SCALPING_SHADOW_PRIORITY"]
+    assert [bool(row.get("live_capacity_evidence_digest")) for row in cycles] == [True, True, False, True]
+    assert [tuple(key for at, key in evaluated if at == when) for when in checked] == [
+        (shadow_key, ws_key), (ws_key,), (ws_key, next_ws, shadow_key), (shadow_key, ws_key)]
+    assert [row["shadow_prioritized_count"] for row in cycles] == [1, 0, 0, 1]
 
 
 def test_whole_art_wheel_survives_fast_cycles_and_dashboard_counts_rows(tmp_path, monkeypatch):
