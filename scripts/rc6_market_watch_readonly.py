@@ -40,9 +40,11 @@ PERFORMANCE_LIMIT_BY_SOURCE_SHA = {
     "b3cbe57a5b4b82016a65a0e253b251abbb84a04c": 256 * 1024**2,
 }
 SEVERITY = {"GREEN": 0, "P2": 1, "P1": 2, "P0": 3}
-# Product runtime is exactly the two roles in the private rootless release.
-# The separately owned legacy critical-approval broker is not a third role.
+# The private release may add its own isolated SHADOW role to the base pair.
 CONTAINERS = ("observer", "dashboard")
+ISOLATED_ROLES = (*CONTAINERS, "shadow")
+CPU_SHARES = {"observer": 1024, "dashboard": 512, "shadow": 256}
+IOL_CREDENTIAL_MOUNT = "/run/secrets/rc6_iol_rest.env"
 # Never publish exception messages, Docker stderr, paths or container env.
 # Only literal codes raised by this independent READ_ONLY verifier may cross
 # the Actions evidence boundary; everything else collapses to one safe code.
@@ -640,10 +642,11 @@ def _verify_rootless_item(item, *, cid, role, current, identity):
             item.get("Image") != current["image_id"] or
             config.get("Image") != current["image_id"]):
         raise ValueError("ROOTLESS_CONTAINER_IDENTITY_CHANGED")
+    command = ["python", "o_dashboard.py" if role == "dashboard" else "bv_paper_runtime.py"]
+    if role == "shadow":
+        command.append("--dynamic-shadow-worker")
     if (config.get("User") != "0:0" or config.get("Entrypoint") or
-            config.get("WorkingDir") != "/app" or
-            config.get("Cmd") != ["python", "o_dashboard.py" if role == "dashboard"
-                                   else "bv_paper_runtime.py"]):
+            config.get("WorkingDir") != "/app" or config.get("Cmd") != command):
         raise ValueError("ROOTLESS_CONTAINER_COMMAND_CHANGED")
     lines = config.get("Env")
     if not isinstance(lines, list) or any(not isinstance(line, str) for line in lines):
@@ -672,22 +675,41 @@ def _verify_rootless_item(item, *, cid, role, current, identity):
                 "REAL_ORDER_CAPABILITY": "BLOCKED"}
     if any(env.get(k) != v for k, v in expected.items()):
         raise ValueError("ROOTLESS_PAPER_CONFIG_CHANGED")
+    isolated = current.get("shadow_isolated", False)
+    provider = current.get("market_provider", "PPI")
+    iol_observer = provider == "IOL_REST" and role == "observer"
+    if (env.get("POROTA_RC6_MARKET_PROVIDER", "PPI") != provider or
+            env.get("POROTA_RC6_SHADOW_ISOLATED") != ("1" if isolated and role == "observer" else None) or
+            env.get("POROTA_IOL_REST_CONFIG") != (IOL_CREDENTIAL_MOUNT if iol_observer else None) or
+            (provider == "IOL_REST" and {"IOL_USERNAME", "IOL_PASSWORD"}.intersection(env)) or
+            (role == "shadow" and any(key.startswith(("IOL_", "TELEGRAM_", "DASHBOARD_ACCESS_",
+                                                      "SESSION_", "COOKIE_")) for key in env))):
+        raise ValueError("ROOTLESS_PAPER_CONFIG_CHANGED")
     host = item.get("HostConfig") or {}
     security = host.get("SecurityOpt") or []
     network = str(host.get("NetworkMode", ""))
+    network_valid = network == "none" if role == "shadow" else (
+        network not in {"host", "none"} and not network.startswith("container:"))
     if (host.get("ReadonlyRootfs") is not True or host.get("Privileged") is not False or
             host.get("CapDrop") != ["ALL"] or host.get("CapAdd") or
             not any(option in {"no-new-privileges", "no-new-privileges:true"}
-                    for option in security) or network in {"host", "none"} or
-            network.startswith("container:") or host.get("PidMode") == "host" or
-            any(type(host.get(k)) is not int or not 0 < host[k] <= maximum
-                for k, maximum in (("Memory", 2 * 1024**3), ("NanoCpus", 2_000_000_000),
-                                   ("PidsLimit", 512)))):
+                    for option in security) or not network_valid or host.get("PidMode") == "host" or
+            type(host.get("PidsLimit")) is not int or not 0 < host["PidsLimit"] <= 512):
+        raise ValueError("ROOTLESS_CONTAINER_ISOLATION_CHANGED")
+    if isolated:
+        if (host.get("Init") is not True or host.get("CpuShares") != CPU_SHARES[role] or
+                any(host.get(k, 0) != 0 for k in ("Memory", "NanoCpus", "CpuQuota")) or host.get("CpusetCpus")):
+            raise ValueError("ROOTLESS_CONTAINER_ISOLATION_CHANGED")
+    elif any(type(host.get(k)) is not int or not 0 < host[k] <= maximum
+             for k, maximum in (("Memory", 2 * 1024**3), ("NanoCpus", 2_000_000_000))):
         raise ValueError("ROOTLESS_CONTAINER_ISOLATION_CHANGED")
     mounts = item.get("Mounts")
     expected_mounts = {"/app/data": (str(ROOT / "data"), True),
                        "/app/operator": (str(identity.operator), False)}
-    if role == "observer":
+    if iol_observer:
+        expected_mounts[IOL_CREDENTIAL_MOUNT] = (
+            str(identity.state / "attempts" / current["attempt"] / "iol-rest.env"), False)
+    elif role == "observer":
         expected_mounts["/run/secrets/ppi_production.json"] = (
             str(ROOT / ".secrets/ppi_production.json"), False)
     tmpfs_sizes = {"/tmp": 128 * 1024**2, "/home/botuser/.cache": 64 * 1024**2,
@@ -787,11 +809,16 @@ def _rootless_context(*, runner=None):
             "DOCKER_CLI_HINTS": "false", "COMPOSE_DISABLE_ENV_FILE": "1"})
     current_path = state / "current.json"
     current = _read_private_current(current_path, uid)
-    roles = current.get("roles") if isinstance(current, dict) else None
-    if (not isinstance(current, dict) or current.get("schema") != "porota.rootless.deploy.v1" or
+    if not isinstance(current, dict):
+        raise ValueError("ROOTLESS_CURRENT_RELEASE_UNVERIFIED")
+    isolated = current.get("shadow_isolated", False)
+    expected_roles = ISOLATED_ROLES if isolated is True else CONTAINERS
+    roles = current.get("roles")
+    if (current.get("schema") != "porota.rootless.deploy.v1" or
             current.get("state") != "VALIDADO_RUNTIME" or
             current.get("operating_mode") != "PRODUCTION_PAPER" or
             current.get("execution_mode") != "SIMULATION" or
+            type(isolated) is not bool or current.get("market_provider", "PPI") not in ("PPI", "IOL_REST") or
             type(current.get("real_orders_sent")) is not int or current["real_orders_sent"] != 0 or
             not isinstance(current.get("source_sha"), str) or
             not re.fullmatch(r"[0-9a-f]{40}", current["source_sha"]) or
@@ -802,9 +829,9 @@ def _rootless_context(*, runner=None):
             not isinstance(current.get("attempt"), str) or
             not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", current["attempt"]) or
             not isinstance(current.get("daemon_id"), str) or not current["daemon_id"] or
-            not isinstance(roles, dict) or set(roles) != set(CONTAINERS) or
+            not isinstance(roles, dict) or set(roles) != set(expected_roles) or
             any(not isinstance(cid, str) or not re.fullmatch(r"[0-9a-f]{64}", cid)
-                for cid in roles.values()) or len(set(roles.values())) != len(CONTAINERS)):
+                for cid in roles.values()) or len(set(roles.values())) != len(expected_roles)):
         raise ValueError("ROOTLESS_CURRENT_RELEASE_UNVERIFIED")
     _verify_rootless_socket(identity)
     docker = _RootlessDockerReadOnly(identity, runner=runner)
@@ -815,7 +842,7 @@ def _rootless_context(*, runner=None):
             info.get("ID") != current["daemon_id"]):
         raise ValueError("ROOTLESS_DAEMON_CHANGED")
     items = {}
-    for role in CONTAINERS:
+    for role in expected_roles:
         data = docker.json("container", "inspect", roles[role])
         if not isinstance(data, list) or len(data) != 1:
             raise ValueError("ROOTLESS_CONTAINER_INSPECT_UNVERIFIED")
@@ -831,7 +858,7 @@ def _docker_inspect(*, diagnostics=None):
     try:
         context = _rootless_context()
         parsed = {}
-        for role in CONTAINERS:
+        for role in context.roles:
             item = context.items[role]
             if item.get("Id") != context.roles[role]:
                 if diagnostics is not None:
@@ -847,7 +874,7 @@ def _docker_inspect(*, diagnostics=None):
                 "source_sha": context.current.get("source_sha"),
                 "source_tree": context.current.get("source_tree"),
             }
-        return parsed if set(parsed) == set(CONTAINERS) else None
+        return parsed or None
     except (KeyError, TypeError, ValueError, RuntimeError, OSError,
             subprocess.TimeoutExpired) as exc:
         if diagnostics is not None:
@@ -1535,20 +1562,25 @@ def probe(*, root=ROOT, expected_sha, expected_tree_sha=None, at=None, inspect=N
         type(result["observer"].get("real_orders_sent")) is int and
         result["observer"]["real_orders_sent"] == 0)
     release_pending = False
+    observed_roles = CONTAINERS
     if rootless:
         # The product HEAD can advance without a deploy. GitHub attests its
         # expected tree; _docker_inspect verifies private current.json, daemon,
         # exact CIDs, source/tree/image and PAPER configuration independently.
         marker_sha = provenance.get("candidate_sha")
         tree = provenance.get("candidate_tree_sha")
+        # The private inspector has already checked the exact roles in its receipt.
+        if isinstance(containers, dict) and "shadow" in containers:
+            observed_roles = ISOLATED_ROLES
         roles_complete = (isinstance(containers, dict) and
-                          all(isinstance(containers.get(role), dict) for role in CONTAINERS))
+                          set(containers) == set(observed_roles) and
+                          all(isinstance(containers[role], dict) for role in observed_roles))
         private_source_match = bool(
             roles_complete and isinstance(marker_sha, str) and
             re.fullmatch(r"[0-9a-f]{40}", marker_sha) and
             isinstance(tree, str) and re.fullmatch(r"[0-9a-f]{40}", tree) and
             all(containers[role].get("source_sha") == marker_sha and
-                containers[role].get("source_tree") == tree for role in CONTAINERS))
+                containers[role].get("source_tree") == tree for role in observed_roles))
         if not isinstance(expected_tree_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", expected_tree_sha):
             provenance_identity = "PRODUCT_TREE_NOT_PROVIDED"
         elif not roles_complete:
@@ -1560,17 +1592,17 @@ def probe(*, root=ROOT, expected_sha, expected_tree_sha=None, at=None, inspect=N
             # Never downgrade a product-tree mismatch on injected or incomplete
             # Docker data. Only the live, strict private inspector plus public
             # marker agreement and PAPER/0 may establish a pending release.
-            cids = [containers[role].get("cid") for role in CONTAINERS]
+            cids = [containers[role].get("cid") for role in observed_roles]
             release_pending = bool(
                 inspect is None and not rootless_diagnostics and
                 provenance_fields_valid and paper_counter_verified and
                 isinstance(provenance.get("image_id"), str) and
                 re.fullmatch(r"sha256:[0-9a-f]{64}", provenance["image_id"]) and
                 all(isinstance(cid, str) and re.fullmatch(r"[0-9a-f]{64}", cid)
-                    for cid in cids) and len(set(cids)) == len(CONTAINERS) and
+                    for cid in cids) and len(set(cids)) == len(observed_roles) and
                 all(containers[role].get("image") == provenance["image_id"] and
                     containers[role].get("state") == "running" and
-                    containers[role].get("oom") is False for role in CONTAINERS))
+                    containers[role].get("oom") is False for role in observed_roles))
         else:
             provenance_identity = "ROOTLESS_PRODUCT_TREE_MATCHED"
         source_match = (provenance_identity == "ROOTLESS_PRODUCT_TREE_MATCHED"
@@ -1611,7 +1643,7 @@ def probe(*, root=ROOT, expected_sha, expected_tree_sha=None, at=None, inspect=N
     if not containers or not provenance:
         add("CONTAINER_OR_IMAGE_UNVERIFIED", "P0")
     else:
-        for name in CONTAINERS:
+        for name in observed_roles:
             state = containers.get(name, {})
             if state.get("state") != "running":
                 add("CONTAINER_NOT_HEALTHY:" + name, "P0")

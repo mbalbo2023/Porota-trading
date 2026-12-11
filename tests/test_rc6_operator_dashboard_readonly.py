@@ -417,6 +417,20 @@ class ProductRootlessContextTests(TestCase):
                                "DASHBOARD_OPERATION_MODE=PRODUCTION_PAPER",
                                "EXECUTION_MODE=SIMULATION", "REAL_ORDER_CAPABILITY=BLOCKED",
                                "TOKEN=never-print-secret"]}}]
+        if self.current.get("shadow_isolated") is True:
+            item = payload[0]
+            config = item["Config"]
+            config["Env"].append("POROTA_RC6_MARKET_PROVIDER=IOL_REST")
+            item["HostConfig"].update(Init=True, Memory=0, NanoCpus=0, CpuQuota=0,
+                                      CpuShares={"observer": 1024, "dashboard": 512, "shadow": 256}[role])
+            if role == "observer":
+                config["Env"].extend(("POROTA_RC6_SHADOW_ISOLATED=1",
+                                      "POROTA_IOL_REST_CONFIG=/run/secrets/rc6_iol_rest.env"))
+                item["Mounts"][2].update(Destination="/run/secrets/rc6_iol_rest.env",
+                    Source=str(self.state / "attempts" / self.current["attempt"] / "iol-rest.env"))
+            elif role == "shadow":
+                config["Cmd"] = ["python", "bv_paper_runtime.py", "--dynamic-shadow-worker"]
+                item["HostConfig"]["NetworkMode"] = "none"
     else:
         self.fail("Unexpected or mutating Docker command: " + repr(command))
     return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="never-print-secret")
@@ -505,6 +519,30 @@ class ProductRootlessContextTests(TestCase):
     with self.assertRaises(ValueError):
         self.context()
     self.assertEqual(self.calls, [])
+
+ def test_isolated_iol_release_requires_and_checks_shadow(self):
+    self.current.update(shadow_isolated=True, market_provider="IOL_REST")
+    self.write_current()
+    with self.assertRaisesRegex(ValueError, "ROOTLESS_CURRENT_RELEASE_UNVERIFIED"):
+        self.context()
+    self.assertEqual(self.calls, [])
+
+    self.cids["shadow"] = "3" * 64
+    self.write_current()
+    self.assertEqual(self.context().roles, self.cids)
+    self.assertEqual([call[5] for call in self.calls[1:]], list(self.cids.values()))
+
+    original = self.run_command
+    def shadow_network_enabled(command, **kwargs):
+        response = original(command, **kwargs)
+        if tuple(command)[3:6] == ("container", "inspect", self.cids["shadow"]):
+            rows = json.loads(response.stdout)
+            rows[0]["HostConfig"]["NetworkMode"] = "bridge"
+            response.stdout = json.dumps(rows)
+        return response
+    with patch.object(self, "run_command", side_effect=shadow_network_enabled):
+        with self.assertRaisesRegex(ValueError, "ROOTLESS_ROLE_ISOLATION_CHANGED"):
+            self.context()
 
  def test_private_socket_must_be_owner_owned_without_world_access(self):
     for mode, owner in ((0o666, 1000), (0o660, 1001)):
