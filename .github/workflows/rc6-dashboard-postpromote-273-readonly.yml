@@ -1,0 +1,39 @@
+name: RC6 post-Promote observer and A3 validation READ_ONLY
+on:
+  push:
+    branches: [audit/rc6-dashboard-wheel-20261211]
+    paths:
+      - '.github/workflows/rc6-dashboard-postpromote-273-readonly.yml'
+permissions:
+  contents: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  receipt:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-dashboard-wheel-20261211' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify the promoted observer, PAPER continuity and A3 receipt
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: PYTHONPATH="$GITHUB_WORKSPACE" python3 -B ops/rc6_postpromote_snapshot_273.py "$RUNNER_TEMP/rc6-postpromote273-a3.json"
+      - name: Preserve the minimized receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-postpromote273-a3-${{ github.run_id }}
+          path: ${{ runner.temp }}/rc6-postpromote273-a3.json
+          retention-days: 14
+          if-no-files-found: error
