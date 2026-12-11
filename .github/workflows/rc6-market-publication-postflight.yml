@@ -1,0 +1,90 @@
+name: RC6 combined release postflight (read only)
+
+on:
+  push:
+    branches: [audit/rc6-market-publication-postflight-20261210]
+    paths: [".github/workflows/rc6-market-publication-postflight.yml"]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-market-publication-postflight-20261210' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      EXPECTED_SHA: e76eccf3358f1bb9571b67d8c5a26e1f4be4f1c5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pin the installed receipt to the combined candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          run="$(gh run list --workflow porota-deploy-v2-promote.yml --branch deploy/rc6-pr69-isolated-20260915 --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          [[ "$run" =~ ^[1-9][0-9]*$ ]]
+          gh run download "$run" --pattern "porota-runtime-$run-*" --dir "$RUNNER_TEMP/rc6-runtime"
+          mapfile -t matches < <(find "$RUNNER_TEMP/rc6-runtime" -name runtime.json)
+          [[ "${#matches[@]}" == 1 ]]
+          cp "${matches[0]}" "$RUNNER_TEMP/rc6-runtime.json"
+          jq -e --arg sha "$EXPECTED_SHA" '.source_sha == $sha and .real_orders_sent == 0' "$RUNNER_TEMP/rc6-runtime.json" >/dev/null
+      - name: Exercise all three publication regressions in the installed observer
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          from scripts.porota_actions_host import connection, decode_receipt, ssh_run, validate_runtime_receipt
+
+          path = Path(os.environ["RUNNER_TEMP"])
+          runtime = decode_receipt((path / "rc6-runtime.json").read_bytes())
+          validate_runtime_receipt(runtime, runtime, 0)
+          reader = Path("scripts/rc6_market_publication_postflight.py").read_bytes()
+          keys = ("source_sha", "source_tree", "image_id", "deployment_sha", "attempt")
+          command = ("/usr/bin/python3", "-I", "-B", "-", *(runtime[key] for key in keys))
+          with connection(os.environ) as (ssh, _, _target):
+              result = ssh_run(ssh, command, data=reader, timeout=55)
+          receipt = json.loads(result.stdout) if result.stdout and len(result.stdout) < 4096 else {}
+          assert isinstance(receipt, dict)
+          (path / "rc6-market-publication-postflight.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")
+          assert result.returncode == 0 and receipt.get("state") == "VALIDADO_RUNTIME"
+          assert receipt.get("real_orders_sent") == 0 and receipt.get("regressions") == receipt.get("writers") == 3
+          assert all(receipt.get(key) == runtime[key] for key in keys)
+          PY
+      - name: Recheck visible text and details against the installed release
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          python3 -m venv "$RUNNER_TEMP/rc6-playwright"
+          "$RUNNER_TEMP/rc6-playwright/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          "$RUNNER_TEMP/rc6-playwright/bin/python" -B -m scripts.rc6_dashboard_text_read_once \
+            "$RUNNER_TEMP/rc6-runtime.json" "$RUNNER_TEMP/rc6-dashboard-postflight.json"
+      - name: Preserve the bounded postflight receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-combined-postflight-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/rc6-market-publication-postflight.json
+            ${{ runner.temp }}/rc6-dashboard-postflight.json
+          if-no-files-found: warn
+          retention-days: 30
