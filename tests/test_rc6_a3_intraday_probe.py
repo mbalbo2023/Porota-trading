@@ -1,6 +1,8 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import json
+import stat
 
 import pytest
 from websockets.datastructures import Headers
@@ -9,7 +11,10 @@ from websockets.http11 import Response
 from websockets.sync import client as websocket_client
 
 from cx_a3_primary_readonly_hf6 import A3Config, DEFAULT_PRODUCTION_BASE_URL
-from scripts.rc6_a3_intraday_probe import probe
+from rc6_a3_futures_snapshot import replay, save
+from rc6_performance.common import digest
+from rc6_performance.shadow import forward_labels, usable_book
+from scripts.rc6_a3_intraday_probe import main, probe
 from test_a3_primary_readonly_hf6 import FakeResponse, FakeSession
 
 
@@ -23,14 +28,14 @@ def epoch_ms(at):
     return int(at.timestamp() * 1000)
 
 
-def quote(symbol=SYMBOL):
+def quote(symbol=SYMBOL, at=NOW):
     return {
-        "type": "Md", "timestamp": epoch_ms(NOW - timedelta(seconds=1)),
+        "type": "Md", "timestamp": epoch_ms(at - timedelta(seconds=1)),
         "instrumentId": {"marketId": "ROFX", "symbol": symbol},
         "marketData": {
             "BI": [{"price": 1500, "size": 4}],
             "OF": [{"price": 1500.5, "size": 5}],
-            "LA": {"price": 1500, "size": 1, "date": epoch_ms(NOW - timedelta(seconds=30))},
+            "LA": {"price": 1500, "size": 1, "date": epoch_ms(at - timedelta(seconds=30))},
         },
     }
 
@@ -41,7 +46,7 @@ class DetailSession(FakeSession):
         self.instrument = {
             "instrumentId": {"symbol": symbol, "marketId": "ROFX"},
             "cficode": "FFICSX", "maturityDate": maturity, "currency": "ARS",
-            "contractMultiplier": 1000,
+            "contractMultiplier": 1000, "minPriceIncrement": 0.5,
         }
 
     def get(self, url, headers=None, params=None, timeout=None, *, allow_redirects):
@@ -171,3 +176,122 @@ def test_denied_socket_reports_status_without_provider_body(monkeypatch, status)
     assert result["state"] == "BLOQUEADO"
     assert result["reason"] == f"A3_WEBSOCKET_HTTP_{status}"
     assert "private response" not in json.dumps(result)
+
+
+def collect_snapshot(monkeypatch, path):
+    frame = {**quote(), "diagnostic": "never write raw frames"}
+    transport(monkeypatch, frame)
+    receipt = probe(CONFIG, SYMBOL, clock=lambda: NOW, session=DetailSession(), snapshot_out=path)
+    assert receipt["state"] == "OBSERVED"
+    return receipt
+
+
+def test_shadow_snapshot_round_trip_uses_exact_native_clocks_and_depth(monkeypatch, tmp_path, capsys):
+    path = tmp_path / "snapshot.json"
+    receipt = collect_snapshot(monkeypatch, path)
+
+    def unexpected_auth_environment():
+        pytest.fail("Offline replay must not load provider access")
+
+    monkeypatch.setattr(A3Config, "from_env", unexpected_auth_environment)
+    assert main(["--replay-snapshot", str(path), "--as-of", NOW.isoformat()]) == 0
+    result = json.loads(capsys.readouterr().out)
+    book = result["quote"]
+    assert result["authority"] == "SHADOW_ONLY"
+    assert result["real_routes_used"] == []
+    assert result["sha256"] == receipt["snapshot_sha256"]
+    assert result["frame_sha256"] == receipt["frame_sha256"]
+    assert (book["symbol"], book["asset_class"], book["market"], book["currency"], book["settlement"]) == (
+        SYMBOL, "FUTUROS", "A3", "ARS", "INMEDIATA")
+    assert (book["bid"], book["ask"], book["bid_size"], book["ask_size"], book["last_kind"]) == (
+        "1500", "1500.5", "4", "5", "TRADE")
+    assert book["book_at"] == receipt["book_at"]
+    assert book["trade_at"] == receipt["trade_at"]
+    assert book["observed_at"] == NOW.isoformat()
+    assert usable_book(book, NOW) == ""
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert "never write raw frames" not in path.read_text()
+
+
+def test_shadow_label_uses_only_an_available_future_bid_for_the_same_contract(monkeypatch, tmp_path):
+    entry_path, exit_path = tmp_path / "entry.json", tmp_path / "exit.json"
+    collect_snapshot(monkeypatch, entry_path)
+    entry = replay(entry_path, as_of=NOW)["quote"]
+    exit_at = NOW + timedelta(minutes=1)
+    future_frame = quote(at=exit_at)
+    future_frame["marketData"].update(BI=[{"price": 1501, "size": 4}], OF=[{"price": 1501.5, "size": 5}])
+    transport(monkeypatch, future_frame)
+    receipt = probe(CONFIG, SYMBOL, clock=lambda: exit_at, session=DetailSession(), snapshot_out=exit_path)
+    assert receipt["state"] == "OBSERVED"
+    future = replay(exit_path, as_of=exit_at)["quote"]
+    decision = dict(entry, decision_at=entry["observed_at"], entry_price=entry["ask"])
+
+    early, = forward_labels(decision, [future], [60], as_of=NOW)
+    complete, = forward_labels(decision, [future], [60], as_of=exit_at)
+    assert early["status"] == "NO_VERIFICADO"
+    assert complete["gross_forward_return"] == Decimal("1501") / Decimal("1500.5") - 1
+    assert complete["execution_guaranteed"] is False
+
+
+@pytest.mark.parametrize("field, value, expected", [
+    ("timestamp", None, "A3_BOOK_PROVIDER_CLOCK_MISSING"),
+    ("timestamp", epoch_ms(NOW + timedelta(seconds=1)), "A3_BOOK_STALE_OR_FUTURE"),
+    ("marketData", {**quote()["marketData"], "BI": [{"price": 1499.9, "size": 4}]},
+     "A3_SNAPSHOT_PRICE_GRID_OR_DEPTH_INVALID"),
+])
+def test_invalid_frame_does_not_create_snapshot(monkeypatch, tmp_path, field, value, expected):
+    transport(monkeypatch, {**quote(), field: value})
+    path = tmp_path / "snapshot.json"
+    receipt = probe(CONFIG, SYMBOL, clock=lambda: NOW, session=DetailSession(), snapshot_out=path)
+    assert receipt["reason"] == expected
+    assert receipt["state"] == "BLOQUEADO"
+    assert not path.exists()
+
+
+def test_snapshot_requires_native_contract_tick_before_subscribing(monkeypatch, tmp_path):
+    session = DetailSession()
+    del session.instrument["minPriceIncrement"]
+    socket = transport(monkeypatch, quote())
+    path = tmp_path / "snapshot.json"
+    receipt = probe(CONFIG, SYMBOL, clock=lambda: NOW, session=session, snapshot_out=path)
+    assert receipt["reason"] == "A3_CONTRACT_TICK_UNVERIFIED"
+    assert socket.sent == []
+    assert not path.exists()
+
+
+def test_snapshot_replay_rejects_delayed_receipts_and_conflicting_file_retry(monkeypatch, tmp_path):
+    path = tmp_path / "snapshot.json"
+    receipt = collect_snapshot(monkeypatch, path)
+    raw = path.read_bytes()
+    payload = json.loads(raw)["snapshot"]
+    assert save(path, payload) == receipt["snapshot_sha256"]
+    with pytest.raises(ValueError, match="A3_SNAPSHOT_ALREADY_EXISTS"):
+        save(path, {**payload, "frame_sha256": "e" * 64})
+    assert path.read_bytes() == raw
+    for cutoff in (NOW - timedelta(seconds=1), NOW + timedelta(minutes=6)):
+        with pytest.raises(ValueError, match="A3_RECEIPT_STALE_OR_FUTURE"):
+            replay(path, as_of=cutoff)
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("key, value, reason", [
+    ("symbol", "DLR/JAN27", "A3_DLR_SERIES_UNREVIEWED"),
+    ("provider_symbol", "DLR112026", "A3_EXPIRY_MISMATCH"),
+    ("source", "A3_CEM_CLOSING", "A3_SNAPSHOT_PROVENANCE_UNVERIFIED"),
+    ("source", "PPI", "A3_SNAPSHOT_PROVENANCE_UNVERIFIED"),
+    ("authority", "PAPER_ADMISSION", "A3_SNAPSHOT_PROVENANCE_UNVERIFIED"),
+    ("expires_at", "2026-12-31T15:00:00-03:00", "A3_CONTRACT_TERMS_MISMATCH"),
+    ("real_routes_used", ["order"], "A3_SNAPSHOT_PROVENANCE_UNVERIFIED"),
+])
+def test_snapshot_replay_checks_policy_even_when_digest_is_recomputed(monkeypatch, tmp_path, key, value, reason):
+    path = tmp_path / "snapshot.json"
+    collect_snapshot(monkeypatch, path)
+    envelope = json.loads(path.read_bytes())
+    envelope["snapshot"][key] = value
+    path.write_text(json.dumps(envelope))
+    with pytest.raises(ValueError, match="A3_SNAPSHOT_DIGEST_MISMATCH"):
+        replay(path, as_of=NOW)
+    envelope["sha256"] = digest(envelope["snapshot"])
+    path.write_text(json.dumps(envelope))
+    with pytest.raises(ValueError, match=reason):
+        replay(path, as_of=NOW)
