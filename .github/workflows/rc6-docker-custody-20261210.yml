@@ -1,4 +1,4 @@
-name: RC6 custodia y crecimiento de Docker READ_ONLY
+name: RC6 contraste físico de capas Docker READ_ONLY
 on:
   push:
     branches: [audit/rc6-docker-custody-20261210]

@@ -9,6 +9,7 @@ import pwd
 import re
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -203,13 +204,123 @@ def log_usage(item, store):
         return {**result, "state": "UNAVAILABLE"}
 
 
+def layer_inventory(docker_store):
+    """Read the internal mapping owned by the verified classic rootless daemon."""
+    mapping = docker_store / "image/overlay2/layerdb"
+    known = set()
+    issues = 0
+    for branch, names in (("sha256", ("cache-id",)), ("mounts", ("mount-id", "init-id"))):
+        try:
+            records = list((mapping / branch).iterdir())
+        except OSError:
+            issues += 1
+            continue
+        for record in records:
+            if not CID.fullmatch(record.name) or record.is_symlink() or not record.is_dir():
+                issues += 1
+                continue
+            for name in names:
+                member = record / name
+                try:
+                    inode = member.lstat()
+                    if not stat.S_ISREG(inode.st_mode) or inode.st_size > 128:
+                        raise ValueError("LAYER_MAPPING_INVALID")
+                    digest = member.read_text(encoding="ascii").strip()
+                    if not re.fullmatch(r"[a-f0-9]{64}(?:-init)?", digest):
+                        raise ValueError("LAYER_MAPPING_INVALID")
+                    known.add(digest)
+                except FileNotFoundError:
+                    issues += name != "init-id"
+                except (OSError, ValueError):
+                    issues += 1
+    return known, issues
+
+
+def engine_namespace(identity):
+    """Pin only the user namespace of the peer on Porota's authenticated socket."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(3)
+        peer.connect(os.fspath(identity.socket))
+        credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        pid, uid, _ = struct.unpack("3i", credentials)
+        if pid <= 0 or uid != identity.uid:
+            raise ValueError("ROOTLESS_PEER_IDENTITY_UNVERIFIED")
+        proc = Path("/proc") / str(pid)
+        if (proc / "comm").read_text().strip() != "dockerd":
+            raise ValueError("ROOTLESS_PEER_PROCESS_UNVERIFIED")
+        uid_map = [line.split() for line in (proc / "uid_map").read_text().splitlines()]
+        if not any(row == ["0", str(identity.uid), "1"] for row in uid_map):
+            raise ValueError("ROOTLESS_PEER_UID_MAPPING_UNVERIFIED")
+        fd = os.open(proc / "ns/user", os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            if os.readlink(f"/proc/self/fd/{fd}") == os.readlink("/proc/self/ns/user"):
+                raise ValueError("ROOTLESS_DISTINCT_NAMESPACE_REQUIRED")
+        except (OSError, ValueError):
+            os.close(fd)
+            raise
+        return fd
+
+
+def summarize_physical_layers(raw, store, registered, issues):
+    sizes = {}
+    total = None
+    for line in raw.splitlines():
+        amount, sep, path = line.partition("\t")
+        if not sep or not amount.isascii() or not amount.isdecimal():
+            raise ValueError("OVERLAY_SIZE_OUTPUT_INVALID")
+        seen = Path(path)
+        if seen == store:
+            total = int(amount)
+        elif seen.parent == store:
+            sizes[seen.name] = int(amount)
+        else:
+            raise ValueError("OVERLAY_SIZE_PATH_OUT_OF_SCOPE")
+    if total is None:
+        raise ValueError("OVERLAY_SIZE_TOTAL_MISSING")
+    mapped = {name: size for name, size in sizes.items() if name in registered}
+    unidentified = {name: size for name, size in sizes.items() if name not in registered and name != "l"}
+    return {"bytes": total, "registered_layer_directories": len(mapped),
+            "registered_layer_bytes": sum(mapped.values()), "namespace_link_index_bytes": sizes.get("l", 0),
+            "unmapped_directories": len(unidentified), "unmapped_bytes": sum(unidentified.values()),
+            "missing_registered_paths": len(registered - set(sizes)), "mapping_read_issues": issues}
+
+
+def exact_physical_layers(identity):
+    store = identity.store / "overlay2"
+    try:
+        registered, issues = layer_inventory(identity.store)
+        fd = engine_namespace(identity)
+        try:
+            measured = subprocess.run((
+                "/usr/bin/nsenter", f"--user=/proc/self/fd/{fd}", "--preserve-credentials", "--",
+                "/usr/bin/du", "-x", "-B1", "-d", "1", "--", store),
+                capture_output=True, text=True, pass_fds=(fd,), timeout=12)
+        finally:
+            os.close(fd)
+        if measured.returncode:
+            return {"state": "NO_VERIFICADO", "reason": "NAMESPACE_DU_UNAVAILABLE"}
+        return {"state": "OBSERVED", **summarize_physical_layers(measured.stdout, store, registered, issues)}
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        flag = str(exc)
+        return {"state": "NO_VERIFICADO", "reason": flag if re.fullmatch(r"[A-Z][A-Z0-9_]+", flag)
+                else type(exc).__name__}
+
+
 def temporary_usage(path):
     try:
         files = [x for x in path.iterdir() if MARKET_TMP.fullmatch(x.name)]
-        measured = [disk_file(x) for x in files]
+        measured = []
+        times = []
+        for entry in files:
+            info = disk_file(entry)
+            measured.append(info)
+            if info["state"] == "OBSERVED":
+                times.append(entry.lstat().st_mtime)
     except OSError:
         return {"state": "UNAVAILABLE"}
     return {"state": "OBSERVED", "files": len(files), "bytes": sum(x.get("bytes", 0) for x in measured),
+            "oldest_at": datetime.fromtimestamp(min(times), timezone.utc).isoformat() if times else None,
+            "newest_at": datetime.fromtimestamp(max(times), timezone.utc).isoformat() if times else None,
             "unverified": sum(x["state"] != "OBSERVED" for x in measured)}
 
 
@@ -298,6 +409,15 @@ def sample(source, tree, image, product, attempt):
         except (OSError, ValueError, RuntimeError, AttributeError, KeyError) as exc:
             native = {"state": "NO_VERIFICADO", "reason": type(exc).__name__}
         role_logs = {role: log_usage(item, identity.store) for role, item in roles.items()}
+        writable = {}
+        for role, item in roles.items():
+            try:
+                result = host.docker.call("container", "inspect", "--size", "--format", "{{.SizeRw}}",
+                                          item["Id"], timeout=5)
+                writable[role] = int(result) if result.isascii() and result.isdecimal() else None
+            except (OSError, RuntimeError, ValueError):
+                writable[role] = None
+        physical = exact_physical_layers(identity)
         layers = {name: tree_usage(identity.store / name, timeout=4) for name in
                   ("overlay2", "containers", "containerd", "buildkit", "image", "volumes")}
         shared = {label: tree_usage(path, timeout=5) for label, path in (
@@ -327,7 +447,8 @@ def sample(source, tree, image, product, attempt):
                 "started_at": start.isoformat(), "observed_at": final.isoformat(),
                 "before": before, "after": after, "private_filesystem": filesystem(identity.store),
                 "roles": {role: "RUNNING" for role in roles}, "docker_categories": categories,
-                "engine": native, "logs": role_logs, "private_storage": layers,
+                "engine": native, "writable_layers_bytes": writable, "logs": role_logs,
+                "private_storage": layers, "physical_overlay": physical,
                 "shared_read_only_sizes": shared, "app_storage": porota, "market_temporaries": temps,
                 "deleted_open": held}
 
