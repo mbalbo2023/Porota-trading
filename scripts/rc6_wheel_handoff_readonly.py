@@ -55,7 +55,7 @@ def main():
     source+='\ntry:\n print(json.dumps(on_host(), allow_nan=False))\nexcept Exception as e:\n reason=str(e)\n print(json.dumps({"state":"NO_VERIFICADO","reason":reason if re.fullmatch("[A-Z_]{3,100}",reason) else type(e).__name__}))\n'
     try:
         history=[]
-        until=monotonic()+850
+        until=monotonic()+2630
         with connection(os.environ) as (ssh,_,_target):
             while True:
                 received=ssh_run(ssh,["/usr/bin/python3","-I","-B","-"],data=source.encode(),timeout=35)
@@ -68,7 +68,7 @@ def main():
                 history.append({"at":receipt["at"],"open":exposure,"phase":receipt["phase"]})
                 if not any(exposure.values()) or monotonic() >= until:
                     break
-                sleep(min(60,max(0,until-monotonic())))
+                sleep(min(90,max(0,until-monotonic())))
         receipt["handoff_samples"]=history
     except (OSError, ValueError):
         receipt={"state":"NO_VERIFICADO","reason":"REMOTE_OBSERVATION_UNAVAILABLE"}
