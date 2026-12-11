@@ -14,6 +14,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import time
 
@@ -30,6 +31,8 @@ MAX_SECONDS = 5
 MAX_DETAIL = 5000
 MAX_CELL = 32768
 MAX_INPUT_BYTES = 32 * 1024 * 1024
+_CONTRACT_PART = re.compile(r"[A-Z0-9][A-Z0-9./_-]{0,79}")
+_RECEIPT_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,127}")
 
 
 def _clock(value):
@@ -79,7 +82,7 @@ def _comparison(encoded, evaluated, currency):
             "realized_pnl": None}
 
 
-ALGORITHM = "rc6.scalping-stream-reconciliation.v2"
+ALGORITHM = "rc6.scalping-stream-reconciliation.v3"
 PROCESSING_SHA256 = sha256(Path(__file__).read_bytes()).hexdigest()
 BATCH = 128
 DETAIL_BYTES = 4 * 1024 * 1024
@@ -129,7 +132,9 @@ def _aggregate(raw=None):
     raw = json.loads(raw) if raw else {}
     return {"counts": Counter(raw.get("counts", {})), "issues": Counter(raw.get("issues", {})),
             "days": defaultdict(Counter, {k: Counter(v) for k, v in raw.get("days", {}).items()}),
-            "comparisons": defaultdict(Counter, {k: Counter(v) for k, v in raw.get("comparisons", {}).items()})}
+            "comparisons": defaultdict(Counter, {k: Counter(v) for k, v in raw.get("comparisons", {}).items()}),
+            "census_reasons": defaultdict(Counter, {k: Counter(v) for k, v in raw.get("census_reasons", {}).items()}),
+            "census_gaps": defaultdict(Counter, {k: Counter(v) for k, v in raw.get("census_gaps", {}).items()})}
 
 
 def _encode(value):
@@ -239,6 +244,87 @@ def _run(out, read, source_meta, dataset, at):
     return dict(out.execute("SELECT * FROM scalping_audit_runs WHERE id=?", (cursor.lastrowid,)).fetchone())
 
 
+def _receipt_identity(value):
+    key = _identity(value) if isinstance(value, list) else ()
+    if (not key or not all(_CONTRACT_PART.fullmatch(part) for part in key) or "UNKNOWN" in key
+            or not _RECEIPT_CODE.fullmatch(key[1])):
+        raise ValueError("VARIANT_IDENTITY_INVALID")
+    return key
+
+
+def _variant_exclusions(detail, record, payload_bytes):
+    """Reconcile the native assessed cohort before counting any of its exclusions."""
+    if payload_bytes > MAX_CELL:
+        raise ValueError("CYCLE_PAYLOAD_OVERSIZE")
+    if detail.get("incomplete") is True:
+        raise ValueError("CYCLE_INCOMPLETE")
+    cases = detail.get("variant_results")
+    if not isinstance(cases, list):
+        raise ValueError("VARIANT_RESULTS_MISSING" if cases is None else "VARIANT_RESULTS_INVALID")
+    if detail.get("incomplete") is not False:
+        raise ValueError("CYCLE_COMPLETION_UNRECORDED")
+    try:
+        evaluated_at = _clock(detail.get("evaluated_at"))
+    except (ValueError, OverflowError):
+        raise ValueError("VARIANT_CLOCK_INVALID") from None
+    if not record["attempted_at"] <= evaluated_at <= record["completed_at"]:
+        raise ValueError("VARIANT_CLOCK_INVALID")
+    roster, evaluated, exclusions = set(), set(), []
+    for case in cases:
+        if not isinstance(case, dict):
+            raise ValueError("VARIANT_RESULTS_INVALID")
+        key, reason = _receipt_identity(case.get("identity")), case.get("result")
+        if key in roster:
+            raise ValueError("VARIANT_IDENTITY_DUPLICATE")
+        if not isinstance(reason, str) or not _RECEIPT_CODE.fullmatch(reason):
+            raise ValueError("VARIANT_RESULT_INVALID")
+        roster.add(key)
+        if reason == "EVALUATED":
+            evaluated.add(key)
+            continue
+        source, trade_at = case.get("source"), case.get("local_trade_at")
+        if source is not None and (not isinstance(source, str) or not _RECEIPT_CODE.fullmatch(source)):
+            raise ValueError("VARIANT_DATA_SOURCE_INVALID")
+        try:
+            trade_at = _clock(trade_at) if trade_at is not None else None
+        except (ValueError, OverflowError):
+            raise ValueError("VARIANT_TRADE_CLOCK_INVALID") from None
+        exclusions.append({"identity": key, "at": evaluated_at, "stage": "PRE_EVALUATION",
+                           "reason": reason, "data_source": source, "local_trade_at": trade_at})
+    expected = detail.get("evaluated_count")
+    recorded_keys = detail.get("evaluated")
+    if (type(expected) is not int or expected != len(evaluated) or expected != record["evaluated_count"]
+            or not isinstance(recorded_keys, list) or len(recorded_keys) != expected
+            or sorted(evaluated) != record["evaluated"]):
+        raise ValueError("VARIANT_EVALUATIONS_MISMATCH")
+    prioritized = detail.get("prioritized_count")
+    if prioritized is None:
+        observed = detail.get("observed")
+        if not isinstance(observed, list) or len(observed) != len(roster) or {_receipt_identity(key) for key in observed} != roster:
+            raise ValueError("VARIANT_ASSESSED_ROSTER_MISMATCH")
+    elif type(prioritized) is not int or prioritized != len(roster):
+        raise ValueError("VARIANT_ASSESSED_ROSTER_MISMATCH")
+    return exclusions
+
+
+def _record_variant_census(aggregate, payload_bytes, detail, record):
+    day = record["day"]
+    try:
+        exclusions = _variant_exclusions(detail, record, payload_bytes)
+    except ValueError as exc:
+        gap = str(exc)
+        aggregate["census_gaps"][day][gap] += 1
+        record["pre_evaluation_census_gap"] = gap
+        return
+    record["pre_evaluation_exclusions"] = exclusions
+    for counts in (aggregate["counts"], aggregate["days"][day]):
+        counts["census_reconciled_cycles"] += 1
+        counts["census_evaluation_claims"] += record["evaluated_count"]
+        counts["census_pre_evaluation_exclusions"] += len(exclusions)
+    for row in exclusions:
+        aggregate["census_reasons"][day][f"{row['identity'][1]}/{row['reason']}"] += 1
+
+
 def _cycle(out, run, row, aggregate):
     counts, issues, days = (aggregate[k] for k in ("counts", "issues", "days"))
     instant, completed = aware_datetime(row["attempted_at"]), aware_datetime(row["completed_at"])
@@ -291,6 +377,7 @@ def _cycle(out, run, row, aggregate):
                     (run["id"], _key(key, evaluated), evaluated_day, invalid))
         except (ValueError, TypeError):
             issues["CYCLE_EXACT_JOIN_INVALID"] += 1
+    _record_variant_census(aggregate, row["payload_bytes"] or 0, detail, record)
     fingerprint = sha256(_encode([row["source_id"], row["attempted_at"], row["completed_at"], stored, encoded]).encode()).hexdigest()
     out.execute("INSERT INTO scalping_audit_cycles VALUES(?,?,?,?,?)",
                 (run["id"], row["source_id"], record["attempted_at"], _encode(record), fingerprint))
@@ -391,6 +478,12 @@ def _chunk(out, read, run, aggregate, deadline):
             except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
                 aggregate["issues"]["INVALID_RECORDED_ROW"] += 1
                 aggregate["counts"]["invalid_cycle_rows" if cycles else "invalid_candidate_clock_rows"] += 1
+                if cycles:
+                    try:
+                        day = aware_datetime(row["attempted_at"]).astimezone(TZ).date().isoformat()
+                    except (ValueError, OverflowError):
+                        day = "UNASSIGNED"
+                    aggregate["census_gaps"][day]["INVALID_CYCLE_RECEIPT"] += 1
             run[label + "_cursor"] = row["source_id"]
             run[label + "_scanned"] += 1
             scanned += 1
@@ -435,6 +528,45 @@ def _records(out, run, table, order):
         records.append(value)
         consumed += size
     return records, consumed
+
+
+def _census_scope(counts, reasons, gaps, exported, cycle_capture_complete):
+    reconciled = counts["census_reconciled_cycles"]
+    evaluated = counts["census_evaluation_claims"]
+    excluded = counts["census_pre_evaluation_exclusions"]
+    if sum(reasons.values()) != excluded or exported > excluded:
+        raise ValueError("SCALPING_CENSUS_EXCLUSION_ACCOUNTING_FAILED")
+    families = defaultdict(dict)
+    for key, total in sorted(reasons.items()):
+        family, reason = key.split("/", 1)
+        families[family][reason] = total
+    complete = bool(cycle_capture_complete and reconciled and not gaps)
+    return {"state": "COMPLETE" if complete else "PARTIAL" if reconciled else "UNAVAILABLE",
+            "cycles_reconciled": reconciled, "cycles_with_gaps": sum(gaps.values()), "gaps": dict(gaps),
+            "cycle_capture_complete": cycle_capture_complete, "assessed": evaluated + excluded,
+            "evaluation_claims": evaluated, "excluded_observed": excluded,
+            "excluded_total": excluded if complete else None, "excluded_by_family_and_reason": dict(families),
+            "exclusion_rows_exported": exported, "exclusion_rows_omitted": excluded - exported}
+
+
+def _census_report(aggregate, cycles, cycle_capture_complete):
+    detail = Counter()
+    for cycle in cycles:
+        detail[cycle["day"]] += len(cycle.get("pre_evaluation_exclusions", ()))
+    reasons, gaps = aggregate["census_reasons"], aggregate["census_gaps"]
+    counts = aggregate["counts"]
+    all_gaps = sum(gaps.values(), Counter())
+    if sum(all_gaps.values()) + counts["census_reconciled_cycles"] != counts["cycle_rows"] + counts["invalid_cycle_rows"]:
+        raise ValueError("SCALPING_CENSUS_CYCLE_ACCOUNTING_FAILED")
+    days = set(aggregate["days"]) | (set(gaps) - {"UNASSIGNED"})
+    day_scopes = {day: _census_scope(aggregate["days"].get(day, Counter()), reasons.get(day, Counter()),
+                                   gaps.get(day, Counter()), detail[day], cycle_capture_complete and not gaps.get("UNASSIGNED"))
+                  for day in sorted(days)}
+    return {"motor": "SCALPING", "scope": "RETAINED_CYCLE_ASSESSED_IDENTITIES_AT_CUTOFF",
+            "count_unit": "EXACT_IDENTITY_PER_CYCLE", "source_field": "intraday_scalping_iol_cycles.detail.variant_results",
+            "identity_fields": ["symbol", "asset_class", "market", "currency", "settlement"],
+            **_census_scope(counts, sum(reasons.values(), Counter()), all_gaps, sum(detail.values()), cycle_capture_complete),
+            "by_art_day": day_scopes}
 
 
 def _report(out, run, aggregate, at, reason):
@@ -486,6 +618,7 @@ def _report(out, run, aggregate, at, reason):
         "state": "OBSERVED" if complete else "PARTIAL", "source": "RETAINED_NATIVE_PAPER_SQLITE", "real_orders_sent": 0,
         "counts": dict(counts), "issues": dict(issues), "days": {d: dict(days[d]) for d in sorted(days)},
         "cost_comparison_by_day_currency": comparisons, "candidate_records": candidates, "cycle_records": cycles,
+        "pre_evaluation_census": _census_report(aggregate, cycles, cycle_complete),
         "coverage": {"all_retained_rows_scanned": complete, "scanned_rows": run["candidate_scanned"] + run["cycle_scanned"],
             "maximum_rows": MAX_ROWS, "maximum_rows_per_chunk": MAX_ROWS, "maximum_seconds": MAX_SECONDS,
             "budget_scope": "PER_RESUMABLE_CHUNK", "cycle_join": "EXACT_FIVE_KEY_AND_EXPLICIT_EVALUATED_AT",
