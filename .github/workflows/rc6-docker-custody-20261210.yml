@@ -1,0 +1,83 @@
+name: RC6 custodia y crecimiento de Docker READ_ONLY
+on:
+  push:
+    branches: [audit/rc6-docker-custody-20261210]
+    paths: ['.github/workflows/rc6-docker-custody-20261210.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+
+jobs:
+  disk:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    env:
+      SOURCE_SHA: 'c009421773188a2a874e5a79efaf7328186d3d27'
+      SOURCE_TREE: '79a508e768c68ed21f84f16ee802ee36b9493053'
+      IMAGE_ID: 'sha256:25f3d7f1e827c81f3ec471c0db3d559d7f88d742d3a85f83d0dddb4bbd6987f7'
+      PRODUCT_SHA: 'bf80c140f76da84942fad5dee4a1395df2db8e77'
+      ATTEMPT: '48654478073-1'
+    steps:
+      - name: Check out the pinned diagnostic
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read storage of the exact active Porota release
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          from scripts.porota_actions_host import connection, ssh_run
+
+          names = ("SOURCE_SHA", "SOURCE_TREE", "IMAGE_ID", "PRODUCT_SHA", "ATTEMPT")
+          expected = tuple(os.environ[name] for name in names)
+          source, tree, image, product, attempt = expected
+          if (not all(re.fullmatch("[a-f0-9]{40}", value) for value in (source, tree, product))
+                  or not re.fullmatch("sha256:[a-f0-9]{64}", image)
+                  or not re.fullmatch("[0-9]+-[0-9]+", attempt)):
+              raise ValueError("DISK_AUDIT_EXPECTED_IDENTITY_INVALID")
+          payload = Path("scripts/rc6_docker_custody.py").read_bytes()
+          with connection(os.environ) as (ssh, _, _):
+              result = ssh_run(ssh, ("python3", "-B", "-", *expected), data=payload, timeout=175)
+          if len(result.stdout) > 65536:
+              raise ValueError("DISK_AUDIT_RECEIPT_TOO_LARGE")
+          try:
+              receipt = json.loads(result.stdout)
+          except (TypeError, ValueError):
+              receipt = {"state": "NO_VERIFICADO", "reason": "DISK_AUDIT_RECEIPT_UNAVAILABLE"}
+          keys = ("source_sha", "source_tree", "image_id", "deployment_sha", "attempt")
+          observed = (isinstance(receipt, dict) and result.returncode == 0
+                      and receipt.get("state") == "OBSERVED" and receipt.get("read_only") is True
+                      and tuple(receipt.get(key) for key in keys) == expected
+                      and type(receipt.get("paper_release_orders")) is int and receipt["paper_release_orders"] == 0)
+          path = Path(os.environ["RUNNER_TEMP"]) / "docker-custody.json"
+          path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          if not observed:
+              raise ValueError("DISK_AUDIT_RUNTIME_UNVERIFIED")
+          PY
+      - name: Preserve the bounded read-only receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-docker-custody-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/docker-custody.json
+          retention-days: 30
+          if-no-files-found: warn
