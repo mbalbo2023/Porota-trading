@@ -16,10 +16,8 @@ from ak_byma_t1_source_clock import BYMA_T1_SOURCE_ONLY_LIMITED_DAYS
 from co_market_sessions_hf6 import byma_source_session_for
 import json
 from math import floor, isfinite
-import os
 from pathlib import Path
 import random
-from tempfile import NamedTemporaryFile
 from threading import Lock
 import time
 from typing import Any, Callable, Iterable, Protocol
@@ -28,6 +26,7 @@ from uuid import uuid4
 from iol_shadow_observation_rc6 import (
     DECISION_EFFECT, DEFAULT_MARKET, MODE, SOURCE, _number, _quote_summary, cache_path,
 )
+from rc6_market_publication import publish_market_json as _atomic_json
 from rc6_ppi_iol_reconciliation_rc6 import reconcile
 
 # The collector may use only instrument/reference tools.  Account,
@@ -381,15 +380,6 @@ class RateGovernor:
         if retry_after is not None:
             return max(0.0, retry_after)
         return min(30.0, 2.0 ** attempt) + self.jitter()
-
-
-def _atomic_json(path: Path, value: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=".iol-shadow-", suffix=".tmp", delete=False) as h:
-        json.dump(value, h, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        h.write("\n"); h.flush(); os.fsync(h.fileno()); temporary = Path(h.name)
-        os.fchmod(h.fileno(), 0o644)
-    os.replace(temporary, path)
 
 
 def _load_json(path: Path) -> dict:

@@ -190,7 +190,8 @@ def result_html(value, rendered):
 
 
 def field_reason(row, field, value):
-    reason = lookup(row, field.key + "_reason")
+    reason_key = field.key + "_reason"
+    reason = row.get(reason_key) or lookup(row, reason_key)
     if not reason and field.key in {"state", "status", "freshness", "reason", "readiness"}:
         reason = row.get("reason") or row.get("blocked_reason")
     if isinstance(reason, str) and reason.strip() and not unknown_value(reason):
@@ -217,6 +218,12 @@ def field_reason(row, field, value):
 
 def value_html(row, field):
     value = lookup(row, field.key)
+    if field.kind == "daily_risk_evaluations":
+        if not value:
+            return unverified(row["reason"])
+        columns = fields("currency|Moneda;state|Estado al evaluar|status;as_of|Evaluación|datetime;"
+                         "age_seconds|Edad de la evaluación (s)|number;freshness|Vigencia de la evaluación|status")
+        return "<ul>" + "".join(f"<li>{definition_list(evaluation, columns)}</li>" for evaluation in value) + "</ul>"
     if field.kind in {"exact_cash", "exact_number"}:
         from .projection import decimal_amount
         amount = decimal_amount(value)

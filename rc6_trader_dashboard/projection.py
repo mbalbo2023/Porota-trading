@@ -188,7 +188,7 @@ TABLE_FIELDS = {
     "paper_learning_samples": "paper_id source strategy_version feature_timestamp label_timestamp net_return_pct outcome duration_minutes features_json",
     "report_registry": "id created_at generated_at report_type period_type period_key period_start period_end state pdf_path ai_path detail",
     "operational_jobs": "job_key job_name state started_at finished_at last_run_at next_run_at last_success_at detail",
-    "paper_notification_worker": "id heartbeat_at state detail last_success_at last_error",
+    "paper_notification_worker": "id heartbeat_at state cooldown_until detail last_success_at last_error",
     "history_local_daily_v1": "series_id session known_at identity_json body_json body_hash",
     "local_eod_cursor_v1": "source_id cursor as_of state",
 }
@@ -639,6 +639,12 @@ class Projection:
                        readiness_as_of=candidate.get("checked_at"), reason=readiness_reason,
                        source="financial_instrument_catalog · candidate_identity_v2",
                        identity_source=metadata.get("_discovery_source") or metadata.get("source"),
+                       identity_source_reason="La fila de catálogo carece de una fuente de identidad registrada.",
+                       settlement_source_reason="El registro de catálogo carece del recibo que acredita el plazo.",
+                       readiness_as_of_reason="El registro de candidatos carece de una evaluación fechada para esta identidad.",
+                       last_seen_at_reason="El catálogo carece de un reloj verificable para esta ficha.",
+                       status_reason="La ficha carece de un estado de publicación registrado.",
+                       freshness_reason="La vigencia exige una fecha de catálogo válida para este corte.",
                        freshness=freshness(row.get("last_seen_at"), self.now, 14 * 86400),
                        entry_authority=UNKNOWN, metadata=metadata, strategy_route=metadata.get("strategy_route"))
         if len(s.errors) != errors:
@@ -823,6 +829,7 @@ class Projection:
                        family=features.get("asset_class") or features.get("family"),
                        market=features.get("market"), currency=features.get("currency"), settlement=features.get("settlement"),
                        signal=gate.get("technical_gate") or UNKNOWN,
+                       signal_reason="La decisión se conserva sin un recibo contemporáneo del filtro técnico.",
                        economics="NOT_EVALUATED" if skipped_buy_gates else UNKNOWN,
                        risk=gate.get("patrimonial_gate") or ("NOT_EVALUATED" if skipped_buy_gates else UNKNOWN),
                        final=result or row.get("action") or UNKNOWN,
@@ -1026,10 +1033,45 @@ class Projection:
         row = self.store.one(table)
         stamp = row.get("heartbeat_at")
         grade = freshness(stamp, self.now, budget)
+        clock_reason = (f"{table} sin un latido verificable para este corte."
+                        if not stamp else f"{table} publicó un latido inválido o posterior al corte.")
         return {**row, "worker": label, "source": table, "as_of": stamp,
                 "age_seconds": age(stamp, self.now), "heartbeat_budget_seconds": budget,
                 "observed_state": row.get("state", UNKNOWN), "freshness": grade,
-                "state": row.get("state", UNKNOWN) if grade == "FRESH" else grade}
+                "state": row.get("state", UNKNOWN) if grade == "FRESH" else grade,
+                "freshness_reason": clock_reason, "as_of_reason": clock_reason,
+                "age_seconds_reason": clock_reason,
+                "state_reason": clock_reason if grade == UNKNOWN else f"{table} no publicó un estado para el latido."}
+
+    def daily_risk_observation(self):
+        risk = self.risk(offset=0)
+        day = self.now.astimezone(TZ).date().isoformat()
+        evaluations = []
+        summaries = []
+        for row in risk.rows:
+            clock = row.get("evaluated_at")
+            elapsed = age(clock, self.now)
+            recorded_state = row.get("state") or UNKNOWN
+            reason = "La evaluación de esta moneda tiene un reloj ausente, inválido o posterior a la consulta."
+            evaluations.append({"currency": row.get("currency"), "state": recorded_state,
+                                "as_of": utc_clock(clock) if elapsed is not None else None,
+                                "age_seconds": elapsed, "freshness": row["freshness"], "reason": reason,
+                                "state_reason": "La evaluación de esta moneda no acredita un estado de riesgo.",
+                                "as_of_reason": reason, "age_seconds_reason": reason})
+            status = {"STALE": " corte vencido", UNKNOWN: " reloj sin acreditar"}.get(
+                row["freshness"], recorded_state if recorded_state != UNKNOWN else " estado sin acreditar")
+            summaries.append(f"{row.get('currency') or 'Moneda sin acreditar'}:{status}")
+        clocks = [line["as_of"] for line in evaluations if line["as_of"]]
+        latest = max(clocks, default=None)
+        grades = {line["freshness"] for line in evaluations}
+        grade = next(iter(grades)) if len(grades) == 1 else "PARTIAL" if clocks else UNKNOWN
+        reason = ("Hay evaluaciones para la fecha ART, pero ninguna tiene un reloj verificable." if evaluations else
+                  "Sin evaluaciones de riesgo diario para la fecha ART." if risk.state == "AVAILABLE" else
+                  "No se pudo leer paper_daily_risk para la fecha ART.")
+        return {"worker": "Riesgo diario", "source": risk.source, "risk_day": day,
+                "state": " · ".join(summaries) or UNKNOWN, "as_of": latest,
+                "age_seconds": age(latest, self.now), "freshness": grade, "reason": reason,
+                "as_of_reason": reason, "age_seconds_reason": reason, "evaluations": evaluations}
 
     @cached_property
     def scalping_worker(self):
@@ -1062,14 +1104,17 @@ class Projection:
             rows.append(self.scalping_worker if table == "intraday_scalping_worker_state"
                         else self.worker_status(table, label))
         runtime = self.runtime
+        no_heartbeat = "observer_state sin un latido verificable para este corte."
         rows.append({"worker": "Runtime PAPER factual", "source": "observer_state", "as_of": runtime.get("heartbeat_at"),
                      "age_seconds": runtime.get("heartbeat_age"), "freshness": runtime["heartbeat_freshness"],
                      "heartbeat_budget_seconds": runtime.get("heartbeat_budget_seconds"),
-                     "state": runtime.get("process_state", UNKNOWN) if runtime["heartbeat_freshness"] == "FRESH" else runtime["heartbeat_freshness"]})
-        risk = self.risk()
-        rows.append({"worker": "Riesgo diario", "source": risk.source,
-                     "state": " · ".join(str(r.get("currency")) + ":" + str(r.get("state", UNKNOWN)) for r in risk.rows) or UNKNOWN,
-                     "as_of": max((r.get("evaluated_at", "") for r in risk.rows), default=None)})
+                     "state": runtime.get("process_state", UNKNOWN) if runtime["heartbeat_freshness"] == "FRESH" else runtime["heartbeat_freshness"],
+                     "observed_state": runtime.get("process_state"), "reason": no_heartbeat,
+                     "as_of_reason": no_heartbeat, "age_seconds_reason": no_heartbeat,
+                     "real_orders_sent": runtime.get("real_orders_sent"),
+                     "real_orders_sent_reason": "observer_state no acredita el contador de órdenes reales.",
+                     "detail": runtime.get("detail")})
+        rows.append(self.daily_risk_observation())
         rows.append(self.shadow_worker())
         if not critical:
             scalp = next(r for r in rows if r.get("worker") == "Scalping")
@@ -1084,8 +1129,7 @@ class Projection:
                 scalp["last_success_at"] = success[0]["at"] if success else None
             scalp["last_success_at_reason"] = "Sin evaluación exitosa acreditada en los ciclos IOL conservados."
             scalp["last_attempt_at_reason"] = "El heartbeat anterior al recibo de ciclos no publica reloj de intento."
-            row = s.one("paper_notification_worker")
-            rows.append({**row, "worker": "Notificaciones", "source": "paper_notification_worker"})
+            rows.append(self.worker_status("paper_notification_worker", "Notificaciones"))
         return Page("canonical worker states", rows, len(rows), "AVAILABLE")
 
     def market_freshness_cohort(self):
@@ -1183,10 +1227,13 @@ class Projection:
             checked = row.get("checked_at")
             budget = budgets.get(component, 180)
             state_age = age(checked, self.now)
+            no_check = "api_health carece de un reloj de chequeo verificable para esta fuente."
             row.update(role="PRIMARY" if primary else "COMPLEMENT / OBSERVE_ONLY",
                        as_of=checked, provider_clock=None, receipt_clock=checked,
                        scope=component, lkg=row.get("last_success_at"),
-                       observed_state=observed, checked_age_seconds=state_age)
+                       observed_state=observed, checked_age_seconds=state_age,
+                       as_of_reason=no_check, check_freshness_reason=no_check,
+                       receipt_clock_reason=no_check, checked_age_seconds_reason=no_check)
             if component in paper_readiness_components:
                 row["grain"] = "SERVICE_CHECK"
             row.update(check_freshness=freshness(checked, self.now, budget),
@@ -1231,6 +1278,9 @@ class Projection:
                 row.update(cadence=("SUBSCRIPTION_REQUIRED" if component == "BYMA_INSTRUMENTS_API"
                                     else f"CHECK_WITHIN_{budget}s"),
                            freshness=quality,
+                           state_reason=("La última comprobación registrada venció para esta fuente."
+                                         if quality == "STALE" else no_check if quality == UNKNOWN else
+                                         "La comprobación vigente carece de un estado de integración."),
                            state=(observed if component == "BYMA_INSTRUMENTS_API" and observed == "GRIS"
                                   else observed if quality == "FRESH" else UNKNOWN))
         if self.offset == 0:
@@ -1331,8 +1381,15 @@ class Projection:
                 state=UNKNOWN
             row.update(family=row.get("family") or row.get("instrument_type"),
                        as_of=last_ingest, last_ingest_at=last_ingest,
+                       price_basis_reason="La fuente histórica carece de una base de precio publicada para la serie.",
+                       adjustment_basis_reason="La fuente histórica carece de una base de ajuste publicada para la serie.",
                        ingest_freshness=freshness(last_ingest,self.now,86400),
                        series_last_session=series_day, expected_last_session=expected,
+                       expected_last_session_reason="Falta un calendario acreditado para el mercado y la familia de esta serie.",
+                       series_last_session_reason="La fuente conserva la serie sin fecha de última sesión.",
+                       last_ingest_at_reason="El registro histórico carece de una fecha de ingesta verificable.",
+                       ingest_freshness_reason="La vigencia de la ingesta exige un reloj de publicación válido.",
+                       freshness_reason="La cobertura de la serie exige su última sesión y un calendario acreditado.",
                        freshness=state,
                        readiness_authority="NONE · histórico no gobierna readiness")
         return page
@@ -1430,7 +1487,9 @@ class Projection:
                        profit_factor=str(positive / -negative) if valid and positive is not None and negative else "NO_DEFINIDO",
                        avg_win=str(positive / row["wins"]) if row["wins"] and positive is not None and valid else None,
                        avg_loss=str(negative / row["losses"]) if row["losses"] and negative is not None and valid else None,
-                       drawdown=UNKNOWN, edge="NO_VERIFICADO · requiere OOS y muestra suficiente",
+                       drawdown=UNKNOWN, drawdown_reason="La serie de valuaciones de la cartera se consulta en Rendimiento real.",
+                       holding_time_reason="Este agregado de resultados carece de una duración calculada por cierre.",
+                       edge="NO_VERIFICADO · requiere OOS y muestra suficiente",
                        source="paper_positions · agregados de ledger por moneda/estrategia/familia")
             if row["first_opened_at"] is None:
                 row["first_opened_at_reason"] = "El grupo incluye operaciones sin un reloj de apertura válido."

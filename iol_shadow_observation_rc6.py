@@ -4,9 +4,9 @@ from datetime import datetime, timezone
 import json, os
 import math
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Any, Callable, Iterable
 from cy_market_source_arbitration_hf6 import compare_background_numeric
+from rc6_market_publication import publish_market_json as _write_atomic
 
 SCHEMA_VERSION=1
 MODE="SHADOW"
@@ -21,15 +21,6 @@ def cache_path(root: Path | str | None=None) -> Path:
     if root is not None: return Path(root) / "iol_shadow_latest.json"
     configured=os.getenv("POROTA_IOL_SHADOW_CACHE_PATH","").strip()
     return Path(configured) if configured else Path("/app/data/market/iol_shadow_latest.json")
-
-def _write_atomic(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True,exist_ok=True)
-    with NamedTemporaryFile("w",encoding="utf-8",dir=path.parent,prefix=".iol-shadow-",suffix=".tmp",delete=False) as h:
-        json.dump(payload,h,ensure_ascii=False,sort_keys=True,separators=(",",":"))
-        h.write("\n"); h.flush(); os.fsync(h.fileno()); temp=Path(h.name)
-    # The cache is sanitized market observation, not OAuth material. The dashboard runs as a non-root user.
-    os.chmod(temp,0o644)
-    os.replace(temp,path)
 
 def _number(value: Any) -> float | None:
     try:

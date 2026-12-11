@@ -321,11 +321,11 @@ def test_universe_route_treats_null_catalog_aggregate_as_zero(monkeypatch):
 
 def test_exit_reader_detail_explains_unverified_cadence_and_budget():
     from rc6_trader_dashboard.components import value_html
-    from rc6_trader_dashboard.view_common import WORKER_DETAIL
+    from rc6_trader_dashboard.view_common import worker_detail
 
-    detail = next(field for field in WORKER_DETAIL if field.key == "detail")
     row = {"source": "paper_exit_reader_state",
            "detail": "0 errores; baseline_cadence=NO_VERIFICADO; budget_round=NO_VERIFICADO"}
+    detail = next(field for field in worker_detail(row) if field.key == "detail")
     html = value_html(row, detail)
     assert "unverified-reason" in html
     assert "0 errores" in html

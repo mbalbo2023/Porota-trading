@@ -25,6 +25,7 @@ DETAIL = fields(
     "campaign_session|Rueda de este recibo;campaign_release|Release del recibo;campaign_scope|Vigencia del recibo;"
     "next_window|Siguiente ventana programada"
 )
+RECEIPT_DETAIL_FIELDS = {"evidence_ref", "evaluated_at", "campaign_session", "campaign_release", "next_window"}
 
 
 EVIDENCE_LABELS = {
@@ -178,6 +179,7 @@ def _milestone_cards(rows, context, technical, live_preopen, daily=None, live_po
         facts = {**row, **context, "objective": row.get("objective") or milestone.goal,
                  "blocker": row.get("blocker") or ("Política PAPER/SHADOW prohíbe órdenes reales." if code == "M11"
                                                 else "Falta una observación que acredite los criterios de la rueda.")}
+        details = tuple(field for field in DETAIL if field.key not in RECEIPT_DETAIL_FIELDS or facts.get(field.key))
         default = "Bloqueado por política" if code in {"M10", "M11"} else "Pendiente"
         label = CLAIMS.get(row.get("claim_status"), default)
         pct = row.get("compliance_pct")
@@ -202,7 +204,7 @@ def _milestone_cards(rows, context, technical, live_preopen, daily=None, live_po
             f"<dialog id='{dialog_id}' class='row-dialog' aria-labelledby='{dialog_id}-title'>"
             f"<div class='dialog-heading'><h3 id='{dialog_id}-title'>{e(dialog_title)}</h3>"
             "<form method='dialog'><button class='button' type='submit'>Cerrar detalle</button></form></div>"
-            f"<div class='dialog-body'>{definition_list(facts, DETAIL)}{checks}</div></dialog></article>"
+            f"<div class='dialog-body'>{definition_list(facts, details)}{checks}</div></dialog></article>"
         )
     return "<section aria-label='Hitos de validación'><h2>Recibos M0 a M11</h2>" + "".join(cards) + "</section>"
 

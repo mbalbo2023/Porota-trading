@@ -47,6 +47,7 @@ SUBROUTES = {item.key: tuple(view_path(item, tab) for tab, _ in item.visible_tab
 HISTORICAL_ANNUAL_PATH = "/analitica/anual"
 DETAIL_LIMIT = 60
 DETAIL_CHECKS = ("attempted", "opened", "labels_match", "fields_match", "layout_match", "focus_restored")
+DAILY_RISK_WORKER_ROUTES = frozenset(("/sistema", "/sistema/salud", "/sistema/workers", "/en-vivo/workers"))
 SEMANTIC_PATH = "/__rc6_readonly_source_evidence"
 REPORT_LIMIT = 16 * 1024 * 1024
 RELEASE_REPORTS = {
@@ -416,6 +417,40 @@ def audit_menus(page, view):
                                len(active_subviews) == 1 and CANONICAL_PATHS.get(active_subviews[0]) == view)}
 
 
+def daily_risk_detail_matches(dialog):
+    return dialog.evaluate("""dialog => {
+        const facts = group => Object.fromEntries([...group.children].map(node =>
+            [node.querySelector(':scope > dt')?.innerText.trim(), node.querySelector(':scope > dd')]));
+        const outer = facts(dialog.querySelector('.dialog-body > dl'));
+        if (['Heartbeat', 'Órdenes reales', 'Último intento', 'Posiciones supervisadas', 'Excepción de coverage']
+                .some(label => label in outer)) return false;
+        const diary = outer['Diario por moneda'];
+        if (!diary || outer['Fuente de la medición']?.innerText.trim() !== 'paper_daily_risk' ||
+                !/^\\d{4}-\\d{2}-\\d{2}$/.test(outer['Fecha ART de la evaluación']?.innerText.trim())) return false;
+        const evaluations = [...diary.querySelectorAll('li > dl')].map(facts);
+        const latest = outer['Última observación']?.querySelector('time')?.dateTime;
+        if (evaluations.length === 0) return !latest && !!diary.querySelector('.unverified-reason');
+        const dates = [];
+        const currencies = new Set();
+        for (const row of evaluations) {
+            const currency = row['Moneda']?.innerText.trim();
+            const grade = row['Vigencia de la evaluación']?.querySelector('[data-status]')?.dataset.status;
+            const evaluated = row['Evaluación'];
+            const stamp = evaluated?.querySelector('time')?.dateTime;
+            if (!currency || currencies.has(currency) || !row['Estado al evaluar'] ||
+                    !row['Edad de la evaluación (s)'] || !evaluated) return false;
+            currencies.add(currency);
+            if (stamp) {
+                if (!['FRESH', 'STALE'].includes(grade) || !Number.isFinite(Date.parse(stamp))) return false;
+                dates.push(Date.parse(stamp));
+            } else if (['FRESH', 'STALE'].includes(grade) || !evaluated.querySelector('.unverified-reason')) {
+                return false;
+            }
+        }
+        return dates.length ? Date.parse(latest) === Math.max(...dates) : !latest;
+    }""")
+
+
 def audit_row_details(page, deadline):
     from playwright.sync_api import Error
 
@@ -455,6 +490,8 @@ def audit_row_details(page, deadline):
             observed["labels_match"] += int(parity["label"])
             observed["fields_match"] += int(parity["fields"])
             observed["layout_match"] += int(parity["layout"])
+            if button.inner_text().strip().endswith("· Riesgo diario"):
+                observed["daily_risk_contract"] = daily_risk_detail_matches(dialog)
             findings.append(dialog.evaluate(UNKNOWN_AUDIT))
         except Error:
             pass
@@ -1401,6 +1438,10 @@ def require_full_coverage(receipt):
     detail_counts = receipt["first_page_details"]
     tablet_details = receipt["tablet_first_page_details"]
     require(tablet_details["available"] == detail_counts["available"], "DASHBOARD_TABLET_DETAIL_COVERAGE_INCOMPLETE")
+    require(all(row.get(viewport, {}).get("daily_risk_contract") is True
+                for row in receipt["routes"] if row["path"] in DAILY_RISK_WORKER_ROUTES
+                for viewport in ("first_page_details", "tablet_first_page_details")),
+            "DASHBOARD_DAILY_RISK_DETAIL_CONTRACT_INVALID")
     later = [row["later_page_details"] for row in receipt["routes"] if "later_page_details" in row]
     selection = receipt["selected_identity"]
     require(selection["state"] == "CHECKED" and len(selection["routes"]) == 4,

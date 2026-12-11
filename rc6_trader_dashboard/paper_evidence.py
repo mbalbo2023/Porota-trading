@@ -478,6 +478,10 @@ def exit_details(row, assessments, sellers, final, side, now):
             row[key]["receipt_to_exit_ms"] = (clock(evidence["evaluated_at"]) - received_at).total_seconds() * 1000
     latest = observations.get("LATEST", {})
     row["exit_remaining_before"] = latest.get("remaining_before")
+    row["exit_remaining_before_reason"] = (
+        "La última evaluación EXIT acreditada carece de la cantidad remanente." if latest else
+        "El registro de la operación carece de una última evaluación EXIT acreditada."
+    )
     originated_by_supervisor = bool(observations.get("ORIGINAL") or row.get("trigger"))
     for key, fill in (("first", sellers[0] if sellers else None), ("final", final)):
         filled = clock(fill.get("filled_at")) if fill else None

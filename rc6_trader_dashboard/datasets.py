@@ -633,6 +633,9 @@ def contracts(p):
         display_payload = validated_metrics(payload, p.now) if verified else {}
         evidence_row.update(symbol=row["symbol"], contract=display_payload if verified else None,
                             metadata=contract_labels(display_payload) if verified else {}, state=payload.get("state", UNKNOWN) if verified else UNKNOWN,
+                            contract_reason="El contenido del recibo no concilia con el hash publicado.",
+                            receipt_validation=("El contenido concilia con el hash del recibo."
+                                                if verified else "El hash del recibo no concilia con el contenido."),
                             state_reason=("El snapshot con hash válido no publicó un estado contractual." if verified
                                           else "CONTRACT_EVIDENCE_DIGEST_MISMATCH"),
                             reason="DIGEST_VERIFIED_SOURCE_EVIDENCE" if verified else "CONTRACT_EVIDENCE_DIGEST_MISMATCH",
@@ -747,6 +750,8 @@ def artifact(p, kind):
             row = {**row, "state": row_state if current else UNKNOWN,
                    "enabled": enabled, "active": active,
                    "next_run": min(deadlines).isoformat() if deadlines else None,
+                   "next_run_reason": ("La unidad está suspendida en la captura." if row_state == "SUSPENDED"
+                                       else "La captura de systemd carece de un próximo disparo acreditado."),
                    "next_calendar": wall_next.isoformat() if wall_next else None,
                    "next_calendar_reason": ("El timer sólo informa un próximo disparo monotónico."
                                             if mono_next and not wall_next else ""),
@@ -754,6 +759,7 @@ def artifact(p, kind):
                    "next_monotonic_reason": ("El timer sólo informa un próximo disparo por calendario."
                                              if wall_next and not mono_next else ""),
                    "last_run": last_trigger.isoformat() if last_trigger else None,
+                   "last_run_reason": "La captura de systemd carece del reloj de un disparo previo.",
                    "description": row.get("description"),
                    "execution_label": execution_label, "reason": reason}
         # No arbitrary recursive payload dump: detail columns are allowlisted.

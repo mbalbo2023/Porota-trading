@@ -6,7 +6,7 @@ The exact Python/financial contract remains automatically discovered pytest.
 """
 import argparse
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,7 +25,7 @@ from urllib.parse import urlsplit, parse_qs
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from rc6_trader_dashboard.navigation import CANONICAL_PATHS, LEGACY
-from rc6_trader_dashboard.projection import Store
+from rc6_trader_dashboard.projection import Store, TZ
 from rc6_trader_dashboard.routes import build_page
 from scripts import rc6_dashboard_playwright_postdeploy as visual
 
@@ -52,6 +52,14 @@ def release_fixture(temporary):
                 (measured_at,currency,cash,exposure,pending_proceeds,caucion_principal,caucion_accrued,
                  unrealized_pnl,realized_pnl,equity) VALUES(?,'ARS','900','100','0','0','0','0','0','1000')""",
                 (module.NOW.isoformat(),))
+            db.execute("""CREATE TABLE paper_daily_risk
+                (day, currency, state, evaluated_at, daily_pnl, loss_budget, limit_pct, latched_at)""")
+            day = module.NOW.astimezone(TZ).date().isoformat()
+            old = (module.NOW - timedelta(minutes=4)).isoformat()
+            db.executemany("INSERT INTO paper_daily_risk VALUES(?,?,?,?,?,?,?,?)", (
+                (day, "ARS", "READY", module.NOW.isoformat(), "0", "25", "2.5", None),
+                (day, "USD", "LATCHED", old, "-30", "25", "2.5", old),
+            ))
         yield database, module.NOW
 
 

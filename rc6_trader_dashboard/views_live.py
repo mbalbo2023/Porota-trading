@@ -4,7 +4,7 @@ from .datasets import shadow_rows
 from .views_home import preview
 from .view_common import (render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, POSITIONS, POSITION_DETAIL,
                           CLOSES, CLOSE_DETAIL, DECISIONS, DECISION_DETAIL, CAPACITY, CAPACITY_DETAIL,
-                          WORKERS, worker_detail, SOURCES, SOURCE_DETAIL, committed_funnel, selection_scope)
+                          WORKERS, worker_detail, SOURCES, source_detail, committed_funnel, selection_scope)
 
 
 def render(p, destination, tab):
@@ -90,8 +90,8 @@ def render(p, destination, tab):
                                                ("settlement", "Sin plazo de liquidación")))
         panel+="<details><summary>"+e(identity)+"</summary>"+definition_list(row,fields('book_freshness|Book|status;trade_freshness|Trade|status;receipt_freshness|Recepción|status;book_at|Book|time;trade_at|Trade|time;received_at|Recepción|time;source|Fuente'))+"</details>"
     panel+="</section>"
-    return panel+render_table(p, destination, tab, p.sources(), "Fuentes relevantes a la rueda", SOURCES, SOURCE_DETAIL,
+    return panel+render_table(p, destination, tab, p.sources(), "Fuentes relevantes a la rueda", SOURCES, source_detail,
                         note=("IOL REST es la fuente operativa. Se conserva la procedencia histórica de PPI. "
                               if getattr(p, "market_provider", "PPI") == "IOL_REST" else "PPI es autoridad primaria. IOL complementa y BYMA público observa. ") +
                             "PAPER_ECONOMIC_GATE_SHADOW muestra la salud del chequeo. La entrada PAPER exige su propio recibo de admisión.",
-                        identity=False)
+                        identity=False, evidence=False)

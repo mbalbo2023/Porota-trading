@@ -162,7 +162,9 @@ def render(p, destination, tab):
         return render_table(p, destination, tab, p.positions(), dict(destination.tabs)[tab], POSITIONS, POSITION_DETAIL,
                             note="La liquidez de salida exige un libro vigente de la variante.")
     if tab == "pnl":
-        return render_table(p, destination, tab, p.performance(), "PnL y drawdown por moneda · cierres", PERFORMANCE, PERFORMANCE_DETAIL,
+        detail = tuple(field for field in PERFORMANCE_DETAIL if field.key not in {"drawdown", "holding_time"})
+        return render_table(p, destination, tab, p.performance(), "PnL por moneda · cierres", PERFORMANCE, detail,
+                            identity=False, evidence=False,
                             note="El ledger atribuye el resultado realizado y los costos por estrategia, familia y moneda.")
     return render_table(p, destination, tab, event_risk_page(p), "Event Risk · observación SHADOW",
                         fields("symbol|Identidad;mode|Canal|status;state|Evento|status;as_of|Reloj del evento|datetime;reason|Motivo"),

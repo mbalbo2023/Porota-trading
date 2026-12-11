@@ -12,7 +12,7 @@ def test_worker_shadow_uses_measured_generation_budget():
     projection.__dict__["runtime"] = {"heartbeat_at": now.isoformat(),
                                        "heartbeat_age": 0, "heartbeat_freshness": "FRESH",
                                        "process_state": "RUNNING"}
-    projection.risk = lambda: Page("daily-risk")
+    projection.risk = lambda *, offset=None: Page("daily-risk")
     projection.__dict__["shadow_liveness"] = {"budget_seconds": 113.222,
                                                "basis": "TWO_MEASURED_CYCLES_SOURCE_CAPPED"}
     for elapsed, expected in ((35, "FRESH"), (114, "STALE")):

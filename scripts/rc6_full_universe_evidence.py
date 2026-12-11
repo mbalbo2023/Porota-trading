@@ -12,10 +12,10 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-from tempfile import NamedTemporaryFile
 from typing import Any
 
 from rc6_family_readiness import normalize_family
+from rc6_market_publication import publish_market_json as atomic
 from rc6_dynamic_universe.sources import _canonical_identity
 from rc6_ppi_scanner_provenance import (
     ORIGIN as PPI_SCANNER_ORIGIN, NATIVE_QUOTE_MAX_AGE_SECONDS,
@@ -58,20 +58,6 @@ def age_state(value: Any, limit: int, current: datetime) -> dict[str, Any]:
         "observed_at": timestamp,
         "age_seconds": round(age, 1),
     }
-
-
-def atomic(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent,
-                            prefix=".rc6-evidence-", suffix=".tmp",
-                            delete=False) as handle:
-        json.dump(payload, handle, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-        temporary = Path(handle.name)
-    os.chmod(temporary, 0o644)
-    os.replace(temporary, path)
 
 
 def load_json(path: Path) -> dict[str, Any]:
