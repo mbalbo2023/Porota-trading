@@ -1,9 +1,9 @@
 """Family-specific fields never fall back to an equity signal."""
-from .components import PAGE_REASONS, Field, clock_text, definition_list, e, fields, metric, notice, unverified
+from .components import PAGE_REASONS, Field, clock_text, definition_list, e, fields, lookup, metric, notice, unverified, unknown_value
 from .projection import UNKNOWN, freshness, json_object
 from .datasets import PAPER_FAMILY_REASONS, shadow_rows, family_summary, paper_family_activity
 from .navigation import view_path
-from .view_common import render_table, CATALOG, CATALOG_DETAIL, OPPORTUNITIES, OPPORTUNITY_DETAIL
+from .view_common import render_table, CATALOG, catalog_detail, OPPORTUNITIES, OPPORTUNITY_DETAIL
 
 FAMILY_GROUPS = {
     "equity-spot": ("ACCIONES", "CEDEARS", "CEDEAR", "ETF", "ETFS"),
@@ -26,11 +26,10 @@ STRATEGY_DETAIL = fields("ledger_rows|Variantes evaluadas por el registro de apt
 FAMILY_CATALOG = fields("family|Familia;candidates|Variantes en catálogo|count;ready|Aptas en catálogo|count")
 FAMILY_CATALOG_DETAIL = fields("ledger_rows|Variantes en el registro de aptitud|count;paused|En pausa explícita|count;catalog_as_of|Último inventario de catálogo|time;readiness_as_of|Último chequeo de aptitud|time")
 TRADING_CATALOG = (*CATALOG[:2], Field("contract_readiness", "Aptitud de catálogo"), *CATALOG[3:])
-TRADING_CATALOG_DETAIL = (
-    *fields("capability|Capacidad contractual publicada;candidate_evaluation|Estado del registro de candidatos;"
-            "catalog_reason|Motivo en el registro de candidatos;readiness_as_of|Fecha del registro de candidatos|time"),
-    *(field for field in CATALOG_DETAIL if field.key not in {"catalog_reason", "readiness_as_of"}),
-)
+TRADING_CATALOG_DETAIL = fields("capability|Capacidad contractual publicada;"
+                                "candidate_evaluation|Estado del registro de candidatos;"
+                                "catalog_reason|Motivo en el registro de candidatos;"
+                                "readiness_as_of|Fecha del registro de candidatos|datetime")
 CANDIDATE_EVALUATION = {
     "CATALOG_ELIGIBLE": "Candidato disponible para simulación",
     "CATALOG_BLOCKED": "Candidato con impedimento registrado",
@@ -171,6 +170,28 @@ def family_detail_fields(family, tab=None):
     return tuple(field for field in FAMILY_DETAILS.get(group, ()) if field.key not in excluded)
 
 
+CONTRACT_FIELDS = {
+    "metadata.nominal_unit": "Falta el recibo de convención nominal de esta variante.",
+    "metadata.cedear_ratio": "La ficha carece de un ratio CEDEAR acreditado.",
+    "metadata.expiry": "La ficha carece de un vencimiento contractual acreditado.",
+    "metadata.multiplier": "La ficha carece de un multiplicador contractual acreditado.",
+    "metadata.right": "La ficha carece del tipo de opción acreditado.",
+    "metadata.strike": "La ficha carece de un precio de ejercicio acreditado.",
+}
+
+
+def published_family_detail(row, tab=None):
+    published = []
+    for field in family_detail_fields(row.get("family"), tab):
+        value = lookup(row, field.key)
+        if value not in (None, "", [], {}) and not unknown_value(value):
+            published.append(field)
+        elif field.key in CONTRACT_FIELDS:
+            row[field.key + "_reason"] = CONTRACT_FIELDS[field.key]
+            published.append(field)
+    return tuple(published)
+
+
 FCI_TICK_SQL = """SELECT event_at,source,
     CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END AS detail
     FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
@@ -178,7 +199,10 @@ FCI_TICK_SQL = """SELECT event_at,source,
 
 
 def caucion_detail(row):
-    detail = fields("paper_id|ID PAPER;request_id|Solicitud;instrument_id|Instrumento;source|Fuente de oferta;interest_days|Días de interés|number;day_count_basis|Base días|number;gross_interest|Interés bruto|money;total_fees|Costos|money;net_interest|Interés neto estimado|money;fee_payment|Pago de gastos;settled_at|Liquidación|time;terms|Términos conservados;freshness|Frescura de tasa actual|status")
+    detail = fields("paper_id|ID PAPER;request_id|Solicitud;instrument_id|Instrumento;source|Fuente de oferta;interest_days|Días de interés|number;day_count_basis|Base días|number;gross_interest|Interés bruto|money;total_fees|Costos|money;net_interest|Interés neto de la colocación|money;fee_payment|Pago de gastos;terms|Términos conservados")
+    if row.get("settled_at") or row.get("status") == "SETTLED":
+        detail += fields("settled_at|Liquidación registrada|datetime")
+        row["settled_at_reason"] = "El ledger marcó la colocación como liquidada sin publicar la fecha."
     terms = row.get("terms") or {}
     model = terms.get("paper_model_evidence") if isinstance(terms, dict) else None
     if not isinstance(model, dict):
@@ -470,6 +494,7 @@ def render(p, destination, tab):
             p, destination, tab, p.cauciones(), "Colocaciones caución · ledger PAPER",
             fields("opened_at|Apertura|time;status|Estado|status;currency|Moneda;principal|Principal|money;tna_percent|TNA (%)|percent;maturity_at|Vencimiento|time"),
             caucion_detail,
+            identity=False, evidence=False,
             note="TNA registrada en la colocación (fracción × 100); no representa cotización actual. Interés neto = bruto menos costos registrados.")
     note = {"equity-spot": "ACCIONES / CEDEARS / ETF: signal, economics y risk conservan autoridades independientes.",
             "scalping": "Inventario de referencia. El diagnóstico del ciclo de Scalping muestra las variantes que el worker priorizó y evaluó.",
@@ -480,6 +505,7 @@ def render(p, destination, tab):
     for row in page.rows:
         row["contract_readiness"] = contract_readiness(row)
         row["candidate_evaluation"] = CANDIDATE_EVALUATION.get(row.get("readiness"))
+        row["capability_reason"] = "La ficha de catálogo carece de una capacidad contractual publicada."
     note += (" La aptitud de la ficha contractual, el registro de candidatos y la admisión en rueda "
              "tienen evidencias propias en el detalle.")
     title = dict(destination.tabs)[tab]
@@ -500,8 +526,12 @@ def render(p, destination, tab):
                      "".join(execution_link("/trading", family) for family in families) + "</nav>")
         from .variant_evidence import add_variant_evidence
         add_variant_evidence(p, page, tab)
-    receipts = (fields("routing_evidence|Estrategia y alcance de selección;market_evidence|Lectura de mercado observada;admission_evidence|Admisión PAPER observada")
+    receipts = (fields("routing_evidence|Estrategia y alcance de selección;"
+                       "market_evidence|Evidencia de mercado de la variante;admission_evidence|Recibo PAPER de la variante")
                 if p.market_provider == "IOL_REST" else ())
-    return lead + render_table(p, destination, tab, page, title, columns,
-                        lambda row: (*family_detail_fields(row.get("family"), tab), *TRADING_CATALOG_DETAIL, *receipts),
-                        note=note)
+    def trading_catalog_detail(row):
+        catalog = tuple(field for field in catalog_detail(row) if field.key not in {"catalog_reason", "readiness_as_of"})
+        return (*TRADING_CATALOG_DETAIL, *catalog, *published_family_detail(row, tab), *receipts)
+
+    return lead + render_table(p, destination, tab, page, title, columns, trading_catalog_detail,
+                               evidence=False, note=note)

@@ -42,7 +42,18 @@ CLOSE_DETAIL = _with_fixed_income_model(CLOSE_DETAIL)
 DECISIONS = fields("decided_at|Decisión|datetime;symbol|Instrumento;result_display|Estado de la decisión|status;strategy|Estrategia;economics|Economía|status;first_filter|Primer filtro o resultado")
 DECISION_DETAIL = fields("reason|Motivo registrado;identity_reason|Fuente de la identidad;signal|Señal|status;risk|Riesgo|status;score|Puntaje|score;economics_detail|Evaluación económica y costos;exit_admission|Lector EXIT al decidir|exit_admission;provider_clock|Reloj del libro|time;receipt_clock|Cotización observada|time;liquidity|Puntas y profundidad;decision_key|ID de evidencia;evidence|Evidencia contemporánea;gates|Evaluación factual")
 CATALOG = fields("symbol|Ticker;family|Familia;readiness|Aptitud de catálogo|status;market|Mercado;currency|Moneda;settlement|Settlement")
-CATALOG_DETAIL = fields("catalog_reason|Motivo de aptitud;description|Descripción;identity_source|Origen de la identidad;settlement_source|Evidencia del plazo;status|Estado del catálogo|status;readiness_as_of|Evaluación de catálogo|time;last_seen_at|Catálogo as_of|time;strategy_route|Ruta de estrategia;universe_state|Estado del universo|status;tradeability|Tradeability · NO PROBABILIDAD|score;metadata|Contrato / evidencia de catálogo;active_position|Posición activa;candidate|Candidato observado")
+CATALOG_DETAIL = fields("catalog_reason|Motivo de aptitud;identity_source|Origen de la identidad;"
+                        "settlement_source|Evidencia del plazo;status|Estado del catálogo|status;"
+                        "readiness_as_of|Evaluación de catálogo|datetime;last_seen_at|Último registro del catálogo|datetime;"
+                        "freshness|Vigencia de la ficha|status")
+CATALOG_OPTIONAL = fields("description|Descripción;strategy_route|Ruta registrada en la ficha;"
+                          "metadata|Datos publicados en la ficha")
+
+
+def catalog_detail(row):
+    return CATALOG_DETAIL + tuple(field for field in CATALOG_OPTIONAL if row.get(field.key))
+
+
 CAPACITY = fields("engine|Motor;state|Recomendación de apertura SHADOW|status;safe_capacity|Cupo OPEN demostrado (variantes)|count;baseline_mode|Ampliación automática del cupo base;baseline_limit|Cupo base configurado (variantes)|count;hot|HOT prospectivos|count;warm|WARM|count")
 _CAPACITY_PLAN = fields("as_of|Hora del plan SHADOW|datetime;evaluated|Variantes evaluadas en este plan|count;retained|Variantes con detalle en la selección|count;exit_priority_count|Posiciones con prioridad de salida|count;discovery|DISCOVERY|count;p50_age_seconds|Discovery age p50 (s)|number;p95_age_seconds|Discovery age p95 (s)|number;max_discovery_age|Discovery age max (s)|number;touched_fraction_in_window|Touched fraction;fresh_useful_fraction|Useful observation fraction;distinct_observation_fraction|Distinct observation fraction;planned_revisit|Revisita prevista mín./máx. (s);achieved_revisit|Revisita medida mín./máx. (s);scanner_capacity_rejects|Scanner capacity rejects|number;opened_priority|Prioridad OPENED / EXIT;latency_p50|Latencia p50 (ms)|number;latency_p95|Latencia p95 (ms)|number;capacity|Evidencia de capacidad;by_family_source|Coverage por familia/fuente;missed_late_discovery|Late/missed discovery causal")
 _CAPACITY_RECOMMENDATION = fields(
@@ -81,14 +92,18 @@ def CAPACITY_DETAIL(row):
         columns += tuple(field for field in _CAPACITY_RECOMMENDATION if row.get(field.key) is not None)
     elif (row.get("scanner") or {}).get("reason"):
         columns += fields("scanner.reason|Medición del scanner IOL")
-    return columns + _CAPACITY_PLAN
+    return columns + tuple(field for field in _CAPACITY_PLAN
+                           if lookup(row, field.key) is not None or row.get(field.key + "_reason"))
 
 
-WORKERS = fields("worker|Worker;state|Estado|status;as_of|Heartbeat|time;age_seconds|Age (s)|number;freshness|Freshness|status")
-WORKER_DETAIL = fields("last_success_at|Último éxito|time;last_error|Último error;code|Motivo operativo;last_attempt_at|Último intento|time;real_orders_sent|Órdenes reales|number;supervised_positions|Posiciones supervisadas;coverage_exception|Excepción de coverage;detail|Detalle técnico")
+WORKERS = fields("worker|Componente;state|Estado|status;as_of|Última observación|datetime;age_seconds|Edad (s)|number;freshness|Vigencia|status")
+WORKER_EVIDENCE = fields("source|Fuente de la medición;heartbeat_budget_seconds|Vigencia del latido (s)|number")
 
 
 def worker_detail(row):
+    if row.get("source") == "paper_daily_risk":
+        return fields("source|Fuente de la medición;risk_day|Fecha ART de la evaluación;"
+                      "evaluations|Diario por moneda|daily_risk_evaluations")
     if row.get("worker") == "Scalping":
         columns = fields("code|Motivo operativo;reason_code|Código del filtro;priority|Selección del Gateway;last_attempt_at|Último intento registrado|datetime;last_success_at|Última evaluación completada|datetime;heartbeat_budget_seconds|Vigencia del heartbeat (s)|number;failed|Fallos del lote|count;fresh_count|Variantes frescas|count;evaluated_count|Variantes evaluadas|count;confirmed_identities|Ventanas confirmadas|count;candidates|Candidatas|count;real_orders_sent|Órdenes reales|count")
         if row.get("prioritized_count") is not None:
@@ -99,12 +114,35 @@ def worker_detail(row):
             columns += fields("variant_results|Resultado por variante del corte|variant_results")
         return columns
     if row.get("worker") == "Selector dinámico SHADOW":
-        return fields("source|Fuente de la medición;last_attempt_at|Último intento|datetime;last_success_at|Última publicación válida|datetime;code|Motivo;detail|Detalle")
-    return WORKER_DETAIL
+        columns = fields("source|Fuente de la medición;last_attempt_at|Último intento|datetime;"
+                         "last_success_at|Última publicación válida|datetime;code|Motivo;detail|Detalle")
+        return tuple(field for field in columns if row.get(field.key) is not None)
+    columns = WORKER_EVIDENCE + fields("observed_state|Último estado publicado|status;detail|Detalle del productor")
+    columns = tuple(field for field in columns if field.key == "source" or row.get(field.key))
+    if row.get("source") == "observer_state":
+        return columns + fields("real_orders_sent|Órdenes reales|count")
+    if row.get("source") == "paper_caucion_cash_sweep_state":
+        observed = fields("last_attempt_at|Último intento|datetime;code|Motivo operativo;real_orders_sent|Órdenes reales|count")
+        return columns + tuple(field for field in observed if row.get(field.key) is not None)
+    if row.get("source") == "paper_notification_worker":
+        observed = fields("cooldown_until|Pausa de notificaciones hasta|datetime;"
+                          "last_success_at|Último éxito informado|datetime;last_error|Último error informado")
+        return columns + tuple(field for field in observed if row.get(field.key))
+    return columns
 
 
 SOURCES = fields("component|Fuente / scope;state|Estado|status;role|Autoridad;check_freshness|Frescura del chequeo|status;as_of|Chequeo|time")
 SOURCE_DETAIL = fields("observed_state|Último estado registrado|status;check_freshness|Frescura del chequeo|status;data_freshness|Frescura del dato|status;data_quality|Calidad de datos;decision_effect|Efecto en decisiones;checked_age_seconds|Edad del chequeo (s)|number;cadence|Cadencia / autoridad;provider_clock|Provider / event clock|time;receipt_clock|Receipt / capture clock|time;lkg|Last Known Good|time;scope|Campos/familias afectados;conflicts|Conflictos;detail|Diagnóstico scoped")
+
+
+def source_detail(row):
+    market_data = row.get("grain") in {"IOL_MARKETDATA", "REFERENCE_CACHE"} or row.get("provider_clock")
+    data_only = {"data_freshness", "data_quality", "provider_clock", "conflicts"}
+    return tuple(field for field in SOURCE_DETAIL if (
+        field.key not in data_only or market_data or row.get(field.key) not in (None, "", "NO_VERIFICADO")
+    ) and (row.get(field.key) is not None or row.get(field.key + "_reason")))
+
+
 BALANCES = fields("currency|Moneda;measured_at|Corte del ledger|datetime;cash|Caja disponible|money;pending_proceeds|Cobros a liquidar|exact_cash;exposure|Exposición|money;equity|Patrimonio PAPER|money;valuation_state|Calidad de valuación|status")
 BALANCE_DETAIL = fields("caucion_principal|Capital en cauciones|money;caucion_accrued|Caución devengada|money;equity_adjustment|Ajuste implícito del corte|money;realized_pnl|PnL realizado acumulado|money;unrealized_pnl|PnL no realizado|money;freshness|Frescura del corte|status;stale_positions|Posiciones con marcas vencidas|number")
 DAILY_RISK = fields("currency|Moneda;state|Riesgo diario|status;daily_pnl|PnL diario de DailyRisk|money;loss_budget|Presupuesto de pérdida|money;limit_pct|Límite hard (%)|percent")

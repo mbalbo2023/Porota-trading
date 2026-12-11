@@ -7,7 +7,15 @@ from .components import clock_text, fields, definition_list, detail, e, notice, 
 from .datasets import artifact, config, logs
 from .projection import Page, age
 from .shell import _real_order_receipt
-from .view_common import render_table, WORKERS, worker_detail, SOURCES, SOURCE_DETAIL
+from .view_common import render_table, WORKERS, worker_detail, SOURCES, source_detail
+
+
+SCHEDULER_DETAIL = fields(
+    "enabled|Habilitado;active|Activo;execution_label|Ejecución observada;"
+    "last_result|Resultado informado por systemd;exec_main_status|Código de salida del servicio;"
+    "next_calendar|Próximo por calendario|time;next_monotonic|Próximo por reloj monotónico|time;"
+    "next_elapse_monotonic|Lectura monotónica original;description|Descripción;reason|Detalle"
+)
 
 
 def render(p, destination, tab):
@@ -44,18 +52,16 @@ def render(p, destination, tab):
             note="Integraciones tiene su propia vista. Un heartbeat o un HTTP 200 no acreditan actividad PAPER ni fills.")
     if tab == "integraciones":
         return render_table(p, destination, tab, p.sources(), "Salud de integración · sin autoridad BUY", SOURCES,
-                            lambda row: (*SOURCE_DETAIL, *fields("reference_sections|Referencia por sección|iol_sections"))
-                            if row.get("grain") == "REFERENCE_CACHE" else
-                            (*SOURCE_DETAIL, *fields("last_success_at|Último éxito|time;next_check|Próximo chequeo|time")),
-                            identity=False)
+                            source_detail, identity=False, evidence=False)
     if tab == "workers":
         return render_table(p, destination, tab, p.workers(critical=False), "Workers & lag", WORKERS,
                             worker_detail,
                             identity=False, evidence=False)
     if tab == "scheduler":
         return render_table(p, destination, tab, artifact(p, "scheduler"), "Scheduler · snapshot read-only",
-                            fields("unit|Unidad / job;state|Estado|status;freshness|Snapshot freshness|status;next_run|Próximo disparo|time;last_run|Último disparo|time"),
-                            fields("enabled|Habilitado;active|Activo;execution_label|Ejecución observada;last_result|Resultado informado por systemd;exec_main_status|Exit status;next_calendar|Próxima por calendario|time;next_monotonic|Próxima por reloj monotónico|time;next_elapse_monotonic|Lectura monotónica original;description|Descripción;reason|Detalle"),
+                            fields("unit|Unidad / job;state|Estado|status;freshness|Vigencia de la captura|status;next_run|Próximo disparo|time;last_run|Último disparo|time"),
+                            lambda row: tuple(field for field in SCHEDULER_DETAIL
+                                              if row.get(field.key) not in (None, "") or row.get(field.key + "_reason")),
                             identity=False, evidence=False,
                             note="El próximo disparo usa el primero de los relojes disponibles. Los tiempos de un snapshot vencido se conservan como evidencia histórica.")
     if tab == "evidencia":
@@ -129,7 +135,8 @@ def render(p, destination, tab):
                             fields("last_checkpoint_at|Checkpoint|time;retention|Retención;reason|Excepción"))
     if tab == "logs":
         return render_table(p, destination, tab, logs(p), "Logs sanitizados · últimas 10 líneas",
-                            fields("state|Scope|status;line|Mensaje"), identity=False) + "<a class='text-link' href='/api/trader/logs/download'>Descargar últimas líneas sanitizadas</a>"
+                            fields("state|Alcance|status;line|Mensaje"), fields("source|Fuente del extracto"),
+                            identity=False, evidence=False) + "<a class='text-link' href='/api/trader/logs/download'>Descargar últimas líneas sanitizadas</a>"
     return render_table(p, destination, tab, config(p), "Configuración efectiva no secreta", fields("setting|Setting;value|Valor;origin|Origen;state|Estado|status"),
                         identity=False, evidence=False,
                         note="Configuración no secreta; los modos operativos continúan usando observer_state como autoridad.")

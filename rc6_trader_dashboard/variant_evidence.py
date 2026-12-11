@@ -197,10 +197,14 @@ def add_variant_evidence(p, page, tab):
                        + ("La publicación de rueda no retuvo esta variante para esa ruta."
                           if selection.get("state") == "LIVE_SELECTION"
                           else "Falta una publicación vigente de selección en rueda."))
-        market = _market(p, key)
-        position = (_native_evidence(p, key, route["family"]) if route["family"] in {"FUTUROS", "FCI"}
-                    else positions.get(key, missing_position))
-        admission = decisions.get(key, missing) + " " + position
+        if route["family"] == "FCI":
+            market = "La cuotaparte, su fecha de valuación y su recepción figuran en el recibo FCI PAPER de Tesorería."
+            admission = _native_evidence(p, key, "FCI")
+        else:
+            market = _market(p, key)
+            position = (_native_evidence(p, key, "FUTUROS") if route["family"] == "FUTUROS"
+                        else positions.get(key, missing_position))
+            admission = decisions.get(key, missing) + " " + position
         for row in contract_rows:
             row.update(routing_evidence=routing, market_evidence=market, admission_evidence=admission)
     return page

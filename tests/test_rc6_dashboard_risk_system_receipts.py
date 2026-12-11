@@ -185,6 +185,42 @@ def test_daily_risk_grain_latched_and_ready(dashboard):
     assert all(v not in result for v in ("no publicó Ticker", "Falta el reloj de Latched", "Riesgo por operación"))
 
 
+@pytest.mark.parametrize("route", ("/sistema", "/sistema/salud", "/sistema/workers", "/en-vivo/workers"))
+def test_daily_risk_detail_uses_its_own_currency_evaluations(dashboard, route):
+    with sqlite3.connect(dashboard) as db:
+        db.executemany("INSERT INTO paper_daily_risk VALUES('2026-12-02',?,'100','2.5','2.5','99',?,?,?,?,?)", (
+            ("ARS", "0", "READY", None, STAMP, "Base del ledger"),
+            ("USD", "-7", "LATCHED", STAMP, (AT - timedelta(seconds=181)).isoformat(), "Límite diario"),
+            ("USD_MEP", "0", "READY", None, (AT + timedelta(seconds=60)).isoformat(), "Reloj futuro"),
+        ))
+    html, _ = routes.build_page(route, {}, dashboard)
+    soup = BeautifulSoup(html, "html.parser")
+    button = soup.find("button", string=lambda value: value and value.endswith("· Riesgo diario"))
+    dialog = soup.find(id=button["aria-controls"])
+    text = dialog.get_text(" ", strip=True)
+    assert "ARS:READY" in text and "USD: corte vencido" in text and "USD_MEP: reloj sin acreditar" in text
+    assert "02/12/2026 13:11:57 ART" in text and "181,00" in text
+    assert "02/12/2026 13:12:57 ART" not in text
+    assert "Diario por moneda" in text and "paper_daily_risk" in text
+    assert all(value not in text for value in ("Heartbeat", "Órdenes reales", "Posiciones supervisadas",
+                                               "Último intento", "El productor de esta fila"))
+
+
+def test_daily_risk_detail_explains_an_empty_cut_and_runtime_keeps_factual_zero(dashboard):
+    html, _ = routes.build_page("/sistema/workers", {}, dashboard)
+    soup = BeautifulSoup(html, "html.parser")
+    buttons = {button.get_text(strip=True).split(" · ", 1)[-1]: button
+               for button in soup.select("button[data-detail-dialog]")}
+    risk = soup.find(id=buttons["Riesgo diario"]["aria-controls"]).get_text(" ", strip=True)
+    runtime = soup.find(id=buttons["Runtime PAPER factual"]["aria-controls"])
+    assert "Sin evaluaciones de riesgo diario para la fecha ART." in risk
+    assert "Órdenes reales" not in risk
+    assert runtime.find("dt", string="Órdenes reales").find_next_sibling("dd").get_text(strip=True) == "0"
+    supervisor = soup.find(id=buttons["Supervisor de salidas"]["aria-controls"]).get_text(" ", strip=True)
+    assert "paper_supervisor_state" in supervisor and "sin un latido verificable" in supervisor
+    assert all(key not in supervisor for key in ("Órdenes reales", "Posiciones supervisadas", "Último éxito"))
+
+
 def publish(root, section=None):
     safety = {"real_orders_sent": 0, "real_routes": "NOT_CALLED"}
     raw = {"engines": {}, "phase": "OPEN", "input_quality": {"observation_read_truncated": False},

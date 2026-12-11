@@ -50,6 +50,8 @@ def _selector(p, destination, tab):
     for row in page.rows:
         reference = series_reference(row)
         if reference is None:
+            row.update(series_kind="Referencia sin clave completa",
+                       series_limit="La fuente conserva el registro con elementos de identidad o bases pendientes.")
             continue
         href, key, limits = reference
         kind = "Referencia del proveedor" if limits else "Serie con identidad y bases acreditadas"
@@ -70,6 +72,7 @@ def _selector(p, destination, tab):
         p, destination, tab, page, "Seleccionar serie anual",
         fields("symbol|Ticker;currency|Moneda;family|Familia;series_kind|Alcance;series_last_session|Última rueda;freshness|Frescura|status"),
         fields("market|Mercado;settlement|Liquidación;price_basis|Base;adjustment_basis|Ajuste;series_limit|Condición de la serie;last_ingest_at|Ingestión|time"),
+        identity=False, evidence=False,
         note="Cada enlace conserva la identidad, la moneda, el plazo y las dos bases publicadas.")
 
 

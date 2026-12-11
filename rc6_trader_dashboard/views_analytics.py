@@ -186,6 +186,7 @@ def _profile_decisions_panel(page, filters=None):
                                     else "El perfil legado copiaba la decisión factual." if key == "conservative" and not action
                                     else "El recibo no publicó un motivo para este perfil.")
         row["factual_reason"] = _public_text(row.get("factual_reason"))
+        row["balanced_display_reason"] = "El recibo de esta decisión carece de una evaluación del perfil balanceado."
     columns = fields("variant|Variante;as_of|Decisión ART|datetime;factual_decision|Motor actual;"
                      "aggressive_display|Agresivo;conservative_display|Conservador")
     details = fields("decision_key|Clave de decisión;source_hash|Huella de la evidencia congelada;"
@@ -199,7 +200,7 @@ def _profile_decisions_panel(page, filters=None):
     note = notice("Motor actual muestra la decisión PAPER registrada. Agresivo y Conservador comparan criterios SHADOW sobre esa decisión. "
                   "«Consideraría abrir» describe un criterio y no acredita un fill.")
     return note + table(page, "Comparación por decisión", columns, details, path=LEARNING_URL, filters=filters,
-                        identity=False, keep_columns=True,
+                        identity=False, evidence=False, keep_columns=True,
                         detail_label=lambda row, i: f"Ver evidencia {row.get('symbol') or 'de decisión'} · {i}")
 
 
@@ -377,6 +378,9 @@ def render(p, destination, tab):
         for row in page.rows:
             if type(row.get("full_ohlc")) is int:
                 row["quality"] = f"{row['full_ohlc']} de {row['row_count']} filas con OHLC completo"
+            row["quality_reason"] = "La fuente histórica carece de un conteo de filas con OHLC completo."
+            row["series_limit_reason"] = "El registro carece de una clave de serie completa con sus bases."
+            row["source_reason"] = "El registro histórico carece de procedencia por serie."
             reference = series_reference(row)
             if reference:
                 href, key, limits = reference
@@ -392,6 +396,7 @@ def render(p, destination, tab):
                                    "last_ingest_at|Última ingesta|datetime;ingest_freshness|Frescura de ingesta|status;"
                                    "price_basis|Base de precio;adjustment_basis|Ajuste;series_limit|Alcance de la evidencia;"
                                    "quality|Calidad de la serie;readiness_authority|Autoridad sobre readiness;source|Fuente"),
+                            identity=False, evidence=False,
                             note="Las series de mercado se consultan por instrumento y variante. La última sesión de la serie y la hora de ingesta tienen alcances distintos. La autorización de estrategias se consulta en Trading.")
     if tab == "experimentos":
         return render_table(p, destination, tab, shadow_rows(p, "experiments"), "Registro de experimentos SHADOW / validación",
@@ -449,6 +454,9 @@ def render(p, destination, tab):
         row.update(public_report_row(row))
         row["download"] = f"/api/reports/{row['id']}/pdf" if row.get("pdf_path") and row.get("id") else None
         row["report_type"] = row.get("report_type") or row.get("period_type")
+        row["period_start_reason"] = "El registro de este reporte carece de una fecha de inicio de período."
+        row["period_end_reason"] = "El registro de este reporte carece de una fecha de fin de período."
+        row["download_reason"] = "El registro de este reporte carece de un PDF publicado."
     result = render_table(p, destination, tab, page, "Reportes versionados",
                           fields("id|Reporte;report_type|Tipo;created_at|Publicado|time;state|Estado|status"),
                           fields("period_start|Desde;period_end|Hasta;download|Descarga autenticada|report_download"),
