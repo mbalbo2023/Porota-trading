@@ -11,22 +11,34 @@ import time
 from playwright.sync_api import Error, sync_playwright
 
 from scripts import rc6_dashboard_playwright_postdeploy as visual
+from rc6_trader_dashboard import view_common
+from rc6_trader_dashboard.components import Field
+from rc6_trader_dashboard.views_trading import FAMILY_DETAILS
 
 
-VISIBLE_FACTS = r"""root => {
-    const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+LABELS = sorted({field.label for value in vars(view_common).values() if isinstance(value, tuple)
+                 for field in value if isinstance(field, Field)}
+                | {field.label for group in FAMILY_DETAILS.values() for field in group})
+
+
+VISIBLE_FACTS = r"""(root, labels) => {
+    const visible = node => !node.closest('dialog:not([open]), details:not([open]), [hidden], [aria-hidden=true]')
+        && node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
     const clean = text => (text || '').replace(/\s+/g, ' ').trim();
     const text = clean(root.innerText);
     const facts = [...root.querySelectorAll('dd, td[data-label]:not([data-label="Detalle"]), .metric-value')]
         .filter(visible);
     const kinds = {};
+    const byField = {};
     const count = key => kinds[key] = (kinds[key] || 0) + 1;
     for (const fact of facts) {
         const value = clean(fact.innerText);
         const field = clean(fact.dataset.label || fact.previousElementSibling?.innerText);
         if (!value || /^(undefined|null|NaN)$/i.test(value)) count('EMPTY_OR_INVALID_VALUE');
-        if (/^(El productor de esta fila|Falta el valor numérico|Falta el reloj de)\b/i.test(value))
+        if (/^(El productor de esta fila|Falta el valor numérico|Falta el reloj de)\b/i.test(value)) {
             count('GENERIC_FIELD_GAP');
+            if (labels.includes(field)) byField[field] = (byField[field] || 0) + 1;
+        }
         if (/recibo no identifica la moneda/i.test(value)) count('AMOUNT_CURRENCY_UNVERIFIED');
         if (/^(últim[oa]|evaluado|corte del ledger)\b/i.test(field)) {
             const stamp = fact.querySelector('time[datetime]')?.getAttribute('datetime');
@@ -43,21 +55,23 @@ VISIBLE_FACTS = r"""root => {
             count('RISK_WITH_UNRELATED_WORKER_FIELDS');
         if (!fields.includes('Diario por moneda')) count('RISK_EVALUATIONS_NOT_SHOWN');
     }
-    return {characters: text.length, facts: facts.length, risk, findings: kinds};
+    return {characters: text.length, facts: facts.length, risk, findings: kinds, byField};
 }"""
 
 
 def add_text(receipt, panel):
-    read = panel.evaluate(VISIBLE_FACTS)
+    read = panel.evaluate(VISIBLE_FACTS, LABELS)
     receipt["characters"] += read["characters"]
     receipt["facts"] += read["facts"]
     receipt["risk_details"] += int(read["risk"])
     for code, count in read["findings"].items():
         receipt["findings"][code] = receipt["findings"].get(code, 0) + count
+    for label, count in read["byField"].items():
+        receipt["fields"][label] = receipt["fields"].get(label, 0) + count
 
 
 def summarize(page, path, deadline):
-    receipt = {"path": path, "characters": 0, "facts": 0, "risk_details": 0, "findings": {},
+    receipt = {"path": path, "characters": 0, "facts": 0, "risk_details": 0, "findings": {}, "fields": {},
                "details": 0, "opened": 0, "disclosures": 0, "expanded": 0}
     root = page.locator("#terminal-content")
     add_text(receipt, page.locator("body"))
@@ -133,7 +147,8 @@ def scan(base_url, receipt, channel):
 
         def family_execution():
             page.goto(base_url + "/trading", wait_until="domcontentloaded", timeout=8000)
-            visual.audit_family_execution(page, base_url, {}, installed=True)
+            coordinates = {key: receipt[key] for key in ("source_sha", "source_tree")}
+            visual.audit_family_execution(page, base_url, coordinates, installed=True)
 
         for name, check in (
             ("history", lambda: visual.audit_analytics_history(page, base_url, {})),
