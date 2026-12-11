@@ -1,4 +1,4 @@
-name: RC6 censo de motores READ_ONLY
+name: RC6 decisiones de Acciones READ_ONLY
 on:
   push:
     branches: [audit/rc6-wheel-census-20261211]
@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Read PAPER admission and ledger
+      - name: Read indexed PAPER decisions for Acciones
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
