@@ -20,12 +20,17 @@ import time
 import types
 import zlib
 
+REPO = Path(__file__).resolve().parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from rc6_paper_runtime_safety import MAX_OPEN_PER_FAMILY
+
 EXPOSURES = (
     ('spot', 'paper_positions', 'OPEN'),
     ('caucion', 'paper_cauciones', 'OPEN'),
     ('future', 'paper_future_positions', 'ACTIVE'),
 )
-MAX_OPEN_PER_FAMILY = 32
 MAX_SUPPORT_ROWS = 256
 DB = Path('/opt/porota-trading/data/paper_v17/observer_v17.db')
 

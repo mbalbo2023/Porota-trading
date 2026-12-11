@@ -8,6 +8,7 @@ routes an order.
 from __future__ import annotations
 
 import csv
+import json
 import os
 from pathlib import Path
 from datetime import datetime, timezone
@@ -70,6 +71,11 @@ def _breadth(connection, day_start: str) -> dict:
     return breadth_observation(rows, minimum_symbols=4)
 
 
+def _sector_key(symbol, family, market, currency, settlement) -> tuple:
+    return tuple(str(value or "").strip().upper() for value in
+                 (symbol, family, market, currency, settlement))
+
+
 def _explicit_sector_map(connection=None) -> dict[tuple, dict]:
     """Load only reviewed, sourced sector mappings; never infer from ticker/catalog text."""
     del connection
@@ -82,43 +88,39 @@ def _explicit_sector_map(connection=None) -> dict[tuple, dict]:
         for row in csv.DictReader(handle):
             reviewed = str(row.get("reviewed") or "").strip().lower() in {"1","true","yes","si","sí"}
             source = str(row.get("source") or "").strip()
-            sector = str(row.get("sector") or "").strip()
+            sector = str(row.get("sector") or "").strip().upper()
             if not (reviewed and source and sector):
                 continue
-            key = (
-                str(row.get("ticker") or "").upper().strip(),
-                str(row.get("family") or "").upper().strip(),
-                str(row.get("market") or "").upper().strip(),
-                str(row.get("currency") or "").upper().strip(),
-                str(row.get("settlement") or "").upper().strip(),
-            )
+            key = _sector_key(*(row.get(name) for name in
+                               ("ticker", "family", "market", "currency", "settlement")))
             if not all(key):
                 continue
-            result[key] = {
+            mapping = {
                 "sector": sector,
                 "source": source,
                 "author": str(row.get("author") or "").strip(),
                 "effective_at": str(row.get("effective_at") or "").strip(),
             }
+            existing = result.setdefault(key, mapping)
+            if existing["sector"] != sector:
+                result[key] = {"sector": None}
     return result
-
 
 
 def _reviewed_sector_mapping(sector_map: dict[tuple, dict], key: tuple) -> dict | None:
     """Resolve sector across settlement only when reviewed identity is unambiguous."""
-    exact = sector_map.get(key)
-    if exact:
-        return exact
-    identity = tuple(key[:4])
-    matches = [row for candidate_key, row in sector_map.items()
-               if tuple(candidate_key[:4]) == identity]
-    sectors = {str(row.get("sector") or "").strip() for row in matches
-               if str(row.get("sector") or "").strip()}
-    if len(sectors) != 1:
+    if not all(key):
         return None
-    resolved = dict(matches[0])
-    resolved["resolution"] = "REVIEWED_UNAMBIGUOUS_SETTLEMENT_FALLBACK"
-    return resolved
+    matches = {candidate_key: row for candidate_key, row in sector_map.items()
+               if candidate_key[:4] == key[:4]}
+    sectors = {row.get("sector") for row in matches.values()}
+    if len(sectors) != 1 or None in sectors:
+        return None
+    if key in matches:
+        return dict(matches[key], resolution="REVIEWED_EXACT_SECTOR", source_identity=key)
+    source_key = min(matches)
+    return dict(matches[source_key], resolution="REVIEWED_UNAMBIGUOUS_SETTLEMENT_FALLBACK",
+                source_identity=source_key)
 
 
 def _reviewed_underlying_sector_mapping(sector_map: dict[tuple, dict], underlying: str,
@@ -129,19 +131,45 @@ def _reviewed_underlying_sector_mapping(sector_map: dict[tuple, dict], underlyin
     a duplicate sector-map row.  We inherit only when all reviewed rows for
     the exact underlying/market agree on one sector; ambiguity remains blocked.
     """
-    symbol=str(underlying or "").upper().strip()
-    market=str(market or "").upper().strip()
-    if not symbol:
+    symbol = str(underlying or "").upper().strip()
+    market = str(market or "").upper().strip()
+    if not symbol or not market:
         return None
-    matches=[row for key,row in sector_map.items()
-             if str(key[0]).upper()==symbol and str(key[2]).upper()==market]
-    sectors={str(row.get("sector") or "").strip() for row in matches
-             if str(row.get("sector") or "").strip()}
-    if len(sectors) != 1:
+    matches = {key: row for key, row in sector_map.items()
+               if key[0] == symbol and key[2] == market}
+    sectors = {row.get("sector") for row in matches.values()}
+    if len(sectors) != 1 or None in sectors or len({key[1] for key in matches}) != 1:
         return None
-    resolved=dict(matches[0])
-    resolved["resolution"]="REVIEWED_UNDERLYING_SECTOR"
-    return resolved
+    source_key = min(matches)
+    return dict(matches[source_key], resolution="REVIEWED_UNDERLYING_SECTOR", source_identity=source_key)
+
+
+def _candidate_mapping(sector_map, candidate):
+    key = _sector_key(candidate.get("symbol"), candidate.get("family") or candidate.get("asset_class"),
+                      candidate.get("market"), candidate.get("currency"), candidate.get("settlement"))
+    mapped = _reviewed_sector_mapping(sector_map, key)
+    if (not mapped and all(key) and key[1] == "OPCIONES"
+            and not any(reviewed[:4] == key[:4] for reviewed in sector_map)):
+        mapped = _reviewed_underlying_sector_mapping(sector_map, candidate.get("underlying"), key[2])
+    return mapped
+
+
+def _open_sectors(connection, sector_map):
+    positions = []
+    for row in connection.execute(
+        """SELECT symbol,asset_class,market,currency,settlement,features_json
+           FROM paper_positions WHERE status='OPEN'"""
+    ):
+        item = dict(row)
+        if str(item.get("asset_class") or "").strip().upper() == "OPCIONES":
+            try:
+                features = json.loads(item.get("features_json") or "{}")
+                item["underlying"] = (features.get("financial_contract") or {}).get("underlying")
+            except (AttributeError, TypeError, ValueError):
+                pass
+        mapping = _candidate_mapping(sector_map, item)
+        positions.append({"sector": mapping["sector"] if mapping else None})
+    return sector_observation(positions)
 
 
 def collect(store, *, at=None, candidate=None) -> dict:
@@ -153,54 +181,15 @@ def collect(store, *, at=None, candidate=None) -> dict:
         breadth = (_breadth(c, day_start) if "market_snapshots" in tables else
                    {"state":"INSUFFICIENT_SAMPLE","symbols":0,"policy":"ALERT_ONLY","binding":False})
         sector_map = _explicit_sector_map()
-        positions = []
-        if "paper_positions" in tables:
-            for row in c.execute(
-                """SELECT paper_id,symbol,asset_class,market,currency,settlement,features_json
-                   FROM paper_positions WHERE status='OPEN' ORDER BY opened_at"""
-            ):
-                item = dict(row)
-                key = (
-                    str(item.get("symbol") or "").upper(),
-                    str(item.get("asset_class") or "").upper(),
-                    str(item.get("market") or "").upper(),
-                    str(item.get("currency") or "").upper(),
-                    str(item.get("settlement") or "").upper(),
-                )
-                mapped = _reviewed_sector_mapping(sector_map, key)
-                if not mapped and str(item.get("asset_class") or "").upper() == "OPCIONES":
-                    try:
-                        import json
-                        features=json.loads(item.get("features_json") or "{}")
-                        underlying=(features.get("financial_contract") or {}).get("underlying")
-                    except (TypeError,ValueError,json.JSONDecodeError):
-                        underlying=None
-                    mapped=_reviewed_underlying_sector_mapping(
-                        sector_map, underlying, item.get("market") or "BYMA")
-                item["sector"] = mapped.get("sector") if mapped else None
-                item["sector_source"] = mapped.get("source") if mapped else None
-                positions.append(item)
-        sectors = sector_observation(positions)
+        sectors = _open_sectors(c, sector_map) if "paper_positions" in tables else sector_observation([])
 
-    candidate_sector = None
-    if isinstance(candidate, dict):
-        key = (
-            str(candidate.get("symbol") or "").upper(),
-            str(candidate.get("family") or candidate.get("asset_class") or "").upper(),
-            str(candidate.get("market") or "").upper(),
-            str(candidate.get("currency") or "").upper(),
-            str(candidate.get("settlement") or "").upper(),
-        )
-        mapped = _reviewed_sector_mapping(sector_map, key)
-        if not mapped and str(candidate.get("family") or candidate.get("asset_class") or "").upper() == "OPCIONES":
-            mapped = _reviewed_underlying_sector_mapping(
-                sector_map, candidate.get("underlying"), candidate.get("market") or "BYMA")
-        candidate_sector = mapped.get("sector") if mapped else None
+    mapping = _candidate_mapping(sector_map, candidate) if isinstance(candidate, dict) else None
     return {
         "expectancy_samples": expectancy,
         "breadth": breadth,
         "sectors": sectors,
-        "candidate_sector": candidate_sector,
+        "candidate_sector": mapping["sector"] if mapping else None,
+        "candidate_sector_mapping": mapping,
         "sector_mapping_rows": len(sector_map),
         "sector_mapping_source": "REVIEWED_VERSIONED_FILE_ONLY",
         "source": "RC6_POLICY_CONTEXT_READONLY",
@@ -210,30 +199,7 @@ def collect(store, *, at=None, candidate=None) -> dict:
 def locked_sector_context(connection, candidate: dict) -> dict:
     """Recount reviewed OPEN sectors on the admission transaction's snapshot."""
     sector_map = _explicit_sector_map()
-    positions = []
-    for row in connection.execute(
-        """SELECT paper_id,symbol,asset_class,market,currency,settlement,features_json
-           FROM paper_positions WHERE status='OPEN'"""
-    ):
-        item = dict(row)
-        key = tuple(str(item.get(field) or "").upper() for field in
-                    ("symbol", "asset_class", "market", "currency", "settlement"))
-        mapped = _reviewed_sector_mapping(sector_map, key)
-        if not mapped and key[1] == "OPCIONES":
-            try:
-                import json
-                features = json.loads(item.get("features_json") or "{}")
-                underlying = (features.get("financial_contract") or {}).get("underlying")
-            except (TypeError, ValueError):
-                underlying = None
-            mapped = _reviewed_underlying_sector_mapping(sector_map, underlying, key[2])
-        item["sector"] = mapped.get("sector") if mapped else None
-        positions.append(item)
-    key = tuple(str(candidate.get(field) or "").upper() for field in
-                ("symbol", "family", "market", "currency", "settlement"))
-    mapped = _reviewed_sector_mapping(sector_map, key)
-    if not mapped and key[1] == "OPCIONES":
-        mapped = _reviewed_underlying_sector_mapping(
-            sector_map, candidate.get("underlying"), key[2])
-    return {"sectors": sector_observation(positions),
-            "candidate_sector": mapped.get("sector") if mapped else None}
+    mapping = _candidate_mapping(sector_map, candidate)
+    return {"sectors": _open_sectors(connection, sector_map),
+            "candidate_sector": mapping["sector"] if mapping else None,
+            "candidate_sector_mapping": mapping}

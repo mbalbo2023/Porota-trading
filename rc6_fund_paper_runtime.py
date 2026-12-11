@@ -31,6 +31,7 @@ from rc6_fund_source_quarantine import (
     FundSourceFact, SETTLEMENT_RECEIPT_REQUIRED, _settlement_authority_pins, inspect_fund_source_bundle,
 )
 from rc6_paper_family_lifecycle import FCI_PARKING_PREFIX as PREFIX
+from rc6_paper_runtime_safety import MAX_OPEN_PER_FAMILY
 from rc6_ppi_native_request_receipt import release_coordinates
 from scripts import rc6_operator_paper_rearm as operator
 
@@ -142,6 +143,29 @@ def _source(ref, at):
     return mandate, legal, calendar, fee, nav, mark, age_days
 
 
+def _position_limits(broker, db, *, spot_count, future_count):
+    """Use the common emergency guard and keep the active FCI book transferable."""
+    from de_concurrent_risk_capacity_hf6 import derive_emergency_position_cap, emergency_position_guard
+
+    fund_count = db.execute("SELECT COUNT(*) FROM paper_family_lifecycle WHERE family='FCI' AND state<>'REDEEMED'").fetchone()[0]
+    if fund_count >= MAX_OPEN_PER_FAMILY:
+        raise ValueError("FCI_CONTINUITY_POSITION_CAP")
+    try:
+        cap, source = derive_emergency_position_cap(
+            soft_stop_pct=broker.daily_risk.soft_limit_pct,
+            risk_per_trade_fraction=broker.risk_pct,
+            configured=os.getenv("PAPER_EMERGENCY_MAX_OPEN_POSITIONS", "AUTO"),
+        )
+    except ValueError:
+        raise ValueError("FCI_EMERGENCY_POSITION_CAP_CONFIG_INVALID") from None
+    open_count = spot_count + future_count + fund_count
+    if emergency_position_guard(open_count, emergency_cap=cap):
+        raise ValueError("FCI_EMERGENCY_POSITION_CAP")
+    return {"emergency_position_cap": cap, "emergency_position_cap_source": source,
+            "open_positions_before_entry": open_count,
+            "fund_continuity_position_cap": MAX_OPEN_PER_FAMILY}
+
+
 def locked_decision(broker, db, source, at):
     """Use only the locked PAPER balances and the contract from the canonical catalog."""
     if isinstance(source, dict) and source.get("schema") == NATIVE_SCHEMA:
@@ -213,8 +237,7 @@ def locked_decision(broker, db, source, at):
         raise ValueError("FCI_FULL_PRINCIPAL_RISK_LIMIT")
     opened = broker._positions_at(at, db)[0]
     futures = future_positions(broker.store, connection=db, active_only=True, as_of=at)
-    if len(opened) + len(futures) >= broker.max_positions:
-        raise ValueError("FCI_POSITION_CAP")
+    position_limits = _position_limits(broker, db, spot_count=len(opened), future_count=len(futures))
     exposure = sum(Decimal(p["entry_price"]) * Decimal(p["quantity"]) * broker._position_multiplier(p)
                    for p in opened if p["currency"] == "ARS") + broker._future_exposure("ARS", connection=db, as_of=at)
     if exposure + amount > capital * broker.max_total_exposure_pct:
@@ -230,6 +253,7 @@ def locked_decision(broker, db, source, at):
               "redemption_lead_days": evidence.redemption_lead_days, "redemption_fee": fee.fields["redemption_fee"],
               "nav_valuation_date": mark["valuation_date"], "nav_known_at": mark["known_at"],
               "cafci_class_id": mandate["channel"]["cafci_class_id"], "strategy": decision.strategy,
+              "risk_inputs": position_limits,
               "cash_ars": str(cash), "reserve_ars": str(reserve), "buffer_ars": str(buffer),
               "capital_ars": str(capital), "real_routes_used": []}
     return terms, amount, detail
@@ -465,9 +489,7 @@ def _native_locked_decision(broker, db, source, at):
         raise ValueError("FCI_FULL_PRINCIPAL_RISK_LIMIT")
     opened = broker._positions_at(at, db)[0]
     futures = future_positions(broker.store, connection=db, active_only=True, as_of=at)
-    fci_count = db.execute("SELECT COUNT(*) FROM paper_family_lifecycle WHERE family='FCI' AND state<>'REDEEMED'").fetchone()[0]
-    if len(opened) + len(futures) + fci_count >= broker.max_positions:
-        raise ValueError("FCI_POSITION_CAP")
+    position_limits = _position_limits(broker, db, spot_count=len(opened), future_count=len(futures))
     from rc6_paper_family_lifecycle import fund_risk_snapshot
     fund = fund_risk_snapshot(broker.store, "ARS", at, connection=db)
     exposure = (sum(Decimal(p["entry_price"]) * Decimal(p["quantity"]) * broker._position_multiplier(p)
@@ -484,7 +506,7 @@ def _native_locked_decision(broker, db, source, at):
                "risk_inputs": {"source": "EXISTING_PAPER_BROKER_ENVIRONMENT_POLICY",
                                "risk_pct": str(broker.risk_pct), "max_position_pct": str(broker.max_position_pct),
                                "max_total_exposure_pct": str(broker.max_total_exposure_pct),
-                               "max_positions": broker.max_positions},
+                                **position_limits},
                "cash_ars": str(cash), "reserve_ars": str(reserve), "buffer_ars": str(buffer),
                "capital_ars": str(capital), "real_routes_used": []}
     return terms, amount, receipt
@@ -571,6 +593,10 @@ def native_advancement(store, db, lifecycle_id, at, ref):
                          "detail": _native_event_detail(entry, mark=mark, **detail)})
     if state in {"SUBSCRIBE_REQUESTED", "PENDING"}:
         day = aware_datetime(opening["occurred_at"]).astimezone(TZ).date()
+        if day == at.astimezone(TZ).date():
+            # The native NAV only becomes eligible after its ART valuation day.
+            # Keep the original cash commitment until the dated value arrives.
+            return proposed
         mark = _native_mark(ref, entry, day, at)
         if state == "SUBSCRIBE_REQUESTED":
             add("PENDING")
@@ -767,7 +793,11 @@ def _native_tick(store, at, ref, report):
                 result = executor.advance_native_fund(lifecycle["lifecycle_id"])
                 state = result["state"]
                 item.update(state=state, lifecycle_id=lifecycle["lifecycle_id"], code="FCI_NATIVE_PAPER_" + state)
-                if state in {"REDEEM_REQUESTED", "REDEEMED"}:
+                if state in {"SUBSCRIBE_REQUESTED", "PENDING"} and result["idempotent"]:
+                    valuation_day = aware_datetime(lifecycle["opening_at"]).astimezone(TZ).date()
+                    item.update(code="FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV", lifecycle_state=state,
+                                expected_valuation_date=valuation_day.isoformat())
+                elif state in {"REDEEM_REQUESTED", "REDEEMED"}:
                     requested_at = lifecycle["redemption_at"]
                     if state == "REDEEM_REQUESTED":
                         requested_at = requested_at or result["updated_at"]

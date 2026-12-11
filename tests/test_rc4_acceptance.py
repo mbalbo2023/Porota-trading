@@ -320,16 +320,22 @@ def test_rc4_sector_map_requires_reviewed_source(tmp_path, monkeypatch):
 
 
 def test_rc6_default_sector_map_contains_only_reviewed_sourced_rows():
+    import csv
     import rc4_policy_context as ctx
+    from scripts.rc6_w10_sector_map_preflight import EXPECTED_FOCUS, MAP
+
     rows = ctx._explicit_sector_map()
-    assert rows
-    assert len(rows) == 11
+    assert EXPECTED_FOCUS <= rows.keys()
+    with MAP.open(encoding='utf-8', newline='') as handle:
+        reviewed = list(csv.DictReader(handle))
+    assert len(rows) == len(reviewed)
+    assert all(row['reviewed'].strip().lower() == 'true' for row in reviewed)
     for key, evidence in rows.items():
         assert len(key) == 5 and all(key)
         assert evidence['sector']
-        assert evidence['source']
-        assert evidence['author'] == 'RC6_W10_REVIEW'
-        assert evidence['effective_at']
+        assert evidence['source'].startswith('https://')
+        assert evidence['author']
+        assert datetime.fromisoformat(evidence['effective_at']).utcoffset() is not None
 
 def test_rc4_replay_slippage_is_paper_labeled_and_converts_to_bps(tmp_path):
     import sqlite3

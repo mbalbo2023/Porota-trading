@@ -98,3 +98,18 @@ def test_native_source_clocks_and_zero_day_redemption_are_kept_distinct(receipt)
     assert not invalid.select("[data-fci-nav-known-at]")
     assert "Falta la primera recepción válida" in invalid.get_text()
     assert invalid.select_one("[data-fci-redemption-business-days='0']")
+
+
+def test_same_day_subscription_shows_waiting_for_its_valuation_date(receipt):
+    code = "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV"
+    receipt.update(state="SUBSCRIBE_REQUESTED", code=code, native_symbols=1, native_ars=1,
+                   instrument_results=[{"symbol": "FUND", "state": "SUBSCRIBE_REQUESTED",
+                                        "code": code, "real_routes_used": [],
+                                        "lifecycle_state": "SUBSCRIBE_REQUESTED",
+                                        "expected_valuation_date": "2026-12-09"}])
+    page = render(receipt)
+    assert page.select_one(f"[data-fci-paper='FRESH'][data-fci-code='{code}']")
+    detail = page.select_one("[data-fci-symbol='FUND']").get_text(" ", strip=True)
+    assert "Suscripción solicitada" in detail
+    assert "desde el día siguiente" in detail
+    assert "Fecha de valuación pendiente 2026-12-09" in detail
