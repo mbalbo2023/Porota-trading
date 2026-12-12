@@ -52,9 +52,9 @@ SCALPING_REASONS = {
 
 def family_catalog_note(shadow):
     if shadow.state == "AVAILABLE":
-        return "El corte SHADOW publicó el enrutamiento sin filas. La tabla muestra el registro de aptitud con la fecha de cada familia."
+        return "El corte SHADOW publicó el enrutamiento sin filas. Se muestra la aptitud del catálogo."
     reason = PAGE_REASONS.get(shadow.reason, "El corte SHADOW no acredita el enrutamiento por familia.")
-    return reason + " La tabla muestra el registro de aptitud con la fecha de cada familia."
+    return reason + " Se muestra la aptitud del catálogo."
 
 
 def contract_readiness(row):
