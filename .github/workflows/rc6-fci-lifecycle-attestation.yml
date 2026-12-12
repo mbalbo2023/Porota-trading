@@ -29,7 +29,7 @@ jobs:
           set -Eeuo pipefail
           gh run download 48906064953 --name porota-runtime-48906064953-1 --dir "$RUNNER_TEMP/attestation"
           python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["deployment_sha"] == sys.argv[2]' "$RUNNER_TEMP/attestation/runtime.json" "07e16056b14fb0ac1bfca7ed6c6aad17f6a24908"
-      - name: Compare the FCI lifecycle and original market evidence
+      - name: Recheck original market evidence and the FCI lifecycle
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
