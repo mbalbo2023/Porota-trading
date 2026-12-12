@@ -590,7 +590,11 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             session = date.fromisoformat(arguments["session"])
             raw = self._rest.read_daily_bars(symbol, market, session, session)
             try:
-                return market_capture(asset, raw, session, received_at=self._clock(), identity=keys[0])
+                # A qualified dollar venue must retain its link to the USD
+                # response. Native same-currency bars have no settlement key.
+                if asset["currency"] != keys[0][3]:
+                    return market_capture(asset, raw, session, received_at=self._clock(), identity=keys[0])
+                return market_capture(asset, raw, session, received_at=self._clock())
             except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
                 raise IOLRestError("IOL_EOD_DAILY_BARS_UNVERIFIED",
                     normalization_diagnostic=normalization_diagnostic(raw, str(exc))) from exc

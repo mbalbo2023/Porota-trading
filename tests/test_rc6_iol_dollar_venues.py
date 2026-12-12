@@ -99,3 +99,25 @@ def test_postclose_reference_retains_transport_and_verified_venue(tmp_path, key)
     assert not _valid_capture(dict(receipt, related_symbols={}), target, session.isoformat(), AT)
     with pytest.raises(ValueError, match="IDENTITY_MISMATCH"):
         market_capture(asset, dict(raw, currency="ARS"), session, received_at=AT, identity=key)
+
+
+@pytest.mark.parametrize("key", (MEP, CCL))
+def test_dollar_daily_reference_binds_the_gateway_key(tmp_path, tmp_path_factory, key):
+    from tests.test_rc6_iol_migration_offhost import _scheduled_reference_clients
+    from tests.test_rc6_iol_daily_eod_gateway import AT, native_daily_bar
+    from rc6_iol_daily_eod import _valid_capture
+
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, key) as gateway:
+        server, client, transport, _ = gateway
+        collector, _ = _scheduled_reference_clients(server, client)
+        transport.now = AT
+        transport.currency = "USD"
+        transport.overrides[key[0]] = {"related_symbols": RELATED}
+        transport.responses["bars"] = {"symbol": key[0], "market": "BCBA", "currency": "USD",
+                                       "total_bars": 1, "bars": [native_daily_bar()]}
+        args = {"symbol": key[0], "market": "BCBA", "session": "2026-12-04"}
+        receipt = collector.call("get_daily_eod_reference", args)
+        assert receipt["currency"] == key[3] and receipt["provider_currency"] == "USD"
+        assert receipt["settlement"] == "UNREPORTED"
+        assert _valid_capture(receipt, dict(args, keys=[key]), args["session"], AT)
+        assert transport.calls == ["token", key[0], "bars"]
