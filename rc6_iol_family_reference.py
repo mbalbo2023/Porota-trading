@@ -466,7 +466,8 @@ def cash_reference_priority(*, root, db_path, now):
     return _fund_valuation_obligation(db_path, prior, now) is not None
 
 
-def _collect_caucion_reference(client, collection, states, clocks, errors, *, currency, at, rest):
+def _collect_caucion_reference(client, collection, states, clocks, errors, *, currency, at, rest,
+                                observations=None):
     key = "caucion:" + currency
     clock = at.isoformat()
     try:
@@ -480,12 +481,23 @@ def _collect_caucion_reference(client, collection, states, clocks, errors, *, cu
         observation = response.get("observation") if isinstance(response, dict) else None
         if rest and observation in ("REST_NO_VERIFIED_REPO_TERMS", "REST_NO_REPO_BOOK"):
             states[key] = observation
+            # A successful empty observation supersedes the previous book,
+            # unlike a transport failure. Never re-date a previous offer.
+            collection[currency] = []
+            clocks.pop(key, None)  # The attempt clock lives in caucion_observations.
         else:
             errors.append("CAUCION_" + currency + ":EMPTY_UNEXPECTED")
             states[key] = "EMPTY_UNEXPECTED"
     except Exception as exc:
         errors.append("CAUCION_" + currency + ":" + type(exc).__name__)
         states[key] = _lkg_section_state({"section_observed_at": clocks}, key, bool(collection.get(currency)), at)
+    finally:
+        if rest and observations is not None:
+            receipt = getattr(client, "repo_observation", None)
+            details = receipt if isinstance(receipt, dict) and receipt.get("currency") == currency else {}
+            observations[currency] = {"currency": currency, "side": "COLOCADORA",
+                                      "cycle_at": clock, "status": states.get(key),
+                                      "terms": details.get("terms", []), "entry_authority": False}
     return False
 
 
@@ -1027,6 +1039,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
 
     successful_sections = []
     cauciones = prior.get("cauciones", {})
+    repo_observations = dict(prior.get("caucion_observations") or {}) if rest else {}
     if rest:
         cauciones = {currency: [{**row, "transport": row.get("transport", prior_transport)}
                                 for row in rows if isinstance(row, dict)]
@@ -1035,7 +1048,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     defer_debt = not funds_only and (repo_first or obligation is not None)
     if repo_first:
         _collect_caucion_reference(client, cauciones, section_states, section_observed_at, errors,
-                                   currency="ARS", at=clock, rest=True)
+                                   currency="ARS", at=clock, rest=True, observations=repo_observations)
     debt_books = dict(prior.get("fixed_income_shadow_books") or {})
     if funds_only:
         section_states.setdefault("fixed_income", "NOT_REQUESTED_FCI_ONLY")
@@ -1172,7 +1185,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     currencies = ("USD",) if repo_first else ("ARS", "USD")
     for currency in () if funds_only else currencies:
         if _collect_caucion_reference(client, cauciones, section_states, section_observed_at, errors,
-                                      currency=currency, at=clock, rest=rest):
+                                      currency=currency, at=clock, rest=rest, observations=repo_observations):
             successful_sections.append("caucion:" + currency)
 
     # Resolve the bounded fund, debt and repo inputs before optional chains
@@ -1271,5 +1284,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
              "errors":errors}
     if debt_books:
         payload["fixed_income_shadow_books"] = debt_books
+    if repo_observations:
+        payload["caucion_observations"] = repo_observations
     _atomic(path,payload)
     return payload

@@ -395,9 +395,15 @@ def read(root=None, *, data=None, now=None):
     published = instant(value.get("generated_at"))
     installed = instant(marker.get("recorded_at"))
     gaps = []
-    if published is None or published > now or (installed and published < installed):
-        gaps.append("Reloj de publicación inválido para este corte y release")
-    elif published.astimezone(TZ_AR).date() != day:
+    if published is None:
+        gaps.append("Falta un reloj válido de publicación de la campaña")
+    elif published > now:
+        gaps.append("La publicación de la campaña es posterior al corte")
+    elif installed and published < installed:
+        gaps.append("Campaña de release anterior" if release.get("deployment_sha") and
+                    release["deployment_sha"] != marker.get("deployment_sha") else
+                    "La campaña se publicó antes de instalar este release")
+    if published is not None and published.astimezone(TZ_AR).date() != day:
         gaps.append("La publicación pertenece a otro día ART")
     if value.get("session_date") != day.isoformat():
         gaps.append("La campaña pertenece a otra rueda")

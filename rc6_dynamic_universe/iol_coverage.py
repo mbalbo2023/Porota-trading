@@ -232,6 +232,7 @@ def follow_fresh_discovery(active_plan, coverage, states):
             or original in map(tuple, active_plan["next_iol_subscriptions"])):
         return
     reserved = set(coverage["priority"])
+    reserved.update(tuple(row["identity"]) for row in active_plan.get("iol_family_rechecks", ()))
     already_planned = {tuple(item) for name in ("warm", "pinned", "opening_identities")
                        for item in active_plan[name]}
     for identity, state in states.items():
@@ -239,6 +240,10 @@ def follow_fresh_discovery(active_plan, coverage, states):
         if state != "TRADE_FRESH" or identity in reserved or request in already_planned:
             continue
         scope.update(request=request, identity=identity)
+        scope.pop("catalog_digest", None)
+        if "iol_ws_not_selected" in active_plan:
+            active_plan["iol_ws_not_selected"] = [row for row in active_plan["iol_ws_not_selected"]
+                                                  if tuple(row["identity"]) != identity]
         active_plan["cold"] = [request, *active_plan["cold"][1:]]
         if identity not in coverage["discovery"]:
             coverage["priority"] = tuple(identity if key == original else key for key in coverage["priority"])

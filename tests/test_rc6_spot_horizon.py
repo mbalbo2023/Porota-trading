@@ -1,0 +1,138 @@
+"""RC6 spot horizon, immutable temporal attribution and bid-only protection."""
+from dataclasses import replace
+import json
+
+import pytest
+
+from be_paper_engine import D, PaperBroker, PaperStore, STRATEGY_VERSION
+from bm_exit_supervisor import PositionExitSupervisor
+from bq_exit_policy import PaperSessionPolicy
+from rc6_spot_horizon import entry_horizon
+from test_production_paper_v1634 import quote
+
+
+@pytest.fixture
+def broker(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_MAX_HOLD_MINUTES", "360")
+    monkeypatch.setenv("PAPER_EOD_POLICY", "FORCE_CLOSE")
+    return PaperBroker(PaperStore(str(tmp_path / "paper.db")), session_policy=PaperSessionPolicy())
+
+
+def at(time, day="28"):
+    return f"2026-08-{day}T{time}:00-03:00"
+
+
+def position(broker):
+    assert broker._open(quote(at=at("11:00")), D(".8"), {})[0]
+    return broker.store.open_positions()[0]
+
+
+def book(time, price, size="10000"):
+    return replace(quote(at=at(time), price=price, bid_size=size), metadata_source="IOL_REST")
+
+
+def read(broker, phase="LATEST"):
+    with broker.store.connect() as db:
+        return json.loads(db.execute(
+            "SELECT evidence_json FROM paper_exit_assessments WHERE phase=?", (phase,)).fetchone()[0])
+
+
+def test_native_signal_freezes_clock_and_unchanged_rejection(broker):
+    for n in range(8):
+        q = quote(price=str(100+n), at=at(f"11:{n:02d}"))
+        broker.store.add_quote(q)
+    observed = broker.decide(q)
+    shadow = observed[3]["entry_horizon_shadow"]
+    assert shadow["decision_effect"] == "OBSERVE_ONLY"
+    assert shadow["clocks"]["first_deadline"] == at("16:50")
+    assert shadow["signal_span_s"] == 420
+    assert shadow["prior_sessions"]["shadow_filter"] == "NO_VERIFICADO"
+    assert D(shadow["flat_bid_at_deadline_net_return"]) < 0
+    assert D(shadow["bid_move_to_breakeven"]) > 0
+    broker.record_observation_rejection(q, "OBSERVATION_ONLY", observed_signal=observed)
+    with broker.store.connect() as db:
+        frozen = json.loads(db.execute("SELECT payload_json FROM decision_evidence_snapshots").fetchone()[0])
+        assert frozen["decision"]["action"] == "HOLD"
+        for field in ("entry_horizon_shadow", "candidate", "hard_safety"):
+            assert frozen["inputs_used"][field] == observed[3][field]
+        assert not db.execute("SELECT * FROM paper_fills").fetchall()
+
+
+@pytest.mark.parametrize("family", ["ACCIONES", "CEDEARS"])
+def test_prior_includes_fees_temporal_and_stop_excludes_future_currency_and_reentry(broker, family):
+    q = replace(quote(at=at("12:40")), asset_class=family)
+    with broker.store.connect() as db:
+        for key, day, reason, net, currency in [
+                ("eod","26","EOD_PAPER","-8","ARS"), ("stop","27","STOP_PAPER","-20","ARS"),
+                ("other","27","TAKE_PROFIT_PAPER","1000","USD_MEP"),
+                ("retry","28","STOP_PAPER","-25","ARS"),
+                ("future","31","TAKE_PROFIT_PAPER","1000","ARS")]:
+            policy = {"exit_policy": {"max_hold_minutes":360, "eod_at":at("16:50",day)}}
+            db.execute("""INSERT INTO paper_positions (paper_id,source,strategy_version,symbol,
+                asset_class,market,currency,currency_source,settlement,status,quantity,entry_price,entry_cost,
+                stop_price,target_price,opened_at,closed_at,close_reason,net_pnl,features_json)
+                VALUES(?,'PRODUCTION_PAPER',?,?,?,'BYMA',?,'TEST_FIXTURE','A-24HS','CLOSED',
+                '10','100','8','98','104',?,?,?,?,?)""",
+                (key, STRATEGY_VERSION, q.symbol, family, currency, at("11:30",day),
+                 at("16:50" if reason == "EOD_PAPER" else "12:30",day), reason, net, json.dumps(policy)))
+    signal = {"eod_at":at("16:50"), "temporal_contract":{}}
+    shadow = entry_horizon(broker, q, q.observed_at, signal, STRATEGY_VERSION)
+    prior = shadow["prior_sessions"]
+    assert prior["count"] == 2 and prior["temporal_count"] == 1
+    assert D(prior["net_mean_return"]) == D("-.014")
+    assert D(prior["by_exit"]["EOD_PAPER"]["net_contribution"]) == D("-.004")
+    assert prior["shadow_filter"] == "ABSTAIN"
+    assert shadow["same_session_prior_exit"]["after_stop"]
+    assert shadow["same_session_prior_exit"]["elapsed_s"] == 600
+
+
+def test_bid_path_causal_full_depth_deduplicated_shadow_only(broker):
+    p = position(broker)
+    sup = PositionExitSupervisor(broker, clock_fn=lambda: at("11:06"))
+    for q in [book("11:01","102","0"), book("11:02","102"), book("11:02","102"),
+              book("11:03","101.8"), book("11:04","100")]:
+        assert sup.supervise(p, q, q.observed_at).state == "OPEN"
+    path = read(broker)["shadow_path"]
+    assert path["marks"] == 3
+    assert path["mfe"]["book_at"] == at("11:02")
+    assert path["mae"]["book_at"] == at("11:04")
+    assert path["protect_on_first_net_decline"]["book_at"] == at("11:03")
+    assert D(path["protect_on_first_net_decline"]["net_mark"]) > 0
+    assert path["first_nonpositive_after_gain"]["book_at"] == at("11:04")
+    assert broker.store.open_positions()[0]["max_favorable"] == path["mfe"]["bid_return"]
+    with broker.store.connect() as db:
+        assert not db.execute("SELECT * FROM paper_fills WHERE side='SELL_SIMULATED'").fetchall()
+    final = book("11:05","95")
+    assert sup.supervise(p, final, final.observed_at).cause == "STOP_PAPER"
+    assert D(read(broker)["shadow_path"]["last_mark"]["net_mark"]) == D(broker.store.recent_closed()[0]["net_pnl"])
+
+
+def test_earliest_clock_and_binding_cause_distinct_across_restart(broker):
+    p = position(broker)
+    sup = PositionExitSupervisor(broker, clock_fn=lambda:at("16:55"),
+            session_policy=broker.session_policy, max_hold_minutes=300)
+    assert sup.supervise(p, None, at("16:55")).cause == "EOD_PAPER"
+    original = read(broker, "ORIGINAL")
+    clock = original["exit_clock"]
+    assert clock["first_clock"] == "MAX_HOLD_PAPER"
+    assert clock["intent_minus_deadline_s"] == 55*60
+    assert clock["binding_cause"] == "EOD_PAPER"
+    failed = book("16:56","95","0")
+    assert sup.supervise(p, failed, failed.observed_at).state == "EXIT_PENDING_NO_LIQUIDITY"
+    sup.close_fn = lambda *args, **kwargs: False
+    q = book("16:57","95")
+    assert sup.supervise(p, q, q.observed_at).state == "EXIT_PENDING_EXECUTION"
+    recovered = PositionExitSupervisor(broker, clock_fn=lambda:at("16:58"),
+            session_policy=broker.session_policy, max_hold_minutes=300)
+    q = book("16:58","100")
+    assert recovered.supervise(p,q,q.observed_at).state == "CLOSED"
+    assert read(broker, "ORIGINAL") == original
+    latest = read(broker)
+    assert latest["exit_clock"]["attempts_before"] == 1
+    assert latest["shadow_path"]["first_observed_cross"]["book_at"] == at("16:56")
+    assert latest["shadow_path"]["first_full_lot_cross"]["book_at"] == at("16:57")
+    assert broker.store.recent_closed()[0]["close_reason"] == "EOD_PAPER"
+    with broker.store.connect() as db:
+        assert db.execute("SELECT attempts FROM paper_exit_intents").fetchone()[0] == 2
+        history = db.execute("SELECT * FROM paper_events WHERE event_type='PAPER_SPOT_EXIT_CLOCK'").fetchall()
+        assert len(history) == 5

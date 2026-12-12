@@ -139,7 +139,10 @@ def render(p, destination, tab):
                             fields("last_checkpoint_at|Checkpoint|time;retention|Retención;reason|Excepción"))
     if tab == "logs":
         return render_table(p, destination, tab, logs(p), "Logs sanitizados · últimas 10 líneas",
-                            fields("state|Alcance|status;line|Mensaje"), fields("source|Fuente del extracto"),
+                            fields("state|Alcance|status;line|Mensaje"),
+                            lambda row: fields("source|Fuente del extracto;as_of|Hora registrada|datetime;release|SHA registrado")
+                            + (fields("wait_ms|Espera de escritura SQLite (ms)|number") if row.get("wait_ms") else ()),
+                            note="Cada línea conserva su propia evidencia. Sin hora y SHA no se atribuye al proceso actual.",
                             identity=False, evidence=False) + "<a class='text-link' href='/api/trader/logs/download'>Descargar últimas líneas sanitizadas</a>"
     return render_table(p, destination, tab, config(p), "Configuración efectiva no secreta", fields("setting|Setting;value|Valor;origin|Origen;state|Estado|status"),
                         identity=False, evidence=False,

@@ -196,6 +196,9 @@ def test_iol_paper_deploy_defaults_to_auto_and_respects_an_explicit_override():
 
     dashboard = {"DASHBOARD_ACCESS_TOKEN": "offhost-dashboard"}
     observer, dashboard_env = runtime_environments({}, dashboard, "a" * 40, "b" * 40, provider="IOL_REST")
+    for environment in (observer, dashboard_env):
+        assert environment["PAPER_SPOT_CARRY_POLICY"] == "RISK_CHECKED_NEXT_SESSION"
+        assert environment["PAPER_EOD_POLICY"] == "FORCE_CLOSE"
     assert observer["POROTA_IOL_READS_PER_MINUTE"] == "AUTO"
     assert observer["REAL_ORDER_CAPABILITY"] == "BLOCKED"
     assert "POROTA_IOL_READS_PER_MINUTE" not in dashboard_env
@@ -936,6 +939,7 @@ def replay_iol_spot_paper(tmp_path, monkeypatch, gateway, identity, *, price_sca
 
         monkeypatch.setattr(costs, "paper_cost_contract", replay_cost)
     broker = PaperBroker(store, clock_fn=lambda: transport.now.isoformat(), ai_mode="OFF",
+                         initial_cash_by_currency={currency: "1000"} if currency in {"USD_MEP","USD_CCL"} else {},
                          economics_mode="SHADOW", session_policy=PaperSessionPolicy(),
                          admission_guard=paper_admission_guard)
     freeze = {"cutoff": (opening - timedelta(days=1)).isoformat(),

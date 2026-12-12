@@ -50,11 +50,37 @@ SCALPING_REASONS = {
 }
 
 
+def routing_options(page):
+    # The compact receipt has a producer inventory, not a local eligibility ledger.
+    optional = fields("catalog_count|Inventario del corte SHADOW|count;dispatch_count|Derivadas al motor|count;"
+                      "engine|Motor;cadence_class|Cadencia de observación;cadence_seconds|Cadencia (s)|number;"
+                      "deep_analysis_eligibility|Aptitud para análisis;reason_codes|Motivos;reason|Alcance;"
+                      "reference_evidence|Referencia;source|Fuente;schema|Versión del recibo")
+    columns = tuple(field for field in (*STRATEGIES, optional[0])
+                    if any(row.get(field.key) is not None for row in page.rows))
+
+    def published(row):
+        return tuple(field for field in (*STRATEGY_DETAIL, *optional[1:]) if row.get(field.key) is not None)
+
+    return dict(columns=columns, detail=published, aggregate=True, evidence=False,
+                note=(page.reason if page.state == "PARTIAL" else
+                      "Canal SHADOW experimental de observación. Las decisiones y posiciones del observer PAPER están en En Vivo."))
+
+
 def family_catalog_note(shadow):
     if shadow.state == "AVAILABLE":
         return "El corte SHADOW publicó el enrutamiento sin filas. Se muestra la aptitud del catálogo."
-    reason = PAGE_REASONS.get(shadow.reason, "El corte SHADOW no acredita el enrutamiento por familia.")
+    reason = PAGE_REASONS.get(shadow.reason, shadow.reason or "El corte SHADOW no acredita el enrutamiento por familia.")
     return reason + " Se muestra la aptitud del catálogo."
+
+
+def prepare_catalog(page):
+    """Use the same contract clock and candidate ledger across instrument views."""
+    for row in page.rows:
+        row["contract_readiness"] = contract_readiness(row)
+        row["candidate_evaluation"] = CANDIDATE_EVALUATION.get(row.get("readiness"))
+        row["capability_reason"] = "La ficha de catálogo carece de una capacidad contractual publicada."
+    return page
 
 
 def contract_readiness(row):
@@ -107,6 +133,7 @@ def family_view_link(destination, tab, *, shadow):
 
 def scalping_status(p):
     from datetime import timezone
+    from rc6_iol_trade_stream import MAX_TRADES
     from .projection import TZ
 
     row = p.scalping_worker
@@ -132,7 +159,7 @@ def scalping_status(p):
     if detail.get("cycle_trigger") == "REST_CONFIRMATION":
         cut += " · Nueva confirmación REST"
     evaluated = detail.get("evaluated")
-    if (not isinstance(evaluated, list) or len(evaluated) > 40 or
+    if (not isinstance(evaluated, list) or len(evaluated) > MAX_TRADES or
             not all(isinstance(key, list) and len(key) == 5 and
                     all(isinstance(part, str) and 0 < len(part) <= 64 and part.isprintable() and part not in {"UNKNOWN", UNKNOWN}
                         for part in key) for key in evaluated)):
@@ -158,6 +185,11 @@ def scalping_status(p):
                         kind="count", reason="El historial de ciclos no pudo leerse.")
         if type(detail.get("batch_limit")) is int:
             cards += metric("Cupo por selección completa", detail["batch_limit"], kind="count")
+    for key, label in (("ranking_limit", "Techo técnico del ranking"), ("prioritized_count", "Prioridades elegibles"),
+                       ("measured_safe_limit", "Capacidad segura medida"), ("dispatched_count", "Enviadas a observación"),
+                       ("deferred_count", "Postergadas en este ciclo")):
+        if type(detail.get(key)) is int and detail[key] >= 0:
+            cards += metric(label, detail[key], kind="count")
     exact = ""
     if isinstance(row.get("variant_results"), list):
         exact = ("<details><summary class='button'>Ver diagnóstico por variante</summary>" +
@@ -479,12 +511,10 @@ def render(p, destination, tab):
             return render_paper_family_status(p, destination, tab)
         switch = family_view_link(destination, tab, shadow=False) if iol else ""
         page = shadow_rows(p, "strategies")
-        if page.state != "AVAILABLE" or page.total == 0:
+        if page.state not in {"AVAILABLE", "PARTIAL"} or page.total == 0:
             return switch + render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
                                 FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, aggregate=True, note=family_catalog_note(page))
-        return switch + render_table(p, destination, tab, page, "Routing de familias · evaluación SHADOW", STRATEGIES, STRATEGY_DETAIL,
-                            aggregate=True,
-                            note="Estas filas provienen del puente de observación sin writer. OBSERVE_ONLY aquí no describe al observer PAPER: sus posiciones y decisiones factuales están en En Vivo. HOT prioriza observación, no es BUY. Readiness no concede entry_authority.")
+        return switch + render_table(p, destination, tab, page, "Routing de familias · evaluación SHADOW", **routing_options(page))
     if tab == "cauciones":
         from .family_execution import execution_link
         decisions = p.filters.get("caucion_view") == "decisiones"
@@ -518,11 +548,22 @@ def render(p, destination, tab):
             decision_page = p.cauciones(decisions=True)
             for row in decision_page.rows:
                 row["observation"] = PAPER_FAMILY_REASONS.get(row["reason"], row["reason"])
+                if row["status"] == "HOLD" and not row.get("paper_id") and not row.get("selected"):
+                    row["principal_reason"] = "Sin oferta elegida en este intento."
+                    row["paper_id_reason"] = "Sin colocación por decisión HOLD."
+
+            def attempt_fields(row):
+                columns = fields("request_id|Solicitud;reason|Código del motivo;currency|Moneda;"
+                                 "selected|Oferta seleccionada;candidates|Ofertas evaluadas;"
+                                 "offer_rejections|Motivos de descarte;entry_authority|Autoridad;source|Fuente")
+                return tuple(field for field in columns
+                             if row.get(field.key) not in (None, "", {}) and
+                             (field.key != "reason" or row["reason"] != row["observation"]))
+
             return lead + render_table(
                 p, destination, tab, decision_page, "Decisiones de asignación · incluso HOLD",
                 fields("evaluated_at|Evaluado|time;status|Resultado PAPER|status;observation|Motivo;principal|Principal seleccionado|money;paper_id|Colocación PAPER"),
-                fields("request_id|Solicitud;reason|Código del motivo;selected|Oferta seleccionada;candidates|Ofertas evaluadas;"
-                       "offer_rejections|Motivos de descarte;entry_authority|Autoridad"),
+                attempt_fields, identity=False, evidence=False,
                 note="HOLD es una decisión durable; no equivale a una colocación ni a una falla de proveedor.")
         return lead + render_table(
             p, destination, tab, p.cauciones(), "Colocaciones caución · ledger PAPER",
@@ -536,10 +577,7 @@ def render(p, destination, tab):
             "derivados": "Opciones y futuros requieren el contrato exacto y un lifecycle especializado. Los datos derivados requieren un recibo propio vigente.",
             "tesoreria": "FCI usa NAV y plazos de suscripción/rescate; no se enruta por momentum scanner. Cauciones tiene su vista propia."}[tab]
     page = p.catalog(families=FAMILY_GROUPS[tab])
-    for row in page.rows:
-        row["contract_readiness"] = contract_readiness(row)
-        row["candidate_evaluation"] = CANDIDATE_EVALUATION.get(row.get("readiness"))
-        row["capability_reason"] = "La ficha de catálogo carece de una capacidad contractual publicada."
+    prepare_catalog(page)
     note += (" La aptitud de la ficha contractual, el registro de candidatos y la admisión en rueda "
              "tienen evidencias propias en el detalle.")
     title = dict(destination.tabs)[tab]

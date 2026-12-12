@@ -322,10 +322,11 @@ def test_rc4_sector_map_requires_reviewed_source(tmp_path, monkeypatch):
 def test_rc6_default_sector_map_contains_only_reviewed_sourced_rows():
     import csv
     import rc4_policy_context as ctx
-    from scripts.rc6_w10_sector_map_preflight import EXPECTED_FOCUS, MAP
+    from scripts.rc6_w10_sector_map_preflight import EXPECTED_FOCUS, EXPECTED_WHEEL_SECTORS, MAP
 
     rows = ctx._explicit_sector_map()
     assert EXPECTED_FOCUS <= rows.keys()
+    assert {key: rows[key]['sector'] for key in EXPECTED_WHEEL_SECTORS} == EXPECTED_WHEEL_SECTORS
     with MAP.open(encoding='utf-8', newline='') as handle:
         reviewed = list(csv.DictReader(handle))
     assert len(rows) == len(reviewed)

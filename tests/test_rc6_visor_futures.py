@@ -50,6 +50,21 @@ def test_sequenced_full_book_survives_unchanged_trade_but_not_reconnection():
     assert fresh.a3_book_evidence["session"] != updated.a3_book_evidence["session"]
 
 
+def test_conflicting_anchor_retracts_other_contracts_in_the_session():
+    feed = VisorFuturesFeed(book_seconds=120, trade_seconds=900)
+    feed.start_session(instant("17:11:00"))
+    feed.record(frame(12, "17:11:01"), instant("17:11:02"))
+    feed.record(frame(22, "17:10:01", symbol="FEB27"), instant("17:11:03"))
+    quotes = feed.active_quotes(instant("17:11:04"))
+    proof = quotes["DLR/FEB27"].a3_book_evidence
+    assert proof["anchor_sequence"] == 12
+    assert proof["anchor_frame_sha256"] == quotes["DLR/ENE27"].a3_book_evidence["frame_sha256"]
+    with pytest.raises(ValueError, match="A3_VISOR_ANCHOR_CONFLICT"):
+        feed.record(frame(12, "17:11:01", size=999), instant("17:11:05"))
+    assert feed.observation(instant("17:11:06")) == ("A3_VISOR_ANCHOR_CONFLICT", {})
+    assert not feed.sequences and feed.anchor is None
+
+
 def test_sequence_regression_and_invalid_latest_book_fail_closed():
     feed = VisorFuturesFeed(book_seconds=120, trade_seconds=900)
     feed.start_session(instant("17:11:00"))

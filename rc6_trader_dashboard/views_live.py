@@ -65,9 +65,10 @@ def render(p, destination, tab):
                   "Sin cierres medidos en el alcance y filtros actuales" if stats["state"] == "EMPTY" else
                   "Revisá el PnL neto o la lectura del ledger para medir los resultados.")
         summary = ("<div class='metric-grid'>" +
-                   metric("Win rate de cierres hoy", stats["win_rate"], detail, kind="percent") +
+                   metric("Win rate de cierres hoy", stats["win_rate"], detail, kind="percent",
+                          reason=("Porcentaje indefinido con cero cierres." if stats["state"] == "EMPTY" else detail)) +
                    metric("Muestra de cierres hoy", stats["sample"],
-                          "Posiciones cerradas PAPER · rueda ART", kind="number") + "</div>")
+                          "Posiciones cerradas PAPER · rueda ART", kind="number", reason=detail) + "</div>")
         return summary + render_table(p, destination, tab, p.positions(closed=True, today=True),
                                       "Cierres de la rueda · ART", CLOSES, CLOSE_DETAIL)
     if tab == "capacidad":

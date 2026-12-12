@@ -140,6 +140,31 @@ def test_paper_sweep_refreshes_ars_book_before_other_references_on_the_existing_
     assert payload["section_observed_at"]["caucion:ARS"] == AT.isoformat()
 
 
+def test_repo_empty_books_clear_old_quotes_and_explain_every_tenor(monkeypatch):
+    from rc6_iol_family_reference import _collect_caucion_reference
+    from rc6_iol_market_gateway import IOLGatewayReferenceClient
+    from iol_rest_readonly_rc6 import IOLRestError
+
+    client = IOLGatewayReferenceClient("unused.db", consumer="collector")
+    def reference(method, arguments):
+        if method == "get_caucion_terms":
+            return {"term_days": [3, 4]}
+        if arguments["term_days"] == "3":
+            raise IOLRestError("IOL_REST_HTTP_ERROR", status_code=404)
+        return {"rate": None}
+    monkeypatch.setattr(client, "_read_reference", reference)
+    collection = {"ARS": [{"term_days": 3, "tna": 42}]}
+    clocks = {"caucion:ARS": (AT - timedelta(days=1)).isoformat()}
+    audit, states, errors = {}, {}, []
+    assert not _collect_caucion_reference(client, collection, states, clocks, errors,
+                                           currency="ARS", at=AT, rest=True, observations=audit)
+    assert not errors and not clocks and collection["ARS"] == []
+    assert states["caucion:ARS"] == "REST_NO_REPO_BOOK"
+    assert [(term["term_days"], term["status"]) for term in audit["ARS"]["terms"]] == [
+        (3, "TENOR_NOT_FOUND"), (4, "NO_VERIFIED_BOOK")]
+    assert audit["ARS"]["entry_authority"] is False
+
+
 def test_book_arrival_after_hold_places_once_and_settles_cash_once(runtime, publisher):
     assert _read_tick(runtime)["code"] == repo_book.RECEIPT_MISSING
     assert _read_tick(runtime, AT + timedelta(seconds=1))["code"] == repo_book.RECEIPT_MISSING

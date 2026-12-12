@@ -33,6 +33,7 @@ def digest(value):
 def policy_digest():
     from rc6_shadow_runtime import debt_execution as debt
     return digest({"schema": SCHEMA, "schedule": debt.SCHEDULE_SHA256,
+                   "schedule_supplement": debt.SUPPLEMENT_SHA256,
                    "market": debt.MARKET_SHA256, "max_quantity_vn": debt.MAX_QUANTITY,
                    "max_cash_ars": debt.MAX_CASH_ARS, "horizon_seconds": debt.HORIZON.total_seconds(),
                    "entry_model": "EXISTING_DEBT_SHADOW_LIQUIDITY_MODEL",
@@ -92,11 +93,18 @@ def nominal_terms(identity, contract, at, *, snapshot=None, store=None):
                 "maturity": row["maturity"], "known_at": market_at.isoformat(),
                 "source_at": row["analytics_at"], "flows": row["flows_per_nominal"],
                 "reference": debt.MARKET_SHA256, "anchor": row["last_lot_ars"]}
-    archived = debt._archived_schedule(debt._coverage().get(key), key, at)
+    receipt = debt._coverage_at(at).get(key)
+    archived = debt._archived_schedule(receipt, key, at)
     if archived and (not base or aware_datetime(archived["known_at"]) > aware_datetime(base["known_at"])):
         base = archived
     groups = debt._receipt_groups(snapshot, at)
-    terms = debt._schedule(groups.get(key, ()), snapshot.get("source"), key, base, at)
+    try:
+        terms = debt._schedule(groups.get(key, ()), snapshot.get("source"), key, base, at)
+    except ValueError as exc:
+        if (str(exc) == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED" and receipt and
+                receipt.get("schedule_sha256") == debt.SUPPLEMENT_SHA256 and receipt.get("reason")):
+            raise ValueError(receipt["reason"]) from exc
+        raise
     if (contract.cash_multiplier * terms["lot"] != 1 or
             contract.quantity_step != terms.get("quantity_step", Decimal(1)) or
             contract.minimum_quantity != terms.get("minimum_quantity", Decimal(1))):

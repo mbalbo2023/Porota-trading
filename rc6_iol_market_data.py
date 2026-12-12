@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import re
 
 from be_paper_engine import Quote
 from bs_instrument_contracts import aware_datetime, decimal_value
@@ -49,15 +50,38 @@ def read_iol_market_payload(rest, endpoint, identity):
     return rest.read_market_data(endpoint, symbol, venue, TERMS[term])
 
 
+def _wire_currency(asset, identity):
+    """Prove the venue separately from IOL's generic USD transport unit."""
+    symbol, family, market, currency, _ = identity
+    native = asset.get("currency")
+    if currency in ("USD_MEP", "USD_CCL"):
+        if market != "BYMA" or family == "OPCIONES":
+            raise IOLRestError("IOL_ASSET_CURRENCY_UNVERIFIED")
+        related = asset.get("related_symbols")
+        if native == "USD" or related is not None:
+            field = "dollar" if currency == "USD_MEP" else "cable"
+            if (not isinstance(related, dict) or related.get(field) != symbol
+                    or any(related.get(k) == symbol for k in ("ars", "dollar", "cable") if k != field)):
+                raise IOLRestError("IOL_ASSET_DOLLAR_VENUE_UNVERIFIED")
+        if native == "USD":
+            return native
+    if native != currency:
+        raise IOLRestError("IOL_ASSET_CURRENCY_UNVERIFIED")
+    return native
+
+
 def validate_asset_identity(asset, identity):
     symbol, family, market, currency, _ = identity
     if (not isinstance(asset, dict)
             or (asset.get("symbol"), asset.get("market")) != (symbol, MARKETS[market])):
         raise IOLRestError("IOL_ASSET_IDENTITY_MISMATCH")
-    if asset.get("currency") != currency:
-        raise IOLRestError("IOL_ASSET_CURRENCY_UNVERIFIED")
+    _wire_currency(asset, identity)
     if canonical_family(asset.get("type")) != family:
-        raise IOLRestError("IOL_ASSET_FAMILY_UNVERIFIED")
+        error = IOLRestError("IOL_ASSET_FAMILY_UNVERIFIED")
+        native = str(asset.get("type") or "").strip().upper()
+        error.scanner_evidence = {"mapping": "canonical_family.v1",
+            "source_family": native if re.fullmatch(r"[A-ZÁÉÍÓÚÑ0-9./ -]{1,40}", native) else "UNVERIFIED"}
+        raise error
     from rc6_etf_native_paper_model import exact_variant
     if exact_variant(identity):
         # The complementary local contract models one fund unit per quoted
@@ -186,6 +210,9 @@ class IOLMarketReader:
         # asset response as well as to the symbol/market/term depth response.
         asset, _ = self._read("asset", identity)
         validate_asset_identity(asset, identity)
+        # Preserve the unmodified asset, quote, depth and hashes. The quote
+        # emitted to the ledger always uses the exact five-part local key.
+        wire_currency = asset["currency"]
         native_term = asset.get("term")
         if self.catalog_received and isinstance(native_term, str) and native_term.strip().upper() == venue_key[2]:
             self.catalog_received()
@@ -194,7 +221,7 @@ class IOLMarketReader:
         evidence = None
         if not exit_only:
             raw, received = self._read("quote", identity)
-            if not isinstance(raw, dict) or raw.get("currency") != currency:
+            if not isinstance(raw, dict) or raw.get("currency") != wire_currency:
                 raise IOLRestError("IOL_QUOTE_CURRENCY_UNVERIFIED")
             if (raw.get("symbol"), raw.get("market"), raw.get("settlement_term")) != venue_key:
                 raise IOLRestError("IOL_MARKET_IDENTITY_MISMATCH")
@@ -209,17 +236,27 @@ class IOLMarketReader:
                 evidence = None
             if source_time is None:
                 hold = raw.get(TRADE_STATUS) if self.gateway_evidence else None
-                raise IOLRestError(hold if isinstance(hold, str) and hold in TRADE_HOLDS
-                                   else "IOL_LAST_TRADE_CLOCK_UNVERIFIED")
+                error = IOLRestError(hold if isinstance(hold, str) and hold in TRADE_HOLDS
+                                     else "IOL_LAST_TRADE_CLOCK_UNVERIFIED")
+                clocks = raw.get("gateway_match_clocks")
+                if self.gateway_evidence and isinstance(clocks, dict):
+                    error.scanner_evidence = {}
+                    for field in ("before_trade_at", "before_received_at", "after_trade_at", "after_received_at",
+                                  "quote_started_at", "quote_received_at"):
+                        try:
+                            error.scanner_evidence[field] = _instant(clocks[field]).isoformat()
+                        except (KeyError, TypeError, IOLRestError):
+                            pass
+                raise error
             current = _capture(raw, received=received, venue_key=venue_key,
-                               currency=currency, source_time=source_time)
+                               currency=wire_currency, source_time=source_time)
             if (received - _instant(current.provider_at)).total_seconds() > max_age_seconds:
                 raise IOLRestError("IOL_LAST_TRADE_STALE")
             prices = raw.get("prices")
             last = _positive(prices.get("current") if isinstance(prices, dict) else None)
 
         depth, received = self._read("depth", identity)
-        book = _capture(depth, received=received, venue_key=venue_key, currency=currency,
+        book = _capture(depth, received=received, venue_key=venue_key, currency=wire_currency,
                         source_time=depth.get("last_updated") if isinstance(depth, dict) else None)
         bid, bid_size = _best_level(depth.get("bids"), bid=True)
         ask, ask_size = _best_level(depth.get("asks"), bid=False)

@@ -67,6 +67,9 @@ def _merge_benchmarks(row, now, ipc_observations=()):
     month = row["month"]
     row.update(ipc_state="PENDING", ipc_reason="Falta la publicación oficial del IPC para este mes.",
                rem_state="NO_VERIFICADO", rem_reason="Falta una edición REM publicada para este mes.")
+    if _last_known(REM, month, datetime.fromisoformat(month + "-01T00:00:00-03:00")) is None:
+        for key in ("rem_open_pct", "rem_open_version", "rem_open_known_at"):
+            row[key + "_reason"] = "Sin estimación REM acreditada al inicio del mes."
     rem = _last_known(REM, month, now)
     _data(row, "rem", rem, "ESTIMATE")
     if rem:

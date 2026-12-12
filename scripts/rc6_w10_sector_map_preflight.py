@@ -37,6 +37,31 @@ EXPECTED_FOCUS = {
     ("AAPLC", "CEDEARS", "BYMA", "USD_CCL", "A-24HS"),
 }
 
+# Reviewed identities that triggered SECTOR_UNMAPPED_BINDING on 2026-12-11.
+# BPOD7 shares the Argentine public-debt concentration bucket with Treasury bonds.
+EXPECTED_WHEEL_SECTORS = {
+    (symbol, family, "BYMA", "ARS", "A-24HS"): sector
+    for symbol, family, sector in (
+        ("A3", "ACCIONES", "FINANCIERO"),
+        ("AUSO", "ACCIONES", "INDUSTRIALES"),
+        ("AAL", "CEDEARS", "CONSUMO_CICLICO"),
+        ("ADBE", "CEDEARS", "TECNOLOGIA"),
+        ("AMD", "CEDEARS", "TECNOLOGIA"),
+        ("ANET", "CEDEARS", "TECNOLOGIA"),
+        ("ASML", "CEDEARS", "TECNOLOGIA"),
+        ("AVGO", "CEDEARS", "TECNOLOGIA"),
+        ("B", "CEDEARS", "MATERIALES"),
+        ("BABA", "CEDEARS", "COMUNICACIONES"),
+        ("BAK", "CEDEARS", "MATERIALES"),
+        ("BIDU", "CEDEARS", "COMUNICACIONES"),
+        ("AL30", "BONOS", "SOBERANO_ARGENTINA"),
+        ("AL35", "BONOS", "SOBERANO_ARGENTINA"),
+        ("AO29", "BONOS", "SOBERANO_ARGENTINA"),
+        ("BPOD7", "BONOS", "SOBERANO_ARGENTINA"),
+        ("YMCJO", "OBLIGACIONES", "ENERGIA"),
+    )
+}
+
 
 def _norm(row, name):
     return str(row.get(name) or "").strip()
@@ -71,14 +96,18 @@ def main() -> int:
             raise SystemExit(f"W10_SECTOR_MAP_NOT_READY: duplicate identity {key}")
         seen.add(key)
 
-    missing = EXPECTED_FOCUS - seen
+    required = EXPECTED_FOCUS | EXPECTED_WHEEL_SECTORS.keys()
+    missing = required - seen
     if missing:
         formatted = ";".join("/".join(key) for key in sorted(missing))
-        raise SystemExit("W10_SECTOR_MAP_NOT_READY: missing focus identities: " + formatted)
+        raise SystemExit("W10_SECTOR_MAP_NOT_READY: missing reviewed identities: " + formatted)
 
     loaded = _explicit_sector_map()
-    if EXPECTED_FOCUS - set(loaded):
+    if required - loaded.keys():
         raise SystemExit("W10_SECTOR_MAP_NOT_READY: provider rejected required evidence")
+    for key, sector in EXPECTED_WHEEL_SECTORS.items():
+        if loaded[key]["sector"] != sector:
+            raise SystemExit(f"W10_SECTOR_MAP_NOT_READY: wrong concentration bucket for {key}")
 
     if modes.PAPER_DEFAULTS["PAPER_SECTOR_CONCENTRATION_POLICY"] != "BINDING":
         raise SystemExit("W10_POLICY_NOT_BINDING: PAPER_DEFAULTS")
@@ -105,6 +134,7 @@ def main() -> int:
     print("W10_POLICY=BINDING")
     print(f"W10_SECTOR_MAP_ROWS={len(loaded)}")
     print(f"W10_FOCUS_COVERAGE={len(EXPECTED_FOCUS)}/{len(EXPECTED_FOCUS)}")
+    print(f"W10_WHEEL_REVIEWED_COVERAGE={len(EXPECTED_WHEEL_SECTORS)}/{len(EXPECTED_WHEEL_SECTORS)}")
     print("W10_SECTORS=" + ",".join(sectors))
     print("W10_UNMAPPED_FAIL_CLOSED=GREEN")
     print("W10_VALID_CANDIDATES_EVALUABLE=GREEN")

@@ -1,0 +1,130 @@
+"""Causal scanner receipts. Neither queue ordering nor these receipts grant entry."""
+from collections import Counter
+
+from .common import digest, stamp
+
+FAMILY_ERROR = "IOL_ASSET_FAMILY_UNVERIFIED"
+DEFERRED = "IOL_SERVICE_WINDOW_DEFERRED"
+
+
+def family_rechecks(previous, catalog, opened, *, at, generation, ttl):
+    """Suppress a failed asset lookup for at most one asset validity interval.
+
+    Never suppress an open position, a changed catalog record or a different
+    Gateway owner. The first rejection clock is carried, never refreshed by a skip.
+    """
+    if not isinstance(catalog, dict) or not generation or not isinstance(previous, dict):
+        return {}
+    pending = {}
+    rows = previous.get("iol_family_rechecks")
+    for row in rows if isinstance(rows, list) else ():
+        try:
+            key = tuple(row["identity"])
+            if (len(key) == 5 and row["generation"] == generation and row["reason"] == FAMILY_ERROR
+                    and (key[0], key[1], key[4]) not in opened and key in catalog
+                    and 0 <= (stamp(at) - stamp(row["at"])).total_seconds() < ttl
+                    and row["catalog_digest"] == digest(catalog[key])):
+                pending[key] = row
+        except (ValueError, KeyError, TypeError, OverflowError):
+            continue
+    return pending
+
+
+def trace_plan(plan, catalog, priorities, exact, selected, pending, *, generation, at):
+    """Attach rejected candidates before dispatch. A WS priority is observation only."""
+    selected = set(selected)
+    ranked_out = []
+    for identity, priority in priorities.items():
+        request = (identity[0], identity[1], identity[4])
+        if exact.get(request) == identity and request not in selected:
+            ranked_out.append({"identity": identity, "priority": priority,
+                               "reason": "IOL_WS_OUTSIDE_FUNDED_BATCH"})
+    plan["iol_ws_not_selected"] = ranked_out
+    plan["iol_family_rechecks"] = list(pending.values())
+    if generation and isinstance(catalog, dict):
+        # Fingerprint the selected records only. No raw catalog content is copied.
+        for row in plan.get("read_scopes", ()):
+            key = tuple(row["identity"])
+            if key in catalog:
+                try:
+                    row["catalog_digest"] = digest(catalog[key])
+                except (TypeError, ValueError, OverflowError):
+                    # Without comparable evidence this key must be rechecked.
+                    continue
+    if not plan.get("iol_shadow_selection"):
+        plan["iol_shadow_selection"] = {
+            "status": "BASELINE", "reason_codes": ["IOL_PAPER_NO_FUNDED_READ" if not selected
+                                                    else "IOL_PAPER_SELECTION_UNVERIFIED"],
+            "funded_dispatch_limit": plan.get("iol_dispatch_limit", 0), "applied_limit": 0, "promoted_slots": 0}
+    plan["iol_ranking_at"] = at
+
+
+class Dispatch:
+    """One final receipt per selected request, including unvisited tail on abort."""
+
+    def __init__(self, symbols, scopes, plan, generation):
+        self.plan, self.generation, self.scopes = plan, generation, scopes
+        self.rows = {}
+        promoted = set(map(tuple, plan.get("iol_shadow_priorities", ())))
+        for index, request in enumerate(symbols, 1):
+            scope = scopes.get(request, {})
+            self.rows[request] = dict(identity=scope.get("identity"), request=request,
+                                      priority=scope.get("priority", "DISCOVERY"), ordinal=index,
+                                      equity_priority=request in promoted, read_started=False)
+        self.abort_reason = None
+
+    def record(self, request, at, stage, reason, **evidence):
+        row = self.rows[request]
+        row.update(at=at, stage=stage, reason=reason, **evidence)
+        if (reason == FAMILY_ERROR and stage == "QUOTE_READ" and self.generation
+                and row["priority"] != "OPENED_CRITICAL"
+                and self.scopes.get(request, {}).get("catalog_digest")):
+            self.plan["iol_family_rechecks"].append(dict(identity=row["identity"], at=at, reason=reason,
+                generation=self.generation, catalog_digest=self.scopes[request]["catalog_digest"]))
+
+    def finish(self, at, *, stopped=False):
+        for request, row in self.rows.items():
+            if not row.get("stage"):
+                self.record(request, at, "NOT_DISPATCHED", self.abort_reason or
+                            ("SCANNER_STOP_REQUESTED" if stopped else "SCANNER_OUTCOME_UNVERIFIED"))
+        promoted = [r for r in self.rows.values() if r["equity_priority"]]
+        decision = self.plan.get("iol_shadow_selection")
+        if decision is not None:
+            decision.update(promoted_started=sum(r["read_started"] for r in promoted),
+                            promoted_fresh=sum(r.get("fresh_pair", False) for r in promoted),
+                            promoted_by_reason=dict(Counter(r["reason"] for r in promoted)))
+        return list(self.rows.values())
+
+
+def resume_fresh(rows, priorities, previous, metrics, *, at):
+    """Fresh, authenticated receipts can regain their order within a priority class.
+
+    No REST payload or prior opening permission is carried across cycles.
+    """
+    from rc6_iol_intraday import FRESH_SECONDS
+    if (not isinstance(metrics, dict) or metrics.get("authenticated") is not True
+            or metrics.get("trade_stream_state") != "SUBSCRIBED" or not metrics.get("session_generation")
+            or not isinstance(previous, dict) or not isinstance(previous.get("paper_family_scan"), dict)):
+        return rows, []
+    last = previous["paper_family_scan"].get("outcomes")
+    resume = {}
+    for row in last if isinstance(last, list) else ():
+        try:
+            key = tuple(row["identity"])
+            condition = (row["stage"], row["reason"])
+            if (condition in {("BEFORE_REST", DEFERRED), ("NOT_DISPATCHED", "IOL_HTTP_401")}
+                    and row.get("read_started") is False and key in priorities
+                    and 0 <= (stamp(at) - stamp(row["at"])).total_seconds() <= FRESH_SECONDS):
+                resume[key] = row["reason"]
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    if not resume:
+        return rows, []
+
+    def order(row):
+        try:
+            return tuple(row["identity"]) not in resume
+        except (KeyError, TypeError):
+            return True
+
+    return sorted(rows, key=order), [{"identity": key, "prior_reason": reason} for key, reason in resume.items()]

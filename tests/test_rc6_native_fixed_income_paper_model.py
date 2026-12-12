@@ -34,6 +34,29 @@ from tests.test_rc6_letter_shadow_dispatch import letter_record
 AT = datetime(2026, 12, 9, 15, tzinfo=timezone.utc)
 
 
+def test_december_12_schedules_are_exact_dated_and_not_order_authority():
+    from rc6_fixed_income_paper_model import nominal_terms
+    from rc6_shadow_runtime import debt_execution as debt
+
+    rows = debt._coverage(debt.SUPPLEMENT_FILE, debt.SUPPLEMENT_SHA256)
+    assert len(rows) == 57
+    assert sum("record" in row for row in rows.values()) == 26
+    for key, row in rows.items():
+        spec = contract(key[0], key[1])
+        known = datetime.fromisoformat(row["known_at"])
+        assert debt._coverage_at(known - timedelta(microseconds=1)).get(key) != row
+        if "record" in row:
+            terms = nominal_terms(key, spec, known, snapshot={})
+            assert terms["reference"] == debt.SUPPLEMENT_SHA256 + ":" + key[0]
+            assert terms["flows"][-1]["payment_date"] == terms["maturity"]
+            assert row["record"]["fixed_income_analytics"]["flows"]["entry_authority"] is False
+            with pytest.raises(ValueError, match="FI_SHADOW_SCHEDULE_IDENTITY_MISMATCH"):
+                debt._archived_schedule({**row, "record": {**row["record"], "ticker": "OTHER"}}, key, known)
+        else:
+            with pytest.raises(ValueError, match=row["reason"]):
+                nominal_terms(key, spec, known, snapshot={})
+
+
 @pytest.fixture
 def model_env(tmp_path, monkeypatch):
     for key in ("POROTA_FI_EVIDENCE_MANIFEST_SHA256", "POROTA_FI_IOL_MARKET_POLICY_SHA256",
@@ -68,6 +91,50 @@ def current_quote(server, client, transport, spec, at):
                                          observation=lambda key: (trade, ""))
     reader = IOLGatewayMarketReader(client, consumer="scanner", clock=lambda: transport.now)
     return reader.observe(spec.key, contract=spec, priority="HOT").quote
+
+
+@pytest.mark.parametrize("symbol,currency,other", [
+    ("AL30D", "USD_MEP", "USD_CCL"), ("AL30C", "USD_CCL", "USD_MEP"),
+])
+def test_iol_nominal_dollar_book_preserves_wire_unit_and_proves_exact_venue(
+        tmp_path, tmp_path_factory, model_env, symbol, currency, other):
+    from rc6_fixed_income_iol_evidence import (
+        iol_contract_reason, iol_entry_market_evidence, iol_native_book_fields)
+    from rc6_fixed_income_paper_model import nominal_terms
+    from rc6_ppi_shared_feed import _sha
+
+    spec = replace(contract(symbol, "BONOS"), currency=currency)
+    links = {"ars": "AL30", "dollar": "AL30D", "cable": "AL30C"}
+    assert not iol_contract_reason(spec.key, spec)
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, spec.key) as (server, client, http, _):
+        http.price = 50
+        http.currency = "USD"
+        http.overrides[symbol] = {"related_symbols": {**links, "extra": "discard"}, "units_per_lot": 100}
+        http.overrides["depth"] = {"currency": "USD"}
+        q = current_quote(server, client, http, spec, AT)
+    receipt = q.iol_native_rest_book
+    assert q.currency == currency and receipt["identity"] == list(spec.key)
+    assert receipt["asset"]["currency"] == receipt["depth"]["currency"] == "USD"
+    assert receipt["asset"]["related_symbols"] == links
+    assert iol_entry_market_evidence(q, spec.key, AT) == receipt["receipt_sha256"]
+    assert receipt["paper_ready"] is False and receipt["order_route"] == "NOT_PRESENT"
+    # A valid market receipt cannot import the ARS-only schedule or budget.
+    with pytest.raises(ValueError, match="FI_MODEL_EXACT_NOMINAL_VARIANT_REQUIRED"):
+        nominal_terms(spec.key, spec, AT, snapshot={})
+    for change, reason in [
+        ({"identity": list(replace(spec, currency=other).key)}, "ASSET_MISMATCH"),
+        ({"asset": {**receipt["asset"], "related_symbols": {}}}, "ASSET_MISMATCH"),
+        ({"asset": {**receipt["asset"], "related_symbols": {"cable": symbol, "dollar": symbol}}},
+         "ASSET_MISMATCH"),
+        ({"depth": {**receipt["depth"], "currency": currency}}, "DEPTH_OR_CLOCK_UNVERIFIED"),
+    ]:
+        invalid = {**receipt, **change}
+        with pytest.raises(ValueError, match="RECEIPT_UNVERIFIED"):
+            iol_native_book_fields(invalid, invalid["identity"])
+        invalid.pop("receipt_sha256")
+        invalid["receipt_sha256"] = _sha(invalid)
+        with pytest.raises(ValueError, match=reason):
+            iol_native_book_fields(invalid, invalid["identity"])
 
 
 def test_ae38_missing_exact_cashflow_stops_before_paper_economics(tmp_path, tmp_path_factory, monkeypatch, model_env):
@@ -336,3 +403,12 @@ def test_missing_real_inputs_still_hold_without_new_private_pin(
         assert result[0] == "HOLD"
         assert "RELEASE_PIN_MISSING" not in result[2]
         assert not broker.store.open_positions()
+
+
+def test_deploy_manifest_tracks_the_verified_schedule_extension():
+    from hashlib import sha256
+    from scripts.porota_validate_deploy_artifact import is_runtime_relevant
+    from rc6_shadow_runtime import debt_execution as debt
+
+    assert is_runtime_relevant("rc6_shadow_runtime/" + debt.SUPPLEMENT_FILE.name)
+    assert sha256(debt.SUPPLEMENT_FILE.read_bytes()).hexdigest() == debt.SUPPLEMENT_SHA256

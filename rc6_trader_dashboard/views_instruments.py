@@ -1,8 +1,13 @@
 """An exact identity drill-down; source evidence stays independently attributed."""
 from .components import CHOOSE_INSTRUMENT, definition_list, detail, fields, instrument_search, notice
 from .datasets import contracts, instrument_market
-from .view_common import render_table, CATALOG, catalog_detail
-from .views_trading import family_detail_fields as family_fields, published_family_detail
+from .view_common import render_table, catalog_detail as base_catalog_detail
+from .views_trading import (TRADING_CATALOG as CATALOG, TRADING_CATALOG_DETAIL, prepare_catalog,
+                            family_detail_fields as family_fields, published_family_detail)
+
+
+def catalog_detail(row):
+    return (*TRADING_CATALOG_DETAIL[:2], *base_catalog_detail(row))
 
 
 def _market_detail(row):
@@ -22,7 +27,7 @@ def _market_detail(row):
 def render(p, destination, tab):
     iol_profile = getattr(p, "market_provider", "PPI") == "IOL_REST"
     if tab in {"buscador", "ficha"}:
-        page = p.catalog()
+        page = prepare_catalog(p.catalog())
         if tab == "ficha" and p.filters.get("identity") and len(page.rows) == 1:
             row = page.rows[0]
             return (notice("La admisión PAPER se decide en rueda con los datos de mercado, el contrato, la estrategia, la sesión y el riesgo de esta identidad.")
@@ -32,7 +37,7 @@ def render(p, destination, tab):
         selector = instrument_search(p.filters.get("q", "")) if tab == "buscador" else CHOOSE_INSTRUMENT
         return selector + render_table(p, destination, tab, page, "Identidades del catálogo", CATALOG, catalog_detail,
                             evidence=False,
-                            note="La identidad reúne ticker, familia, mercado, moneda y plazo. La aptitud proviene de la evaluación de catálogo y su motivo aparece en el detalle. " +
+                            note="La identidad reúne ticker, familia, mercado, moneda y plazo. La vigencia de la ficha, la procedencia del plazo y el registro de candidatos se leen por separado. La admisión PAPER se decide en rueda. " +
                             ("Las identidades históricas conservan su fuente original." if iol_profile else "Complementos no reemplazan la identidad PPI."))
     if tab == "mercado":
         return render_table(p, destination, tab, instrument_market(p), "Mercado & Liquidez · identidad exacta",
@@ -43,7 +48,7 @@ def render(p, destination, tab):
     title = "Contrato" if tab == "contrato" else "Evidencia por fuente"
     if page.reason == "SELECT_EXACT_IDENTITY_FOR_CONTRACT":
         return CHOOSE_INSTRUMENT + render_table(
-            p, destination, tab, page, title, CATALOG, catalog_detail, evidence=False,
+            p, destination, tab, prepare_catalog(page), title, CATALOG, catalog_detail, evidence=False,
             note="Elegí una identidad del catálogo para consultar sus recibos de contrato por fuente.")
     columns = fields("symbol|Ticker;source_class|Fuente contractual;state|Evidencia|status;observed_at|Observado|datetime")
     detail_fields = fields("contract|Datos del recibo contractual;evidence_hash|Hash de evidencia;"

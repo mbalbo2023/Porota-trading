@@ -48,24 +48,34 @@ def hold_reasons(p, session=None):
     day, params = p.daily_where("evaluated_at", session)
     before = len(store.errors)
     groups = store.query(f"""WITH causes AS (
-        SELECT CASE WHEN length(CAST(detail_json AS BLOB)) <= {JSON_LIMIT} AND json_valid(detail_json)
+        SELECT final_result, CASE WHEN length(CAST(detail_json AS BLOB)) <= {JSON_LIMIT} AND json_valid(detail_json)
                THEN json_extract(detail_json,'$.reason_code') END AS code
         FROM trade_gate_evaluations WHERE {day} AND julianday(evaluated_at)<=julianday(?)
           AND final_result IN ('HOLD','BLOCKED')
-    ), totals AS (SELECT code,count(*) AS n FROM causes GROUP BY code)
-        SELECT code,n,SUM(n) OVER () AS total FROM totals ORDER BY n DESC,code LIMIT 5""",
+    ), totals AS (SELECT code,count(*) AS n,SUM(final_result='BLOCKED') AS blocked FROM causes GROUP BY code)
+        SELECT code,n,SUM(n) OVER () AS total,SUM(blocked) OVER () AS blocked
+        FROM totals ORDER BY n DESC,code LIMIT 5""",
         (*params, p.now.isoformat()))
     if len(store.errors) != before:
         return "Falló la lectura de las decisiones HOLD/BLOCKED de la rueda."
+    motor = "HOLD del motor sin medición verificable."
+    if {"source", "action", "decided_at"} <= store.columns("paper_decisions"):
+        window, times = p.daily_where("decided_at", session)
+        counts = store.query(f"""SELECT COUNT(*) AS n FROM paper_decisions
+            WHERE source='PRODUCTION_PAPER' AND action='HOLD' AND {window}
+            AND julianday(decided_at)<=julianday(?)""", (*times, p.now.isoformat()))
+        if counts:
+            motor = f"HOLD del motor PAPER {counts[0]['n']}."
     if not groups:
-        return "El ledger registró 0 decisiones finales HOLD/BLOCKED en esta rueda."
-    total = groups[0]["total"]
+        return motor + " El ledger registró 0 decisiones finales HOLD/BLOCKED en esta rueda."
+    total, blocked = groups[0]["total"], groups[0]["blocked"]
     parts = []
     for item in groups:
         code = item["code"]
         label = code if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code) else "Sin código PIT publicable"
         parts.append(f"{label} {item['n']}/{total}")
-    return f"{total} decisiones HOLD/BLOCKED. Principales motivos registrados · " + " · ".join(parts)
+    return (f"{motor} Gates de admisión · BLOCKED {blocked} · HOLD {total - blocked}. "
+            f"Principales motivos de los {total} gates sin admisión · " + " · ".join(parts))
 
 
 def comparison_receipts(p):

@@ -213,6 +213,7 @@ TABLE_FIELDS = {
     "ppi_intraday_contract_state": "symbol asset_class market currency settlement state observations stable_overlap changed_closed_points last_source_at checked_at detail",
     "scalping_candidates": "id evaluated_at symbol asset_class market currency settlement action score price volume points reason economics_json",
     "paper_future_positions": "lifecycle_id symbol market currency settlement status opened_at closed_at",
+    "paper_spot_carry": "paper_id evaluated_at decision resume_at deadline_at reference_net receipt_json",
     "paper_family_lifecycle": "lifecycle_id family instrument currency state updated_at ledger_total metadata_json",
     "paper_family_lifecycle_events": "event_id lifecycle_id family from_state to_state amount occurred_at detail_json",
     "paper_cauciones": "paper_id request_id request_fingerprint source instrument_id currency principal annual_rate_fraction interest_days day_count_basis opened_at maturity_at settled_at status total_fees gross_interest fee_payment terms_json",
@@ -493,6 +494,40 @@ class Projection:
             return {"state": "UNAVAILABLE", "reason": "LIVE_SELECTION_NOT_APPLICABLE", "report": {}}
         from rc6_shadow_runtime.persistence import read_live_selection
         return read_live_selection(self.shadow_root, as_of=self.now)
+
+    @cached_property
+    def historical_selection(self):
+        """Read aggregate history only. Never reuse a past plan for live counts or admission."""
+        if self.live_selection.get("reason") != "LIVE_SELECTION_RELEASE_MISMATCH":
+            return {}
+        from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest
+        from rc6_shadow_runtime.selection_measurements import FIELDS
+        try:
+            envelope = EvidenceFiles(self.shadow_root, payload_limit=4 * 1024**2).read(LIVE_SELECTION_FILE)
+            if not isinstance(envelope, dict) or envelope.get("schema") != LIVE_SELECTION_SCHEMA:
+                return {}
+            report = envelope["report"]
+            source, tree = envelope["source_sha"], envelope["source_tree"]
+            if (any(not isinstance(k, str) or not re.fullmatch("[0-9a-f]{40}", k) for k in (source, tree))
+                    or (source, tree) == (os.getenv("POROTA_BUILD_SHA"), os.getenv("POROTA_CANDIDATE_TREE_SHA"))
+                    or envelope.get("status") == "FAIL_CLOSED" or digest(report) != envelope.get("sha256")
+                    or report.get("mode") != "SHADOW" or report.get("phase") != "OPEN"
+                    or report.get("status") != "SHADOW_OBSERVING" or report.get("source_database_effect") != "READ_ONLY"
+                    or report.get("factual_execution") != "NOT_CALLED" or report.get("real_routes") != "NOT_CALLED"
+                    or any(type(report.get(k)) is not int or report[k] != 0 for k in ("real_orders_sent", "provider_requests"))
+                    or age(report.get("as_of"), self.now) is None):
+                return {}
+            data = report["selection_measurements"]
+            currency = self.filters.get("currency") or "ARS"
+            cohort = data["by_currency"][currency]
+            if (data.get("schema") != "rc6.live-selection-measurements.v1" or data["as_of"] != report["as_of"]
+                    or data["entry_authority"] is not False or data["missing_plans"] != []
+                    or any(type(cohort.get(k)) is not int or not 0 <= cohort[k] <= cohort["evaluated"] for k in FIELDS)):
+                return {}
+            return {"as_of": report["as_of"], "source_sha": source, "source_tree": tree,
+                    "currency": currency, **{k: cohort[k] for k in FIELDS}}
+        except (EOFError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            return {}
 
     @cached_property
     def last_selection_failure(self):
@@ -852,7 +887,8 @@ class Projection:
         # Live selection counts contractual identities once across the two plans.
         live = self.live_cohort
         observation_channel = self.filters.get("channel") in {None, "UNIVERSE_SHADOW"}
-        if self.selection_due and observation_channel:
+        mismatch = self.market_provider == "IOL_REST" and self.live_selection.get("reason") == "LIVE_SELECTION_RELEASE_MISMATCH"
+        if (self.selection_due or mismatch) and observation_channel:
             for key, source in (("ELIGIBLE", "eligible"), ("TRADEABLE", "tradeable"), ("HOT", "hot"),
                                 ("WARM", "warm"), ("EXIT_PRIORITY", "exit_priority"),
                                 ("EVALUATED", "evaluated"), ("SIGNAL_EVALUATED", "signal_evaluated")):
@@ -901,6 +937,7 @@ class Projection:
         keys = [r["paper_id"] for r in page.rows]
         marks = {r["paper_id"]: r for r in s.by_keys("paper_position_marks", "paper_id", keys)}
         intents = {r["paper_id"]: r for r in s.by_keys("paper_exit_intents", "paper_id", keys)}
+        carry = {r["paper_id"]: r for r in s.by_keys("paper_spot_carry", "paper_id", keys)} if detailed else {}
         prior_errors = len(s.errors)
         sales = []
         partial_schema = "paper_id" in s.columns("paper_spot_sales")
@@ -954,6 +991,10 @@ class Projection:
             row["time_in_position_seconds"] = age(row.get("opened_at"), datetime.fromisoformat(end) if end else self.now)
             row["partial_sales"] = [r for r in sales if r["paper_id"] == row["paper_id"]]
             pk = row["paper_id"]
+            receipt = carry.get(pk, {})
+            if receipt:
+                from .paper_evidence import carry_terms
+                carry_terms(row, receipt, self.now)
             position_terms(row, fills.get(pk, []), samples.get(pk, {}), receipts,
                            triggers.get(pk, {}), assessments.get(pk, {}), s, self.now, detailed=detailed, deadline=window_deadline,
                            closed=closed, partial_source=partial_source)
@@ -1138,7 +1179,7 @@ class Projection:
                           ("currency", "family", "market", "strategy", "settlement", "q")
                           if self.filters.get(k)) or "todas las monedas y variantes"
         if page.total == 0:
-            page.empty_message = "0 posiciones PAPER abiertas en el corte · " + scope
+            page.empty_message = "0 posiciones PAPER abiertas en el corte de paper_positions · libro spot · " + scope
             return page
         balances = {r["currency"]: r for r in self.balances().rows}
         for row in page.rows:

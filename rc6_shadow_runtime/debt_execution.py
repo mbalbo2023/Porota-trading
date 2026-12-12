@@ -26,6 +26,8 @@ MARKET_FILE = Path(__file__).with_name("debt_market_20261205.json")
 MARKET_SHA256 = "7b228cf1dc73714539745556c9d02a127d7afb4b425eddcb2e6b9511bfe35af3"
 SCHEDULE_FILE = Path(__file__).with_name("debt_schedule_coverage_20261205.json")
 SCHEDULE_SHA256 = "2c2f83399cd2b45249713e804182513760e33f12082fad5bfa883ba4968c412e"
+SUPPLEMENT_FILE = Path(__file__).with_name("debt_schedule_coverage_20261212.json")
+SUPPLEMENT_SHA256 = "c7df5a96ef3c190c86ecf919f46fb790b5fc31f10b15b3f04977524575f628cc"
 OBSERVED = "OBSERVED_INPUT_MODEL"
 REPLAY = "HISTORICAL_REPLAY"
 FAMILIES = ("BONOS", "LETRAS", "OBLIGACIONES")
@@ -70,12 +72,31 @@ def _source_date(raw):
         raise ValueError("FI_SHADOW_CLOCK_OUT_OF_RANGE") from None
 
 
-@lru_cache(maxsize=1)
-def _coverage():
-    raw = SCHEDULE_FILE.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != SCHEDULE_SHA256:
+@lru_cache(maxsize=2)
+def _coverage(path=SCHEDULE_FILE, digest=SCHEDULE_SHA256):
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("FI_SHADOW_SCHEDULE_REFERENCE_DIGEST")
-    return {tuple(row["identity"]): row for row in json.loads(raw)["instruments"]}
+    result = {}
+    for row in json.loads(raw)["instruments"]:
+        key = tuple(row["identity"])
+        if key in result:
+            raise ValueError("FI_SHADOW_SCHEDULE_AMBIGUOUS")
+        result[key] = {**row, "schedule_sha256": digest}
+    return result
+
+
+def _coverage_at(at):
+    """A later provider lookup cannot retroactively fill an earlier decision."""
+    coverage = _coverage().copy()
+    for key, row in _coverage(SUPPLEMENT_FILE, SUPPLEMENT_SHA256).items():
+        if _source_date(row["known_at"]) > at:
+            continue
+        prior = coverage.get(key)
+        # An unavailable endpoint is not a contradiction of prior economics.
+        if "record" in row or not prior or "record" not in prior:
+            coverage[key] = row
+    return coverage
 
 
 def _exact(key, row):
@@ -119,7 +140,7 @@ def collect_debt_book(client, catalog, prior, rotation, now=None):
         return existing
     witnesses = {tuple(w["identity"]) for w in _market()["instruments"].values()}
     groups = _receipt_groups(prior, at)
-    coverage = _coverage()
+    coverage = _coverage_at(at)
     keys, routes = {}, {}
     for row in catalog:
         key = _key(row)
@@ -305,8 +326,10 @@ def _schedule(matched, source, key, fallback, at):
 def _archived_schedule(receipt, key, at):
     if not receipt or "record" not in receipt or _source_date(receipt["known_at"]) > at:
         return None
+    if tuple(receipt["identity"]) != key or _key(receipt["record"]) != key:
+        raise ValueError("FI_SHADOW_SCHEDULE_IDENTITY_MISMATCH")
     terms = _schedule([receipt["record"]], "IOL_MCP", key, None, at)
-    terms["reference"] = SCHEDULE_SHA256 + ":" + key[0]
+    terms["reference"] = receipt.get("schedule_sha256", SCHEDULE_SHA256) + ":" + key[0]
     return terms
 
 
@@ -630,7 +653,7 @@ def evaluate(sources, as_of):
             if isinstance(identity, list) and len(identity) == 5 and identity[1] in FAMILIES:
                 active.setdefault(tuple(identity), []).append(row)
     missing = {"lot": None, "known_at": None, "source_at": None, "flows": [], "reference": None}
-    coverage = _coverage()
+    coverage = _coverage_at(at)
     books = snapshot.get("fixed_income_shadow_books") or {}
     quoted = set()
     if isinstance(books, dict):
@@ -677,7 +700,7 @@ def evaluate(sources, as_of):
                     and _source_date(receipt["known_at"]) <= at):
                 reason = receipt["reason"]
                 case["source_at"] = receipt["known_at"]
-                case["evidence"].update(schedule_check=SCHEDULE_SHA256 + ":" + key[0],
+                case["evidence"].update(schedule_check=receipt["schedule_sha256"] + ":" + key[0],
                                         schedule_checked_at=receipt["known_at"])
                 _dated_price_scenarios(case, key, receipt)
             if len(opened) == 1:

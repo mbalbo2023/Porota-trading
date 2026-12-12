@@ -191,7 +191,10 @@ def _iol_gateway_scopes(store, *, now=None):
     with closing(store.connect()) as connection:
         rows = connection.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,settlement_source
             FROM financial_instrument_catalog WHERE status IN ('AVAILABLE','STALE')""").fetchall()
-    reference_keys = scan_keys | iol_gateway_identities(tuple(row[:5]) for row in rows)
+    venues = {key[:3] for key in scan_keys if key[3] in {"USD_MEP", "USD_CCL"}}
+    reference_keys = scan_keys | iol_gateway_identities(tuple(row[:5]) for row in rows
+        if not (row[3] == "USD" and row[6] in {"IOL_COMPLEMENTARY", "BYMA_PUBLIC_COMPLEMENTARY"}
+                and tuple(row[:3]) in venues))
     verified_t1 = iol_gateway_identities(tuple(row[:5]) for row in rows
         if row[2] == "BYMA" and row[4] == "A-24HS" and row[5:] == ("AVAILABLE", "PPI_FIELD"))
     opened, _ = store.exit_positions()

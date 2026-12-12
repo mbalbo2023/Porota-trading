@@ -151,11 +151,14 @@ class VisorFuturesFeed:
 
     def invalidate(self, state):
         with self.lock:
-            self.session = None
-            self.anchor = None
-            self.quotes.clear()
-            self.sequences.clear()
-            self.state = state
+            self._invalidate_locked(state)
+
+    def _invalidate_locked(self, state):
+        self.session = None
+        self.anchor = None
+        self.quotes.clear()
+        self.sequences.clear()
+        self.state = state
 
     def record(self, frame, at):
         if not isinstance(frame, str) or not frame.startswith("M:"):
@@ -176,13 +179,19 @@ class VisorFuturesFeed:
             previous = self.sequences.get(symbol, 0)
             if snapshot.sequence == previous:
                 existing = self.quotes.get(symbol)
+                # A conflicting anchor invalidates every contract which
+                # borrowed that stream clock, even if its own book is fresh.
+                anchor = self.anchor
+                if (anchor and anchor.symbol == symbol and anchor.sequence == previous
+                        and anchor.frame_sha256 != snapshot.frame_sha256):
+                    self._invalidate_locked("A3_VISOR_ANCHOR_CONFLICT")
+                    raise ValueError("A3_VISOR_ANCHOR_CONFLICT")
                 if existing and existing.a3_book_evidence["frame_sha256"] != snapshot.frame_sha256:
                     self.quotes.pop(symbol, None)
                 return
             if snapshot.sequence < previous:
                 # Invalidate every book before the transport reconnects.
-                self.quotes.clear()
-                self.session = None
+                self._invalidate_locked("A3_VISOR_SEQUENCE_REGRESSED")
                 raise ValueError("A3_VISOR_SEQUENCE_REGRESSED")
             self.sequences[symbol] = snapshot.sequence
             trade = snapshot.trade_at
@@ -199,6 +208,7 @@ class VisorFuturesFeed:
                 "subscribed_at": self.subscribed_at.isoformat(), "sequence": snapshot.sequence,
                 "anchor_symbol": self.anchor.symbol, "anchor_trade_at": self.anchor.trade_at.isoformat(),
                 "anchor_received_at": self.anchor.received_at.isoformat(),
+                "anchor_sequence": self.anchor.sequence, "anchor_frame_sha256": self.anchor.frame_sha256,
                 "frame_sha256": snapshot.frame_sha256,
             }
             stamp = at.isoformat()

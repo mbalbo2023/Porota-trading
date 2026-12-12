@@ -423,6 +423,45 @@ def _signal_lab_rows(p):
                 reason, empty_message="El corte verificable no contiene cohortes en este alcance.")
 
 
+def family_routing_page(p, payload, report_at):
+    """Distinguish the durable compact V2 receipt from live strategy metrics."""
+    source = "committed SHADOW · family_routing"
+    header = payload if isinstance(payload, dict) else {}
+    version = header.get("schema")
+    rejected = Page(source, offset=p.offset, as_of=report_at,
+                    reason="El esquema o las filas de enrutamiento SHADOW no son verificables.")
+    if version not in (None, "RC6_SHADOW_FAMILY_RUNTIME_V2"):
+        return rejected
+    if version:
+        payload = header.get("families")
+    elif header:
+        payload = next((header[k] for k in ("rows", "families", "evaluations", "registry")
+                        if isinstance(header.get(k), list)), None)
+    if not isinstance(payload, list):
+        return rejected
+    for row in payload:
+        if (not isinstance(row, dict) or not isinstance(row.get("family"), str) or not row["family"].strip()
+                or not isinstance(row.get("status"), str) or not row["status"].strip()
+                or row.get("entry_authority", False) is not False):
+            return rejected
+        if version and (type(row.get("catalog_count")) is not int or row["catalog_count"] < 0
+                        or row.get("entry_authority") is not False):
+            return rejected
+    partial = (not version or header.get("instruments_scope") == "FULL_COMPUTED_AUDIT"
+               or any(not row.get("strategy") for row in payload))
+    stamp = header.get("as_of") or report_at
+    rows = []
+    for item in payload:
+        rows.append({**item, "source": source, "schema": version,
+                     "as_of": item.get("as_of") or stamp, "mode": "SHADOW", "entry_authority": False,
+                     "source_authority": item.get("source_authority") or header.get("source_authority")})
+    reason = ("Recibo parcial por familia. Sólo se muestran campos publicados. La ausencia de estrategia, "
+              "aptitud o resultados económicos no equivale a cero." if partial else
+              "Enrutamiento por familia sin autoridad de entrada PAPER.")
+    return Page(source, rows[p.offset:p.offset+10], len(rows), "PARTIAL" if partial else "AVAILABLE",
+                p.offset, stamp, reason)
+
+
 def shadow_rows(p, kind):
     if kind in {"signals", "experiments"}:
         return _signal_lab_rows(p)
@@ -433,7 +472,9 @@ def shadow_rows(p, kind):
     live_selection = live and live["state"] == "LIVE_SELECTION"
     cut = live if live_selection else p.shadow
     source_scope = "Selección SHADOW en rueda" if live_selection else "committed SHADOW"
-    if not live_selection and (not p.shadow_fresh or (live and getattr(p, "selection_due", False))):
+    mismatch = ((live or {}).get("reason") == "LIVE_SELECTION_RELEASE_MISMATCH"
+                and kind not in {"families", "strategies"})
+    if not live_selection and (mismatch or not p.shadow_fresh or (live and getattr(p, "selection_due", False))):
         return Page("CURRENT.json → committed SHADOW generation", state=UNKNOWN,
                     offset=p.offset, reason=(live or {}).get("reason") or cut.get("reason") or "SHADOW_CUT_NOT_FRESH")
     report = cut["report"]
@@ -444,12 +485,15 @@ def shadow_rows(p, kind):
     measured_plans = measures.get("plans") or {}
     if live_selection and kind in {"families", "strategies"}:
         routing = measures.get("families")
-        if not isinstance(routing, list):
+        if not isinstance(routing, list) or any(
+                not isinstance(item, dict) or not isinstance(item.get("family"), str) or not item["family"]
+                or item.get("entry_authority", False) is not False for item in routing):
             return Page(source_scope, as_of=report.get("as_of"), reason="LIVE_FAMILY_ROUTING_NOT_PUBLISHED")
         inventory = family_catalog_counts(p)
         for item in routing:
             family = item["family"]
             rows.append({**item, **inventory.get(family, {}), "source": source_scope,
+                         "entry_authority": False, "as_of": item.get("as_of") or report.get("as_of"),
                          "blocker": ("El registro mantiene variantes en pausa explícita." if inventory.get(family, {}).get("paused")
                                      else "La admisión PAPER se comprueba por variante en su motor."),
                          "cadence": item.get("cadence_class"),
@@ -481,8 +525,16 @@ def shadow_rows(p, kind):
                         native = json_object(json_object(capacity.get("observation")).get("equity_dispatch"))
                         if native.get("status") in {"APPLIED", "BASELINE"}:
                             dispatch = {key: native[key] for key in
-                                        ("funded_dispatch_limit", "applied_limit", "promoted_slots")
+                                        ("funded_dispatch_limit", "applied_limit", "promoted_slots",
+                                         "promoted_started", "promoted_fresh")
                                         if type(native.get(key)) is int and native[key] >= 0}
+                            dispatch["status"] = native["status"]
+                            for key in ("promoted_by_reason", "excluded_by_reason"):
+                                counts = native.get(key)
+                                if isinstance(counts, dict) and all(
+                                        isinstance(k, str) and re.fullmatch("[A-Z][A-Z0-9_]{0,95}", k)
+                                        and type(n) is int and n >= 0 for k, n in counts.items()):
+                                    dispatch[key] = counts
                             reasons = native.get("reason_codes")
                             if (isinstance(reasons, list) and reasons and isinstance(reasons[0], str)
                                     and re.fullmatch("[A-Z][A-Z0-9_]{1,95}", reasons[0])):
@@ -604,6 +656,8 @@ def shadow_rows(p, kind):
         name = {"families": "family_routing",
                 "exits": "economic_exit_lab", "event-risk": "event_risk", "strategies": "family_routing"}[kind]
         payload = report.get(name)
+        if name == "family_routing" and payload is not None:
+            return family_routing_page(p, payload, report.get("as_of"))
         if isinstance(payload, dict):
             groups = [payload[key] for key in ("rows", "families", "evaluations", "registry")
                       if isinstance(payload.get(key), list)]
@@ -844,7 +898,14 @@ def logs(p):
         rows = []
         for line in lines:
             clean = "[REDACTED] sensitive log line" if re.search(r"(?i)\b(authorization|bearer|token|api[_-]?key|secret|password|cookie|account[_-]?id|cbu|cuit)\b", line) else line
-            rows.append({"line": clean[:1500], "source": "sanitized observer.log tail", "state": "HISTORICAL_LOG"})
+            stamp = re.search(r"(?<![0-9])\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", clean)
+            release = re.search(r"\b(?:source_sha|build_sha|deployment_sha|release_sha)[=: ]+([a-f0-9]{40})\b", clean)
+            wait = re.search(r"\b(?:sqlite_write_wait_ms|write_wait_ms)[=: ]+([0-9]+(?:\.[0-9]+)?)\b", clean)
+            rows.append({"line": clean[:1500], "source": "sanitized " + target.name + " tail",
+                         "state": "HISTORICAL_LOG", "as_of": utc_clock(stamp[0]) if stamp else None,
+                         "as_of_reason": "La línea carece de hora con zona verificable.",
+                         "release": release[0] if release else "Sin SHA explícito en la línea.",
+                         "wait_ms": wait[1] if wait else None})
         return Page("bounded sanitized log snapshot (10 lines / 64 KiB tail)", rows, len(rows), "AVAILABLE")
     except OSError:
         return Page("sanitized log snapshot", reason="LOG_NOT_PUBLISHED")
@@ -859,6 +920,8 @@ def family_summary(p):
         return Page("catálogo y registro de aptitud", reason="CANONICAL_READINESS_NOT_PUBLISHED")
     rows = [
         {**group, "family": family, "candidates": group.get("catalog_variants"),
+         "readiness_as_of_reason": ("Sin evaluaciones de esta familia en el registro."
+                                    if group.get("ledger_rows") == 0 else "Sin fecha verificable de aptitud."),
          "as_of": group.get("readiness_as_of"), "source": "financial_instrument_catalog · candidate_identity_v2",
          "scope": "Variantes de catálogo agrupadas por familia",
          "reason": "Inventario físico y evaluación de aptitud por familia."}

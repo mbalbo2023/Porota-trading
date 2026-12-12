@@ -154,6 +154,7 @@ class DailyRisk:
                 fund_before = fund_risk_snapshot(self.store, currency, start, connection=c, exclusive=True)
                 fund_now = fund_risk_snapshot(self.store, currency, at, connection=c)
                 before = realized = today_realized = unrealized = ZERO
+                missing_spot_reference = False
                 carry = future_before["carry"] or future_before["stale"] or fund_before["unpriced"]
                 stale = future_now["stale"] or future_now["carry"] or fund_now["stale"]
                 for p in rows:
@@ -163,15 +164,28 @@ class DailyRisk:
                         raise ValueError('Ledger con fechas futuras o invertidas')
                     if p['status'] not in {'OPEN','CLOSED'} or (p['status']=='CLOSED') != bool(closed):
                         raise ValueError('Estado y fecha del ledger incompatibles')
+                    reference = None
+                    prior_net = ZERO
                     if opened < start and (not closed or closed >= start):
-                        carry = True
+                        if p['asset_class'] in {'ACCIONES', 'CEDEARS'}:
+                            from rc6_spot_carry import prior_session_reference
+                            # Each virtual sale and the residual lot receive only
+                            # their own share of the frozen prior-session net.
+                            reference = prior_session_reference(c, p, start)
+                            if reference is None:
+                                missing_spot_reference = carry = True
+                            else:
+                                prior_net = decimal_value(reference, 'referencia neta spot')
+                                before += prior_net
+                        else:
+                            carry = True
                     if closed:
                         net = decimal_value(p['net_pnl'],'PnL cerrado')
                         realized += net
                         if closed < start:
                             before += net
                         else:
-                            today_realized += net
+                            today_realized += net - prior_net
                         continue
                     q = (quotes or {}).get(p['symbol']) or self.store.latest_quote(p)
                     valid = False
@@ -193,7 +207,14 @@ class DailyRisk:
                         continue
                     factor = self.broker._position_multiplier(p)
                     qty = decimal_value(p['quantity'],'cantidad',positive=True)
-                    exit_price = (q.bid*(1-self.broker.slippage)).quantize(Decimal('0.0001'))
+                    if reference is not None:
+                        # Match the sell grid used by the prior mark and PAPER
+                        # execution. A flat bid must not produce a rounding gap.
+                        grid = (q.contract if q.contract and q.contract.price_tick is not None
+                                else self.broker._position_spot_grid(p))
+                        exit_price = self.broker._spot_fill_price(q.bid, side="SELL", contract=grid, at=at)
+                    else:
+                        exit_price = (q.bid*(1-self.broker.slippage)).quantize(Decimal('0.0001'))
                     fi_view = self.broker._fi_position_at(c, p, at)
                     if fi_view is not None:
                         from rc6_fixed_income_portfolio_bridge import valuation_at
@@ -235,6 +256,10 @@ class DailyRisk:
                 candidate = capital + before + sum((caucion_pnl(p,start,exclusive=True) for p in cauciones),ZERO)
                 baseline = ((Decimal(previous['baseline_equity']) if previous['baseline_equity'] is not None else None)
                             if previous else candidate if not carry else None)
+                # A cached baseline does not replace a missing carry receipt.
+                # Keep the persisted opening basis immutable even on failure.
+                if missing_spot_reference:
+                    baseline = None
                 if baseline is not None:
                     budget = baseline*self.limit_pct/100
                 if not stale:
@@ -242,6 +267,8 @@ class DailyRisk:
                     daily = equity-baseline if baseline is not None else None
                 if capital != saved_capital or (previous and Decimal(previous['limit_pct']) != self.limit_pct):
                     state, detail = 'CONFIG_CHANGED', 'Capital cambiado o límite cambiado durante el día; requiere conciliación'
+                elif missing_spot_reference:
+                    state, detail = 'BASELINE_UNAVAILABLE', 'Posición spot sin referencia neta conciliada de la rueda anterior'
                 elif baseline is None:
                     state, detail = 'BASELINE_UNAVAILABLE', 'Posiciones al inicio del día sin base conciliada'
                 elif baseline <= 0 or capital <= 0:

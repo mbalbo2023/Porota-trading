@@ -58,6 +58,10 @@ def init_schema(store):
           paper_id TEXT PRIMARY KEY REFERENCES paper_positions(paper_id),
           state TEXT NOT NULL, cause TEXT, due_at TEXT, blocked_reason TEXT NOT NULL,
           supervised_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS paper_spot_carry(
+          paper_id TEXT PRIMARY KEY REFERENCES paper_positions(paper_id),
+          evaluated_at TEXT NOT NULL, decision TEXT NOT NULL CHECK(decision IN ('CARRY','EXIT')),
+          resume_at TEXT, deadline_at TEXT, reference_net TEXT, receipt_json TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS paper_exit_triggers(
           paper_id TEXT PRIMARY KEY REFERENCES paper_positions(paper_id),
           cause TEXT NOT NULL, evaluated_at TEXT NOT NULL, book_at TEXT NOT NULL,
@@ -156,7 +160,7 @@ class PositionExitSupervisor:
         with self.store.connect() as c:
             c.execute("INSERT OR REPLACE INTO paper_supervisor_state VALUES(1,?,?,?)", (at,state,detail))
 
-    def _persist(self, p, verdict, at, attempted=False, trigger=None, assessment=None):
+    def _persist(self, p, verdict, at, attempted=False, trigger=None, assessment=None, quote=None):
         with self.store.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             actual = c.execute("SELECT status FROM paper_positions WHERE paper_id=?", (p["paper_id"],)).fetchone()
@@ -200,7 +204,16 @@ class PositionExitSupervisor:
                 c.execute("""INSERT OR IGNORE INTO paper_exit_triggers
                   (paper_id,cause,evaluated_at,book_at,received_at,threshold_price,bid,bid_size,market_source)
                   VALUES(?,?,?,?,?,?,?,?,?)""", (p["paper_id"], cause, at, *trigger))
-            if cause and assessment is not None:
+            observed = False
+            if (assessment is not None and p.get("asset_class") in {"ACCIONES", "CEDEARS"}
+                    and (cause or assessment.get("book_at"))):
+                try:
+                    from rc6_spot_horizon import record_path
+                    observed = record_path(c, self, p, quote, at, assessment, previous, cause, attempted, verdict)
+                except Exception as exc:
+                    # A missing mark must never suppress a stop, retry or SELL.
+                    assessment["shadow_error"] = type(exc).__name__
+            if (cause or observed) and assessment is not None:
                 evidence = json.dumps({**assessment, "state": verdict.state, "detail": verdict.reason},
                                       ensure_ascii=False, separators=(",", ":"))
                 clock_us = utc_microseconds(at)
@@ -298,26 +311,15 @@ class PositionExitSupervisor:
             if cause and not (previous and previous["cause"]):
                 self._probe(p["paper_id"], "CONDITION", self.clock_fn(), cause)
             return self._persist(p, Verdict(p["paper_id"],state,cause,reason), at,
-                                 trigger=trigger, assessment=assessment)
+                                 trigger=trigger, assessment=assessment, quote=q)
         try:
             age = (utc_microseconds(at) - utc_microseconds(p["opened_at"])) / 60_000_000
             if age < 0:
                 return verdict("WATCH_INVALID_CLOCK", "Apertura posterior al reloj")
             assessment["eod_due"] = False
             if self.session_policy and self.session_policy.exit_due(p, at):
-                # EOD seguro por defecto: el motor queda flat al cierre.
-                # CARRY_ELIGIBLE es opt-in y no se activa en este deploy:
-                # solo conserva acciones/CEDEARs para una validacion posterior
-                # con cotizacion fresca, identidad consistente y riesgo vigente.
-                eod_policy = os.getenv("PAPER_EOD_POLICY", "FORCE_CLOSE").upper()
-                asset_class = str(p.get("asset_class") or "").upper()
-                carry_eligible = (
-                    eod_policy == "CARRY_ELIGIBLE"
-                    and asset_class in {"ACCIONES", "CEDEARS", "EQUITIES", "CEDEAR"}
-                )
-                if not carry_eligible:
-                    assessment["eod_due"] = True
-                    cause = cause or "EOD_PAPER"
+                assessment["eod_due"] = True
+                cause = cause or "EOD_PAPER"
             hold_limit = self.max_hold_minutes
             is_scalping = False
             try:
@@ -338,7 +340,22 @@ class PositionExitSupervisor:
                     if reviewed_hold <= 0:
                         return verdict("WATCH_INVALID_CLOCK", "Horizonte auditado anterior a la apertura")
                     hold_limit = min(hold_limit, reviewed_hold)
-            if age >= hold_limit:
+            if family in {"ACCIONES", "CEDEARS"}:
+                assessment["effective_hold_minutes"] = hold_limit
+            carry_active = False
+            if (assessment["eod_due"] and family in {"ACCIONES", "CEDEARS"} and not is_scalping
+                    and not (previous and previous["cause"])
+                    and os.getenv("PAPER_SPOT_CARRY_POLICY") == "RISK_CHECKED_NEXT_SESSION"):
+                try:
+                    from rc6_spot_carry import supervise_carry
+                    receipt = supervise_carry(self, p, q, at, hold_limit)
+                    assessment["spot_carry"] = receipt
+                    if receipt["decision"] == "CARRY":
+                        carry_active = receipt["active"]
+                        cause = None if carry_active else "OVERNIGHT_CARRY_EXIT"
+                except Exception as exc:
+                    assessment["carry_error"] = type(exc).__name__
+            if age >= hold_limit and not carry_active:
                 assessment["hold_cause"] = "SCALPING_MAX_HOLD_PAPER" if is_scalping else "MAX_HOLD_PAPER"
                 cause = cause or assessment["hold_cause"]
         except (ValueError, TypeError):
@@ -412,7 +429,7 @@ class PositionExitSupervisor:
             except Exception as exc:
                 self.store.event("TAKE_PROFIT_SHADOW_ERROR",
                                  f"{p['paper_id']}: {type(exc).__name__}")
-        if cause or price_cause:
+        if cause or price_cause or family in {"ACCIONES", "CEDEARS"}:
             # IOL's depth normalizer marks its own Quote IOL_REST. A metadata
             # catalog or a TEST_FIXTURE tag does not identify a market feed.
             source = "IOL_REST" if q.metadata_source == "IOL_REST" else None
@@ -429,7 +446,7 @@ class PositionExitSupervisor:
                     pass
             assessment.update(book_at=q.book_at, received_at=q.observed_at, threshold_price=threshold,
                               bid=str(bid), bid_size=str(size), market_source=source)
-            if not cause:
+            if not cause and price_cause:
                 cause = price_cause
                 trigger = (q.book_at, q.observed_at, threshold, str(bid), str(size), source)
         if not cause:

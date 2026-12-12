@@ -1,0 +1,318 @@
+"""One conditional PAPER continuation into the next audited BYMA session.
+
+No BUY, fill, cash credit, stop change or automatic renewal. Absence of proof
+keeps the EOD intent. The receipt is committed before supervision can defer it.
+"""
+from datetime import timedelta
+from decimal import Decimal
+import json
+
+import ak_byma_calendar as calendar
+from bs_instrument_contracts import aware_datetime, decimal_value
+from rc6_spot_horizon import TZ, _net_bid_mark
+
+KEY = ("paper_id", "symbol", "asset_class", "market", "currency", "settlement", "opened_at", "entry_price")
+POLICY = "RISK_CHECKED_NEXT_SESSION"
+
+
+def _next_day(day):
+    day += timedelta(days=1)
+    while day.year in calendar.ANIOS_AUDITADOS:
+        if calendar.es_dia_habil_operativo(day):
+            return day
+        day += timedelta(days=1)
+    raise ValueError("NEXT_SESSION_UNVERIFIED")
+
+
+def _persist(db, p, receipt):
+    receipt.update(schema="rc6.paper-spot-carry.v1", policy=POLICY, quantity=str(p["quantity"]),
+                   identity={k: p[k] for k in KEY})
+    payload = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+    db.execute("INSERT INTO paper_spot_carry VALUES(?,?,?,?,?,?,?)",
+               (p["paper_id"], receipt["evaluated_at"], receipt["decision"], receipt.get("resume_at"),
+                receipt.get("deadline_at"), receipt.get("reference_net"), payload))
+    db.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
+               (receipt["evaluated_at"], "PRODUCTION_PAPER", "PAPER_SPOT_CARRY", p["paper_id"], payload))
+
+
+def _validated(db, p, row):
+    data = json.loads(row["receipt_json"])
+    if (data.get("schema") != "rc6.paper-spot-carry.v1" or data.get("policy") != POLICY
+            or data["identity"] != {k: p[k] for k in KEY}
+            or p["asset_class"] not in {"ACCIONES", "CEDEARS"} or p["market"] != "BYMA"
+            or any(row[k] != data.get(k) for k in ("decision", "evaluated_at", "resume_at",
+                                                    "deadline_at", "reference_net"))
+            or row["decision"] != "CARRY" or data["reason"] != "QUALIFIED"):
+        raise ValueError("CARRY_BINDING_INVALID")
+    evaluated, resume, deadline = (aware_datetime(row[k]).astimezone(TZ)
+                                   for k in ("evaluated_at", "resume_at", "deadline_at"))
+    opened = aware_datetime(p["opened_at"]).astimezone(TZ)
+    if not (opened <= evaluated < resume < deadline and opened.date() == evaluated.date()
+            and _next_day(evaluated.date()) == resume.date() == deadline.date()):
+        raise ValueError("CARRY_CLOCK_INVALID")
+    root = db.execute("SELECT quantity,source,features_json FROM paper_positions WHERE paper_id=?",
+                      (p["paper_id"],)).fetchone()
+    if (not root or root["source"] != "PRODUCTION_PAPER" or root["quantity"] != data["quantity"]
+            or json.loads(root["features_json"]).get("execution_style") == "SCALPING_PAPER"
+            or not db.execute("""SELECT 1 FROM paper_events WHERE event_type='PAPER_SPOT_CARRY'
+                AND julianday(event_at)=julianday(?) AND paper_id=? AND detail=?""",
+                (row["evaluated_at"], p["paper_id"], row["receipt_json"])).fetchone()):
+        raise ValueError("CARRY_ORIGIN_INVALID")
+    return data
+
+
+def prior_session_reference(db, p, start):
+    """Allocate the frozen net mark across the ledger's virtual partial rows."""
+    try:
+        row = db.execute("SELECT * FROM paper_spot_carry WHERE paper_id=?", (p["paper_id"],)).fetchone()
+        if not row or row["decision"] != "CARRY":
+            return None
+        data = _validated(db, p, row)
+        start = aware_datetime(start).astimezone(TZ)
+        if not (aware_datetime(row["evaluated_at"]) < start <= aware_datetime(row["resume_at"])):
+            return None
+        original = decimal_value(data["quantity"], "original", positive=True)
+        quantity = decimal_value(p["quantity"], "qty", positive=True)
+        net = decimal_value(data["reference_net"], "net")
+        if quantity == original:
+            return net
+        if quantity < original:
+            # Allocate differences of cumulative marks so the last partial
+            # receives the exact residual even when the lot divides in thirds.
+            sale = dict(p).get("sale_fill_id")
+            if sale is None:
+                before = original - quantity
+            else:
+                before = sum((Decimal(item[0]) for item in db.execute(
+                    """SELECT f.quantity FROM paper_spot_sales s JOIN paper_fills f ON f.id=s.fill_id
+                       WHERE s.paper_id=? AND s.fill_id<?""", (p["paper_id"], sale))), Decimal(0))
+            after = before + quantity
+            if 0 <= before < after <= original:
+                return (net if after == original else net * after / original) - net * before / original
+    except (ValueError, AttributeError, KeyError, TypeError, ArithmeticError):
+        return None
+    return None
+
+
+def _bid_history(db, broker, p, q, now, policy):
+    """Source-dated bids from the exit reader. Never impute trades or opens."""
+    from rc6_signal_contracts import spaced_event_indices
+    start, end = policy.bounds(now, p)
+    buffer = timedelta(minutes=policy.exit_minutes)
+    cutoff = now - timedelta(minutes=broker.signal_window_minutes)
+    source = q.metadata_source
+    if source != "IOL_REST" and not (q.ppi_native_rest_book or {}).get("source") == "PPI":
+        raise ValueError("CARRY_BOOK_SOURCE_UNVERIFIED")
+    # Do not combine a different provider, listing, settlement or cash book.
+    rows = db.execute("""SELECT id,book_at,observed_at,bid,ask,bid_size,ppi_native_rest_book
+        FROM market_snapshots WHERE source='PRODUCTION_PAPER' AND symbol=? AND asset_class=?
+        AND market=? AND currency=? AND settlement=? AND metadata_source IS ?
+        AND book_at IS NOT NULL AND julianday(observed_at)<=julianday(?)
+        AND (julianday(book_at)>=julianday(?) OR
+            strftime('%H:%M',book_at,'-3 hours') BETWEEN ? AND ? OR
+            strftime('%H:%M',book_at,'-3 hours') BETWEEN ? AND ?)
+        ORDER BY id DESC""",
+        (p["symbol"],p["asset_class"],p["market"],p["currency"],p["settlement"],source,
+         now.isoformat(),cutoff.isoformat(), start.strftime("%H:%M"),(start+buffer).strftime("%H:%M"),
+         (end-buffer).strftime("%H:%M"),end.strftime("%H:%M")))
+    current, opens, closes, seen = {}, {}, {}, set()
+    qty = Decimal(p["quantity"])
+    for row in rows:
+        try:
+            ts = aware_datetime(row["book_at"]).astimezone(TZ)
+            observed = aware_datetime(row["observed_at"])
+            if ts in seen or observed > now:
+                continue
+            seen.add(ts)
+            if not ts <= observed <= ts + timedelta(seconds=broker.quote_max_age_seconds):
+                continue
+            if source != "IOL_REST" and json.loads(row["ppi_native_rest_book"] or "{}").get("source") != "PPI":
+                continue
+            bid = decimal_value(row["bid"], "bid", positive=True)
+            if (bid > decimal_value(row["ask"], "ask", positive=True) or
+                    decimal_value(row["bid_size"], "size", positive=True) * broker.participation < qty):
+                continue
+            if max(cutoff, start) <= ts <= now:
+                current[ts] = (row["id"], bid)
+            day = ts.date()
+            if not calendar.es_dia_habil_operativo(day):
+                continue
+            # The first valid observations in each buffer are kept, not the best.
+            local = ts.timetz().replace(tzinfo=None)
+            slot = (opens if start.time() <= local < (start + buffer).time()
+                    else closes if (end - buffer).time() <= local < end.time() else None)
+            if slot is not None and (day not in slot or ts < slot[day][0]):
+                slot[day] = (ts, row["id"], bid)
+        except (ValueError, TypeError, ArithmeticError):
+            continue
+    times = sorted(current)
+    indices = spaced_event_indices(times, broker.signal_min_samples,
+        minimum_gap_seconds=60, maximum_gap_seconds=broker.trade_max_age_seconds)
+    if (not indices or len(indices) < 3 or times[-1] != aware_datetime(q.book_at)
+            or current[times[-1]][1] != q.bid):
+        raise ValueError("CARRY_BID_SIGNAL_UNVERIFIED")
+    points = [current[times[i]] for i in indices]
+    pairs = []
+    for day, (_, close_id, close) in sorted(closes.items()):
+        if day < now.date() and (opening := opens.get(_next_day(day))):
+            pairs.append((close_id, opening[1], opening[2] / close - 1))
+    return points, pairs
+
+
+def _evaluate(supervisor, p, q, at, hold, receipt):
+    broker, policy = supervisor.broker, supervisor.session_policy
+    now = aware_datetime(at).astimezone(TZ)
+    opened = aware_datetime(p["opened_at"]).astimezone(TZ)
+    terms = json.loads(p["features_json"]).get("exit_policy", {})
+    if (terms.get("eod_disposition") != "REASSESS_AT_EOD" or p["source"] != "PRODUCTION_PAPER"
+            or terms.get("max_hold_minutes") != hold or not broker.daily_risk):
+        raise ValueError("CARRY_POLICY_NOT_FROZEN")
+    if opened.date() != now.date() or policy.execution_error(p, at):
+        raise ValueError("CARRY_WINDOW_MISSED")
+    _, close = policy.bounds(now, p)
+    remaining = opened + timedelta(minutes=hold) - close
+    if remaining.total_seconds() <= 0:
+        raise ValueError("MAX_HOLD_BEFORE_NEXT_SESSION")
+    tomorrow = now + (_next_day(now.date()) - now.date())
+    resume, end = policy.bounds(tomorrow, p)
+    deadline = min(resume + remaining, end - timedelta(minutes=policy.exit_minutes))
+    if not (aware_datetime(terms["eod_at"]) <= now < close < resume < deadline):
+        raise ValueError("CARRY_CLOCK_INVALID")
+    receipt.update(resume_at=resume.isoformat(), deadline_at=deadline.isoformat())
+    if (q is None or q.time_error(at, max_age_seconds=broker.quote_max_age_seconds)
+            or q.monetary_identity() != (p["currency"],p["market"])
+            or (q.symbol,q.asset_class,q.settlement) != (p["symbol"],p["asset_class"],p["settlement"])
+            or not Decimal(p["stop_price"]) < q.bid < Decimal(p["target_price"])):
+        raise ValueError("CARRY_BOOK_UNAVAILABLE_OR_EXIT_TRIGGER")
+    with broker.store.connect() as db:
+        points, pairs = _bid_history(db, broker, p, q, now, policy)
+    bids = [price for _, price in points]
+    momentum = (sum(bids[-3:]) / 3) / (sum(bids[-8:]) / len(bids[-8:])) - 1
+    spread = q.ask / q.bid - 1
+    score = min(Decimal(1), max(Decimal(0), Decimal("0.5") + momentum*40 - spread*10))
+    receipt.update(signal="SPACED_BID_MOMENTUM", snapshots=[i for i, _ in points],
+                   score=str(score), threshold=str(broker.score_threshold), spread=str(spread),
+                   gap_pairs=[[c,o,str(g)] for c,o,g in pairs])
+    if score < broker.score_threshold or momentum <= 0 or spread > Decimal("0.02"):
+        raise ValueError("CARRY_SIGNAL_NOT_POSITIVE")
+    if not pairs:
+        raise ValueError("CARRY_GAP_HISTORY_UNVERIFIED")
+    return [gap for _, _, gap in pairs]
+
+
+def _risk(db, broker, p, q, at, receipt, gaps):
+    from dh_paper_dynamic_risk_gate_hf6 import portfolio_capacity, position_stop_risk
+    currency = p["currency"]
+    if not broker.store.entry_book_binding(db, q):
+        raise ValueError("CARRY_BOOK_REVISED")
+    same_day = _net_bid_mark(db, broker, p, q, at)
+    reference = _net_bid_mark(db, broker, p, q, at, intraday=False)
+    qty = Decimal(p["quantity"])
+    factor = broker._position_multiplier(p)
+    # Conservative stress and mean use historical close->open BID ratios,
+    # not this position's future price. No gain above its standing target.
+    grid = q.contract if q.contract and q.contract.price_tick else broker._position_spot_grid(p)
+    def net(gap):
+        bid = min(q.bid * (1 + gap), Decimal(p["target_price"]))
+        price = broker._spot_fill_price(bid, side="SELL", contract=grid, at=at)
+        fee = broker._position_exit_fee_reserve(p, price * factor, qty, at=at, connection=db)
+        return (price - Decimal(p["entry_price"])) * qty * factor - Decimal(p["entry_cost"]) - fee
+    scenarios = [net(gap) for gap in gaps]
+    mean = sum(scenarios) / len(scenarios)
+    stress = max(Decimal(0), Decimal(reference["net_mark"]) - min(scenarios))
+    advantage = mean - Decimal(same_day["net_mark"]) - stress
+    receipt.update(reference_net=reference["net_mark"], immediate_exit_net=same_day["net_mark"],
+                   mark=reference, modeled_gap_net_mean=str(mean), gap_downside=str(stress),
+                   net_advantage_after_stress=str(advantage), bid=str(q.bid), book_at=q.book_at)
+    if advantage <= 0 or mean <= 0:
+        raise ValueError("CARRY_NET_AFTER_GAP_INSUFFICIENT")
+    if error := broker.daily_risk.admission_error(currency, at, connection=db, quotes={q.symbol:q}):
+        raise ValueError(error)
+    capacity = portfolio_capacity(broker, currency, at, connection=db, quotes={q.symbol:q})
+    capital, _ = broker._risk_capital(currency)
+    reserved = position_stop_risk(broker, p, connection=db)
+    worst_loss = max(Decimal(0), -min(scenarios))
+    # Preserve the original reservation and include prior gains at risk
+    # across every already-approved continuation in this currency.
+    if worst_loss > reserved or reserved > capital * broker.risk_pct:
+        raise ValueError("CARRY_RISK_EXCEEDS_RESERVE")
+    additional = max(Decimal(0), Decimal(reference["net_mark"]))
+    cash = broker._cash(as_of=at, currency=currency, connection=db, for_execution=True)
+    exposure = broker._future_exposure(currency, connection=db, as_of=at)
+    for lot in broker._positions_at(at, db)[0]:
+        if lot["currency"] == currency:
+            exposure += Decimal(lot["entry_price"]) * Decimal(lot["quantity"]) * broker._position_multiplier(lot)
+            previous = db.execute("SELECT reference_net FROM paper_spot_carry WHERE paper_id=? AND decision='CARRY'",
+                                  (lot["paper_id"],)).fetchone()
+            if previous:
+                additional += max(Decimal(0), Decimal(previous[0]))
+    if capacity.open_stop_risk + capacity.realized_loss_consumed + additional > capacity.soft_stop_budget:
+        raise ValueError("CARRY_SHARED_RISK_EXCEEDS_RESERVE")
+    receipt.update(gains_at_risk=str(additional), cash=str(cash), exposure=str(exposure), stop_reserve=str(reserved),
+                   stressed_loss=str(worst_loss), capital=str(capital))
+    if (cash < Decimal(reference["exit_cost"]) or exposure > capital * broker.max_total_exposure_pct
+            or Decimal(p["entry_price"]) * qty * factor > capital * broker.max_position_pct):
+        raise ValueError("CARRY_CASH_OR_EXPOSURE")
+
+
+def _resume(db, supervisor, p, q, at, row, hold):
+    if row["decision"] != "CARRY":
+        return {"decision":"EXIT", "reason":json.loads(row["receipt_json"])["reason"]}
+    saved = _validated(db, p, row)
+    now = aware_datetime(at)
+    resume, deadline = aware_datetime(saved["resume_at"]), aware_datetime(saved["deadline_at"])
+    result = {k:saved[k] for k in ("decision","reason","resume_at","deadline_at","evaluated_at")}
+    result["active"] = False
+    if now < aware_datetime(saved["evaluated_at"]) or saved.get("max_hold_minutes") != hold:
+        return dict(result, reason="CARRY_POLICY_OR_CLOCK_CHANGED")
+    if now >= deadline:
+        return dict(result, reason="CARRY_DEADLINE_REACHED")
+    if supervisor.session_policy.execution_error(p, at):
+        return dict(result, active=now < resume, reason="AWAIT_NEXT_SESSION")
+    # In the trading window a newly latched risk stop takes precedence.
+    risk = supervisor.broker.daily_risk
+    if not risk:
+        return dict(result, reason="CARRY_RISK_UNAVAILABLE")
+    if now >= resume and (not q or q.time_error(at, max_age_seconds=supervisor.broker.quote_max_age_seconds)
+                          or aware_datetime(q.book_at) < resume):
+        return dict(result, reason="CARRY_RESUME_BOOK_UNVERIFIED")
+    day = now.astimezone(TZ).date().isoformat()
+    latest = db.execute("SELECT state FROM paper_daily_risk WHERE day=? AND currency=?",
+                        (day,p["currency"])).fetchone()
+    if not latest or latest["state"] != "READY":
+        return dict(result, reason="CARRY_RISK_NOT_READY")
+    return dict(result, active=True, reason="CARRY_REVALIDATED")
+
+
+def supervise_carry(supervisor, p, q, at, hold):
+    """At most one decision per paper_id, serialized with intents and fills."""
+    broker = supervisor.broker
+    query = "SELECT * FROM paper_spot_carry WHERE paper_id=?"
+    with broker.store.connect() as db:
+        existing = db.execute(query, (p["paper_id"],)).fetchone()
+        if existing:
+            return _resume(db, supervisor, p, q, at, existing, hold)
+    receipt = {"evaluated_at":at, "decision":"EXIT", "max_hold_minutes":hold}
+    try:
+        gaps = _evaluate(supervisor, p, q, at, hold, receipt)
+    except (KeyError, ValueError, ArithmeticError, TypeError) as exc:
+        receipt["reason"] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+    with broker.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        existing = db.execute(query, (p["paper_id"],)).fetchone()
+        if existing:
+            return _resume(db, supervisor, p, q, at, existing, hold)
+        root = db.execute("""SELECT p.status,p.quantity,x.cause,x.supervised_at FROM paper_positions p
+            LEFT JOIN paper_exit_intents x USING(paper_id) WHERE p.paper_id=?""", (p["paper_id"],)).fetchone()
+        if (not root or root["status"] != "OPEN" or root["cause"] or
+                (root["supervised_at"] and aware_datetime(root["supervised_at"]) > aware_datetime(at))):
+            return {"decision":"EXIT", "reason":"EXISTING_INTENT_OR_CHANGED_POSITION"}
+        if "reason" not in receipt:
+            try:
+                _risk(db, broker, p, q, at, receipt, gaps)
+                receipt.update(decision="CARRY", reason="QUALIFIED")
+            except (KeyError, ValueError, ArithmeticError, TypeError) as exc:
+                receipt["reason"] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        _persist(db, p, receipt)
+    return {k:v for k,v in dict(receipt, active=receipt["decision"] == "CARRY").items()
+            if k in ("decision","active","reason","resume_at","deadline_at","evaluated_at")}

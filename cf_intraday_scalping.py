@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import aware_datetime, decimal_value, family_name, utc_microseconds
 from rc6_operator_family_hold import paper_entry_hold_reason
+from rc6_scalping_clock import closed_minutes
 from rc6_signal_contracts import (
     CONFIRMED_INTRADAY_PRICE_STATES,
     CONFIRMED_INTERVAL_VOLUME,
@@ -49,7 +50,8 @@ SCALPING_HEALTHY_RUNTIME_STATES = frozenset({"RUNNING", "WAITING_MARKET"})
 # 24-row batch, eight permanent focus symbols left only ~16 rotation slots and
 # the current ~1.2k request universe needed ~447 minutes for two passes: longer
 # than the regular 390-minute BYMA PAPER session. 40 is the already-supported
-# upper bound and leaves enough capacity even with the focus/open-position set.
+# PPI upper bound. For IOL this is only the fallback when the measured
+# selection is unavailable. Verified capacity can move the batch either way.
 DEFAULT_INTRADAY_SCAN_SECONDS = 180
 DEFAULT_INTRADAY_BATCH_LIMIT = 40
 # A newly fetched minute must be current when an entry is evaluated/promoted.
@@ -1168,6 +1170,9 @@ def evaluate_candidate(store, record, *, at, iol_windows=None):
                 economics["passed"] = None if exact_etf else True
         except (ValueError, TypeError, InvalidOperation) as exc:
             reason = str(exc) or type(exc).__name__
+    if iol and window:
+        economics["minute_shadow"] = closed_minutes(
+            window, at, comparison=economics.get("intraday_cost_comparison"))
     evaluated = _stamp(at)
     with store.connect() as connection:
         register_exact_time(connection)
@@ -1238,6 +1243,8 @@ def _record_native_entry_snapshot(connection, record, points, quote, contract, *
         score=str(score), reason=reason, strategy_id="SCALPING_BASELINE", strategy_version=config["version"],
         signal_at=evaluated, decision_at=evaluated, configuration_fingerprint=digest(config),
         entry_signal_inputs=inputs, economics=economics, git_sha=os.getenv("POROTA_BUILD_SHA"))
+    from rc6_shadow_profiles import freeze_at_decision
+    freeze_at_decision(snapshot, scalping_config=config)
     encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     connection.execute("""INSERT OR IGNORE INTO decision_evidence_snapshots
         (decision_key,captured_at,schema_version,payload_sha256,payload_json) VALUES(?,?,?,?,?)""",
@@ -1413,10 +1420,16 @@ def promote_paper_candidate(store, record, *, at):
 
 
 def _heartbeat(store, *, at, state, cursor, selected=0, successful=0, failed=0,
-               inserted=0, confirmed=0, candidates=0, detail="", iol_cycle=None):
+               inserted=0, confirmed=0, candidates=0, detail="", iol_cycle=None, pending_cycles=None):
     # A health write must not kill the independent scanner during a transient
     # SQLite writer lock. Its durable heartbeat will become stale and the
     # runtime audit will still fail closed if contention persists.
+    # Only cycle receipts are retried. Never replay a decision or backdate a
+    # recovered worker heartbeat. A process crash can still lose queued rows.
+    backlog = pending_cycles if pending_cycles is not None else []
+    if iol_cycle is not None:
+        backlog.append((iol_cycle["attempted_at"], _stamp(at), iol_cycle["evaluated_count"], detail))
+    logger = logging.getLogger("intraday_scalping")
     for attempt in range(3):
         try:
             with closing(sqlite3.connect(store.path, timeout=0.4)) as connection:
@@ -1433,10 +1446,9 @@ def _heartbeat(store, *, at, state, cursor, selected=0, successful=0, failed=0,
                       VALUES(1,?,?,?,?,?,?,?,?,?,?,?)""",
                       (_stamp(at),state,cursor,selected,successful,failed,inserted,confirmed,
                        candidates,real_orders,detail))
-                    if iol_cycle is not None:
-                        connection.execute("""INSERT OR REPLACE INTO intraday_scalping_iol_cycles
-                            (attempted_at,completed_at,evaluated_count,detail) VALUES(?,?,?,?)""",
-                            (iol_cycle["attempted_at"], _stamp(at), iol_cycle["evaluated_count"], detail))
+                    if backlog:
+                        connection.executemany("""INSERT OR REPLACE INTO intraday_scalping_iol_cycles
+                            (attempted_at,completed_at,evaluated_count,detail) VALUES(?,?,?,?)""", backlog)
                         # Keep the whole ART session even on a busy confirmation feed.
                         session_start = aware_datetime(at).astimezone(TZ).replace(
                             hour=0, minute=0, second=0, microsecond=0)
@@ -1444,6 +1456,11 @@ def _heartbeat(store, *, at, state, cursor, selected=0, successful=0, failed=0,
                             WHERE attempted_at < ? AND attempted_at < (SELECT attempted_at
                             FROM intraday_scalping_iol_cycles ORDER BY attempted_at DESC
                             LIMIT 1 OFFSET 1023)""", (_stamp(session_start),))
+            recovered = len(backlog) - int(iol_cycle is not None)
+            backlog.clear()
+            if recovered or attempt:
+                logger.info("SCALPING_HEARTBEAT_RECOVERED at=%s retries=%d recovered_cycles=%d",
+                            _stamp(at), attempt, recovered)
             return True
         except sqlite3.OperationalError as exc:
             code = str(getattr(exc, "sqlite_errorname", "") or "").upper()
@@ -1451,7 +1468,8 @@ def _heartbeat(store, *, at, state, cursor, selected=0, successful=0, failed=0,
                 raise
             if attempt < 2:
                 time.sleep(0.1 * (attempt + 1))
-    logging.getLogger("intraday_scalping").warning("SCALPING_HEARTBEAT_SQLITE_CONTENTION")
+    logger.warning("SCALPING_HEARTBEAT_SQLITE_CONTENTION at=%s state=%s attempts=3 pending_cycles=%d",
+                   _stamp(at), state, len(backlog) if pending_cycles is not None else 0)
     return False
 
 
@@ -1512,8 +1530,22 @@ def _merge_iol_stream_windows(reader, store, windows, priority, at, *, watch=Non
         else:
             if watch is not None:
                 watch[key] = snapshot["id"] if snapshot else 0
-            if not quote or not iol_intraday.quote_matches(quote, live) or _book_time_error(quote, at):
+            confirmation = ("NO_CURRENT_BOOK" if not quote else
+                            "IOL_SCALPING_CURRENT_MISMATCH" if not iol_intraday.quote_matches(quote, live)
+                            else _book_time_error(quote, at))
+            if confirmation:
                 vetoes[key] = "IOL_SCALPING_REST_CONFIRMATION_PENDING"
+                # Distinguish an absent pair from a lagged REST trade or a
+                # stale book without using either as a substitute for WS.
+                timing = live["confirmation_pending"] = {"reason": confirmation}
+                if quote and quote.metadata_source == "IOL_REST":
+                    try:
+                        if aware_datetime(quote.observed_at) <= at:
+                            timing["ws_minus_rest_seconds"] = (
+                                live["fresh_trade_at"] - aware_datetime(quote.trade_at)).total_seconds()
+                            timing["book_age_seconds"] = (at - aware_datetime(quote.book_at)).total_seconds()
+                    except (ValueError, TypeError, OverflowError):
+                        pass
     return vetoes
 
 
@@ -1570,6 +1602,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
     watched = {}
     confirmations = ()
     evaluated_trades = {}
+    pending_cycles = []
     try:
         while not stop.is_set():
             at = aware_datetime(clock_fn())
@@ -1578,7 +1611,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 evaluated_trades.clear()
                 confirmations = ()
                 _heartbeat(store, at=at, state="WAITING_MARKET", cursor=0,
-                           detail="IOL REST · espera rueda PAPER")
+                           detail="IOL REST · espera rueda PAPER", pending_cycles=pending_cycles)
                 stop.wait(20)
                 continue
             attempted = at
@@ -1588,6 +1621,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                                     if 0 <= (at - trade).total_seconds() <= INTRADAY_SOURCE_MAX_AGE_SECONDS}
                 deadline = time.monotonic() + min(interval, 60)
                 cycle_capacity = {"batch_limit": batch_limit, "base_batch_limit": batch_limit,
+                                  "limit_source": "BASELINE",
                                   "capacity_reason": "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"}
             evaluated, admitted, confirmed, candidates = [], {}, 0, 0
             repeated = set()
@@ -1598,6 +1632,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 priority, priority_source = None, "BASELINE"
                 priority_reason = "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"
                 shadow_priority = ()
+                deferred = {}
                 try:
                     if reader is None:
                         reader = connect_iol_gateway_reader(store.path, consumer="scalping")
@@ -1606,44 +1641,67 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                         priority_source = "IOL_WEBSOCKET"
                         priority_reason = "IOL_NEW_REST_CONFIRMATION"
                     else:
+                        # The transport bounds its own local ranking. The release
+                        # batch is a fallback, never proof of provider capacity.
+                        ranking = getattr(reader, "scalping_ranking_limit", None)
+                        ranking = ranking if type(ranking) is int and ranking > 0 else None
+                        ceiling = ranking if ranking and batch_limit == DEFAULT_INTRADAY_BATCH_LIMIT else batch_limit
+                        if ranking:
+                            ceiling = min(ceiling, ranking)
+                            cycle_capacity.update(ranking_limit=ranking, batch_limit=min(batch_limit, ranking))
+                            if ranking < batch_limit:
+                                cycle_capacity["limit_source"] = "TRANSPORT"
                         metrics = getattr(reader, "metrics", None)
                         if isinstance(metrics, dict):
                             at = aware_datetime(clock_fn())
                             capacity, report = iol_capacity.read_paper_selection(store, metrics, as_of=at)
                             at = aware_datetime(clock_fn())
                             shadow, reason = iol_capacity.paper_scalping_priority(
-                                capacity, report, as_of=at, limit=batch_limit)
+                                capacity, report, as_of=at, limit=ceiling)
                             cycle_capacity["capacity_reason"] = reason
                             if shadow is not None:
                                 shadow_priority = shadow
-                                cycle_capacity.update(batch_limit=min(batch_limit, capacity["safe_limit"]),
+                                cycle_capacity.update(batch_limit=min(ceiling, capacity["safe_limit"]),
+                                                      measured_safe_limit=capacity["safe_limit"],
+                                                      limit_source=("CAPACITY" if capacity["safe_limit"] <= ceiling
+                                                          else "TRANSPORT" if ranking == ceiling else "BASELINE"),
                                                       capacity_evidence_digest=capacity["evidence_digest"],
                                                       live_capacity_evidence_digest=capacity["live_evidence_digest"])
                         limit = cycle_capacity["batch_limit"]
-                        if len(shadow_priority) < limit:
+                        rows = ()
+                        if len(shadow_priority) < limit or ranking:
                             if callable(getattr(reader, "scalping_trades", None)):
-                                rows = reader.recent_trades(limit=limit)
+                                rows = reader.recent_trades(limit=ranking or limit)
                             else:
                                 rows = reader.recent_trades()
                             at = aware_datetime(clock_fn())
-                            priority = _iol_scalping_priority(rows, at=at, limit=limit)
+                            priority = _iol_scalping_priority(rows, at=at, limit=ranking or limit)
                             if priority is not None:
                                 priority_source = "IOL_WEBSOCKET"
                             priority_reason = ("IOL_WS_PRIORITY" if priority else "IOL_WS_NO_HOT_CANDIDATES"
                                                if priority is not None else "IOL_WS_NO_FRESH_CANDIDATES")
                         if shadow_priority:
-                            priority = tuple(dict.fromkeys((*shadow_priority, *(priority or ()))))[:limit]
+                            priority = tuple(dict.fromkeys((*shadow_priority, *(priority or ()))))
                             priority_source = "SHADOW_SCALPING"
                             priority_reason = cycle_capacity["capacity_reason"]
+                        if priority is not None and len(priority) > limit:
+                            # Account for exactly the eligible keys in this ranking.
+                            # No inference for symbols outside the received batch.
+                            stamps = {tuple(row["identity"]): row.get("trade_at") for row in rows
+                                      if isinstance(row, dict) and isinstance(row.get("identity"), (tuple, list))
+                                      and all(isinstance(value, str) for value in row["identity"])}
+                            deferred = {key: stamps.get(key) for key in priority[limit:]}
+                            priority = priority[:limit]
                 except (IOLRestError, SharedFeedUnavailable) as exc:
                     if reader is not None and iol_gateway_reader_needs_reattach(exc):
                         reader.close()
                         reader = None
                     if not confirmations:
                         shadow_priority = ()
-                        cycle_capacity.update(batch_limit=batch_limit, capacity_reason=priority_reason)
-                        cycle_capacity.pop("capacity_evidence_digest", None)
-                        cycle_capacity.pop("live_capacity_evidence_digest", None)
+                        # A lost ranking must not raise a previously verified
+                        # dispatch bound. Fall back only to local, fresh receipts.
+                        if "measured_safe_limit" not in cycle_capacity:
+                            cycle_capacity["capacity_reason"] = priority_reason
                 rejected = {}
                 phase = "LOCAL_WINDOWS"
                 with closing(store.connect()) as connection:
@@ -1656,7 +1714,9 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                           and 0 <= (at - windows[key]["fresh_trade_at"]).total_seconds() <= INTRADAY_SOURCE_MAX_AGE_SECONDS]
                 if priority is None:
                     recent.sort(key=lambda key: (-len(windows[key]["points"]), key))
-                    recent = recent[:cycle_capacity["batch_limit"]]
+                    limit = cycle_capacity["batch_limit"]
+                    deferred = {key: _stamp(windows[key]["fresh_trade_at"]) for key in recent[limit:]}
+                    recent = recent[:limit]
                 ready = [key for key in recent if windows[key]["points"] and key not in stream_vetoes]
                 if ready:
                     phase = "CATALOG_LOOKUP"
@@ -1693,8 +1753,15 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 # stage. The receipt explains this selection without changing its inputs.
                 phase = "CYCLE_RECEIPT"
                 assessed = list(priority) if priority is not None else list(recent)
+                dispatched_count = len(assessed)
+                assessed.extend(deferred)
                 per_identity = []
                 for key in assessed:
+                    if key in deferred:
+                        per_identity.append({"identity": key, "local_trade_at": deferred[key],
+                            "source": "IOL_WEBSOCKET" if priority is not None else "IOL_REST_TRADE_SAMPLE",
+                            "result": "IOL_SCALPING_" + cycle_capacity["limit_source"] + "_DEFERRED"})
+                        continue
                     window = windows.get(key)
                     clock = window["fresh_trade_at"] if window else None
                     if not window:
@@ -1715,13 +1782,20 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                                          "source": window.get("source", "IOL_REST_TRADE_SAMPLE") if window else None,
                                          "admission_result": admitted.get(key),
                                          "local_trade_at": _stamp(clock) if clock else None})
+                    if key in stream_vetoes and window:
+                        minute = closed_minutes(window, at)
+                        per_identity[-1].update(raw_intervals=len(window["points"]),
+                            minute_state=minute["state"], closed_minutes=minute.get("observed"))
+                        if "confirmation_pending" in window:
+                            per_identity[-1]["confirmation_pending"] = window["confirmation_pending"]
                 cycle = {"source": iol_intraday.SOURCE, "reason": reason,
                          "priority_source": priority_source,
                          "priority_reason": priority_reason, "attempted_at": _stamp(attempted),
                          "evaluated_at": _stamp(at), "incomplete": False,
                          "cycle_trigger": "REST_CONFIRMATION" if confirmations else "FULL_SELECTION",
                          **cycle_capacity, "shadow_prioritized_count": len(shadow_priority),
-                         "prioritized_count": len(priority) if priority is not None else None,
+                         "prioritized_count": len(assessed) if priority is not None or deferred else None,
+                         "dispatched_count": dispatched_count, "deferred_count": len(deferred),
                          "with_window_count": sum(key in windows for key in assessed),
                          "native_window_count": sum(windows.get(key, {}).get("source") == "IOL_GATEWAY_TRADE_SERIES" for key in assessed),
                          "fresh_count": len(recent), "evaluated_count": len(evaluated),
@@ -1729,7 +1803,8 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 phase = "HEARTBEAT"
                 _heartbeat(store, at=clock_fn(), state="RUNNING" if confirmed else "OBSERVING_IOL", cursor=0,
                            selected=len(recent), successful=len(recent), confirmed=confirmed, candidates=candidates,
-                           detail=json.dumps(cycle, sort_keys=True, separators=(",", ":")), iol_cycle=cycle)
+                           detail=json.dumps(cycle, sort_keys=True, separators=(",", ":")), iol_cycle=cycle,
+                           pending_cycles=pending_cycles)
             except sqlite3.OperationalError as exc:
                 watched.clear()
                 # evaluate_candidate commits each exact key independently. A
@@ -1748,12 +1823,12 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                          **cycle_capacity}
                 _heartbeat(store, at=clock_fn(), state="DEGRADED", cursor=0, failed=1,
                            selected=len(recent), successful=len(evaluated), confirmed=confirmed, candidates=candidates,
-                           detail=json.dumps(cycle, sort_keys=True), iol_cycle=cycle)
+                           detail=json.dumps(cycle, sort_keys=True), iol_cycle=cycle, pending_cycles=pending_cycles)
             confirmations = _wait_iol_confirmations(store, stop, watched, deadline)
     finally:
         if reader is not None:
             reader.close()
-        _heartbeat(store, at=clock_fn(), state="STOPPED", cursor=0)
+        _heartbeat(store, at=clock_fn(), state="STOPPED", cursor=0, pending_cycles=pending_cycles)
 
 
 def run_worker(store, stop, *, clock_fn):
@@ -1763,7 +1838,7 @@ def run_worker(store, stop, *, clock_fn):
     init_schema(store)
     interval = max(60, int(os.getenv(
         "PAPER_INTRADAY_SCAN_SECONDS", str(DEFAULT_INTRADAY_SCAN_SECONDS))))
-    batch_limit = max(8, min(40, int(os.getenv(
+    batch_limit = max(8, min(DEFAULT_INTRADAY_BATCH_LIMIT, int(os.getenv(
         "PAPER_INTRADAY_BATCH_LIMIT", str(DEFAULT_INTRADAY_BATCH_LIMIT)))))
     if iol_primary_enabled():
         return _run_iol_scalping(store, stop, clock_fn=clock_fn,

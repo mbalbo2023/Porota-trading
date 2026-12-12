@@ -1118,14 +1118,21 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
         # Resolve wire ambiguity once per instrument: a correlated lookup can
         # rescan every row in a family for each outer key on the catalog index.
         rows = c.execute(f"""WITH wire_identity AS (
-            SELECT ticker,instrument_type,MIN(market) AS market,MIN(currency) AS currency
+            -- USD from a complementary listing is a transport label,
+            -- not evidence of a second funded instrument. Disambiguate
+            -- only with a unique native MEP/CCL primary, verified below.
+            SELECT ticker,instrument_type,MIN(market) AS market,MAX(currency) AS currency
             FROM financial_instrument_catalog
             WHERE instrument_type IN ({slots}) AND status IN ('AVAILABLE','STALE')
               AND market NOT IN ('','UNKNOWN','NO_VERIFICADO')
               AND currency NOT IN ('','UNKNOWN','NO_VERIFICADO')
               {wire_scope}
             GROUP BY ticker,instrument_type
-            HAVING MIN(market)=MAX(market) AND MIN(currency)=MAX(currency)
+            HAVING MIN(market)=MAX(market) AND (MIN(currency)=MAX(currency) OR (
+              MIN(market)='BYMA' AND MIN(currency)='USD' AND MAX(currency) IN ('USD_MEP','USD_CCL')
+              AND COUNT(DISTINCT currency)=2
+              AND SUM(CASE WHEN currency='USD' AND settlement_source NOT IN
+                      ('IOL_COMPLEMENTARY','BYMA_PUBLIC_COMPLEMENTARY') THEN 1 ELSE 0 END)=0))
         )
             SELECT f.*, p.can_simulate AS ledger_allowed, p.status AS ledger_status,
             p.detail AS ledger_detail FROM financial_instrument_catalog f
@@ -1136,7 +1143,8 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
                   (f.instrument_type='OPCIONES' AND f.capability='READY_PAPER_OPTION_LONG'
                    AND f.currency='ARS' AND f.settlement='INMEDIATA'))
               AND f.market='BYMA'
-              AND f.currency IN ('ARS','USD') AND f.settlement IN ('INMEDIATA','A-24HS')
+              AND f.currency IN ('ARS','USD','USD_MEP','USD_CCL')
+              AND f.settlement IN ('INMEDIATA','A-24HS')
               AND (p.status='AVAILABLE' OR (p.can_simulate=0 AND (
                    (f.instrument_type='OBLIGACIONES' AND p.status='PAUSED_EXPLICIT'
                     AND p.detail LIKE 'PAUSED_EXPLICIT:ON_CONTRACT_UNRESOLVED;%') OR
