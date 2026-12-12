@@ -1,4 +1,4 @@
-name: RC6 current physical verification and 11-12 wheel READ_ONLY
+name: RC6 current dashboard and native wheel recheck READ_ONLY
 on:
   push:
     branches: [audit/rc6-dashboard-content-20261211]
@@ -54,6 +54,7 @@ jobs:
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now \
             "$RUNNER_TEMP/rc6-audit-output/wheel-now.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" inspect
       - name: Read each view and open the detail controls
+        if: always()
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
