@@ -18,14 +18,11 @@ from urllib.parse import parse_qs, urlencode
 from scripts import rc6_dashboard_playwright_postdeploy as release
 
 RELATED = {
-    "/riesgo":"riesgo/resumen",
-    "/sistema/workers":"sistema/workers",
-    "/en-vivo/fuentes":"en-vivo/fuentes",
-    "/universo/familias?family_view=shadow": "universo/familias",
-    "/trading?family_view=fuentes":"trading/resumen",
-    **{"/trading?family_view=fuentes&family=" + key: "trading/resumen" for key in SOURCE_FAMILIES},
-    **{execution_url("/trading", key): "trading/resumen" for key in (None, *MODEL_FAMILIES)},
-    **{"/analitica/salidas?offset="+str(k): "analitica/salidas" for k in range(20,163,10)},
+    **{execution_url("/trading",key)+"&offset="+str(k): "trading/resumen"
+       for key,size in (("FCI",100),("BONOS",39),("OBLIGACIONES",55)) for k in range(10,size,10)},
+    "/analitica/salidas?offset=10":"analitica/salidas",
+    **{"/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset="+str(k):"analitica/contrafactuales"
+        for k in range(10,474,10)},
 }
 def add_identity_routes(root, path, visits, chosen):
     # A real rendered catalog link supplies all five fields. Never construct
@@ -179,12 +176,16 @@ def browse(base, captured, receipt):
                     add_identity_routes(root, path, visits, chosen)
                     receipt["views_expected"] = len(visits)
                 header = page.locator("#terminal-header")
-                item = {"path": path, "observed_at": clock(), "declared_view": root.get_attribute("data-view"),
-                        "header": header.evaluate(TEXT), **contents(page, root, deadline)}
+                viewport = "tablet" if path.startswith("/analitica/") else "desktop"
+                if viewport=="tablet":
+                    page.set_viewport_size({"width":800,"height":1100})
+                observed["primary_viewport"]=viewport
+                item = {"path":path,"observed_at":clock(),"declared_view":root.get_attribute("data-view"),
+                        "header":header.evaluate(TEXT),**contents(page, root, deadline)}
                 captured.append(item)
-                item["viewport"]="desktop"
-                observed["desktop_overflow"]=root.evaluate("n => Math.max(0, document.documentElement.scrollWidth-window.innerWidth)")
-                if related:
+                item["viewport"]=viewport
+                observed["primary_overflow"]=root.evaluate("n => Math.max(0, document.documentElement.scrollWidth-window.innerWidth)")
+                if viewport=="desktop":
                     page.set_viewport_size({"width":800,"height":1100})
                     try:
                         tablet = {"path":path,"observed_at":clock(),"declared_view":item["declared_view"],"viewport":"tablet",
@@ -234,7 +235,7 @@ def browse(base, captured, receipt):
                 observed["error"] = "DASHBOARD_VIEW_READ_FAILED"
                 page.keyboard.press("Escape")
         receipt["families_with_exact_link"] = sorted(chosen)
-        receipt["scope"]="HISTORICAL_EXITS_AND_FAMILY_DETAIL"
+        receipt["scope"]="REMAINING_SHADOW_FAMILY_PAGES_AND_TABLET_RESULTS"
         receipt["javascript_error_count"] = len(errors)
 
 

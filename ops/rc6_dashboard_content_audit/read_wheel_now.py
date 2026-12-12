@@ -46,66 +46,66 @@ def section(fn, seconds=3):
         db.set_progress_handler(None, 0)
 
 
-def balances():
-    page=Projection(store).balances()
-    return dict(rows=page.rows,reason=page.reason)
-
-def workers():
-    return [{k:r.get(k) for k in ("worker","source","as_of","state","freshness","heartbeat_budget_seconds","observed_state")} for r in Projection(store).workers(False).rows]
-
-def current():
-    return {k:runtime.get(k) for k in ("mode","process_state","session_state","heartbeat_at","real_orders_sent","heartbeat_freshness","last_market_data_at")}
-
-def event_plan():
-    return rows("EXPLAIN QUERY PLAN SELECT event_type,count(*) n,min(event_at) first_at,max(event_at) last_at FROM paper_events WHERE event_at>=? GROUP BY event_type LIMIT 120",("2026-12-12T18:37:34.400229+00:00",))
-
-def events():
-    return rows("""SELECT event_type,count(*) n,min(event_at) first_at,max(event_at) last_at FROM
-        (SELECT event_type,event_at FROM paper_events ORDER BY id DESC LIMIT 2000)
-        WHERE event_at>=? GROUP BY event_type LIMIT 120""",("2026-12-12T18:37:34.400229+00:00",))
-
-def candles():
-    return dict(worker=rows("SELECT cursor,heartbeat_at,state FROM candle_worker_state WHERE id=1"),
-        backlog=rows("SELECT count(*) n,min(bar_end) oldest,max(bar_end) latest FROM candle_dirty"),
-        bars=rows("""WITH newer AS MATERIALIZED (SELECT series_id,bar_end,known_at,id FROM candle_versions ORDER BY id DESC LIMIT 6000),
-           firsts AS (SELECT series_id,bar_end,min(known_at) written,count(*) n,min(id) id FROM newer
-           WHERE substr(bar_end,1,19) BETWEEN '2026-12-11T19:49:00' AND '2026-12-11T19:51:00' GROUP BY 1,2)
-           SELECT bar_end,written,json_extract(s.identity_json,'$.resolution') resolution,count(*) num,sum(n) versions,min(id) lo,max(id) hi
-           FROM firsts JOIN candle_series s USING(series_id) GROUP BY 1,2,3 ORDER BY 1,2,3 LIMIT 200"""))
-
-def units():
-    keys=("nav_effective_at","nav_per_unit","units","cash_amount","explicit_fee","recorded_at","source_at","source_kind","class_key","currency")
+def settlements():
     result=[]
-    for row in rows("""SELECT f.instrument, f.state, e.occurred_at,e.to_state,
+    for row in rows("""SELECT f.instrument, f.currency,e.occurred_at,e.to_state,e.amount,
         CASE WHEN length(e.detail_json)<=262144 THEN e.detail_json END body FROM paper_family_lifecycle f
         JOIN paper_family_lifecycle_events e USING(lifecycle_id)
         WHERE f.family='FCI' ORDER BY e.occurred_at DESC LIMIT 100"""):
         body=json.loads(row.pop("body") or "{}")
-        receipt=body.get("fci_receipt_v1") or {}
-        row.update({key:receipt.get(key,body.get(key)) for key in keys})
+        mark=body.get("mark") or {}
+        row.update({key:mark.get(key) for key in ("nav","provider_bar_at","known_at","valuation_date")})
+        row.update({key:body.get(key) for key in ("paper_only","execution","source","units","residual_cash_ars","subscription_fee_ars","redemption_fee_ars","rounding_cash_ars","due_date")})
+        row["days"]=body.get("fci_entry_v1",{}).get("redemption_terms",{}).get("business_days")
         result.append(row)
     return result
 
-def trades():
-    return rows("""SELECT paper_id,symbol,asset_class,market,currency,settlement,opened_at,closed_at,entry_price,
-          CASE WHEN length(features_json)<262144 THEN features_json END features FROM paper_positions
-          WHERE source='PRODUCTION_PAPER' AND opened_at>='2026-12-11T03:00:00' AND closed_at<'2026-12-12T03:00:00'
-          ORDER BY opened_at LIMIT 3""")
+def tick():
+    from rc6_trader_dashboard.views_trading import FCI_TICK_SQL
+    data=json.loads(rows(FCI_TICK_SQL)[0]["detail"])
+    assert data["real_routes_used"]==[] and data["release"]==sys.argv[1:3]
+    fields=("symbol","code","state","lifecycle_state","nav_value","nav_known_at","nav_provider_at","last_read_at","nav_valuation_date","redemption_business_days")
+    return dict(at=data["evaluated_at"],native=data["native_symbols"],ars=data["native_ars"],rows=[{k:r.get(k) for k in fields} for r in data["instrument_results"]])
 
-def trajectory(row):
-    from rc6_trader_dashboard.paper_evidence import book_window,clock
-    policy=json.loads(row.get("features") or "{}").get("exit_policy") or {}
-    if isinstance(policy,str):
-        policy=json.loads(policy)
-    age=float(policy.get("book_max_age_seconds",120) or 120)
-    started=time.monotonic()
-    value=book_window(store,row,"LONG",clock(row["closed_at"]),age,min(started+6,finish))
-    return dict(opening=row["opened_at"],symbol=row["symbol"],value=value,seconds=round(time.monotonic()-started,4))
+def placements():
+    return rows("""SELECT instrument_id,currency,status,opened_at,settled_at,maturity_at,principal,
+        annual_rate_fraction,interest_days,day_count_basis,total_fees,gross_interest,fee_payment FROM paper_cauciones
+        ORDER BY opened_at DESC LIMIT 20""")
 
-def closures():
-    return rows("""SELECT paper_id,symbol,asset_class,currency,settlement,market,status,opened_at,closed_at,quantity,entry_price,
-          entry_cost,exit_price,exit_cost,close_reason,gross_pnl,net_pnl FROM paper_positions WHERE source='PRODUCTION_PAPER'
-          ORDER BY closed_at DESC LIMIT 200""")
+def visible():
+    from rc6_shadow_runtime.family_execution import read_cut
+    receipt=read_cut(Projection(store).shadow_root,as_of=now)
+    if receipt["state"]!="FAMILY_MODEL_CUT":
+        return {"state":receipt["state"]}
+    data=receipt["report"]["family_execution"]
+    fields=("reference","family","instrument","currency","reason","state","basis","entry_cash","exit_cash","net_pnl","entry_at","exit_at","source_at")
+    return dict(as_of=data["as_of"],counts=data["counts"],total=data["rows_total"],rows=[{k:r.get(k) for k in fields} for r in data["rows"]])
+
+def family_cases():
+    from rc6_shadow_runtime.family_execution import JOURNAL
+    from rc6_shadow_runtime.persistence import EvidenceFiles
+    from contextlib import closing
+    obj=EvidenceFiles(Projection(store).shadow_root)
+    path=obj.path(JOURNAL)
+    if not path.is_file():
+        return {"state":"UNAVAILABLE"}
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=.2)) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        assert conn.execute("PRAGMA query_only").fetchone()[0]==1
+        end=time.monotonic()+3
+        conn.set_progress_handler(lambda:int(time.monotonic()>end),1500)
+        fields=("reference","family","instrument","currency","reason","state","basis","entry_cash","exit_cash","net_pnl","entry_at","exit_at","source_at","units","redemption_cash")
+        data=[]
+        for ds,raw in conn.execute("""SELECT dataset,payload FROM family_cases WHERE length(payload)<131072
+              AND state IN ('OPEN','CLOSED') LIMIT 1201"""):
+            r=json.loads(raw)
+            data.append(dict(dataset=tag(ds),**{k:r.get(k) for k in fields}))
+        return dict(clipped=len(data)>1200,rows=data[:1200])
+
+def signal_tail():
+    from rc6_trader_dashboard.projection import Projection
+    return rows("""SELECT event_at,event_type,source FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+        WHERE event_type='FCI_PAPER_TICK' ORDER BY julianday(event_at) DESC,id DESC LIMIT 8""")
 
 with Store(database_path(),now=now) as store:
     db = store.connection
@@ -113,9 +113,7 @@ with Store(database_path(),now=now) as store:
     runtime = Projection(store).runtime
     assert now.date().isoformat()=="2026-12-12"
     assert runtime["mode"] == "PRODUCTION_PAPER" and runtime["real_orders_sent"] == 0
-    records = {fn.__name__:section(fn,3) for fn in (balances,workers,current,event_plan,events,candles,units,closures)}
-    for i,row in enumerate(trades()):
-        records["trajectory"+str(i)]=section(lambda:trajectory(row),7) if time.monotonic()<finish-1 else {"state":"NO_VERIFICADO"}
+    records = {fn.__name__:section(fn,5) for fn in (settlements,tick,placements,visible,family_cases,signal_tail)}
     assert db.execute("PRAGMA query_only").fetchone()[0] == 1 and db.in_transaction
     packed = base64.b64encode(gzip.compress(json.dumps(records,default=str,separators=(",",":"),allow_nan=False).encode(),5)).decode()
     if len(packed)>11000000:
