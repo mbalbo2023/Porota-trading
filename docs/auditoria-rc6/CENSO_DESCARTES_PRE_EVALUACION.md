@@ -26,8 +26,10 @@ concilian con las claves y el conteo del recibo. El censo de instrumentos que
 tienen resultado de estrategia usa `scalping_candidates`, que incluye `HOLD`.
 La publicación conserva los límites de tiempo, filas y bytes de la
 retrospectiva. El checkpoint exige una coincidencia del hash del procesador y
-de la versión de reconciliación, de modo que la actualización vuelva a leer
-los recibos retenidos con la nueva proyección.
+de la versión de reconciliación. El Fix-Forward de publicación puede reutilizar
+un checkpoint `DONE` del procesador exacto del #274 porque conserva el mismo
+cálculo y formato de los recibos. El informe guarda el SHA de la captura, el
+hash del procesador y el hash del módulo que publica.
 
 El denominador comienza en la lista de variantes examinadas por el ciclo.
 Para las identidades que nunca ingresaron a esa lista, se requiere el recibo
@@ -52,3 +54,30 @@ de retención del worker determina qué ciclos anteriores se pueden reexportar.
    después de la lectura.
 
 [Plan de la auditoría del #273](https://github.com/mbalbo2023/Porota-trading/blob/f12fa1f0a0878fcfb1f42811d2b8325a4ad8c00f/docs/auditoria-rc6/PLAN_FIX_FORWARD_2026-12-11.md)
+
+## Incidente de publicación en Deploy V2 #274
+
+El #274 instaló la imagen a las 20:41:17 ART del 11/12, acreditó salud inicial
+y mantuvo PAPER/SHADOW con guard bloqueado y `real_orders_sent=0`. El posdeploy
+devolvió `SCALPING_RETROSPECTIVE_TIME_BUDGET`. Su reanudación alcanzó `DONE` en
+el checkpoint 8, con los 1.024 ciclos y los 101.353 resultados retenidos leídos.
+Persistió un SHA preparado sin confirmar la publicación y volvió a vencer el
+reloj en el siguiente intento. [Promote #274](https://github.com/mbalbo2023/Porota-trading/actions/runs/48899304803/artifacts/16583051982) · [Reanudación sobre los mismos contenedores](https://github.com/mbalbo2023/Porota-trading/actions/runs/48901714233/artifacts/16584053309)
+
+La lectura SQLite y la construcción, persistencia y confirmación del informe
+compartían el vencimiento de cinco segundos del tramo. El productor de cierre
+reconstruía el detalle también entre tramos, de modo que el tiempo restante de
+su invocación podía agotarse aunque la fuente ya estuviera leída. Cada tramo
+conserva sus cinco segundos y los mismos límites de filas y bytes. El cierre
+persiste el progreso intermedio y usa el remanente de su presupuesto vigente
+de 45 segundos para publicar el informe final o un parcial si se agota la
+lectura. La publicación mantiene la comprobación de digest, la escritura
+atómica y la confirmación independiente del checkpoint.
+
+La regresión simula varios tramos de lectura y una publicación que supera el
+tiempo de un tramo. Verifica una sola proyección de cierre, con el detalle y
+los totales completos. Otra regresión corta la publicación después de preparar
+el digest y verifica que el ejecutor use la proyección completa del #274 sin
+releer los recibos. La aceptación en el Droplet exige el recibo integral del
+nuevo release, el digest del informe y coincidencia de las 6.667 filas del
+11/12 con sus hashes nativos.

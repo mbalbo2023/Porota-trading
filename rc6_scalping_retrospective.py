@@ -84,6 +84,9 @@ def _comparison(encoded, evaluated, currency):
 
 ALGORITHM = "rc6.scalping-stream-reconciliation.v3"
 PROCESSING_SHA256 = sha256(Path(__file__).read_bytes()).hexdigest()
+# #274 used the same native projection. Only its finished census can cross
+# this publisher change, keeping the source SHA and processing hash intact.
+_COMPATIBLE_COMPLETED_PROJECTION = "707b023f865c62b53d9b630a78f5beefe381000ad3aab068632e17c1cbc0f4ee"
 BATCH = 128
 DETAIL_BYTES = 4 * 1024 * 1024
 MAX_CYCLE_LINK_DETAIL = 32
@@ -199,10 +202,12 @@ def _run(out, read, source_meta, dataset, at):
     found = {"candidate_table": int("scalping_candidates" in tables),
              "cycle_table": int("intraday_scalping_iol_cycles" in tables)}
     previous = out.execute("""SELECT r.* FROM scalping_audit_runs r WHERE dataset=? AND source_dev=?
-        AND source_inode=? AND algorithm=? AND processing_sha256=? AND NOT EXISTS
+        AND source_inode=? AND algorithm=?
+        AND (processing_sha256=? OR (processing_sha256=? AND stage='DONE')) AND NOT EXISTS
         (SELECT 1 FROM scalping_audit_publications p WHERE p.run_id=r.id AND p.working_state='COMPACTED')
         ORDER BY id DESC LIMIT 1""",
-        (dataset, source_meta.st_dev, source_meta.st_ino, ALGORITHM, PROCESSING_SHA256)).fetchone()
+        (dataset, source_meta.st_dev, source_meta.st_ino, ALGORITHM, PROCESSING_SHA256,
+         _COMPATIBLE_COMPLETED_PROJECTION)).fetchone()
     if previous is not None:
         run = dict(previous)
         if aware_datetime(run["cutoff"]) > at:
@@ -615,6 +620,7 @@ def _report(out, run, aggregate, at, reason):
     return {"schema": SCHEMA, "algorithm": ALGORITHM, "known_at": _clock(at), "source_cutoff_at": run["cutoff"],
         "paper_dataset_id": run["dataset"], "release_sha": os.getenv("POROTA_BUILD_SHA"),
         "capture_release_sha": run["release_sha"], "processing_module_sha256": run["processing_sha256"],
+        "publication_module_sha256": PROCESSING_SHA256,
         "state": "OBSERVED" if complete else "PARTIAL", "source": "RETAINED_NATIVE_PAPER_SQLITE", "real_orders_sent": 0,
         "counts": dict(counts), "issues": dict(issues), "days": {d: dict(days[d]) for d in sorted(days)},
         "cost_comparison_by_day_currency": comparisons, "candidate_records": candidates, "cycle_records": cycles,
@@ -738,8 +744,7 @@ def _confirm_publication(out, run, report, digest, deadline):
         out.set_progress_handler(None, 0)
 
 
-def materialize(*, at, db_path=None, root=None):
-    """Advance one bounded chunk; resume only the pinned native source cohort."""
+def _materialize(*, at, db_path, root, completion_deadline):
     at = aware_datetime(at)
     source = database_path()
     if db_path is not None and Path(db_path).absolute() != source:
@@ -748,18 +753,22 @@ def materialize(*, at, db_path=None, root=None):
     with source_reader(source) as initial:
         initial_dataset = _guard(initial)
     directory = checked_path((Path(root) if root is not None else artifact_root(source) / "reports") / FILENAME).parent
-    deadline = time.monotonic() + MAX_SECONDS
+    scan_deadline = time.monotonic() + MAX_SECONDS
+    if completion_deadline is not None:
+        scan_deadline = min(scan_deadline, completion_deadline)
+    publication_deadline = completion_deadline if completion_deadline is not None else scan_deadline
     with _checkpoint_writer(directory, source) as out:
         with source_reader(source) as read:
-            read.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            read.set_progress_handler(lambda: int(time.monotonic() >= scan_deadline), 1000)
             read.execute("BEGIN")
             dataset = _guard(read)
             if dataset != initial_dataset:
                 raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_REPLACED")
             run = _run(out, read, before, dataset, at)
             aggregate = _aggregate(run["aggregates"])
+            previously_scanned = run["cycle_scanned"] + run["candidate_scanned"]
             try:
-                _, reason = _chunk(out, read, run, aggregate, deadline)
+                _, reason = _chunk(out, read, run, aggregate, scan_deadline)
             except sqlite3.OperationalError as exc:
                 if getattr(exc, "sqlite_errorname", None) != "SQLITE_INTERRUPT":
                     raise
@@ -773,7 +782,24 @@ def materialize(*, at, db_path=None, root=None):
         with source_reader(source) as check:
             if _guard(check) != dataset:
                 raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_REPLACED")
-        report = _report(out, run, aggregate, at, reason)
+        out.commit()
+        if (completion_deadline is not None and run["stage"] in {"CYCLES", "CANDIDATES"}
+                and run["cycle_scanned"] + run["candidate_scanned"] > previously_scanned
+                and time.monotonic() + 2 * MAX_SECONDS < completion_deadline):
+            # Reserve a chunk's worth of time for publication. The close producer
+            # can advance without rebuilding the same export at every checkpoint.
+            return None
+        if time.monotonic() >= publication_deadline:
+            raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
+        out.set_progress_handler(lambda: int(time.monotonic() >= publication_deadline), 1000)
+        try:
+            report = _report(out, run, aggregate, at, reason)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorname", None) == "SQLITE_INTERRUPT":
+                raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET") from None
+            raise
+        finally:
+            out.set_progress_handler(None, 0)
         target = checked_path(directory / FILENAME)
         encoded = _encode(report).encode()
         if len(encoded) > 16 * 1024 * 1024:
@@ -781,12 +807,17 @@ def materialize(*, at, db_path=None, root=None):
         digest = sha256(encoded).hexdigest()
         _prepare_publication(out, run, report, digest)
         out.commit()
-        if time.monotonic() > deadline:
+        if time.monotonic() >= publication_deadline:
             raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
         _publish_report(target, encoded)
-        storage = _confirm_publication(out, run, report, digest, deadline)
+        storage = _confirm_publication(out, run, report, digest, publication_deadline)
     return {"state": report["state"], "path": str(target), "sha256": digest, "working_storage": storage,
             "counts": report["counts"], "coverage": report["coverage"], "issues": report["issues"]}
+
+
+def materialize(*, at, db_path=None, root=None):
+    """Advance and publish one bounded chunk for the pinned native cohort."""
+    return _materialize(at=at, db_path=db_path, root=root, completion_deadline=None)
 
 
 def materialize_until_complete(*, at, db_path=None, root=None, budget_seconds=45):
@@ -794,17 +825,7 @@ def materialize_until_complete(*, at, db_path=None, root=None, budget_seconds=45
     if type(budget_seconds) not in (int, float) or not MAX_SECONDS <= budget_seconds <= 45:
         raise ValueError("SCALPING_RETROSPECTIVE_COMPLETION_BUDGET_INVALID")
     deadline = time.monotonic() + budget_seconds
-    previous = None
     while True:
-        try:
-            result = materialize(at=at, db_path=db_path, root=root)
-        except ValueError as exc:
-            if str(exc) != "SCALPING_RETROSPECTIVE_TIME_BUDGET" or time.monotonic() + MAX_SECONDS >= deadline:
-                raise
-            continue
-        cursor = result["coverage"]["continuation"]
-        progress = tuple(cursor[k] for k in ("run_id", "stage", "candidate_cursor", "cycle_cursor"))
-        if (result["state"] == "OBSERVED" or not result["coverage"]["continuation"]["resumable"]
-                or progress == previous or time.monotonic() + MAX_SECONDS >= deadline):
+        result = _materialize(at=at, db_path=db_path, root=root, completion_deadline=deadline)
+        if result is not None:
             return result
-        previous = progress
