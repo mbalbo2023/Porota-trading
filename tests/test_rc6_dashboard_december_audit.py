@@ -63,6 +63,7 @@ def test_partial_family_v2_is_not_full_paper_economics():
     for view, key, tab in ((views_trading, "trading", "resumen"), (views_universe, "universo", "familias")):
         html = view.render(p, BY_KEY[key], tab)
         assert "Recibo parcial" in html and "Inventario del corte SHADOW" in html
+        assert "CURRENT.json · committed SHADOW generation · family_routing" in html
         assert "PnL neto" not in html and GENERIC not in html
     item["catalog_count"] = False
     assert not shadow_rows(p, "families").rows

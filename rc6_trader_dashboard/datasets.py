@@ -425,7 +425,7 @@ def _signal_lab_rows(p):
 
 def family_routing_page(p, payload, report_at):
     """Distinguish the durable compact V2 receipt from live strategy metrics."""
-    source = "committed SHADOW · family_routing"
+    source = "CURRENT.json · committed SHADOW generation · family_routing"
     header = payload if isinstance(payload, dict) else {}
     version = header.get("schema")
     rejected = Page(source, offset=p.offset, as_of=report_at,
