@@ -252,6 +252,72 @@ def test_modified_passive_receipt_revokes_only_its_own_key(runtime, tmp_path, tm
     assert CCL not in scan(runtime)
 
 
+@pytest.mark.parametrize("key", (CCL, MEP))
+def test_later_native_contradiction_holds_scanner_until_a_new_exact_proof(
+        runtime, tmp_path, tmp_path_factory, key):
+    from rc6_iol_reference_inventory import publish
+
+    seed(runtime, key)
+    first = collect(runtime, tmp_path, tmp_path_factory, key)
+    assert key in scan(runtime)
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, key, collector_slots=5) as gateway:
+        _, local, transport, _ = gateway
+        client = IOLGatewayReferenceClient(runtime.path, consumer="collector")
+        client._request = local._request
+        for second, currency, basis in ((1, "ARS", 100), (2, "USD", 1), (3, "USD", 100)):
+            stamp = transport.now = AT + timedelta(seconds=second)
+            transport.currency = currency
+            transport.overrides[key[0]] = {"related_symbols": LINKS, "default_settlement_term": "T1",
+                                           "units_per_lot": basis}
+            client.call("get_asset_info", {"symbol": key[0], "market": "BCBA"})
+            latest = client.last_reference_receipt
+            publish(client, tmp_path)
+            if currency == "ARS":
+                with runtime.connect() as db:
+                    status = review.catalog_review_status(db, runtime.path, stamp, [key])[key]
+                    assert (status["state"], status["reason"]) == ("BLOCKED", "IOL_ASSET_CURRENCY_UNVERIFIED")
+            if second < 3:
+                assert key not in scan(runtime, key, stamp) and key not in scan(runtime, now=stamp)
+                assert key not in _iol_gateway_scopes(runtime, now=stamp)[0]["scanner"]
+            else:
+                assert key not in scan(runtime, key, stamp - timedelta(microseconds=1))
+                proof = scan(runtime, key, stamp)[key]["iol_contract_review"]
+                assert proof["asset_sha256"] == latest["receipt_sha256"] != first["receipt"]["receipt_sha256"]
+                assert proof["received_at"] == latest["received_at"] == stamp.isoformat()
+                assert key in scan(runtime, now=stamp)
+                assert key in _iol_gateway_scopes(runtime, now=stamp)[0]["scanner"]
+        assert transport.calls == [key[0]] * 3
+
+
+@pytest.mark.parametrize("changed", ("POROTA_BUILD_SHA", "POROTA_CANDIDATE_TREE_SHA"))
+def test_old_negative_reassessed_with_original_asset_clock_after_release(
+        runtime, tmp_path, tmp_path_factory, monkeypatch, changed):
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b" * 40)
+    seed(runtime)
+    with runtime.connect() as db:
+        original = db.execute("SELECT detail FROM candidate_identity_v2").fetchone()[0]
+        db.execute("UPDATE candidate_identity_v2 SET detail='MANUAL_HOLD'")
+    denied = collect(runtime, tmp_path, tmp_path_factory)
+    assert denied["reason"] == "PAPER_OPERATOR_OR_LEDGER_HOLD"
+    assert (denied["source_sha"], denied["source_tree"]) == ("a" * 40, "b" * 40)
+    with runtime.connect() as db:
+        db.execute("UPDATE candidate_identity_v2 SET detail=?", (original,))
+    later = AT + timedelta(minutes=2)
+    assert CCL not in scan(runtime, CCL, later)
+    monkeypatch.setenv(changed, "c" * 40)
+    assert CCL not in scan(runtime, CCL, AT + timedelta(days=1))
+    assert CCL not in scan(runtime, CCL, AT - timedelta(seconds=1))
+    assert CCL in scan(runtime, CCL, later)
+    assert not review.collect_review(None, db_path=runtime.path, root=tmp_path, now=later)
+    rechecked = review._load(tmp_path)["|".join(CCL)]
+    assert rechecked["reason"] == "RECHECK_NATIVE_BOOK"
+    assert rechecked["receipt"] == denied["receipt"]
+    assert rechecked["checked_at"] == denied["checked_at"]
+    assert rechecked["source_sha" if changed == "POROTA_BUILD_SHA" else "source_tree"] == "c" * 40
+    assert scan(runtime, CCL, later)[CCL]["iol_contract_review"]["received_at"] == AT.isoformat()
+
+
 def _capture_asset(store, root, temp_factory, key, *, term="T1", method="get_asset_info"):
     from rc6_iol_reference_inventory import publish
     from tests.test_rc6_iol_migration_offhost import GGAL

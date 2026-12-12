@@ -20,6 +20,7 @@ from bs_instrument_contracts import aware_datetime
 from cp_contract_evidence_v2_hf6 import evidence_hash, material_evidence, normalize_family
 from iol_rest_readonly_rc6 import IOLRestError, SOURCE, SYMBOL
 from rc6_contract_reconciliation_guard import IDENTITY_FIELDS, same_legacy_on_identity
+import rc6_iol_reference_inventory as inventory
 from rc6_iol_reference_inventory import (IOL_CATALOG_UNAMBIGUOUS, family_catalog_assessments, native_receipt, visible)
 
 BA = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -252,10 +253,38 @@ def _load(root):
         stored = json.loads(data)
         if (isinstance(stored, dict) and stored.get("schema") == SCHEMA
                 and isinstance(stored.get("reviews"), dict)):
+            # Release coordinates describe a local verdict, never the native
+            # market clock. A prior negative must not consume today's turn
+            # after a fix. Keep its proof available for local re-evaluation.
+            current = inventory._release()
+            for row in stored["reviews"].values():
+                if (isinstance(row, dict) and row.get("reason") != "RECHECK_NATIVE_BOOK"
+                        and any(row.get(k) != current.get(k) for k in ("source_sha", "source_tree"))):
+                    row.update(reason="IOL_REVIEW_RELEASE_CHANGED", deferred=True)
             return stored["reviews"]
     except READ_ERRORS:
         pass
     return {}
+
+
+def _current_projection(connection, key, receipt, now, root, buckets):
+    """A later native asset from another collector turn supersedes the review."""
+    observed, _ = native_receipt(receipt, key[0])
+    _require(receipt["method"] == "get_asset_info" and observed <= now
+             and observed.astimezone(BA).date() == now.astimezone(BA).date(),
+             "IOL_CATALOG_REVIEW_NOT_CURRENT")
+    path = inventory._bucket(root, key[0])
+    if path not in buckets:
+        buckets[path] = inventory._load(path)
+    latest = buckets[path].get(key[0])
+    if latest is not None and latest != receipt:
+        stamp, asset = native_receipt(latest, key[0])
+        if latest["method"] == "get_asset_info" and stamp >= observed:
+            _require(stamp != observed or asset == receipt["payload"], "IOL_NATIVE_RECEIPT_CONFLICT")
+            # Re-run every identity, term, nominal and ledger check against
+            # this actual proof. No combining clocks or fields across reads.
+            receipt = latest
+    return _project(connection, key, receipt, now)
 
 
 def reviewed_candidates(connection, store, now, identity):
@@ -264,14 +293,14 @@ def reviewed_candidates(connection, store, now, identity):
         return {}
     root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", Path(store.path).parent.parent / "market"))
     references = _load(root)
-    selected = {}
+    selected, buckets = {}, {}
     for label in ("|".join(identity),) if identity else references:
         row = references.get(label)
-        if not isinstance(row, dict) or row.get("reason") != "RECHECK_NATIVE_BOOK":
+        if not isinstance(row, dict) or row.get("reason") not in ("RECHECK_NATIVE_BOOK", "IOL_REVIEW_RELEASE_CHANGED"):
             continue
         key = tuple(label.split("|"))
         try:
-            selected[key] = _project(connection, key, row["receipt"], now)
+            selected[key] = _current_projection(connection, key, row["receipt"], now, root, buckets)
         except READ_ERRORS + (IOLRestError,):
             continue
     return selected
@@ -309,7 +338,8 @@ def collect_review(client, *, db_path, root, now=None):
         if not pool:
             return False
         prior = _load(root)
-        reviews = {}
+        reviews, buckets = {}, {}
+        release = inventory._release()
         for label in pool:
             row = prior.get(label)
             if isinstance(row, dict):
@@ -317,13 +347,26 @@ def collect_review(client, *, db_path, root, now=None):
                     stamp = aware_datetime(row["checked_at"])
                     if stamp <= at and stamp.astimezone(BA).date() == at.astimezone(BA).date():
                         reviews[label] = row
+                        if row.get("reason") == "IOL_REVIEW_RELEASE_CHANGED" and "receipt" in row:
+                            # A repaired evaluator can reuse a same-wheel native
+                            # response, including its real timestamp. If it
+                            # still fails, retain the normal background retry.
+                            try:
+                                projected = _current_projection(db, tuple(label.split("|")),
+                                                                row["receipt"], at, root, buckets)
+                            except READ_ERRORS + (IOLRestError,):
+                                continue
+                            proof = projected["iol_contract_review"]
+                            reviews[label] = {**row, **release, "reason": "RECHECK_NATIVE_BOOK",
+                                              "deferred": False, "basis": proof["basis"],
+                                              "change_hashes": proof["change_hashes"]}
                 except READ_ERRORS:
                     pass
         # Invalid transport keys need no provider slot. Keep them visible.
         for label, (state, cap) in pool.items():
             if not SYMBOL.fullmatch(label.split("|")[0]):
                 reviews[label] = {"reason": "IOL_SYMBOL_NOT_ROUTABLE", "checked_at": at.isoformat(),
-                                  "catalog_status": state, "capability": cap}
+                                  "catalog_status": state, "capability": cap, **release}
         # A newer native contradiction invalidates this asset receipt.
         # Force re-observation on the next turn without touching the veto.
         for rejected in db.execute("""SELECT ticker,instrument_type,market,currency,settlement,rejected_at
@@ -346,12 +389,12 @@ def collect_review(client, *, db_path, root, now=None):
                                            pool[name][0] != "AVAILABLE", name))
         key = tuple(label.split("|"))
         state, cap = pool[label]
-        row = {"catalog_status": state, "capability": cap, "checked_at": at.isoformat()}
+        row = {"catalog_status": state, "capability": cap, "checked_at": at.isoformat(), **release}
         try:
             client.call("get_asset_info", {"symbol": key[0], "market": "BCBA"})
             row["receipt"] = client.last_reference_receipt
             checked = now or datetime.now(timezone.utc)
-            projected = _project(db, key, row["receipt"], checked)
+            projected = _current_projection(db, key, row["receipt"], checked, root, {})
             row.update(reason="RECHECK_NATIVE_BOOK", basis=projected["iol_contract_review"]["basis"],
                        change_hashes=projected["iol_contract_review"]["change_hashes"])
         except (Hold, IOLRestError) as exc:
