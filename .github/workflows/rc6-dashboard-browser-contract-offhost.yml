@@ -1,0 +1,30 @@
+name: RC6 browser content contract offhost
+on:
+  push:
+    branches: [audit/rc6-dashboard-content-20261211]
+    paths: ['.github/workflows/rc6-dashboard-browser-contract-offhost.yml']
+permissions:
+  contents: read
+jobs:
+  browser:
+    if: github.repository == 'mbalbo2023/Porota-trading' && github.actor == 'mbalbo2023'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    env:
+      POROTA_RC6_MARKET_PROVIDER: IOL_REST
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 47f5268e221cb7210a7baa594e245a533919631b
+          persist-credentials: false
+      - name: Exercise exact candidate content in Chromium against synthetic data
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = ab7e383eaa5d73a22c3bb176031a261e7d6ff906
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/python" -m pip install --disable-pip-version-check -r requirements.lock.txt playwright==1.55.0
+          "$RUNNER_TEMP/browser/bin/python" -B tests/ci_trader_terminal_browser.py --exact --output "$RUNNER_TEMP/browser-proof"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rc6-dashboard-offhost-proof
+          path: ${{ runner.temp }}/browser-proof/browser-gate.json
