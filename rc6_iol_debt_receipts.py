@@ -1,0 +1,77 @@
+"""Materialize dated SHADOW references from public IOL reads, offline.
+
+Input: one <symbol>.json array [asset, analytics, simulation, T+1 quote]
+and <symbol>.utc capture timestamp for each unambiguous prior simulation gap.
+Output: a separate snapshot. Never update prior knowledge or retrieve accounts.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+from iol_rest_readonly_rc6 import SYMBOL
+from rc6_iol_debt_nominals import valid_nominal_provenance
+from rc6_iol_family_reference import _fixed_flow_reference, _quote_price_bases, fixed_reference_row
+from rc6_multisource_discovery import canonical_family, canonical_market, canonical_settlement
+
+
+def dated_reference(key, raw, captured_at):
+    at = datetime.fromisoformat(captured_at.strip().replace("Z", "+00:00"))
+    if at.tzinfo is None:
+        raise ValueError("CAPTURE_CLOCK_UNVERIFIED")
+    clock = at.astimezone(timezone.utc).isoformat()
+    asset, analytics, simulation, quote = json.loads(raw)
+    if (not all(isinstance(part, dict) for part in (asset, analytics, simulation, quote))
+            or key[2:] != ("BYMA", "ARS", "A-24HS")
+            or key != (asset.get("symbol"), canonical_family(asset.get("type")),
+                       canonical_market(asset.get("market")), asset.get("currency"),
+                       canonical_settlement(asset.get("term")))
+            or analytics.get("ticker") != key[0] or simulation.get("ticker") != key[0]):
+        raise ValueError("DEBT_RECEIPT_IDENTITY_UNVERIFIED")
+    item = {"identity": list(key), "known_at": clock,
+            "public_receipt_sha256": hashlib.sha256(raw).hexdigest()}
+    if _quote_price_bases(quote)[0] is None:
+        payment = _fixed_flow_reference(analytics, simulation, asset.get("units_per_lot"),
+                                        received_at=clock, identity_key=key)
+        if payment["reason"]:
+            raise ValueError(payment["reason"])
+        item.update(reason="FI_SHADOW_PROVIDER_QUOTE_UNIT_UNAVAILABLE",
+                    payment_reference=payment)
+        return item
+    identity = dict(zip(("ticker", "instrument_type", "market", "currency", "settlement"), key))
+    row = fixed_reference_row(identity, asset, analytics, simulation, quote,
+                              observed_at=clock, received_at=clock)
+    financial = row["fixed_income_analytics"]
+    if financial["provider_flow_reason"]:
+        raise ValueError(financial["provider_flow_reason"])
+    if not valid_nominal_provenance(financial, row["financial_contract_v17"]):
+        raise ValueError("SIMULATED_NOMINALS_UNVERIFIED")
+    return {**item, "record": row}
+
+
+def supplement(prior, directory):
+    keys = [tuple(row["identity"]) for row in prior["instruments"]
+            if row.get("reason") == "FI_SHADOW_PROVIDER_SIMULATION_UNAVAILABLE"]
+    if not keys or len(set(k[0] for k in keys)) != len(keys):
+        raise ValueError("DEBT_RECEIPT_SCOPE_UNVERIFIED")
+    rows = []
+    for key in keys:
+        if not SYMBOL.fullmatch(key[0]):
+            raise ValueError("DEBT_RECEIPT_SYMBOL_INVALID")
+        raw = (directory / (key[0] + ".json")).read_bytes()
+        clock = (directory / (key[0] + ".utc")).read_text(encoding="utf-8")
+        rows.append(dated_reference(key, raw, clock))
+    return {"source": "IOL_MCP", "authority": "DATED_REFERENCE_ONLY",
+            "real_orders_sent": 0, "instruments": rows}
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("prior", type=Path)
+    parser.add_argument("directory", type=Path)
+    args = parser.parse_args()
+    print(json.dumps(supplement(json.loads(args.prior.read_bytes()), args.directory),
+                     ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False))

@@ -157,11 +157,12 @@ def _evaluate(profile: str, snapshot: Mapping[str, Any], factual: Mapping[str, A
         missing.append("CONFIRMATION_EVIDENCE_MISSING")
     if missing:
         return _insufficient(profile, factual, missing)
-    if profile == SHADOW_CONSERVATIVE_V1 and (
-            not 0 <= score <= 1 or not 0 < score_threshold <= 1
-            or spread_bps < 0 or max_spread_bps <= 0
+    # Legacy two-profile exports also accepted percentage scores. Native
+    # receipts use unit scores. No scale permits booleans or negative counts.
+    if (score < 0 or score_threshold <= 0 or spread_bps < 0 or max_spread_bps <= 0
             or type(confirmations) is not int or type(required_confirmations) is not int
-            or confirmations < 0 or required_confirmations < 0):
+            or confirmations < 0 or required_confirmations < 0
+            or profile == SHADOW_CONSERVATIVE_V1 and (score > 1 or score_threshold > 1)):
         return _insufficient(profile, factual, ["CANDIDATE_EVIDENCE_OUT_OF_RANGE"])
     policy = _POLICIES[profile]
     thresholds = {
@@ -223,6 +224,48 @@ def evaluate_profiles(frozen_snapshot: Mapping[str, Any], *, include_conservativ
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 ENTRY_RECEIPT = "entry_profiles_v1"
 ENTRY_SCHEMA = "rc6.native-entry-profiles.v1"
+ENTRY_FAMILIES = frozenset({"ACCIONES", "CEDEARS", "ETFS"})
+ENTRY_STRATEGIES = frozenset({"SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE"})
+SIGNAL_BASIS = "NATIVE_ENTRY_SIGNAL_V1"
+
+
+def profile_scope_error(payload):
+    """An admission, specialized strategy or debt contract is not a Spot signal."""
+    quote = payload.get("quote_used")
+    runtime = payload.get("runtime")
+    family = quote.get("asset_class") if isinstance(quote, dict) else None
+    strategy = runtime.get("strategy_id") if isinstance(runtime, dict) else None
+    inputs = payload.get("inputs_used")
+    if (payload.get("capture_phase", "NATIVE_DECISION") != "NATIVE_DECISION"
+            or isinstance(inputs, dict) and inputs.get("signal_snapshot_key")):
+        return "ENTRY_PROFILE_ADMISSION_NOT_SIGNAL"
+    if family and str(family) not in ENTRY_FAMILIES:
+        return "ENTRY_PROFILE_FAMILY_NOT_APPLICABLE"
+    if strategy and str(strategy) not in ENTRY_STRATEGIES:
+        return "ENTRY_PROFILE_STRATEGY_NOT_APPLICABLE"
+    return ""
+
+
+def comparison_outcome(factual, profile, native=None):
+    """Compare like stages. An admission veto does not change the earlier signal."""
+    action = profile.get("action")
+    state = profile.get("state")
+    if state not in {"VERIFIED", "EVALUATED", "HARD_SAFETY_BLOCKED"}:
+        return "INSUFFICIENT_EVIDENCE"
+    if isinstance(native, dict) and native.get("comparison_basis") == SIGNAL_BASIS:
+        signal = native.get("observed_action")
+        if signal not in ("HOLD", "BUY", "BUY_CANDIDATE") or action not in ("HOLD", "CANDIDATE_OPEN"):
+            return "INSUFFICIENT_EVIDENCE"
+        if (signal == "HOLD") != (action == "HOLD"):
+            return "WOULD_WARN"
+        return "WOULD_REJECT" if action == "HOLD" else "WOULD_CONFIRM"
+    # Keep already published legacy labels reproducible. They describe the
+    # profile's entry criterion without a separate observed-signal field.
+    if action == "HOLD":
+        return "WOULD_WARN" if factual in {"OPENED_SIMULATED", "OPEN_SIMULATED", "OPEN", "ENTER", "BUY"} else "WOULD_REJECT"
+    if action in {"CANDIDATE_OPEN", "BUY", "OPEN"} and state != "HARD_SAFETY_BLOCKED":
+        return "WOULD_CONFIRM"
+    return "INSUFFICIENT_EVIDENCE"
 
 
 def _clock(value):
@@ -241,7 +284,7 @@ def input_clock_error(payload, quote, captured_at, cutoff, *, same_session=True,
         signal = _clock(payload["signal_at"]) if payload.get("signal_at") is not None else None
         native = (payload.get("schema") == "rc6.decision-inputs.v1" and isinstance(runtime, dict)
                   and runtime.get("clock_mode") == "NATIVE"
-                  and runtime.get("strategy_id") in {"SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE"})
+                  and runtime.get("strategy_id") in ENTRY_STRATEGIES)
         if not native:
             # Older producers have no independently recorded decision clock.
             inputs = prices + ([signal] if signal is not None else [])
@@ -263,6 +306,9 @@ def input_clock_error(payload, quote, captured_at, cutoff, *, same_session=True,
         if same_session and decision.astimezone(ART).date() != captured.astimezone(ART).date():
             return "DECISION_NATIVE_SESSION_MISMATCH"
         prospective = freezing or ENTRY_RECEIPT in inputs
+        if prospective and runtime.get("signal_started_at") is not None and (
+                signal is None or _clock(runtime["signal_started_at"]) > signal):
+            return "DECISION_SIGNAL_CLOCK_INVALID"
         if prospective and any(t > captured for t in prices):
             return "DECISION_QUOTE_AFTER_RECEIPT"
         native_inputs = inputs.get("entry_signal_inputs")
@@ -334,21 +380,21 @@ def freeze_at_decision(payload, *, scalping_config=None):
             or runtime.get("execution_mode") != "PRODUCTION_PAPER_SIMULATED"):
         return
     strategy = runtime.get("strategy_id")
-    if strategy not in ("SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE"):
+    if not isinstance(strategy, str) or strategy not in ENTRY_STRATEGIES or profile_scope_error(payload):
         return
     if strategy == "SCALPING_BASELINE" and not scalping_config:
         return  # A later admission is not a second signal.
     try:
         quote = payload["quote_used"]
         decision = payload["decision"]
-        if (quote["asset_class"] not in {"ACCIONES", "CEDEARS", "ETFS"}
+        if (quote["asset_class"] not in ENTRY_FAMILIES
                 or quote["symbol"] != decision.get("symbol")
                 or not all(quote.get(k) for k in ("symbol", "market", "currency", "settlement"))):
             return
         issue = input_clock_error(payload, quote, payload["captured_at"], _clock(payload["decision_at"]), freezing=True)
         trace = inputs.get("entry_gate_trace") or {}
         observed = inputs.get("observed_signal") or {}
-        observed_trace = observed.get("entry_gate_trace") or trace
+        observed_trace = (observed.get("entry_gate_trace") or {}) if observed else trace
         veto = observed_trace.get("first_veto")
         fixed = ""
         candidate = deepcopy(inputs.get("candidate") or {})
@@ -358,8 +404,16 @@ def freeze_at_decision(payload, *, scalping_config=None):
             veto = decision["reason"] if decision.get("action") == "HOLD" else ""
         elif veto == "BOOK_DEPTH_INVALID":
             safety["book_depth"] = False
+        signal = observed.get("action") or decision.get("action") or (
+            "BUY" if decision.get("technical_gate") == "APPROVE" and candidate else None)
+        if (observed_trace.get("stage") == "PRE_SIGNAL" or inputs.get("pre_signal_rejection") is True
+                or strategy == "SCALPING_BASELINE" and not candidate):
+            signal = None
+            issue = issue or fixed or veto or "NO_NATIVE_ENTRY_SIGNAL"
         if not candidate:
             issue = issue or fixed or veto or "CANDIDATE_EVIDENCE_MISSING"
+        elif signal not in ("BUY", "BUY_CANDIDATE", "HOLD"):
+            issue = issue or "OBSERVED_SIGNAL_MISSING"
         elif safety.get("real_orders_blocked") is not True:
             issue = issue or "HARD_SAFETY_EVIDENCE_MISSING"
         factual = {"action": decision["final_result"]}
@@ -385,10 +439,9 @@ def freeze_at_decision(payload, *, scalping_config=None):
         inputs[ENTRY_RECEIPT] = {"schema": ENTRY_SCHEMA, "decision_key": payload["decision_key"],
             "decision_at": payload["decision_at"], "signal_at": payload.get("signal_at"),
             "strategy_id": strategy, "entry_authority": False, "mode": "SHADOW",
-            "observed_action": observed.get("action") or decision.get("action")
-                               or ("BUY" if decision.get("technical_gate") == "APPROVE" and candidate else None),
+            "comparison_basis": SIGNAL_BASIS, "observed_action": signal,
             "scanner_veto": inputs.get("scanner_opening_block_reason"),
-            "signal_veto": veto, "factual_result": decision["final_result"],
+            "signal_veto": veto if signal else None, "factual_result": decision["final_result"],
             "first_veto": trace.get("first_veto") or veto or (
                 decision.get("reason_code") if decision.get("final_result") == "BLOCKED" else None),
             "fixed_veto": fixed or None,
@@ -415,13 +468,17 @@ def frozen_profiles(payload):
             or runtime.get("clock_mode") != "NATIVE" or runtime.get("real_money_authorized") is not False
             or runtime.get("execution_mode") != "PRODUCTION_PAPER_SIMULATED"
             or receipt.get("strategy_id") != runtime.get("strategy_id")
-            or receipt.get("strategy_id") not in ("SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE")
+            or not isinstance(receipt.get("strategy_id"), str) or receipt["strategy_id"] not in ENTRY_STRATEGIES
+            or profile_scope_error(payload)
+            or receipt.get("comparison_basis", SIGNAL_BASIS) != SIGNAL_BASIS
             or any(receipt.get(k) != payload.get(k) for k in ("decision_key", "decision_at", "signal_at"))
             or not all(isinstance(receipt.get(k), dict) for k in ("profiles", "candidate", "hard_safety"))
             or receipt["profiles"].keys() != _POLICIES.keys()):
         return {}
     for name, row in receipt["profiles"].items():
         if (not isinstance(row, dict) or row.get("name") != name
+                or (receipt.get("comparison_basis") == SIGNAL_BASIS and row.get("state") == "VERIFIED"
+                    and receipt.get("observed_action") not in ("HOLD", "BUY", "BUY_CANDIDATE"))
                 or (row.get("action") == "CANDIDATE_OPEN" and (
                     receipt.get("fixed_veto") or not receipt["candidate"]
                     or receipt["hard_safety"].get("real_orders_blocked") is not True

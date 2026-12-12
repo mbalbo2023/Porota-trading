@@ -1,0 +1,1344 @@
+{
+  "authority": "DATED_REFERENCE_ONLY",
+  "instruments": [
+    {
+      "identity": [
+        "BDC36",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-12T17:18:43.407185+00:00",
+      "public_receipt_sha256": "8dc63282c669e611da37c2bb1977a69240985e1dcac53f6b4f1b7d9e5c6847c4",
+      "record": {
+        "currency": "ARS",
+        "description": "TD CIUDAD DE BS.AS REGS. 7,05% V. 13/05/36",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "BONOS",
+          "fixed_income_evidence": {
+            "amount_invested": "1.000918800964741",
+            "amount_invested_ars": "1660",
+            "dirty_price_per100": 100.0918800964741,
+            "iol_lot_price": 166000.0,
+            "iol_unit_price": 1660.0,
+            "maturity_date": "2036-05-13T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1000,
+            "source_amount_invested": 1000.918800964741,
+            "source_amount_invested_ars": 1660000
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_RETURNED_NOMINALS",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "NORMALIZED_CASH_PER_NOMINAL",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "BDC36",
+          "dirty_price": 166000,
+          "flows": {
+            "analytics_calculated_at": "2026-12-11T21:00:01.785668-03:00",
+            "calculation_gap_seconds": 62320,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-12T17:18:43.407185+00:00",
+            "simulated_nominals": 1000,
+            "simulation_calculated_at": "2026-12-12T14:18:42.763562-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+RETURNED_NOMINALS_SIMULATION",
+            "source_at": "2026-12-11T21:00:01.785668-03:00",
+            "source_total_to_collect": 1599.25705,
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2027-05-13"
+              },
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2027-11-13"
+              },
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2028-05-13"
+              },
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2028-11-13"
+              },
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2029-05-13"
+              },
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2029-11-13"
+              },
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2030-05-13"
+              },
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2030-11-13"
+              },
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2031-05-13"
+              },
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2031-11-13"
+              },
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2032-05-13"
+              },
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2032-11-13"
+              },
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2033-05-13"
+              },
+              {
+                "amount": "0.03525",
+                "currency": "USD",
+                "payment_date": "2033-11-13"
+              },
+              {
+                "amount": "0.36855",
+                "currency": "USD",
+                "payment_date": "2034-05-13"
+              },
+              {
+                "amount": "0.023501175",
+                "currency": "USD",
+                "payment_date": "2034-11-13"
+              },
+              {
+                "amount": "0.356801175",
+                "currency": "USD",
+                "payment_date": "2035-05-13"
+              },
+              {
+                "amount": "0.01175235",
+                "currency": "USD",
+                "payment_date": "2035-11-13"
+              },
+              {
+                "amount": "0.34515235",
+                "currency": "USD",
+                "payment_date": "2036-05-13"
+              }
+            ]
+          },
+          "maturity_date": "2036-05-13T00:00:00",
+          "model_tir": 0.07254983174005797,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_received_at": "2026-12-12T17:18:43.407185+00:00",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "USD",
+          "simulation_payment_currency": "USD",
+          "simulation_symbol": "BDC36",
+          "technical_value": 166854.4523015873
+        },
+        "instrument_type": "BONOS",
+        "market": "BYMA",
+        "observed_at": "2026-12-12T17:18:43.407185+00:00",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "BDC36",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      }
+    },
+    {
+      "identity": [
+        "T15E7",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-12T17:19:02.771404+00:00",
+      "public_receipt_sha256": "88d04f5c1c20546209063c9bdd61366866527d17a16439f002d143e39d27497e",
+      "record": {
+        "currency": "ARS",
+        "description": "BONO TESORO NAC CAP V.15/01/27  $ CG",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "BONOS",
+          "fixed_income_evidence": {
+            "amount_invested": "1.5773",
+            "amount_invested_ars": "1.5773",
+            "dirty_price_per100": 157.73,
+            "iol_lot_price": 157.73,
+            "iol_unit_price": 1.5773,
+            "maturity_date": "2027-01-15T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 10000,
+            "source_amount_invested": 15773,
+            "source_amount_invested_ars": 15773
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_RETURNED_NOMINALS",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "NORMALIZED_CASH_PER_NOMINAL",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "T15E7",
+          "dirty_price": 157.73,
+          "flows": {
+            "analytics_calculated_at": "2026-12-11T21:00:04.903436-03:00",
+            "calculation_gap_seconds": 62337,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "ARS",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-12T17:19:02.771404+00:00",
+            "simulated_nominals": 10000,
+            "simulation_calculated_at": "2026-12-12T14:19:02.564745-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+RETURNED_NOMINALS_SIMULATION",
+            "source_at": "2026-12-11T21:00:04.903436-03:00",
+            "source_total_to_collect": 16110.3773424662,
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "1.61103773424662",
+                "currency": "ARS",
+                "payment_date": "2027-01-15"
+              }
+            ]
+          },
+          "maturity_date": "2027-01-15T00:00:00",
+          "model_tir": 0.2730325655945549,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_received_at": "2026-12-12T17:19:02.771404+00:00",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "ARS",
+          "simulation_payment_currency": "ARS",
+          "simulation_symbol": "T15E7",
+          "technical_value": 157.76074071904
+        },
+        "instrument_type": "BONOS",
+        "market": "BYMA",
+        "observed_at": "2026-12-12T17:19:02.771404+00:00",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "T15E7",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      }
+    },
+    {
+      "identity": [
+        "T30A7",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-12T17:19:04.649446+00:00",
+      "public_receipt_sha256": "cff4e126ccd81bdf21ff89f47e397cd2043fb9234241b1fc852eda5f4da5de80",
+      "record": {
+        "currency": "ARS",
+        "description": "BONO TESORO NAC CAP V.30/04/27",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "BONOS",
+          "fixed_income_evidence": {
+            "amount_invested": "1.41993",
+            "amount_invested_ars": "1.41993",
+            "dirty_price_per100": 141.993,
+            "iol_lot_price": 141.993,
+            "iol_unit_price": 1.41993,
+            "maturity_date": "2027-04-30T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 10000,
+            "source_amount_invested": 14199.3,
+            "source_amount_invested_ars": 14199.3
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_RETURNED_NOMINALS",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "NORMALIZED_CASH_PER_NOMINAL",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "T30A7",
+          "dirty_price": 141.993,
+          "flows": {
+            "analytics_calculated_at": "2026-12-11T21:00:04.930498-03:00",
+            "calculation_gap_seconds": 62339,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "ARS",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-12T17:19:04.649446+00:00",
+            "simulated_nominals": 10000,
+            "simulation_calculated_at": "2026-12-12T14:19:04.478313-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+RETURNED_NOMINALS_SIMULATION",
+            "source_at": "2026-12-11T21:00:04.930498-03:00",
+            "source_total_to_collect": 15734.1021239411,
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "1.57341021239411",
+                "currency": "ARS",
+                "payment_date": "2027-04-30"
+              }
+            ]
+          },
+          "maturity_date": "2027-04-30T00:00:00",
+          "model_tir": 0.3144930396524179,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_received_at": "2026-12-12T17:19:04.649446+00:00",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "ARS",
+          "simulation_payment_currency": "ARS",
+          "simulation_symbol": "T30A7",
+          "technical_value": 140.367624863757
+        },
+        "instrument_type": "BONOS",
+        "market": "BYMA",
+        "observed_at": "2026-12-12T17:19:04.649446+00:00",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "T30A7",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      }
+    },
+    {
+      "identity": [
+        "T30J7",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-12T17:19:06.638431+00:00",
+      "public_receipt_sha256": "0ed62d8c2177ed17ca13921a0dc51ba379eff038ab59fc8daae6875226a46102",
+      "record": {
+        "currency": "ARS",
+        "description": "BONO TESORO NACIONAL CAPITALIZABLE 30/06/27 $",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "BONOS",
+          "fixed_income_evidence": {
+            "amount_invested": "1.33727",
+            "amount_invested_ars": "1.33727",
+            "dirty_price_per100": 133.727,
+            "iol_lot_price": 133.727,
+            "iol_unit_price": 1.33727,
+            "maturity_date": "2027-06-30T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 10000,
+            "source_amount_invested": 13372.7,
+            "source_amount_invested_ars": 13372.7
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_RETURNED_NOMINALS",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "NORMALIZED_CASH_PER_NOMINAL",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "T30J7",
+          "dirty_price": 134,
+          "flows": {
+            "analytics_calculated_at": "2026-12-11T21:00:04.956406-03:00",
+            "calculation_gap_seconds": 62341,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "ARS",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-12T17:19:06.638431+00:00",
+            "simulated_nominals": 10000,
+            "simulation_calculated_at": "2026-12-12T14:19:06.417849-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+RETURNED_NOMINALS_SIMULATION",
+            "source_at": "2026-12-11T21:00:04.956406-03:00",
+            "source_total_to_collect": 15603.7290806884,
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "1.56037290806884",
+                "currency": "ARS",
+                "payment_date": "2027-06-30"
+              }
+            ]
+          },
+          "maturity_date": "2027-06-30T00:00:00",
+          "model_tir": 0.3290069249347545,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_received_at": "2026-12-12T17:19:06.638431+00:00",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "ARS",
+          "simulation_payment_currency": "ARS",
+          "simulation_symbol": "T30J7",
+          "technical_value": 132.114999982911
+        },
+        "instrument_type": "BONOS",
+        "market": "BYMA",
+        "observed_at": "2026-12-12T17:19:06.638431+00:00",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "T30J7",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      }
+    },
+    {
+      "identity": [
+        "S26F7",
+        "LETRAS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-12T17:19:08.681279+00:00",
+      "payment_reference": {
+        "analytics_calculated_at": "2026-12-11T21:00:00.220002-03:00",
+        "calculation_gap_seconds": 62348,
+        "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+        "entry_authority": false,
+        "flow_basis": "IOL_EXPLICIT_FINAL_AMOUNT_AND_DATED_ISSUER_TERMS",
+        "flows": [
+          {
+            "amount": "1.08367620173136",
+            "currency": "ARS",
+            "payment_date": "2027-02-26"
+          }
+        ],
+        "market_quote_freshness": "NO_VERIFICADO",
+        "nominal_unit": "CASH_PER_NOMINAL",
+        "payment_currency": "ARS",
+        "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+        "reason": "",
+        "received_at": "2026-12-12T17:19:08.681279+00:00",
+        "simulated_nominals": 10000,
+        "simulation_calculated_at": "2026-12-12T14:19:08.499815-03:00",
+        "source_calculated_at": "2026-12-11T21:00:00.220002-03:00",
+        "source_total_to_collect": 10836.7620173136,
+        "status": "RECONCILED_PROVIDER_CALCULATION"
+      },
+      "public_receipt_sha256": "6d3a55dce3b83c52134c80d28806260709137fb122aeec5ecb2ce5156f9830fd",
+      "reason": "FI_SHADOW_PROVIDER_QUOTE_UNIT_UNAVAILABLE"
+    },
+    {
+      "identity": [
+        "BACGO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-12T17:18:45.682468+00:00",
+      "public_receipt_sha256": "d72388177107a88914264361c278f7170df3802bf91b348cc376e4b0d3c8c79d",
+      "record": {
+        "currency": "ARS",
+        "description": "O N Banco Macro S A 8% Vto.23/06/2029",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": "1.0835247502009877",
+            "amount_invested_ars": "1797",
+            "dirty_price_per100": 108.35247502009877,
+            "iol_lot_price": 179700.0,
+            "iol_unit_price": 1797.0,
+            "maturity_date": "2029-06-23T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1000,
+            "source_amount_invested": 1083.5247502009877,
+            "source_amount_invested_ars": 1797000
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_RETURNED_NOMINALS",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "NORMALIZED_CASH_PER_NOMINAL",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "BACGO",
+          "dirty_price": 179070,
+          "flows": {
+            "analytics_calculated_at": "2026-12-11T21:00:08.712707-03:00",
+            "calculation_gap_seconds": 62316,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-12T17:18:45.682468+00:00",
+            "simulated_nominals": 1000,
+            "simulation_calculated_at": "2026-12-12T14:18:45.485193-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+RETURNED_NOMINALS_SIMULATION",
+            "source_at": "2026-12-11T21:00:08.712707-03:00",
+            "source_total_to_collect": 1240,
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.04",
+                "currency": "USD",
+                "payment_date": "2026-12-23"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD",
+                "payment_date": "2027-06-23"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD",
+                "payment_date": "2027-12-23"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD",
+                "payment_date": "2028-06-23"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD",
+                "payment_date": "2028-12-23"
+              },
+              {
+                "amount": "1.04",
+                "currency": "USD",
+                "payment_date": "2029-06-23"
+              }
+            ]
+          },
+          "maturity_date": "2029-06-23T00:00:00",
+          "model_tir": 0.06116536168605056,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_received_at": "2026-12-12T17:18:45.682468+00:00",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "USD",
+          "simulation_payment_currency": "USD",
+          "simulation_symbol": "BACGO",
+          "technical_value": 172149.82857142857
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-12T17:18:45.682468+00:00",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "BACGO",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      }
+    },
+    {
+      "identity": [
+        "BACHO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-12T17:18:47.791730+00:00",
+      "public_receipt_sha256": "0980d196525c9d933af4adf3c68d010977a9ce11b091a8549da9fdb5173e0ec2",
+      "record": {
+        "currency": "ARS",
+        "description": "On Bco. Macro S. A. Cl.H Vto. 28/01/31",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": "1.0876851958194557",
+            "amount_invested_ars": "1803.9",
+            "dirty_price_per100": 108.76851958194555,
+            "iol_lot_price": 180390.0,
+            "iol_unit_price": 1803.9,
+            "maturity_date": "2031-01-28T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1000,
+            "source_amount_invested": 1087.6851958194557,
+            "source_amount_invested_ars": 1803900
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_RETURNED_NOMINALS",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "NORMALIZED_CASH_PER_NOMINAL",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "BACHO",
+          "dirty_price": 180390,
+          "flows": {
+            "analytics_calculated_at": "2026-12-11T21:00:08.860555-03:00",
+            "calculation_gap_seconds": 62318,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_CCL",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-12T17:18:47.791730+00:00",
+            "simulated_nominals": 1000,
+            "simulation_calculated_at": "2026-12-12T14:18:47.636876-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+RETURNED_NOMINALS_SIMULATION",
+            "source_at": "2026-12-11T21:00:08.860555-03:00",
+            "source_total_to_collect": 1360,
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2027-01-28"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2027-07-28"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2028-01-28"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2028-07-28"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2029-01-28"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2029-07-28"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2030-01-28"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2030-07-28"
+              },
+              {
+                "amount": "1.04",
+                "currency": "USD_CCL",
+                "payment_date": "2031-01-28"
+              }
+            ]
+          },
+          "maturity_date": "2031-01-28T00:00:00",
+          "model_tir": 0.06485484494431659,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_received_at": "2026-12-12T17:18:47.791730+00:00",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "CCL",
+          "simulation_payment_currency": "USD_CCL",
+          "simulation_symbol": "BACHO",
+          "technical_value": 170859.90264550265
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-12T17:18:47.791730+00:00",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "BACHO",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      }
+    },
+    {
+      "identity": [
+        "DNC7O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-12T17:18:40.374505+00:00",
+      "public_receipt_sha256": "07b8aa0439c8638fcb8ee3762d42ad5c53ecfeae99f630a8d753efeb04fd99b6",
+      "record": {
+        "currency": "ARS",
+        "description": "On Edenor Clase Vii 9.75% Vto. 24/10/2030",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": "0.9584099000803951",
+            "amount_invested_ars": "1589.5",
+            "dirty_price_per100": 95.84099000803951,
+            "iol_lot_price": 158950.0,
+            "iol_unit_price": 1589.5,
+            "maturity_date": "2030-10-24T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 100,
+            "source_amount_invested": 95.84099000803951,
+            "source_amount_invested_ars": 158950
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_RETURNED_NOMINALS",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "NORMALIZED_CASH_PER_NOMINAL",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "DNC7O",
+          "dirty_price": 158650,
+          "flows": {
+            "analytics_calculated_at": "2026-12-11T21:00:11.765949-03:00",
+            "calculation_gap_seconds": 62308,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-12T17:18:40.374505+00:00",
+            "simulated_nominals": 100,
+            "simulation_calculated_at": "2026-12-12T14:18:40.201935-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+RETURNED_NOMINALS_SIMULATION",
+            "source_at": "2026-12-11T21:00:11.765949-03:00",
+            "source_total_to_collect": 129.40098,
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.049",
+                "currency": "USD",
+                "payment_date": "2027-04-24"
+              },
+              {
+                "amount": "0.049",
+                "currency": "USD",
+                "payment_date": "2027-10-24"
+              },
+              {
+                "amount": "0.049",
+                "currency": "USD",
+                "payment_date": "2028-04-24"
+              },
+              {
+                "amount": "0.3823",
+                "currency": "USD",
+                "payment_date": "2028-10-24"
+              },
+              {
+                "amount": "0.0326683",
+                "currency": "USD",
+                "payment_date": "2029-04-24"
+              },
+              {
+                "amount": "0.3659683",
+                "currency": "USD",
+                "payment_date": "2029-10-24"
+              },
+              {
+                "amount": "0.0163366",
+                "currency": "USD",
+                "payment_date": "2030-04-24"
+              },
+              {
+                "amount": "0.3497366",
+                "currency": "USD",
+                "payment_date": "2030-10-24"
+              }
+            ]
+          },
+          "maturity_date": "2030-10-24T00:00:00",
+          "model_tir": 0.1251840644240777,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_received_at": "2026-12-12T17:18:40.374505+00:00",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "USD",
+          "simulation_payment_currency": "USD",
+          "simulation_symbol": "DNC7O",
+          "technical_value": 168104.98941798942
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-12T17:18:40.374505+00:00",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "DNC7O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      }
+    },
+    {
+      "identity": [
+        "MGCTO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-12T17:18:52.405223+00:00",
+      "public_receipt_sha256": "636805cb3c434863034e7fe86955614b2772b815067ef2eec34b448d4cad0f2b",
+      "record": {
+        "currency": "ARS",
+        "description": "On Pampa Energia Cl.27 01/04/29 Usd",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": "1.000918800964741",
+            "amount_invested_ars": "1660",
+            "dirty_price_per100": 100.0918800964741,
+            "iol_lot_price": 166000.0,
+            "iol_unit_price": 1660.0,
+            "maturity_date": "2027-03-15T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1000,
+            "source_amount_invested": 1000.918800964741,
+            "source_amount_invested_ars": 1660000
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_RETURNED_NOMINALS",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "NORMALIZED_CASH_PER_NOMINAL",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "MGCTO",
+          "dirty_price": 166000,
+          "flows": {
+            "analytics_calculated_at": "2026-12-11T21:00:15.763495-03:00",
+            "calculation_gap_seconds": 62316,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_MEP",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-12T17:18:52.405223+00:00",
+            "simulated_nominals": 1000,
+            "simulation_calculated_at": "2026-12-12T14:18:52.221568-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+RETURNED_NOMINALS_SIMULATION",
+            "source_at": "2026-12-11T21:00:15.763495-03:00",
+            "source_total_to_collect": 1040,
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "1.04",
+                "currency": "USD_MEP",
+                "payment_date": "2027-03-15"
+              }
+            ]
+          },
+          "maturity_date": "2027-03-15T00:00:00",
+          "model_tir": 0.16605964586794464,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_received_at": "2026-12-12T17:18:52.405223+00:00",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "MEP",
+          "simulation_payment_currency": "USD_MEP",
+          "simulation_symbol": "MGCTO",
+          "technical_value": 169127.7164021164
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-12T17:18:52.405223+00:00",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "MGCTO",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      }
+    },
+    {
+      "identity": [
+        "PLC4O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-12T17:18:55.523781+00:00",
+      "public_receipt_sha256": "94c2cfb16ebba272cc7bfa3e240bd681981084ea42723d784d94edea4d810735",
+      "record": {
+        "currency": "ARS",
+        "description": "On Pluspetrol Sa Clase Iv V. 30/05/32",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": "1.0582002986103134",
+            "amount_invested_ars": "1755",
+            "dirty_price_per100": 105.82002986103136,
+            "iol_lot_price": 175500.0,
+            "iol_unit_price": 1755.0,
+            "maturity_date": "2032-05-30T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1000,
+            "source_amount_invested": 1058.2002986103134,
+            "source_amount_invested_ars": 1755000
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_RETURNED_NOMINALS",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "NORMALIZED_CASH_PER_NOMINAL",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "PLC4O",
+          "dirty_price": 175500,
+          "flows": {
+            "analytics_calculated_at": "2026-12-11T21:00:17.442934-03:00",
+            "calculation_gap_seconds": 62317,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-12T17:18:55.523781+00:00",
+            "simulated_nominals": 1000,
+            "simulation_calculated_at": "2026-12-12T14:18:55.344358-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+RETURNED_NOMINALS_SIMULATION",
+            "source_at": "2026-12-11T21:00:17.442934-03:00",
+            "source_total_to_collect": 1467.5,
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.0425",
+                "currency": "USD",
+                "payment_date": "2027-05-30"
+              },
+              {
+                "amount": "0.0425",
+                "currency": "USD",
+                "payment_date": "2027-11-30"
+              },
+              {
+                "amount": "0.0425",
+                "currency": "USD",
+                "payment_date": "2028-05-30"
+              },
+              {
+                "amount": "0.0425",
+                "currency": "USD",
+                "payment_date": "2028-11-30"
+              },
+              {
+                "amount": "0.0425",
+                "currency": "USD",
+                "payment_date": "2029-05-30"
+              },
+              {
+                "amount": "0.0425",
+                "currency": "USD",
+                "payment_date": "2029-11-30"
+              },
+              {
+                "amount": "0.0425",
+                "currency": "USD",
+                "payment_date": "2030-05-30"
+              },
+              {
+                "amount": "0.0425",
+                "currency": "USD",
+                "payment_date": "2030-11-30"
+              },
+              {
+                "amount": "0.0425",
+                "currency": "USD",
+                "payment_date": "2031-05-30"
+              },
+              {
+                "amount": "0.0425",
+                "currency": "USD",
+                "payment_date": "2031-11-30"
+              },
+              {
+                "amount": "1.0425",
+                "currency": "USD",
+                "payment_date": "2032-05-30"
+              }
+            ]
+          },
+          "maturity_date": "2032-05-30T00:00:00",
+          "model_tir": 0.07392586353483643,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_received_at": "2026-12-12T17:18:55.523781+00:00",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "USD",
+          "simulation_payment_currency": "USD",
+          "simulation_symbol": "PLC4O",
+          "technical_value": 166395.83756613758
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-12T17:18:55.523781+00:00",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "PLC4O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      }
+    },
+    {
+      "identity": [
+        "PN43O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-12T17:18:57.664531+00:00",
+      "public_receipt_sha256": "a3666f06c90be17e0e821b67223b85ce4334fee6da40672de884b2885c1bfe37",
+      "record": {
+        "currency": "ARS",
+        "description": "On Pan American Energy S.L 7,75 % V. 15/01/2037",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": "1.077495118869875",
+            "amount_invested_ars": "1787",
+            "dirty_price_per100": 107.74951188698748,
+            "iol_lot_price": 178700.0,
+            "iol_unit_price": 1787.0,
+            "maturity_date": "2037-01-15T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1000,
+            "source_amount_invested": 1077.495118869875,
+            "source_amount_invested_ars": 1787000
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_RETURNED_NOMINALS",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "NORMALIZED_CASH_PER_NOMINAL",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "PN43O",
+          "dirty_price": 178700,
+          "flows": {
+            "analytics_calculated_at": "2026-12-11T21:00:18.588992-03:00",
+            "calculation_gap_seconds": 62318,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-12T17:18:57.664531+00:00",
+            "simulated_nominals": 1000,
+            "simulation_calculated_at": "2026-12-12T14:18:57.482602-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+RETURNED_NOMINALS_SIMULATION",
+            "source_at": "2026-12-11T21:00:18.588992-03:00",
+            "source_total_to_collect": 1077.8875,
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.36875",
+                "currency": "USD",
+                "payment_date": "2035-01-15"
+              },
+              {
+                "amount": "0.3559625",
+                "currency": "USD",
+                "payment_date": "2036-01-15"
+              },
+              {
+                "amount": "0.353175",
+                "currency": "USD",
+                "payment_date": "2037-01-15"
+              }
+            ]
+          },
+          "maturity_date": "2037-01-15T00:00:00",
+          "model_tir": 4.010111332983372e-05,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_received_at": "2026-12-12T17:18:57.664531+00:00",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "USD",
+          "simulation_payment_currency": "USD",
+          "simulation_symbol": "PN43O",
+          "technical_value": 171167.41177248678
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-12T17:18:57.664531+00:00",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "PN43O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      }
+    },
+    {
+      "identity": [
+        "TTCAO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-12T17:18:59.984163+00:00",
+      "public_receipt_sha256": "57b798ad7457ecf61072e43dbdf0c3de9c42f23589b62ecba57ef13206298911",
+      "record": {
+        "currency": "ARS",
+        "description": "On Tecpetrol S.A. 7.625% V 22/01/33 Regs",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": "1.0319714023199724",
+            "amount_invested_ars": "1711.5",
+            "dirty_price_per100": 103.19714023199724,
+            "iol_lot_price": 171150.0,
+            "iol_unit_price": 1711.5,
+            "maturity_date": "2033-01-22T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1000,
+            "source_amount_invested": 1031.9714023199724,
+            "source_amount_invested_ars": 1711500
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_RETURNED_NOMINALS",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "NORMALIZED_CASH_PER_NOMINAL",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "TTCAO",
+          "dirty_price": 171150,
+          "flows": {
+            "analytics_calculated_at": "2026-12-11T21:00:22.393009-03:00",
+            "calculation_gap_seconds": 62317,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-12T17:18:59.984163+00:00",
+            "simulated_nominals": 1000,
+            "simulation_calculated_at": "2026-12-12T14:18:59.798203-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+RETURNED_NOMINALS_SIMULATION",
+            "source_at": "2026-12-11T21:00:22.393009-03:00",
+            "source_total_to_collect": 1418.76,
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.038",
+                "currency": "USD",
+                "payment_date": "2027-01-22"
+              },
+              {
+                "amount": "0.038",
+                "currency": "USD",
+                "payment_date": "2027-07-22"
+              },
+              {
+                "amount": "0.038",
+                "currency": "USD",
+                "payment_date": "2028-01-22"
+              },
+              {
+                "amount": "0.038",
+                "currency": "USD",
+                "payment_date": "2028-07-22"
+              },
+              {
+                "amount": "0.038",
+                "currency": "USD",
+                "payment_date": "2029-01-22"
+              },
+              {
+                "amount": "0.038",
+                "currency": "USD",
+                "payment_date": "2029-07-22"
+              },
+              {
+                "amount": "0.038",
+                "currency": "USD",
+                "payment_date": "2030-01-22"
+              },
+              {
+                "amount": "0.038",
+                "currency": "USD",
+                "payment_date": "2030-07-22"
+              },
+              {
+                "amount": "0.368",
+                "currency": "USD",
+                "payment_date": "2031-01-22"
+              },
+              {
+                "amount": "0.02546",
+                "currency": "USD",
+                "payment_date": "2031-07-22"
+              },
+              {
+                "amount": "0.35546",
+                "currency": "USD",
+                "payment_date": "2032-01-22"
+              },
+              {
+                "amount": "0.01292",
+                "currency": "USD",
+                "payment_date": "2032-07-22"
+              },
+              {
+                "amount": "0.35292",
+                "currency": "USD",
+                "payment_date": "2033-01-22"
+              }
+            ]
+          },
+          "maturity_date": "2033-01-22T00:00:00",
+          "model_tir": 0.07684653328928193,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_received_at": "2026-12-12T17:18:59.984163+00:00",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "USD",
+          "simulation_payment_currency": "USD",
+          "simulation_symbol": "TTCAO",
+          "technical_value": 170819.3621164021
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-12T17:18:59.984163+00:00",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "TTCAO",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      }
+    }
+  ],
+  "real_orders_sent": 0,
+  "source": "IOL_MCP"
+}

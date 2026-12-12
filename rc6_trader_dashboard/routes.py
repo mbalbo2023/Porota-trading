@@ -28,6 +28,12 @@ def build_page(path, params, database_path):
         raise HTTPException(404, "Subview no disponible")
     params = desk_query(view_path(destination, tab), params)
     filters = {k: str(v)[:(512 if k == "identity" else 80)] for k, v in params.items() if k in FILTERS}
+    if (destination.key, tab) == ("trading", "resumen") and params.get("inversion") == "cartera":
+        filters = {k: str(params[k]).strip().upper()[:81] for k in ("q", "family", "market", "currency", "settlement")
+                   if k in filters}
+        filters["inversion"] = "cartera"
+        filters["horizonte"] = {"1": "1", "3": "3", "12": "12"}.get(params.get("horizonte"), "12")
+        filters["history_cursor"] = str(params.get("history_cursor", ""))[:2049]
     if (destination.key, tab) == ("riesgo", "resumen") and params.get("caja") == "cobros":
         filters["caja"] = "cobros"
         if params.get("sale_day"):
@@ -37,6 +43,8 @@ def build_page(path, params, database_path):
     if destination.key == "analitica" and tab in {"contrafactuales", "cierre-diario"} and params.get("rueda"):
         filters["rueda"] = str(params["rueda"])[:11]
     if destination.key == "analitica" and tab == "contrafactuales":
+        if params.get("engine") in ("SPOT", "SCALPING"):
+            filters["engine"] = params["engine"]
         for name, limit in (("mes", 7), ("rules", 80), ("revision", 10)):
             if name in params:
                 filters[name] = str(params[name])[:limit + 1]
@@ -54,7 +62,7 @@ def build_page(path, params, database_path):
     # Counterfactual sub-tabs use "channel=exits". It is not a funnel channel;
     # carrying that query to another Analytics tab must not erase its cohort.
     if destination.key == "analitica" and tab != "contrafactuales" and filters.get("channel") in {
-            "profiles", "gates", "exits", "receipts", "receipt-history", "rendimiento", "comparaciones"}:
+            "resultados", "momento", "profiles", "gates", "exits", "receipts", "receipt-history", "rendimiento", "comparaciones"}:
         filters.pop("channel")
     start = perf_counter()
     with Store(database_path) as store:

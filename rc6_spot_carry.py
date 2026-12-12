@@ -94,7 +94,7 @@ def prior_session_reference(db, p, start):
     return None
 
 
-def _bid_history(db, broker, p, q, now, policy):
+def _bid_history(db, broker, p, q, now, policy, deadline):
     """Source-dated bids from the exit reader. Never impute trades or opens."""
     from rc6_signal_contracts import spaced_event_indices
     start, end = policy.bounds(now, p)
@@ -104,7 +104,7 @@ def _bid_history(db, broker, p, q, now, policy):
     if source != "IOL_REST" and not (q.ppi_native_rest_book or {}).get("source") == "PPI":
         raise ValueError("CARRY_BOOK_SOURCE_UNVERIFIED")
     # Do not combine a different provider, listing, settlement or cash book.
-    rows = db.execute("""SELECT id,book_at,observed_at,bid,ask,bid_size,ppi_native_rest_book
+    rows = db.execute("""SELECT id,book_at,observed_at,bid,ask,bid_size,ask_size,ppi_native_rest_book
         FROM market_snapshots WHERE source='PRODUCTION_PAPER' AND symbol=? AND asset_class=?
         AND market=? AND currency=? AND settlement=? AND metadata_source IS ?
         AND book_at IS NOT NULL AND julianday(observed_at)<=julianday(?)
@@ -117,17 +117,26 @@ def _bid_history(db, broker, p, q, now, policy):
          (end-buffer).strftime("%H:%M"),end.strftime("%H:%M")))
     current, opens, closes, seen = {}, {}, {}, set()
     qty = Decimal(p["quantity"])
+    identity = tuple(p[k] for k in ("symbol", "asset_class", "market", "currency", "settlement"))
+    late_opens = set()
     for row in rows:
         try:
             ts = aware_datetime(row["book_at"]).astimezone(TZ)
-            observed = aware_datetime(row["observed_at"])
+            observed = aware_datetime(row["observed_at"]).astimezone(TZ)
             if ts in seen or observed > now:
                 continue
             seen.add(ts)
             if not ts <= observed <= ts + timedelta(seconds=broker.quote_max_age_seconds):
                 continue
-            if source != "IOL_REST" and json.loads(row["ppi_native_rest_book"] or "{}").get("source") != "PPI":
-                continue
+            if source != "IOL_REST":
+                from rc6_fixed_income_sale_authority import native_book_fields
+                native = json.loads(row["ppi_native_rest_book"] or "{}")
+                if not isinstance(native, dict) or native.get("source") != "PPI":
+                    continue
+                fields = native_book_fields(native, identity)
+                if (aware_datetime(fields["book_at"]) != ts or aware_datetime(fields["observed_at"]) > observed
+                        or any(fields[k] != Decimal(row[k]) for k in ("bid","ask","bid_size","ask_size"))):
+                    continue
             bid = decimal_value(row["bid"], "bid", positive=True)
             if (bid > decimal_value(row["ask"], "ask", positive=True) or
                     decimal_value(row["bid_size"], "size", positive=True) * broker.participation < qty):
@@ -141,9 +150,16 @@ def _bid_history(db, broker, p, q, now, policy):
             local = ts.timetz().replace(tzinfo=None)
             slot = (opens if start.time() <= local < (start + buffer).time()
                     else closes if (end - buffer).time() <= local < end.time() else None)
+            # Compare only executable time windows. A lot with 34 seconds
+            # left cannot rely on an opening quote received five minutes in.
+            if slot is opens and (observed.date() != day or observed.time() >= deadline.time()):
+                late_opens.add(day)
+                continue
+            if slot is closes and (observed.date() != day or observed.time() >= end.time()):
+                continue
             if slot is not None and (day not in slot or ts < slot[day][0]):
                 slot[day] = (ts, row["id"], bid)
-        except (ValueError, TypeError, ArithmeticError):
+        except (ValueError, TypeError, KeyError, ArithmeticError):
             continue
     times = sorted(current)
     indices = spaced_event_indices(times, broker.signal_min_samples,
@@ -152,11 +168,15 @@ def _bid_history(db, broker, p, q, now, policy):
             or current[times[-1]][1] != q.bid):
         raise ValueError("CARRY_BID_SIGNAL_UNVERIFIED")
     points = [current[times[i]] for i in indices]
-    pairs = []
+    pairs, outside = [], 0
     for day, (_, close_id, close) in sorted(closes.items()):
-        if day < now.date() and (opening := opens.get(_next_day(day))):
-            pairs.append((close_id, opening[1], opening[2] / close - 1))
-    return points, pairs
+        if day < now.date():
+            following = _next_day(day)
+            if opening := opens.get(following):
+                pairs.append((close_id, opening[1], opening[2] / close - 1))
+            elif following in late_opens:
+                outside += 1
+    return points, pairs, outside
 
 
 def _evaluate(supervisor, p, q, at, hold, receipt):
@@ -176,16 +196,19 @@ def _evaluate(supervisor, p, q, at, hold, receipt):
     tomorrow = now + (_next_day(now.date()) - now.date())
     resume, end = policy.bounds(tomorrow, p)
     deadline = min(resume + remaining, end - timedelta(minutes=policy.exit_minutes))
-    if not (aware_datetime(terms["eod_at"]) <= now < close < resume < deadline):
+    if not (aware_datetime(terms["eod_at"]) == close - timedelta(minutes=policy.exit_minutes)
+            <= now < close < resume < deadline):
         raise ValueError("CARRY_CLOCK_INVALID")
-    receipt.update(resume_at=resume.isoformat(), deadline_at=deadline.isoformat())
+    receipt.update(resume_at=resume.isoformat(), deadline_at=deadline.isoformat(),
+                   remaining_trading_seconds=(deadline - resume).total_seconds())
     if (q is None or q.time_error(at, max_age_seconds=broker.quote_max_age_seconds)
             or q.monetary_identity() != (p["currency"],p["market"])
             or (q.symbol,q.asset_class,q.settlement) != (p["symbol"],p["asset_class"],p["settlement"])
             or not Decimal(p["stop_price"]) < q.bid < Decimal(p["target_price"])):
         raise ValueError("CARRY_BOOK_UNAVAILABLE_OR_EXIT_TRIGGER")
     with broker.store.connect() as db:
-        points, pairs = _bid_history(db, broker, p, q, now, policy)
+        points, pairs, outside = _bid_history(db, broker, p, q, now, policy, deadline)
+    receipt["gap_pairs_outside_deadline"] = outside
     bids = [price for _, price in points]
     momentum = (sum(bids[-3:]) / 3) / (sum(bids[-8:]) / len(bids[-8:])) - 1
     spread = q.ask / q.bid - 1
@@ -196,7 +219,7 @@ def _evaluate(supervisor, p, q, at, hold, receipt):
     if score < broker.score_threshold or momentum <= 0 or spread > Decimal("0.02"):
         raise ValueError("CARRY_SIGNAL_NOT_POSITIVE")
     if not pairs:
-        raise ValueError("CARRY_GAP_HISTORY_UNVERIFIED")
+        raise ValueError("CARRY_GAP_OUTSIDE_REMAINING_WINDOW" if outside else "CARRY_GAP_HISTORY_UNVERIFIED")
     return [gap for _, _, gap in pairs]
 
 
@@ -224,6 +247,18 @@ def _risk(db, broker, p, q, at, receipt, gaps):
     receipt.update(reference_net=reference["net_mark"], immediate_exit_net=same_day["net_mark"],
                    mark=reference, modeled_gap_net_mean=str(mean), gap_downside=str(stress),
                    net_advantage_after_stress=str(advantage), bid=str(q.bid), book_at=q.book_at)
+    sensitivity = {"mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
+                   "flat_gap_minus_immediate": str(Decimal(reference["net_mark"]) - Decimal(same_day["net_mark"])),
+                   "observed_sessions": len(scenarios), "decision": "NO_VERIFICADO"}
+    if len(scenarios) >= 2:
+        # Omitting the best session minimizes the mean and retains the
+        # largest observed downside. Do not promote this test to PAPER.
+        lower_mean = (sum(scenarios) - max(scenarios)) / (len(scenarios) - 1)
+        lower_edge = lower_mean - Decimal(same_day["net_mark"]) - stress
+        sensitivity.update(leave_one_session_out_min_net=str(lower_mean),
+                           leave_one_session_out_min_advantage=str(lower_edge),
+                           decision="CARRY" if min(lower_mean, lower_edge) > 0 else "EXIT")
+    receipt["gap_sensitivity"] = sensitivity
     if advantage <= 0 or mean <= 0:
         raise ValueError("CARRY_NET_AFTER_GAP_INSUFFICIENT")
     if error := broker.daily_risk.admission_error(currency, at, connection=db, quotes={q.symbol:q}):
@@ -265,6 +300,13 @@ def _resume(db, supervisor, p, q, at, row, hold):
     result["active"] = False
     if now < aware_datetime(saved["evaluated_at"]) or saved.get("max_hold_minutes") != hold:
         return dict(result, reason="CARRY_POLICY_OR_CLOCK_CHANGED")
+    policy = supervisor.session_policy
+    _, close = policy.bounds(p["opened_at"], p)
+    expected_open, expected_end = policy.bounds(resume, p)
+    remaining = aware_datetime(p["opened_at"]) + timedelta(minutes=hold) - close
+    if (resume != expected_open or deadline != min(expected_open + remaining,
+            expected_end - timedelta(minutes=policy.exit_minutes))):
+        return dict(result, reason="CARRY_POLICY_OR_CLOCK_CHANGED")
     if now >= deadline:
         return dict(result, reason="CARRY_DEADLINE_REACHED")
     if supervisor.session_policy.execution_error(p, at):
@@ -274,13 +316,19 @@ def _resume(db, supervisor, p, q, at, row, hold):
     if not risk:
         return dict(result, reason="CARRY_RISK_UNAVAILABLE")
     if now >= resume and (not q or q.time_error(at, max_age_seconds=supervisor.broker.quote_max_age_seconds)
-                          or aware_datetime(q.book_at) < resume):
+                          or aware_datetime(q.book_at) < resume
+                          or (q.symbol,q.asset_class,q.market,q.currency,q.settlement) != tuple(
+                              p[k] for k in ("symbol","asset_class","market","currency","settlement"))
+                          or not 0 < q.bid <= q.ask or q.bid_size <= 0):
         return dict(result, reason="CARRY_RESUME_BOOK_UNVERIFIED")
     day = now.astimezone(TZ).date().isoformat()
-    latest = db.execute("SELECT state FROM paper_daily_risk WHERE day=? AND currency=?",
+    latest = db.execute("SELECT state,evaluated_at FROM paper_daily_risk WHERE day=? AND currency=?",
                         (day,p["currency"])).fetchone()
     if not latest or latest["state"] != "READY":
         return dict(result, reason="CARRY_RISK_NOT_READY")
+    risk_at = aware_datetime(latest["evaluated_at"])
+    if risk_at > now or (now >= resume and risk_at < resume):
+        return dict(result, reason="CARRY_RISK_CLOCK_UNVERIFIED")
     return dict(result, active=True, reason="CARRY_REVALIDATED")
 
 
@@ -304,7 +352,7 @@ def supervise_carry(supervisor, p, q, at, hold):
             return _resume(db, supervisor, p, q, at, existing, hold)
         root = db.execute("""SELECT p.status,p.quantity,x.cause,x.supervised_at FROM paper_positions p
             LEFT JOIN paper_exit_intents x USING(paper_id) WHERE p.paper_id=?""", (p["paper_id"],)).fetchone()
-        if (not root or root["status"] != "OPEN" or root["cause"] or
+        if (not root or root["status"] != "OPEN" or root["cause"] or root["quantity"] != p["quantity"] or
                 (root["supervised_at"] and aware_datetime(root["supervised_at"]) > aware_datetime(at))):
             return {"decision":"EXIT", "reason":"EXISTING_INTENT_OR_CHANGED_POSITION"}
         if "reason" not in receipt:

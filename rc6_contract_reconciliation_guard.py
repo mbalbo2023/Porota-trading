@@ -133,26 +133,35 @@ def select_verified_primary(matches, complement, *, checked_at=None):
             or old.get("capability") in HARD_PRIMARY_BLOCKS
             or not _normalized_exact_contract(primary, complement)):
         return matches
+    return [primary] if same_legacy_on_identity(primary, old) else matches
+
+
+def same_legacy_on_identity(primary, old):
+    """Prove an obsolete ON alias only. No freshness, availability or trading grant."""
+    if (primary.get("instrument_type") != "OBLIGACIONES" or old.get("instrument_type") != "ON"
+            or primary.get("status") != "AVAILABLE" or old.get("status") != "STALE"
+            or any(row.get("capability") in HARD_PRIMARY_BLOCKS for row in (primary, old))):
+        return False
     # Compare the other four identity dimensions literally, not by ticker
     # parsing, currency guessing or venue aliases.
     if any(_upper(primary.get(k)) != _upper(old.get(k))
            for k in ("ticker", "market", "currency", "settlement")):
-        return matches
+        return False
     p_raw, o_raw = _raw(primary), _raw(old)
     isin = _upper(p_raw.get("isin"))
     if re.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", isin) is None or isin != _upper(o_raw.get("isin")):
-        return matches
+        return False
     for raw in (p_raw, o_raw):
         if raw.get("_contract_conflicts") or any(raw.get(k) is False for k in ("operable", "isActive", "isTradable")):
-            return matches
+            return False
     if any(p_raw.get(k) not in (None, "") and o_raw.get(k) not in (None, "")
            and str(p_raw[k]) != str(o_raw[k]) for k in ("cajaValoresCode",)):
-        return matches
+        return False
     try:
         p_basis = Decimal(str(p_raw["nominalInPrice"]))
         o_basis = Decimal(str(o_raw["nominalInPrice"]))
         if not p_basis.is_finite() or p_basis <= 0 or p_basis != o_basis:
-            return matches
+            return False
     except (KeyError, TypeError, ValueError, InvalidOperation):
-        return matches
-    return [primary]
+        return False
+    return True

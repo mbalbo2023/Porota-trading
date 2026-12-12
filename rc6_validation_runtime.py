@@ -146,7 +146,9 @@ def technical_observations(data, observer, marker, now):
              and marker.get("real_order_routes") in {"NOT_CALLED", "BLOCKED"})
     beat = _fresh_heartbeat(observer, marker, now)
     counter = observer.get("real_orders_sent")
-    counter_ok = beat is not None and type(counter) is int and counter == 0
+    initial_counter = marker.get("real_orders_sent")
+    counter_ok = (beat is not None and type(counter) is int and counter == 0
+                  and type(initial_counter) is int and initial_counter == 0)
     paper_ok = beat is not None and mode_bound and observer.get("mode") == "PRODUCTION_PAPER"
     snapshot = read_object(data / SCHEDULER_REF)
     installed_scope, local_scope = "INSTALLATION", "LOCAL_RUNTIME"
@@ -182,9 +184,12 @@ def technical_observations(data, observer, marker, now):
                                    source=f"{MODE_REF} · {DEPLOY_REF}", observed_at=installed if mode_bound else None,
                                    release=marker, scope=installed_scope),
             "real_orders_sent=0": criterion("VERIFICADO" if counter_ok else
-                                            ("INCUMPLIDO" if beat and type(counter) is int and counter > 0 else "NO_VERIFICADO"),
+                                            ("INCUMPLIDO" if beat and any(type(n) is int and n != 0
+                                             for n in (counter, initial_counter)) else "NO_VERIFICADO"),
                                             source=OBSERVER_REF, observed_at=beat, release=marker, scope=local_scope,
-                                            detail=f"real_orders_sent={counter}" if beat and type(counter) is int else None),
+                                            detail=(f"real_orders_sent={counter}" if counter_ok else
+                                                    f"real_orders_sent={counter} · instalación {initial_counter}"
+                                                    if beat and type(counter) is int else None)),
             "order routing blocked": criterion("VERIFICADO" if route else "NO_VERIFICADO",
                                                source=f"{MODE_REF} · {DEPLOY_REF}", observed_at=installed if route else None,
                                                release=marker, scope=installed_scope,

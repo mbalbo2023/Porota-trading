@@ -1158,6 +1158,13 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
                               ELSE 0 END))))
               {scope} ORDER BY f.instrument_type,f.ticker,f.settlement""",
             (*wire_parameters, *parameters)).fetchall() if has_ledger else ()
+        # Independent read-only discovery also sees keys excluded by this
+        # scanner. Recheck its exact witness and the current SQLite vetoes on
+        # both bulk selection and single-key admission, without catalog writes.
+        reviewed = {}
+        if include_contracts and has_ledger and (identity is None or identity[1] in FAMILIES):
+            from rc6_iol_catalog_review import reviewed_candidates
+            reviewed = reviewed_candidates(c, store, now, identity)
         ambiguities = _candidate_retry_ambiguities(c, instrument)
         if references and c.execute("""SELECT 1 FROM financial_instrument_catalog
                     WHERE ticker=? AND status IN ('AVAILABLE','STALE')
@@ -1224,6 +1231,8 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
         if ledger_proved or awaiting_iol:
             result[key] = record
     if include_contracts:
+        for key, record in reviewed.items():
+            result.setdefault(key, record)
         for key in references:
             if identity is None or tuple(identity) == key:
                 result.setdefault(key, _iol_local_etf_reference(key))
@@ -1256,6 +1265,8 @@ def quote_terms(record, *, now=None, iol_live_settlement=False):
         reason = "Catálogo no confirmado en la última actualización"
     if record.get("_admission_reason"):
         reason = record["_admission_reason"]
+    if record.get("iol_contract_review") and not iol_live_settlement:
+        reason = "IOL_NATIVE_CONTRACT_REVALIDATION_REQUIRED"
     if not _candidate_has_ppi_primary(record.get("settlement_source"), json.dumps(record.get("raw") or {})):
         reason = "PPI_PRIMARY_IDENTITY_NOT_VERIFIED"
     full_key_reason = ("" if iol_live_settlement and _iol_spot_primary(record)

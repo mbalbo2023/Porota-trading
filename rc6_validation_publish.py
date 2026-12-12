@@ -86,6 +86,58 @@ def _report_evidence(row, report, report_ref, release):
                next_action="Revisar resultados y lecciones sobre el recibo de cierre.")
 
 
+def _session_evidence(row, ledger, report_root, report, day, marker):
+    """Prove two distinct closing sessions on this installation, never from activity counts."""
+    current = instant(report.get("generated_at_utc"))
+    installed = instant(marker.get("recorded_at"))
+    if not current or not installed or current < installed or not action4.published_audit_is_safe(report):
+        return
+    # The chain is verified by load_records before this function. Require a
+    # complete prior batch, the exact deployment and the actual archived report.
+    batches = {}
+    for record in ledger:
+        prior = record.get("date_ar")
+        if (record.get("source") == _LEDGER_SOURCE and isinstance(prior, str) and prior < day
+                and record.get("commit_release") == marker["candidate_sha"]
+                and record.get("deployment_sha") == marker["deployment_sha"]):
+            batches.setdefault(prior, []).append(record)
+    for prior in sorted(batches, reverse=True):
+        records = batches[prior]
+        if (len(records) != len(MILESTONES)
+                or {r.get("milestone") for r in records} != {m.code for m in MILESTONES}):
+            continue
+        recorded = instant(records[0].get("recorded_at"))
+        if (not recorded or not installed <= recorded < current
+                or recorded.astimezone(projection.TZ_AR).date().isoformat() != prior):
+            continue
+        path = report_root / "validation-action4" / prior / (marker["deployment_sha"] + ".json")
+        ref = str(path.relative_to(report_root.parent))
+        if any(r.get("session_evidence_ref") != ref for r in records):
+            continue
+        previous = runtime.read_object(path)
+        origin = previous.get("origin")
+        daily = previous.get("dashboard_daily_report")
+        observed = instant(previous.get("generated_at_utc"))
+        if (not action4.published_audit_is_safe(previous) or not isinstance(origin, dict)
+                or origin.get("commit") != marker["candidate_sha"]
+                or origin.get("deployment_sha") != marker["deployment_sha"]
+                or not isinstance(daily, dict) or daily.get("periodo") != prior
+                or daily.get("closure_state") != "POSTCLOSE_VERIFIED"
+                or not observed or not installed <= observed < current
+                or observed.astimezone(projection.TZ_AR).date().isoformat() != prior
+                or not phase_status(observed, "postclose_snapshot")[0]):
+            continue
+        detail = f"Cierres PAPER de {prior} y {day} con informes y versión coincidentes."
+        checks = dict(row["criteria_evidence"])
+        checks["multiple sessions"] = {**runtime.criterion(
+            "VERIFICADO", source="validation_campaign_rc6.jsonl · Action 4",
+            observed_at=current, release=marker, detail=detail),
+            "previous_observed_at": observed.isoformat(), "previous_report": ref}
+        dynamic.grade(row, checks)
+        row.update(implementation_status="IN_PROGRESS", observed_evidence=detail)
+        return
+
+
 def publish(proof, *, now=None, db_path=None, root=None):
     now = now or datetime.now(timezone.utc)
     due, reason = phase_status(now, "postclose_snapshot")
@@ -132,6 +184,7 @@ def publish(proof, *, now=None, db_path=None, root=None):
             rows = dynamic.evaluate(ledger, runtime=evidence, observer=observer, now=now)
             projection._apply_daily_operational_audit(rows, now=now, root=root, db=db, release=marker,
                                                       operational={"days": activity}, postclose=True)
+            _session_evidence(rows["M4"], ledger, report_root, report, day, marker)
             _report_evidence(rows["M8"], report, report_ref, release)
             payloads = [{**rows[m.code], "milestone": m.code, "date_ar": day,
                          "commit_release": release["candidate_sha"], "deployment_sha": release["deployment_sha"],

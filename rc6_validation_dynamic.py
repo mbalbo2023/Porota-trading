@@ -10,7 +10,7 @@ import sqlite3
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from em_validation_campaign_rc6 import MILESTONES, latest_by_milestone
+from em_validation_campaign_rc6 import MILESTONES, MILESTONE_BY_CODE, latest_by_milestone
 from rc6_scheduler_snapshot import instant
 from rc6_dynamic_universe.sources import _canonical_identity
 from rc6_validation_runtime import IDENTITY, criterion, read_object
@@ -206,6 +206,16 @@ def last_check(row):
 
 def grade(row, criteria, *, evidence_ref=None):
     """Score only the exits actually credited by this cut."""
+    definition = MILESTONE_BY_CODE.get(row.get("milestone"))
+    if definition:
+        # The denominator is the published definition, not the subset a
+        # reporter happened to send. Extras cannot replace a missing exit.
+        expected = pending_criteria(definition)
+        for name in expected:
+            check = criteria.get(name)
+            if isinstance(check, dict) and isinstance(check.get("status"), str):
+                expected[name] = check
+        criteria = expected
     verified = sum(check["status"] == "VERIFICADO" for check in criteria.values())
     examined = [check for check in criteria.values()
                 if check["status"] in {"VERIFICADO", "DEGRADADO", "INCUMPLIDO"}]
@@ -218,6 +228,9 @@ def grade(row, criteria, *, evidence_ref=None):
         state="RED" if failed else ("GREEN" if complete else "YELLOW" if examined else "GRAY"),
         claim_status="VERIFIED_CURRENT" if complete else "PENDING",
         compliance_pct=round(100 * verified / len(criteria)) if examined else 0,
+        verified_count=verified, required_count=len(criteria),
+        deviation=("Todos los criterios acreditados en este corte." if complete else
+                   f"{verified} de {len(criteria)} criterios acreditados en este corte."),
         evidence_status="CURRENT" if examined else "UNAVAILABLE",
         evidence_at=next(iter(stamps)) if len(stamps) == 1 else None,
         evidence_ref=evidence_ref,
@@ -238,7 +251,8 @@ def policy_block(row):
             "context_evidence": {}, "observed_evidence": (
                 "La gobernanza de dinero real requiere un proyecto futuro autorizado." if governance else
                 "Dinero real bloqueado por política RC6."),
-            "blocker": "Alcance PAPER/SHADOW.", "next_action": "Conservar el bloqueo."}
+            "blocker": "Alcance PAPER/SHADOW.", "next_action": "Conservar el bloqueo.",
+            "deviation": "Fuera de los hitos de avance PAPER."}
 
 
 def _row(milestone, prior, *, db_probe, observer, runtime, now):
@@ -252,7 +266,8 @@ def _row(milestone, prior, *, db_probe, observer, runtime, now):
         "implementation_status": impl, "work_status": "PENDING", "evidence_status": "UNAVAILABLE",
         "owner": str(prior.get("owner") or "POROTA"), "evidence_at": None, "evidence_ref": None,
         "objective": milestone.goal, "expected_evidence": ", ".join(milestone.exit_criteria),
-        "observed_evidence": "Sin evidencia verificable actual", "deviation": "",
+        "observed_evidence": "Sin evidencia verificable actual",
+        "deviation": "Faltan recibos para los criterios de este hito.",
         "blocker": "Requiere evidencia verificable", "next_action": "Publicar evidencia verificable",
         "evaluated_at": now.isoformat(), "dynamic": True,
         "criteria_evidence": pending_criteria(milestone), "context_evidence": {},
@@ -266,7 +281,11 @@ def _row(milestone, prior, *, db_probe, observer, runtime, now):
     supplied = runtime.get(code)
     if supplied:
         observed = {label: supplied.get(label) or criterion("NO_VERIFICADO") for label in milestone.exit_criteria}
-        row["observed_evidence"] = "Chequeo de infraestructura de cierre." if code == "M0" else "Chequeo de seguridad PAPER de cierre."
+        row["observed_evidence"] = {
+            "M0": "Control de infraestructura, instalación y calendario del host.",
+            "M1": "Control del modo PAPER, contador y bloqueo de órdenes.",
+            "M7": "Control del programador del host.",
+        }.get(code, "Lectura por criterio del hito.")
         return grade(row, observed)
     if code == "M0" and db_probe[0]:
         row["observed_evidence"] = f"Lectura SQLite disponible ({db_probe[1]})."

@@ -3,6 +3,7 @@ from .components import PAGE_REASONS, Field, clock_text, definition_list, e, fie
 from .projection import UNKNOWN, freshness, json_object
 from .datasets import PAPER_FAMILY_REASONS, shadow_rows, family_summary, paper_family_activity
 from .navigation import view_path
+from .catalog_controls import CATALOG_CLOCK_NOTE
 from .view_common import render_table, CATALOG, catalog_detail, OPPORTUNITIES, OPPORTUNITY_DETAIL
 
 FAMILY_GROUPS = {
@@ -22,10 +23,14 @@ FAMILY_DETAILS = {
     "tesoreria": fields("metadata.nav_clock|NAV clock|time;metadata.subscription_state|Suscripción|status;metadata.redemption_state|Rescate|status;metadata.liquidity_horizon|Horizonte de liquidez;metadata.strategy_status|Estado de estrategia|status"),
 }
 STRATEGIES = fields("family|Familia;strategy|Estrategia;status|Estado de estrategia|status;entry_authority|Autoridad de entrada;ready|Aptas en catálogo|count;catalog_variants|Variantes en catálogo|count")
-STRATEGY_DETAIL = fields("ledger_rows|Variantes evaluadas por el registro de aptitud|count;paused|Variantes con pausa explícita|count;catalog_as_of|Inventario de catálogo|time;readiness_as_of|Registro de aptitud|time;evaluated|Variantes distintas en el planificador|count;exit_priority|Variantes priorizadas por posición|count;signal_evaluated|Señales nativas evaluadas en selección|count;lifecycle_owner|Lifecycle owner;eligible|Eligible|number;tradeable|Tradeable|number;hot|HOT|number;cadence|Cadencia;as_of|Última evaluación|time;open_positions|Posiciones abiertas|number;trades_today|Operaciones hoy|number;net_pnl|PnL neto|money;blocker|Principal bloqueo;source_authority|Autoridad de fuente")
-FAMILY_CATALOG = fields("family|Familia;candidates|Variantes en catálogo|count;ready|Aptas en catálogo|count;"
-                        "readiness_as_of|Último chequeo de aptitud|time")
-FAMILY_CATALOG_DETAIL = fields("ledger_rows|Variantes en el registro de aptitud|count;paused|En pausa explícita|count;catalog_as_of|Último inventario de catálogo|time;readiness_as_of|Último chequeo de aptitud|time")
+STRATEGY_DETAIL = fields("ledger_rows|Variantes evaluadas por el registro de aptitud|count;paused|Variantes con pausa explícita|count;catalog_as_of|Inventario de origen|datetime;readiness_as_of|Registro original de candidatos|datetime;inventory_labels|Etiquetas del inventario original;identity_controls|Control de identidad por familia;evaluated|Variantes distintas en el planificador|count;exit_priority|Variantes priorizadas por posición|count;signal_evaluated|Señales nativas evaluadas en selección|count;lifecycle_owner|Lifecycle owner;eligible|Eligible|number;tradeable|Tradeable|number;hot|HOT|number;cadence|Cadencia;as_of|Última evaluación|time;open_positions|Posiciones abiertas|number;trades_today|Operaciones hoy|number;net_pnl|PnL neto|money;blocker|Principal bloqueo;source_authority|Autoridad de fuente")
+FAMILY_CATALOG = fields("family|Familia;candidates|Variantes en catálogo|count;ready|Aptas según el registro original|count;"
+                        "catalog_check|Control de identidad")
+FAMILY_CATALOG_DETAIL = fields("ledger_rows|Variantes en el registro de aptitud|count;paused|En pausa explícita|count;"
+                               "catalog_as_of|Último inventario de origen|datetime;"
+                               "readiness_as_of|Evaluación original de candidatos|datetime;"
+                               "inventory_labels|Etiquetas del inventario original;"
+                               "identity_controls|Control de identidad por familia")
 TRADING_CATALOG = (*CATALOG[:2], Field("contract_readiness", "Aptitud de catálogo"), *CATALOG[3:])
 TRADING_CATALOG_DETAIL = fields("capability|Capacidad contractual publicada;"
                                 "candidate_evaluation|Estado del registro de candidatos;"
@@ -37,7 +42,8 @@ CANDIDATE_EVALUATION = {
     "CATALOG_PENDING": "Evaluación pendiente de publicación",
     "CATALOG_AMBIGUOUS": "Identidad ambigua en el registro",
 }
-PAPER_FAMILY = fields("family|Familia;state|Estado PAPER;eligible|Variantes IOL|count;fresh_pairs|Pares frescos|count;reason|Motivo")
+PAPER_FAMILY = fields("family|Familia;state|Estado PAPER;eligible|Variantes IOL|count;fresh_pairs|Pares frescos|count;"
+                      "reason|Motivo;catalog_check|Control de identidad")
 PAPER_FAMILY_DETAIL = (*fields("selected|Seleccionadas en el ciclo|count;catalog_variants|Variantes en catálogo|count;ready|Aptas en el registro de catálogo|count;as_of|Corte del escáner|time"),
                        *FAMILY_CATALOG_DETAIL)
 
@@ -87,6 +93,8 @@ def contract_readiness(row):
     status = row.get("status")
     if row.get("readiness") == "CATALOG_AMBIGUOUS":
         return "Identidad de catálogo ambigua"
+    if row.get("identity_check"):
+        return row["identity_check"]
     if row.get("iol_catalog_freshness") == "FRESH":
         return "Ficha corroborada por IOL"
     if row.get("iol_catalog_freshness") == "STALE":
@@ -120,7 +128,8 @@ def render_paper_family_status(p, destination, tab):
                f"<a class='button' href='{e(path)}?family_view=fuentes'>Fuentes por familia</a></nav>")
     return family_view_link(destination, tab, shadow=True) + sources + render_table(
         p, destination, tab, page, "Seguimiento PAPER por familia", PAPER_FAMILY,
-        PAPER_FAMILY_DETAIL, aggregate=True, identity=False, evidence=False, note=page.reason)
+        PAPER_FAMILY_DETAIL, aggregate=True, identity=False, evidence=False,
+        note=" ".join((page.reason or "", CATALOG_CLOCK_NOTE)))
 
 
 def family_view_link(destination, tab, *, shadow):
@@ -506,13 +515,17 @@ def fund_paper_status(p):
 
 def render(p, destination, tab):
     if tab == "resumen":
+        if p.filters.get("inversion") == "cartera":
+            from .investment import investment_desk
+            return investment_desk(p)
+        portfolio = "<p><a class='button' href='/trading?inversion=cartera'>Cartera e inversión</a></p>"
         iol = getattr(p, "market_provider", None) == "IOL_REST"
         if iol and p.filters.get("family_view") != "shadow":
-            return render_paper_family_status(p, destination, tab)
-        switch = family_view_link(destination, tab, shadow=False) if iol else ""
+            return portfolio + render_paper_family_status(p, destination, tab)
+        switch = portfolio + (family_view_link(destination, tab, shadow=False) if iol else "")
         page = shadow_rows(p, "strategies")
         if page.state not in {"AVAILABLE", "PARTIAL"} or page.total == 0:
-            return switch + render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
+            return switch + notice(CATALOG_CLOCK_NOTE) + render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
                                 FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, aggregate=True, note=family_catalog_note(page))
         return switch + render_table(p, destination, tab, page, "Routing de familias · evaluación SHADOW", **routing_options(page))
     if tab == "cauciones":
@@ -578,8 +591,7 @@ def render(p, destination, tab):
             "tesoreria": "FCI usa NAV y plazos de suscripción/rescate; no se enruta por momentum scanner. Cauciones tiene su vista propia."}[tab]
     page = p.catalog(families=FAMILY_GROUPS[tab])
     prepare_catalog(page)
-    note += (" La aptitud de la ficha contractual, el registro de candidatos y la admisión en rueda "
-             "tienen evidencias propias en el detalle.")
+    note += " " + CATALOG_CLOCK_NOTE
     title = dict(destination.tabs)[tab]
     lead, columns = "", TRADING_CATALOG
     if tab == "scalping":

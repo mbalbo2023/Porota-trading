@@ -539,6 +539,17 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
                                          catalog_received=receipts.append)
         else:
             observation = reader.observe(identity, contract=terms.get("contract"), priority=priority)
+        if metadata and metadata.get("iol_contract_review"):
+            # A passive reference never substitutes for native, simultaneous
+            # quote/depth economics. Missing VN is a hold even for basis 1.
+            from rc6_fixed_income_iol_evidence import iol_quote_book_fields
+            current = observation.quote
+            iol_quote_book_fields(current, identity, consumer="scanner")
+            book = current.iol_native_rest_book
+            if (book["asset"].get("units_per_lot") is None
+                    or aware_datetime(book["asset_received_at_utc"]) <
+                    aware_datetime(metadata["iol_contract_review"]["received_at"])):
+                raise IOLRestError("IOL_REVIEW_LIVE_BASIS_UNVERIFIED")
     except (IOLRestError, SharedFeedUnavailable, ValueError) as exc:
         if catalog_reader:
             from rc6_iol_catalog_receipt import IDENTITY_REJECTIONS, persist, reject
@@ -1423,6 +1434,20 @@ def _reconcile_complementary_catalog_generation(store):
         f"sources={json.dumps(applied_by_source,sort_keys=True)}; "
         "precedence=PPI>IOL>BYMA; real_orders=blocked")
     return promoted
+
+
+def _closed_iol_contract_checks(store, last_completed):
+    """Local contract review only. No provider session or changes to PPI."""
+    if last_completed and time.monotonic() - last_completed < OFFHOURS_RECONCILE_SECONDS:
+        return last_completed
+    from rc6_iol_reference_inventory import ERRORS, assess_families
+    try:
+        root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", Path(store.path).parent.parent / "market"))
+        assess_families(store.path, root)
+    except ERRORS as exc:
+        with suppress(sqlite3.Error, OSError):
+            store.event("IOL_CATALOG_ASSESSMENT_HOLD", type(exc).__name__)
+    return time.monotonic()
 
 
 def _periodic_complementary_reconcile(store, phase, last_completed):
@@ -4129,6 +4154,7 @@ def run():
     last_structured_capture = 0.0
     last_readiness_check = 0.0
     last_complementary_reconcile = 0.0
+    last_iol_contract_checks = 0.0
     last_caucion_live_refresh = 0.0
     caucion_ledger_blocked = False
     next_caucion_ledger_recheck = 0.0
@@ -4163,6 +4189,8 @@ def run():
                             heartbeat_at=now_iso(), real_orders_sent=0,
                             detail="Arranque: verificando calendario operativo.")
             phase = _market_phase()
+            if iol and phase == "CLOSED":
+                last_iol_contract_checks = _closed_iol_contract_checks(store, last_iol_contract_checks)
             previous_phase = last_phase
             if phase != last_phase:
                 _announce_phase(store, previous_phase, phase)

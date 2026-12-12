@@ -412,7 +412,9 @@ def pager(page, path, filters, table_id):
             query["history_cursor"] = cursor
         return f"<a class='button' aria-controls='{table_id}' href='{e(path)}?{e(urlencode(query))}'>{text}</a>"
 
-    visible = len(page.rows)
+    # Some indexed feeds page the source first and subsequently validate
+    # the receipts. Pagination must advance by the same unit as the total.
+    visible = getattr(page, "source_page_size", len(page.rows))
     range_text = f"{page.offset + 1}–{page.offset + visible}" if visible else "0"
     if page.total is not None:
         summary = f"{range_text} de {number(page.total, 0)}"

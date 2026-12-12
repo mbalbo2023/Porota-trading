@@ -36,7 +36,7 @@ def _profile_page(p):
 def current_profiles(p):
     """Page the indexed source, validating only the current ten envelopes. Never run a model."""
     from cg_paper_workspace import identity_from_connection
-    from rc6_counterfactual_close import ART, MAX_INPUT_BYTES, live_decision
+    from rc6_counterfactual_close import ART, MAX_INPUT_BYTES, inspect_live_decision
     source = "Recibos nativos de hoy · decision_evidence_snapshots"
     store = p.store
     try:
@@ -54,9 +54,12 @@ def current_profiles(p):
     today = p.now.astimezone(ART).date()
     # The producers use ART or UTC. Read the indexed day and verify each instant
     # in ART before disclosing it. The denominator always counts source envelopes.
-    bounds = (today.isoformat(), (today + timedelta(days=1)).isoformat() + "T03:00:00")
+    tomorrow = (today + timedelta(days=1)).isoformat()
+    bounds = (today.isoformat(), tomorrow + "T03:00:00", today.isoformat() + "T03:00:00", tomorrow)
     index = (" FROM decision_evidence_snapshots INDEXED BY idx_decision_evidence_captured"
-             " WHERE captured_at >= ? AND captured_at < ?")
+             " WHERE captured_at >= ? AND captured_at < ?"
+             " AND ((substr(captured_at,-6) IN ('+00:00','-00:00') OR substr(captured_at,-1)='Z')"
+             " AND captured_at >= ? OR substr(captured_at,-6)='-03:00' AND captured_at < ?)")
     count = store.query("SELECT COUNT(*) AS n" + index, bounds)
     errors = len(store.errors)
     raw = store.query("SELECT decision_key,captured_at,payload_sha256,"
@@ -65,26 +68,36 @@ def current_profiles(p):
                       (MAX_INPUT_BYTES, *bounds, p.offset))
     if not count or len(store.errors) != errors:
         return Page(source, reason="No se pudo leer la página de recibos nativos.")
-    rows = []
+    rows, excluded = [], Counter()
     for item in raw:
         try:
-            row = live_decision(item, p.now)
+            row, error = inspect_live_decision(item, p.now)
             if row and _clock(row["as_of"]).astimezone(ART).date() == today:
                 rows.append(row)
+            else:
+                excluded[error or "DECISION_NATIVE_SESSION_MISMATCH"] += 1
         except (TypeError, ValueError, KeyError, RecursionError, OverflowError):
-            continue
-    reason = (f"Se leen diez capturas por página. {len(rows)} de {len(raw)} contienen perfiles verificables. "
-              "El total incluye recibos auxiliares e históricos sin evaluación al momento.")
+            excluded["NATIVE_PROFILE_INPUT_INVALID"] += 1
+    comparable = sum(all(row.get(k + "_state") == "VERIFIED" for k in
+                         ("aggressive", "balanced", "conservative")) for row in rows)
+    reason = (f"Esta página incluye {len(raw)} capturas y {len(rows)} recibos nativos. "
+              f"Hay {comparable} decisiones con los tres perfiles evaluados y {len(rows) - comparable} "
+              "con evidencia insuficiente.")
+    if excluded:
+        reason += " Capturas excluidas por causa · " + " · ".join(f"{k} ({v})" for k, v in sorted(excluded.items()))
     if not rows:
         reason = "Sin comparaciones nativas verificadas en esta página de la rueda actual. " + reason
-    return Page(source, rows, count[0]["n"], "AVAILABLE" if rows else UNKNOWN, p.offset,
+    page = Page(source, rows, count[0]["n"], "AVAILABLE" if rows else UNKNOWN, p.offset,
                 p.now.isoformat(), reason)
+    page.source_page_size = len(raw)
+    return page
 
 
 def profile_decisions(p):
     """Three published profiles per factual decision; no replay on GET."""
     from cg_paper_workspace import artifact_root
     from rc6_counterfactual_close import VARIANTS, ART
+    from rc6_shadow_profiles import comparison_outcome
 
     cut = _profile_page(p)
     if cut.get("close_store"):
@@ -116,8 +129,13 @@ def profile_decisions(p):
     for raw in sample:
         if raw.get("state") != "VERIFIED" or keys[raw["decision_key"]] != 1:
             continue
-        stamped = _clock(raw.get("evidence_at"))
-        if (not stamped or stamped > generated or
+        native = raw.get("native_profile") or {}
+        if not isinstance(native, dict):
+            continue
+        captured = _clock(raw.get("evidence_at"))
+        stamped = _clock(native.get("decision_at")) if native else captured
+        if (not captured or not stamped or not captured <= stamped <= generated or
+                captured.astimezone(ART).date() != stamped.astimezone(ART).date() or
                 (p.filters.get("rueda") and stamped.astimezone(ART).date().isoformat() != p.filters["rueda"])):
             continue
         profiles = raw.get("profiles")
@@ -126,10 +144,14 @@ def profile_decisions(p):
         row = {"decision_key": raw["decision_key"], "symbol": raw.get("symbol"), "family": raw.get("asset_class"),
                **{key: raw.get(key) for key in ("market", "currency", "settlement")},
                "factual_decision": raw.get("factual_decision"),
-               "as_of": raw["evidence_at"], "entry_authority": False,
+               "as_of": stamped.isoformat(), "evidence_at": raw["evidence_at"], "entry_authority": False,
+               "native_profile": native, "source_hash": raw.get("source_hash"),
                "factual_state": "VERIFIED", "conservative": None,
                "conservative_state": "INSUFFICIENT_EVIDENCE",
                "conservative_reason": "LEGACY_FACTUAL_REFERENCE_NOT_EVALUATED"}
+        followup = raw.get("paper_followup")
+        if isinstance(followup, dict) and (known := _clock(followup.get("as_of"))) and stamped <= known <= generated:
+            row["paper_followup"] = followup
         if any(p.filters.get(key) and row.get(key) != p.filters[key] for key in VARIANTS):
             continue
         for profile in profiles[:3]:
@@ -141,6 +163,7 @@ def profile_decisions(p):
             row[key + "_state"] = "VERIFIED" if verified else "INSUFFICIENT_EVIDENCE"
             row[key + "_reason"] = profile.get("reason")
             row[key + "_policy"] = profile["name"]
+            row[key + "_outcome"] = comparison_outcome(row["factual_decision"], profile, native)
         for key in labels.values():
             row.setdefault(key + "_state", "NO_VERIFICADO")
         rows.append(row)

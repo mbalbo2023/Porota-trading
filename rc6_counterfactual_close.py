@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from hashlib import sha256
 import json
 import fcntl
@@ -16,7 +17,8 @@ from ak_byma_calendar import es_dia_habil_operativo
 from cg_paper_workspace import artifact_root, checked_path, database_path, identity_from_connection
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
 from rc6_postclose_source_contract import ART
-from rc6_shadow_profiles import PROFILE_ORDER, SHADOW_CONSERVATIVE_V1, policy_parameters, frozen_profiles
+from rc6_shadow_profiles import (PROFILE_ORDER, SHADOW_CONSERVATIVE_V1, comparison_outcome,
+                                 frozen_profiles, policy_parameters, profile_scope_error)
 from scripts.rc6_source_cycle_dispatch import postclose_window
 
 DB_NAME = "counterfactual_learning.sqlite"
@@ -60,6 +62,10 @@ CREATE TABLE IF NOT EXISTS decision_receipts_v3(
  PRIMARY KEY(closure_id,decision_key),
  FOREIGN KEY(closure_id,decision_key) REFERENCES evidence(closure_id,decision_key)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS decision_receipt_order ON decision_receipts_v3(closure_id,decision_at DESC,decision_key);
+CREATE TABLE IF NOT EXISTS factual_followups(
+ closure_id INTEGER NOT NULL, decision_key TEXT NOT NULL, result_json TEXT NOT NULL,
+ PRIMARY KEY(closure_id,decision_key),
+ FOREIGN KEY(closure_id,decision_key) REFERENCES evidence(closure_id,decision_key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS close_profile_policies(
  rules TEXT NOT NULL, profile TEXT NOT NULL, policy_json TEXT NOT NULL,
  PRIMARY KEY(rules,profile)) WITHOUT ROWID;
@@ -133,7 +139,8 @@ def _writer(path):
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA foreign_keys=ON")
         con.execute("PRAGMA journal_mode=WAL")
-        con.executescript(SCHEMA)
+        from rc6_counterfactual_results import SCHEMA as RESULT_SCHEMA
+        con.executescript(SCHEMA + RESULT_SCHEMA)
         return con
     except BaseException:
         con.close()
@@ -196,6 +203,13 @@ def _classify(payload, source_row):
             return "DECISION", "DECISION_CLOCK_MISMATCH"
     except ValueError:
         return "DECISION", "DECISION_CLOCK_MISMATCH"
+    inputs = payload.get("inputs_used")
+    if (isinstance(inputs, dict) and inputs.get("execution_style") == "SCALPING_PAPER"
+            and str(source_row["decision_key"]).startswith("SCALPING:")
+            and str(inputs.get("signal_snapshot_key")).startswith("scalping-native:")
+            and re.fullmatch("[a-f0-9]{64}", str(inputs.get("signal_snapshot_sha256")))):
+        # The later gate can explain admission, never a second native signal.
+        return "AUXILIARY", "SCALPING_ADMISSION_RECEIPT"
     return "DECISION", ""
 
 
@@ -224,7 +238,7 @@ def _frozen_inputs(payload, profiles, *, trusted):
     keys = ("score", "score_threshold", "spread_bps", "max_spread_bps",
             "confirmation_count", "required_confirmations", "observed_range_fraction",
             "required_move_fraction", "minimum_net_margin")
-    context = {k: live.get(k) for k in ("strategy_id", "observed_action", "first_veto", "fixed_veto",
+    context = {k: live.get(k) for k in ("strategy_id", "comparison_basis", "observed_action", "first_veto", "fixed_veto",
                                        "decision_at", "signal_at", "signal_veto", "scanner_veto")} if live else {}
     return {"native_profile": context, "candidate": {key: str(candidate[key])[:80] for key in keys if key in candidate}
             if isinstance(candidate, dict) else {},
@@ -263,31 +277,193 @@ def _validate_decision(payload, raw, at):
     return symbol, error
 
 
-def live_decision(raw, cutoff):
-    """Read a precomputed receipt only. Check the same source contract as the close."""
+def inspect_live_decision(raw, cutoff):
+    """Return a verified projection or a diagnostic code, never untrusted input."""
     from rc6_decision_evidence_report import _safe_json
+    if raw["payload_json"] is None:
+        return None, "DECISION_PAYLOAD_READ_BUDGET"
     payload = _safe_json(raw["payload_json"])
-    live = frozen_profiles(payload)
-    if not live or _classify(payload, raw) != ("DECISION", ""):
-        return None
+    kind, error = _classify(payload, raw)
+    if error or kind != "DECISION":
+        return None, error or "AUXILIARY"
     symbol, error = _validate_decision(payload, raw, cutoff)
     if error:
-        return None
+        return None, error
+    if issue := profile_scope_error(payload):
+        return None, issue
+    live = frozen_profiles(payload)
+    if not live:
+        return None, "NATIVE_PROFILE_RECEIPT_INVALID" if live == {} else "NATIVE_PROFILE_NOT_RECORDED"
     quote, decision = payload["quote_used"], payload["decision"]
     inputs = _frozen_inputs(payload, live["profiles"], trusted=True)
     row = dict(symbol=symbol, family=quote["asset_class"], market=quote["market"],
                settlement=quote["settlement"], currency=quote["currency"], decision_key=raw["decision_key"],
-               source_hash=raw["payload_sha256"], as_of=payload["decision_at"], entry_authority=False,
+               source_hash=raw["payload_sha256"], as_of=payload["decision_at"], evidence_at=raw["captured_at"],
+               entry_authority=False,
                factual_decision=decision["final_result"], factual_reason=decision.get("reason"),
                factual_state="VERIFIED", native_profile=inputs["native_profile"])
     for name, profile in live["profiles"].items():
         label = PROFILE_LABELS[name]
         row.update({label: profile["action"], label + "_state": profile["state"],
+                    label + "_outcome": comparison_outcome(row["factual_decision"], profile, live),
                     label + "_reason": profile["reason"], label + "_policy": name,
                     label + "_evidence": {"frozen": inputs["candidate"], "safety": inputs["hard_safety"],
                                           "policy": policy_parameters(name),
                                           "thresholds": profile.get("effective_thresholds")}})
-    return row
+    return row, ""
+
+
+def live_decision(raw, cutoff):
+    """Read a precomputed receipt only. Check the same source contract as the close."""
+    return inspect_live_decision(raw, cutoff)[0]
+
+
+def _scalping_cycle_veto(read, payload, contract, cutoff):
+    """Some promotions exit before creating a gate, e.g. a full position quota."""
+    from rc6_dynamic_universe.common import digest
+    from rc6_iol_intraday import SOURCE
+    from rc6_scalping_retrospective import MAX_CELL, _receipt_identity, _variant_exclusions
+
+    samples = payload["inputs_used"]["entry_signal_inputs"]["price_samples"]
+    if not samples or any(point.get("source") != SOURCE for point in samples):
+        return None
+    # Cycles do not include the book suffix of the native key. Do not
+    # attribute a cycle shared by two signals from different books.
+    prefix = f"scalping-native:{digest(contract)}:{payload['decision_at']}"
+    signals = read.execute("""SELECT decision_key FROM decision_evidence_snapshots
+        WHERE decision_key>=? AND decision_key<? LIMIT 2""", (prefix + ":", prefix + ";")).fetchall()
+    if len(signals) != 1 or signals[0]["decision_key"] != payload["decision_key"]:
+        return None
+    stamp = _clock(payload["decision_at"]).isoformat(timespec="microseconds")
+    end = _clock(cutoff).isoformat(timespec="microseconds")
+    # Only one completed cycle may own the instant. Never choose the nearest
+    # receipt if records overlap, its assessment is incomplete or it expired.
+    events = read.execute("""SELECT attempted_at,completed_at,evaluated_count,
+            CASE WHEN length(CAST(detail AS BLOB))<=? THEN detail END AS detail
+        FROM intraday_scalping_iol_cycles WHERE evaluated_count>0 AND attempted_at<=?
+          AND completed_at>=? AND completed_at<=? LIMIT 2""", (MAX_CELL, stamp, stamp, end)).fetchall()
+    if len(events) != 1 or not events[0]["detail"]:
+        return None
+    event = dict(events[0])
+    raw = event.pop("detail")
+    cycle = json.loads(raw)
+    if (cycle.get("source") != SOURCE or cycle.get("attempted_at") != event["attempted_at"]
+            or cycle.get("evaluated_at") != stamp
+            or not _clock(event["attempted_at"]) <= _clock(stamp) <= _clock(event["completed_at"]) <= _clock(end)):
+        return None
+    event["evaluated"] = sorted(_receipt_identity(key) for key in cycle["evaluated"])
+    _variant_exclusions(cycle, event, len(raw.encode()))
+    if contract not in event["evaluated"]:
+        return None
+    matches = [v for v in cycle["variant_results"] if tuple(v["identity"]) == contract and v["result"] == "EVALUATED"]
+    if len(matches) != 1 or _clock(matches[0]["local_trade_at"]) != _clock(samples[-1]["source_at"]):
+        return None
+    reason = matches[0].get("admission_result")
+    if (not isinstance(reason, str) or not re.fullmatch("[A-Z][A-Z0-9_]{1,95}", reason)
+            or reason in ("OPENED_SIMULATED", "BUY", "OPEN", "UNKNOWN", "NO_VERIFICADO")):
+        return None
+    return {"state": "SCALPING_PROMOTION_RECORDED", "reason": reason, "as_of": event["completed_at"],
+            "cycle_attempted_at": event["attempted_at"], "cycle_sha256": sha256(raw.encode()).hexdigest()}
+
+
+def factual_followup(read, payload, cutoff, *, manifest=None):
+    """Post-close only. Link the exact PAPER position, never price a SHADOW fill.
+
+    A Scalping signal and its later admission have different keys. The atomic
+    receipt binds both keys and the signal hash. Spot additionally records the
+    position id on the native gate. Never join by symbol, minute or score.
+    """
+    from cd_spot_ledger import partition
+    from rc6_decision_evidence_report import _canonical_hash, _safe_json
+    from rc6_performance.common import decision_snapshot_phase
+
+    quote, decision = payload["quote_used"], payload["decision"]
+    key, stamp = payload["decision_key"], payload["decision_at"]
+    scalping = payload["runtime"]["strategy_id"] == "SCALPING_BASELINE"
+    if scalping and decision.get("action") != "BUY_CANDIDATE":
+        return {"state": "NO_ENTRY_SIGNAL"}
+    if not scalping and decision["final_result"] != "OPENED_SIMULATED":
+        return {"state": "NO_PAPER_ENTRY"}
+    names = ("symbol", "asset_class", "market", "currency", "settlement")
+    contract = tuple(quote[k] for k in names)
+    admission = ("SCALPING:" + ":".join(contract) + ":" + stamp) if scalping else key
+    missing = {"state": "PAPER_ADMISSION_UNVERIFIED"}
+
+    def linked_receipt(receipt_key):
+        row = read.execute("""SELECT decision_key,payload_json,payload_sha256,captured_at FROM decision_evidence_snapshots
+            WHERE decision_key=? AND length(CAST(payload_json AS BLOB))<=?""",
+                           (receipt_key, MAX_INPUT_BYTES)).fetchone()
+        if row and manifest is not None and not manifest.execute(
+                "SELECT 1 FROM input_cut WHERE k=? AND stamp=? AND h=?",
+                (receipt_key, row["captured_at"], row["payload_sha256"])).fetchone():
+            raise ValueError("PAPER_LINK_OUTSIDE_MANIFEST")
+        return row
+
+    try:
+        receipt = linked_receipt("PAPER_ADMISSION:" + admission)
+        if not receipt and scalping:
+            gate = linked_receipt(admission)
+            if not gate:
+                return _scalping_cycle_veto(read, payload, contract, cutoff) or missing
+            blocked = _safe_json(gate["payload_json"])
+            if (_classify(blocked, gate) == ("AUXILIARY", "SCALPING_ADMISSION_RECEIPT")
+                    and blocked["decision"]["final_result"] == "BLOCKED"
+                    and not blocked["decision"].get("paper_id")
+                    and blocked["runtime"].get("real_money_authorized") is False
+                    and blocked["runtime"].get("execution_mode") == "PRODUCTION_PAPER_SIMULATED"
+                    and blocked["inputs_used"]["signal_snapshot_key"] == key
+                    and blocked["inputs_used"]["signal_snapshot_sha256"] == _canonical_hash(payload)
+                    and tuple(blocked["quote_used"][k] for k in names) == contract
+                    and _clock(gate["captured_at"]) <= _clock(cutoff)):
+                return {"state": "PAPER_BLOCKED", "as_of": _clock(cutoff).isoformat(),
+                        "reason": str(blocked["decision"].get("reason") or "")[:240],
+                        "admission_sha256": gate["payload_sha256"]}
+        if not receipt:
+            return missing
+        atomic = _safe_json(receipt["payload_json"])
+        details = atomic["inputs_used"]
+        paper_id = atomic["decision"]["paper_id"]
+        if (not paper_id or _canonical_hash(atomic) != receipt["payload_sha256"]
+                or decision_snapshot_phase(atomic) != "ATOMIC_PAPER_ADMISSION"
+                or atomic["decision_key"] != "PAPER_ADMISSION:" + admission
+                or atomic["native_decision_key"] != admission
+                or atomic["decision"]["final_result"] != "OPENED_SIMULATED"
+                or atomic["runtime"].get("real_money_authorized") is not False
+                or atomic["runtime"].get("execution_mode") != "PRODUCTION_PAPER_SIMULATED"
+                or tuple(atomic["quote_used"][k] for k in names) != contract
+                or _clock(atomic["captured_at"]) != _clock(receipt["captured_at"])
+                or not _clock(stamp) <= _clock(atomic["admission_at"]) <= _clock(atomic["captured_at"]) <= _clock(cutoff)
+                or scalping and (details.get("signal_snapshot_key") != key
+                                 or details.get("signal_snapshot_sha256") != _canonical_hash(payload))
+                or not scalping and (decision.get("paper_id") != paper_id
+                    or payload["inputs_used"].get("financial_admission_snapshot_sha256") != receipt["payload_sha256"])):
+            return missing
+        missing = {"state": "PAPER_LEDGER_UNVERIFIED"}
+        position = read.execute("""SELECT * FROM paper_positions WHERE paper_id=?
+            AND length(CAST(features_json AS BLOB))<=?""", (paper_id, MAX_INPUT_BYTES)).fetchone()
+        if (not position or tuple(position[k] for k in names) != contract
+                or _safe_json(position["features_json"]).get("native_decision_key") != admission
+                or _clock(position["opened_at"]) != _clock(atomic["admission_at"])):
+            return missing
+        buys = read.execute("""SELECT * FROM paper_fills WHERE paper_id=? AND side='BUY_SIMULATED' LIMIT 2""",
+                            (paper_id,)).fetchall()
+        if (len(buys) != 1 or buys[0]["source"] != position["source"]
+                or _clock(buys[0]["filled_at"]) != _clock(position["opened_at"])
+                or any(Decimal(buys[0][k]) != Decimal(position[field]) for k, field in
+                       (("quantity", "quantity"), ("price", "entry_price"), ("costs", "entry_cost")))):
+            return missing
+        remaining, sales = partition(read, position, at=cutoff)
+        result = {"paper_id": paper_id, "opened_at": position["opened_at"], "currency": quote["currency"],
+                  "admission_sha256": receipt["payload_sha256"], "as_of": _clock(cutoff).isoformat()}
+        if remaining:
+            return result | {"state": "PAPER_OPEN_AT_CUT"}
+        if (position["status"] != "CLOSED" or not sales or _clock(position["closed_at"]) > _clock(cutoff)
+                or sum(Decimal(s["net_pnl"]) for s in sales) != Decimal(position["net_pnl"])):
+            return missing
+        return result | {"state": "PAPER_CLOSED", "closed_at": position["closed_at"],
+                         "net_pnl": position["net_pnl"], "close_reason": position["close_reason"]}
+    except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, ArithmeticError, IndexError, RecursionError):
+        return missing
 
 
 def _insert_result(out, cid, raw, at):
@@ -305,6 +481,8 @@ def _insert_result(out, cid, raw, at):
     live = frozen_profiles(payload)
     if kind == "DECISION" and not error:
         symbol, error = _validate_decision(payload, raw, at)
+        if not error:
+            error = profile_scope_error(payload)
         if not error and live == {}:
             error = "NATIVE_PROFILE_RECEIPT_INVALID"
         if not error and not live and strategy == "SCALPING_BASELINE":
@@ -354,16 +532,14 @@ def _insert_result(out, cid, raw, at):
     for name in names:
         p = profiles.get(name, {})
         action = p.get("action")
-        outcome = "INSUFFICIENT_EVIDENCE"
-        if p.get("state") == "VERIFIED":
-            if action == "HOLD":
-                outcome = "WOULD_WARN" if factual in {"OPENED_SIMULATED", "OPEN_SIMULATED", "OPEN", "ENTER", "BUY"} else "WOULD_REJECT"
-            elif action in {"CANDIDATE_OPEN", "BUY", "OPEN"}:
-                outcome = "WOULD_CONFIRM"
+        outcome = comparison_outcome(factual, p, live)
         out.execute("INSERT INTO comparisons VALUES(?,?,?,?,?,?,?,?)", (
             cid, key, name, action, p.get("state", "INSUFFICIENT_EVIDENCE"), outcome,
             error or p.get("reason") or "PROFILE_EVIDENCE_MISSING",
             _clock(live["decision_at"]).isoformat() if live and not error else at))
+    if independent and live and not error and (factual == "OPENED_SIMULATED"
+            or strategy == "SCALPING_BASELINE" and decision.get("action") == "BUY_CANDIDATE"):
+        return payload
 
 
 def _run(source, out, at, day):
@@ -398,7 +574,9 @@ def _run(source, out, at, day):
                                         (RULES, name)).fetchone()
                 if published["policy_json"] != policy:
                     raise SnapshotError("LEARNING_POLICY_VERSION_DIVERGED")
+        from rc6_counterfactual_results import materialize_cut
         if cut["manifest"] == digest:
+            materialize_cut(read, out, cut, at)
             return dict(cut)
         changed = out.execute("""SELECT 1 FROM evidence e LEFT JOIN input_cut i ON e.decision_key=i.k
                  WHERE e.closure_id IN (SELECT id FROM closures WHERE dataset=? AND session=? AND rules IN (?,?,?))
@@ -422,7 +600,10 @@ def _run(source, out, at, day):
                     raise SnapshotError("IMMUTABLE_DECISION_DIVERGED")
                 if r["payload_json"] is None:
                     raise SnapshotError("DECISION_PAYLOAD_READ_BUDGET")
-                _insert_result(out, cid, r, at.isoformat())
+                native = _insert_result(out, cid, r, at.isoformat())
+                if native:
+                    result = factual_followup(read, native, at, manifest=out)
+                    out.execute("INSERT INTO factual_followups VALUES(?,?,?)", (cid, key, json.dumps(result)))
         kinds = dict(out.execute("SELECT kind,count(*) FROM evidence WHERE closure_id=? GROUP BY kind", (cid,)))
         counts = dict.fromkeys(OUTCOMES, 0)
         counts.update(out.execute("SELECT outcome,count(*) FROM comparisons WHERE closure_id=? GROUP BY outcome", (cid,)))
@@ -439,7 +620,9 @@ def _run(source, out, at, day):
                     digest, at.isoformat(), os.environ.get("POROTA_BUILD_SHA"), expected, n, aux, json.dumps(counts), cid))
         out.execute("""INSERT INTO close_revisions SELECT id,revision,manifest,completed_at,release_sha,
                     inspected,decisions,auxiliary,counts FROM closures WHERE id=?""", (cid,))
-        return dict(out.execute("SELECT * FROM closures WHERE id=?", (cid,)).fetchone())
+        published = dict(out.execute("SELECT * FROM closures WHERE id=?", (cid,)).fetchone())
+        materialize_cut(read, out, published, at)
+        return published
 
 
 def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False):
@@ -536,6 +719,8 @@ def _decision_page(c, cut, offset, limit, filters):
                  {receipt} FROM {relation} WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?""",
                           (*params, limit, offset)).fetchall()
     rows, decision_rows = [], []
+    has_followups = independent and c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='factual_followups'").fetchone()
     for decision in decisions:
         row = dict(decision)
         inputs = json.loads(row.pop("inputs_json") or "{}")
@@ -545,6 +730,11 @@ def _decision_page(c, cut, offset, limit, filters):
         row.setdefault("conservative", None)
         row["conservative_state"] = "INSUFFICIENT_EVIDENCE"
         row["conservative_reason"] = "LEGACY_FACTUAL_REFERENCE_NOT_EVALUATED"
+        if has_followups:
+            followup = c.execute("SELECT result_json FROM factual_followups WHERE closure_id=? AND decision_key=?",
+                                 (cut["id"], row["decision_key"])).fetchone()
+            if followup:
+                row["paper_followup"] = json.loads(followup["result_json"])
         previous = c.execute("""SELECT profile,action,state,reason,outcome,evaluated_at FROM comparisons
                                WHERE closure_id=? AND decision_key=? AND evaluated_at<=?""",
                              (cut["id"], row["decision_key"], cut["completed_at"]))
@@ -552,6 +742,7 @@ def _decision_page(c, cut, offset, limit, filters):
             name = profile["profile"]
             label = PROFILE_LABELS[name]
             row.update({label: profile["action"], label + "_state": profile["state"],
+                        label + "_outcome": profile["outcome"],
                         label + "_reason": profile["reason"], label + "_policy": name,
                         label + "_evidence": ({"frozen": inputs.get("candidate"), "safety": inputs.get("hard_safety"),
                                               "policy": policies.get(name),
@@ -559,6 +750,7 @@ def _decision_page(c, cut, offset, limit, filters):
                                               if independent else None)})
             public = {key: row[key] for key in (*VARIANTS, "decision_key", "evidence_at", "source_hash")}
             rows.append(public | dict(profile) | {"original_decision": row["factual_decision"],
+                "native_profile": row["native_profile"],
                 "candidate_id": row["decision_key"] + ":" + name, "compared_at": profile["evaluated_at"],
                 "as_of": profile["evaluated_at"], "entry_authority": False})
         decision_rows.append(row)

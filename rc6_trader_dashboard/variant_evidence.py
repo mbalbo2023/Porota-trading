@@ -2,6 +2,8 @@
 from collections import defaultdict
 
 from bs_instrument_contracts import aware_datetime
+from co_market_sessions_hf6 import byma_paper_spot_phase
+from rc6_iol_intraday import FRESH_SECONDS
 
 from rc6_dynamic_universe.common import identity
 from rc6_dynamic_universe.routing import strategy_route
@@ -82,8 +84,10 @@ def _market(p, key):
     trade = store.trade_clock_details(key, {**q, "metadata_source": source, "opening_block_reason": q["purpose"]})
     q.update(trade)
     states = {"FRESH": "vigente", "STALE": "vencido"}
+    if key[2] == "BYMA" and byma_paper_spot_phase(p.now) != "OPEN":
+        states = dict.fromkeys(states, "referencia fuera de rueda PAPER")
     def observed(field):
-        label = states.get(freshness(q[field], p.now, 120), "reloj no acreditado")
+        label = states.get(freshness(q[field], p.now, FRESH_SECONDS), "reloj no acreditado")
         return f"{clock_text(q[field], missing='sin hora')} ({label})"
     purpose = " · Observación para EXIT" if q["purpose"] == "IOL_EXIT_OBSERVATION_ONLY" else ""
     trade_context = f" · Fuente del negocio {trade['trade_source']} · recepción {clock_text(trade['trade_receipt_at'])}" if trade.get("trade_source") else ""

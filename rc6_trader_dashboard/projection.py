@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 from bs_instrument_contracts import CASH_CURRENCIES
 from bu_instrument_catalog import PAPER_PPI_IDENTITY_LKG_SECONDS
 from rc6_futures_visor import SOURCE as VISOR_SOURCE
+from rc6_iol_reference_inventory import IOL_CATALOG_UNAMBIGUOUS
 from rc6_iol_catalog_receipt import KEY as CATALOG_KEY, CLOCKS as IOL_CATALOG_CLOCKS, DIGESTS as IOL_CATALOG_DIGESTS
 from .generation import read_shadow
 
@@ -32,11 +33,14 @@ POSITION_FILTERS = {"q": "symbol", "family": "asset_class", "currency": "currenc
                     "market": "market", "strategy": "strategy_version", "settlement": "settlement"}
 PERIOD_SCOPE_ERROR = "El ledger no publica los campos requeridos para los filtros de cierres de este período."
 BALANCE_COMPONENTS = ("cash", "exposure", "pending_proceeds", "caucion_principal", "caucion_accrued")
-IOL_CATALOG_UNAMBIGUOUS = """NOT EXISTS (
-    SELECT 1 FROM financial_instrument_catalog c WHERE c.ticker=i.ticker
-        AND c.instrument_type=i.instrument_type AND c.status IN ('AVAILABLE', 'STALE')
-        AND c.market NOT IN ('', 'UNKNOWN', 'NO_VERIFICADO') AND c.currency NOT IN ('', 'UNKNOWN', 'NO_VERIFICADO')
-        AND (c.market<>i.market OR c.currency<>i.currency))"""
+
+
+def _catalog_freshness(value, now):
+    """Compare the native clock without rounding before applying the 14-day contract."""
+    stamp = utc_clock(value)
+    if not stamp or stamp > utc_clock(now):
+        return UNKNOWN
+    return "FRESH" if stamp >= utc_clock(now - timedelta(seconds=PAPER_PPI_IDENTITY_LKG_SECONDS)) else "STALE"
 
 
 def contract_labels(metadata):
@@ -729,7 +733,12 @@ class Projection:
             return Page("financial_instrument_catalog + candidate_identity_v2", reason="CATALOG_READ_ERROR")
         catalog_receipts = (self.iol_catalog_receipts(predicate, args)
                             if rows and self.market_provider == "IOL_REST" else {})
+        from .catalog_controls import annotate
+        reviews = {}
         if rows and self.market_provider == "IOL_REST":
+            from rc6_iol_catalog_review import catalog_review_status
+            reviews = catalog_review_status(s.connection, s.path, self.now,
+                                            [tuple(row[k] for k in CATALOG_KEY) for row in rows])
             catalog_receipts.update(self.iol_catalog_existing_fixed_income_receipts(rows, catalog_receipts))
         for row in rows:
             identity = tuple(row[c] for c in CATALOG_KEY)
@@ -758,17 +767,9 @@ class Projection:
                        last_seen_at_reason="El catálogo carece de un reloj verificable para esta ficha.",
                        status_reason="La ficha carece de un estado de publicación registrado.",
                        freshness_reason="La vigencia exige una fecha de catálogo válida para este corte.",
-                       freshness=freshness(row.get("last_seen_at"), self.now, PAPER_PPI_IDENTITY_LKG_SECONDS),
+                       freshness=_catalog_freshness(row.get("last_seen_at"), self.now),
                        entry_authority=UNKNOWN, metadata=metadata, strategy_route=metadata.get("strategy_route"))
-            if (identity in catalog_receipts and row["identity"] and row.get("status") in {"AVAILABLE", "OBSERVED_SHADOW"}
-                    and catalog_state != "CATALOG_AMBIGUOUS" and "AMBIG" not in str(candidate.get("detail", "")).upper()):
-                row.update(catalog_receipts[identity])
-            if self.market_provider == "IOL_REST" and row["freshness"] == "STALE" and "iol_catalog_freshness" not in row:
-                row["catalog_scope_reason"] = {
-                    "FCI": "La ficha histórica tiene su propio reloj. Tesorería muestra las verificaciones IOL por símbolo y moneda, la cuotaparte y el rescate PAPER.",
-                    "FUTUROS": "La ficha histórica tiene su propio reloj. El contrato y el mercado vigente de la serie se consultan en el seguimiento A3.",
-                    "CAUCIONES": "La ficha histórica tiene su propio reloj. El identificador, el vencimiento y el libro nativo se consultan en Cauciones.",
-                }.get(row["family"], "La ficha histórica tiene su propio reloj. Falta un recibo IOL que acredite el símbolo, la familia, el mercado, la moneda y el plazo de esta variante.")
+            annotate(self, row, catalog_receipts.get(identity, {}), reviews.get(identity, {}))
         return Page("financial_instrument_catalog + candidate_identity_v2", rows,
                     count[0]["n"] if count else None, "AVAILABLE", self.offset)
 
@@ -810,7 +811,7 @@ class Projection:
         # The original inventory freshness budget applies to this witness.
         # Current market prices, books and admission have separate guards.
         return {"iol_asset_received_at": asset, "iol_settlement_received_at": settlement,
-                "iol_catalog_freshness": freshness(asset, self.now, PAPER_PPI_IDENTITY_LKG_SECONDS)}
+                "iol_catalog_freshness": _catalog_freshness(asset, self.now)}
 
     def iol_catalog_existing_fixed_income_receipts(self, rows, current):
         """Use the previous release's native debt book only when all five fields reconcile."""
@@ -840,7 +841,8 @@ class Projection:
                 fields = iol_native_book_fields(proof, identity)
                 if utc_clock(fields["observed_at"]) != utc_clock(record["observed_at"]) or age(fields["observed_at"], self.now) is None:
                     continue
-                result[identity] = self.iol_catalog_fields(proof["asset_received_at_utc"], proof["received_at_utc"])
+                result[identity] = {**self.iol_catalog_fields(proof["asset_received_at_utc"], proof["received_at_utc"]),
+                                    "catalog_control_source": "Libro nativo IOL de renta fija"}
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue
         return result

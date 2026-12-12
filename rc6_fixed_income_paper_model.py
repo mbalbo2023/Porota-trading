@@ -34,6 +34,8 @@ def policy_digest():
     from rc6_shadow_runtime import debt_execution as debt
     return digest({"schema": SCHEMA, "schedule": debt.SCHEDULE_SHA256,
                    "schedule_supplement": debt.SUPPLEMENT_SHA256,
+                   "normalized_nominals": debt.ADAPTIVE_SHA256,
+                   "issuer_checks": debt.debt_issuer.ISSUER_SHA256,
                    "market": debt.MARKET_SHA256, "max_quantity_vn": debt.MAX_QUANTITY,
                    "max_cash_ars": debt.MAX_CASH_ARS, "horizon_seconds": debt.HORIZON.total_seconds(),
                    "entry_model": "EXISTING_DEBT_SHADOW_LIQUIDITY_MODEL",
@@ -102,7 +104,8 @@ def nominal_terms(identity, contract, at, *, snapshot=None, store=None):
         terms = debt._schedule(groups.get(key, ()), snapshot.get("source"), key, base, at)
     except ValueError as exc:
         if (str(exc) == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED" and receipt and
-                receipt.get("schedule_sha256") == debt.SUPPLEMENT_SHA256 and receipt.get("reason")):
+                receipt.get("schedule_sha256") in (debt.SUPPLEMENT_SHA256, debt.ADAPTIVE_SHA256)
+                and receipt.get("reason")):
             raise ValueError(receipt["reason"]) from exc
         raise
     if (contract.cash_multiplier * terms["lot"] != 1 or
@@ -137,6 +140,21 @@ def strategy_inputs(store, quote, at):
     at = aware_datetime(at)
     key = quote.contract.key if quote.contract else ()
     iol_entry_market_evidence(quote, key, at)
+    if key[3] in ("USD_MEP", "USD_CCL", "USD"):
+        # A native two-sided observation supports a dimensionless spread.
+        # Never substitute the ARS line's flows, lot, fees or allocation.
+        reason = "FI_SHADOW_NATIVE_QUOTE_ONLY"
+        review = {"status": "NATIVE_QUOTE_ONLY", "identity": list(key),
+                  "quote_currency": key[3], "payment_currency": None, "known_at": quote.observed_at,
+                  "next_payment_date": None, "next_payment_per_vn": None, "maturity": None,
+                  "bid": str(quote.bid), "ask": str(quote.ask), "book_at": quote.book_at,
+                  "spread_bps": str(((quote.ask - quote.bid) / quote.ask * 10000).quantize(Decimal(".01"))),
+                  "hold_reason": reason, "entry_authority": False, "coupon_cash_booked": False,
+                  "risk": "Se observa el diferencial del libro. Faltan flujos y costos de la especie en esta moneda.",
+                  "sources": ["IOL_REST:" + quote.iol_native_rest_book["receipt_sha256"]]}
+        return {"paper_model": SCHEMA, "source_kind": "IOL_REST",
+                "case": {"state": "HOLD", "reason": reason, "detail": {"investment_review": review}},
+                "runtime_evidence": {"entry_authority": False, "paper_only": True, "real_routes_used": []}}
     terms = nominal_terms(key, quote.contract, at, store=store)
     # The model does not pass historical books to the broker. Its top, trade
     # and both clocks below are the same authenticated current IOL observation.
@@ -159,6 +177,7 @@ def strategy_inputs(store, quote, at):
                "terms_sha256": digest(terms), "nominal_source_reference": terms["reference"],
                "nominal_source_known_at": terms["known_at"], "nominal_source_at": terms["source_at"],
                "depth_size_unit": "PAPER_ASSUMED_VN", "issuer_terms_verified": False,
+               "issuer_check": terms.get("issuer_check"),
                "account_tariff_verified": False, "oos_edge_verified": False,
                "projected_payments_booked": False, "paper_only": True, "real_routes_used": []}
     return {"paper_model": SCHEMA, "case": opened, "runtime_evidence": receipt,
@@ -169,6 +188,9 @@ def decide(quote, engine, at, inputs):
     from rc6_fixed_income_paper_strategy import NATIVE_MARKET_EXIT_MODE, _hold
     family = quote.asset_class
     case, evidence = inputs["case"], inputs["runtime_evidence"]
+    if (inputs.get("paper_model") == SCHEMA and case["state"] == "HOLD"
+            and case.get("reason") == "FI_SHADOW_NATIVE_QUOTE_ONLY"):
+        return _hold(case["reason"], family, investment_review=case["detail"]["investment_review"])
     if inputs.get("paper_model") != SCHEMA or case["state"] != "OPEN":
         return _hold("FI_MODEL_INPUTS_INVALID", family)
     at = aware_datetime(at)

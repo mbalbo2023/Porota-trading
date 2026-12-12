@@ -136,3 +136,81 @@ def test_earliest_clock_and_binding_cause_distinct_across_restart(broker):
         assert db.execute("SELECT attempts FROM paper_exit_intents").fetchone()[0] == 2
         history = db.execute("SELECT * FROM paper_events WHERE event_type='PAPER_SPOT_EXIT_CLOCK'").fetchall()
         assert len(history) == 5
+
+
+def test_restart_cannot_extend_frozen_max_hold(broker, monkeypatch):
+    monkeypatch.setenv("PAPER_MAX_HOLD_MINUTES", "45")
+    p = position(broker)
+    monkeypatch.setenv("PAPER_MAX_HOLD_MINUTES", "360")
+    q = book("11:45", "100")
+    sup = PositionExitSupervisor(broker, clock_fn=lambda: q.observed_at,
+                                 session_policy=broker.session_policy, max_hold_minutes=360)
+    verdict = sup.supervise(p, q, q.observed_at)
+    assert verdict.cause == "MAX_HOLD_PAPER" and verdict.state == "CLOSED"
+    clock = read(broker, "ORIGINAL")["exit_clock"]
+    assert clock["first_deadline"] == at("11:45") and clock["intent_minus_deadline_s"] == 0
+
+
+def test_restart_cannot_extend_frozen_eod(broker):
+    p = position(broker)
+    q = book("16:50", "100")
+    sup = PositionExitSupervisor(broker, clock_fn=lambda: q.observed_at,
+                                 session_policy=PaperSessionPolicy(exit_minutes=1), max_hold_minutes=360)
+    assert sup.supervise(p, q, q.observed_at).cause == "EOD_PAPER"
+    assert read(broker, "ORIGINAL")["exit_clock"]["eod_at"] == at("16:50")
+
+
+def test_shadows_compare_planned_windows_weight_sessions_and_include_costs(broker, monkeypatch):
+    monkeypatch.setenv("PAPER_SPOT_CARRY_POLICY", "RISK_CHECKED_NEXT_SESSION")
+    broker.intraday_fee_rebate = True
+    q = quote(at=at("12:00"))
+    signal = {"eod_at":at("16:50"), "temporal_contract":{}}
+    with broker.store.connect() as db:
+        for key, day, opened, net in [
+                ("long_winner","24","11:00","200"), ("old_policy","24","13:00","200"),
+                ("first","25","12:00","-20"), ("second","25","13:00","10"),
+                ("late_fill","26","13:00","-10"), ("next","31","13:00","200")]:
+            policy = {"exit_policy": {"max_hold_minutes":360, "eod_at":at("16:50",day),
+                                      "eod_disposition":"REASSESS_AT_EOD" if key != "old_policy" else None}}
+            db.execute("""INSERT INTO paper_positions (paper_id,source,strategy_version,symbol,
+                asset_class,market,currency,currency_source,settlement,status,quantity,entry_price,entry_cost,
+                stop_price,target_price,opened_at,closed_at,close_reason,net_pnl,features_json)
+                VALUES(?,'PRODUCTION_PAPER',?,?,'ACCIONES','BYMA','ARS','TEST_FIXTURE','A-24HS','CLOSED',
+                '10','100','8','98','104',?,?,'EOD_PAPER',?,?)""",
+                (key, STRATEGY_VERSION, q.symbol, at(opened,day),
+                 at("16:58" if key == "late_fill" else "16:50",day), net, json.dumps(policy)))
+    shadow = entry_horizon(broker, q, q.observed_at, signal, STRATEGY_VERSION)
+    matched = shadow["matched_window"]
+    assert shadow["prior_sessions"]["shadow_filter"] == "KEEP_BASELINE"
+    assert matched["shadow_filter"] == "ABSTAIN"
+    assert matched["operations"] == 3 and matched["sessions"] == 2
+    assert D(matched["session_mean_net_return"]) == D("-.0075")
+    assert D(matched["leave_one_session_out_max"]) == D("-.005")
+    sensitivity = shadow["no_rebate_sensitivity"]
+    assert D(sensitivity["bid_move_to_breakeven"]) > D(shadow["bid_move_to_breakeven"]) > 0
+    assert D(sensitivity["net_return_flat_bid"]) < D(shadow["flat_bid_at_deadline_net_return"]) < 0
+    assert D(sensitivity["bid_move_to_target"]) > broker.target_gain_pct
+    assert D(sensitivity["net_return_at_target"]) < broker.target_gain_pct
+
+
+def test_abstention_filter_is_nonbinding_and_measured_against_actual_net(broker):
+    q = quote(at=at("12:00"))
+    shadow = {"matched_window":{"shadow_filter":"ABSTAIN", "sessions":2}}
+    assert broker._open(q, D(".85"), {"entry_horizon_shadow":shadow})[0]
+    p = broker.store.open_positions()[0]
+    target = book("12:01", "110")
+    sup = PositionExitSupervisor(broker, clock_fn=lambda: target.observed_at)
+    assert sup.supervise(p,target,target.observed_at).cause == "TAKE_PROFIT_PAPER"
+    with broker.store.connect() as db:
+        event = json.loads(db.execute("""SELECT detail FROM paper_events
+            WHERE event_type='PAPER_SPOT_SHADOW_COMPARISON' AND paper_id=?""",(p["paper_id"],)).fetchone()[0])
+    assert event["first_net_above_cost_at"] == target.book_at
+    assert event["full_lot_net_positive_observed"]
+    assert D(event["matched_abstention_minus_actual"]) == -D(event["actual_net"]) < 0
+
+
+def test_sign_must_survive_each_session_omission():
+    from rc6_spot_horizon import _session_sensitivity
+    assert _session_sensitivity({"one":(D("-1"),9)})["shadow_filter"] == "NO_VERIFICADO"
+    assert _session_sensitivity({"one":(D("-2"),1),"two":(D("1"),1)})["shadow_filter"] == "NO_VERIFICADO"
+    assert _session_sensitivity({"one":(D("2"),1),"two":(D("1"),1)})["shadow_filter"] == "KEEP_BASELINE"

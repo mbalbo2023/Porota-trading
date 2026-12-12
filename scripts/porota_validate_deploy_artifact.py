@@ -55,6 +55,8 @@ RUNTIME_EXACT = {
     "rc6_shadow_runtime/debt_market_20261205.json",
     "rc6_shadow_runtime/debt_schedule_coverage_20261205.json",
     "rc6_shadow_runtime/debt_schedule_coverage_20261212.json",
+    "rc6_shadow_runtime/debt_schedule_adaptive_20261212.json",
+    "rc6_shadow_runtime/debt_issuer_terms_20261212.json",
     "rc6_shadow_runtime/fci_iol_history_20261205.json",
     "rc6_shadow_runtime/fci_iol_redemption_20261205.json",
     "rc6_shadow_runtime/fci_cafci_terms_20261204.json",
