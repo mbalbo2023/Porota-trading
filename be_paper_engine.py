@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import uuid
+from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_DOWN
@@ -373,11 +374,19 @@ class PaperStore:
         new_file = not os.path.exists(path)
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         # Only the parent initializes or migrates schema before spawning workers.
-        self.init_db()
-        if new_file:
-            from cg_paper_workspace import mark_new_database
-            with self.connect() as c:
-                mark_new_database(c)
+        # SQLite's context manager commits or rolls back without closing.
+        # Finish every initializer-owned connection before a reader takes
+        # its WAL inventory. A late GC checkpoint would invalidate the copy.
+        with ExitStack() as handles:
+            self._schema_owner = handles
+            try:
+                self.init_db()
+                if new_file:
+                    from cg_paper_workspace import mark_new_database
+                    with self.connect() as c:
+                        mark_new_database(c)
+            finally:
+                del self._schema_owner
 
     def connect(self):
         runtime_schema_ready = (
@@ -408,6 +417,9 @@ class PaperStore:
                 raise
         else:
             conn = sqlite3.connect(self.path, timeout=20)
+            owner = getattr(self, "_schema_owner", None)
+            if owner is not None:
+                owner.callback(conn.close)
         conn.row_factory = sqlite3.Row
         from rc6_signal_contracts import register_exact_time
         register_exact_time(conn)
@@ -616,7 +628,7 @@ class PaperStore:
             params += (counter,)
         else:
             predicate = "id=1"
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             updated = c.execute(
                 f"UPDATE observer_state SET {sql} WHERE {predicate}", params)
             if has_counter and updated.rowcount != 1:

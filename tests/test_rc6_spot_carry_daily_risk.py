@@ -173,3 +173,29 @@ def test_capacity_fails_closed_on_missing_reference(tmp_path):
         portfolio_capacity(broker, "ARS", TODAY)
     with broker.store.connect() as db, pytest.raises(ConcurrentRiskGateError, match="BASELINE_UNAVAILABLE"):
         realized_losing_fills_today(broker, "ARS", TODAY, connection=db)
+
+
+def test_schema_and_heartbeat_release_every_owned_handle_before_snapshot(tmp_path, monkeypatch):
+    """A later garbage collection must not checkpoint the WAL during risk reads."""
+    import sqlite3
+    from contextlib import closing
+
+    path = str(tmp_path / "paper.db")
+    held = []
+    connect = PaperStore.connect
+
+    def trace(self):
+        connection = connect(self)
+        held.append(connection)  # Reproduce the open handles without relying on GC timing.
+        return connection
+
+    monkeypatch.setattr(PaperStore, "connect", trace)
+    store = PaperStore(path)
+    store.state(real_orders_sent=0, process_state="READY")
+    assert held
+    for connection in held:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
+    with closing(connect(store)) as connection:
+        assert tuple(connection.execute("SELECT process_state,real_orders_sent FROM observer_state").fetchone()) == ("READY", 0)
+        assert connection.execute("SELECT COUNT(*) FROM paper_spot_carry").fetchone()[0] == 0
