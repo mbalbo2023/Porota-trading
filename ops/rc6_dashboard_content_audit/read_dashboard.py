@@ -25,8 +25,8 @@ RELATED = {
     **{"/trading?family_view=fuentes&family=" + key: "trading/resumen" for key in SOURCE_FAMILIES},
     **{execution_url("/trading", key): "trading/resumen" for key in (None, *MODEL_FAMILIES)},
     **{"/analitica/contrafactuales?channel=" + key: "analitica/contrafactuales"
-       for key in ("rendimiento", "receipts", "receipt-history")},
-    "/riesgo?caja=cobros&currency=ARS": "riesgo/resumen",
+       for key in ("rendimiento", "receipts", "receipt-history", "momento", "profiles")},
+    **{"/riesgo?caja=cobros&currency=" + c: "riesgo/resumen" for c in ("ARS","USD_MEP","USD_CCL")},
 }
 TEXT = """root => {
     const visible = node => node.getClientRects().length &&
