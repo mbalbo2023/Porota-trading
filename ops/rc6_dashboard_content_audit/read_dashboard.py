@@ -78,7 +78,7 @@ def contents(page, root, deadline):
             if not dialog.evaluate("d => d.open && d.matches(':modal')"):
                 item["failed"].append(["DETAIL_NOT_OPEN", index])
                 continue
-            item["dialogs"].append({"label": label, "content": dialog.evaluate(TEXT)})
+            item["dialogs"].append({"label": label, "ordinal":index,"target":target, "content": dialog.evaluate(TEXT)})
             close = dialog.get_by_role("button", name="Cerrar detalle", exact=True)
             if close.count() == 1:
                 close.click(timeout=1_800)
@@ -175,7 +175,7 @@ def browse(base, captured, receipt):
                     declared = item["declared_view"]
                     if read_related(page, base, target, declared):
                         extra = contents(page, root, deadline)
-                        item.setdefault("second_pages", []).append({"content": extra})
+                        item.setdefault("second_pages", []).append({"content": extra, "target": target, "observed_at":clock()})
                         observed["second_pages"].append({
                             "detail_controls": extra["detail_controls"],
                             "details_read": len(extra["dialogs"]),
