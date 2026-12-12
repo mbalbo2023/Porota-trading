@@ -1688,7 +1688,8 @@ class Host:
                 with handoff as carried_funds:
                     if carried_funds is not None:
                         self.receipt["paper_exit_continuity"] = {
-                            "pending_native_fund_subscriptions": carried_by_state.get("SUBSCRIBE_REQUESTED", 0),
+                            "pending_native_fund_subscriptions": (carried_funds
+                                - carried_by_state.get("REDEEM_REQUESTED", 0) - carried_by_state.get("SETTLED", 0)),
                             "pending_native_fund_redemptions": carried_by_state.get("REDEEM_REQUESTED", 0),
                             "settled_native_fund_holdings": carried_by_state.get("SETTLED", 0),
                             "paper_book_flat": carried_funds == 0,
