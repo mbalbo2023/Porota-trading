@@ -33,7 +33,13 @@ def admission_card(now):
     from rc6_paper_admission_gate import SHA, paper_admission_check
 
     check = paper_admission_check(now=now)
-    status = "GO" if check.allowed else "HOLD"
+    phase = byma_paper_spot_phase(now)
+    if check.allowed:
+        status = "GO"
+    elif check.reason == "PAPER_RELEASE_REVALIDATION_OUTSIDE_SESSION":
+        status = "Preapertura" if phase == "PREOPEN" else "Fuera de rueda"
+    else:
+        status = "HOLD"
     reason = ADMISSION_REASONS.get(check.reason, check.reason)
     if not check.allowed and reason != check.reason:
         reason += f" ({check.reason})"
@@ -44,7 +50,6 @@ def admission_card(now):
         when = f"Evaluado {clock_text(now)}"
         if check.t10_state:
             reason = f"{T10_HOLDS[check.t10_state]} · {reason}"
-    phase = byma_paper_spot_phase(now)
     release = os.getenv("POROTA_BUILD_SHA", "")
     reference = f" · Release {release[:12]}" if SHA.fullmatch(release) else ""
     return metric("Admisión PAPER de rueda", status, f"Sesión {phase}{reference} · {when} · {reason}", kind="status")
@@ -187,8 +192,10 @@ def render(p, destination, tab):
     if not balances.rows:
         cards.append(metric("Patrimonio / caja por moneda", None, balances.reason or "Ledger por moneda no publicado"))
     cards.extend((metric("Operaciones abiertas", counts.get("open_positions"), "paper_positions · OPEN", kind="number"),
-                  metric("HOT observados", counts.get("HOT"), "Alta prioridad de análisis · HOT ≠ BUY", kind="number"),
-                  metric("Señales candidatas", counts.get("SIGNAL"), "Signal no implica economics/risk PASS", kind="number"),
+                  metric("HOT observados", counts.get("HOT"), "Alta prioridad de análisis · universo SHADOW", kind="count",
+                         reason="La selección SHADOW de este release no publicó una cohorte vigente."),
+                  metric("Señales candidatas", counts.get("SIGNAL"), "Evaluación de señal nativa", kind="count",
+                         reason="Falta un resultado de señal vinculado al corte vigente de selección."),
                   metric("Alertas para revisar", count, "Hasta cinco alertas priorizadas", kind="number"),
                   paper_close_card(p.now)))
     performance = p.performance(today=True)

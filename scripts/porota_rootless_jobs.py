@@ -838,6 +838,32 @@ def run_release_evidence(*, root=Path("/opt/porota-trading"), identity=None):
                               "details": details}], "exit_code": 0}
 
 
+def refresh_pending_fund_nav(manager, current, root, identity, *, now):
+    from rc6_iol_family_reference import fund_daily_read_due
+    from scripts.rc6_source_cycle_dispatch import SourceCycleBlocked, phase_status, source_cycle_lock
+
+    if phase_status(now, "open")[0] or phase_status(now, "late_source")[0]:
+        return None  # The ordinary collector owns the active market window.
+    plan = fund_daily_read_due(root=root / "data/market", db_path=str(root / DB_RELATIVE),
+                               now=now, pending_only=True)
+    if not plan["due"]:
+        return None
+    try:
+        with source_cycle_lock(identity.state / "iol-source-cycle.lock"):
+            child = _observer_iol_job(manager, current,
+                ("--funds-only", "--pending-funds-only", "--max-fund-steps", "8"), timeout=45)
+    except SourceCycleBlocked:
+        return {"state": "DEFERRED", "reason": "FCI_SOURCE_CYCLE_LOCK_UNAVAILABLE"}
+    except subprocess.TimeoutExpired:
+        return {"state": "DEFERRED", "reason": "FCI_OBLIGATION_REFRESH_TIMEOUT"}
+    if child.returncode != 0:
+        return {"state": "UNAVAILABLE", "reason": "FCI_OBLIGATION_REFRESH_FAILED"}
+    try:
+        return fund_collection_receipt(child.stdout)
+    except Hold:
+        return {"state": "UNAVAILABLE", "reason": "FCI_OBLIGATION_REFRESH_RECEIPT_INVALID"}
+
+
 def run_iol_job(unit, root, identity, current, *, manager, verify_rest=False, run=subprocess.run):
     from iol_rest_readonly_rc6 import SOURCE
     from scripts.rc6_source_cycle_dispatch import run_cycle
@@ -937,6 +963,12 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
         elif unit in IOL_JOBS:
             result = run_iol_job(unit, root, identity, current, manager=manager, verify_rest=verify_rest, run=run)
             commands_result = [result]
+            if (unit == IOL_HEALTH and not verify_rest and result["exit_code"] == 0
+                    and current.get("market_provider") == "IOL_REST"):
+                pending_funds = refresh_pending_fund_nav(manager, current, root, identity,
+                                                         now=datetime.now(timezone.utc))
+                if pending_funds is not None:
+                    job_receipt["fci_pending_nav"] = pending_funds
             # Revalidation verifies the live owner, clock, release and PAPER
             # safety itself. The auxiliary OAuth result is a separate receipt.
             if (unit == IOL_HEALTH and not verify_rest and current.get("market_provider") == "IOL_REST"

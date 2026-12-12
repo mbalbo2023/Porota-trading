@@ -46,6 +46,30 @@ def test_fund_warmup_has_no_unbounded_override():
             collector.collect_funds(now=HOLIDAY, max_steps=value)
 
 
+def test_health_refresh_uses_only_dated_obligations_after_market(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from scripts import porota_rootless_jobs as host
+
+    due = Mock(return_value={"due": True})
+    observer = Mock(return_value=SimpleNamespace(returncode=0, stdout="RECEIPT"))
+    monkeypatch.setattr(collector.family_reference, "fund_daily_read_due", due)
+    monkeypatch.setattr(host, "_observer_iol_job", observer)
+    monkeypatch.setattr(host, "fund_collection_receipt", lambda text: {"receipt": text})
+    monkeypatch.setattr(dispatch, "source_cycle_lock", lambda path: nullcontext())
+    identity = SimpleNamespace(state=tmp_path)
+    manager, current = object(), {}
+
+    assert host.refresh_pending_fund_nav(manager, current, tmp_path, identity,
+        now=datetime.fromisoformat("2026-12-11T13:00:00-03:00")) is None
+    due.assert_not_called()
+    observer.assert_not_called()
+    assert host.refresh_pending_fund_nav(manager, current, tmp_path, identity,
+        now=datetime.fromisoformat("2026-12-11T19:15:00-03:00")) == {"receipt": "RECEIPT"}
+    assert due.call_args.kwargs["pending_only"] is True
+    observer.assert_called_once_with(manager, current,
+        ("--funds-only", "--pending-funds-only", "--max-fund-steps", "8"), timeout=45)
+
+
 def test_production_warmup_replans_two_funds_after_actual_native_receipt_clock():
     clock = [HOLIDAY]
     observed = []

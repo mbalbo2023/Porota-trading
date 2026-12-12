@@ -336,11 +336,10 @@ def _fund_due(prior, symbol, variants, at):
 def _fund_valuation_obligation(db_path, prior, at):
     """Prefer the missing official mark of an open native PAPER obligation."""
     from bs_instrument_contracts import aware_datetime
-    from rc6_fund_nav_history import observed_history
+    from rc6_fund_nav_history import observed_history, valuation_complete
     from rc6_fund_paper_runtime import NATIVE_SCHEMA
 
     zone = ZoneInfo("America/Argentina/Buenos_Aires")
-    today = at.astimezone(zone).date()
     try:
         uri = Path(db_path).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=.2)) as connection:
@@ -371,7 +370,7 @@ def _fund_valuation_obligation(db_path, prior, at):
             requested = aware_datetime(requested_at).astimezone(zone).date()
         except (ValueError, TypeError):
             continue
-        if not isinstance(symbol, str) or not REST_SYMBOL.fullmatch(symbol) or requested >= today:
+        if not isinstance(symbol, str) or not REST_SYMBOL.fullmatch(symbol) or not valuation_complete(requested, at):
             continue
         day = requested.isoformat()
         read = reads.get(symbol) if isinstance(reads, dict) else None
@@ -401,7 +400,7 @@ def _fund_valuation_obligation(db_path, prior, at):
     return None
 
 
-def fund_daily_read_due(*, root:Path|str|None=None, db_path:str|None=None, now=None):
+def fund_daily_read_due(*, root:Path|str|None=None, db_path:str|None=None, now=None, pending_only=False):
     """Plan one existing collector turn locally, before constructing a gateway client."""
     from rc6_fund_nav_history import required_valuation_date
 
@@ -418,11 +417,13 @@ def fund_daily_read_due(*, root:Path|str|None=None, db_path:str|None=None, now=N
     if obligation:
         symbol, required = obligation
         reason = "FCI_PAPER_EXACT_VALUATION_DUE"
-    else:
+    elif not pending_only:
         seeds = inventory or _prior_fund_seeds(at)
         symbol, _ = _fund_asset_candidate(_catalog(db), seeds, dict(prior.get("rotation") or {}),
             due=lambda symbol, variants: _fund_due(prior, symbol, variants, at))
         reason = "FCI_NATIVE_IDENTITY_OR_VALUATION_DUE" if symbol else "FCI_NATIVE_VALUATION_RETAINED_OR_RETRY_PENDING"
+    else:
+        symbol, reason = None, "FCI_NO_DATED_OBLIGATION_DUE"
     return {"due": symbol is not None, "status": "DUE" if symbol else "NOT_DUE",
             "reason": reason,
             "symbol": symbol, "required_valuation_date": required, "maximum_symbols": 1,
@@ -925,12 +926,13 @@ def _sanitize_prior_option(row:dict):
     return safe
 
 
-def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None, funds_only=False):
+def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
+            funds_only=False, pending_only=False):
     # An OAuth 403, long Retry-After or exhausted transient budget cannot
     # fan out into dozens of equivalent refresh attempts across family tools.
     transport = getattr(client, "source", "IOL_MCP")
     rest = transport == REST_SOURCE
-    if type(funds_only) is not bool or funds_only and not rest:
+    if type(funds_only) is not bool or (funds_only and not rest) or (pending_only and not funds_only):
         raise ValueError("IOL_FUND_COLLECTION_REST_REQUIRED")
     client=_CycleReadClient(client)
     root=Path(root) if root is not None else DEFAULT_ROOT
@@ -939,6 +941,9 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     at=clock.isoformat()
     path=root/"iol_family_reference_latest.json"
     prior=_load(path)
+    obligation = _fund_valuation_obligation(db, prior, clock) if rest else None
+    if pending_only and obligation is None:
+        return {"fci_collection": {"state": "NOT_DUE", "symbol": None}}
     prior_transport = prior.get("source", "IOL_MCP")
     state=dict(prior.get("rotation") or {})
     # A fund-only publication must not erase a different family's original
@@ -1009,7 +1014,6 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                                 for row in rows if isinstance(row, dict)]
                      for currency, rows in cauciones.items() if isinstance(rows, list)}
     repo_first = rest and not funds_only and _caucion_sweep_window(clock)
-    obligation = _fund_valuation_obligation(db, prior, clock) if rest else None
     defer_debt = not funds_only and (repo_first or obligation is not None)
     if repo_first:
         _collect_caucion_reference(client, cauciones, section_states, section_observed_at, errors,

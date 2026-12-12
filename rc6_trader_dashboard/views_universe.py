@@ -13,15 +13,15 @@ def render(p, destination, tab):
         p.filters.setdefault("channel", "UNIVERSE_SHADOW")
         counts = p.counts()
         total = counts.get("catalog_candidates")
-        catalog = metric("Variantes aptas en catálogo", counts.get("READY"),
+        catalog = metric("Variantes aptas según el último registro", counts.get("READY"),
                          f"{number(total, 0)} variantes del registro de aptitud" if type(total) is int else "Registro de aptitud del catálogo",
                          kind="count")
         columns = (*FAMILY_CATALOG[:2], *fields("ledger_rows|Variantes con evaluación de catálogo|count"),
-                   FAMILY_CATALOG[2])
+                   *FAMILY_CATALOG[2:])
         return committed_funnel(p) + "<div class='metric-grid'>" + catalog + "</div>" + render_table(
             p, destination, tab, family_summary(p), "Inventario y aptitud de catálogo por familia", columns,
             FAMILY_CATALOG_DETAIL, aggregate=True,
-            note="El registro de aptitud cuenta variantes evaluadas en catálogo. Las decisiones y posiciones de la rueda se consultan en En Vivo.")
+            note="La fecha de cada fila corresponde a su último chequeo de catálogo. Las decisiones y posiciones de la rueda se consultan en En Vivo.")
     if tab == "familias":
         iol = getattr(p, "market_provider", None) == "IOL_REST"
         if iol and p.filters.get("family_view") != "shadow":

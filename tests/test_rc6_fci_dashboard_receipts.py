@@ -22,10 +22,10 @@ def receipt(monkeypatch):
             "real_routes_used": [], "state": "HOLD", "code": "FCI_NATIVE_INVENTORY_INVALID"}
 
 
-def render(receipt):
-    row = {"source": "PRODUCTION_PAPER", "event_at": (NOW - timedelta(seconds=1)).isoformat(),
+def render(receipt, *, now=NOW):
+    row = {"source": "PRODUCTION_PAPER", "event_at": (now - timedelta(seconds=1)).isoformat(),
            "detail": json.dumps(receipt)}
-    p = SimpleNamespace(store=SimpleNamespace(query=lambda sql: [row]), now=NOW)
+    p = SimpleNamespace(store=SimpleNamespace(query=lambda sql: [row]), now=now)
     return BeautifulSoup(fund_paper_status(p), "html.parser")
 
 
@@ -111,8 +111,26 @@ def test_same_day_subscription_shows_waiting_for_its_valuation_date(receipt):
     assert page.select_one(f"[data-fci-paper='FRESH'][data-fci-code='{code}']")
     detail = page.select_one("[data-fci-symbol='FUND']").get_text(" ", strip=True)
     assert "Suscripción solicitada" in detail
-    assert "desde el día siguiente" in detail
+    assert "después del cierre" in detail
     assert "Fecha de valuación pendiente 2026-12-09" in detail
+
+
+def test_same_day_close_shows_value_first_receipt_and_native_clock(receipt):
+    now = datetime.fromisoformat("2026-12-09T19:15:00-03:00")
+    receipt.update(evaluated_at=(now - timedelta(seconds=2)).isoformat(), state="SETTLED", code="FCI_NATIVE_PAPER_SETTLED",
+                   native_symbols=1, native_ars=1, instrument_results=[{
+                       "symbol": "IOLCAMA", "state": "SETTLED", "code": "FCI_NATIVE_PAPER_SETTLED",
+                       "real_routes_used": [], "source": "IOL_REST_NATIVE_DAILY_NAV",
+                       "nav_valuation_date": "2026-12-09", "nav_value": "12.830271",
+                       "nav_provider_at": "2026-12-09T19:06:00-03:00",
+                       "nav_known_at": "2026-12-09T19:10:00-03:00",
+                       "last_read_at": "2026-12-09T19:12:00-03:00",
+                   }])
+    detail = render(receipt, now=now).select_one("[data-fci-symbol='IOLCAMA'] div[data-fci-source]")
+    assert detail["data-fci-nav-value"] == "12.830271"
+    assert detail["data-fci-nav-provider-at"] == "2026-12-09T19:06:00-03:00"
+    assert detail["data-fci-nav-known-at"] == "2026-12-09T19:10:00-03:00"
+    assert detail["data-fci-last-read-at"] == "2026-12-09T19:12:00-03:00"
 
 
 def test_due_redemption_distinguishes_waiting_for_nav_from_waiting_for_the_window(receipt):
