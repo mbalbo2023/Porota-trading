@@ -13,7 +13,7 @@ def render(p, destination, tab):
         p.filters.setdefault("channel", "UNIVERSE_SHADOW")
         counts = p.counts()
         total = counts.get("catalog_candidates")
-        catalog = metric("Variantes aptas según el último registro", counts.get("READY"),
+        catalog = metric("Variantes aptas en catálogo", counts.get("READY"),
                          f"{number(total, 0)} variantes del registro de aptitud" if type(total) is int else "Registro de aptitud del catálogo",
                          kind="count")
         columns = (*FAMILY_CATALOG[:2], *fields("ledger_rows|Variantes con evaluación de catálogo|count"),
