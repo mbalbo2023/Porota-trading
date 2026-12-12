@@ -1,4 +1,4 @@
-name: RC6 277 contract exclusion provenance from existing catalog and retry evidence READ_ONLY
+name: RC6 277 same catalog identities with normalized ON keys and material change history READ_ONLY
 on:
   push:
     branches: [audit/rc6-276-identity-review-20261212]
