@@ -1,4 +1,4 @@
-name: RC6 278 closed market, candle receipt and two viewports READ_ONLY
+name: RC6 278 cash, historical exits and worker detail READ_ONLY
 on:
   push:
     branches: [audit/rc6-278-closed-evidence-20261212]

@@ -18,21 +18,14 @@ from urllib.parse import parse_qs, urlencode
 from scripts import rc6_dashboard_playwright_postdeploy as release
 
 RELATED = {
-    **release.SECONDARY_ROUTES,
-    "/trading?inversion=cartera&family=FCI&horizonte=1": "trading/resumen",
-    "/trading?inversion=cartera&family=ACCIONES&q=BBAR&horizonte=3":"trading/resumen",
-    "/trading?inversion=cartera&family=CEDEARS&q=AAPL&horizonte=12":"trading/resumen",
-    "/analitica/contrafactuales?channel=receipts":"analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=receipt-history":"analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=rendimiento":"analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=profiles":"analitica/contrafactuales",
-    "/analitica/cierre-diario?rueda=2026-12-11":"analitica/cierre-diario",
-    "/universo/familias?family_view=motores": "universo/familias",
-    "/trading?family_view=shadow":"trading/resumen",
-    **{"/analitica/contrafactuales?channel=resultados&"+key:"analitica/contrafactuales"
-       for key in ("q=BBAR","engine=SCALPING","rueda=2026-12-11&currency=ARS&engine=SPOT")},
-    **{"/riesgo?caja=cobros&currency=" + c: "riesgo/resumen" for c in ("ARS","USD","USD_MEP","USD_CCL")},
-    **{"/instrumentos?family="+key: "instrumentos/buscador" for key in sorted(FAMILIES)},
+    "/riesgo":"riesgo/resumen",
+    "/sistema/workers":"sistema/workers",
+    "/en-vivo/fuentes":"en-vivo/fuentes",
+    "/universo/familias?family_view=shadow": "universo/familias",
+    "/trading?family_view=fuentes":"trading/resumen",
+    **{"/trading?family_view=fuentes&family=" + key: "trading/resumen" for key in SOURCE_FAMILIES},
+    **{execution_url("/trading", key): "trading/resumen" for key in (None, *MODEL_FAMILIES)},
+    **{"/analitica/salidas?offset="+str(k): "analitica/salidas" for k in range(20,163,10)},
 }
 def add_identity_routes(root, path, visits, chosen):
     # A real rendered catalog link supplies all five fields. Never construct
@@ -73,6 +66,7 @@ TEXT = """root => {
             rows: [...table.querySelectorAll('tbody tr')].filter(visible).map(row =>
                 [...row.cells].filter(visible).map(cell => cell.innerText)),
         })),
+        blank: collect("dt,th[data-label]",node=>[node.tagName,node.className,node.innerText.length,node.nextElementSibling?.tagName,node.nextElementSibling?.innerText?.length,node.getAttribute("aria-label")]).filter(x=>!x[2]||!x[4]),
         fields: collect('dt,th[data-label]', node => [node.innerText, node.nextElementSibling?.innerText || '']),
         explained: collect('.unverified-reason,[data-status]', node => [
             node.closest('dd')?.previousElementSibling?.innerText || node.closest('td')?.dataset.label || '',
@@ -159,8 +153,7 @@ def browse(base, captured, receipt):
         page.on("pageerror", lambda _: errors.append(1))
         page.goto(base + "/", wait_until="domcontentloaded", timeout=10_000)
         chosen = set()
-        visits = [(path, view, False) for path, view in release.CANONICAL_PATHS.items()]
-        visits.extend((path, view, True) for path, view in RELATED.items() if path not in release.CANONICAL_PATHS)
+        visits = [(path,view,True) for path,view in RELATED.items()]
         results = "/analitica/contrafactuales"
         visited_offsets = {0}
         receipt["views_expected"] = len(visits)
@@ -191,7 +184,7 @@ def browse(base, captured, receipt):
                 captured.append(item)
                 item["viewport"]="desktop"
                 observed["desktop_overflow"]=root.evaluate("n => Math.max(0, document.documentElement.scrollWidth-window.innerWidth)")
-                if not related or path.startswith(("/trading?inversion=", "/analitica/cierre-diario", "/analitica/contrafactuales?channel=receipts", "/sistema/validacion", "/validacion")):
+                if related:
                     page.set_viewport_size({"width":800,"height":1100})
                     try:
                         tablet = {"path":path,"observed_at":clock(),"declared_view":item["declared_view"],"viewport":"tablet",
@@ -220,20 +213,7 @@ def browse(base, captured, receipt):
                         if target_path not in targets:
                             targets.append(target_path)
                 observed["second_pages"] = []
-                # Follow each rendered cursor in the published comparison, once.
-                if following == results and (path == results or "offset=" in path):
-                    for linked in targets:
-                        params = parse_qs(urlsplit(linked).query)
-                        if params.get("channel") != ["resultados"] or params.get("rueda") != ["2026-12-11"]:
-                            continue
-                        pos = int(params["offset"][0])
-                        if pos not in visited_offsets:
-                            visited_offsets.add(pos)
-                            visits.append((linked, "analitica/contrafactuales", True))
-                            receipt["views_expected"] = len(visits)
-                    targets = []
-                if following not in ("/analitica/salidas","/trading/tesoreria","/sistema/scheduler","/trading/equity-spot"):
-                    targets=[]
+                targets=[]
                 for target in targets:
                     if time.monotonic() >= deadline:
                         break
@@ -254,7 +234,7 @@ def browse(base, captured, receipt):
                 observed["error"] = "DASHBOARD_VIEW_READ_FAILED"
                 page.keyboard.press("Escape")
         receipt["families_with_exact_link"] = sorted(chosen)
-        receipt["families_without_exact_link_on_first_page"] = sorted(set(FAMILIES)-chosen)
+        receipt["scope"]="HISTORICAL_EXITS_AND_FAMILY_DETAIL"
         receipt["javascript_error_count"] = len(errors)
 
 
@@ -285,7 +265,7 @@ def main():
         receipt["real_orders_sent"] = 0
         receipt["runtime_attested"] = True
         views = receipt["views"]
-        if (receipt.get("families_with_exact_link") and len(views) == receipt["views_expected"] and not receipt["javascript_error_count"] and
+        if (views and len(views) == receipt["views_expected"] and not receipt["javascript_error_count"] and
             all(view["verified"] and valid_view(view) and ("tablet" not in view or valid_view(view["tablet"])) and all(map(valid_view, view["second_pages"])) for view in views)):
             receipt["state"] = "OBSERVED"
     except (Error, OSError, ValueError, AssertionError):
