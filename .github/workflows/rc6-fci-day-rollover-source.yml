@@ -1,4 +1,4 @@
-name: RC6 passive IOL health and FCI ledger READ_ONLY
+name: RC6 verify normal FCI retry and paper ledger READ_ONLY
 on:
   push:
     branches: [audit/rc6-dashboard-content-20261211]

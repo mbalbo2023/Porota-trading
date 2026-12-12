@@ -47,8 +47,14 @@ def health_receipts():
                 if isinstance(fund, dict):
                     observed = fund.get("state")
                     fund_state = observed if isinstance(observed, str) and re.fullmatch("[A-Z_]{1,50}", observed) else "COLLECTION_REPORTED"
+                fund_reason = fund.get("reason") if isinstance(fund, dict) else None
+                if not isinstance(fund_reason, str) or not re.fullmatch("[A-Z_0-9]{1,100}", fund_reason):
+                    fund_reason = None
+                wire_calls = fund.get("wire_calls") if isinstance(fund, dict) else None
+                if type(wire_calls) is not int or not 0 <= wire_calls <= 100:
+                    wire_calls = None
                 output.append({"at_utc": time.isoformat(), "auth_result": code, "http_status": status,
-                               "fund_state": fund_state})
+                               "fund_state": fund_state, "fund_reason": fund_reason, "fund_wire_calls": wire_calls})
             except (AttributeError, KeyError, TypeError, ValueError):
                 continue
         if output:
