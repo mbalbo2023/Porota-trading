@@ -1,0 +1,233 @@
+"""Read the installed dashboard and its actual dialogs through the release tunnel."""
+import argparse
+from datetime import datetime, timezone
+import gzip
+import json
+import os
+from pathlib import Path
+import re
+import time
+from urllib.parse import urljoin, urlsplit
+
+from playwright.sync_api import Error, sync_playwright
+
+from rc6_trader_dashboard.family_execution import FAMILIES as MODEL_FAMILIES, execution_url
+from rc6_trader_dashboard.family_sources import FAMILIES as SOURCE_FAMILIES
+from scripts import rc6_dashboard_playwright_postdeploy as release
+
+
+RELATED = {
+    **release.SECONDARY_ROUTES,
+    "/trading?family_view=shadow": "trading/resumen",
+    "/universo/familias?family_view=shadow": "universo/familias",
+    "/universo/familias?family_view=motores": "universo/familias",
+    "/trading?family_view=fuentes": "trading/resumen",
+    **{"/trading?family_view=fuentes&family=" + key: "trading/resumen" for key in SOURCE_FAMILIES},
+    **{execution_url("/trading", key): "trading/resumen" for key in (None, *MODEL_FAMILIES)},
+    **{"/analitica/contrafactuales?channel=" + key: "analitica/contrafactuales"
+       for key in ("rendimiento", "receipts", "receipt-history")},
+    "/riesgo?caja=cobros&currency=ARS": "riesgo/resumen",
+}
+TEXT = """root => {
+    const visible = node => node.getClientRects().length &&
+        getComputedStyle(node).visibility === 'visible' &&
+        !node.closest('dialog:not([open])');
+    const collect = (selector, map) => [...root.querySelectorAll(selector)].filter(visible).map(map);
+    return {
+        text: root.innerText,
+        clocks: collect('time', node => [node.innerText, node.dateTime]),
+        tables: collect('table', table => ({
+            title: table.getAttribute('aria-label') || table.querySelector('caption')?.innerText || '',
+            headings: [...table.querySelectorAll('thead th')].filter(visible).map(node => node.innerText),
+            rows: [...table.querySelectorAll('tbody tr')].filter(visible).map(row =>
+                [...row.cells].filter(visible).map(cell => cell.innerText)),
+        })),
+        fields: collect('dt,th[data-label]', node => [node.innerText, node.nextElementSibling?.innerText || '']),
+        explained: collect('.unverified-reason,[data-status]', node => [
+            node.closest('dd')?.previousElementSibling?.innerText || node.closest('td')?.dataset.label || '',
+            node.getAttribute('data-status'), node.innerText,
+        ]),
+    };
+}"""
+
+
+def clock():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def contents(page, root, deadline):
+    item = {"surface": root.evaluate(TEXT), "dialogs": [], "disclosures": [], "failed": []}
+    buttons = root.locator("button[data-detail-dialog]:visible")
+    summaries = root.locator("details > summary:visible")
+    item["detail_controls"] = buttons.count()
+    item["disclosure_controls"] = summaries.count()
+    for index, button in enumerate(buttons.all(), 1):
+        if time.monotonic() >= deadline:
+            break
+        target = button.get_attribute("aria-controls")
+        if not target or not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", target):
+            item["failed"].append(["DETAIL_TARGET", index])
+            continue
+        dialog = root.locator("dialog[id=" + json.dumps(target) + "]")
+        if dialog.count() != 1:
+            item["failed"].append(["DETAIL_TARGET_COUNT", index])
+            continue
+        try:
+            label = button.inner_text()
+            button.click(timeout=1_800)
+            if not dialog.evaluate("d => d.open && d.matches(':modal')"):
+                item["failed"].append(["DETAIL_NOT_OPEN", index])
+                continue
+            item["dialogs"].append({"label": label, "content": dialog.evaluate(TEXT)})
+            close = dialog.get_by_role("button", name="Cerrar detalle", exact=True)
+            if close.count() == 1:
+                close.click(timeout=1_800)
+            else:
+                page.keyboard.press("Escape")
+            if dialog.evaluate("d => d.open"):
+                item["failed"].append(["DETAIL_NOT_CLOSED", index])
+        except Error:
+            item["failed"].append(["DETAIL_PLAYWRIGHT", index])
+        finally:
+            if dialog.evaluate("d => d.open"):
+                page.keyboard.press("Escape")
+    for index, summary in enumerate(summaries.all(), 1):
+        if time.monotonic() >= deadline:
+            break
+        details = summary.locator("xpath=..")
+        opened = details.evaluate("d => d.open")
+        try:
+            if not opened:
+                summary.click(timeout=1_800)
+            if not details.evaluate("d => d.open"):
+                item["failed"].append(["DISCLOSURE_NOT_OPEN", index])
+                continue
+            item["disclosures"].append(details.evaluate(TEXT))
+            if not opened:
+                summary.click(timeout=1_800)
+        except Error:
+            item["failed"].append(["DISCLOSURE_PLAYWRIGHT", index])
+    return item
+
+
+def read_related(page, base, path, view):
+    response = page.goto(base + path, wait_until="domcontentloaded", timeout=10_000)
+    return bool(response and response.ok and page.locator("#terminal-content").get_attribute("data-view") == view)
+
+
+def browse(base, captured, receipt):
+    deadline = time.monotonic() + release.PROXY_SECONDS - 30
+    with sync_playwright() as playwright, playwright.chromium.launch(channel="chrome") as browser:
+        context = browser.new_context(viewport={"width": 1440, "height": 900},
+                                      service_workers="block", accept_downloads=False)
+        context.route("**/*", lambda route: route.continue_() if route.request.method == "GET"
+                      and route.request.url.startswith(base + "/") else route.abort())
+        page = context.new_page()
+        page.set_default_timeout(4_500)
+        errors = []
+        page.on("pageerror", lambda _: errors.append(1))
+        page.goto(base + "/", wait_until="domcontentloaded", timeout=10_000)
+        visits = [(path, view, False) for path, view in release.CANONICAL_PATHS.items()]
+        visits.extend((path, view, True) for path, view in RELATED.items())
+        receipt["views_expected"] = len(visits)
+        receipt["browser"] = browser.version
+        for path, view, related in visits:
+            observed = {"path": path, "menu_click_verified": False, "verified": False, "related": related}
+            receipt["views"].append(observed)
+            if time.monotonic() >= deadline:
+                observed["error"] = "AUDIT_WINDOW_ELAPSED"
+                continue
+            try:
+                if related:
+                    observed["verified"] = read_related(page, base, path, view)
+                else:
+                    navigation = {}
+                    release.audit_route(page, base, path, view, navigation)
+                    observed["verified"] = navigation["verified"]
+                    observed["menu_click_verified"] = navigation["menu_click_verified"]
+                if not observed["verified"]:
+                    continue
+                root = page.locator("#terminal-content")
+                header = page.locator("#terminal-header")
+                item = {"path": path, "observed_at": clock(), "declared_view": root.get_attribute("data-view"),
+                        "header": header.evaluate(TEXT), **contents(page, root, deadline)}
+                captured.append(item)
+                observed["text_characters"] = len(item["surface"]["text"])
+                observed["detail_controls"] = item["detail_controls"]
+                observed["details_read"] = len(item["dialogs"])
+                observed["disclosure_controls"] = item["disclosure_controls"]
+                observed["disclosures_read"] = len(item["disclosures"])
+                observed["interaction_failures"] = item["failed"]
+                more = root.get_by_role("link", name="Mostrar 10 más", exact=True)
+                observed["additional_pages_listed"] = more.count()
+                following = urlsplit(base + path).path
+                targets = []
+                for link in more.all():
+                    target = urlsplit(urljoin(page.url, link.get_attribute("href") or ""))
+                    if target.netloc == urlsplit(base).netloc and target.path == following and target.query:
+                        target_path = target.path + "?" + target.query
+                        if target_path not in targets:
+                            targets.append(target_path)
+                observed["second_pages"] = []
+                for target in targets:
+                    if time.monotonic() >= deadline:
+                        break
+                    declared = item["declared_view"]
+                    if read_related(page, base, target, declared):
+                        extra = contents(page, root, deadline)
+                        item.setdefault("second_pages", []).append({"content": extra})
+                        observed["second_pages"].append({
+                            "detail_controls": extra["detail_controls"],
+                            "details_read": len(extra["dialogs"]),
+                            "disclosure_controls": extra["disclosure_controls"],
+                            "disclosures_read": len(extra["disclosures"]),
+                            "interaction_failures": extra["failed"],
+                        })
+                    else:
+                        observed["second_pages"].append({"error": "PAGINATION_RESPONSE"})
+            except (Error, ValueError):
+                observed["error"] = "DASHBOARD_VIEW_READ_FAILED"
+                page.keyboard.press("Escape")
+        receipt["javascript_error_count"] = len(errors)
+
+
+def valid_view(view):
+    return ("error" not in view and not view.get("interaction_failures") and
+            view["detail_controls"] == view["details_read"] and
+            view["disclosure_controls"] == view["disclosures_read"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("runtime", type=Path)
+    parser.add_argument("private_capture", type=Path)
+    parser.add_argument("public_receipt", type=Path)
+    args = parser.parse_args()
+    receipt = {"state": "BLOQUEADO", "read_only": True, "views": [], "started_at": clock()}
+    captured = []
+    try:
+        runtime = release.decode_receipt(args.runtime.read_bytes())
+        expected = release.coordinates(runtime)
+        release.validate_runtime_receipt(runtime, expected, 0)
+        receipt.update({key: expected[key] for key in ("source_sha", "source_tree", "image_id", "attempt")})
+        receipt["deployment_sha"] = runtime["deployment_sha"]
+        with release.dashboard_tunnel(expected, os.environ) as base:
+            browse(base, captured, receipt)
+        receipt["real_orders_sent"] = 0
+        receipt["runtime_attested"] = True
+        views = receipt["views"]
+        if (len(views) == receipt["views_expected"] and not receipt["javascript_error_count"] and
+            all(view["verified"] and valid_view(view) and all(map(valid_view, view["second_pages"])) for view in views)):
+            receipt["state"] = "OBSERVED"
+    except (Error, OSError, ValueError, AssertionError):
+        receipt["reason"] = "ATTESTED_DASHBOARD_READ_FAILED"
+    finally:
+        receipt["finished_at"] = clock()
+        with gzip.open(args.private_capture, "wt", encoding="utf-8") as evidence:
+            json.dump(captured, evidence, ensure_ascii=False)
+        args.public_receipt.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return 0 if receipt["state"] == "OBSERVED" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
