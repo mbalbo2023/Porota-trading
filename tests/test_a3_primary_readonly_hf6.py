@@ -1,3 +1,5 @@
+import pytest
+
 from cx_a3_primary_readonly_hf6 import (
     A3Config,
     A3PrimaryReadOnlyClient,
@@ -21,13 +23,15 @@ class FakeSession:
     def __init__(self):
         self.calls = []
 
-    def post(self, url, headers=None, timeout=None):
+    def post(self, url, headers=None, timeout=None, *, allow_redirects):
+        assert allow_redirects is False
         self.calls.append(("POST", url, headers, None))
         assert url.endswith("/auth/getToken")
         assert "X-Username" in headers and "X-Password" in headers
         return FakeResponse(headers={"X-Auth-Token": "ephemeral-test-token"})
 
-    def get(self, url, headers=None, params=None, timeout=None):
+    def get(self, url, headers=None, params=None, timeout=None, *, allow_redirects):
+        assert allow_redirects is False
         self.calls.append(("GET", url, headers, params))
         assert headers == {"X-Auth-Token": "ephemeral-test-token"}
         if url.endswith("/rest/segment/all"):
@@ -99,3 +103,16 @@ def test_requires_https():
         assert str(exc) == "A3_BASE_URL_MUST_BE_HTTPS"
     else:
         raise AssertionError("Expected HTTPS validation failure")
+
+
+def test_redirect_is_not_authentication_or_market_data(monkeypatch):
+    session = FakeSession()
+    client = A3PrimaryReadOnlyClient(config(), session=session)
+    redirect = FakeResponse(status_code=302, headers={"X-Auth-Token": "unexpected"})
+    with monkeypatch.context() as patch:
+        patch.setattr(session, "post", lambda *args, **kwargs: redirect)
+        with pytest.raises(A3ReadOnlyError, match="A3_AUTH_HTTP_302"):
+            client.authenticate()
+    monkeypatch.setattr(session, "get", lambda *args, **kwargs: redirect)
+    with pytest.raises(A3ReadOnlyError, match="A3_READ_HTTP_302"):
+        client.get_market_data("DLR/DIC26")
