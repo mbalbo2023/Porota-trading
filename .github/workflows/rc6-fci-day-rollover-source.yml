@@ -1,4 +1,4 @@
-name: RC6 exact IOL NAV recheck READ_ONLY
+name: RC6 passive IOL health and FCI ledger READ_ONLY
 on:
   push:
     branches: [audit/rc6-dashboard-content-20261211]
@@ -29,18 +29,18 @@ jobs:
           set -Eeuo pipefail
           gh run download 48919913916 --name porota-runtime-48919913916-1 --dir "$RUNNER_TEMP/attestation"
           python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["deployment_sha"] == sys.argv[2]' "$RUNNER_TEMP/attestation/runtime.json" "fa8f8a0c4530d5f666296f245b356902371d3994"
-      - name: Read two dated NAVs through the active Gateway without publishing
+      - name: Read normal IOL health and five exact FCI ledger states
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
           DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        run: python3 -B -m ops.rc6_dashboard_content_audit.fci_day_rollover_source "$RUNNER_TEMP/fund-lifecycle.json" "$RUNNER_TEMP/attestation/runtime.json" inspect
+        run: python3 -B -m ops.rc6_dashboard_content_audit.fci_passive_health "$RUNNER_TEMP/fund-lifecycle.json" "$RUNNER_TEMP/attestation/runtime.json" inspect
       - name: Preserve the exact receipt
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-fci-day-rollover-${{ github.run_id }}
+          name: rc6-passive-iol-health-${{ github.run_id }}
           path: ${{ runner.temp }}/fund-lifecycle.json
           if-no-files-found: error
           retention-days: 14
