@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 9606495d95f6a1148a5050aa6a094aeea2eb7d68
+          ref: 1372df36d8cfba0d6fd55dc0a6a17f6d574aeb39
           path: candidate-code
           persist-credentials: false
       - name: Resolve exact release attestation
@@ -32,7 +32,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          test "$(git -C candidate-code rev-parse 'HEAD^{tree}')" = ff81bd4566f0a1db727264488c5f786427a8e67a
+          test "$(git -C candidate-code rev-parse 'HEAD^{tree}')" = ba865b6014a471a801f10803c0924f3e607ffc9b
           gh run download 48919913916 --name porota-runtime-48919913916-1 --dir "$RUNNER_TEMP/attestation"
           python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["deployment_sha"] == sys.argv[2]' "$RUNNER_TEMP/attestation/runtime.json" "fa8f8a0c4530d5f666296f245b356902371d3994"
       - name: Evaluate the candidate EXIT guard through SQLite mode=ro
