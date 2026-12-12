@@ -1,4 +1,4 @@
-name: RC6 deployed comparison and all menus READ_ONLY
+name: RC6 confirm nominal evidence in historical debt books READ_ONLY
 on:
   push:
     branches: [audit/rc6-278-catalog-20261212]

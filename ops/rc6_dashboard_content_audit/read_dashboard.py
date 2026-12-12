@@ -174,8 +174,11 @@ def browse(base, captured, receipt):
         page.on("pageerror", lambda _: errors.append(1))
         page.goto(base + "/", wait_until="domcontentloaded", timeout=10_000)
         chosen = set()
-        visits = [(path, view, False) for path, view in release.CANONICAL_PATHS.items()]
-        visits.extend((path, view, True) for path, view in RELATED.items() if path not in release.CANONICAL_PATHS)
+        visits = [(path, view, False) for path, view in release.CANONICAL_PATHS.items()
+                  if path in ("/sistema/validacion", "/universo/familias", "/sistema/workers", "/sistema/logs")]
+        visits.extend((path,view,True) for path,view in RELATED.items() if path in (
+              "/instrumentos?family=BONOS","/instrumentos?family=LETRAS","/instrumentos?family=OBLIGACIONES",
+              "/instrumentos?family=FCI","/analitica/contrafactuales?channel=receipts"))
         results = "/analitica/contrafactuales"
         visited_offsets = {0}
         receipt["views_expected"] = len(visits)
