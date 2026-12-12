@@ -1,4 +1,4 @@
-name: RC6 current SQLite and retained wheel receipts READ_ONLY
+name: RC6 retained DLR books and IOL receipts READ_ONLY
 on:
   push:
     branches: [audit/rc6-dashboard-content-20261211]
