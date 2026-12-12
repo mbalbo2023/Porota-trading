@@ -259,6 +259,16 @@ def _fund_asset_reference(client, symbol, variants, now):
     return reference
 
 
+def _prior_exact_close_rejection(read):
+    from rc6_fund_nav_history import EXACT_NAV_WINDOW_POLICY
+
+    diagnostic = read.get("normalization_diagnostic")
+    return (read.get("stage") == "DAILY_BARS" and read.get("state") == "READ_FAILED"
+            and bool(read.get("requested_valuation_date")) and isinstance(diagnostic, dict)
+            and diagnostic.get("specific_validation_reason") == "FCI_DAILY_NAV_PROVENANCE_INVALID"
+            and read.get("nav_window_policy") != EXACT_NAV_WINDOW_POLICY)
+
+
 def _fund_retry_pending(read, at):
     from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION
 
@@ -273,8 +283,9 @@ def _fund_retry_pending(read, at):
     if read["state"] in {"SYMBOL_NOT_FOUND", "HISTORY_NOT_FOUND"}:
         zone = ZoneInfo("America/Argentina/Buenos_Aires")
         return last.astimezone(zone).date() == at.astimezone(zone).date()
-    if (read.get("stage") == "DAILY_BARS" and read.get("reason") in _FUND_NORMALIZATION_FAILURES
-            and read.get("normalization_policy") != DAILY_BAR_POLICY_VERSION):
+    if (_prior_exact_close_rejection(read) or
+            (read.get("stage") == "DAILY_BARS" and read.get("reason") in _FUND_NORMALIZATION_FAILURES
+             and read.get("normalization_policy") != DAILY_BAR_POLICY_VERSION)):
         # A previous parser's rejection is not a new parser's negative source
         # observation. Retry once through the same owner/quota; any new failure
         # is stamped below and keeps the existing one-hour suppression.
@@ -381,7 +392,9 @@ def _fund_valuation_obligation(db_path, prior, at):
                     continue
                 if read.get("requested_valuation_date") == day:
                     last = aware_datetime(read["attempted_at"])
-                    if last > at or (read.get("state") != "DEFERRED" and (at - last).total_seconds() < 3600):
+                    if last > at or (read.get("state") != "DEFERRED"
+                                     and (at - last).total_seconds() < 3600
+                                     and not _prior_exact_close_rejection(read)):
                         continue
                     attempted = last.astimezone(timezone.utc).isoformat()
             except (AttributeError, KeyError, TypeError, ValueError):
@@ -492,6 +505,7 @@ _FUND_NORMALIZATION_FAILURES = frozenset({"IOL_FUND_DAILY_BARS_UNVERIFIED", "IOL
 
 def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
     from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION, valid_normalization_diagnostic
+    from rc6_fund_nav_history import EXACT_NAV_WINDOW_POLICY
     reason = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,100}", str(exc)) else type(exc).__name__
     deferred = reason in _FUND_SOURCE_HOLDS or _transient(exc) or _auth_failure(exc)
     state = ("DEFERRED" if deferred else
@@ -500,7 +514,7 @@ def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
     read = {"symbol": symbol, "market": "BCBA", "attempted_at": at.isoformat(),
             "state": state, "stage": stage, "reason": reason}
     if state == "READ_FAILED" and stage == "DAILY_BARS" and reason in _FUND_NORMALIZATION_FAILURES:
-        read["normalization_policy"] = DAILY_BAR_POLICY_VERSION
+        read.update(normalization_policy=DAILY_BAR_POLICY_VERSION, nav_window_policy=EXACT_NAV_WINDOW_POLICY)
     diagnostic = getattr(exc, "normalization_diagnostic", None)
     if valid_normalization_diagnostic(diagnostic):
         read["normalization_diagnostic"] = diagnostic

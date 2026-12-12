@@ -45,3 +45,13 @@ La [captura Playwright del #275](https://github.com/mbalbo2023/Porota-trading/ac
 | Sistema. Workers, Integraciones, Scheduler, Backups y M0–M11. | El supervisor seguía RUNNING y Lector/Scalping esperaban mercado. IOL Mercado tiene reloj 16:59:44 ART; Auth se comprueba con el dueño del Gateway por separado. La campaña de las 18:23 pertenece al #273, los detalles M0/M1 muestran por separado mediciones del #275. Backups y restore siguen suspendidos por política. M11 y las rutas de dinero real figuran bloqueados. |
 
 La comprobación integral del siguiente release exige recibo físico, cuenta PAPER conciliada y corroborar cinco eventos NAV_APPLIED/SETTLED por identidad y fecha. En la apertura posterior se comparan T−10, selección, cupo y EXIT con recibos de la propia rueda.
+
+## Respuestas con una muestra provisional y un NAV final
+
+[Deploy V2 #276](https://github.com/mbalbo2023/Porota-trading/actions/runs/48919913916/artifacts/16594050076) quedó validado a las 23:45:48 ART del 11/12. Los asientos de PCOMAGB, PRCPPEB y PRFAHOB aplicaron los valores 463,091049, 174,348994 y 917,649649. [Contenido autenticado y ledger](https://github.com/mbalbo2023/Porota-trading/actions/runs/48920014665/artifacts/16593815376).
+
+IOLCAMA e IOLPORA dejaron un rechazo DAILY_BARS exacto para el 11/12 a las 23:41:46–47 ART. Cada respuesta REST contenía dos valores distintos y dos relojes válidos para esa fecha. La fila intradiaria activó FCI_DAILY_NAV_PROVENANCE_INVALID. La consulta histórica IOL del mismo día identifica el cierre en ambos a las 19:00:23 ART. IOLCAMA 12,830271 e IOLPORA 1,412787. [Diagnóstico nativo](https://github.com/mbalbo2023/Porota-trading/actions/runs/48921285078/artifacts/16594185406).
+
+La corrección complementaria filtra las muestras previas al piso de publicación cuando la respuesta de fecha exacta también contiene una observación de cierre. Conserva el digest de toda la respuesta, los relojes descartados y el conteo separado. Dos valores distintos con relojes de cierre mantienen el rechazo. Una respuesta sin dato final conserva la espera. El rechazo del normalizador anterior puede reintentarse una vez mediante el Gateway con la regla nueva y el mismo presupuesto.
+
+El traspaso de tenencias PAPER ya valuadas exige reconstruir la cadena y el importe original, comprobar que la marca es de la misma sesión y que el tiempo reservado para desplegar termina antes del primer rescate posible. El recibo cuenta por separado las suscripciones sin precio y las tenencias ya liquidadas. Las regresiones verifican apertura, cuotaparte exacta, idempotencia, duplicados de cierre y rechazo de un traspaso al alcanzar la ventana operativa.

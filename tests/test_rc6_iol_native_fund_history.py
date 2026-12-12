@@ -129,7 +129,10 @@ def test_collector_prioritizes_the_exact_nav_of_a_pending_native_subscription(io
     assert empty["fci_nav_histories"][symbol]["marks"] == cached["marks"]
     current += timedelta(hours=1)
     provider_at = AT.replace(hour=19, minute=6) if current_day else AT
-    transport.responses["bars"] = {**args, "total_bars": 2, "bars": [bar(provider_at, "10.80"), bar(existing_bar)]}
+    bars = [bar(provider_at, "10.80"), bar(existing_bar)]
+    if current_day:
+        bars.insert(0, bar(AT, "10.75"))
+    transport.responses["bars"] = {**args, "total_bars": len(bars), "bars": bars}
     collected = tick(current, funds_only=True, pending_only=True)
     assert collected["fci_collection"]["required_valuation_date"] == day
     history = collected["fci_nav_histories"][symbol]
@@ -532,3 +535,41 @@ def test_exact_same_day_nav_needs_a_postclose_provider_clock():
         market_capture(asset, response, day, day, received_at=AT)
     with pytest.raises(ValueError, match="NAV_PROVENANCE_INVALID"):
         market_capture(asset, response, day, day, received_at=AT.replace(hour=20))
+
+
+@pytest.mark.parametrize("receipt_day", [0, 1])
+def test_exact_fund_receipt_uses_closing_nav_and_keeps_provisional_clock(receipt_day):
+    asset = {"symbol": "IOLCAMA", "market": "BCBA", "currency": "ARS", "type": "FCI",
+             "description": "IOL Cash Management"}
+    day = AT.date()
+    close = AT.replace(hour=19, minute=6)
+    received = AT.replace(hour=20) + timedelta(days=receipt_day)
+    response = {"symbol": "IOLCAMA", "market": "BCBA", "total_bars": 2,
+                "bars": [bar(AT, "12.817517"), bar(close, "12.830271")]}
+    history = market_capture(asset, response, day, day, received_at=received)
+    mark = observed_history(history, "IOLCAMA", "ARS", received)[day.isoformat()]
+    assert mark["nav"] == "12.830271"
+    assert datetime.fromisoformat(mark["provider_bar_at"]) == close
+    assert mark["known_at"] == received.isoformat()
+    assert len(history["provisional_provider_clocks"]) == 1
+    assert datetime.fromisoformat(history["provisional_provider_clocks"][0]) == AT
+    assert history["response_selection"]["raw_rows"] == 2
+    assert history["response_selection"]["equivalent_rows_coalesced"] == 0
+    assert history["response_selection"]["in_window_rows"] == 1
+    response["bars"][0] = bar(close - timedelta(minutes=1), "12.81")
+    with pytest.raises(ValueError, match="FCI_DAILY_NAV_CONFLICTING_SAME_DATE"):
+        market_capture(asset, response, day, day, received_at=received)
+
+
+def test_exact_close_guard_retries_previous_parser_rejection_once():
+    from rc6_fund_nav_history import EXACT_NAV_WINDOW_POLICY
+    from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION
+    from rc6_iol_family_reference import _fund_retry_pending
+
+    read = {"state": "READ_FAILED", "stage": "DAILY_BARS", "reason": "IOL_FUND_DAILY_BARS_UNVERIFIED",
+            "requested_valuation_date": AT.date().isoformat(), "attempted_at": AT.isoformat(),
+            "normalization_policy": DAILY_BAR_POLICY_VERSION,
+            "normalization_diagnostic": {"specific_validation_reason": "FCI_DAILY_NAV_PROVENANCE_INVALID"}}
+    sooner = AT + timedelta(minutes=5)
+    assert not _fund_retry_pending(read, sooner)
+    assert _fund_retry_pending({**read, "nav_window_policy": EXACT_NAV_WINDOW_POLICY}, sooner)

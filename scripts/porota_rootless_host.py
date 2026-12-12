@@ -709,6 +709,26 @@ def pending_native_fund_handoff(connection, at):
         WHERE family='FCI' AND state<>'REDEEMED' LIMIT ?""", (MAX_OPEN_PER_FAMILY + 1,)).fetchall()
     require(0 < len(liabilities) <= MAX_OPEN_PER_FAMILY, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
     for fund in liabilities:
+        if fund["state"] == "SETTLED":
+            try:
+                ledger = validate_native_lifecycle(connection, fund["lifecycle_id"], at)
+                opening = connection.execute("""SELECT occurred_at FROM paper_family_lifecycle_events
+                    WHERE lifecycle_id=? ORDER BY rowid LIMIT 1""", (fund["lifecycle_id"],)).fetchone()
+                opened_at = aware_datetime(opening["occurred_at"]).astimezone(TZ)
+                settled_at = aware_datetime(fund["updated_at"]).astimezone(TZ)
+                policy = ledger["entry"]["paper_policy"]
+                require(ledger["state"] == "SETTLED"
+                        and opened_at.date() == settled_at.date() == session
+                        and opened_at < settled_at <= local,
+                        "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+                # The persisted NAV and debit are immutable. Carry this
+                # holding only if no redemption request can become due
+                # before the new observer is fully running.
+                earliest = business_date(session, policy["holding_horizon_business_days"])
+                require(command_deadline < datetime.combine(earliest, fund_open, TZ), window_error)
+            except (ValueError, TypeError, KeyError, ArithmeticError) as error:
+                raise Hold("PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED") from error
+            continue
         if fund["state"] == "REDEEM_REQUESTED":
             try:
                 verified = validate_native_lifecycle(connection, fund["lifecycle_id"], at)
@@ -1668,8 +1688,9 @@ class Host:
                 with handoff as carried_funds:
                     if carried_funds is not None:
                         self.receipt["paper_exit_continuity"] = {
-                            "pending_native_fund_subscriptions": carried_funds - carried_by_state.get("REDEEM_REQUESTED", 0),
+                            "pending_native_fund_subscriptions": carried_by_state.get("SUBSCRIBE_REQUESTED", 0),
                             "pending_native_fund_redemptions": carried_by_state.get("REDEEM_REQUESTED", 0),
+                            "settled_native_fund_holdings": carried_by_state.get("SETTLED", 0),
                             "paper_book_flat": carried_funds == 0,
                             "checked_at": datetime.now(timezone.utc).isoformat(),
                         }

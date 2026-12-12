@@ -106,6 +106,8 @@ def test_same_session_native_fund_carries_the_original_unpriced_liability(native
 
 
 def test_published_same_day_nav_allocates_the_original_subscription_once(native):
+    from scripts import porota_rootless_host as host
+
     store, _, clock, _, publish, tick, _ = native
     tick()
     hold = tick("2026-12-09T18:20:00-03:00")
@@ -122,6 +124,9 @@ def test_published_same_day_nav_allocates_the_original_subscription_once(native)
     assert states(store) == ["SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED"]
     with store.connect() as db:
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+        assert host.pending_native_fund_handoff(db, datetime.fromisoformat("2026-12-10T00:15:00-03:00")) == 1
+        with pytest.raises(host.Hold, match="PAPER_EXIT_CONTINUITY_OPEN_FUND"):
+            host.pending_native_fund_handoff(db, datetime.fromisoformat("2026-12-10T09:45:00-03:00"))
 
 
 @pytest.mark.parametrize("soft_stop,continuity_limit,opened_count,blocked", [

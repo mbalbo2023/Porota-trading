@@ -100,7 +100,9 @@ def daily_rows_in_window(rows, start, end, received_at):
     return selected, summary
 
 
-def valid_daily_selection(value, *, start, end, selected_dates):
+def valid_daily_selection(value, *, start, end, selected_dates, provisional_rows=0):
+    if type(provisional_rows) is not int or not 0 <= provisional_rows < MAX_DAILY_SOURCE_ROWS:
+        return False
     if not isinstance(value, dict) or set(value) != {"schema", "policy", "requested_from", "requested_to",
             "raw_rows", "in_window_rows", "outside_window_rows", "unique_selected_dates", "equivalent_rows_coalesced",
             "outside_dates", "representative_clock_policy"}:
@@ -121,7 +123,7 @@ def valid_daily_selection(value, *, start, end, selected_dates):
             return False
     except (ValueError, TypeError):
         return False
-    return (value["raw_rows"] == value["in_window_rows"] + value["outside_window_rows"]
+    return (value["raw_rows"] == value["in_window_rows"] + value["outside_window_rows"] + provisional_rows
         and sum(outside.values()) == value["outside_window_rows"]
         and value["unique_selected_dates"] == selected_dates
         and value["equivalent_rows_coalesced"] == value["in_window_rows"] - selected_dates)
