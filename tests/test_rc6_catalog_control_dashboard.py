@@ -152,11 +152,36 @@ def test_only_complementary_usd_may_coexist_with_attested_mep(path):
         assert "vigentes 1 de 1" in datasets.family_catalog_counts(Projection(store))["BONOS"]["identity_controls"]
 
 
-def test_distinct_inventory_ledger_scanner_and_aggregate_clocks(path):
+@pytest.fixture
+def release_assessment(monkeypatch):
+    # The Docker image always provides both coordinates. Bind the same pair
+    # in a source checkout and make the receipt independently verifiable.
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b" * 40)
     stamp = NOW.isoformat()
-    doc = dict(schema=SUMMARY_SCHEMA, assessment_at=stamp, entry_authority=False,
-               families={"BONOS": dict(checked=1, corroborated=1, contract_verified=0,
-                                       source_as_of=LAST, assessment_at=stamp, reason="STATIC_CONTRACT_UNVERIFIED")})
+    return dict(schema=SUMMARY_SCHEMA, assessment_at=stamp, entry_authority=False,
+                source_sha="a" * 40, source_tree="b" * 40,
+                families={"BONOS": dict(checked=1, corroborated=1, contract_verified=0,
+                                        source_as_of=LAST, assessment_at=stamp, reason="STATIC_CONTRACT_UNVERIFIED")})
+
+
+@pytest.mark.parametrize("coordinate", ["source_sha", "source_tree"])
+@pytest.mark.parametrize("replacement", [None, "c" * 40])
+def test_other_release_cannot_advance_review_clock(path, release_assessment, coordinate, replacement):
+    doc = release_assessment
+    if replacement is None:
+        del doc[coordinate]
+    else:
+        doc[coordinate] = replacement
+    # Recompute a valid hash. Only the binding to this build must reject it.
+    (path.parent / SUMMARY).write_text(json.dumps({**doc, "sha256": _sha(doc)}))
+    with Store(path, now=NOW) as store:
+        shown = datasets.family_catalog_counts(Projection(store))["BONOS"]["catalog_check"]
+        assert "Escáner IOL" in shown and "11/12" in shown and "12/12" not in shown
+
+
+def test_distinct_inventory_ledger_scanner_and_aggregate_clocks(path, release_assessment):
+    doc = release_assessment
     doc["sha256"] = _sha(doc)
     (path.parent / SUMMARY).write_text(json.dumps(doc))
     with Store(path, now=NOW) as store:
