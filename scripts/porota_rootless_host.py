@@ -483,8 +483,10 @@ class Docker:
             raise docker_failure(args, "TIMEOUT") from exc
         except (OSError, subprocess.SubprocessError) as exc:
             raise docker_failure(args, "UNAVAILABLE") from exc
-        require(isinstance(result.stdout, str) and len(result.stdout) <= 1048576,
-                "DOCKER_RESPONSE_INVALID")
+        # subprocess already materialized the response. A character limit here
+        # neither bounds memory nor validates a multi-byte evidence stream.
+        # The producer owns pagination, the reader validates the entire payload.
+        require(isinstance(result.stdout, str), "DOCKER_RESPONSE_INVALID")
         return result
 
     def call(self, *args, timeout=60):
@@ -592,6 +594,10 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
         common = {key: value for key, value in common.items() if not key.startswith("PPI_")}
         common.update(PPI_LOCAL_HISTORY)
         common["PAPER_INTRADAY_BATCH_LIMIT"] = str(DEFAULT_INTRADAY_BATCH_LIMIT)
+        # The intraday lane still requires FORCE_CLOSE. Only supervised
+        # Equity Spot can earn one bounded continuation on its own evidence.
+        common["PAPER_EOD_POLICY"] = "FORCE_CLOSE"
+        common["PAPER_SPOT_CARRY_POLICY"] = "RISK_CHECKED_NEXT_SESSION"
     observer = dict(common)
     observer.update({key: config.get(key, "") for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")})
     observer["POROTA_CONTRACT_EVIDENCE_MODE"] = config.get("POROTA_CONTRACT_EVIDENCE_MODE", "ENABLED")
@@ -689,26 +695,58 @@ def pending_native_fund_handoff(connection, at):
     require(session.year in ANIOS_AUDITADOS and command_deadline.year in ANIOS_AUDITADOS,
             window_error)
     fund_open = datetime.strptime(NATIVE_PAPER_POLICY["open_hhmm"], "%H:%M").time()
-    next_preopen = (datetime.combine(command_deadline.date(), BYMA_PAPER_SPOT.regular_open, TZ)
-                    - timedelta(minutes=45))
-    first_work = min(next_preopen, datetime.combine(command_deadline.date(), fund_open, TZ))
-    if local.time() < BYMA_PAPER_SPOT.regular_open:
-        # After midnight carry only the previous audited session, and only
-        # when the whole host command still fits before the next preopen.
-        require(command_deadline < first_work, window_error)
-        try:
-            session = business_date(session, -1)
-        except ValueError as error:
-            raise Hold(window_error) from error
-    else:
-        require(es_dia_habil_operativo(session)
-                and (command_deadline.date() == session or command_deadline < first_work),
-                window_error)
+    # Use the first *working* session, including a command that crosses
+    # midnight. A weekend must never manufacture a Saturday preopen.
+    business_today = es_dia_habil_operativo(session)
+    before_open = local.time() < BYMA_PAPER_SPOT.regular_open
+    try:
+        if not business_today or before_open:
+            session = business_date(local.date(), -1)
+        if not business_today or before_open or command_deadline.date() != local.date():
+            next_work = business_date(session, 1)
+            first_work = min(datetime.combine(next_work, BYMA_PAPER_SPOT.regular_open, TZ)
+                             - timedelta(minutes=45), datetime.combine(next_work, fund_open, TZ))
+            require(command_deadline < first_work, window_error)
+    except ValueError as error:
+        raise Hold(window_error) from error
     connection.row_factory = sqlite3.Row
     liabilities = connection.execute("""SELECT lifecycle_id,state,updated_at FROM paper_family_lifecycle
         WHERE family='FCI' AND state<>'REDEEMED' LIMIT ?""", (MAX_OPEN_PER_FAMILY + 1,)).fetchall()
     require(0 < len(liabilities) <= MAX_OPEN_PER_FAMILY, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
     for fund in liabilities:
+        # Only a verified, priced holding may cross a non-session day.
+        require(business_today or fund["state"] == "SETTLED", window_error)
+        if fund["state"] == "SETTLED":
+            try:
+                ledger = validate_native_lifecycle(connection, fund["lifecycle_id"], at)
+                # The validator reads as-of rows. Inspect the complete stream
+                # too so that a later or duplicate event cannot be hidden.
+                events = connection.execute("""SELECT occurred_at,to_state,detail_json
+                    FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid LIMIT 5""",
+                    (fund["lifecycle_id"],)).fetchall()
+                require([row["to_state"] for row in events] ==
+                        ["SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED"],
+                        "PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED")
+                opened_at = aware_datetime(events[0]["occurred_at"]).astimezone(TZ)
+                settled_at = aware_datetime(fund["updated_at"]).astimezone(TZ)
+                policy = ledger["entry"]["paper_policy"]
+                mark = ledger["mark"]
+                require(ledger["state"] == "SETTLED" and opened_at.date() == session
+                        and mark["valuation_date"] == session.isoformat()
+                        and json.loads(events[2]["detail_json"])["mark"] == mark
+                        and json.loads(events[3]["detail_json"])["mark"] == mark
+                        and opened_at <= aware_datetime(mark["known_at"]) <= settled_at
+                        and aware_datetime(events[3]["occurred_at"]) == settled_at
+                        and opened_at < settled_at <= local,
+                        "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+                # The persisted NAV and debit are immutable. Carry this
+                # holding only if no redemption request can become due
+                # before the new observer is fully running.
+                earliest = business_date(opened_at.date(), policy["holding_horizon_business_days"])
+                require(command_deadline < datetime.combine(earliest, fund_open, TZ), window_error)
+            except (ValueError, TypeError, KeyError, ArithmeticError) as error:
+                raise Hold("PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED") from error
+            continue
         if fund["state"] == "REDEEM_REQUESTED":
             try:
                 verified = validate_native_lifecycle(connection, fund["lifecycle_id"], at)
@@ -1668,8 +1706,10 @@ class Host:
                 with handoff as carried_funds:
                     if carried_funds is not None:
                         self.receipt["paper_exit_continuity"] = {
-                            "pending_native_fund_subscriptions": carried_funds - carried_by_state.get("REDEEM_REQUESTED", 0),
+                            "pending_native_fund_subscriptions": (carried_funds
+                                - carried_by_state.get("REDEEM_REQUESTED", 0) - carried_by_state.get("SETTLED", 0)),
                             "pending_native_fund_redemptions": carried_by_state.get("REDEEM_REQUESTED", 0),
+                            "settled_native_fund_holdings": carried_by_state.get("SETTLED", 0),
                             "paper_book_flat": carried_funds == 0,
                             "checked_at": datetime.now(timezone.utc).isoformat(),
                         }

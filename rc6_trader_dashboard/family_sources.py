@@ -192,7 +192,7 @@ def render_references(p, path):
     query = p.filters.get("q", "").strip()
     cutoff = clock_text(record["source_collection_through_utc"])
     receipt = record["runtime_wheel_receipt"]
-    header = (f"<section class='panel'><h2>Fuentes por familia</h2><p>Referencias de la rueda del {e(record['date_art'])} "
+    header = (f"<section class='panel'><h2>Fuentes por familia · evidencia histórica</h2><p>Referencias de la rueda del {e(record['date_art'])} "
               f"recopiladas hasta {e(cutoff)}. Las brechas enumeradas corresponden a ese corte histórico. "
               "La admisión PAPER actual se consulta en el seguimiento del motor. "
               f"<a href='{e(RECORD_URL)}'>Registro completo</a></p>")

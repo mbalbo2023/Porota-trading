@@ -1,6 +1,6 @@
 """Historical, bounded learning lanes; no live authority or replay execution."""
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 import time
 import re
@@ -33,6 +33,54 @@ def _profile_page(p):
     return p._counterfactual_page
 
 
+def current_profiles(p):
+    """Page the indexed source, validating only the current ten envelopes. Never run a model."""
+    from cg_paper_workspace import identity_from_connection
+    from rc6_counterfactual_close import ART, MAX_INPUT_BYTES, live_decision
+    source = "Recibos nativos de hoy · decision_evidence_snapshots"
+    store = p.store
+    try:
+        if store.connection is None:
+            raise ValueError
+        identity_from_connection(store.connection)
+    except ValueError:
+        return Page(source, reason="La fuente PAPER no pudo verificarse.")
+    state = store.one("observer_state")
+    if state.get("mode") != "PRODUCTION_PAPER" or state.get("real_orders_sent") != 0:
+        return Page(source, reason="El observador no acredita PAPER con cero órdenes reales.")
+    if not store.query("SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='decision_evidence_snapshots' "
+                       "AND name='idx_decision_evidence_captured'"):
+        return Page(source, reason="La fuente aún no publicó el índice de capturas.")
+    today = p.now.astimezone(ART).date()
+    # The producers use ART or UTC. Read the indexed day and verify each instant
+    # in ART before disclosing it. The denominator always counts source envelopes.
+    bounds = (today.isoformat(), (today + timedelta(days=1)).isoformat() + "T03:00:00")
+    index = (" FROM decision_evidence_snapshots INDEXED BY idx_decision_evidence_captured"
+             " WHERE captured_at >= ? AND captured_at < ?")
+    count = store.query("SELECT COUNT(*) AS n" + index, bounds)
+    errors = len(store.errors)
+    raw = store.query("SELECT decision_key,captured_at,payload_sha256,"
+                      "CASE WHEN length(CAST(payload_json AS BLOB))<=? THEN payload_json END AS payload_json"
+                      + index + " ORDER BY captured_at DESC,decision_key DESC LIMIT 10 OFFSET ?",
+                      (MAX_INPUT_BYTES, *bounds, p.offset))
+    if not count or len(store.errors) != errors:
+        return Page(source, reason="No se pudo leer la página de recibos nativos.")
+    rows = []
+    for item in raw:
+        try:
+            row = live_decision(item, p.now)
+            if row and _clock(row["as_of"]).astimezone(ART).date() == today:
+                rows.append(row)
+        except (TypeError, ValueError, KeyError, RecursionError, OverflowError):
+            continue
+    reason = (f"Se leen diez capturas por página. {len(rows)} de {len(raw)} contienen perfiles verificables. "
+              "El total incluye recibos auxiliares e históricos sin evaluación al momento.")
+    if not rows:
+        reason = "Sin comparaciones nativas verificadas en esta página de la rueda actual. " + reason
+    return Page(source, rows, count[0]["n"], "AVAILABLE" if rows else UNKNOWN, p.offset,
+                p.now.isoformat(), reason)
+
+
 def profile_decisions(p):
     """Three published profiles per factual decision; no replay on GET."""
     from cg_paper_workspace import artifact_root
@@ -59,7 +107,8 @@ def profile_decisions(p):
             not isinstance(payload.get("decisions"), list)):
         return Page(source, reason="PROFILE_PUBLICATION_UNVERIFIED")
     labels = {"SHADOW_BALANCED_V1": "balanced",
-              "SHADOW_AGGRESSIVE_V1": "aggressive"}
+              "SHADOW_AGGRESSIVE_V1": "aggressive",
+              "SHADOW_CONSERVATIVE_V1": "conservative"}
     sample = [raw for raw in payload["decisions"][:100] if isinstance(raw, dict)
               and isinstance(raw.get("decision_key"), str) and raw["decision_key"].strip()]
     keys = Counter(raw["decision_key"] for raw in sample)
@@ -194,6 +243,9 @@ def gates(p):
         actual, modeled = group.pop('_actual'), group.pop('_model')
         group['actual_paper_pnl']=str(actual) if group['outcome_closed'] else None
         group['counterfactual_if_bound']=str(modeled) if group['outcome_closed'] else None
+        if not group['outcome_closed']:
+            reason = f"Sin cierres comparables entre las {group['evaluated']} evaluaciones de este grupo."
+            group['actual_paper_pnl_reason'] = group['counterfactual_if_bound_reason'] = reason
         group['state']='HISTORICAL_OBSERVABLE'
         result.append(group)
     result.sort(key=lambda row:(row['policy'],row['currency'],str(row['family'])))

@@ -269,7 +269,10 @@ def value_html(row, field):
         if not value:
             return "Ninguna identidad en el alcance de este intento."
         results = []
-        for item in value[:40]:
+        from rc6_iol_trade_stream import MAX_TRADES
+        descriptions.update(IOL_SCALPING_CAPACITY_DEFERRED="Postergada por capacidad medida del ciclo",
+                            IOL_SCALPING_BASELINE_DEFERRED="Postergada por cupo base del ciclo")
+        for item in value[:MAX_TRADES]:
             if not isinstance(item, dict) or not isinstance(item.get("identity"), (list, tuple)):
                 continue
             identity = " · ".join(e(part) for part in item["identity"])
@@ -305,6 +308,11 @@ def value_html(row, field):
                               "receipt_to_exit_ms|Recepción a evaluación (ms)|number")
             if value.get("threshold_price") is not None:
                 columns += fields("threshold_price|Umbral de precio observado|money")
+        shadow = fields("exit_clock.first_clock|Primer reloj de salida;exit_clock.first_deadline|Primer vencimiento|datetime;"
+                        "exit_clock.intent_at|Primera detección|datetime;exit_clock.intent_minus_deadline_s|Diferencia al vencimiento (s)|number;"
+                        "shadow_path.marks|Marcas SHADOW|count;shadow_path.mfe|Mejor bid observado SHADOW;"
+                        "shadow_path.mae|Peor bid observado SHADOW;shadow_path.first_full_lot_cross|Primer cruce con tamaño suficiente")
+        columns += tuple(field for field in shadow if lookup(value, field.key) is not None)
         return definition_list(value, columns)
     if field.key == "currency" and value == "UNKNOWN":
         return unverified("Moneda sin acreditar para esta variante.")
@@ -339,7 +347,15 @@ def value_html(row, field):
     if isinstance(value, bool):
         return "Sí" if value else "No"
     if isinstance(value, (list, dict)):
-        text = json.dumps(sanitized(value), ensure_ascii=False, sort_keys=True, default=str)
+        # Keep keys and positional nulls in technical evidence legible without
+        # changing factual zero, false, the string "null" or the source payload.
+        def readable(item):
+            if isinstance(item, dict):
+                return {k: readable(v) for k, v in item.items()}
+            if isinstance(item, list):
+                return [readable(v) for v in item]
+            return "Sin dato publicado" if item is None else item
+        text = json.dumps(readable(sanitized(value)), ensure_ascii=False, sort_keys=True, default=str)
         if EMBEDDED_UNKNOWN.search(text):
             reason = ("Los lectores o supervisores marcados no aportan un estado o reloj acreditado al corte."
                       if field.key == "workers" else f"Falta un recibo para los campos indicados en {field.label}.")

@@ -259,6 +259,16 @@ def _fund_asset_reference(client, symbol, variants, now):
     return reference
 
 
+def _prior_exact_close_rejection(read):
+    from rc6_fund_nav_history import EXACT_NAV_WINDOW_POLICY
+
+    diagnostic = read.get("normalization_diagnostic")
+    return (read.get("stage") == "DAILY_BARS" and read.get("state") == "READ_FAILED"
+            and bool(read.get("requested_valuation_date")) and isinstance(diagnostic, dict)
+            and diagnostic.get("specific_validation_reason") == "FCI_DAILY_NAV_PROVENANCE_INVALID"
+            and read.get("nav_window_policy") != EXACT_NAV_WINDOW_POLICY)
+
+
 def _fund_retry_pending(read, at):
     from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION
 
@@ -273,8 +283,9 @@ def _fund_retry_pending(read, at):
     if read["state"] in {"SYMBOL_NOT_FOUND", "HISTORY_NOT_FOUND"}:
         zone = ZoneInfo("America/Argentina/Buenos_Aires")
         return last.astimezone(zone).date() == at.astimezone(zone).date()
-    if (read.get("stage") == "DAILY_BARS" and read.get("reason") in _FUND_NORMALIZATION_FAILURES
-            and read.get("normalization_policy") != DAILY_BAR_POLICY_VERSION):
+    if (_prior_exact_close_rejection(read) or
+            (read.get("stage") == "DAILY_BARS" and read.get("reason") in _FUND_NORMALIZATION_FAILURES
+             and read.get("normalization_policy") != DAILY_BAR_POLICY_VERSION)):
         # A previous parser's rejection is not a new parser's negative source
         # observation. Retry once through the same owner/quota; any new failure
         # is stamped below and keeps the existing one-hour suppression.
@@ -381,7 +392,9 @@ def _fund_valuation_obligation(db_path, prior, at):
                     continue
                 if read.get("requested_valuation_date") == day:
                     last = aware_datetime(read["attempted_at"])
-                    if last > at or (read.get("state") != "DEFERRED" and (at - last).total_seconds() < 3600):
+                    if last > at or (read.get("state") != "DEFERRED"
+                                     and (at - last).total_seconds() < 3600
+                                     and not _prior_exact_close_rejection(read)):
                         continue
                     attempted = last.astimezone(timezone.utc).isoformat()
             except (AttributeError, KeyError, TypeError, ValueError):
@@ -453,7 +466,8 @@ def cash_reference_priority(*, root, db_path, now):
     return _fund_valuation_obligation(db_path, prior, now) is not None
 
 
-def _collect_caucion_reference(client, collection, states, clocks, errors, *, currency, at, rest):
+def _collect_caucion_reference(client, collection, states, clocks, errors, *, currency, at, rest,
+                                observations=None):
     key = "caucion:" + currency
     clock = at.isoformat()
     try:
@@ -467,12 +481,23 @@ def _collect_caucion_reference(client, collection, states, clocks, errors, *, cu
         observation = response.get("observation") if isinstance(response, dict) else None
         if rest and observation in ("REST_NO_VERIFIED_REPO_TERMS", "REST_NO_REPO_BOOK"):
             states[key] = observation
+            # A successful empty observation supersedes the previous book,
+            # unlike a transport failure. Never re-date a previous offer.
+            collection[currency] = []
+            clocks.pop(key, None)  # The attempt clock lives in caucion_observations.
         else:
             errors.append("CAUCION_" + currency + ":EMPTY_UNEXPECTED")
             states[key] = "EMPTY_UNEXPECTED"
     except Exception as exc:
         errors.append("CAUCION_" + currency + ":" + type(exc).__name__)
         states[key] = _lkg_section_state({"section_observed_at": clocks}, key, bool(collection.get(currency)), at)
+    finally:
+        if rest and observations is not None:
+            receipt = getattr(client, "repo_observation", None)
+            details = receipt if isinstance(receipt, dict) and receipt.get("currency") == currency else {}
+            observations[currency] = {"currency": currency, "side": "COLOCADORA",
+                                      "cycle_at": clock, "status": states.get(key),
+                                      "terms": details.get("terms", []), "entry_authority": False}
     return False
 
 
@@ -487,11 +512,12 @@ def _collect_debt_references(client, rows, prior, state, now, errors):
 
 
 _FUND_NORMALIZATION_FAILURES = frozenset({"IOL_FUND_DAILY_BARS_UNVERIFIED", "IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH",
-    "IOL_REST_HISTORICAL_IDENTITY_MISMATCH", "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"})
+    "IOL_REST_HISTORICAL_IDENTITY_MISMATCH", "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED", "FCI_DAILY_NAV_PROVENANCE_INVALID"})
 
 
 def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
     from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION, valid_normalization_diagnostic
+    from rc6_fund_nav_history import EXACT_NAV_WINDOW_POLICY
     reason = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,100}", str(exc)) else type(exc).__name__
     deferred = reason in _FUND_SOURCE_HOLDS or _transient(exc) or _auth_failure(exc)
     state = ("DEFERRED" if deferred else
@@ -500,7 +526,7 @@ def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
     read = {"symbol": symbol, "market": "BCBA", "attempted_at": at.isoformat(),
             "state": state, "stage": stage, "reason": reason}
     if state == "READ_FAILED" and stage == "DAILY_BARS" and reason in _FUND_NORMALIZATION_FAILURES:
-        read["normalization_policy"] = DAILY_BAR_POLICY_VERSION
+        read.update(normalization_policy=DAILY_BAR_POLICY_VERSION, nav_window_policy=EXACT_NAV_WINDOW_POLICY)
     diagnostic = getattr(exc, "normalization_diagnostic", None)
     if valid_normalization_diagnostic(diagnostic):
         read["normalization_diagnostic"] = diagnostic
@@ -514,8 +540,9 @@ def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
     return read
 
 
-def _fund_daily_reference(client, symbol, currency, history, valuation_date=None):
-    from rc6_fund_nav_history import merge_history
+def _fund_daily_reference(client, symbol, currency, history, valuation_date=None, *, paper_obligation=False):
+    from bs_instrument_contracts import aware_datetime
+    from rc6_fund_nav_history import merge_history, valuation_complete
 
     # The gateway binds this single GET to the preceding exact fund read.
     arguments = {"symbol": symbol, "market": "BCBA"}
@@ -524,6 +551,9 @@ def _fund_daily_reference(client, symbol, currency, history, valuation_date=None
     fresh = client.call("get_fci_daily_closes", arguments)
     if (fresh.get("symbol"), fresh.get("market"), fresh.get("currency")) != (symbol, "BCBA", currency):
         raise ValueError("FCI_DAILY_HISTORY_IDENTITY_CHANGED")
+    mark = fresh["marks"].get(valuation_date) if paper_obligation else None
+    if mark and not valuation_complete(date.fromisoformat(valuation_date), aware_datetime(mark["provider_bar_at"])):
+        raise ValueError("FCI_DAILY_NAV_PROVENANCE_INVALID")
     combined = merge_history(history, fresh)
     read = {"symbol": symbol, "market": "BCBA", "currency": currency, "attempted_at": fresh["last_read_at"],
             "state": fresh["last_read_state"], "stage": "DAILY_BARS", "response_sha256": fresh["last_response_sha256"]}
@@ -1009,6 +1039,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
 
     successful_sections = []
     cauciones = prior.get("cauciones", {})
+    repo_observations = dict(prior.get("caucion_observations") or {}) if rest else {}
     if rest:
         cauciones = {currency: [{**row, "transport": row.get("transport", prior_transport)}
                                 for row in rows if isinstance(row, dict)]
@@ -1017,7 +1048,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     defer_debt = not funds_only and (repo_first or obligation is not None)
     if repo_first:
         _collect_caucion_reference(client, cauciones, section_states, section_observed_at, errors,
-                                   currency="ARS", at=clock, rest=True)
+                                   currency="ARS", at=clock, rest=True, observations=repo_observations)
     debt_books = dict(prior.get("fixed_income_shadow_books") or {})
     if funds_only:
         section_states.setdefault("fixed_income", "NOT_REQUESTED_FCI_ONLY")
@@ -1113,7 +1144,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                             # The preceding range was ambiguous. Qualify the needed NAV through the same gateway.
                             valuation_date = required_valuation_date(clock).isoformat()
                         fund_history[symbol], fund_reads[symbol] = _fund_daily_reference(
-                            client, symbol, currency, history, valuation_date)
+                            client, symbol, currency, history, valuation_date, paper_obligation=obligation is not None)
                         section_observed_at[nav_section] = fund_reads[symbol]["attempted_at"]
                     except Exception as exc:
                         fund_reads[symbol] = _fund_error_read(symbol, "DAILY_BARS", exc, now or datetime.now(timezone.utc),
@@ -1154,7 +1185,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     currencies = ("USD",) if repo_first else ("ARS", "USD")
     for currency in () if funds_only else currencies:
         if _collect_caucion_reference(client, cauciones, section_states, section_observed_at, errors,
-                                      currency=currency, at=clock, rest=rest):
+                                      currency=currency, at=clock, rest=rest, observations=repo_observations):
             successful_sections.append("caucion:" + currency)
 
     # Resolve the bounded fund, debt and repo inputs before optional chains
@@ -1253,5 +1284,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
              "errors":errors}
     if debt_books:
         payload["fixed_income_shadow_books"] = debt_books
+    if repo_observations:
+        payload["caucion_observations"] = repo_observations
     _atomic(path,payload)
     return payload

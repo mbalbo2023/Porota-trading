@@ -16,7 +16,7 @@ from ak_byma_calendar import es_dia_habil_operativo
 from cg_paper_workspace import artifact_root, checked_path, database_path, identity_from_connection
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
 from rc6_postclose_source_contract import ART
-from rc6_shadow_profiles import PROFILE_ORDER, SHADOW_CONSERVATIVE_V1, policy_parameters
+from rc6_shadow_profiles import PROFILE_ORDER, SHADOW_CONSERVATIVE_V1, policy_parameters, frozen_profiles
 from scripts.rc6_source_cycle_dispatch import postclose_window
 
 DB_NAME = "counterfactual_learning.sqlite"
@@ -200,54 +200,8 @@ def _classify(payload, source_row):
 
 
 def _input_clock_error(payload, quote, captured_at, cutoff):
-    """Use authenticated native signal/decision clocks only for their known schemas."""
-    runtime = payload.get("runtime") or {}
-    try:
-        captured = _clock(captured_at)
-        prices = [_clock(quote[k]) for k in ("observed_at", "book_at", "trade_at") if quote.get(k) is not None]
-        signal = _clock(payload["signal_at"]) if payload.get("signal_at") is not None else None
-        native = (payload.get("schema") == "rc6.decision-inputs.v1" and isinstance(runtime, dict)
-                  and runtime.get("clock_mode") == "NATIVE"
-                  and runtime.get("strategy_id") in {"SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE"})
-        if not native:
-            # Older producers have no independently recorded decision clock.
-            inputs = prices + ([signal] if signal is not None else [])
-            return "DECISION_INPUT_AFTER_CAPTURE" if any(t > captured for t in inputs) else ""
-        inputs = payload.get("inputs_used")
-        inputs = inputs if isinstance(inputs, dict) else {}
-        trace = inputs.get("entry_gate_trace")
-        pre_signal = (runtime.get("strategy_id") == "SPOT_MOMENTUM_BASELINE"
-                      and inputs.get("pre_signal_rejection") is True
-                      and isinstance(trace, dict) and trace.get("stage") == "PRE_SIGNAL"
-                      and signal is None and runtime.get("signal_at") is None)
-        if (not payload.get("decision_at") or not runtime.get("decision_at") or not quote.get("observed_at")
-                or (not pre_signal and (signal is None or not runtime.get("signal_at")))):
-            return "DECISION_NATIVE_CLOCK_MISMATCH"
-        decision = _clock(payload["decision_at"])
-        if (_clock(runtime["decision_at"]) != decision or _clock(quote["observed_at"]) != captured
-                or decision > cutoff or (not pre_signal and (_clock(runtime["signal_at"]) != signal or signal > decision))):
-            return "DECISION_NATIVE_CLOCK_MISMATCH"
-        if RULES == CONSERVATIVE_RULES and decision.astimezone(ART).date() != captured.astimezone(ART).date():
-            return "DECISION_NATIVE_SESSION_MISMATCH"
-        native_inputs = inputs.get("entry_signal_inputs")
-        if isinstance(native_inputs, dict):
-            samples = native_inputs.get("price_samples", [])
-            if not isinstance(samples, list) or any(not isinstance(sample, dict) for sample in samples):
-                return "DECISION_INPUT_CLOCK_INVALID"
-            if native_inputs.get("available_at") is not None:
-                prices.append(_clock(native_inputs["available_at"]))
-            for sample in samples:
-                source_at = _clock(sample["source_at"])
-                received_at = _clock(sample["received_at"])
-                known_at = _clock(sample["known_at"]) if "known_at" in sample else received_at
-                if not source_at <= received_at <= known_at:
-                    return "DECISION_INPUT_CLOCK_INVALID"
-                prices.append(known_at)
-        if any(t > decision for t in prices):
-            return "DECISION_INPUT_AFTER_DECISION"
-        return "DECISION_INPUT_AFTER_SIGNAL" if signal is not None and any(t > signal for t in prices) else ""
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return "DECISION_INPUT_CLOCK_INVALID"
+    from rc6_shadow_profiles import input_clock_error
+    return input_clock_error(payload, quote, captured_at, cutoff, same_session=RULES == CONSERVATIVE_RULES)
 
 
 def _scalping_contract_matches(payload, quote, key):
@@ -262,16 +216,78 @@ def _scalping_contract_matches(payload, quote, key):
 
 def _frozen_inputs(payload, profiles, *, trusted):
     inputs = payload.get("inputs_used")
+    live = frozen_profiles(payload) if trusted else None
+    if live:
+        inputs = live
     candidate = inputs.get("candidate") if trusted and isinstance(inputs, dict) else None
     safety = inputs.get("hard_safety") if trusted and isinstance(inputs, dict) else None
     keys = ("score", "score_threshold", "spread_bps", "max_spread_bps",
-            "confirmation_count", "required_confirmations")
-    return {"candidate": {key: str(candidate[key])[:80] for key in keys if key in candidate}
+            "confirmation_count", "required_confirmations", "observed_range_fraction",
+            "required_move_fraction", "minimum_net_margin")
+    context = {k: live.get(k) for k in ("strategy_id", "observed_action", "first_veto", "fixed_veto",
+                                       "decision_at", "signal_at", "signal_veto", "scanner_veto")} if live else {}
+    return {"native_profile": context, "candidate": {key: str(candidate[key])[:80] for key in keys if key in candidate}
             if isinstance(candidate, dict) else {},
             "hard_safety": {key[:80]: value is True for key, value in list(safety.items())[:20]}
             if isinstance(safety, dict) else {},
             "effective_thresholds": {name: profile["effective_thresholds"] for name, profile in profiles.items()
                                      if profile.get("effective_thresholds")}}
+
+
+def _validate_decision(payload, raw, at):
+    error = ""
+    key = raw["decision_key"]
+    decision = payload.get("decision") if isinstance(payload.get("decision"), dict) else {}
+    quote = payload.get("quote_used") if isinstance(payload.get("quote_used"), dict) else {}
+    from rc6_performance.common import identity
+    symbol = decision.get("symbol")
+    factual = str(decision.get("final_result") or "").strip().upper()
+    runtime = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else {}
+    strategy = runtime.get("strategy_id")
+    try:
+        identity(quote)
+        if (strategy == "SCALPING_BASELINE" and payload.get("schema") == "rc6.decision-inputs.v1"
+                and factual == "OBSERVED_NATIVE_SIGNAL"):
+            if not _scalping_contract_matches(payload, quote, key):
+                raise ValueError("SCALPING_CONTRACT_KEY_MISMATCH")
+            if symbol is None:
+                symbol = quote["symbol"]
+        if symbol != quote["symbol"]:
+            raise ValueError("CONTRACT_SYMBOL_MISMATCH")
+    except (KeyError, ValueError, TypeError):
+        error = "CONTRACT_IDENTITY_INCOMPLETE"
+    if not error and (not factual or factual in {"UNKNOWN", "NO_VERIFICADO"}):
+        error = "FACTUAL_DECISION_MISSING"
+    if not error:
+        error = _input_clock_error(payload, quote, raw["captured_at"], _clock(at))
+    return symbol, error
+
+
+def live_decision(raw, cutoff):
+    """Read a precomputed receipt only. Check the same source contract as the close."""
+    from rc6_decision_evidence_report import _safe_json
+    payload = _safe_json(raw["payload_json"])
+    live = frozen_profiles(payload)
+    if not live or _classify(payload, raw) != ("DECISION", ""):
+        return None
+    symbol, error = _validate_decision(payload, raw, cutoff)
+    if error:
+        return None
+    quote, decision = payload["quote_used"], payload["decision"]
+    inputs = _frozen_inputs(payload, live["profiles"], trusted=True)
+    row = dict(symbol=symbol, family=quote["asset_class"], market=quote["market"],
+               settlement=quote["settlement"], currency=quote["currency"], decision_key=raw["decision_key"],
+               source_hash=raw["payload_sha256"], as_of=payload["decision_at"], entry_authority=False,
+               factual_decision=decision["final_result"], factual_reason=decision.get("reason"),
+               factual_state="VERIFIED", native_profile=inputs["native_profile"])
+    for name, profile in live["profiles"].items():
+        label = PROFILE_LABELS[name]
+        row.update({label: profile["action"], label + "_state": profile["state"],
+                    label + "_reason": profile["reason"], label + "_policy": name,
+                    label + "_evidence": {"frozen": inputs["candidate"], "safety": inputs["hard_safety"],
+                                          "policy": policy_parameters(name),
+                                          "thresholds": profile.get("effective_thresholds")}})
+    return row
 
 
 def _insert_result(out, cid, raw, at):
@@ -281,32 +297,19 @@ def _insert_result(out, cid, raw, at):
     key = raw["decision_key"]
     decision = payload.get("decision") if isinstance(payload.get("decision"), dict) else {}
     quote = payload.get("quote_used") if isinstance(payload.get("quote_used"), dict) else {}
-    from rc6_performance.common import identity
     symbol = decision.get("symbol")
     instrument = [quote.get(k) for k in ("asset_class", "market", "currency", "settlement")]
     factual = str(decision.get("final_result") or "").strip().upper()
     runtime = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else {}
     strategy = runtime.get("strategy_id")
+    live = frozen_profiles(payload)
     if kind == "DECISION" and not error:
-        try:
-            identity(quote)
-            if (strategy == "SCALPING_BASELINE" and payload.get("schema") == "rc6.decision-inputs.v1"
-                    and factual == "OBSERVED_NATIVE_SIGNAL"):
-                if not _scalping_contract_matches(payload, quote, key):
-                    raise ValueError("SCALPING_CONTRACT_KEY_MISMATCH")
-                if symbol is None:
-                    symbol = quote["symbol"]
-            if symbol != quote["symbol"]:
-                raise ValueError("CONTRACT_SYMBOL_MISMATCH")
-        except (KeyError, ValueError, TypeError):
-            error = "CONTRACT_IDENTITY_INCOMPLETE"
-        if not error and (not factual or factual in {"UNKNOWN", "NO_VERIFICADO"}):
-            error = "FACTUAL_DECISION_MISSING"
-        if not error:
-            error = _input_clock_error(payload, quote, raw["captured_at"], _clock(at))
-        if not error and strategy == "SCALPING_BASELINE":
+        symbol, error = _validate_decision(payload, raw, at)
+        if not error and live == {}:
+            error = "NATIVE_PROFILE_RECEIPT_INVALID"
+        if not error and not live and strategy == "SCALPING_BASELINE":
             error = "SCALPING_ENTRY_PROFILE_NOT_APPLICABLE"
-        if not error and strategy == "SPOT_MOMENTUM_BASELINE" and factual == "HOLD":
+        if not error and not live and strategy == "SPOT_MOMENTUM_BASELINE" and factual == "HOLD":
             inputs = payload.get("inputs_used") or {}
             if isinstance(inputs, dict) and not inputs.get("candidate") and not inputs.get("hard_safety"):
                 trace = inputs.get("entry_gate_trace")
@@ -359,7 +362,8 @@ def _insert_result(out, cid, raw, at):
                 outcome = "WOULD_CONFIRM"
         out.execute("INSERT INTO comparisons VALUES(?,?,?,?,?,?,?,?)", (
             cid, key, name, action, p.get("state", "INSUFFICIENT_EVIDENCE"), outcome,
-            error or p.get("reason") or "PROFILE_EVIDENCE_MISSING", at))
+            error or p.get("reason") or "PROFILE_EVIDENCE_MISSING",
+            _clock(live["decision_at"]).isoformat() if live and not error else at))
 
 
 def _run(source, out, at, day):
@@ -535,7 +539,7 @@ def _decision_page(c, cut, offset, limit, filters):
     for decision in decisions:
         row = dict(decision)
         inputs = json.loads(row.pop("inputs_json") or "{}")
-        row.update(as_of=row["decision_at"], factual_reason=row.pop("frozen_reason") or row["reason"],
+        row.update(as_of=row["decision_at"], native_profile=inputs.get("native_profile"), factual_reason=row.pop("frozen_reason") or row["reason"],
                    entry_authority=False, session=cut["session"], rules=cut["rules"], revision=cut["revision"],
                    release_sha=cut["release_sha"], cut_manifest=cut["manifest"])
         row.setdefault("conservative", None)

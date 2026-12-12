@@ -188,6 +188,22 @@ def valid_nav_clock(day, native, known):
             and (day < known.astimezone(TZ).date() or valuation_complete(day, native)))
 
 
+EXACT_NAV_WINDOW_POLICY = "rc6.fci.exact-valuation-window.v1"
+
+
+def exact_closing_rows(rows, start, end, selection):
+    """When an exact response contains final rows, exclude its intraday snapshots."""
+    if start != end:
+        return rows, selection, []
+    closing = [row for row in rows if valuation_complete(end, row[1])]
+    if not closing or len(closing) == len(rows):
+        return rows, selection, []
+    provisional = sorted(stamp.isoformat() for _, stamp, _ in rows
+                         if not valuation_complete(end, stamp))
+    return closing, {**selection, "in_window_rows": len(closing),
+                     "equivalent_rows_coalesced": len(closing) - 1}, provisional
+
+
 def market_capture(asset, raw, start, end, *, received_at):
     """Normalize a completed daily bar after a native fund master-data read."""
     at = aware_datetime(received_at)
@@ -212,6 +228,7 @@ def market_capture(asset, raw, start, end, *, received_at):
                 ("symbol", symbol), ("market", "BCBA"), ("currency", currency))):
             raise ValueError("FCI_DAILY_BAR_IDENTITY_MISMATCH")
     selected, selection = daily_rows_in_window(raw["bars"], start, end, at)
+    selected, selection, provisional = exact_closing_rows(selected, start, end, selection)
     groups = {}
     for key, native, bar in selected:
         if not valid_nav_clock(date.fromisoformat(key), native, at):
@@ -235,13 +252,15 @@ def market_capture(asset, raw, start, end, *, received_at):
     description = asset.get("description") if isinstance(asset.get("description"), str) else ""
     # The optional comparison returns None when its static receipt, date or class is unavailable.
     match = fund_class_observation(symbol, currency, at, broker_description=description)
+    discarded = {"provisional_provider_clocks": provisional, "nav_window_policy": EXACT_NAV_WINDOW_POLICY} if provisional else {}
     return {"schema": SCHEMA, "source": "IOL_REST", "symbol": symbol, "market": "BCBA", "currency": currency,
             "asset_type": "FCI", "cafci_class_id": match["cafci_class_id"] if match else None,
             "class_match_sha256": FCI_COMPARISON_SHA256 if match else None,
             "broker_description": description, "last_read_at": at.isoformat(),
             "last_read_state": "BARS_OBSERVED" if marks else "NO_BARS_RETURNED",
             "last_read_bar_count": len(marks), "last_response_sha256": response_sha,
-            "requested_from": start.isoformat(), "requested_to": end.isoformat(), "response_selection": selection, "marks": marks}
+            "requested_from": start.isoformat(), "requested_to": end.isoformat(), "response_selection": selection,
+            "marks": marks, **discarded}
 
 
 def required_valuation_date(at):
@@ -357,8 +376,19 @@ def observed_history(history, symbol, currency, at):
                 or not _SHA.fullmatch(str(history.get("last_response_sha256", "")))):
             raise ValueError("FCI_DAILY_HISTORY_CAPTURE_INVALID")
         selection = history.get("response_selection")
+        provisional = history.get("provisional_provider_clocks", [])
+        if not isinstance(provisional, list) or len(provisional) >= MAX_DAILY_SOURCE_ROWS:
+            raise ValueError("FCI_NAV_PROVISIONAL_CLOCKS_INVALID")
+        if provisional:
+            day = date.fromisoformat(history["requested_from"])
+            clocks = [aware_datetime(clock) for clock in provisional]
+            if (history.get("nav_window_policy") != EXACT_NAV_WINDOW_POLICY or history["requested_to"] != day.isoformat()
+                    or selection is None or count != 1
+                    or any(clock.astimezone(TZ).date() != day or clock > read_at
+                           or valuation_complete(day, clock) for clock in clocks)):
+                raise ValueError("FCI_NAV_PROVISIONAL_CLOCKS_INVALID")
         if selection is not None and not valid_daily_selection(selection, start=history.get("requested_from"),
-                end=history.get("requested_to"), selected_dates=count):
+                end=history.get("requested_to"), selected_dates=count, provisional_rows=len(provisional)):
             raise ValueError("FCI_DAILY_HISTORY_SELECTION_INVALID")
     output = {}
     for key, mark in marks.items():

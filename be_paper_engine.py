@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import uuid
+from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_DOWN
@@ -291,6 +292,8 @@ def _decision_evidence_payload(q: Quote, decision_key: str, technical: str,
 
 def _insert_evidence_snapshot(connection, evidence: dict) -> str:
     """Insert once in the caller's existing transaction; never overwrite evidence."""
+    from rc6_shadow_profiles import freeze_at_decision
+    freeze_at_decision(evidence)
     evidence_json = json.dumps(
         evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     evidence_hash = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
@@ -371,11 +374,19 @@ class PaperStore:
         new_file = not os.path.exists(path)
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         # Only the parent initializes or migrates schema before spawning workers.
-        self.init_db()
-        if new_file:
-            from cg_paper_workspace import mark_new_database
-            with self.connect() as c:
-                mark_new_database(c)
+        # SQLite's context manager commits or rolls back without closing.
+        # Finish every initializer-owned connection before a reader takes
+        # its WAL inventory. A late GC checkpoint would invalidate the copy.
+        with ExitStack() as handles:
+            self._schema_owner = handles
+            try:
+                self.init_db()
+                if new_file:
+                    from cg_paper_workspace import mark_new_database
+                    with self.connect() as c:
+                        mark_new_database(c)
+            finally:
+                del self._schema_owner
 
     def connect(self):
         runtime_schema_ready = (
@@ -406,6 +417,9 @@ class PaperStore:
                 raise
         else:
             conn = sqlite3.connect(self.path, timeout=20)
+            owner = getattr(self, "_schema_owner", None)
+            if owner is not None:
+                owner.callback(conn.close)
         conn.row_factory = sqlite3.Row
         from rc6_signal_contracts import register_exact_time
         register_exact_time(conn)
@@ -539,6 +553,9 @@ class PaperStore:
                     if column not in columns:
                         c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
             c.execute("CREATE INDEX IF NOT EXISTS idx_snapshot_identity ON market_snapshots(symbol,asset_class,settlement,currency,market,id)")
+            c.execute("""CREATE INDEX IF NOT EXISTS idx_spot_closed_identity
+                ON paper_positions(source,strategy_version,symbol,asset_class,settlement,
+                    julianday(closed_at)) WHERE status='CLOSED'""")
             # The built-in UTC range stays usable for pre-existing rows and for
             # SQLite clients that do not register the exact-time Python function.
             c.execute("""CREATE INDEX IF NOT EXISTS idx_snapshot_trade_window
@@ -611,7 +628,7 @@ class PaperStore:
             params += (counter,)
         else:
             predicate = "id=1"
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             updated = c.execute(
                 f"UPDATE observer_state SET {sql} WHERE {predicate}", params)
             if has_counter and updated.rowcount != 1:
@@ -1222,8 +1239,9 @@ class PaperBroker:
         if observed_signal is not None:
             action, score, reason, detail = observed_signal
             lineage["signal_at"] = detail.get("performance_lineage", {}).get("signal_at")
-            if "entry_signal_inputs" in detail:
-                features["entry_signal_inputs"] = detail["entry_signal_inputs"]
+            for field in ("candidate", "hard_safety", "entry_signal_inputs", "entry_horizon_shadow"):
+                if field in detail:
+                    features[field] = detail[field]
             features["observed_signal"] = _evidence_safe({
                 "action": action, "score": str(score), "reason": reason,
                 "entry_gate_trace": detail.get("entry_gate_trace"),
@@ -1615,7 +1633,7 @@ class PaperBroker:
         rechecked = self._signal_temporal_check(spaced, q, at)
         return (spaced, rechecked) if rechecked["temporal_ready"] else (values, temporal)
 
-    def _option_underlying_evidence(self, q, at):
+    def _option_underlying_evidence(self, q, at, *, diagnostics=None):
         """Read one exact underlying from the active provider's PAPER book.
 
         An option ticker/underlying name cannot choose a currency, market or
@@ -1623,6 +1641,8 @@ class PaperBroker:
         most recent native quote remains fresh may feed an option signal.
         This method does not call PPI/IOL, rewrite the catalog or grant entry.
         """
+        audit = diagnostics if diagnostics is not None else {}
+        audit.update(status="UNDERLYING_CONTRACT_MISSING", entry_authority=False)
         if q.contract is None or not q.contract.underlying:
             return None
         from rc6_option_paper_strategy import UnderlyingEvidence, UnderlyingTrade
@@ -1631,14 +1651,18 @@ class PaperBroker:
         from rc6_ppi_option_contract_policy import PPI_OPTION_UNDERLYING_SETTLEMENT
         runtime_book, safety_error = runtime_admission_context(self.store)
         if safety_error:
+            audit["status"] = "UNDERLYING_RUNTIME_UNVERIFIED"
             return None
         iol = os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST"
         if iol and iol_market_quote_reason(q, aware_datetime(at)):
+            audit["status"] = "OPTION_IOL_QUOTE_UNVERIFIED"
             return None
         iol_generation = q.iol_trade_evidence["gateway_generation"] if iol else None
         # Runtime admission verifies this settlement for the underlying.
         # An independent replay can still study other ARS settlements.
         settlement = PPI_OPTION_UNDERLYING_SETTLEMENT if runtime_book else None
+        audit.update(symbol=q.contract.underlying, market="BYMA", currency="ARS",
+                     required_settlement=settlement, status="UNDERLYING_RECEIPT_UNVERIFIED")
         try:
             with self.store.connect() as c:
                 matches = c.execute("""SELECT f.ticker, f.instrument_type, f.market,
@@ -1652,32 +1676,66 @@ class PaperBroker:
                       AND f.status='AVAILABLE' AND f.capability='READY_PAPER_SPOT'
                       AND ci.status='AVAILABLE' AND (ci.can_simulate=1 OR ?)
                     LIMIT 8""", (q.contract.underlying, settlement, settlement, iol)).fetchall()
-            if iol and len(matches) != 1:
+            audit["catalog_matches"] = len(matches)
+            if not matches or iol and len(matches) != 1:
+                audit["status"] = "UNDERLYING_IDENTITY_AMBIGUOUS" if matches else "UNDERLYING_IDENTITY_MISSING"
                 return None
             fresh = []
             for row in matches:
                 entry = dict(zip(("symbol", "asset_class", "market", "currency",
                                   "settlement"), row))
+                if len(matches) == 1:
+                    audit["identity"] = list(row)
                 underlying = self.store.latest_quote(entry)
-                if (underlying is None or underlying.opening_block_reason
-                        or underlying.time_error(at, require_trade=True,
-                            max_age_seconds=self.quote_max_age_seconds,
-                            max_trade_age_seconds=self.quote_max_age_seconds)):
+                if underlying is None:
+                    audit["status"] = "UNDERLYING_BOOK_MISSING"
+                    continue
+                if underlying.opening_block_reason:
+                    audit["status"] = "UNDERLYING_OPENING_BLOCKED"
+                    continue
+                if underlying.time_error(at, require_trade=True,
+                                         max_age_seconds=self.quote_max_age_seconds,
+                                         max_trade_age_seconds=self.quote_max_age_seconds):
+                    audit["status"] = "UNDERLYING_CLOCK_INVALID"
                     continue
                 if iol:
-                    if (iol_market_quote_reason(underlying, aware_datetime(at)) or
-                            underlying.iol_trade_evidence.get("gateway_generation") != iol_generation):
+                    if iol_market_quote_reason(underlying, aware_datetime(at)):
+                        audit["status"] = "UNDERLYING_IOL_QUOTE_UNVERIFIED"
+                        continue
+                    if underlying.iol_trade_evidence.get("gateway_generation") != iol_generation:
+                        audit["status"] = "UNDERLYING_GENERATION_MISMATCH"
                         continue
                 elif not str(underlying.metadata_source or "").startswith("PPI_CATALOG:"):
+                    audit["status"] = "UNDERLYING_ORIGIN_UNVERIFIED"
                     continue
                 fresh.append(underlying)
             if len(fresh) != 1:
+                if len(matches) > 1:
+                    audit["status"] = "UNDERLYING_FRESH_IDENTITY_NOT_UNIQUE"
                 return None
             underlying = fresh[0]
+            audit["status"] = "UNDERLYING_SIGNALS_UNVERIFIED"
+            # IOL can publish several distinct prints per minute. Truncating at
+            # twenty prints before spacing can hide a complete 8-minute signal.
+            # The indexed time window, not the feed's message rate, bounds it.
             source_prices = self.store.signal_prices(
-                underlying, at, limit=20, window_minutes=20)
+                underlying, at, limit=float("inf") if iol else 20, window_minutes=20)
             records = getattr(source_prices, "observations", ())
             if len(records) != len(source_prices):
+                return None
+            audit["available_trades"] = len(records)
+            if iol and len(records) >= 8:
+                from rc6_signal_contracts import spaced_event_indices
+                selected = spaced_event_indices(
+                    [aware_datetime(event["source_at"]) for event in records], 8,
+                    minimum_gap_seconds=60, maximum_gap_seconds=20 * 60)
+                if not selected:
+                    audit["status"] = "UNDERLYING_TRADE_SPACING_INCOMPLETE"
+                    return None
+                records = [records[index] for index in selected]
+            audit["sample_count"] = len(records)
+            if not records:
+                audit["status"] = "UNDERLYING_TRADE_HISTORY_MISSING"
                 return None
             # Recheck the persisted provenance and concurrent revisions of
             # every sample before issuing the specialized underlying receipt.
@@ -1695,24 +1753,23 @@ class PaperBroker:
                     FROM market_snapshots WHERE id IN ({slots})""", ids).fetchall()
                 # Catch revisions written after signal_prices() released its
                 # snapshot, including a provider tombstone for the same instant.
-                revisions = c.execute("""SELECT id,trade_at FROM market_snapshots
+                revisions = c.execute(f"""SELECT MAX(id),rc6_instant_us(trade_at)
+                    FROM market_snapshots
                     WHERE symbol=? AND asset_class=? AND market=? AND currency=?
                       AND settlement=? AND trade_at IS NOT NULL
-                      AND rc6_instant_us(trade_at)>=rc6_instant_us(?)
-                      AND rc6_instant_us(trade_at)<=rc6_instant_us(?)
+                      AND rc6_instant_us(trade_at) IN ({slots})
                       AND rc6_instant_us(observed_at)<=rc6_instant_us(?)
-                    ORDER BY rc6_instant_us(trade_at) DESC,id DESC LIMIT 512""",
+                    GROUP BY rc6_instant_us(trade_at)""",
                     (underlying.symbol, underlying.asset_class,
                      underlying.market, underlying.currency,
                      underlying.settlement,
-                     (aware_datetime(at) - timedelta(minutes=20)).isoformat(),
-                     aware_datetime(at).isoformat(), aware_datetime(at).isoformat())).fetchall()
+                     *(utc_microseconds(event["source_at"]) for event in records),
+                     aware_datetime(at).isoformat())).fetchall()
             proofs_by_id = {row[0]: row for row in proofs}
-            if len(proofs_by_id) != len(ids) or len(revisions) == 512:
+            audit["status"] = "UNDERLYING_SAMPLE_PROVENANCE_INVALID"
+            if len(proofs_by_id) != len(ids) or len(revisions) != len(ids):
                 return None
-            newest_for_instant = {}
-            for row_id, trade_at in revisions:
-                newest_for_instant.setdefault(utc_microseconds(trade_at), row_id)
+            newest_for_instant = {instant: row_id for row_id, instant in revisions}
             identity = (underlying.symbol, underlying.asset_class,
                         underlying.market, underlying.currency, underlying.settlement)
             for event in records:
@@ -1741,6 +1798,8 @@ class PaperBroker:
                 price=record["price"], traded_at=record["source_at"],
                 received_at=record["received_at"])
                 for record in records)
+            audit.update(status="UNDERLYING_SAMPLE_RECEIPT", sample_ids=list(ids),
+                         identity=list(identity))
             return UnderlyingEvidence(
                 symbol=underlying.symbol, family=underlying.asset_class,
                 market=underlying.market, currency=underlying.currency,
@@ -1758,15 +1817,16 @@ class PaperBroker:
             from rc6_option_paper_strategy import evaluate_option_entry
             currency, _ = q.monetary_identity()
             capital, _ = self._risk_capital(currency)
+            receipt = {}
             result = evaluate_option_entry(
                 q, decision_at=at,
-                underlying_evidence=self._option_underlying_evidence(q, at),
+                underlying_evidence=self._option_underlying_evidence(q, at, diagnostics=receipt),
                 available_cash=self._cash(as_of=at, currency=currency),
                 risk_budget=capital * self.risk_pct,
                 max_position_notional=capital * self.max_position_pct,
             )
             features = dict(result.features)
-            features.update(family="OPCIONES", signal_ready=result.action == "BUY",
+            features.update(family="OPCIONES", underlying_receipt=receipt, signal_ready=result.action == "BUY",
                             paper_candidate_only=True)
             return result.action, result.score, result.reason, features
         except (ImportError, sqlite3.Error, OSError, ValueError, TypeError,
@@ -2018,6 +2078,15 @@ class PaperBroker:
                         "market_admission": True,
                         "real_orders_blocked": True,
                     }}
+        if family in {"ACCIONES", "CEDEARS"}:
+            try:
+                from rc6_spot_horizon import entry_horizon
+                features["entry_horizon_shadow"] = entry_horizon(
+                    self, q, at, features["entry_signal_inputs"], STRATEGY_VERSION)
+            except Exception as exc:
+                features["entry_horizon_shadow"] = {
+                    "mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
+                    "state": "NO_VERIFICADO", "error": type(exc).__name__}
         # Historical/candle features are intentionally SHADOW-only. They are
         # persisted beside the baseline decision and cannot alter BUY/HOLD.
         if os.getenv("PAPER_HISTORICAL_CANDLE_SHADOW", "ON").upper() in {"ON", "SHADOW", "TRUE", "1"}:
@@ -2249,6 +2318,9 @@ class PaperBroker:
     def _candidate_economics(self, q, features, *, quantity=None):
         plan = self._fixed_income_entry_plan(q, features)
         if plan is None:
+            if (features.get("execution_style") == "SCALPING_PAPER" and
+                    os.getenv("PAPER_SPOT_CARRY_POLICY") == "RISK_CHECKED_NEXT_SESSION"):
+                return self._economic_diagnostics(q, quantity=quantity, intraday_only=True)
             return (self._economic_diagnostics(q) if quantity is None else
                     self._economic_diagnostics(q, quantity=quantity))
         from rc6_fixed_income_paper_strategy import native_market_exit_quantity, native_maturity_quantity
@@ -2309,7 +2381,7 @@ class PaperBroker:
             "reason_code": "" if passed else "FI_NET_EDGE_AFTER_FEES_TOO_LOW",
         }
 
-    def _economic_diagnostics(self, q, *, quantity=None):
+    def _economic_diagnostics(self, q, *, quantity=None, intraday_only=False):
         """Economía ex ante coherente con el cierre intradiario obligatorio."""
         from rc6_performance.costs import paper_quote_cost_contract, price_sensitivity_fees
         at = self.execution_time(q)
@@ -2362,9 +2434,16 @@ class PaperBroker:
                 full = costs.linear_leg_rate(decision_at=at)
                 low = costs.linear_leg_rate(decision_at=at, rebated=True) if rebate_eligible else full
                 rebate_model = "PAPER_INTRADAY_REBATE_ON_SMALLER_LEG"
+            # Preserve actual same-day eligibility for the sale ledger. Do
+            # not assume that discount in admission if a carry can be reviewed.
+            anticipate_rebate = rebate_eligible and not (
+                not intraday_only and q.asset_class in {"ACCIONES", "CEDEARS"}
+                and os.getenv("PAPER_SPOT_CARRY_POLICY") == "RISK_CHECKED_NEXT_SESSION")
+            if not anticipate_rebate:
+                low = full
             net_reward = target_fill - entry - price_sensitivity_fees(entry, target_fill, full, low)
             net_loss = entry - stop_fill + price_sensitivity_fees(entry, stop_fill, full, low)
-            fee_diagnostics = {"modeled_tariff": (rebate_model if rebate_eligible else
+            fee_diagnostics = {"modeled_tariff": (rebate_model if anticipate_rebate else
                                "FULL_PER_LEG_CONSERVATIVE_NO_INTRADAY_REBATE"),
                                "intraday_rebate_eligible": rebate_eligible,
                                "full_leg_rate": str(full), "rebated_leg_rate": str(low)}
@@ -3373,11 +3452,10 @@ class PaperBroker:
                 and self.session_policy.close_at_eod and self.session_policy.supports(q)):
             _, session_close = self.session_policy.bounds(at, q)
             deadline = session_close - timedelta(minutes=self.session_policy.exit_minutes)
-            if not (os.getenv("PAPER_EOD_POLICY", "FORCE_CLOSE").upper() == "CARRY_ELIGIBLE"
-                    and family_name(q.asset_class) in {"ACCIONES", "CEDEARS"}):
-                features["exit_policy"]["eod_at"] = deadline.isoformat()
-            else:
-                features["exit_policy"]["eod_disposition"] = "CARRY_ELIGIBLE"
+            features["exit_policy"]["eod_at"] = deadline.isoformat()
+            if (family_name(q.asset_class) in {"ACCIONES", "CEDEARS"} and features.get("execution_style") != "SCALPING_PAPER"
+                    and os.getenv("PAPER_SPOT_CARRY_POLICY") == "RISK_CHECKED_NEXT_SESSION"):
+                features["exit_policy"]["eod_disposition"] = "REASSESS_AT_EOD"
         if maturity_entry:
             features["exit_policy"] = {
                 "mode": income_plan["mode"], "maturity_at": income_plan["exit_at"],
@@ -3827,6 +3905,13 @@ class PaperBroker:
                 (at,SOURCE,'PAPER_FILLED_SELL',p['paper_id'],
                  f'Venta simulada {qty} {q.symbol} @ {exit_price}; PnL de este fill {net}; '
                  f'remanente {remaining-qty}; posición {state}'))
+            if final and family in {"ACCIONES", "CEDEARS"}:
+                try:
+                    from rc6_spot_horizon import settlement_comparison
+                    settlement_comparison(c, root, reason, at, total_net)
+                except Exception as exc:
+                    import logging
+                    logging.getLogger(__name__).warning("SPOT_COMPARISON_UNVERIFIED %s", type(exc).__name__)
             if rebate > 0:
                 c.execute('INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)',
                     (at,SOURCE,'PPI_INTRADAY_FEE_REBATE',p['paper_id'],

@@ -18,6 +18,12 @@ CLOSE_DETAIL += fields("remaining_quantity|Cantidad remanente verificada|number"
 
 def _with_fixed_income_model(detail):
     def displayed(row):
+        if row.get("carry"):
+            carry = fields("carry.evaluated_at|Evaluación de permanencia al cierre|datetime;"
+                           "carry.decision|Decisión de permanencia PAPER;carry.reason|Motivo de permanencia o salida;"
+                           "carry.resume_at|Reanudación prevista|datetime;carry.deadline_at|Plazo de la decisión|datetime;"
+                           "carry.reference_net|Neto de referencia al decidir|exact_cash")
+            return detail + tuple(field for field in carry if lookup(row, field.key) is not None)
         model = lookup(row, "features.fixed_income_runtime_evidence")
         if not isinstance(model, dict) or not model.get("model"):
             return detail
@@ -53,7 +59,19 @@ _DECISION_EVIDENCE = fields("reason|Motivo registrado;identity_reason|Fuente de 
 
 
 def decision_detail(row):
-    return (_DECISION_STAGE + tuple(field for field in _DECISION_STAGE_DETAIL if row.get(field.key))
+    horizon = fields("features.underlying_receipt.status|Estado del subyacente;"
+                     "features.underlying_receipt.identity|Identidad del subyacente;"
+                     "features.underlying_receipt.catalog_matches|Coincidencias de catálogo;"
+                     "features.underlying_receipt.available_trades|Negocios disponibles del subyacente;"
+                     "features.underlying_receipt.sample_count|Muestras del subyacente|count;"
+                     "features.underlying_receipt.sample_ids|Identificadores de la muestra;"
+                     "features.entry_horizon_shadow.clocks.first_clock|Primer reloj previsto SHADOW;"
+                     "features.entry_horizon_shadow.clocks.seconds_to_deadline|Margen hasta el vencimiento (s)|number;"
+                     "features.entry_horizon_shadow.bid_move_to_breakeven|Movimiento hasta equilibrio (fracción);"
+                     "features.entry_horizon_shadow.prior_sessions.net_mean_return|Retorno medio previo SHADOW;"
+                     "features.entry_horizon_shadow.prior_sessions.temporal_count|Salidas temporales previas|count;"
+                     "features.entry_horizon_shadow.prior_sessions.count|Operaciones comparables de ruedas previas|count")
+    return (_DECISION_STAGE + tuple(field for field in horizon if lookup(row, field.key) is not None) + tuple(field for field in _DECISION_STAGE_DETAIL if row.get(field.key))
             + _DECISION_EVIDENCE)
 
 
@@ -122,6 +140,11 @@ _EQUITY_DISPATCH = fields(
     "equity_dispatch.funded_dispatch_limit|Turnos financiados para el lote EQUITY PAPER|count;"
     "equity_dispatch.applied_limit|Límite de prioridades SHADOW en ese lote|count;"
     "equity_dispatch.promoted_slots|Prioridades SHADOW aplicadas por Equity|count;"
+    "equity_dispatch.status|Estado de asignación Equity;"
+    "equity_dispatch.promoted_started|Prioridades iniciadas|count;"
+    "equity_dispatch.promoted_fresh|Prioridades con dato vigente|count;"
+    "equity_dispatch.promoted_by_reason|Prioridades por motivo;"
+    "equity_dispatch.excluded_by_reason|Exclusiones por motivo;"
     "equity_dispatch.reason|Motivo del cupo aplicado por Equity")
 
 
@@ -148,6 +171,13 @@ def worker_detail(row):
                       "evaluations|Diario por moneda|daily_risk_evaluations")
     if row.get("worker") == "Scalping":
         columns = fields("code|Motivo operativo;reason_code|Código del filtro;priority|Selección del Gateway;last_attempt_at|Último intento registrado|datetime;last_success_at|Última evaluación completada|datetime;heartbeat_budget_seconds|Vigencia del heartbeat (s)|number;failed|Fallos del lote|count;fresh_count|Variantes frescas|count;evaluated_count|Variantes evaluadas|count;confirmed_identities|Ventanas confirmadas|count;candidates|Candidatas|count;real_orders_sent|Órdenes reales|count")
+        if "WAITING_MARKET" in {row.get("observed_state"), row.get("state")}:
+            # El latido en espera puede conservar datos explícitos del ciclo, incluso ceros.
+            if not row.get("code"):
+                row["code"] = "El worker espera la rueda. Este latido no contiene una evaluación de mercado."
+            optional = {"reason_code", "priority", "fresh_count", "evaluated_count"}
+            columns = tuple(field for field in columns
+                            if field.key not in optional or row.get(field.key) not in (None, ""))
         if row.get("prioritized_count") is not None:
             columns += fields("prioritized_count|Prioridades WebSocket|count;with_window_count|Prioridades con ventana|count")
         if row.get("persisted_results") is not None:
@@ -199,10 +229,42 @@ PERFORMANCE = fields("currency|Moneda;strategy|Estrategia;net_pnl|PnL neto|money
 PERFORMANCE_DETAIL = fields("family|Familia;gross_pnl|PnL bruto|money;win_rate|Win rate · con muestra|percent;expectancy|Expectancy|money;avg_win|Ganancia media|money;avg_loss|Pérdida media|money;drawdown|Drawdown|money;holding_time|Duración media|number;edge|Edge / OOS;as_of|Último cierre|datetime")
 
 
+def selection_context(p):
+    """Keep the release-bound selector and the complete SHADOW archive distinct."""
+    import os
+    import re
+    from .components import clock_text
+    if getattr(p, "market_provider", None) != "IOL_REST":
+        return ""
+    live = getattr(p, "live_selection", {})
+    if live.get("reason") != "LIVE_SELECTION_RELEASE_MISMATCH":
+        return ""
+    def sha(value):
+        return value[:12] if isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value) else "sin acreditar"
+
+    complete = getattr(p, "shadow", {}).get("report") or {}
+    complete_source = complete.get("source_sha")
+    if not complete and getattr(p, "shadow", {}).get("state") == "SHADOW_IDLE_MARKET_CLOSED":
+        complete = getattr(p, "shadow_history", {}).get("report") or {}
+        complete_source = complete.get("source_sha")
+    summary = (f"Selección actual sin cohorte · SHA {sha(os.getenv('POROTA_BUILD_SHA'))} · "
+               f"árbol {sha(os.getenv('POROTA_CANDIDATE_TREE_SHA'))}. "
+               f"Archivo integral SHADOW · {clock_text(complete.get('as_of'))} · SHA {sha(complete_source)}. ")
+    past = getattr(p, "historical_selection", {})
+    if not past:
+        return notice(summary + "Sin embudo histórico verificable para esta moneda.")
+    return notice(summary + f"Selección histórica {past['currency']} · {clock_text(past['as_of'])} · "
+                  f"SHA {sha(past['source_sha'])} · árbol {sha(past['source_tree'])}. "
+                  f"Evaluadas {past['evaluated']} · elegibles {past['eligible']} · "
+                  f"filtros de mercado {past['tradeable']} · WARM {past['warm']} · HOT {past['hot']} · "
+                  f"prioridad de salida {past['exit_priority']}. Sin autoridad de entrada.")
+
+
 def render_table(p, destination, tab, page, title, columns, detail=(), *, note="", aggregate=False, identity=True, evidence=True):
     from .navigation import view_path
     path = view_path(destination, tab)
-    return ((notice(note) if note else "") +
+    context = selection_context(p) if page.reason == "LIVE_SELECTION_RELEASE_MISMATCH" else ""
+    return (context + (notice(note) if note else "") +
             table(page, title, columns, detail, path=path, filters=p.filters, aggregate=aggregate, identity=identity, evidence=evidence))
 
 
@@ -220,6 +282,10 @@ def selection_scope(p):
 def committed_funnel(p):
     from .components import PAGE_REASONS, funnel, e, clock, unverified
     from urllib.parse import urlencode
+    if p.filters.get("channel") in {None, "UNIVERSE_SHADOW"}:
+        context = selection_context(p)
+        if context:
+            return context
     scope_live = selection_scope(p)
     if scope_live and p.filters.get("channel") in {None, "UNIVERSE_SHADOW"}:
         from .components import metric

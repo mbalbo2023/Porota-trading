@@ -19,7 +19,7 @@ from typing import Any
 from cg_paper_workspace import artifact_root, database_path, identity_from_connection
 from rc6_counterfactual_close import materialize, source_reader, _error as learning_error
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
-from rc6_shadow_profiles import evaluate_profiles
+from rc6_shadow_profiles import evaluate_profiles, frozen_profiles
 from rc6_postclose_source_contract import (ART, PENDING as EOD_PENDING,
                                           postclose_eod_receipt,
                                           verified_current_source)
@@ -81,6 +81,11 @@ def _profile_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _profile_rows(payload: dict[str, Any], *, include_conservative: bool = False) -> list[dict[str, Any]]:
+    receipt = frozen_profiles(payload)
+    if receipt is not None:
+        if not receipt:
+            return []
+        return [dict(row, outcome="PENDING") for row in receipt["profiles"].values()]
     result = evaluate_profiles(_profile_snapshot(payload), include_conservative=include_conservative)
     rows = []
     for name, profile in result.get("profiles", {}).items():
@@ -116,6 +121,9 @@ def build(*, db_path: Path | str | None = None, limit: int = MAX_ROWS) -> dict[s
             valid = bool(payload) and _canonical_hash(payload) == str(row["payload_sha256"] or "")
             decision = payload.get("decision") if isinstance(payload.get("decision"), dict) else {}
             quote = payload.get("quote_used") if isinstance(payload.get("quote_used"), dict) else {}
+            if valid and frozen_profiles(payload) is not None:
+                from rc6_counterfactual_close import live_decision
+                valid = bool(live_decision(row, datetime.now(timezone.utc)))
             identity = {key: quote.get(key) for key in ("asset_class", "market", "currency", "settlement")
                         if valid and quote.get("symbol") and quote.get("symbol") == decision.get("symbol")}
             outcome = ("PENDING" if not row["paper_status"] else

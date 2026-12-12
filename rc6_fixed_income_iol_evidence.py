@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from bs_instrument_contracts import aware_datetime, contract_from_metadata, decimal_value
+from bs_instrument_contracts import CASH_CURRENCIES, aware_datetime, contract_from_metadata, decimal_value
 from fe_fixed_income_nominal_contract_rc6 import FAMILIES
 from rc6_fixed_income_runtime import MAX_SOURCE_BYTES, _digest, _json, _read, _window
 
@@ -28,7 +28,7 @@ def iol_contract_reason(identity, contract):
 
     if len(identity) != 5 or identity[1] not in FAMILIES:
         return "FI_IOL_FAMILY_UNSUPPORTED"
-    if identity[2] != "BYMA" or identity[3] not in {"ARS", "USD"} or identity[4] not in TERMS:
+    if identity[2] != "BYMA" or identity[3] not in CASH_CURRENCIES or identity[4] not in TERMS:
         return "FI_IOL_EXACT_VARIANT_UNSUPPORTED"
     if contract is None or contract.key != tuple(identity):
         return "FI_IOL_EXACT_NOMINAL_CONTRACT_REQUIRED"
@@ -43,6 +43,16 @@ def _level_fields(depth):
     """Keep the returned prices and sizes, without unrelated provider fields."""
     return {key: [{name: level.get(name) for name in ("price", "size")} for level in depth[key]]
             for key in ("bids", "asks")}
+
+
+def _native_asset_currency(asset, identity):
+    """Keep IOL's unit distinct from the settlement currency of the PPI key."""
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_iol_market_data import _wire_currency
+    try:
+        return _wire_currency(asset, identity)
+    except IOLRestError as exc:
+        raise ValueError("FI_IOL_GATEWAY_BOOK_ASSET_MISMATCH") from exc
 
 
 def create_iol_book(identity, *, asset, asset_at, depth, depth_at, depth_monotonic_ns,
@@ -62,6 +72,16 @@ def create_iol_book(identity, *, asset, asset_at, depth, depth_at, depth_monoton
     # expected contract unit. Absence remains an explicit PAPER assumption.
     if asset.get("units_per_lot") is not None:
         book["asset"]["units_per_lot"] = asset["units_per_lot"]
+    if identity[3] in ("USD_MEP", "USD_CCL"):
+        from iol_rest_readonly_rc6 import SYMBOL
+        # Validate before projection as well as on replay. A malformed link
+        # must not disappear during sanitization and become an implicit match.
+        _native_asset_currency(asset, identity)
+        related = asset.get("related_symbols")
+        if isinstance(related, dict):
+            book["asset"]["related_symbols"] = {
+                field: related[field] for field in ("ars", "dollar", "cable")
+                if isinstance(related.get(field), str) and SYMBOL.fullmatch(related[field])}
     book["depth"].update(_level_fields(depth))
     if len(_canonical_bytes(book)) > MAX_BOOK_BYTES:
         raise ValueError("FI_IOL_GATEWAY_BOOK_OVERSIZE")
@@ -89,11 +109,14 @@ def iol_native_book_fields(book, identity):
     _digest(book.get("session_fingerprint"))
     _digest(book.get("raw_depth_sha256"))
     symbol, family, market, currency, term = identity
+    if market != "BYMA" or currency not in CASH_CURRENCIES or term not in TERMS:
+        raise ValueError("FI_IOL_EXACT_VARIANT_UNSUPPORTED")
     venue = (symbol, MARKETS[market], TERMS[term])
     asset, depth = book["asset"], book["depth"]
-    if ((asset["symbol"], asset["market"], asset["currency"]) != (*venue[:2], currency)
+    if (not isinstance(asset, dict) or (asset.get("symbol"), asset.get("market")) != venue[:2]
             or canonical_family(asset["type"]) != family):
         raise ValueError("FI_IOL_GATEWAY_BOOK_ASSET_MISMATCH")
+    wire_currency = _native_asset_currency(asset, identity)
     if "units_per_lot" in asset:
         _observed_units(asset["units_per_lot"])
     seen, asset_seen = (aware_datetime(book[key]) for key in
@@ -102,7 +125,7 @@ def iol_native_book_fields(book, identity):
     if type(ns) is not int or ns <= 0 or not seen - timedelta(seconds=30) <= asset_seen <= seen:
         raise ValueError("FI_IOL_GATEWAY_BOOK_CAPTURE_CLOCK_UNVERIFIED")
     try:
-        captured = _capture(depth, received=seen, venue_key=venue, currency=currency,
+        captured = _capture(depth, received=seen, venue_key=venue, currency=wire_currency,
                             source_time=depth.get("last_updated"))
         bid, bid_size = _best_level(depth["bids"], bid=True)
         ask, ask_size = _best_level(depth["asks"], bid=False)

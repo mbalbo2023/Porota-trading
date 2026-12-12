@@ -111,6 +111,45 @@ def test_iol_option_requires_native_trade_and_same_provider_underlying():
     assert _decide(changed, kwargs).reason == "IOL_OPTION_STREAM_TRANSPORT_UNVERIFIED"
 
 
+def test_iol_underlying_dense_prints_keep_eight_spaced_trades_and_receipt(tmp_path, monkeypatch):
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    store = PaperStore(str(tmp_path / "option.db"))
+    broker = PaperBroker(store, clock_fn=lambda: AT.isoformat())
+    q = _iol_option_quote(_inputs()[0])
+    identity = ("GGAL", "ACCIONES", "BYMA", "ARS", "INMEDIATA")
+    with store.connect() as c:
+        c.execute("""CREATE TABLE financial_instrument_catalog (
+            ticker, instrument_type, market, currency, settlement, status, capability)""")
+        c.execute("""CREATE TABLE candidate_identity_v2 (
+            ticker, instrument_type, market, currency, settlement, status, can_simulate)""")
+        c.execute("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?)",
+                  identity + ("AVAILABLE", "READY_PAPER_SPOT"))
+        c.execute("INSERT INTO candidate_identity_v2 VALUES(?,?,?,?,?,?,?)", identity + ("AVAILABLE", 1))
+    audit = {}
+    assert broker._option_underlying_evidence(q, AT, diagnostics=audit) is None
+    assert audit["status"] == "UNDERLYING_BOOK_MISSING"
+    for i in range(22):
+        stamp = (AT - timedelta(seconds=20 * (21 - i))).isoformat()
+        price = Decimal(100) + Decimal(".06") * i
+        receipt = {"identity": list(identity), "gateway_generation": "a" * 64,
+                   "trade_at": stamp, "received_at": stamp, "quote_received_at": stamp,
+                   "price": str(price)}
+        store.add_quote(Quote("GGAL", "ACCIONES", "INMEDIATA", price, price, price + Decimal(".1"),
+                              Decimal(500), Decimal(500), stamp, currency="ARS", market="BYMA",
+                              metadata_source="IOL_REST", book_at=stamp, trade_at=stamp,
+                              last_kind="TRADE", iol_trade_evidence=receipt))
+    sample = broker._option_underlying_evidence(q, AT, diagnostics=audit)
+    assert audit["status"] == "UNDERLYING_SAMPLE_RECEIPT"
+    assert audit["available_trades"] == 22
+    assert audit["sample_ids"] == list(range(1, 23, 3))
+    assert sample.trades[-1].traded_at == AT.isoformat()
+    assert len(sample.trades) == 8
+    mismatch = replace(q, iol_trade_evidence={**q.iol_trade_evidence, "gateway_generation": "b" * 64})
+    _, _, reason, features = broker._decide_option(mismatch, AT)
+    assert reason == "OPTION_UNDERLYING_EVIDENCE_MISSING"
+    assert features["underlying_receipt"]["status"] == "UNDERLYING_GENERATION_MISMATCH"
+
+
 def test_iol_option_replays_signal_and_immutable_fees_through_paper_fills(tmp_path, monkeypatch):
     from bq_exit_policy import PaperSessionPolicy
 

@@ -189,7 +189,8 @@ def _observation_terms(row, reason, inputs):
     if isinstance(blocked_by, str) and blocked_by in SCANNER_OPENING_REASONS:
         row["first_filter"] += " " + HOLD_REASONS[blocked_by]
     else:
-        row["scanner_opening_reason"] = "El recibo de la observación no acredita el motivo original del scanner."
+        row["scanner_opening_reason"] = ("El recibo de la observación no acredita el motivo original del scanner. "
+                                         "La señal observada y el bloqueo posterior son etapas distintas.")
     if not confirmed:
         row["signal"] = "NOT_EVALUATED"
         return
@@ -214,7 +215,7 @@ def _fixed_income_hold_terms(row, facts, reason):
     code = reason.removeprefix(prefix).strip()
     row.update(strategy=(strategy if isinstance(strategy, str) and strategy else "Validación de renta fija PAPER"),
                first_filter=REASONS.get(code, f"Se detuvo la validación de renta fija. {code}"))
-    if code == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED":
+    if code == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED" or (code.startswith("FI_SHADOW_PROVIDER_") and code in REASONS):
         row["signal"] = "NOT_EVALUATED"
 
 
@@ -499,6 +500,25 @@ def financial_rows(store, rows):
     for assessment in store.by_keys("paper_exit_assessments", "paper_id", keys):
         assessments[assessment["paper_id"]][assessment.get("phase")] = assessment
     return fills, samples, receipts, triggers, assessments
+
+
+def carry_terms(row, receipt, now):
+    """Show the recorded EOD decision only when it belongs to this exact position."""
+    from rc6_spot_carry import KEY, POLICY
+    from .projection import json_object
+
+    data = json_object(receipt.get("receipt_json"))
+    evaluated = clock(receipt.get("evaluated_at"))
+    opened = clock(row.get("opened_at"))
+    closed = clock(row.get("closed_at")) if row.get("status") == "CLOSED" else now
+    if (data.get("schema") != "rc6.paper-spot-carry.v1" or data.get("policy") != POLICY
+            or row.get("asset_class") not in {"ACCIONES", "CEDEARS"} or row.get("market") != "BYMA"
+            or not all(row.get(k) is not None for k in KEY) or data.get("identity") != {k: row[k] for k in KEY}
+            or receipt.get("decision") not in {"CARRY", "EXIT"}
+            or any(receipt.get(k) != data.get(k) for k in ("decision", "evaluated_at", "resume_at", "deadline_at", "reference_net"))
+            or not (opened and evaluated and closed and opened <= evaluated <= min(now, closed))):
+        return
+    row["carry"] = {**receipt, "reason": data.get("reason")}
 
 
 def exit_details(row, assessments, sellers, final, side, now):

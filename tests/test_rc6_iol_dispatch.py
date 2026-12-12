@@ -1,0 +1,184 @@
+"""Identity-level dispatch, interrupted lots and causal WS/REST pairing."""
+from datetime import datetime, timedelta, timezone
+import json
+from types import SimpleNamespace
+
+import pytest
+
+import bf_production_paper_observer as observer
+from be_paper_engine import PaperStore
+from rc6_dynamic_universe import iol_capacity
+from rc6_dynamic_universe.iol_dispatch import DEFERRED, FAMILY_ERROR, Dispatch, family_rechecks, trace_plan
+from rc6_iol_market_gateway import IOLMarketGateway, SCANNER_ASSET_TTL_SECONDS
+from rc6_iol_market_data import validate_asset_identity
+from iol_rest_readonly_rc6 import IOLRestError
+
+AT = datetime(2026, 12, 11, 16, 0, tzinfo=timezone.utc)
+GEN = 'a' * 64
+KEYS = [(ticker, "ACCIONES", "BYMA", "ARS", "INMEDIATA") for ticker in ("AA", "BB", "CC", "DD")]
+EXACT = {(k[0], k[1], k[4]): k for k in KEYS}
+A, B, C, D = EXACT
+
+
+def test_dispatch_counts_actual_reads_not_selected_on_window_and_401():
+    plan = {"iol_shadow_priorities": [A, B], "iol_shadow_selection": {"promoted_slots": 2},
+            "read_scopes": [{"identity": key, "request": req, "priority": "WARM"} for req, key in EXACT.items()]}
+    trace_plan(plan, {}, {k: "WARM" for k in KEYS}, EXACT, (A, B, C), {}, generation=GEN, at=AT)
+    assert [row["identity"] for row in plan["iol_ws_not_selected"]] == [KEYS[3]]
+    d = Dispatch((B, A, C), {s["request"]: s for s in plan["read_scopes"]}, plan, GEN)
+    d.record(B, AT, "BEFORE_REST", DEFERRED)
+    d.record(A, AT, "QUOTE_READ", "IOL_HTTP_401", read_started=True)
+    d.abort_reason = "IOL_HTTP_401"
+    rows = d.finish(AT)
+    assert [r["ordinal"] for r in rows] == [1, 2, 3]
+    assert rows[2]["stage"] == "NOT_DISPATCHED" and rows[2]["reason"] == "IOL_HTTP_401"
+    assert plan["iol_shadow_selection"] == dict(promoted_slots=2, promoted_started=1, promoted_fresh=0,
+                                               promoted_by_reason={DEFERRED: 1, "IOL_HTTP_401": 1})
+
+
+def test_family_failure_replans_without_an_extra_wire_attempt(tmp_path, monkeypatch):
+    catalog = {key: {"raw": {"version": 1}} for key in KEYS}
+    plan = {"read_scopes": [{"identity": KEYS[0], "request": A}]}
+    trace_plan(plan, catalog, {}, EXACT, [A], {}, generation=GEN, at=AT.isoformat())
+    d = Dispatch([A], {A: plan["read_scopes"][0]}, plan, GEN)
+    d.record(A, AT.isoformat(), "QUOTE_READ", FAMILY_ERROR, read_started=True)
+    store = PaperStore(tmp_path / "paper.db")
+    with store.connect() as db:
+        db.execute("CREATE TABLE universe_cycle_metrics(id INTEGER PRIMARY KEY,cursor_after,detail)")
+        db.execute("INSERT INTO universe_cycle_metrics VALUES(1,0,?)", (json.dumps({"active_plan": plan}),))
+    monkeypatch.setattr(store, "open_positions", lambda: [])
+    monkeypatch.setattr(observer.financial_catalog, "iol_spot_catalog", lambda *a, **kw: catalog)
+    monkeypatch.setattr(observer, "now_iso", lambda: (AT + timedelta(seconds=30)).isoformat())
+    symbols, eligible, _, _, current = observer._cycle_plan(store, iol=True, iol_metrics={"session_generation": GEN})
+    assert eligible == len(KEYS) and symbols and A not in symbols
+    assert tuple(current["iol_family_rechecks"][0]["identity"]) == KEYS[0]
+    ttl = SCANNER_ASSET_TTL_SECONDS
+    assert not family_rechecks(plan, catalog, [A], at=AT, generation=GEN, ttl=ttl)
+    assert not family_rechecks(plan, catalog, [], at=AT, generation="b" * 64, ttl=ttl)
+    assert not family_rechecks(current, catalog, [], at=AT + timedelta(seconds=ttl), generation=GEN, ttl=ttl)
+    catalog[KEYS[0]]["raw"]["version"] += 1
+    assert not family_rechecks(plan, catalog, [], at=AT, generation=GEN, ttl=ttl)
+
+
+def test_equity_rejections_reconcile_with_verified_candidates(monkeypatch):
+    engine = {"telemetry": [{"identity": key, "state": "WARM",
+              "pipeline": {"TRADEABLE": True, "STRATEGY_ELIGIBLE": True}} for key in KEYS], "selected": KEYS}
+    monkeypatch.setattr(iol_capacity, "_verified_shadow_engine", lambda *args: engine)
+    plan = {"iol_rest_budget": {"scanner_batch_limit": 2}, "opening_identities": [A], "cold": [], "read_scopes": []}
+    capacity = {"reason_codes": [], "status": "SHADOW_RECOMMENDATION", "safe_limit": 2,
+                "measured_identities": KEYS[:3], "evidence_digest": GEN}
+    selected, plan = iol_capacity.prioritize_paper_equities((A, C), plan, EXACT, [A], capacity, {}, as_of=AT)
+    assert selected == (A, B)
+    assert plan["iol_shadow_selection"]["promoted_slots"] == 1
+    assert {r["identity"]: r["reason"] for r in plan["iol_equity_exclusions"]} == {
+        KEYS[0]: "IOL_PAPER_RESERVED_TURN", KEYS[2]: "IOL_PAPER_PRIORITY_LIMIT",
+        KEYS[3]: "IOL_PAPER_PAIR_NOT_MEASURED"}
+
+
+@pytest.mark.parametrize("bad", [None, "session", "identity", "quantity", "duplicate", "future"])
+def test_intermediate_ws_event_must_be_unique_exact_and_causal(bad):
+    def sample(offset, price):
+        clock = (AT + timedelta(seconds=offset)).isoformat()
+        return {"transport_key": list(KEYS[0]), "stream_session": GEN, "trade_at": clock,
+                "received_at": clock, "price": str(price), "shares": "80"}
+    before, target, after = sample(-1, 99), sample(1, 100), sample(3, 101)
+    if bad == "session":
+        target["stream_session"] = "b" * 64
+    if bad == "identity":
+        target["transport_key"] = list(KEYS[1])
+    if bad == "quantity":
+        target["shares"] = "79"
+    if bad == "future":
+        target["received_at"] = sample(6, 100)["received_at"]
+    history = [before, target, after] + ([sample(2, 100)] if bad == "duplicate" else [])
+    stream = SimpleNamespace(observation=lambda _: (after, ""), trade_series=lambda _: history)
+    clocks = {}
+    result = IOLMarketGateway._matched_quote_trade(SimpleNamespace(trade_stream=stream), KEYS[0],
+        {"prices": {"current": "100"}, "volume": {"shares": "80"}}, AT+timedelta(seconds=4), AT, before, clocks=clocks)
+    assert result == ((None, "IOL_TRADE_QUOTE_MISMATCH") if bad else (target, ""))
+    assert clocks["before_trade_at"] == before["trade_at"] and clocks["after_trade_at"] == after["trade_at"]
+
+
+def test_family_diagnostic_has_no_arbitrary_payload():
+    with pytest.raises(IOLRestError, match=FAMILY_ERROR) as exc:
+        validate_asset_identity(dict(symbol="AA", market="BCBA", currency="ARS", type="raw\nsecret"), KEYS[0])
+    assert exc.value.scanner_evidence == {"mapping": "canonical_family.v1", "source_family": "UNVERIFIED"}
+
+
+def test_distinct_merv_terms_have_independent_hold_reasons():
+    keys = [("MERV", "ETFS", "BYMA", "ARS", term) for term in ("INMEDIATA", "A-24HS")]
+    scopes = {(k[0], k[1], k[4]): {"identity": k, "priority": "WARM"} for k in keys}
+    first, second = tuple(scopes)
+    dispatch = Dispatch(tuple(scopes), scopes, {}, GEN)
+    dispatch.record(first, AT, "BEFORE_REST", DEFERRED)
+    dispatch.record(second, AT, "TRADE_REFRESH", "IOL_TRADE_SAMPLE_ABSENT")
+    rows = dispatch.finish(AT)
+    assert [r["identity"] for r in rows] == keys and not any(r["read_started"] for r in rows)
+    assert [r["reason"] for r in rows] == [DEFERRED, "IOL_TRADE_SAMPLE_ABSENT"]
+
+
+def test_resume_requires_current_authenticated_native_trade_and_does_not_create_a_read():
+    from rc6_dynamic_universe.iol_dispatch import resume_fresh
+    metrics = {"authenticated": True, "trade_stream_state": "SUBSCRIBED", "session_generation": GEN}
+    last = {"paper_family_scan": {"outcomes": [{"identity": KEYS[1], "reason": "IOL_HTTP_401",
+            "stage": "NOT_DISPATCHED", "at": AT.isoformat(), "read_started": False}]}}
+    rows = [{"identity": k} for k in KEYS[:2]]
+    current = {k: "WARM" for k in KEYS[:2]}
+    assert resume_fresh(rows, current, last, metrics, at=AT)[0] == rows[::-1]
+    assert resume_fresh(rows, current, last, dict(metrics, authenticated=False), at=AT) == (rows, [])
+    assert resume_fresh(rows, {KEYS[0]: "WARM"}, last, metrics, at=AT) == (rows, [])
+    assert resume_fresh(rows, current, last, metrics, at=AT+timedelta(minutes=20)) == (rows, [])
+
+
+@pytest.mark.parametrize("currency,symbol", [("ARS", "AA"), ("USD_MEP", "AAD"), ("USD_CCL", "AAC")])
+def test_dynamic_hot_turn_requires_unspent_capacity_confirmed_pair_and_broker_controls(monkeypatch, currency, symbol):
+    import rc6_operator_family_hold as holds
+    key = (symbol, "CEDEARS", "BYMA", currency, "INMEDIATA")
+    request = (symbol, key[1], key[4])
+    at = AT.isoformat()
+    row = {"identity": key, "state": "HOT", "signal_result": "SAMPLES_READY", "rejection_reason": [],
+           "exit_priority": False, "strategy_source_at": at, "book_at": at,
+           "pipeline": dict(CATALOG_READY=True, TRADEABLE=True, STRATEGY_ELIGIBLE=True,
+                            SIGNAL_READY=True, OBSERVABLE=True)}
+    engine = {"telemetry": [row], "selected": [key]}
+    monkeypatch.setattr(iol_capacity, "_verified_shadow_engine", lambda *args: engine)
+    monkeypatch.setattr(observer, "now_iso", lambda: at)
+    capacity = {"reason_codes": [], "status": "SHADOW_RECOMMENDATION", "safe_limit": 2, "expires_at":
+                (AT + timedelta(seconds=60)).isoformat(), "measured_identities": [key], "evidence_digest": GEN}
+    pair = [list(key), at, at, at, GEN]
+
+    def entry(*, sample=pair, window=(True, ""), room=2):
+        plan = {"iol_rest_budget": {"scanner_batch_limit": 2}, "opening_identities": [B], "warm_slots": room,
+                "cold": [], "read_scopes": [], "feasible": True, "iol_adaptive_batch": {"dispatch_limit": 2},
+                "iol_equity_owner": GEN, "iol_ranking_at": at}
+        selected, plan = iol_capacity.prioritize_paper_equities((B, C), plan, {request: key, B: KEYS[1], C: KEYS[2]},
+                                                                [], capacity, {}, as_of=at)
+        assert selected == (request, B) and plan["opening_identities"] == [B]
+        return observer._scanner_quote_entry_options(request, focus={"matched": [B]}, pair=sample,
+            feasibility={"feasible": True, "active_plan": plan}, confirmed_pair=bool(sample), cedear_window=window)
+
+    assert entry()["allow_new_openings"]
+    assert not entry(sample=None)["allow_new_openings"]
+    assert not entry(sample=[*pair[:-1], 'b' * 64])["allow_new_openings"]
+    assert not entry(sample=[[symbol, key[1], key[2], "USD", key[4]], *pair[1:]])["allow_new_openings"]
+    assert not entry(room=1)["allow_new_openings"]
+    assert not entry(window=(False, "CEDEAR_WINDOW_CLOSED"))["allow_new_openings"]
+    row["rejection_reason"] = ["EXCLUDED"]
+    assert not entry()["allow_new_openings"]
+    row["rejection_reason"] = []
+    monkeypatch.setattr(holds, "OPERATOR_PAPER_ENTRY_HOLDS", frozenset({"CEDEARS"}))
+    assert not entry()["allow_new_openings"]
+    monkeypatch.setattr(holds, "OPERATOR_PAPER_ENTRY_HOLDS", frozenset())
+    monkeypatch.setattr(observer, "now_iso", lambda: (AT + timedelta(minutes=1)).isoformat())
+    assert not entry()["allow_new_openings"]
+
+
+def test_serial_route_p95_accounts_for_slow_book_without_out_of_scope_exit_cost():
+    usage = {"latency_sample_count": 500, "latency_ms_p95": 110, "latency_by_route_ms": {
+        "scanner/asset": {"n": 6, "p95": 80}, "scanner/quote": {"n": 6, "p95": 230},
+        "scanner/depth": {"n": 6, "p95": 1400}, "exit_reader/depth": {"n": 1, "p95": 4100}}}
+    estimate, setup = observer._iol_batch_service({"wire_usage": usage}, {}, AT, .1, 3, 250)
+    assert estimate == pytest.approx(1.73)
+    assert setup == .25
+    usage["latency_by_route_ms"]["scanner/depth"]["p95"] = float("nan")
+    assert observer._iol_batch_service({"wire_usage": usage}, {}, AT, .1, 3, 250)[0] == pytest.approx(.44)

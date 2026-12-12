@@ -80,7 +80,7 @@ def _amount(value, *, positive=False):
     return result
 
 
-def market_capture(asset, raw, session, *, received_at):
+def market_capture(asset, raw, session, *, received_at, identity=None):
     """Normalize only allowlisted native fields after the owner's two GETs."""
     at = aware_datetime(received_at)
     if type(session) is not date or session != latest_complete_session(at):
@@ -107,6 +107,14 @@ def market_capture(asset, raw, session, *, received_at):
             raise ValueError("IOL_EOD_BAR_IDENTITY_MISMATCH")
     selected, selection = daily_rows_in_window(bars, session, session, at)
     native = {key: asset[key] for key in ("symbol", "market", "type", "currency")}
+    if identity is not None:
+        from rc6_iol_market_data import validate_asset_identity
+        validate_asset_identity(asset, identity)
+    if identity is not None and identity[3] != asset["currency"]:
+        # Retain both the venue proof and the provider USD denomination.
+        # Never rewrite historical raw prices or claim a settlement from OHLC.
+        native.update(currency=identity[3], provider_currency=asset["currency"],
+                      related_symbols={k: asset["related_symbols"].get(k) for k in ("ars","dollar","cable")})
     capture = {"schema": CAPTURE_SCHEMA, "source": "IOL_REST", "scope": SCOPE,
         **native, "settlement": "UNREPORTED", "session": session.isoformat(),
         "asset_observed_at": asset_at.isoformat(), "known_at": at.isoformat(),
@@ -240,9 +248,19 @@ def _cohort(database, session):
 
 
 def _valid_capture(capture, target, session, at):
-    if not isinstance(capture, dict) or set(capture) not in (CAPTURE_FIELDS, CAPTURE_FIELDS | {"response_selection", "source_bar_clocks"}):
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_iol_market_data import validate_asset_identity
+    fields = CAPTURE_FIELDS | {"response_selection", "source_bar_clocks"}
+    venue = {"provider_currency", "related_symbols"}
+    if not isinstance(capture, dict) or set(capture) not in (CAPTURE_FIELDS, fields, fields | venue):
         return False
     try:
+        native = {k: capture[k] for k in ("symbol", "market", "type", "currency")}
+        if "provider_currency" in capture:
+            if capture["provider_currency"] != "USD" or capture["currency"] not in ("USD_MEP", "USD_CCL"):
+                return False
+            native.update({k: capture[k] for k in venue})
+            validate_asset_identity(dict(native, currency="USD"), target["keys"][0])
         pairs = {(key[1], key[3]) for key in target["keys"]}
         valid = (capture.get("schema") == CAPTURE_SCHEMA and capture.get("source") == "IOL_REST"
             and capture.get("scope") == SCOPE and capture.get("settlement") == "UNREPORTED"
@@ -251,7 +269,7 @@ def _valid_capture(capture, target, session, at):
             and capture.get("session") == session and capture.get("symbol") == target["symbol"]
             and capture.get("market") == target["market"]
             and len(pairs) == 1 and (capture.get("type"), capture.get("currency")) in pairs
-            and capture.get("asset_sha256") == digest({k: capture[k] for k in ("symbol", "market", "type", "currency")})
+            and capture.get("asset_sha256") == digest(native)
             and HASH.fullmatch(str(capture.get("response_sha256"))) is not None
             and aware_datetime(capture["asset_observed_at"]) <= aware_datetime(capture["known_at"]) <= at)
         if not valid:
@@ -284,7 +302,7 @@ def _valid_capture(capture, target, session, at):
                 and provider_at <= aware_datetime(capture["known_at"])
                 and values["high"] >= max(values["open"], values["close"], values["low"])
                 and values["low"] <= min(values["open"], values["close"]))
-    except (KeyError, TypeError, ValueError, IndexError):
+    except (KeyError, TypeError, ValueError, IndexError, IOLRestError):
         return False
 
 

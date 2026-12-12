@@ -68,6 +68,7 @@ def _settings(runtime_config):
                 "max_hold_minutes": int(os.getenv("PAPER_MAX_HOLD_MINUTES", "360")),
                 "slippage": "0.0002", "participation": "0.10",
                 "eod_policy": os.getenv("PAPER_EOD_POLICY", "FORCE_CLOSE").upper(),
+                "spot_carry_policy": os.getenv("PAPER_SPOT_CARRY_POLICY", "DISABLED").upper(),
                 "intraday_fee_rebate": os.getenv("PAPER_INTRADAY_FEE_REBATE", "true").lower()
                    in {"1", "true", "yes", "si", "sí"},
                 "source": "bv_paper_runtime.broker_from_environment+PaperBroker.defaults"}

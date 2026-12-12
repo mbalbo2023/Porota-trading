@@ -5,6 +5,7 @@ unit and accumulation convention require an explicit, dated contract.
 """
 from __future__ import annotations
 
+from collections import deque
 from datetime import timezone
 from decimal import Decimal
 
@@ -47,7 +48,29 @@ def spaced_event_indices(clocks, count, *, minimum_gap_seconds, maximum_gap_seco
             selected.append(index)
             if len(selected) == count:
                 return selected[::-1]
-    return []
+    # A greedy nearest predecessor can be a dead end when the source
+    # jitters. Recover only a fully admissible chain, anchored on the
+    # same terminal trade. This uses clocks only, never future prices.
+    if count < 2 or (clocks[-1] - clocks[0]).total_seconds() < (count - 1) * minimum_gap_seconds:
+        return []
+    lengths, parent, eligible = [], [], deque()
+    start = 0
+    for i, now in enumerate(clocks):
+        while start < i and (now - clocks[start]).total_seconds() >= minimum_gap_seconds:
+            while eligible and lengths[eligible[-1]] <= lengths[start]:
+                eligible.pop()
+            eligible.append(start)
+            start += 1
+        while eligible and (now - clocks[eligible[0]]).total_seconds() > maximum_gap_seconds:
+            eligible.popleft()
+        parent.append(eligible[0] if eligible else None)
+        lengths.append(1 + (lengths[eligible[0]] if eligible else 0))
+    if lengths[-1] < count:
+        return []
+    selected = [len(clocks) - 1]
+    while len(selected) < count:
+        selected.append(parent[selected[-1]])
+    return selected[::-1]
 
 
 def event_window_contract(points, at):

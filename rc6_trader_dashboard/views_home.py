@@ -4,6 +4,7 @@ import os
 
 from .components import PAGE_REASONS, Field, badge, clock, clock_text, e, metric, notice, number, fields, definition_list, operator_text, unverified, value_html
 from .projection import UNKNOWN, freshness
+from .view_common import selection_context
 
 
 ADMISSION_REASONS = {
@@ -101,9 +102,11 @@ def attention(p, positions, daily_risk=None):
     alerts = []
     # Put safety and primary-source uncertainty before per-position detail so
     # the five-item preview cannot hide a current operational incident.
-    if not p.shadow_fresh:
-        alerts.append(("SHADOW sin corte comprometido fresco", "Evidencia SHADOW", "/sistema/evidencia"))
     iol_profile = getattr(p, "market_provider", "PPI") == "IOL_REST"
+    if iol_profile and getattr(p, "live_selection", {}).get("reason") == "LIVE_SELECTION_RELEASE_MISMATCH":
+        alerts.append(("Selección SHADOW de otro release", "Ver corte", "/en-vivo/capacidad"))
+    elif not p.shadow_fresh:
+        alerts.append(("SHADOW sin corte comprometido fresco", "Evidencia SHADOW", "/sistema/evidencia"))
     market = p.store.query("SELECT state,checked_at FROM api_health WHERE component=? LIMIT 1",
                            ("IOL_REST_MARKETDATA" if iol_profile else "PPI_PRODUCTION_MARKETDATA",))
     health = market[0] if market else {}
@@ -202,7 +205,7 @@ def render(p, destination, tab):
     result_cards = "".join(metric("PnL de cierres PAPER hoy · " + r["currency"] + " · " + r["strategy"], r.get("net_pnl"),
                                 f"Cerradas: {r.get('sample_size')} · Costos: {r.get('costs')}", kind="money", currency=r["currency"], result=True) for r in performance.rows)
     risk = "".join(definition_list(r, fields("currency|Moneda;state|Estado|status;daily_pnl|PnL diario|money;loss_budget|Presupuesto|money;evaluated_at|Evaluado|time")) for r in daily_risk.rows)
-    return ("<div class='metric-grid'>" + "".join(cards) + "</div>" + alerts +
+    return ("<div class='metric-grid'>" + "".join(cards) + "</div>" + selection_context(p) + alerts +
             "<div class='split-panels'>" + preview(positions, "Posiciones abiertas", "/en-vivo/posiciones") +
             preview(shadow_rows(p, "opportunities"), "Oportunidades HOT / WARM", "/en-vivo/oportunidades") + "</div>" +
             "<div class='metric-grid'>" + (result_cards or metric("PnL de cierres PAPER hoy por moneda/estrategia", None, performance.reason or "Sin cierres medidos; las posiciones abiertas se muestran por separado")) + "</div>" +

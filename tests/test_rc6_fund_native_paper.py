@@ -106,6 +106,8 @@ def test_same_session_native_fund_carries_the_original_unpriced_liability(native
 
 
 def test_published_same_day_nav_allocates_the_original_subscription_once(native):
+    from scripts import porota_rootless_host as host
+
     store, _, clock, _, publish, tick, _ = native
     tick()
     hold = tick("2026-12-09T18:20:00-03:00")
@@ -122,6 +124,9 @@ def test_published_same_day_nav_allocates_the_original_subscription_once(native)
     assert states(store) == ["SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED"]
     with store.connect() as db:
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+        assert host.pending_native_fund_handoff(db, datetime.fromisoformat("2026-12-10T00:15:00-03:00")) == 1
+        with pytest.raises(host.Hold, match="PAPER_EXIT_CONTINUITY_OPEN_FUND"):
+            host.pending_native_fund_handoff(db, datetime.fromisoformat("2026-12-10T09:45:00-03:00"))
 
 
 @pytest.mark.parametrize("soft_stop,continuity_limit,opened_count,blocked", [
@@ -328,7 +333,7 @@ def test_due_redemption_intent_does_not_wait_for_an_optional_daily_mark(native):
     ("2026-12-10T09:10:00-03:00", False),
     ("2026-12-10T18:23:00-03:00", False),
     ("2026-12-11T00:32:00-03:00", False),
-    ("2026-12-10T00:32:00-03:00", True),
+    ("2026-12-10T09:10:00-03:00", True),
 ])
 def test_postclose_handoff_blocks_preopen_older_and_priced_positions(native, when, settled):
     from scripts import porota_rootless_host as host
@@ -598,3 +603,33 @@ def test_native_marking_keeps_nonsettlement_nav_but_redemption_day_remains_exact
         detail = json.loads(db.execute("SELECT detail_json FROM paper_family_lifecycle_events WHERE lifecycle_id=? AND to_state='NAV_MARKED'", (key,)).fetchone()[0])
     assert detail["mark"]["valuation_date"] == "2026-12-24"
     assert not lifecycle.fund_risk_snapshot(store, "ARS", clock[0])["stale"]
+
+def test_delayed_nav_handoff_tracks_valuation_day_and_rejects_silent_revisions(native):
+    from scripts import porota_rootless_host as host
+    store, _, clock, _, publish, tick, _ = native
+    tick()
+    clock[0] = "2026-12-10T00:12:00-03:00"
+    publish("2026-12-09", "10")
+    assert tick()["state"] == "SETTLED"
+    with store.connect() as db:
+        assert host.pending_native_fund_handoff(db, datetime.fromisoformat("2026-12-10T00:32:00-03:00")) == 1
+        db.execute("UPDATE paper_family_lifecycle_events SET detail_json=json_set(detail_json, '$.mark.nav','11') WHERE to_state='NAV_APPLIED'")
+        with pytest.raises(host.Hold):
+            host.pending_native_fund_handoff(db, datetime.fromisoformat("2026-12-10T00:32:00-03:00"))
+
+
+def test_friday_valuation_settled_on_saturday_preserves_monday_rescue(native):
+    from scripts import porota_rootless_host as host
+    store, _, clock, _, publish, tick, _ = native
+    clock[0] = "2026-12-11T11:00:00-03:00"
+    publish("2026-12-10", "10")
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    clock[0] = "2026-12-12T00:47:49-03:00"
+    publish("2026-12-11", "11")
+    assert tick()["state"] == "SETTLED"
+    with store.connect() as db:
+        for t in ("12T09:42", "12T13:00", "13T23:55", "14T09:04"):
+            assert host.pending_native_fund_handoff(db, datetime.fromisoformat("2026-12-" + t + ":00-03:00")) == 1
+        with pytest.raises(host.Hold, match="OPEN_FUND_WINDOW"):
+            host.pending_native_fund_handoff(db, datetime.fromisoformat("2026-12-14T09:05:00-03:00"))
+    assert tick("2026-12-14T10:15:00-03:00")["state"] == "REDEEM_REQUESTED"

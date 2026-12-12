@@ -29,6 +29,17 @@ def _day_start(at):
     return datetime.combine(local.date(), time.min, TZ)
 
 
+def _prior_spot_net(connection, row, start):
+    """Read the same proportional reference as DailyRisk, without repricing it."""
+    if row.get("asset_class") not in {"ACCIONES", "CEDEARS"} or aware_datetime(row["opened_at"]) >= start:
+        return None
+    from rc6_spot_carry import prior_session_reference
+    reference = prior_session_reference(connection, row, start)
+    if reference is None:
+        raise ConcurrentRiskGateError("DAILY_RISK_BASELINE_UNAVAILABLE")
+    return decimal_value(reference, "referencia neta spot")
+
+
 def realized_losing_fills_today(broker, currency, at, *, connection) -> Decimal:
     """Sum absolute value of losing realized spot fills/closures for local day.
 
@@ -47,12 +58,15 @@ def realized_losing_fills_today(broker, currency, at, *, connection) -> Decimal:
         if not start <= closed_at <= at:
             continue
         pnl = decimal_value(row.get("net_pnl"), "PnL realizado")
+        prior = _prior_spot_net(connection, row, start)
+        if prior is not None:
+            pnl -= prior
         if pnl < 0:
             consumed += -pnl
     return consumed
 
 
-def position_stop_risk(broker, position, *, connection=None) -> Decimal:
+def position_stop_risk(broker, position, *, connection=None, prior_net=None) -> Decimal:
     """Full remaining-position risk using the financial family's loss contract.
 
     For a long option the loss is not the modeled stop distance: the premium
@@ -74,7 +88,7 @@ def position_stop_risk(broker, position, *, connection=None) -> Decimal:
                                                      at=position["opened_at"], connection=connection)
     except ValueError as exc:
         raise ConcurrentRiskGateError(str(exc)) from exc
-    return full_trade_stop_risk(
+    original_risk = full_trade_stop_risk(
         entry_price=entry,
         modeled_stop_fill=modeled_stop_fill,
         quantity=qty,
@@ -82,10 +96,17 @@ def position_stop_risk(broker, position, *, connection=None) -> Decimal:
         entry_cost=entry_cost,
         modeled_exit_cost=exit_cost,
     )
+    if prior_net is None:
+        return original_risk
+    # The next day can lose both the original risk and a prior unrealized
+    # gain. Preserve the full original reservation even after a negative mark.
+    net_at_stop = (modeled_stop_fill - entry) * qty * factor - entry_cost - exit_cost
+    return max(original_risk, prior_net - net_at_stop)
 
 
 def open_stop_risk(broker, currency, at, *, connection) -> Decimal:
     currency = cash_currency(currency)
+    start = _day_start(at)
     opened, _ = spot_ledger.positions_at(connection, aware_datetime(at))
     total = ZERO
     for p in opened:
@@ -107,7 +128,8 @@ def open_stop_risk(broker, currency, at, *, connection) -> Decimal:
                 total += (entry * view.residual_nominal * factor
                           + fee * view.residual_nominal / original)
                 continue
-        total += position_stop_risk(broker, p, connection=connection)
+        total += position_stop_risk(broker, p, connection=connection,
+                                    prior_net=_prior_spot_net(connection, p, start))
     return total
 
 

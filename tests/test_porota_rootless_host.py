@@ -382,6 +382,22 @@ class RootlessContracts(unittest.TestCase):
                     with host.user_lock(path, wait_seconds=1):
                         self.fail("promotion entered while the scheduler still held the lock")
 
+    def test_evidence_json_crosses_former_character_boundary_without_truncation(self):
+        identity = host.Identity(1000, 1000, "porotaadmin", self.base)
+        for n in (1048575, 1048576, 1048577, 12263309):
+            payload = '{"dato":"' + "á" * (n - 11) + '"}'
+            self.assertEqual(len(payload), n)
+            def call(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, payload, "")
+            docker = host.Docker(identity, run=call)
+            self.assertEqual(docker.json("container", "exec", "test")["dato"], "á" * (n - 11))
+        payload = payload[:-1]
+        with self.assertRaisesRegex(host.Hold, "JSON_EVIDENCE_INVALID"):
+            docker.json("container", "exec", "test")
+        payload = None
+        with self.assertRaisesRegex(host.Hold, "DOCKER_RESPONSE_INVALID"):
+            docker.call("container", "exec", "test")
+
     def test_docker_calls_always_pin_private_socket_without_ambient_context(self):
         calls = []
         def command(args, **kwargs):

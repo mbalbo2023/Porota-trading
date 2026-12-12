@@ -67,6 +67,8 @@ def _period_close_view(p, *, performance=False):
     filters = {key: p.filters[key] for key in ("desde", "hasta", *POSITION_FILTERS) if p.filters.get(key)}
     scope = (notice(f"Período ART · {start:%d/%m/%Y} al {end:%d/%m/%Y}")
              if period else notice("Historial de cierres PAPER · Todas las fechas publicadas"))
+    scope += notice("Cada fila se redondea al mostrarla. Performance suma el neto con la precisión del registro "
+                    "y redondea el total por moneda. La suma de filas visibles puede diferir por centavos.")
     if not performance:
         back = (f"<p><a class='button' href='/analitica?{e(urlencode(filters))}'>Ver Performance de este período</a></p>"
                 if period else "")
@@ -149,7 +151,7 @@ def _action4_card(p, *, publication=None, download=True):
                                         ("Commit", origin.get("commit")),
                                         ("Cierres PAPER", separation.get("executed_closed")),
                                         ("Aperturas simuladas", separation.get("opened_simulated")),
-                                        ("HOLD", separation.get("hold"))))
+                                        ("Decisiones finales HOLD o BLOCKED", separation.get("hold"))))
     daily = payload.get("dashboard_daily_report")
     daily = daily if isinstance(daily, dict) else {}
     verified_day = (payload.get("status") == "PAPER_READ_ONLY" and
@@ -185,11 +187,23 @@ def _profile_decisions_panel(page, filters=None):
             row[key + "_reason"] = (_public_text(reason) if reason and reason != "LEGACY_FACTUAL_REFERENCE_NOT_EVALUATED"
                                     else "El perfil legado copiaba la decisión factual." if key == "conservative" and not action
                                     else "El recibo no publicó un motivo para este perfil.")
+        native = row.get("native_profile") or {}
+        row["profile_origin"] = ("Al momento de decidir · " + _public_text(native.get("strategy_id"))
+                                 if native else "Publicación histórica sin recibo al momento de decidir")
+        row["observed_signal"] = _public_text(native.get("observed_action")) or "Sin señal registrada"
+        row["entry_veto"] = " · ".join(dict.fromkeys(
+            _public_text(native[k]) for k in ("scanner_veto", "first_veto", "signal_veto", "fixed_veto")
+            if native.get(k))) or "Sin veto registrado"
+        if native.get("strategy_id") == "SCALPING_BASELINE":
+            row["factual_decision"] = "Scalping · " + row["observed_signal"]
+        elif native.get("observed_action") == "BUY" and row.get("factual_decision") == "HOLD":
+            row["factual_decision"] = "HOLD · señal BUY observada"
         row["factual_reason"] = _public_text(row.get("factual_reason"))
         row["balanced_display_reason"] = "El recibo de esta decisión carece de una evaluación del perfil balanceado."
     columns = fields("variant|Variante;as_of|Decisión ART|datetime;factual_decision|Motor actual;"
                      "aggressive_display|Agresivo;conservative_display|Conservador")
-    details = fields("decision_key|Clave de decisión;source_hash|Huella de la evidencia congelada;"
+    details = fields("profile_origin|Origen de la comparación;observed_signal|Señal observada;entry_veto|Veto de entrada;"
+                     "decision_key|Clave de decisión;source_hash|Huella de la evidencia congelada;"
                      "factual_state|Estado del motor;factual_reason|Motivo del motor;"
                      "aggressive_policy|Política agresiva;aggressive_reason|Motivo del perfil agresivo;"
                      "aggressive_evidence|Evidencia agresiva;"
@@ -198,7 +212,9 @@ def _profile_decisions_panel(page, filters=None):
                      "balanced_display|Balanceado;balanced_reason|Motivo del perfil balanceado;"
                      "entry_authority|Autoridad de entrada")
     note = notice("Motor actual muestra la decisión PAPER registrada. Agresivo y Conservador comparan criterios SHADOW sobre esa decisión. "
-                  "«Consideraría abrir» describe un criterio y no acredita un fill.")
+                  "«Consideraría abrir» describe un criterio y no acredita un fill. "
+                  "Los perfiles comparan puntaje, spread en puntos básicos y cantidad de confirmaciones. "
+                  "Los vetos del scanner y de admisión PAPER siguen vigentes.")
     return note + table(page, "Comparación por decisión", columns, details, path=LEARNING_URL, filters=filters,
                         identity=False, evidence=False, keep_columns=True,
                         detail_label=lambda row, i: f"Ver evidencia {row.get('symbol') or 'de decisión'} · {i}")
@@ -307,17 +323,24 @@ def render(p, destination, tab):
             return learning_nav + _monthly_returns(p)
 
         from . import counterfactuals as cf
-        labels={'profiles':'Decisión factual vs perfiles','gates':'Gates SHADOW → BINDING','exits':'Salidas same-entry / replay'}
+        labels={'momento':'Al momento de decidir','profiles':'Decisión factual vs perfiles','gates':'Gates SHADOW → BINDING','exits':'Salidas same-entry / replay'}
         links=learning_nav+"<nav class='section-nav' aria-label='Clases contrafácticas'>"+''.join(
             f"<a class='button' href='{LEARNING_URL}?channel={key}'{current if selected == key else ''}>{e(label)}</a>"
             for key, label in labels.items())+"</nav>"
         note = notice("Evidencia histórica SHADOW. La muestra conserva la fecha de observación y la procedencia de la comparación.")
+        if selected == "momento":
+            page = cf.current_profiles(p)
+            return (links + notice("Hoy en ART · Los perfiles usan los datos disponibles al decidir. "
+                                   "La señal observada, el veto de apertura y los umbrales de cada perfil figuran en el detalle. "
+                                   "El total cuenta capturas, incluidas las auxiliares.")
+                    + _profile_decisions_panel(page, {"channel": "momento"}))
         if selected=='gates':
             page=cf.gates(p)
             return links+note+render_table(p,destination,tab,page,labels['gates'],
                 fields('policy|Gate;currency|Moneda;family|Familia;evaluated|Evaluaciones|number;would_block|Would block|number;outcome_closed|Cierres comparables|number'),
                 fields('market|Mercado;settlement|Liquidación;would_allow|Would allow|number;outcome_pending|Outcome pendiente|number;losses_avoided|Pérdidas evitables observadas|number;gains_removed|Ganancias eliminadas observadas|number;actual_paper_pnl|Subtotal PAPER de cierres|money;counterfactual_if_bound|Modelo si gate BINDING|money;automatic_promotion|Promoción automática;as_of|Evaluación más reciente|time'),
-                note='Muestra bounded, deduplicada por gate/posición. Subtotales por moneda; no modelan realimentación de capital, fills alternativos ni una cartera ejecutable.')
+                aggregate=True, note="Cada gate cuenta una vez por posición. Los subtotales por moneda incluyen sólo cierres comparables. "
+                "No modelan reinversión, fills alternativos ni una cartera ejecutable.")
         if selected=='exits':
             page=cf.exits(p)
             return links+note+render_table(p,destination,tab,page,labels['exits'],
@@ -368,7 +391,15 @@ def render(p, destination, tab):
         for row in local.get("rows", []):
             from .projection import json_object
             identity=json_object(row["identity_json"]); body=json_object(row["body_json"])
-            local_panel += "<p class='muted'>" + e(str(identity.get("symbol"))+" / "+str(identity.get("currency"))+" / "+str(identity.get("settlement"))+" · "+str(row["session"])+" · "+str(body.get("quality"))+" · minutos "+str(body.get("captured_minutes"))+"/"+str(body.get("expected_minutes"))+" · faltantes "+str(body.get("missing_minutes"))+" · publicación "+clock_text(row["known_at"])) + "</p>"
+            variant = " / ".join(str(v or "Sin acreditar") for v in (
+                identity.get("symbol"), identity.get("asset_class") or identity.get("family"),
+                identity.get("market"), identity.get("currency"), identity.get("settlement"),
+                identity.get("source") or body.get("source") or identity.get("provider") or body.get("provider"),
+                identity.get("resolution"), identity.get("adjustment_basis"), identity.get("price_kind")))
+            local_panel += "<p class='muted'>" + e(
+                f"{variant} · {row['session']} · {body.get('quality')} · minutos "
+                f"{body.get('captured_minutes')}/{body.get('expected_minutes')} · "
+                f"faltantes {body.get('missing_minutes')} · publicación {clock_text(row['known_at'])}") + "</p>"
         trade_filters = {key: p.filters[key] for key in POSITION_FILTERS if p.filters.get(key)}
         trade_path = "/analitica/salidas" + ("?" + urlencode(trade_filters) if trade_filters else "")
         navigation = ("<div class='header-actions'><a class='button' href='/analitica/anual'>Abrir análisis anual por instrumento</a>"

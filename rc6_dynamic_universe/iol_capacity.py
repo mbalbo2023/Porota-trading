@@ -1,4 +1,5 @@
 """IOL capacity and scanner priority from completed cycles and SHADOW evidence."""
+from collections import Counter
 from contextlib import closing
 from datetime import timedelta
 import json
@@ -9,6 +10,7 @@ import sqlite3
 
 from co_market_sessions_hf6 import byma_paper_spot_open
 from rc6_iol_intraday import FRESH_SECONDS
+from rc6_operator_family_hold import paper_entry_hold_reason
 from .common import digest, stamp
 from .routing import EQUITY_FAMILIES
 
@@ -374,7 +376,10 @@ def safe_iol_capacity(cycles, *, as_of):
                            distinct_pairs_per_cycle=distinct_counts, fresh_measured_identities=len(fresh))
         if common_limit == 0:
             raise ValueError("IOL_CAPACITY_NO_SCANNER_SLOT")
-        safe = min(common_limit, math.floor(min(verified_pairs, len(fresh)) * 0.75))
+        measured = min(verified_pairs, len(fresh))
+        safe = min(common_limit, math.floor(measured * 0.75))
+        observation.update(minimum_useful_batch=measured, safety_fraction=0.75,
+                           safety_reserved=measured - math.floor(measured * 0.75))
         if safe < 1:
             raise ValueError("IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS")
         result.update(status="SHADOW_RECOMMENDATION", safe_limit=safe,
@@ -573,7 +578,7 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
     at = stamp(as_of)
     dispatch_limit = plan.get("iol_dispatch_limit", plan["iol_rest_budget"]["scanner_batch_limit"])
     decision = {"status": "BASELINE", "reason_codes": capacity["reason_codes"],
-                "funded_dispatch_limit": dispatch_limit, "applied_limit": 0}
+                "funded_dispatch_limit": dispatch_limit, "applied_limit": 0, "promoted_slots": 0}
     plan["iol_shadow_selection"] = decision
     if capacity["status"] != "SHADOW_RECOMMENDATION":
         return symbols, plan
@@ -593,19 +598,33 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
         free = limit - retained
         reserved = urgent | cold
         slots = min(capacity["safe_limit"] - len(pinned), limit - len(reserved))
-        eligible = []
+        eligible, exclusions = [], []
+
+        def exclude(identity, reason):
+            exclusions.append({"identity": identity, "state": telemetry[identity]["state"], "reason": reason})
+
         for key in dict.fromkeys(map(tuple, engine["selected"])):
-            if key not in exact or key not in measured or exact[key] in reserved:
+            if key not in exact:
+                exclude(key, "IOL_PAPER_OUTSIDE_CURRENT_UNIVERSE")
+                continue
+            if key not in measured:
+                exclude(key, "IOL_PAPER_PAIR_NOT_MEASURED")
+                continue
+            if exact[key] in reserved:
+                exclude(key, "IOL_PAPER_RESERVED_TURN")
                 continue
             row = telemetry[key]
             pipeline = row["pipeline"]
             if pipeline.get("STRATEGY_ELIGIBLE") is not True or pipeline.get("TRADEABLE") is not True:
+                exclude(key, "IOL_PAPER_PIPELINE_UNVERIFIED")
                 continue
             state = row["state"]
             if state == "WARM":
                 eligible.append((exact[key], "WARM"))
             elif _hot_signal_ready(row, at):
                 eligible.append((exact[key], "STRATEGY_HOT"))
+            else:
+                exclude(key, "IOL_PAPER_SIGNAL_NOT_READY")
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
         decision["reason_codes"] = ["IOL_PAPER_SHADOW_SELECTION_UNVERIFIED"]
         return symbols, plan
@@ -613,12 +632,18 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
     priorities = {}
     for request, priority in sorted(eligible, key=lambda item: item[1] != "STRATEGY_HOT"):
         if len(priorities) >= slots:
-            break
+            exclude(identities[request], "IOL_PAPER_PRIORITY_LIMIT")
+            continue
         if request not in funded or request not in symbols:
             if free <= 0:
+                exclude(identities[request], "IOL_PAPER_NO_REPLACEABLE_SLOT")
                 continue
             free -= 1
         priorities[request] = priority
+    plan["iol_equity_exclusions"] = exclusions
+    decision.update(excluded_by_reason=dict(Counter(row["reason"] for row in exclusions)),
+                    reserved_slots=len(reserved), pinned_slots=len(pinned), eligible_candidates=len(eligible),
+                    priority_room=max(0, slots), measured_limit=capacity.get("recommended_limit", capacity["safe_limit"]))
     if not priorities:
         decision["reason_codes"] = ["IOL_PAPER_NO_VERIFIED_DYNAMIC_SLOT"]
         return symbols, plan
@@ -634,8 +659,54 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
             *(tuple(request) for request in plan.get("iol_signal_observation", ()) if tuple(request) in requests),
             *(request for request in priorities if request not in opening)))),
         iol_shadow_priorities=list(priorities))
+    # Transfer only unspent WARM service room. A ranking hint or a WARM
+    # observation alone cannot create a turn, displace EXIT or take a native slot.
+    if plan.get("feasible") is True and plan.get("iol_adaptive_batch"):
+        used = len(set(requests) & (opening - set(map(tuple, plan.get("pinned", ())))))
+        native = len(set(requests) & set(map(tuple, plan.get("iol_specialized_openings", ()))))
+        spare = max(0, plan["warm_slots"] - used - native)
+        turns = []
+        for request, priority in priorities.items():
+            if len(turns) >= spare:
+                break
+            key = identities[request]
+            row = telemetry[key]
+            if (priority == "STRATEGY_HOT" and key[1] in EQUITY_FAMILIES and request not in opening
+                    and request in requests and row["pipeline"].get("CATALOG_READY") is True
+                    and row["pipeline"].get("OBSERVABLE") is True and row.get("rejection_reason") == []
+                    and not row.get("capacity_rejection") and row.get("exit_priority") is False):
+                turns.append({"identity": key, "strategy_source_at": row["strategy_source_at"],
+                              "book_at": row["book_at"]})
+        plan["iol_equity_turns"] = turns
+        decision.update(funded_hot_turns=len(turns), expires_at=capacity.get("expires_at"))
     decision.update(status="APPLIED", reason_codes=[], measured_limit=capacity.get("recommended_limit", capacity["safe_limit"]),
                     applied_limit=max(0, slots), promoted_slots=len(priorities),
                     evidence_digest=capacity["evidence_digest"],
                     live_evidence_digest=capacity.get("live_evidence_digest"))
     return requests, plan
+
+
+def verified_equity_turn(plan, request, pair, at):
+    """Only an independent, exact PAPER pair can spend a spare HOT turn.
+
+    This is scanner capacity only. The PAPER broker still computes the signal,
+    contract, economics, risk, session and EXIT checks on the current quote.
+    """
+    if not pair or not plan.get("iol_equity_turns"):
+        return False
+    try:
+        identity, trade, book, observed, owner = pair
+        key, now = tuple(identity), stamp(at)
+        decision = plan["iol_shadow_selection"]
+        if (decision["status"] != "APPLIED" or plan["feasible"] is not True
+                or not fullmatch(r"[0-9a-f]{64}", owner) or owner != plan["iol_equity_owner"]
+                or key[1] not in EQUITY_FAMILIES or paper_entry_hold_reason(key[1])
+                or request != (key[0], key[1], key[4])
+                or not stamp(plan["iol_ranking_at"]) <= stamp(observed) <= now < stamp(decision["expires_at"])
+                or max(stamp(trade), stamp(book)) > stamp(observed)):
+            return False
+        turn = next(row for row in plan["iol_equity_turns"] if tuple(row["identity"]) == key)
+        return all(0 <= (now - stamp(clock)).total_seconds() <= FRESH_SECONDS
+                   for clock in (trade, book, observed, turn["strategy_source_at"], turn["book_at"]))
+    except (StopIteration, KeyError, IndexError, ValueError, TypeError, OverflowError):
+        return False

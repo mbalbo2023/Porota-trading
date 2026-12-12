@@ -110,6 +110,12 @@ def test_each_new_scoped_confirmation_wakes_a_mature_window_before_next_batch(tm
         assert [(row["cycle_trigger"], row["evaluated_count"]) for row in rows] == [
             ("FULL_SELECTION", 0), ("REST_CONFIRMATION", 1), ("REST_CONFIRMATION", 1), ("REST_CONFIRMATION", 0)]
         assert rows[0]["variant_results"][0]["result"] == "IOL_SCALPING_REST_CONFIRMATION_PENDING"
+        pending = rows[0]["variant_results"][0]["confirmation_pending"]
+        if older_confirmation:
+            assert pending == {"reason": "IOL_SCALPING_CURRENT_MISMATCH",
+                               "ws_minus_rest_seconds": 120.0, "book_age_seconds": 0.0}
+        else:
+            assert pending == {"reason": "NO_CURRENT_BOOK"}
         assert rows[-1]["variant_results"][0]["result"] == "IOL_SCALPING_TRADE_ALREADY_EVALUATED"
         assert db.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()[0] == 0
 

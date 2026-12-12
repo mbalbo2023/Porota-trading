@@ -10,6 +10,8 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from hashlib import sha256
 import json
 from typing import Any, Mapping
@@ -216,3 +218,218 @@ def evaluate_profiles(frozen_snapshot: Mapping[str, Any], *, include_conservativ
         "writes": False,
         "orders": False,
     }
+
+
+ART = ZoneInfo("America/Argentina/Buenos_Aires")
+ENTRY_RECEIPT = "entry_profiles_v1"
+ENTRY_SCHEMA = "rc6.native-entry-profiles.v1"
+
+
+def _clock(value):
+    result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if result.tzinfo is None or result.utcoffset() is None:
+        raise ValueError("DECISION_TIMEZONE_MISSING")
+    return result.astimezone(timezone.utc)
+
+
+def input_clock_error(payload, quote, captured_at, cutoff, *, same_session=True, freezing=False):
+    """Use authenticated native signal/decision clocks only for their known schemas."""
+    runtime = payload.get("runtime") or {}
+    try:
+        captured = _clock(captured_at)
+        prices = [_clock(quote[k]) for k in ("observed_at", "book_at", "trade_at") if quote.get(k) is not None]
+        signal = _clock(payload["signal_at"]) if payload.get("signal_at") is not None else None
+        native = (payload.get("schema") == "rc6.decision-inputs.v1" and isinstance(runtime, dict)
+                  and runtime.get("clock_mode") == "NATIVE"
+                  and runtime.get("strategy_id") in {"SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE"})
+        if not native:
+            # Older producers have no independently recorded decision clock.
+            inputs = prices + ([signal] if signal is not None else [])
+            return "DECISION_INPUT_AFTER_CAPTURE" if any(t > captured for t in inputs) else ""
+        inputs = payload.get("inputs_used")
+        inputs = inputs if isinstance(inputs, dict) else {}
+        trace = inputs.get("entry_gate_trace")
+        pre_signal = (runtime.get("strategy_id") == "SPOT_MOMENTUM_BASELINE"
+                      and inputs.get("pre_signal_rejection") is True
+                      and isinstance(trace, dict) and trace.get("stage") == "PRE_SIGNAL"
+                      and signal is None and runtime.get("signal_at") is None)
+        if (not payload.get("decision_at") or not runtime.get("decision_at") or not quote.get("observed_at")
+                or (not pre_signal and (signal is None or not runtime.get("signal_at")))):
+            return "DECISION_NATIVE_CLOCK_MISMATCH"
+        decision = _clock(payload["decision_at"])
+        if (_clock(runtime["decision_at"]) != decision or _clock(quote["observed_at"]) != captured
+                or decision > cutoff or (not pre_signal and (_clock(runtime["signal_at"]) != signal or signal > decision))):
+            return "DECISION_NATIVE_CLOCK_MISMATCH"
+        if same_session and decision.astimezone(ART).date() != captured.astimezone(ART).date():
+            return "DECISION_NATIVE_SESSION_MISMATCH"
+        prospective = freezing or ENTRY_RECEIPT in inputs
+        if prospective and any(t > captured for t in prices):
+            return "DECISION_QUOTE_AFTER_RECEIPT"
+        native_inputs = inputs.get("entry_signal_inputs")
+        if isinstance(native_inputs, dict):
+            samples = native_inputs.get("price_samples", [])
+            if not isinstance(samples, list) or any(not isinstance(sample, dict) for sample in samples):
+                return "DECISION_INPUT_CLOCK_INVALID"
+            if native_inputs.get("available_at") is not None:
+                prices.append(_clock(native_inputs["available_at"]))
+            for sample in samples:
+                source_at = _clock(sample["source_at"])
+                received_at = _clock(sample["received_at"])
+                known_at = _clock(sample["known_at"]) if "known_at" in sample else received_at
+                if prospective and "first_received_at" in sample:
+                    first = _clock(sample["first_received_at"])
+                    if not source_at <= first <= received_at:
+                        return "DECISION_INPUT_CLOCK_INVALID"
+                if not source_at <= received_at <= known_at:
+                    return "DECISION_INPUT_CLOCK_INVALID"
+                prices.append(known_at)
+        if any(t > decision for t in prices):
+            return "DECISION_INPUT_AFTER_DECISION"
+        return "DECISION_INPUT_AFTER_SIGNAL" if signal is not None and any(t > signal for t in prices) else ""
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return "DECISION_INPUT_CLOCK_INVALID"
+
+
+def _scalping_inputs(payload, config):
+    """Map native fractions to bps. Cost and availability are never profile knobs."""
+    inputs = payload["inputs_used"]
+    native, economics = inputs["entry_signal_inputs"], inputs["economics"]
+    reason = payload["decision"]["reason"]
+    eligible = {"SCALPING_SCORE_BELOW_THRESHOLD", "VALIDATED_SCALPING_CANDIDATE",
+                "ECONOMICS_BINDING_RANGE_BELOW_COST", "SCALPING_ETF_RANGE_PENDING_SIZE"}
+    if reason not in eligible:
+        return {}, {}, str(reason)[:128] or "NO_NATIVE_SCALPING_SIGNAL"
+    fingerprint = sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    runtime = payload["runtime"]
+    if runtime["configuration_fingerprint"] != fingerprint or runtime["strategy_version"] != config["version"]:
+        return {}, {}, "SCALPING_CONFIGURATION_MISMATCH"
+    pending = economics.get("quantity_pending") is True
+    required = economics["required_move_before_fees_fraction" if pending else "required_move_fraction"]
+    observed = economics["observed_event_window_range_fraction"]
+    candidate = {"action": "BUY", "score": payload["decision"]["score"],
+                 "score_threshold": config["score_threshold"],
+                 "spread_bps": str(_decimal(economics["spread_fraction"]) * 10000),
+                 "max_spread_bps": str(_decimal(config["max_spread"]) * 10000),
+                 "confirmation_count": native["samples"], "required_confirmations": config["samples"],
+                 "observed_range_fraction": observed, "required_move_fraction": required,
+                 "minimum_net_margin": config["min_net_margin"]}
+    safety = {"real_orders_blocked": runtime.get("real_money_authorized") is False,
+              "temporal_contract": economics["temporal_contract"].get("passed") is True,
+              "price_vector": len(native["price_samples"]) == native["samples"] >= config["samples"],
+              "binding_costs": economics.get("binding") is True}
+    fixed = ("ECONOMICS_BINDING_RANGE_BELOW_COST"
+             if reason == "ECONOMICS_BINDING_RANGE_BELOW_COST" or _decimal(observed) <= _decimal(required)
+             else "SCALPING_ETF_RANGE_PENDING_SIZE" if pending else "")
+    return candidate, safety, fixed
+
+
+def freeze_at_decision(payload, *, scalping_config=None):
+    """Attach only telemetry, before hashing the native snapshot. No future labels."""
+    runtime = payload.get("runtime")
+    inputs = payload.get("inputs_used")
+    if (not isinstance(runtime, dict) or not isinstance(inputs, dict) or ENTRY_RECEIPT in inputs
+            or payload.get("schema") != "rc6.decision-inputs.v1"
+            or payload.get("capture_phase", "NATIVE_DECISION") != "NATIVE_DECISION"
+            or runtime.get("clock_mode") != "NATIVE" or runtime.get("real_money_authorized") is not False
+            or runtime.get("execution_mode") != "PRODUCTION_PAPER_SIMULATED"):
+        return
+    strategy = runtime.get("strategy_id")
+    if strategy not in ("SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE"):
+        return
+    if strategy == "SCALPING_BASELINE" and not scalping_config:
+        return  # A later admission is not a second signal.
+    try:
+        quote = payload["quote_used"]
+        decision = payload["decision"]
+        if (quote["asset_class"] not in {"ACCIONES", "CEDEARS", "ETFS"}
+                or quote["symbol"] != decision.get("symbol")
+                or not all(quote.get(k) for k in ("symbol", "market", "currency", "settlement"))):
+            return
+        issue = input_clock_error(payload, quote, payload["captured_at"], _clock(payload["decision_at"]), freezing=True)
+        trace = inputs.get("entry_gate_trace") or {}
+        observed = inputs.get("observed_signal") or {}
+        observed_trace = observed.get("entry_gate_trace") or trace
+        veto = observed_trace.get("first_veto")
+        fixed = ""
+        candidate = deepcopy(inputs.get("candidate") or {})
+        safety = deepcopy(inputs.get("hard_safety") or {})
+        if strategy == "SCALPING_BASELINE":
+            candidate, safety, fixed = _scalping_inputs(payload, scalping_config)
+            veto = decision["reason"] if decision.get("action") == "HOLD" else ""
+        elif veto == "BOOK_DEPTH_INVALID":
+            safety["book_depth"] = False
+        if not candidate:
+            issue = issue or fixed or veto or "CANDIDATE_EVIDENCE_MISSING"
+        elif safety.get("real_orders_blocked") is not True:
+            issue = issue or "HARD_SAFETY_EVIDENCE_MISSING"
+        factual = {"action": decision["final_result"]}
+        evaluated = evaluate_profiles({"decision_key": payload["decision_key"], "factual": factual,
+                                       "candidate": candidate, "hard_safety": safety},
+                                      include_conservative=True)["profiles"] if not issue else {}
+        if evaluated and evaluated[SHADOW_CONSERVATIVE_V1]["state"] == "INSUFFICIENT_EVIDENCE":
+            # No profile may accept malformed numbers, booleans or negative counts.
+            issue = evaluated[SHADOW_CONSERVATIVE_V1]["reason_codes"][0]
+            evaluated = {}
+        rows = {}
+        for name in _POLICIES:
+            outcome = evaluated.get(name) or _insufficient(name, factual, [str(issue)[:128]])
+            valid = outcome["state"] in {"EVALUATED", "HARD_SAFETY_BLOCKED"}
+            reasons = outcome["reason_codes"]
+            action = outcome["action"]
+            if fixed and valid:
+                action, reasons = "HOLD", [fixed, *reasons]
+            rows[name] = {"name": name, "state": "VERIFIED" if valid else "INSUFFICIENT_EVIDENCE",
+                          "action": action, "reason": ", ".join(reasons),
+                          "effective_thresholds": outcome.get("effective_thresholds"),
+                          "policy_sha256": policy_parameters(name)["policy_sha256"]}
+        inputs[ENTRY_RECEIPT] = {"schema": ENTRY_SCHEMA, "decision_key": payload["decision_key"],
+            "decision_at": payload["decision_at"], "signal_at": payload.get("signal_at"),
+            "strategy_id": strategy, "entry_authority": False, "mode": "SHADOW",
+            "observed_action": observed.get("action") or decision.get("action")
+                               or ("BUY" if decision.get("technical_gate") == "APPROVE" and candidate else None),
+            "scanner_veto": inputs.get("scanner_opening_block_reason"),
+            "signal_veto": veto, "factual_result": decision["final_result"],
+            "first_veto": trace.get("first_veto") or veto or (
+                decision.get("reason_code") if decision.get("final_result") == "BLOCKED" else None),
+            "fixed_veto": fixed or None,
+            "candidate": candidate, "hard_safety": safety, "profiles": rows}
+    except (KeyError, ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
+        # A malformed diagnostic must never deny the baseline decision or trigger replay.
+        inputs[ENTRY_RECEIPT] = {"schema": ENTRY_SCHEMA, "entry_authority": False,
+                                 "error": "NATIVE_PROFILE_INPUT_INVALID"}
+
+
+def frozen_profiles(payload):
+    """Validate the receipt inside a verified source hash, without replaying decisions."""
+    inputs, runtime = payload.get("inputs_used"), payload.get("runtime")
+    if not isinstance(inputs, dict) or ENTRY_RECEIPT not in inputs:
+        return None
+    receipt = inputs[ENTRY_RECEIPT]
+    if (not isinstance(receipt, dict) or not isinstance(runtime, dict)
+            or payload.get("schema") != "rc6.decision-inputs.v1"
+            or payload.get("capture_phase", "NATIVE_DECISION") != "NATIVE_DECISION"
+            or not isinstance(payload.get("decision"), dict)
+            or receipt.get("factual_result") != payload["decision"].get("final_result")
+            or receipt.get("schema") != ENTRY_SCHEMA or receipt.get("mode") != "SHADOW"
+            or receipt.get("entry_authority") is not False
+            or runtime.get("clock_mode") != "NATIVE" or runtime.get("real_money_authorized") is not False
+            or runtime.get("execution_mode") != "PRODUCTION_PAPER_SIMULATED"
+            or receipt.get("strategy_id") != runtime.get("strategy_id")
+            or receipt.get("strategy_id") not in ("SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE")
+            or any(receipt.get(k) != payload.get(k) for k in ("decision_key", "decision_at", "signal_at"))
+            or not all(isinstance(receipt.get(k), dict) for k in ("profiles", "candidate", "hard_safety"))
+            or receipt["profiles"].keys() != _POLICIES.keys()):
+        return {}
+    for name, row in receipt["profiles"].items():
+        if (not isinstance(row, dict) or row.get("name") != name
+                or (row.get("action") == "CANDIDATE_OPEN" and (
+                    receipt.get("fixed_veto") or not receipt["candidate"]
+                    or receipt["hard_safety"].get("real_orders_blocked") is not True
+                    or any(x is not True for x in receipt["hard_safety"].values())
+                    or not isinstance(row.get("effective_thresholds"), dict)))
+                or row.get("policy_sha256") != policy_parameters(name)["policy_sha256"]
+                or not isinstance(row.get("reason"), str) or not row["reason"]
+                or (row.get("state"), row.get("action")) not in
+                   (("VERIFIED", "HOLD"), ("VERIFIED", "CANDIDATE_OPEN"), ("INSUFFICIENT_EVIDENCE", None))):
+            return {}
+    return receipt

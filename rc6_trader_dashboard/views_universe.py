@@ -2,7 +2,7 @@
 from .components import fields, metric, number
 from .datasets import shadow_rows, family_summary
 from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, capacity_columns, CAPACITY_DETAIL, committed_funnel
-from .views_trading import (FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, STRATEGIES, STRATEGY_DETAIL,
+from .views_trading import (FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, routing_options,
                             family_catalog_note, family_view_link, render_paper_family_status)
 
 
@@ -18,8 +18,15 @@ def render(p, destination, tab):
                          kind="count")
         columns = (*FAMILY_CATALOG[:2], *fields("ledger_rows|Variantes con evaluación de catálogo|count"),
                    *FAMILY_CATALOG[2:])
+        inventory = family_summary(p)
+        if len(inventory.rows) == inventory.total and all(
+                type(r.get("candidates")) is int and type(r.get("ledger_rows")) is int for r in inventory.rows):
+            physical = sum(r["candidates"] for r in inventory.rows)
+            catalog += metric("Inventario físico por familia", physical,
+                              "Los inventarios y las evaluaciones de catálogo tienen relojes propios, distintos del plan IOL.",
+                              kind="count")
         return committed_funnel(p) + "<div class='metric-grid'>" + catalog + "</div>" + render_table(
-            p, destination, tab, family_summary(p), "Inventario y aptitud de catálogo por familia", columns,
+            p, destination, tab, inventory, "Inventario y aptitud de catálogo por familia", columns,
             FAMILY_CATALOG_DETAIL, aggregate=True,
             note="La fecha de cada fila corresponde a su último chequeo de catálogo. Las decisiones y posiciones de la rueda se consultan en En Vivo.")
     if tab == "familias":
@@ -28,13 +35,10 @@ def render(p, destination, tab):
             return render_paper_family_status(p, destination, tab)
         switch = family_view_link(destination, tab, shadow=False) if iol else ""
         page = shadow_rows(p, "families")
-        if page.state != "AVAILABLE" or page.total == 0:
+        if page.state not in {"AVAILABLE", "PARTIAL"} or page.total == 0:
             return switch + render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",
                                 FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, aggregate=True, note=family_catalog_note(page))
-        return switch + render_table(p, destination, tab, page, "Routing & policy por familia", STRATEGIES,
-                            (*STRATEGY_DETAIL, *fields("cadence_class|Cadence class;deep_analysis_eligibility|Deep-analysis eligibility;reason|Por qué OBSERVE_ONLY")),
-                            aggregate=True,
-                            note="Canal SHADOW experimental de observación. Las decisiones y posiciones del observer PAPER están en En Vivo.")
+        return switch + render_table(p, destination, tab, page, "Routing & policy por familia", **routing_options(page))
     if tab == "coverage":
         coverage = ("<p class='source-line'><a class='button' href='/universo/familias'>"
                     "Cobertura PAPER por familia</a></p>")

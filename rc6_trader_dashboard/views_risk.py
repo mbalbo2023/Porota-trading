@@ -5,7 +5,7 @@ from urllib.parse import urlencode
 from bs_instrument_contracts import CASH_CURRENCIES
 from cr_pending_settlement_diagnostics_hf6 import TZ, receipt_page
 
-from .components import e, fields
+from .components import definition_list, e, fields, notice
 from .paper_evidence import clock
 from .projection import Page, age, utc_clock
 from .view_common import (render_table, BALANCES, BALANCE_DETAIL, DAILY_RISK,
@@ -121,6 +121,83 @@ def event_risk_page(p):
                 scope if rows else "", empty_message="0 eventos observados en la sección publicada · " + str(evidence_source))
 
 
+def exposure_breakdown(p, balance):
+    """Reproduce the broker's capital decomposition at the valuation clock in the same RO transaction."""
+    import sqlite3
+    from rc6_paper_family_lifecycle import fund_risk_snapshot, future_risk_snapshot
+    from .projection import decimal_amount
+
+    store = p.store
+    value = decimal_amount(balance.get("exposure"))
+    at, currency = balance.get("measured_at"), balance["currency"]
+    if value is None or age(at, p.now) is None or not store.columns("paper_family_lifecycle_events"):
+        return {}
+    try:
+        funds = fund_risk_snapshot(store, currency, at, connection=store.connection)
+        futures = future_risk_snapshot(store, currency, at, connection=store.connection)
+        residual = value - funds["committed"] - funds["exposure"] - funds["redeeming"] - futures["collateral"]
+        if residual < 0 or not residual.is_finite():
+            return {}
+        result = {"fund_pending": str(funds["committed"]), "fund_assets": str(funds["exposure"]),
+                  "fund_redeeming": str(funds["redeeming"]), "future_margin": str(futures["collateral"]),
+                  "spot_residual": str(residual),
+                  "fund_quality": ("Importe histórico sin NAV acreditado" if funds["unpriced"] else
+                                   "Marca vencida" if funds["stale"] else "Sin alerta de valuación FCI")}
+        # Replay status at the same cut. A later redemption cannot remove a holding.
+        active = store.connection.execute("""
+            WITH events AS (
+                SELECT e.lifecycle_id,e.to_state,
+                       row_number() OVER (PARTITION BY e.lifecycle_id
+                           ORDER BY utc_clock(e.occurred_at) DESC,e.rowid DESC) AS rn,
+                       CASE WHEN e.to_state='SUBSCRIBE_REQUESTED' AND json_valid(e.detail_json)
+                       THEN json_extract(e.detail_json,'$.fci_entry_v1.redemption_terms.business_days') END AS days
+                FROM paper_family_lifecycle_events e JOIN paper_family_lifecycle l USING(lifecycle_id)
+                WHERE e.family='FCI' AND l.family='FCI' AND l.currency=? AND utc_clock(e.occurred_at)<=utc_clock(?)
+            ), states AS (
+                SELECT lifecycle_id, MAX(CASE WHEN rn=1 THEN to_state END) AS state, MAX(days) AS days
+                FROM events GROUP BY lifecycle_id
+            ) SELECT state,days,COUNT(*) AS n FROM states WHERE state<>'REDEEMED' GROUP BY state,days ORDER BY state,days
+        """, (currency, at))
+        groups = []
+        for state, days, count in active:
+            term = f"rescate en {days} días hábiles" if type(days) is int and days >= 0 else "plazo sin acreditar"
+            groups.append(f"{count} {state} · {term}")
+        result["fund_states"] = " / ".join(groups) or "Sin ciclos activos"
+        return result
+    except (ValueError, KeyError, TypeError, ArithmeticError, OSError, sqlite3.Error):
+        return {}
+
+
+def portfolio_bridge(p):
+    """Whole-currency amounts stay separate from the paginated spot inventory."""
+    sections = []
+    for row in p.balances().rows:
+        if p.filters.get("currency") and row["currency"] != p.filters["currency"]:
+            continue
+        parts = exposure_breakdown(p, row)
+        summary = fields("measured_at|Corte del patrimonio|datetime;cash|Caja disponible|exact_cash;"
+                         "pending_proceeds|Cobros pendientes|exact_cash;exposure|Exposición total|exact_cash;"
+                         "caucion_principal|Principal en cauciones|exact_cash;caucion_accrued|Devengado de cauciones|exact_cash;"
+                         "futures_unrealized_pnl|PnL no realizado de futuros|exact_cash;"
+                         "equity|Patrimonio PAPER|exact_cash;reconciliation_state|Conciliación;"
+                         "reconciliation_delta|Diferencia del asiento|exact_cash")
+        breakdown = fields("spot_residual|Posiciones spot por diferencia|exact_cash;"
+                           "future_margin|Garantía de futuros|exact_cash;fund_pending|FCI comprometido|exact_cash;"
+                           "fund_assets|FCI en tenencia|exact_cash;fund_redeeming|FCI en rescate|exact_cash;"
+                           "fund_states|Estados FCI y plazo de rescate;fund_quality|Calidad de la marca FCI")
+        sections.append(f"<h3>{e(row['currency'])} · cartera completa</h3>" + definition_list(row, summary)
+                        + (definition_list({**row, **parts}, breakdown) if parts else
+                           notice("El ledger no acredita la composición de la exposición en este corte.")))
+    if not sections:
+        return notice("Sin un asiento de patrimonio verificable para desglosar la exposición.")
+    return ("<section class='panel'><h2>Composición de la exposición y conciliación PAPER</h2>"
+            "<p>La exposición incluye posiciones spot, garantías de futuros y FCI. La caja, los cobros pendientes, "
+            "las cauciones y el PnL de futuros se computan por separado una sola vez.</p>"
+            + "".join(sections) +
+            "<p><a href='/trading/tesoreria'>Tenencias y rescates FCI</a> · "
+            "<a href='/trading/cauciones'>Vencimientos de cauciones</a></p></section>")
+
+
 def render(p, destination, tab):
     if tab == "resumen":
         balances = p.balances()
@@ -152,13 +229,15 @@ def render(p, destination, tab):
         scope = (f"Moneda de la exposición <strong>{e(currency)}</strong> · "
                  "<a class='button' href='/riesgo/exposicion'>Ver todas las monedas</a>"
                  if currency else "Exposición de todas las monedas")
-        return f"<p class='source-line'>{scope}</p>" + render_table(p, destination, tab, p.exposure(), "Exposición de posiciones PAPER abiertas",
+        return f"<p class='source-line'>{scope}</p>" + portfolio_bridge(p) + render_table(
+                            p, destination, tab, p.exposure(), "Exposición de posiciones PAPER abiertas · libro spot",
                             fields("symbol|Posición;currency|Moneda;remaining_quantity|Cantidad remanente|number;exposure|Exposición a la marca|money;equity_share|Proporción del patrimonio en su moneda|percent"),
                             fields("family|Familia;market|Mercado;settlement|Plazo;mark|Marca por unidad|money;mark_as_of|Reloj del libro|datetime;equity_as_of|Reloj del patrimonio|datetime;cash_multiplier|Factor monetario"),
                             identity=False, evidence=False,
                             note="La valuación usa la cantidad residual y la marca vigente. La proporción exige patrimonio de la misma moneda y del mismo corte.")
     if tab in {"posiciones", "liquidez"}:
-        return render_table(p, destination, tab, p.positions(), dict(destination.tabs)[tab], POSITIONS, POSITION_DETAIL,
+        return portfolio_bridge(p) + render_table(
+                            p, destination, tab, p.positions(), dict(destination.tabs)[tab] + " · libro spot", POSITIONS, POSITION_DETAIL,
                             note="La liquidez de salida exige un libro vigente de la variante.")
     if tab == "pnl":
         detail = tuple(field for field in PERFORMANCE_DETAIL if field.key not in {"drawdown", "holding_time"})

@@ -380,6 +380,8 @@ class IOLRestReadOnly:
         return {"symbol": symbol, "market": market, "currency": data.get("currency"),
                 "type": ASSET_TYPES.get(raw_type.strip().upper(), raw_type),
                 "provider_asset_type": raw_type,
+                **({"related_symbols": {key: data["related_symbols"].get(key)
+                    for key in ("ars", "dollar", "cable")}} if isinstance(data.get("related_symbols"), dict) else {}),
                 "description": data.get("description") or data.get("name"),
                 "units_per_lot": data.get("units_per_lot"),
                 "term": data.get("default_settlement_term"),

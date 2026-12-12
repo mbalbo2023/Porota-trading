@@ -133,7 +133,8 @@ def _identity(value):
         raise ValueError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED")
     symbol, family, market, currency, term = value
     if (not SYMBOL.fullmatch(symbol) or family not in SPOT or market not in MARKETS
-            or currency not in {"ARS", "USD"} or term not in TERMS):
+            or currency not in {"ARS", "USD", "USD_MEP", "USD_CCL"} or term not in TERMS
+            or (currency in {"USD_MEP", "USD_CCL"} and (market != "BYMA" or family == "OPCIONES"))):
         raise ValueError("IOL_GATEWAY_EXACT_IDENTITY_UNSUPPORTED")
     return tuple(value)
 
@@ -454,13 +455,22 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         # Percentile work stays bounded even when the effective rate grows.
         # HTTP counts, reserves and bytes above/below still use every attempt.
         sample_size = min(1024, len(recent))
-        latencies = sorted(recent[((2*i + 1) * len(recent)) // (2*sample_size)][1] for i in range(sample_size))
+        sample = [recent[((2*i + 1) * len(recent)) // (2*sample_size)] for i in range(sample_size)]
+        latencies = sorted(row[1] for row in sample)
+        by_route = {}
+        for _, duration, consumer, endpoint, _, _ in sample:
+            by_route.setdefault(f"{consumer}/{endpoint}", []).append(duration)
+        for route, durations in by_route.items():
+            durations.sort()
+            by_route[route] = {"n": len(durations), **{
+                f"p{p}": round(1000 * durations[ceil(p * len(durations) / 100) - 1], 2) for p in (50, 95)}}
         return {
             "attempts_last_second": sum(now - row[0] < 1 for row in recent),
             "attempts_last_minute": len(recent),
             "http_results": dict(results),
             "response_body_bytes_read": sum(row[5] or 0 for row in recent),
             "latency_sample_count": sample_size,
+            "latency_by_route_ms": by_route,
             "scanner_asset_reuses_total": self._scanner_asset_reuses,
             "exit_asset_reuses_total": self._exit_asset_reuses,
             "latency_ms_p50": round(1000 * latencies[ceil(.5 * len(latencies)) - 1], 2) if latencies else None,
@@ -580,6 +590,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             session = date.fromisoformat(arguments["session"])
             raw = self._rest.read_daily_bars(symbol, market, session, session)
             try:
+                # A qualified dollar venue must retain its link to the USD
+                # response. Native same-currency bars have no settlement key.
+                if asset["currency"] != keys[0][3]:
+                    return market_capture(asset, raw, session, received_at=self._clock(), identity=keys[0])
                 return market_capture(asset, raw, session, received_at=self._clock())
             except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
                 raise IOLRestError("IOL_EOD_DAILY_BARS_UNVERIFIED",
@@ -671,8 +685,20 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 return entry
         return None
 
-    def _matched_quote_trade(self, key, payload, received, started, preceding):
+    def _matched_quote_trade(self, key, payload, received, started, preceding, *, clocks=None):
         latest, hold = self.trade_stream.observation(key)
+        if clocks is not None:
+            for name, sample in (("before", preceding), ("after", latest)):
+                if not isinstance(sample, dict) or sample.get("transport_key") != list(key):
+                    continue
+                for field in ("trade_at", "received_at"):
+                    try:
+                        clocks[f"{name}_{field}"] = aware_datetime(sample[field]).isoformat()
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        pass
+            if started is not None:
+                clocks["quote_started_at"] = started.isoformat()
+            clocks["quote_received_at"] = received.isoformat()
         if matched_trade(latest, payload, received):
             return latest, ""
         # A newer trade can reach the stream while this REST quote is in
@@ -688,6 +714,29 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                         < aware_datetime(latest["received_at"]) <= received):
                     return preceding, ""
             except (KeyError, ValueError, TypeError):
+                pass
+        # Several trades can cross one REST request. Only recover a unique
+        # exact intermediate event observed during this RPC, in the same
+        # subscription as both bookends. No network retry or price-only match.
+        history = getattr(self.trade_stream, "trade_series", None)
+        if (callable(history) and started is not None and isinstance(preceding, dict)
+                and isinstance(latest, dict) and not hold):
+            try:
+                session = preceding["stream_session"]
+                if (session and session == latest["stream_session"]
+                        and preceding["transport_key"] == latest["transport_key"] == list(key)
+                        and aware_datetime(preceding["received_at"]) <= started
+                        < aware_datetime(latest["received_at"]) <= received):
+                    candidates = [row for row in history(key)
+                        if matched_trade(row, payload, received)
+                        and row.get("transport_key") == list(key) and row.get("stream_session") == session
+                        and started < aware_datetime(row["received_at"]) <= aware_datetime(latest["received_at"])
+                        and aware_datetime(preceding["trade_at"]) < aware_datetime(row["trade_at"])
+                        < aware_datetime(latest["trade_at"])
+                        and (received - aware_datetime(row["trade_at"])).total_seconds() <= RECENT_TRADE_SECONDS]
+                    if len(candidates) == 1:
+                        return candidates[0], ""
+            except (KeyError, ValueError, TypeError, OverflowError):
                 pass
         return None, hold or "IOL_TRADE_QUOTE_MISMATCH"
 
@@ -756,7 +805,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                     trade_key = self._scope.stream_keys.get(identity)
                     if trade_key is not None:
                         self.trade_stream.want(trade_key)
-                if trade_key is not None and identity[1] in EQUITY_FAMILIES:
+                if trade_key is not None:
                     preceding, _ = self.trade_stream.observation(trade_key)
                     quote_started = aware_datetime(self._clock())
             reusable = (consumer in ROLE_ENDPOINTS and endpoint == "asset"
@@ -779,17 +828,21 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 payload = dict(payload)
                 payload.pop(TRADE_EVIDENCE, None)
                 payload.pop(TRADE_STATUS, None)
+                payload.pop("gateway_match_clocks", None)
                 if self.trade_stream is not None:
+                    clocks = {}
                     evidence, hold = None, "IOL_TRADE_STREAM_NOT_READY"
                     if trade_key is not None and self._scope.stream_keys.get(identity) == trade_key:
                         evidence, hold = self._matched_quote_trade(
-                            trade_key, payload, received, quote_started, preceding)
+                            trade_key, payload, received, quote_started, preceding, clocks=clocks)
                     if evidence is not None:
                         payload[TRADE_EVIDENCE] = {**evidence, "identity": list(identity),
                                                    "gateway_generation": self._generation,
                                                    "quote_received_at": received.isoformat()}
                     else:
                         payload[TRADE_STATUS] = hold
+                        if clocks:
+                            payload["gateway_match_clocks"] = clocks
             body = {"endpoint": endpoint, "identity": list(identity),
                     "received_at": received.isoformat(), "payload": payload}
             if asset is not None:
@@ -1410,6 +1463,9 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
 class IOLGatewayMarketReader:
     """Consumer adapter with zero provider credentials or HTTP client."""
 
+    # Maximum local ranking receipt. The strategy funds its own smaller batch.
+    scalping_ranking_limit = MAX_TRADES
+
     def __init__(self, client, *, consumer, trade_clock=None, clock=None):
         if consumer not in (*ROLE_PRIORITIES, "scalping"):
             raise ValueError("IOL_GATEWAY_ROLE_SCOPE_REQUIRED")
@@ -1518,17 +1574,32 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
 
     def call(self, method, arguments):
         if self.consumer == "collector" and method == "get_caucion_rates":
+            # Keep the attempt separate from the list of usable books. A
+            # vanished tenor is evidence of a read, never a zero-rate offer.
+            attempts = []
+            self.repo_observation = {"currency": arguments["currency"], "side": "COLOCADORA",
+                                     "terms": attempts, "entry_authority": False}
             terms = self._read_reference("get_caucion_terms", arguments)["term_days"]
             rates = []
             for days in terms:
+                attempt = {"term_days": days, "status": "READ_FAILED"}
+                attempts.append(attempt)
                 try:
                     rate = self._read_reference("get_caucion_rate", {**arguments, "term_days": str(days)})["rate"]
                 except IOLRestError as exc:
                     if exc.status_code != 404:
                         raise  # Keep auth, rate and shared source failures on the existing circuit.
+                    attempt["status"] = "TENOR_NOT_FOUND"
                     continue  # A vanished tenor does not void the other exact books.
+                finally:
+                    attempt["checked_at"] = datetime.now(timezone.utc).isoformat()
                 if rate is not None:
                     rates.append(rate)
+                    sides = rate.get("provider_book_sides") or {}
+                    attempt.update(status="BOOK_REFERENCE", term_id=rate.get("term_id"),
+                                   due_date=rate.get("due_date"), bid="bid" in sides, ask="ask" in sides)
+                else:
+                    attempt["status"] = "NO_VERIFIED_BOOK"
             if rates:
                 return {"rates": rates}
             return {"rates": [], "observation": "REST_NO_REPO_BOOK" if terms else "REST_NO_VERIFIED_REPO_TERMS"}
