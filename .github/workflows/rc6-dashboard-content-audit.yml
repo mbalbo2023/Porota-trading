@@ -1,4 +1,4 @@
-name: RC6 277 exact EOD quote history for BMA and BBAR READ_ONLY
+name: RC6 277 compare net bid at BMA and BBAR closing decisions READ_ONLY
 on:
   push:
     branches: [audit/rc6-276-identity-review-20261212]
