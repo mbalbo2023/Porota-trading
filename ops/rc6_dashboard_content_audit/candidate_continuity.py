@@ -37,7 +37,7 @@ def on_host(check_continuity, candidate_guard_source):
                                     carried_by_state=carried, read_only=True):
                 pass
         if candidate_guard_source:
-            scope = dict(vars(host))
+            scope = dict(vars(host), json=json)
             exec(compile(candidate_guard_source, "PINNED_CANDIDATE_EXIT_GUARD", "exec"), scope)
             path = ROOT / DB_RELATIVE
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
