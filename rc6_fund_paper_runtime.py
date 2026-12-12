@@ -20,7 +20,8 @@ from bs_instrument_contracts import aware_datetime, decimal_value
 from cg_paper_workspace import artifact_root, identity_from_connection, read_identity
 from co_market_sessions_hf6 import TZ
 from rc6_fund_nav_history import (SAME_DAY_NAV_CONFLICT, business_date, digest, latest_eligible_nav, observed_history,
-                                 required_valuation_date, same_day_nav_conflict, same_fund_description)
+                                 required_valuation_date, same_day_nav_conflict, same_fund_description,
+                                 valid_nav_clock, valuation_complete)
 from rc6_fund_paper_allocator import FundAllocationBudget, FundAllocationEvidence, FundNavMark
 from rc6_fund_paper_reconciler import FundClassEvidence, FundReceipt, fund_evidence_digest
 from rc6_fund_paper_strategy import (
@@ -621,9 +622,8 @@ def native_advancement(store, db, lifecycle_id, at, ref):
                          "detail": _native_event_detail(entry, mark=mark, **detail)})
     if state in {"SUBSCRIBE_REQUESTED", "PENDING"}:
         day = aware_datetime(opening["occurred_at"]).astimezone(TZ).date()
-        if day == at.astimezone(TZ).date():
-            # The native NAV only becomes eligible after its ART valuation day.
-            # Keep the original cash commitment until the dated value arrives.
+        if not valuation_complete(day, at):
+            # Keep the original commitment until the valuation is complete.
             return proposed
         mark = _native_obligation_mark(ref, entry, day, at, SUBSCRIPTION_WAITING_NAV)
         if state == "SUBSCRIBE_REQUESTED":
@@ -737,8 +737,8 @@ def validate_native_lifecycle(db, lifecycle_id, at):
             known = aware_datetime(mark["known_at"])
             day = native.astimezone(TZ).date()
             if (mark["valuation_date"] != day.isoformat()
-                    or day >= known.astimezone(TZ).date() or "conflict_known_at" in mark
-                    or not native <= known <= aware_datetime(row["occurred_at"])
+                    or not valid_nav_clock(day, native, known) or "conflict_known_at" in mark
+                    or known > aware_datetime(row["occurred_at"])
                     or not re.fullmatch(r"[0-9a-f]{64}:" + re.escape(entry["symbol"]) + ":" + mark["valuation_date"], mark["reference"])):
                 raise ValueError("FCI_NATIVE_MARK_INVALID")
             if state in {"NAV_APPLIED", "SETTLED"} and day != aware_datetime(opening["occurred_at"]).astimezone(TZ).date():
@@ -813,6 +813,7 @@ def _native_tick(store, at, ref, report):
                 if marks:
                     latest_mark = marks[max(marks)]
                     item.update(source="IOL_REST_NATIVE_DAILY_NAV", nav_valuation_date=latest_mark["valuation_date"],
+                                nav_provider_at=latest_mark["provider_bar_at"], nav_value=latest_mark["nav"],
                                 nav_known_at=latest_mark["known_at"], last_read_at=history["last_read_at"])
             redemption = observed_iol_redemption_terms(symbol, "ARS", at)
             if redemption:

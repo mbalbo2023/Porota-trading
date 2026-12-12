@@ -513,13 +513,14 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             # A completed daily NAV has its own valuation session. It does not
             # need an open spot book; the existing owner still enforces auth,
             # wire reservations, exact native identity and bounded history.
-            from rc6_fund_nav_history import required_valuation_date
+            from rc6_fund_nav_history import required_valuation_date, valuation_complete
             try:
                 required_valuation_date(now)
+                exact = arguments.get("valuation_date")
+                completed = not exact or valuation_complete(date.fromisoformat(exact), now)
             except (KeyError, TypeError, ValueError, OSError) as exc:
                 raise IOLRestError("IOL_FUND_VALUATION_CALENDAR_UNVERIFIED", failure_class="WIRE_WINDOW") from exc
-            if (method == "get_fci_daily_closes" and "valuation_date" in arguments
-                    and date.fromisoformat(arguments["valuation_date"]) >= now.astimezone(TZ).date()):
+            if method == "get_fci_daily_closes" and not completed:
                 raise IOLRestError("IOL_FUND_VALUATION_DAY_NOT_COMPLETE", failure_class="WIRE_WINDOW")
             return
         if consumer == "health":

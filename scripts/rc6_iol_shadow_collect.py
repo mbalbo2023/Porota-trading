@@ -503,12 +503,12 @@ def _collect_family_references(client, *, now=None, funds_only=False):
         return "ERROR:" + type(exc).__name__
 
 
-def collect_funds(now: datetime | None = None, *, max_steps=1) -> int:
+def collect_funds(now: datetime | None = None, *, max_steps=1, pending_only=False) -> int:
     """Refresh dated fund references independently of spot quote hours.
 
     This is a daily NAV obligation, never a live market scan. The due check
     precedes both Gateway access and OAuth, and keeps negative-result retry
-    deadlines. The bounded multi-step mode is used once at installation.
+    deadlines. A bounded batch can refresh multiple outstanding valuations.
     """
     if os.getenv("POROTA_IOL_SHADOW_MODE", "OBSERVE_ONLY").strip() != "OBSERVE_ONLY":
         print("IOL_FUND_COLLECTION=BLOCKED_BY_POLICY")
@@ -518,7 +518,8 @@ def collect_funds(now: datetime | None = None, *, max_steps=1) -> int:
     def clock():
         return now if now is not None else datetime.now(timezone.utc)
     def plan():
-        return family_reference.fund_daily_read_due(root=DEFAULT_ROOT, db_path=DEFAULT_DB, now=clock())
+        return family_reference.fund_daily_read_due(root=DEFAULT_ROOT, db_path=DEFAULT_DB,
+                                                    now=clock(), pending_only=pending_only)
     def emit(state, *, reason, client=None, remaining=False, steps=0, observed=0, unavailable=0, nav_values=0):
         reason = reason if isinstance(reason, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,100}", reason) else "FCI_SOURCE_REASON_UNVERIFIED"
         calls = client.calls_total if client is not None else 0
@@ -541,12 +542,15 @@ def collect_funds(now: datetime | None = None, *, max_steps=1) -> int:
     while steps < max_steps and due["due"]:
         try:
             payload = family_reference.collect(client, root=DEFAULT_ROOT, db_path=DEFAULT_DB,
-                                               now=now, funds_only=True)
+                                               now=now, funds_only=True, pending_only=pending_only)
         except Exception as exc:
             print(f"IOL_FUND_COLLECTION=FAILED REASON={type(exc).__name__} STEPS={steps}")
             return 2
-        steps += 1
         collected = payload.get("fci_collection", {})
+        if collected.get("state") == "NOT_DUE" and pending_only:
+            due = {"due": False, "reason": "FCI_NO_DATED_OBLIGATION_DUE"}
+            break
+        steps += 1
         if collected.get("state") == "DEFERRED":
             emit("DEFERRED", reason=collected.get("reason", "FCI_SHARED_SOURCE_DEFERRED"), client=client,
                  remaining=True, steps=steps, observed=observed, unavailable=unavailable, nav_values=nav_values)
@@ -687,6 +691,7 @@ if __name__ == "__main__":
     parser.add_argument("--oauth-health", action="store_true")
     parser.add_argument("--verify-rest", action="store_true")
     parser.add_argument("--funds-only", action="store_true")
+    parser.add_argument("--pending-funds-only", action="store_true")
     parser.add_argument("--max-fund-steps", type=int, default=1)
     options = parser.parse_args()
     if options.verify_rest and not options.oauth_health:
@@ -695,5 +700,8 @@ if __name__ == "__main__":
         parser.error("--funds-only and --oauth-health are exclusive")
     if options.max_fund_steps != 1 and not options.funds_only:
         parser.error("--max-fund-steps requires --funds-only")
-    raise SystemExit(collect_funds(max_steps=options.max_fund_steps) if options.funds_only else
+    if options.pending_funds_only and not options.funds_only:
+        parser.error("--pending-funds-only requires --funds-only")
+    raise SystemExit(collect_funds(max_steps=options.max_fund_steps, pending_only=options.pending_funds_only)
+                     if options.funds_only else
                      oauth_health(verify_rest=options.verify_rest) if options.oauth_health else main())

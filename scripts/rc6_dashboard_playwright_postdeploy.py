@@ -47,6 +47,8 @@ SUBROUTES = {item.key: tuple(view_path(item, tab) for tab, _ in item.visible_tab
 HISTORICAL_ANNUAL_PATH = "/analitica/anual"
 DETAIL_LIMIT = 60
 DETAIL_CHECKS = ("attempted", "opened", "labels_match", "fields_match", "layout_match", "focus_restored")
+FCI_SOURCE_FIELDS = ("source", "nav_valuation_date", "nav_value", "nav_provider_at", "nav_known_at",
+                     "last_read_at", "redemption_business_days", "redemption_known_at")
 DAILY_RISK_WORKER_ROUTES = frozenset(("/sistema", "/sistema/salud", "/sistema/workers", "/en-vivo/workers"))
 SEMANTIC_PATH = "/__rc6_readonly_source_evidence"
 REPORT_LIMIT = 16 * 1024 * 1024
@@ -1264,7 +1266,7 @@ def validate_fci_receipt_contract(actual, expected):
     for observed, raw in zip(actual["instruments"], results):
         require(observed["symbol"] == raw["symbol"] and observed["reason"] == raw["code"],
                 "DASHBOARD_FCI_SOURCE_REASON_MISMATCH")
-        for key in ("source", "nav_valuation_date", "nav_known_at", "last_read_at", "redemption_business_days", "redemption_known_at"):
+        for key in FCI_SOURCE_FIELDS:
             require(observed.get(key) == (str(raw[key]) if raw.get(key) is not None else None),
                     "DASHBOARD_FCI_SOURCE_CLOCKS_MISMATCH")
     if expected.get("paper_policy"):
@@ -1294,7 +1296,7 @@ def audit_fci_paper(page, base_url, receipt, *, installed):
         symbol, code = item.get_attribute("data-fci-symbol"), item.get_attribute("data-fci-reason")
         require(bool(symbol and code) and code not in item.inner_text(), "DASHBOARD_FCI_UNTRANSLATED_REASON")
         values = {"symbol": symbol, "reason": code}
-        for key in ("source", "nav_valuation_date", "nav_known_at", "last_read_at", "redemption_business_days", "redemption_known_at"):
+        for key in FCI_SOURCE_FIELDS:
             values[key] = item.locator("div[data-fci-source],div[data-fci-redemption-known-at]").first.get_attribute(
                 "data-fci-" + key.replace("_", "-")) if item.locator("div[data-fci-source],div[data-fci-redemption-known-at]").count() else None
         actual["instruments"].append(values)

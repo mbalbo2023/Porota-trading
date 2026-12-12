@@ -60,8 +60,14 @@ def native(tmp_path, monkeypatch):
             "decision_effect": "OBSERVE_ONLY", "real_money_authorized": False,
             "fci_asset_references": {}, "fci_nav_histories": {}, "fci_nav_reads": {}}
         prior = ref["fci_nav_histories"].get(symbol)
-        observed = capture(symbol, "ARS", [] if empty else [bar(datetime.fromisoformat(day + "T17:30:00-03:00"), price)],
-                           at, description=description)
+        if day == at.date().isoformat():
+            asset = {"symbol": symbol, "currency": "ARS", "market": "BCBA", "type": "FCI", "description": description}
+            bars = [] if empty else [bar(datetime.fromisoformat(day + "T19:06:00-03:00"), price)]
+            response = {"symbol": symbol, "market": "BCBA", "bars": bars, "total_bars": len(bars)}
+            observed = market_capture(asset, response, at.date(), at.date(), received_at=at)
+        else:
+            observed = capture(symbol, "ARS", [] if empty else [bar(datetime.fromisoformat(day + "T17:30:00-03:00"), price)],
+                               at, description=description)
         history = merge_history(prior, observed)
         ref["fci_nav_histories"][symbol] = history
         ref["fci_asset_references"][symbol] = {"asset": symbol, "market": "BCBA", "currency": "ARS",
@@ -97,6 +103,25 @@ def test_same_session_native_fund_carries_the_original_unpriced_liability(native
         with pytest.raises(host.Hold, match="PAPER_EXIT_CONTINUITY_OPEN_FUND"):
             host.pending_native_fund_handoff(connection, at + timedelta(days=1))
     assert states(store) == ["SUBSCRIBE_REQUESTED"]
+
+
+def test_published_same_day_nav_allocates_the_original_subscription_once(native):
+    store, _, clock, _, publish, tick, _ = native
+    tick()
+    hold = tick("2026-12-09T18:20:00-03:00")
+    assert hold["code"] == runtime.SUBSCRIPTION_WAITING_NAV
+    assert states(store) == ["SUBSCRIBE_REQUESTED"]
+    clock[0] = "2026-12-09T19:10:00-03:00"
+    publish("2026-12-09", "12.830271")
+
+    result = tick("2026-12-09T19:15:00-03:00")
+    assert result["code"] == "FCI_NATIVE_PAPER_SETTLED"
+    assert (result["nav_valuation_date"], result["nav_value"]) == ("2026-12-09", "12.830271")
+    assert result["nav_known_at"] == "2026-12-09T19:10:00-03:00"
+    tick("2026-12-09T19:20:00-03:00")
+    assert states(store) == ["SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED"]
+    with store.connect() as db:
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("soft_stop,continuity_limit,opened_count,blocked", [

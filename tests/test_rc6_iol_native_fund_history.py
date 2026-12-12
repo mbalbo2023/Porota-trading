@@ -60,10 +60,10 @@ def setup_collector(iol_gateway, tmp_path, symbol="BAVPESA", db_path=None):
     transport.responses["terms"] = []
     path = tmp_path / "iol_family_reference_latest.json"
     path.write_text(json.dumps({"fci": [{"asset": symbol, "currency": currency}]}))
-    def tick(at, *, funds_only=False):
+    def tick(at, *, funds_only=False, pending_only=False):
         transport.now = at
         return collect(collector, root=tmp_path, db_path=str(db_path or tmp_path / "absent.db"), now=at,
-                       funds_only=funds_only)
+                       funds_only=funds_only, pending_only=pending_only)
     return transport, args, tick
 
 
@@ -91,7 +91,8 @@ def test_native_nav_on_dec7_is_preserved_independently_of_the_settlement_model(i
     assert not daily_read_due(history, received)
 
 
-def test_collector_prioritizes_the_exact_older_nav_of_a_pending_native_subscription(iol_gateway, tmp_path):
+@pytest.mark.parametrize("current_day", [False, True])
+def test_collector_prioritizes_the_exact_nav_of_a_pending_native_subscription(iol_gateway, tmp_path, current_day):
     from be_paper_engine import PaperStore
     from rc6_fund_paper_runtime import NATIVE_SCHEMA
     from rc6_paper_family_lifecycle import init_schema
@@ -100,8 +101,9 @@ def test_collector_prioritizes_the_exact_older_nav_of_a_pending_native_subscript
     transport, args, tick = setup_collector(iol_gateway, tmp_path, symbol, path)
     store = PaperStore(path)
     init_schema(store)
-    as_of = datetime.fromisoformat("2026-12-14T12:00:00-03:00")
-    existing_bar = datetime.fromisoformat("2026-12-11T12:00:00-03:00")
+    as_of = AT if current_day else datetime.fromisoformat("2026-12-14T12:00:00-03:00")
+    existing_bar = (EARLIER + timedelta(days=4) if current_day
+                    else datetime.fromisoformat("2026-12-11T12:00:00-03:00"))
     transport.responses["bars"] = {**args, "total_bars": 1, "bars": [bar(existing_bar)]}
     cached = tick(as_of, funds_only=True)["fci_nav_histories"][symbol]
     assert not daily_read_due(cached, as_of)
@@ -115,24 +117,28 @@ def test_collector_prioritizes_the_exact_older_nav_of_a_pending_native_subscript
                                                         "currency": "ARS", "market": "BCBA"}})))
 
     day = AT.date().isoformat()
-    current = as_of + timedelta(minutes=1)
-    due = fund_daily_read_due(root=tmp_path, db_path=str(path), now=current)
+    early = fund_daily_read_due(root=tmp_path, db_path=str(path), now=as_of, pending_only=True)
+    assert early["due"] is not current_day
+    current = as_of.replace(hour=18, minute=20) if current_day else as_of + timedelta(minutes=1)
+    due = fund_daily_read_due(root=tmp_path, db_path=str(path), now=current, pending_only=True)
     assert (due["reason"], due["symbol"], due["required_valuation_date"]) == ("FCI_PAPER_EXACT_VALUATION_DUE", symbol, day)
     assert cash_reference_priority(root=tmp_path, db_path=str(path), now=current)
     transport.responses["bars"] = {**args, "total_bars": 1, "bars": [bar(existing_bar)]}
-    empty = tick(current)
+    empty = tick(current, funds_only=True, pending_only=True)
     assert empty["fci_nav_reads"][symbol]["state"] == "NO_BARS_RETURNED"
     assert empty["fci_nav_histories"][symbol]["marks"] == cached["marks"]
     current += timedelta(hours=1)
-    transport.responses["bars"] = {**args, "total_bars": 2, "bars": [bar(AT, "10.80"), bar(existing_bar)]}
-    collected = tick(current, funds_only=True)
+    provider_at = AT.replace(hour=19, minute=6) if current_day else AT
+    transport.responses["bars"] = {**args, "total_bars": 2, "bars": [bar(provider_at, "10.80"), bar(existing_bar)]}
+    collected = tick(current, funds_only=True, pending_only=True)
     assert collected["fci_collection"]["required_valuation_date"] == day
     history = collected["fci_nav_histories"][symbol]
     assert history["requested_from"] == history["requested_to"] == day
     marks = observed_history(history, symbol, "ARS", current)
     assert marks[day]["known_at"] == current.isoformat()
+    assert datetime.fromisoformat(marks[day]["provider_bar_at"]) == provider_at
     assert marks[existing_bar.date().isoformat()] == cached["marks"][existing_bar.date().isoformat()]
-    assert fund_daily_read_due(root=tmp_path, db_path=str(path), now=current)["reason"] != "FCI_PAPER_EXACT_VALUATION_DUE"
+    assert not fund_daily_read_due(root=tmp_path, db_path=str(path), now=current, pending_only=True)["due"]
     with store.connect() as db:
         assert db.execute("SELECT state FROM paper_family_lifecycle").fetchone()[0] == "SUBSCRIBE_REQUESTED"
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
@@ -514,3 +520,15 @@ def test_unclosed_future_or_conflicting_bar_never_enters_native_cache():
     history = capture("BAVPESA", "ARS", [bar()])
     with pytest.raises(ValueError, match="CAPTURE_INVALID"):
         observed_history(history, "BAVPESA", "ARS", AT - timedelta(seconds=1))
+
+
+def test_exact_same_day_nav_needs_a_postclose_provider_clock():
+    asset = {"symbol": "IOLCAMA", "market": "BCBA", "currency": "ARS", "type": "FCI",
+             "description": "IOL Cash Management"}
+    day = AT.date()
+    response = {"symbol": "IOLCAMA", "market": "BCBA", "currency": "ARS",
+                "bars": [bar(AT)], "total_bars": 1}
+    with pytest.raises(ValueError, match="WINDOW_OR_COUNT_INVALID"):
+        market_capture(asset, response, day, day, received_at=AT)
+    with pytest.raises(ValueError, match="NAV_PROVENANCE_INVALID"):
+        market_capture(asset, response, day, day, received_at=AT.replace(hour=20))

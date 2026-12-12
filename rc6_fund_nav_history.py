@@ -170,6 +170,24 @@ def frozen_histories():
     return series
 
 
+def valuation_complete(day, at):
+    """A same-date read needs the audited close and publication floor."""
+    from ak_byma_calendar import es_dia_habil_operativo
+    from co_market_sessions_hf6 import byma_eod_publication_floor
+
+    local = at.astimezone(TZ)
+    return day < local.date() or (
+        day == local.date() and day.year in ANIOS_AUDITADOS
+        and es_dia_habil_operativo(day) and local >= byma_eod_publication_floor(day)
+    )
+
+
+def valid_nav_clock(day, native, known):
+    """Keep the source clock and first receipt causal, including on valuation day."""
+    return (day == native.astimezone(TZ).date() and native <= known
+            and (day < known.astimezone(TZ).date() or valuation_complete(day, native)))
+
+
 def market_capture(asset, raw, start, end, *, received_at):
     """Normalize a completed daily bar after a native fund master-data read."""
     at = aware_datetime(received_at)
@@ -180,7 +198,8 @@ def market_capture(asset, raw, start, end, *, received_at):
             or raw.get("currency", currency) != currency):
         raise ValueError("FCI_DAILY_HISTORY_IDENTITY_MISMATCH")
     if (not isinstance(raw.get("bars"), list) or type(raw.get("total_bars")) is not int or raw["total_bars"] != len(raw["bars"])
-            or not 0 <= (end - start).days <= 14 or end >= at.astimezone(TZ).date()
+            or not 0 <= (end - start).days <= 14 or not valuation_complete(end, at)
+            or (end == at.astimezone(TZ).date() and start != end)
             or len(raw["bars"]) > MAX_DAILY_SOURCE_ROWS):
         raise ValueError("FCI_DAILY_HISTORY_WINDOW_OR_COUNT_INVALID")
     response_sha = digest(raw)
@@ -195,6 +214,8 @@ def market_capture(asset, raw, start, end, *, received_at):
     selected, selection = daily_rows_in_window(raw["bars"], start, end, at)
     groups = {}
     for key, native, bar in selected:
+        if not valid_nav_clock(date.fromisoformat(key), native, at):
+            raise ValueError("FCI_DAILY_NAV_PROVENANCE_INVALID")
         value = nav_text(bar["close"])
         # Keep a representation actually received with the earliest clock.
         # A lexical tie-break only applies after checking economic equality.
@@ -345,8 +366,7 @@ def observed_history(history, symbol, currency, at):
         known, native = aware_datetime(mark["known_at"]), aware_datetime(mark["provider_bar_at"])
         pieces = mark["reference"].split(":")
         if (pieces[1:] != [symbol, key] or not _SHA.fullmatch(pieces[0]) or mark["valuation_date"] != key
-                or day != native.astimezone(TZ).date()
-                or native > known or day >= known.astimezone(TZ).date() or known > read_at):
+                or not valid_nav_clock(day, native, known) or known > read_at):
             raise ValueError("FCI_DAILY_NAV_PROVENANCE_INVALID")
         nav_text(mark["nav"])
         if "provider_bar_clocks" in mark or "equivalent_source_rows" in mark:

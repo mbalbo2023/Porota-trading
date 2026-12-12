@@ -23,7 +23,8 @@ FAMILY_DETAILS = {
 }
 STRATEGIES = fields("family|Familia;strategy|Estrategia;status|Estado de estrategia|status;entry_authority|Autoridad de entrada;ready|Aptas en catálogo|count;catalog_variants|Variantes en catálogo|count")
 STRATEGY_DETAIL = fields("ledger_rows|Variantes evaluadas por el registro de aptitud|count;paused|Variantes con pausa explícita|count;catalog_as_of|Inventario de catálogo|time;readiness_as_of|Registro de aptitud|time;evaluated|Variantes distintas en el planificador|count;exit_priority|Variantes priorizadas por posición|count;signal_evaluated|Señales nativas evaluadas en selección|count;lifecycle_owner|Lifecycle owner;eligible|Eligible|number;tradeable|Tradeable|number;hot|HOT|number;cadence|Cadencia;as_of|Última evaluación|time;open_positions|Posiciones abiertas|number;trades_today|Operaciones hoy|number;net_pnl|PnL neto|money;blocker|Principal bloqueo;source_authority|Autoridad de fuente")
-FAMILY_CATALOG = fields("family|Familia;candidates|Variantes en catálogo|count;ready|Aptas en catálogo|count")
+FAMILY_CATALOG = fields("family|Familia;candidates|Variantes en catálogo|count;ready|Aptas en catálogo|count;"
+                        "readiness_as_of|Último chequeo de aptitud|time")
 FAMILY_CATALOG_DETAIL = fields("ledger_rows|Variantes en el registro de aptitud|count;paused|En pausa explícita|count;catalog_as_of|Último inventario de catálogo|time;readiness_as_of|Último chequeo de aptitud|time")
 TRADING_CATALOG = (*CATALOG[:2], Field("contract_readiness", "Aptitud de catálogo"), *CATALOG[3:])
 TRADING_CATALOG_DETAIL = fields("capability|Capacidad contractual publicada;"
@@ -136,11 +137,14 @@ def scalping_status(p):
                     all(isinstance(part, str) and 0 < len(part) <= 64 and part.isprintable() and part not in {"UNKNOWN", UNKNOWN}
                         for part in key) for key in evaluated)):
         evaluated = None
+    idle = row.get("state") == "WAITING_MARKET"
+    cycle_reason = "El worker espera la rueda. Este latido no contiene una evaluación de mercado."
     cards = "".join((
         metric("Worker SCALPING", row.get("state"), kind="status"),
-        metric("Ventanas recientes del ciclo", row.get("fresh_count"), kind="count"),
+        metric("Ventanas recientes del ciclo", row.get("fresh_count"), kind="count",
+               reason=cycle_reason if idle else "El recibo del ciclo no registra cuántas ventanas estaban vigentes."),
         metric("Variantes evaluadas", len(evaluated) if evaluated is not None else None, kind="count",
-               reason="El worker no publicó la lista de variantes evaluadas."),
+               reason=cycle_reason if idle else "El recibo no publicó la lista de variantes evaluadas."),
         metric("Ventanas confirmadas", row.get("confirmed_identities"), kind="count"),
         metric("Candidatos de entrada", row.get("candidates"), kind="count"),
     ))
@@ -292,7 +296,7 @@ def fund_paper_status(p):
         "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING": "Falta una cuotaparte con la fecha y la vigencia exigidas por este paso PAPER.",
         "FCI_DAILY_NAV_CONFLICTING_SAME_DATE": "IOL registró cuotapartes incompatibles para la fecha de valuación solicitada.",
         "FCI_PAPER_SUBSCRIPTION_RECORDED": "El ledger registró la solicitud de suscripción simulada.",
-        "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV": "La solicitud simulada espera la cuotaparte de su fecha. Se puede acreditar desde el día siguiente, una vez que IOL publique el valor.",
+        "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV": "La solicitud simulada espera la cuotaparte de su fecha. Se aplica al recibir el valor diario publicado por IOL después del cierre.",
         "FCI_ATTESTED_SETTLEMENT": "El ledger incorporó un comprobante firmado.",
         "FCI_RUNTIME_INPUT_OR_LEDGER_INVALID": "El worker no pudo acreditar la lectura de fuente o el ledger de FCI en este ciclo.",
         "FCI_SESSION_ALREADY_COMPLETED": "La suscripción y el rescate PAPER de la sesión ya finalizaron.",
@@ -330,16 +334,19 @@ def fund_paper_status(p):
     def symbol_details(item):
         from datetime import date
         from rc6_scheduler_snapshot import instant
+        from rc6_fund_nav_history import nav_text, valid_nav_clock
         from .projection import TZ
 
         observed = instant(at)
         first, read = instant(item.get("nav_known_at")), instant(item.get("last_read_at"))
+        provider = instant(item.get("nav_provider_at"))
         try:
             day = date.fromisoformat(item.get("nav_valuation_date"))
         except (TypeError, ValueError):
             day = None
         nav_valid = (item.get("source") == "IOL_REST_NATIVE_DAILY_NAV" and first and read and day
-                     and first <= read <= observed and day < first.astimezone(TZ).date())
+                     and first <= read <= observed
+                     and (valid_nav_clock(day, provider, first) if provider else day < first.astimezone(TZ).date()))
         redemption = instant(item.get("redemption_known_at"))
         days = item.get("redemption_business_days")
         redemption_valid = type(days) is int and days in (0, 1, 2) and redemption and redemption <= observed
@@ -357,6 +364,14 @@ def fund_paper_status(p):
             "redemption_known_at": item.get("redemption_known_at") if redemption_valid else None,
             "redemption_known_at_reason": "Falta la fecha de observación del plazo de rescate IOL.",
         }
+        if item.get("nav_provider_at") is not None or item.get("nav_value") is not None:
+            try:
+                value = nav_text(item.get("nav_value")) if nav_valid and provider else None
+            except ValueError:
+                value = None
+            values.update(nav_value=value, nav_provider_at=item["nav_provider_at"] if nav_valid and provider else None,
+                          nav_value_reason="El recibo no acredita el valor exacto de la cuotaparte.",
+                          nav_provider_at_reason="El recibo no acredita la hora nativa del valor.")
         attrs = "".join(f" data-fci-{key.replace('_', '-')}='{e(item.get('source') if key == 'source' else value)}'" for key, value in values.items()
                         if not key.endswith("_reason") and value is not None)
         def day_field(key):
@@ -382,8 +397,11 @@ def fund_paper_status(p):
                 "FCI_DAILY_NAV_CONFLICTING_SAME_DATE"}:
             waiting = definition_list({"expected": expected.isoformat(), "lifecycle": lifecycle},
                                       fields("expected|Fecha de valuación pendiente;lifecycle|Estado en el ledger PAPER"))
+        native_fields = ("nav_value|Valor cuotaparte (ARS);nav_provider_at|Hora nativa de la cuotaparte|time;"
+                         if "nav_value" in values else "")
         return (f"<div{attrs}>" + waiting + definition_list(values, fields(
-            "source|Fuente de la cuotaparte;nav_valuation_date|Fecha de valuación;nav_known_at|Primera recepción del valor|time;"
+            "source|Fuente de la cuotaparte;nav_valuation_date|Fecha de valuación;" + native_fields +
+            "nav_known_at|Primera recepción del valor|time;"
             "last_read_at|Última consulta del histórico|time;redemption_business_days|Plazo de rescate IOL (días hábiles)|count;"
             "redemption_known_at|Plazo de rescate conocido desde|time")) + "</div>")
 

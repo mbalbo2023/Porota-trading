@@ -738,8 +738,8 @@ def pending_native_fund_handoff(connection, at):
             require(opened_at.astimezone(TZ).date() == session, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
             require(opened_at <= local and aware_datetime(fund["updated_at"]) == opened_at,
                     "PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED")
-            # The native settlement contract requires the subscription day's
-            # NAV and rejects its publication on that same local date.
+            # Carry only the unpriced subscription; its exact NAV is applied
+            # by the successor after a later authenticated source receipt.
             validate_native_lifecycle(connection, fund["lifecycle_id"], at)
         except (ValueError, TypeError, KeyError, ArithmeticError) as error:
             raise Hold("PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED") from error
