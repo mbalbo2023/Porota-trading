@@ -1,4 +1,4 @@
-name: RC6 authenticated dashboard and exact FCI result READ_ONLY
+name: RC6 verify dashboard content after five FCI settlements READ_ONLY
 on:
   push:
     branches: [audit/rc6-dashboard-content-20261211]
