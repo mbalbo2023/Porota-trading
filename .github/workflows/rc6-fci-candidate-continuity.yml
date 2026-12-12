@@ -1,0 +1,52 @@
+name: RC6 verify candidate EXIT continuity READ_ONLY
+on:
+  push:
+    branches: [audit/rc6-dashboard-content-20261211]
+    paths: ['.github/workflows/rc6-fci-candidate-continuity.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  observe:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-dashboard-content-20261211' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: e4d22359293e240176737b3204e462f840d6f389
+          path: candidate-code
+          persist-credentials: false
+      - name: Resolve exact release attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          test "$(git -C candidate-code rev-parse 'HEAD^{tree}')" = fed7a626b39dedf164f61b373a5468926513a3ec
+          gh run download 48919913916 --name porota-runtime-48919913916-1 --dir "$RUNNER_TEMP/attestation"
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["deployment_sha"] == sys.argv[2]' "$RUNNER_TEMP/attestation/runtime.json" "fa8f8a0c4530d5f666296f245b356902371d3994"
+      - name: Evaluate the candidate EXIT guard through SQLite mode=ro
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: python3 -B -m ops.rc6_dashboard_content_audit.candidate_continuity "$RUNNER_TEMP/fund-lifecycle.json" "$RUNNER_TEMP/attestation/runtime.json" candidate candidate-code/scripts/porota_rootless_host.py
+      - name: Preserve the exact receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-priced-candidate-continuity-${{ github.run_id }}
+          path: ${{ runner.temp }}/fund-lifecycle.json
+          if-no-files-found: error
+          retention-days: 14
