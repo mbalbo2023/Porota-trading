@@ -195,6 +195,69 @@ def test_census_totals_include_repeated_keys_and_survive_detail_budget(tmp_path,
     assert report["coverage"]["detail_truncated"]
 
 
+def test_close_census_publishes_once_with_the_remaining_close_budget(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    store = setup(tmp_path, monkeypatch)
+    add_census_receipt(store, AT, census_receipt(AT), replace=True)
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(retrospective, "time", clock)
+    monkeypatch.setattr(retrospective, "MAX_ROWS", 1)
+    original = retrospective._report
+    report_stages = []
+
+    def slow_final_report(out, run, aggregate, at, reason):
+        report_stages.append(run["stage"])
+        if run["stage"] == "DONE":
+            clock.now += retrospective.MAX_SECONDS + 1
+        return original(out, run, aggregate, at, reason)
+
+    monkeypatch.setattr(retrospective, "_report", slow_final_report)
+    receipt = retrospective.materialize_until_complete(
+        at=AT + timedelta(minutes=1), db_path=store.path, root=tmp_path / "reports")
+    report = body(receipt)
+    assert receipt["state"] == "OBSERVED" and report_stages == ["DONE"]
+    assert report["pre_evaluation_census"]["by_art_day"]["2026-12-04"]["excluded_total"] == 2
+    assert report["coverage"]["maximum_rows_per_chunk"] == 1
+    assert report["coverage"]["maximum_seconds"] == retrospective.MAX_SECONDS
+
+
+def test_close_resumes_the_completed_274_projection_after_publication_timeout(tmp_path, monkeypatch):
+    prior_sha = "707b023f865c62b53d9b630a78f5beefe381000ad3aab068632e17c1cbc0f4ee"
+    current_sha = "f" * 64
+    store = setup(tmp_path, monkeypatch)
+    add_census_receipt(store, AT, census_receipt(AT), replace=True)
+    root = tmp_path / "reports"
+    original = retrospective._publish_report
+
+    def interrupted(*args):
+        raise OSError("publication interrupted after preparing digest")
+
+    monkeypatch.setattr(retrospective, "_publish_report", interrupted)
+    monkeypatch.setattr(retrospective, "PROCESSING_SHA256", prior_sha)
+    monkeypatch.setenv("POROTA_BUILD_SHA", "274")
+    with pytest.raises(OSError, match="publication interrupted"):
+        materialize(store, root)
+    with sqlite3.connect(root / retrospective.DB_NAME) as journal:
+        run_id, stage, prepared, published = journal.execute("""SELECT r.id,r.stage,p.prepared_sha256,p.published_sha256
+            FROM scalping_audit_runs r JOIN scalping_audit_publications p ON p.run_id=r.id""").fetchone()
+        assert stage == "DONE" and prepared and published is None
+
+    monkeypatch.setattr(retrospective, "_publish_report", original)
+    monkeypatch.setattr(retrospective, "PROCESSING_SHA256", current_sha)
+    monkeypatch.setenv("POROTA_BUILD_SHA", "275")
+    monkeypatch.setattr(retrospective, "_cycle", lambda *args: pytest.fail("the complete census was rescanned"))
+    result = retrospective.materialize_until_complete(at=AT + timedelta(minutes=1), db_path=store.path, root=root)
+    report = body(result)
+    assert report["coverage"]["continuation"]["run_id"] == run_id
+    assert report["capture_release_sha"] == "274" and report["release_sha"] == "275"
+    assert report["processing_module_sha256"] == prior_sha
+    assert report["publication_module_sha256"] == current_sha
+    assert report["pre_evaluation_census"]["by_art_day"]["2026-12-04"]["excluded_total"] == 2
+    assert sha256(Path(result["path"]).read_bytes()).hexdigest() == result["sha256"]
+
+
 def assert_accounted(report):
     accounting = report["coverage"]["row_accounting"]
     assert accounting["candidate_source_rows_visited"] == accounting["candidate_source_rows_accounted"]
