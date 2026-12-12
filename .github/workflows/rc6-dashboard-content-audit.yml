@@ -1,4 +1,4 @@
-name: RC6 276 EXIT and catalog predicate for 4a6e764205 READ_ONLY
+name: RC6 276 EXIT and verified SQL selection for 4a6e764205 READ_ONLY
 on:
   push:
     branches: [audit/rc6-276-identity-review-20261212]
