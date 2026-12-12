@@ -1,4 +1,4 @@
-name: RC6 276 bounded SQL reconciliation and EXIT READ_ONLY
+name: RC6 276 retained scanner pages and simulated book attribution READ_ONLY
 on:
   push:
     branches: [audit/rc6-276-identity-review-20261212]
@@ -30,18 +30,12 @@ jobs:
           ref: fa8f8a0c4530d5f666296f245b356902371d3994
           path: installed-code
           persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: 1372df36d8cfba0d6fd55dc0a6a17f6d574aeb39
-          path: candidate-code
-          persist-credentials: false
-      - name: Verify pinned release and candidate coordinates
+      - name: Verify pinned release coordinates
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = ab7e383eaa5d73a22c3bb176031a261e7d6ff906
-          test "$(git -C candidate-code rev-parse 'HEAD^{tree}')" = ba865b6014a471a801f10803c0924f3e607ffc9b
           gh run download 48919913916 --name porota-runtime-48919913916-1 --dir "$RUNNER_TEMP/rc6-attestation"
       - name: Confirm the installed image and read bounded historical records without provider calls
         env:
@@ -61,25 +55,6 @@ jobs:
           gzip -f "$private"
           openssl cms -encrypt -aes-256-gcm -binary -in "$private.gz" -outform DER -out "$RUNNER_TEMP/rc6-audit-output/wheel.cms" ./ops/rc6_dashboard_content_audit/review.crt
           exit "$result"
-      - name: Observe pinned EXIT predicate in a read-only transaction
-        if: always()
-        env:
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        run: |
-          set -Eeuo pipefail
-          test -s "$RUNNER_TEMP/rc6-attestation/runtime.json"
-          mkdir -p "$RUNNER_TEMP/rc6-audit-output"
-          umask 077
-          private="$RUNNER_TEMP/rc6-exit.json"
-          trap 'rm -f "$private" "$private.gz"' EXIT
-          result=0
-          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.candidate_continuity "$private" "$RUNNER_TEMP/rc6-attestation/runtime.json" candidate candidate-code/scripts/porota_rootless_host.py || result=$?
-          gzip -f "$private"
-          openssl cms -encrypt -aes-256-gcm -binary -in "$private.gz" -outform DER -out "$RUNNER_TEMP/rc6-audit-output/exit.cms" ./ops/rc6_dashboard_content_audit/review.crt
-          test "$result" -eq 0 || echo "Candidate continuity was not accredited"
       - name: Read the five exact FCI subscriptions and the ledger guard
         if: always()
         env:
@@ -103,7 +78,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-sql-276-${{ github.run_id }}
+          name: rc6-observations-276-${{ github.run_id }}
           path: ${{ runner.temp }}/rc6-audit-output/
           if-no-files-found: error
           retention-days: 7
