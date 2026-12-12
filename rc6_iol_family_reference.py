@@ -500,7 +500,7 @@ def _collect_debt_references(client, rows, prior, state, now, errors):
 
 
 _FUND_NORMALIZATION_FAILURES = frozenset({"IOL_FUND_DAILY_BARS_UNVERIFIED", "IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH",
-    "IOL_REST_HISTORICAL_IDENTITY_MISMATCH", "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"})
+    "IOL_REST_HISTORICAL_IDENTITY_MISMATCH", "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED", "FCI_DAILY_NAV_PROVENANCE_INVALID"})
 
 
 def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
@@ -528,8 +528,9 @@ def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
     return read
 
 
-def _fund_daily_reference(client, symbol, currency, history, valuation_date=None):
-    from rc6_fund_nav_history import merge_history
+def _fund_daily_reference(client, symbol, currency, history, valuation_date=None, *, paper_obligation=False):
+    from bs_instrument_contracts import aware_datetime
+    from rc6_fund_nav_history import merge_history, valuation_complete
 
     # The gateway binds this single GET to the preceding exact fund read.
     arguments = {"symbol": symbol, "market": "BCBA"}
@@ -538,6 +539,9 @@ def _fund_daily_reference(client, symbol, currency, history, valuation_date=None
     fresh = client.call("get_fci_daily_closes", arguments)
     if (fresh.get("symbol"), fresh.get("market"), fresh.get("currency")) != (symbol, "BCBA", currency):
         raise ValueError("FCI_DAILY_HISTORY_IDENTITY_CHANGED")
+    mark = fresh["marks"].get(valuation_date) if paper_obligation else None
+    if mark and not valuation_complete(date.fromisoformat(valuation_date), aware_datetime(mark["provider_bar_at"])):
+        raise ValueError("FCI_DAILY_NAV_PROVENANCE_INVALID")
     combined = merge_history(history, fresh)
     read = {"symbol": symbol, "market": "BCBA", "currency": currency, "attempted_at": fresh["last_read_at"],
             "state": fresh["last_read_state"], "stage": "DAILY_BARS", "response_sha256": fresh["last_response_sha256"]}
@@ -1127,7 +1131,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                             # The preceding range was ambiguous. Qualify the needed NAV through the same gateway.
                             valuation_date = required_valuation_date(clock).isoformat()
                         fund_history[symbol], fund_reads[symbol] = _fund_daily_reference(
-                            client, symbol, currency, history, valuation_date)
+                            client, symbol, currency, history, valuation_date, paper_obligation=obligation is not None)
                         section_observed_at[nav_section] = fund_reads[symbol]["attempted_at"]
                     except Exception as exc:
                         fund_reads[symbol] = _fund_error_read(symbol, "DAILY_BARS", exc, now or datetime.now(timezone.utc),

@@ -128,10 +128,13 @@ def test_collector_prioritizes_the_exact_nav_of_a_pending_native_subscription(io
     assert empty["fci_nav_reads"][symbol]["state"] == "NO_BARS_RETURNED"
     assert empty["fci_nav_histories"][symbol]["marks"] == cached["marks"]
     current += timedelta(hours=1)
-    provider_at = AT.replace(hour=19, minute=6) if current_day else AT
-    bars = [bar(provider_at, "10.80"), bar(existing_bar)]
-    if current_day:
-        bars.insert(0, bar(AT, "10.75"))
+    transport.responses["bars"] = {**args, "total_bars": 1, "bars": [bar(AT, "10.75")]}
+    provisional = tick(current, funds_only=True, pending_only=True)
+    assert provisional["fci_nav_reads"][symbol]["state"] == "READ_FAILED"
+    assert provisional["fci_nav_histories"][symbol]["marks"] == cached["marks"]
+    current += timedelta(hours=1)
+    provider_at = AT.replace(hour=19, minute=6)
+    bars = [bar(AT, "10.75"), bar(provider_at, "10.80"), bar(existing_bar)]
     transport.responses["bars"] = {**args, "total_bars": len(bars), "bars": bars}
     collected = tick(current, funds_only=True, pending_only=True)
     assert collected["fci_collection"]["required_valuation_date"] == day
