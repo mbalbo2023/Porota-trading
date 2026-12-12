@@ -1,4 +1,4 @@
-name: RC6 continuidad PAPER previa al #1380 READ_ONLY
+name: "RC6 continuidad PAPER del #274 READ_ONLY"
 on:
   push:
     branches: [audit/rc6-dashboard-wheel-20261211]
@@ -28,12 +28,12 @@ jobs:
           DO_USER: ${{ secrets.DO_USER }}
           DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        run: PYTHONPATH="$GITHUB_WORKSPACE" python3 -B ops/rc6_postpromote_snapshot_273.py "$RUNNER_TEMP/rc6-postpromote273-a3.json"
+        run: PYTHONPATH="$GITHUB_WORKSPACE" python3 -B ops/rc6_postpromote_snapshot_273.py "$RUNNER_TEMP/rc6-continuity-274.json"
       - name: Preserve the minimized receipt
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-postpromote273-a3-${{ github.run_id }}
-          path: ${{ runner.temp }}/rc6-postpromote273-a3.json
+          name: rc6-continuity-274-${{ github.run_id }}
+          path: ${{ runner.temp }}/rc6-continuity-274.json
           retention-days: 14
           if-no-files-found: error

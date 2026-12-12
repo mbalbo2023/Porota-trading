@@ -7,9 +7,9 @@ import sys
 from scripts.porota_actions_host import connection, ssh_run
 
 
-SOURCE = "aee6e949aeff30151e02043f06147495fa910711"
-DEPLOYMENT = "df974cbc8640eb1574acde0cfa4269c434d8687d"
-TREE = "eff4d7c78203ae17e968b92c016dc587441192cd"
+SOURCE = "a48ee2a2bf0577dd3e5d2cabd61739660917df74"
+DEPLOYMENT = "0970f730262751472c49a2da8620d72934d42dae"
+TREE = "3cd0ab0df012f5f72184fb08ded773e46e5a4ad2"
 
 HOST_SOURCE = r'''
 import json, os, re, sys
@@ -30,7 +30,7 @@ with scheduler_lock(identity):
     manager, current, _ = verified_host(Path("/opt/porota-trading"), identity)
     assert (current["source_sha"], current["deployment_sha"], current["source_tree"],
             current["health"]["orders_guard"]) == (sha, deploy, tree, "BLOCKED")
-    assert current["attempt"] == "48863042074-1"
+    assert current["attempt"] == "48899304803-1"
     image = current["image_id"]
     assert re.fullmatch("sha256:[0-9a-f]{64}", image)
     observer = manager.check_role(current, "observer")
