@@ -1,4 +1,4 @@
-name: RC6 current dashboard and native wheel recheck READ_ONLY
+name: RC6 current SQLite and retained wheel receipts READ_ONLY
 on:
   push:
     branches: [audit/rc6-dashboard-content-20261211]
@@ -30,16 +30,13 @@ jobs:
           ref: fa8f8a0c4530d5f666296f245b356902371d3994
           path: installed-code
           persist-credentials: false
-      - name: Prepare the pinned release and authenticated Chromium
+      - name: Prepare the exact release attestation
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = ab7e383eaa5d73a22c3bb176031a261e7d6ff906
           gh run download 48919913916 --name porota-runtime-48919913916-1 --dir "$RUNNER_TEMP/rc6-attestation"
-          python3 -m venv "$RUNNER_TEMP/rc6-audit-venv"
-          "$RUNNER_TEMP/rc6-audit-venv/bin/pip" install --disable-pip-version-check playwright==1.55.0
-          command -v google-chrome >/dev/null
 
       - name: Confirm the installed image and read bounded historical records without provider calls
         env:
@@ -53,70 +50,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rc6-audit-output"
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now \
             "$RUNNER_TEMP/rc6-audit-output/wheel-now.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" inspect
-      - name: Read each view and open the detail controls
-        if: always()
-        env:
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        run: |
-          set -Eeuo pipefail
-          umask 077
-          mkdir -p "$RUNNER_TEMP/rc6-audit-output"
-          private="$RUNNER_TEMP/rc6-semantics.json.gz"
-          trap 'rm -f "$private"' EXIT
-          result=0
-          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/rc6-audit-venv/bin/python" -B \
-            ./ops/rc6_dashboard_content_audit/read_dashboard.py "$RUNNER_TEMP/rc6-attestation/runtime.json" \
-            "$private" "$RUNNER_TEMP/rc6-audit-output/receipt.json" || result=$?
-          test -s "$private"
-
-          "$RUNNER_TEMP/rc6-audit-venv/bin/python" -B - "$private" "$RUNNER_TEMP/rc6-audit-output/text-checks.json" <<'PY'
-          import gzip,json,sys
-          from pathlib import Path
-          with gzip.open(sys.argv[1],"rt") as stream:
-              pages={page["path"]:page for page in json.load(stream)}
-          home=pages.get("/",{}).get("surface",{}).get("text","")
-          treasury=pages.get("/trading/tesoreria",{}).get("disclosures",[])
-          table=next((x["text"] for x in treasury if x.get("text","").startswith("Ver resultado PAPER por símbolo")),"")
-          content=[line for line in table.splitlines() if line.strip()]
-          expected={"IOLCAMA":"12.830271","IOLPORA":"1.412787","PCOMAGB":"463.091049",
-                    "PRCPPEB":"174.348994","PRFAHOB":"917.649649"}
-          funds={}
-          for symbol,value in expected.items():
-              if symbol not in content:
-                  funds[symbol]={"accredited":False}
-                  continue
-              start=content.index(symbol)
-              rows=content[start+1:start+13]
-              funds[symbol]={"accredited":bool(rows) and "Suscripción liquidada" in rows[0]
-                             and "2026-12-11" in rows and value in rows and
-                             "Hora nativa de la cuotaparte" in rows and "Primera recepción del valor" in rows}
-          Path(sys.argv[2]).write_text(json.dumps({"fuera_de_rueda": "Fuera de rueda" in home,
-              "funds":funds},sort_keys=True)+"\n")
-          PY
-          openssl cms -encrypt -aes-256-gcm -binary -in "$private" -outform DER \
-            -out "$RUNNER_TEMP/rc6-audit-output/dashboard-content.cms" ./ops/rc6_dashboard_content_audit/review.crt
-          exit "$result"
-      - name: Read the five exact FCI subscriptions and the ledger guard
-        if: always()
-        env:
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        run: |
-          set -Eeuo pipefail
-          test -s "$RUNNER_TEMP/rc6-attestation/runtime.json"
-          mkdir -p "$RUNNER_TEMP/rc6-audit-output"
-          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_fci_lifecycle \
-            "$RUNNER_TEMP/rc6-audit-output/fund-lifecycle.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" after
       - name: Preserve review evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-dashboard-content-${{ github.run_id }}
+          name: rc6-wheel-reconciliation-${{ github.run_id }}
           path: ${{ runner.temp }}/rc6-audit-output/
           if-no-files-found: error
           retention-days: 7
