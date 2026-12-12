@@ -19,35 +19,21 @@ from scripts import rc6_dashboard_playwright_postdeploy as release
 
 RELATED = {
     **release.SECONDARY_ROUTES,
-    "/trading?family_view=shadow": "trading/resumen",
-    "/universo/familias?family_view=shadow": "universo/familias",
-    "/universo/familias?family_view=motores": "universo/familias",
-    "/trading?family_view=fuentes": "trading/resumen",
-    **{"/trading?family_view=fuentes&family=" + key: "trading/resumen" for key in SOURCE_FAMILIES},
-    **{execution_url("/trading", key): "trading/resumen" for key in (None, *MODEL_FAMILIES)},
-    **{"/riesgo?caja=cobros&currency=" + c: "riesgo/resumen" for c in ("ARS","USD_MEP","USD_CCL")},
-    **{"/analitica/contrafactuales?channel=resultados&"+key:"analitica/contrafactuales"
-       for key in ("engine=SCALPING","q=BBAR","rueda=2026-12-11&currency=ARS&engine=SPOT")},
+    "/trading?inversion=cartera&family=FCI&horizonte=1": "trading/resumen",
     "/trading?inversion=cartera&family=ACCIONES&q=BBAR&horizonte=3":"trading/resumen",
     "/trading?inversion=cartera&family=CEDEARS&q=AAPL&horizonte=12":"trading/resumen",
+    "/analitica/contrafactuales?channel=receipts":"analitica/contrafactuales",
+    "/analitica/contrafactuales?channel=receipt-history":"analitica/contrafactuales",
     "/analitica/contrafactuales?channel=rendimiento":"analitica/contrafactuales",
-    "/sistema/validacion": "sistema/validacion",
-    "/sistema/validacion?channel=campaign": "sistema/validacion",
-    "/sistema/evidencia": "sistema/evidencia",
-    "/analitica/contrafactuales?channel=receipts": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=receipt-history": "analitica/contrafactuales",
-    **{path: "/".join(release.CANONICAL_PATHS[path]) for path in (
-        "/trading", "/trading/equity-spot", "/trading/scalping", "/trading/renta-fija",
-        "/trading/derivados", "/trading/cauciones", "/trading/tesoreria", "/universo/familias",
-        "/universo/tradeability", "/instrumentos")},
+    "/analitica/contrafactuales?channel=profiles":"analitica/contrafactuales",
+    "/analitica/cierre-diario?rueda=2026-12-11":"analitica/cierre-diario",
+    "/universo/familias?family_view=motores": "universo/familias",
+    "/trading?family_view=shadow":"trading/resumen",
+    **{"/analitica/contrafactuales?channel=resultados&"+key:"analitica/contrafactuales"
+       for key in ("q=BBAR","engine=SCALPING","rueda=2026-12-11&currency=ARS&engine=SPOT")},
+    **{"/riesgo?caja=cobros&currency=" + c: "riesgo/resumen" for c in ("ARS","USD","USD_MEP","USD_CCL")},
     **{"/instrumentos?family="+key: "instrumentos/buscador" for key in sorted(FAMILIES)},
-    **{"/analitica/contrafactuales?channel="+key: "analitica/contrafactuales"
-       for key in ("momento", "profiles")},
-    "/trading?inversion=cartera": "trading/resumen",
-    "/trading?inversion=cartera&family=FCI": "trading/resumen",
 }
-
-
 def add_identity_routes(root, path, visits, chosen):
     # A real rendered catalog link supplies all five fields. Never construct
     # an identity from a ticker or guess the venue.
@@ -64,8 +50,7 @@ def add_identity_routes(root, path, visits, chosen):
                 and v not in {"NO_VERIFICADO","UNKNOWN"} for v in key) or key[1]!=expected or expected in chosen):
             continue
         chosen.add(expected)
-        for route in ("/instrumentos", "/instrumentos/ficha", "/instrumentos/contrato",
-                      "/instrumentos/evidencia", "/instrumentos/mercado"):
+        for route in ("/instrumentos/ficha", "/instrumentos/contrato", "/instrumentos/evidencia", "/instrumentos/mercado"):
             visits.append((route+"?"+urlencode({"identity":value}), "/".join(release.CANONICAL_PATHS[route]), True))
         break
 
@@ -174,11 +159,8 @@ def browse(base, captured, receipt):
         page.on("pageerror", lambda _: errors.append(1))
         page.goto(base + "/", wait_until="domcontentloaded", timeout=10_000)
         chosen = set()
-        visits = [(path, view, False) for path, view in release.CANONICAL_PATHS.items()
-                  if path in ("/sistema/validacion", "/universo/familias", "/sistema/workers", "/sistema/logs")]
-        visits.extend((path,view,True) for path,view in RELATED.items() if path in (
-              "/instrumentos?family=BONOS","/instrumentos?family=LETRAS","/instrumentos?family=OBLIGACIONES",
-              "/instrumentos?family=FCI","/analitica/contrafactuales?channel=receipts"))
+        visits = [(path, view, False) for path, view in release.CANONICAL_PATHS.items()]
+        visits.extend((path, view, True) for path, view in RELATED.items() if path not in release.CANONICAL_PATHS)
         results = "/analitica/contrafactuales"
         visited_offsets = {0}
         receipt["views_expected"] = len(visits)
@@ -207,6 +189,20 @@ def browse(base, captured, receipt):
                 item = {"path": path, "observed_at": clock(), "declared_view": root.get_attribute("data-view"),
                         "header": header.evaluate(TEXT), **contents(page, root, deadline)}
                 captured.append(item)
+                item["viewport"]="desktop"
+                observed["desktop_overflow"]=root.evaluate("n => Math.max(0, document.documentElement.scrollWidth-window.innerWidth)")
+                if not related or path.startswith(("/trading?inversion=", "/analitica/cierre-diario", "/analitica/contrafactuales?channel=receipts", "/sistema/validacion", "/validacion")):
+                    page.set_viewport_size({"width":800,"height":1100})
+                    try:
+                        tablet = {"path":path,"observed_at":clock(),"declared_view":item["declared_view"],"viewport":"tablet",
+                                  "header":header.evaluate(TEXT),**contents(page,root,deadline)}
+                        captured.append(tablet)
+                        observed["tablet"]={"detail_controls":tablet["detail_controls"],"details_read":len(tablet["dialogs"]),
+                             "disclosure_controls":tablet["disclosure_controls"],"disclosures_read":len(tablet["disclosures"]),
+                             "interaction_failures":tablet["failed"],
+                             "overflow":root.evaluate("n => Math.max(0,document.documentElement.scrollWidth-window.innerWidth)")}
+                    finally:
+                        page.set_viewport_size({"width":1440,"height":900})
                 observed["text_characters"] = len(item["surface"]["text"])
                 observed["detail_controls"] = item["detail_controls"]
                 observed["details_read"] = len(item["dialogs"])
@@ -236,6 +232,8 @@ def browse(base, captured, receipt):
                             visits.append((linked, "analitica/contrafactuales", True))
                             receipt["views_expected"] = len(visits)
                     targets = []
+                if following not in ("/analitica/salidas","/trading/tesoreria","/sistema/scheduler","/trading/equity-spot"):
+                    targets=[]
                 for target in targets:
                     if time.monotonic() >= deadline:
                         break
@@ -272,6 +270,7 @@ def main():
     parser.add_argument("private_capture", type=Path)
     parser.add_argument("public_receipt", type=Path)
     args = parser.parse_args()
+    assert clock().startswith("2026-12-12")
     receipt = {"state": "BLOQUEADO", "read_only": True, "views": [], "started_at": clock()}
     captured = []
     try:
@@ -287,7 +286,7 @@ def main():
         receipt["runtime_attested"] = True
         views = receipt["views"]
         if (receipt.get("families_with_exact_link") and len(views) == receipt["views_expected"] and not receipt["javascript_error_count"] and
-            all(view["verified"] and valid_view(view) and all(map(valid_view, view["second_pages"])) for view in views)):
+            all(view["verified"] and valid_view(view) and ("tablet" not in view or valid_view(view["tablet"])) and all(map(valid_view, view["second_pages"])) for view in views)):
             receipt["state"] = "OBSERVED"
     except (Error, OSError, ValueError, AssertionError):
         receipt["reason"] = "ATTESTED_DASHBOARD_READ_FAILED"
