@@ -11,23 +11,43 @@ from urllib.parse import urljoin, urlsplit
 
 from playwright.sync_api import Error, sync_playwright
 
-from rc6_trader_dashboard.family_execution import FAMILIES as MODEL_FAMILIES, execution_url
-from rc6_trader_dashboard.family_sources import FAMILIES as SOURCE_FAMILIES
+from bs_instrument_contracts import FAMILIES
+from urllib.parse import parse_qs, urlencode
 from scripts import rc6_dashboard_playwright_postdeploy as release
 
-
 RELATED = {
-    **release.SECONDARY_ROUTES,
-    "/trading?family_view=shadow": "trading/resumen",
-    "/universo/familias?family_view=shadow": "universo/familias",
-    "/universo/familias?family_view=motores": "universo/familias",
-    "/trading?family_view=fuentes": "trading/resumen",
-    **{"/trading?family_view=fuentes&family=" + key: "trading/resumen" for key in SOURCE_FAMILIES},
-    **{execution_url("/trading", key): "trading/resumen" for key in (None, *MODEL_FAMILIES)},
-    **{"/analitica/contrafactuales?channel=" + key: "analitica/contrafactuales"
-       for key in ("rendimiento", "receipts", "receipt-history", "momento", "profiles")},
-    **{"/riesgo?caja=cobros&currency=" + c: "riesgo/resumen" for c in ("ARS","USD_MEP","USD_CCL")},
+    **{path: "/".join(release.CANONICAL_PATHS[path]) for path in (
+        "/trading", "/trading/equity-spot", "/trading/scalping", "/trading/renta-fija",
+        "/trading/derivados", "/trading/cauciones", "/trading/tesoreria", "/universo/familias",
+        "/universo/tradeability", "/instrumentos")},
+    **{"/instrumentos?family="+key: "instrumentos/buscador" for key in sorted(FAMILIES)},
+    **{"/analitica/contrafactuales?channel="+key: "analitica/contrafactuales"
+       for key in ("momento", "profiles")},
 }
+
+
+def add_identity_routes(root, path, visits, chosen):
+    # A real rendered catalog link supplies all five fields. Never construct
+    # an identity from a ticker or guess the venue.
+    expected = parse_qs(urlsplit(path).query).get("family", [None])[0]
+    for link in root.locator("a[href^='/instrumentos/ficha?']").all():
+        value = parse_qs(urlsplit(link.get_attribute("href") or "").query).get("identity", [None])[0]
+        if not value or len(value)>400:
+            continue
+        try:
+            key = json.loads(value)
+        except ValueError:
+            continue
+        if (not isinstance(key,list) or len(key)!=5 or not all(isinstance(v,str) and v.strip()
+                and v not in {"NO_VERIFICADO","UNKNOWN"} for v in key) or key[1]!=expected or expected in chosen):
+            continue
+        chosen.add(expected)
+        for route in ("/instrumentos", "/instrumentos/ficha", "/instrumentos/contrato",
+                      "/instrumentos/evidencia", "/instrumentos/mercado"):
+            visits.append((route+"?"+urlencode({"identity":value}), "/".join(release.CANONICAL_PATHS[route]), True))
+        break
+
+
 TEXT = """root => {
     const visible = node => node.getClientRects().length &&
         getComputedStyle(node).visibility === 'visible' &&
@@ -127,12 +147,13 @@ def browse(base, captured, receipt):
         errors = []
         page.on("pageerror", lambda _: errors.append(1))
         page.goto(base + "/", wait_until="domcontentloaded", timeout=10_000)
-        visits = [(path, view, False) for path, view in release.CANONICAL_PATHS.items()]
+        chosen = set()
+        visits = []
         visits.extend((path, view, True) for path, view in RELATED.items())
         receipt["views_expected"] = len(visits)
         receipt["browser"] = browser.version
         for path, view, related in visits:
-            observed = {"path": path, "menu_click_verified": False, "verified": False, "related": related}
+            observed = {"path": urlsplit(path).path if "identity=" in path else path, "menu_click_verified": False, "verified": False, "related": related}
             receipt["views"].append(observed)
             if time.monotonic() >= deadline:
                 observed["error"] = "AUDIT_WINDOW_ELAPSED"
@@ -148,6 +169,9 @@ def browse(base, captured, receipt):
                 if not observed["verified"]:
                     continue
                 root = page.locator("#terminal-content")
+                if path.startswith("/instrumentos?family="):
+                    add_identity_routes(root, path, visits, chosen)
+                    receipt["views_expected"] = len(visits)
                 header = page.locator("#terminal-header")
                 item = {"path": path, "observed_at": clock(), "declared_view": root.get_attribute("data-view"),
                         "header": header.evaluate(TEXT), **contents(page, root, deadline)}
@@ -188,6 +212,8 @@ def browse(base, captured, receipt):
             except (Error, ValueError):
                 observed["error"] = "DASHBOARD_VIEW_READ_FAILED"
                 page.keyboard.press("Escape")
+        receipt["families_with_exact_link"] = sorted(chosen)
+        receipt["families_without_exact_link_on_first_page"] = sorted(set(FAMILIES)-chosen)
         receipt["javascript_error_count"] = len(errors)
 
 
@@ -207,6 +233,7 @@ def main():
     captured = []
     try:
         runtime = release.decode_receipt(args.runtime.read_bytes())
+        assert runtime["deployment_sha"] == "277659d2fa458f6ac377045202bcf841476b2905" and runtime["source_tree"] == "e93437a61f39168efdaea144297c0ad8692434a3"
         expected = release.coordinates(runtime)
         release.validate_runtime_receipt(runtime, expected, 0)
         receipt.update({key: expected[key] for key in ("source_sha", "source_tree", "image_id", "attempt")})
@@ -216,7 +243,7 @@ def main():
         receipt["real_orders_sent"] = 0
         receipt["runtime_attested"] = True
         views = receipt["views"]
-        if (len(views) == receipt["views_expected"] and not receipt["javascript_error_count"] and
+        if (receipt.get("families_with_exact_link") and len(views) == receipt["views_expected"] and not receipt["javascript_error_count"] and
             all(view["verified"] and valid_view(view) and all(map(valid_view, view["second_pages"])) for view in views)):
             receipt["state"] = "OBSERVED"
     except (Error, OSError, ValueError, AssertionError):
