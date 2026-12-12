@@ -16,13 +16,12 @@ from urllib.parse import parse_qs, urlencode
 from scripts import rc6_dashboard_playwright_postdeploy as release
 
 RELATED = {
-    **{path: "/".join(release.CANONICAL_PATHS[path]) for path in (
-        "/trading", "/trading/equity-spot", "/trading/scalping", "/trading/renta-fija",
-        "/trading/derivados", "/trading/cauciones", "/trading/tesoreria", "/universo/familias",
-        "/universo/tradeability", "/instrumentos")},
-    **{"/instrumentos?family="+key: "instrumentos/buscador" for key in sorted(FAMILIES)},
-    **{"/analitica/contrafactuales?channel="+key: "analitica/contrafactuales"
-       for key in ("momento", "profiles")},
+    "/sistema/validacion": "sistema/validacion",
+    "/sistema/validacion?channel=campaign": "sistema/validacion",
+    "/sistema/evidencia": "sistema/evidencia",
+    "/analitica/contrafactuales?channel=receipts": "analitica/contrafactuales",
+    "/analitica/contrafactuales?channel=receipt-history": "analitica/contrafactuales",
+
 }
 
 
@@ -243,7 +242,7 @@ def main():
         receipt["real_orders_sent"] = 0
         receipt["runtime_attested"] = True
         views = receipt["views"]
-        if (receipt.get("families_with_exact_link") and len(views) == receipt["views_expected"] and not receipt["javascript_error_count"] and
+        if (sum(x["detail_controls"] for x in views if x["path"]=="/sistema/validacion")>=12 and len(views) == receipt["views_expected"] and not receipt["javascript_error_count"] and
             all(view["verified"] and valid_view(view) and all(map(valid_view, view["second_pages"])) for view in views)):
             receipt["state"] = "OBSERVED"
     except (Error, OSError, ValueError, AssertionError):

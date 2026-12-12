@@ -1,4 +1,4 @@
-name: RC6 catalog freshness and identity panel READ_ONLY
+name: RC6 milestone evidence M0 to M11 READ_ONLY
 on:
   push:
     branches: [audit/rc6-278-catalog-20261212]
@@ -41,26 +41,7 @@ jobs:
           "$RUNNER_TEMP/rc6-audit-venv/bin/pip" install --disable-pip-version-check playwright==1.55.0
           command -v google-chrome >/dev/null
 
-      - name: Confirm the installed image and read bounded historical records without provider calls
-        env:
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        run: |
-          set -Eeuo pipefail
-          umask 077
-          mkdir -p "$RUNNER_TEMP/rc6-audit-output"
-          umask 077
-          private="$RUNNER_TEMP/rc6-wheel.json"
-          trap 'rm -f "$private" "$private.gz"' EXIT
-          result=0
-          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$private" "$RUNNER_TEMP/rc6-attestation/runtime.json" inspect || result=$?
-          gzip -f "$private"
-          openssl cms -encrypt -aes-256-gcm -binary -in "$private.gz" -outform DER -out "$RUNNER_TEMP/rc6-audit-output/wheel.cms" ./ops/rc6_dashboard_content_audit/review.crt
-          exit "$result"
-      - name: Read each view and open the detail controls
-        if: always()
+      - name: Read each milestone and all criterion texts
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
