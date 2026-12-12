@@ -77,16 +77,19 @@ def decision_detail(row):
 
 CATALOG = fields("symbol|Ticker;family|Familia;readiness|Aptitud de catálogo|status;market|Mercado;currency|Moneda;settlement|Settlement")
 CATALOG_DETAIL = fields("catalog_reason|Motivo de aptitud;identity_source|Origen de la identidad;"
-                        "settlement_source|Evidencia del plazo;status|Estado del catálogo|status;"
+                        "settlement_source|Evidencia del plazo;status|Estado del inventario de origen;"
                         "readiness_as_of|Evaluación de catálogo|datetime;last_seen_at|Último registro del catálogo|datetime;"
-                        "freshness|Vigencia de la ficha|status")
+                        "origin_age|Antigüedad del inventario de origen")
 CATALOG_OPTIONAL = fields("description|Descripción;strategy_route|Ruta registrada en la ficha;"
                           "metadata|Datos publicados en la ficha;"
+                          "catalog_control_source|Fuente del control de identidad;"
                           "iol_asset_received_at|Recepción de la ficha IOL|datetime;"
                           "iol_settlement_received_at|Prueba IOL del plazo exacto|datetime;"
                           "iol_catalog_freshness|Vigencia de la confirmación IOL|status;"
                           "iol_catalog_rejected_at|Rechazo de identidad IOL|datetime;"
-                          "catalog_scope_reason|Fuente de la ficha")
+                          "reviewed_at|Última revisión del colector IOL|datetime;"
+                          "review_reason|Resultado de la revisión IOL;review_contract_reason|Resultado contractual IOL;"
+                          "catalog_scope_reason|Alcance del control")
 
 
 def catalog_detail(row):

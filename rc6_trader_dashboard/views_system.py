@@ -108,7 +108,9 @@ def render(p, destination, tab):
                                + str(cut.get("reason") or "Sin recibo del lector."))
         return (f"<section class='panel' id='evidencia-ordenes-reales'><h2>Evidencia de órdenes reales</h2>"
                 f"<p>{e(receipt)}</p></section>"
-                "<section class='panel'><h2>Validación — Camino a Producción</h2>"
+                "<section class='panel'><h2>Validación PAPER</h2>"
+                "<p>Los hitos separan implementación, revisión actual y campaña de poscierre. "
+                "M10 y M11 mantienen el bloqueo de órdenes reales.</p>"
                 "<a class='text-link' href='/sistema/validacion'>Ver hitos M0–M11</a></section>"
                 "<section class='panel' id='evidencia-selector-shadow'><h2>Selector SHADOW</h2>"
                 + selector_evidence + "</section>"

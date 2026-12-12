@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ import rc6_validation_dynamic as dynamic
 from em_validation_campaign_rc6 import MILESTONE_BY_CODE, load_records
 from rc6_scheduler_snapshot import instant
 from rc6_validation_runtime import IDENTITY, bind_deploy, criterion, read_object, technical_observations
+from rc6_validation_review import current_review
 from rc6_preopen_freshness_audit import previous_expected_byma_session
 from rc6_postclose_source_contract import observed_current_source, postclose_eod_receipt, verified_current_source
 from co_market_sessions_hf6 import BYMA_PAPER_SPOT_OPEN, byma_eod_publication_floor
@@ -292,6 +294,7 @@ def _daily_evidence(root, *, now, marker):
     if (not marker or not isinstance(bound, dict) or not installed or not stamp
             or not installed <= stamp <= now or stamp.astimezone(TZ_AR).date() != now.astimezone(TZ_AR).date()
             or value.get("schema_version") != SCHEMA_VERSION
+            or value.get("source") != "rc6-validation-projection-worker"
             or value.get("audit_kind") not in {"DAILY_READ_ONLY", "DEEP_READ_ONLY"}
             or value.get("ledger_status") == "VERIFY_ERROR"
             or any(bound.get(key) != marker[key] for key in IDENTITY)):
@@ -302,20 +305,23 @@ def _daily_evidence(root, *, now, marker):
     return {"status": "OBSERVADO", "observed_at": stamp.isoformat(), "release": bound,
             "source": COMPACT_NAME,
             "milestones": {code: _grade_at_cut({**row, "milestone": code}, now=now, published=stamp,
-                                               current=True, release=bound, schema=SCHEMA_VERSION)
+                                               current=True, release=bound, schema=SCHEMA_VERSION,
+                                               installed=installed)
                            for code, row in rows.items()
                            if code in MILESTONE_BY_CODE and code not in dynamic.FUTURE_MILESTONES
                            and isinstance(row, dict)}}
 
 
-def _grade_at_cut(row, *, now, published, current, release, schema):
+def _grade_at_cut(row, *, now, published, current, release, schema, installed=None):
     row = dict(row)
     status = row.get("claim_status")
     evidence = row.get("evidence_status")
     checks = row.get("criteria_evidence")
     checks = checks if isinstance(checks, dict) else {}
     evaluated = instant(row.get("evaluated_at"))
-    valid_evaluation = bool(published and evaluated and evaluated <= published <= now)
+    valid_evaluation = bool(published and evaluated and evaluated <= published <= now
+                            and (not current or not installed or installed <= evaluated)
+                            and (not current or evaluated.astimezone(TZ_AR).date() == now.astimezone(TZ_AR).date()))
     evidence_cut = min(now, evaluated or now, published or now)
     if schema < SCHEMA_VERSION:
         # Legacy grades had a row-wide timestamp which could be inherited or
@@ -330,7 +336,8 @@ def _grade_at_cut(row, *, now, published, current, release, schema):
         if not isinstance(check, dict):
             continue
         clock = instant(check.get("observed_at"))
-        if (clock is None or clock > evidence_cut
+        if (not valid_evaluation or clock is None or clock > evidence_cut or (current and installed and clock < installed)
+                or not isinstance(check.get("source"), str) or not check["source"].strip()
                 or check.get("source_sha") != release.get("candidate_sha")
                 or check.get("deployment_sha") != release.get("deployment_sha")):
             if check.get("status") in {"VERIFICADO", "OBSERVADO", "DEGRADADO", "INCUMPLIDO"}:
@@ -348,8 +355,11 @@ def _grade_at_cut(row, *, now, published, current, release, schema):
             row.update(claim_status="STALE", evidence_status="STALE")
             if row.get("state") in {"GREEN", "RED"}:
                 row["state"] = "YELLOW"
-    elif row.get("evidence_status") == "CURRENT" and filtered != checks:
+    elif evidence == "CURRENT" or status == "VERIFIED_CURRENT" or row.get("state") == "GREEN":
+        # A cached percentage, even on a correctly bound snapshot, is not
+        # authority. Recompute against the complete required set on every read.
         row = dynamic.grade(row, filtered, evidence_ref=row.get("evidence_ref"))
+        filtered = row["criteria_evidence"]
     if row.get("evidence_status") != "CURRENT":
         row.update(compliance_pct=None, evidence_at=None)
     row["criteria_evidence"] = filtered
@@ -388,7 +398,8 @@ def read(root=None, *, data=None, now=None):
     }
     if value is None or value.get("schema_version") not in {3, SCHEMA_VERSION}:
         pending = {code: dynamic.policy_block({"milestone": code}) for code in dynamic.FUTURE_MILESTONES}
-        return {**live, "milestones": pending, "snapshot_status": "UNAVAILABLE", "summary": dynamic.summary(pending)}
+        return {**live, "milestones": pending, "snapshot_status": "UNAVAILABLE", "summary": dynamic.summary(pending),
+                "current_review": current_review(live, {}, marker, now, db)}
 
     release = value.get("release")
     release = release if isinstance(release, dict) else {}
@@ -409,7 +420,10 @@ def read(root=None, *, data=None, now=None):
         gaps.append("La campaña pertenece a otra rueda")
     if not business:
         gaps.append("Sin rueda PAPER normal en la fecha ART" if reason == "NON_TRADING_DAY" else "Calendario operativo sin verificar")
-    if value.get("audit_kind") != "POSTCLOSE_READ_ONLY" or value.get("ledger_status") != "FULLY_VERIFIED":
+    if (value.get("audit_kind") != "POSTCLOSE_READ_ONLY" or value.get("ledger_status") != "FULLY_VERIFIED"
+            or value.get("source") != "rc6-validation-projection-worker"
+            or not re.fullmatch(r"[0-9a-f]{64}", str(value.get("ledger_head_sha256") or ""))
+            or any(not isinstance(value["milestones"].get(code), dict) for code in MILESTONE_BY_CODE)):
         gaps.append("Falta el recibo encadenado de campaña")
     if not marker:
         gaps.append("Falta un recibo instalado vinculado a esta fuente y árbol")
@@ -423,9 +437,10 @@ def read(root=None, *, data=None, now=None):
             gaps.append("Difieren del release instalado " + ", ".join(mismatch))
     current = not gaps
     rows = {code: _grade_at_cut({**row, "milestone": code}, now=now, published=published, current=current, release=release,
-                               schema=value["schema_version"])
+                               schema=value["schema_version"], installed=installed)
             for code, row in value["milestones"].items() if isinstance(row, dict)}
     for code in dynamic.FUTURE_MILESTONES:
         rows[code] = dynamic.policy_block({**rows.get(code, {}), "milestone": code})
     return {**value, **live, "milestones": rows, "summary": dynamic.summary(rows),
+            "current_review": current_review(live, rows if current else {}, marker, now, db),
             "snapshot_status": "CURRENT" if current else "STALE", "freshness_reasons": gaps}

@@ -14,12 +14,14 @@ from cf_sale_settlement import modeled_sale_settlement_date
 from co_market_sessions_hf6 import TZ, byma_paper_spot_open
 from iol_rest_readonly_rc6 import SYMBOL
 from rc6_fixed_income_iol_evidence import MAX_BOOK_AGE_SECONDS
+from rc6_iol_debt_nominals import valid_nominal_provenance
 from rc6_iol_family_reference import iol_payment_currency
 from rc6_multisource_discovery import (
     FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256, canonical_family, canonical_market,
     canonical_settlement, dated_family_source_record,
 )
 from rc6_performance.costs import paper_cost_contract
+from rc6_shadow_runtime import debt_issuer
 
 
 MARKET_FILE = Path(__file__).with_name("debt_market_20261205.json")
@@ -28,6 +30,8 @@ SCHEDULE_FILE = Path(__file__).with_name("debt_schedule_coverage_20261205.json")
 SCHEDULE_SHA256 = "2c2f83399cd2b45249713e804182513760e33f12082fad5bfa883ba4968c412e"
 SUPPLEMENT_FILE = Path(__file__).with_name("debt_schedule_coverage_20261212.json")
 SUPPLEMENT_SHA256 = "c7df5a96ef3c190c86ecf919f46fb790b5fc31f10b15b3f04977524575f628cc"
+ADAPTIVE_FILE = Path(__file__).with_name("debt_schedule_adaptive_20261212.json")
+ADAPTIVE_SHA256 = "2b8684e38584f550f4435a27b16fa9b33ea4272a855d1ce20cafd85a7874ffcf"
 OBSERVED = "OBSERVED_INPUT_MODEL"
 REPLAY = "HISTORICAL_REPLAY"
 FAMILIES = ("BONOS", "LETRAS", "OBLIGACIONES")
@@ -72,7 +76,7 @@ def _source_date(raw):
         raise ValueError("FI_SHADOW_CLOCK_OUT_OF_RANGE") from None
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=3)
 def _coverage(path=SCHEDULE_FILE, digest=SCHEDULE_SHA256):
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != digest:
@@ -89,13 +93,15 @@ def _coverage(path=SCHEDULE_FILE, digest=SCHEDULE_SHA256):
 def _coverage_at(at):
     """A later provider lookup cannot retroactively fill an earlier decision."""
     coverage = _coverage().copy()
-    for key, row in _coverage(SUPPLEMENT_FILE, SUPPLEMENT_SHA256).items():
-        if _source_date(row["known_at"]) > at:
-            continue
-        prior = coverage.get(key)
-        # An unavailable endpoint is not a contradiction of prior economics.
-        if "record" in row or not prior or "record" not in prior:
-            coverage[key] = row
+    for path, digest in ((SUPPLEMENT_FILE, SUPPLEMENT_SHA256), (ADAPTIVE_FILE, ADAPTIVE_SHA256)):
+        for key, row in _coverage(path, digest).items():
+            known = _source_date(row["known_at"])
+            prior = coverage.get(key)
+            if known > at or (prior and _source_date(prior["known_at"]) > known):
+                continue
+            # An unavailable endpoint is not a contradiction of prior economics.
+            if "record" in row or not prior or "record" not in prior:
+                coverage[key] = row
     return coverage
 
 
@@ -197,10 +203,34 @@ _FLOW_CONFLICTS = {
     "FLOW_TOTAL_MISMATCH": "FI_SHADOW_IOL_FLOW_TOTAL_MISMATCH",
     "FLOW_DATE_OR_PERIOD_MISMATCH": "FI_SHADOW_IOL_FLOW_DATE_OR_PERIOD_MISMATCH",
     "FLOW_PERIOD_SEQUENCE_INVALID": "FI_SHADOW_IOL_FLOW_PERIOD_SEQUENCE_INVALID",
+    "FLOW_DATE_OUTSIDE_CONTRACT": "FI_SHADOW_IOL_FLOW_DATE_OUTSIDE_CONTRACT",
+    "FLOW_SETTLEMENT_MISMATCH": "FI_SHADOW_IOL_FLOW_SETTLEMENT_MISMATCH",
+    "FLOW_SINGLE_PAYMENT_UNVERIFIED": "FI_SHADOW_IOL_FLOW_SINGLE_PAYMENT_UNVERIFIED",
 }
 
 
 def _schedule(matched, source, key, fallback, at):
+    """Enforce issuer checks on the selected receipt, including archived and prior terms."""
+    if fallback and len(matched) == 1:
+        try:
+            debt_issuer.check_terms(key, fallback, at)
+        except debt_issuer.IssuerConflict:
+            # A wrong maturity must not permanently veto its own repair.
+            # Require a complete newer receipt rather than borrowing any
+            # price basis, lot, maturity or payment from the rejected one.
+            analytics = matched[0].get("fixed_income_analytics")
+            flows = analytics.get("flows") if isinstance(analytics, dict) else None
+            if isinstance(flows, dict) and flows:
+                received = _source_date(flows.get("received_at"))
+                if _source_date(fallback["known_at"]) < received <= at:
+                    if _key(matched[0]) != key:
+                        raise ValueError("FI_SHADOW_SCHEDULE_IDENTITY_MISMATCH")
+                    fallback = None
+    terms = _provider_schedule(matched, source, key, fallback, at)
+    return debt_issuer.check_terms(key, terms, at)
+
+
+def _provider_schedule(matched, source, key, fallback, at):
     """Prefer an exact, later reconciled MCP schedule when the mounted collector supplies one."""
     if not matched:
         if fallback is None:
@@ -234,7 +264,7 @@ def _schedule(matched, source, key, fallback, at):
             matched[0].get("transport", source) != "IOL_MCP"):
         raise ValueError("FI_SHADOW_FLOW_PROVENANCE_UNVERIFIED")
     if (not isinstance(flows, dict) or analytics.get("provider_flow_status") != "RECONCILED_PROVIDER_CALCULATION" or
-            flows.get("source") != "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION" or
+            not valid_nominal_provenance(analytics, matched[0].get("financial_contract_v17")) or
             flows.get("unit") != "CASH_PER_NOMINAL" or flows.get("entry_authority") is not False):
         raise ValueError("FI_SHADOW_FLOW_UNITS_UNVERIFIED")
     received = _source_date(flows.get("received_at"))
@@ -279,6 +309,7 @@ def _schedule(matched, source, key, fallback, at):
             any(row.get("currency") != currency or _number(row["amount"]) <= 0 for row in rows)):
         raise ValueError("FI_SHADOW_FLOW_CONFLICT")
     result = {**fallback, "flows": rows, "known_at": known.isoformat(), "source_at": earliest.isoformat(),
+              "isin": matched[0].get("isin") or analytics.get("isin"),
               "reference": "IOL_FAMILY_REFERENCE:" + key[0] + ":" + received.isoformat()}
     # Coupon geography and yields belong to their source trading series.
     # Drop any dated yield when the new observation does not support it.
@@ -293,14 +324,13 @@ def _schedule(matched, source, key, fallback, at):
             raise ValueError("FI_SHADOW_LOT_MISMATCH")
         proof = contract.get("fixed_income_evidence") or {}
         if (not isinstance(proof, dict) or
-                any(proof.get(k) is None for k in ("iol_lot_price", "iol_unit_price", "amount_invested_ars")) or
-                contract.get("metadata_source") != "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL"):
+                any(proof.get(k) is None for k in ("iol_lot_price", "iol_unit_price", "amount_invested_ars"))):
             raise ValueError("FI_SHADOW_QUOTE_BASIS_UNVERIFIED")
         lot = fallback["lot"]
         if (tuple(contract.get(k) for k in ("family", "market", "currency", "settlement")) != tuple(key[1:]) or
                 _number(contract.get("cash_multiplier")) * lot != 1 or
                 proof.get("quote_basis") != "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK" or
-                _number(proof.get("quote_basis_nominal")) != lot or _number(proof.get("simulated_nominals")) != 1):
+                _number(proof.get("quote_basis_nominal")) != lot):
             raise ValueError("FI_SHADOW_LOT_MISMATCH")
         if _maturity_day(proof.get("maturity_date")) != result["maturity"]:
             raise ValueError("FI_SHADOW_FLOW_CONFLICT")
@@ -328,7 +358,7 @@ def _archived_schedule(receipt, key, at):
         return None
     if tuple(receipt["identity"]) != key or _key(receipt["record"]) != key:
         raise ValueError("FI_SHADOW_SCHEDULE_IDENTITY_MISMATCH")
-    terms = _schedule([receipt["record"]], "IOL_MCP", key, None, at)
+    terms = _provider_schedule([receipt["record"]], "IOL_MCP", key, None, at)
     terms["reference"] = receipt.get("schedule_sha256", SCHEDULE_SHA256) + ":" + key[0]
     return terms
 
@@ -654,6 +684,11 @@ def evaluate(sources, as_of):
                 active.setdefault(tuple(identity), []).append(row)
     missing = {"lot": None, "known_at": None, "source_at": None, "flows": [], "reference": None}
     coverage = _coverage_at(at)
+    # Publish each new review, including rejections without a book. This
+    # does not insert anything into the PPI catalog or authorize trading.
+    for key, receipt in coverage.items():
+        if receipt["schedule_sha256"] in (SUPPLEMENT_SHA256, ADAPTIVE_SHA256):
+            dated_candidates.setdefault(key, _source_date(receipt["known_at"]))
     books = snapshot.get("fixed_income_shadow_books") or {}
     quoted = set()
     if isinstance(books, dict):
@@ -666,9 +701,12 @@ def evaluate(sources, as_of):
         receipt = coverage.get(key)
         opened = active.get(key, [])
         case = _row(key, day, OBSERVED, base or missing)
+        terms, issuer_conflict = None, None
         if not base and key in dated_candidates:
             case["source_at"] = dated_candidates[key].isoformat()
-            case["evidence"].update(identity_source=FAMILY_SOURCE_RECORD_SHA256,
+            origin = (receipt["schedule_sha256"] if receipt and
+                      _source_date(receipt["known_at"]) == dated_candidates[key] else FAMILY_SOURCE_RECORD_SHA256)
+            case["evidence"].update(identity_source=origin,
                                     identity_known_at=case["source_at"])
         try:
             if key[2:] != ("BYMA", "ARS", "A-24HS"):
@@ -692,6 +730,12 @@ def evaluate(sources, as_of):
             case = _step(case, key, terms, at, book, opened[0] if opened else None)
         except (TypeError, KeyError, ValueError, ArithmeticError) as exc:
             reason = str(exc) if str(exc).startswith("FI_SHADOW_") else "FI_SHADOW_EVIDENCE_INVALID"
+            if isinstance(exc, debt_issuer.IssuerConflict):
+                issuer_conflict = exc
+                case = _row(key, day, OBSERVED, missing)
+                case["source_at"] = exc.known_at
+                case["evidence"].update(schedule_check=exc.reference,
+                                        issuer_reference_sha256=debt_issuer.ISSUER_SHA256)
             if isinstance(exc, _RejectedSchedule):
                 case = _row(key, day, OBSERVED, missing)
                 case["source_at"] = exc.received.isoformat()
@@ -707,6 +751,13 @@ def evaluate(sources, as_of):
                 case = {**opened[0], "detail": {**opened[0]["detail"], "last_hold_reason": reason}}
             else:
                 case["reason"] = reason
+        hold = case["reason"] if case["state"] == "HOLD" else case["detail"].get("last_hold_reason")
+        review = debt_issuer.investment_review(key, at, day, terms, receipt, hold, issuer_conflict)
+        case["detail"]["investment_review"] = review
+        if issuer_conflict:
+            case["source_at"] = review["known_at"]
+            case["detail"].update(projected_payment=None, projected_payments_remaining=0,
+                                  model_tir_at_reference=None, tir_source_at=None, tir_currency=None)
         cases.append(case)
     for family in FAMILIES:
         if not any(row["family"] == family for row in cases):

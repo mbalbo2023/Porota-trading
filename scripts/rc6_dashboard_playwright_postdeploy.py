@@ -164,6 +164,9 @@ def container_report_bytes(docker, current, kind):
 SECONDARY_ROUTES = {"/validacion": "sistema/validacion", "/sistema/validacion?channel=campaign": "sistema/validacion",
                     "/sistema/scheduler?offset=20": "sistema/scheduler",
                     "/trading/cauciones?caucion_view=decisiones": "trading/cauciones",
+                    "/trading?inversion=cartera": "trading/resumen",
+                    "/trading?inversion=cartera&family=FCI": "trading/resumen",
+                    "/analitica/contrafactuales?channel=momento": "analitica/contrafactuales",
                     "/analitica/contrafactuales?channel=gates": "analitica/contrafactuales",
                     "/analitica/contrafactuales?channel=exits": "analitica/contrafactuales"}
 UNKNOWN_AUDIT = r"""root => {
@@ -856,6 +859,18 @@ def audit_milestones(page, receipt, *, expected=None):
                 groups.setdefault(kind, {})[key] = check
             validate_milestone_contract(code, groups, expected.get(code) if expected is not None else None)
             receipt["milestone_semantics"][code] = groups
+            control = panel.locator(f"[data-review-progress='{code}'] [data-review-state]")
+            require(control.count() == 1, "DASHBOARD_MILESTONE_CURRENT_STATUS")
+            verdict = control.get_attribute("data-review-state")
+            review = dialog.locator("[data-evidence-kind='review-criterion']").evaluate_all(
+                "nodes=>nodes.map(n=>[n.dataset.criterion,n.dataset.status,n.dataset.reviewSource])")
+            if code in ("M10", "M11"):
+                require(verdict == "BLOCKED_BY_POLICY", "DASHBOARD_REAL_POLICY_STATUS")
+            if verdict == "VERIFIED_CURRENT":
+                require({r[0] for r in review} == set(groups["campaign-criterion"]) and
+                        all(r[1] == "VERIFICADO" and (code != "M1" or r[2] == "RUNTIME") for r in review),
+                        "DASHBOARD_MILESTONE_FALSE_COMPLETION")
+            receipt.setdefault("milestone_reviews", {})[code] = {"status": verdict, "criteria": review}
             if code == "M1":
                 selector = "[data-criterion='real_orders_sent=0']"
                 require(dialog.locator("[data-evidence-kind='campaign-criterion']" + selector).count() == 1,
@@ -894,6 +909,17 @@ def audit_learning_receipts(page, base_url, receipt, *, installed=False, milesto
     for label in ("Motor actual", "Agresivo", "Conservador"):
         expect(comparison.get_by_role("columnheader", name=label, exact=True)).to_be_visible()
     learning["decision_comparison_visible"] = True
+    results = page.locator("#profile-outcomes")
+    if results.count():
+        count = int(results.get_attribute("data-comparable"))
+        learning["profile_comparison"] = {"session": results.get_attribute("data-session"),
+                                          "comparable": count,
+                                          "panels": results.locator("[data-comparison-profile]").count()}
+        if count:
+            for role in ("aggressive", "balanced", "conservative"):
+                require(results.locator(f"[data-comparison-profile='{role}']").count() > 0,
+                        "DASHBOARD_PROFILE_SUMMARY_INCOMPLETE")
+            expect(comparison.get_by_role("columnheader", name="Balanceado", exact=True)).to_be_visible()
     navigation = page.get_by_role("navigation", name="Aprendizaje", exact=True)
     returns = navigation.get_by_role("link", name="Rendimiento real", exact=True)
     response = click_document(page, returns, path + "?channel=rendimiento", learning.setdefault("returns_navigation", {}))
@@ -1394,6 +1420,26 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
                 response = page.goto(base_url + path, wait_until="domcontentloaded", timeout=6_000)
                 secondary_results[path] = bool(response and response.status == 200 and
                     page.locator("#terminal-content").get_attribute("data-view") == view)
+                if path.startswith("/trading?inversion=cartera"):
+                    require(secondary_results[path] and page.locator("#investment-families details").count() == 10,
+                            "DASHBOARD_PORTFOLIO_FAMILIES")
+                    page.locator("#goal-cash").fill("125")
+                    page.locator("#goal-reserve").fill("25")
+                    page.locator("#goal-target").fill("110")
+                    page.locator("#goal-calculate").click()
+                    expected_rate = "tasa efectiva anual neta requerida 10,00 %"
+                    require(expected_rate in page.locator("#goal-result").inner_text(), "DASHBOARD_GOAL_RATE")
+                    if path.endswith("family=FCI"):
+                        rows = page.locator("#investment-screen [data-investment-series]")
+                        if installed or rows.count():
+                            require(rows.count() > 0, "DASHBOARD_FUND_SERIES")
+                            rows.first.locator("summary").click()
+                            require("Cobertura anual" in rows.first.inner_text(), "DASHBOARD_FUND_SERIES_DETAIL")
+                        else:
+                            # The pinned 5 October fixture predates the 5 December IOL archive.
+                            require("No se encontraron cierres" in page.locator("#investment-screen").inner_text(),
+                                    "DASHBOARD_FUND_SERIES_LOOKAHEAD")
+                        receipt["investment"] = {"fund_rows": rows.count(), "families": 10, "goal_rate": True}
                 secondary_checks.append(page.locator("body").evaluate(UNKNOWN_AUDIT))
             receipt["secondary_routes"] = secondary_results
             receipt["secondary_unverified_labels"] = unknown_rollup(secondary_checks)

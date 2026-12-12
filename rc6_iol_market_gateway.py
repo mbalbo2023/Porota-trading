@@ -1570,6 +1570,7 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
             raise ValueError("IOL_GATEWAY_REFERENCE_METHOD_DENIED")
         super().__init__(socket_path=iol_gateway_socket_path(database), timeout_seconds=5)
         self.consumer, self.allow_renew = consumer, allow_renew
+        self.catalog_asset_receipts = {}
         self.calls_total = self.calls_429 = self.calls_oauth = 0
 
     def call(self, method, arguments):
@@ -1665,4 +1666,11 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             self.calls_total = self.calls_429 = self.calls_oauth = "NO_VERIFICADO"
             raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED") from exc
+        # Keep the native clock and digest for a passive catalog witness.
+        # Never refresh either field from a cache publication timestamp.
+        if (self.consumer == "collector" and method in {"get_asset_info", "get_fci_asset_info"}
+                and arguments["market"] == "BCBA"):
+            self.last_reference_receipt = {"provider": SOURCE, "session_generation": generation,
+                                           **body, "receipt_sha256": response["receipt_sha256"]}
+            self.catalog_asset_receipts[arguments["symbol"]] = self.last_reference_receipt
         return body["payload"]

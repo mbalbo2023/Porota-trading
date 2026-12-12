@@ -1,5 +1,6 @@
 """Readiness, eligibility, tradeability and discovery remain separate."""
 from .components import fields, metric, number
+from .catalog_controls import CATALOG_CLOCK_NOTE
 from .datasets import shadow_rows, family_summary
 from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, capacity_columns, CAPACITY_DETAIL, committed_funnel
 from .views_trading import (FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, routing_options,
@@ -28,7 +29,7 @@ def render(p, destination, tab):
         return committed_funnel(p) + "<div class='metric-grid'>" + catalog + "</div>" + render_table(
             p, destination, tab, inventory, "Inventario y aptitud de catálogo por familia", columns,
             FAMILY_CATALOG_DETAIL, aggregate=True,
-            note="La fecha de cada fila corresponde a su último chequeo de catálogo. Las decisiones y posiciones de la rueda se consultan en En Vivo.")
+            note=CATALOG_CLOCK_NOTE + " El detalle distingue los controles de cada familia. El total de una fecha sólo cubre sus variantes.")
     if tab == "familias":
         iol = getattr(p, "market_provider", None) == "IOL_REST"
         if iol and p.filters.get("family_view") != "shadow":

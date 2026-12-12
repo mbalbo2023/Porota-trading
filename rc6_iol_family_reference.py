@@ -6,7 +6,7 @@ Persists evidence with provenance; missing terms remain missing.
 from __future__ import annotations
 import json, os, sqlite3, math, re, time
 from contextlib import closing
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -14,6 +14,11 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from bs_instrument_contracts import CASH_CURRENCIES
+from rc6_iol_debt_nominals import (
+    ADAPTIVE_FLOW_SOURCE, ADAPTIVE_METADATA, LEGACY_FLOW_SOURCE, LEGACY_METADATA,
+    investment_evidence, number as _debt_number, read_simulation, returned_nominals,
+    single_payment_reference,
+)
 from iol_rest_readonly_rc6 import SOURCE as REST_SOURCE, SYMBOL as REST_SYMBOL
 from rc6_multisource_discovery import (
     FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256, canonical_family, canonical_market,
@@ -590,11 +595,11 @@ def iol_payment_currency(value):
 
 
 def _fixed_flow_reference(analytics: dict, simulation: dict, units_per_lot: object,
-                          *, received_at: str) -> dict:
+                          *, received_at: str, identity_key=None) -> dict:
     """Reconcile two IOL calculation units; never certify an issuer cashflow.
 
-    Analytics reports flows for the quoted lot, while the simulation requests
-    exactly one nominal.  A provider calculation clock is not a trade/book
+    Analytics reports flows for the quoted lot, while simulation cash amounts
+    cover the actual returned nominal count. A calculation clock is not a trade/book
     clock and two responses from the same provider are not independent terms.
     """
     base = {"status": "NO_VERIFICADO", "entry_authority": False,
@@ -604,11 +609,7 @@ def _fixed_flow_reference(analytics: dict, simulation: dict, units_per_lot: obje
     def reject(reason):
         return {**base, "reason": reason}
 
-    def decimal(value):
-        result = Decimal(str(value))
-        if not result.is_finite():
-            raise ValueError("NONFINITE")
-        return result
+    decimal = _debt_number
 
     def day(value):
         if not isinstance(value, str):
@@ -622,8 +623,10 @@ def _fixed_flow_reference(analytics: dict, simulation: dict, units_per_lot: obje
         lot = decimal(units_per_lot)
         if lot != lot.to_integral_value() or not 1 <= lot <= 1000000:
             return reject("LOT_UNIT_UNVERIFIED")
-        if decimal(simulation.get("nominals")) != 1:
-            return reject("ONE_NOMINAL_SIMULATION_REQUIRED")
+        try:
+            nominal = returned_nominals(simulation.get("nominals"))
+        except (ValueError, DecimalException):
+            return reject("SIMULATED_NOMINALS_UNVERIFIED")
         payment_currency = iol_payment_currency(simulation.get("payment_currency"))
         if payment_currency is None:
             return reject("PAYMENT_CURRENCY_UNVERIFIED")
@@ -632,7 +635,7 @@ def _fixed_flow_reference(analytics: dict, simulation: dict, units_per_lot: obje
         if capture.tzinfo is None:
             return reject("CAPTURE_CLOCK_UNVERIFIED")
         # The analytics endpoint can return a cached calculation while the
-        # one-nominal simulator refreshes. These are schedule references, not
+        # nominal simulator refreshes. These are schedule references, not
         # synchronous executable quotes; preserve their separate ages.
         for response in (analytics, simulation):
             clock = datetime.fromisoformat(str(response["calculation_date"]).replace("Z", "+00:00"))
@@ -641,11 +644,20 @@ def _fixed_flow_reference(analytics: dict, simulation: dict, units_per_lot: obje
             calc_times.append(clock)
         if abs((calc_times[0]-calc_times[1]).total_seconds()) > 86400:
             return reject("CALCULATION_COHORT_MISMATCH")
-        maturity = day((analytics.get("calculation_inputs") or {}).get("maturity_date"))
+        inputs = analytics.get("calculation_inputs") or {}
+        maturity = day(inputs.get("maturity_date"))
         if day(simulation.get("maturity_date")) != maturity:
             return reject("MATURITY_MISMATCH")
         settlement = day(simulation.get("settlement_date"))
+        if inputs.get("settlement_date") is not None and day(inputs["settlement_date"]) != settlement:
+            return reject("FLOW_SETTLEMENT_MISMATCH")
         analytic_rows, simulated_rows = analytics.get("cashflow"), simulation.get("cash_flows")
+        if analytic_rows is None and analytics.get("instrument_type") == "BILL":
+            bullet = single_payment_reference(identity_key, capture, analytics, simulation, lot)
+            if not bullet:
+                return reject("FLOW_SINGLE_PAYMENT_UNVERIFIED")
+            analytic_rows = [bullet]
+            base["flow_basis"] = "IOL_EXPLICIT_FINAL_AMOUNT_AND_DATED_ISSUER_TERMS"
         if (not isinstance(analytic_rows, list) or not isinstance(simulated_rows, list)
                 or not 0 < len(analytic_rows) == len(simulated_rows) <= 250):
             return reject("FLOW_ROWS_UNAVAILABLE_OR_MISMATCHED")
@@ -657,22 +669,24 @@ def _fixed_flow_reference(analytics: dict, simulation: dict, units_per_lot: obje
             if not isinstance(a, dict) or not isinstance(s, dict):
                 return reject("FLOW_ROW_INVALID")
             payable = day(a.get("date"))
-            if (payable != day(s.get("date")) or not prior < payable <= maturity
-                    or a.get("period_number") != s.get("period_number")):
+            if payable != day(s.get("date")) or a.get("period_number") != s.get("period_number"):
+                return reject("FLOW_DATE_OR_PERIOD_MISMATCH")
+            if not settlement < payable <= maturity:
+                return reject("FLOW_DATE_OUTSIDE_CONTRACT")
+            if payable <= prior:
                 return reject("FLOW_DATE_OR_PERIOD_MISMATCH")
             period = s.get("period_number")
             if (type(period) is not int or period < 1 or
                     (previous_period is not None and period != previous_period + 1)):
                 return reject("FLOW_PERIOD_SEQUENCE_INVALID")
+            unit = {}
             for field in ("opening_balance", "interest", "amortization", "cash_flow", "residual_balance"):
-                left, right = decimal(a.get(field)), decimal(s.get(field))
-                if left < 0 or right < 0 or abs(left/lot-right) > Decimal("0.000001"):
+                left, right = decimal(a.get(field)) / lot, decimal(s.get(field)) / nominal
+                if left < 0 or right < 0 or abs(left - right) > Decimal("0.000001"):
                     return reject("FLOW_UNIT_MISMATCH")
-            opening = decimal(s["opening_balance"])
-            interest = decimal(s["interest"])
-            amortization = decimal(s["amortization"])
-            amount = decimal(s["cash_flow"])
-            residual = decimal(s["residual_balance"])
+                unit[field] = right
+            opening, interest = unit["opening_balance"], unit["interest"]
+            amortization, amount, residual = unit["amortization"], unit["cash_flow"], unit["residual_balance"]
             if (opening <= 0 or amortization > opening or
                     abs(opening-amortization-residual) > Decimal("0.000001") or
                     (previous_balance is not None and
@@ -689,12 +703,22 @@ def _fixed_flow_reference(analytics: dict, simulation: dict, units_per_lot: obje
             return reject("TERMINAL_FLOW_UNVERIFIED")
         # Unit conversion tolerances cannot turn a non-zero terminal balance
         # on either of the two provider schedules into a full redemption.
-        if decimal(analytic_rows[-1]["residual_balance"]) != 0 or previous_balance != 0:
+        if (decimal(analytic_rows[-1]["residual_balance"]) != 0 or
+                decimal(simulated_rows[-1]["residual_balance"]) != 0):
             return reject("TERMINAL_PRINCIPAL_RESIDUAL_MISMATCH")
-        total = decimal(simulation.get("total_to_collect"))
-        if abs(sum((Decimal(flow["amount"]) for flow in flows), Decimal(0))-total) > Decimal("0.000001"):
-            return reject("FLOW_TOTAL_MISMATCH")
-    except (ValueError, TypeError, KeyError, OverflowError, InvalidOperation):
+        # Check the original totals before scaling: dividing a missing cent by
+        # 10,000 would otherwise let it disappear into a per-unit tolerance.
+        for field, aggregate in (("cash_flow", "total_to_collect"), ("interest", "total_interest"),
+                                 ("amortization", "total_amortization")):
+            if aggregate != "total_to_collect" and simulation.get(aggregate) is None:
+                continue
+            raw_sum = sum((decimal(row[field]) for row in simulated_rows), Decimal(0))
+            if abs(raw_sum - decimal(simulation.get(aggregate))) > Decimal("0.000001"):
+                return reject("FLOW_TOTAL_MISMATCH")
+        if nominal != 1:
+            base["simulated_nominals"] = simulation["nominals"]
+            base["source_total_to_collect"] = simulation["total_to_collect"]
+    except (AttributeError, ValueError, TypeError, KeyError, OverflowError, DecimalException):
         return reject("FLOW_EVIDENCE_INCOMPLETE")
     return {**base, "status": "RECONCILED_PROVIDER_CALCULATION", "reason": "",
             "payment_currency": payment_currency, "nominal_unit": "CASH_PER_NOMINAL",
@@ -715,7 +739,7 @@ def _fixed_contract(symbol:str, asset:dict, analytics:dict, simulation:dict, quo
 
     IOL exposes two price bases for fixed income: unit_price (cash for one
     nominal) and lot_price (the quoted per-lot/per-100 market price).  The
-    contract is accepted only when the live quote, one-nominal simulation and
+    contract is accepted only when the live quote, normalized simulation and
     units_per_lot agree.  No ticker convention is used as contract evidence.
     """
     expected_family = canonical_family(identity_family or asset.get("type"))
@@ -729,36 +753,46 @@ def _fixed_contract(symbol:str, asset:dict, analytics:dict, simulation:dict, quo
     if canonical_market(asset.get("market")) != "BYMA" or settlement not in {"INMEDIATA", "A-24HS"}:
         return None
     asset_currency = str(asset.get("currency") or "").upper()
-    if asset_currency != currency:
+    if currency in {"USD_MEP", "USD_CCL"}:
+        from rc6_iol_market_data import _wire_currency
+        from iol_rest_readonly_rc6 import IOLRestError
+        try:
+            _wire_currency(asset, (symbol, expected_family, "BYMA", currency, settlement))
+        except IOLRestError:
+            return None
+        if iol_payment_currency(simulation.get("payment_currency")) not in ("USD", currency):
+            return None
+    elif asset_currency != currency:
         return None
     if asset.get("symbol") and str(asset["symbol"]).upper() != symbol.upper():
         return None
     if canonical_settlement(asset.get("term")) != settlement:
         return None
     try:
-        nominal = Decimal(str(simulation.get("nominals")))
+        nominal = returned_nominals(simulation.get("nominals"))
+        investment = investment_evidence(simulation, nominal)
         dirty = float(simulation.get("dirty_price_per100"))
         lot = Decimal(str(asset.get("units_per_lot")))
-        if (not nominal.is_finite() or not lot.is_finite() or
+        if (not lot.is_finite() or
                 not 1 <= lot <= 1000000 or lot != lot.to_integral_value()):
             return None
         units_per_lot = int(lot)
-    except (TypeError, ValueError, OverflowError, InvalidOperation):
+    except (TypeError, ValueError, OverflowError, DecimalException):
         return None
     unit_price, lot_price = _quote_price_bases(quote)
     if currency == "ARS":
-        simulated_unit = _number(simulation.get("amount_invested_ars"))
+        simulated_unit = _number(investment.get("amount_invested_ars"))
     elif currency in {"USD", "USD_MEP", "USD_CCL"}:
-        simulated_unit = _number(simulation.get("amount_invested"))
+        simulated_unit = _number(investment.get("amount_invested"))
     else:
         simulated_unit = None
-    if (nominal != 1 or dirty <= 0 or units_per_lot <= 0 or
+    if (dirty <= 0 or units_per_lot <= 0 or
             unit_price is None or unit_price <= 0 or
             lot_price is None or lot_price <= 0 or
             simulated_unit is None or simulated_unit <= 0):
         return None
     # Prove that IOL's two quote bases really differ by the explicit lot size,
-    # and that the simulation of one nominal agrees with the unit quote.
+    # and that investment per returned nominal agrees with the unit quote.
     lot_ratio = lot_price / unit_price
     unit_ratio = simulated_unit / unit_price
     if not (abs(lot_ratio - units_per_lot) <= max(0.01, units_per_lot * 0.005)
@@ -775,17 +809,15 @@ def _fixed_contract(symbol:str, asset:dict, analytics:dict, simulation:dict, quo
       "minimum_quantity":"1",
       "paper_quantity_min":"1","paper_quantity_step":"1",
       "broker_minimum_quantity":"NO_VERIFICADO","broker_quantity_step":"NO_VERIFICADO",
-      "paper_quantity_policy":"ONE_NOMINAL_SIMULATION_UNIT",
-      "metadata_source":"IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+      "paper_quantity_policy":"ONE_NOMINAL_SIMULATION_UNIT" if nominal == 1 else "NORMALIZED_CASH_PER_NOMINAL",
+      "metadata_source":LEGACY_METADATA if nominal == 1 else ADAPTIVE_METADATA,
       "fixed_income_evidence":{
         "quote_basis":"EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
-        "simulated_nominals":simulation.get("nominals"),
+        **investment,
         "quote_basis_nominal":str(units_per_lot),
         "paper_quantity_step_nominal":"1",
         "paper_minimum_nominal":"1",
         "dirty_price_per100":simulation.get("dirty_price_per100"),
-        "amount_invested":simulation.get("amount_invested"),
-        "amount_invested_ars":simulation.get("amount_invested_ars"),
         "iol_unit_price":unit_price,"iol_lot_price":lot_price,
         "maturity_date":maturity,
       }
@@ -802,9 +834,14 @@ def fixed_reference_row(identity, asset, analytics, simulation, quote, *, observ
             canonical_market(identity.get("market")) != canonical_market(asset.get("market"))):
         raise ValueError("FIXED_EXACT_IDENTITY_UNVERIFIED")
     trade = quote.get("trade") or {}
-    lot_price = trade.get("lot_price")
-    if isinstance(lot_price, dict) and lot_price.get("currency") not in (None, currency):
-        raise ValueError("FIXED_QUOTE_CURRENCY_MISMATCH")
+    for view in (quote, trade):
+        for field in ("lot_price", "unit_price"):
+            price = view.get(field)
+            if isinstance(price, dict) and price.get("currency") not in (None, asset.get("currency")):
+                raise ValueError("FIXED_QUOTE_CURRENCY_MISMATCH")
+        if (view.get("units_per_lot") is not None
+                and _debt_number(view["units_per_lot"]) != _debt_number(asset.get("units_per_lot"))):
+            raise ValueError("FIXED_QUOTE_LOT_MISMATCH")
     sources = {analytics.get("ticker", symbol), simulation.get("ticker", symbol)}
     if sources - {symbol}:
         linked = asset.get("related_symbols") or {}
@@ -822,7 +859,11 @@ def fixed_reference_row(identity, asset, analytics, simulation, quote, *, observ
                                identity_currency=currency, identity_settlement=settlement)
     if not contract:
         raise ValueError("FIXED_CONTRACT_INCOMPLETE")
-    result = _fixed_flow_reference(analytics, simulation, asset.get("units_per_lot"), received_at=received_at)
+    if contract["metadata_source"] == ADAPTIVE_METADATA and (not analytics.get("ticker") or not simulation.get("ticker")):
+        raise ValueError("FIXED_EXACT_IDENTITY_UNVERIFIED")
+    key = (symbol, family, canonical_market(identity.get("market")), currency, settlement)
+    result = _fixed_flow_reference(analytics, simulation, asset.get("units_per_lot"), received_at=received_at,
+                                   identity_key=key)
     prices = (analytics.get("prices") or {}) if analytics.get("ticker", symbol) == symbol else {}
     financial = {"provider_flow_status": result["status"], "provider_flow_reason": result["reason"],
                  "provider_flow_received_at": received_at,
@@ -836,7 +877,11 @@ def fixed_reference_row(identity, asset, analytics, simulation, quote, *, observ
         financial["flows"] = {key: result[key] for key in ("analytics_calculated_at", "simulation_calculated_at",
                     "calculation_gap_seconds", "received_at", "payment_currency", "provider_independence",
                     "contractual_authority", "entry_authority")}
-        financial["flows"].update(value=result["flows"], source="IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+        for field in ("simulated_nominals", "source_total_to_collect", "flow_basis"):
+            if field in result:
+                financial["flows"][field] = result[field]
+        source = ADAPTIVE_FLOW_SOURCE if "simulated_nominals" in result else LEGACY_FLOW_SOURCE
+        financial["flows"].update(value=result["flows"], source=source,
                                   source_at=result["source_calculated_at"], clock_basis="FEATURE_COMPUTED_AT",
                                   unit=result["nominal_unit"])
         if simulation.get("ticker") == symbol:
@@ -1066,8 +1111,11 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
             settlement=canonical_settlement(identity.get("settlement"),family)
             asset=_brief_call(client,"get_asset_info",{"symbol":fixed_symbol,"market":"BCBA"})
             analytics=_brief_call(client,"get_fixed_income_analytics",{"ticker":fixed_symbol})
-            simulation=_brief_call(client,"simulate_fixed_income_by_nominals",{
-                "ticker":fixed_symbol,"nominals":1,"currency":currency})
+            if (not isinstance(analytics, dict) or analytics.get("error_code") or analytics.get("error")
+                    or analytics.get("ticker", fixed_symbol) != fixed_symbol):
+                raise ValueError("FIXED_ANALYTICS_UNAVAILABLE")
+            simulation=read_simulation(lambda method, args: _brief_call(client, method, args),
+                                       fixed_symbol, currency)
             quote=_brief_call(client,"get_asset_quote",{
                 "symbol":fixed_symbol,"market":"BCBA",
                 "term":"t0" if settlement=="INMEDIATA" else "t1"})

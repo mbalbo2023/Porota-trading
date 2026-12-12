@@ -82,6 +82,20 @@ def _retry_after(headers: dict[str, str]) -> float | None:
         return None
 
 
+def _tool_error_class(result: dict[str, Any]) -> str | None:
+    """Expose only an exact machine code, never provider text or arguments."""
+    payload = result.get("structuredContent")
+    items = result.get("content")
+    if payload is None and isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict):
+        try:
+            payload = json.loads(items[0].get("text"))
+        except (TypeError, ValueError):
+            return None
+    if isinstance(payload, dict) and payload.get("error_code") == "INVALID_ARGUMENT":
+        return "INVALID_ARGUMENT"
+    return None
+
+
 def _json_from_mcp_body(body: str) -> dict[str, Any]:
     # Streamable HTTP MCP may return a JSON object or an SSE data frame.
     candidates = [body.strip()]
@@ -102,7 +116,7 @@ def _json_from_mcp_body(body: str) -> dict[str, Any]:
                 # read-only calls (notably FCI and cauciones) look empty to the
                 # family collector. Prefer the typed payload when present.
                 if result.get("isError") is True:
-                    raise IOLMCPError("IOL_MCP_TOOL_ERROR")
+                    raise IOLMCPError("IOL_MCP_TOOL_ERROR", failure_class=_tool_error_class(result))
                 structured = result.get("structuredContent")
                 if isinstance(structured, dict):
                     return structured

@@ -9,7 +9,7 @@ from bs_instrument_contracts import FAMILIES
 from co_market_sessions_hf6 import byma_paper_spot_phase
 from rc6_scheduler_snapshot import freshness_budget, instant, scheduled_export_published, systemd_clock
 
-from .components import PAGE_REASONS
+from .components import PAGE_REASONS, clock_text
 from .projection import Page, UNKNOWN, age, freshness, json_object, contract_labels, utc_clock, validated_metrics
 
 
@@ -40,24 +40,29 @@ SELECTION_REASONS = {
 def family_catalog_counts(p):
     """Return zero only for successfully read tables, preserving both inventory clocks."""
     from bs_instrument_contracts import FAMILIES, family_name
+    from .catalog_controls import family_controls
 
     counts = {f: {} for f in sorted(FAMILIES)}
     for table, required, sql, fields in (
         ("financial_instrument_catalog", {"instrument_type", "last_seen_at"},
          """SELECT instrument_type family, COUNT(*) catalog_variants,
-                   strftime('%Y-%m-%dT%H:%M:%fZ', MAX(julianday(last_seen_at))) catalog_as_of
+                   strftime('%Y-%m-%dT%H:%M:%fZ', MAX(CASE WHEN
+                    (substr(last_seen_at,-1)='Z' OR substr(last_seen_at,-6,1) IN ('+','-'))
+                    AND julianday(last_seen_at)<=julianday(?) THEN julianday(last_seen_at) END)) catalog_as_of
             FROM financial_instrument_catalog GROUP BY instrument_type""", ("catalog_variants",)),
         ("candidate_identity_v2", {"instrument_type", "can_simulate", "status", "checked_at"},
          """SELECT instrument_type family, COUNT(*) ledger_rows,
                    SUM(CASE WHEN can_simulate=1 AND upper(status)='AVAILABLE' THEN 1 ELSE 0 END) ready,
                    SUM(CASE WHEN upper(status)='PAUSED_EXPLICIT' THEN 1 ELSE 0 END) paused,
-                   strftime('%Y-%m-%dT%H:%M:%fZ', MAX(julianday(checked_at))) readiness_as_of
+                   strftime('%Y-%m-%dT%H:%M:%fZ', MAX(CASE WHEN
+                    (substr(checked_at,-1)='Z' OR substr(checked_at,-6,1) IN ('+','-'))
+                    AND julianday(checked_at)<=julianday(?) THEN julianday(checked_at) END)) readiness_as_of
             FROM candidate_identity_v2 GROUP BY instrument_type""", ("ledger_rows", "ready", "paused")),
     ):
         if not required <= p.store.columns(table):
             continue
         before = len(p.store.errors)
-        rows = p.store.query(sql)
+        rows = p.store.query(sql, (utc_clock(p.now),))
         if len(p.store.errors) != before:
             continue
         for group in counts.values():
@@ -68,12 +73,24 @@ def family_catalog_counts(p):
             except ValueError:
                 continue
             group = counts[family]
+            if table == "financial_instrument_catalog":
+                labels = group.setdefault("inventory_labels", {})
+                labels[row["family"]] = row["catalog_variants"]
             for key in fields:
                 group[key] += row[key]
             for key in ("catalog_as_of", "readiness_as_of"):
                 stamp = row.get(key)
                 if stamp and (not group.get(key) or stamp > group[key]):
                     group[key] = stamp
+    if any(counts.values()):
+        family_controls(p, counts)
+        for group in counts.values():
+            group.setdefault("identity_controls", "El registro de origen conserva la última evaluación de sus variantes.")
+            labels = group.get("inventory_labels", {})
+            group["inventory_labels"] = (" · ".join(f"{name} {n}" for name, n in sorted(labels.items()))
+                                         or "Sin filas de esta familia en el inventario de origen.")
+            group.setdefault("catalog_check", "Registro original · " + clock_text(
+                group.get("readiness_as_of"), missing="sin evaluación fechada"))
     return counts
 
 
@@ -707,33 +724,53 @@ def contracts(p):
         return instruments
     row = instruments.rows[0]
     s = p.store
-    required = {"family", "ticker", "market", "currency", "settlement", "snapshot_id", "evidence_hash"}
-    if not required <= s.columns("contract_evidence_v2_current") or "evidence_json" not in s.columns("contract_evidence_v2_snapshots"):
+    required = {"family", "ticker", "market", "currency", "settlement", "snapshot_id",
+                "evidence_hash", "source_class", "observed_at"}
+    snapshots = s.columns("contract_evidence_v2_snapshots")
+    if not required <= s.columns("contract_evidence_v2_current") or not required | {"evidence_json"} <= snapshots:
         return Page("contract_evidence_v2_current", reason="CONTRACT_EVIDENCE_UNAVAILABLE")
     keys = json.loads(row["identity"])
     columns = s.select("contract_evidence_v2_current", "c")
-    evidence = s.select("contract_evidence_v2_snapshots", "v")
+    effective = "v.effective_at" if "effective_at" in snapshots else "NULL"
     errors = len(s.errors)
-    page_rows = s.query(f"SELECT {columns},CASE WHEN length(CAST(v.evidence_json AS BLOB))<=32768 THEN v.evidence_json END evidence_json FROM contract_evidence_v2_current c JOIN contract_evidence_v2_snapshots v ON v.snapshot_id=c.snapshot_id AND v.evidence_hash=c.evidence_hash AND v.ticker=c.ticker AND v.family=c.family AND v.market=c.market AND v.currency=c.currency AND v.settlement=c.settlement WHERE c.ticker=? AND c.family=? AND c.market=? AND c.currency=? AND c.settlement=? ORDER BY c.source_class LIMIT 10", keys)
+    page_rows = s.query(f"""SELECT {columns}, v.observed_at snapshot_at, {effective} effective_at,
+        CASE WHEN length(CAST(v.evidence_json AS BLOB))<=32768 THEN v.evidence_json END evidence_json
+        FROM contract_evidence_v2_current c JOIN contract_evidence_v2_snapshots v
+          ON v.snapshot_id=c.snapshot_id AND v.evidence_hash=c.evidence_hash AND v.ticker=c.ticker
+         AND v.family=c.family AND v.market=c.market AND v.currency=c.currency
+         AND v.settlement=c.settlement AND v.source_class=c.source_class
+        WHERE c.ticker=? AND c.family=? AND c.market=? AND c.currency=? AND c.settlement=?
+        ORDER BY c.source_class LIMIT 10""", keys)
     if len(s.errors) != errors:
         return Page("contract_evidence_v2_current", reason="CONTRACT_EVIDENCE_READ_ERROR")
     if not page_rows:
         return Page("contract_evidence_v2_current", total=0, state="AVAILABLE", reason="EXACT_CONTRACT_NOT_PUBLISHED")
     for evidence_row in page_rows:
-        payload = json_object(evidence_row.pop("evidence_json", None))
-        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
-        verified = hashlib.sha256(encoded).hexdigest() == evidence_row.get("evidence_hash")
+        raw = evidence_row.pop("evidence_json", None)
+        try:
+            payload = json.loads(raw)
+            encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                                 allow_nan=False).encode("utf-8")
+            digest = isinstance(payload, dict) and hashlib.sha256(encoded).hexdigest() == evidence_row.get("evidence_hash")
+        except (ValueError, TypeError, RecursionError):
+            digest = False
+        timing = (all(age(evidence_row.get(k), p.now) is not None for k in ("observed_at", "snapshot_at"))
+                  and utc_clock(evidence_row["snapshot_at"]) <= utc_clock(evidence_row["observed_at"]))
+        active = (not evidence_row.get("effective_at") or age(evidence_row["effective_at"], p.now) is not None)
+        verified = digest and timing and active
+        issue = ("El contenido del recibo difiere del hash publicado." if not digest
+                 else "Fecha de observación inválida o posterior al corte." if not timing
+                 else "Fecha de efecto inválida o posterior al corte." if not active
+                 else "El hash concilia y las fechas corresponden al corte. La evaluación en rueda se realiza por separado.")
+        code = ("DIGEST_VERIFIED_SOURCE_EVIDENCE" if verified else
+                "CONTRACT_EVIDENCE_DIGEST_MISMATCH" if not digest else "CONTRACT_EVIDENCE_CLOCK_INVALID")
         display_payload = validated_metrics(payload, p.now) if verified else {}
         evidence_row.update(symbol=row["symbol"], contract=display_payload if verified else None,
                             metadata=contract_labels(display_payload) if verified else {}, state=payload.get("state", UNKNOWN) if verified else UNKNOWN,
-                            contract_reason="El contenido del recibo no concilia con el hash publicado.",
-                            receipt_validation=("El contenido concilia con el hash del recibo."
-                                                if verified else "El hash del recibo no concilia con el contenido."),
-                            state_reason=("El snapshot con hash válido no publicó un estado contractual." if verified
-                                          else "CONTRACT_EVIDENCE_DIGEST_MISMATCH"),
-                            reason="DIGEST_VERIFIED_SOURCE_EVIDENCE" if verified else "CONTRACT_EVIDENCE_DIGEST_MISMATCH",
-                            as_of=evidence_row.get("observed_at"), source=evidence_row.get("source_class"),
-                            freshness=freshness(evidence_row.get("observed_at"), p.now, 14 * 86400),
+                            contract_reason=issue, receipt_validation=issue,
+                            state_reason=("El documento con hash válido carece de estado contractual." if verified
+                                          else issue),
+                            reason=code, as_of=evidence_row.get("observed_at"), source=evidence_row.get("source_class"),
                             entry_authority=UNKNOWN)
     return Page("contract_evidence_v2_current → exact immutable snapshot", page_rows, len(page_rows), "AVAILABLE")
 
@@ -773,6 +810,8 @@ def instrument_market(p):
                        book_freshness_reason="Falta la hora de recepción del libro A3 sincronizado.")
         elif row.get("metadata_source") == "IOL_REST":
             row["source"] = "IOL_REST"
+            if key[2] == "BYMA" and byma_paper_spot_phase(p.now) != "OPEN":
+                row["quote_context"] = "Referencia fuera de rueda PAPER"
     return page
 
 

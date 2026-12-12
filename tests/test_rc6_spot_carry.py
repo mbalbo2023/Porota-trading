@@ -145,3 +145,84 @@ def test_unverified_year_does_not_defer_a_close():
     from rc6_spot_carry import _next_day
     with pytest.raises(ValueError,match="NEXT_SESSION_UNVERIFIED"):
         _next_day(date(2026,12,30))
+
+
+@pytest.mark.parametrize("arrival,expected", [("10:30","CARRY"), ("10:31","EXIT"), ("10:32","EXIT")])
+def test_gap_sample_has_to_be_available_before_remaining_time_expires(broker, arrival, expected):
+    broker.store.add_quote(book("27","16:50","100"))
+    early = book("28","10:30","102")
+    broker.store.add_quote(replace(early, observed_at=at("28",arrival)))
+    p,q = prepare(broker, gap=None, opened="11:01")
+    verdict = sup(broker,q).supervise(p,q,q.observed_at)
+    proof = receipt(broker)
+    assert proof["remaining_trading_seconds"] == 60
+    assert proof["decision"] == expected, proof
+    if expected == "EXIT":
+        assert verdict.cause == "EOD_PAPER"
+        assert proof["reason"] == "CARRY_GAP_OUTSIDE_REMAINING_WINDOW"
+        assert proof["gap_pairs_outside_deadline"] == 1
+    else:
+        assert proof["gap_sensitivity"]["decision"] == "NO_VERIFICADO"
+        assert D(proof["gap_sensitivity"]["flat_gap_minus_immediate"]) <= 0
+
+
+def test_single_winning_gap_dependency_is_recorded_never_promoted(broker):
+    broker.store.add_quote(book("26","16:50","100"))
+    broker.store.add_quote(book("27","10:30","100"))
+    p,q = prepare(broker)
+    assert sup(broker,q).supervise(p,q,q.observed_at).state == "OPEN"
+    proof = receipt(broker)
+    assert proof["decision"] == "CARRY"
+    sensitivity = proof["gap_sensitivity"]
+    assert sensitivity["decision"] == "EXIT" and sensitivity["decision_effect"] == "OBSERVE_ONLY"
+    assert D(sensitivity["leave_one_session_out_min_advantage"]) <= 0
+
+
+def test_changed_session_does_not_extend_or_reauthorize_a_carry(broker):
+    p,q = prepare(broker)
+    assert sup(broker,q).supervise(p,q,q.observed_at).state == "OPEN"
+    original = receipt(broker)
+    from datetime import time
+    resumed = sup(broker,q)
+    resumed.session_policy = PaperSessionPolicy(open_time=time(10,35))
+    observed = resumed.supervise(p,None,at("31","10:33"))
+    assert observed.cause == "OVERNIGHT_CARRY_EXIT" and observed.state == "EXIT_PENDING_MARKET_CLOSED"
+    assert receipt(broker) == original
+
+
+def test_future_risk_snapshot_cannot_validate_reopening(broker):
+    p,q = prepare(broker)
+    assert sup(broker,q).supervise(p,q,q.observed_at).state == "OPEN"
+    first = book("31","10:31","102")
+    broker.store.add_quote(first)
+    broker.daily_risk.evaluate(at("31","10:32"))
+    verdict = sup(broker,first).supervise(p,first,first.observed_at)
+    assert verdict.cause == "OVERNIGHT_CARRY_EXIT"
+    with broker.store.connect() as db:
+        original = json.loads(db.execute("""SELECT evidence_json FROM paper_exit_assessments
+            WHERE phase='ORIGINAL'""").fetchone()[0])
+    assert original["spot_carry"]["reason"] == "CARRY_RISK_CLOCK_UNVERIFIED"
+    assert original["hold_cause"] is None
+
+
+def test_economic_ratio_and_gate_authority_are_separate(broker):
+    # Proportional PAPER example, not an account-specific tariff or a
+    # prediction that either threshold will be hit before the deadline.
+    q = quote(at=at("28","12:00"))
+    broker.intraday_fee_rebate = True
+    broker.target_gain_pct = D(".05")
+    broker.stop_loss_pct = D(".02")
+    broker.slippage = D(".0002")
+    broker.min_net_reward_risk = D("1.20")
+    broker.economics_mode = "SHADOW"
+    features = {}
+    assert broker._economic_admission(q, features) == ""
+    review = features["economics"]
+    assert not review["passed"] and features["economics_mode"] == "SHADOW"
+    assert D(review["net_reward_risk"]).quantize(D(".00001")) == D(".94132")
+    assert D(review["breakeven_win_rate"]).quantize(D(".0001")) == D(".5151")
+    broker.economics_mode = "BINDING"
+    assert broker._economic_admission(q, {}) == "ECONOMICS_BINDING_NET_REWARD_RISK_INSUFFICIENT"
+    fast = {"execution_style":"SCALPING_PAPER"}
+    assert broker._economic_admission(q, fast) == ""
+    assert D(fast["economics"]["net_reward_risk"]).quantize(D(".00001")) == D("1.42838")

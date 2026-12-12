@@ -28,6 +28,28 @@ def clocks(opened_at, minutes, eod_at):
             "simultaneous": hold == eod, "seconds_to_deadline": (first - opened).total_seconds()}
 
 
+def _session_sensitivity(samples):
+    """Equal-weight entry days. Re-entries do not create independent sessions.
+
+    A sign has to survive dropping any one day. This is a sensitivity check,
+    not a confidence bound, expected return estimate or approval to trade.
+    """
+    means = [total / n for total, n in samples.values()]
+    days, total = len(means), sum(means, Decimal(0))
+    result = {**OBSERVE, "scope": "SAME_CARRY_RULE_AND_PLANNED_WINDOW_NO_LONGER_THAN_CURRENT",
+              "sessions": days, "operations": sum(n for _, n in samples.values()),
+              "session_mean_net_return": str(total / days) if days else None,
+              "evidence": "DESCRIPTIVE_ONLY_OOS_EDGE_UNVERIFIED", "shadow_filter": "NO_VERIFICADO"}
+    if days >= 2:
+        low, high = (total - max(means)) / (days - 1), (total - min(means)) / (days - 1)
+        result.update(leave_one_session_out_min=str(low), leave_one_session_out_max=str(high))
+        if high <= 0:
+            result["shadow_filter"] = "ABSTAIN"
+        elif low > 0:
+            result["shadow_filter"] = "KEEP_BASELINE"
+    return result
+
+
 def _prior_results(store, q, at, version, horizon, minutes):
     """Condition on the planned, never the realized, exit window.
 
@@ -37,6 +59,8 @@ def _prior_results(store, q, at, version, horizon, minutes):
     current = aware_datetime(at).astimezone(TZ)
     count = rejected = temporal = 0
     by_cause, latest, horizons = {}, None, []
+    sessions = {}
+    reassess = os.getenv("PAPER_SPOT_CARRY_POLICY") == "RISK_CHECKED_NEXT_SESSION"
     with store.connect() as db:
         rows = db.execute("""SELECT paper_id,opened_at,closed_at,close_reason,entry_price,
             quantity,net_pnl,features_json FROM paper_positions
@@ -66,7 +90,8 @@ def _prior_results(store, q, at, version, horizon, minutes):
                 eod = policy.get("eod_at")
                 if policy.get("end_of_day") and not eod and policy.get("eod_disposition") != "CARRY_ELIGIBLE":
                     raise ValueError("UNVERIFIED_DEADLINE")
-                planned = clocks(row["opened_at"], minutes, eod)
+                opened = aware_datetime(row["opened_at"]).astimezone(TZ)
+                planned = clocks(opened, minutes, eod)
                 if (planned["first_clock"] != horizon["first_clock"]
                         or bool(eod) != bool(horizon["eod_at"])):
                     continue
@@ -79,13 +104,21 @@ def _prior_results(store, q, at, version, horizon, minutes):
             except (KeyError, TypeError, AttributeError, ValueError, ArithmeticError):
                 rejected += 1
                 continue
+            # Select by the window known at entry, never by how quickly
+            # a winner/loser actually closed. Keep delayed fills and stops.
+            if (planned["seconds_to_deadline"] <= horizon["seconds_to_deadline"]
+                    and (policy.get("eod_disposition") == "REASSESS_AT_EOD") == reassess):
+                day = opened.date()
+                total, n = sessions.get(day, (Decimal(0), 0))
+                sessions[day] = total + net_return, n + 1
             horizons.append(planned["seconds_to_deadline"])
             count += 1
             temporal += reason in TEMPORAL
             n, total = by_cause.get(reason, (0, Decimal(0)))
             by_cause[reason] = n + 1, total + net_return
     mean = sum((v[1] for v in by_cause.values()), Decimal(0)) / count if count else None
-    return {"same_session_prior_exit": latest, "prior_sessions": {
+    return {"same_session_prior_exit": latest, "matched_window": _session_sensitivity(sessions),
+            "prior_sessions": {
         "scope": "SAME_IDENTITY_STRATEGY_HOLD_POLICY_AND_FIRST_CLOCK",
         "count": count, "unverified_rows": rejected, "temporal_count": temporal,
         "planned_seconds_range": [min(horizons), max(horizons)] if horizons else None,
@@ -125,12 +158,28 @@ def entry_horizon(broker, q, at, signal, version):
     # For a winning round trip, the rebate applies to the smaller BUY leg.
     # Spread and both sides' slippage are already in the two fill prices.
     breakeven_bid = entry * (1 + low) / ((1 - full) * (1 - broker.slippage))
+    full_breakeven = entry * (1 + full) / ((1 - full) * (1 - broker.slippage))
+    target = entry * (1 + broker.target_gain_pct)
+    target_fill = broker._spot_fill_price(target, side="SELL", contract=q.contract, at=at)
+    full_target_net = target_fill - entry - price_sensitivity_fees(entry, target_fill, full, full)
+    # A target is a threshold on the bid. It is not a forecast or a return
+    # measured from the present bid; include spread, slip and both fees.
+    result["no_rebate_sensitivity"] = {
+        "model": "PROPORTIONAL_BEFORE_TICK_AND_FEE_ROUNDING",
+        "breakeven_bid": str(full_breakeven),
+        "bid_move_to_breakeven": str(full_breakeven / q.bid - 1),
+        "bid_move_to_target": str(target / q.bid - 1),
+        "net_return_at_target": str(full_target_net / entry),
+        "net_return_flat_bid": str((exit_mark - entry - price_sensitivity_fees(
+            entry, exit_mark, full, full)) / entry),
+        "seconds_to_first_deadline": plan["seconds_to_deadline"],
+        "edge": "NO_VERIFICADO"}
     result.update(state="PRICE_SENSITIVITY_ONLY", entry=str(entry), exit_mark=str(exit_mark),
                   full_rate=str(full), matched_rate=str(low), fees_per_price_unit=str(fees),
                   flat_bid_at_deadline_net_return=str((exit_mark - entry - fees) / entry),
                   breakeven_bid_before_tick_and_fee_rounding=str(breakeven_bid),
                   bid_move_to_breakeven=str(breakeven_bid / q.bid - 1),
-                  target_bid=str(entry * (1 + broker.target_gain_pct)))
+                  target_bid=str(target))
     return result
 
 
@@ -177,7 +226,7 @@ def _net_bid_mark(db, broker, p, q, at, *, intraday=True):
             "exit_cost": str(fee), "net_mark": str(net), "bid_return": str((q.bid - entry) / entry)}
 
 
-def _observe(db, broker, p, q, at, assessment, path, cause):
+def _observe(db, broker, p, q, at, assessment, path, cause, prior_intent):
     if not q or not assessment.get("book_at"):
         return False
     book = utc_microseconds(q.book_at)
@@ -211,6 +260,14 @@ def _observe(db, broker, p, q, at, assessment, path, cause):
         path["mfe"] = point
     if "mae" not in path or q.bid < Decimal(path["mae"]["bid"]):
         path["mae"] = point
+    # Retain net attainability at or before the first binding decision,
+    # even when the first profitable book triggers the baseline exit.
+    if not prior_intent:
+        if "best_net_before_intent" not in path or (
+                Decimal(point["net_mark"]) > Decimal(path["best_net_before_intent"]["net_mark"])):
+            path["best_net_before_intent"] = point
+        if Decimal(point["net_mark"]) > 0:
+            path.setdefault("first_net_above_cost", point)
     # Counterfactual: exit at the first adverse turn still positive after fees.
     # Only evaluate while baseline is still open, never after a binding intent.
     if not cause:
@@ -231,7 +288,8 @@ def record_path(db, supervisor, p, q, at, assessment, previous, cause, attempted
     if not path:
         path = {**OBSERVE, "schema": "rc6.spot-bid-path.v1", "marks": 0,
                 "scope": "OBSERVED_BIDS_FULL_LOT_BEFORE_PARTIAL_SALES"}
-    observed = _observe(db, supervisor.broker, p, q, at, assessment, path, cause)
+    observed = _observe(db, supervisor.broker, p, q, at, assessment, path, cause,
+                        previous and previous["cause"])
     if not observed and not cause:
         return False
     assessment["shadow_path"] = path
@@ -245,7 +303,8 @@ def record_path(db, supervisor, p, q, at, assessment, previous, cause, attempted
         if getattr(policy, "close_at_eod", False) and policy.supports(p):
             _, end = policy.bounds(p["opened_at"], p)
             eod = (end - timedelta(minutes=policy.exit_minutes)).isoformat()
-        plan = clocks(p["opened_at"], assessment["effective_hold_minutes"], eod)
+        plan = clocks(p["opened_at"], assessment["effective_hold_minutes"],
+                      assessment.get("effective_eod_at", eod))
         continuation = db.execute("SELECT deadline_at FROM paper_spot_carry WHERE paper_id=? AND decision='CARRY'",
                                   (p["paper_id"],)).fetchone()
         if continuation:
@@ -286,6 +345,19 @@ def settlement_comparison(db, p, reason, at, total_net):
               "marks":path.get("marks",0), "entry_filter":baseline.get("shadow_filter")}
     if result["entry_filter"] == "ABSTAIN":
         result["abstention_minus_actual"] = str(-total_net)
+    matched = (features.get("entry_horizon_shadow") or {}).get("matched_window") or {}
+    if matched:
+        result["matched_window_filter"] = matched["shadow_filter"]
+        result["matched_window_sessions"] = matched["sessions"]
+        if matched["shadow_filter"] == "ABSTAIN":
+            result["matched_abstention_minus_actual"] = str(-total_net)
+    best = path.get("best_net_before_intent")
+    if best:
+        result.update(best_observed_net_mark=best["net_mark"],
+                      best_observed_net_at=best["book_at"],
+                      full_lot_net_positive_observed="first_net_above_cost" in path)
+        if "first_net_above_cost" in path:
+            result["first_net_above_cost_at"] = path["first_net_above_cost"]["book_at"]
     protected = path.get("protect_on_first_net_decline")
     if protected:
         result["protective_mark_minus_actual"] = str(Decimal(protected["net_mark"]) - total_net)

@@ -25,6 +25,7 @@ from rc6_dynamic_universe.routing import (
 )
 from rc6_dynamic_universe.sources import MARKETS, TERMS, SOURCE_ALIASES
 from rc6_fund_source_quarantine import SETTLEMENT_RECEIPT_REQUIRED
+from rc6_iol_debt_nominals import ADAPTIVE_FLOW_SOURCE, LEGACY_FLOW_SOURCE
 from rc6_paper_family_lifecycle import FCI_CALENDAR_AUTHORITY_ERROR
 from .persistence import FrozenJSONDict
 from .source_authority import VERSION as SOURCE_POLICY_VERSION, resolve_field
@@ -619,8 +620,8 @@ def family_reports(database, *, as_of, catalog, sources=None, compact_missing=Fa
                 "nominal_contract_status": "VERIFIED_NOMINAL_CONTRACT" if valid else "NO_VERIFICADO",
                 "analytics": analytics, "maturity": maturity, "cash_per_nominal_currency": key[3], "cash_per_nominal": (
                     quotes[key]["price"]*multiplier if valid and quotes.get(key, {}).get("price") is not None else None),
-                "flow_reference_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY" if analytics["flows"].get("source") ==
-                    "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION" else "NO_VERIFICADO",
+                "flow_reference_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY" if analytics["flows"].get("source") in
+                    (LEGACY_FLOW_SOURCE, ADAPTIVE_FLOW_SOURCE) else "NO_VERIFICADO",
                 "flow_payment_currency": (analytics["flows"]["value"][0]["currency"]
                     if analytics["flows"].get("value") else None),
                 "reason_codes": ["CONTRACT_CONFLICT_NO_VERIFICADO"] if conflict else [] if valid else ["QUOTE_BASIS_MULTIPLIER_OR_VN_NO_VERIFICADO"],

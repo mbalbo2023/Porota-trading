@@ -243,7 +243,9 @@ def _rotation(universe: list[str], fingerprint: str, source: str | None = None) 
     if len(seen) >= len(universe):
         seen = set()
         state = {"schema_version": 3, "cycle_id": int(state.get("cycle_id") or 0) + 1,
-                 "next_index": 0, "seen": [], "family_first": state.get("family_first", True)}
+                 "next_index": 0, "seen": [], "family_first": state.get("family_first", True),
+                 "catalog_cursor": state.get("catalog_cursor", 0),
+                 "catalog_cold_turn": state.get("catalog_cold_turn", False)}
     build = os.getenv("POROTA_BUILD_SHA")
     tree = os.getenv("POROTA_CANDIDATE_TREE_SHA")
     now = datetime.now(timezone.utc)
@@ -286,6 +288,8 @@ def _commit_rotation(universe: list[str], fingerprint: str, start: int, selected
         "priority_count": int(state.get("priority_count") or 0),
         "background_count": background_count,
         "family_first": state.get("family_first", True),
+        "catalog_cursor": state.get("catalog_cursor", 0),
+        "catalog_cold_turn": state.get("catalog_cold_turn", False),
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "generation_started_at": state.get("generation_started_at"),
         "release": state.get("release"),
@@ -494,6 +498,21 @@ def _publish_progress(universe: list[str] | int, batch: list[str], source: str, 
     _atomic_json(path, payload)
     return payload
 
+def _publish_asset_evidence(client, *, now=None, assess=False):
+    from rc6_iol_reference_inventory import ERRORS, assess_families, family_catalog_assessments, publish
+    try:
+        publish(client, DEFAULT_ROOT)
+        if assess:
+            checked = now or datetime.now(timezone.utc)
+            prior = family_catalog_assessments(DEFAULT_DB, checked)
+            last = _parse_time(next(iter(prior.values()), {}).get("assessment_at"))
+            interval = max(60, int(os.getenv("PAPER_COMPLEMENTARY_RECONCILE_SECONDS", "300")))
+            if not last or (checked - last).total_seconds() >= interval:
+                assess_families(DEFAULT_DB, DEFAULT_ROOT, now=checked)
+    except ERRORS as exc:
+        print("IOL_CATALOG_EVIDENCE=UNAVAILABLE REASON=" + type(exc).__name__)
+
+
 def _collect_family_references(client, *, now=None, funds_only=False):
     try:
         family_reference.collect(client, root=DEFAULT_ROOT, db_path=DEFAULT_DB,
@@ -546,6 +565,7 @@ def collect_funds(now: datetime | None = None, *, max_steps=1, pending_only=Fals
         except Exception as exc:
             print(f"IOL_FUND_COLLECTION=FAILED REASON={type(exc).__name__} STEPS={steps}")
             return 2
+        _publish_asset_evidence(client, now=now)
         collected = payload.get("fci_collection", {})
         if collected.get("state") == "NOT_DUE" and pending_only:
             due = {"due": False, "reason": "FCI_NO_DATED_OBLIGATION_DUE"}
@@ -606,6 +626,7 @@ def main(now: datetime | None = None) -> int:
         return 2
     if only_families:
         state = _collect_family_references(client, now=now)
+        _publish_asset_evidence(client, now=now, assess=True)
         print(f"IOL_SHADOW_COLLECTION=FAMILY_REFERENCE_ONLY FAMILY_REFERENCE={state} "
               f"CALLS={client.calls_total} OAUTH={client.calls_oauth} BATCH=0 BATCH_READY=0 BATCH_FRESH=0")
         return 0 if state == "UPDATED" else 2
@@ -619,12 +640,36 @@ def main(now: datetime | None = None) -> int:
     family_first = not exact_t1 and (next_family or family_reference.cash_reference_priority(
         root=DEFAULT_ROOT, db_path=DEFAULT_DB, now=current))
     family_reference_state = _collect_family_references(client, now=now) if family_first else "NOT_DUE_LATE_T1_SCOPE"
+    # Independent catalog evidence replaces one background slot. No new
+    # quota, client, retry loop, late reads or changes to priority coverage.
+    if (not family_first and not exact_t1 and universe_source in
+            {"OBSERVER_OPERATIONAL_CATALOG", "ALL_AUDITABLE_CATALOG"}
+            and prior_cycle.get("background_count", 0) and len(batch) > 1):
+        from rc6_iol_catalog_review import READ_ERRORS, collect_review
+        from rc6_iol_reference_inventory import cold_asset
+        try:
+            # Alternate dedicated dollar review and cross-family discovery
+            # without letting a persistent provider denial starve either queue.
+            cold = bool(prior_cycle.get("catalog_cold_turn"))
+            used = cold and cold_asset(client, db_path=DEFAULT_DB, root=DEFAULT_ROOT, now=now, cycle=prior_cycle)
+            if not used:
+                used = collect_review(client, db_path=DEFAULT_DB, root=DEFAULT_ROOT, now=now)
+            if not used and not cold:
+                used = cold_asset(client, db_path=DEFAULT_DB, root=DEFAULT_ROOT, now=now, cycle=prior_cycle)
+            prior_cycle["catalog_cold_turn"] = not cold
+        except READ_ERRORS as exc:
+            used = True  # A post-read write error must not spend the slot twice.
+            print("IOL_CATALOG_REVIEW=UNAVAILABLE REASON=" + type(exc).__name__)
+        if used:
+            batch = batch[:-1]
+            prior_cycle["background_count"] -= 1
     run_batch(batch, client, root=DEFAULT_ROOT, primary_last_by_symbol=primary, policy=policy)
     if not exact_t1:
         if not family_first:
             family_reference_state = _collect_family_references(client, now=now)
         prior_cycle["family_first"] = not next_family
 
+    _publish_asset_evidence(client, now=now, assess=not exact_t1)
     cycle = _commit_rotation(universe, fingerprint, rotation_start, batch, prior_cycle)
     payload = _publish_progress(universe, batch, universe_source, fingerprint, cycle, primary_contract)
     ppi_rows = []

@@ -69,7 +69,20 @@ REASONS = {
     "FI_SHADOW_PROVIDER_ANALYTICS_UNAVAILABLE": "Faltan las métricas financieras del proveedor para esta especie.",
     "FI_SHADOW_PROVIDER_SIMULATION_UNAVAILABLE": "El proveedor no acreditó la simulación de pagos.",
     "FI_SHADOW_PROVIDER_FLOW_BALANCE_CONSERVATION_INVALID": "El saldo inicial menos las amortizaciones difiere del saldo final.",
-    "FI_SHADOW_PROVIDER_FLOW_DATE_OR_PERIOD_MISMATCH": "La fecha o el período de pago difiere entre los recibos.",
+    "FI_SHADOW_PROVIDER_FLOW_DATE_OR_PERIOD_MISMATCH": "La fecha o el período de pago no concilia entre recibos o con el plazo contractual.",
+    "FI_SHADOW_PROVIDER_QUOTE_UNIT_UNAVAILABLE": "Falta acreditar la base de cotización por valor nominal.",
+    "FI_SHADOW_IOL_FLOW_DATE_OUTSIDE_CONTRACT": "Un pago de IOL queda fuera del plazo contractual.",
+    "FI_SHADOW_IOL_FLOW_SETTLEMENT_MISMATCH": "El comienzo del flujo no concilia con la liquidación.",
+    "FI_SHADOW_IOL_FLOW_SINGLE_PAYMENT_UNVERIFIED": "El único pago informado requiere respaldo contractual.",
+    "FI_SHADOW_NATIVE_QUOTE_ONLY": "Sólo hay cotización de la especie. Falta el flujo en su moneda de pago.",
+    "FI_SHADOW_ISSUER_MATURITY_CONFLICT": "El vencimiento difiere del documento de emisión.",
+    "FI_SHADOW_ISSUER_FREQUENCY_CONFLICT": "La frecuencia de pago difiere de la emisión.",
+    "FI_SHADOW_ISSUER_AMOUNT_CONFLICT": "El importe por nominal contradice las condiciones de emisión.",
+    "FI_SHADOW_ISSUER_DAY_COUNT_UNVERIFIED": "El importe difiere del prorrateo mensual. Falta contrastar la convención de días.",
+    "FI_SHADOW_ISSUER_CURRENCY_CONFLICT": "La moneda de pago no coincide con la del contrato.",
+    "FI_SHADOW_ISSUER_IDENTITY_CONFLICT": "La especie no coincide con la identidad de la emisión.",
+    "FI_SHADOW_ISSUER_PRINCIPAL_CONFLICT": "El capital informado difiere del contractual.",
+    "FI_SHADOW_ISSUER_DATE_CONFLICT": "La fecha de pago difiere de la emisión.",
     "FI_SHADOW_PROVIDER_FLOW_ROWS_UNAVAILABLE_OR_MISMATCHED": "Faltan flujos de pago o las filas de los recibos difieren.",
     "FI_SHADOW_PROVIDER_TERMINAL_PRINCIPAL_RESIDUAL_MISMATCH": "El capital al vencimiento difiere del residual acreditado.",
     "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED": "Falta un cronograma de pagos por valor nominal para esta especie.",
@@ -127,6 +140,7 @@ DETAIL = fields("state|Código de estado;reason|Código de decisión;reference|R
                 "redemption_cash_pending|Crédito de rescate pendiente|exact_cash;"
                 "projected_flow|Flujo indicativo por nominal;scenario_basis_label|Base del escenario de precio;"
                 "detail.scenario_trade_at|Negocio usado para el escenario|datetime;scenarios_display|Escenarios de salida|lines;"
+                "investment_lines|Análisis para tenencia|lines;investment_sources|Fuentes del contrato|lines;"
                 "events_display|Movimientos de la simulación|lines")
 
 
@@ -242,7 +256,32 @@ def _row(original, now):
         row["fee_assumption"] = "Gastos modelados con tarifas públicas."
     if provenance.get("rate_basis") == "100*(MONTO_FUTURO/MONTO_CONTADO-1)*365/DIAS":
         row["rate_basis"] = "Tasa anual implícita en el cociente entre monto futuro y monto contado del panel."
+    review = detail.get("investment_review")
+    if isinstance(review, dict):
+        state = review.get("status")
+        opinion = {"PROVIDER_ONLY": "Flujo del proveedor sin segunda fuente",
+                   "CONTRADICTION": "Conflicto contractual. Flujo excluido",
+                   "PARTIAL_CHECK": "Contraste parcial de las condiciones",
+                   "TREASURY_PAYMENT_ONLY": "Pago del Tesoro contrastado",
+                   "NATIVE_QUOTE_ONLY": "Sólo cotización de la variante",
+                   "MISSING": "Faltan condiciones de emisión"}.get(str(state), "Sin dictamen")
+        lines = [opinion + " · sin autorización de entrada"]
+        for key, title in (("quote_currency", "Moneda de cotización"), ("payment_currency", "Moneda de pago"),
+                           ("maturity", "Vencimiento"), ("known_at", "Información disponible desde"),
+                           ("risk", "Riesgo"), ("hold_reason", "Código de espera")):
+            if review.get(key):
+                lines.append(f"{title} · {review[key]}")
+        if state in ("PARTIAL_CHECK", "PROVIDER_ONLY", "TREASURY_PAYMENT_ONLY") and all(
+                review.get(k) for k in ("next_payment_date", "next_payment_per_vn", "payment_currency")):
+            lines.append(f"Pago indicativo por VN · {review['next_payment_per_vn']} "
+                         f"{review['payment_currency']} el {review['next_payment_date']}")
+        row["investment_lines"] = lines
+        if isinstance(review.get("sources"), (tuple, list)):
+            row["investment_sources"] = [url for url in review["sources"]
+                                         if isinstance(url, str) and url.startswith("https://")]
     flow = detail.get("projected_payment")
+    if isinstance(review, dict) and review.get("status") in ("CONTRADICTION", "NATIVE_QUOTE_ONLY", "MISSING"):
+        flow = None
     if isinstance(flow, dict) and all(flow.get(k) is not None for k in ("amount", "currency", "payment_date")):
         row["projected_flow"] = f"{flow['amount']} {flow['currency']} por valor nominal el {flow['payment_date']}"
     scenarios = detail.get("scenarios")

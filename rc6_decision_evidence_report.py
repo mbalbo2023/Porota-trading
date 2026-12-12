@@ -19,7 +19,7 @@ from typing import Any
 from cg_paper_workspace import artifact_root, database_path, identity_from_connection
 from rc6_counterfactual_close import materialize, source_reader, _error as learning_error
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
-from rc6_shadow_profiles import evaluate_profiles, frozen_profiles
+from rc6_shadow_profiles import ENTRY_STRATEGIES, evaluate_profiles, frozen_profiles, profile_scope_error
 from rc6_postclose_source_contract import (ART, PENDING as EOD_PENDING,
                                           postclose_eod_receipt,
                                           verified_current_source)
@@ -81,6 +81,8 @@ def _profile_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _profile_rows(payload: dict[str, Any], *, include_conservative: bool = False) -> list[dict[str, Any]]:
+    if profile_scope_error(payload):
+        return []
     receipt = frozen_profiles(payload)
     if receipt is not None:
         if not receipt:
@@ -121,15 +123,32 @@ def build(*, db_path: Path | str | None = None, limit: int = MAX_ROWS) -> dict[s
             valid = bool(payload) and _canonical_hash(payload) == str(row["payload_sha256"] or "")
             decision = payload.get("decision") if isinstance(payload.get("decision"), dict) else {}
             quote = payload.get("quote_used") if isinstance(payload.get("quote_used"), dict) else {}
-            if valid and frozen_profiles(payload) is not None:
-                from rc6_counterfactual_close import live_decision
-                valid = bool(live_decision(row, datetime.now(timezone.utc)))
+            live = None
+            runtime = payload.get("runtime")
+            if valid and (frozen_profiles(payload) is not None or
+                          isinstance(runtime, dict) and runtime.get("clock_mode") == "NATIVE"
+                          and str(runtime.get("strategy_id")) in ENTRY_STRATEGIES):
+                from rc6_counterfactual_close import inspect_live_decision, factual_followup
+                cutoff = datetime.now(timezone.utc)
+                live, error = inspect_live_decision(row, cutoff)
+                # Historical snapshots may support a retrospective comparison,
+                # but cannot skip the same hash, identity and clock checks.
+                valid = bool(live) or error == "NATIVE_PROFILE_NOT_RECORDED"
             identity = {key: quote.get(key) for key in ("asset_class", "market", "currency", "settlement")
                         if valid and quote.get("symbol") and quote.get("symbol") == decision.get("symbol")}
             outcome = ("PENDING" if not row["paper_status"] else
                        ("CLOSED:" + str(row["net_pnl"]) if row["paper_status"] == "CLOSED" else str(row["paper_status"])))
+            context = {}
+            if live:
+                followup = factual_followup(conn, payload, cutoff)
+                context = {"native_profile": live["native_profile"], "source_hash": live["source_hash"],
+                           "paper_followup": followup}
+                outcome = ("CLOSED:" + str(followup["net_pnl"]) if followup["state"] == "PAPER_CLOSED"
+                           else followup["state"])
+            elif not valid or profile_scope_error(payload):
+                outcome = "NO_VERIFICADO" if not valid else "NOT_APPLICABLE"
             rows.append({
-                "decision_key": row["decision_key"], "symbol": decision.get("symbol"), **identity,
+                "decision_key": row["decision_key"], "symbol": decision.get("symbol"), **identity, **context,
                 "evidence_at": row["captured_at"],
                 "state": "VERIFIED" if valid else "INSUFFICIENT_EVIDENCE",
                 "factual_decision": decision.get("final_result"),
@@ -170,7 +189,8 @@ def write_counterfactual(payload: dict[str, Any], *, root: Path | str | None = N
             continue
         decisions.append({
             "decision_key": row.get("decision_key"), "symbol": row.get("symbol"),
-            **{key: row.get(key) for key in ("asset_class", "market", "currency", "settlement")},
+            **{key: row.get(key) for key in ("asset_class", "market", "currency", "settlement",
+                                             "native_profile", "source_hash", "paper_followup") if key in row},
             "state": "VERIFIED", "factual_decision": row.get("factual_decision"),
             "evidence_at": row.get("evidence_at"),
             "profiles": [{key: profile.get(key) for key in ("name", "state", "action", "reason")}

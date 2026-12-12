@@ -39,7 +39,8 @@ def test_catalog_witness_uses_native_asset_time_and_exact_settlement(tmp_path, t
         with Store(store.path, now=at) as connection:
             return {row["settlement"]: row for row in Projection(connection).catalog().rows if row["currency"] == currency}
 
-    assert contract_readiness(read(AT)[term]) == "Ficha de catálogo vencida"
+    assert read(AT)[term]["freshness"] == "STALE"
+    assert contract_readiness(read(AT)[term]) == "Inventario histórico · sin confirmación IOL exacta"
     with open_fixture_iol_gateway(tmp_path, tmp_path_factory, key, rate=120) as (server, client, transport, advance):
         register(client, "scanner")
         server.trade_stream = SimpleNamespace(
@@ -71,7 +72,8 @@ def test_catalog_witness_uses_native_asset_time_and_exact_settlement(tmp_path, t
         assert row["readiness"] == "CATALOG_BLOCKED" and row["entry_authority"] == "NO_VERIFICADO"
         assert contract_readiness(row) == "Ficha corroborada por IOL"
         assert row["iol_asset_received_at"] == AT.isoformat(timespec="microseconds")
-        assert contract_readiness(read(AT)[other_term]) == "Ficha de catálogo vencida"
+        assert read(AT)[other_term]["freshness"] == "STALE"
+        assert contract_readiness(read(AT)[other_term]) == "Inventario histórico · sin confirmación IOL exacta"
         assert "iol_asset_received_at" not in read(AT - timedelta(seconds=1))[term]
 
         advance(10)
@@ -95,7 +97,9 @@ def test_catalog_witness_uses_native_asset_time_and_exact_settlement(tmp_path, t
         assert [tuple(row) for row in connection.execute("SELECT * FROM candidate_identity_v2")] == baseline
         assert connection.execute("SELECT COUNT(*) FROM iol_catalog_receipts").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
-    assert contract_readiness(read(receipt_at + timedelta(days=15))[term]) == "Confirmación de ficha IOL vencida"
+    old = read(receipt_at + timedelta(days=15))[term]
+    assert old["iol_catalog_freshness"] == "STALE"
+    assert contract_readiness(old) == "Confirmación IOL anterior al plazo de vigencia"
     with store.connect() as connection:
         catalogue.persist(connection, record(term, "USD"))
     assert "iol_asset_received_at" not in read(receipt_at)[term]

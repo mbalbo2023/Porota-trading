@@ -6,6 +6,7 @@ import re
 import sqlite3
 import stat
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import Decimal
 
 from bs_instrument_contracts import aware_datetime, decimal_value, family_name, utc_microseconds
@@ -341,6 +342,28 @@ class PositionExitSupervisor:
                         return verdict("WATCH_INVALID_CLOCK", "Horizonte auditado anterior a la apertura")
                     hold_limit = min(hold_limit, reviewed_hold)
             if family in {"ACCIONES", "CEDEARS"}:
+                # A restart may tighten an exit clock but cannot silently
+                # lengthen the policy frozen with the BUY. Legacy positions
+                # without a valid receipt retain the live safety limits.
+                frozen = features.get("exit_policy") if isinstance(features, dict) else None
+                if isinstance(frozen, dict):
+                    cap = frozen.get("max_hold_minutes")
+                    if type(cap) is int and cap > 0:
+                        hold_limit = min(hold_limit, cap)
+                    session = self.session_policy
+                    if (getattr(session, "close_at_eod", False) and session.supports(p)
+                            and frozen.get("end_of_day") and frozen.get("eod_at")):
+                        start, end = session.bounds(p["opened_at"], p)
+                        try:
+                            original = aware_datetime(frozen["eod_at"])
+                        except (TypeError, ValueError):
+                            original = None
+                        if original and start < original < end:
+                            deadline = min(original, end - timedelta(minutes=session.exit_minutes))
+                            assessment["effective_eod_at"] = deadline.isoformat()
+                            if aware_datetime(at) >= deadline:
+                                assessment["eod_due"] = True
+                                cause = cause or "EOD_PAPER"
                 assessment["effective_hold_minutes"] = hold_limit
             carry_active = False
             if (assessment["eod_due"] and family in {"ACCIONES", "CEDEARS"} and not is_scalping
@@ -355,7 +378,8 @@ class PositionExitSupervisor:
                         cause = None if carry_active else "OVERNIGHT_CARRY_EXIT"
                 except Exception as exc:
                     assessment["carry_error"] = type(exc).__name__
-            if age >= hold_limit and not carry_active:
+            # Overnight wall time is not a second MAX_HOLD trigger.
+            if (age >= hold_limit and not carry_active and cause != "OVERNIGHT_CARRY_EXIT"):
                 assessment["hold_cause"] = "SCALPING_MAX_HOLD_PAPER" if is_scalping else "MAX_HOLD_PAPER"
                 cause = cause or assessment["hold_cause"]
         except (ValueError, TypeError):

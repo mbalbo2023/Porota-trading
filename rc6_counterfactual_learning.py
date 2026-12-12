@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from rc6_shadow_profiles import comparison_outcome
+
 SNAPSHOT_NAME = "counterfactual_learning_rc6.json"
 VALID_OUTCOMES = {"WOULD_CONFIRM", "WOULD_WARN", "WOULD_REJECT"}
 
@@ -137,24 +139,16 @@ def _evidence_fallback(root: Path | str | None = None, *, loader=None) -> dict[s
             continue
         factual = str(decision.get("factual_decision") or "UNKNOWN").upper()
         evidence_at = decision.get("evidence_at")
+        native = decision.get("native_profile")
+        native = native if isinstance(native, dict) else {}
         profiles = decision.get("profiles") if isinstance(decision.get("profiles"), list) else []
         for profile in profiles:
             if not isinstance(profile, dict) or profile.get("name") == "BASELINE_CONSERVATIVE_V1":
                 continue
             state = str(profile.get("state") or "").upper()
             action = str(profile.get("action") or "").upper()
-            if state == "INSUFFICIENT_EVIDENCE":
-                outcome = "INSUFFICIENT_EVIDENCE"
-                reason = "SHADOW: " + str(profile.get("reason") or "Falta evidencia contemporánea")
-            elif state in {"EVALUATED", "VERIFIED", "HARD_SAFETY_BLOCKED"} and action == "HOLD":
-                outcome = "WOULD_WARN" if factual in {"BUY", "OPEN", "OPENED_SIMULATED", "ENTER"} else "WOULD_REJECT"
-                reason = "SHADOW: " + str(profile.get("reason") or "Perfil habría mantenido HOLD")
-            elif state in {"EVALUATED", "VERIFIED"} and action in {"CANDIDATE_OPEN", "BUY", "OPEN"}:
-                outcome = "WOULD_CONFIRM"
-                reason = "SHADOW: perfil habría habilitado el criterio de entrada"
-            else:
-                outcome = "INSUFFICIENT_EVIDENCE"
-                reason = "SHADOW: resultado de perfil no verificable"
+            outcome = comparison_outcome(factual, {"action": action, "state": state}, native)
+            reason = "SHADOW · " + str(profile.get("reason") or "Resultado de perfil sin fundamento publicado")
             rows.append({
                 "candidate_id": f"{decision_key}:{profile.get('name') or 'PROFILE'}",
                 "symbol": decision.get("symbol"),
@@ -163,7 +157,8 @@ def _evidence_fallback(root: Path | str | None = None, *, loader=None) -> dict[s
                 "comparable": True,
                 "reason": reason,
                 "evidence_at": evidence_at,
-                "compared_at": payload.get("generated_at") or evidence_at,
+                "compared_at": native.get("decision_at") if native else payload.get("generated_at") or evidence_at,
+                "native_profile": native,
                 "profile": profile.get('name'),
                 "currency": decision.get('currency'), "family": decision.get('asset_class'),
                 "market": decision.get("market"), "settlement": decision.get("settlement"),
@@ -256,7 +251,8 @@ def read_bounded(root=None, *, as_of, offset=0, limit=10, db_path=None, session=
             row.update(currency=original.get('currency') or 'NO_VERIFICADO',
                        family=original.get('family') or 'NO_VERIFICADO',profile=original.get('profile'),
                        market=original.get("market"), settlement=original.get("settlement"),
-                       as_of=row.get('compared_at'),entry_authority=False)
+                       as_of=row.get('compared_at'),entry_authority=False,
+                       native_profile=original.get("native_profile") if evidenced and compared and evidenced<=compared<=generated else None)
             rows.append(row)
         counts={key:sum(r['outcome']==key for r in rows) for key in (*VALID_OUTCOMES,'INSUFFICIENT_EVIDENCE')}
         return empty|{'state':'HISTORICAL_OBSERVABLE','reason':'HISTORICAL_PUBLICATION_NOT_LIVE',
