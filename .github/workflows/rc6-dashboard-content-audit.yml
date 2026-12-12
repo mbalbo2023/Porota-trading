@@ -1,4 +1,4 @@
-name: RC6 276 time exits and retained bid witnesses READ_ONLY
+name: RC6 276 matching selected identities to symbol telemetry and EXIT READ_ONLY
 on:
   push:
     branches: [audit/rc6-276-identity-review-20261212]
@@ -78,7 +78,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-temporal-276-${{ github.run_id }}
+          name: rc6-symbols-276-${{ github.run_id }}
           path: ${{ runner.temp }}/rc6-audit-output/
           if-no-files-found: error
           retention-days: 7
