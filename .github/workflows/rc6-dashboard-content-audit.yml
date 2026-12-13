@@ -1,4 +1,4 @@
-name: RC6 EOD compare single and multi-session wire shapes READ_ONLY
+name: RC6 EOD exercise candidate against native session bodies READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -40,7 +40,7 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 49784ed283f44b7d8c327e947c7a5367f18e8249
           gh run download 49135016435 --name porota-runtime-49135016435-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Compare two held native daily responses without renewed authentication
+      - name: Check candidate using native read-only responses in both orders
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -50,7 +50,7 @@ jobs:
           set -Eeuo pipefail
           umask 077
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/receipt.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" inspect
-      - name: Publish counts, consistency flags and digests only
+      - name: Publish validation flags and digests only
         uses: actions/upload-artifact@v4
         with:
           name: rc6-eod-${{ github.run_id }}
