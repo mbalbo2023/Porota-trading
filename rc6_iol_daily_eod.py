@@ -42,7 +42,8 @@ FILE_LIMIT = 4 * 1024 * 1024
 RETRY_SECONDS = 30 * 60
 EOD_QUERY_POLICY = DAILY_BAR_POLICY_VERSION + ".completed-session-envelope.v1"
 INTRADAY = "IOL_EOD_INTRADAY_NOT_NATIVE_DAILY"
-NORMALIZATION_FAILURES = frozenset({INTRADAY, "IOL_GATEWAY_MARKET_PAYLOAD_INVALID", "IOL_EOD_DAILY_BARS_UNVERIFIED",
+PREVIOUS_INTRADAY = "IOL_EOD_PREVIOUS_DATE_INTRADAY_IN_ENVELOPE"
+NORMALIZATION_FAILURES = frozenset({INTRADAY, PREVIOUS_INTRADAY, "IOL_GATEWAY_MARKET_PAYLOAD_INVALID", "IOL_EOD_DAILY_BARS_UNVERIFIED",
     "IOL_REST_HISTORICAL_IDENTITY_MISMATCH", "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED", "IOL_EOD_CAPTURE_UNVERIFIED"})
 FILENAME = "iol_daily_eod_latest.json"
 CAPTURE_FIELDS = frozenset({"schema", "source", "scope", "symbol", "market", "type", "currency",
@@ -98,11 +99,19 @@ def read_session_envelope(client, symbol, market, session):
         if (str(exc) == "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"
                 and valid_normalization_diagnostic(diag)
                 and diag["row_count"] == diag["declared_row_count"]
-                and (diag["row_count"] or 0) > MAX_DAILY_SOURCE_ROWS
-                and any(day["valuation_date"] == session.isoformat() and day["unique_source_clocks"] > 1
-                        for day in diag.get("bar_layout", {}).get("dates", ()))):
-            raise IOLRestError(INTRADAY, normalization_diagnostic={
-                **diag, "specific_validation_reason": INTRADAY}) from exc
+                and (diag["row_count"] or 0) > MAX_DAILY_SOURCE_ROWS):
+            # An ordered response can fill the entire bounded sample with
+            # the previous date. Never infer clocks for the unseen target.
+            intraday = {day["valuation_date"] for day in diag.get("bar_layout", {}).get("dates", ())
+                        if 1 < day["unique_source_clocks"] <= day["rows"]}
+            if session.isoformat() in intraday:
+                reason = INTRADAY
+            elif (session - timedelta(days=1)).isoformat() in intraday:
+                reason = PREVIOUS_INTRADAY
+            else:
+                raise
+            raise IOLRestError(reason, normalization_diagnostic={
+                **diag, "specific_validation_reason": reason}) from exc
         raise
 
 
@@ -426,7 +435,7 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
             if valid_normalization_diagnostic(diagnostic):
                 entries[key]["normalization_diagnostic"] = diagnostic
                 specific = diagnostic["specific_validation_reason"]
-                if specific in {INTRADAY, "IOL_EOD_CONFLICTING_SAME_SESSION_BARS",
+                if specific in {INTRADAY, PREVIOUS_INTRADAY, "IOL_EOD_CONFLICTING_SAME_SESSION_BARS",
                                 "IOL_EOD_GRANULARITY_UNVERIFIED"}:
                     entries[key]["granularity_hold"] = specific
             if getattr(exc, "status_code", None) in (401, 403, 429) or reason == "IOL_GATEWAY_IPC_UNAVAILABLE":

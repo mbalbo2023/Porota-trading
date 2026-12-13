@@ -616,6 +616,35 @@ def _filter_navigation(page, control, path, *, search, deadline):
     return navigated.value.ok
 
 
+def _audit_next_page(page, link, original_url, row, scope, findings, deadline):
+    """Bind the click to its GET. Leave failures red even after restoring the menu."""
+    counts = row["controls"]
+    counts["pagination"] = "BLOQUEADO"
+    proof = row["pagination_event"] = {"stage": "LINK", "restored": False}
+    target = urljoin(page.url, link.get_attribute("href") or "")
+    parts = urlsplit(target)
+    if (parts._replace(query="") != urlsplit(original_url)._replace(query="")
+            or parse_qs(parts.query, keep_blank_values=True).get("offset") != ["10"]):
+        return
+    try:
+        response = click_document(page, link, target, proof)
+        if not (response.ok and response.url == page.url == target):
+            return
+        proof["stage"] = "DETAILS"
+        findings.append(scope.evaluate(UNKNOWN_AUDIT))
+        later_rows = audit_row_details(page, deadline)
+        row["later_page_details"] = later_rows
+        findings.append(later_rows["unverified_labels"])
+        proof["stage"] = "COMPLETE"
+    finally:
+        # Salidas, Histórico and Anual share a page. Preserve the failing
+        # phase without logging request queries, user data or error strings.
+        restored = page.goto(original_url, wait_until="domcontentloaded", timeout=8_000)
+        proof["restored"] = bool(restored and restored.ok and page.url == original_url)
+    if proof["restored"]:
+        counts["pagination"] = "CHECKED"
+
+
 def audit_controls(page, row, deadline):
     from playwright.sync_api import Error
 
@@ -682,16 +711,7 @@ def audit_controls(page, row, deadline):
             {"apply_ms": applied_ms, "clear_ms": round((time.monotonic() - began) * 1_000)})
     next_page = scope.get_by_role("link", name="Mostrar 10 más", exact=True).first
     if next_page.count():
-        counts["pagination"] = "BLOQUEADO"
-        with page.expect_navigation(wait_until="domcontentloaded", timeout=6_000) as advanced:
-            next_page.click(timeout=1_500)
-        if advanced.value and advanced.value.ok and parse_qs(urlsplit(page.url).query).get("offset") == ["10"]:
-            findings.append(scope.evaluate(UNKNOWN_AUDIT))
-            later_rows = audit_row_details(page, deadline)
-            row["later_page_details"] = later_rows
-            findings.append(later_rows["unverified_labels"])
-            counts["pagination"] = "CHECKED"
-        page.goto(original_url, wait_until="domcontentloaded", timeout=8_000)
+        _audit_next_page(page, next_page, original_url, row, scope, findings, deadline)
     row["controls_unverified_labels"] = unknown_rollup(findings)
 
 
@@ -1401,8 +1421,9 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
                         finally:
                             page.set_viewport_size(desktop)
                         audit_controls(page, row, deadline - 30)
-                except Error:
-                    row.update(verified=False, reason="DASHBOARD_VIEW_UNVERIFIED")
+                except Error as exc:
+                    row.update(verified=False, reason="DASHBOARD_VIEW_UNVERIFIED",
+                               browser_failure="TIMEOUT" if type(exc).__name__ == "TimeoutError" else "INTERACTION")
                 row["elapsed_ms"] = round((time.monotonic() - started) * 1000)
 
             details = [row["first_page_details"] for row in receipt["routes"] if "first_page_details" in row]
