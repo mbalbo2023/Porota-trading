@@ -464,4 +464,4 @@ def render(p):
     return (render_receipts(p, activity_url="/sistema/validacion",
                             campaign_url="/sistema/validacion?channel=campaign",
                             campaign=p.filters.get("channel") == "campaign")
-            + _action4_card(p) + iol.render(terminal=True))
+            + _action4_card(p) + iol.render(terminal=True, market_provider=getattr(p, "market_provider", None)))

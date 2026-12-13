@@ -210,7 +210,7 @@ def worker_detail(row):
 
 
 SOURCES = fields("component|Fuente / scope;state|Estado|status;role|Autoridad;check_freshness|Frescura del chequeo|status;as_of|Chequeo|time")
-SOURCE_DETAIL = fields("observed_state|Último estado registrado|status;check_freshness|Frescura del chequeo|status;data_freshness|Frescura del dato|status;data_quality|Calidad de datos;decision_effect|Efecto en decisiones;checked_age_seconds|Edad del chequeo (s)|number;cadence|Cadencia / autoridad;provider_clock|Provider / event clock|time;receipt_clock|Receipt / capture clock|time;lkg|Last Known Good|time;scope|Campos/familias afectados;conflicts|Conflictos;detail|Diagnóstico scoped")
+SOURCE_DETAIL = fields("observed_state|Último estado registrado|status;check_freshness|Frescura del chequeo|status;data_freshness|Frescura del dato|status;data_quality|Calidad de datos;decision_effect|Efecto en decisiones;checked_age_seconds|Edad del chequeo (s)|number;cadence|Cadencia / autoridad;provider_clock|Provider / event clock|time;receipt_clock|Receipt / capture clock|time;lkg|Last Known Good|time;scope|Campos/familias afectados;conflicts|Conflictos;detail|Diagnóstico de la fuente")
 
 
 def source_detail(row):

@@ -392,3 +392,41 @@ def test_scalping_receipt_retention_and_success_clock(tmp_path):
         row = next(r for r in Projection(view).workers(critical=False).rows if r["worker"] == "Scalping")
         assert row["last_attempt_at"] == started
         assert row["last_success_at"] == scalping._stamp(AT)
+
+
+@pytest.mark.parametrize("url", ["/sistema/validacion", "/validacion", "/sistema/validacion?channel=campaign"])
+def test_shadow_card_distinguishes_market_feed_from_legacy_comparison(dashboard, monkeypatch, url):
+    from ez_iol_shadow_validation_view_rc6 import observation
+    monkeypatch.setattr(observation, "collect", lambda: {"state": "UNAVAILABLE", "symbols": []})
+    path, _, channel = url.partition("?channel=")
+    html = page(dashboard, path, **({"channel": channel} if channel else {}))
+    assert "IOL REST es la fuente operativa de mercado" in html
+    assert "PPI conserva la autoridad primaria" not in html
+    assert "Comparación histórica PPI/IOL" in html
+    assert "no acredita M2" in html and "no puede cambiar READY/HOLD" in html
+    assert "La ausencia de IOL no bloquea" not in html
+
+
+@pytest.mark.parametrize("url", ["/sistema/integraciones", "/en-vivo/fuentes"])
+def test_reference_diagnostic_never_duplicates_long_section_list(dashboard, monkeypatch, url):
+    import er_dashboard_truth_projection_rc6 as truth
+    keys = [f"options:DEMO_{i:04}_REFERENCE" for i in range(1500)]
+    assert len(", ".join(keys)) > 32768
+    sections = {k: {"state": "SOURCE_UNAVAILABLE", "raw_source_state": "CACHE_MISS",
+                    "as_of": None, "last_attempt_at": STAMP, "transport": "IOL_REST"} for k in keys}
+    sections["<demo>"] = {"state": "CACHE_STALE", "raw_source_state": "LKG_STALE"}
+    monkeypatch.setattr(truth, "iol_truth", lambda: {
+        "source": "IOL", "quotes": {"total": 0, "as_of": STAMP},
+        "families": {"state": "CACHE_STALE", "as_of": STAMP, "sections": sections}})
+    html, _ = routes.build_page(url, {}, dashboard)
+    reading_limits = html.count("Excede el límite de lectura")
+    assert reading_limits == 0
+    assert "1500/1501 secciones no disponibles" in html
+    assert "Diagnóstico de la fuente" in html and "source_sync IOL" in html
+    soup = BeautifulSoup(html, "html.parser")
+    labels = [tag.get_text() for tag in soup.select("dialog li b")]
+    assert [x for x in labels if x in sections] == list(sections)
+    assert not soup.select("demo")
+    assert "SOURCE_UNAVAILABLE" in html and "LKG_STALE" in html
+    for key in (keys[0], keys[-1]):
+        assert html.count(key) == 1

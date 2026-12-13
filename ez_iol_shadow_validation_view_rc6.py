@@ -60,7 +60,7 @@ def _progress(data: dict[str, Any]) -> dict[str, Any]:
         return {"state": INSUFFICIENT_EVIDENCE, "label": "Universo objetivo inválido"}
     pct = min(100, max(0, round(completed_n * 100 / scheduled_n)))
     source = _text(value.get("universe_source"), UNKNOWN)
-    fresh = value.get("provider_fresh", value.get("fresh"))
+    fresh = value.get("provider_fresh")
     timestamped = value.get("provider_timestamped")
     capture_recent = value.get("capture_recent")
     cached = value.get("cache_symbols")
@@ -68,11 +68,11 @@ def _progress(data: dict[str, Any]) -> dict[str, Any]:
     if fresh is not None:
         try:
             denominator = int(cached) if cached is not None else scheduled_n
-            recent_label = (f" · precio con timestamp ≤120s: {max(0, int(fresh))}/{max(0, denominator)}")
+            recent_label = (f" · precio con reloj de proveedor ≤{DECISION_FRESHNESS_SECONDS} s {max(0, int(fresh))}/{max(0, denominator)}")
             if timestamped is not None:
-                recent_label += f" · timestamp disponible: {max(0, int(timestamped))}/{max(0, denominator)}"
+                recent_label += f" · hora de proveedor disponible {max(0, int(timestamped))}/{max(0, denominator)}"
             if capture_recent is not None:
-                recent_label += f" · capturas recientes: {max(0, int(capture_recent))}/{max(0, denominator)}"
+                recent_label += f" · capturas recientes {max(0, int(capture_recent))}/{max(0, denominator)}"
         except (TypeError, ValueError):
             recent_label = " · frescura IOL no verificable"
     fallback = source in {"EMERGENCY_FALLBACK_8", "CONFIGURED_FALLBACK_SUBSET"}
@@ -82,15 +82,18 @@ def _progress(data: dict[str, Any]) -> dict[str, Any]:
         label += " · cobertura de catálogo degradada"
     return {"state": state, "label": label}
 
-def _row_quality(row: dict[str, Any]) -> tuple[str, str]:
+def _row_quality(row: dict[str, Any], now=None) -> tuple[str, str]:
     """Prefer provider timestamp; fall back to visibly unverified capture age."""
     quote = row.get("quote") if isinstance(row.get("quote"), dict) else {}
+    now = now or datetime.now(timezone.utc)
     provider_time = quote.get("provider_observed_at")
     freshness = ""
     if provider_time:
         try:
             observed = datetime.fromisoformat(str(provider_time).replace("Z", "+00:00"))
-            age = (datetime.now(timezone.utc) - observed.astimezone(timezone.utc)).total_seconds()
+            if observed.utcoffset() is None:
+                raise ValueError("provider clock without zone")
+            age = (now - observed.astimezone(timezone.utc)).total_seconds()
             freshness = ("SOURCE_FRESH" if 0 <= age <= DECISION_FRESHNESS_SECONDS else
                          "SOURCE_AGING" if DECISION_FRESHNESS_SECONDS < age <= 900 else
                          "SOURCE_STALE" if age > 900 else UNKNOWN)
@@ -99,7 +102,9 @@ def _row_quality(row: dict[str, Any]) -> tuple[str, str]:
     else:
         try:
             captured = datetime.fromisoformat(str(row.get("captured_at") or "").replace("Z", "+00:00"))
-            age = (datetime.now(timezone.utc) - captured.astimezone(timezone.utc)).total_seconds()
+            if captured.utcoffset() is None:
+                raise ValueError("capture clock without zone")
+            age = (now - captured.astimezone(timezone.utc)).total_seconds()
             freshness = ("CAPTURE_RECENT_SOURCE_TIME_UNKNOWN" if 0 <= age <= DECISION_FRESHNESS_SECONDS else
                          "CAPTURE_AGING_SOURCE_TIME_UNKNOWN" if DECISION_FRESHNESS_SECONDS < age <= 900 else
                          "STALE" if age > 900 else UNKNOWN)
@@ -151,19 +156,21 @@ def _summary(rows: list[dict[str, Any]]) -> tuple[int, int, int, int]:
     states = [_comparison(row)[0] for row in rows]
     aligned = sum(state in {"MATCH", "BACKGROUND_ALIGNED"} for state in states)
     divergent = sum(state in {"PRICE_DIVERGENCE", "BACKGROUND_DIVERGENCE"} for state in states)
-    incomplete = sum(state in {"BACKGROUND_COMPARISON_INCOMPLETE", UNKNOWN} for state in states)
+    incomplete = len(states) - aligned - divergent
     unavailable = sum(_text(row.get("state"), UNKNOWN).upper() != "READY" for row in rows)
     return aligned, divergent, incomplete, unavailable
 
 
-def render(*, terminal=False) -> str:
+def render(*, terminal=False, market_provider=None) -> str:
     """Render bounded cache evidence only; no network, refresh, or decision calls."""
     data = observation.collect()
     rows = [row for row in (data.get("symbols") or []) if isinstance(row, dict)]
     state = _text(data.get("state"), UNKNOWN).upper()
     aligned, divergent, incomplete, unavailable = _summary(rows)
-    fresh_rows = sum(_row_quality(row)[0] == "SOURCE_FRESH" for row in rows)
-    capture_recent_rows = sum(_row_quality(row)[0] == "CAPTURE_RECENT_SOURCE_TIME_UNKNOWN" for row in rows)
+    now = datetime.now(timezone.utc)
+    quality_rows = [_row_quality(row, now) for row in rows]
+    fresh_rows = sum(clock == "SOURCE_FRESH" for clock, _ in quality_rows)
+    capture_recent_rows = sum(clock == "CAPTURE_RECENT_SOURCE_TIME_UNKNOWN" for clock, _ in quality_rows)
     progress = _progress(data)
     call_count = _metric(data, "calls_total")
     rate_limited = _metric(data, "calls_429")
@@ -178,10 +185,19 @@ def render(*, terminal=False) -> str:
     )
     primary_contract = data.get("primary_comparison_contract") if isinstance(data.get("primary_comparison_contract"), dict) else {}
     primary_state = _text(primary_contract.get("state"), UNKNOWN).upper()
+    # Feed selection comes from the installed profile, never from the optional cache.
+    if market_provider == "IOL_REST":
+        context = ("IOL REST es la fuente operativa de mercado. PPI identifica la procedencia histórica "
+                   "de esta comparación. El caché SHADOW no acredita M2.")
+    elif market_provider == "PPI":
+        context = "El perfil de mercado indica PPI. El caché IOL SHADOW no acredita M2."
+    else:
+        context = "Esta comparación no acredita la fuente de mercado instalada ni M2."
+    comparison_label = "Comparación histórica PPI/IOL" if market_provider == "IOL_REST" else "Comparación PPI/IOL"
     cache_note = (
-        "No hay cache IOL válida. La ausencia de IOL no bloquea ni degrada PAPER."
+        "Sin caché SHADOW válido. El estado del Gateway se verifica por separado."
         if state in {"UNAVAILABLE", UNKNOWN} else
-        "Lectura local cacheada: esta página no consulta IOL ni PPI. La cobertura corresponde al ciclo activo."
+        "Lectura del caché SHADOW local. La cobertura corresponde al ciclo publicado."
     )
     card = bg._card
     if terminal:
@@ -189,12 +205,12 @@ def render(*, terminal=False) -> str:
         def card(label, value, description, _tone):
             return metric(label, value, description)
     cards = "".join((
-        card("Estado IOL", state, cache_note, _card_state(state)),
+        card("Estado del caché IOL SHADOW", state, cache_note, _card_state(state)),
         card("Progreso de ingesta", progress["label"],
                  "Plan publicado por collector; nunca inicia una consulta desde esta vista.", _card_state(progress["state"])),
         card("Calidad MCP", cache_label,
                  "Las métricas se muestran sólo si fueron registradas en el cache aislado.", "gray"),
-        card("Reconciliación PPI/IOL", f"{aligned} alineados · {divergent} divergentes · {incomplete} sin base comparable",
+        card(comparison_label, f"{aligned} alineados · {divergent} divergentes · {incomplete} sin base comparable",
                  "Divergencia = diagnóstico background, nunca HOLD/READY.", "yellow" if divergent or incomplete else "green"),
         card("No disponibles", unavailable,
                  "Faltantes y errores se mantienen visibles; no se completan con supuestos.", "gray"),
@@ -202,17 +218,19 @@ def render(*, terminal=False) -> str:
     contribution = "".join((
         card("Cobertura para análisis", progress["label"],
                  "IOL amplía el contexto del universo completo del catálogo; no crea ni descarta señales.", _card_state(progress["state"])),
-        card("Cotizaciones IOL con timestamp reciente", f"{fresh_rows}/{len(rows)} filas visibles",
-                 f"frescos para decisión: {capture_recent_rows + fresh_rows}/{len(rows)} según captura local; timestamp de proveedor fresco: {fresh_rows}/{len(rows)} (≤120 s). Las capturas sin timestamp de proveedor no se presentan como fuente verificada.", "green" if fresh_rows else "yellow"),
-        card("Contraste con fuente primaria", f"{aligned} coinciden · {divergent} difieren · contrato {primary_state}",
-                 "Sólo se compara con un cache primario con fuente, mercado y timestamp verificables. Una divergencia jamás cambia PAPER.", "yellow" if divergent or incomplete or primary_state != "READY" else "green"),
+        card("Cotizaciones de referencia", f"{fresh_rows}/{len(rows)} con reloj reciente" if rows else "Sin filas",
+                 (f"Reloj de proveedor reciente en {fresh_rows}/{len(rows)} (≤{DECISION_FRESHNESS_SECONDS} s). "
+                  f"Captura local reciente sin reloj de proveedor en {capture_recent_rows}/{len(rows)}. "
+                  "Uso exclusivo para observación." if rows else "No hay cotizaciones para medir vigencia."),
+                 "green" if rows and fresh_rows == len(rows) else "yellow"),
+        card("Contraste con la referencia del caché", f"{aligned} coinciden · {divergent} difieren · contrato {primary_state}",
+                 "La comparación requiere fuente, mercado y hora verificables. Una divergencia jamás cambia PAPER.", "yellow" if divergent or incomplete or primary_state != "READY" else "green"),
         card("Efecto en el motor", "INFORMATIVO",
                  "Expone cotización, liquidez observada e identidad del instrumento para revisión SHADOW. No altera señales ni gates PAPER.", "green"),
     ))
     rendered_rows = []
-    for row in rows[:MAX_ROWS]:
+    for row, (freshness, quality) in zip(rows[:MAX_ROWS], quality_rows):
         quote = row.get("quote") if isinstance(row.get("quote"), dict) else {}
-        freshness, quality = _row_quality(row)
         comparison, difference = _comparison(row)
         what_if, what_if_detail = _counterfactual(row)
         reason = _text(row.get("reason"), "")
@@ -243,7 +261,7 @@ def render(*, terminal=False) -> str:
     return (
         f"<section class='{panel}'>"
         "<h2>IOL — evidencia SHADOW: calidad, reconciliación y contrafactual</h2>"
-        f"<div class='{warning}'><b>Observación únicamente.</b> PPI conserva la autoridad primaria. "
+        f"<div class='{warning}'><b>Observación únicamente.</b> {escape(context)} "
         "Esta evidencia no puede cambiar READY/HOLD, señales, tamaños, entradas, salidas ni órdenes.</div>"
         f"<p class='paper-muted'>Fuente: {escape(_text(data.get('source'), 'IOL_MCP'))} · "
         f"modo: {escape(_text(data.get('mode'), 'SHADOW'))} · "
@@ -254,9 +272,9 @@ def render(*, terminal=False) -> str:
         f"<div class='{grid}'>{contribution}</div>"
         f"<div class='{wrap}'><table><thead><tr>"
         "<th>Especie</th><th>Mercado</th><th>Tipo · moneda · lote</th><th>Estado</th><th>Último · bid · ask</th>"
-        "<th>Spread · variación · volumen</th><th>Frescura de fuente · calidad</th><th>PPI/IOL</th><th>Qué habría pasado</th>"
+        f"<th>Spread · variación · volumen</th><th>Frescura de fuente · calidad</th><th>{escape(comparison_label)}</th><th>Qué habría pasado</th>"
         "</tr></thead><tbody>" + rows_html + "</tbody></table></div>"
-        f"<p class='paper-muted'>Se muestran los 10 instrumentos más recientes de un cache de {len(rows)} filas; la cobertura se calcula sobre el ciclo activo, no sobre filas antiguas. “Qué habría pasado” sólo se muestra como VERIFIED cuando existe el candidato, "
+        f"<p class='paper-muted'>Se muestran {len(rendered_rows)} de {len(rows)} filas del caché. La cobertura se calcula sobre el ciclo publicado. “Qué habría pasado” sólo se muestra como VERIFIED cuando existe el candidato, "
         "la decisión PAPER original y evidencia temporal comparable. En cualquier otro caso figura "
         "INSUFFICIENT_EVIDENCE. Es explicación posterior; jamás reescribe la decisión histórica ni ejecuta acciones.</p>"
         "</section>"

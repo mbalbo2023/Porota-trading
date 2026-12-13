@@ -1549,9 +1549,13 @@ class Projection:
                                  "lkg": families.get("last_known_good_at"), "scope": "IOL quotes + families (por sección)",
                                  "source": iol["source"], "decision_effect": "OBSERVE_ONLY",
                                  "reason": "El Gateway IOL acredita la fuente operativa por separado." if iol_profile else None,
-                                 "detail": f"Familias {families.get('state')}; reloj {family_clock}; secciones no disponibles: " +
-                                           (", ".join(k for k, v in sections.items() if v.get("state") == "SOURCE_UNAVAILABLE") or "ninguna") +
-                                           "; source_sync IOL: " + (observed.get("status") or "SIN_FILAS")})
+                                 # Names and normalized states already appear once in reference_sections.
+                                 # Duplicating every unavailable key can exhaust the detail budget.
+                                 "detail": (f"Familias {families.get('state') or UNKNOWN} · "
+                                            f"reloj {family_clock or 'sin fecha publicada'} · "
+                                            f"source_sync IOL {observed.get('status') or 'SIN_FILAS'} · "
+                                            + ("Ver el estado de cada sección en Referencia por sección."
+                                               if sections else "Sin secciones publicadas."))})
         if page.total == 0 or page.total is None:
             if self.offset == 0:
                 page.rows += [{"component": label, "role": role, "state": UNKNOWN, "scope": label,

@@ -333,7 +333,10 @@ def value_html(row, field):
         for key, section in value.items():
             observed = clock_text(section.get("as_of"), missing="sin observación válida publicada")
             attempted = clock_text(section.get("last_attempt_at"), missing="sin reloj de intento")
-            parts.append(f"<li><b>{e(key)}</b> · {e(section.get('raw_source_state'))}"
+            state = section.get("state") or "Sin clasificación"
+            raw = section.get("raw_source_state")
+            source = f" · origen {e(raw)}" if raw and raw != state else ""
+            parts.append(f"<li><b>{e(key)}</b> · {e(state)}{source}"
                          f" · {e(section.get('transport') or 'transporte no publicado')} · sólo referencia"
                          f" · intento {e(attempted)} · última observación {e(observed)}"
                          " · la sección no publica un reloj nativo de libro</li>")
