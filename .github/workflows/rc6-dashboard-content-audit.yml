@@ -1,4 +1,4 @@
-name: RC6 EOD session receipt READ_ONLY
+name: RC6 EOD postdeploy records READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: a1f2221850e202a5607066b9986147efa3c10f18
+          ref: 71db39eeac53dde53b0d2d28c78d28ce4d1d2047
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,11 +36,11 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(date -u +%F)" = 2026-12-13
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = a1f2221850e202a5607066b9986147efa3c10f18
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = f1f9267b4aeac9e4dbaae61c5696dabb69e1bc4d
-          gh run download 49102960090 --name porota-runtime-49102960090-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 71db39eeac53dde53b0d2d28c78d28ce4d1d2047
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = ef3f735d118b74238ffea98eb3024f41ea7d7061
+          gh run download 49115273516 --name porota-runtime-49115273516-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Check stored native session and field types only
+      - name: Check stored native bars and reconciliation proof
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}

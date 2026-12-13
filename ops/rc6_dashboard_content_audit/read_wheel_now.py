@@ -35,6 +35,7 @@ for symbol in ("BMA","BBAR","AL30","AL35","AO29"):
     item = series[symbol] = {}
     if valid_normalization_diagnostic(diag):
         item["rows"] = diag["row_count"]
+        item["validation"] = diag["specific_validation_reason"]
         item["fields"] = diag["first_bar_field_types"]
         item["flags"] = diag["clock_flags"]
         item["hash"] = diag["response_sha256"]
@@ -46,11 +47,21 @@ for symbol in ("BMA","BBAR","AL30","AL35","AO29"):
         item["bar_sha256"] = digest([symbol,cap["market"],cap["session"],int(stamp.timestamp()),
             *[format(Decimal(row[f]).normalize(),'f') for f in ("open","high","low","close","volume")]])
         item["native_rows"] = cap.get("response_selection",{}).get("raw_rows")
+        proof = cap.get("session_selection") or {}
+        for field in ("wire_rows", "excluded_session_rows", "outside_session_rows"):
+            if type(proof.get(field)) is int:
+                item[field] = proof[field]
+        if proof.get("method") in ("IOL_DAILY_EXACT_MATCH", "EXPLICIT_DAILY", "SINGLE_SESSION_ROW", "SESSION_SUMMARY"):
+            item["method"] = proof["method"]
+        if "daily_sha256" in proof:
+            item["daily_match"] = proof["daily_sha256"] == item["bar_sha256"]
+        item["session_market_match"] = (cap["symbol"],cap["market"],cap["session"]) == (symbol,"BCBA","2026-12-11")
         item["first_known_at"] = datetime.fromisoformat(entry["first_known_at"]).isoformat()
         item["record_valid"] = _read(receipt_path(path).parent/"iol_daily_eod_records"/(digest(cap)+".json")) == cap
 print(json.dumps(dict(page=0, observed_at_utc=now.isoformat(), real_orders_sent=0, query_only=True,
     receipt=info["receipt_sha256"], required=info["verified_native_series"], references=info["reference_verified_native_series"],
-    series=series),allow_nan=False))
+    series=series, attempted=info["attempted_this_run"], pending=info["pending_series"],
+    paper_entry_authority=info["paper_entry_authority"], ready_for_all=info["all_families_approved"]),allow_nan=False))
 '''
 def on_host(check_continuity):
     identity = pwd.getpwuid(os.getuid())
@@ -105,8 +116,8 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "a1f2221850e202a5607066b9986147efa3c10f18" and coordinates["source_tree"] == "f1f9267b4aeac9e4dbaae61c5696dabb69e1bc4d"
-    assert coordinates["real_orders_sent"] == 0
+    assert coordinates["deployment_sha"] == "71db39eeac53dde53b0d2d28c78d28ce4d1d2047" and coordinates["source_tree"] == "ef3f735d118b74238ffea98eb3024f41ea7d7061"
+    assert coordinates["source_sha"] == "616d198694ff1c6de5302e6b2cda4df98306f3d0" and coordinates["real_orders_sent"] == 0
     source += "\ntry:\n print(json.dumps(on_host(" + repr(check_continuity) + "), allow_nan=False))\n" \
               "except Exception as error:\n reason=str(error)\n" \
               " print(json.dumps({'state':'BLOQUEADO','reason':reason if re.fullmatch('[A-Z_]{3,100}', reason) else type(error).__name__}))\n"
