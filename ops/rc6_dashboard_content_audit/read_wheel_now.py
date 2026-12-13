@@ -41,50 +41,36 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     def code(x):
         if not x:return "NONE"
         return x if isinstance(x,str) and re.fullmatch("[A-Z][A-Z0-9_]{0,94}",x) else "OTHER"
-    from rc6_fixed_income_paper_model import nominal_terms
+    import base64,zlib
     inventory=iol_spot_catalog(_Reader(path),now=now,include_contracts=True)
     allkeys=iol_gateway_identities(inventory)
-    terms=defaultdict(set)
-    for sym,fam,market,ccy,term in allkeys:
-        if market=="BYMA" and ccy=="ARS" and fam in ("CEDEARS","ACCIONES"):terms[sym].add(term)
-    groups=Counter()
-    reasons=Counter()
-    options=Counter()
-    current=Counter()
-    for symbol,key,reason,why,trace,status,term in db.execute("""
-        SELECT d.symbol,d.decision_key,d.reason,
-        json_extract(d.features_json,'$.reason_code'),
-        json_extract(d.features_json,'$.observed_signal.entry_gate_trace.first_veto'),
-        json_extract(d.features_json,'$.underlying_receipt.status'),
-        json_extract(d.features_json,'$.underlying_receipt.required_settlement')
-        FROM paper_decisions d WHERE d.source='PRODUCTION_PAPER'
-        AND julianday(d.decided_at)>=julianday('2026-12-11T03:00:00Z')
-        AND julianday(d.decided_at)<julianday('2026-12-12T03:00:00Z')"""):
-        parts=key.split(":")
-        assert len(parts)>=7 and parts[1]==symbol
-        k=(symbol,parts[2],parts[5],parts[4],parts[3])
-        reason=reason.removeprefix("STRATEGY_NOT_VALIDATED: ")
-        primary=code(reason) if code(reason)!="OTHER" else code(why)
-        if "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED" in (primary,trace):
-            if all(re.fullmatch("[A-Z0-9_.-]{1,32}",str(a)) for a in k):groups[k]+=1
-            else:reasons["UNCLASSIFIED"]+=1
-        if primary=="OPTION_UNDERLYING_EVIDENCE_MISSING":
-            u=None
+    pool=[]
+    option_bases=Counter()
+    for k in sorted(allkeys):
+        sym,fam,market,ccy,term=k
+        if market!="BYMA" or not re.fullmatch("[A-Z0-9_.-]{1,20}",sym):continue
+        if fam=="OPCIONES":
             try:u=contract_for(inventory[k]).underlying
-            except (KeyError,TypeError,AttributeError,ValueError):pass
-            bucket="BOTH" if {"INMEDIATA","A-24HS"}<=terms[u] else "T0" if "INMEDIATA" in terms[u] else "T1" if "A-24HS" in terms[u] else "MISSING"
-            options[code(status)+"|"+code(term)+"|"+bucket]+=1
-    for k,n in groups.items():
-        cause="OUTSIDE"
-        if k in inventory:
-            try:
-                nominal_terms(k,contract_for(inventory[k]),now,snapshot={})
-                cause="TERMS_AVAILABLE"
-            except ValueError as exc:cause=code(str(exc))
-            except (AttributeError,KeyError,TypeError):cause="NO_CONTRACT"
-        current["|".join(k)+"|"+cause]=n
-        reasons[cause]+=n
-    report=dict(current=current,reasons=reasons,options=options,keys=len(groups),totals=sum(groups.values()))
+            except (KeyError,TypeError,ValueError,AttributeError):continue
+            if u and re.fullmatch("[A-Z0-9_.-]{1,20}",u):option_bases[u]+=1
+            continue
+        if fam not in ("ACCIONES","CEDEARS","ETFS","LETRAS","BONOS","OBLIGACIONES"):continue
+        item=inventory[k].get("raw",{})
+        if not isinstance(item,dict):continue
+        isin=str(item.get("isin") or "").upper()
+        caja=str(item.get("cajaValoresCode") or "")
+        if not re.fullmatch("[A-Z]{2}[A-Z0-9]{9}[0-9]",isin):isin=""
+        if not re.fullmatch("[0-9]{1,12}",caja):caja=""
+        pool.append([sym,fam,ccy,term,isin,caja,code(item.get("_discovery_source"))])
+    assert len(pool)<16000
+    pool.sort(key=lambda k:(k[2]!="ARS",k[1]=="OBLIGACIONES",k[1],k[0],k[3]))
+    length=len(pool)
+    while True:
+        encoded=base64.b64encode(zlib.compress(json.dumps(pool[:length],separators=(",",":")).encode(),9)).decode()
+        if len(encoded)<=56000:break
+        length-=250
+        assert length>0
+    report=dict(catalog_rows=len(pool),byma_symbols_zlib=encoded,included=length,option_bases=option_bases)
     print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),allow_nan=False))
 '''
 def on_host(check_continuity):

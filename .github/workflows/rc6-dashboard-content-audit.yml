@@ -1,4 +1,4 @@
-name: RC6 Exact schedule gaps and option underlying terms READ_ONLY
+name: RC6 Public securities identifiers for sector verification READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -40,7 +40,7 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 5ee8bcba83fa273cbc801419cb6a9aa9b016e8df
           gh run download 49142115517 --name porota-runtime-49142115517-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Reconcile the sector guard and decision cohorts in read-only mode
+      - name: Read only symbol, ISIN, Caja and classification fields in read-only mode
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -50,7 +50,7 @@ jobs:
           set -Eeuo pipefail
           umask 077
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/receipt.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" inspect
-      - name: Publish aggregate counts and receipt consistency
+      - name: Publish bounded public identity evidence for reconciliation
         uses: actions/upload-artifact@v4
         with:
           name: rc6-eod-${{ github.run_id }}
