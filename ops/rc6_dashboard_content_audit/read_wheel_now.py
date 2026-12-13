@@ -64,6 +64,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         pool.append([sym,fam,ccy,term,isin,caja,code(item.get("_discovery_source"))])
     assert len(pool)<16000
     pool.sort(key=lambda k:(k[2]!="ARS",k[1]=="OBLIGACIONES",k[1],k[0],k[3]))
+    assert len(pool)==7504
+    pool=pool[5004:]
     length=len(pool)
     while True:
         encoded=base64.b64encode(zlib.compress(json.dumps(pool[:length],separators=(",",":")).encode(),9)).decode()
