@@ -218,8 +218,49 @@ def field_reason(row, field, value):
     return f"El productor de esta fila{scope} no publicó {field.label}."
 
 
+def _complete_detail(text):
+    # Preserve complete clocks and receipts. Beyond the response budget
+    # never display a fragment that could be mistaken for an intact field.
+    if len(text) > 32768:
+        return unverified(f"Detalle de {len(text)} caracteres. Excede el límite de lectura de 32.768.")
+    if len(text) <= 4096:
+        return e(text)
+    return ("<details><summary>Ver evidencia extensa completa</summary>"
+            "<pre style='white-space:pre-wrap;overflow-wrap:anywhere'>" + e(text) + "</pre></details>")
+
+
 def value_html(row, field):
     value = lookup(row, field.key)
+    if field.key in {"trigger", "expected_economics", "trajectory_coverage"} and isinstance(value, dict) and value:
+        specs = {"trigger": ("cause|Motivo;evaluated_at|Evaluación|datetime;book_at|Libro|datetime;"
+                             "received_at|Recepción|datetime;threshold_price|Umbral|exact_cash;"
+                             "bid|Precio comprador|exact_cash;bid_size|Cantidad compradora|exact_number;market_source|Fuente"),
+                 "expected_economics": ("passed|Superó el filtro económico;reason_code|Motivo;"
+                                        "net_reward_risk|Relación ganancia y pérdida netas|exact_number;"
+                                        "net_reward_per_unit|Ganancia neta objetivo por unidad|exact_cash;"
+                                        "net_loss_per_unit|Pérdida neta al stop por unidad|exact_cash;"
+                                        "entry_cost|Gasto de entrada modelado|exact_cash;"
+                                        "stop_exit_cost|Gasto de salida al stop|exact_cash;"
+                                        "target_exit_cost|Gasto de salida al objetivo|exact_cash")}
+        if field.key in specs:
+            cols = [col for col in fields(specs[field.key]) if col.key in value]
+            if cols:
+                return definition_list({**value, "currency":row.get("currency")}, cols)
+        else:
+            # Coverage is an internal projection. Keep elapsed seconds and
+            # received timestamps distinct, including zero observations.
+            parts = []
+            for name, raw in sanitized(value).items():
+                if isinstance(raw, dict):
+                    body = " · ".join(f"{e(k)} {e(v)}" for k,v in raw.items()) or "Ninguno"
+                elif isinstance(raw, list):
+                    body = " · ".join(e(v) for v in raw) or "Sin fuentes válidas"
+                elif name in {"primer libro", "último libro"}:
+                    body = e(clock_text(raw))
+                else:
+                    body = e(raw) if raw is not None else "No aplica con menos de dos libros"
+                parts.append(f"<li>{e(name)} · {body}</li>")
+            return "<ul>" + "".join(parts) + "</ul>"
     if field.kind == "daily_risk_evaluations":
         if not value:
             return unverified(row["reason"])
@@ -244,7 +285,7 @@ def value_html(row, field):
     if field.kind == "paper_exit_fills":
         if not isinstance(value, list) or not value:
             return unverified(field_reason(row, field, value))
-        fill_fields = fields("asiento|Asiento del ledger;hora|Hora de ejecución|datetime;"
+        fill_fields = fields("tipo|Aplicación de la venta;asiento|Asiento del ledger;hora|Hora de ejecución|datetime;"
                              "cantidad|Cantidad ejecutada|exact_number;precio|Precio de ejecución|exact_cash;"
                              "costo|Costo de la venta|exact_cash;reloj del libro|Hora del libro|datetime;"
                              "bid de ejecución|Bid del libro|exact_cash")
@@ -278,7 +319,12 @@ def value_html(row, field):
             identity = " · ".join(e(part) for part in item["identity"])
             code = item.get("result")
             trade_clock = clock_text(item.get("local_trade_at"), missing="sin negocio local acreditado")
-            results.append(f"<li>{identity} · {e(descriptions.get(code, code))} · {e(trade_clock)}</li>")
+            labels = (("raw_intervals", "intervalos de negocio"), ("closed_minutes", "minutos cerrados con dato"),
+                      ("span_s", "tramo observado (s)"), ("max_gap_s", "mayor separación (s)"),
+                      ("volume_in_minutes", "nominales en intervalos internos"),
+                      ("crossing_minutes", "minutos con cruce de límite"), ("rest_book_age_s", "edad del libro REST (s)"))
+            info = "".join(f" · {label} {e(item[k])}" for k, label in labels if item.get(k) is not None)
+            results.append(f"<li>{identity} · {e(descriptions.get(code, code))} · {e(trade_clock)}{info}</li>")
         return "<ul>" + "".join(results) + "</ul>"
     if field.kind == "iol_sections" and isinstance(value, dict):
         if not value:
@@ -359,8 +405,8 @@ def value_html(row, field):
         if EMBEDDED_UNKNOWN.search(text):
             reason = ("Los lectores o supervisores marcados no aportan un estado o reloj acreditado al corte."
                       if field.key == "workers" else f"Falta un recibo para los campos indicados en {field.label}.")
-            return e(operator_text(text)[:4096]) + " " + unverified(reason)
-        return e(text[:4096])
+            return _complete_detail(operator_text(text)) + " " + unverified(reason)
+        return _complete_detail(text)
     text = str(sanitized(value))
     if field.key == "detail" and row.get("source") == "paper_exit_reader_state":
         reasons = []
@@ -369,8 +415,8 @@ def value_html(row, field):
         if "budget_round=NO_VERIFICADO" in text:
             reasons.append("El presupuesto compartido aún no acredita este recorrido de salidas.")
         if reasons:
-            return e(operator_text(text)[:4096]) + " " + unverified(" ".join(reasons))
-    return e(operator_text(text)[:4096])
+            return _complete_detail(operator_text(text)) + " " + unverified(" ".join(reasons))
+    return _complete_detail(operator_text(text))
 
 
 IDENTITY = fields("symbol|Ticker;family|Familia;market|Mercado;currency|Moneda;settlement|Settlement")

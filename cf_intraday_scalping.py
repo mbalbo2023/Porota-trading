@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import aware_datetime, decimal_value, family_name, utc_microseconds
 from rc6_operator_family_hold import paper_entry_hold_reason
-from rc6_scalping_clock import closed_minutes
+from rc6_scalping_clock import closed_minutes, cycle_intervals
 from rc6_signal_contracts import (
     CONFIRMED_INTRADAY_PRICE_STATES,
     CONFIRMED_INTERVAL_VOLUME,
@@ -1525,6 +1525,12 @@ def _merge_iol_stream_windows(reader, store, windows, priority, at, *, watch=Non
             if event_window_contract(archived, at)["passed"]:
                 continue
         windows[key] = live
+        if quote and quote.metadata_source == "IOL_REST":
+            try:
+                if aware_datetime(quote.book_at) <= aware_datetime(quote.observed_at) <= at:
+                    live["rest_book_age_s"] = (at - aware_datetime(quote.book_at)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                pass
         if not temporal["passed"]:
             vetoes[key] = temporal["reason_code"]
         else:
@@ -1782,10 +1788,8 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                                          "source": window.get("source", "IOL_REST_TRADE_SAMPLE") if window else None,
                                          "admission_result": admitted.get(key),
                                          "local_trade_at": _stamp(clock) if clock else None})
-                    if key in stream_vetoes and window:
-                        minute = closed_minutes(window, at)
-                        per_identity[-1].update(raw_intervals=len(window["points"]),
-                            minute_state=minute["state"], closed_minutes=minute.get("observed"))
+                    if window:
+                        per_identity[-1].update(cycle_intervals(window, at))
                         if "confirmation_pending" in window:
                             per_identity[-1]["confirmation_pending"] = window["confirmation_pending"]
                 cycle = {"source": iol_intraday.SOURCE, "reason": reason,
@@ -1800,6 +1804,13 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                          "native_window_count": sum(windows.get(key, {}).get("source") == "IOL_GATEWAY_TRADE_SERIES" for key in assessed),
                          "fresh_count": len(recent), "evaluated_count": len(evaluated),
                          "observed": recent, "evaluated": evaluated, "variant_results": per_identity}
+                # Never sacrifice the exact identity census to diagnostics.
+                # Keep the retrospective reader's existing byte contract.
+                if len(json.dumps(cycle, separators=(",", ":")).encode()) > 32768:
+                    for case in per_identity:
+                        for name in ("volume_in_minutes", "crossing_minutes", "max_gap_s", "span_s", "rest_book_age_s"):
+                            case.pop(name, None)
+                    cycle["interval_detail_limited"] = True
                 phase = "HEARTBEAT"
                 _heartbeat(store, at=clock_fn(), state="RUNNING" if confirmed else "OBSERVING_IOL", cursor=0,
                            selected=len(recent), successful=len(recent), confirmed=confirmed, candidates=candidates,

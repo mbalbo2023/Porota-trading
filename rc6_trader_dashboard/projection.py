@@ -949,7 +949,6 @@ class Projection:
         partial_source = partial_schema and len(s.errors) == prior_errors
         from .paper_evidence import financial_rows, position_terms
         fills, samples, receipts, triggers, assessments = financial_rows(s, page.rows)
-        window_deadline = time.monotonic() + 1
         supervisor = self.workers().rows if keys and not closed else []
         for row in page.rows:
             mark_record = marks.get(row["paper_id"], {})
@@ -998,7 +997,7 @@ class Projection:
                 from .paper_evidence import carry_terms
                 carry_terms(row, receipt, self.now)
             position_terms(row, fills.get(pk, []), samples.get(pk, {}), receipts,
-                           triggers.get(pk, {}), assessments.get(pk, {}), s, self.now, detailed=detailed, deadline=window_deadline,
+                           triggers.get(pk, {}), assessments.get(pk, {}), s, self.now, detailed=detailed, deadline=time.monotonic() + 0.5,
                            closed=closed, partial_source=partial_source)
         return page
 
@@ -1136,7 +1135,12 @@ class Projection:
                 from bt_caucion_paper import paper_caucion_economic_projection
                 if getattr(s, "connection", None) is None:
                     raise ValueError("CAUCION_READ_SNAPSHOT_UNAVAILABLE")
-                page.rows = paper_caucion_economic_projection(s.connection, page.rows)
+                page.rows = paper_caucion_economic_projection(s.connection, page.rows, as_of=self.now)
+                for item in page.rows:
+                    item.setdefault("original_total_fees", item.get("total_fees"))
+                    item["fee_description"] = ("Modelo público aplicado sólo en PAPER. La tarifa de cuenta no está acreditada."
+                        if item.get("fee_evidence_scope") == "PUBLIC_MODEL_PAPER_ONLY_ACCOUNT_UNVERIFIED"
+                        else "Importe registrado en el contrato PAPER.")
             except (ValueError, KeyError, TypeError, sqlite3.Error):
                 # Keep the factual placement identities navigable even when
                 # the all-or-none economic proof rejects the ledger. Never
@@ -1482,8 +1486,12 @@ class Projection:
             elif component == "GEMINI_DECISION":
                 # The AI check is event-driven; an old GREEN is historical.
                 current = freshness(checked, self.now, 180) == "FRESH"
+                why = ("La comprobación de Gemini ocurre por evento. El último recibo es histórico."
+                       if checked else "No se registró una comprobación de Gemini por evento para este perfil.")
                 row.update(cadence="EVENT_DRIVEN", freshness="FRESH" if current else UNKNOWN,
-                           state=observed if current else UNKNOWN)
+                           state=observed if current else UNKNOWN, state_reason=why, freshness_reason=why)
+                if not current:
+                    row.update(reason=why, decision_effect="Configuración actual sin recibo. La comprobación histórica no autoriza entradas.")
             else:
                 quality = freshness(checked, self.now, budget)
                 row.update(cadence=("SUBSCRIPTION_REQUIRED" if component == "BYMA_INSTRUMENTS_API"
@@ -1701,7 +1709,9 @@ class Projection:
                        drawdown=UNKNOWN, drawdown_reason="La serie de valuaciones de la cartera se consulta en Rendimiento real.",
                        holding_time_reason="Este agregado de resultados carece de una duración calculada por cierre.",
                        edge="NO_VERIFICADO · requiere OOS y muestra suficiente",
-                       source="paper_positions · agregados de ledger por moneda/estrategia/familia")
+                       source="paper_positions · agregados de ledger por moneda/estrategia/familia",
+                       scope="Por moneda" if by_currency else "Por moneda, estrategia y familia",
+                       reason=f"{n} cierres PAPER del período seleccionado. Sin posiciones abiertas.")
             if row["first_opened_at"] is None:
                 row["first_opened_at_reason"] = "El grupo incluye operaciones sin un reloj de apertura válido."
             if row["as_of"] is None:

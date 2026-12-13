@@ -402,7 +402,7 @@ def render(p, destination, tab):
             page=cf.gates(p)
             return links+note+render_table(p,destination,tab,page,labels['gates'],
                 fields('policy|Gate;currency|Moneda;family|Familia;evaluated|Evaluaciones|number;would_block|Would block|number;outcome_closed|Cierres comparables|number'),
-                fields('market|Mercado;settlement|Liquidación;would_allow|Would allow|number;outcome_pending|Outcome pendiente|number;losses_avoided|Pérdidas evitables observadas|number;gains_removed|Ganancias eliminadas observadas|number;actual_paper_pnl|Subtotal PAPER de cierres|money;counterfactual_if_bound|Modelo si gate BINDING|money;automatic_promotion|Promoción automática;as_of|Evaluación más reciente|time'),
+                fields('market|Mercado;settlement|Liquidación;would_allow|Would allow|number;outcome_pending|Sin resultado comparable|number;unlinked|Sin ID PAPER|number;open_cases|Posiciones abiertas|number;unmeasured|Sin conciliación suficiente|number;losses_avoided|Pérdidas evitables observadas|number;gains_removed|Ganancias eliminadas observadas|number;actual_paper_pnl|Subtotal PAPER de cierres|money;counterfactual_if_bound|Modelo si gate BINDING|money;automatic_promotion|Promoción automática;as_of|Evaluación más reciente|time'),
                 aggregate=True, note="Cada gate cuenta una vez por posición. Los subtotales por moneda incluyen sólo cierres comparables. "
                 "No modelan reinversión, fills alternativos ni una cartera ejecutable.")
         if selected=='exits':
@@ -522,6 +522,15 @@ def render(p, destination, tab):
         heading = "Cierre certificado por Action 4" if certified else "Corte parcial · pendiente del recibo de cierre de esta rueda"
         report_card = (_action4_card(p, publication=publication, download=session == today) if same_report else
                        notice("El recibo Action 4 disponible no acredita la fecha y el origen PRODUCTION_PAPER de este cierre."))
+        from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
+        if not same_report and session.year in ANIOS_AUDITADOS and not es_dia_habil_operativo(session):
+            heading = "Fecha sin rueda PAPER normal"
+            previous = report_session(p, publication)
+            report_card = ("<p>El calendario operativo de Porota no exige un cierre PAPER normal para esta fecha. "
+                           "Puede haber negociación especial sin liquidación.</p>")
+            if previous and previous < session:
+                report_card += (f"<a href='/analitica/cierre-diario?rueda={previous.isoformat()}'>"
+                                f"Ver recibo disponible del {previous.isoformat()}</a>")
         if same_report and not certified:
             heading = "Recibo de la rueda · correspondencia con el release actual pendiente"
         learning = f"<a href='/analitica/contrafactuales?rueda={day}'>Aprendizaje de la rueda seleccionada</a>"

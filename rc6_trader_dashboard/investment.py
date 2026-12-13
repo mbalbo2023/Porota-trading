@@ -157,11 +157,12 @@ def _series(p):
                   f"<p>Caída máxima del plazo · {_amount(row.get(f'drawdown_{months}m_pct'), percent=True)}</p>")
         if result["stress_pct"] is not None:
             window += f"<p>Variación tras el escenario · {_amount(result['stress_pct'], percent=True)}</p>"
+        denomination = row["currency"] if row["currency"] in CASH_CURRENCIES else "moneda sin acreditar"
         cards.append(
-            f"<article class='metric-card' data-investment-series='true'><h3>{e(row['symbol'])} · {e(row['currency'])}</h3>"
+            f"<article class='metric-card' data-investment-series='true'><h3>{e(row['symbol'])} · {e(denomination)}</h3>"
             f"<p>{basis}</p><strong>{e(result['status'])}</strong><p>{state} · {e(row.get('as_of') or 'sin fecha')}</p>"
             f"{observed}<ul>{values}</ul>{window}"
-            f"<details><summary>Datos de {e(row['symbol'])} en {e(row['currency'])}</summary>"
+            f"<details><summary>Datos de {e(row['symbol'])} · {e(denomination)}</summary>"
             f"<p>{e(row['reason'])}</p><p>{e(row.get('source') or 'Sin fuente')} · {e(row['observations'])} observaciones. "
             f"Cobertura anual · {_amount(row['coverage_pct'], percent=True)}. Recepción · {e(clock_text(row['observed_at']))}."
             "</p></details></article>")
@@ -239,6 +240,10 @@ def _trading(p):
                     f"Los gastos consumieron la ganancia de {row['cost_flips']} operaciones.</p>"
                     f"<p>Fin de rueda · {row['eod']}. Permanencia máxima · {row['timed']}. "
                     f"Neto de ambos motivos · {_amount(row['temporal_net'])}.</p>"
+                    f"<p>Neto por fin de rueda · {_amount(row['eod_net'])}. Neto por plazo · {_amount(row['timed_net'])}. "
+                    f"Bruto conjunto · {_amount(row['temporal_gross'])}. Costos · {_amount(row['temporal_cost'])}.</p>"
+                    f"<p>Stop · {row['stops']} cierres. Bruto · {_amount(row['stop_gross'])}. "
+                    f"Costos · {_amount(row['stop_cost'])}. Neto · {_amount(row['stop_net'])}.</p>"
                     f"<p>Ganancias divididas por pérdidas absolutas · {_amount(row['profit_factor'])}. "
                     f"Acierto entre resultados distintos de cero · "
                     + (_amount(100*row['wins']/(row['wins']+row['losses']), percent=True)
@@ -259,6 +264,65 @@ def _trading(p):
             "<a href='/analitica/salidas'>Revisar salidas</a></p></section>")
 
 
+def _tenure(p):
+    from rc6_shadow_runtime.tenure import read
+    from ak_byma_calendar import ANIOS_AUDITADOS
+    calendar = ", ".join(str(y) for y in sorted(ANIOS_AUDITADOS))
+    start = ("<section class='panel' id='investment-tenure'><h2>Tenencias a plazo · SHADOW</h2>"
+             "<p>Contado BYMA a 1, 3 y 12 meses. Cada prueba sigue un lote mínimo por identidad y plazo, "
+             "con un tope por caso según el capital de referencia de su moneda. Son escenarios alternativos, "
+             "sin caja compartida. No se suman como cartera. El motor intradiario conserva sus salidas.</p>"
+             "<p>La prueba requiere un negocio y un libro vigentes de IOL para el mismo contrato. "
+             "Es independiente de la señal y de la cantidad de muestras de Scalping. "
+             "Compra al ask y valuación al bid con dos puntos básicos por lado y "
+             "costos PAPER sin bonificación. Salida en el primer libro comparable de rueda desde el aniversario. "
+             "Resultado de precio, sin dividendos, ajustes societarios ni reinversión. Cada marca conserva su hora.</p>"
+             f"<p>Años de calendario operativo acreditados · {e(calendar)}. Una revisión posterior espera "
+             "un calendario válido y datos comparables. La fecha prevista no garantiza la liquidación.</p>"
+             "<a href='/trading?family_view=motores&amp;family=FCI'>Tenencias FCI por cuotaparte y rescate</a>")
+    report = read(p.shadow_root, p.now)
+    if not report:
+        return start + notice("Sin corte SHADOW de tenencias conciliado con este release.") + "</section>"
+    f = p.filters
+    duration = int(f["horizonte"])
+    labels = {"MARKET_CLOSED": "fuera de rueda", "AMBIGUOUS": "identidad repetida",
+              "NO_ELIGIBLE_BOOK": "sin libro conciliado en la lectura", "TENURE_DEPTH": "sin profundidad",
+              "TENURE_CONTRACT": "contrato ausente o distinto", "TENURE_COST": "costo sin acreditar",
+              "TENURE_BOOK": "libro o mercado no apto", "TENURE_GRID": "grilla sin vigencia",
+              "SIZE_OR_CAPACITY": "caso fuera del presupuesto", "CHANGED_CONTRACT": "cambio contractual",
+              "INVALID_INPUT": "dato inválido"}
+    issues = " · ".join(f"{e(labels.get(k, k))} ({e(n)})" for k, n in sorted(report["issues"].items()))
+    selected = []
+    for r in report["cases"].values():
+        if r["months"] != duration:
+            continue
+        if any(f.get(k) and str(f[k]).upper() != val for k, val in
+               zip(("q", "family", "market", "currency", "settlement"), r["identity"])):
+            continue
+        selected.append(r)
+    cards = []
+    for r in sorted(selected, key=lambda x: x["identity"])[:20]:
+        symbol, family, market, currency, settlement = r["identity"]
+        buy, mark = r["entry"], r["mark"]
+        state = "Salida simulada" if r["state"] == "CLOSED" else "Última marca · sin realizar"
+        cards.append(f"<details><summary>{e(symbol)} · {e(currency)} · {e(settlement)} · {state} "
+                     f"· {_amount(r['net'])} {e(currency)}</summary><p>{e(family)} · {e(market)} · "
+                     f"{e(r['qty'])} unidades. Tope {_amount(r['cap'])} {e(currency)}. "
+                     f"Primera salida posible desde {e(r['due'])}.</p>"
+                     f"<p>Entrada {e(clock_text(buy['at']))} · precio {e(buy['price'])} · "
+                     f"costo {e(buy['fee'])} · desembolso {e(buy['cash'])} {e(currency)}.</p>"
+                     f"<p>{state} · libro {e(clock_text(mark['book_at']))} · precio {e(mark['price'])} "
+                     f"· costo {e(mark['fee'])} · importe {e(mark['cash'])} {e(currency)}. "
+                     f"Variación neta {_amount(r['net_pct'], percent=True)}. Libros {e(r['observations'])}.</p></details>")
+    return (start + f"<p>Corte {e(clock_text(report['as_of']))} · identidades de contado en catálogo apto "
+            f"{e(report['eligible_identities'])} · casos actualizados en todos los plazos {e(report['updates'])}.</p>"
+            + (f"<p>Exclusiones por identidad antes de abrir y por caso al revisar · {issues}.</p>" if issues else "")
+            + f"<p>Selección de {duration} mes(es) · {len(selected)} casos. Usá los filtros de series por símbolo, "
+            "familia, mercado, moneda y plazo para acotar la consulta.</p>"
+            + ("<p>Se muestran los primeros 20 por identidad.</p>" if len(selected) > 20 else "")
+            + "".join(cards) + "</section>")
+
+
 def investment_desk(p):
     return ("<section class='panel' id='investment-desk'><h2>Cartera e inversión · PAPER / SHADOW</h2>"
             "<p>Separá el efectivo que vas a necesitar del capital que admite pérdidas. "
@@ -266,7 +330,8 @@ def investment_desk(p):
             "Una operación intradiaria en pérdida conserva sus límites de riesgo.</p>"
             "<nav class='pager'><a class='button' href='/trading'>Volver a Trading</a>"
             "<a class='button' href='#investment-screen'>Series</a>"
+            "<a class='button' href='#investment-tenure'>Tenencias</a>"
             "<a class='button' href='#investment-goal'>Meta</a>"
             "<a class='button' href='#investment-costs'>Costos y cierres</a>"
             "<a class='button' href='#investment-families'>Familias</a></nav></section>"
-            + _cash(p) + _series(p) + _GOAL + _trading(p) + _families(p))
+            + _cash(p) + _series(p) + _tenure(p) + _GOAL + _trading(p) + _families(p))

@@ -69,6 +69,12 @@ def book_clock_error(quote, as_of, *, book_seconds, trade_seconds):
             or not re.fullmatch(r"[0-9a-f]{64}", evidence["frame_sha256"])
             or type(evidence["sequence"]) is not int or evidence["sequence"] <= 0
             or evidence["anchor_symbol"] not in CONTRACTS
+            or type(evidence["anchor_sequence"]) is not int or evidence["anchor_sequence"] <= 0
+            or not re.fullmatch(r"[0-9a-f]{64}", evidence["anchor_frame_sha256"])
+            or (evidence["anchor_symbol"] == quote["symbol"] and (
+                evidence["anchor_sequence"] > evidence["sequence"] or
+                (evidence["anchor_sequence"] == evidence["sequence"] and
+                 evidence["anchor_frame_sha256"] != evidence["frame_sha256"])))
             or aware_datetime(quote["book_at"]) != captured
             or not aware_datetime(VISOR_CONTRACT_KNOWN_AT) <= started <= anchor_trade <= anchor_received <= captured <= at
             or at.astimezone(A3_TZ).date() != started.astimezone(A3_TZ).date()
@@ -176,6 +182,9 @@ class VisorFuturesFeed:
             except (ValueError, TypeError, ArithmeticError):
                 self.quotes.pop(symbol, None)
                 return
+            if at < self.subscribed_at:
+                self._invalidate_locked("A3_VISOR_RECEIPT_BEFORE_SESSION")
+                raise ValueError("A3_VISOR_RECEIPT_BEFORE_SESSION")
             previous = self.sequences.get(symbol, 0)
             if snapshot.sequence == previous:
                 existing = self.quotes.get(symbol)
@@ -206,6 +215,9 @@ class VisorFuturesFeed:
             evidence = {
                 "clock_basis": CLOCK_BASIS, "session": self.session, "security_id": SECURITY_BY_SYMBOL[symbol],
                 "subscribed_at": self.subscribed_at.isoformat(), "sequence": snapshot.sequence,
+                "sequence_scope": "FULL_SNAPSHOT_PER_SYMBOL", "continuity": "NO_INCREMENTAL_CHAIN_CLAIM",
+                "previous_sequence": previous or None,
+                "anchor_scope": "SAME_SERIES" if self.anchor.symbol == symbol else "STREAM_OTHER_SERIES",
                 "anchor_symbol": self.anchor.symbol, "anchor_trade_at": self.anchor.trade_at.isoformat(),
                 "anchor_received_at": self.anchor.received_at.isoformat(),
                 "anchor_sequence": self.anchor.sequence, "anchor_frame_sha256": self.anchor.frame_sha256,

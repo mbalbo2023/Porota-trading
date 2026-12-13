@@ -32,7 +32,7 @@ FAMILY_CATALOG_DETAIL = fields("ledger_rows|Variantes en el registro de aptitud|
                                "inventory_labels|Etiquetas del inventario original;"
                                "identity_controls|Control de identidad por familia")
 TRADING_CATALOG = (*CATALOG[:2], Field("contract_readiness", "Aptitud de catálogo"), *CATALOG[3:])
-TRADING_CATALOG_DETAIL = fields("capability|Capacidad contractual publicada;"
+TRADING_CATALOG_DETAIL = fields("capability|Capacidad contractual publicada por la regla · sujeta a identidad y plazo;"
                                 "candidate_evaluation|Estado del registro de candidatos;"
                                 "catalog_reason|Motivo en el registro de candidatos;"
                                 "readiness_as_of|Fecha del registro de candidatos|datetime")
@@ -252,7 +252,7 @@ FCI_TICK_SQL = """SELECT event_at,source,
 
 
 def caucion_detail(row):
-    detail = fields("paper_id|ID PAPER;request_id|Solicitud;instrument_id|Instrumento;source|Fuente de oferta;interest_days|Días de interés|number;day_count_basis|Base días|number;gross_interest|Interés bruto|money;total_fees|Costos|money;net_interest|Interés neto de la colocación|money;fee_payment|Pago de gastos;terms|Términos conservados")
+    detail = fields("paper_id|ID PAPER;request_id|Solicitud;instrument_id|Instrumento;source|Fuente de oferta;interest_days|Días de interés|number;day_count_basis|Base días|number;gross_interest|Interés bruto|money;total_fees|Costos aplicados al neto PAPER|money;original_total_fees|Costos registrados al abrir|money;fee_description|Base de costos;net_interest|Interés neto de la colocación|money;fee_payment|Pago de gastos;terms|Términos conservados")
     if row.get("settled_at") or row.get("status") == "SETTLED":
         detail += fields("settled_at|Liquidación registrada|datetime")
         row["settled_at_reason"] = "El ledger marcó la colocación como liquidada sin publicar la fecha."
@@ -501,12 +501,19 @@ def fund_paper_status(p):
                reason="El ciclo no alcanzó o no acreditó la lectura del mandato de clase y canal."),
     )) + "</div>"
     clock = ("Corte vencido" if fresh == "STALE" else "Corte") + " · " + clock_text(at)
-    omitted = (f"<p>Fuera del lote de este ciclo: {unevaluated}. Se conservan pendientes de evaluación.</p>"
+    omitted = (f"<p>Fuera del lote de este ciclo: {unevaluated}."
+               + (" Se conservan pendientes de evaluación." if unevaluated else "") + "</p>"
                if unevaluated is not None else "")
+    distribution = ""
+    if results:
+        from collections import Counter
+        states = Counter(item.get("lifecycle_state") or item["state"] for item in results)
+        distribution = ("<p>Estado por símbolo en el detalle publicado · " +
+                        " · ".join(f"{e(state_labels[k])} ({n})" for k, n in sorted(states.items())) + "</p>")
     if truncated is not None:
         omitted += f"<p>Resultados omitidos del recibo por límite de tamaño: {truncated}.</p>"
     return (f"<section class='panel' {data}>" + heading +
-            f"<p>{e(clock)} · {e(state_labels[state])} · {e(reasons.get(code, PAGE_REASONS.get(code, fallback)))}</p>" +
+            distribution + f"<p>{e(clock)} · Resultado destacado del ciclo · {e(state_labels[state])} · {e(reasons.get(code, PAGE_REASONS.get(code, fallback)))}</p>" +
             counts +
             "<p>Los conteos corresponden al recibo del worker. Cero es una medición publicada; un campo ausente conserva su causa. "
             "Cada símbolo conserva sus requisitos de identidad, cuotaparte, rescate y disponibilidad de caja.</p>" + omitted + instruments + policy +

@@ -23,6 +23,7 @@ POLICY = "FCI_LOCAL_SHADOW_CASH_PARKING_V1"
 HISTORICAL_MODEL = "FCI_CLASS_SUBSCRIPTION_REDEMPTION_MODEL_V1"
 FORWARD, REPLAY = "FORWARD_SHADOW", "HISTORICAL_REPLAY"
 NATIVE_FORWARD = "IOL_SYMBOL_FORWARD_SCENARIO"
+TENURE = "IOL_NAV_HOLD_MONTHS"
 NATIVE_POLICY = "FCI_IOL_DAILY_SYMBOL_SIMULATION_V1"
 CONDITIONAL_POLICY = "FCI_CAFCI_CONDITIONAL_CLASS_SIMULATION_V1"
 NATIVE, ENRICHED, CONDITIONAL = "IOL_NATIVE_SYMBOL_DAILY", "IOL_DAILY_WITH_CAFCI_CLASS", "CAFCI_CLASS_CONDITIONAL_NO_IOL_BINDING"
@@ -264,7 +265,8 @@ def _forward(terms, pending, cash_free, realized, history, marks, at, *, basis=F
             row = _allocate(row, mark)
             row["source_at"] = max(aware_datetime(row["source_at"]), aware_datetime(mark["known_at"])).isoformat()
         if not row.get("redemption_requested_at"):
-            if not _window(at) or local.date().isoformat() <= row["entry_valuation_date"]:
+            if (not _window(at) or local.date().isoformat() <= row["entry_valuation_date"]
+                    or local.date().isoformat() < row.get("review_from", "")):
                 return row
             row = _request_redemption(row, at)
         if not row.get("exit_nav"):
@@ -287,7 +289,7 @@ def _forward(terms, pending, cash_free, realized, history, marks, at, *, basis=F
     # A VCP belongs to its valuation session. A new HTTP read cannot change that session.
     signal = marks[prior]
     known = max(aware_datetime(signal["known_at"]), aware_datetime(terms["terms_known_at"])).isoformat()
-    if basis == NATIVE_FORWARD:
+    if basis in (NATIVE_FORWARD, TENURE):
         return {**_subscription(terms, basis, local.date().isoformat(), at, known, signal["reference"]),
                 "capital_scope": "ISOLATED_PER_SYMBOL_SCENARIO"}
     if not cash_free:
@@ -410,6 +412,30 @@ def _native_rows(terms, history, marks, pending, read, at):
     return rows
 
 
+def _monthly(terms, history, marks, pending, read, at):
+    """Shadow only. Separate subscriptions, never debit the treasury sleeve."""
+    from .tenure import TERMS, anniversary
+    terms = _channel_terms(terms, at)
+    if not pending and (not marks or _entry_read_hold(read) or not _window(at)):
+        return []
+    scenarios = []
+    for months in TERMS:
+        prior = [r for r in pending if r.get("tenure_months") == months]
+        if not prior and _entry_read_hold(read):
+            continue
+        if prior and any(not same_fund_description(r.get("broker_description"), terms["broker_description"])
+                         or r.get("currency") != terms["currency"] for r in prior):
+            continue
+        row = _forward(terms, prior, True, None, history, marks, at, basis=TENURE)
+        if row["state"] not in {"OPEN", "CLOSED"}:
+            continue
+        if not prior:
+            row = {**row, "tenure_months": months, "reference": row["reference"] + f":{months}m",
+                   "review_from": anniversary(date.fromisoformat(row["entry_valuation_date"]), months).isoformat()}
+        scenarios.append(_events(row))
+    return scenarios
+
+
 def _receipt_at(value, field, at):
     if not isinstance(value, dict):
         return False
@@ -440,7 +466,7 @@ def evaluate(sources, as_of):
     except (OSError, KeyError, TypeError, ValueError):
         archive, archive_assets = {}, {}
     universe = set(items) | set(archive_assets) | set(histories) | set(assets) | set(reads) | {
-        r["instrument"] for r in active if r.get("basis") in (NATIVE_FORWARD, FORWARD)}
+        r["instrument"] for r in active if r.get("basis") in (NATIVE_FORWARD, FORWARD, TENURE)}
     # One treasury allocation per tick, in stable class order among equivalently eligible funds.
     for symbol in sorted(universe, key=lambda key: ((items.get(key) or {}).get("cafci_class_id", 0), key)):
         item, history, asset = items.get(symbol, {}), histories.get(symbol), assets.get(symbol) or {}
@@ -503,7 +529,8 @@ def evaluate(sources, as_of):
                               not same_fund_description(asset.get("description"), item["broker_description"])):
                     terms, archived = None, {}
             native_pending = [case for case in pending if case.get("basis") == NATIVE_FORWARD]
-            if not terms or native_pending:
+            monthly = [case for case in pending if case.get("basis") == TENURE]
+            if not terms or native_pending or monthly:
                 if history:
                     known, description = history["last_read_at"], history["broker_description"]
                 elif (asset.get("asset"), asset.get("market"), asset.get("transport")) == (symbol, "BCBA", "IOL_REST"):
@@ -529,8 +556,12 @@ def evaluate(sources, as_of):
                     observed = {"last_read_at": ARCHIVE_KNOWN_AT, "last_read_state": "BARS_OBSERVED" if original_marks else "NO_BARS_RETURNED",
                                 "marks": original_marks}
                 native_terms = _native_terms(symbol, currency, description, known)
-                rows.extend(_native_rows(native_terms, observed,
-                                         native_marks, native_pending, read, at))
+                if not terms or native_pending:
+                    rows.extend(_native_rows(native_terms, observed, native_marks, native_pending, read, at))
+                # A live IOL daily series is required. Archived marks cannot
+                # initiate a new long-horizon subscription.
+                if history and (not terms or monthly) and sources.get("TENURE_OBSERVE") is True:
+                    rows.extend(_monthly(native_terms, history, live_marks, monthly, read, at))
             if terms:
                 terms = _channel_terms(terms, at)
                 disputed = set((history or {}).get("marks", {})) - set(live_marks)

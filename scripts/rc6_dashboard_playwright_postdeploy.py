@@ -1191,6 +1191,7 @@ def audit_execution_case(page, button, family, observation):
 
 def audit_family_execution(page, base_url, receipt, *, installed):
     from rc6_trader_dashboard.family_execution import DISPLAY_PER_FAMILY, FAMILIES, FAMILY_NAMES, TITLE, execution_url
+    from rc6_shadow_runtime.family_execution import INDEX_ROWS
 
     proof = receipt["family_execution"] = {"state": "NO_VERIFICADO", "families": {}}
     path = "/trading"
@@ -1204,7 +1205,7 @@ def audit_family_execution(page, base_url, receipt, *, installed):
             require(click_document(page, link, base_url + execution_url(path, key), {}).ok,
                     "DASHBOARD_FAMILY_ENGINE_FILTER_FAILED")
             pages = proof["families"][key] = []
-            for offset in range(0, DISPLAY_PER_FAMILY, 10):
+            for offset in range(0, DISPLAY_PER_FAMILY + INDEX_ROWS, 10):
                 panel = page.locator("#family-execution")
                 observation = audit_execution_clock(panel, installed)
                 pages.append(observation)
@@ -1222,6 +1223,8 @@ def audit_family_execution(page, base_url, receipt, *, installed):
                 require(urlsplit(href).path == path and query == {"family_view": ["motores"], "family": [key],
                         "offset": [str(offset + 10)]} and click_document(page, more, base_url + href, {}).ok,
                         "DASHBOARD_FAMILY_PAGINATION_INVALID")
+            else:
+                raise ValueError("DASHBOARD_FAMILY_INDEX_EXCEEDS_BOUND")
         observed = all(any(row.get("reason") and not row["reason"].startswith("SHADOW_")
                            for cut in pages for row in cut["rows"]) for pages in proof["families"].values())
         if installed:
@@ -1423,6 +1426,14 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
                 if path.startswith("/trading?inversion=cartera"):
                     require(secondary_results[path] and page.locator("#investment-families details").count() == 10,
                             "DASHBOARD_PORTFOLIO_FAMILIES")
+                    tenure = page.locator("#investment-tenure")
+                    require(tenure.count() == 1 and "sin caja compartida" in tenure.inner_text()
+                            and "1, 3 y 12 meses" in tenure.inner_text(), "DASHBOARD_TENURE_SCOPE")
+                    for detail in tenure.locator("details").all():
+                        detail.locator("summary").click()
+                        require("Variación neta" in detail.inner_text() and "Primera salida posible" in detail.inner_text(),
+                                "DASHBOARD_TENURE_DETAIL")
+                        detail.locator("summary").click()
                     page.locator("#goal-cash").fill("125")
                     page.locator("#goal-reserve").fill("25")
                     page.locator("#goal-target").fill("110")

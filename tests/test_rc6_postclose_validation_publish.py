@@ -341,7 +341,7 @@ class Campaign(unittest.TestCase):
         with patch.dict("os.environ", {"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"}):
             self.publish(cut)
         row = projection.read(self.root, now=cut)["milestones"]["M3"]
-        check = row["criteria_evidence"]["A3/PPI provenance"]
+        check = row["criteria_evidence"]["market publication provenance"]
         self.assertEqual(check["status"], "PENDIENTE")
         self.assertEqual(check["reason"], "IOL_EOD_SOURCE_NOT_ATTESTED")
         self.assertIn("SAMPLED", check["detail"])

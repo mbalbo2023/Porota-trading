@@ -18,6 +18,11 @@ FAMILIES = ("FCI", "CAUCIONES", "BONOS", "LETRAS", "OBLIGACIONES")
 JOURNAL = "family-execution.sqlite3"
 CUT = "family-execution.json.gz"
 DISPLAY_PER_FAMILY = 100
+# Keep the hot worker envelope bounded. The dashboard can also search
+# receipts outside that envelope, pinned to this exact cut and release.
+INDEX = "family-execution-index.json.gz"
+INDEX_ROWS = 8000
+INDEX_BYTES = 3 * 1024**2
 KEY = ("family", "instrument", "currency", "reference")
 STATES = {"OPEN", "CLOSED", "HOLD", "EVALUATED"}
 
@@ -125,7 +130,7 @@ def _fund_realized_cash(connection, dataset, at):
     return str(sum((_cash(pnl) for settled, pnl in rows if stamp(settled) <= at), Decimal(0)))
 
 
-def run(files, sources, as_of, *, dataset, evaluators=None):
+def run(files, sources, as_of, *, dataset, evaluators=None, overflow=None):
     at = stamp(as_of)
     results = {}
     with closing(sqlite3.connect(files.path(JOURNAL), timeout=2)) as connection, connection:
@@ -173,7 +178,11 @@ def run(files, sources, as_of, *, dataset, evaluators=None):
     for family in FAMILIES:
         members = [r for r in results.values() if r["family"] == family]
         counts[family] = dict(Counter(r["state"] for r in members))
+        order = {"OPEN": 0, "CLOSED": 1, "EVALUATED": 2, "HOLD": 3}
+        members.sort(key=lambda r: (order[r["state"]], str(r.get("instrument")), str(r.get("reference"))))
         visible.extend(members[:DISPLAY_PER_FAMILY])
+        if overflow is not None:
+            overflow.extend(members[DISPLAY_PER_FAMILY:])
     return {"schema": SCHEMA, "as_of": at.isoformat(), "mode": "SHADOW",
             "entry_authority": False, "real_routes_used": [], "counts": counts,
             "rows_total": len(results), "rows": visible}
@@ -188,12 +197,49 @@ def journal_unavailable(as_of):
 
 def publish(files, sources, at, dataset):
     try:
-        report = run(files, sources, at, dataset=dataset)
+        extra = []
+        report = run(files, dict(sources, TENURE_OBSERVE=True), at, dataset=dataset, overflow=extra)
+        if extra:
+            size, rows = 0, []
+            for row in extra[:INDEX_ROWS]:
+                size += len(json.dumps(row, ensure_ascii=True).encode()) + 1
+                if size > INDEX_BYTES:
+                    break
+                rows.append(row)
+            if rows:
+                index = {"cut": digest(report), "rows": rows, "sha": os.getenv("POROTA_BUILD_SHA"),
+                         "tree": os.getenv("POROTA_CANDIDATE_TREE_SHA")}
+                try:
+                    files.write(INDEX, index)
+                    report["index_digest"] = digest(index)
+                except (OSError, ValueError):
+                    report["index_error"] = "FAMILY_INDEX_UNAVAILABLE"
     except (OSError, sqlite3.Error):
         report = journal_unavailable(at)
     report.update(source_sha=os.getenv("POROTA_BUILD_SHA"), source_tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"))
     files.write(CUT, report)
     return report
+
+
+def additional_rows(root, receipt):
+    """A concurrent replacement can only drop coverage, never mix cuts."""
+    from .persistence import EvidenceFiles
+    expected = receipt.get("index_digest")
+    if not expected:
+        return []
+    try:
+        data = EvidenceFiles(root, payload_limit=4 * 1024**2).read(INDEX)
+        base = {k: v for k, v in receipt.items() if k not in ("source_sha", "source_tree", "index_digest")}
+        if (isinstance(data, dict) and data.get("sha") == receipt["source_sha"]
+                and data.get("tree") == receipt["source_tree"] and data.get("cut") == digest(base)
+                and digest(data) == expected and isinstance(data["rows"], list)
+                and len(data["rows"]) <= min(INDEX_ROWS, receipt["rows_total"] - len(receipt["rows"]))
+                and all(isinstance(r, dict) and r.get("family") in FAMILIES and r.get("state") in STATES
+                        for r in data["rows"])):
+            return data["rows"]
+    except (KeyError, ValueError, TypeError, OSError, EOFError):
+        pass
+    return []
 
 
 def read_cut(root, *, as_of):

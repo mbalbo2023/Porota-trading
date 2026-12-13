@@ -190,10 +190,12 @@ def collect_inputs(*, db_path: str, observed_at: str, sample_source: str | None 
         invalid_dirty_timestamp_count = conn.execute(
             "SELECT COUNT(*) FROM candle_dirty WHERE julianday(bar_end) IS NULL"
         ).fetchone()[0]
-        dirty_due_bars = conn.execute(
-            "SELECT COUNT(*) FROM candle_dirty "
+        dirty_due_bars, oldest = conn.execute(
+            "SELECT COUNT(*), MIN(julianday(bar_end)) FROM candle_dirty "
             "WHERE julianday(bar_end) <= julianday(?)", (observed,)
-        ).fetchone()[0]
+        ).fetchone()
+        oldest_age = None if oldest is None else max(0.0, round(
+            (conn.execute("SELECT julianday(?)", (observed,)).fetchone()[0] - oldest) * 86400, 3))
         dirty_open_bars = conn.execute(
             "SELECT COUNT(*) FROM candle_dirty "
             "WHERE julianday(bar_end) > julianday(?)", (observed,)
@@ -209,7 +211,7 @@ def collect_inputs(*, db_path: str, observed_at: str, sample_source: str | None 
             "worker_state": worker[2],
             "quick_check": DELEGATED_CHECK,
             "table_quick_checks": table_checks,
-            "dirty_due_bars": dirty_due_bars,
+            "dirty_due_bars": dirty_due_bars, "oldest_due_age_s": oldest_age,
             "dirty_open_bars": dirty_open_bars,
             "invalid_dirty_timestamp_count": invalid_dirty_timestamp_count,
             "sample_source": sample_source,
@@ -225,7 +227,7 @@ def build_summary(
     *, baseline_cursor: Any, current_cursor: Any, worker_state: str,
     heartbeat_at: str, quick_check: str, dirty_due_bars: Any,
     dirty_open_bars: Any, invalid_dirty_timestamp_count: Any,
-    observed_at: str, collection_error: str | None = None,
+    observed_at: str, collection_error: str | None = None, oldest_due_age_s: float | None = None,
     required_tables: list[str] | None = None,
     table_quick_checks: dict[str, str] | None = None,
     guarded_current_sampled_progress: dict[str, Any] | None = None,
@@ -290,7 +292,7 @@ def build_summary(
         "table_quick_checks": dict(table_quick_checks) if type(table_quick_checks) is dict else None,
         "global_database_integrity_owner": GLOBAL_INTEGRITY_OWNER,
         "global_database_integrity_status": "NOT_ASSERTED_BY_THIS_EVIDENCE",
-        "dirty_due_bars": due,
+        "dirty_due_bars": due, "oldest_due_age_s": oldest_due_age_s,
         "dirty_open_bars": open_bars,
         "invalid_dirty_timestamp_count": invalid,
         "required_tables": required_tables or [],
@@ -360,11 +362,43 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def confirm_boundary(first, collect, *, sleep=time.sleep):
+    """Re-read only an IOL boundary race in the existing verification process.
+
+    Five 2s worker ticks cover the observed 9.4s fan-out, plus one tick.
+    A stalled heartbeat, backlog beyond that interval or any other defect
+    remains red. Never move the clock for a requested historical cut.
+    """
+    if (first.get("sample_source") != IOL_SAMPLE_SOURCE
+            or first.get("oldest_due_age_s") is None or first["oldest_due_age_s"] > 2 * 2
+            or {k for k, v in first["checks"].items() if not v} != {"dirty_due_bars_zero"}):
+        return first
+    samples = []
+    current = first
+    for _ in range(6):
+        samples.append({k: current[k] for k in ("observed_at", "heartbeat_at", "dirty_due_bars",
+                                                "oldest_due_age_s", "status")})
+        sleep(2)
+        later = collect()
+        elapsed = (_parse_iso(later["observed_at"]) - _parse_iso(first["observed_at"])).total_seconds()
+        if (later.get("sample_source") != IOL_SAMPLE_SOURCE or not 0 < elapsed <= 14
+                or _parse_iso(later["observed_at"]) <= _parse_iso(current["observed_at"])
+                or not later["checks"]["candle_heartbeat_fresh"]
+                or _parse_iso(later["heartbeat_at"]) <= _parse_iso(current["heartbeat_at"])):
+            if later["status"] == "RED":
+                current = later
+            break
+        current = later
+        if {k for k, v in current["checks"].items() if not v} != {"dirty_due_bars_zero"}:
+            break
+    return {**current, "boundary_observations": samples}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--baseline-cursor", help="Snapshot baseline required for PPI evidence")
     parser.add_argument("--db-path", default=DEFAULT_DB_PATH)
-    parser.add_argument("--observed-at", default=datetime.now(timezone.utc).isoformat())
+    parser.add_argument("--observed-at")
     parser.add_argument("--summary-path", required=True, type=Path)
     parser.add_argument("--sample-source", choices=SAMPLE_SOURCES)
     parser.add_argument("--journal-receipt", action="store_true",
@@ -378,17 +412,19 @@ def main() -> int:
         parser.error("--baseline-cursor is required for PPI evidence")
     collection_failure = None
     try:
-        collected = collect_inputs(db_path=args.db_path, observed_at=args.observed_at,
-                                   sample_source=sample_source)
-        summary = build_summary(
-            baseline_cursor=args.baseline_cursor, observed_at=args.observed_at, **collected
-        )
+        def collect():
+            observed = args.observed_at or datetime.now(timezone.utc).isoformat()
+            collected = collect_inputs(db_path=args.db_path, observed_at=observed, sample_source=sample_source)
+            return build_summary(baseline_cursor=args.baseline_cursor, observed_at=observed, **collected)
+        summary = collect()
+        if not args.observed_at:
+            summary = confirm_boundary(summary, collect)
     except Exception as exc:
         collection_failure = getattr(exc, "sqlite_errorname", None) or str(exc).partition(":")[0]
         summary = build_summary(
             baseline_cursor=args.baseline_cursor, current_cursor=0, worker_state="UNKNOWN",
             heartbeat_at="", quick_check="UNKNOWN", dirty_due_bars=0, dirty_open_bars=0,
-            invalid_dirty_timestamp_count=0, observed_at=args.observed_at,
+            invalid_dirty_timestamp_count=0, observed_at=args.observed_at or datetime.now(timezone.utc).isoformat(),
             collection_error=f"{type(exc).__name__}:{exc}",
             table_quick_checks={}, sample_source=sample_source,
         )
