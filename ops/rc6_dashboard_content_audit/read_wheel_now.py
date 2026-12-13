@@ -31,40 +31,26 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.set_progress_handler(lambda: int(time.monotonic()>deadline), 5000)
     db.execute("PRAGMA temp_store=MEMORY")
     db.execute("BEGIN")
-    def small(statement,params=()):
-        try:
-            rows=db.execute(statement,params).fetchmany(250)
-            assert len(rows)<250
-            return rows
-        except sqlite3.Error as exc:
-            return {"error":getattr(exc,"sqlite_errorname","SQLITE_ERROR")}
     out={}
-    out["worker"]=small("""SELECT state,heartbeat_at,(select count(*) from candle_dirty),
-                (select count(*) from market_snapshots where id>cursor) FROM candle_worker_state WHERE id=1""")
-    out["snapshots"]=small("""SELECT asset_class,metadata_source,last_kind,count(*),count(distinct symbol),
-          sum(iol_trade_evidence is not null),sum(case when opening_block_reason not in ('', 'NONE') then 1 else 0 end)
-        FROM market_snapshots WHERE julianday(observed_at)>=julianday(?) AND julianday(observed_at)<julianday(?)
-        GROUP BY 1,2,3""",(start,end))
-    out["raw"]=small("""SELECT json_extract(body_json,'$.identity[1]'),count(*),count(distinct json_extract(body_json,'$.identity[0]'))
-        FROM historical_raw_archive WHERE origin='IOL_REST_TRADE_SAMPLE' AND quality='SAMPLED'
-        AND recorded_at>=? AND recorded_at<? GROUP BY 1""",(start,end))
-    out["versions"]=small("""WITH last_bar AS (
-        SELECT series_id,bar_start,max(id) id,count(*) revisions FROM candle_versions
-        WHERE bar_start>=? AND bar_start<? GROUP BY series_id,bar_start)
-        SELECT json_extract(s.identity_json,'$.asset_class'),json_extract(s.identity_json,'$.resolution'),
-        json_extract(s.identity_json,'$.source'),json_extract(v.body_json,'$.quality'),
-        count(*),count(distinct json_extract(s.identity_json,'$.symbol')),count(distinct v.series_id),
-        sum(json_extract(v.body_json,'$.samples')),sum(last_bar.revisions-1),min(v.bar_start),max(v.bar_end),
-        sum(v.known_at<v.bar_end),round(avg((julianday(v.known_at)-julianday(v.bar_end))*86400),2)
-        FROM last_bar JOIN candle_versions v ON v.id=last_bar.id JOIN candle_series s ON s.series_id=v.series_id
-        GROUP BY 1,2,3,4""",(start,end))
-    out["rejections"]=small("""SELECT CASE WHEN reason IN ('NO_TRADE_SAMPLE','UNEXPECTED_SNAPSHOT_ORIGIN',
-        'SOURCE_OR_RECEIPT_IN_FUTURE','INCOMPLETE_IDENTITY') THEN reason ELSE 'OTHER' END,count(*)
-        FROM candle_rejections WHERE processed_at>=? AND processed_at<? GROUP BY 1""",(start,end))
-    out["candle_guards"]=small("""SELECT count(*) FROM paper_events WHERE event_type='IOL_CANDLE_TRADE_SAMPLE_HOLD'
-       AND julianday(event_at)>=julianday(?) AND julianday(event_at)<julianday(?)""",(start,end))
-    print(json.dumps(dict(page=0,query_only=True,real_orders_sent=0,observed_at_utc=now.isoformat(),friday=out),
-                     allow_nan=False))
+    out["clocks"]=db.execute("""SELECT asset_class,count(*),sum(julianday(trade_at)>julianday(observed_at)),
+        sum(julianday(observed_at)>julianday(processed_at)),sum(julianday(trade_at)>julianday(processed_at)),
+        round(min((julianday(observed_at)-julianday(processed_at))*86400000),2),
+        round(max((julianday(observed_at)-julianday(processed_at))*86400000),2)
+        FROM candle_rejections JOIN market_snapshots ON market_snapshots.id=snapshot_id
+        WHERE processed_at>=? AND processed_at<? AND reason='SOURCE_OR_RECEIPT_IN_FUTURE' GROUP BY 1""",(start,end)).fetchall()
+    out["candle_offsets"]=db.execute("""WITH src AS (
+        SELECT json_extract(s.identity_json,'$.source') origin,json_extract(s.identity_json,'$.asset_class') family,
+            json_extract(s.identity_json,'$.resolution') resolution,
+            json_extract(s.identity_json,'$.symbol') symbol, json_extract(s.identity_json,'$.settlement') term,
+            json_extract(s.identity_json,'$.market') venue,json_extract(s.identity_json,'$.currency') currency,bar_start,
+            max(v.id) id FROM candle_versions v JOIN candle_series s USING(series_id)
+            WHERE v.bar_start>=? AND v.bar_start<? GROUP BY v.series_id,v.bar_start),
+        unique_intervals AS (SELECT family,resolution,symbol,term,venue,currency,src.bar_start,count(*) copies,
+          count(distinct json_array(json_extract(v.body_json,'$.open'),json_extract(v.body_json,'$.high'),
+          json_extract(v.body_json,'$.low'),json_extract(v.body_json,'$.close'))) diffs FROM src
+          JOIN candle_versions v ON v.id=src.id GROUP BY family,resolution,symbol,term,venue,currency,src.bar_start)
+        SELECT family,resolution,count(*),sum(copies>1),sum(diffs>1) FROM unique_intervals GROUP BY 1,2""",(start,end)).fetchall()
+    print(json.dumps(dict(page=0,query_only=True,real_orders_sent=0,observed_at_utc=now.isoformat(),friday=out),allow_nan=False))
 '''
 def on_host(check_continuity):
     identity = pwd.getpwuid(os.getuid())
