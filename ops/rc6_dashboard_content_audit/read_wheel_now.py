@@ -483,18 +483,62 @@ from ak_byma_calendar import es_dia_habil_operativo
 assert not es_dia_habil_operativo(now.date())
 day=date.fromisoformat(raw["session"])
 assert day==latest_complete_session(now)
+def observed_cash_references():
+    DEFAULT_ROOT = Path("/app/data/market")
+    from rc6_fund_nav_history import observed_history
+    p=DEFAULT_ROOT/"iol_family_reference_latest.json"
+    if not p.is_file() or p.is_symlink() or p.stat().st_size>4*1024**2:
+        return dict(state="NO_VERIFICADO")
+    data=_read(p)
+    assert data.get("real_money_authorized") is False and data.get("decision_effect")=="OBSERVE_ONLY"
+    funds=data.get("fci_nav_histories",{})
+    counts=Counter()
+    for symbol,history in funds.items():
+        try:
+            output=observed_history(history,symbol,history["currency"],now)
+            counts["history_read"]+=1
+            counts["marked_friday"]+=int("2026-12-11" in output)
+        except (ValueError,TypeError,KeyError,AttributeError):
+            counts["history_unverified"]+=1
+    books=data.get("cauciones",{})
+    return dict(state="OBSERVED",asof=data.get("refreshed_at"),histories=len(funds),nav=dict(counts),
+        repo_reference_rows={k:len(books.get(k) or []) for k in ("ARS","USD")},
+        trading_authority=False)
+
+try:
+    overview=observed_cash_references()
+except Exception as exc:
+    overview=dict(state="NO_VERIFICADO",failure=type(exc).__name__)
+from rc6_iol_eod_catalog import _inventory
+from rc6_iol_market_data import MARKETS
+from collections import defaultdict
+scan,keys=_inventory(path,now,False,Counter())
+classes=defaultdict(set)
+for symbol,family,market,currency,term in keys:
+    classes[(symbol,MARKETS[market])].add((family,currency))
+conflicts=Counter()
+for key,group in classes.items():
+    if len(group)>1:
+        conflicts["|".join(sorted({family for family,currency in group}))]+=1
 reader=IOLRestReadOnly(iol_gateway_socket_path(path).parent/"rest-session",allow_renew=False,
    governor=RateGovernor(CollectionPolicy(max_calls_per_minute=12,min_interval_seconds=1.25),max_wait_seconds=2.5))
 result={}
-ordered=sorted(raw["targets"],key=lambda k:(not bool(raw["entries"].get(k,{}).get("granularity_hold")),k))
-for label in ordered:
-    target=raw["targets"][label]
-    entry=raw["entries"].get(label,{})
-    if not entry.get("granularity_hold") and not entry.get("capture",{}).get("bar"):
+# Previously independently observed market references. Require a matching catalog key.
+samples=[("BMA","ACCIONES"),("AAPL","CEDEARS"),("S29E7","LETRAS"),("YMCJO","OBLIGACIONES"),
+    ("GFGC5000DI","OPCIONES"),("MERV","ETFS"),("GFGC4800DI","OPCIONES")]
+used=0
+for sym,family in samples:
+    if used>=6:break
+    mkt="BCBA"
+    label=sym+"|BCBA"
+    group=classes.get((sym,mkt),set())
+    match=sorted(k for k in keys if k[:4]==(sym,family,"BYMA","ARS"))
+    if len(group)!=1 or not match:
+        result[label]=dict(state="NO_UNIQUE_CATALOG_KEY",variants=len(group))
         continue
-    if len(result)>=6:break
-    sym,mkt=target["symbol"],target["market"]
-    assert mkt=="BCBA" and label==sym+"|"+mkt
+    used+=1
+    target=dict(symbol=sym,market=mkt,keys=[list(k) for k in match])
+    entry=raw["entries"].get(label,{})
     response=result[label]={}
     try:
         data=reader.call("get_asset_info",dict(symbol=sym,market=mkt))
@@ -503,7 +547,7 @@ for label in ordered:
         asset={**data,"type":identity[1],"observed_at":datetime.now(timezone.utc).isoformat()}
         wire=read_session_envelope(reader,sym,mkt,day)
         old_hash=entry.get("normalization_diagnostic",entry.get("capture",{})).get("response_sha256")
-        response.update(wire_rows=len(wire["bars"]),same_body=old_hash==digest(wire))
+        response.update(wire_rows=len(wire["bars"]),same_body=old_hash==digest(wire) if old_hash else None)
         for attempt in ("provider_order","reversed"):
             moment=datetime.now(timezone.utc)
             window=dict(wire,bars=wire["bars"][::-1]) if attempt=="reversed" else wire
@@ -521,7 +565,7 @@ assert reader.oauth_attempts==0 and reader.wire_attempts<=12
 print(json.dumps(dict(page=0,query_only=True,real_orders_sent=0,observed_at_utc=now.isoformat(),
     provider_requests=reader.wire_attempts,oauth_attempts=reader.oauth_attempts,
     installed_policy=info["query_policy"],tested_policy=EOD_QUERY_POLICY,isolated_selector_sha256=CHECKSUM,
-    results=result,used_for_trading=False),allow_nan=False))
+    results=result,cash_summary=overview,ambiguities=dict(conflicts),used_for_trading=False),allow_nan=False))
 '''
 def on_host(check_continuity):
     identity = pwd.getpwuid(os.getuid())

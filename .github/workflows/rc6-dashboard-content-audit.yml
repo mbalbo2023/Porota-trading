@@ -1,4 +1,4 @@
-name: RC6 EOD exercise candidate against native session bodies READ_ONLY
+name: RC6 EOD cross-family native bars and cash references READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -40,7 +40,7 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 49784ed283f44b7d8c327e947c7a5367f18e8249
           gh run download 49135016435 --name porota-runtime-49135016435-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Check candidate using native read-only responses in both orders
+      - name: Cross-check independent market instruments and local cash reports
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
