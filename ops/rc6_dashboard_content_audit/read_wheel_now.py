@@ -350,9 +350,9 @@ def focused_books():
     records=[]
     for name in names:
         for x in rows("""SELECT ticker,instrument_type,market,currency,settlement FROM financial_instrument_catalog WHERE ticker=? LIMIT 50""",(name,)):
-            history=rows("""SELECT id,source,book_at,trade_at,metadata_source,bid,bid_size,ask,ask_size,observed_at,received_at,opening_block_reason
+            history=rows("""SELECT id,source,book_at,trade_at,metadata_source,bid,bid_size,ask,ask_size,observed_at,opening_block_reason
               FROM market_snapshots INDEXED BY idx_snapshot_identity WHERE (symbol,asset_class,market,currency,settlement)=(?,?,?,?,?)
-              ORDER BY id DESC LIMIT 1""",tuple(x[k] for k in CATALOG_KEY))
+              ORDER BY id DESC LIMIT 1""",tuple(x[k] for k in ("ticker","instrument_type","market","currency","settlement")))
             records.append(dict(x,last=history[0] if history else None))
     return records
 
@@ -362,8 +362,8 @@ def exit_transitions():
     for r in rows("""SELECT e.paper_id,e.event_at,substr(e.detail,1,128) head FROM paper_events e
         INDEXED BY idx_shadow_event_type_at_jd JOIN paper_positions p ON p.paper_id=e.paper_id
         WHERE e.event_type='PAPER_EXIT_STATE' AND p.source='PRODUCTION_PAPER'
-        AND julianday(e.event_at)>=julianday('2026-08-30')
-        AND julianday(e.event_at)<julianday('2026-12-12T12:00:00Z')
+        AND julianday(e.event_at)>=julianday('2026-10-20') AND e.paper_id IN (SELECT paper_id FROM paper_fills WHERE id IN (283,284))
+        AND julianday(e.event_at)<julianday('2026-10-22')
         ORDER BY julianday(e.event_at), e.id LIMIT 4001"""):
         tokens=(r.pop("head") or "").split(";",2)
         codes=[v.strip() if re.fullmatch("[A-Z0-9_]{1,80}",v.strip()) else None for v in tokens[:2]]
@@ -438,10 +438,7 @@ with Store(database_path(),now=now) as store:
     runtime = Projection(store).runtime
     assert now.date().isoformat()=="2026-12-13"
     assert runtime["mode"] == "PRODUCTION_PAPER" and runtime["real_orders_sent"] == 0
-    records = {fn.__name__:section(fn,9 if fn in (profile_results,time_exit) else 4) for fn in (
-        road, policy_limits, spot_rules, original_terms, account, closures, exit_times, fills, current_intents,
-        time_exit, eod_envelope, placements, restatement, visible, family_cases, horizon, signal_tail, tick,
-        settlements, installed_readings, trading_readings, learning, profile_results, focused_books, census, exit_transitions, model_cost)}
+    records = {fn.__name__:section(fn,4) for fn in (focused_books,exit_transitions)}
     assert db.execute("PRAGMA query_only").fetchone()[0] == 1 and db.in_transaction
     packed = base64.b64encode(gzip.compress(json.dumps(records,default=str,separators=(",",":"),allow_nan=False).encode(),5)).decode()
     if len(packed)>11000000:
