@@ -1,4 +1,4 @@
-name: RC6 intraday clock and cross-source consistency READ_ONLY
+name: RC6 EOD dynamic session verification READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 71db39eeac53dde53b0d2d28c78d28ce4d1d2047
+          ref: 3e094d97a27b1092a307d5c1a5bf3ed7b07f7833
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,11 +36,11 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(date -u +%F)" = 2026-12-13
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 71db39eeac53dde53b0d2d28c78d28ce4d1d2047
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = ef3f735d118b74238ffea98eb3024f41ea7d7061
-          gh run download 49115273516 --name porota-runtime-49115273516-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 3e094d97a27b1092a307d5c1a5bf3ed7b07f7833
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 49784ed283f44b7d8c327e947c7a5367f18e8249
+          gh run download 49135016435 --name porota-runtime-49135016435-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Compare clocks and exact-key intervals without prices
+      - name: Read installed session records and exercise isolated sample cases
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -50,11 +50,10 @@ jobs:
           set -Eeuo pipefail
           umask 077
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/receipt.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" inspect
-      - name: Publish sanitized aggregate counts without symbols
+      - name: Publish sanitized actual and simulated results separately
         uses: actions/upload-artifact@v4
         with:
           name: rc6-eod-${{ github.run_id }}
           path: ${{ runner.temp }}/receipt.json
           retention-days: 3
           if-no-files-found: error
-
