@@ -1,4 +1,4 @@
-name: RC6 Measure SQL inventory and read candle verifier READ_ONLY
+name: RC6 Time exact single pass canonical and candle counts READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]

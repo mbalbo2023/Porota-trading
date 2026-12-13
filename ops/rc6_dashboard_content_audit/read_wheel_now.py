@@ -34,7 +34,7 @@ if p.is_file() and not p.is_symlink() and p.stat().st_size<65536:
     report["last_candle_evidence"]=journal_evidence(summary,IOL_SAMPLE_SOURCE)
     report["due_seconds"]=summary.get("oldest_due_age_s") if type(summary.get("oldest_due_age_s")) in (int,float) else None
     report["resolution_counts"]={k:v for k,v in summary.get("iol_sampled_progress",{}).items() if k in ("1m","5m") and type(v)==int}
-deadline=time.monotonic()+32
+deadline=time.monotonic()+42
 for label,source,tables in (("observer",OBSERVER,OBSERVER_TABLES),("history",HISTORY,HISTORY_TABLES)):
     assert not source.is_symlink()
     with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True,timeout=.2)) as db:
@@ -50,7 +50,11 @@ for label,source,tables in (("observer",OBSERVER,OBSERVER_TABLES),("history",HIS
             result,err=_bounded_query(db,deadline,sql,params,seconds=seconds)
             evidence={"ms":round((time.monotonic()-start)*1000),"error":err,"index":"INDEX" in plan,"temp":"TEMP B-TREE" in plan}
             if result is not None:
-                if k=="max_bar":evidence["market_time"]=datetime.fromisoformat(result[0][0]).isoformat()
+                if k=="max_bar":
+                    evidence.update(market_time=datetime.fromisoformat(result[0][0]).isoformat(),rows=result[0][1])
+                elif k=="canonical":
+                    total,*by=result[0]
+                    evidence.update(rows=total,sources={label:n for label,n in zip(SOURCES,by) if n},other=total-sum(by))
                 elif k=="series" or k.startswith("groups"):
                     evidence["sources"]={}
                     for src,cnt in result:
@@ -59,14 +63,12 @@ for label,source,tables in (("observer",OBSERVER,OBSERVER_TABLES),("history",HIS
                     evidence["total"]=sum(evidence["sources"].values())
                 else:evidence["rows"]=result[0][0]
             samples[k]=evidence
-        for table in sorted(tables):
-            if table in ("history_versions_v2","history_canonical_v2"):
-                measure("groups_"+table,"SELECT source, COUNT(*) FROM "+table+" GROUP BY source LIMIT 129",seconds=8)
-            else:measure(table,"SELECT COUNT(*) FROM "+table)
         if label=="observer":
-            measure("max_bar","SELECT MAX(bar_end) FROM candle_versions",seconds=5)
-            measure("series","SELECT CASE WHEN json_valid(identity_json) THEN json_extract(identity_json,'$.source') END, COUNT(*) FROM candle_series GROUP BY 1")
+            measure("max_bar","SELECT MAX(bar_end),COUNT(*) FROM candle_versions",seconds=9)
             assert db.execute("select mode, real_orders_sent from observer_state where id=1").fetchone()==("PRODUCTION_PAPER",0)
+        else:
+            counts=", ".join("COUNT(CASE WHEN source=? THEN 1 END)" for _ in SOURCES)
+            measure("canonical","SELECT COUNT(*), "+counts+" FROM history_canonical_v2",SOURCES,seconds=31)
 print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),allow_nan=False))
 '''
 BARS = r'''from datetime import datetime, timezone
