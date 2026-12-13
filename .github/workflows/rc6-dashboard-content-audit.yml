@@ -1,4 +1,4 @@
-name: RC6 Reconcile debt input and verify isolated selector coverage READ_ONLY
+name: RC6 Isolate catalogue read timing in the auditor READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -51,7 +51,7 @@ jobs:
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
           result=0
-          for mode in inspect bars panel; do
+          for mode in inspect; do
             echo "Checking $mode"
             PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
           done
