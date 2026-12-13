@@ -40,7 +40,9 @@ MAX_KEYS = 2048
 MAX_STEPS = 16
 FILE_LIMIT = 4 * 1024 * 1024
 RETRY_SECONDS = 30 * 60
-NORMALIZATION_FAILURES = frozenset({"IOL_GATEWAY_MARKET_PAYLOAD_INVALID", "IOL_EOD_DAILY_BARS_UNVERIFIED",
+EOD_QUERY_POLICY = DAILY_BAR_POLICY_VERSION + ".completed-session-envelope.v1"
+INTRADAY = "IOL_EOD_INTRADAY_NOT_NATIVE_DAILY"
+NORMALIZATION_FAILURES = frozenset({INTRADAY, "IOL_GATEWAY_MARKET_PAYLOAD_INVALID", "IOL_EOD_DAILY_BARS_UNVERIFIED",
     "IOL_REST_HISTORICAL_IDENTITY_MISMATCH", "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED", "IOL_EOD_CAPTURE_UNVERIFIED"})
 FILENAME = "iol_daily_eod_latest.json"
 CAPTURE_FIELDS = frozenset({"schema", "source", "scope", "symbol", "market", "type", "currency",
@@ -80,6 +82,37 @@ def _amount(value, *, positive=False):
     return result
 
 
+def read_session_envelope(client, symbol, market, session):
+    """One historical GET, one completed session selected by market_capture.
+
+    A same-day range can return hundreds of time slices. Request an envelope
+    including the previous calendar date, even across a weekend. The extra
+    date has no authority to replace the requested day. Keep the existing wire
+    size limit, request budget, and the separate fund NAV policy.
+    """
+    from iol_rest_readonly_rc6 import IOLRestError
+    try:
+        return client.read_daily_bars(symbol, market, session - timedelta(days=1), session)
+    except IOLRestError as exc:
+        diag = exc.normalization_diagnostic
+        if (str(exc) == "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"
+                and valid_normalization_diagnostic(diag)
+                and diag["row_count"] == diag["declared_row_count"]
+                and (diag["row_count"] or 0) > MAX_DAILY_SOURCE_ROWS
+                and any(day["valuation_date"] == session.isoformat() and day["unique_source_clocks"] > 1
+                        for day in diag.get("bar_layout", {}).get("dates", ()))):
+            raise IOLRestError(INTRADAY, normalization_diagnostic={
+                **diag, "specific_validation_reason": INTRADAY}) from exc
+        raise
+
+
+def _check_interval(row):
+    # An explicit non-daily interval invalidates even an isolated sample.
+    for key in ("interval", "granularity", "resolution", "timeframe"):
+        if key in row and str(row[key]).strip().lower() not in ("d", "1d", "day", "daily"):
+            raise ValueError("IOL_EOD_GRANULARITY_UNVERIFIED")
+
+
 def market_capture(asset, raw, session, *, received_at, identity=None):
     """Normalize only allowlisted native fields after the owner's two GETs."""
     at = aware_datetime(received_at)
@@ -95,6 +128,7 @@ def market_capture(asset, raw, session, *, received_at, identity=None):
     asset_at = aware_datetime(asset["observed_at"])
     if asset_at > at:
         raise ValueError("IOL_EOD_ASSET_CLOCK_UNVERIFIED")
+    _check_interval(raw)
     bars = raw.get("bars")
     if (not isinstance(bars, list) or type(raw.get("total_bars")) is not int
             or raw["total_bars"] != len(bars) or len(bars) > MAX_DAILY_SOURCE_ROWS):
@@ -102,6 +136,7 @@ def market_capture(asset, raw, session, *, received_at, identity=None):
     for row in bars:
         if not isinstance(row, dict):
             raise ValueError("IOL_EOD_BAR_CLOCK_UNVERIFIED")
+        _check_interval(row)
         if any(key in row and row[key] != expected for key, expected in (
                 ("symbol", asset["symbol"]), ("market", "BCBA"), ("currency", asset["currency"]))):
             raise ValueError("IOL_EOD_BAR_IDENTITY_MISMATCH")
@@ -342,7 +377,10 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
         try:
             old_parser_failure = (old.get("state") == "HOLD" and old.get("reason") in NORMALIZATION_FAILURES
                                   and old.get("normalization_policy") != DAILY_BAR_POLICY_VERSION)
-            if old.get("retry_after") and aware_datetime(old["retry_after"]) > at and not old_parser_failure:
+            old_envelope = (old.get("state") == "HOLD"
+                            and old.get("reason") == "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"
+                            and old.get("query_policy") != EOD_QUERY_POLICY)
+            if old.get("retry_after") and aware_datetime(old["retry_after"]) > at and not (old_parser_failure or old_envelope):
                 continue
         except (TypeError, ValueError):
             pass
@@ -383,9 +421,14 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
                            "retry_after": (at + timedelta(seconds=RETRY_SECONDS)).isoformat()}
             if reason in NORMALIZATION_FAILURES:
                 entries[key]["normalization_policy"] = DAILY_BAR_POLICY_VERSION
+                entries[key]["query_policy"] = EOD_QUERY_POLICY
             diagnostic = getattr(exc, "normalization_diagnostic", None)
             if valid_normalization_diagnostic(diagnostic):
                 entries[key]["normalization_diagnostic"] = diagnostic
+                specific = diagnostic["specific_validation_reason"]
+                if specific in {INTRADAY, "IOL_EOD_CONFLICTING_SAME_SESSION_BARS",
+                                "IOL_EOD_GRANULARITY_UNVERIFIED"}:
+                    entries[key]["granularity_hold"] = specific
             if getattr(exc, "status_code", None) in (401, 403, 429) or reason == "IOL_GATEWAY_IPC_UNAVAILABLE":
                 break
     at = aware_datetime(clock())
@@ -400,7 +443,10 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
         if key not in observed:
             counts = reasons if target["required"] else reference_reasons
             counts[entries.get(key, {}).get("reason", "NOT_QUERIED")] += 1
+    holds = Counter(entry["granularity_hold"] for entry in entries.values()
+                    if entry.get("state") == "HOLD" and entry.get("granularity_hold"))
     payload = {"schema": SCHEMA, "source": "IOL_REST", "scope": SCOPE, "session": session,
+        "query_policy": EOD_QUERY_POLICY, "granularity_holds": dict(holds),
         "paper_dataset_id": dataset, "source_cohort_sha256": target_hash,
         "known_at": at.isoformat(), "source_sha": os.getenv("POROTA_BUILD_SHA"),
         "targets": targets, "entries": entries, "target_exact_keys": key_count,

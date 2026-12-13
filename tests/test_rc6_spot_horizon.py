@@ -214,3 +214,15 @@ def test_sign_must_survive_each_session_omission():
     assert _session_sensitivity({"one":(D("-1"),9)})["shadow_filter"] == "NO_VERIFICADO"
     assert _session_sensitivity({"one":(D("-2"),1),"two":(D("1"),1)})["shadow_filter"] == "NO_VERIFICADO"
     assert _session_sensitivity({"one":(D("2"),1),"two":(D("1"),1)})["shadow_filter"] == "KEEP_BASELINE"
+
+
+def test_protection_freezes_first_later_book_even_if_depth_fails(broker):
+    p = position(broker)
+    sup = PositionExitSupervisor(broker, clock_fn=lambda: at("11:06"))
+    for q in [book("11:02", "102"), book("11:03", "101.8"), book("11:03", "101.8"),
+              book("11:04", "101", "0"), book("11:05", "102")]:
+        sup.supervise(p, q, q.observed_at)
+    later = read(broker)["shadow_path"]["after_protection"]
+    assert later["book_at"] == at("11:04") and later["signal_at"] == at("11:03")
+    assert later["status"] == "NO_VERIFICADO" and "point" not in later
+    assert len(broker.store.open_positions()) == 1

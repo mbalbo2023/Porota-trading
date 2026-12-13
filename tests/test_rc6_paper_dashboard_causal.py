@@ -211,6 +211,9 @@ def test_position_stop_first_crossing_partial_fills_rebound_and_historical_measu
     assert Decimal(row["estimated_exit_cost"]) > 0
     assert row["trajectory_coverage"]["libros válidos"] == 1
     assert row["trajectory_coverage"]["recapturas idénticas"] == 1
+    reasons = row["trajectory_coverage"]["motivos de descarte"]
+    assert reasons["solo identidad de catálogo, sin recibo del libro"] == 1
+    assert sum(reasons.values()) == row["trajectory_coverage"]["descartados"]
     assert position(ledger, 140)["executable_mark"] == "NO_VERIFICADO"
 
     def supervise(q):

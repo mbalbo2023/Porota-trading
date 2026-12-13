@@ -13,8 +13,22 @@ from .view_common import render_table
 
 def _unknown(value):
     value = value.strip().upper() if isinstance(value, str) else ""
-    return (value in {"", "N/A", "N/D", "NULL", "NONE", "UNVERIFIED", "SIN_DATO"}
+    return (value in {"", "N/A", "N/D", "NULL", "NONE", "UNVERIFIED", "SIN_DATO", "UNREPORTED", "DESCONOCIDO"}
             or value.startswith(("UNKNOWN", "NO_VERIFICADO")))
+
+
+def series_label(field, value):
+    """Render the meaning without changing the primary key or cursor."""
+    if _unknown(value):
+        label = {"symbol": "ticker", "instrument_type": "familia", "market": "mercado",
+                 "currency": "moneda", "settlement": "plazo", "price_basis": "base de precio",
+                 "adjustment_basis": "ajuste"}[field]
+        return label + " sin acreditar"
+    return value
+
+
+def series_labels(key):
+    return tuple(series_label(field, value) for field, value in zip(SERIES_KEY, key))
 
 
 def _limits(key):
@@ -57,7 +71,7 @@ def _selector(p, destination, tab):
         kind = "Referencia del proveedor" if limits else "Serie con identidad y bases acreditadas"
         row["series_kind"] = kind
         row["series_limit"] = ", ".join(limits) if limits else "Identidad y bases presentes en la fuente."
-        label = " / ".join(key) + " · " + kind
+        label = " / ".join(series_labels(key)) + " · " + kind
         links.append(f"<a class='button' href='{e(href)}'>{e(label)}</a>")
     selector_status = ""
     if not links:
@@ -115,9 +129,13 @@ def render(p, destination, tab):
     if limits:
         sources = ", ".join(sorted({str(sanitized(row["source"])) for row in rows if row["source"]}))
         coverage = "1 barra consultada" if len(rows) == 1 else f"{len(rows)} barras consultadas"
+        labels = series_labels(key)
         return (heading + scope + "<section class='panel'><h2>Serie histórica de referencia</h2>"
                 + notice("ANNUAL_REFERENCE_ONLY · Falta acreditar " + ", ".join(limits) + ".")
-                + "<p>" + e(" / ".join(ident)) + "</p><p>" + e("Base " + key[-2] + " · ajuste " + key[-1])
+                + "<p>" + e(" / ".join(labels[:5])) + "</p><p>" + e(" · ".join(labels[-2:]))
+                + "</p><details><summary>Clave original de la fuente</summary><p>"
+                + e(" / ".join(str(sanitized(v)) for v in key)) + "</p></details><p>"
+                + "Esta referencia no permite comparar retornos en una misma moneda y base."
                 + "</p><p>" + e(f"{coverage} · desde {rows[-1]['date']} hasta {rows[0]['date']}")
                 + "</p><p>" + e("Fuente " + (sources or "sin identificar")) + "</p></section>")
 

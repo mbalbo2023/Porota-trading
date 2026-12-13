@@ -8,6 +8,7 @@ from rc6_portfolio_sessions import session_diagnostics
 from .components import e, clock_text, notice
 from .datasets import paper_family_activity
 from .family_sources import FAMILIES
+from .annual import series_label
 from .projection import decimal_amount, UNKNOWN
 
 
@@ -144,9 +145,10 @@ def _series(p):
                          + (f" desde {e(row[f'from_{m}m'])}" if row.get(f"from_{m}m") else "") + "</li>"
                          for m in (1, 3, 12) if row.get(f"return_{m}m_pct") is not None)
         state = {"HISTORICO_DESACTUALIZADO": "Último cierre anterior al exigible",
+                 "SOLO_REFERENCIA": "Solo referencia, sin comparación de retornos",
                  "HISTORICO_OBSERVADO": "Serie observada", "COBERTURA_PARCIAL": "Cobertura parcial"}.get(
                      row["state"], "Revisar evidencia")
-        basis = " · ".join(e(row[k]) for k in ("instrument_type", "market", "settlement", "price_basis", "adjustment_basis"))
+        basis = " · ".join(e(series_label(k, row[k])) for k in ("instrument_type", "market", "settlement", "price_basis", "adjustment_basis"))
         observed = ""
         if row.get("return_observed_pct") is not None:
             observed = (f"<p>Tramo disponible desde {e(row['from_date'])} · "

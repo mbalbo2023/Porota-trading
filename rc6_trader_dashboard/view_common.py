@@ -18,15 +18,17 @@ CLOSE_DETAIL += fields("remaining_quantity|Cantidad remanente verificada|number"
 
 def _with_fixed_income_model(detail):
     def displayed(row):
+        extra_analysis = fields("close_analysis|Resultado, costos y alternativas SHADOW") if row.get("close_analysis") else ()
+        visible = detail + extra_analysis
         if row.get("carry"):
             carry = fields("carry.evaluated_at|Evaluación de permanencia al cierre|datetime;"
                            "carry.decision|Decisión de permanencia PAPER;carry.reason|Motivo de permanencia o salida;"
                            "carry.resume_at|Reanudación prevista|datetime;carry.deadline_at|Plazo de la decisión|datetime;"
                            "carry.reference_net|Neto de referencia al decidir|exact_cash")
-            return detail + tuple(field for field in carry if lookup(row, field.key) is not None)
+            return visible + tuple(field for field in carry if lookup(row, field.key) is not None)
         model = lookup(row, "features.fixed_income_runtime_evidence")
         if not isinstance(model, dict) or not model.get("model"):
-            return detail
+            return visible
         extra = fields(
             "features.fixed_income_runtime_evidence.model|Modelo PAPER de renta fija;"
             "features.fixed_income_runtime_evidence.nominal_source_reference|Fuente de la convención nominal;"
@@ -39,7 +41,7 @@ def _with_fixed_income_model(detail):
             "features.fixed_income_runtime_evidence.projected_payments_booked|Pagos proyectados contabilizados;"
             "features.economics.paper_model|Modelo económico PAPER;"
             "features.economics.observed_liquidation_net|Resultado neto observado de liquidación|money")
-        return detail + tuple(field for field in extra if lookup(row, field.key) is not None)
+        return visible + tuple(field for field in extra if lookup(row, field.key) is not None)
     return displayed
 
 

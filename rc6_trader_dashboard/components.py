@@ -231,6 +231,22 @@ def _complete_detail(text):
 
 def value_html(row, field):
     value = lookup(row, field.key)
+    if field.key == "close_analysis" and isinstance(value, dict):
+        amounts = {"costos totales", "mejor bid observado", "margen al mejor bid antes del costo de venta",
+                   "mejor neto SHADOW del lote hasta la intención", "neto SHADOW al retroceso",
+                   "diferencia del retroceso frente al neto realizado", "neto SHADOW al primer libro posterior",
+                   "diferencia del primer libro posterior frente al neto realizado", "neto de salida inmediata",
+                   "neto medio modelado al continuar", "riesgo de salto descontado", "ventaja de continuar tras estrés"}
+        items = []
+        for key, raw in sanitized(value).items():
+            if key in amounts:
+                shown = e(number(raw, 4)) + " " + e(row.get("currency") or "moneda sin acreditar")
+            elif key.startswith("libro del "):
+                shown = e(clock_text(raw))
+            else:
+                shown = e(raw)
+            items.append(f"<li>{e(key)} · {shown}</li>")
+        return "<ul>" + "".join(items) + "</ul>"
     if field.key in {"trigger", "expected_economics", "trajectory_coverage"} and isinstance(value, dict) and value:
         specs = {"trigger": ("cause|Motivo;evaluated_at|Evaluación|datetime;book_at|Libro|datetime;"
                              "received_at|Recepción|datetime;threshold_price|Umbral|exact_cash;"
@@ -363,6 +379,11 @@ def value_html(row, field):
                         "shadow_path.mae|Peor bid observado SHADOW;shadow_path.first_full_lot_cross|Primer cruce con tamaño suficiente")
         columns += tuple(field for field in shadow if lookup(value, field.key) is not None)
         return definition_list(value, columns)
+    if "series_limit" in row and field.key in {"currency", "settlement", "market", "price_basis", "adjustment_basis"}:
+        from .annual import series_label
+        label = series_label(field.key, value)
+        if label != value:
+            return e(label)
     if field.key == "currency" and value == "UNKNOWN":
         return unverified("Moneda sin acreditar para esta variante.")
     if field.kind == "report_download":

@@ -326,26 +326,141 @@ def deadlines(row, features, now):
         row[prefix + "_remaining_reason"] = row[prefix + "_at_reason"]
 
 
-def book_source(record, contract_identity):
+def _book_origin(record, contract_identity):
+    """Return an accredited source or one disjoint cause for rejection."""
+    if record["source"] != "PRODUCTION_PAPER":
+        return None, "registro ajeno al ledger PAPER"
     if record["metadata_source"] == "IOL_REST":
-        return "IOL_REST"
-    # A catalog identifies a security, not a book. A PPI native receipt
-    # identifies its provider only if it also matches these exact prices/clocks.
+        return "IOL_REST", None
     raw = record["native_book"]
-    if raw:
-        from rc6_fixed_income_sale_authority import native_book_fields
-        try:
-            receipt = json.loads(raw)
-            if receipt.get("source") != "PPI":
-                return None
-            verified = native_book_fields(receipt, contract_identity)
-            if (all(number(record[k]) == verified[k] for k in ("bid", "ask", "bid_size", "ask_size"))
-                    and clock(record["book_at"]) == clock(verified["book_at"])
-                    and clock(verified["observed_at"]) <= clock(record["observed_at"])):
-                return "PPI"
-        except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError):
-            pass
-    return None
+    if not raw:
+        if str(record["metadata_source"] or "").startswith("PPI_CATALOG"):
+            return None, "solo identidad de catálogo, sin recibo del libro"
+        return None, "sin fuente de mercado o recibo nativo verificable"
+    from rc6_fixed_income_sale_authority import native_book_fields
+    try:
+        receipt = json.loads(raw)
+        if receipt.get("source") != "PPI":
+            return None, "fuente del recibo histórico sin acreditar"
+        verified = native_book_fields(receipt, contract_identity)
+        if not all(number(record[k]) == verified[k] for k in ("bid", "ask", "bid_size", "ask_size")):
+            return None, "precio o profundidad distintos del recibo"
+        if (not clock(record["book_at"]) or clock(record["book_at"]) != clock(verified["book_at"])
+                or not clock(verified["observed_at"]) or clock(verified["observed_at"]) > clock(record["observed_at"])):
+            return None, "reloj del libro incompatible con el recibo"
+        return "PPI", None
+    except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError, RecursionError):
+        return None, "recibo histórico inválido o contrato distinto"
+
+
+def book_source(record, contract_identity):
+    return _book_origin(record, contract_identity)[0]
+
+
+def _net_path_point(row, path, value, quantity, entry, factor, fee):
+    """Only frozen full-lot marks before or at the first binding intention."""
+    point = object_terms(value)
+    if (path.get("schema") != "rc6.spot-bid-path.v1" or path.get("mode") != "SHADOW"
+            or path.get("scope") != "OBSERVED_BIDS_FULL_LOT_BEFORE_PARTIAL_SALES"
+            or path.get("decision_effect") != "OBSERVE_ONLY" or not point.get("market_source")
+            or number(point.get("quantity")) != quantity):
+        return None
+    times = [clock(v) for v in (row.get("opened_at"), point.get("book_at"), point.get("received_at"),
+             point.get("evaluated_at"), row.get("exit_due_at"), row.get("closed_at"))]
+    if not all(times) or times != sorted(times):
+        return None
+    bid, depth, sell, cost, net = (number(point.get(k)) for k in
+                                   ("bid", "available_depth", "sell_mark", "exit_cost", "net_mark"))
+    if (None in (bid, depth, sell, cost, net) or depth < quantity or not 0 < sell <= bid or cost < 0
+            or (sell * quantity * factor - entry * quantity * factor - fee - cost) != net):
+        return None
+    return net, times[1].isoformat()
+
+
+def _exit_mandate(row, report):
+    features = object_terms(row.get("features"))
+    terms = object_terms(features.get("exit_policy"))
+    cause = row.get("close_reason")
+    carry = object_terms(row.get("carry"))
+    if features.get("execution_style") == "SCALPING_PAPER":
+        report["mandato"] = "Scalping intradiario, sin continuidad nocturna."
+    elif terms.get("eod_disposition") == "REASSESS_AT_EOD":
+        report["mandato"] = "Trading con una posible continuidad acotada a la rueda siguiente."
+    elif terms.get("end_of_day") is True and terms.get("eod_at"):
+        report["mandato"] = "Salida de fin de rueda prevista al abrir, sin revisión nocturna registrada en la apertura."
+    else:
+        report["mandato"] = "El registro no permite reconstruir el mandato completo de apertura."
+    if cause in {"MAX_HOLD_PAPER", "SCALPING_MAX_HOLD_PAPER"}:
+        report["regla temporal"] = "Se agotó el plazo de la estrategia. El reloj no calcula una pérdida."
+    elif cause == "EOD_PAPER":
+        report["regla temporal"] = "Se alcanzó el corte de la sesión. La venta exige un libro disponible."
+        if not carry:
+            report["continuidad"] = "Sin recibo conciliado de revisión nocturna. No se puede atribuir un veto específico."
+    if carry:
+        report["continuidad"] = carry.get("explanation") or "Ver el recibo de continuidad."
+        if carry.get("comparison"):
+            report.update(carry["comparison"])
+
+
+def _close_analysis(row, fills):
+    """Explain the ledger separately from optimistic bounds and frozen experiments."""
+    from cd_spot_ledger import entry_terms
+    if row.get("asset_class") not in {"ACCIONES", "CEDEARS", "ETFS"}:
+        return
+    report = {"alcance": "PAPER realizado y observaciones SHADOW. Ninguna alternativa es una venta."}
+    row["close_analysis"] = report
+    _exit_mandate(row, report)
+    gross, fee, exit_cost, actual = (number(row.get(k)) for k in ("gross_pnl", "entry_cost", "exit_cost", "net_pnl"))
+    if (None in (gross, fee, exit_cost, actual) or min(fee, exit_cost) < 0
+            or gross - fee - exit_cost != actual):
+        report["resultado"] = "El bruto, los costos y el neto no se pudieron conciliar."
+        return
+    report["costos totales"] = str(fee + exit_cost)
+    report["resultado"] = ("El movimiento de precio ya era negativo antes de los costos." if gross < 0
+                           else "Los costos superaron el resultado bruto." if actual < 0
+                           else "Equilibrio después de costos." if actual == 0 else "Ganancia después de costos.")
+    if (row.get("side") != "LONG" or row.get("source") != "PRODUCTION_PAPER"
+            or row.get("features_json_oversize") or row.get("remaining_quantity") != "0"
+            or not any(f.get("side") == "BUY_SIMULATED" and number(f.get("costs")) == fee for f in fills)):
+        report["trayectoria"] = "Sin lote de entrada y cierre conciliado."
+        return
+    try:
+        quantity, fee, entry, factor = entry_terms({**row, "features_json": json.dumps(row["features"])})
+        best = number(row.get("observed_best_bid"))
+        if best is not None and best > 0:
+            gap = (best - entry) * quantity * factor - fee
+            report["mejor bid observado"] = str(best)
+            report["margen al mejor bid antes del costo de venta"] = str(gap)
+            report["cota teórica"] = ("Ni el mejor bid observado cubrió el desembolso de compra." if gap < 0 else
+                                     "El mejor bid observado cubrió la compra antes de gastos de venta.")
+            report["límite"] = "Supone vender el lote original sin costos ni deslizamiento. No acredita tamaño ni continuidad."
+        else:
+            report["trayectoria"] = "Sin mejor bid verificable. Ver cobertura y motivos de descarte."
+        path = object_terms(object_terms(row.get("exit_latest_assessment")).get("shadow_path"))
+        best_net = _net_path_point(row, path, path.get("best_net_before_intent"), quantity, entry, factor, fee)
+        if not best_net:
+            report["lote completo"] = "Sin marca neta acreditada hasta la primera intención de salida."
+            return
+        report["mejor neto SHADOW del lote hasta la intención"] = str(best_net[0])
+        report["libro del mejor neto"] = best_net[1]
+        protection = _net_path_point(row, path, path.get("protect_on_first_net_decline"), quantity, entry, factor, fee)
+        if protection and 0 < protection[0] <= best_net[0]:
+            report["libro del primer retroceso con ganancia"] = protection[1]
+            report["neto SHADOW al retroceso"] = str(protection[0])
+            report["diferencia del retroceso frente al neto realizado"] = str(protection[0] - actual)
+            later = object_terms(path.get("after_protection"))
+            signal = clock(path["protect_on_first_net_decline"].get("evaluated_at"))
+            subsequent = _net_path_point(row, path, later.get("point"), quantity, entry, factor, fee)
+            if (later.get("status") == "FULL_LOT_MARK" and subsequent
+                    and clock(later.get("signal_at")) == signal
+                    and clock(later.get("book_at")) == clock(subsequent[1]) > signal):
+                report["libro del primer precio posterior a la señal"] = subsequent[1]
+                report["neto SHADOW al primer libro posterior"] = str(subsequent[0])
+                report["diferencia del primer libro posterior frente al neto realizado"] = str(subsequent[0] - actual)
+            else:
+                report["precio posterior"] = "Sin primer libro posterior acreditado para el lote completo."
+    except (ArithmeticError, TypeError, ValueError, KeyError, RecursionError):
+        report["trayectoria"] = "Datos insuficientes para conciliar unidad, costo y trayectoria del lote."
 
 
 def book_window(store, row, side, as_of, budget, deadline):
@@ -391,10 +506,10 @@ def book_window(store, row, side, as_of, budget, deadline):
                 if not read_at or not start <= read_at <= as_of:
                     continue
                 scanned += 1
-                source = book_source(record, identity_fields)
-                problem = ("procedencia sin acreditar" if record["source"] != "PRODUCTION_PAPER" or not source
-                           else "hora fuera de la posición o posterior a recepción" if not event or not opening <= event <= read_at
-                           else "libro vencido al recibir" if (read_at-event).total_seconds() > budget else None)
+                source, problem = _book_origin(record, identity_fields)
+                if not problem:
+                    problem = ("hora fuera de la posición o posterior a recepción" if not event or not opening <= event <= read_at
+                               else "libro vencido al recibir" if (read_at-event).total_seconds() > budget else None)
                 if problem:
                     discarded[problem] += 1
                     rejected += 1
@@ -463,6 +578,8 @@ def book_window(store, row, side, as_of, budget, deadline):
                                               "último libro hasta corte (s)":(as_of - times[-1]).total_seconds(),
                                               "máximo hueco interior (s)":max(((b-a).total_seconds() for a,b in zip(times,times[1:])),default=None)})
     if calculation["status"] == "MEDIDO":
+        if side == "LONG":
+            result["observed_best_bid"] = str(calculation["mfe_price"])
         result.update(mfe=str(calculation["mfe_exec_return"]*100), mae=str(calculation["mae_exec_return"]*100),
                       trajectory_reason="Extremos porcentuales de los libros observados de esta posición.")
     else:
@@ -525,7 +642,32 @@ def carry_terms(row, receipt, now):
             or any(receipt.get(k) != data.get(k) for k in ("decision", "evaluated_at", "resume_at", "deadline_at", "reference_net"))
             or not (opened and evaluated and closed and opened <= evaluated <= min(now, closed))):
         return
-    row["carry"] = {**receipt, "reason": data.get("reason")}
+    reason = data.get("reason")
+    explanations = {
+        "QUALIFIED": "Continuidad autorizada dentro del tiempo remanente, con nueva validación de riesgo.",
+        "MAX_HOLD_BEFORE_NEXT_SESSION": "Sin tiempo operativo remanente al final de la rueda.",
+        "CARRY_SIGNAL_NOT_POSITIVE": "La señal o el spread no cumplieron las condiciones para continuar.",
+        "CARRY_GAP_HISTORY_UNVERIFIED": "Faltaron pares históricos de cierre y apertura para medir el salto nocturno.",
+        "CARRY_GAP_OUTSIDE_REMAINING_WINDOW": "Las aperturas observadas quedaron fuera del tiempo remanente.",
+        "CARRY_NET_AFTER_GAP_INSUFFICIENT": "El neto esperado o la ventaja después del estrés no fueron positivos.",
+        "CARRY_RISK_EXCEEDS_RESERVE": "La pérdida bajo estrés o el riesgo reservado superó el límite.",
+        "CARRY_SHARED_RISK_EXCEEDS_RESERVE": "La exposición conjunta excedía la reserva de riesgo.",
+        "CARRY_CASH_OR_EXPOSURE": "La caja o la exposición impidieron continuar.",
+        "CARRY_WINDOW_MISSED": "La revisión llegó fuera de la ventana de operación.",
+        "CARRY_BOOK_UNAVAILABLE_OR_EXIT_TRIGGER": "Faltó libro válido o el precio ya exigía salir.",
+        "CARRY_POLICY_NOT_FROZEN": "No se acreditó el mandato original o el control de riesgo."
+    }
+    row["carry"] = {**receipt, "reason": reason,
+                    "explanation": explanations.get(str(reason), "Ver el motivo de la decisión registrada al cierre.")}
+    mean, immediate, stress, advantage = (number(data.get(k)) for k in
+        ("modeled_gap_net_mean", "immediate_exit_net", "gap_downside", "net_advantage_after_stress"))
+    if (None not in (mean, immediate, stress, advantage) and stress >= 0 and mean - immediate - stress == advantage):
+        comparison = {"neto de salida inmediata": str(immediate), "neto medio modelado al continuar": str(mean),
+                      "riesgo de salto descontado": str(stress), "ventaja de continuar tras estrés": str(advantage)}
+        if reason == "CARRY_NET_AFTER_GAP_INSUFFICIENT" and advantage > 0 and mean <= 0:
+            comparison["lectura SHADOW"] = ("Esperar mejoraba el resultado estimado tras estrés, pero el neto esperado "
+                                           "seguía sin ser positivo. El mandato exigía ambas condiciones.")
+        row["carry"]["comparison"] = comparison
 
 
 def exit_details(row, assessments, sellers, final, side, now):
@@ -648,6 +790,8 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
         row["trajectory_reason"] = "Falta conciliar el asiento final de la posición con su hora de cierre."
     else:
         row.update(book_window(store,row,side,end,budget,deadline))
+    if closed:
+        _close_analysis(row, fills)
     row["mfe_reason"] = row["mae_reason"] = row.get("trajectory_reason")
     row["trajectory_coverage_reason"] = row.get("trajectory_reason")
     for key in ("bid_depth", "exit_quote_price", "exit_quote_at", "exit_quote_received_at"):

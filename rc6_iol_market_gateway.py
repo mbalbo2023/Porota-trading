@@ -580,7 +580,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             return {"rate": self._rest._repo_quote(currency, days, terms[days])}
         symbol, market = arguments["symbol"], arguments["market"]
         if method == "get_daily_eod_reference":
-            from rc6_iol_daily_eod import market_capture
+            from rc6_iol_daily_eod import market_capture, read_session_envelope
             keys = self._scope.reference_symbols.get((symbol, market), ())
             if self._scope.state != "CURRENT" or len({(key[1], key[3]) for key in keys}) != 1:
                 raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
@@ -588,7 +588,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             validate_asset_identity(asset, keys[0])
             asset = {**asset, "observed_at": aware_datetime(self._clock()).isoformat()}
             session = date.fromisoformat(arguments["session"])
-            raw = self._rest.read_daily_bars(symbol, market, session, session)
+            raw = read_session_envelope(self._rest, symbol, market, session)
             try:
                 # A qualified dollar venue must retain its link to the USD
                 # response. Native same-currency bars have no settlement key.
