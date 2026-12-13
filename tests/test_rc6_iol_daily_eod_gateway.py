@@ -39,7 +39,7 @@ def test_eod_gateway_reads_one_native_asset_and_exact_completed_session(iol_gate
     assert result["readiness"] == "NONE" and result["density_authority"] is False
     assert transport.calls == ["token", "GGAL", "bars"]
     queries = [query for path, query in transport.queries if path == "bars"]
-    assert queries == [{"market": ["BCBA"], "from": ["2026-12-03 00:00:00"],
+    assert queries == [{"market": ["BCBA"], "from": ["2026-12-04 00:00:00"],
                         "to": ["2026-12-04 23:59:59"]}]
     asset, _, session, received = observed[0]
     assert (asset["symbol"], asset["market"], asset["currency"], asset["type"]) == (
