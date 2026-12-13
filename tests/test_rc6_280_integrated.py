@@ -27,7 +27,7 @@ def asset(symbol):
 
 
 @pytest.mark.parametrize("symbol,count", SYMBOLS)
-def test_intraday_wire_cannot_supply_close_or_raise_native_budget(symbol, count):
+def test_intraday_only_wire_cannot_supply_close_or_raise_native_budget(symbol, count):
     client = object.__new__(IOLRestReadOnly)
     calls = []
     def get(path, params):
@@ -40,7 +40,7 @@ def test_intraday_wire_cannot_supply_close_or_raise_native_budget(symbol, count)
     assert valid_normalization_diagnostic(diag) and diag["row_count"] == count
     assert diag["bar_layout"]["truncated"] and diag["bar_layout"]["scanned_rows"] == 366
     assert len(calls) == 1 and calls[0][1] == {
-        "market": "BCBA", "from": "2026-12-10 00:00:00", "to": "2026-12-11 23:59:59"}
+        "market": "BCBA", "from": "2026-12-11 00:00:00", "to": "2026-12-11 23:59:59"}
 
 
 @pytest.mark.parametrize("symbol,count", SYMBOLS)

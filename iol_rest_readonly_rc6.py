@@ -317,6 +317,22 @@ class IOLRestReadOnly:
                          {"market": market, "term": term})
 
     def read_daily_bars(self, symbol, market, start, end):
+        from rc6_iol_daily_bar import MAX_DAILY_SOURCE_ROWS, normalization_diagnostic
+        result = self._bars_response(symbol, market, start, end)
+        if len(result["bars"]) > MAX_DAILY_SOURCE_ROWS:
+            reason = "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"
+            raise IOLRestError(reason, normalization_diagnostic=normalization_diagnostic(result, reason))
+        return result
+
+    def read_eod_session(self, symbol, market, session):
+        """Single-day wire body for the gateway's EOD selector, never a daily series.
+
+        _request enforces RESPONSE_LIMIT before decoding. The data can include
+        trades as well as the daily record, so count days only after selection.
+        """
+        return self._bars_response(symbol, market, session, session)
+
+    def _bars_response(self, symbol, market, start, end):
         from rc6_iol_daily_bar import normalization_diagnostic
         if (not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol) or market not in MARKETS
                 or type(start) is not date or type(end) is not date or not 0 <= (end - start).days <= 365):
@@ -328,7 +344,7 @@ class IOLRestReadOnly:
             raise IOLRestError(reason, normalization_diagnostic=normalization_diagnostic(result, reason))
         if (not isinstance(result, dict) or not isinstance(result.get("bars"), list)
                 or type(result.get("total_bars")) is not int
-                or result["total_bars"] != len(result["bars"]) or len(result["bars"]) > 366):
+                or result["total_bars"] != len(result["bars"])):
             reason = "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"
             raise IOLRestError(reason, normalization_diagnostic=normalization_diagnostic(result, reason))
         return result

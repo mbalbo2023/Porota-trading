@@ -1,0 +1,22 @@
+{
+  "algorithm": "SHA256(JSON_COMPACT([symbol,market,date_art,unix_seconds,open,high,low,close,volume])) / OHLCV decimal strings",
+  "ranges": [
+    [
+      "2026-12-10",
+      "2026-12-11"
+    ],
+    [
+      "2026-12-11",
+      "2026-12-11"
+    ]
+  ],
+  "recorded_at": "2026-12-13T13:01:50+00:00",
+  "rows": {
+    "AL30|BCBA|BONOS|ARS|2026-12-11": "caa5a9363525c3e76f1284a5b4cc425a0275d3e9cc95a4f12d021492d5b8317f",
+    "AL35|BCBA|BONOS|ARS|2026-12-11": "e461235a4d7a97135ca8261b1e904a2318d8642051a6ee99e9e7e64990837125",
+    "AO29|BCBA|BONOS|ARS|2026-12-11": "1813d986978316bcfd9135f6c10457b92f28873dbc90df6c1d1269eb5724105d",
+    "BMA|BCBA|ACCIONES|ARS|2026-12-11": "bc8ee9cdab2bcec3534d57717d35009d783e5aa096c47fca86886ae2cd0a4535"
+  },
+  "schema": "rc6.iol.daily-comparison.v1",
+  "source": "IOL_MCP.get_price_history"
+}

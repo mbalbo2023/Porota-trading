@@ -10,6 +10,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from hashlib import sha256
 import fcntl
 import json
@@ -24,9 +25,12 @@ import time
 import ak_byma_calendar as calendar
 from bs_instrument_contracts import aware_datetime
 from cg_paper_workspace import artifact_root, checked_path, identity_from_connection
-from co_market_sessions_hf6 import TZ, byma_eod_publication_floor
-from rc6_iol_daily_bar import (DAILY_BAR_POLICY_VERSION, MAX_DAILY_SOURCE_ROWS, daily_rows_in_window,
-                               valid_daily_selection, valid_normalization_diagnostic)
+from co_market_sessions_hf6 import (TZ, BYMA_PAPER_SPOT_CLOSE, byma_eod_publication_floor,
+                                    byma_source_session_for)
+from iol_rest_readonly_rc6 import RESPONSE_LIMIT
+from rc6_iol_daily_bar import (DAILY_BAR_POLICY_VERSION, MAX_DAILY_SOURCE_ROWS, daily_bar_clock,
+                               daily_rows_in_window, normalization_diagnostic, valid_daily_selection,
+                               valid_normalization_diagnostic)
 
 
 CAPTURE_SCHEMA = "rc6.iol.daily-eod.capture.v1"
@@ -40,7 +44,7 @@ MAX_KEYS = 2048
 MAX_STEPS = 16
 FILE_LIMIT = 4 * 1024 * 1024
 RETRY_SECONDS = 30 * 60
-EOD_QUERY_POLICY = DAILY_BAR_POLICY_VERSION + ".completed-session-envelope.v1"
+EOD_QUERY_POLICY = DAILY_BAR_POLICY_VERSION + ".completed-session-selection.v2"
 INTRADAY = "IOL_EOD_INTRADAY_NOT_NATIVE_DAILY"
 PREVIOUS_INTRADAY = "IOL_EOD_PREVIOUS_DATE_INTRADAY_IN_ENVELOPE"
 NORMALIZATION_FAILURES = frozenset({INTRADAY, PREVIOUS_INTRADAY, "IOL_GATEWAY_MARKET_PAYLOAD_INVALID", "IOL_EOD_DAILY_BARS_UNVERIFIED",
@@ -83,43 +87,218 @@ def _amount(value, *, positive=False):
     return result
 
 
-def read_session_envelope(client, symbol, market, session):
-    """One historical GET, one completed session selected by market_capture.
-
-    A same-day range can return hundreds of time slices. Request an envelope
-    including the previous calendar date, even across a weekend. The extra
-    date has no authority to replace the requested day. Keep the existing wire
-    size limit, request budget, and the separate fund NAV policy.
-    """
-    from iol_rest_readonly_rc6 import IOLRestError
-    try:
-        return client.read_daily_bars(symbol, market, session - timedelta(days=1), session)
-    except IOLRestError as exc:
-        diag = exc.normalization_diagnostic
-        if (str(exc) == "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"
-                and valid_normalization_diagnostic(diag)
-                and diag["row_count"] == diag["declared_row_count"]
-                and (diag["row_count"] or 0) > MAX_DAILY_SOURCE_ROWS):
-            # An ordered response can fill the entire bounded sample with
-            # the previous date. Never infer clocks for the unseen target.
-            intraday = {day["valuation_date"] for day in diag.get("bar_layout", {}).get("dates", ())
-                        if 1 < day["unique_source_clocks"] <= day["rows"]}
-            if session.isoformat() in intraday:
-                reason = INTRADAY
-            elif (session - timedelta(days=1)).isoformat() in intraday:
-                reason = PREVIOUS_INTRADAY
-            else:
-                raise
-            raise IOLRestError(reason, normalization_diagnostic={
-                **diag, "specific_validation_reason": reason}) from exc
-        raise
-
-
-def _check_interval(row):
-    # An explicit non-daily interval invalidates even an isolated sample.
+def _interval(row):
+    intervals = set()
     for key in ("interval", "granularity", "resolution", "timeframe"):
-        if key in row and str(row[key]).strip().lower() not in ("d", "1d", "day", "daily"):
+        if key not in row:
+            continue
+        text = str(row[key]).strip().lower()
+        if text in ("d", "1d", "day", "daily"):
+            intervals.add("DAILY")
+        elif re.fullmatch(r"[1-9][0-9]*(?:s|m|h|sec|min)|intraday|minute|hour", text):
+            intervals.add("INTRADAY")
+        else:
             raise ValueError("IOL_EOD_GRANULARITY_UNVERIFIED")
+    if len(intervals) > 1:
+        raise ValueError("IOL_EOD_GRANULARITY_UNVERIFIED")
+    return next(iter(intervals), None)
+
+
+def read_session_envelope(client, symbol, market, session):
+    """One bounded GET for the completed date. Never search a diagnostic sample."""
+    from iol_rest_readonly_rc6 import IOLRestError
+    raw = client.read_eod_session(symbol, market, session)
+    if len(raw["bars"]) <= MAX_DAILY_SOURCE_ROWS:
+        return raw
+
+    # Preserve the original wire diagnostics for oversized, purely intraday
+    # replies. Even an ordered prefix made up entirely of yesterday's rows
+    # cannot rule out a daily record later in the response.
+    reason = "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"
+    first = {}
+    multiple = set()
+    try:
+        for row in raw["bars"]:
+            local = daily_bar_clock(row).astimezone(TZ)
+            day = local.date()
+            if day == session and (_interval(row) == "DAILY" or local.time() >= BYMA_PAPER_SPOT_CLOSE):
+                return raw  # Only a possibility. market_capture validates every row.
+            if day in (session, session - timedelta(days=1)) and first.setdefault(day, local) != local:
+                multiple.add(day)
+        if session in multiple:
+            reason = INTRADAY
+        elif session - timedelta(days=1) in multiple:
+            reason = PREVIOUS_INTRADAY
+    except (ValueError, TypeError, OverflowError):
+        pass
+    raise IOLRestError(reason, normalization_diagnostic=normalization_diagnostic(raw, reason))
+
+
+def _source_close(session, family):
+    # /bars has no settlement. Wait through the latest applicable venue
+    # close, without attaching a settlement label to the source observation.
+    windows = (byma_source_session_for(session, market="BYMA", family=family, settlement=term)
+               for term in ("INMEDIATA", "A-24HS"))
+    end = max((window.regular_close for window in windows if window), default=None)
+    if end is None:
+        raise ValueError("IOL_EOD_GRANULARITY_UNVERIFIED")
+    return datetime.combine(session, end, TZ)
+
+
+def _values(row):
+    values = {key: _amount(row.get(key), positive=key != "volume")
+              for key in ("open", "high", "low", "close", "volume")}
+    if (values["high"] < max(values["open"], values["close"], values["low"])
+            or values["low"] > min(values["open"], values["close"])):
+        raise ValueError("IOL_EOD_BAR_RANGE_UNVERIFIED")
+    return values
+
+
+@lru_cache(maxsize=1)
+def _comparison_file():
+    """Reviewed, release-bound hashes only. No prices or runtime data."""
+    path = Path(__file__).parent / "ops/policy/rc6-iol-daily-reconciliation-v1.json"
+    data = json.loads(path.read_bytes())
+    if (data["schema"] != "rc6.iol.daily-comparison.v1" or data["source"] != "IOL_MCP.get_price_history"
+            or not isinstance(data["rows"], dict)
+            or any(not HASH.fullmatch(value) for value in data["rows"].values())):
+        raise ValueError("IOL_EOD_COMPARISON_INVALID")
+    return aware_datetime(data["recorded_at"]), data["rows"]
+
+
+def _comparison(asset, session, at):
+    recorded, rows = _comparison_file()
+    key = "|".join((asset["symbol"], asset["market"], asset["type"], asset["currency"], session))
+    return rows.get(key) if recorded <= at else None
+
+
+def _bar_hash(asset, session, stamp, row):
+    """Match all values at source precision, without rounding a decimal or a clock."""
+    if stamp.microsecond:
+        return None
+    try:
+        values = _values(row)
+    except ValueError:
+        return None
+
+    def canonical(value):
+        number = format(value, "f")
+        return number.rstrip("0").rstrip(".") if "." in number else number
+
+    return digest([asset["symbol"], asset["market"], session, int(stamp.timestamp()),
+                   *(canonical(values[k]) for k in ("open", "high", "low", "close", "volume"))])
+
+
+def _session_rows(asset, bars, session, at):
+    """Separate native summaries from updates, without constructing OHLCV."""
+    rows = []
+    for row in bars:
+        if not isinstance(row, dict):
+            raise ValueError("IOL_EOD_BAR_CLOCK_UNVERIFIED")
+        if any(key in row and row[key] != expected for key, expected in (
+                ("symbol", asset["symbol"]), ("market", "BCBA"), ("currency", asset["currency"]))):
+            raise ValueError("IOL_EOD_BAR_IDENTITY_MISMATCH")
+        stamp = daily_bar_clock(row)
+        if stamp > at:
+            raise ValueError("IOL_DAILY_BAR_FUTURE_SOURCE_CLOCK")
+        kind = _interval(row)
+        if stamp.astimezone(TZ).date() == session:
+            rows.append((stamp, kind, row))
+
+    # Keep the existing native daily and equal-duplicate paths and v1 proof.
+    # A tagged non-daily record is never a daily candidate.
+    declared = [r for _, kind, r in rows if kind == "DAILY"]
+    if not rows and len(bars) <= MAX_DAILY_SOURCE_ROWS:
+        return bars, None
+    comparison = _comparison(asset, session.isoformat(), at)
+    if not comparison and not any(kind for _, kind, _ in rows) and len(bars) <= MAX_DAILY_SOURCE_ROWS:
+        if len(rows) <= 1:
+            return bars, None
+        try:
+            first = _values(rows[0][2])
+            if all(_values(r) == first for _, _, r in rows[1:]):
+                return bars, None
+        except ValueError:
+            pass  # In an update stream, only the daily row must be a full candle.
+
+    if comparison:
+        # With e.g. two updates in the same second, neither the time nor
+        # the price proves volume. The separate daily read may disambiguate
+        # an actual REST row, never supply missing values or replace a GET.
+        candidates = [r for stamp, kind, r in rows if kind == ("DAILY" if declared else None)
+                      and _bar_hash(asset, session.isoformat(), stamp, r) == comparison]
+        if not candidates or (declared and len(declared) != len(candidates)):
+            raise ValueError("IOL_EOD_DAILY_COMPARISON_MISMATCH")
+        method = "IOL_DAILY_EXACT_MATCH"
+    elif declared:
+        candidates, method = declared, "EXPLICIT_DAILY"
+    elif len(rows) == 1 and rows[0][1] is None:
+        candidates, method = [rows[0][2]], "SINGLE_SESSION_ROW"
+    else:
+        close = _source_close(session, asset["type"])
+        candidates, updates = [], []
+        for stamp, kind, row in rows:
+            if stamp >= close and kind is None:
+                candidates.append(row)
+            else:
+                updates.append((stamp, row))
+        if not candidates:
+            if any(kind == "INTRADAY" for _, kind, _ in rows):
+                raise ValueError("IOL_EOD_GRANULARITY_UNVERIFIED")
+            raise ValueError("IOL_EOD_CONFLICTING_SAME_SESSION_BARS")
+        if not updates:
+            raise ValueError("IOL_EOD_CONFLICTING_SAME_SESSION_BARS")
+        # The native summary must cover the observed session, be published
+        # after trading, and be distinct from a single trade. Never pick the
+        # last row, sum volume, or arbitrate two contradictory summaries.
+        value = _values(candidates[0])
+        if any(_values(r) != value for r in candidates[1:]):
+            raise ValueError("IOL_EOD_CONFLICTING_SAME_SESSION_BARS")
+        if (value["volume"] <= 0 or value["high"] == value["low"]
+                or any(stamp >= close or not value["low"] <= _amount(r.get("close"), positive=True) <= value["high"]
+                       or _amount(r.get("volume")) >= value["volume"] for stamp, r in updates)):
+            raise ValueError("IOL_EOD_GRANULARITY_UNVERIFIED")
+        for _, update in updates:
+            for field in ("open", "high", "low"):
+                reported = _amount(update.get(field, 0))
+                if reported and not value["low"] <= reported <= value["high"]:
+                    raise ValueError("IOL_EOD_GRANULARITY_UNVERIFIED")
+        method = "SESSION_SUMMARY"
+    if not candidates or len(candidates) > MAX_DAILY_SOURCE_ROWS:
+        raise ValueError("IOL_EOD_BAR_COUNT_UNVERIFIED")
+    proof = {"policy": EOD_QUERY_POLICY, "method": method, "wire_rows": len(bars),
+             "outside_session_rows": len(bars)-len(rows), "excluded_session_rows": len(rows)-len(candidates)}
+    if method == "IOL_DAILY_EXACT_MATCH":
+        proof["daily_sha256"] = comparison
+    return candidates, proof
+
+
+def _valid_session_selection(proof, selection, bar, asset, session):
+    if not isinstance(proof, dict):
+        return False
+    fields = {"policy", "method", "wire_rows", "outside_session_rows", "excluded_session_rows"}
+    if proof.get("method") == "IOL_DAILY_EXACT_MATCH":
+        fields.add("daily_sha256")
+    if set(proof) != fields:
+        return False
+    if (proof["policy"] != EOD_QUERY_POLICY or not bar
+            or any(type(proof[k]) is not int or not 0 <= proof[k] <= RESPONSE_LIMIT
+                   for k in ("wire_rows", "outside_session_rows", "excluded_session_rows"))
+            or selection["outside_window_rows"] != 0
+            or proof["wire_rows"] != proof["outside_session_rows"] + proof["excluded_session_rows"] + selection["raw_rows"]):
+        return False
+    if proof["method"] == "SINGLE_SESSION_ROW":
+        return selection["raw_rows"] == 1 and proof["excluded_session_rows"] == 0
+    if proof["method"] == "IOL_DAILY_EXACT_MATCH":
+        source = dict(asset, currency=asset.get("provider_currency", asset["currency"]))
+        expected = _comparison(source, session, aware_datetime(asset["known_at"]))
+        return (expected is not None and proof["daily_sha256"] == expected
+                and _bar_hash(source, session, aware_datetime(bar["provider_bar_at"]), bar) == expected)
+    if proof["method"] == "SESSION_SUMMARY":
+        return (proof["excluded_session_rows"] > 0 and _amount(bar["volume"]) > 0
+                and _amount(bar["high"]) > _amount(bar["low"])
+                and aware_datetime(bar["provider_bar_at"]) >= _source_close(date.fromisoformat(session), asset["type"]))
+    return proof["method"] == "EXPLICIT_DAILY"
 
 
 def market_capture(asset, raw, session, *, received_at, identity=None):
@@ -137,19 +316,14 @@ def market_capture(asset, raw, session, *, received_at, identity=None):
     asset_at = aware_datetime(asset["observed_at"])
     if asset_at > at:
         raise ValueError("IOL_EOD_ASSET_CLOCK_UNVERIFIED")
-    _check_interval(raw)
+    if _interval(raw) == "INTRADAY":
+        raise ValueError("IOL_EOD_GRANULARITY_UNVERIFIED")
     bars = raw.get("bars")
     if (not isinstance(bars, list) or type(raw.get("total_bars")) is not int
-            or raw["total_bars"] != len(bars) or len(bars) > MAX_DAILY_SOURCE_ROWS):
+            or raw["total_bars"] != len(bars)):
         raise ValueError("IOL_EOD_BAR_COUNT_UNVERIFIED")
-    for row in bars:
-        if not isinstance(row, dict):
-            raise ValueError("IOL_EOD_BAR_CLOCK_UNVERIFIED")
-        _check_interval(row)
-        if any(key in row and row[key] != expected for key, expected in (
-                ("symbol", asset["symbol"]), ("market", "BCBA"), ("currency", asset["currency"]))):
-            raise ValueError("IOL_EOD_BAR_IDENTITY_MISMATCH")
-    selected, selection = daily_rows_in_window(bars, session, session, at)
+    daily, proof = _session_rows(asset, bars, session, at)
+    selected, selection = daily_rows_in_window(daily, session, session, at)
     native = {key: asset[key] for key in ("symbol", "market", "type", "currency")}
     if identity is not None:
         from rc6_iol_market_data import validate_asset_identity
@@ -166,13 +340,11 @@ def market_capture(asset, raw, session, *, received_at, identity=None):
         "state": "NO_BARS_RETURNED", "readiness": "NONE", "density_authority": False,
         "price_basis":"SOURCE_REPORTED", "adjustment_basis":"UNREPORTED",
         "response_selection": selection, "source_bar_clocks": []}
+    if proof:
+        capture["session_selection"] = proof
     representative, representative_key, clocks = None, None, set()
     for _day, provider_at, row in selected:
-        values = {key: _amount(row.get(key), positive=key != "volume")
-                  for key in ("open", "high", "low", "close", "volume")}
-        if (values["high"] < max(values["open"], values["close"], values["low"])
-                or values["low"] > min(values["open"], values["close"])):
-            raise ValueError("IOL_EOD_BAR_RANGE_UNVERIFIED")
+        values = _values(row)
         if representative is not None and representative != values:
             raise ValueError("IOL_EOD_CONFLICTING_SAME_SESSION_BARS")
         key = (provider_at, tuple(str(value) for value in values.values()))
@@ -296,7 +468,8 @@ def _valid_capture(capture, target, session, at):
     from rc6_iol_market_data import validate_asset_identity
     fields = CAPTURE_FIELDS | {"response_selection", "source_bar_clocks"}
     venue = {"provider_currency", "related_symbols"}
-    if not isinstance(capture, dict) or set(capture) not in (CAPTURE_FIELDS, fields, fields | venue):
+    if not isinstance(capture, dict) or set(capture) not in (
+            CAPTURE_FIELDS, fields, fields | venue, fields | {"session_selection"}, fields | venue | {"session_selection"}):
         return False
     try:
         native = {k: capture[k] for k in ("symbol", "market", "type", "currency")}
@@ -322,6 +495,9 @@ def _valid_capture(capture, target, session, at):
         if "response_selection" in capture:
             if not valid_daily_selection(capture["response_selection"], start=session, end=session,
                                          selected_dates=0 if capture.get("state") == "NO_BARS_RETURNED" else 1):
+                return False
+            if "session_selection" in capture and not _valid_session_selection(
+                    capture["session_selection"], capture["response_selection"], bar, capture, session):
                 return False
             clocks = capture["source_bar_clocks"]
             if not isinstance(clocks, list) or len(clocks) > MAX_DAILY_SOURCE_ROWS:
@@ -387,7 +563,8 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
             old_parser_failure = (old.get("state") == "HOLD" and old.get("reason") in NORMALIZATION_FAILURES
                                   and old.get("normalization_policy") != DAILY_BAR_POLICY_VERSION)
             old_envelope = (old.get("state") == "HOLD"
-                            and old.get("reason") == "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED"
+                            and old.get("reason") in {"IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED", INTRADAY,
+                                                      PREVIOUS_INTRADAY, "IOL_EOD_DAILY_BARS_UNVERIFIED"}
                             and old.get("query_policy") != EOD_QUERY_POLICY)
             if old.get("retry_after") and aware_datetime(old["retry_after"]) > at and not (old_parser_failure or old_envelope):
                 continue
@@ -435,7 +612,8 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
             if valid_normalization_diagnostic(diagnostic):
                 entries[key]["normalization_diagnostic"] = diagnostic
                 specific = diagnostic["specific_validation_reason"]
-                if specific in {INTRADAY, PREVIOUS_INTRADAY, "IOL_EOD_CONFLICTING_SAME_SESSION_BARS",
+                if specific in {INTRADAY, PREVIOUS_INTRADAY, "IOL_EOD_DAILY_COMPARISON_MISMATCH",
+                                "IOL_EOD_CONFLICTING_SAME_SESSION_BARS",
                                 "IOL_EOD_GRANULARITY_UNVERIFIED"}:
                     entries[key]["granularity_hold"] = specific
             if getattr(exc, "status_code", None) in (401, 403, 429) or reason == "IOL_GATEWAY_IPC_UNAVAILABLE":
