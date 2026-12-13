@@ -19,6 +19,7 @@ from bv_paper_runtime import (ChildProcesses, collect_exit_books, run_clock, run
                               _reader_status_write, _best_effort_runtime_event,
                               _best_effort_supervisor_heartbeat)
 from test_production_paper_v1634 import quote
+from tests.rc6_reviewed_sector_fixtures import reviewed_spot_sectors
 import bf_production_paper_observer as observer
 
 
@@ -27,7 +28,7 @@ def key(p):
 
 
 @pytest.fixture
-def position(tmp_path):
+def position(tmp_path, reviewed_spot_sectors):
     store = PaperStore(str(tmp_path / "paper.db"))
     broker = PaperBroker(store)
     q = quote(at="2026-08-28T11:00:00-03:00")

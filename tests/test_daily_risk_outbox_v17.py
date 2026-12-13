@@ -19,6 +19,7 @@ from bw_daily_risk import loss_limit_crossed
 from bz_replay_risk import ReplayDailyRisk, ReplayRiskConfig
 from bt_caucion_paper import record_sale
 from test_production_paper_v1634 import quote, caucion_offer
+from tests.rc6_reviewed_sector_fixtures import reviewed_spot_sectors
 
 AT = '2026-08-28T11:00:00-03:00'
 
@@ -151,7 +152,7 @@ def seed_closed(store, *, key='closed', currency='ARS', net='-100',
         record_sale(c,key,'CI',closed,exit_price,currency)
 
 
-def test_aviso_y_fill_comparten_commit_y_rollback(store):
+def test_aviso_y_fill_comparten_commit_y_rollback(store, reviewed_spot_sectors):
     broker = PaperBroker(store)
     q = quote(at=AT)
     assert broker._open(q,D('.8'),{})[0]
@@ -301,7 +302,7 @@ def test_reinicio_no_toma_riqueza_perdida_como_base_y_ignora_ganancia_otras_mone
     assert row['state']=='LATCHED' and D(row['daily_pnl'])==-120
 
 
-def test_perdida_abierta_decide_salida_no_inventa_fill_sin_profundidad(store):
+def test_perdida_abierta_decide_salida_no_inventa_fill_sin_profundidad(store, reviewed_spot_sectors):
     broker=PaperBroker(store,initial_cash='10000',daily_loss_pct='1')
     q=quote(at=AT)
     assert broker._open(q,D('.8'),{})[0]
@@ -321,7 +322,7 @@ def test_perdida_abierta_decide_salida_no_inventa_fill_sin_profundidad(store):
     assert len(records(store,'paper_fills'))==2
 
 
-def test_cierre_y_latch_y_aviso_atomicos(store):
+def test_cierre_y_latch_y_aviso_atomicos(store, reviewed_spot_sectors):
     broker=PaperBroker(store,initial_cash='10000',daily_loss_pct='1')
     assert broker._open(quote(at=AT),D('.8'),{})[0]
     assert broker._close(store.open_positions()[0],quote(price='10',at='2026-08-28T11:01:00-03:00'),'TEST')
@@ -330,7 +331,7 @@ def test_cierre_y_latch_y_aviso_atomicos(store):
         'PAPER_FILLED_BUY','PAPER_FILLED_SELL','PAPER_DAILY_LOSS'}
 
 
-def test_libro_vencido_no_da_pnl_cero_ni_habilita_entradas(store):
+def test_libro_vencido_no_da_pnl_cero_ni_habilita_entradas(store, reviewed_spot_sectors):
     broker=PaperBroker(store,initial_cash='10000',daily_loss_pct='1')
     assert broker._open(quote(at=AT),D('.8'),{})[0]
     row=broker.daily_risk.evaluate('2026-08-28T11:03:00-03:00')['ARS']
@@ -338,7 +339,7 @@ def test_libro_vencido_no_da_pnl_cero_ni_habilita_entradas(store):
     assert broker._open(quote(symbol='ALUA',at='2026-08-28T11:03:00-03:00'),D('.8'),{})[1]=='DAILY_RISK_STALE_MARKS'
 
 
-def test_realizado_dispara_aunque_otra_abierta_tenga_libro_invalido(store):
+def test_realizado_dispara_aunque_otra_abierta_tenga_libro_invalido(store, reviewed_spot_sectors):
     broker=PaperBroker(store,initial_cash='10000',daily_loss_pct='1')
     assert broker._open(quote(at=AT),D('.8'),{})[0]
     store.add_quote(replace(quote(at=AT),currency=None,book_at=None))
@@ -347,7 +348,7 @@ def test_realizado_dispara_aunque_otra_abierta_tenga_libro_invalido(store):
     assert result['state']=='LATCHED' and result['daily_pnl'] is None
 
 
-def test_limite_se_revalida_dentro_del_lock_antes_del_fill(store,monkeypatch):
+def test_limite_se_revalida_dentro_del_lock_antes_del_fill(store, monkeypatch, reviewed_spot_sectors):
     broker=PaperBroker(store,initial_cash='10000',daily_loss_pct='1')
     original=broker.admission_error
     def interleave(q,at,**kwargs):
@@ -371,7 +372,7 @@ def test_migracion_outbox_no_reenvia_historicos(store):
     assert records(store,'paper_notification_outbox')==[]
 
 
-def test_reintentar_aviso_no_repite_operacion(store):
+def test_reintentar_aviso_no_repite_operacion(store, reviewed_spot_sectors):
     assert PaperBroker(store)._open(quote(at=AT),D('.8'),{})[0]
     clock=[datetime.fromisoformat(AT)]
     calls=[]
@@ -392,7 +393,7 @@ def test_baseline_incluye_cierre_anterior_sin_confundir_utc_con_dia_local(store)
     assert D(row['baseline_equity'])==10500 and D(row['daily_pnl'])==0
 
 
-def test_causa_anterior_no_se_reemplaza_con_corte_diario(store):
+def test_causa_anterior_no_se_reemplaza_con_corte_diario(store, reviewed_spot_sectors):
     broker=PaperBroker(store,initial_cash='10000',daily_loss_pct='1')
     assert broker._open(quote(at=AT),D('.8'),{})[0]
     p=store.open_positions()[0]

@@ -44,6 +44,7 @@
     "govOct": "https://www.argentina.gob.ar/noticias/llamado-licitacion-de-instrumentos-del-tesoro-nacional-denominados-en-pesos-y-en-dolares-14",
     "govOct2": "https://www.argentina.gob.ar/noticias/llamado-licitacion-de-instrumentos-del-tesoro-nacional-denominados-en-pesos-y-en-dolares-13",
     "govDec": "https://www.argentina.gob.ar/node/523848",
+    "issuer_TXMJ0": "https://www.argentina.gob.ar/node/504489",
     "issuer_S26F7": "https://www.argentina.gob.ar/normativa/nacional/norma-431872/texto",
     "issuer_T30J7": "https://www.argentina.gob.ar/normativa/nacional/resoluci%C3%B3n-3-2026-422396/texto",
     "issuer_PLC6O": "https://www.bancoprovincia.com.ar/CDN/Get/Puspetrol_calse_6_aviso_de_resultados#page=1",
@@ -889,6 +890,16 @@
         ["TXMD8", "30546676117", "9413", "AR0926114783"],
         ["TXMJ9", "30546676117", "9404", "AR0585812156"],
         ["TZXO7", "30546676117", "9418", "AR0919348364"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "issuer_TXMJ0",
+      "effective_at": "2026-12-13T20:08:11-03:00",
+      "economic_source": "",
+      "records": [
+        ["TXMJ0", "30546676117", "9415", "AR0268283071"]
       ]
     },
     {
@@ -2569,6 +2580,12 @@
     }
   ],
   "additional_identity_evidence": {
+    "TXMJ0": {
+      "issuer_cuit": "30546676117",
+      "issuance": "https://www.boletinoficial.gob.ar/detalleAviso/primera/343013/20260611",
+      "market_confirmation": "https://intervaloresweb.prod.ingecloud.com/Bursatil/Especie/TXMJ0/MERVAL/24hs.",
+      "scope": "Exposición soberana. El instrumento dual exige validar por separado los flujos de pago."
+    },
     "PECLO": {
       "issuer_cuit": "30714814229",
       "rename": "https://otslist.boletinoficial.gob.ar/ots/download/db089b0c44eed888f1bfb9ba9d60b20d15dfe2e93acc0bf9082a79fea22047e7/0/#page=11",

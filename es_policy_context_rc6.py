@@ -14,9 +14,10 @@ from pathlib import Path
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+from bs_instrument_contracts import utc_microseconds
 from ch_empirical_learning import empirical_expectancy
 from ci_operational_context import breadth_observation, sector_observation
-from rc6_sector_identity import SectorMap, add_sector_evidence
+from rc6_sector_identity import SectorMap, add_sector_evidence, sector_clock
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 
@@ -40,20 +41,29 @@ def _local_day_start(at=None) -> str:
     return datetime.combine(value.date(), datetime.min.time(), TZ).isoformat()
 
 
-def _closed_expectancy(connection) -> list[dict]:
+def _observation_us(value):
+    try:
+        return utc_microseconds(value)
+    except ValueError:
+        return None
+
+
+def _closed_expectancy(connection, cutoff_us) -> list[dict]:
     rows = [dict(r) for r in connection.execute(
         """WITH ranked AS (
           SELECT status,currency,net_pnl,
             ROW_NUMBER() OVER (PARTITION BY currency
-              ORDER BY julianday(closed_at) DESC,paper_id DESC) sample_rank
-          FROM paper_positions WHERE status='CLOSED'
+              ORDER BY rc6_observation_us(closed_at) DESC,paper_id DESC) sample_rank
+          FROM paper_positions WHERE status='CLOSED' AND rc6_observation_us(closed_at)<=?
         ) SELECT status,currency,net_pnl FROM ranked WHERE sample_rank<=100
-          ORDER BY currency,sample_rank"""
+          ORDER BY currency,sample_rank""", (cutoff_us,)
     )]
     return empirical_expectancy(rows, minimum_sample=30)
 
 
-def _breadth(connection, day_start: str) -> dict:
+def _breadth(connection, day_start: str, when: datetime, cutoff_us: int) -> dict:
+    # Use the observed_at index to limit the scan. SQLite's Julian dates
+    # round to milliseconds, so compare both clocks exactly at the boundary.
     rows = [dict(r) for r in connection.execute(
         """WITH ranked AS (
           SELECT symbol,currency,last,
@@ -62,12 +72,18 @@ def _breadth(connection, day_start: str) -> dict:
             ROW_NUMBER() OVER (PARTITION BY symbol,currency
               ORDER BY julianday(COALESCE(trade_at,observed_at)) DESC,id DESC) last_rank
           FROM market_snapshots WHERE last_kind='TRADE' AND CAST(last AS REAL)>0
-            AND julianday(COALESCE(trade_at,observed_at))>=julianday(?)
+          AND julianday(observed_at) BETWEEN julianday(:start) AND julianday(:cut)
+          AND julianday(COALESCE(trade_at,observed_at)) BETWEEN julianday(:start) AND julianday(:cut)
+          AND (julianday(observed_at)<julianday(:cut) OR rc6_observation_us(observed_at)<=:end_us)
+          AND (julianday(COALESCE(trade_at,observed_at))>julianday(:start)
+               OR rc6_observation_us(COALESCE(trade_at,observed_at))>=:start_us)
+          AND (julianday(COALESCE(trade_at,observed_at))<julianday(:cut)
+               OR rc6_observation_us(COALESCE(trade_at,observed_at))<=:end_us)
         ) SELECT symbol,currency,
           MAX(CASE WHEN first_rank=1 THEN last END) first_price,
           MAX(CASE WHEN last_rank=1 THEN last END) last_price
           FROM ranked GROUP BY symbol,currency ORDER BY symbol,currency""",
-        (day_start,),
+        dict(start=day_start, cut=when.isoformat(), start_us=utc_microseconds(day_start), end_us=cutoff_us),
     )]
     return breadth_observation(rows, minimum_symbols=4)
 
@@ -83,6 +99,8 @@ def _explicit_sector_map(connection=None, *, symbols=None, at=None) -> dict[tupl
     path = Path(os.getenv("POROTA_SECTOR_MAP_PATH", str(reference)))
     if not path.is_file():
         return {}
+    canonical = path.resolve() == reference.resolve()
+    when = sector_clock(at)
     result = {}
     with path.open("r", encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle):
@@ -91,6 +109,15 @@ def _explicit_sector_map(connection=None, *, symbols=None, at=None) -> dict[tupl
             sector = str(row.get("sector") or "").strip().upper()
             if not (reviewed and source and sector):
                 continue
+            effective_at = str(row.get("effective_at") or "").strip()
+            # Independently supplied legacy maps may omit the entire column.
+            # A declared date must be valid and visible at the decision time.
+            if canonical or "effective_at" in row:
+                try:
+                    if sector_clock(effective_at) > when:
+                        continue
+                except ValueError:
+                    continue
             key = _sector_key(*(row.get(name) for name in
                                ("ticker", "family", "market", "currency", "settlement")))
             if not all(key):
@@ -99,15 +126,15 @@ def _explicit_sector_map(connection=None, *, symbols=None, at=None) -> dict[tupl
                 "sector": sector,
                 "source": source,
                 "author": str(row.get("author") or "").strip(),
-                "effective_at": str(row.get("effective_at") or "").strip(),
+                "effective_at": effective_at,
             }
             existing = result.setdefault(key, mapping)
             if existing["sector"] != sector:
                 result[key] = {"sector": None}
     # An explicitly selected, independently reviewed map can use another
     # taxonomy. Never mix, augment or silently override those group names.
-    if connection is not None and path.resolve() == reference.resolve():
-        add_sector_evidence(connection, result, symbols=symbols, at=at)
+    if connection is not None and canonical:
+        add_sector_evidence(connection, result, symbols=symbols, at=when)
     return SectorMap(result)
 
 
@@ -228,13 +255,17 @@ def _sector_context(connection, candidate, *, at=None, have_positions=True):
 
 def collect(store, *, at=None, candidate=None) -> dict:
     """Return read-only observations; missing evidence stays explicit."""
-    day_start = _local_day_start(at)
+    when = sector_clock(at)
+    day_start = _local_day_start(when)
+    cutoff_us = utc_microseconds(when)
     with store.connect() as c:
         tables = _tables(c)
-        expectancy = _closed_expectancy(c) if "paper_positions" in tables else []
-        breadth = (_breadth(c, day_start) if "market_snapshots" in tables else
+        c.create_function("rc6_observation_us", 1, _observation_us, deterministic=True)
+        expectancy = _closed_expectancy(c, cutoff_us) if "paper_positions" in tables else []
+        breadth = (_breadth(c, day_start, when, cutoff_us) if "market_snapshots" in tables else
                    {"state":"INSUFFICIENT_SAMPLE","symbols":0,"policy":"ALERT_ONLY","binding":False})
-        context = _sector_context(c, candidate, at=at, have_positions="paper_positions" in tables)
+        # Admission still counts OPEN exposure on the current database snapshot.
+        context = _sector_context(c, candidate, at=when, have_positions="paper_positions" in tables)
 
     return {
         "expectancy_samples": expectancy,

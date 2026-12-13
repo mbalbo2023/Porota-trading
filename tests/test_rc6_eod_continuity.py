@@ -140,6 +140,26 @@ def test_http_throttle_is_not_a_local_wait_or_instrument_failure(tmp_path, monke
     assert eod.read_receipt(path, source.at)["coverage_state"] == "COMPLETE"
 
 
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_periodic_poll_cannot_skip_shared_pause_by_advancing_to_another_symbol(tmp_path, monkeypatch, status):
+    path = database(tmp_path, monkeypatch, (GGAL,))
+    keys = [("R0", "ACCIONES", *GGAL[2:])]
+    financial(path, keys)
+    source = Source(keys)
+    source.errors["GGAL"] = IOLRestError("IOL_REST_HTTP_ERROR", status_code=status, retry_after=330)
+    first = eod.collect(db_path=path, now=AT, periodic=True, client=source)
+    assert first["batch_diagnostic"]["next_turn"] == "SHARED_COOLDOWN"
+    source.errors.clear()
+    source.at = AT + timedelta(minutes=5)
+    second = eod.collect(db_path=path, now=source.at, periodic=True, client=source)
+    assert source.calls == ["GGAL"]
+    assert second["state"] == "NOT_DUE" and second["reason"] == "SHARED_COOLDOWN"
+    assert eod.read_receipt(path, source.at)["receipt_sha256"] == first["receipt_sha256"]
+    source.at += timedelta(seconds=30)
+    eod.resume_references(path, lambda: source.at, client=source)
+    assert Counter(source.calls) == Counter(["GGAL", "GGAL", "R0", "MERV"])
+
+
 def test_one_step_rotation_finishes_interrupted_asset_before_changing_family(tmp_path, monkeypatch):
     path = database(tmp_path, monkeypatch, (GGAL,))
     keys = [(f"R{i}", family, *GGAL[2:]) for i, family in enumerate(("ACCIONES", "BONOS", "ACCIONES"))]
@@ -187,7 +207,13 @@ def test_legacy_deferral_is_not_a_never_requested_series_and_inventory_timeout_k
         patch.setattr(catalog, "_inventory", fail)
         failed = eod.collect(db_path=path, now=AT, client=source, periodic=True)
         assert failed["catalog_extension"]["state"] == "UNVERIFIED"
-    result = eod.collect(db_path=path, now=AT, client=source, periodic=True)
+        before = list(source.calls)
+        assert not eod.resume_references(path, lambda: AT + timedelta(seconds=15), client=source)
+        assert source.calls == before
+    source.at = AT + timedelta(seconds=30)
+    eod.resume_references(path, lambda: source.at, client=source)
+    result = eod.read_receipt(path, source.at)
+    assert result["catalog_extension"]["state"] == "OBSERVED"
     assert result["catalog_extension"]["observed"] == result["catalog_extension"]["series"]
     assert Counter(source.calls) == Counter(["GGAL", "R0", "R1", "R1", "R2", "MERV"])
 
@@ -251,3 +277,25 @@ def test_exit_reserve_never_funds_a_deferred_daily_read(tmp_path, tmp_path_facto
             rpc.market_read(endpoint, GGAL, consumer="exit_reader", priority="EXIT_CRITICAL")
             advance(20)
         assert wire.calls == ["token", "GGAL", "depth"]
+
+
+def test_etf_clock_rechecks_only_previous_local_success_and_keeps_waits(tmp_path, monkeypatch):
+    from rc6_iol_eod_catalog import Catalog
+
+    path = database(tmp_path, monkeypatch, (GGAL,))
+    keys = [(symbol, family, *GGAL[2:]) for symbol, family in (
+        ("T1OLD", "ETFS"), ("T1HOLD", "ETFS"), ("OTHER", "ACCIONES"))]
+    financial(path, keys)
+    previous = {}
+    for key in keys:
+        legacy = eod.digest([str(AT.date()), [key]])
+        remaining = (AT + timedelta(minutes=5)).isoformat()
+        suffix = (["DEFERRED", remaining, None, None, "IOL_GATEWAY_RATE_HOLD"] if key[0] == "T1HOLD"
+                  else ["OK", "1" * 64])
+        previous[key[0] + "|BCBA"] = [legacy, *suffix]
+    catalog = Catalog(path, AT, {}, {"catalog_progress": previous}, 16)
+    assert catalog.state == "OBSERVED"
+    assert "T1OLD|BCBA" in catalog.batch
+    assert "T1HOLD|BCBA" not in catalog.batch and "OTHER|BCBA" not in catalog.batch
+    assert catalog.progress["T1HOLD|BCBA"][1:] == previous["T1HOLD|BCBA"][1:]
+    assert catalog.progress["OTHER|BCBA"] == previous["OTHER|BCBA"]

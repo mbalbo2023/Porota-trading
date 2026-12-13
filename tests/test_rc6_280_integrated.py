@@ -6,6 +6,7 @@ import pytest
 from iol_rest_readonly_rc6 import IOLRestError, IOLRestReadOnly
 import rc6_iol_daily_eod as daily
 from rc6_iol_daily_bar import valid_normalization_diagnostic
+from tests.rc6_reviewed_sector_fixtures import reviewed_spot_sectors
 
 SESSION = date(2026, 12, 11)
 NOW = datetime.fromisoformat("2026-12-13T07:50:00-03:00")
@@ -65,7 +66,7 @@ def test_one_minute_bar_never_credited_as_daily_even_when_alone(root):
         daily.market_capture(asset("BMA"), raw, SESSION, received_at=NOW)
 
 
-def test_full_lot_path_through_real_supervisor_and_read_only_view(tmp_path, monkeypatch):
+def test_full_lot_path_through_real_supervisor_and_read_only_view(tmp_path, monkeypatch, reviewed_spot_sectors):
     from decimal import Decimal
     from datetime import datetime
     from be_paper_engine import PaperBroker, PaperStore

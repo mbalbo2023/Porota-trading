@@ -184,6 +184,55 @@ def _evidence_row(value):
     return value if type(value) is dict else {}
 
 
+def _complete_sqlite_inventory(inventory):
+    """Require the two independent read snapshots, including source breakdowns."""
+    from scripts.rc6_iol_installed_inventory import HISTORY_TABLES, OBSERVER_TABLES, SOURCES
+    runtime = _evidence_row(inventory.get('runtime'))
+    observer = _evidence_row(runtime.get('observer'))
+    history = _evidence_row(runtime.get('history'))
+    for result, tables in ((observer, OBSERVER_TABLES), (history, HISTORY_TABLES)):
+        rows = _evidence_row(result.get('rows'))
+        if (result.get('state') != 'OBSERVED' or result.get('query_only') is not True
+                or type(result.get('schema_version')) is not int or result.get('tables_missing') != []
+                or result.get('query_failures') != {}
+                or any(type(rows.get(t)) is not int or rows[t] < 0 for t in tables)):
+            return False
+    if (observer.get('paper_mode') != 'PRODUCTION_PAPER' or observer['rows']['observer_state'] != 1
+            or type(observer.get('real_orders_sent')) is not int or observer['real_orders_sent'] != 0
+            or observer.get('observer_state_quick_check') is not True):
+        return False
+    for key in ('latest_candle_at', 'last_ingested_candle_at'):
+        if observer['rows']['candle_versions'] > 0:
+            try:
+                if datetime.fromisoformat(observer.get(key)).tzinfo is None:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        elif key not in observer or observer[key] is not None:
+            return False
+    for result, table, field in (
+            (observer, 'candle_series', 'candle_series_by_source'),
+            (history, 'history_versions_v2', 'versions_by_source'),
+            (history, 'history_canonical_v2', 'canonical_by_source')):
+        groups = result.get(field)
+        if not isinstance(groups, list):
+            return False
+        seen, total = set(), 0
+        for group in groups:
+            item = _evidence_row(group)
+            label, count = item.get('source'), item.get('rows')
+            resolution = item.get('resolution') if result is observer else None
+            if (label not in (*SOURCES, 'OTHER') or type(count) is not int or count <= 0
+                    or result is observer and resolution not in ('1m', '5m', '1d', 'OTHER')
+                    or (label, resolution) in seen):
+                return False
+            seen.add((label, resolution))
+            total += count
+        if total != result['rows'][table]:
+            return False
+    return True
+
+
 def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_succeeded):
     """Record Actions' integral verdict without rewriting the physical result."""
     from scripts.porota_rootless_jobs import release_evidence_valid
@@ -206,6 +255,7 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
                 and _evidence_row(phases['physical_installation']).get('state') == 'DESPLEGADO'
                 and _evidence_row(phases['initial_health']).get('state') == 'VALIDADO_RUNTIME'),
             'installed_inventory': (_matches_installed(inventory, receipt) and _matches_installed(metrics, receipt)
+                and _complete_sqlite_inventory(inventory)
                 and scheduler.get('state') == 'OBSERVED' and type(requested) is int and requested > 0
                 and requested == scheduler.get('observed_units')
                 and isinstance(retired_units, dict)
@@ -569,7 +619,7 @@ def execute(operation, repository, release_dir=None, *, env=None):
                             raise HostFailure(str(exc), result) from exc
                     if operation == 'deploy' and result.get('market_provider') == 'IOL_REST':
                         result['installed_inventory'] = installed_iol_postflight(ssh, stage, release, attempt,
-                                                                                'inventory', timeout=75)
+                                                                                'inventory', timeout=115)
                         result['synthetic_replay'] = installed_iol_postflight(ssh, stage, release, attempt,
                                                                               'replay', timeout=420)
                     try:

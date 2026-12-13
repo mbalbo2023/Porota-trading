@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT))
 from be_paper_engine import D, PaperBroker, PaperStore, Quote
 from bq_exit_policy import PaperSessionPolicy
 from porota_mode_manager import paper_settings
+from tests.rc6_reviewed_sector_fixtures import reviewed_spot_sectors
 
 
 AT = "2026-09-01T11:00:00-03:00"
@@ -38,7 +39,7 @@ def deployed_broker(path, **overrides):
     return PaperBroker(PaperStore(str(path)), **values)
 
 
-def test_configuracion_desplegada_no_es_un_noop(tmp_path):
+def test_configuracion_desplegada_no_es_un_noop(tmp_path, reviewed_spot_sectors):
     broker = deployed_broker(tmp_path / "composition.db")
     for family in ("ACCIONES", "CEDEARS", "BONOS", "LETRAS"):
         result = broker._economic_diagnostics(quote(family))
@@ -74,7 +75,7 @@ def test_sin_cierre_intradiario_conserva_costo_completo(tmp_path):
     assert not result["passed"]
 
 
-def test_rebate_se_registra_en_fill_y_ledger_intradiario(tmp_path):
+def test_rebate_se_registra_en_fill_y_ledger_intradiario(tmp_path, reviewed_spot_sectors):
     broker = deployed_broker(tmp_path / "ledger.db")
     opened, _, paper_id = broker._open(quote(), D(".9"), {})
     assert opened

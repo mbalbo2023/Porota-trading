@@ -12,35 +12,84 @@ import time
 from bs_instrument_contracts import aware_datetime
 
 
+READ_SECONDS = 2.0
+# Keep the existing two seconds across all open handles. Allow at most one
+# more such window for parsing identities between them, inside the five
+# seconds held back by resume_references for local work.
+WALL_SECONDS = 2 * READ_SECONDS
+
+
+class _ReadConnection(sqlite3.Connection):
+    owner = None
+
+    def close(self):
+        owner, self.owner = self.owner, None
+        try:
+            super().close()
+        finally:
+            if owner is not None:
+                owner.remaining -= time.monotonic() - self.opened
+
+
 class _Reader:
     def __init__(self, database):
         self.path = str(database)
         self.uri = database.as_uri() + "?mode=ro"
-        self.deadline = time.monotonic() + 2
+        self.deadline = time.monotonic() + WALL_SECONDS
+        self.remaining = READ_SECONDS
+
+    def check(self):
+        if time.monotonic() >= self.deadline:
+            raise sqlite3.OperationalError("EOD_INVENTORY_WALL_LIMIT")
+        if self.remaining <= 0:
+            raise sqlite3.OperationalError("EOD_INVENTORY_READ_LIMIT")
 
     def connect(self):
-        read = sqlite3.connect(self.uri, uri=True, timeout=.2)
-        read.row_factory = sqlite3.Row
-        read.execute("PRAGMA query_only=ON")
-        read.set_progress_handler(lambda: int(time.monotonic() > self.deadline), 1000)
-        return read
+        self.check()
+        started = time.monotonic()
+        stop = min(self.deadline, started + self.remaining)
+        read = sqlite3.connect(self.uri, uri=True, timeout=.2, factory=_ReadConnection)
+        read.owner, read.opened = self, started
+        try:
+            read.row_factory = sqlite3.Row
+            read.execute("PRAGMA query_only=ON")
+            read.set_progress_handler(lambda: int(time.monotonic() >= stop), 1000)
+            return read
+        except BaseException:
+            read.close()
+            raise
 
 
 def _inventory(database, now, include_candidates, routes, identity_counts):
+    reader = _Reader(database)
+    try:
+        result = _read_inventory(reader, now, include_candidates, routes, identity_counts)
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+            # Handles are closed here. Distinguish wall expiry from actual
+            # read exhaustion and from an unrelated SQLite interruption.
+            reader.check()
+        raise
+    reader.check()
+    return result
+
+
+def _read_inventory(reader, now, include_candidates, routes, identity_counts):
     from bv_paper_runtime import iol_reference_inventory
     from rc6_iol_market_gateway import iol_gateway_identities
-    reader = _Reader(database)
     with closing(reader.connect()) as read:
         overflow = frozenset()
         if include_candidates:
             overflow = iol_gateway_identities((tuple(row) for row in read.execute("""
                 SELECT ticker,instrument_type,market,currency,settlement FROM candidate_identity_v2
                 WHERE can_simulate=1 AND status='AVAILABLE' AND market='BYMA'""")), daily_reference=True)
-        if not read.execute("""SELECT 1 FROM sqlite_master
-                WHERE type='table' AND name='financial_instrument_catalog'""").fetchone():
-            return (), overflow
-        if not read.execute("SELECT 1 FROM financial_instrument_catalog LIMIT 1").fetchone():
-            return (), overflow
+        present = read.execute("""SELECT 1 FROM sqlite_master
+                WHERE type='table' AND name='financial_instrument_catalog'""").fetchone()
+        if present:
+            present = read.execute("SELECT 1 FROM financial_instrument_catalog LIMIT 1").fetchone()
+    reader.check()
+    if not present:
+        return (), overflow
     daily = set()
     scan, references, _ = iol_reference_inventory(reader, now=now, routes=routes, daily_only=daily,
                                                    identity_counts=identity_counts)
@@ -110,8 +159,12 @@ class Catalog:
         prior = previous.get("catalog_extension", {})
         try:
             scan, keys = _inventory(database, at, include_candidates, self.routes, self.identity_counts)
-        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
             self.state = "UNVERIFIED"
+            self.inventory_reason = "EOD_INVENTORY_UNVERIFIED"
+            if isinstance(exc, sqlite3.OperationalError):
+                if str(exc) in ("EOD_INVENTORY_WALL_LIMIT", "EOD_INVENTORY_READ_LIMIT"):
+                    self.inventory_reason = str(exc)
             # Do not reset valid checkpoints just because a read timed out.
             self.progress = old
             self.prior = prior
@@ -146,9 +199,18 @@ class Catalog:
                 self.unsupported += 1
                 continue
             family_key = venue + "|" + family
-            fingerprint = digest([self.sessions[venue], contracts])
-            self.series[label] = family_key, fingerprint
+            # Only local ETF checkpoints could have accepted a pre-close
+            # reference under the former 17:00 T+1 clock. Leave unrelated
+            # captures, deferrals and the rotation cursor intact.
+            scope = [self.sessions[venue], contracts]
             saved = old.get(label)
+            if family_key == "BCBA|ETFS":
+                fingerprint = digest([*scope, "BYMA_ETF_T1_CLOSE_V2"])
+                if saved and saved[1] != "OK" and saved[0] == digest(scope):
+                    saved = [fingerprint, *saved[1:]]
+            else:
+                fingerprint = digest(scope)
+            self.series[label] = family_key, fingerprint
             if saved is None and "batch_diagnostic" not in previous:
                 # Older receipts kept a deferral only in the most recent
                 # batch. Recover that attempt only for the identical series.
@@ -208,7 +270,8 @@ class Catalog:
         if self.state != "OBSERVED":
             return {"catalog_cursor": self.cursor, "catalog_progress": self.progress,
                     "catalog_rollover": self.rollover,
-                    "catalog_extension": {**self.prior, "state": self.state}}
+                    "catalog_extension": {**self.prior, "state": self.state,
+                                          "inventory_reason": self.inventory_reason}}
         for label in self.batch:
             if label not in attempted and label not in observed:
                 continue

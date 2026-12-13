@@ -13,6 +13,7 @@ from bs_instrument_contracts import aware_datetime
 from cb_caucion_audit import allocation_history
 from ce_caucion_treasury import CaucionWindow, PROFILE, window_error
 from test_production_paper_v1634 import caucion_offer, quote
+from tests.rc6_reviewed_sector_fixtures import reviewed_spot_sectors
 
 AT = '2026-08-28T11:00:00-03:00'
 
@@ -45,7 +46,7 @@ def test_perfil_reserva_mitad_y_unica_colocacion_sin_convertir_moneda(treasury):
     assert history['records'][0]['state']=='CONSISTENT'
 
 
-def test_reserva_no_se_reduce_al_reintentar_tras_gastar_caja(treasury):
+def test_reserva_no_se_reduce_al_reintentar_tras_gastar_caja(treasury, reviewed_spot_sectors):
     b,w=treasury
     first=place(b,w,offers=[caucion_offer(fee_quote_principal=D(6000))])
     assert first['status']=='HOLD' and D(first['reserve_cash'])==5000

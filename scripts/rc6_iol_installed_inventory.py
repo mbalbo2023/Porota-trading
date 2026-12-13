@@ -59,6 +59,11 @@ UNIT_OUTPUT_LIMIT = 8 * 1024
 UNIT_PROBE_WORKERS = 6
 SYSTEMCTL_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TZ": "UTC", "SYSTEMD_COLORS": "0"}
 HISTORY_SOURCE_GROUP_LIMIT = 128
+# Share the read budget so the larger history file can use spare observer
+# time. The watchdog also bounds SQLite page counts between progress callbacks.
+DATABASE_READ_SECONDS = 38
+OBSERVER_READ_SECONDS = 10
+RUNTIME_WATCHDOG_SECONDS = DATABASE_READ_SECONDS + 4
 RUNTIME_BOOTSTRAP = """import hashlib, json, sys
 source, expected = sys.argv[1:]
 actual = hashlib.sha256(source.encode('utf-8')).hexdigest()
@@ -331,13 +336,18 @@ def _scalar(connection, deadline, query, parameters=()):
     return rows[0][0] if rows else None
 
 
-def _sources(connection, deadline, table, expression, group_by=()):
+def _candle_sources(connection, deadline):
+    source = "CASE WHEN json_valid(identity_json) THEN json_extract(identity_json, '$.source') END"
+    resolution = ("CASE WHEN json_valid(identity_json) THEN CASE json_extract(identity_json, '$.resolution') "
+                  "WHEN '1m' THEN '1m' WHEN '5m' THEN '5m' WHEN '1d' THEN '1d' ELSE 'OTHER' END ELSE 'OTHER' END")
     placeholders = ",".join("?" for _ in SOURCES)
-    groups = ",".join((*group_by, f"CASE WHEN {expression} IN ({placeholders}) THEN {expression} ELSE 'OTHER' END"))
-    rows = _read_query(connection, deadline, f"SELECT {groups}, COUNT(*) FROM {table} GROUP BY {groups}", SOURCES * 2)
+    label = f"CASE WHEN {source} IN ({placeholders}) THEN {source} ELSE 'OTHER' END"
+    rows, reason = _bounded_query(connection, deadline,
+        f"SELECT {resolution}, {label}, COUNT(*) FROM candle_series GROUP BY 1,2", SOURCES, seconds=1.5)
     if rows is None:
-        return None
-    return [{"source": row[-2], "rows": row[-1], **({"resolution": row[0]} if group_by else {})} for row in rows]
+        return None, reason
+    return [{"resolution": resolution, "source": source, "rows": count}
+            for resolution, source, count in rows], None
 
 
 def _history_sources(connection, deadline, table, *, seconds):
@@ -361,7 +371,7 @@ def _canonical_sources(connection, deadline):
     # temporary sort of the full table and retain an exact OTHER count.
     counts = ", ".join("COUNT(CASE WHEN source = ? THEN 1 END)" for _ in SOURCES)
     rows, reason = _bounded_query(connection, deadline,
-        f"SELECT COUNT(*), {counts} FROM history_canonical_v2", SOURCES, seconds=2)
+        f"SELECT COUNT(*), {counts} FROM history_canonical_v2", SOURCES, seconds=DATABASE_READ_SECONDS)
     if not rows:
         return None, reason
     total, *by_source = rows[0]
@@ -369,21 +379,6 @@ def _canonical_sources(connection, deadline):
     if other := total - sum(by_source):
         counts.append({"source": "OTHER", "rows": other})
     return counts, None
-
-
-def _observe_candle_inventory(connection, deadline, result, failures):
-    endings, reason = _bounded_query(connection, deadline, "SELECT MAX(bar_end) FROM candle_versions")
-    result["latest_candle_at"] = _iso(endings[0][0]) if endings else None
-    if reason:
-        failures["latest_candle_at"] = reason
-
-    source = "CASE WHEN json_valid(identity_json) THEN json_extract(identity_json, '$.source') END"
-    resolution = ("CASE WHEN json_valid(identity_json) THEN CASE json_extract(identity_json, '$.resolution') "
-                  "WHEN '1m' THEN '1m' WHEN '5m' THEN '5m' WHEN '1d' THEN '1d' ELSE 'OTHER' END ELSE 'OTHER' END")
-    series = _sources(connection, deadline, "candle_series", source, (resolution,))
-    result["candle_series_by_source"] = series
-    if series is None:
-        failures["candle_series_by_source"] = "INVENTORY_DB_QUERY_UNAVAILABLE"
 
 
 def _observe_database(path, expected, deadline, *, observer=False):
@@ -427,34 +422,53 @@ def _observe_database(path, expected, deadline, *, observer=False):
                 result["last_ingested_candle_at"] = _iso(rows[0][0]) if rows else None
                 if reason:
                     failures["last_ingested_candle_at"] = reason
-                scan_last = {"market_snapshots", "candle_versions", "candle_samples",
-                             "paper_decisions", "trade_gate_evaluations"}
+                scan_last = {"market_snapshots", "candle_samples", "paper_decisions", "trade_gate_evaluations"}
+                aggregate = {"candle_versions", "candle_series"}
             else:
-                scan_last = {"history_canonical_v2", "history_versions_v2"}
+                scan_last = set()
+                aggregate = {"history_canonical_v2", "history_versions_v2"}
 
-            # Attest the small tables before attempting source breakdowns or other scans.
-            # Keep every read inside the same SQLite snapshot, including fallbacks.
-            for table in sorted(present, key=lambda table: (table in scan_last, table)):
-                rows, reason = _bounded_query(connection, deadline, f"SELECT COUNT(*) FROM {table}")
+            def count_table(table):
+                rows, reason = _bounded_query(connection, deadline, f"SELECT COUNT(*) FROM {table}", seconds=3)
                 counts[table] = rows[0][0] if rows else None
                 if reason:
                     failures[table] = reason
-            if observer:
-                _observe_candle_inventory(connection, deadline, result, failures)
-            else:
-                for table, field, collect in (
-                    ("history_versions_v2", "versions_by_source",
-                     lambda: _history_sources(connection, deadline, "history_versions_v2", seconds=1.5)),
-                    ("history_canonical_v2", "canonical_by_source", lambda: _canonical_sources(connection, deadline)),
-                ):
-                    breakdown, reason = collect() if table in present else (None, "INVENTORY_DB_TABLE_MISSING")
-                    result[field] = breakdown
-                    if breakdown is None:
+
+            def breakdown(table, field, collect):
+                rows, reason = collect() if table in present else (None, "INVENTORY_DB_TABLE_MISSING")
+                result[field] = rows
+                if rows is not None:
+                    counts[table] = sum(row["rows"] for row in rows)
+                else:
+                    failures[field] = reason
+                    if not observer:
                         result[field + "_failure"] = reason
-                        failures[field] = reason
-                    elif counts[table] is None:
-                        counts[table] = sum(row["rows"] for row in breakdown)
-                        failures.pop(table, None)
+
+            # Do not spend a second scan counting rows that the exact aggregates
+            # already cover. Keep small reads and any fallback in this snapshot.
+            for table in sorted(present - aggregate - scan_last):
+                count_table(table)
+            if observer:
+                breakdown("candle_series", "candle_series_by_source", lambda: _candle_sources(connection, deadline))
+                for table in sorted(present & scan_last):
+                    count_table(table)
+                # An older revision can be inserted last. The rowid tip above
+                # never substitutes for the market clock over all versions.
+                endings, reason = _bounded_query(connection, deadline,
+                    "SELECT COUNT(*), MAX(bar_end) FROM candle_versions", seconds=OBSERVER_READ_SECONDS)
+                result["latest_candle_at"] = _iso(endings[0][1]) if endings else None
+                if endings:
+                    counts["candle_versions"] = endings[0][0]
+                    if endings[0][0] and result["latest_candle_at"] is None:
+                        failures["latest_candle_at"] = "INVENTORY_DB_CLOCK_INVALID"
+                elif reason:
+                    failures["latest_candle_at"] = reason
+            else:
+                breakdown("history_versions_v2", "versions_by_source",
+                          lambda: _history_sources(connection, deadline, "history_versions_v2", seconds=4))
+                breakdown("history_canonical_v2", "canonical_by_source", lambda: _canonical_sources(connection, deadline))
+            for table in sorted((present & aggregate) - counts.keys()):
+                count_table(table)
             if failures or result["tables_missing"] or result["schema_version"] is None:
                 result["state"] = "PARTIAL"
             result["query_failures"] = failures
@@ -465,12 +479,13 @@ def _observe_database(path, expected, deadline, *, observer=False):
 
 
 def _runtime_inventory():
-    observer = _observe_database(OBSERVER, OBSERVER_TABLES, time.monotonic() + 3.5, observer=True)
+    start = time.monotonic()
+    observer = _observe_database(OBSERVER, OBSERVER_TABLES, start + OBSERVER_READ_SECONDS, observer=True)
     return {
         "source_sha": os.getenv("POROTA_BUILD_SHA"), "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA"),
         "python": ".".join(str(part) for part in sys.version_info[:3]), "sqlite": sqlite3.sqlite_version,
         "observer": observer,
-        "history": _observe_database(HISTORY, HISTORY_TABLES, time.monotonic() + 4.5),
+        "history": _observe_database(HISTORY, HISTORY_TABLES, start + DATABASE_READ_SECONDS),
     }
 
 
@@ -499,7 +514,8 @@ def _runtime_from_container(manager, current, coordinates, runtime_probe_source)
         args = ("-c", RUNTIME_BOOTSTRAP, runtime_probe_source, expected_hash)
     try:
         result = manager.docker.command_result("container", "exec", current["roles"]["observer"],
-                                               "timeout", "--kill-after=1s", "23s", "python", "-B", *args, timeout=26)
+                                               "timeout", "--kill-after=1s", f"{RUNTIME_WATCHDOG_SECONDS}s",
+                                               "python", "-B", *args, timeout=RUNTIME_WATCHDOG_SECONDS + 3)
     except (RuntimeError, OSError, ValueError, TypeError) as exc:
         if getattr(exc, "public_details", {}).get("docker_failure", {}).get("result") == "TIMEOUT":
             return _unavailable("INVENTORY_RUNTIME_EXEC_TIMEOUT")

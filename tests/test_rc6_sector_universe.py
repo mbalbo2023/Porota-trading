@@ -212,3 +212,96 @@ def test_multiple_caja_lines_sharing_isin_need_a_distinguishing_identifier(catal
         assert mapped["sector"] == "SOBERANO_ARGENTINA"
         assert mapped["reference_identity"][0] == symbol
     assert policy.sector_reason(active_map(catalog), ambiguous) == "SECTOR_IDENTITY_CONFLICT"
+
+
+def test_csv_sector_is_not_visible_before_review_in_preview_or_locked_recount(catalog):
+    store = SimpleNamespace(connect=lambda: catalog)
+    key = candidate("A3", "ACCIONES")
+    for at, expected in (("2026-12-11T19:37:03Z", None), ("2026-12-11T19:37:04Z", "FINANCIERO")):
+        preview = policy.collect(store, at=at, candidate=key)
+        catalog.execute("BEGIN IMMEDIATE")
+        locked = policy.locked_sector_context(catalog, key, at=at)
+        assert preview["candidate_sector"] == locked["candidate_sector"] == expected
+        catalog.rollback()
+        mapping = policy._explicit_sector_map(catalog, at=at)
+        assert policy._candidate_mapping(mapping, candidate("AL30", "BONOS"))["sector"] == "SOBERANO_ARGENTINA"
+        assert bool(policy._candidate_mapping(mapping, {**key, "settlement": "INMEDIATA"})) == bool(expected)
+    before = policy._explicit_sector_map(catalog, at="2026-12-10T20:00:00Z")
+    assert policy._candidate_mapping(before, candidate("AL30", "BONOS")) is None
+
+
+def test_dated_override_cannot_leak_future_or_invalid_evidence(catalog, tmp_path, monkeypatch):
+    custom = tmp_path / "other.csv"
+    custom.write_text(
+        "ticker,family,market,currency,settlement,sector,source,effective_at,reviewed\n"
+        "GGAL,ACCIONES,BYMA,ARS,A-24HS,BANKS,OLD,2026-09-10,true\n"
+        "GGAL,ACCIONES,BYMA,ARS,A-24HS,OTHER,FUTURE,2026-12-20T08:00:00Z,true\n"
+        "A3,ACCIONES,BYMA,ARS,A-24HS,BANKS,INVALID,not-a-date,true\n", encoding="utf-8")
+    monkeypatch.setenv("POROTA_SECTOR_MAP_PATH", str(custom))
+    sectors = active_map(catalog)
+    key = candidate("GGAL", "ACCIONES")
+    assert policy._candidate_mapping(sectors, key)["sector"] == "BANKS"
+    assert policy._candidate_mapping(sectors, candidate("A3", "ACCIONES")) is None
+    later = policy._explicit_sector_map(catalog, at="2026-12-20T08:00:00Z")
+    assert policy.sector_reason(later, key) == "SECTOR_IDENTITY_CONFLICT"
+
+
+def test_new_batch_uses_own_clock_for_exact_and_native_variants(catalog):
+    # PPI receipt 16690863679, active sector exposure only. No schedule or live book.
+    targets = [candidate(ticker, "BONOS", currency) for ticker, currency in (
+        ("TXMJ0", "ARS"), ("TXJ0C", "USD_CCL"), ("TXJ0D", "USD_MEP"))]
+    for key in targets:
+        record(catalog, key, cajaValoresCode=9415, isin="AR0268283071")
+    existing = candidate("ALAB")
+    record(catalog, existing, cajaValoresCode=8713)
+    earlier = policy._explicit_sector_map(catalog, at="2026-12-13T23:08:10Z")
+    current = policy._explicit_sector_map(catalog, at="2026-12-13T23:08:11Z")
+    assert policy._candidate_mapping(earlier, existing) == policy._candidate_mapping(current, existing)
+    for key in targets:
+        assert policy._candidate_mapping(earlier, key) is None
+        row = policy._candidate_mapping(current, key)
+        assert row["sector"] == "SOBERANO_ARGENTINA" and row["issuer_cuit"] == "30546676117"
+        assert row["effective_at"] == "2026-12-13T20:08:11-03:00"
+        assert row["reference_identity"] == ("TXMJ0", "BONOS", "BYMA", "ARS")
+        assert row["source_identity"] == (key["symbol"], "BONOS", "BYMA", key["currency"], "A-24HS")
+    from rc6_sector_coverage import _contract_block
+    for key in targets:
+        exact = policy._candidate_mapping(current, key)["source_identity"]
+        reason, _ = _contract_block(exact, {}, None, {}, None, None)
+        assert reason == ("FI_MODEL_REFERENCE_UNAVAILABLE" if key["currency"] == "ARS"
+                          else "FI_SHADOW_NATIVE_QUOTE_ONLY")
+
+
+def test_new_sector_requires_identity_and_cannot_relabel_a_closed_fund(catalog):
+    bond = candidate("TXMJ0", "BONOS")
+    fund = candidate("REIT", "ACCIONES")
+    record(catalog, bond)
+    record(catalog, fund, cajaValoresCode=28968, isin="AR0381934139")
+    mapping = active_map(catalog)
+    assert policy._candidate_mapping(mapping, bond) is None
+    assert policy._candidate_mapping(mapping, fund) is None
+    wrong = candidate("TXJ0C", "BONOS", "USD_CCL")
+    record(catalog, wrong, cajaValoresCode=9414, isin="AR0268283071")
+    assert policy.sector_reason(active_map(catalog), wrong) == "SECTOR_IDENTITY_CONFLICT"
+
+
+def test_observations_stop_at_the_decision_even_with_late_receipt_or_same_millisecond(catalog):
+    catalog.execute("""CREATE TABLE market_snapshots(
+        id INTEGER PRIMARY KEY, symbol, currency, last, last_kind, trade_at, observed_at)""")
+    before = "2026-12-11T13:00:00-03:00"
+    cutoff = "2026-12-11T17:00:00Z"
+    after = "2026-12-11T14:00:00.000001-03:00"
+    catalog.executemany("""INSERT INTO market_snapshots(symbol,currency,last,last_kind,trade_at,observed_at)
+        VALUES(?,'ARS',?,'TRADE',?,?)""", [
+        ("GGAL", 100, before, before), ("GGAL", 99, cutoff, cutoff),
+        ("GGAL", 110, after, after), ("LATE", 100, before, after),
+        ("FUTURE", 100, after, cutoff), ("NEXT", 100, NOW, NOW)])
+    catalog.executemany("""INSERT INTO paper_positions(status,paper_id,currency,net_pnl,closed_at)
+        VALUES('CLOSED',?,'ARS',?,?)""", [(1, 1, cutoff), (2, 3, after), (3, 10, NOW)])
+    store = SimpleNamespace(connect=lambda: catalog)
+    result = policy.collect(store, at=cutoff)
+    assert result["expectancy_samples"][0]["net_total"] == "1.0000"
+    assert result["breadth"]["symbols"] == result["breadth"]["falling"] == 1
+    later = policy.collect(store, at=after)
+    assert later["expectancy_samples"][0]["net_total"] == "4.0000"
+    assert later["breadth"]["rising"] == 1

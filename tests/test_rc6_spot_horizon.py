@@ -9,10 +9,11 @@ from bm_exit_supervisor import PositionExitSupervisor
 from bq_exit_policy import PaperSessionPolicy
 from rc6_spot_horizon import entry_horizon
 from test_production_paper_v1634 import quote
+from tests.rc6_reviewed_sector_fixtures import reviewed_spot_sectors
 
 
 @pytest.fixture
-def broker(tmp_path, monkeypatch):
+def broker(tmp_path, monkeypatch, reviewed_spot_sectors):
     monkeypatch.setenv("PAPER_MAX_HOLD_MINUTES", "360")
     monkeypatch.setenv("PAPER_EOD_POLICY", "FORCE_CLOSE")
     return PaperBroker(PaperStore(str(tmp_path / "paper.db")), session_policy=PaperSessionPolicy())

@@ -1,5 +1,8 @@
 """Exercise the real scanner health bridge on temporary SQLite, without a sender."""
 from datetime import datetime, timedelta
+from decimal import Decimal
+from itertools import count
+from types import SimpleNamespace
 
 import pytest
 
@@ -113,3 +116,103 @@ def test_failed_enqueue_preserves_health_without_swallowing_the_incident(store, 
         assert not c.execute('SELECT 1 FROM paper_iol_health_incident').fetchone()
     observe(store, monkeypatch, MARKET, 'ROJO', 1)
     assert [r['kind'] for r in notices(store)] == [RED]
+
+
+def test_scanner_partial_success_does_not_recover_through_a_429(tmp_path, monkeypatch):
+    """Exercise the producer, including its two independent Gateway samples."""
+    import bv_paper_runtime as runtime
+    import rc6_iol_market_gateway as gateway
+    from iol_rest_readonly_rc6 import IOLRestError
+
+    monkeypatch.setenv('POROTA_RC6_MARKET_PROVIDER', 'IOL_REST')
+    monkeypatch.delenv('POROTA_RUNTIME_SCHEMA_READY', raising=False)
+    monkeypatch.setattr(observer, 'DB_PATH', str(tmp_path / 'scanner.sqlite'))
+    store = observer.runtime_store(observer.DB_PATH)
+    monkeypatch.setattr(observer, 'STOP', False)
+    clock = count()
+    monkeypatch.setattr(observer, 'now_iso', lambda: (START + timedelta(milliseconds=next(clock))).isoformat())
+    monkeypatch.setattr(observer.signal, 'signal', lambda *_: None)
+    monkeypatch.setattr(observer.operations, 'service_tick', lambda *_: None)
+    monkeypatch.setattr(observer, '_market_phase', lambda: 'OPEN')
+    monkeypatch.setattr(observer, '_announce_phase', lambda *_: None)
+    monkeypatch.setattr(observer, '_public_probe', lambda *_, **__: None)
+    monkeypatch.setattr(observer, '_publish_economic_shadow_health', lambda *_: None)
+    monkeypatch.setattr(observer, '_refresh_iol_trade_before_dispatch', lambda *_, **__: None)
+    broker = SimpleNamespace(on_quote=lambda *_, **__: None, settle_cauciones=lambda: None,
+                             mark_equity=lambda *_: None, quote_max_age_seconds=30, trade_max_age_seconds=60)
+    monkeypatch.setattr(runtime, 'broker_from_environment', lambda *_, **__: broker)
+    keys = [(ticker, 'ACCIONES', 'BYMA', 'ARS', 'A-24HS') for ticker in ('GGAL', 'YPFD')]
+    requests = [(key[0], key[1], key[4]) for key in keys]
+    scopes = [dict(request=req, identity=key, priority='HOT') for req, key in zip(requests, keys)]
+    monkeypatch.setattr(observer, '_runtime_readiness', lambda *_, **__: (
+        {'matched': []}, requests, 2, 0, 0, {'feasible': False, 'active_plan': {
+            'catalog_status': 'AVAILABLE', 'read_scopes': scopes}}))
+    generation = 'a' * 64
+    reader = SimpleNamespace(recent_trades=lambda: (), close=lambda: None, metrics={
+        'authenticated': True, 'session_generation': generation, 'rate_limited_attempts': 0,
+        'wire_budget': {'cooldown_seconds': 0}})
+    monkeypatch.setattr(gateway, 'connect_iol_gateway_reader', lambda *_, **__: reader)
+    cycles = iter(('local', 'rejected', 'ok', 'partial', 'ok', 'blocked'))
+    cycle = next(cycles)
+    results = []
+
+    def read(*args, identity, **kwargs):
+        if cycle == 'local':
+            raise IOLRestError('IOL_GATEWAY_RATE_HOLD')
+        if cycle == 'rejected' or (cycle == 'partial' and identity == keys[1]):
+            reader.metrics = {**reader.metrics, 'rate_limited_attempts': reader.metrics['rate_limited_attempts'] + 1}
+            raise IOLRestError('IOL_REST_HTTP_ERROR', status_code=429)
+        at = observer.now_iso()
+        return observer.Quote(*identity[:2], identity[4], *(Decimal('100') for _ in range(5)), at,
+            currency='ARS', market='BYMA', metadata_source='IOL_REST', trade_at=at, book_at=at,
+            last_kind='TRADE', opening_block_reason='CONTRACT_UNVERIFIED' if cycle == 'blocked' else '',
+            iol_trade_evidence={'identity': list(identity), 'trade_at': at, 'received_at': at,
+                                'gateway_generation': generation})
+
+    def finish(*args, **kwargs):
+        nonlocal cycle
+        with store.connect() as db:
+            state, = db.execute('SELECT state FROM api_health WHERE component=?', (MARKET,)).fetchone()
+        results.append((cycle, state, [row['kind'] for row in notices(store)]))
+        cycle = next(cycles, None)
+        observer.STOP = cycle is None
+        return None, ()
+
+    monkeypatch.setattr(observer, '_read_scanner_quote', read)
+    monkeypatch.setattr(observer, '_wait_iol_activity', finish)
+    monkeypatch.setattr(observer, 'time', SimpleNamespace(
+        **{k: getattr(observer.time, k) for k in ('time', 'monotonic', 'perf_counter')}, sleep=finish))
+    assert observer.run() == 0
+    assert results == [('local', 'AMARILLO', []), ('rejected', 'ROJO', [RED]), ('ok', 'VERDE', [RED]),
+                       ('partial', 'AMARILLO', [RED]), ('ok', 'VERDE', [RED]),
+                       ('blocked', 'VERDE', [RED, RECOVERY])]
+
+
+@pytest.mark.parametrize('scenario', [
+    'clean', 'new_429', 'counter_reset', 'missing_counter', 'pause_before', 'pause_after',
+    'invalid_budget', 'owner_changed', 'wrong_generation', 'wrong_identity', 'expired_trade',
+    'expired_book', 'stopped', 'partial_local_pause',
+])
+def test_recovery_checks_the_gateway_and_the_pair_at_cycle_end(scenario):
+    at = START.isoformat()
+    identity = ('GGAL', 'ACCIONES', 'BYMA', 'ARS', 'A-24HS')
+    generation = 'a' * 64
+    before = dict(authenticated=True, session_generation=generation, rate_limited_attempts=3,
+                  wire_budget={'cooldown_seconds': 1 if scenario == 'pause_before' else 0})
+    after = dict(before, wire_budget={'cooldown_seconds': 1 if scenario == 'pause_after' else 0})
+    after.update({'new_429': {'rate_limited_attempts': 4}, 'counter_reset': {'rate_limited_attempts': 0},
+                  'invalid_budget': {'wire_budget': 'unknown'}, 'missing_counter': {'rate_limited_attempts': None},
+                  'owner_changed': {'session_generation': 'b' * 64}}.get(scenario, {}))
+    evidence = dict(identity=list(identity), trade_at=at, received_at=at,
+                    gateway_generation='b' * 64 if scenario == 'wrong_generation' else generation)
+    quote = observer.Quote('YPFD' if scenario == 'wrong_identity' else 'GGAL', 'ACCIONES', 'A-24HS',
+        *(Decimal('100') for _ in range(5)), at, currency='ARS', market='BYMA', metadata_source='IOL_REST',
+        trade_at=at, book_at=at, last_kind='TRADE', iol_trade_evidence=evidence)
+    # Both clocks are fresh when read. A long batch may outlast either deadline.
+    broker = SimpleNamespace(quote_max_age_seconds=1 if scenario == 'expired_book' else 30,
+                             trade_max_age_seconds=1 if scenario == 'expired_trade' else 60)
+    interruption = {'stopped': 'SCANNER_STOP_REQUESTED', 'partial_local_pause': 'IOL_GATEWAY_RATE_HOLD'}
+    state, note = observer._iol_market_health(before, after, requested=1, samples=[(quote, identity)],
+        broker=broker, at=(START + timedelta(seconds=2)).isoformat(), interruption=interruption.get(scenario))
+    assert state == ('VERDE' if scenario == 'clean' else 'AMARILLO')
+    assert ('HTTP 429' in note) == (scenario == 'new_429')

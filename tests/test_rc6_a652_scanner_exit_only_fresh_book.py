@@ -15,6 +15,7 @@ import pytest
 from be_paper_engine import PaperBroker, PaperStore, Quote
 from bs_instrument_contracts import InstrumentContract
 from rc6_paper_family_lifecycle import future_positions
+from tests.rc6_reviewed_sector_fixtures import reviewed_spot_sectors
 
 
 D = Decimal
@@ -73,7 +74,7 @@ def test_scanner_run_uses_the_exit_preserving_guard_before_continue():
     assert any(isinstance(n, ast.Continue) for n in branches[0].body)
 
 
-def test_spot_exit_runs_with_fresh_book_even_when_last_trade_is_missing(tmp_path):
+def test_spot_exit_runs_with_fresh_book_even_when_last_trade_is_missing(tmp_path, reviewed_spot_sectors):
     at = "2026-08-28T11:00:00-03:00"
     store = PaperStore(str(tmp_path / "spot.sqlite"))
     broker = PaperBroker(store)

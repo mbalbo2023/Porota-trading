@@ -28,7 +28,7 @@ def read(rows, family="BONOS", symbol="ZN98", market="BCBA", **extra):
 @pytest.mark.parametrize("family", sorted(eod.FAMILIES))
 @pytest.mark.parametrize("lag", [0, 1])
 def test_valid_summary_among_late_updates_for_each_family(family, lag):
-    hour = 18 if family in {"ACCIONES", "CEDEARS", "OPCIONES"} else 17
+    hour = 18 if family in {"ACCIONES", "CEDEARS", "ETFS", "OPCIONES"} else 17
     end = bar(hour, 21)
     early = bar(12, open=0, high=0, low=0, close=98, volume=110)
     # Same price, even the same second, possibly almost the entire volume.
@@ -40,6 +40,16 @@ def test_valid_summary_among_late_updates_for_each_family(family, lag):
         proof = result["session_selection"]
         assert proof["excluded_session_rows"] == 2 and proof["wire_rows"] == 3
         assert result["readiness"] == "NONE" and not result["density_authority"]
+
+
+def test_etf_without_a_term_waits_for_the_last_byma_source_close():
+    close = bar(18)
+    for stamp in (bar(17), dict(close, time=close["time"] - 1)):
+        with pytest.raises(ValueError):
+            read([stamp], family="ETFS")
+    selected = read([close], family="ETFS")
+    assert selected["session_selection"]["method"] == "NATIVE_SESSION_CLOSE"
+    assert selected["settlement"] == "UNREPORTED" and selected["readiness"] == "NONE"
 
 
 @pytest.mark.parametrize("count", [1, 2])

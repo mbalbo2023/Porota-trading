@@ -575,6 +575,10 @@ def _resume_pending(payload, at):
     if pause and aware_datetime(pause) > at:
         return False
     ext = payload.get("catalog_extension", {})
+    if ext.get("state") == "UNVERIFIED":
+        # No optional batch was selected. Even a complete fixed cohort
+        # must let the idle worker retry the inventory on its next poll.
+        return True
     if ext.get("state") == "OBSERVED":
         if ext.get("unqueried") or ext.get("retry_due"):
             return True
@@ -612,6 +616,14 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
             and isinstance(previous.get("entries"), dict) and previous.get("receipt_sha256") == digest(
                 {key: value for key, value in previous.items() if key != "receipt_sha256"}))
     keep = same_dataset and previous.get("session") == session
+    if (periodic and keep and previous.get("periodic_archive") is True
+            and previous.get("query_policy") == EOD_QUERY_POLICY):
+        # A timer tick must not advance to the next symbol during the
+        # provider's shared pause, including after a Gateway restart.
+        pause = previous.get("batch_diagnostic", {}).get("resume_after")
+        if pause and aware_datetime(pause) > at:
+            return {"state": "NOT_DUE", "reason": "SHARED_COOLDOWN", "resume_after": pause,
+                    "attempted_this_run": 0}
     if resume and not (keep and previous.get("periodic_archive") is True
             and previous.get("source_sha") == os.environ.get("POROTA_BUILD_SHA")
             and HASH.fullmatch(str(previous.get("receipt_sha256")))
@@ -774,7 +786,7 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
     elif batch["backpressure"]:
         batch["next_turn"] = "NEXT_NORMAL_POLL"
     elif catalog.state != "OBSERVED":
-        batch["next_turn"] = "INVENTORY_UNVERIFIED"
+        batch["next_turn"] = "NEXT_NORMAL_POLL"
     elif batch["next_family"]:
         batch["next_turn"] = "NEXT_IDLE_BATCH"
     elif extension.get("next_retry_at"):

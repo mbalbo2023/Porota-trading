@@ -9,6 +9,7 @@ from bm_exit_supervisor import PositionExitSupervisor
 from bq_exit_policy import PaperSessionPolicy
 from rc6_spot_carry import prior_session_reference
 from test_production_paper_v1634 import quote
+from tests.rc6_reviewed_sector_fixtures import reviewed_spot_sectors
 
 
 def at(day, time):
@@ -20,7 +21,7 @@ def book(day, time, price):
 
 
 @pytest.fixture
-def broker(tmp_path, monkeypatch):
+def broker(tmp_path, monkeypatch, reviewed_spot_sectors):
     monkeypatch.setenv("PAPER_SPOT_CARRY_POLICY","RISK_CHECKED_NEXT_SESSION")
     monkeypatch.setenv("PAPER_MAX_HOLD_MINUTES","360")
     return PaperBroker(PaperStore(str(tmp_path/"paper.db")), session_policy=PaperSessionPolicy())

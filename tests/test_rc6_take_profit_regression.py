@@ -33,7 +33,7 @@ def opened_position(tmp_path, monkeypatch):
     sector_map = tmp_path / "sector-map.csv"
     sector_map.write_text(
         "ticker,family,market,currency,settlement,sector,source,author,effective_at,reviewed\n"
-        "GGAL,ACCIONES,BYMA,ARS,A-24HS,FINANCIERO,TEST_REVIEWED_FIXTURE,RC6_AUDIT,2026-09-10,true\n",
+        "GGAL,ACCIONES,BYMA,ARS,A-24HS,FINANCIERO,TEST_REVIEWED_FIXTURE,RC6_AUDIT,2026-08-28T10:30:00-03:00,true\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("POROTA_SECTOR_MAP_PATH", str(sector_map))
