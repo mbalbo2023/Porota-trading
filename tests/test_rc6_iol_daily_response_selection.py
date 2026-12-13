@@ -164,10 +164,12 @@ def test_eod_duplicates_require_equal_full_ohlcv_not_only_a_matching_close(iol_g
         bad = deepcopy(capture)
         bad["response_selection"]["in_window_rows"] += 1
         assert not eod._valid_capture(bad, target, "2026-12-04", AT)
-        # Valid previously installed v1 captures remain usable without the new
-        # optional selection proof; they must not require a needless re-query.
-        legacy = {k: v for k, v in capture.items() if k not in {"response_selection", "source_bar_clocks"}}
-        assert eod._valid_capture(legacy, target, "2026-12-04", AT)
+        # An archived v1 bar remains readable as history. It cannot exempt
+        # a live session from re-qualification under the current policy.
+        legacy = {k: v for k, v in capture.items() if k not in {
+            "response_selection", "source_bar_clocks", "session_selection"}}
+        assert eod._valid_capture(legacy, target, "2026-12-04", AT, historical=True)
+        assert not eod._valid_capture(legacy, target, "2026-12-04", AT)
 
 
 def test_equivalent_values_do_not_round_high_precision_decimal_navs():
