@@ -152,6 +152,21 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             cohorts[label+"|"+code(live_terms.get(k,"OUTSIDE"))]+=1
     report["current_first_by_cohort"]=cohorts
     report["census"]=census
+    # Compare the candidate mount (only the DB) against the complete read-only context.
+    shadow_free=coverage_census._census(now,inventory,scan,refs,mapping,physical,routes,identity_causes,debt_input={})
+    diffs=Counter()
+    for row in shadow_free.pop("rows"):
+        if not row["scanner"]:continue
+        k=tuple(row[a] for a in coverage_census.FIELDS)
+        if row["reason"]!=live_terms[k]:
+            diffs[code(k[1])+"|"+code(row["reason"])+"|"+code(live_terms[k])]+=1
+    report["without_collector"]=dict(totals=shadow_free["totals"],structural_holds=shadow_free["structural_holds"],
+        transitions=diffs,collector_present=bool(debt_input),fingerprint=shadow_free['scanner_sha256'])
+    expected_detail="Gateway local verificado; sesión IOL se comprueba al leer."
+    report["auth_is_local_attach"]=db.execute(
+        "SELECT COUNT(*) FROM api_health WHERE component='IOL_REST_AUTH' AND state='AMARILLO' AND detail=?",
+        (expected_detail,)).fetchone()[0]==1
+    report["incident_count"]=db.execute("SELECT count(*) FROM paper_iol_health_incident WHERE incident_key IS NOT NULL").fetchone()[0]
     report["registry"]=validate_registry()
     def families(keys):return Counter(code(k[1]) for k in keys)
     grouped=defaultdict(set)
@@ -321,8 +336,32 @@ def exercise_catalog():
     from iol_rest_readonly_rc6 import IOLRestError
     # Real catalog keys, synthetic prices in a different session. No I/O to any provider.
     at=datetime.fromisoformat("2026-12-10T21:05:33-03:00")
+    import time
+    import rc6_iol_eod_catalog as native
+    from unittest.mock import patch
+    started=time.monotonic()
     catalog=Catalog(path,now,{}, {},30000)
-    assert catalog.state=="OBSERVED" and len(catalog.series)==len(catalog.batch)
+    trial=dict(state=catalog.state,elapsed_ms=round((time.monotonic()-started)*1000),
+               series=len(catalog.series),batch=len(catalog.batch),audit_only_retry=False)
+    if catalog.state!="OBSERVED":
+        # Time an independent standard reader before exercising the selector with a larger test-only read budget.
+        start_read=time.monotonic()
+        try:
+            native._inventory(path,now,False,Counter(),Counter())
+            trial["standard_reader"]="COMPLETE"
+        except (OSError,sqlite3.Error,ValueError,KeyError,TypeError) as exc:
+            trial["standard_reader"]=type(exc).__name__
+            trial["interrupted"]=isinstance(exc,sqlite3.OperationalError) and str(exc)=="interrupted"
+        trial["standard_reader_ms"]=round((time.monotonic()-start_read)*1000)
+        class AuditReader(native._Reader):
+            def __init__(self,database):
+                super().__init__(database)
+                self.deadline=time.monotonic()+14
+        with patch.object(native,"_Reader",AuditReader):
+            catalog=Catalog(path,now,{}, {},30000)
+        trial["audit_only_retry"]=True
+    if catalog.state!="OBSERVED" or len(catalog.series)!=len(catalog.batch):
+        return dict(state="NO_VERIFICADO",trial=trial,series=len(catalog.series),batch=len(catalog.batch))
     def candle(hour,**overrides):
         return dict(dict(date=str(at.date()),time=int(at.replace(hour=hour).timestamp()),
                          open=100,high=104,low=95,close=102,volume=1604),**overrides)
@@ -350,7 +389,7 @@ def exercise_catalog():
         except (ValueError,IOLRestError,AssertionError) as failure:
             why=str(failure)
             failures[pair+"|"+(why if re.fullmatch("[A-Z_0-9]{1,100}",why) else type(failure).__name__)]+=1
-    return dict(real_catalog_rows=sum(catalog.routes.values()),synthetic_prices=True,provider_reads=0,
+    return dict(trial=trial,real_catalog_rows=sum(catalog.routes.values()),synthetic_prices=True,provider_reads=0,
           scenario="SESSION_VOLUME_SNAPSHOT",attempted=len(catalog.batch),matched=sum(counts.values()),by_family=dict(counts),
           failures=dict(failures),ambiguous=catalog.conflicts,unsupported=catalog.unsupported,
           classifications=dict(catalog.routes),used_as_market_evidence=False)

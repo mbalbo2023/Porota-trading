@@ -1,4 +1,4 @@
-name: RC6 Universe and HOLD, separate read receipts READ_ONLY
+name: RC6 Reconcile debt input and verify isolated selector coverage READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
