@@ -32,7 +32,7 @@ FAMILY_CATALOG_DETAIL = fields("ledger_rows|Variantes en el registro de aptitud|
                                "inventory_labels|Etiquetas del inventario original;"
                                "identity_controls|Control de identidad por familia")
 TRADING_CATALOG = (*CATALOG[:2], Field("contract_readiness", "Aptitud de catálogo"), *CATALOG[3:])
-TRADING_CATALOG_DETAIL = fields("capability|Capacidad de la regla contractual · sujeta a identidad y plazo;"
+TRADING_CATALOG_DETAIL = fields("capability|Capacidad contractual publicada por la regla · sujeta a identidad y plazo;"
                                 "candidate_evaluation|Estado del registro de candidatos;"
                                 "catalog_reason|Motivo en el registro de candidatos;"
                                 "readiness_as_of|Fecha del registro de candidatos|datetime")

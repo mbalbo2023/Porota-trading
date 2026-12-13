@@ -92,3 +92,11 @@ def test_channel_clock_is_not_a_consecutive_symbol_sequence():
     with pytest.raises(ValueError, match="BEFORE_SESSION"):
         feed.record(frame(23, "17:10:01"), instant("17:10:59"))
     assert not feed.active_quotes(later)
+
+
+def test_previous_campaign_criterion_in_the_blocker_is_historical_without_mutating_the_record():
+    for code, label in (("M2", "PPI read-only"), ("M3", "A3/PPI provenance")):
+        campaign = {"blocker": label + ", calendario", "criteria_evidence": {label: {}}}
+        html = views_validation._campaign_facts(campaign, {}, M[code])
+        assert label not in html and views_validation.CRITERIA[label] in html and "calendario" in html
+        assert campaign["blocker"] == label + ", calendario"

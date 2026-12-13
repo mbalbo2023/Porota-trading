@@ -278,6 +278,13 @@ def _campaign_facts(row, context, milestone):
     if milestone.code in projection.dynamic.FUTURE_MILESTONES:
         return ""
     facts = {**row, **context}
+    # Old snapshots also serialized criterion identifiers in the blocker.
+    # Translate only labels on this display copy. Keep the signed row intact.
+    prior = {"M2": "PPI read-only", "M3": "A3/PPI provenance"}.get(milestone.code)
+    if prior and prior in (row.get("criteria_evidence") or {}):
+        for field in ("blocker", "deviation", "observed_evidence", "next_action"):
+            if isinstance(facts.get(field), str):
+                facts[field] = facts[field].replace(prior, CRITERIA[prior])
     facts["implementation_status"] = IMPLEMENTATION.get(row.get("implementation_status"))
     facts["work_status"] = WORK.get(row.get("work_status"))
     facts["evidence_status"] = CLAIMS.get(row.get("claim_status"), "Sin recibo de campaña")
