@@ -108,12 +108,12 @@ def iol_gateway_socket_path(database):
     return Path("/tmp") / f"porota-iol-{workspace}" / "market.sock"
 
 
-def iol_gateway_identities(keys):
+def iol_gateway_identities(keys, *, daily_reference=False):
     """Use exact local keys only as a read scope, not as provider attestations."""
     scoped = set()
     for key in keys:
         try:
-            scoped.add(_identity(key))
+            scoped.add(_identity(key, daily_reference=daily_reference))
         except ValueError:
             continue
     return frozenset(scoped)
@@ -127,11 +127,15 @@ def iol_gateway_reader_needs_reattach(error):
         })
 
 
-def _identity(value):
+def _identity(value, *, daily_reference=False):
     if (not isinstance(value, (tuple, list)) or len(value) != 5
             or any(type(part) is not str for part in value)):
         raise ValueError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED")
     symbol, family, market, currency, term = value
+    # Index closes have no scanner, depth, stream or settlement authority.
+    if (daily_reference and family == "INDICES" and market == "BYMA"
+            and SYMBOL.fullmatch(symbol) and currency in ("ARS", "USD") and term in TERMS):
+        return tuple(value)
     if (not SYMBOL.fullmatch(symbol) or family not in SPOT or market not in MARKETS
             or currency not in {"ARS", "USD", "USD_MEP", "USD_CCL"} or term not in TERMS
             or (currency in {"USD_MEP", "USD_CCL"} and (market != "BYMA" or family == "OPCIONES"))):
@@ -312,8 +316,9 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         scoped = {role: frozenset(_identity(key) for key in keys) for role, keys in allowed.items()}
         opened = tuple(sorted(_identity(key) for key in opened))
         scoped["exit_reader"] |= frozenset(opened)
-        references = scoped["scanner"] if reference_allowed is None else frozenset(map(_identity, reference_allowed))
-        verified_t1 = references.intersection(verified_t1)
+        references = scoped["scanner"] if reference_allowed is None else frozenset(
+            _identity(key, daily_reference=True) for key in reference_allowed)
+        verified_t1 = frozenset(k for k in references.intersection(verified_t1) if k[1] in SPOT)
         exit_round_calls = len(ROLE_ENDPOINTS["exit_reader"]) * max(1, len(opened))
         planned_exit_calls = exit_wire_demand(len(opened))
         previous = self._scope
@@ -586,7 +591,9 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
             asset = self._rest.call("get_asset_info", {"symbol": symbol, "market": market})
             validate_asset_identity(asset, keys[0])
-            asset = {**asset, "observed_at": aware_datetime(self._clock()).isoformat()}
+            # The provider can spell LETRAS as Letras. Only bind the type
+            # after the native identity matched the unique catalog family.
+            asset = {**asset, "type": keys[0][1], "observed_at": aware_datetime(self._clock()).isoformat()}
             session = date.fromisoformat(arguments["session"])
             raw = read_session_envelope(self._rest, symbol, market, session)
             try:
@@ -640,7 +647,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                         normalization_diagnostic=normalization_diagnostic(raw, str(exc))) from exc
                 raise IOLRestError("IOL_FUND_DAILY_BARS_UNVERIFIED",
                     normalization_diagnostic=normalization_diagnostic(raw, str(exc))) from exc
-        keys = self._scope.reference_symbols.get((symbol, market), ())
+        keys = tuple(k for k in self._scope.reference_symbols.get((symbol, market), ()) if k[1] in SPOT)
         if method in ("get_asset_quote", "get_asset_depth"):
             matches = [key for key in keys if TERMS[key[4]] == arguments["term"]]
             if len(matches) != 1:

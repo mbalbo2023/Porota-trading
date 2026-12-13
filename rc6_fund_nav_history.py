@@ -206,12 +206,18 @@ def exact_closing_rows(rows, start, end, selection):
 
 def market_capture(asset, raw, start, end, *, received_at):
     """Normalize a completed daily bar after a native fund master-data read."""
+    def fund_type(row):
+        # The family classifier also groups foreign funds. A domestic NAV
+        # receipt requires the provider's domestic identity at both levels.
+        return all(str(row[k]).strip().upper() in {"FCI", "FONDO COMÚN DE INVERSIÓN", "FDOS.INV"}
+                   for k in ("type", "asset_type") if k in row)
+
     at = aware_datetime(received_at)
     symbol, currency = asset["symbol"], asset["currency"]
     if ((asset["type"], asset["market"]) != ("FCI", "BCBA") or not isinstance(raw, dict)
             or not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol) or currency not in CURRENCIES
             or (raw.get("symbol"), raw.get("market")) != (symbol, "BCBA")
-            or raw.get("currency", currency) != currency):
+            or raw.get("currency", currency) != currency or not fund_type(raw)):
         raise ValueError("FCI_DAILY_HISTORY_IDENTITY_MISMATCH")
     if (not isinstance(raw.get("bars"), list) or type(raw.get("total_bars")) is not int or raw["total_bars"] != len(raw["bars"])
             or not 0 <= (end - start).days <= 14 or not valuation_complete(end, at)
@@ -224,7 +230,7 @@ def market_capture(asset, raw, start, end, *, received_at):
     for bar in raw["bars"]:
         if not isinstance(bar, dict):
             raise ValueError("FCI_DAILY_BAR_CLOCK_UNVERIFIED")
-        if any(key in bar and bar[key] != expected for key, expected in (
+        if not fund_type(bar) or any(key in bar and bar[key] != expected for key, expected in (
                 ("symbol", symbol), ("market", "BCBA"), ("currency", currency))):
             raise ValueError("FCI_DAILY_BAR_IDENTITY_MISMATCH")
     selected, selection = daily_rows_in_window(raw["bars"], start, end, at)

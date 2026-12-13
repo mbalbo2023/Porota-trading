@@ -4,10 +4,10 @@ from hashlib import sha256
 import json
 
 from cu_history_store_v2_hf6 import (
-    ART, SOURCE_REPORTED, Candle, append_many, instant, source_reported_adjustment, validate_daily_values,
+    SOURCE_REPORTED, Candle, append_many, instant, source_reported_adjustment, validate_daily_values,
 )
 from rc6_multisource_discovery import canonical_family
-from rc6_iol_daily_bar import bar_interval, daily_bar_clock
+from rc6_iol_daily_bar import bar_interval, daily_bar_clock, session_zone
 from rc6_iol_daily_eod import (_session_rows, _values, latest_complete_session, read_session_envelope)
 
 
@@ -35,12 +35,13 @@ def ingest_daily_reference(client, store, *, symbol, family, market, start, end,
             or capture.get("type", family) != family or capture.get("asset_type", family) != family):
         raise ValueError("IOL_HISTORY_ENVELOPE_UNVERIFIED")
     records, groups = [], defaultdict(list)
+    zone = session_zone(market)
     currencies = set()
     for row in capture["bars"]:
-        stamp = daily_bar_clock(row)
+        stamp = daily_bar_clock(row, zone=zone)
         if stamp > received:
             raise ValueError("IOL_HISTORY_CLOCK_MISMATCH")
-        day = stamp.astimezone(ART).date()
+        day = stamp.astimezone(zone).date()
         if (not start <= day <= end and start != end):
             raise ValueError("IOL_HISTORY_DAY_UNVERIFIED")
         if "currency" in row:
@@ -53,7 +54,7 @@ def ingest_daily_reference(client, store, *, symbol, family, market, start, end,
     asset = dict(symbol=symbol, market=market, type=family, currency=next(iter(currencies), None))
     for day, group in sorted(groups.items()):
         rows, _ = _session_rows(asset, group, day, received, root_interval=kind)
-        selected = [(daily_bar_clock(r), r) for r in rows if daily_bar_clock(r).astimezone(ART).date() == day]
+        selected = [(t, r) for r in rows if (t := daily_bar_clock(r, zone=zone)).astimezone(zone).date() == day]
         if not selected:
             continue
         provider_at, row = min(selected, key=lambda pair: pair[0])

@@ -180,7 +180,7 @@ def run_ppi_gateway_worker(store, stop):
         _run_ppi_gateway_owned_loop(store, stop)
 
 
-def iol_reference_inventory(store, *, now=None):
+def iol_reference_inventory(store, *, now=None, routes=None):
     from datetime import datetime, timezone
     from bu_instrument_catalog import iol_spot_catalog
     from rc6_iol_market_gateway import iol_gateway_identities
@@ -192,9 +192,25 @@ def iol_reference_inventory(store, *, now=None):
         rows = connection.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,settlement_source
             FROM financial_instrument_catalog WHERE status IN ('AVAILABLE','STALE')""").fetchall()
     venues = {key[:3] for key in scan_keys if key[3] in {"USD_MEP", "USD_CCL"}}
-    reference_keys = scan_keys | iol_gateway_identities(tuple(row[:5]) for row in rows
+    reference_keys = scan_keys | iol_gateway_identities((tuple(row[:5]) for row in rows
         if not (row[3] == "USD" and row[6] in {"IOL_COMPLEMENTARY", "BYMA_PUBLIC_COMPLEMENTARY"}
-                and tuple(row[:3]) in venues))
+                and tuple(row[:3]) in venues)), daily_reference=True)
+    if routes is not None:
+        # Account for each catalog row. A route denotes which selector can
+        # process such an observation, never that a source has delivered it.
+        for row in rows:
+            family, market = row[1], row[2]
+            if family == "FCI" and market == "BYMA":
+                route = "FUND_NAV"
+            elif family == "CAUCIONES" and market == "BYMA":
+                route = "CAUCION_RATE_AND_TERM"
+            elif family in {"FUTUROS", "OPCIONES"} and market in {"A3", "ROFEX"}:
+                route = "A3_CONTRACT_CLOSE"
+            elif tuple(row[:5]) in reference_keys:
+                route = "NATIVE_OHLCV"
+            else:
+                route = "UNVERIFIED_IDENTITY"
+            routes[route] += 1
     verified_t1 = iol_gateway_identities(tuple(row[:5]) for row in rows
         if row[2] == "BYMA" and row[4] == "A-24HS" and row[5:] == ("AVAILABLE", "PPI_FIELD"))
     return scan_keys, reference_keys, verified_t1

@@ -88,6 +88,19 @@ def test_dynamic_proof_cannot_be_reused_for_a_different_ohlcv():
         assert not eod._valid_capture(corrupt, target, str(DAY), NOW)
 
 
+@pytest.mark.parametrize("change", ["symbol", "venue", "calendar"])
+def test_reference_proof_must_bind_each_target_and_its_completed_session(change):
+    cap = read([bar(17)])
+    target = {"symbol":"ZN98", "market":"BCBA", "keys":[["ZN98","BONOS","BYMA","ARS","A-24HS"]]}
+    if change == "calendar":
+        cap["known_at"] = (NOW + timedelta(days=1)).isoformat()
+    else:
+        key = list(target["keys"][0])
+        key[0 if change == "symbol" else 2] = "OTHER" if change == "symbol" else "NYSE"
+        target["keys"].append(key)
+    assert not eod._valid_capture(cap, target, str(DAY), NOW + timedelta(days=1))
+
+
 @pytest.mark.parametrize("change", [False, True, "unavailable"])
 def test_reacquisition_is_mandatory_and_retains_first_knowledge_only_if_equal(
         tmp_path, monkeypatch, change):
@@ -197,3 +210,116 @@ def test_nav_is_not_an_equity_bar_and_even_a_late_minute_cannot_replace_it():
     assert len(result["intraday_provider_clocks"]) == 1
     with pytest.raises(ValueError, match="INTERVAL_INVALID"):
         nav.market_capture(asset, dict(raw,bars=[minute],total_bars=1),DAY,DAY,received_at=NOW)
+
+
+def test_gateway_qualifies_native_letras_and_preserves_the_contract_family(tmp_path, tmp_path_factory):
+    from tests.test_rc6_iol_migration_offhost import open_fixture_iol_gateway, _scheduled_reference_clients
+    key = ("NEWBILL", "LETRAS", "BYMA", "ARS", "A-24HS")
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, key) as (server, client, wire, _):
+        collector, _ = _scheduled_reference_clients(server, client)
+        wire.now = NOW
+        wire.overrides[key[0]] = {"asset_type": "Letras"}
+        wire.responses["bars"] = dict(symbol=key[0], market="BCBA", bars=[bar(17)], total_bars=1)
+        result = collector.call("get_daily_eod_reference", dict(symbol=key[0], market="BCBA", session=str(DAY)))
+        assert result["type"] == key[1] and result["readiness"] == "NONE"
+        assert wire.calls == ["token", key[0], "bars"]
+
+
+def test_mixed_ohlc_snapshot_with_missing_range_does_not_override_native_close():
+    row = bar(17, open=98, high=0, low=0, volume=874111)
+    for rows in ([bar(17), row], [row, bar(17)]):
+        assert read(rows)["bar"]["volume"] == "874113"
+    with pytest.raises(ValueError):
+        read([row])
+    with pytest.raises(ValueError):
+        read([bar(17), dict(row, open=500)])
+
+
+def test_nyse_reports_session_in_new_york_even_when_art_has_changed_day():
+    from zoneinfo import ZoneInfo
+    at = datetime.fromisoformat("2026-12-11T00:35:00-03:00")
+    t = at - timedelta(minutes=5)
+    assert t.astimezone(ZoneInfo("America/New_York")).date() == DAY
+    asset = dict(type="ACCIONES", currency="USD", market="NYSE", symbol="EXT", observed_at=at.isoformat())
+    row = bar(18, time=int(t.timestamp()))
+    raw = dict(symbol="EXT", market="NYSE", bars=[row], total_bars=1)
+    c = eod.market_capture(asset, raw, DAY, received_at=at)
+    assert c["session"] == str(DAY)
+    target = dict(symbol="EXT",market="NYSE",keys=[["EXT","ACCIONES","NYSE","USD","A-24HS"]])
+    assert eod._valid_capture(c, target, str(DAY), at)
+    with pytest.raises(ValueError):
+        eod.market_capture(asset, dict(raw, bars=[dict(row, date=str(at.date()))]), DAY, received_at=at)
+    with pytest.raises(ValueError):
+        eod.latest_complete_session(at.replace(year=2027, month=1, day=2), "NYSE")
+
+
+@pytest.mark.parametrize("where", ["row", "response"])
+@pytest.mark.parametrize("family", ["ACCIONES", "FCI_EXTERIOR"])
+def test_nav_cannot_be_obtained_from_a_different_family(where, family):
+    from rc6_fund_nav_history import market_capture
+    asset = dict(symbol="EXFUND", type="FCI", market="BCBA", currency="ARS")
+    rows = [bar(19)]
+    raw = dict(symbol="EXFUND",market="BCBA",bars=rows,total_bars=1)
+    (raw if where == "response" else rows[0])["asset_type"] = family
+    with pytest.raises(ValueError, match="IDENTITY_MISMATCH"):
+        market_capture(asset, raw, DAY, DAY, received_at=NOW)
+
+
+def test_budget_overflow_from_eligible_catalog_still_rotates_across_families(tmp_path, monkeypatch):
+    from tests.test_rc6_iol_daily_eod import capture
+    keys = [(f"AAA{i:04d}", "ACCIONES", *GGAL[2:]) for i in range(eod.MAX_KEYS + 7)]
+    # The release also supplies a local ETF reference independently of
+    # the SQL rows. Its two settlements represent a single daily series.
+    keys += [("ZZZZ", "BONOS", *GGAL[2:]), ("MERV", "ETFS", *GGAL[2:])]
+    path = database(tmp_path, monkeypatch, keys, operated=(GGAL,))
+    financial(path, keys)
+    class Collector(Client):
+        def call(self, method, args):
+            self.calls.append(args["symbol"])
+            return capture(args["symbol"], at=AT, family="BONOS" if args["symbol"] == "ZZZZ" else "ACCIONES")
+    client = Collector()
+    for i in range(3):
+        result = eod.collect(db_path=path, now=AT+timedelta(minutes=i), client=client, max_steps=1)
+        assert result["coverage_state"] == "COMPLETE"
+        assert result["reference_catalog_truncated"]
+    assert client.calls[0] == "GGAL" and "ZZZZ" in client.calls
+    assert result["catalog_extension"]["series"] == len(keys)
+    assert len(set(client.calls)) == 3
+
+
+def test_every_catalog_row_has_an_explicit_route_and_indices_never_enter_scanner(tmp_path, monkeypatch):
+    from bv_paper_runtime import _iol_gateway_scopes
+    from be_paper_engine import PaperStore
+    from rc6_iol_market_gateway import iol_gateway_identities
+    path = database(tmp_path, monkeypatch, (GGAL,))
+    index = ("EXIDX", "INDICES", "BYMA", "ARS", "INMEDIATA")
+    examples = [index, GGAL, ("SAVING","FCI",*GGAL[2:]), ("REPO","CAUCIONES",*GGAL[2:]),
+                ("ABC","FUTUROS","A3","ARS","INMEDIATA"), ("UNCERTAIN","BONOS","UNKNOWN","ARS","INMEDIATA")]
+    financial(path, examples)
+    roles, _, refs, t1 = _iol_gateway_scopes(PaperStore(str(path)), now=AT)
+    assert index in refs and index not in t1
+    assert not iol_gateway_identities([index])
+    assert not any(index in allowed for allowed in roles.values())
+    result = eod.collect(db_path=path, now=AT, client=Client(), max_steps=1)
+    routes = result["catalog_extension"]["routes"]
+    assert routes == {"NATIVE_OHLCV": 2, "FUND_NAV": 1, "CAUCION_RATE_AND_TERM": 1,
+                      "A3_CONTRACT_CLOSE": 1, "UNVERIFIED_IDENTITY": 1}
+    assert not result["all_families_approved"]
+
+
+def test_reference_only_index_has_no_order_or_settlement_authority(tmp_path, tmp_path_factory):
+    from tests.test_rc6_iol_migration_offhost import open_fixture_iol_gateway, _scheduled_reference_clients
+    from iol_rest_readonly_rc6 import IOLRestError
+    key = ("EXIDX", "INDICES", "BYMA", "ARS", "INMEDIATA")
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, GGAL) as (server, client, wire, _):
+        collector, _ = _scheduled_reference_clients(server, client)
+        wire.now = NOW
+        server.refresh_scope({"scanner": [GGAL], "exit_reader": []}, reference_allowed=[key])
+        wire.responses["EXIDX"] = dict(symbol=key[0], market="BCBA", currency="ARS", asset_type="INDICE")
+        wire.responses["bars"] = dict(symbol=key[0], market="BCBA", bars=[bar(18)], total_bars=1)
+        result = collector.call("get_daily_eod_reference", dict(symbol=key[0], market="BCBA", session=str(DAY)))
+        assert result["type"] == key[1] and result["readiness"] == "NONE"
+        assert result["settlement"] == "UNREPORTED" and not result["density_authority"]
+        with pytest.raises(IOLRestError):
+            collector.call("get_asset_depth", dict(symbol=key[0],market="BCBA",term="T0"))
+        assert wire.calls == ["token", key[0], "bars"]

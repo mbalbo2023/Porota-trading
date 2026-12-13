@@ -32,7 +32,16 @@ def _epoch(value):
         raise ValueError("IOL_DAILY_BAR_EPOCH_UNVERIFIED") from None
 
 
-def daily_bar_clock(row):
+def session_zone(market):
+    if market in ("NYSE", "NASDAQ"):
+        from am_us_equity_calendar_rc6 import NY_TZ
+        return NY_TZ
+    if market == "BCBA":
+        return TZ
+    raise ValueError("IOL_DAILY_BAR_VENUE_UNVERIFIED")
+
+
+def daily_bar_clock(row, *, zone=TZ):
     """Accept the legacy aware pair or IOL's native date/Unix-time pair.
 
     The latter is observed in the connected provider's daily history response.
@@ -63,7 +72,7 @@ def daily_bar_clock(row):
             day = date.fromisoformat(raw)
         except (TypeError, ValueError):
             raise ValueError("IOL_DAILY_BAR_DATE_UNVERIFIED") from None
-        if type(raw) is not str or raw != day.isoformat() or day != stamp.astimezone(TZ).date():
+        if type(raw) is not str or raw != day.isoformat() or day != stamp.astimezone(zone).date():
             raise ValueError("IOL_DAILY_BAR_DATE_EPOCH_MISMATCH")
     return stamp
 
@@ -85,8 +94,8 @@ def bar_interval(row):
     return next(iter(intervals), None)
 
 
-def daily_rows_in_window(rows, start, end, received_at):
-    """Validate every source clock, then select the requested ART dates.
+def daily_rows_in_window(rows, start, end, received_at, *, zone=TZ):
+    """Validate every source clock, then select the requested exchange dates.
 
     A provider's envelope count is not the number of distinct requested days.
     Identity must be checked by the caller for all rows before this selection.
@@ -98,10 +107,10 @@ def daily_rows_in_window(rows, start, end, received_at):
         raise ValueError("IOL_DAILY_BAR_ROW_OR_WINDOW_BUDGET")
     selected, outside = [], {}
     for row in rows:
-        stamp = daily_bar_clock(row)
+        stamp = daily_bar_clock(row, zone=zone)
         if stamp > at:
             raise ValueError("IOL_DAILY_BAR_FUTURE_SOURCE_CLOCK")
-        day = stamp.astimezone(TZ).date()
+        day = stamp.astimezone(zone).date()
         if start <= day <= end:
             selected.append((day.isoformat(), stamp, row))
         else:

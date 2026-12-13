@@ -27,7 +27,8 @@ from cg_paper_workspace import artifact_root, checked_path, identity_from_connec
 from co_market_sessions_hf6 import (TZ, BYMA_PAPER_SPOT_CLOSE, byma_eod_publication_floor,
                                     byma_source_session_for)
 from iol_rest_readonly_rc6 import RESPONSE_LIMIT
-from rc6_iol_daily_bar import (DAILY_BAR_POLICY_VERSION, MAX_DAILY_SOURCE_ROWS, daily_bar_clock, bar_interval as _interval,
+from rc6_iol_daily_bar import (DAILY_BAR_POLICY_VERSION, MAX_DAILY_SOURCE_ROWS, daily_bar_clock, session_zone,
+                               bar_interval as _interval,
                                daily_rows_in_window, normalization_diagnostic, valid_daily_selection,
                                valid_normalization_diagnostic)
 
@@ -36,6 +37,7 @@ CAPTURE_SCHEMA = "rc6.iol.daily-eod.capture.v1"
 SCHEMA = "rc6.iol.daily-eod.receipt.v1"
 SCOPE = "NATIVE_IOL_SYMBOL_MARKET_DAILY"
 FAMILIES = frozenset({"ACCIONES", "CEDEARS", "ETFS", "BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES"})
+REFERENCE_FAMILIES = FAMILIES | {"INDICES"}
 CURRENCIES = frozenset({"ARS", "USD", "USD_MEP", "USD_CCL"})
 SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,39}\Z")
 HASH = re.compile(r"[0-9a-f]{64}\Z")
@@ -60,8 +62,10 @@ def digest(value):
 
 def latest_complete_session(now, market="BCBA"):
     if market in ("NYSE", "NASDAQ"):
-        from am_us_equity_calendar_rc6 import NY_TZ, us_equity_business_day
+        from am_us_equity_calendar_rc6 import AUDITED_YEAR, NY_TZ, us_equity_business_day
         local = aware_datetime(now).astimezone(NY_TZ)
+        if local.year != AUDITED_YEAR:
+            raise ValueError("IOL_EOD_CALENDAR_UNVERIFIED")
         for offset in range(15):
             day = local.date() - timedelta(days=offset)
             if us_equity_business_day(day) and local >= _source_close(day, "ACCIONES", market):
@@ -136,10 +140,9 @@ def _source_close(session, family, market="BCBA"):
         return datetime.combine(session, end, NY_TZ)
     if market != "BCBA":
         raise ValueError("IOL_EOD_SESSION_UNVERIFIED")
-    if family == "OPCIONES":
-        # No option-specific settlement clock in the spot calendar. Use the
-        # conservative venue-wide last source close for unlabelled bars only.
-        # This is not a change to the trading schedule or option admission.
+    if family in {"OPCIONES", "INDICES"}:
+        # The venue-wide last source close is a conservative cutoff for
+        # unlabelled references. It grants no trading or settlement rights.
         family = "ACCIONES"
     # /bars has no settlement. Wait through the latest applicable venue
     # close, without attaching a settlement label to the source observation.
@@ -175,17 +178,18 @@ def _update(row):
 def _session_rows(asset, bars, session, at, *, root_interval=None):
     """Select an actual provider row. No lookup by symbol, date or price."""
     rows = []
+    zone = session_zone(asset["market"])
     for row in bars:
         if not isinstance(row, dict):
             raise ValueError("IOL_EOD_BAR_CLOCK_UNVERIFIED")
         if any(k in row and row[k] != asset[k] for k in ("symbol", "market", "currency", "type")) or (
                 "asset_type" in row and row["asset_type"] != asset["type"]):
             raise ValueError("IOL_EOD_BAR_IDENTITY_MISMATCH")
-        stamp = daily_bar_clock(row)
+        stamp = daily_bar_clock(row, zone=zone)
         if stamp > at:
             raise ValueError("IOL_DAILY_BAR_FUTURE_SOURCE_CLOCK")
         kind = _interval(row) or root_interval
-        if stamp.astimezone(TZ).date() == session:
+        if stamp.astimezone(zone).date() == session:
             rows.append((stamp, kind, row))
 
     declared = [r for _, kind, r in rows if kind == "DAILY"]
@@ -203,7 +207,10 @@ def _session_rows(asset, bars, session, at, *, root_interval=None):
             if kind == "INTRADAY" or stamp < close:
                 updates.append((stamp, row))
                 continue
-            if len(rows) > 1 and len(_update(row)[2]) == 1:
+            # A tick may carry an opening price but no range. It still needs
+            # an independent complete summary covering both prices and size.
+            if len(rows) > 1 and (len(_update(row)[2]) == 1 or (
+                    _amount(row.get("high", 0)) == 0 and _amount(row.get("low", 0)) == 0)):
                 updates.append((stamp, row))
                 continue
             possible.append((stamp, row, _values(row)))
@@ -275,7 +282,7 @@ def market_capture(asset, raw, session, *, received_at, identity=None):
         raise ValueError("IOL_EOD_SESSION_NOT_COMPLETE")
     if (not isinstance(asset, dict) or not isinstance(raw, dict)
             or not isinstance(asset.get("symbol"), str) or not SYMBOL.fullmatch(asset["symbol"])
-            or asset.get("type") not in FAMILIES
+            or asset.get("type") not in REFERENCE_FAMILIES
             or (asset["market"] != "BCBA" and (asset["type"] not in {"ACCIONES", "ETFS"}
                                                or asset.get("currency") != "USD"))
             or asset.get("currency") not in CURRENCIES
@@ -293,7 +300,7 @@ def market_capture(asset, raw, session, *, received_at, identity=None):
             or raw["total_bars"] != len(bars)):
         raise ValueError("IOL_EOD_BAR_COUNT_UNVERIFIED")
     daily, proof = _session_rows(asset, bars, session, at, root_interval=_interval(raw))
-    selected, selection = daily_rows_in_window(daily, session, session, at)
+    selected, selection = daily_rows_in_window(daily, session, session, at, zone=session_zone(asset["market"]))
     native = {key: asset[key] for key in ("symbol", "market", "type", "currency")}
     if identity is not None:
         from rc6_iol_market_data import validate_asset_identity
@@ -402,9 +409,13 @@ def _cohort(database, session):
         if "candidate_identity_v2" in tables:
             rows = read.execute("""SELECT ticker,instrument_type,market,currency,settlement FROM candidate_identity_v2
                 WHERE can_simulate=1 AND status='AVAILABLE' AND market='BYMA'
-                ORDER BY ticker,instrument_type,market,currency,settlement LIMIT ?""", (MAX_KEYS + 1,)).fetchall()
-            catalog_truncated = len(rows) > MAX_KEYS
-            reference.update(tuple(row) for row in rows[:MAX_KEYS])
+                ORDER BY ticker,instrument_type,market,currency,settlement LIMIT ?""", (MAX_STEPS + 1,)).fetchall()
+            # Keep a small business reference set stable across retries.
+            # A larger one enters the same rotating queue as the inventory.
+            # Never pin the first N symbols ahead of all other families.
+            catalog_truncated = len(rows) > MAX_STEPS
+            if not catalog_truncated:
+                reference.update(tuple(row) for row in rows)
     def eligible(key):
         return (key[1] in FAMILIES and key[3] in CURRENCIES and isinstance(key[0], str)
                 and SYMBOL.fullmatch(key[0]) is not None)
@@ -437,7 +448,7 @@ def _cohort(database, session):
 
 def _valid_capture(capture, target, session, at, *, historical=False):
     from iol_rest_readonly_rc6 import IOLRestError
-    from rc6_iol_market_data import validate_asset_identity
+    from rc6_iol_market_data import MARKETS, validate_asset_identity
     fields = CAPTURE_FIELDS | {"response_selection", "source_bar_clocks"}
     venue = {"provider_currency", "related_symbols"}
     if not isinstance(capture, dict) or set(capture) not in (
@@ -445,6 +456,13 @@ def _valid_capture(capture, target, session, at, *, historical=False):
         return False
     try:
         native = {k: capture[k] for k in ("symbol", "market", "type", "currency")}
+        if (native["type"] not in REFERENCE_FAMILIES or native["currency"] not in CURRENCIES
+                or not SYMBOL.fullmatch(native["symbol"])
+                or any(len(k) != 5 or k[0] != native["symbol"] or MARKETS[k[2]] != native["market"]
+                       for k in target["keys"])
+                or (not historical and latest_complete_session(
+                    aware_datetime(capture["known_at"]), native["market"]).isoformat() != session)):
+            return False
         if "provider_currency" in capture:
             if capture["provider_currency"] != "USD" or capture["currency"] not in ("USD_MEP", "USD_CCL"):
                 return False
@@ -463,6 +481,7 @@ def _valid_capture(capture, target, session, at, *, historical=False):
             and aware_datetime(capture["asset_observed_at"]) <= aware_datetime(capture["known_at"]) <= at)
         if not valid:
             return False
+        zone = session_zone(capture["market"])
         bar = capture.get("bar")
         if not historical and (not fields <= set(capture) or (bar is not None and "session_selection" not in capture)):
             return False
@@ -478,7 +497,7 @@ def _valid_capture(capture, target, session, at, *, historical=False):
                 return False
             instants = [aware_datetime(value) for value in clocks]
             if (instants != sorted(set(instants)) or any(stamp > aware_datetime(capture["known_at"])
-                    or stamp.astimezone(TZ).date().isoformat() != session for stamp in instants)):
+                    or stamp.astimezone(zone).date().isoformat() != session for stamp in instants)):
                 return False
             if bar is not None and (not clocks or clocks[0] != bar.get("provider_bar_at")
                     or len(clocks) > capture["response_selection"]["in_window_rows"]):
@@ -492,7 +511,7 @@ def _valid_capture(capture, target, session, at, *, historical=False):
             return False
         provider_at = aware_datetime(bar["provider_bar_at"])
         values = {key: _amount(bar[key], positive=key != "volume") for key in ("open", "high", "low", "close", "volume")}
-        return (provider_at.astimezone(TZ).date().isoformat() == session
+        return (provider_at.astimezone(zone).date().isoformat() == session
                 and provider_at <= aware_datetime(capture["known_at"])
                 and values["high"] >= max(values["open"], values["close"], values["low"])
                 and values["low"] <= min(values["open"], values["close"]))
@@ -541,7 +560,8 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
     prior = previous["entries"] if keep else {}
     from rc6_iol_eod_catalog import Catalog
     catalog = Catalog(database, at, targets, previous if same_dataset and previous.get(
-        "query_policy") == EOD_QUERY_POLICY else {}, min(max_steps, MAX_KEYS-len(targets)))
+        "query_policy") == EOD_QUERY_POLICY else {}, min(max_steps, MAX_KEYS-len(targets)),
+        include_candidates=scope["reference_catalog_truncated"])
     targets.update(catalog.batch)
     scope["reference_required_native_series"] += len(catalog.batch)
     scope["reference_catalog_truncated"] |= len(catalog.series) > len(catalog.batch) or catalog.state != "OBSERVED"
@@ -577,7 +597,7 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
         attempted += 1
         if len({(k[1], k[3]) for k in target["keys"]}) != 1:
             entries[key] = {"state": "HOLD", "reason": "IOL_EOD_AMBIGUOUS_NATIVE_IDENTITY",
-                            "last_query_at": None}
+                            "last_query_at": None, "retry_after": (at + timedelta(seconds=RETRY_SECONDS)).isoformat()}
             continue
         if client is None:
             client = IOLGatewayReferenceClient(database, consumer="collector", allow_renew=True)

@@ -26,30 +26,38 @@ class _Reader:
         return read
 
 
-def _inventory(database, now):
+def _inventory(database, now, include_candidates, routes):
     from bv_paper_runtime import iol_reference_inventory
+    from rc6_iol_market_gateway import iol_gateway_identities
     reader = _Reader(database)
     with closing(reader.connect()) as read:
+        overflow = frozenset()
+        if include_candidates:
+            overflow = iol_gateway_identities((tuple(row) for row in read.execute("""
+                SELECT ticker,instrument_type,market,currency,settlement FROM candidate_identity_v2
+                WHERE can_simulate=1 AND status='AVAILABLE' AND market='BYMA'""")), daily_reference=True)
         if not read.execute("""SELECT 1 FROM sqlite_master
                 WHERE type='table' AND name='financial_instrument_catalog'""").fetchone():
-            return (), ()
+            return (), overflow
         if not read.execute("SELECT 1 FROM financial_instrument_catalog LIMIT 1").fetchone():
-            return (), ()
-    scan, references, _ = iol_reference_inventory(reader, now=now)
+            return (), overflow
+    scan, references, _ = iol_reference_inventory(reader, now=now, routes=routes)
+    # A candidate row cannot widen the Gateway's current read scope.
     return scan, references
 
 
 class Catalog:
-    def __init__(self, database, at, primary, previous, limit):
+    def __init__(self, database, at, primary, previous, limit, *, include_candidates=False):
         from rc6_iol_daily_eod import latest_complete_session, digest
         from rc6_iol_market_data import MARKETS
         self.series, self.progress, self.batch = {}, {}, {}
         self.sessions = {}
         self.cursor = dict(previous.get("catalog_cursor", {}))
         self.state = "OBSERVED"
+        self.routes = Counter()
         self.conflicts = self.unsupported = 0
         try:
-            scan, keys = _inventory(database, at)
+            scan, keys = _inventory(database, at, include_candidates, self.routes)
         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
             self.state = "UNVERIFIED"
             return
@@ -138,6 +146,7 @@ class Catalog:
                     held[family] += 1
         return {"catalog_cursor": self.cursor, "catalog_progress": self.progress,
                 "catalog_extension": {"state": self.state, "ambiguous_series": self.conflicts,
+                    "routes": dict(self.routes),
                     "unsupported_keys": self.unsupported, "sessions": self.sessions,
                     "series": len(self.series), "observed": sum(successes.values()), "held": sum(held.values()),
                     "unqueried": len(self.series)-len(self.progress), "by_family": {
