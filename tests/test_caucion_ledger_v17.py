@@ -9,6 +9,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from be_paper_engine import D, PaperBroker, PaperStore
 from bt_caucion_paper import validate_position
 from test_production_paper_v1634 import caucion_offer, quote
+from tests.rc6_reviewed_sector_fixtures import reviewed_spot_sectors
 
 AT='2026-08-28T11:00:00-03:00'
 MATURITY='2026-08-31T15:00:00-03:00'
@@ -162,7 +163,7 @@ def test_lector_panel_no_crea_base_y_distingue_tabla_ausente(tmp_path,monkeypatc
     assert dashboard._caucion_snapshot()['state']=='MISSING_TABLE'
 
 
-def test_caucion_rota_no_detiene_supervision_ni_salidas_spot(ledger):
+def test_caucion_rota_no_detiene_supervision_ni_salidas_spot(ledger, reviewed_spot_sectors):
     from bm_exit_supervisor import PositionExitSupervisor
     b,_=ledger
     q=quote(at=AT)

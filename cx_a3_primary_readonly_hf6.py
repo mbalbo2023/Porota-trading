@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
+import math
 import os
 from typing import Any, Optional
 
@@ -57,6 +58,8 @@ class A3Config:
             raise A3ReadOnlyError("A3_ENVIRONMENT_INVALID")
         if not self.base_url.startswith("https://"):
             raise A3ReadOnlyError("A3_BASE_URL_MUST_BE_HTTPS")
+        if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
+            raise A3ReadOnlyError("A3_TIMEOUT_INVALID")
 
 
 class A3PrimaryReadOnlyClient:
@@ -81,8 +84,9 @@ class A3PrimaryReadOnlyClient:
                 "X-Password": self.config.password,
             },
             timeout=self.config.timeout_seconds,
+            allow_redirects=False,
         )
-        if response.status_code >= 400:
+        if response.status_code != 200:
             raise A3ReadOnlyError(f"A3_AUTH_HTTP_{response.status_code}")
         token = response.headers.get("X-Auth-Token") or response.headers.get("x-auth-token")
         if not token:
@@ -102,8 +106,9 @@ class A3PrimaryReadOnlyClient:
             headers=self._headers(),
             params=params,
             timeout=self.config.timeout_seconds,
+            allow_redirects=False,
         )
-        if response.status_code >= 400:
+        if response.status_code != 200:
             raise A3ReadOnlyError(f"A3_READ_HTTP_{response.status_code}:{path}")
         try:
             payload = response.json()

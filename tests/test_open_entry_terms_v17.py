@@ -9,13 +9,14 @@ from be_paper_engine import D, PaperBroker, PaperStore
 from bm_exit_supervisor import PositionExitSupervisor
 from bw_daily_risk import DailyRisk
 from test_production_paper_v1634 import quote
+from tests.rc6_reviewed_sector_fixtures import reviewed_spot_sectors
 
 AT='2026-08-28T11:00:00-03:00'
 LATER='2026-08-28T11:01:00-03:00'
 
 
 @pytest.fixture
-def opened(tmp_path):
+def opened(tmp_path, reviewed_spot_sectors):
     b=PaperBroker(PaperStore(str(tmp_path/'open.db')),initial_cash='10000')
     first=quote(symbol='ALUA',at=AT,ask_size='100')
     assert b._open(first,D('.8'),{})[0]

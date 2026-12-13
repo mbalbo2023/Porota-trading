@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 
 from be_paper_engine import D, PaperBroker, PaperStore, Quote
 from bt_caucion_paper import pending_proceeds
+from tests.rc6_reviewed_sector_fixtures import reviewed_spot_sectors
 from cf_sale_settlement import (
     conservative_unconfirmed_availability,
     modeled_sale_settlement,
@@ -94,7 +95,7 @@ def test_t1_weekend_and_byma_holiday_are_respected(monkeypatch):
     assert conservative_unconfirmed_availability("A-24HS", before_holiday).isoformat() == "2026-10-14T00:00:00-03:00"
 
 
-def test_pending_receivable_releases_only_after_full_t1_date(tmp_path, monkeypatch):
+def test_pending_receivable_releases_only_after_full_t1_date(tmp_path, monkeypatch, reviewed_spot_sectors):
     broker, receipt = closed_t1_broker(
         tmp_path,
         "2026-09-03T15:00:00+00:00",
@@ -114,7 +115,7 @@ def test_pending_receivable_releases_only_after_full_t1_date(tmp_path, monkeypat
     assert broker._cash(as_of="2026-09-07T13:30:00+00:00") == D("10000") + D(closed["net_pnl"])
 
 
-def test_sale_on_friday_stays_pending_through_monday_settlement_day(tmp_path, monkeypatch):
+def test_sale_on_friday_stays_pending_through_monday_settlement_day(tmp_path, monkeypatch, reviewed_spot_sectors):
     broker, receipt = closed_t1_broker(
         tmp_path,
         "2026-09-04T15:00:00+00:00",

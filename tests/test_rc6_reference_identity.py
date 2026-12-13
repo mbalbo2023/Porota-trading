@@ -106,6 +106,8 @@ def test_missing_labels_and_other_routes_are_visible_and_cannot_grant_reads(cata
         (("B","INDICES","BYMA","ARS",""), "SETTLEMENT"),
         (("B","CAUCIÓN","BCBA","ARS","INMEDIATA"), "CAUCION_RATE_AND_TERM"),
         (("B","FUTURO","ROFEX","USD","INMEDIATA"), "A3_CONTRACT_CLOSE"),
+        (("B/123","FCI","BYMA","ARS","INMEDIATA"), "SYMBOL_FORMAT"),
+        (("B","FCI","BYMA","UNKNOWN","INMEDIATA"), "UNKNOWN_CURRENCY"),
         (("B","FCI","BYMA","ARS","INMEDIATA"), "FUND_NAV")]
     for key, _ in rows:
         add(catalog, key, BYMA, status="OBSERVED_SHADOW")
@@ -113,6 +115,8 @@ def test_missing_labels_and_other_routes_are_visible_and_cannot_grant_reads(cata
     assert not refs and not extra
     for key, reason in rows:
         assert causes[key][1] == reason
+        if key[1] == "FCI" and reason != "FUND_NAV":
+            assert causes[key][0] == "UNVERIFIED_IDENTITY"
 
 
 @pytest.mark.parametrize("change", ["", "underlying", "option_type", "strike_price", "expires_at", "missing",

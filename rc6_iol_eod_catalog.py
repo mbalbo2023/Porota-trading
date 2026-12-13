@@ -199,9 +199,18 @@ class Catalog:
                 self.unsupported += 1
                 continue
             family_key = venue + "|" + family
-            fingerprint = digest([self.sessions[venue], contracts])
-            self.series[label] = family_key, fingerprint
+            # Only local ETF checkpoints could have accepted a pre-close
+            # reference under the former 17:00 T+1 clock. Leave unrelated
+            # captures, deferrals and the rotation cursor intact.
+            scope = [self.sessions[venue], contracts]
             saved = old.get(label)
+            if family_key == "BCBA|ETFS":
+                fingerprint = digest([*scope, "BYMA_ETF_T1_CLOSE_V2"])
+                if saved and saved[1] != "OK" and saved[0] == digest(scope):
+                    saved = [fingerprint, *saved[1:]]
+            else:
+                fingerprint = digest(scope)
+            self.series[label] = family_key, fingerprint
             if saved is None and "batch_diagnostic" not in previous:
                 # Older receipts kept a deferral only in the most recent
                 # batch. Recover that attempt only for the identical series.

@@ -78,7 +78,7 @@ BYMA_T1_EQUITY_SOURCE = MarketSession(
     preopen_start=None,
     source=BYMA_HOURS_SOURCE,
     source_date=BYMA_HOURS_SOURCE_DATE,
-    notes="Regular trading window for exact T+1 equities and CEDEARs.",
+    notes="Regular trading window for exact T+1 equities, CEDEARs and ETFs.",
 )
 
 
@@ -138,7 +138,7 @@ def byma_source_session_for(day: date, *, market: str, family: str,
         return None
     if ((state == "REGULAR" or day in BYMA_T1_REGULAR_HOURS_LIMITED_DAYS)
             and BYMA_EOD_FLOOR_EFFECTIVE_DATE <= day <= BYMA_T1_SOURCE_REVIEWED_THROUGH
-            and family.upper() in {"ACCIONES", "CEDEARS"}
+            and family.upper() in {"ACCIONES", "CEDEARS", "ETF", "ETFS"}
             and str(settlement or "").strip().upper() in BYMA_T1_EXACT_SETTLEMENTS):
         return BYMA_T1_EQUITY_SOURCE
     return base_session

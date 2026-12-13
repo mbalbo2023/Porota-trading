@@ -775,6 +775,43 @@ def _health(store, component, state, detail, source, success=False):
             c.execute("INSERT INTO paper_events(event_at,source,event_type,paper_id,detail) VALUES(?,?,?,?,?)",(checked,'OPERATIONAL_ALERT_BRIDGE','OPERATIONAL_ALERT_ERROR',None,type(exc).__name__))
 
 
+def _iol_market_health(before, after, *, requested, samples, at, broker, interruption):
+    """Only a fresh native pair in an uninterrupted cycle can count toward recovery."""
+    before, after = before or {}, after or {}
+    generation = after.get("session_generation")
+    same_owner = (isinstance(generation, str) and re.fullmatch(r"[0-9a-f]{64}", generation)
+                  and generation == before.get("session_generation"))
+    start, end = before.get("rate_limited_attempts"), after.get("rate_limited_attempts")
+    counted = same_owner and type(start) is int and type(end) is int and 0 <= start <= end
+    if interruption == "IOL_HTTP_429" or (counted and end > start):
+        return ("AMARILLO" if samples or not requested else "ROJO"), "El Gateway registró HTTP 429 en el ciclo."
+    if interruption:
+        # A local reservation, shutdown or reattachment is not a provider outage.
+        return "AMARILLO", "Ciclo interrumpido. Falta confirmar la continuidad de los datos."
+    pauses = [budget.get("cooldown_seconds") if isinstance(budget, dict) else None
+              for budget in (before.get("wire_budget"), after.get("wire_budget"))]
+    if any(type(pause) in (int, float) and pause > 0 for pause in pauses):
+        return "AMARILLO", "El Gateway estuvo en pausa durante el ciclo."
+    if not samples:
+        return ("ROJO" if requested else "AMARILLO"), ""
+    if (not counted or after.get("authenticated") is not True
+            or any(type(pause) not in (int, float) or pause != 0 for pause in pauses)):
+        return "AMARILLO", "Falta verificar la sesión y la continuidad del Gateway."
+    # Admission can be held even when the source is healthy. Do not use
+    # paired_sample here: its opening_block_reason veto belongs to trading.
+    for quote, identity in reversed(samples):
+        evidence = quote.iol_trade_evidence
+        if (quote.metadata_source == "IOL_REST" and isinstance(evidence, dict)
+                and (quote.symbol, quote.asset_class, quote.market, quote.currency, quote.settlement) == tuple(identity)
+                and evidence.get("identity") == list(identity)
+                and evidence.get("gateway_generation") == generation
+                and 0 < quote.bid <= quote.ask and min(quote.bid_size, quote.ask_size) > 0
+                and not quote.time_error(at, require_trade=True, max_age_seconds=broker.quote_max_age_seconds,
+                                         max_trade_age_seconds=broker.trade_max_age_seconds)):
+            return "VERDE", ""
+    return "AMARILLO", "Al finalizar el ciclo no se acreditó un negocio y un libro frescos de la misma identidad."
+
+
 def _sync_state(store, source, status, items, detail, success=False):
     attempted = now_iso()
     with store.connect() as c:
@@ -4491,6 +4528,7 @@ def run():
             cycle_session_invalid = False
             latencies = []
             iol_pairs = []
+            iol_health_samples = []
             capacity_pairs = []
             family_reads = Counter()
             iol_stages = {}
@@ -4642,6 +4680,8 @@ def run():
                     elif iol:
                         dispatch.record(request_key, now_iso(), "OBSERVATION_HOLD", observation_hold)
                     cycle_ok += 1
+                    if iol:
+                        iol_health_samples.append((q, scope_identity))
                     failure_phase = "STATE_WRITE"
                     store.state(last_market_data_at=q.observed_at)
                 except ReadOnlyPolicyViolation as exc:
@@ -4840,9 +4880,19 @@ def run():
                 market_detail = f"{cycle_ok}/{len(symbols)} instrumentos con cotización útil."
             if iol and observation_hold and not (cycle_ok or fresh_observation):
                 market_detail = f"{observation_hold}. {market_detail}"
-            _health(store, market_component,
-                    "VERDE" if cycle_ok or fresh_observation else "ROJO" if cycle_requested else "AMARILLO",
-                    market_detail, source_label, success=bool(cycle_ok or fresh_observation))
+            if iol:
+                interruption = dispatch.abort_reason
+                if not interruption and (cycle_session_invalid or STOP
+                        or observation_hold in {"IOL_GATEWAY_RATE_HOLD", "IOL_SERVICE_WINDOW_DEFERRED"}):
+                    interruption = "IOL_CYCLE_INTERRUPTED"
+                market_state, note = _iol_market_health(
+                    iol_metrics, metrics, requested=cycle_requested, samples=iol_health_samples,
+                    at=now_iso(), broker=broker, interruption=interruption)
+                if note:
+                    market_detail += " " + note
+            else:
+                market_state = "VERDE" if cycle_ok or fresh_observation else "ROJO" if cycle_requested else "AMARILLO"
+            _health(store, market_component, market_state, market_detail, source_label, success=market_state == "VERDE")
             _publish_economic_shadow_health(store)
             if cycle_session_invalid:
                 reader.close()

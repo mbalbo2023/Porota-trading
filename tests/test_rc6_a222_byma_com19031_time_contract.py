@@ -76,6 +76,9 @@ class Com19031TimeAuthorityTest(unittest.TestCase):
         for day, family, settlement, expected_close in (
             (date(2026, 11, 24), "ACCIONES", "A-24HS", time(18)),
             (date(2026, 11, 24), "CEDEARS", "24HS", time(18)),
+            (date(2026, 12, 11), "ETFS", "A-24HS", time(18)),
+            (date(2026, 12, 11), "ETF", "24HS", time(18)),
+            (date(2026, 12, 11), "ETFS", "INMEDIATA", time(17)),
             (date(2026, 11, 24), "ACCIONES", "CI", time(17)),
             (date(2026, 11, 24), "ACCIONES", "UNKNOWN", time(17)),
             (date(2026, 11, 24), "BONOS", "A-24HS", time(17)),

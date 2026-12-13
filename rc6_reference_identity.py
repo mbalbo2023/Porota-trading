@@ -172,6 +172,12 @@ def _classify(row, key, keys, groups, usd_aliases, aliases):
     if row[5] not in REFERENCE_STATUSES:
         return "OUTSIDE_REFERENCE_STATUS", "OUTSIDE_REFERENCE_STATUS"
     if family == "FCI" and market == "BYMA":
+        # Count only symbols accepted by the native NAV adapter. Discovery
+        # remains visible, even when there is no safe price request.
+        if not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol):
+            return "UNVERIFIED_IDENTITY", "SYMBOL_FORMAT"
+        if currency not in CURRENCIES:
+            return "UNVERIFIED_IDENTITY", "UNKNOWN_CURRENCY"
         return "FUND_NAV", "FUND_NAV"
     if family == "CAUCIONES" and market == "BYMA":
         return "CAUCION_RATE_AND_TERM", "CAUCION_RATE_AND_TERM"

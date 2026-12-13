@@ -9,6 +9,7 @@ import pytest
 from be_paper_engine import PaperBroker, PaperStore, Quote, D
 import rc6_paper_admission_gate as gate
 from tests.rc6_convergence_fixtures import with_synthetic_volume_contract
+from tests.rc6_reviewed_sector_fixtures import reviewed_spot_sectors
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 SHA = "a" * 40
@@ -465,7 +466,7 @@ def test_a228_caucion_receipt_go_cannot_override_live_paper_zero(tmp_path, monke
         assert db.execute('SELECT count(*) FROM paper_events WHERE event_type=\'PAPER_CAUCION_PLACED\'').fetchone()[0] == 0
 
 
-def test_runtime_spot_book_requires_guard_and_matching_fixture_receipt(tmp_path, monkeypatch):
+def test_runtime_spot_book_requires_guard_and_matching_fixture_receipt(tmp_path, monkeypatch, reviewed_spot_sectors):
     from test_production_paper_v1634 import quote
 
     class FrozenDateTime(datetime):
@@ -508,7 +509,7 @@ def test_runtime_spot_book_requires_guard_and_matching_fixture_receipt(tmp_path,
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
 
 
-def test_runtime_spot_receipt_revoked_before_locked_insert_rolls_back(tmp_path, monkeypatch):
+def test_runtime_spot_receipt_revoked_before_locked_insert_rolls_back(tmp_path, monkeypatch, reviewed_spot_sectors):
     from test_production_paper_v1634 import quote
 
     path = tmp_path / "runtime.db"
@@ -529,7 +530,7 @@ def test_runtime_spot_receipt_revoked_before_locked_insert_rolls_back(tmp_path, 
     "UPDATE observer_state SET real_orders_sent=1 WHERE id=1",
 ])
 def test_a228_spot_receipt_go_cannot_override_locked_runtime_state(
-        tmp_path, monkeypatch, state_sql):
+        tmp_path, monkeypatch, state_sql, reviewed_spot_sectors):
     from test_production_paper_v1634 import quote
 
     path = tmp_path / 'runtime-paper-zero.db'
@@ -546,7 +547,7 @@ def test_a228_spot_receipt_go_cannot_override_locked_runtime_state(
         assert db.execute('SELECT COUNT(*) FROM paper_fills').fetchone()[0] == 0
 
 
-def test_runtime_spot_contract_revoked_before_locked_insert_rolls_back(tmp_path, monkeypatch):
+def test_runtime_spot_contract_revoked_before_locked_insert_rolls_back(tmp_path, monkeypatch, reviewed_spot_sectors):
     from test_production_paper_v1634 import quote
 
     path = tmp_path / "runtime.db"

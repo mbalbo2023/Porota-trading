@@ -14,11 +14,11 @@ import json
 from pathlib import Path
 import re
 
-from bs_instrument_contracts import cash_currency
+from bs_instrument_contracts import aware_datetime, cash_currency
 from rc6_multisource_discovery import canonical_family, canonical_market, canonical_settlement
 
 REFERENCE = Path(__file__).with_name("POROTA_SECTOR_IDENTITIES_V2.json")
-REFERENCE_SHA256 = "713f108ce46ff9890db18336103f84a85b89999a47cb5e4d295a04a5be034f2d"
+REFERENCE_SHA256 = "e24d8800f30c96cedf8dd4bb5cd8b81196a09e49624ea28676c6ad4c8ab5aece"
 _CURRENCIES = {"ARS", "USD", "USD_MEP", "USD_CCL"}
 _FAMILIES = {"ACCIONES", "CEDEARS", "BONOS", "OBLIGACIONES", "LETRAS", "ETFS"}
 _SOURCES = {"PPI_FIELD", "REQUEST_CANDIDATE"}
@@ -37,7 +37,15 @@ def _required(condition):
         raise ValueError("SECTOR_REFERENCE_INVALID")
 
 
-def _load_registry():
+def sector_clock(at=None):
+    """Use one cutoff for the CSV and registry, keeping legacy UTC replay clocks."""
+    if at is None:
+        return datetime.now(timezone.utc)
+    when = at if isinstance(at, datetime) else datetime.fromisoformat(str(at).replace("Z", "+00:00"))
+    return when.replace(tzinfo=timezone.utc) if when.tzinfo is None else when
+
+
+def _load_registry(as_of=None):
     payload = REFERENCE.read_bytes()
     if sha256(payload).hexdigest() != REFERENCE_SHA256:
         raise ValueError("SECTOR_REFERENCE_DIGEST")
@@ -45,8 +53,9 @@ def _load_registry():
     _required(doc["schema"] == "rc6.sector-identities.v2" and doc["reviewed"] is True
               and doc["purpose"] == "PAPER_SECTOR_EXPOSURE_ONLY" and doc["entry_authority"] is False
               and doc["author"] and doc["market"] == "BYMA"
-              and doc["record_columns"] == ["ticker", "issuer_cuit_or_exposure", "cajaValoresCode", "isin"]
-              and datetime.fromisoformat(doc["effective_at"]).utcoffset() is not None)
+              and doc["record_columns"] == ["ticker", "issuer_cuit_or_exposure", "cajaValoresCode", "isin"])
+    start = aware_datetime(doc["effective_at"])
+    revisions = {start}
     sources = doc["sources"]
     _required(all(url.startswith("https://") for url in sources.values()))
     receipt = doc["identity_receipt"]
@@ -62,6 +71,14 @@ def _load_registry():
     for batch in doc["batches"]:
         family, currency = batch["family"], batch["currency"]
         _required(family in _FAMILIES and currency in _CURRENCIES and batch["records"])
+        effective_at = batch.get("effective_at", doc["effective_at"])
+        effective = aware_datetime(effective_at)
+        _required(effective >= start)
+        revisions.add(effective)
+        # Filter before indexing. A future Caja/ISIN must not resolve or
+        # create an ambiguity for a different symbol in an earlier replay.
+        if as_of is not None and effective > as_of:
+            continue
         source = sources[batch["source"]]
         for ticker, target, caja, isin in batch["records"]:
             identity = ticker, family, doc["market"], currency
@@ -76,7 +93,7 @@ def _load_registry():
                 _required(not batch["economic_source"] or batch["economic_source"] in sources)
             _required(re.fullmatch(r"[A-Z][A-Z0-9_]{1,40}", sector))
             evidence = dict(sector=sector, source=source, sector_source=group_source,
-                            author=doc["author"], effective_at=doc["effective_at"],
+                            author=doc["author"], effective_at=effective_at,
                             reference_sha256=REFERENCE_SHA256, reference_identity=identity)
             if target.isdigit():
                 evidence["issuer_cuit"] = target
@@ -91,11 +108,13 @@ def _load_registry():
                     aliases[identity] = evidence
                     evidence[field] = value
             direct[identity] = evidence
-    _required({key[1] for key in direct} == _FAMILIES)
-    return datetime.fromisoformat(doc["effective_at"]), direct, codes, issuers
+    if as_of is None:
+        _required({key[1] for key in direct} == _FAMILIES)
+    return sorted(revisions), direct, codes, issuers
 
 
-_registry = lru_cache(maxsize=1)(_load_registry)
+# Cache by reference revision, never by individual decision or query time.
+_registry = lru_cache(maxsize=2)(_load_registry)
 
 
 def validate_registry() -> dict[str, int]:
@@ -195,12 +214,12 @@ def add_sector_evidence(connection, rows, *, symbols=None, at=None):
             "status", "settlement_source", "metadata_json"} <= columns:
         # Legacy projections do not constitute provider identity evidence.
         return
-    effective, direct, codes, issuers = _registry()
-    when = datetime.now(timezone.utc) if at is None else datetime.fromisoformat(str(at).replace("Z", "+00:00"))
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    if when < effective:
+    revisions, direct, codes, issuers = _registry()
+    when = sector_clock(at)
+    if when < revisions[0]:
         return
+    if when < revisions[-1]:
+        _, direct, codes, issuers = _registry(max(t for t in revisions if t <= when))
     # MERV may arrive through IOL's independently checked product record. The
     # ETF is a local index exposure, not the financial sector of its manager.
     for four, item in direct.items():
