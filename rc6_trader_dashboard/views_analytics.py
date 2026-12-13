@@ -524,9 +524,10 @@ def render(p, destination, tab):
                        notice("El recibo Action 4 disponible no acredita la fecha y el origen PRODUCTION_PAPER de este cierre."))
         from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
         if not same_report and session.year in ANIOS_AUDITADOS and not es_dia_habil_operativo(session):
-            heading = "Fecha sin rueda BYMA programada"
+            heading = "Fecha sin rueda PAPER normal"
             previous = report_session(p, publication)
-            report_card = "<p>El calendario no exige un cierre de rueda para esta fecha.</p>"
+            report_card = ("<p>El calendario operativo de Porota no exige un cierre PAPER normal para esta fecha. "
+                           "Puede haber negociación especial sin liquidación.</p>")
             if previous and previous < session:
                 report_card += (f"<a href='/analitica/cierre-diario?rueda={previous.isoformat()}'>"
                                 f"Ver recibo disponible del {previous.isoformat()}</a>")

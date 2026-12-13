@@ -266,6 +266,8 @@ def _trading(p):
 
 def _tenure(p):
     from rc6_shadow_runtime.tenure import read
+    from ak_byma_calendar import ANIOS_AUDITADOS
+    calendar = ", ".join(str(y) for y in sorted(ANIOS_AUDITADOS))
     start = ("<section class='panel' id='investment-tenure'><h2>Tenencias a plazo · SHADOW</h2>"
              "<p>Contado BYMA a 1, 3 y 12 meses. Cada prueba sigue un lote mínimo por identidad y plazo, "
              "con un tope por caso según el capital de referencia de su moneda. Son escenarios alternativos, "
@@ -273,6 +275,8 @@ def _tenure(p):
              "<p>Primer libro admisible, compra al ask y valuación al bid con dos puntos básicos por lado y "
              "costos PAPER sin bonificación. Salida en el primer libro comparable de rueda desde el aniversario. "
              "Resultado de precio, sin dividendos, ajustes societarios ni reinversión. Cada marca conserva su hora.</p>"
+             f"<p>Años de calendario operativo acreditados · {e(calendar)}. Una revisión posterior espera "
+             "un calendario válido y datos comparables. La fecha prevista no garantiza la liquidación.</p>"
              "<a href='/trading?family_view=motores&amp;family=FCI'>Tenencias FCI por cuotaparte y rescate</a>")
     report = read(p.shadow_root, p.now)
     if not report:

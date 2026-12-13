@@ -16,7 +16,7 @@ import rc6_validation_dynamic as dynamic
 _IMPLEMENTATION = {
     "M0": ("IMPLEMENTED", "Se leen el postflight, la capacidad y los timers. Restaurar un respaldo requiere su propio ensayo."),
     "M1": ("IMPLEMENTED", "Se contrastan el modo de instalación, el guard, el contador y el pulso del observer."),
-    "M2": ("IN_PROGRESS", "El catálogo conserva la identidad PPI y los recibos por variante de IOL. El control agregado sólo informa cobertura."),
+    "M2": ("IN_PROGRESS", "IOL REST es la fuente operativa. El inventario histórico preserva su origen. La lectura, la identidad y los términos se acreditan por separado."),
     "M3": ("IMPLEMENTED", "La preapertura y la publicación de cierre tienen relojes independientes. Las muestras locales no certifican la fuente."),
     "M4": ("IN_PROGRESS", "SQLite registra aperturas, cierres y ejecuciones. La estabilidad exige conciliar más de una rueda."),
     "M5": ("IN_PROGRESS", "Hay conciliación retrospectiva de posiciones y costos. La trayectoria y el libro de cada ejecución requieren sus propios recibos."),
@@ -89,7 +89,7 @@ def _review_checks(code, technical, live, campaign, daily):
             checks["depth/density"] = {**pre, "status": "OBSERVADO",
                                        "detail": "Distribución de barras de preapertura por clave."}
         if post:
-            checks["A3/PPI provenance"] = post
+            checks["market publication provenance"] = post
         return "LIVE_SESSION", checks
     if code == "M2":
         return "DAILY", daily.get(code, {}).get("criteria_evidence", {})
@@ -119,6 +119,15 @@ def current_review(live, campaign, marker, now, db):
         checks = {name: _current_check(offered.get(name), marker, now, origin, fallback)
                   for name, fallback in missing.items()}
         if code == "M2":
+            # A previous provider's credit or a stored percentage is never
+            # accepted. Revalidate the compact's original facts against M1.
+            context = daily.get(code, {}).get("context_evidence") or {}
+            coverage = context.get("iol_coverage") or {}
+            safety = technical.get("M1") or {}
+            check = dynamic.iol_read_check(coverage, safety, marker, now)
+            checks["IOL REST read-only"] = _current_check(check, marker, now, "DAILY", missing["IOL REST read-only"])
+            if coverage:
+                row["context_evidence"]["iol_coverage"] = coverage
             for name, context in _catalog_observation(db, now, marker).items():
                 if checks[name]["status"] == "NO_VERIFICADO":
                     checks[name] = {**context, "review_source": "CATALOG"}

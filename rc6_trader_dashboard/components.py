@@ -231,6 +231,36 @@ def _complete_detail(text):
 
 def value_html(row, field):
     value = lookup(row, field.key)
+    if field.key in {"trigger", "expected_economics", "trajectory_coverage"} and isinstance(value, dict) and value:
+        specs = {"trigger": ("cause|Motivo;evaluated_at|Evaluación|datetime;book_at|Libro|datetime;"
+                             "received_at|Recepción|datetime;threshold_price|Umbral|exact_cash;"
+                             "bid|Precio comprador|exact_cash;bid_size|Cantidad compradora|exact_number;market_source|Fuente"),
+                 "expected_economics": ("passed|Superó el filtro económico;reason_code|Motivo;"
+                                        "net_reward_risk|Relación ganancia y pérdida netas|exact_number;"
+                                        "net_reward_per_unit|Ganancia neta objetivo por unidad|exact_cash;"
+                                        "net_loss_per_unit|Pérdida neta al stop por unidad|exact_cash;"
+                                        "entry_cost|Gasto de entrada modelado|exact_cash;"
+                                        "stop_exit_cost|Gasto de salida al stop|exact_cash;"
+                                        "target_exit_cost|Gasto de salida al objetivo|exact_cash")}
+        if field.key in specs:
+            cols = [col for col in fields(specs[field.key]) if col.key in value]
+            if cols:
+                return definition_list({**value, "currency":row.get("currency")}, cols)
+        else:
+            # Coverage is an internal projection. Keep elapsed seconds and
+            # received timestamps distinct, including zero observations.
+            parts = []
+            for name, raw in sanitized(value).items():
+                if isinstance(raw, dict):
+                    body = " · ".join(f"{e(k)} {e(v)}" for k,v in raw.items()) or "Ninguno"
+                elif isinstance(raw, list):
+                    body = " · ".join(e(v) for v in raw) or "Sin fuentes válidas"
+                elif name in {"primer libro", "último libro"}:
+                    body = e(clock_text(raw))
+                else:
+                    body = e(raw) if raw is not None else "No aplica con menos de dos libros"
+                parts.append(f"<li>{e(name)} · {body}</li>")
+            return "<ul>" + "".join(parts) + "</ul>"
     if field.kind == "daily_risk_evaluations":
         if not value:
             return unverified(row["reason"])
@@ -289,7 +319,12 @@ def value_html(row, field):
             identity = " · ".join(e(part) for part in item["identity"])
             code = item.get("result")
             trade_clock = clock_text(item.get("local_trade_at"), missing="sin negocio local acreditado")
-            results.append(f"<li>{identity} · {e(descriptions.get(code, code))} · {e(trade_clock)}</li>")
+            labels = (("raw_intervals", "intervalos de negocio"), ("closed_minutes", "minutos cerrados con dato"),
+                      ("span_s", "tramo observado (s)"), ("max_gap_s", "mayor separación (s)"),
+                      ("volume_in_minutes", "nominales en intervalos internos"),
+                      ("crossing_minutes", "minutos con cruce de límite"), ("rest_book_age_s", "edad del libro REST (s)"))
+            info = "".join(f" · {label} {e(item[k])}" for k, label in labels if item.get(k) is not None)
+            results.append(f"<li>{identity} · {e(descriptions.get(code, code))} · {e(trade_clock)}{info}</li>")
         return "<ul>" + "".join(results) + "</ul>"
     if field.kind == "iol_sections" and isinstance(value, dict):
         if not value:

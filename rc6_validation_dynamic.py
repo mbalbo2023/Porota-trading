@@ -71,7 +71,7 @@ PENDING_CRITERIA = {
            "SIMULATED": "Falta el recibo de ejecución simulada del release.",
            "real_orders_sent=0": "Falta un contador cero con heartbeat vigente.",
            "order routing blocked": "Falta el recibo del guard de órdenes reales bloqueado."},
-    "M2": {"PPI read-only": "Falta acreditar el perfil de mercado instalado.",
+    "M2": {"IOL REST read-only": "Falta una lectura de mercado IOL ligada a esta instalación PAPER con guard bloqueado y contador cero.",
            "Contract Evidence": "Falta el recibo contractual por variante exacta.",
            "calendario": "Falta la autoridad de horario por mercado, familia y plazo.",
            "instrument identity": "Falta la procedencia de identidad por variante exacta.",
@@ -80,7 +80,7 @@ PENDING_CRITERIA = {
            "depth/density": "Falta el denominador de barras por clave exacta.",
            "sampled semantics": "Falta el recibo que separa muestras locales de barras certificadas por la fuente.",
            "no lookahead": "Falta conciliar fecha de valuación, primera recepción y decisión.",
-           "A3/PPI provenance": "Falta la publicación diaria certificada de la fuente operativa."},
+           "market publication provenance": "Falta la publicación diaria certificada de la fuente operativa."},
     "M4": {"multiple sessions": "El número de ruedas observadas requiere una revisión de estabilidad.",
            "no anomalous restarts": "Falta conciliar arranques y continuidad de estado entre ruedas.",
            "daily reconciliation": "Faltan los dos límites de posiciones y la conciliación por rueda.",
@@ -184,6 +184,40 @@ def _iol_coverage(data, *, now, release):
                     generation_started_at=started.isoformat(), generation=progress["cycle_id"],
                     universe_source=progress.get("universe_source"))
     return evidence
+
+
+def iol_read_check(coverage, safety, release, now):
+    """A valid read proves access only. Other M2 exits keep their own denominator."""
+    if not isinstance(coverage, dict) or not isinstance(safety, dict):
+        return criterion("NO_VERIFICADO", detail="Faltan comprobantes válidos de seguridad o lectura IOL.")
+    if release.get("market_provider") != "IOL_REST":
+        return criterion("NO_VERIFICADO", detail="El recibo instalado no acredita el perfil IOL REST.")
+    required = ("PRODUCTION_PAPER", "SIMULATED", "real_orders_sent=0", "order routing blocked")
+    installed = instant(release.get("recorded_at"))
+    def bound(item):
+        t = instant(item.get("observed_at"))
+        return (installed and t and installed <= t <= now and item.get("source")
+                and item.get("source_sha") == release.get("candidate_sha")
+                and item.get("deployment_sha") == release.get("deployment_sha"))
+    if (not all(release.get(k) for k in IDENTITY) or release.get("mode") != "PRODUCTION_PAPER"
+            or release.get("real_order_capability") != "BLOCKED"
+            or release.get("real_order_routes") not in ("NOT_CALLED", "BLOCKED")
+            or type(release.get("real_orders_sent")) is not int or release["real_orders_sent"] != 0 or
+            not all(isinstance(safety.get(k), dict) and safety[k].get("status") == "VERIFICADO"
+                    and bound(safety[k]) for k in required)):
+        return criterion("NO_VERIFICADO", detail="IOL configurado. Falta conciliar los cuatro controles de seguridad del corte.")
+    observed, target = coverage.get("observed"), coverage.get("target")
+    read_at, start = instant(coverage.get("observed_at")), instant(coverage.get("generation_started_at"))
+    if (coverage.get("status") != "OBSERVADO" or coverage.get("scope") != "IOL_SHADOW"
+            or coverage.get("source") != f"{IOL_REST} · {IOL_CACHE}" or not bound(coverage)
+            or not start or not installed <= start <= read_at
+            or read_at.astimezone(_ART).date() != now.astimezone(_ART).date()
+            or type(observed) is not int or type(target) is not int or not 0 < observed <= target):
+        return criterion("NO_VERIFICADO", detail="IOL REST instalado. Falta una lectura válida de la generación de hoy "
+                         "vinculada a esta versión. La autenticación y el catálogo solos no prueban la lectura.")
+    return criterion("VERIFICADO", source=coverage["source"], observed_at=read_at, release=release,
+                     scope="IOL_SHADOW", detail=f"Lectura IOL SHADOW acreditada para {observed} de {target} solicitudes. "
+                     "Prueba acceso de solo lectura. La cobertura y el contrato de cada variante se evalúan aparte.")
 
 
 def last_check(row):

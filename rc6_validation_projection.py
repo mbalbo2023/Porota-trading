@@ -198,21 +198,17 @@ def _apply_daily_operational_audit(rows, *, now, root, db, release, operational,
     m2["context_evidence"]["market_profile"] = criterion(
         "CONFIGURADO" if release else "NO_VERIFICADO", source="deploy/CURRENT_STATE_V2.json",
         observed_at=instant(release.get("recorded_at")), release=release,
-        detail=("IOL REST operativo. La procedencia de la identidad se acredita por variante."
+        detail=("IOL REST configurado. La procedencia de la identidad se acredita por variante."
                 if profile == "IOL_REST" else
                 "Perfil operativo distinto de IOL REST o sin perfil explícito publicado."),
         scope="INSTALLATION",
     )
     availability = {
-        "PPI read-only": criterion("FUERA_DE_PERFIL" if profile == "IOL_REST" else "NO_VERIFICADO",
-                                   source="deploy/CURRENT_STATE_V2.json" if release else None,
-                                   observed_at=instant(release.get("recorded_at")), release=release,
-                                   scope="INSTALLATION",
-                                   detail="IOL REST es la fuente de mercado configurada." if profile == "IOL_REST" else None),
+        "IOL REST read-only": dynamic.iol_read_check(coverage, rows["M1"]["criteria_evidence"], release, now),
         "Contract Evidence": criterion("NO_VERIFICADO", detail="Falta el recibo contractual por variante."),
         "calendario": criterion("NO_VERIFICADO", detail="Falta la autoridad de horario por mercado, familia y plazo."),
         "instrument identity": criterion("NO_VERIFICADO",
-                                         detail=("La rotación declara catálogo de PPI como procedencia. Falta el vínculo de identidad por variante."
+                                         detail=("La rotación usa un catálogo histórico. Falta corroborar la identidad de cada variante con evidencia propia."
                                                  if ppi_catalog else "Falta la procedencia de identidad por variante.")),
         "settlement": criterion("NO_VERIFICADO", detail="El plazo solicitado a IOL requiere evidencia contractual independiente."),
     }
@@ -232,7 +228,7 @@ def _apply_daily_operational_audit(rows, *, now, root, db, release, operational,
         m3["context_evidence"]["postclose"] = closing
         # This exit is credited only by the external source contract, never by
         # local samples, the requested session or the time at which we read it.
-        criteria["A3/PPI provenance"] = closing
+        criteria["market publication provenance"] = closing
     dynamic.grade(m3, criteria)
     rows["M4"]["context_evidence"]["paper_activity"] = _activity_check(operational, now)
     return rows

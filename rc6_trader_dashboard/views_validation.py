@@ -36,11 +36,13 @@ REVIEW_LABELS = {
 CRITERIA = {
     "backups/restore": "Copias y restauración", "timers": "Programación del servidor",
     "restart behavior": "Arranque y continuidad", "order routing blocked": "Bloqueo de órdenes reales",
-    "Contract Evidence": "Evidencia contractual", "PPI read-only": "PPI en lectura",
+    "Contract Evidence": "Evidencia contractual", "IOL REST read-only": "IOL REST · lectura de mercado sin órdenes",
+    "PPI read-only": "Fuente histórica anterior · sin crédito para la lectura IOL",
     "instrument identity": "Identidad del instrumento", "settlement": "Liquidación",
     "freshness": "Vigencia", "depth/density": "Profundidad y densidad de barras",
     "sampled semantics": "Muestras y barras certificadas", "no lookahead": "Datos disponibles al decidir",
-    "A3/PPI provenance": "Procedencia de la publicación de mercado", "multiple sessions": "Estabilidad entre ruedas",
+    "market publication provenance": "Procedencia de la publicación diaria de mercado",
+    "A3/PPI provenance": "Procedencia histórica de la publicación anterior", "multiple sessions": "Estabilidad entre ruedas",
     "no anomalous restarts": "Continuidad sin reinicios anómalos", "daily reconciliation": "Conciliación diaria",
     "useful alerts": "Alertas resueltas", "bid/ask": "Puntas de compra y venta", "exits": "Salidas",
     "fees/slippage": "Costos y deslizamiento", "MFE/MAE measured": "Recorrido favorable y adverso",
@@ -248,6 +250,7 @@ def _review_at_cut(snapshot, now):
             reason = ("Todos los criterios tienen evidencia atribuida en este corte."
                       if status == "VERIFIED_CURRENT" else "El productor no acredita el cierre de este hito en el corte actual.")
         result[code] = {"status": status, "verified": n, "reason": reason, "checks": checks,
+                        "review_at": review.get("evaluated_at"),
                         "implementation": IMPLEMENTATION.get(row.get("implementation_status"), IMPLEMENTATION["UNKNOWN"]),
                         "implementation_detail": row.get("implementation_detail"),
                         "context": row.get("context_evidence") or {},
@@ -265,7 +268,8 @@ def _progress(code, review, required):
     elif not review.get("checks"):
         count = ""
     else:
-        count = f" · {review['verified']}/{required} criterios acreditados"
+        count = (f" · {review['verified']}/{required} criterios acreditados"
+                 + (f" · revisión {e(clock_text(review['review_at']))}" if review.get("review_at") else ""))
     return (f"<p data-review-progress='{code}'>{badge}{count}</p>"
             f"<p data-review-reason='{code}'>{e(operator_text(sanitized(review['reason'])))}</p>")
 
@@ -293,7 +297,7 @@ def _milestone_cards(rows, context, technical, live_preopen, reviews, daily=None
         title = f"{code} · {milestone.name}"
         criteria = row.get("criteria_evidence") or projection.dynamic.pending_criteria(milestone)
         exits = {name: criteria.get(name) for name in milestone.exit_criteria}
-        facts = {"objective": row.get("objective") or milestone.goal,
+        facts = {"objective": milestone.goal,
                  "implementation": review.get("implementation"), "implementation_detail": review.get("implementation_detail"),
                  "deviation": review.get("gaps") or review["reason"]}
         columns = fields("objective|Objetivo;implementation|Implementación declarada;implementation_detail|Alcance implementado;"
@@ -318,8 +322,10 @@ def _milestone_cards(rows, context, technical, live_preopen, reviews, daily=None
             checks += _evidence_section("Recibos del productor diario", daily_row.get("context_evidence"), "daily-context")
             daily_verified = sum((daily_checks.get(name) or {}).get("status") == "VERIFICADO" for name in exits)
             daily_progress = (f"<span data-daily-progress='{code}'>Lectura diaria · "
-                              f"{daily_verified}/{len(exits)} criterios acreditados</span>")
+                              f"{daily_verified}/{len(exits)} criterios acreditados · {e(clock_text(daily.get('observed_at')))}</span>")
         checks += _campaign_facts(row, context, milestone)
+        if code in ("M2", "M3") and any(k in criteria for k in ("PPI read-only", "A3/PPI provenance")):
+            checks += "<p>El recibo histórico usa el contrato de fuentes anterior. Conserva su fecha y queda fuera del avance actual.</p>"
         checks += _evidence_section("Criterios fuera del alcance PAPER" if policy else "Criterios de campaña",
                                     exits, "campaign-criterion")
         checks += _evidence_section("Recibos de la rueda registrada", context_checks, "campaign-context")
