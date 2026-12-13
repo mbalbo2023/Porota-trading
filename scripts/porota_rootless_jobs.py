@@ -746,7 +746,9 @@ def learning_failure_receipt_valid(value, release):
 
 
 def native_eod_receipt(raw, source_sha):
-    require(isinstance(raw, str) and len(raw.encode()) <= 8192, "NATIVE_EOD_RELEASE_RECEIPT_OVERSIZE")
+    # The old 8 KiB summary lacked per-family HTTP, retry and rollover counts.
+    # Reserve at most a quarter of the bounded 128 KiB host receipt for EOD.
+    require(isinstance(raw, str) and len(raw.encode()) <= 32768, "NATIVE_EOD_RELEASE_RECEIPT_OVERSIZE")
     result = json.loads(raw)
     require(isinstance(result, dict) and result.get("schema") == "rc6.iol.daily-eod.receipt.v1"
             and result.get("source") == "IOL_REST" and result.get("scope") == "NATIVE_IOL_SYMBOL_MARKET_DAILY"
@@ -762,6 +764,20 @@ def native_eod_receipt(raw, source_sha):
                 and result["state"] == ("NATIVE_BARS_OBSERVED" if verified else "NO_VERIFICADO")
                 and result.get("paper_entry_authority") is False and result.get("density_authority") is False
                 and result.get("all_families_approved") is False, "NATIVE_EOD_RELEASE_RECEIPT_UNVERIFIED")
+        require(not {"targets", "entries", "catalog_progress", "catalog_cursor", "paper_dataset_id"} & result.keys(),
+                "NATIVE_EOD_RELEASE_RECEIPT_UNVERIFIED")
+        ext = result.get("catalog_extension")
+        if isinstance(ext, dict) and ext.get("state") == "OBSERVED":
+            groups = ext.get("by_family")
+            require(isinstance(groups, dict), "NATIVE_EOD_FAMILIES_UNVERIFIED")
+            fields = ("series", "observed", "held", "deferred", "unqueried", "retry_due", "retry_wait")
+            for row in (ext, *groups.values()):
+                require(isinstance(row, dict) and all(type(row.get(k)) is int and row[k] >= 0 for k in fields)
+                        and row["series"] == sum(row[k] for k in fields[1:5])
+                        and row["held"] + row["deferred"] == row["retry_due"] + row["retry_wait"],
+                        "NATIVE_EOD_FAMILY_PARTITION_INVALID")
+            require(all(ext[k] == sum(row[k] for row in groups.values()) for k in fields),
+                    "NATIVE_EOD_FAMILY_TOTAL_INVALID")
     return result
 
 

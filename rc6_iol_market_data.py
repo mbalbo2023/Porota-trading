@@ -76,9 +76,12 @@ def validate_asset_identity(asset, identity):
             or (asset.get("symbol"), asset.get("market")) != (symbol, MARKETS[market])):
         raise IOLRestError("IOL_ASSET_IDENTITY_MISMATCH")
     _wire_currency(asset, identity)
-    if canonical_family(asset.get("type")) != family:
+    # Check both the normalized type and any preserved provider labels.
+    # Never allow a normalization to hide a contradictory native family.
+    labels = [asset[k] for k in ("type", "asset_type", "provider_asset_type") if k in asset]
+    if not labels or any(not isinstance(v, str) or canonical_family(v) != family for v in labels):
         error = IOLRestError("IOL_ASSET_FAMILY_UNVERIFIED")
-        native = str(asset.get("type") or "").strip().upper()
+        native = str(next((v for v in labels if canonical_family(v) != family), "") or "").strip().upper()
         error.scanner_evidence = {"mapping": "canonical_family.v1",
             "source_family": native if re.fullmatch(r"[A-ZÁÉÍÓÚÑ0-9./ -]{1,40}", native) else "UNVERIFIED"}
         raise error

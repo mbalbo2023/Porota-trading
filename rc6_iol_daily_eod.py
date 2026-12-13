@@ -569,11 +569,31 @@ def _first_record(path, original, capture, target, session):
     return None
 
 
+def _resume_pending(payload, at):
+    """A deferred read or a due retry still needs a turn after the first sweep."""
+    pause = payload.get("batch_diagnostic", {}).get("resume_after")
+    if pause and aware_datetime(pause) > at:
+        return False
+    ext = payload.get("catalog_extension", {})
+    if ext.get("state") == "OBSERVED":
+        if ext.get("unqueried") or ext.get("retry_due"):
+            return True
+        if ext.get("next_retry_at") and aware_datetime(ext["next_retry_at"]) <= at:
+            return True
+    for label in payload.get("targets", {}):
+        entry = payload["entries"].get(label, {})
+        if entry.get("state") == "NATIVE_BAR_OBSERVED":
+            continue
+        if not entry.get("retry_after") or aware_datetime(entry["retry_after"]) <= at:
+            return True
+    return False
+
+
 def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS, budget_seconds=8,
              periodic=False, resume=False):
     """Resume native references under the existing owner's budget and checkpoint."""
     from iol_rest_readonly_rc6 import IOLRestError
-    from rc6_iol_market_gateway import IOLGatewayReferenceClient
+    from rc6_iol_market_gateway import DAILY_RATE_CAUSES, IOLGatewayReferenceClient
 
     clock = clock or ((lambda: now) if now is not None else (lambda: datetime.now(timezone.utc)))
     at = aware_datetime(now or clock())
@@ -596,7 +616,7 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
             and previous.get("source_sha") == os.environ.get("POROTA_BUILD_SHA")
             and HASH.fullmatch(str(previous.get("receipt_sha256")))
             and previous.get("query_policy") == EOD_QUERY_POLICY
-            and previous.get("catalog_extension", {}).get("unqueried", 0) > 0):
+            and _resume_pending(previous, at)):
         return {"state": "NOT_DUE"}
     prior = previous["entries"] if keep else {}
     from rc6_iol_eod_catalog import Catalog
@@ -611,12 +631,26 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
     def target_day(key):
         return catalog.sessions[targets[key]["market"]] if key in catalog.batch else session
 
-    entries = {key: value for key, value in prior.items() if key in targets and (
-        "capture" not in value or (_valid_capture(value["capture"], targets[key], target_day(key), at)
-                                   and digest(value["capture"]) == value.get("capture_sha256")))}
-    deadline, attempted = time.monotonic() + budget_seconds, 0
+    entries = {}
+    for key, value in prior.items():
+        if key not in targets:
+            continue
+        if "capture" in value:
+            if (not _valid_capture(value["capture"], targets[key], target_day(key), at)
+                    or digest(value["capture"]) != value.get("capture_sha256")):
+                continue
+        elif (previous.get("targets", {}).get(key) != targets[key]
+              or key in catalog.batch and key not in catalog.progress):
+            # A retry clock is scoped to the old identity and session.
+            continue
+        entries[key] = value
+    deadline, attempted = time.monotonic() + budget_seconds, set()
+    batch = dict(stop_reason="BATCH_COMPLETE", http_status=None, rate_cause=None, resume_after=None,
+                 retried=0, gateway_requests=0, deferred=0, held=0, observed=0,
+                 http_status_counts=Counter(), backpressure=False)
     for key, target in targets.items():
-        if attempted >= max_steps or time.monotonic() >= deadline:
+        if len(attempted) >= max_steps or time.monotonic() >= deadline:
+            batch["stop_reason"] = "STEP_LIMIT" if len(attempted) >= max_steps else "TIME_LIMIT"
             break
         day = target_day(key)
         old = entries.get(key, {})
@@ -635,7 +669,8 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
                 continue
         except (TypeError, ValueError):
             pass
-        attempted += 1
+        attempted.add(key)
+        batch["retried"] += int(bool(old) or key in catalog.progress)
         if len({(k[1], k[3]) for k in target["keys"]}) != 1:
             entries[key] = {"state": "HOLD", "reason": "IOL_EOD_AMBIGUOUS_NATIVE_IDENTITY",
                             "last_query_at": None, "retry_after": (at + timedelta(seconds=RETRY_SECONDS)).isoformat()}
@@ -643,6 +678,7 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
         if client is None:
             client = IOLGatewayReferenceClient(database, consumer="collector", allow_renew=True)
         try:
+            batch["gateway_requests"] += 1
             capture = client.call("get_daily_eod_reference", {
                 "symbol": target["symbol"], "market": target["market"], "session": day})
             queried_at = aware_datetime(clock())
@@ -667,14 +703,34 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
             entries[key] = entry
         except (IOLRestError, OSError, ValueError, sqlite3.Error) as exc:
             reason = str(exc) if re.fullmatch(r"IOL_[A-Z0-9_]{1,100}", str(exc)) else "IOL_EOD_REFERENCE_UNAVAILABLE"
-            if reason in {"IOL_GATEWAY_RATE_HOLD", "IOL_GATEWAY_READ_DEADLINE", "IOL_GATEWAY_SCHEDULER_HOLD"}:
-                # Shared source capacity is not a negative observation about
-                # this instrument. Retry on the existing next tick, leaving
-                # prior records and the remaining keys untouched.
-                entries[key] = {"state":"DEFERRED", "reason":reason, "last_query_at":at.isoformat()}
+            status = getattr(exc, "status_code", None)
+            if type(status) is not int or not 100 <= status < 600:
+                status = None
+            failed_at = aware_datetime(clock())
+            error = {"reason": reason, "last_query_at": failed_at.isoformat()}
+            if status is not None:
+                error["http_status"] = status
+                batch["http_status_counts"][str(status)] += 1
+            if status in (401, 403, 429) or reason in {
+                    "IOL_GATEWAY_RATE_HOLD", "IOL_GATEWAY_READ_DEADLINE", "IOL_GATEWAY_SCHEDULER_HOLD",
+                    "IOL_GATEWAY_IPC_UNAVAILABLE", "IOL_GATEWAY_OWNER_CHANGED", "IOL_REST_AUTH_ON_HOLD"}:
+                # A shared admission failure is not a negative observation
+                # about the instrument. Stop now and yield to the normal poll.
+                cause = getattr(exc, "failure_class", None)
+                if reason == "IOL_GATEWAY_RATE_HOLD":
+                    error["rate_cause"] = cause if isinstance(cause, str) and cause in DAILY_RATE_CAUSES else "UNVERIFIED"
+                    error["daily_asset_pending"] = getattr(exc, "daily_asset_pending", None) is True
+                    batch["resume_stage"] = "BARS" if error["daily_asset_pending"] else "ASSET"
+                if status in (401, 403, 429):
+                    retry = getattr(exc, "retry_after", None)
+                    delay = retry if type(retry) is int and 0 < retry <= 86400 else RETRY_SECONDS
+                    batch["resume_after"] = error["retry_after"] = (failed_at + timedelta(seconds=delay)).isoformat()
+                batch.update(stop_reason=reason, http_status=status, rate_cause=error.get("rate_cause"),
+                             backpressure=True, wire_budget=getattr(exc, "daily_wire_budget", None))
+                entries[key] = {"state": "DEFERRED", **error}
                 break
-            entries[key] = {"state": "HOLD", "reason": reason, "last_query_at": at.isoformat(),
-                           "retry_after": (at + timedelta(seconds=RETRY_SECONDS)).isoformat()}
+            entries[key] = {"state": "HOLD", **error,
+                            "retry_after": (failed_at + timedelta(seconds=RETRY_SECONDS)).isoformat()}
             if reason in NORMALIZATION_FAILURES:
                 entries[key]["normalization_policy"] = DAILY_BAR_POLICY_VERSION
                 entries[key]["query_policy"] = EOD_QUERY_POLICY
@@ -686,8 +742,6 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
                                 "IOL_EOD_CONFLICTING_SAME_SESSION_BARS",
                                 "IOL_EOD_GRANULARITY_UNVERIFIED"}:
                     entries[key]["granularity_hold"] = specific
-            if getattr(exc, "status_code", None) in (401, 403, 429) or reason == "IOL_GATEWAY_IPC_UNAVAILABLE":
-                break
     at = aware_datetime(clock())
     observed = {key for key, target in targets.items()
                 if _valid_capture(entries.get(key, {}).get("capture"), target, target_day(key), at)
@@ -702,7 +756,32 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
             counts[entries.get(key, {}).get("reason", "NOT_QUERIED")] += 1
     holds = Counter(entry["granularity_hold"] for entry in entries.values()
                     if entry.get("state") == "HOLD" and entry.get("granularity_hold"))
-    payload = {**catalog.checkpoint(entries, observed), "schema": SCHEMA, "source": "IOL_REST", "scope": SCOPE, "session": session,
+    batch["attempted"] = len(attempted)
+    batch["observed"] = len(attempted & observed)
+    batch["deferred"] = sum(entries[key]["state"] == "DEFERRED" for key in attempted)
+    batch["held"] = len(attempted) - batch["observed"] - batch["deferred"]
+    batch["catalog_selected"] = len(catalog.batch)
+    batch["catalog_attempted"] = len(attempted.intersection(catalog.batch))
+    batch["catalog_unattempted"] = len(catalog.batch) - batch["catalog_attempted"]
+    checkpoint = catalog.checkpoint(entries, observed, attempted, at)
+    extension = checkpoint["catalog_extension"]
+    batch["last_family"] = catalog.cursor.get("last")
+    batch["next_family"] = extension.get("next_family") if catalog.state == "OBSERVED" else None
+    if not (periodic or resume):
+        batch["next_turn"] = "PERIODIC_ARCHIVE_REQUIRED"
+    elif batch["resume_after"]:
+        batch["next_turn"] = "SHARED_COOLDOWN"
+    elif batch["backpressure"]:
+        batch["next_turn"] = "NEXT_NORMAL_POLL"
+    elif catalog.state != "OBSERVED":
+        batch["next_turn"] = "INVENTORY_UNVERIFIED"
+    elif batch["next_family"]:
+        batch["next_turn"] = "NEXT_IDLE_BATCH"
+    elif extension.get("next_retry_at"):
+        batch["next_turn"] = "RETRY_WAIT"
+    else:
+        batch["next_turn"] = "PERIODIC_ARCHIVE"
+    payload = {**checkpoint, "schema": SCHEMA, "source": "IOL_REST", "scope": SCOPE, "session": session,
         "periodic_archive": bool(periodic or resume),
         "query_policy": EOD_QUERY_POLICY, "granularity_holds": dict(holds),
         "paper_dataset_id": dataset, "source_cohort_sha256": target_hash,
@@ -713,7 +792,7 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
         "coverage_state": "COMPLETE" if verified and verified == required_count else "PARTIAL",
         "reference_coverage_state": "COMPLETE" if len(observed)-verified == scope["reference_required_native_series"] else "PARTIAL",
         "state": "NATIVE_BARS_OBSERVED" if verified else "NO_VERIFICADO",
-        "attempted_this_run": attempted, "pending_series": required_count - verified,
+        "attempted_this_run": len(attempted), "batch_diagnostic": batch, "pending_series": required_count - verified,
         "reason_counts": dict(reasons), "reference_reason_counts": dict(reference_reasons),
         "required_cohort_state": "OPERATED_SERIES" if required_count else "NO_OPERATED_SERIES",
         "settlement": "UNREPORTED", "density_authority": False,
@@ -748,9 +827,9 @@ def resume_references(database, clock, *, client=None):
         return False
     result = collect(db_path=database, now=now, clock=clock, client=client, resume=True,
                      budget_seconds=min(8, remaining-5))
-    return bool(result.get("attempted_this_run") and result.get("catalog_extension",{}).get("unqueried")
-                and not any(why.startswith(("IOL_GATEWAY_", "IOL_REST_AUTH", "IOL_REST_HTTP_429"))
-                            for why in result.get("reference_reason_counts",{})))
+    ext = result.get("catalog_extension", {})
+    return bool(result.get("attempted_this_run") and not result["batch_diagnostic"]["backpressure"]
+                and ext.get("state") == "OBSERVED" and (ext.get("unqueried") or ext.get("retry_due")))
 
 
 def collect(*, db_path, **kwargs):

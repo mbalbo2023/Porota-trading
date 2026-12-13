@@ -43,6 +43,12 @@ def render(p, destination, tab):
     if tab == "coverage":
         coverage = ("<p class='source-line'><a class='button' href='/universo/familias'>"
                     "Cobertura PAPER por familia</a></p>")
+        if getattr(p, "market_provider", None) == "IOL_REST":
+            from .sector_coverage import coverage_panel
+            panel, dedicated = coverage_panel(p)
+            if dedicated:
+                return panel
+            coverage = panel + coverage
         return coverage + render_table(
             p, destination, tab, shadow_rows(p, "capacity"), "Coverage causal", capacity_columns(p), CAPACITY_DETAIL,
             identity=False, evidence=False,

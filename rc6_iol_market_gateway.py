@@ -61,6 +61,7 @@ REFERENCE_METHODS = {
     "health": frozenset({"authenticate", "verify_rest"}),
 }
 REFERENCE_OPTION_TTL = 120.0
+DAILY_ASSET_TTL_SECONDS = 120.0
 REFERENCE_OPTION_LIMIT = 1024
 SCANNER_ASSET_TTL_SECONDS = 120.0
 SCANNER_ASSET_LIMIT = 1024
@@ -85,6 +86,8 @@ TRADE_POOL_REASONS = frozenset({"", "IOL_WS_ROTATION_CAPACITY", "IOL_WS_RATE_LIM
 RECENT_TRADE_ROW = {"identity", "state", "trade_at", "received_at"}
 BBO_RANKING_FIELDS = {"quote_at", "spread_bps"}
 _REASON = re.compile(r"IOL_[A-Z0-9_]{1,100}\Z")
+DAILY_RATE_CAUSES = frozenset({"CIRCUIT_OPEN", "RESERVED_CAPACITY", "MINUTE_BUDGET",
+                               "PACING_WAIT", "ADMISSION_RECHECK"})
 PROFILE_ENV = "POROTA_RC6_MARKET_PROVIDER"
 
 
@@ -282,6 +285,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._collector_slots_per_minute = collector_slots_per_minute if scheduled_references else 0
         self._reference_options = {}
         self._reference_fund_asset = None
+        self._pending_daily_asset = None
         self._reference_repo_terms = {}
         self._scope = None
         self._scope_lock = Lock()
@@ -597,16 +601,46 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         symbol, market = arguments["symbol"], arguments["market"]
         if method == "get_daily_eod_reference":
             from rc6_iol_daily_eod import market_capture, read_session_envelope
-            keys = self._scope.daily_symbols.get((symbol, market), ())
-            if self._scope.state != "CURRENT" or len({(key[1], key[3]) for key in keys}) != 1:
+            scope = self._scope
+            keys = scope.daily_symbols.get((symbol, market), ())
+            if scope.state != "CURRENT" or len({(key[1], key[3]) for key in keys}) != 1:
                 raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
-            asset = self._rest.call("get_asset_info", {"symbol": symbol, "market": market})
+            # If AUTO spacing exceeds the wire wait bound, restarting with the
+            # asset on every tick would never reach /bars. Keep at most one
+            # interrupted operation, only in this owner, for the exact session.
+            session = date.fromisoformat(arguments["session"])
+            key = (symbol, market, session)
+            pending = self._pending_daily_asset
+            governor = self._rest.governor
+            partial = None
+            if pending is not None and pending[0] is scope and pending[1] == key:
+                self._pending_daily_asset = None
+                saved = pending[2]
+                bearer = self._rest.stream_bearer()
+                if (bearer and saved.expires_at > governor.clock()
+                        and saved.bearer_renew_at == self._rest.active["renew_at"]
+                        and saved.bearer_sha256 == sha256(bearer.encode()).digest()):
+                    partial = saved
+            asset = partial.payload if partial else self._rest.call(
+                "get_asset_info", {"symbol": symbol, "market": market})
             validate_asset_identity(asset, keys[0])
             # The provider can spell LETRAS as Letras. Only bind the type
             # after the native identity matched the unique catalog family.
-            asset = {**asset, "type": keys[0][1], "observed_at": aware_datetime(self._clock()).isoformat()}
-            session = date.fromisoformat(arguments["session"])
-            raw = read_session_envelope(self._rest, symbol, market, session)
+            received = partial.received_at if partial else aware_datetime(self._clock())
+            bearer = self._rest.stream_bearer()
+            if not partial and bearer:
+                partial = _AssetReceipt(asset, received, governor.clock() + DAILY_ASSET_TTL_SECONDS,
+                                        sha256(bearer.encode()).digest(), self._rest.active["renew_at"])
+            try:
+                raw = read_session_envelope(self._rest, symbol, market, session)
+            except CircuitOpenError as exc:
+                if partial and scope is self._scope and partial.expires_at > governor.clock():
+                    self._pending_daily_asset = (scope, key, partial)
+                    exc.daily_asset_pending = True
+                raise
+            if scope is not self._scope:
+                raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
+            asset = {**asset, "type": keys[0][1], "observed_at": received.isoformat()}
             try:
                 # A qualified dollar venue must retain its link to the USD
                 # response. Native same-currency bars have no settlement key.
@@ -913,7 +947,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 self._scanner_wire = replace(
                     reservation, pending_calls=1, expires_at=governor.clock() + NATIVE_RPC_WAIT_SECONDS)
             return wire_response("OK", receipt_sha256=_sha(proof), **body, **fields)
-        except CircuitOpenError:
+        except CircuitOpenError as exc:
+            if consumer == "collector" and endpoint == "get_daily_eod_reference":
+                return wire_response("IOL_GATEWAY_RATE_HOLD", rate_cause=exc.rate_cause,
+                                     daily_asset_pending=getattr(exc, "daily_asset_pending", False))
             return wire_response("IOL_GATEWAY_RATE_HOLD")
         except IOLRestError as exc:
             state = str(exc)
@@ -1669,10 +1706,26 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
                         or response.get("normalization_diagnostic_sha256") != _sha(_normalization_proof(
                             generation, self.consumer, method, arguments, reason, diagnostic))):
                     raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED")
-            raise IOLRestError(reason if isinstance(reason, str) and _REASON.fullmatch(reason)
-                               else "IOL_GATEWAY_RECEIPT_UNVERIFIED",
-                               status_code=status if type(status) is int else None,
-                               retry_after=response.get("retry_after_seconds"), normalization_diagnostic=diagnostic)
+            cause = response.get("rate_cause")
+            if not (method == "get_daily_eod_reference" and self.consumer == "collector"
+                    and reason == "IOL_GATEWAY_RATE_HOLD" and isinstance(cause, str) and cause in DAILY_RATE_CAUSES):
+                cause = None
+            error = IOLRestError(reason if isinstance(reason, str) and _REASON.fullmatch(reason)
+                                 else "IOL_GATEWAY_RECEIPT_UNVERIFIED", failure_class=cause,
+                                 status_code=status if type(status) is int else None,
+                                 retry_after=response.get("retry_after_seconds"), normalization_diagnostic=diagnostic)
+            budget = response.get("wire_budget")
+            if self.consumer == "collector" and method == "get_daily_eod_reference" and isinstance(budget, dict):
+                # Keep only the owner's aggregate measurements at refusal.
+                error.daily_wire_budget = {key: budget[key] for key in (
+                    "capacity_per_minute", "used_last_minute", "reserved_exit", "reserved_auth",
+                    "available_non_exit", "cooldown_seconds") if type(budget.get(key)) is int and budget[key] >= 0}
+                if budget.get("rate_mode") in ("FIXED", "AUTO"):
+                    error.daily_wire_budget["rate_mode"] = budget["rate_mode"]
+                if type(budget.get("cooldown_seconds")) in (int, float) and 0 <= budget["cooldown_seconds"] < 1e17:
+                    error.daily_wire_budget["cooldown_seconds"] = ceil(budget["cooldown_seconds"])
+                error.daily_asset_pending = reason == "IOL_GATEWAY_RATE_HOLD" and response.get("daily_asset_pending") is True
+            raise error
         try:
             body = {key: response[key] for key in ("consumer", "method", "arguments", "received_at", "payload")}
             aware_datetime(body["received_at"])

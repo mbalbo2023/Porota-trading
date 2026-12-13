@@ -1,17 +1,152 @@
 """Auditable discovery rotation that does not consume an IOL REST slot."""
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from itertools import zip_longest
 from uuid import uuid4
 
 from rc6_iol_intraday import FRESH_SECONDS
 from rc6_fixed_income_paper_strategy import FAMILIES as FIXED_INCOME_FAMILIES
 
 from .common import stamp
-from .routing import EQUITY_FAMILIES
+from .routing import EQUITY_FAMILIES, strategy_route
 
 
 SCHEMA = "rc6.iol-stream-coverage.v1"
 SPECIALIZED_SCANNER_FAMILIES = FIXED_INCOME_FAMILIES | {"OPCIONES"}
+
+
+def scanner_rotation(previous, generation):
+    """Resume read order from actual starts. No signal, quote or grant is reusable."""
+    state = {"generation": generation, "lanes": {}}
+    if not generation or not isinstance(previous, dict):
+        return state
+    plan = previous.get("active_plan") or {}
+    prior = plan.get("iol_read_rotation") if isinstance(plan, dict) else None
+    if not isinstance(prior, dict) or prior.get("generation") != generation:
+        return state
+    if prior.get("last_native_family") in SPECIALIZED_SCANNER_FAMILIES:
+        state.update(last_native_family=prior["last_native_family"],
+                     equity_due=prior.get("equity_due") is True)
+    lanes = prior.get("lanes")
+    if isinstance(lanes, dict):
+        for name, lane in lanes.items():
+            if not isinstance(lane, dict) or not isinstance(lane.get("after"), dict):
+                continue
+            after = {family: tuple(key) for family, key in lane["after"].items()
+                     if isinstance(key, (tuple, list)) and len(key) == 5 and key[1] == family
+                     and all(isinstance(part, str) for part in key)}
+            if after and lane.get("family") in after:
+                state["lanes"][name] = {"family": lane["family"], "after": after}
+    scan = previous.get("paper_family_scan")
+    outcomes = scan.get("outcomes") if isinstance(scan, dict) else None
+    if not isinstance(outcomes, list):
+        return state
+    opening = set(map(tuple, plan.get("opening_identities", ())))
+    turn = plan.get("iol_specialized_turn") or {}
+    for row in outcomes:
+        if not isinstance(row, dict) or row.get("read_started") is not True:
+            continue
+        key = row.get("identity")
+        if not isinstance(key, (tuple, list)) or len(key) != 5 or not all(isinstance(x, str) for x in key):
+            continue
+        request = (key[0], key[1], key[4])
+        priority = row.get("priority")
+        if priority not in ("HOT", "WARM", "STRATEGY_HOT"):
+            continue
+        if request == tuple(turn.get("planned") or ()) and turn.get("family") in SPECIALIZED_SCANNER_FAMILIES:
+            state.update(last_native_family=turn["family"], equity_due=True)
+            # A parent read prepares the option. The option's own identity
+            # must not be advanced until the option was actually requested.
+            if request == tuple(turn.get("candidate") or ()):
+                native = state["lanes"].setdefault("NATIVE", {"after": {}})
+                native["family"] = key[1]
+                native["after"][key[1]] = tuple(key)
+            # Native turns must not overwrite the ordinary rotation cursor.
+            continue
+        if key[1] in EQUITY_FAMILIES:
+            state["equity_due"] = False
+        if row.get("equity_priority"):
+            name = "EQUITY_" + priority
+        else:
+            name = ("OPENING_" if request in opening else "WS_") + priority
+        lane = state["lanes"].setdefault(name, {"after": {}})
+        lane["family"] = key[1]
+        lane["after"][key[1]] = tuple(key)
+    return state
+
+
+def fair_reads(requests, identities, plan, lane):
+    """Round robin only within one priority class and only over current candidates."""
+    state = plan.get("iol_read_rotation", {}).get("lanes", {}).get(lane, {})
+    by_family = defaultdict(list)
+    for request in requests:
+        by_family[request[1]].append(request)
+    families = list(by_family)
+    if state.get("family"):
+        families.sort()
+        start = bisect_right(families, state["family"])
+        families = families[start:] + families[:start]
+    for family, items in by_family.items():
+        anchor = state.get("after", {}).get(family)
+        if anchor:
+            items.sort(key=identities.__getitem__)
+            start = bisect_right([identities[request] for request in items], tuple(anchor))
+            by_family[family] = items[start:] + items[:start]
+    return [request for batch in zip_longest(*(by_family[f] for f in families))
+            for request in batch if request is not None]
+
+
+def scanner_turns(outcomes, plan):
+    """Reconcile one scanner outcome per selected request, separate from signal and fill."""
+    by_family = defaultdict(Counter)
+    opening = set(map(tuple, plan.get("iol_recurring_turns", plan.get("opening_identities", ()))))
+    specialist = set(map(tuple, plan.get("iol_specialized_openings", ())))
+    equities = {tuple(row["identity"]) for row in plan.get("iol_equity_turns", ())}
+    deferred = set(map(tuple, plan.get("iol_signal_budget", {}).get("deferred_recurring", ())))
+    excluded = {tuple(row["identity"]): row["reason"] for row in plan.get("iol_equity_exclusions", ())}
+    for row in outcomes:
+        request = tuple(row["request"])
+        family = request[1]
+        row["engine"] = strategy_route(family)["engine"]
+        row["planned_turn"] = ("EXIT" if row["priority"] == "OPENED_CRITICAL" else
+                               "RECURRING" if request in opening else
+                               "SPECIALIZED" if request in specialist else
+                               "EQUITY_HOT" if tuple(row.get("identity") or ()) in equities else "OBSERVATION")
+        if request in deferred:
+            row["budget_cause"] = "IOL_RECURRING_TURN_DEFERRED"
+        elif row.get("scanner_reason") == "COLD_DISCOVERY_NO_SIGNAL_BUDGET":
+            if family in EQUITY_FAMILIES:
+                reasons = plan.get("iol_shadow_selection", {}).get("reason_codes") or []
+                row["budget_cause"] = excluded.get(tuple(row.get("identity") or ())) or (
+                    reasons[0] if reasons else "IOL_EQUITY_HOT_TURN_UNVERIFIED")
+            else:
+                row["budget_cause"] = "IOL_SPECIALIZED_TURN_UNAVAILABLE"
+        stage = row["stage"]
+        if stage != "PAPER_ENTRY" or "allow_new_openings" not in row:
+            turn = ("DEFERRED" if stage == "BEFORE_REST" else
+                    "NOT_DISPATCHED" if stage == "NOT_DISPATCHED" else "REJECTED")
+        elif row.get("decision_state") in ("POSITION_ALREADY_OPEN", "EXIT_HANDLED"):
+            turn = "POSITION_MANAGEMENT"
+        elif row.get("observation_only"):
+            turn = "OBSERVATION_ONLY"
+        elif row["allow_new_openings"]:
+            turn = "ENTRY_EVALUATION" if row.get("fresh_pair") else "PAIR_UNVERIFIED"
+        else:
+            turn = "BLOCKED"
+        row["scanner_turn"] = turn
+        row["first_veto"] = (row.get("scanner_reason")
+            or (row["reason"] if row["reason"] != "PAPER_BROKER_CALLED" else None)
+            or row.get("signal_veto") or row.get("gate_veto"))
+        counts = by_family[family]
+        counts[turn] += 1
+        for name, present in (("DECISIONS", row.get("decision_state") == "RECORDED"),
+                              ("OBSERVED_BUY", row.get("observed_action") == "BUY"),
+                              ("NATIVE_BUY", row.get("action") == "BUY"),
+                              ("GATES", bool(row.get("gate_id"))),
+                              ("BUY_SIMULATED", row.get("fill_state") == "BUY_SIMULATED")):
+            if present:
+                counts[name] += 1
+    return {family: dict(values) for family, values in by_family.items()}
 
 
 def stream_priorities(rows, *, at, confirmed=None):
@@ -40,20 +175,37 @@ def stream_priorities(rows, *, at, confirmed=None):
     return priorities
 
 
-def _assign_signal_observations(plan, fresh_requests):
+def assign_signal_observations(plan, fresh_requests):
     opening = set(map(tuple, plan["opening_identities"]))
-    pinned = set(map(tuple, plan["pinned"]))
+    pinned = set(map(tuple, plan.get("pinned", ())))
     requests = [tuple(scope["request"]) for scope in plan["read_scopes"]]
     fresh = set(fresh_requests)
-    observations = [request for request in requests if request in fresh and request not in opening
+    recurring = [request for request in requests if request in opening and request not in pinned]
+    slots = plan["warm_slots"] if plan["feasible"] is True else 0
+    # A later equity ranking or cold substitution must retain already funded
+    # native and recurring reads and cannot spend a HOT turn twice.
+    equity = {tuple(row["identity"]) for row in plan.get("iol_equity_turns", ())}
+    hot = sum(tuple(scope["identity"]) in equity for scope in plan["read_scopes"])
+    native = set(map(tuple, plan.get("iol_specialized_openings", ()))) & fresh & set(requests)
+    prior = set(map(tuple, plan.get("iol_recurring_turns", ())))
+    recurring.sort(key=lambda request: request not in prior)
+    room = max(0, slots - hot - len(native))
+    # Membership in the window-long basket is not an additional service turn
+    # when the single cold read is released to live demand.
+    plan["iol_recurring_turns"] = recurring[:room]
+    funded = set(plan["iol_recurring_turns"])
+    observations = [request for request in requests if request in fresh and request not in funded
                     and request not in pinned]
     # A read already funded by the owner can produce a diagnostic signal
     # even when all recurring WARM slots belong to the opening basket.
     plan["iol_signal_observation"] = observations
-    used = len(set(requests) & (opening - pinned))
-    spare_warm = max(0, plan["warm_slots"] - used) if plan["feasible"] is True else 0
+    spare_warm = max(0, slots - len(funded) - hot)
     specialized = [request for request in observations if request[1] in SPECIALIZED_SCANNER_FAMILIES]
+    specialized.sort(key=lambda request: request not in native)
     plan["iol_specialized_openings"] = specialized[:spare_warm]
+    plan["iol_signal_budget"] = {"slots": slots, "recurring": len(funded),
+                                 "specialized": len(plan["iol_specialized_openings"]),
+                                 "equity_hot": hot, "deferred_recurring": recurring[room:]}
 
 
 def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirmed=None,
@@ -76,6 +228,15 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
     free = len(symbols) - len(pinned) - len(protected)
     ranked = sorted((r for r in matched if r not in reserved),
                     key=lambda r: (adaptive and r not in opening, matched[r] != "HOT", ordered[identities[r]]))
+    if adaptive:
+        groups = defaultdict(list)
+        resumed = {tuple(row["identity"]) for row in plan.get("iol_reconsidered", ())}
+        for request in ranked:
+            name = ("OPENING_" if request in opening else "WS_") + matched[request]
+            groups[name].append(request)
+        ranked = [r for name, group in groups.items()
+                  for r in sorted(fair_reads(group, identities, plan, name),
+                                  key=lambda r: identities[r] not in resumed)]
     # Use the existing normal slot for the mature window nearest its freshness
     # deadline. Its WS receipt still has no authority to open a position.
     preferred = min((r for r in ranked if identities[r] in mature),
@@ -97,10 +258,19 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
         specialists = [request for request in ranked if request[1] in SPECIALIZED_SCANNER_FAMILIES
                        and request != preferred]
         families = sorted({request[1] for request in specialists})
-        if families:
-            index = bisect_right(families, previous_specialized_family or "")
+        rotation = plan.get("iol_read_rotation") or {}
+        equity = next((request for request in ranked if request[1] in EQUITY_FAMILIES), None)
+        if families and free == 1 and rotation.get("equity_due") and equity:
+            # When only one ordinary read fits, a permanent native backlog
+            # must not consume every visit. This is still only a read.
+            ranked.remove(equity)
+            ranked.insert(0, equity)
+        elif families:
+            index = bisect_right(families, rotation.get("last_native_family") or previous_specialized_family or "")
             family = families[index % len(families)]
-            target = next(request for request in specialists if request[1] == family)
+            candidates = [request for request in specialists if request[1] == family]
+            target = min(fair_reads(candidates, identities, plan, "NATIVE"),
+                         key=lambda request: identities[request] not in resumed)
             parent = (option_underlyings or {}).get(target)
             # Give the same turn to an exact underlying first when there is
             # a current trade to read. Its receipt still has to pass the
@@ -124,7 +294,7 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
         "priority": ("OPENED_CRITICAL" if request in pinned else selected.get(request, "DISCOVERY"))}
         for request in ordered_chosen if request in identities]
     if adaptive:
-        _assign_signal_observations(plan, matched)
+        assign_signal_observations(plan, matched)
         if preferred in chosen:
             plan["iol_mature_turn"] = preferred
     plan["iol_dynamic_selection"] = {"status": "APPLIED" if selected else "BASELINE",
@@ -249,7 +419,7 @@ def follow_fresh_discovery(active_plan, coverage, states):
             coverage["priority"] = tuple(identity if key == original else key for key in coverage["priority"])
         if active_plan.get("iol_adaptive_batch"):
             observations = active_plan.get("iol_signal_observation", ())
-            _assign_signal_observations(active_plan, (*observations, request))
+            assign_signal_observations(active_plan, (*observations, request))
         coverage["rest_followed_trade"] = identity
         return cold, request
 

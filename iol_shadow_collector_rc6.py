@@ -182,7 +182,9 @@ class CollectionPolicy:
 
 
 class CircuitOpenError(RuntimeError):
-    pass
+    def __init__(self, *args, rate_cause=None):
+        super().__init__(*args)
+        self.rate_cause = rate_cause
 
 
 class _MinuteAttempts:
@@ -342,24 +344,27 @@ class RateGovernor:
     def acquire(self, *, reserve: int = 0, admit: Callable[[], None] | None = None) -> None:
         now = self.clock()
         if now < self.open_until:
-            raise CircuitOpenError("IOL_SHADOW_CIRCUIT_OPEN")
+            raise CircuitOpenError("IOL_SHADOW_CIRCUIT_OPEN", rate_cause="CIRCUIT_OPEN")
         capacity = self.capacity_per_minute - reserve
         if capacity <= 0:
-            raise CircuitOpenError("IOL_WIRE_BUDGET_HOLD")
+            raise CircuitOpenError("IOL_WIRE_BUDGET_HOLD", rate_cause="RESERVED_CAPACITY")
         with self._admission_lock:
             self._minute.expire(now)
             delay = self._minute.wait(now, capacity)
+        minute_wait = delay
         if self.last is not None:
             delay = max(delay, self.min_interval_seconds - (now - self.last))
         if self.max_wait_seconds is not None and delay > self.max_wait_seconds:
-            raise CircuitOpenError("IOL_WIRE_BUDGET_HOLD")
+            raise CircuitOpenError("IOL_WIRE_BUDGET_HOLD", rate_cause=(
+                "MINUTE_BUDGET" if minute_wait > self.max_wait_seconds else "PACING_WAIT"))
         if delay:
             self.sleep(delay)
         now = self.clock()
         with self._admission_lock:
             self._minute.expire(now)
             if now < self.open_until or self._minute.used >= self.capacity_per_minute - reserve:
-                raise CircuitOpenError("IOL_WIRE_BUDGET_HOLD")
+                raise CircuitOpenError("IOL_WIRE_BUDGET_HOLD", rate_cause=(
+                    "CIRCUIT_OPEN" if now < self.open_until else "ADMISSION_RECHECK"))
             if admit is not None:
                 admit()  # The pacing wait may have crossed the source close.
             self._minute.record(now)

@@ -49,6 +49,20 @@ class UnderlyingEvidence:
     received_at: str
     metadata_source: str
     trades: tuple[UnderlyingTrade, ...]
+    observation_only: bool = False
+
+
+def iol_underlying_identity(symbol, candidates):
+    """An exact immediate series has priority. T+1 can only feed a SHADOW study."""
+    from rc6_ppi_option_contract_policy import OPTION_LOT_BY_UNDERLYING_FAMILY, PPI_OPTION_UNDERLYING_SETTLEMENT
+
+    rows = [tuple(key) for key in candidates if len(key) == 5 and key[0] == symbol
+            and key[1] in OPTION_LOT_BY_UNDERLYING_FAMILY and tuple(key[2:4]) == ("BYMA", "ARS")]
+    for term in (PPI_OPTION_UNDERLYING_SETTLEMENT, "A-24HS"):
+        matches = [key for key in rows if key[4] == term]
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+    return None
 
 
 @dataclass(frozen=True)
@@ -221,6 +235,12 @@ def evaluate_option_entry(
                         # decision features must remain JSON-serializable for
                         # immutable PAPER diagnostic/replay receipts.
                         expires_at=aware_datetime(contract.expires_at).isoformat())
+        if u.observation_only:
+            # A dated T+1 trend is diagnostic. Never use it to price the
+            # required immediate leg or even construct a PAPER candidate.
+            features.update(underlying_direction_aligned=aligned,
+                            execution="SHADOW_OBSERVATION_ONLY")
+            return hold("OPTION_UNDERLYING_SETTLEMENT_OBSERVATION_ONLY")
         if not aligned:
             return hold("OPTION_UNDERLYING_DIRECTIONAL_SIGNAL_NOT_READY")
 

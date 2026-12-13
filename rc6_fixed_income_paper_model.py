@@ -35,6 +35,7 @@ def policy_digest():
     return digest({"schema": SCHEMA, "schedule": debt.SCHEDULE_SHA256,
                    "schedule_supplement": debt.SUPPLEMENT_SHA256,
                    "normalized_nominals": debt.ADAPTIVE_SHA256,
+                   "schedule_review": debt.REVIEW_SHA256,
                    "issuer_checks": debt.debt_issuer.ISSUER_SHA256,
                    "market": debt.MARKET_SHA256, "max_quantity_vn": debt.MAX_QUANTITY,
                    "max_cash_ars": debt.MAX_CASH_ARS, "horizon_seconds": debt.HORIZON.total_seconds(),
@@ -101,11 +102,12 @@ def nominal_terms(identity, contract, at, *, snapshot=None, store=None):
         base = archived
     groups = debt._receipt_groups(snapshot, at)
     try:
-        terms = debt._schedule(groups.get(key, ()), snapshot.get("source"), key, base, at)
+        terms = debt._schedule(groups.get(key, ()), snapshot.get("source"), key, base, at, receipt=receipt)
     except ValueError as exc:
-        if (str(exc) == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED" and receipt and
-                receipt.get("schedule_sha256") in (debt.SUPPLEMENT_SHA256, debt.ADAPTIVE_SHA256)
-                and receipt.get("reason")):
+        # An archived rejection is itself dated evidence. The original
+        # archive can be present in the index before its collection time.
+        if (str(exc) == "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED" and receipt and receipt.get("reason")
+                and tuple(receipt["identity"]) == key and aware_datetime(receipt["known_at"]) <= at):
             raise ValueError(receipt["reason"]) from exc
         raise
     if (contract.cash_multiplier * terms["lot"] != 1 or

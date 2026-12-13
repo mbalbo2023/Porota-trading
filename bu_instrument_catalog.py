@@ -321,6 +321,8 @@ def complement_matches_primary(primary, complementary):
 
     evidence=complementary.get("identity_evidence")
     evidence=evidence if isinstance(evidence,dict) else {}
+    if evidence.get("identity_conflict"):
+        return False
     market_explicit=evidence.get("market_explicit")
     currency_explicit=evidence.get("currency_explicit")
     settlement_explicit=evidence.get("settlement_explicit")

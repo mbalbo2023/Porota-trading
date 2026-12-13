@@ -32,6 +32,10 @@ SUPPLEMENT_FILE = Path(__file__).with_name("debt_schedule_coverage_20261212.json
 SUPPLEMENT_SHA256 = "c7df5a96ef3c190c86ecf919f46fb790b5fc31f10b15b3f04977524575f628cc"
 ADAPTIVE_FILE = Path(__file__).with_name("debt_schedule_adaptive_20261212.json")
 ADAPTIVE_SHA256 = "2b8684e38584f550f4435a27b16fa9b33ea4272a855d1ce20cafd85a7874ffcf"
+REVIEW_FILE = Path(__file__).with_name("debt_schedule_coverage_20261213.json")
+REVIEW_SHA256 = "d0cda32a24c18935041d74cbfdbbe40ffc937586e35adb6779b0b838ae3a12d1"
+SUPPLEMENTS = ((SUPPLEMENT_FILE, SUPPLEMENT_SHA256), (ADAPTIVE_FILE, ADAPTIVE_SHA256),
+               (REVIEW_FILE, REVIEW_SHA256))
 OBSERVED = "OBSERVED_INPUT_MODEL"
 REPLAY = "HISTORICAL_REPLAY"
 FAMILIES = ("BONOS", "LETRAS", "OBLIGACIONES")
@@ -76,7 +80,7 @@ def _source_date(raw):
         raise ValueError("FI_SHADOW_CLOCK_OUT_OF_RANGE") from None
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=1 + len(SUPPLEMENTS))
 def _coverage(path=SCHEDULE_FILE, digest=SCHEDULE_SHA256):
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != digest:
@@ -93,14 +97,15 @@ def _coverage(path=SCHEDULE_FILE, digest=SCHEDULE_SHA256):
 def _coverage_at(at):
     """A later provider lookup cannot retroactively fill an earlier decision."""
     coverage = _coverage().copy()
-    for path, digest in ((SUPPLEMENT_FILE, SUPPLEMENT_SHA256), (ADAPTIVE_FILE, ADAPTIVE_SHA256)):
+    for path, digest in SUPPLEMENTS:
         for key, row in _coverage(path, digest).items():
             known = _source_date(row["known_at"])
             prior = coverage.get(key)
             if known > at or (prior and _source_date(prior["known_at"]) > known):
                 continue
             # An unavailable endpoint is not a contradiction of prior economics.
-            if "record" in row or not prior or "record" not in prior:
+            if ("record" in row or not prior or "record" not in prior
+                    or row.get("reason") in _FLOW_CONFLICTS.values()):
                 coverage[key] = row
     return coverage
 
@@ -157,7 +162,7 @@ def collect_debt_book(client, catalog, prior, rotation, now=None):
         if key not in witnesses:
             try:
                 base = _archived_schedule(coverage.get(key), key, at)
-                _schedule(groups.get(key, []), prior.get("source"), key, base, at)
+                _schedule(groups.get(key, []), prior.get("source"), key, base, at, receipt=coverage.get(key))
             except (KeyError, TypeError, ValueError, ArithmeticError):
                 continue
         if len(groups.get(key, [])) <= 1:
@@ -209,7 +214,14 @@ _FLOW_CONFLICTS = {
 }
 
 
-def _schedule(matched, source, key, fallback, at):
+_INCOMPLETE_REVIEW = frozenset({
+    "LOT_UNIT_UNVERIFIED", "SIMULATED_NOMINALS_UNVERIFIED", "PAYMENT_CURRENCY_UNVERIFIED",
+    "CAPTURE_CLOCK_UNVERIFIED", "CALCULATION_CLOCK_UNVERIFIED", "CALCULATION_COHORT_MISMATCH",
+    "FLOW_ROWS_UNAVAILABLE_OR_MISMATCHED", "FLOW_ROW_INVALID", "FLOW_EVIDENCE_INCOMPLETE",
+})
+
+
+def _schedule(matched, source, key, fallback, at, *, receipt=None):
     """Enforce issuer checks on the selected receipt, including archived and prior terms."""
     if fallback and len(matched) == 1:
         try:
@@ -226,11 +238,23 @@ def _schedule(matched, source, key, fallback, at):
                     if _key(matched[0]) != key:
                         raise ValueError("FI_SHADOW_SCHEDULE_IDENTITY_MISMATCH")
                     fallback = None
-    terms = _provider_schedule(matched, source, key, fallback, at)
+    terms = _provider_schedule(matched, source, key, fallback, at, receipt=receipt)
+    if (receipt and receipt.get("reason") in _FLOW_CONFLICTS.values()
+            and tuple(receipt["identity"]) == key and _source_date(receipt["known_at"]) <= at):
+        # Republishing the same disputed maturity cannot clear a conflict.
+        # A later collection time cannot refresh an older flow receipt either.
+        reviewed = _source_date(receipt["known_at"])
+        received = _source_date(terms["known_at"])
+        if terms is not fallback and matched:
+            received = _source_date(matched[0]["fixed_income_analytics"]["flows"]["received_at"])
+        if (received <= reviewed or
+                (receipt.get("analytics_maturity_date") and
+                 receipt["analytics_maturity_date"] == terms["maturity"])):
+            raise _RejectedSchedule(receipt["reason"], reviewed)
     return debt_issuer.check_terms(key, terms, at)
 
 
-def _provider_schedule(matched, source, key, fallback, at):
+def _provider_schedule(matched, source, key, fallback, at, *, receipt=None):
     """Prefer an exact, later reconciled MCP schedule when the mounted collector supplies one."""
     if not matched:
         if fallback is None:
@@ -258,6 +282,23 @@ def _provider_schedule(matched, source, key, fallback, at):
             if received <= at and (not fallback or received >= _source_date(fallback["known_at"])):
                 raise _RejectedSchedule(conflict, received)
         if fallback is None:
+            # A negative review can explain a missing schedule. It cannot
+            # replace a verified schedule or override an explicit conflict.
+            code = analytics.get("provider_flow_reason")
+            if (isinstance(code, str) and code in _INCOMPLETE_REVIEW and observed is not None
+                    and analytics.get("provider_flow_status") == "NO_VERIFICADO"
+                    and _key(matched[0]) == key and matched[0].get("source") == "IOL_COMPLEMENTARY"
+                    and matched[0].get("transport", source) == "IOL_MCP"):
+                try:
+                    received = _source_date(analytics.get("provider_flow_received_at"))
+                    captured = max(observed, received)
+                except (TypeError, ValueError, OverflowError):
+                    captured = None
+                earlier = receipt and _source_date(receipt["known_at"]) <= at
+                if (captured and captured <= at and (not earlier or (
+                        receipt.get("reason") not in _FLOW_CONFLICTS.values()
+                        and _source_date(receipt["known_at"]) < received))):
+                    raise _RejectedSchedule("FI_SHADOW_PROVIDER_" + code, captured)
             raise ValueError("FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED")
         return fallback
     if (matched[0].get("source") != "IOL_COMPLEMENTARY" or
@@ -687,7 +728,7 @@ def evaluate(sources, as_of):
     # Publish each new review, including rejections without a book. This
     # does not insert anything into the PPI catalog or authorize trading.
     for key, receipt in coverage.items():
-        if receipt["schedule_sha256"] in (SUPPLEMENT_SHA256, ADAPTIVE_SHA256):
+        if receipt["schedule_sha256"] != SCHEDULE_SHA256:
             dated_candidates.setdefault(key, _source_date(receipt["known_at"]))
     books = snapshot.get("fixed_income_shadow_books") or {}
     quoted = set()
@@ -714,7 +755,7 @@ def evaluate(sources, as_of):
             archive = _archived_schedule(receipt, key, at)
             if archive and (not base or _source_date(archive["known_at"]) > _source_date(base["known_at"])):
                 base = archive
-            terms = _schedule(groups.get(key, ()), snapshot.get("source"), key, base, at)
+            terms = _schedule(groups.get(key, ()), snapshot.get("source"), key, base, at, receipt=receipt)
             case = _row(key, day, OBSERVED, terms)
             if len(opened) > 1:
                 raise ValueError("FI_SHADOW_OPEN_CASE_AMBIGUOUS")

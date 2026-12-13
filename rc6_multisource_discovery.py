@@ -6,6 +6,7 @@ fill metadata. Discovery does not itself authorize PAPER execution.
 """
 from __future__ import annotations
 import json, os
+import unicodedata
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from hashlib import sha256
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
-from bs_instrument_contracts import family_name
+from bs_instrument_contracts import cash_currency, family_name
 
 FAMILY_SOURCE_RECORD = Path(__file__).resolve().parent / "docs/audit/RC6_FAMILY_SOURCES_2026-12-04.json"
 FAMILY_SOURCE_RECORD_SHA256 = "d17e5945e0040e9e4b64f7c46369e19c5363aefe979fbf0f575572a5100ea661"
@@ -59,16 +60,42 @@ DEFAULT_SETTLEMENT={
 MARKET_ALIAS={"BCBA":"BYMA","BYMA":"BYMA","ROFEX":"A3","A3":"A3"}
 TERM_ALIAS={"T1":"A-24HS","24HS":"A-24HS","A-24HS":"A-24HS",
             "T0":"INMEDIATA","CI":"INMEDIATA","INMEDIATA":"INMEDIATA"}
+_ACCENTS = str.maketrans("ÁÉÍÓÚ", "AEIOU")
 
 def canonical_family(value: Any) -> str:
-    try:return family_name(value)
+    # Only complete known provider labels. Preserve an unrecognized label
+    # literally instead of guessing from a partial word or a ticker.
+    original = str(value or "").strip().upper()
+    key = " ".join(unicodedata.normalize("NFC", original).split())
+    key = key.translate(_ACCENTS)
+    try:return family_name(key)
     except ValueError:
-        key=str(value or "").strip().upper()
         aliases={"TIT. PUBLICOS":"BONOS","OBL.NEG.":"OBLIGACIONES",
-                 "OBL.PYME":"OBLIGACIONES","FONDO COMÚN DE INVERSIÓN":"FCI",
+                 "OBL.PYME":"OBLIGACIONES","FONDO COMUN DE INVERSION":"FCI",
+                 "OBLIGACION":"OBLIGACIONES", "OBLIGACION NEGOCIABLE":"OBLIGACIONES",
                  "FDOS.INV":"FCI","FONDOS COTIZ.":"ETFS","LETRA / NOTA":"LETRAS",
-                 "INDICE":"INDICES"}
-        return aliases.get(key,key)
+                 "INDICE":"INDICES","INDICES":"INDICES"}
+        return aliases.get(key,original)
+
+
+def _byma_explicit_fields(row):
+    """Read economic labels only, never derive them from prices or suffixes."""
+    currencies = set()
+    for field in ("currency", "moneda", "currency_code"):
+        if row.get(field) in (None, ""):
+            continue
+        try:
+            currencies.add(cash_currency(row[field]))
+        except ValueError:
+            currencies.add(None)
+    currency = next(iter(currencies)) if len(currencies) == 1 else None
+    # Opaque numeric settlement codes are not settlement witnesses.
+    terms = {canonical_settlement(row[k]) for k in ("term", "settlement") if row.get(k)}
+    code = canonical_settlement(row.get("settlement_code"))
+    if code in TERM_ALIAS.values():
+        terms.add(code)
+    term = next(iter(terms)) if len(terms) == 1 else ("UNKNOWN" if terms else None)
+    return currency, term, len(terms) > 1 or len(currencies) > 1 or None in currencies
 
 def canonical_market(value: Any) -> str:
     raw=str(value or "").strip().upper()
@@ -179,10 +206,11 @@ def _rows(path: Path, source: str):
                 family=canonical_family(row.get("family"))
                 symbol=str(row.get("symbol") or row.get("ticker") or "").strip().upper()
                 if not family or not symbol:continue
+                currency, term, conflict = _byma_explicit_fields(row)
                 out.append({
                     "ticker":symbol,"instrument_type":family,"market":"BYMA",
-                    "currency":row.get("currency"),
-                    "settlement":canonical_settlement(row.get("term") or row.get("settlement"),family),
+                    "currency":currency,
+                    "settlement":canonical_settlement(term,family),
                     "description":str(row.get("description") or ""),
                     "source":"BYMA_PUBLIC_COMPLEMENTARY","source_channel":"BYMA_PUBLIC",
                     "observed_at":observed,
@@ -192,8 +220,9 @@ def _rows(path: Path, source: str):
                         "STRUCTURED_CAPTURE_TIMESTAMP" if capture_observed else "UNKNOWN"),
                     "identity_evidence":{
                         "market_explicit":True,
-                        "currency_explicit":bool(row.get("currency")),
-                        "settlement_explicit":bool(row.get("term") or row.get("settlement")),
+                        "currency_explicit":bool(currency),
+                        "settlement_explicit":term in TERM_ALIAS.values(),
+                        "identity_conflict":conflict,
                     },
                     "raw":row,
                 })
