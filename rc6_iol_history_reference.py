@@ -8,7 +8,7 @@ from cu_history_store_v2_hf6 import (
 )
 from rc6_multisource_discovery import canonical_family
 from rc6_iol_daily_bar import bar_interval, daily_bar_clock, session_zone
-from rc6_iol_daily_eod import (_session_rows, _values, latest_complete_session, read_session_envelope)
+from rc6_iol_daily_eod import (REFERENCE_FAMILIES, _session_rows, _values, latest_complete_session, read_session_envelope)
 
 
 SOURCE = "IOL_REST"
@@ -19,7 +19,7 @@ def ingest_daily_reference(client, store, *, symbol, family, market, start, end,
     if getattr(store, "source_reported_only", False) is not True:
         raise ValueError("IOL_HISTORY_REFERENCE_STORE_REQUIRED")
     family = canonical_family(family)
-    if family not in {"ACCIONES", "CEDEARS", "ETFS", "BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES"}:
+    if family not in REFERENCE_FAMILIES:
         raise ValueError("IOL_HISTORY_FAMILY_UNVERIFIED")
     capture = (read_session_envelope(client, symbol, market, start)
                if start == end and hasattr(client, "read_eod_session") else

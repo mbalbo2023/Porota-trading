@@ -180,7 +180,7 @@ def run_ppi_gateway_worker(store, stop):
         _run_ppi_gateway_owned_loop(store, stop)
 
 
-def iol_reference_inventory(store, *, now=None, routes=None):
+def iol_reference_inventory(store, *, now=None, routes=None, daily_only=None):
     from datetime import datetime, timezone
     from bu_instrument_catalog import iol_spot_catalog
     from rc6_iol_market_gateway import iol_gateway_identities
@@ -189,24 +189,39 @@ def iol_reference_inventory(store, *, now=None, routes=None):
     scan_keys = iol_gateway_identities(iol_spot_catalog(store, now=now, include_contracts=True))
     # Reference collection needs provider metadata for catalogue candidates before PAPER admission.
     with closing(store.connect()) as connection:
-        rows = connection.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,settlement_source
-            FROM financial_instrument_catalog WHERE status IN ('AVAILABLE','STALE')""").fetchall()
+        inventory = connection.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,settlement_source
+            FROM financial_instrument_catalog""").fetchall()
+    rows = [row for row in inventory if row[5] in ("AVAILABLE","STALE")]
     venues = {key[:3] for key in scan_keys if key[3] in {"USD_MEP", "USD_CCL"}}
     reference_keys = scan_keys | iol_gateway_identities((tuple(row[:5]) for row in rows
         if not (row[3] == "USD" and row[6] in {"IOL_COMPLEMENTARY", "BYMA_PUBLIC_COMPLEMENTARY"}
                 and tuple(row[:3]) in venues)), daily_reference=True)
+    if daily_only is not None or routes is not None:
+        from rc6_multisource_discovery import canonical_family
+        def daily_key(row):
+            return (row[0], canonical_family(row[1]), *row[2:5])
+        # Do not let complementary labels replace the currency or family of
+        # an exact native key. Daily-only additions cannot receive live reads.
+        exact = {(key[0],key[2]) for key in reference_keys}
+        extra = iol_gateway_identities((daily_key(row) for row in inventory
+            if row[5] in ("AVAILABLE","STALE","OBSERVED_SHADOW")
+            and (row[0],row[2]) not in exact), daily_reference=True)
+        if daily_only is not None:
+            daily_only.update(extra)
     if routes is not None:
         # Account for each catalog row. A route denotes which selector can
         # process such an observation, never that a source has delivered it.
-        for row in rows:
+        for row in inventory:
             family, market = row[1], row[2]
-            if family == "FCI" and market == "BYMA":
+            if row[5] not in ("AVAILABLE","STALE","OBSERVED_SHADOW"):
+                route = "OUTSIDE_REFERENCE_STATUS"
+            elif family == "FCI" and market == "BYMA":
                 route = "FUND_NAV"
             elif family == "CAUCIONES" and market == "BYMA":
                 route = "CAUCION_RATE_AND_TERM"
             elif family in {"FUTUROS", "OPCIONES"} and market in {"A3", "ROFEX"}:
                 route = "A3_CONTRACT_CLOSE"
-            elif tuple(row[:5]) in reference_keys:
+            elif daily_key(row) in reference_keys or daily_key(row) in extra:
                 route = "NATIVE_OHLCV"
             else:
                 route = "UNVERIFIED_IDENTITY"
@@ -216,9 +231,9 @@ def iol_reference_inventory(store, *, now=None, routes=None):
     return scan_keys, reference_keys, verified_t1
 
 
-def _iol_gateway_scopes(store, *, now=None):
+def _iol_gateway_scopes(store, *, now=None, daily_only=None):
     from rc6_iol_market_gateway import iol_gateway_identities
-    scan_keys, reference_keys, verified_t1 = iol_reference_inventory(store, now=now)
+    scan_keys, reference_keys, verified_t1 = iol_reference_inventory(store, now=now, daily_only=daily_only)
     opened, _ = store.exit_positions()
     # A repeated exact key still consumes a traversal for each position.
     exit_keys = tuple(key for position in opened for key in iol_gateway_identities((
@@ -234,7 +249,8 @@ def _make_iol_gateway_owner(store, socket_path):
     from rc6_iol_market_gateway import IOLMarketGateway
     from rc6_iol_trade_stream import IOLTradeStreamPool
 
-    allowed, opened, references, verified_t1 = _iol_gateway_scopes(store)
+    daily = set()
+    allowed, opened, references, verified_t1 = _iol_gateway_scopes(store,daily_only=daily)
     config = os.getenv("POROTA_IOL_REST_CONFIG")
     credentials = {"config": config} if config else {}
     setting = os.getenv("POROTA_IOL_READS_PER_MINUTE", "AUTO")
@@ -255,7 +271,7 @@ def _make_iol_gateway_owner(store, socket_path):
     return IOLMarketGateway(rest, allowed=allowed, opened=opened, socket_path=socket_path,
                             supervisor_pid=os.getppid(), trade_stream=stream,
                             scheduled_references=True, reference_allowed=references, verified_t1=verified_t1,
-                            collector_slots_per_minute=collector_slots)
+                            collector_slots_per_minute=collector_slots,daily_only=daily)
 
 
 def run_iol_gateway_worker(store, stop):
@@ -279,8 +295,10 @@ def run_iol_gateway_worker(store, stop):
                     raise RuntimeError("IOL_GATEWAY_SERVER_THREAD_EXITED")
                 if time.monotonic() >= next_scope_refresh:
                     try:
-                        allowed, opened, references, verified_t1 = _iol_gateway_scopes(store)
-                        owner.refresh_scope(allowed, opened=opened, reference_allowed=references, verified_t1=verified_t1)
+                        daily = set()
+                        allowed, opened, references, verified_t1 = _iol_gateway_scopes(store,daily_only=daily)
+                        owner.refresh_scope(allowed, opened=opened, reference_allowed=references,
+                                            verified_t1=verified_t1,daily_only=daily)
                     except sqlite3.Error as exc:
                         owner.note_scope_refresh_failed()
                         LOG.warning("IOL_GATEWAY_CATALOG_REFRESH_FAILED: %s",

@@ -578,7 +578,14 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
     if identity[1] not in EQUITY_FAMILIES and not (live_spot and metadata is not None):
         reason = reason or "IOL_SPECIALIZED_ENTRY_EVIDENCE_REQUIRED"
     quote = replace(observation.quote, opening_block_reason=reason) if reason else observation.quote
-    candle_observation = observation if not reason and identity[1] in EQUITY_FAMILIES else None
+    # Preserve each exact native trade independently of the strategy family.
+    # A reference book or an unbound identity cannot supply a trade sample.
+    from rc6_iol_market_data import SPOT
+    candle_observation = (observation if identity[1] in SPOT and not catalog_read_error
+                          and (not reason or metadata is not None)
+                          and observation.current is not None and quote.last_kind == "TRADE"
+                          and (quote.symbol, quote.asset_class, quote.market, quote.currency,
+                               quote.settlement) == tuple(identity) else None)
     if persist_iol:
         if observation_hold:
             quote = replace(quote, opening_block_reason=observation_hold)

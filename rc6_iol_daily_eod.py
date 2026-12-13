@@ -416,10 +416,14 @@ def _cohort(database, session):
             catalog_truncated = len(rows) > MAX_STEPS
             if not catalog_truncated:
                 reference.update(tuple(row) for row in rows)
-    def eligible(key):
-        return (key[1] in FAMILIES and key[3] in CURRENCIES and isinstance(key[0], str)
-                and SYMBOL.fullmatch(key[0]) is not None)
-    required, reference = {k for k in required if eligible(k)}, {k for k in reference if eligible(k)}
+    def eligible(keys):
+        from rc6_multisource_discovery import canonical_family
+        for symbol, raw_family, market, currency, term in keys:
+            family = canonical_family(raw_family)
+            if (family in FAMILIES and currency in CURRENCIES and isinstance(symbol, str)
+                    and SYMBOL.fullmatch(symbol) is not None):
+                yield symbol, family, market, currency, term
+    required, reference = set(eligible(required)), set(eligible(reference))
     targets = {}
     for key in sorted(required):
         item = targets.setdefault(key[0] + "|BCBA", {"symbol":key[0], "market":"BCBA", "keys":[], "required":True})
@@ -535,7 +539,8 @@ def _first_record(path, original, capture, target, session):
     return None
 
 
-def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS, budget_seconds=8):
+def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS, budget_seconds=8,
+             periodic=False, resume=False):
     """Resume native references under the existing owner's budget and checkpoint."""
     from iol_rest_readonly_rc6 import IOLRestError
     from rc6_iol_market_gateway import IOLGatewayReferenceClient
@@ -557,6 +562,12 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
             and isinstance(previous.get("entries"), dict) and previous.get("receipt_sha256") == digest(
                 {key: value for key, value in previous.items() if key != "receipt_sha256"}))
     keep = same_dataset and previous.get("session") == session
+    if resume and not (keep and previous.get("periodic_archive") is True
+            and previous.get("source_sha") == os.environ.get("POROTA_BUILD_SHA")
+            and HASH.fullmatch(str(previous.get("receipt_sha256")))
+            and previous.get("query_policy") == EOD_QUERY_POLICY
+            and previous.get("catalog_extension", {}).get("unqueried", 0) > 0):
+        return {"state": "NOT_DUE"}
     prior = previous["entries"] if keep else {}
     from rc6_iol_eod_catalog import Catalog
     catalog = Catalog(database, at, targets, previous if same_dataset and previous.get(
@@ -662,6 +673,7 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
     holds = Counter(entry["granularity_hold"] for entry in entries.values()
                     if entry.get("state") == "HOLD" and entry.get("granularity_hold"))
     payload = {**catalog.checkpoint(entries, observed), "schema": SCHEMA, "source": "IOL_REST", "scope": SCOPE, "session": session,
+        "periodic_archive": bool(periodic or resume),
         "query_policy": EOD_QUERY_POLICY, "granularity_holds": dict(holds),
         "paper_dataset_id": dataset, "source_cohort_sha256": target_hash,
         "known_at": at.isoformat(), "source_sha": os.getenv("POROTA_BUILD_SHA"),
@@ -682,6 +694,33 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
         raise ValueError("IOL_EOD_DATASET_CHANGED")
     _write(path, payload)
     return {key: value for key, value in payload.items() if key not in {"entries", "targets", "paper_dataset_id", "catalog_progress", "catalog_cursor"}}
+
+
+def resume_references(database, clock, *, client=None):
+    """Continue a real periodic archive only while the candle worker is idle.
+
+    Never originate a run from a release check, an old session or a dry run.
+    Revalidate under the same nonblocking producer lock. The shared Gateway
+    owns authentication, reservations and rate limits for every read.
+    """
+    now = aware_datetime(clock())
+    local = now.astimezone(TZ)
+    if (os.getenv("POROTA_RC6_MARKET_PROVIDER") != "IOL_REST"
+            or not re.fullmatch(r"[0-9a-f]{40}", os.getenv("POROTA_BUILD_SHA",""))
+            or local.hour >= 23 or local < byma_eod_publication_floor(local)
+            or not calendar.es_dia_habil_operativo(local.date())):
+        return False
+    remaining = (local.replace(hour=23,minute=0,second=0,microsecond=0) - local).total_seconds()
+    if remaining <= 5:
+        return False
+    database = checked_path(database)
+    if not receipt_path(database).is_file():
+        return False
+    result = collect(db_path=database, now=now, clock=clock, client=client, resume=True,
+                     budget_seconds=min(8, remaining-5))
+    return bool(result.get("attempted_this_run") and result.get("catalog_extension",{}).get("unqueried")
+                and not any(why.startswith(("IOL_GATEWAY_", "IOL_REST_AUTH", "IOL_REST_HTTP_429"))
+                            for why in result.get("reference_reason_counts",{})))
 
 
 def collect(*, db_path, **kwargs):

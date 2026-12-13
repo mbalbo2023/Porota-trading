@@ -139,6 +139,30 @@ def _committed_ready_cursor(target, source_id):
         return None
 
 
+def _sample_session(series, day):
+    """Project verified sample windows to the archive's ART clock only."""
+    if series.market in {"NYSE", "NASDAQ"}:
+        from am_us_equity_calendar_rc6 import (NY_TZ, REGULAR_OPEN, REGULAR_CLOSE, EARLY_CLOSE,
+            US_EQUITY_EARLY_CLOSES_2026, us_equity_business_day)
+        from types import SimpleNamespace
+        if (series.asset_class not in {"ACCIONES", "ETFS"} or series.currency != "USD"
+                or series.settlement not in {"INMEDIATA", "A-24HS"} or not us_equity_business_day(day)):
+            return None
+        end = EARLY_CLOSE if day.isoformat() in US_EQUITY_EARLY_CLOSES_2026 else REGULAR_CLOSE
+        return SimpleNamespace(regular_open=datetime.combine(day, REGULAR_OPEN, NY_TZ).astimezone(TZ).time(),
+                               regular_close=datetime.combine(day, end, NY_TZ).astimezone(TZ).time())
+    if (series.market, series.asset_class, series.currency, series.settlement) == (
+            "BYMA", "OPCIONES", "ARS", "INMEDIATA"):
+        # Preserve sampled premiums in the common verified window. The
+        # transport code of an option does not prove a late T+1 settlement.
+        from co_market_sessions_hf6 import BYMA_PAPER_SPOT
+        if day.year in calendar.ANIOS_AUDITADOS and calendar.es_dia_habil_operativo(day):
+            return BYMA_PAPER_SPOT
+        return None
+    return byma_source_session_for(day, market=series.market, family=series.asset_class,
+                                   settlement=series.settlement)
+
+
 def consolidate(source_path, history_path, *, as_of, batch_size=MAX_ROWS, free_bytes=None, before_commit=None):
     at = datetime.fromisoformat(stamp(as_of))
     local = at.astimezone(TZ)
@@ -273,9 +297,7 @@ def consolidate(source_path, history_path, *, as_of, batch_size=MAX_ROWS, free_b
                         raise ValueError('LOCAL_EOD_SOURCE_DIGEST_MISMATCH')
                     start = datetime.fromisoformat(stamp(row['bar_start'])).astimezone(TZ)
                     end = datetime.fromisoformat(stamp(row['bar_end'])).astimezone(TZ)
-                    session = byma_source_session_for(
-                        start.date(), market=series.market, family=series.asset_class,
-                        settlement=series.settlement)
+                    session = _sample_session(series, start.date())
                     valid = (session is not None and
                         series.price_kind=='TRADE_SAMPLES' and series.resolution in {'1m','5m'} and
                         series.adjustment=='RAW' and series.adjustment_basis!='UNKNOWN' and
@@ -365,7 +387,7 @@ def main():
         else:
             from rc6_iol_daily_eod import collect
             try:
-                result['iol_native_eod'] = collect(db_path=database, budget_seconds=min(8, remaining-5))
+                result['iol_native_eod'] = collect(db_path=database, budget_seconds=min(8, remaining-5), periodic=True)
             except (OSError, sqlite3.Error, ValueError) as exc:
                 result['iol_native_eod'] = {'state':'NO_VERIFICADO', 'reason':'IOL_EOD_COLLECTION_FAILED',
                                             'exception_class':type(exc).__name__}

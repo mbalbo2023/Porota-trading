@@ -41,9 +41,10 @@ def _inventory(database, now, include_candidates, routes):
             return (), overflow
         if not read.execute("SELECT 1 FROM financial_instrument_catalog LIMIT 1").fetchone():
             return (), overflow
-    scan, references, _ = iol_reference_inventory(reader, now=now, routes=routes)
+    daily = set()
+    scan, references, _ = iol_reference_inventory(reader, now=now, routes=routes, daily_only=daily)
     # A candidate row cannot widen the Gateway's current read scope.
-    return scan, references
+    return scan, references | daily
 
 
 class Catalog:

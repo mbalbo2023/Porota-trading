@@ -323,3 +323,79 @@ def test_reference_only_index_has_no_order_or_settlement_authority(tmp_path, tmp
         with pytest.raises(IOLRestError):
             collector.call("get_asset_depth", dict(symbol=key[0],market="BCBA",term="T0"))
         assert wire.calls == ["token", key[0], "bars"]
+
+
+def test_shadow_on_alias_and_missing_currency_are_visible_but_never_widen_live_scope(tmp_path,monkeypatch):
+    from bv_paper_runtime import _iol_gateway_scopes
+    from be_paper_engine import PaperStore
+    from rc6_iol_eod_catalog import Catalog
+    path=database(tmp_path,monkeypatch,(GGAL,))
+    bond=("SHADOWBOND","BONOS",*GGAL[2:])
+    note=("NOTE","ON",*GGAL[2:])
+    foreign=("TESTUS","ACCIONES","NASDAQ","USD","A-24HS")
+    bad=("UNKNOWNID","CEDEARS","BYMA","UNKNOWN","A-24HS")
+    financial(path,[GGAL,bond,note,foreign,bad])
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE financial_instrument_catalog SET status='OBSERVED_SHADOW' WHERE ticker<>'GGAL'")
+        db.execute("UPDATE financial_instrument_catalog SET status='STALE' WHERE ticker='NOTE'")
+    daily=set()
+    allowed,_,refs,t1=_iol_gateway_scopes(PaperStore(str(path)),now=AT,daily_only=daily)
+    alias=("NOTE","OBLIGACIONES",*GGAL[2:])
+    assert {alias,foreign,bond} <= daily and bad not in daily
+    assert not daily.intersection(refs|t1|allowed["scanner"]|allowed["exit_reader"])
+    catalog=Catalog(path,AT,{}, {},16)
+    assert {"NOTE|BCBA","SHADOWBOND|BCBA","TESTUS|NASDAQ"} <= set(catalog.batch)
+    assert catalog.routes=={"NATIVE_OHLCV":4,"UNVERIFIED_IDENTITY":1}
+
+
+def test_shadow_daily_gateway_refuses_depth_and_scanner(tmp_path,tmp_path_factory):
+    from tests.test_rc6_iol_migration_offhost import open_fixture_iol_gateway, _scheduled_reference_clients
+    from iol_rest_readonly_rc6 import IOLRestError
+    key=("SHADOWBOND","BONOS",*GGAL[2:])
+    with open_fixture_iol_gateway(tmp_path,tmp_path_factory,key) as (server,client,wire,_):
+        collector,_=_scheduled_reference_clients(server,client)
+        wire.now=NOW
+        server.refresh_scope({"scanner":[],"exit_reader":[]},reference_allowed=[],daily_only={key})
+        wire.responses["bars"]=dict(symbol=key[0],market="BCBA",bars=[bar(17)],total_bars=1)
+        cap=collector.call("get_daily_eod_reference",dict(symbol=key[0],market="BCBA",session=str(DAY)))
+        assert cap["type"]=="BONOS" and cap["readiness"]=="NONE"
+        with pytest.raises(IOLRestError):
+            collector.call("get_asset_depth",dict(symbol=key[0],market="BCBA",term="T1"))
+        assert wire.calls==["token",key[0],"bars"]
+        server.refresh_scope({"scanner":[],"exit_reader":[]})
+        with pytest.raises(IOLRestError):
+            collector.call("get_daily_eod_reference",dict(symbol=key[0],market="BCBA",session=str(DAY)))
+        assert len(wire.calls)==3
+
+
+def test_idle_worker_continues_only_current_postclose_batch_and_visits_every_eligible_series(tmp_path,monkeypatch):
+    from tests.test_rc6_iol_daily_eod import capture
+    path=database(tmp_path,monkeypatch,(GGAL,))
+    keys=[(f"ROW{i:03d}",f,*GGAL[2:]) for i,f in enumerate(sorted(eod.REFERENCE_FAMILIES)*9)]
+    financial(path,keys)
+    family={k[0]:k[1] for k in keys+[GGAL]}
+    family["MERV"]="ETFS"
+
+    class Source(Client):
+        def call(self,method,args):
+            self.calls.append(args["symbol"])
+            return capture(args["symbol"],at=AT,family=family[args["symbol"]])
+
+    c=Source()
+    assert not eod.resume_references(path,lambda:AT,client=c)
+    release=eod.collect(db_path=path,now=AT,client=c)
+    assert not eod.resume_references(path,lambda:AT,client=c)
+    assert len(c.calls)==release["attempted_this_run"]
+    first=eod.collect(db_path=path,now=AT,client=c,periodic=True)
+    assert not eod.resume_references(path,lambda:AT.replace(hour=13),client=c)
+    assert not eod.resume_references(path,lambda:AT.replace(hour=23),client=c)
+    assert not eod.resume_references(path,lambda:AT+timedelta(days=1),client=c)
+    assert len(c.calls)==2*eod.MAX_STEPS
+    for _ in range(9):
+        if not eod.resume_references(path,lambda:AT,client=c):
+            break
+    latest=eod.read_receipt(path,AT)
+    assert latest["catalog_extension"]["unqueried"]==latest["catalog_extension"]["held"]==0
+    assert latest["catalog_extension"]["observed"]==first["catalog_extension"]["series"]
+    assert len(c.calls)==len(set(c.calls))==len(keys)+2
+    assert latest["verified_native_series"]==1 and c.calls[0]=="GGAL"

@@ -288,7 +288,7 @@ class SampleMaterializer:
         except (sqlite3.Error, TypeError, ValueError):
             return None
 
-    def tick(self,at,*,batch_size=100):
+    def tick(self,at,*,batch_size=100,clock_fn=None):
         now=stamp(at)
         if not 1<=batch_size<=500:
             raise ValueError('Lote fuera del límite')
@@ -298,6 +298,14 @@ class SampleMaterializer:
         accepted=rejected=written=0
         with self.store.connect() as c:
             c.execute('BEGIN IMMEDIATE')
+            # The scanner may have committed while this writer waited. Only
+            # the live worker can advance the cut, and only after taking the
+            # lock. Explicit as-of reads and replays keep their original cut.
+            if clock_fn is not None:
+                locked_at=stamp(clock_fn())
+                if locked_at < now:
+                    raise ValueError('Reloj del materializador retrocedió')
+                now=locked_at
             state=c.execute('SELECT * FROM candle_worker_state WHERE id=1').fetchone()
             if state and now<state['heartbeat_at']:
                 raise ValueError('Reloj del materializador retrocedió')
@@ -326,6 +334,17 @@ class SampleMaterializer:
                     intervals=[(resolution,*bounds(event,resolution))
                                for resolution in self.resolutions]
                     for resolution,start,end in intervals:
+                        # add_quote commits the native sample in the same
+                        # transaction. Do not roll the same fact up a second
+                        # time under another source. Keep the snapshot path
+                        # if the native savepoint failed or was never used.
+                        if row['metadata_source']=='IOL_REST':
+                            native=Series(row['symbol'],row['asset_class'],row['market'],currency,row['settlement'],
+                                resolution,'IOL_REST_TRADE_SAMPLE','RAW','OBSERVED_NOMINAL_PRICE',
+                                'TRADE_SAMPLES','UNKNOWN',factor)
+                            if c.execute("""SELECT 1 FROM candle_samples WHERE series_id=? AND event_at=?
+                                AND price=? AND received_at<=?""",(native.key,event,price,now)).fetchone():
+                                continue
                         series=Series(row['symbol'],row['asset_class'],row['market'],currency,row['settlement'],
                             resolution,'PRODUCTION_PAPER_SNAPSHOTS','RAW','OBSERVED_NOMINAL_PRICE',
                             'TRADE_SAMPLES','UNKNOWN',factor)
@@ -515,8 +534,20 @@ def run_worker(store,stop,*,clock_fn):
         while not stop.is_set():
             wait_seconds = 2
             try:
-                result = worker.tick(clock_fn())
+                result = worker.tick(clock_fn(), clock_fn=clock_fn)
                 wait_seconds = result.get('next_poll_seconds', wait_seconds)
+                if 'next_poll_seconds' in result and not stop.is_set():
+                    # Only a verified empty, closed-market poll has spare
+                    # time. Finish the existing archive in bounded batches.
+                    from rc6_iol_daily_eod import resume_references
+                    try:
+                        if resume_references(store.path,clock_fn):
+                            wait_seconds = 0
+                    except (OSError, TypeError, ValueError, sqlite3.Error) as exc:
+                        # Keep the last atomic receipt and let the periodic
+                        # producer retry. Candle materialization stays live.
+                        import logging
+                        logging.getLogger(__name__).warning("IOL_EOD_RESUME_DEFERRED %s",type(exc).__name__)
             except Exception as exc:
                 worker.status(clock_fn(),'ERROR',type(exc).__name__)
             stop.wait(wait_seconds)

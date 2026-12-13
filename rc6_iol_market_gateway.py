@@ -203,6 +203,8 @@ class _CatalogScope:
     opened: tuple
     opened_digest: str
     revision: str
+    daily_only: frozenset
+    daily_symbols: dict
     state: str = "CURRENT"
 
 
@@ -267,7 +269,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
 
     def __init__(self, rest, *, allowed, socket_path, supervisor_pid, clock=None, trade_stream=None,
                  opened=(), scheduled_references=False, reference_allowed=None, verified_t1=(),
-                 collector_slots_per_minute=0):
+                 collector_slots_per_minute=0, daily_only=()):
         if (not isinstance(rest, IOLRestReadOnly) or not isinstance(rest.governor, RateGovernor)
                 or rest.governor.max_wait_seconds is None
                 or rest.governor.max_wait_seconds >= NATIVE_RPC_WAIT_SECONDS):
@@ -291,7 +293,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._exit_asset_reuses = 0
         self._scanner_wire = None
         self.trade_stream = trade_stream
-        self.refresh_scope(allowed, opened=opened, reference_allowed=reference_allowed, verified_t1=verified_t1)
+        self.refresh_scope(allowed, opened=opened, reference_allowed=reference_allowed,
+                           verified_t1=verified_t1, daily_only=daily_only)
         # The effective rate can change within the minute. Expire by native
         # attempt time so a previous rate cannot evict still-active EXIT reads.
         self._wire = deque()
@@ -310,7 +313,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
     def allowed(self):
         return self._scope.allowed
 
-    def refresh_scope(self, allowed, *, opened=(), reference_allowed=None, verified_t1=()):
+    def refresh_scope(self, allowed, *, opened=(), reference_allowed=None, verified_t1=(), daily_only=()):
         if set(allowed) != set(ROLE_PRIORITIES):
             raise ValueError("IOL_GATEWAY_ROLE_SCOPE_REQUIRED")
         scoped = {role: frozenset(_identity(key) for key in keys) for role, keys in allowed.items()}
@@ -318,13 +321,14 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         scoped["exit_reader"] |= frozenset(opened)
         references = scoped["scanner"] if reference_allowed is None else frozenset(
             _identity(key, daily_reference=True) for key in reference_allowed)
+        daily_only = frozenset(_identity(key,daily_reference=True) for key in daily_only)
         verified_t1 = frozenset(k for k in references.intersection(verified_t1) if k[1] in SPOT)
         exit_round_calls = len(ROLE_ENDPOINTS["exit_reader"]) * max(1, len(opened))
         planned_exit_calls = exit_wire_demand(len(opened))
         previous = self._scope
         if (previous is not None and previous.allowed == scoped
                 and previous.reference_allowed == references and previous.verified_t1 == verified_t1
-                and previous.opened == opened):
+                and previous.opened == opened and previous.daily_only == daily_only):
             with self._scope_lock:
                 if previous.state != "CURRENT":
                     self._scope = replace(previous, state="CURRENT")
@@ -339,15 +343,22 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         reference_symbols = defaultdict(list)
         for key in references:
             reference_symbols[(key[0], MARKETS[key[2]])].append(key)
+        daily_symbols = defaultdict(list)
+        for key in daily_only:
+            daily_symbols[(key[0], MARKETS[key[2]])].append(key)
+        # A shadow-only identity never changes a live reference.
+        daily_symbols.update(reference_symbols)
         stream_identities = {transport: keys[0] for transport, keys in by_transport.items() if len(keys) == 1}
         stream_keys = {identity: transport for transport, identity in stream_identities.items()}
         opened_digest = exit_scope_digest(opened)
         revision = _sha({"allowed": {role: sorted(keys) for role, keys in scoped.items()},
                          "references": sorted(references), "verified_t1": sorted(verified_t1),
+                         "daily_only": sorted(daily_only),
                          "planned_exit_calls": planned_exit_calls, "opened_digest": opened_digest})
         with self._scope_lock:
             self._scope = _CatalogScope(scoped, references, verified_t1, dict(reference_symbols), stream_keys, stream_identities,
-                                        exit_round_calls, planned_exit_calls, opened, opened_digest, revision)
+                                        exit_round_calls, planned_exit_calls, opened, opened_digest, revision,
+                                        daily_only, dict(daily_symbols))
             self._assets.clear()
             if previous is not None and self.trade_stream is not None:
                 retired = {key for key, identity in previous.stream_identities.items()
@@ -514,7 +525,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if consumer == "collector" and method == "get_daily_eod_reference":
             from rc6_iol_daily_eod import latest_complete_session
             scope = self._scope
-            keys = scope.reference_symbols.get((arguments["symbol"], arguments["market"]), ())
+            keys = scope.daily_symbols.get((arguments["symbol"], arguments["market"]), ())
             if scope.state != "CURRENT" or len({(key[1], key[3]) for key in keys}) != 1:
                 raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
             try:
@@ -586,7 +597,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         symbol, market = arguments["symbol"], arguments["market"]
         if method == "get_daily_eod_reference":
             from rc6_iol_daily_eod import market_capture, read_session_envelope
-            keys = self._scope.reference_symbols.get((symbol, market), ())
+            keys = self._scope.daily_symbols.get((symbol, market), ())
             if self._scope.state != "CURRENT" or len({(key[1], key[3]) for key in keys}) != 1:
                 raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
             asset = self._rest.call("get_asset_info", {"symbol": symbol, "market": market})
