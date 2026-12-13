@@ -1,4 +1,4 @@
-name: RC6 Trace residual exposure by symbol and specialization READ_ONLY
+name: RC6 Measure SQL inventory and read candle verifier READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -35,7 +35,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          test "$(date -u +%F)" = 2026-12-13
+          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-13
           test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 69a584e4cd4c38bdff57af0f68c072b371abcc31
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 93428ef39cb60035b1a8b8942430c7fee7004080
           gh run download 49154691303 --name porota-runtime-49154691303-1 --dir "$RUNNER_TEMP/rc6-attestation"
