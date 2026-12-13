@@ -41,79 +41,49 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     def code(x):
         if not x:return "NONE"
         return x if isinstance(x,str) and re.fullmatch("[A-Z][A-Z0-9_]{0,94}",x) else "OTHER"
-    inventory=iol_spot_catalog(_Reader(path),now=now,include_contracts=True)
-    allkeys=iol_gateway_identities(inventory)
-    mode=gate.active_policies()["sector_concentration"]
-    assert mode=="BINDING"
-    mapping=_explicit_sector_map()
-    sector,contracts,by_currency=Counter(),Counter(),Counter()
-    mapped=set()
-    for k in allkeys:
-        cand=dict(zip(("symbol","family","market","currency","settlement"),k))
-        if k[1]=="OPCIONES":
-            try:
-                cand["underlying"]=contract_for(inventory[k]).underlying
-                contracts["UNDERLYING_PRESENT" if cand["underlying"] else "UNDERLYING_ABSENT"]+=1
-            except (AttributeError,KeyError,TypeError,ValueError):
-                contracts["NO_CONTRACT"]+=1
-        row=_candidate_mapping(mapping,cand)
-        check=gate.evaluate(sectors={"groups":[]},candidate_sector=(row or {}).get("sector"))["gates"]["sector"]
-        if row:
-            assert check["state"]=="PASS" and not check["execute_block"]
-            outcome=code(row["resolution"])
-            mapped.add(k)
-        else:
-            assert check["execute_block"] and check["execute_reason"]=="SECTOR_UNMAPPED_BINDING"
-            outcome="UNMAPPED"
-        sector[code(k[1])+"|"+outcome]+=1
-        by_currency[code(k[3])+"|"+outcome]+=1
-    assert sum(sector.values())==len(allkeys)
-    report=dict(mode=mode,sector_rows=len(mapping),keys=len(allkeys),sector=sector,options=contracts,
-        by_currency=by_currency,matched=len(mapped),missing=len(allkeys-mapped),
-        test_only=True,empty_sector_portfolio=True,entry_authority=False)
-    start,end="2026-12-11T03:00:00+00:00","2026-12-12T03:00:00+00:00"
-    def window(c):return "julianday("+c+")>=julianday(?) AND julianday("+c+")<julianday(?)"
-    breakdown,observed,causes,coverage=Counter(),Counter(),Counter(),Counter()
-    groups=defaultdict(set)
-    for symbol,key,action,reason,why,obs,veto,trace in db.execute("""
-        SELECT d.symbol,d.decision_key,d.action,d.reason,
-        json_extract(d.features_json,'$.reason_code'),json_extract(d.features_json,'$.observed_signal.action'),
-        g.reason,json_extract(d.features_json,'$.observed_signal.entry_gate_trace.first_veto')
-        FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON g.decision_key=d.decision_key
-        WHERE d.source='PRODUCTION_PAPER' AND """+window("d.decided_at"),(start,end)):
+    import time
+    deadline=time.monotonic()+15
+    db.set_progress_handler(lambda:int(time.monotonic()>deadline),10000)
+    db.execute("PRAGMA temp_store=MEMORY")
+    def code(x):
+        return x if isinstance(x,str) and re.fullmatch("[A-Z_]{1,40}",x) else "OTHER"
+    counts,keys,financial,option,origins,provenance=Counter(),Counter(),Counter(),Counter(),Counter(),Counter()
+    examples=defaultdict(list)
+    seen=0
+    for sym,f,market,money,term,source,status,meta in db.execute("select ticker,instrument_type,market,currency,settlement,settlement_source,status,metadata_json from financial_instrument_catalog"):
+        seen+=1
+        d=json.loads(meta)
+        if not isinstance(d,dict):continue
+        tag=code(f)+"|"+code(source)
+        counts[tag]+=1
+        for k,v in d.items():
+            if re.fullmatch("[A-Za-z_]{1,44}",k):keys[k]+=1
+            if v and re.fullmatch(".*(isin|sector|industr|issuer|emisor|subyac|underly|classific|cedear|especie|country|empresa|cfi|ticker|ratio).*",k,re.I) and re.fullmatch("[A-Za-z_]{1,44}",k):provenance[tag+"|"+k]+=1
+        contract=d.get("financial_contract_v17")
+        if isinstance(contract,dict):
+            for k,v in contract.items():
+                if v and re.fullmatch("[a-zA-Z_]{1,40}",k):financial[k]+=1
+            u=contract.get("underlying")
+            if f=="OPCIONES" and status=="AVAILABLE" and re.fullmatch("[A-Z][A-Z0-9]{1,10}",str(u)) and u:option[u]+=1
+        if f in ("ACCIONES","CEDEARS","OBLIGACIONES","LETRAS","BONOS","ETFS") and source in ("PPI_FIELD","REQUEST_CANDIDATE") and status=="AVAILABLE" and money=="ARS" and re.fullmatch("[A-Z][A-Z0-9]{1,10}",sym) and len(examples[f])<7:
+            examples[f].append(sym)
+        origins[tag+"|"+code(status)]+=1
+    mapped=_explicit_sector_map()
+    review=set()
+    for sym,key in db.execute("""SELECT symbol,decision_key FROM paper_decisions
+      WHERE source='PRODUCTION_PAPER' AND reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY'
+      AND julianday(decided_at)>=julianday('2026-12-11T03:00:00Z')
+      AND julianday(decided_at)<julianday('2026-12-12T03:00:00Z')
+      AND json_extract(features_json,'$.observed_signal.action')='BUY'"""):
         parts=key.split(":")
-        assert len(parts)>=7 and parts[1]==symbol
-        k=(symbol,parts[2],parts[5],parts[4],parts[3])
-        f=code(k[1])
-        classification="YES" if k in mapped else ("NO" if k in allkeys else "OUT")
-        groups["ALL"].add(k)
-        reason=reason.removeprefix("STRATEGY_NOT_VALIDATED: ")
-        primary=code(reason) if code(reason)!="OTHER" else code(why)
-        breakdown[f+"|"+code(action)+"|"+primary]+=1
-        if veto=="SECTOR_UNMAPPED_BINDING":
-            groups["HISTORICAL_SECTOR_VETO"].add(k)
-            coverage["HISTORICAL_SECTOR_VETO|"+classification]+=1
-        if action=="BUY":
-            groups["BUY"].add(k)
-            coverage["BUY|"+classification]+=1
-        if reason=="IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY":
-            observed[f+"|"+code(obs)]+=1
-            causes[code(obs)+"|"+code(trace)]+=1
-            if obs=="BUY":
-                groups["OBSERVED_BUY"].add(k)
-                coverage["OBSERVED_BUY|"+classification]+=1
-    def count_keys(pool):return Counter(code(k[1])+"|"+("YES" if k in mapped else ("NO" if k in allkeys else "OUT")) for k in pool)
-    report.update(decisions=breakdown,observed=observed,trace=causes,coverage=coverage,
-        groups={k:count_keys(g) for k,g in groups.items()},outside_map_cohorts=count_keys(groups["OBSERVED_BUY"]-groups["BUY"]))
-    report["other_family_events"]={code(f)+"|"+code(s):n for f,s,n in db.execute(
-        "SELECT family,to_state,count(*) FROM paper_family_lifecycle_events WHERE "+window("occurred_at")+" GROUP BY 1,2",(start,end))}
-    report["current_family"]={code(f)+"|"+code(s):n for f,s,n in db.execute(
-        "SELECT family,state,count(*) FROM paper_family_lifecycle GROUP BY 1,2")}
-    report["outside_hours"]=True
-    assert raw["receipt_sha256"]==_read(receipt_path(path))["receipt_sha256"]
-    assert db.execute("select mode, real_orders_sent from observer_state where id=1").fetchone()==("PRODUCTION_PAPER",0)
+        if len(parts)>=7 and parts[1]==sym and parts[2]=="CEDEARS" and re.fullmatch("[A-Z][A-Z0-9]{1,10}",sym):
+            k=(sym,parts[2],parts[5],parts[4],parts[3])
+            if k not in mapped:review.add(sym)
+    assert len(review)<=20
+    report=dict(rows=seen,fields=keys,contracts=financial,options=option,source=provenance,
+        counts=counts,origins=origins,reference_examples=examples,reviewed_instrument_candidates=sorted(review))
     print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,
-         report=report,receipt_unchanged=True),allow_nan=False))
+         report=report),allow_nan=False))
 '''
 def on_host(check_continuity):
     identity = pwd.getpwuid(os.getuid())

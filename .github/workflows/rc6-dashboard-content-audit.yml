@@ -1,4 +1,4 @@
-name: RC6 Sector mapping for all contracts and historical HOLD READ_ONLY
+name: RC6 Catalog classification field coverage READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -40,7 +40,7 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 5ee8bcba83fa273cbc801419cb6a9aa9b016e8df
           gh run download 49142115517 --name porota-runtime-49142115517-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Reconcile the sector guard and decision cohorts in read-only mode
+      - name: Count contracted source fields without raw metadata or account data
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
