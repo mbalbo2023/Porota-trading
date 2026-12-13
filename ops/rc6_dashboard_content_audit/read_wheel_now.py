@@ -27,48 +27,251 @@ import time
 from zoneinfo import ZoneInfo
 assert now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).date().isoformat()=="2026-12-13"
 assert path==OBSERVER
-report={}
-p=Path('/app/data/validation/candle_inmarket_latest.json')
-if p.is_file() and not p.is_symlink() and p.stat().st_size<65536:
-    summary=json.loads(p.read_bytes())
-    report["last_candle_evidence"]=journal_evidence(summary,IOL_SAMPLE_SOURCE)
-    report["due_seconds"]=summary.get("oldest_due_age_s") if type(summary.get("oldest_due_age_s")) in (int,float) else None
-    report["resolution_counts"]={k:v for k,v in summary.get("iol_sampled_progress",{}).items() if k in ("1m","5m") and type(v)==int}
-deadline=time.monotonic()+42
-for label,source,tables in (("observer",OBSERVER,OBSERVER_TABLES),("history",HISTORY,HISTORY_TABLES)):
-    assert not source.is_symlink()
-    with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True,timeout=.2)) as db:
-        db.execute("PRAGMA query_only=ON")
-        assert db.execute("PRAGMA query_only").fetchone()==(1,)
-        db.execute("BEGIN")
-        if label=="observer":assert db.execute("select mode, real_orders_sent from observer_state where id=1").fetchone()==("PRODUCTION_PAPER",0)
-        samples={}
-        report[label]=samples
-        def measure(k,sql,params=(),seconds=4):
-            plan=" ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN "+sql,params))
-            start=time.monotonic()
-            result,err=_bounded_query(db,deadline,sql,params,seconds=seconds)
-            evidence={"ms":round((time.monotonic()-start)*1000),"error":err,"index":"INDEX" in plan,"temp":"TEMP B-TREE" in plan}
-            if result is not None:
-                if k=="max_bar":
-                    evidence.update(market_time=datetime.fromisoformat(result[0][0]).isoformat(),rows=result[0][1])
-                elif k=="canonical":
-                    total,*by=result[0]
-                    evidence.update(rows=total,sources={label:n for label,n in zip(SOURCES,by) if n},other=total-sum(by))
-                elif k=="series" or k.startswith("groups"):
-                    evidence["sources"]={}
-                    for src,cnt in result:
-                        name=src if src in SOURCES else "OTHER"
-                        evidence["sources"][name]=evidence["sources"].get(name,0)+cnt
-                    evidence["total"]=sum(evidence["sources"].values())
-                else:evidence["rows"]=result[0][0]
-            samples[k]=evidence
-        if label=="observer":
-            measure("max_bar","SELECT MAX(bar_end),COUNT(*) FROM candle_versions",seconds=9)
-            assert db.execute("select mode, real_orders_sent from observer_state where id=1").fetchone()==("PRODUCTION_PAPER",0)
-        else:
-            counts=", ".join("COUNT(CASE WHEN source=? THEN 1 END)" for _ in SOURCES)
-            measure("canonical","SELECT COUNT(*), "+counts+" FROM history_canonical_v2",SOURCES,seconds=31)
+from scripts.rc6_iol_installed_inventory import HISTORY_SOURCE_GROUP_LIMIT, _iso, no_alias, Hold
+DATABASE_READ_SECONDS=38
+OBSERVER_READ_SECONDS=10
+def _bounded_query(connection, deadline, query, parameters=(), *, seconds=0.7):
+    until = min(deadline, time.monotonic() + seconds)
+    if time.monotonic() >= until:
+        return None, "INVENTORY_DB_QUERY_BUDGET"
+    connection.set_progress_handler(lambda: int(time.monotonic() >= until), 1000)
+    try:
+        return connection.execute(query, parameters).fetchall(), None
+    except sqlite3.Error as exc:
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT or time.monotonic() >= until:
+            return None, "INVENTORY_DB_QUERY_BUDGET"
+        return None, "INVENTORY_DB_QUERY_UNAVAILABLE"
+    finally:
+        connection.set_progress_handler(None, 0)
+
+
+def _read_query(connection, deadline, query, parameters=()):
+    return _bounded_query(connection, deadline, query, parameters)[0]
+
+
+def _scalar(connection, deadline, query, parameters=()):
+    rows = _read_query(connection, deadline, query, parameters)
+    return rows[0][0] if rows else None
+
+
+def _candle_sources(connection, deadline):
+    source = "CASE WHEN json_valid(identity_json) THEN json_extract(identity_json, '$.source') END"
+    resolution = ("CASE WHEN json_valid(identity_json) THEN CASE json_extract(identity_json, '$.resolution') "
+                  "WHEN '1m' THEN '1m' WHEN '5m' THEN '5m' WHEN '1d' THEN '1d' ELSE 'OTHER' END ELSE 'OTHER' END")
+    placeholders = ",".join("?" for _ in SOURCES)
+    label = f"CASE WHEN {source} IN ({placeholders}) THEN {source} ELSE 'OTHER' END"
+    rows, reason = _bounded_query(connection, deadline,
+        f"SELECT {resolution}, {label}, COUNT(*) FROM candle_series GROUP BY 1,2", SOURCES, seconds=1.5)
+    if rows is None:
+        return None, reason
+    return [{"resolution": resolution, "source": source, "rows": count}
+            for resolution, source, count in rows], None
+
+
+def _history_sources(connection, deadline, table, *, seconds):
+    # Group the stored source directly so SQLite can use a covering index.
+    rows, reason = _bounded_query(connection, deadline,
+        f"SELECT source, COUNT(*) FROM {table} GROUP BY source LIMIT ?",
+        (HISTORY_SOURCE_GROUP_LIMIT + 1,), seconds=seconds)
+    if rows is None:
+        return None, reason
+    if len(rows) > HISTORY_SOURCE_GROUP_LIMIT:
+        return None, "INVENTORY_HISTORY_SOURCE_GROUP_LIMIT"
+    counts = {}
+    for source, count in rows:
+        label = source if source in SOURCES else "OTHER"
+        counts[label] = counts.get(label, 0) + count
+    return [{"source": source, "rows": count} for source, count in sorted(counts.items())], None
+
+
+def _canonical_sources(connection, deadline):
+    # The canonical table has no source index. Conditional counts avoid a
+    # temporary sort of the full table and retain an exact OTHER count.
+    counts = ", ".join("COUNT(CASE WHEN source = ? THEN 1 END)" for _ in SOURCES)
+    rows, reason = _bounded_query(connection, deadline,
+        f"SELECT COUNT(*), {counts} FROM history_canonical_v2", SOURCES, seconds=DATABASE_READ_SECONDS)
+    if not rows:
+        return None, reason
+    total, *by_source = rows[0]
+    counts = [{"source": source, "rows": count} for source, count in zip(SOURCES, by_source) if count]
+    if other := total - sum(by_source):
+        counts.append({"source": "OTHER", "rows": other})
+    return counts, None
+
+
+def _observe_database(path, expected, deadline, *, observer=False):
+    try:
+        filename = no_alias(path).as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(filename, uri=True, timeout=0.2)) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            query_only = connection.execute("PRAGMA query_only").fetchone()[0] == 1
+            # The schema read fixes the WAL snapshot for every count below.
+            connection.execute("BEGIN")
+            snapshot_started = datetime.now(timezone.utc).isoformat()
+            placeholders = ",".join("?" for _ in expected)
+            tables = _read_query(connection, deadline,
+                f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})", expected)
+            if tables is None:
+                return {"state": "NO_VERIFICADO", "failure_signature": "INVENTORY_DB_SCHEMA_UNVERIFIED"}
+            present = {row[0] for row in tables}
+            counts, failures = {}, {}
+            result = {"state": "OBSERVED", "query_only": query_only,
+                      "snapshot_started_at": snapshot_started,
+                      "schema_version": _scalar(connection, deadline, "PRAGMA schema_version"),
+                      "tables_missing": sorted(set(expected) - present), "rows": counts}
+            if observer:
+                state = _read_query(connection, deadline, "SELECT mode,real_orders_sent,ppi_auth,heartbeat_at FROM observer_state WHERE id=1")
+                if state and len(state) == 1:
+                    mode, orders, ppi_auth, heartbeat = state[0]
+                    result["paper_mode"] = mode if mode == "PRODUCTION_PAPER" else None
+                    result["real_orders_sent"] = orders if type(orders) is int and orders >= 0 else None
+                    result["ppi_auth"] = ppi_auth if ppi_auth in {"NOT_ATTEMPTED", "OK", "ERROR", "COOLDOWN"} else None
+                    result["heartbeat_at"] = _iso(heartbeat)
+                else:
+                    failures["observer_state"] = "INVENTORY_OBSERVER_STATE_UNAVAILABLE"
+                rows, reason = _bounded_query(connection, deadline, "PRAGMA quick_check('observer_state')")
+                result["observer_state_quick_check"] = rows[0][0] == "ok" if rows else None
+                if reason:
+                    failures["observer_state_quick_check"] = reason
+                # Read the indexed insertion tip before scanning any large table. Revisions can
+                # append an older bar here, so only MAX(bar_end) can attest the latest market bar.
+                rows, reason = _bounded_query(connection, deadline,
+                    "SELECT bar_end FROM candle_versions ORDER BY id DESC LIMIT 1")
+                result["last_ingested_candle_at"] = _iso(rows[0][0]) if rows else None
+                if reason:
+                    failures["last_ingested_candle_at"] = reason
+                scan_last = {"market_snapshots", "candle_samples", "paper_decisions", "trade_gate_evaluations"}
+                aggregate = {"candle_versions", "candle_series"}
+            else:
+                scan_last = set()
+                aggregate = {"history_canonical_v2", "history_versions_v2"}
+
+            def count_table(table):
+                rows, reason = _bounded_query(connection, deadline, f"SELECT COUNT(*) FROM {table}", seconds=3)
+                counts[table] = rows[0][0] if rows else None
+                if reason:
+                    failures[table] = reason
+
+            def breakdown(table, field, collect):
+                rows, reason = collect() if table in present else (None, "INVENTORY_DB_TABLE_MISSING")
+                result[field] = rows
+                if rows is not None:
+                    counts[table] = sum(row["rows"] for row in rows)
+                else:
+                    failures[field] = reason
+                    if not observer:
+                        result[field + "_failure"] = reason
+
+            # Do not spend a second scan counting rows that the exact aggregates
+            # already cover. Keep small reads and any fallback in this snapshot.
+            for table in sorted(present - aggregate - scan_last):
+                count_table(table)
+            if observer:
+                breakdown("candle_series", "candle_series_by_source", lambda: _candle_sources(connection, deadline))
+                for table in sorted(present & scan_last):
+                    count_table(table)
+                # An older revision can be inserted last. The rowid tip above
+                # never substitutes for the market clock over all versions.
+                endings, reason = _bounded_query(connection, deadline,
+                    "SELECT COUNT(*), MAX(bar_end) FROM candle_versions", seconds=OBSERVER_READ_SECONDS)
+                result["latest_candle_at"] = _iso(endings[0][1]) if endings else None
+                if endings:
+                    counts["candle_versions"] = endings[0][0]
+                    if endings[0][0] and result["latest_candle_at"] is None:
+                        failures["latest_candle_at"] = "INVENTORY_DB_CLOCK_INVALID"
+                elif reason:
+                    failures["latest_candle_at"] = reason
+            else:
+                breakdown("history_versions_v2", "versions_by_source",
+                          lambda: _history_sources(connection, deadline, "history_versions_v2", seconds=4))
+                breakdown("history_canonical_v2", "canonical_by_source", lambda: _canonical_sources(connection, deadline))
+            for table in sorted((present & aggregate) - counts.keys()):
+                count_table(table)
+            if failures or result["tables_missing"] or result["schema_version"] is None:
+                result["state"] = "PARTIAL"
+            result["query_failures"] = failures
+            result["snapshot_finished_at"] = datetime.now(timezone.utc).isoformat()
+            return result
+    except (OSError, sqlite3.Error, Hold):
+        return {"state": "NO_VERIFICADO", "failure_signature": "INVENTORY_DB_READ_UNAVAILABLE"}
+
+
+def _runtime_inventory():
+    start = time.monotonic()
+    observer = _observe_database(OBSERVER, OBSERVER_TABLES, start + OBSERVER_READ_SECONDS, observer=True)
+    return {
+        "source_sha": os.getenv("POROTA_BUILD_SHA"), "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA"),
+        "python": ".".join(str(part) for part in sys.version_info[:3]), "sqlite": sqlite3.sqlite_version,
+        "observer": observer,
+        "history": _observe_database(HISTORY, HISTORY_TABLES, start + DATABASE_READ_SECONDS),
+    }
+
+
+def _evidence_row(value):
+    return value if type(value) is dict else {}
+
+
+def _complete_sqlite_inventory(inventory):
+    """Require the two independent read snapshots, including source breakdowns."""
+    from scripts.rc6_iol_installed_inventory import HISTORY_TABLES, OBSERVER_TABLES, SOURCES
+    runtime = _evidence_row(inventory.get('runtime'))
+    observer = _evidence_row(runtime.get('observer'))
+    history = _evidence_row(runtime.get('history'))
+    for result, tables in ((observer, OBSERVER_TABLES), (history, HISTORY_TABLES)):
+        rows = _evidence_row(result.get('rows'))
+        if (result.get('state') != 'OBSERVED' or result.get('query_only') is not True
+                or type(result.get('schema_version')) is not int or result.get('tables_missing') != []
+                or result.get('query_failures') != {}
+                or any(type(rows.get(t)) is not int or rows[t] < 0 for t in tables)):
+            return False
+    if (observer.get('paper_mode') != 'PRODUCTION_PAPER' or observer['rows']['observer_state'] != 1
+            or type(observer.get('real_orders_sent')) is not int or observer['real_orders_sent'] != 0
+            or observer.get('observer_state_quick_check') is not True):
+        return False
+    for key in ('latest_candle_at', 'last_ingested_candle_at'):
+        if observer['rows']['candle_versions'] > 0:
+            try:
+                if datetime.fromisoformat(observer.get(key)).tzinfo is None:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        elif key not in observer or observer[key] is not None:
+            return False
+    for result, table, field in (
+            (observer, 'candle_series', 'candle_series_by_source'),
+            (history, 'history_versions_v2', 'versions_by_source'),
+            (history, 'history_canonical_v2', 'canonical_by_source')):
+        groups = result.get(field)
+        if not isinstance(groups, list):
+            return False
+        seen, total = set(), 0
+        for group in groups:
+            item = _evidence_row(group)
+            label, count = item.get('source'), item.get('rows')
+            resolution = item.get('resolution') if result is observer else None
+            if (label not in (*SOURCES, 'OTHER') or type(count) is not int or count <= 0
+                    or result is observer and resolution not in ('1m', '5m', '1d', 'OTHER')
+                    or (label, resolution) in seen):
+                return False
+            seen.add((label, resolution))
+            total += count
+        if total != result['rows'][table]:
+            return False
+    return True
+
+
+
+start=time.monotonic()
+snap=_runtime_inventory()
+report=dict(elapsed_ms=round((time.monotonic()-start)*1000),complete=_complete_sqlite_inventory(dict(runtime=snap)),
+            code="CANDIDATE_READONLY",query_only=True)
+for name in ("observer","history"):
+    src=snap[name]
+    report[name]={k:src.get(k) for k in ("state","query_only","query_failures","rows","latest_candle_at",
+        "last_ingested_candle_at","versions_by_source","canonical_by_source","candle_series_by_source",
+        "snapshot_started_at","snapshot_finished_at") if k in src}
+assert snap["observer"]["real_orders_sent"]==0 and snap["observer"]["paper_mode"]=="PRODUCTION_PAPER"
+assert snap["history"]["query_only"] and snap["observer"]["query_only"]
 print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),allow_nan=False))
 '''
 BARS = r'''from datetime import datetime, timezone
