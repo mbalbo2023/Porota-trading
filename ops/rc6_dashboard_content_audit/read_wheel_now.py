@@ -24,6 +24,18 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.execute("PRAGMA query_only=ON")
     assert db.execute("PRAGMA query_only").fetchone()==(1,)
     assert db.execute("select mode, real_orders_sent from observer_state where id=1").fetchone()==("PRODUCTION_PAPER",0)
+    from collections import Counter
+    from rc6_iol_market_gateway import iol_gateway_identities
+    inventory={}
+    for table in ("financial_instrument_catalog","candidate_identity_v2"):
+        if not db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone()[0]:
+            continue
+        items=db.execute("SELECT ticker,instrument_type,market,currency,settlement FROM "+table+" WHERE status IN ('AVAILABLE','STALE')").fetchall()
+        identities=iol_gateway_identities(items)
+        def families(pool):
+            return dict(Counter(market+"|"+family for symbol,family,market in set(row[:3] for row in pool)
+              if all(type(s)==str and re.fullmatch("[A-Z0-9_]{1,25}",s) for s in (market,family))))
+        inventory[table]={"rows":len(items),"distinct":families(items),"gateway":families(identities)}
 info = read_receipt(path, now)
 raw = _read(receipt_path(path))
 assert info["source_sha"] == sys.argv[1] and info["receipt_sha256"] == raw["receipt_sha256"]
@@ -58,7 +70,7 @@ for symbol in ("BMA","BBAR","AL30","AL35","AO29"):
         item["session_market_match"] = (cap["symbol"],cap["market"],cap["session"]) == (symbol,"BCBA","2026-12-11")
         item["first_known_at"] = datetime.fromisoformat(entry["first_known_at"]).isoformat()
         item["record_valid"] = _read(receipt_path(path).parent/"iol_daily_eod_records"/(digest(cap)+".json")) == cap
-print(json.dumps(dict(page=0, observed_at_utc=now.isoformat(), real_orders_sent=0, query_only=True,
+print(json.dumps(dict(page=0, inventory=inventory, observed_at_utc=now.isoformat(), real_orders_sent=0, query_only=True,
     receipt=info["receipt_sha256"], required=info["verified_native_series"], references=info["reference_verified_native_series"],
     series=series, attempted=info["attempted_this_run"], pending=info["pending_series"],
     paper_entry_authority=info["paper_entry_authority"], ready_for_all=info["all_families_approved"]),allow_nan=False))
