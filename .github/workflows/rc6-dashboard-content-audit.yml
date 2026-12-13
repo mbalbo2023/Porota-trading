@@ -1,79 +1,59 @@
-name: RC6 1387 synthetic Chromium pagination offhost
+name: RC6 EOD session receipt READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
     paths: ['.github/workflows/rc6-dashboard-content-audit.yml']
+
 permissions:
   contents: read
+  actions: read
+
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+
 jobs:
-  pagination:
+  authenticated-content:
     if: >-
       github.repository == 'mbalbo2023/Porota-trading' &&
       github.ref == 'refs/heads/audit/rc6-280-integration-20261213' &&
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 6d4bda250e0bf8c744121763016f76190e9465a3
           persist-credentials: false
-      - name: Check candidate SHA and tree and prepare Chromium
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: a1f2221850e202a5607066b9986147efa3c10f18
+          path: installed-code
+          persist-credentials: false
+      - name: Check the exact installed release and pinned tree
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          test "$(git rev-parse HEAD)" = 6d4bda250e0bf8c744121763016f76190e9465a3
-          test "$(git rev-parse 'HEAD^{tree}')" = 5f17529d92889a64c09c2f22a70bf1778421b818
-          command -v google-chrome
-          python3 -m venv "$RUNNER_TEMP/pagination"
-          "$RUNNER_TEMP/pagination/bin/python" -m pip install --disable-pip-version-check -r requirements.lock.txt playwright==1.55.0
-      - name: Test navigation with a slow response, a second page, a dialog and HTTP 503
+          test "$(date -u +%F)" = 2026-12-13
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = a1f2221850e202a5607066b9986147efa3c10f18
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = f1f9267b4aeac9e4dbaae61c5696dabb69e1bc4d
+          gh run download 49102960090 --name porota-runtime-49102960090-1 --dir "$RUNNER_TEMP/rc6-attestation"
+
+      - name: Check stored native session and field types only
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
         run: |
           set -Eeuo pipefail
-          "$RUNNER_TEMP/pagination/bin/python" -B - <<'PY'
-          from playwright.sync_api import sync_playwright
-          import time, json, shutil, os
-          from scripts import rc6_dashboard_playwright_postdeploy as diag
-          from urllib.parse import urlsplit
-          with sync_playwright() as pw,pw.chromium.launch(executable_path=shutil.which('google-chrome'),args=['--disable-dev-shm-usage'])as br:
-           page=br.new_page()
-           url="http://localhost"
-           logs=[]
-           def handle(route):
-            req=route.request
-            q=urlsplit(req.url)
-            assert req.method=="GET" and q.netloc=='localhost'
-            if q.query and wait:time.sleep(wait)
-            logs.append((q.path,bool(q.query)))
-            html="""<html><body><main id="terminal-content">
-          <a href="?item=test-private&amp;offset=10" id="next">Mostrar 10 más</a>
-          <table><tbody><tr data-row="true"><td data-label="Neto">35,00 ARS</td><td data-label="Detalle"><button aria-controls="detail" data-detail-dialog="detail" onclick="document.getElementById('detail').showModal()">Detalle fila 1</button>
-          <dialog id="detail" aria-labelledby="title"><div class="dialog-heading"><h3 id="title">Detalle fila 1</h3>
-          <form method="dialog"><button type="submit">Cerrar detalle</button></form></div><div class="dialog-body"><dl class="facts"><div><dt>Neto</dt><dd>35,00 ARS</dd></div></dl></div></dialog>
-          </td></tr></tbody></table></main></body></html>"""
-            route.fulfill(status=code if q.query else 200,content_type="text/html; charset=utf-8",body=html)
-           page.route("**/*",handle)
-           with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as fp:
-            print('## PR 1387 · Chromium aislado · sin servidor ni proveedor\n\n|Ancho|Ruta|HTTP simulado|Resultado esperado cotejado|GET ms|Restaurado|\n|---|---|---|---|---|---|',file=fp)
-           for size in [(1440,900),(800,1100)]:
-            page.set_viewport_size({'width':size[0],'height':size[1]})
-            for path in ('salidas','historico','anual'):
-             for code in (200,503):
-              wait=3.25 if code==200 and path=='salidas' else 0
-              original=url+'/analitica/'+path; logs.clear()
-              page.goto(original)
-              r={'controls':{}}
-              diag._audit_next_page(page,page.locator('#next'),original,r,page.locator('#terminal-content'),[],time.monotonic()+18)
-              assert page.url==original and r['pagination_event']['restored'] and r['pagination_event']['get_status']==code
-              assert r['controls']['pagination']==('CHECKED' if code==200 else 'BLOQUEADO')
-              assert len(logs)==3 and [k[1] for k in logs]==[False,True,False],logs
-              if code==200:
-               assert all(r['later_page_details'][k]==1 for k in ('opened','labels_match','fields_match','layout_match','focus_restored')),r
-               assert r['pagination_event']['stage']=='COMPLETE'
-              if wait:assert r['pagination_event']['response_ms']>=3200
-              if code==503:assert r['pagination_event']['stage']=='VIEW'
-              assert 'test-private' not in json.dumps(r)
-              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as fp:
-               print(f"|{size[0]}|{path}|{code}|{r['controls']['pagination']}|{r['pagination_event']['response_ms']}|{r['pagination_event']['restored']}|",file=fp)
-              print(size[0],path,code,r['controls']['pagination'],r['pagination_event']['response_ms'],r['pagination_event']['restored'],flush=True)
-          PY
+          umask 077
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/receipt.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" inspect
+      - name: Publish verified structure and bar fingerprints
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-eod-${{ github.run_id }}
+          path: ${{ runner.temp }}/receipt.json
+          retention-days: 3
+          if-no-files-found: error
