@@ -8,6 +8,7 @@ from rc6_portfolio_sessions import session_diagnostics
 from .components import e, clock_text, notice
 from .datasets import paper_family_activity
 from .family_sources import FAMILIES
+from .annual import series_label
 from .projection import decimal_amount, UNKNOWN
 
 
@@ -144,9 +145,10 @@ def _series(p):
                          + (f" desde {e(row[f'from_{m}m'])}" if row.get(f"from_{m}m") else "") + "</li>"
                          for m in (1, 3, 12) if row.get(f"return_{m}m_pct") is not None)
         state = {"HISTORICO_DESACTUALIZADO": "Último cierre anterior al exigible",
+                 "SOLO_REFERENCIA": "Solo referencia, sin comparación de retornos",
                  "HISTORICO_OBSERVADO": "Serie observada", "COBERTURA_PARCIAL": "Cobertura parcial"}.get(
                      row["state"], "Revisar evidencia")
-        basis = " · ".join(e(row[k]) for k in ("instrument_type", "market", "settlement", "price_basis", "adjustment_basis"))
+        basis = " · ".join(e(series_label(k, row[k])) for k in ("instrument_type", "market", "settlement", "price_basis", "adjustment_basis"))
         observed = ""
         if row.get("return_observed_pct") is not None:
             observed = (f"<p>Tramo disponible desde {e(row['from_date'])} · "
@@ -289,7 +291,9 @@ def _tenure(p):
               "NO_ELIGIBLE_BOOK": "sin libro conciliado en la lectura", "TENURE_DEPTH": "sin profundidad",
               "TENURE_CONTRACT": "contrato ausente o distinto", "TENURE_COST": "costo sin acreditar",
               "TENURE_BOOK": "libro o mercado no apto", "TENURE_GRID": "grilla sin vigencia",
-              "SIZE_OR_CAPACITY": "caso fuera del presupuesto", "CHANGED_CONTRACT": "cambio contractual",
+              "SIZE_OR_CAPACITY": "caso fuera del presupuesto anterior", "CHANGED_CONTRACT": "cambio contractual",
+              "TENURE_CAPITAL": "identidades cuyo lote supera el capital por caso",
+              "TENURE_CAPACITY": "identidades sin espacio en el registro de seguimiento",
               "INVALID_INPUT": "dato inválido"}
     issues = " · ".join(f"{e(labels.get(k, k))} ({e(n)})" for k, n in sorted(report["issues"].items()))
     selected = []
@@ -314,10 +318,16 @@ def _tenure(p):
                      f"<p>{state} · libro {e(clock_text(mark['book_at']))} · precio {e(mark['price'])} "
                      f"· costo {e(mark['fee'])} · importe {e(mark['cash'])} {e(currency)}. "
                      f"Variación neta {_amount(r['net_pct'], percent=True)}. Libros {e(r['observations'])}.</p></details>")
-    return (start + f"<p>Corte {e(clock_text(report['as_of']))} · identidades de contado en catálogo apto "
+    months_text = "1 mes" if duration == 1 else f"{duration} meses"
+    count_text = "1 caso" if len(selected) == 1 else f"{len(selected)} casos"
+    capacity = (f"<p>Identidades registradas {e(report['reserved_identities'])}/{e(report['identity_capacity'])}. "
+                "Cada identidad reserva sus tres plazos, incluso después del cierre. "
+                "El límite corresponde al historial SHADOW.</p>"
+                if "reserved_identities" in report and "identity_capacity" in report else "")
+    return (start + capacity + f"<p>Corte {e(clock_text(report['as_of']))} · identidades de contado en catálogo apto "
             f"{e(report['eligible_identities'])} · casos actualizados en todos los plazos {e(report['updates'])}.</p>"
             + (f"<p>Exclusiones por identidad antes de abrir y por caso al revisar · {issues}.</p>" if issues else "")
-            + f"<p>Selección de {duration} mes(es) · {len(selected)} casos. Usá los filtros de series por símbolo, "
+            + f"<p>Selección de {months_text} · {count_text}. Usá los filtros de series por símbolo, "
             "familia, mercado, moneda y plazo para acotar la consulta.</p>"
             + ("<p>Se muestran los primeros 20 por identidad.</p>" if len(selected) > 20 else "")
             + "".join(cards) + "</section>")

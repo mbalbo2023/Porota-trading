@@ -1512,8 +1512,9 @@ class Projection:
             current = (freshness(quote_clock, self.now, 180) == "FRESH"
                        and freshness(family_clock, self.now, 180) == "FRESH")
             live = quote_states.get("LIVE", 0)
-            unavailable = sum(section.get("state") == "SOURCE_UNAVAILABLE"
-                              for section in sections.values())
+            missing_sections = [key for key, section in sections.items()
+                                if section.get("state") == "SOURCE_UNAVAILABLE"]
+            unavailable = len(missing_sections)
             if not quotes.get("total") and not sections:
                 state = "SOURCE_UNAVAILABLE"
             elif not current:
@@ -1532,6 +1533,21 @@ class Projection:
                                    order="last_attempt_at DESC", limit=1)
             observed = sync.rows[0] if sync.rows else {}
             breakdown = ", ".join(f"{key}={value}" for key, value in sorted(quote_states.items()))
+            # Preserve the short diagnostic (including source_sync) for existing
+            # readers. Large lists already have a complete, structured rendering.
+            diagnostic = (f"Familias {families.get('state') or UNKNOWN} · "
+                          f"reloj {family_clock or 'sin fecha publicada'} · "
+                          f"source_sync IOL: {observed.get('status') or 'SIN_FILAS'}")
+            if unavailable:
+                # Keep the inline detail below the viewer's 4,096-character expansion threshold.
+                prefix = diagnostic + " · Secciones no disponibles: "
+                names_size = sum(map(len, missing_sections)) + 2 * (unavailable - 1)
+                if len(prefix) + names_size <= 4096:
+                    diagnostic = prefix + ", ".join(missing_sections)
+                else:
+                    diagnostic += " · Ver la lista completa en Referencia por sección."
+            elif not sections:
+                diagnostic += " · Sin secciones publicadas."
             page.rows.insert(0, {"component": "IOL · caché de referencia" if iol_profile else "IOL · caché complementario",
                                  "role": "REFERENCE / OBSERVE_ONLY" if iol_profile else "COMPLEMENT / OBSERVE_ONLY",
                                  "state": state, "observed_state": quotes.get("state") or UNKNOWN,
@@ -1549,9 +1565,7 @@ class Projection:
                                  "lkg": families.get("last_known_good_at"), "scope": "IOL quotes + families (por sección)",
                                  "source": iol["source"], "decision_effect": "OBSERVE_ONLY",
                                  "reason": "El Gateway IOL acredita la fuente operativa por separado." if iol_profile else None,
-                                 "detail": f"Familias {families.get('state')}; reloj {family_clock}; secciones no disponibles: " +
-                                           (", ".join(k for k, v in sections.items() if v.get("state") == "SOURCE_UNAVAILABLE") or "ninguna") +
-                                           "; source_sync IOL: " + (observed.get("status") or "SIN_FILAS")})
+                                 "detail": diagnostic})
         if page.total == 0 or page.total is None:
             if self.offset == 0:
                 page.rows += [{"component": label, "role": role, "state": UNKNOWN, "scope": label,

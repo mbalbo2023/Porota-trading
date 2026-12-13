@@ -449,7 +449,7 @@ def render(p, destination, tab):
     if tab == "salidas":
         return _period_close_view(p)
     if tab == "historico":
-        from .annual import series_reference
+        from .annual import series_labels, series_reference
 
         local=p.local_history_summary()
         local_panel = ("<div class='notice' role='note'>Histórico local · " + unverified(
@@ -485,7 +485,7 @@ def render(p, destination, tab):
             if reference:
                 href, key, limits = reference
                 row["series_limit"] = "Pendiente acreditar " + ", ".join(limits) if limits else "Clave exacta y bases publicadas."
-                label = "Abrir serie anual de " + " · ".join(key)
+                label = "Abrir serie anual de " + " · ".join(series_labels(key))
                 series_links.append(f"<li><a href='{e(href)}'>{e(label)}</a></li>")
         if series_links:
             navigation += ("<details class='panel'><summary>Series anuales de esta página</summary><ul>"

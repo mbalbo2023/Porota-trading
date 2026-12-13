@@ -178,3 +178,102 @@ def test_tenure_reads_native_pair_without_scalping_and_does_not_revive_an_older_
         assert not snapshot()
         store.add_quote(q)
         assert len(snapshot()) == 3
+
+
+def _books_for_cohort(instant, count):
+    instruments, books = [], {}
+    sample = book(instant)
+    for index in range(count):
+        name = f"Z{index:04d}"
+        instruments.append(dict(READY, ticker=name))
+        books[(name, *KEY[1:])] = replace(sample, symbol=name, contract=replace(sample.contract, symbol=name))
+    return instruments, books
+
+
+def test_tenure_sizes_by_identity_and_keeps_all_terms_on_restart(tmp_path, monkeypatch):
+    # Regression of 1,545 eligible identities observed in the #279 inventory.
+    monkeypatch.setenv("POROTA_BUILD_SHA", "c"*40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "d"*40)
+    at = noon("2026-09-02")
+    items, quotes = _books_for_cohort(at, 1545)
+    with EvidenceFiles(tmp_path) as files:
+        tenure.publish(files, list(reversed(items)), quotes, at, "cases")
+    initial = tenure.read(tmp_path, at)
+    assert initial["issues"] == {} and initial["updates"] == 4635
+    assert len(initial["cases"]) == 4635
+    by_identity = {}
+    for row in initial["cases"].values():
+        by_identity.setdefault(tuple(row["identity"]), set()).add(row["months"])
+    assert set(by_identity) == set(quotes) and all(v == {1, 3, 12} for v in by_identity.values())
+    with EvidenceFiles(tmp_path) as files:
+        tenure.publish(files, items, quotes, at, "cases")
+    resumed = tenure.read(tmp_path, at)
+    assert resumed["updates"] == 0 and resumed["cases"] == initial["cases"]
+    assert resumed["entry_authority"] is False and resumed["real_routes_used"] == []
+
+
+def test_tenure_explains_budget_and_protects_existing_horizons(monkeypatch):
+    at, later = noon("2026-09-02"), noon("2026-10-05")
+    items, originals = _books_for_cohort(at, 2)
+    _, newer = _books_for_cohort(later, 2)
+    monkeypatch.setattr(tenure, "MAX_IDENTITIES", 1)
+    blocked = tenure.advance(None, items, originals, at, "d")
+    assert blocked["issues"] == {"TENURE_CAPACITY": 1}
+    assert len(blocked["cases"]) == 3
+    # An existing partial cohort still owns its slot. The other identity cannot take it.
+    blocked["cases"].pop(next(iter(blocked["cases"])))
+    restored = tenure.advance(blocked, items, originals, at, "d")
+    assert len(restored["cases"]) == 3
+    monkeypatch.setattr(tenure, "_limit", lambda currency: D("1"))
+    after = tenure.advance(restored, items, newer, later, "d")
+    assert after["updates"] == 3 and after["issues"] == {"TENURE_CAPITAL": 1}
+    assert [r["months"] for r in after["cases"].values() if r["state"] == "CLOSED"] == [1]
+    assert all(r["identity"][0] == "Z0000" for r in after["cases"].values())
+
+
+def test_tenure_writer_never_replaces_a_readable_cut_with_an_oversize_report(tmp_path, monkeypatch):
+    from rc6_shadow_runtime.persistence import EvidencePayloadLimit
+    at = noon("2026-09-02")
+    with EvidenceFiles(tmp_path) as files:
+        tenure.publish(files, [], {}, at, "d")
+        before = files.read(tenure.FILE)
+        existing_limit = files.payload_limit
+        monkeypatch.setattr(tenure, "REPORT_BYTES", 1024)
+        with pytest.raises(EvidencePayloadLimit):
+            tenure.publish(files, [READY], {KEY: book(at)}, at, "d")
+        assert files.read(tenure.FILE) == before
+        assert files.payload_limit == existing_limit
+        files.write("unrelated.json", {"pad": "A"*2048})
+        assert len(files.read("unrelated.json")["pad"]) == 2048
+
+
+def test_tenure_dashboard_reports_identity_slots_and_exclusion_units(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from rc6_trader_dashboard.investment import _tenure
+    monkeypatch.setenv("POROTA_BUILD_SHA", "e"*40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "f"*40)
+    monkeypatch.setattr(tenure, "MAX_IDENTITIES", 1)
+    at = noon("2026-09-02")
+    items, quotes = _books_for_cohort(at, 2)
+    page = SimpleNamespace(shadow_root=tmp_path, now=at, filters={"horizonte": "3"})
+    with EvidenceFiles(tmp_path) as files:
+        tenure.publish(files, items, quotes, at, "d")
+        html = _tenure(page)
+        assert "Identidades registradas 1/1" in html and "3 meses · 1 caso" in html
+        assert "identidades sin espacio en el registro de seguimiento (1)" in html
+        monkeypatch.setattr(tenure, "_limit", lambda currency: D("1"))
+        tenure.publish(files, items, quotes, at, "d")
+        html = _tenure(page)
+        assert "identidades cuyo lote supera el capital por caso (1)" in html
+        assert "sin espacio" not in html
+
+
+def test_publication_limit_cannot_expand_the_store_budget(tmp_path):
+    from rc6_shadow_runtime.persistence import EvidencePayloadLimit
+    with EvidenceFiles(tmp_path, payload_limit=1024) as files:
+        for bad in (0, -1, 2.5, True):
+            with pytest.raises(ValueError, match="INVALID_EVIDENCE_BUDGET"):
+                files.write("demo.json", {}, payload_limit=bad)
+        with pytest.raises(EvidencePayloadLimit):
+            files.write("demo.json", {"pad": "a"*2048}, payload_limit=tenure.REPORT_BYTES)
+        assert files.read("demo.json") is None

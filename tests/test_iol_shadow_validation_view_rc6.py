@@ -12,7 +12,7 @@ def test_view_states_observation_only_when_cache_is_missing(monkeypatch):
     html = view.render()
 
     assert "IOL — evidencia SHADOW" in html
-    assert "PPI conserva la autoridad primaria" in html
+    assert "Esta comparación no acredita la fuente de mercado instalada ni M2" in html
     assert "no puede cambiar READY/HOLD" in html
     assert "Collector pendiente" in html
     assert "CACHE_MISSING_OR_INVALID" not in html
@@ -77,7 +77,8 @@ def test_view_exposes_iol_decision_context_and_per_symbol_field_coverage(monkeyp
     assert "Último 100.00" in html and "Bid 99.00 · Ask 101.00" in html
     assert "Spread 2.02% · Var. 1.50%" in html and "Vol. dinero 250,000.00" in html
     assert "9/9 campos IOL" in html
-    assert "frescos para decisión: 1/1" in html
+    assert "Reloj de proveedor reciente en 0/1" in html
+    assert "Captura local reciente sin reloj de proveedor en 1/1" in html
     assert "No altera señales ni gates PAPER" in html
 
 
@@ -88,3 +89,32 @@ def test_view_labels_all_catalog_families_as_iol_context(monkeypatch):
     })
     html = view.render()
     assert "universo completo del catálogo" in html
+
+
+def test_shadow_clocks_need_a_zone_and_do_not_credit_local_ingest_as_source(monkeypatch):
+    from datetime import datetime, timezone
+    clock = datetime.now(timezone.utc)
+    rows = [{"state": "READY", "quote": {"provider_observed_at": clock.isoformat()}},
+            {"state": "READY", "quote": {"provider_observed_at": clock.replace(tzinfo=None).isoformat()}},
+            {"state": "READY", "captured_at": clock.isoformat()}]
+    monkeypatch.setattr(view.observation, "collect", lambda: {"state": "READY", "symbols": rows})
+    html = view.render(terminal=True, market_provider="IOL_REST")
+    assert "Reloj de proveedor reciente en 1/3" in html
+    assert "Captura local reciente sin reloj de proveedor en 1/3" in html
+    assert "frescos para decisión" not in html
+    assert "Se muestran 3 de 3" in html
+    assert "IOL REST es la fuente operativa" not in view.render(terminal=True, market_provider="UNKNOWN")
+
+
+def test_legacy_progress_and_unresolved_comparisons_never_imply_native_freshness(monkeypatch):
+    data = {"state": "READY", "symbols": [{"primary_comparison": "NEW_STATE"}],
+            "progress": {"completed": 1, "scheduled": 1, "fresh": 1}}
+    monkeypatch.setattr(view.observation, "collect", lambda: data)
+    html = view.render(terminal=True, market_provider="PPI")
+    assert "El perfil de mercado indica PPI" in html
+    assert "precio con reloj de proveedor" not in html
+    assert "1 sin base comparable" in html
+    data["progress"]["provider_fresh"] = 0
+    html = view.render(terminal=True, market_provider="IOL_REST")
+    assert "precio con reloj de proveedor ≤120 s 0/1" in html
+    assert "IOL REST es la fuente operativa de mercado" in html

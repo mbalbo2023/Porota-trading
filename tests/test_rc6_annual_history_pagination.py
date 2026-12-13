@@ -77,6 +77,9 @@ def test_route_opens_exact_contract_and_218_bar_reference_from_selector(canonica
     assert len(links) == 10 and "HISTORY_READ_ERROR" not in first
     label, ref = links[0]
     assert "Referencia del proveedor" in label and json.loads(ref["identity"])[0] == "GGAL"
+    assert "UNKNOWN" not in label and "moneda sin acreditar" in label
+    assert "plazo sin acreditar" in label and "ajuste sin acreditar" in label
+    assert ref["adjustment_basis"] == "UNKNOWN:IOL_MCP"
     detail, _ = build_page("/analitica/anual", ref, observer)
     assert all(value in detail for value in ("ANNUAL_REFERENCE_ONLY", "218 barras", "moneda", "plazo",
                                              "ajuste", "UNKNOWN:IOL_MCP", "IOL_MCP"))

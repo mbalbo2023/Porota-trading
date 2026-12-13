@@ -259,6 +259,15 @@ def _observe(db, broker, p, q, at, assessment, path, cause, prior_intent):
     crossed = point["price_state"] in ("STOP_PAPER", "TAKE_PROFIT_PAPER")
     if crossed:
         path.setdefault("first_observed_cross", {**point, "threshold_price": assessment["threshold_price"]})
+    # Price the alternative on the first distinct book AFTER the signal
+    # was known. Freeze failure too: never skip a thin book for a better one.
+    protection = path.get("protect_on_first_net_decline")
+    pending = None
+    if (not prior_intent and protection and "after_protection" not in path
+            and book > utc_microseconds(protection["evaluated_at"])):
+        pending = {"book_at": q.book_at, "signal_at": protection["evaluated_at"],
+                   "status": "NO_VERIFICADO"}
+        path["after_protection"] = pending
     if not point["market_source"]:
         path["last_status"] = "BID_SOURCE_UNVERIFIED"
         return True
@@ -268,6 +277,8 @@ def _observe(db, broker, p, q, at, assessment, path, cause, prior_intent):
         path["last_status"] = ("INSUFFICIENT_FULL_LOT_DEPTH" if str(exc) == "INSUFFICIENT_FULL_LOT_DEPTH"
                                else "FULL_LOT_MARK_UNVERIFIED")
         return True
+    if pending is not None:
+        pending.update(status="FULL_LOT_MARK", point=point)
     if crossed:
         path.setdefault("first_full_lot_cross", point)
     last = path.get("last_mark")
@@ -387,6 +398,11 @@ def settlement_comparison(db, p, reason, at, total_net):
     if protected:
         result["protective_mark_minus_actual"] = str(Decimal(protected["net_mark"]) - total_net)
         result["protective_mark_at"] = protected["book_at"]
+        later = path.get("after_protection") or {}
+        result["next_book_status"] = later.get("status", "NO_VERIFICADO")
+        if later.get("status") == "FULL_LOT_MARK":
+            result["next_book_at"] = later["point"]["book_at"]
+            result["next_book_minus_actual"] = str(Decimal(later["point"]["net_mark"]) - total_net)
     carry = db.execute("SELECT receipt_json FROM paper_spot_carry WHERE paper_id=? AND decision='CARRY'",
                        (p["paper_id"],)).fetchone()
     if carry:
