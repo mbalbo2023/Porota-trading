@@ -163,7 +163,7 @@ def _reference_arguments(role, method, arguments):
             session = date.fromisoformat(arguments["session"])
         except ValueError:
             session = None
-        if (SYMBOL.fullmatch(arguments["symbol"]) and arguments["market"] == "BCBA"
+        if (SYMBOL.fullmatch(arguments["symbol"]) and arguments["market"] in MARKETS.values()
                 and session is not None and session.isoformat() == arguments["session"]):
             return dict(arguments)
     repo_fields = {"currency", "caucion_type"}
@@ -513,7 +513,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             if scope.state != "CURRENT" or len({(key[1], key[3]) for key in keys}) != 1:
                 raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
             try:
-                complete = latest_complete_session(now)
+                complete = latest_complete_session(now, arguments["market"])
             except (KeyError, TypeError, ValueError, OSError) as exc:
                 raise IOLRestError("IOL_DAILY_VALUATION_CALENDAR_UNVERIFIED", failure_class="WIRE_WINDOW") from exc
             if complete is None or arguments["session"] != complete.isoformat():

@@ -302,3 +302,20 @@ def test_client_contract_has_no_order_methods():
     from cz_a3_cem_public_history_hf6 import A3CEMPublicReadOnlyClient
     forbidden={'send_order','new_order','replace_order','cancel_order'}
     assert not (forbidden & set(dir(A3CEMPublicReadOnlyClient)))
+
+
+@pytest.mark.parametrize("revision", [{"close":104}, {"volume":9}, {"settlement":103}, {}])
+def test_contract_close_never_resolves_two_disagreeing_rows_by_order(tmp_path, revision):
+    class Duplicated(Client):
+        def closing_prices(self, **kwargs):
+            original = super().closing_prices(**kwargs)["data"][0]
+            return {"data":[dict(original, **revision), original]}
+
+    store = make_store(tmp_path)
+    result = a3.run(store, client=Duplicated(), history_store=store, now=NOW, mode="BOOTSTRAP")
+    assert result["failed"] == bool(revision)
+    assert result["versions_appended"] == int(not revision)
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM history_canonical_v2").fetchone()[0] == int(not revision)
+        if revision:
+            assert db.execute("SELECT last_complete_day FROM a3_history_ingest_state_rc6_v2").fetchone()[0] is None

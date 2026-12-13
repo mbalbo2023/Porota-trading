@@ -180,7 +180,7 @@ def run_ppi_gateway_worker(store, stop):
         _run_ppi_gateway_owned_loop(store, stop)
 
 
-def _iol_gateway_scopes(store, *, now=None):
+def iol_reference_inventory(store, *, now=None):
     from datetime import datetime, timezone
     from bu_instrument_catalog import iol_spot_catalog
     from rc6_iol_market_gateway import iol_gateway_identities
@@ -197,6 +197,12 @@ def _iol_gateway_scopes(store, *, now=None):
                 and tuple(row[:3]) in venues))
     verified_t1 = iol_gateway_identities(tuple(row[:5]) for row in rows
         if row[2] == "BYMA" and row[4] == "A-24HS" and row[5:] == ("AVAILABLE", "PPI_FIELD"))
+    return scan_keys, reference_keys, verified_t1
+
+
+def _iol_gateway_scopes(store, *, now=None):
+    from rc6_iol_market_gateway import iol_gateway_identities
+    scan_keys, reference_keys, verified_t1 = iol_reference_inventory(store, now=now)
     opened, _ = store.exit_positions()
     # A repeated exact key still consumes a traversal for each position.
     exit_keys = tuple(key for position in opened for key in iol_gateway_identities((

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import replace
+from decimal import Decimal, InvalidOperation
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
@@ -173,6 +174,36 @@ def _range_for(mode,current,state):
     return bounded_daily_start(start,current),today
 
 
+def _distinct_closes(candles, current):
+    """One CEM close per contract and session, preserving adjustment separately."""
+    from co_market_sessions_hf6 import A3_SESSIONS
+    selected, values = {}, {}
+    for candle in candles:
+        if candle.date == current.date().isoformat():
+            product = candle.symbol.split("/")[0]
+            window = A3_SESSIONS.get(product)
+            floor = window.regular_close if window else max(w.regular_close for w in A3_SESSIONS.values())
+            if current.time() < floor:
+                continue
+        adjustment = candle.metadata.get("cem_settlement_price")
+        if adjustment not in (None, ""):
+            try:
+                adjustment = Decimal(str(adjustment))
+            except InvalidOperation:
+                raise ValueError("A3_ADJUSTMENT_INVALID") from None
+            if not adjustment.is_finite():
+                raise ValueError("A3_ADJUSTMENT_INVALID")
+        value = (candle.open, candle.high, candle.low, candle.close, candle.volume, candle.volume_kind, adjustment)
+        if values.setdefault(candle.date, value) != value:
+            raise ValueError("A3_CONFLICTING_SESSION_CLOSE")
+        old = selected.get(candle.date)
+        def order(item):
+            return (item.provider_at or "", json.dumps(item.metadata, sort_keys=True))
+        if old is None or order(candle) < order(old):
+            selected[candle.date] = candle
+    return [selected[k] for k in sorted(selected)]
+
+
 def run(store,*,client=None,history_store=None,now=None,mode='DAILY_INCREMENTAL',batch_limit=40,
         throttle_seconds=0.0,reference_only=False,target_keys=None):
     assert_cem_invariants();assert_cem_normalizer_invariants();assert_source_invariants()
@@ -279,6 +310,7 @@ def run(store,*,client=None,history_store=None,now=None,mode='DAILY_INCREMENTAL'
                     if not start.isoformat()<=candle.date<=end.isoformat(): continue
                     candles.append(candle)
                 except (TypeError,ValueError): continue
+            candles = _distinct_closes(candles, current)
             if not candles:
                 empties=_record(store,target,ledger_source,status='EMPTY_OBSERVED',day=(state or {}).get('last_complete_day'),rows=0,empty=True)
                 status='EMPTY_CONFIRMED' if empties>=2 else 'EMPTY_OBSERVED'

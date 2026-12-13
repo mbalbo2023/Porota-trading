@@ -68,6 +68,23 @@ def daily_bar_clock(row):
     return stamp
 
 
+def bar_interval(row):
+    intervals = set()
+    for key in ("interval", "granularity", "resolution", "timeframe"):
+        if key not in row:
+            continue
+        text = str(row[key]).strip().lower()
+        if text in ("d", "1d", "day", "daily"):
+            intervals.add("DAILY")
+        elif re.fullmatch(r"[1-9][0-9]*(?:s|m|h|sec|min)|intraday|minute|hour", text):
+            intervals.add("INTRADAY")
+        else:
+            raise ValueError("IOL_EOD_GRANULARITY_UNVERIFIED")
+    if len(intervals) > 1:
+        raise ValueError("IOL_EOD_GRANULARITY_UNVERIFIED")
+    return next(iter(intervals), None)
+
+
 def daily_rows_in_window(rows, start, end, received_at):
     """Validate every source clock, then select the requested ART dates.
 

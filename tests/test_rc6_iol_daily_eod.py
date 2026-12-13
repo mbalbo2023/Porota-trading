@@ -29,7 +29,7 @@ def test_completed_session_uses_real_calendar_and_postclose_floor(clock, session
 
 def capture(symbol="GGAL", *, at=AT, bars=True, family="ACCIONES", currency="ARS"):
     session = eod.latest_complete_session(at)
-    provider = datetime.combine(session, datetime.min.time(), at.tzinfo).replace(hour=17)
+    provider = datetime.combine(session, datetime.min.time(), at.tzinfo).replace(hour=18)
     asset = {"symbol": symbol, "market": "BCBA", "type": family, "currency": currency,
              "observed_at": (at-timedelta(seconds=1)).isoformat(), "description": "PRIVATE_UNUSED_TEXT"}
     raw = {"symbol": symbol, "market": "BCBA", "total_bars": int(bars), "bars": [{

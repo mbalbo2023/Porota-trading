@@ -170,29 +170,17 @@ def test_previously_held_required_series_recovers_once_and_keeps_first_known(
         assert eod._read(loc)["entries"]["BMA|BCBA"] == entry
 
 
-def test_comparison_is_time_bound_and_never_creates_a_missing_or_revised_bar(monkeypatch):
-    # Synthetic reference for a collision at the same timestamp and price.
-    correct = summary()
-    other = dict(correct, volume=50211)
-    stamp = datetime.fromisoformat(correct["datetime"])
-    asset = dict(market="BCBA", symbol="BMA", type="ACCIONES", currency="ARS")
-    target = dict(symbol="BMA", market="BCBA", keys=[EQUITY])
-    fingerprint = eod._bar_hash(asset, str(SESSION), stamp, correct)
-    memory = {"BMA|BCBA|ACCIONES|ARS|2026-12-11": fingerprint}
-    monkeypatch.setattr(eod, "_comparison_file", lambda: (NOW+timedelta(seconds=1), memory))
-    with pytest.raises(ValueError, match="CONFLICTING"):
-        capture([correct, other])
-    monkeypatch.setattr(eod, "_comparison_file", lambda: (NOW, memory))
-    for rows in ([correct, other], [other, correct]):
-        c = capture(rows)
-        assert c["session_selection"]["method"] == "IOL_DAILY_EXACT_MATCH"
-        assert c["bar"]["volume"] == "50210" and eod._valid_capture(c, target, str(SESSION), NOW)
-        c["bar"]["volume"] = "50211"
-        assert not eod._valid_capture(c, target, str(SESSION), NOW)
-    for row in (other, dict(correct, open=100), dict(correct, interval="1m"),
-                point(stamp+timedelta(seconds=1)), dict(correct, volume="50210.0000000000000000000000000001")):
-        with pytest.raises(ValueError, match="COMPARISON_MISMATCH"):
-            capture([row])
+def test_independent_sessions_do_not_require_a_release_or_a_matching_past_bar():
+    original = summary()
+    other = dict(original, volume=50211)
+    for current in (original, other):
+        for rows in ([point(START), current], [current, point(START)]):
+            c = capture(rows)
+            assert c["session_selection"]["method"] == "SESSION_SUMMARY"
+            assert c["bar"]["volume"] == str(current["volume"])
+    for rows in ([original, other], [other, original]):
+        with pytest.raises(ValueError, match="CONFLICTING"):
+            capture(rows)
     assert capture([])["state"] == "NO_BARS_RETURNED"
     assert capture([point(START-timedelta(days=1))])["bar"] is None
 

@@ -1992,6 +1992,20 @@ def test_iol_daily_ingest_preserves_canonical_history(tmp_path):
     with pytest.raises(ValueError, match="IOL_HISTORY_REFERENCE_STORE_REQUIRED"):
         ingest_daily_reference(market.rest, history, **query)
     assert transport.calls == []
+    # 23 November is a holiday. Reject both that label and a lone print
+    # from the previous completed session, then accept its native close.
+    with pytest.raises(ValueError, match="WINDOW_IN_FUTURE"):
+        ingest_daily_reference(market.rest, reference, **query)
+    query.update(start=previous.date(), end=previous.date())
+    transport.responses["bars"] = {"symbol":"GGAL", "market":"BCBA", "total_bars":1, "bars":[
+        dict(timestamp=int(previous.timestamp()), datetime=previous.isoformat(), open=100,
+             high=102, low=99, close=101, volume=200)]}
+    with pytest.raises(ValueError, match="GRANULARITY_UNVERIFIED"):
+        ingest_daily_reference(market.rest, reference, **query)
+    closing = previous.replace(hour=21, minute=0)
+    transport.responses["bars"] = {"symbol":"GGAL", "market":"BCBA", "total_bars":1, "bars":[
+        dict(timestamp=int(closing.timestamp()), datetime=closing.isoformat(), open=100,
+             high=102, low=99, close=101, volume=200)]}
     assert ingest_daily_reference(market.rest, reference, **query)["versions_appended"] == 1
     assert ingest_daily_reference(market.rest, reference, **query)["versions_appended"] == 0
     with reference.connect() as db:

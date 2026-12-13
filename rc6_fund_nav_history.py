@@ -12,7 +12,7 @@ from bs_instrument_contracts import aware_datetime
 from co_market_sessions_hf6 import TZ
 from iol_rest_readonly_rc6 import CURRENCIES, SYMBOL
 from rc6_cafci_fci_reference import FCI_COMPARISON_SHA256, dated_iol_fund_comparison, fund_class_observation
-from rc6_iol_daily_bar import (MAX_DAILY_SOURCE_ROWS, daily_rows_in_window, valid_daily_selection,
+from rc6_iol_daily_bar import (MAX_DAILY_SOURCE_ROWS, bar_interval, daily_rows_in_window, valid_daily_selection,
                                valid_normalization_diagnostic)
 
 
@@ -228,6 +228,16 @@ def market_capture(asset, raw, start, end, *, received_at):
                 ("symbol", symbol), ("market", "BCBA"), ("currency", currency))):
             raise ValueError("FCI_DAILY_BAR_IDENTITY_MISMATCH")
     selected, selection = daily_rows_in_window(raw["bars"], start, end, at)
+    if bar_interval(raw) == "INTRADAY":
+        raise ValueError("FCI_DAILY_NAV_INTERVAL_INVALID")
+    intraday = [stamp.isoformat() for _, stamp, row in selected if bar_interval(row) == "INTRADAY"]
+    if intraday:
+        daily = [item for item in selected if bar_interval(item[2]) != "INTRADAY"]
+        if {item[0] for item in daily} != {item[0] for item in selected}:
+            raise ValueError("FCI_DAILY_NAV_INTERVAL_INVALID")
+        selection.update(in_window_rows=len(daily), equivalent_rows_coalesced=
+                         len(daily)-selection["unique_selected_dates"])
+        selected = daily
     selected, selection, provisional = exact_closing_rows(selected, start, end, selection)
     groups = {}
     for key, native, bar in selected:
@@ -253,6 +263,8 @@ def market_capture(asset, raw, start, end, *, received_at):
     # The optional comparison returns None when its static receipt, date or class is unavailable.
     match = fund_class_observation(symbol, currency, at, broker_description=description)
     discarded = {"provisional_provider_clocks": provisional, "nav_window_policy": EXACT_NAV_WINDOW_POLICY} if provisional else {}
+    if intraday:
+        discarded["intraday_provider_clocks"] = sorted(intraday)
     return {"schema": SCHEMA, "source": "IOL_REST", "symbol": symbol, "market": "BCBA", "currency": currency,
             "asset_type": "FCI", "cafci_class_id": match["cafci_class_id"] if match else None,
             "class_match_sha256": FCI_COMPARISON_SHA256 if match else None,
@@ -387,8 +399,15 @@ def observed_history(history, symbol, currency, at):
                     or any(clock.astimezone(TZ).date() != day or clock > read_at
                            or valuation_complete(day, clock) for clock in clocks)):
                 raise ValueError("FCI_NAV_PROVISIONAL_CLOCKS_INVALID")
+        intraday = history.get("intraday_provider_clocks", [])
+        if not isinstance(intraday, list) or len(intraday) >= MAX_DAILY_SOURCE_ROWS:
+            raise ValueError("FCI_DAILY_NAV_INTERVAL_INVALID")
+        if intraday and (not selection or not count or any(aware_datetime(c) > read_at or
+                not history["requested_from"] <= aware_datetime(c).astimezone(TZ).date().isoformat()
+                <= history["requested_to"] for c in intraday)):
+            raise ValueError("FCI_DAILY_NAV_INTERVAL_INVALID")
         if selection is not None and not valid_daily_selection(selection, start=history.get("requested_from"),
-                end=history.get("requested_to"), selected_dates=count, provisional_rows=len(provisional)):
+                end=history.get("requested_to"), selected_dates=count, provisional_rows=len(provisional)+len(intraday)):
             raise ValueError("FCI_DAILY_HISTORY_SELECTION_INVALID")
     output = {}
     for key, mark in marks.items():

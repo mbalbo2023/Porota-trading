@@ -46,7 +46,7 @@ def test_intraday_only_wire_cannot_supply_close_or_raise_native_budget(symbol, c
 @pytest.mark.parametrize("symbol,count", SYMBOLS)
 def test_native_target_only_and_no_substitution_for_missing_session(symbol, count):
     prior = dict(bar(SESSION - timedelta(days=1)), close=101, volume=500)
-    raw = envelope(symbol, [bar(), prior])
+    raw = envelope(symbol, [dict(bar(), interval="daily"), prior])
     result = daily.market_capture(asset(symbol), raw, SESSION, received_at=NOW)
     assert result["bar"]["volume"] == "200" and result["bar"]["close"] == "100"
     assert not result["density_authority"] and result["readiness"] == "NONE"
