@@ -19,97 +19,34 @@ from scripts import rc6_dashboard_playwright_postdeploy as release
 
 JOURNALS = os.environ.get("AUDIT_SCOPE") == "JOURNALS"
 RELATED = {
-    "/sistema/scheduler?offset=20": "sistema/scheduler",
-    "/trading/cauciones?caucion_view=decisiones": "trading/cauciones",
-    "/analitica/contrafactuales?channel=momento": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=gates": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=exits": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=receipt-history": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=rendimiento": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=profiles": "analitica/contrafactuales",
+    **release.SECONDARY_ROUTES,
+    "/trading?inversion=cartera&family=FCI&horizonte=1": "trading/resumen",
+    "/trading?inversion=cartera&family=ACCIONES&q=BBAR&horizonte=3":"trading/resumen",
+    "/trading?inversion=cartera&family=CEDEARS&q=AAPL&horizonte=12":"trading/resumen",
+    "/analitica/contrafactuales?channel=receipts":"analitica/contrafactuales",
+    "/analitica/contrafactuales?channel=receipt-history":"analitica/contrafactuales",
+    "/analitica/contrafactuales?channel=rendimiento":"analitica/contrafactuales",
+    "/analitica/contrafactuales?channel=profiles":"analitica/contrafactuales",
+    "/analitica/cierre-diario?rueda=2026-12-11":"analitica/cierre-diario",
     "/universo/familias?family_view=motores": "universo/familias",
-    "/trading?family_view=shadow": "trading/resumen",
-    "/analitica/contrafactuales?channel=resultados&q=BBAR": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&engine=SCALPING": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&currency=ARS&engine=SPOT": "analitica/contrafactuales",
-    "/riesgo?caja=cobros&currency=ARS": "riesgo/resumen",
-    "/riesgo?caja=cobros&currency=USD": "riesgo/resumen",
-    "/riesgo?caja=cobros&currency=USD_MEP": "riesgo/resumen",
-    "/riesgo?caja=cobros&currency=USD_CCL": "riesgo/resumen",
-    "/instrumentos?family=ACCIONES": "instrumentos/buscador",
-    "/instrumentos?family=BONOS": "instrumentos/buscador",
-    "/instrumentos?family=CAUCIONES": "instrumentos/buscador",
-    "/instrumentos?family=CEDEARS": "instrumentos/buscador",
-    "/instrumentos?family=ETFS": "instrumentos/buscador",
-    "/instrumentos?family=FCI": "instrumentos/buscador",
-    "/instrumentos?family=FUTUROS": "instrumentos/buscador",
-    "/instrumentos?family=LETRAS": "instrumentos/buscador",
-    "/instrumentos?family=OBLIGACIONES": "instrumentos/buscador",
-    "/instrumentos?family=OPCIONES": "instrumentos/buscador",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=10": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=20": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=30": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=40": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=50": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=60": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=70": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=80": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=90": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=100": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=110": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=120": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=130": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=140": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=150": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=160": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=170": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=180": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=190": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=200": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=210": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=220": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=230": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=240": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=250": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=260": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=270": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=280": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=290": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=300": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=310": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=320": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=330": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=340": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=350": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=360": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=370": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=380": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=390": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=400": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=410": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=420": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=430": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=440": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=450": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=460": "analitica/contrafactuales",
-    "/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset=470": "analitica/contrafactuales",
-    "/trading?family_view=fuentes&family=ACCIONES": "trading/resumen",
-    "/trading?family_view=fuentes&family=CEDEARS": "trading/resumen",
-    "/trading?family_view=fuentes&family=BONOS": "trading/resumen",
-    "/trading?family_view=fuentes&family=LETRAS": "trading/resumen",
-    "/trading?family_view=fuentes&family=OBLIGACIONES": "trading/resumen",
-    "/trading?family_view=fuentes&family=ETFS": "trading/resumen",
-    "/trading?family_view=fuentes&family=OPCIONES": "trading/resumen",
-    "/trading?family_view=fuentes&family=FUTUROS": "trading/resumen",
-    "/trading?family_view=fuentes&family=CAUCIONES": "trading/resumen",
-    "/trading?family_view=fuentes&family=FCI": "trading/resumen",
-    "/universo/familias?family_view=shadow": "universo/familias",
-    "/trading?family_view=fuentes": "trading/resumen",
-    "/trading/equity-spot?offset=10": "trading/equity-spot",
-    "/trading/tesoreria?offset=10": "trading/tesoreria",
-    "/sistema/scheduler?offset=10": "sistema/scheduler",
-    "/sistema/scheduler?offset=30": "sistema/scheduler"
+    "/trading?family_view=shadow":"trading/resumen",
+    **{"/analitica/contrafactuales?channel=resultados&"+key:"analitica/contrafactuales"
+       for key in ("q=BBAR","engine=SCALPING","rueda=2026-12-11&currency=ARS&engine=SPOT")},
+    **{"/riesgo?caja=cobros&currency=" + c: "riesgo/resumen" for c in ("ARS","USD","USD_MEP","USD_CCL")},
+    **{"/instrumentos?family="+key: "instrumentos/buscador" for key in sorted(FAMILIES)},
 }
+if JOURNALS:
+    RELATED = {
+        **{execution_url("/trading",key):"trading/resumen" for key in MODEL_FAMILIES},
+        **{"/trading?family_view=fuentes&family="+key:"trading/resumen" for key in SOURCE_FAMILIES},
+        **{"/analitica/salidas?offset="+str(k):"analitica/salidas" for k in range(10,163,10)},
+        "/trading?family_view=motores&family=FCI&state=HOLD":"trading/resumen",
+        "/trading?family_view=motores&family=FCI&state=CLOSED":"trading/resumen",
+        "/trading?family_view=motores&family=FCI&state=OPEN":"trading/resumen",
+        "/trading?family_view=motores&family=FCI&state=EVALUATED":"trading/resumen",
+        "/universo/familias?family_view=shadow":"universo/familias",
+        "/trading?family_view=fuentes":"trading/resumen",
+    }
 
 def add_identity_routes(root, path, visits, chosen):
     # A real rendered catalog link supplies all five fields. Never construct
@@ -145,7 +82,6 @@ TEXT = """root => {
         progress: collect('[data-review-progress]', node => [
             node.dataset.reviewProgress, node.querySelector('[data-review-state]')?.dataset.reviewState, node.innerText]),
         clocks: collect('time', node => [node.innerText, node.dateTime]),
-        blankTimes: collect('time', node => [node.innerText, node.dateTime, node.textContent, node.getAttribute("aria-label"), node.parentElement.innerText.slice(0,180), node.getAttribute("title")]).filter(v=>!v[0]),
         tables: collect('table', table => ({
             title: table.getAttribute('aria-label') || table.querySelector('caption')?.innerText || '',
             headings: [...table.querySelectorAll('thead th')].filter(visible).map(node => node.innerText),
@@ -163,6 +99,22 @@ TEXT = """root => {
 
 def clock():
     return datetime.now(timezone.utc).isoformat()
+
+
+def nested_details(root, deadline):
+    opened=[]
+    for node in root.locator("details > summary").all():
+        if time.monotonic() >= deadline:
+            raise ValueError("DISCLOSURE_WINDOW")
+        if not node.is_visible():
+            continue
+        parent=node.locator("xpath=..")
+        if not parent.evaluate("d => d.open"):
+            node.click(timeout=1_800)
+            if not parent.evaluate("d => d.open"):
+                raise ValueError("UNCLOSED_DISCLOSURE")
+            opened.append(node)
+    return opened
 
 
 def contents(page, root, deadline):
@@ -188,7 +140,11 @@ def contents(page, root, deadline):
             if not dialog.evaluate("d => d.open && d.matches(':modal')"):
                 item["failed"].append(["DETAIL_NOT_OPEN", index])
                 continue
-            item["dialogs"].append({"label": label, "ordinal":index,"target":target, "content": dialog.evaluate(TEXT)})
+            expanded=nested_details(dialog,deadline) if dialog.locator('details').count() else []
+            item["dialogs"].append({"label": label, "ordinal":index,"target":target, "content": dialog.evaluate(TEXT),
+                                    "nested":len(expanded)})
+            for control in reversed(expanded):
+                control.click(timeout=1_800)
             close = dialog.get_by_role("button", name="Cerrar detalle", exact=True)
             if close.count() == 1:
                 close.click(timeout=1_800)
@@ -212,7 +168,10 @@ def contents(page, root, deadline):
             if not details.evaluate("d => d.open"):
                 item["failed"].append(["DISCLOSURE_NOT_OPEN", index])
                 continue
+            inner=nested_details(details,deadline) if details.locator("details").count() else []
             item["disclosures"].append(details.evaluate(TEXT))
+            for control in reversed(inner):
+                control.click(timeout=1_800)
             if not opened:
                 summary.click(timeout=1_800)
         except Error:
@@ -228,17 +187,25 @@ def read_related(page, base, path, view):
 def browse(base, captured, receipt):
     deadline = time.monotonic() + release.PROXY_SECONDS - 30
     with sync_playwright() as playwright, playwright.chromium.launch(channel="chrome") as browser:
-        context = browser.new_context(viewport={"width": 800, "height": 1100},
+        context = browser.new_context(viewport={"width": 1440, "height": 900},
                                       service_workers="block", accept_downloads=False)
         context.route("**/*", lambda route: route.continue_() if route.request.method == "GET"
                       and route.request.url.startswith(base + "/") else route.abort())
         page = context.new_page()
         page.set_default_timeout(4_500)
+        page.emulate_media(reduced_motion="reduce")
         errors = []
         page.on("pageerror", lambda _: errors.append(1))
+        def response_status(response):
+            rt=urlsplit(response.url)
+            if rt.path in ("/analitica/salidas","/analitica/historico","/analitica/anual") and response.request.resource_type=="document":
+                offset=parse_qs(rt.query).get("offset",[""])[0]
+                receipt.setdefault("analytics",[]).append([rt.path,offset if offset.isdigit() else "",response.status,response.headers.get("content-length","")])
+        page.on("response",response_status)
         page.goto(base + "/", wait_until="domcontentloaded", timeout=10_000)
         chosen = set()
-        visits = [(path,view,True) for path,view in RELATED.items()]
+        visits = [] if JOURNALS else [(path, view, False) for path, view in release.CANONICAL_PATHS.items()]
+        visits.extend((path, view, True) for path, view in RELATED.items() if path not in release.CANONICAL_PATHS)
         seen = set(x[0] for x in visits)
         results = "/analitica/contrafactuales"
         visited_offsets = {0}
@@ -264,19 +231,94 @@ def browse(base, captured, receipt):
                 if path.startswith("/instrumentos?family="):
                     add_identity_routes(root, path, visits, chosen)
                     receipt["views_expected"] = len(visits)
+                if path == "/analitica/anual":
+                    for href in root.locator("a[href^='/analitica/anual?identity=']").evaluate_all(
+                            "links => links.map(link => link.getAttribute('href')).slice(0,10)"):
+                        target = urlsplit(href)
+                        if (not target.netloc and not target.scheme and target.path == path and href not in seen
+                                and len(href) <= 2500 and len(visits)<860):
+                            seen.add(href)
+                            visits.append((href, "analitica/anual", True))
+                            receipt["views_expected"]=len(visits)
                 header = page.locator("#terminal-header")
                 item = {"path": path, "observed_at": clock(), "declared_view": root.get_attribute("data-view"),
                         "header": header.evaluate(TEXT), **contents(page, root, deadline)}
                 captured.append(item)
-                item["viewport"]="tablet"
+                item["viewport"]="desktop"
                 observed["desktop_overflow"]=root.evaluate("n => Math.max(0, document.documentElement.scrollWidth-window.innerWidth)")
+                if observed["verified"]:
+                    page.set_viewport_size({"width":800,"height":1100})
+                    try:
+                        tablet = {"path":path,"observed_at":clock(),"declared_view":item["declared_view"],"viewport":"tablet",
+                                  "header":header.evaluate(TEXT),**contents(page,root,deadline)}
+                        captured.append(tablet)
+                        observed["tablet"]={"detail_controls":tablet["detail_controls"],"details_read":len(tablet["dialogs"]),
+                             "disclosure_controls":tablet["disclosure_controls"],"disclosures_read":len(tablet["disclosures"]),
+                             "interaction_failures":tablet["failed"],
+                             "overflow":root.evaluate("n => Math.max(0,document.documentElement.scrollWidth-window.innerWidth)")}
+                    finally:
+                        page.set_viewport_size({"width":1440,"height":900})
                 observed["text_characters"] = len(item["surface"]["text"])
                 observed["detail_controls"] = item["detail_controls"]
                 observed["details_read"] = len(item["dialogs"])
                 observed["disclosure_controls"] = item["disclosure_controls"]
                 observed["disclosures_read"] = len(item["disclosures"])
                 observed["interaction_failures"] = item["failed"]
+                more = root.get_by_role("link", name="Mostrar 10 más", exact=True)
+                observed["additional_pages_listed"] = more.count()
+                following = urlsplit(base + path).path
+                targets = []
+                for link in more.all():
+                    target = urlsplit(urljoin(page.url, link.get_attribute("href") or ""))
+                    if target.netloc == urlsplit(base).netloc and target.path == following and target.query:
+                        target_path = target.path + "?" + target.query
+                        if target_path not in targets:
+                            targets.append(target_path)
                 observed["second_pages"] = []
+                if JOURNALS:
+                    for linked in targets:
+                        params = parse_qs(urlsplit(linked).query)
+                        if (params.get("family_view") == ["motores"] and params.get("family",[""])[0] in MODEL_FAMILIES
+                                and "state" not in params and "q" not in params and "offset" in params
+                                and int(params["offset"][0]) in range(10,8100,10)
+                                and linked not in seen and len(visits)<860):
+                            seen.add(linked)
+                            visits.append((linked,"trading/resumen",True))
+                            receipt["views_expected"] = len(visits)
+                    targets=[]
+                # Follow each rendered cursor in the published comparison, once.
+                if following == results and (path == results or "offset=" in path):
+                    for linked in targets:
+                        params = parse_qs(urlsplit(linked).query)
+                        if params.get("channel") != ["resultados"] or params.get("rueda") != ["2026-12-11"]:
+                            continue
+                        pos = int(params["offset"][0])
+                        if pos not in visited_offsets:
+                            visited_offsets.add(pos)
+                            visits.append((linked, "analitica/contrafactuales", True))
+                            receipt["views_expected"] = len(visits)
+                    targets = []
+                if following not in ("/trading/tesoreria","/sistema/scheduler","/trading/equity-spot"):
+                    targets=[]
+                for target in targets:
+                    if time.monotonic() >= deadline:
+                        break
+                    declared = item["declared_view"]
+                    if target in seen:
+                        continue
+                    seen.add(target)
+                    if read_related(page, base, target, declared):
+                        extra = contents(page, root, deadline)
+                        item.setdefault("second_pages", []).append({"content": extra, "target": target, "observed_at":clock()})
+                        observed["second_pages"].append({
+                            "detail_controls": extra["detail_controls"],
+                            "details_read": len(extra["dialogs"]),
+                            "disclosure_controls": extra["disclosure_controls"],
+                            "disclosures_read": len(extra["disclosures"]),
+                            "interaction_failures": extra["failed"],
+                        })
+                    else:
+                        observed["second_pages"].append({"error": "PAGINATION_RESPONSE"})
             except (Error, ValueError):
                 observed["error"] = "DASHBOARD_VIEW_READ_FAILED"
                 page.keyboard.press("Escape")
@@ -302,12 +344,12 @@ def main():
     captured = []
     try:
         runtime = release.decode_receipt(args.runtime.read_bytes())
-        assert runtime["deployment_sha"] == "4b83119bd14aa0a279a39cfa0ffba89e7b7eb7ca" and runtime["source_tree"] == "64dbffd0ed339a240133bd07cae091640ba2848a"
+        assert runtime["deployment_sha"] == "a1f2221850e202a5607066b9986147efa3c10f18" and runtime["source_tree"] == "f1f9267b4aeac9e4dbaae61c5696dabb69e1bc4d"
         expected = release.coordinates(runtime)
         release.validate_runtime_receipt(runtime, expected, 0)
         receipt.update({key: expected[key] for key in ("source_sha", "source_tree", "image_id", "attempt")})
         receipt["deployment_sha"] = runtime["deployment_sha"]
-        receipt["scope"]="TABLET_REMAINING"
+        receipt["scope"]="JOURNALS" if JOURNALS else "ALL_MENUS"
         with release.dashboard_tunnel(expected, os.environ) as base:
             browse(base, captured, receipt)
         receipt["real_orders_sent"] = 0

@@ -1,7 +1,7 @@
-name: RC6 279 additional tablet details and historical exit timing READ_ONLY
+name: RC6 280 full release dashboard and horizon reconciliation READ_ONLY
 on:
   push:
-    branches: [audit/rc6-279-horizons-20261213]
+    branches: [audit/rc6-280-integration-20261213]
     paths: ['.github/workflows/rc6-dashboard-content-audit.yml']
 
 permissions:
@@ -16,18 +16,18 @@ jobs:
   authenticated-content:
     if: >-
       github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/audit/rc6-279-horizons-20261213' &&
+      github.ref == 'refs/heads/audit/rc6-280-integration-20261213' &&
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 28
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 4b83119bd14aa0a279a39cfa0ffba89e7b7eb7ca
+          ref: a1f2221850e202a5607066b9986147efa3c10f18
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,9 +36,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(date -u +%F)" = 2026-12-13
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 4b83119bd14aa0a279a39cfa0ffba89e7b7eb7ca
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 64dbffd0ed339a240133bd07cae091640ba2848a
-          gh run download 49057245682 --name porota-runtime-49057245682-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = a1f2221850e202a5607066b9986147efa3c10f18
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = f1f9267b4aeac9e4dbaae61c5696dabb69e1bc4d
+          gh run download 49102960090 --name porota-runtime-49102960090-1 --dir "$RUNNER_TEMP/rc6-attestation"
           python3 -m venv "$RUNNER_TEMP/rc6-audit-venv"
           "$RUNNER_TEMP/rc6-audit-venv/bin/pip" install --disable-pip-version-check playwright==1.55.0
           command -v google-chrome >/dev/null
@@ -62,12 +62,12 @@ jobs:
           python3 - "$private" <<'PYCODE'
           import json, sys
           r=json.load(open(sys.argv[1]))
-          print("Paper 279 SQL", r.get("state") if r.get("state") in {"OBSERVED","BLOQUEADO","NO_VERIFICADO"} else "UNKNOWN")
+          print("Paper 280 SQL", r.get("state") if r.get("state") in {"OBSERVED","BLOQUEADO","NO_VERIFICADO"} else "UNKNOWN")
           PYCODE
           gzip -f "$private"
           openssl cms -encrypt -aes-256-gcm -binary -in "$private.gz" -outform DER -out "$RUNNER_TEMP/rc6-audit-output/wheel.cms" ./ops/rc6_dashboard_content_audit/review.crt
           exit "$result"
-      - name: Complete the remaining tablet views and secondary page details
+      - name: Read each view and open the detail controls
         if: success()
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -88,6 +88,48 @@ jobs:
 
           openssl cms -encrypt -aes-256-gcm -binary -in "$private" -outform DER \
             -out "$RUNNER_TEMP/rc6-audit-output/dashboard-content.cms" ./ops/rc6_dashboard_content_audit/review.crt
+          exit "$result"
+      - name: Verify SHADOW details, filters and all remaining instrument pages
+        if: ${{ !cancelled() && steps.sql.outcome == 'success' }}
+        env:
+          AUDIT_SCOPE: JOURNALS
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/rc6-audit-output"
+          private="$RUNNER_TEMP/rc6-semantics.json.gz"
+          trap 'rm -f "$private"' EXIT
+          result=0
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/rc6-audit-venv/bin/python" -B \
+            ./ops/rc6_dashboard_content_audit/read_dashboard.py "$RUNNER_TEMP/rc6-attestation/runtime.json" \
+            "$private" "$RUNNER_TEMP/rc6-audit-output/journal-receipt.json" || result=$?
+          test -s "$private"
+
+          openssl cms -encrypt -aes-256-gcm -binary -in "$private" -outform DER \
+            -out "$RUNNER_TEMP/rc6-audit-output/journal-content.cms" ./ops/rc6_dashboard_content_audit/review.crt
+          exit "$result"
+      - name: Independently check the full unchanged installed postflight without promoting
+        if: ${{ !cancelled() && steps.sql.outcome == 'success' }}
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          cd installed-code
+          mkdir -p "$RUNNER_TEMP/rc6-recheck"
+          result=0
+          "$RUNNER_TEMP/rc6-audit-venv/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy \
+            --runtime-receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" \
+            --receipt "$RUNNER_TEMP/rc6-recheck/recheck.json" \
+            --require-explained || result=$?
+          cp "$RUNNER_TEMP/rc6-recheck/recheck.json" "$RUNNER_TEMP/rc6-audit-output/recheck.json"
           exit "$result"
       - name: Preserve review evidence
         if: always()
