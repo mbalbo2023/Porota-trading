@@ -41,38 +41,38 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     def code(x):
         if not x:return "NONE"
         return x if isinstance(x,str) and re.fullmatch("[A-Z][A-Z0-9_]{0,94}",x) else "OTHER"
-    import base64,zlib
+    from bu_instrument_catalog import canonical_family,canonical_market,canonical_settlement
+    from bs_instrument_contracts import cash_currency
+    from collections import defaultdict
     inventory=iol_spot_catalog(_Reader(path),now=now,include_contracts=True)
     allkeys=iol_gateway_identities(inventory)
-    pool=[]
-    option_bases=Counter()
+    def field(raw):
+        txt=str(raw or "").strip().upper()
+        return "" if txt in ("","0","UNKNOWN","NO_VERIFICADO") else txt
+    def valid_isin(value):
+        if not re.fullmatch("[A-Z]{2}[A-Z0-9]{9}[0-9]",value):return False
+        digits="".join(str(int(c,36)) for c in value)
+        return sum(sum(divmod(int(c)*(1+i%2),10)) for i,c in enumerate(digits[::-1]))%10==0
+    counts,focus,expired=Counter(),Counter(),Counter()
+    examples=defaultdict(list)
+    mapped=_explicit_sector_map()
     for k in sorted(allkeys):
-        sym,fam,market,ccy,term=k
-        if market!="BYMA" or not re.fullmatch("[A-Z0-9_.-]{1,20}",sym):continue
-        if fam=="OPCIONES":
-            try:u=contract_for(inventory[k]).underlying
-            except (KeyError,TypeError,ValueError,AttributeError):continue
-            if u and re.fullmatch("[A-Z0-9_.-]{1,20}",u):option_bases[u]+=1
-            continue
-        if fam not in ("ACCIONES","CEDEARS","ETFS","LETRAS","BONOS","OBLIGACIONES"):continue
-        item=inventory[k].get("raw",{})
-        if not isinstance(item,dict):continue
-        isin=str(item.get("isin") or "").upper()
-        caja=str(item.get("cajaValoresCode") or "")
-        if not re.fullmatch("[A-Z]{2}[A-Z0-9]{9}[0-9]",isin):isin=""
-        if not re.fullmatch("[0-9]{1,12}",caja):caja=""
-        pool.append([sym,fam,ccy,term,isin,caja,code(item.get("_discovery_source"))])
-    assert len(pool)<16000
-    pool.sort(key=lambda k:(k[2]!="ARS",k[1]=="OBLIGACIONES",k[1],k[0],k[3]))
-    assert len(pool)==7504
-    pool=pool[5004:]
-    length=len(pool)
-    while True:
-        encoded=base64.b64encode(zlib.compress(json.dumps(pool[:length],separators=(",",":")).encode(),9)).decode()
-        if len(encoded)<=56000:break
-        length-=250
-        assert length>0
-    report=dict(catalog_rows=len(pool),byma_symbols_zlib=encoded,included=length,option_bases=option_bases)
+        if k[1]=="OPCIONES":continue
+        rawmeta=inventory[k].get("raw") or {}
+        isin,caja=field(rawmeta.get("isin")),field(rawmeta.get("cajaValoresCode"))
+        issue=[]
+        if not isin and not caja:issue+=["MISSING"]
+        if isin and not valid_isin(isin):issue+=["INVALID_ISIN"]
+        if caja and not re.fullmatch("[1-9][0-9]{0,9}",caja.lstrip("0")):issue+=["INVALID_CAJA"]
+        try:
+            if ((field(rawmeta.get("ticker") or rawmeta.get("symbol")),canonical_family(rawmeta.get("type") or rawmeta.get("instrumentType")),canonical_market(rawmeta.get("market")),cash_currency(rawmeta.get("currency")))!=k[:4]
+               or rawmeta.get("settlement") and canonical_settlement(rawmeta["settlement"],k[1])!=k[4]):issue+=["WIRE_MISMATCH"]
+        except (ValueError,TypeError):issue+=["INVALID_WIRE"]
+        category=code(k[1])+"|"+("_".join(issue) or "OK")
+        counts[category]+=1
+        if k in mapped:focus[category]+=1
+        if issue and len(examples[category])<3 and re.fullmatch("[A-Z0-9_.-]{1,20}",k[0]):examples[category].append(k[0])
+    report=dict(counts=counts,reviewed=focus,examples=examples)
     print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),allow_nan=False))
 '''
 def on_host(check_continuity):
