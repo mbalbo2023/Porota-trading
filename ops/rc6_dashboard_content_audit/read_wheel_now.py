@@ -41,131 +41,172 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     def code(x):
         if not x:return "NONE"
         return x if isinstance(x,str) and re.fullmatch("[A-Z][A-Z0-9_]{0,94}",x) else "OTHER"
-    # Only the reader functions from the reviewed diff, isolated in the test process.
-    # sha bbd282a47f0c4a92de7056fd72fc863413f933b6 (not installed).
-    from contextlib import closing
-    from unittest.mock import patch
-    import rc6_iol_eod_catalog as native
-    import sys
-    READ_SECONDS = 2.0
-    # Keep the existing two seconds across all open handles. Allow at most one
-    # more such window for parsing identities between them, inside the five
-    # seconds held back by resume_references for local work.
-    WALL_SECONDS = 2 * READ_SECONDS
-
-
-    class _ReadConnection(sqlite3.Connection):
-        owner = None
-
-        def close(self):
-            owner, self.owner = self.owner, None
+    assert os.getenv("POROTA_SECTOR_MAP_PATH", "/app/POROTA_SECTOR_MAP_V1.csv")=="/app/POROTA_SECTOR_MAP_V1.csv"
+    reader=_Reader(path)
+    reader.deadline=until
+    inventory=iol_spot_catalog(reader,now=now,include_contracts=True)
+    allkeys=iol_gateway_identities(inventory)
+    mode=gate.active_policies()["sector_concentration"]
+    assert mode=="BINDING"
+    mapping=_explicit_sector_map(db,at=now)
+    sector,contracts,by_currency=Counter(),Counter(),Counter()
+    mapped=set()
+    for k in allkeys:
+        cand=dict(zip(("symbol","family","market","currency","settlement"),k))
+        if k[1]=="OPCIONES":
             try:
-                super().close()
-            finally:
-                if owner is not None:
-                    owner.remaining -= time.monotonic() - self.opened
-
-
-    class _Reader:
-        def __init__(self, database):
-            self.path = str(database)
-            self.uri = database.as_uri() + "?mode=ro"
-            self.deadline = time.monotonic() + WALL_SECONDS
-            self.remaining = READ_SECONDS
-
-        def check(self):
-            if time.monotonic() >= self.deadline:
-                raise sqlite3.OperationalError("EOD_INVENTORY_WALL_LIMIT")
-            if self.remaining <= 0:
-                raise sqlite3.OperationalError("EOD_INVENTORY_READ_LIMIT")
-
-        def connect(self):
-            self.check()
-            started = time.monotonic()
-            stop = min(self.deadline, started + self.remaining)
-            read = sqlite3.connect(self.uri, uri=True, timeout=.2, factory=_ReadConnection)
-            read.owner, read.opened = self, started
+                cand["underlying"]=contract_for(inventory[k]).underlying
+                contracts["UNDERLYING_PRESENT" if cand["underlying"] else "UNDERLYING_ABSENT"]+=1
+            except (AttributeError,KeyError,TypeError,ValueError):
+                contracts["NO_CONTRACT"]+=1
+        row=_candidate_mapping(mapping,cand)
+        check=gate.evaluate(sectors={"groups":[]},candidate_sector=(row or {}).get("sector"))["gates"]["sector"]
+        if row:
+            assert check["state"]=="PASS" and not check["execute_block"]
+            outcome=code(row["resolution"])
+            mapped.add(k)
+        else:
+            assert check["execute_block"] and check["execute_reason"]=="SECTOR_UNMAPPED_BINDING"
+            outcome="UNMAPPED"
+        sector[code(k[1])+"|"+outcome]+=1
+        by_currency[code(k[3])+"|"+outcome]+=1
+    assert sum(sector.values())==len(allkeys)
+    report=dict(mode=mode,sector_rows=len(mapping),keys=len(allkeys),sector=sector,options=contracts,
+        by_currency=by_currency,matched=len(mapped),missing=len(allkeys-mapped),
+        test_only=True,empty_sector_portfolio=True,entry_authority=False)
+    start,end="2026-12-11T03:00:00+00:00","2026-12-12T03:00:00+00:00"
+    def window(c):return "julianday("+c+")>=julianday(?) AND julianday("+c+")<julianday(?)"
+    breakdown,observed,causes,coverage=Counter(),Counter(),Counter(),Counter()
+    action_counts=defaultdict(Counter)
+    groups=defaultdict(set)
+    for symbol,key,action,reason,why,obs,veto,trace in db.execute("""
+        SELECT d.symbol,d.decision_key,d.action,d.reason,
+        json_extract(d.features_json,'$.reason_code'),json_extract(d.features_json,'$.observed_signal.action'),
+        g.reason,json_extract(d.features_json,'$.observed_signal.entry_gate_trace.first_veto')
+        FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON g.decision_key=d.decision_key
+        WHERE d.source='PRODUCTION_PAPER' AND """+window("d.decided_at"),(start,end)):
+        parts=key.split(":")
+        assert len(parts)>=7 and parts[1]==symbol
+        k=(symbol,parts[2],parts[5],parts[4],parts[3])
+        f=code(k[1])
+        classification="YES" if k in mapped else ("NO" if k in allkeys else "OUT")
+        groups["ALL"].add(k)
+        action_counts[k][code(action)]+=1
+        if obs=="BUY":action_counts[k]["OBSERVED_BUY"]+=1
+        reason=reason.removeprefix("STRATEGY_NOT_VALIDATED: ")
+        primary=code(reason) if code(reason)!="OTHER" else code(why)
+        breakdown[f+"|"+code(action)+"|"+primary]+=1
+        if veto=="SECTOR_UNMAPPED_BINDING":
+            groups["HISTORICAL_SECTOR_VETO"].add(k)
+            coverage["HISTORICAL_SECTOR_VETO|"+classification]+=1
+        if action=="BUY":
+            groups["BUY"].add(k)
+            coverage["BUY|"+classification]+=1
+        if reason=="IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY":
+            observed[f+"|"+code(obs)]+=1
+            causes[code(obs)+"|"+code(trace)]+=1
+            if obs=="BUY":
+                groups["OBSERVED_BUY"].add(k)
+                coverage["OBSERVED_BUY|"+classification]+=1
+    def count_keys(pool):return Counter(code(k[1])+"|"+("YES" if k in mapped else ("NO" if k in allkeys else "OUT")) for k in pool)
+    report.update(decisions=breakdown,observed=observed,trace=causes,coverage=coverage,
+        groups={k:count_keys(g) for k,g in groups.items()},outside_map_cohorts=count_keys(groups["OBSERVED_BUY"]-groups["BUY"]))
+    report["other_family_events"]={code(f)+"|"+code(s):n for f,s,n in db.execute(
+        "SELECT family,to_state,count(*) FROM paper_family_lifecycle_events WHERE "+window("occurred_at")+" GROUP BY 1,2",(start,end))}
+    report["current_family"]={code(f)+"|"+code(s):n for f,s,n in db.execute(
+        "SELECT family,state,count(*) FROM paper_family_lifecycle GROUP BY 1,2")}
+    report["outside_hours"]=True
+    import rc6_sector_coverage as coverage_census
+    from rc6_sector_identity import validate_registry
+    from rc6_iol_market_data import MARKETS, SPOT
+    from bv_paper_runtime import iol_reference_inventory
+    routes,identity_causes,extras,physical=Counter(),Counter(),set(),{}
+    scan,refs,_=iol_reference_inventory(reader,now=now,spot_catalog=inventory,routes=routes,
+        identity_counts=identity_causes,daily_only=extras,row_causes=physical)
+    refs=refs|extras
+    assert scan==allkeys and scan<=refs
+    from rc6_fixed_income_paper_model import reference_snapshot
+    try:debt_input=reference_snapshot(reader)
+    except ValueError:debt_input=None
+    census=coverage_census._census(now,inventory,scan,refs,mapping,physical,routes,identity_causes,debt_input=debt_input)
+    assert census['totals']['mapped']==report['matched']
+    assert census['totals']['physical']==db.execute("select count(*) from financial_instrument_catalog").fetchone()[0]
+    reason_family=Counter()
+    gap_family=Counter()
+    outside=Counter()
+    live_terms={}
+    gap_codes={}
+    underlying_gaps=Counter()
+    for row in census.pop("rows"):
+        f=code(row["family"])
+        if not row["scanner"]:
+            outside[f+"|"+code(row["data_route"])+"|"+code(row["reason"])]+=1
+            continue
+        k=tuple(row[a] for a in coverage_census.FIELDS)
+        assert k in allkeys and bool(row["sector"])==(k in mapped)
+        assert row["entry"] in ("HOLD","REQUIRES_LIVE_GATES")
+        reason_family[f+"|"+code(row["reason"])]+=1
+        if not row["sector"]:gap_family[f+"|"+code(row["missing"])]+=1
+        live_terms[k]=row["reason"]
+        gap_codes[k]=row["missing"]
+        if row["reason"]=="OPTION_PARENT_UNVERIFIED":
             try:
-                read.row_factory = sqlite3.Row
-                read.execute("PRAGMA query_only=ON")
-                read.set_progress_handler(lambda: int(time.monotonic() >= stop), 1000)
-                return read
-            except BaseException:
-                read.close()
-                raise
+                symbol=contract_for(inventory[k]).underlying
+                key=code(symbol)
+                matches=[a for a in scan if a[0]==symbol and a[1] in {"ACCIONES","CEDEARS"} and a[2:4]==("BYMA","ARS")]
+                underlying_gaps[key+"|"+str(len(matches))]+=1
+            except (TypeError,ValueError,KeyError,AttributeError):
+                underlying_gaps["NO_CONTRACT"]+=1
+    assert sum(reason_family.values())==len(allkeys)==len(live_terms)
+    assert sum(gap_family.values())==census['totals']['unmapped']
+    report.update(first_by_family=reason_family,gaps_by_family=gap_family,others_by_family=outside)
+    cohorts=Counter()
+    for label,grp in groups.items():
+        for k in grp:
+            cohorts[label+"|"+code(live_terms.get(k,"OUTSIDE"))]+=1
+    report["current_first_by_cohort"]=cohorts
+    report["census"]=census
+    def families(keys):return Counter(code(k[1]) for k in keys)
+    grouped=defaultdict(set)
+    for k in refs:grouped[k[0],MARKETS[k[2]]].add(k)
+    collisions={s for s,v in grouped.items() if len({(k[1],k[3]) for k in v})>1}
+    unique={k for s,v in grouped.items() if s not in collisions for k in v}
+    assert len(grouped)-len(collisions)==census["daily_series"]
+    report.update(ambiguous_scan=families(scan-unique),ambiguous_rows=families(refs-unique),
+        scan=families(scan), daily_contracts=families(unique),daily_only=families(unique-scan),
+        ledger={code(s)+"|"+str(int(v)):n for s,v,n in db.execute(
+           "SELECT status,can_simulate,count(*) FROM candidate_identity_v2 GROUP BY 1,2")})
+    def coords(k):
+        if len(k)!=5 or not all(re.fullmatch(r"[A-Z0-9._-]{1,32}",str(a)) for a in k):return "WITHHELD"
+        return "|".join(k)
+    report["decided_unmapped"]={coords(k):dict(first=code(live_terms.get(k)),
+         sector=code(gap_codes.get(k)),physical_reason=code(physical[k][1]) if k in physical else "NO_PHYSICAL",
+         counts=action_counts[k]) for k in groups["ALL"] if k not in mapped}
+    report["focus_signal"]={coords(k):dict(first=code(live_terms.get(k)),sector=k in mapped,
+         actions=action_counts[k]) for k in groups["OBSERVED_BUY"] if k[0] in ("ALAB","AMZN","ASTS","BBD","BKNG")}
+    report["option_parents"]=underlying_gaps
+    report["daily_ambiguous_scanner"]={coords(k):sorted(set(code(a[1])+"|"+code(a[3]) for a in grouped.get((k[0],MARKETS[k[2]]),()))) for k in scan-unique}
+    bad_funds=Counter()
+    from iol_rest_readonly_rc6 import SYMBOL,CURRENCIES
+    for ticker,currency in db.execute("SELECT ticker,currency FROM financial_instrument_catalog WHERE market='BYMA' AND instrument_type='FCI'"):
+        valid=bool(isinstance(ticker,str) and SYMBOL.fullmatch(ticker))
+        bad_funds[("SYMBOL_OK" if valid else "SYMBOL_FORMAT")+"|"+("CURRENCY_OK" if currency in CURRENCIES else "CURRENCY_MISSING")]+=1
+    report["fund_contracts"]=bad_funds
+    exposure=Counter()
+    for label,t in raw["targets"].items():
+        entry=raw["entries"].get(label,{})
+        symbol=t["symbol"]
+        if entry.get("capture") or not re.fullmatch(r"[A-Z0-9._-]{1,32}",symbol):continue
+        exposure[symbol]=dict(state=code(entry.get("state","NOT_QUERIED")),
+           cause=code(entry.get("reason","NOT_QUERIED")),
+           http=entry.get("http_status") if type(entry.get("http_status"))==int else None,
+           keys=[coords(k) for k in t["keys"][:4]],rate=code(entry.get("rate_cause")))
+    report["unverified_eod"]=exposure
 
-
-    def _inventory(database, now, include_candidates, routes, identity_counts):
-        reader = _Reader(database)
-        try:
-            result = _read_inventory(reader, now, include_candidates, routes, identity_counts)
-        except sqlite3.OperationalError as exc:
-            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
-                # Handles are closed here. Distinguish wall expiry from actual
-                # read exhaustion and from an unrelated SQLite interruption.
-                reader.check()
-            raise
-        reader.check()
-        return result
-
-
-    def _read_inventory(reader, now, include_candidates, routes, identity_counts):
-        from bv_paper_runtime import iol_reference_inventory
-        from rc6_iol_market_gateway import iol_gateway_identities
-        with closing(reader.connect()) as read:
-            overflow = frozenset()
-            if include_candidates:
-                overflow = iol_gateway_identities((tuple(row) for row in read.execute("""
-                    SELECT ticker,instrument_type,market,currency,settlement FROM candidate_identity_v2
-                    WHERE can_simulate=1 AND status='AVAILABLE' AND market='BYMA'""")), daily_reference=True)
-            present = read.execute("""SELECT 1 FROM sqlite_master
-                    WHERE type='table' AND name='financial_instrument_catalog'""").fetchone()
-            if present:
-                present = read.execute("SELECT 1 FROM financial_instrument_catalog LIMIT 1").fetchone()
-        reader.check()
-        if not present:
-            return (), overflow
-        daily = set()
-        scan, references, _ = iol_reference_inventory(reader, now=now, routes=routes, daily_only=daily,
-                                                       identity_counts=identity_counts)
-        # A candidate row cannot widen the Gateway's current read scope.
-        return scan, references | daily
-
-
-
-    def sample(candidate,simulate_late_open):
-        module=sys.modules[__name__] if candidate else native
-        base_reader=module._Reader
-        start=time.monotonic()
-        stats=[]
-        class Measured(base_reader):
-            def connect(self):
-                current=time.monotonic()
-                if simulate_late_open and len(stats)==2:
-                    # Model 2127 ms since start on entry to the last read. Do not sleep
-                    # or change system time. Only the test reader sees the elapsed gap.
-                    self.deadline-=max(0,2.127-(current-start))
-                stats.append(round((current-start)*1000))
-                return super().connect()
-        routes=Counter()
-        causes=Counter()
-        outcome="COMPLETE"
-        scan=refs=()
-        try:
-            with patch.object(module,"_Reader",Measured):
-                scan,refs=module._inventory(path,now,False,routes,causes)
-        except sqlite3.OperationalError as exc:
-            outcome="SQLITE_INTERRUPTED" if str(exc)=="interrupted" else code(str(exc))
-        return dict(candidate=candidate,simulation=simulate_late_open,state=outcome,
-           elapsed_ms=round((time.monotonic()-start)*1000),open_at_ms=stats,physical=sum(routes.values()),
-           scanner=len(scan),references=len(refs),
-           scanner_sha256=hashlib.sha256(json.dumps(sorted(scan),separators=(",",":")).encode()).hexdigest(),
-           reference_sha256=hashlib.sha256(json.dumps(sorted(refs),separators=(",",":")).encode()).hexdigest())
-    records=[sample(True,False),sample(False,False),sample(False,True),sample(True,True),sample(True,False)]
     assert raw["receipt_sha256"]==_read(receipt_path(path))["receipt_sha256"]
     assert db.execute("select mode, real_orders_sent from observer_state where id=1").fetchone()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,
-         report=records,receipt_unchanged=True),allow_nan=False))
+         report=report,receipt_unchanged=True),allow_nan=False))
 '''
 BARS = r'''from datetime import datetime, timezone
 from decimal import Decimal
@@ -204,8 +245,32 @@ def exercise_catalog():
     from iol_rest_readonly_rc6 import IOLRestError
     # Real catalog keys, synthetic prices in a different session. No I/O to any provider.
     at=datetime.fromisoformat("2026-12-10T21:05:33-03:00")
+    import time
+    import rc6_iol_eod_catalog as native
+    from unittest.mock import patch
+    started=time.monotonic()
     catalog=Catalog(path,now,{}, {},30000)
-    assert catalog.state=="OBSERVED" and len(catalog.series)==len(catalog.batch)
+    trial=dict(state=catalog.state,elapsed_ms=round((time.monotonic()-started)*1000),
+               series=len(catalog.series),batch=len(catalog.batch),audit_only_retry=False)
+    if catalog.state!="OBSERVED":
+        # Time an independent standard reader before exercising the selector with a larger test-only read budget.
+        start_read=time.monotonic()
+        try:
+            native._inventory(path,now,False,Counter(),Counter())
+            trial["standard_reader"]="COMPLETE"
+        except (OSError,sqlite3.Error,ValueError,KeyError,TypeError) as exc:
+            trial["standard_reader"]=type(exc).__name__
+            trial["interrupted"]=isinstance(exc,sqlite3.OperationalError) and str(exc)=="interrupted"
+        trial["standard_reader_ms"]=round((time.monotonic()-start_read)*1000)
+        class AuditReader(native._Reader):
+            def __init__(self,database):
+                super().__init__(database)
+                self.deadline=time.monotonic()+14
+        with patch.object(native,"_Reader",AuditReader):
+            catalog=Catalog(path,now,{}, {},30000)
+        trial["audit_only_retry"]=True
+    if catalog.state!="OBSERVED" or len(catalog.series)!=len(catalog.batch):
+        return dict(state="NO_VERIFICADO",trial=trial,series=len(catalog.series),batch=len(catalog.batch))
     def candle(hour,**overrides):
         return dict(dict(date=str(at.date()),time=int(at.replace(hour=hour).timestamp()),
                          open=100,high=104,low=95,close=102,volume=1604),**overrides)
@@ -233,7 +298,7 @@ def exercise_catalog():
         except (ValueError,IOLRestError,AssertionError) as failure:
             why=str(failure)
             failures[pair+"|"+(why if re.fullmatch("[A-Z_0-9]{1,100}",why) else type(failure).__name__)]+=1
-    return dict(real_catalog_rows=sum(catalog.routes.values()),synthetic_prices=True,provider_reads=0,
+    return dict(trial=trial,real_catalog_rows=sum(catalog.routes.values()),synthetic_prices=True,provider_reads=0,
           scenario="SESSION_VOLUME_SNAPSHOT",attempted=len(catalog.batch),matched=sum(counts.values()),by_family=dict(counts),
           failures=dict(failures),ambiguous=catalog.conflicts,unsupported=catalog.unsupported,
           classifications=dict(catalog.routes),used_as_market_evidence=False)
