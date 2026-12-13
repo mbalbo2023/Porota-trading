@@ -25,32 +25,45 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     assert db.execute("PRAGMA query_only").fetchone()==(1,)
     assert db.execute("select mode, real_orders_sent from observer_state where id=1").fetchone()==("PRODUCTION_PAPER",0)
     from collections import Counter
-    from iol_rest_readonly_rc6 import SYMBOL
-    from rc6_iol_market_data import MARKETS, TERMS
-    from rc6_multisource_discovery import canonical_family
-    def enum(value):
-        return value if isinstance(value,str) and re.fullmatch("[A-Z0-9_./ -]{1,44}",value) else "NONSTANDARD"
-    breakdown={}
-    for table in ("financial_instrument_catalog","candidate_identity_v2"):
-        extra="settlement_source" if table=="financial_instrument_catalog" else "cast(can_simulate as text)"
-        cursor=db.execute("SELECT ticker,instrument_type,market,currency,settlement,status,"+extra+" FROM "+table)
-        counts,missing,invalid=Counter(),Counter(),Counter()
-        distinct,keys=set(),set()
-        for symbol,kind,venue,ccy,term,status,source in cursor:
-            bad_symbol=not isinstance(symbol,str) or not SYMBOL.fullmatch(symbol)
-            group="|".join(map(enum,(status,venue,kind,ccy,term,source)))
-            counts[group]+=1
-            if bad_symbol:
-                invalid[group]+=1
-            if (venue not in MARKETS or term not in TERMS or ccy not in ("ARS","USD","USD_CCL","USD_MEP")
-                  or bad_symbol or canonical_family(kind)!=kind):
-                missing[group]+=1
-            distinct.add((symbol,venue,kind))
-            keys.add((symbol,venue,kind,ccy,term))
-        assert len(counts)<500
-        breakdown[table]=dict(rows=sum(counts.values()),keys=len(keys),distinct=len(distinct),
-                              groups=dict(counts),invalid_symbols=dict(invalid),outside_scope=dict(missing))
-    print(json.dumps(dict(page=0,query_only=True,real_orders_sent=0,observed_at_utc=now.isoformat(),census=breakdown),
+    import time
+    start,end="2026-12-11T03:00:00.000000+00:00","2026-12-12T03:00:00.000000+00:00"
+    deadline=time.monotonic()+10
+    db.set_progress_handler(lambda: int(time.monotonic()>deadline), 5000)
+    db.execute("PRAGMA temp_store=MEMORY")
+    db.execute("BEGIN")
+    def small(statement,params=()):
+        try:
+            rows=db.execute(statement,params).fetchmany(250)
+            assert len(rows)<250
+            return rows
+        except sqlite3.Error as exc:
+            return {"error":getattr(exc,"sqlite_errorname","SQLITE_ERROR")}
+    out={}
+    out["worker"]=small("""SELECT state,heartbeat_at,(select count(*) from candle_dirty),
+                (select count(*) from market_snapshots where id>cursor) FROM candle_worker_state WHERE id=1""")
+    out["snapshots"]=small("""SELECT asset_class,metadata_source,last_kind,count(*),count(distinct symbol),
+          sum(iol_trade_evidence is not null),sum(case when opening_block_reason not in ('', 'NONE') then 1 else 0 end)
+        FROM market_snapshots WHERE julianday(observed_at)>=julianday(?) AND julianday(observed_at)<julianday(?)
+        GROUP BY 1,2,3""",(start,end))
+    out["raw"]=small("""SELECT json_extract(body_json,'$.identity[1]'),count(*),count(distinct json_extract(body_json,'$.identity[0]'))
+        FROM historical_raw_archive WHERE origin='IOL_REST_TRADE_SAMPLE' AND quality='SAMPLED'
+        AND recorded_at>=? AND recorded_at<? GROUP BY 1""",(start,end))
+    out["versions"]=small("""WITH last_bar AS (
+        SELECT series_id,bar_start,max(id) id,count(*) revisions FROM candle_versions
+        WHERE bar_start>=? AND bar_start<? GROUP BY series_id,bar_start)
+        SELECT json_extract(s.identity_json,'$.asset_class'),json_extract(s.identity_json,'$.resolution'),
+        json_extract(s.identity_json,'$.source'),json_extract(v.body_json,'$.quality'),
+        count(*),count(distinct json_extract(s.identity_json,'$.symbol')),count(distinct v.series_id),
+        sum(json_extract(v.body_json,'$.samples')),sum(last_bar.revisions-1),min(v.bar_start),max(v.bar_end),
+        sum(v.known_at<v.bar_end),round(avg((julianday(v.known_at)-julianday(v.bar_end))*86400),2)
+        FROM last_bar JOIN candle_versions v ON v.id=last_bar.id JOIN candle_series s ON s.series_id=v.series_id
+        GROUP BY 1,2,3,4""",(start,end))
+    out["rejections"]=small("""SELECT CASE WHEN reason IN ('NO_TRADE_SAMPLE','UNEXPECTED_SNAPSHOT_ORIGIN',
+        'SOURCE_OR_RECEIPT_IN_FUTURE','INCOMPLETE_IDENTITY') THEN reason ELSE 'OTHER' END,count(*)
+        FROM candle_rejections WHERE processed_at>=? AND processed_at<? GROUP BY 1""",(start,end))
+    out["candle_guards"]=small("""SELECT count(*) FROM paper_events WHERE event_type='IOL_CANDLE_TRADE_SAMPLE_HOLD'
+       AND julianday(event_at)>=julianday(?) AND julianday(event_at)<julianday(?)""",(start,end))
+    print(json.dumps(dict(page=0,query_only=True,real_orders_sent=0,observed_at_utc=now.isoformat(),friday=out),
                      allow_nan=False))
 '''
 def on_host(check_continuity):
@@ -78,7 +91,7 @@ def on_host(check_continuity):
         payload={"chunks":[]}
         for top in [0]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
-                   "python","-B","-c",OBSERVER,SOURCE,TREE,str(top),timeout=15)
+                   "python","-B","-c",OBSERVER,SOURCE,TREE,str(top),timeout=23)
             if result.returncode:
                 raise ValueError("OBSERVER_READ_UNVERIFIED")
             page=json.loads(result.stdout)

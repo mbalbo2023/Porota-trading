@@ -1,4 +1,4 @@
-name: RC6 EOD full catalog routing census READ_ONLY
+name: RC6 intraday candle and trade coverage READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -40,7 +40,7 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = ef3f735d118b74238ffea98eb3024f41ea7d7061
           gh run download 49115273516 --name porota-runtime-49115273516-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Read aggregate family, venue and identity counts only
+      - name: Count unique Friday intervals, confirmed trades, revisions and lag
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
