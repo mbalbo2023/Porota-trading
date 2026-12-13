@@ -98,7 +98,7 @@ def run_group(group):
         c.execute("INSERT INTO observer_state VALUES(1,'PRODUCTION_PAPER',0)")
         c.execute("CREATE TABLE market_snapshots(id INTEGER PRIMARY KEY)")
         for i,key in enumerate(group):
-            for at,px in [(t0,"101"),(t1,"99")]:
+            for at,px in [(t0,str(101+i)),(t1,str(99+i))]:
                 ident=digest(["simulation",i,at])
                 assert _insert_sampled_trade(c,key,source="IOL_REST_TRADE_SAMPLE",event=at,received=at,
                     price=px,receipt_id=ident,wire_sha256=ident,cash_multiplier="UNKNOWN")
@@ -114,18 +114,67 @@ def run_group(group):
             res=identity["resolution"]
             expected.remove((key,res))
             assert known==row["end"]==(one if res=="1m" else five)
-            assert tuple(Decimal(row[x]) for x in ("open","high","low","close"))==(101,101,99,99)
+            assert tuple(Decimal(row[x]) for x in ("open","high","low","close"))==tuple(x+group.index(key) for x in (101,101,99,99))
             assert row["samples"]==2 and row["volume"] is None and row["quality"]=="SAMPLED"
         assert not expected and not c.execute("select count(*) from candle_dirty").fetchone()[0]
-started=time.monotonic()
-completed=0
-for i in range(0,len(eligible),100):
-    if time.monotonic()-started>37:break
-    batch=eligible[i:i+100]
-    run_group(batch)
-    completed+=len(batch)
-report.update(completed=completed,per_interval=completed,unexercised=len(eligible)-completed,
-    elapsed_s=round(time.monotonic()-started,2),verified=["before","1m","5m","no_fill","identity","OHLC","unknown_volume"])
+# Verify separation when an authorised scanner has an exact contract but the
+# daily endpoint cannot disambiguate by ticker and exchange. Simulate only
+# in the throw-away candle store. Never bind a daily price to those contracts.
+unresolved=sorted(scan-set(eligible))
+assert all(len(labels[(k[0],k[2])])>1 for k in unresolved)
+for i in range(0,len(unresolved),100):
+    run_group(unresolved[i:i+100])
+from rc6_iol_eod_catalog import Catalog
+daily=Catalog(path,now,{}, {},30000)
+assert daily.state=="OBSERVED" and len(daily.series)==len(daily.batch)
+included=sum((k[0]+"|"+MARKETS[k[2]]) in daily.batch for k in unresolved)
+report.update(separate_contracts=len(unresolved),daily_candidates_from_conflicts=included)
+with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.25)) as r:
+    r.execute("PRAGMA query_only=ON")
+    assert r.execute("PRAGMA query_only").fetchone()==(1,)
+    r.execute("PRAGMA temp_store=MEMORY")
+    deadline=time.monotonic()+6
+    r.set_progress_handler(lambda:int(time.monotonic()>deadline),4000)
+    r.execute("BEGIN")
+    catalog=defaultdict(set)
+    for sym,fam,mkt,ccy,term,status,capability,allowed,ledger,origin in r.execute("""
+       SELECT f.ticker,f.instrument_type,f.market,f.currency,f.settlement,f.status,f.capability,
+         p.can_simulate,p.status,f.settlement_source FROM financial_instrument_catalog f
+       LEFT JOIN candidate_identity_v2 p USING(ticker,instrument_type,market,currency,settlement)"""):
+        k=(sym,canonical_family(fam),mkt,ccy,term)
+        if k in scan or k not in refs:continue
+        # Describe the first observable mismatch. Never reverse-engineer a
+        # reason past the available columns or publish an instrument payload.
+        if fam!=k[1]:reason="FAMILY_ALIAS"
+        elif status=="STALE":reason="STALE"
+        elif status=="OBSERVED_SHADOW":reason="OBSERVED_SHADOW"
+        elif status!="AVAILABLE":reason="OTHER_CATALOG_STATUS"
+        elif fam=="OPCIONES" and (ccy!="ARS" or term!="INMEDIATA"):reason="OPTION_TERMS"
+        elif capability!=("READY_PAPER_OPTION_LONG" if fam=="OPCIONES" else "READY_PAPER_SPOT"):reason="CAPABILITY"
+        elif ledger is None:reason="NO_LEDGER_KEY"
+        elif ledger!="AVAILABLE":reason="LEDGER_NOT_AVAILABLE"
+        elif allowed!=1:reason="SIMULATION_NOT_ATTESTED"
+        else:reason="NEEDS_CONTRACT_REVIEW"
+        catalog[k].add(reason)
+    categories=Counter()
+    for k in set(eligible)-scan:
+        group=catalog.get(k,set())
+        why=next(iter(group)) if len(group)==1 else ("MULTIPLE_ROWS" if group else "NO_CATALOG_ROW")
+        categories[k[1]+"|"+why]+=1
+    report.update(reference_only_observations=categories)
+    row=r.execute("""SELECT state,heartbeat_at,(select count(*) from candle_dirty),
+                (select count(*) from market_snapshots where id>cursor) FROM candle_worker_state WHERE id=1""").fetchone()
+    if row and row[0] in ("RUNNING","BACKLOG","ERROR","STOPPED"):
+        report.update(current_worker=dict(state=row[0],heartbeat=datetime.fromisoformat(row[1]).isoformat(),
+                      pending_intervals=row[2],pending_snapshots=row[3]))
+    actual=defaultdict(set)
+    start,end="2026-12-11T03:00:00+00:00","2026-12-12T03:00:00+00:00"
+    for ticker,fam,mkt,ccy,term,kind in r.execute("""SELECT DISTINCT symbol,asset_class,market,currency,settlement,last_kind
+      FROM market_snapshots WHERE julianday(observed_at)>=julianday(?) AND julianday(observed_at)<julianday(?)""",(start,end)):
+        actual["trades" if kind=="TRADE" else "book"].add((ticker,fam,mkt,ccy,term))
+    assert all(k[1] in SPOT and k[2] in MARKETS for rows in actual.values() for k in rows)
+    report.update(friday_observed_contracts=families(actual["trades"]|actual["book"]),
+          friday_with_trade=families(actual["trades"]),friday_reference_only=families(actual["book"]-actual["trades"]))
 assert info["receipt_sha256"]==_read(receipt_path(path))["receipt_sha256"]
 print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report,
     receipt_unchanged=True),allow_nan=False))

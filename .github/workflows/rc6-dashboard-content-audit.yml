@@ -1,4 +1,4 @@
-name: RC6 candle interval boundaries and catalog scope READ_ONLY
+name: RC6 intraday contracts and actual Friday scope READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -40,7 +40,7 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 49784ed283f44b7d8c327e947c7a5367f18e8249
           gh run download 49135016435 --name porota-runtime-49135016435-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Test in-memory timing on unambiguous market identities with simulated prices
+      - name: Confirm scanner eligibility and separate exact contracts with distinct simulated prices
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
