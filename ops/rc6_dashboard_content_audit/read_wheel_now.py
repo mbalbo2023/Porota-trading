@@ -41,49 +41,51 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     def code(x):
         if not x:return "NONE"
         return x if isinstance(x,str) and re.fullmatch("[A-Z][A-Z0-9_]{0,94}",x) else "OTHER"
-    import time
-    deadline=time.monotonic()+15
-    db.set_progress_handler(lambda:int(time.monotonic()>deadline),10000)
-    db.execute("PRAGMA temp_store=MEMORY")
-    def code(x):
-        return x if isinstance(x,str) and re.fullmatch("[A-Z_]{1,40}",x) else "OTHER"
-    counts,keys,financial,option,origins,provenance=Counter(),Counter(),Counter(),Counter(),Counter(),Counter()
-    examples=defaultdict(list)
-    seen=0
-    for sym,f,market,money,term,source,status,meta in db.execute("select ticker,instrument_type,market,currency,settlement,settlement_source,status,metadata_json from financial_instrument_catalog"):
-        seen+=1
-        d=json.loads(meta)
-        if not isinstance(d,dict):continue
-        tag=code(f)+"|"+code(source)
-        counts[tag]+=1
-        for k,v in d.items():
-            if re.fullmatch("[A-Za-z_]{1,44}",k):keys[k]+=1
-            if v and re.fullmatch(".*(isin|sector|industr|issuer|emisor|subyac|underly|classific|cedear|especie|country|empresa|cfi|ticker|ratio).*",k,re.I) and re.fullmatch("[A-Za-z_]{1,44}",k):provenance[tag+"|"+k]+=1
-        contract=d.get("financial_contract_v17")
-        if isinstance(contract,dict):
-            for k,v in contract.items():
-                if v and re.fullmatch("[a-zA-Z_]{1,40}",k):financial[k]+=1
-            u=contract.get("underlying")
-            if f=="OPCIONES" and status=="AVAILABLE" and re.fullmatch("[A-Z][A-Z0-9]{1,10}",str(u)) and u:option[u]+=1
-        if f in ("ACCIONES","CEDEARS","OBLIGACIONES","LETRAS","BONOS","ETFS") and source in ("PPI_FIELD","REQUEST_CANDIDATE") and status=="AVAILABLE" and money=="ARS" and re.fullmatch("[A-Z][A-Z0-9]{1,10}",sym) and len(examples[f])<7:
-            examples[f].append(sym)
-        origins[tag+"|"+code(status)]+=1
-    mapped=_explicit_sector_map()
-    review=set()
-    for sym,key in db.execute("""SELECT symbol,decision_key FROM paper_decisions
-      WHERE source='PRODUCTION_PAPER' AND reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY'
-      AND julianday(decided_at)>=julianday('2026-12-11T03:00:00Z')
-      AND julianday(decided_at)<julianday('2026-12-12T03:00:00Z')
-      AND json_extract(features_json,'$.observed_signal.action')='BUY'"""):
+    from rc6_fixed_income_paper_model import nominal_terms
+    inventory=iol_spot_catalog(_Reader(path),now=now,include_contracts=True)
+    allkeys=iol_gateway_identities(inventory)
+    terms=defaultdict(set)
+    for sym,fam,market,ccy,term in allkeys:
+        if market=="BYMA" and ccy=="ARS" and fam in ("CEDEARS","ACCIONES"):terms[sym].add(term)
+    groups=Counter()
+    reasons=Counter()
+    options=Counter()
+    current=Counter()
+    for symbol,key,reason,why,trace,status,term in db.execute("""
+        SELECT d.symbol,d.decision_key,d.reason,
+        json_extract(d.features_json,'$.reason_code'),
+        json_extract(d.features_json,'$.observed_signal.entry_gate_trace.first_veto'),
+        json_extract(d.features_json,'$.underlying_receipt.status'),
+        json_extract(d.features_json,'$.underlying_receipt.required_settlement')
+        FROM paper_decisions d WHERE d.source='PRODUCTION_PAPER'
+        AND julianday(d.decided_at)>=julianday('2026-12-11T03:00:00Z')
+        AND julianday(d.decided_at)<julianday('2026-12-12T03:00:00Z')"""):
         parts=key.split(":")
-        if len(parts)>=7 and parts[1]==sym and parts[2]=="CEDEARS" and re.fullmatch("[A-Z][A-Z0-9]{1,10}",sym):
-            k=(sym,parts[2],parts[5],parts[4],parts[3])
-            if k not in mapped:review.add(sym)
-    assert len(review)<=20
-    report=dict(rows=seen,fields=keys,contracts=financial,options=option,source=provenance,
-        counts=counts,origins=origins,reference_examples=examples,reviewed_instrument_candidates=sorted(review))
-    print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,
-         report=report),allow_nan=False))
+        assert len(parts)>=7 and parts[1]==symbol
+        k=(symbol,parts[2],parts[5],parts[4],parts[3])
+        reason=reason.removeprefix("STRATEGY_NOT_VALIDATED: ")
+        primary=code(reason) if code(reason)!="OTHER" else code(why)
+        if "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED" in (primary,trace):
+            if all(re.fullmatch("[A-Z0-9_.-]{1,32}",str(a)) for a in k):groups[k]+=1
+            else:reasons["UNCLASSIFIED"]+=1
+        if primary=="OPTION_UNDERLYING_EVIDENCE_MISSING":
+            u=None
+            try:u=contract_for(inventory[k]).underlying
+            except (KeyError,TypeError,AttributeError,ValueError):pass
+            bucket="BOTH" if {"INMEDIATA","A-24HS"}<=terms[u] else "T0" if "INMEDIATA" in terms[u] else "T1" if "A-24HS" in terms[u] else "MISSING"
+            options[code(status)+"|"+code(term)+"|"+bucket]+=1
+    for k,n in groups.items():
+        cause="OUTSIDE"
+        if k in inventory:
+            try:
+                nominal_terms(k,contract_for(inventory[k]),now,snapshot={})
+                cause="TERMS_AVAILABLE"
+            except ValueError as exc:cause=code(str(exc))
+            except (AttributeError,KeyError,TypeError):cause="NO_CONTRACT"
+        current["|".join(k)+"|"+cause]=n
+        reasons[cause]+=n
+    report=dict(current=current,reasons=reasons,options=options,keys=len(groups),totals=sum(groups.values()))
+    print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),allow_nan=False))
 '''
 def on_host(check_continuity):
     identity = pwd.getpwuid(os.getuid())
