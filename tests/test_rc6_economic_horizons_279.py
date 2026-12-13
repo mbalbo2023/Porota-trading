@@ -149,3 +149,32 @@ def test_long_detail_preserves_last_clock_and_masks_sensitive_content():
     rendered = value_html({"evidence": {"prefix":"x"*4200,"secret":"unsafe","until":"2026-12-11T17:00:01Z"}},
                           Field("evidence","Detalle"))
     assert "2026-12-11T17:00:01Z" in rendered and "unsafe" not in rendered
+
+def test_tenure_reads_native_pair_without_scalping_and_does_not_revive_an_older_quote(tmp_path):
+    from tests.test_rc6_shadow_runtime_wiring import make_store
+    from rc6_dynamic_universe.runtime import read_runtime
+    at = noon("2026-12-10")
+    store, _ = make_store(tmp_path, count=0)
+    with store.connect() as c:
+        c.execute("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (*KEY, "FIXTURE", "fixture", at.isoformat(), "test", "AVAILABLE", "READY_PAPER_SPOT", "{}"))
+    q = book(at)
+    proof = dict(identity=list(KEY), gateway_generation="b"*64, trade_at=q.trade_at,
+                 price=str(q.last), received_at=q.trade_at, quote_received_at=q.observed_at)
+    q = replace(q, iol_trade_evidence=proof)
+    def snapshot():
+        live = {}
+        inputs = read_runtime(store.path, as_of=at, market_provider="IOL_REST", live_selection=True,
+                              tenure_quotes=live)
+        assert not inputs["iol_windows"] and inputs["safety"]["real_orders_sent"] == 0
+        return tenure.advance(None,inputs["catalog"],live,at,"paper")["cases"]
+    store.add_quote(q)
+    assert sorted(r["months"] for r in snapshot().values()) == [1,3,12]
+    for bad in (replace(q,bid_size=D(0)), replace(q,contract=None), replace(q,iol_trade_evidence=None),
+                replace(q,iol_trade_evidence=dict(proof,price="123")),
+                replace(q,observed_at=(at+timedelta(minutes=1)).isoformat()),
+                replace(q,opening_block_reason="HOLD")):
+        store.add_quote(bad)
+        assert not snapshot()
+        store.add_quote(q)
+        assert len(snapshot()) == 3

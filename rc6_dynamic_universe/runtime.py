@@ -141,10 +141,6 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                     if (quote_matches(quote, window) and not quote.opening_block_reason
                             and not quote.time_error(at.isoformat(), require_trade=True)
                             and 0 < quote.bid <= quote.ask and min(quote.bid_size, quote.ask_size) > 0):
-                        # Ephemeral caller-owned references. Never serialize quote objects
-                        # or re-query a later book for the same decision clock.
-                        if tenure_quotes is not None:
-                            tenure_quotes[key] = quote
                         iol_windows[key] = {"samples": [p["event_at"] for p in points],
                             "book_at": quote.book_at, "received_at": quote.observed_at}
         if market_provider != "IOL_REST" and "ppi_intraday_points" in tables:
@@ -168,7 +164,7 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
             metadata_source = "metadata_source" if "metadata_source" in columns else "NULL"
             snapshot_rows = read_rows("MARKET_SNAPSHOTS", f"""SELECT symbol,asset_class,market,currency,settlement,
                 last,trade_at,book_at,observed_at,bid,ask,bid_size,ask_size,last_kind,
-                {metadata_source} AS metadata_source FROM market_snapshots NOT INDEXED
+                {metadata_source} AS metadata_source, id AS receipt_id FROM market_snapshots NOT INDEXED
                 WHERE id >= (SELECT MIN(id) FROM market_snapshots
                     WHERE julianday(observed_at)<=julianday(?)
                       AND julianday(observed_at)>=julianday(?))
@@ -177,6 +173,19 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                 ORDER BY id DESC LIMIT ?""", (at.isoformat(),
                     snapshot_start.isoformat(), at.isoformat(), snapshot_start.isoformat(),
                     observation_limit+1))
+            if tenure_quotes is not None and market_provider == "IOL_REST":
+                from co_market_sessions_hf6 import byma_paper_spot_open
+                if byma_paper_spot_open(at) and {"contract_json", "iol_trade_evidence", "opening_block_reason"} <= columns:
+                    books = {}
+                    try:
+                        _read_tenure_books(connection, snapshot_rows[:observation_limit], at, books)
+                    except sqlite3.Error as exc:
+                        # This optional measurement must not discard a completed
+                        # selection or publish a partially read batch.
+                        if diagnostics is not None:
+                            diagnostics["tenure_error"] = getattr(exc, "sqlite_errorname", "SQLITE_UNKNOWN")
+                    else:
+                        tenure_quotes.update(books)
         connection.rollback()
         if diagnostics is not None:
             diagnostics["sql_elapsed_ms"] = round((monotonic() - (deadline-query_budget_seconds))*1000, 3)
@@ -292,3 +301,47 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                            "real_routes": "NOT_CALLED"}, "source_database_effect": "READ_ONLY"}
     finally:
         connection.close()
+
+def _read_tenure_books(connection, rows, at, target):
+    """Price observations require a native current pair, independent of scalping.
+
+    Rows are the bounded, newest-first market slice on this same WAL snapshot.
+    The indexed latest-ID check rejects a superseding unusable/future quote.
+    Never backfill from an older receipt or add these keys to intraday eligibility.
+    """
+    from be_paper_engine import PaperStore
+    from rc6_iol_intraday import FAMILIES, FRESH_SECONDS
+    from rc6_paper_admission_gate import iol_market_quote_reason
+    ids, seen = [], set()
+    for r in rows:
+        key = tuple(r[k] for k in ("symbol", "asset_class", "market", "currency", "settlement"))
+        if key in seen or key[1] not in FAMILIES or key[2] != "BYMA":
+            continue
+        seen.add(key)
+        try:
+            if (r["metadata_source"] == "IOL_REST" and r["last_kind"] == "TRADE" and
+                    0 <= (at - stamp(r["observed_at"])).total_seconds() <= FRESH_SECONDS):
+                ids.append(r["receipt_id"])
+        except (TypeError, ValueError, OverflowError):
+            continue
+    if not ids:
+        return
+    # One bounded statement, no provider call. Verify the most recent response
+    # before filtering on its validity, including when a prior book was usable.
+    sql = """SELECT q.symbol,q.asset_class,q.market,q.currency,q.settlement,
+               q.last,q.trade_at,q.book_at,q.observed_at,q.bid,q.ask,q.bid_size,q.ask_size,
+               q.last_kind,q.metadata_source,q.contract_json,q.iol_trade_evidence,q.opening_block_reason
+             FROM market_snapshots q
+             WHERE q.id IN (SELECT value FROM json_each(?))
+               AND q.id=(SELECT x.id FROM market_snapshots x WHERE x.symbol=q.symbol
+                    AND x.asset_class=q.asset_class AND x.settlement=q.settlement
+                    AND x.currency=q.currency AND x.market=q.market ORDER BY x.id DESC LIMIT 1)
+               AND length(q.contract_json)<=65536 AND length(q.iol_trade_evidence)<=65536"""
+    for record in connection.execute(sql, (json.dumps(ids),)):
+        try:
+            quote = PaperStore.quote_from_snapshot(record)
+            key = tuple(record[k] for k in ("symbol", "asset_class", "market", "currency", "settlement"))
+            if quote.contract and quote.contract.key == key and not iol_market_quote_reason(quote, at):
+                target[key] = quote
+        except (TypeError, KeyError, ArithmeticError, ValueError, OverflowError, AttributeError, RecursionError):
+            continue
