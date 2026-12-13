@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from ch_empirical_learning import empirical_expectancy
 from ci_operational_context import breadth_observation, sector_observation
+from rc6_sector_identity import SectorMap, add_sector_evidence
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 
@@ -76,11 +77,10 @@ def _sector_key(symbol, family, market, currency, settlement) -> tuple:
                  (symbol, family, market, currency, settlement))
 
 
-def _explicit_sector_map(connection=None) -> dict[tuple, dict]:
-    """Load only reviewed, sourced sector mappings; never infer from ticker/catalog text."""
-    del connection
-    path = Path(os.getenv("POROTA_SECTOR_MAP_PATH",
-                          str(Path(__file__).with_name("POROTA_SECTOR_MAP_V1.csv"))))
+def _explicit_sector_map(connection=None, *, symbols=None, at=None) -> dict[tuple, dict]:
+    """Read the explicit map and, on a DB snapshot, reviewed product/issuer evidence."""
+    reference = Path(__file__).with_name("POROTA_SECTOR_MAP_V1.csv")
+    path = Path(os.getenv("POROTA_SECTOR_MAP_PATH", str(reference)))
     if not path.is_file():
         return {}
     result = {}
@@ -104,20 +104,36 @@ def _explicit_sector_map(connection=None) -> dict[tuple, dict]:
             existing = result.setdefault(key, mapping)
             if existing["sector"] != sector:
                 result[key] = {"sector": None}
-    return result
+    # An explicitly selected, independently reviewed map can use another
+    # taxonomy. Never mix, augment or silently override those group names.
+    if connection is not None and path.resolve() == reference.resolve():
+        add_sector_evidence(connection, result, symbols=symbols, at=at)
+    return SectorMap(result)
+
+
+def _contract_rows(sector_map, key):
+    if isinstance(sector_map, SectorMap):
+        return sector_map.by_contract.get(key[:4], {})
+    return {other: row for other, row in sector_map.items() if other[:4] == key[:4]}
+
+
+def _underlying_rows(sector_map, symbol, market):
+    if isinstance(sector_map, SectorMap):
+        return sector_map.by_underlying.get((symbol, market), {})
+    return {key: row for key, row in sector_map.items() if key[0] == symbol and key[2] == market}
 
 
 def _reviewed_sector_mapping(sector_map: dict[tuple, dict], key: tuple) -> dict | None:
     """Resolve sector across settlement only when reviewed identity is unambiguous."""
     if not all(key):
         return None
-    matches = {candidate_key: row for candidate_key, row in sector_map.items()
-               if candidate_key[:4] == key[:4]}
+    matches = _contract_rows(sector_map, key)
     sectors = {row.get("sector") for row in matches.values()}
     if len(sectors) != 1 or None in sectors:
         return None
     if key in matches:
-        return dict(matches[key], resolution="REVIEWED_EXACT_SECTOR", source_identity=key)
+        return dict(matches[key], resolution=matches[key].get("basis", "REVIEWED_EXACT_SECTOR"),
+                    source_identity=key)
     source_key = min(matches)
     return dict(matches[source_key], resolution="REVIEWED_UNAMBIGUOUS_SETTLEMENT_FALLBACK",
                 source_identity=source_key)
@@ -135,8 +151,7 @@ def _reviewed_underlying_sector_mapping(sector_map: dict[tuple, dict], underlyin
     market = str(market or "").upper().strip()
     if not symbol or not market:
         return None
-    matches = {key: row for key, row in sector_map.items()
-               if key[0] == symbol and key[2] == market}
+    matches = _underlying_rows(sector_map, symbol, market)
     sectors = {row.get("sector") for row in matches.values()}
     if len(sectors) != 1 or None in sectors or len({key[1] for key in matches}) != 1:
         return None
@@ -144,18 +159,37 @@ def _reviewed_underlying_sector_mapping(sector_map: dict[tuple, dict], underlyin
     return dict(matches[source_key], resolution="REVIEWED_UNDERLYING_SECTOR", source_identity=source_key)
 
 
-def _candidate_mapping(sector_map, candidate):
+def _resolve(sector_map, candidate):
     key = _sector_key(candidate.get("symbol"), candidate.get("family") or candidate.get("asset_class"),
                       candidate.get("market"), candidate.get("currency"), candidate.get("settlement"))
+    if any(value in {"", "UNKNOWN", "NO_VERIFICADO"} for value in key):
+        return None, "SECTOR_IDENTITY_INCOMPLETE"
     mapped = _reviewed_sector_mapping(sector_map, key)
-    if (not mapped and all(key) and key[1] == "OPCIONES"
-            and not any(reviewed[:4] == key[:4] for reviewed in sector_map)):
-        mapped = _reviewed_underlying_sector_mapping(sector_map, candidate.get("underlying"), key[2])
-    return mapped
+    if not mapped and _contract_rows(sector_map, key):
+        return None, "SECTOR_IDENTITY_CONFLICT"
+    if key[1] == "OPCIONES":
+        symbol = str(candidate.get("underlying") or "").upper().strip()
+        if not symbol and not mapped:
+            return None, "SECTOR_UNDERLYING_MISSING"
+        inherited = _reviewed_underlying_sector_mapping(sector_map, symbol, key[2])
+        if (not inherited and _underlying_rows(sector_map, symbol, key[2])) or (
+                mapped and inherited and inherited["sector"] != mapped["sector"]):
+            return None, "SECTOR_IDENTITY_CONFLICT"
+        mapped = mapped or inherited
+        if not mapped:
+            return None, "SECTOR_UNDERLYING_UNVERIFIED"
+    return (mapped, mapped["resolution"]) if mapped else (None, "SECTOR_EVIDENCE_MISSING")
 
 
-def _open_sectors(connection, sector_map):
-    positions = []
+def _candidate_mapping(sector_map, candidate):
+    return _resolve(sector_map, candidate)[0]
+
+
+def sector_reason(sector_map, candidate):
+    return _resolve(sector_map, candidate)[1]
+
+
+def _open_positions(connection):
     for row in connection.execute(
         """SELECT symbol,asset_class,market,currency,settlement,features_json
            FROM paper_positions WHERE status='OPEN'"""
@@ -167,9 +201,29 @@ def _open_sectors(connection, sector_map):
                 item["underlying"] = (features.get("financial_contract") or {}).get("underlying")
             except (AttributeError, TypeError, ValueError):
                 pass
-        mapping = _candidate_mapping(sector_map, item)
-        positions.append({"sector": mapping["sector"] if mapping else None})
-    return sector_observation(positions)
+        yield item
+
+
+def _sector_context(connection, candidate, *, at=None, have_positions=True):
+    positions = list(_open_positions(connection)) if have_positions else []
+    items = positions + ([candidate] if isinstance(candidate, dict) else [])
+    symbols = {str(item[field]).strip().upper() for item in items
+               for field in ("symbol", "underlying") if item.get(field)}
+    sector_map = _explicit_sector_map(connection, symbols=symbols, at=at)
+    observed = sector_observation([_candidate_mapping(sector_map, item) or {} for item in positions])
+    mapping, reason = (_resolve(sector_map, candidate) if isinstance(candidate, dict)
+                       else (None, "SECTOR_IDENTITY_INCOMPLETE"))
+    # An unresolved OPEN lot cannot be silently counted as zero exposure.
+    if observed["unmapped_positions"] and mapping:
+        mapping, reason = None, "SECTOR_OPEN_EXPOSURE_UNVERIFIED"
+    return {
+        "sectors": observed,
+        "candidate_sector": mapping["sector"] if mapping else None,
+        "candidate_sector_mapping": mapping,
+        "sector_reason": reason,
+        "sector_mapping_rows": len(sector_map),
+        "sector_mapping_source": "REVIEWED_IDENTITY_AND_ISSUER_REFERENCE",
+    }
 
 
 def collect(store, *, at=None, candidate=None) -> dict:
@@ -180,26 +234,16 @@ def collect(store, *, at=None, candidate=None) -> dict:
         expectancy = _closed_expectancy(c) if "paper_positions" in tables else []
         breadth = (_breadth(c, day_start) if "market_snapshots" in tables else
                    {"state":"INSUFFICIENT_SAMPLE","symbols":0,"policy":"ALERT_ONLY","binding":False})
-        sector_map = _explicit_sector_map()
-        sectors = _open_sectors(c, sector_map) if "paper_positions" in tables else sector_observation([])
+        context = _sector_context(c, candidate, at=at, have_positions="paper_positions" in tables)
 
-    mapping = _candidate_mapping(sector_map, candidate) if isinstance(candidate, dict) else None
     return {
         "expectancy_samples": expectancy,
         "breadth": breadth,
-        "sectors": sectors,
-        "candidate_sector": mapping["sector"] if mapping else None,
-        "candidate_sector_mapping": mapping,
-        "sector_mapping_rows": len(sector_map),
-        "sector_mapping_source": "REVIEWED_VERSIONED_FILE_ONLY",
+        **context,
         "source": "RC6_POLICY_CONTEXT_READONLY",
     }
 
 
-def locked_sector_context(connection, candidate: dict) -> dict:
+def locked_sector_context(connection, candidate: dict, *, at=None) -> dict:
     """Recount reviewed OPEN sectors on the admission transaction's snapshot."""
-    sector_map = _explicit_sector_map()
-    mapping = _candidate_mapping(sector_map, candidate)
-    return {"sectors": _open_sectors(connection, sector_map),
-            "candidate_sector": mapping["sector"] if mapping else None,
-            "candidate_sector_mapping": mapping}
+    return _sector_context(connection, candidate, at=at)

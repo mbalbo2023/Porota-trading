@@ -1442,6 +1442,50 @@ class Host:
                 if not primary_failed:
                     raise
 
+    def universe_preflight(self, image_id, attempt):
+        """Probe the loaded immutable image before changing the installed roles.
+
+        The rootless UID mapping has already been verified. Mount only the
+        PAPER directory, including any SQLite WAL sidecars, read-only. No
+        credential, network, provider, scheduler, or entry point is inherited.
+        """
+        database = no_alias(self.root / DB_RELATIVE)
+        raw = self.docker.call(
+            "container", "run", "--rm", "--pull", "never", "--name", f"porota-w10-{attempt}",
+            "--user", "0:0", "--network", "none", "--read-only", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true", "--pids-limit", "32",
+            "--memory", "512m", "--cpus", "1", "--no-healthcheck",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m",
+            "--env", f"{MARKET_PROVIDER_ENV}=IOL_REST", "--env", "EXECUTION_MODE=SIMULATION",
+            "--env", "REAL_ORDER_CAPABILITY=BLOCKED", "--env", "ALLOW_REAL_ORDERS=false",
+            "--mount", f"type=bind,src={database.parent},dst=/audit,readonly",
+            "--entrypoint", "python", image_id, "-B", "-m", "scripts.rc6_w10_sector_map_preflight",
+            "--database", f"/audit/{database.name}", timeout=60)
+        records = [line.partition("=")[2] for line in raw.splitlines() if line.startswith("W10_UNIVERSE=")]
+        require(len(records) == 1 and len(records[0]) <= 32768 and "W10_PREFLIGHT=GREEN" in raw.splitlines(),
+                "W10_UNIVERSE_RECEIPT_MISSING")
+        value = decode(records[0])
+        require(isinstance(value, dict) and value.get("schema") == "porota.w10.universe.v1"
+                and value.get("policy") == "BINDING" and value.get("paper_entry_authority") is False
+                and value.get("source_sha") == self.receipt["source_sha"]
+                and value.get("source_tree") == self.receipt["source_tree"]
+                and re.fullmatch("[0-9a-f]{64}", str(value.get("scanner_sha256")))
+                and "rows" not in value, "W10_UNIVERSE_RECEIPT_INVALID")
+        totals, families = value.get("totals"), value.get("by_family")
+        require(isinstance(totals, dict) and isinstance(families, dict) and families
+                and {"physical", "scanner", "mapped", "unmapped", "scanner_hold", "requires_live"} <= totals.keys(),
+                "W10_UNIVERSE_COUNTS_MISSING")
+        for group in (totals, *families.values()):
+            require(isinstance(group, dict) and group.keys() == totals.keys()
+                    and all(type(count) is int and count >= 0 for count in group.values())
+                    and group["scanner"] == group["scanner_hold"] + group["requires_live"]
+                    and group["scanner"] == group["mapped"] + group["unmapped"],
+                    "W10_UNIVERSE_GROUP_INVALID")
+        require(totals["physical"] > 0 and totals["mapped"] > 0
+                and all(total == sum(row[key] for row in families.values()) for key, total in totals.items()),
+                "W10_UNIVERSE_TOTAL_INVALID")
+        return value
+
     def prepare_environment(self, directory, release):
         config = parse_env(read_regular(self.root / ".env").decode())
         dashboard = parse_env(read_regular(self.root / "data/diagnosticos/dashboard_preview_v1633.env").decode())
@@ -1682,6 +1726,9 @@ class Host:
                 require(shutil.disk_usage(self.root / "data").free >= 2147483648, "DATA_POSTLOAD_RESERVE")
                 self.receipt["phase"] = "MAPPING_PROBE"
                 self.receipt["uid_mapping"] = self.effective_mapping_probe(release["image_id"], attempt)
+                if self.receipt.get("market_provider") == "IOL_REST":
+                    self.receipt["phase"] = "UNIVERSE_PREFLIGHT"
+                    self.receipt["sector_universe"] = self.universe_preflight(release["image_id"], attempt)
                 self.receipt["phase"] = "CREATE"
                 self.compose(release_dir, directory, "create", "--no-build", "--pull", "never")
                 for role in runtime_roles(self.receipt):

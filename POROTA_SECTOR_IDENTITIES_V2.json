@@ -1,0 +1,2579 @@
+{
+  "schema": "rc6.sector-identities.v2",
+  "market": "BYMA",
+  "reviewed": true,
+  "author": "RC6_PUBLIC_SECTOR_REVIEW",
+  "effective_at": "2026-12-13T16:08:30-03:00",
+  "purpose": "PAPER_SECTOR_EXPOSURE_ONLY",
+  "entry_authority": false,
+  "identity_receipt": {
+    "provider": "PPI_PRIMARY",
+    "as_of": "2026-12-13",
+    "source": "https://github.com/mbalbo2023/Porota-trading/actions/runs/49149809576/artifacts/16690863679",
+    "archive_sha256": "28a7f65ca481a90c787b7c3fdb2b99a81e140d658dc29527a02f9c855a05f6fc"
+  },
+  "review": [
+    "La identidad primaria proviene de PPI. Caja e ISIN identifican líneas del mismo emisor sin deducir la moneda por el nombre.",
+    "La especie, familia, plaza y moneda son las del registro de origen. Las variantes requieren identificación propia. MERV conserva el criterio explícito de BYMA.",
+    "El CUIT identifica al emisor. En CEDEAR se usa la actividad del subyacente o la exposición del índice. El emisor del certificado no determina la concentración.",
+    "Las referencias públicas de actividad se normalizaron a los grupos de concentración existentes. La actividad informada por la propia empresa prevalece ante una etiqueta genérica del programa.",
+    "La evidencia de emisor o índice carece de autoridad sobre la vigencia del contrato, el libro, la negociación, la estrategia y la admisión."
+  ],
+  "record_columns": ["ticker", "issuer_cuit_or_exposure", "cajaValoresCode", "isin"],
+  "sources": {
+    "comafi": "https://www.comafi.com.ar/custodiaglobal/2483-Programas-Cedear.note.aspx",
+    "arca_acc": "https://www.afip.gob.ar/gananciasYBienes/bienes-personales/valuaciones/documentos/Bienes-Personales-2025/Acciones/Valuaciones-2025-Acciones.pdf",
+    "arca_on": "https://www.afip.gob.ar/gananciasYBienes/bienes-personales/valuaciones/documentos/Bienes-Personales-2025/Obligaciones-negociables/2025-Obligaciones-Negociables.pdf",
+    "arca_tp": "https://www.afip.gob.ar/gananciasYBienes/bienes-personales/valuaciones/documentos/Bienes-Personales-2025/Titulos-publicos/Valuaciones-2025-Titulos-Publicos.pdf",
+    "sector_on": "https://ons.com.ar/empresas/",
+    "sector_acc": "https://trading.ar/acciones",
+    "etf": "https://www.byma.com.ar/newsroom/galicia-asset-management-y-byma-inicio-cotizacion-primer-etf-local-de-argentina",
+    "byma_etf": "https://data-widgets.byma.com.ar/wp-content/uploads/2022/01/BYMA-COM17988-CEDEARS-ETF.pdf",
+    "byma_new": "https://www.byma.com.ar/newsroom/nuevos-cedears-habilitados-en-byma-nov-07",
+    "ast": "https://ast-science.com/how-it-works/",
+    "astera": "https://www.asteralabs.com/about/",
+    "holding": "https://www.scp.com.ar/nosotros",
+    "bhip": "https://www.hipotecario.com.ar/nosotros/relaciones-con-los-inversores/autoridades-del-banco/",
+    "costanera": "https://www.centralpuerto.com/wp-content/uploads/2024/12/CECO-Prospecto2024EXE.-1.pdf#page=17",
+    "cresud": "https://www.cresud.com.ar/perfil_corporativo.php",
+    "financiero": "https://www.bcra.gob.ar/entidades-financieras/",
+    "a3": "https://www.byma.com.ar/newsroom/byma-da-la-bienvenida-a-a3-mercados-al-mercado-de-capitales-argentino",
+    "auso": "https://www.argentina.gob.ar/normativa/nacional/resoluci%C3%B3n-297-2026-423660/texto",
+    "govOther": "https://www.argentina.gob.ar/noticias/llamado-licitacion-de-instrumentos-del-tesoro-nacional-denominados-en-pesos-y-en-dolares-2",
+    "govAug": "https://www.argentina.gob.ar/noticias/llamado-licitacion-de-instrumentos-del-tesoro-nacional-denominados-en-pesos-y-en-dolares-10",
+    "govOct": "https://www.argentina.gob.ar/noticias/llamado-licitacion-de-instrumentos-del-tesoro-nacional-denominados-en-pesos-y-en-dolares-14",
+    "govOct2": "https://www.argentina.gob.ar/noticias/llamado-licitacion-de-instrumentos-del-tesoro-nacional-denominados-en-pesos-y-en-dolares-13",
+    "govDec": "https://www.argentina.gob.ar/node/523848",
+    "issuer_S26F7": "https://www.argentina.gob.ar/normativa/nacional/norma-431872/texto",
+    "issuer_T30J7": "https://www.argentina.gob.ar/normativa/nacional/resoluci%C3%B3n-3-2026-422396/texto",
+    "issuer_PLC6O": "https://www.bancoprovincia.com.ar/CDN/Get/Puspetrol_calse_6_aviso_de_resultados#page=1",
+    "issuer_TLCTO": "https://www.sec.gov/Archives/edgar/data/932470/000110465926093384/tm2622474d2_6k.htm",
+    "issuer_MGCTO": "https://pampa.com/prensa/pampa-emitio-on-por-200-millones-de-dolares-a-3-anos-de-plazo-y-a-una-tasa-del-549-anual/",
+    "issuer_PN43O": "https://marketdata.mae.com.ar/emisioneson/3027/10005",
+    "issuer_RUCDO": "https://msuenergy.com/wp-content/uploads/2026/11/MSU-Energy-EECC-al-30-de-Septiembre-de-2026.pdf#page=31",
+    "issuer_DNC7O": "https://www.edenor.com/files/investors/2025-09/EDENOR_2024_12_Estados_Financieros_Consolidados.pdf#page=71",
+    "issuer_BACHO": "https://www.macro.com.ar/relaciones-inversores/documento/1580942102869/estados-financieros-al-31.12.2025.pdf#page=101",
+    "issuer_PLC4O": "https://www.pluspetrol.net/images/inversores/Financial%2520Statements/2025/2025%2520Q3/FS%2520PPSA%2520Consolidated%25202025.09.30.pdf#page=28",
+    "issuer_BDC36": "https://boletinoficial.buenosaires.gob.ar/normativaba/norma/pdf/854629",
+    "activity_OEST": "https://stockanalysis.com/quote/bcba/OEST/company/",
+    "activity_GBAN": "https://stockanalysis.com/quote/bcba/GBAN/company/",
+    "activity_CADO": "https://stockanalysis.com/quote/bcba/CADO/company/",
+    "activity_CELU": "https://stockanalysis.com/quote/bcba/CELU/company/",
+    "activity_RIGO": "https://stockanalysis.com/quote/bcba/RIGO/company/",
+    "activity_DGCU2": "https://stockanalysis.com/quote/bcba/DGCU2/company/",
+    "activity_DOME": "https://stockanalysis.com/quote/bcba/DOME/company/",
+    "activity_FIPL": "https://stockanalysis.com/quote/bcba/FIPL/company/",
+    "activity_GARO": "https://stockanalysis.com/quote/bcba/GARO/company/",
+    "activity_GRIM": "https://stockanalysis.com/quote/bcba/GRIM/company/",
+    "activity_PATA": "https://stockanalysis.com/quote/bcba/PATA/company/",
+    "activity_ROSE": "https://stockanalysis.com/quote/bcba/ROSE/company/",
+    "activity_INTR": "https://stockanalysis.com/quote/bcba/INTR/company/",
+    "activity_LONG": "https://stockanalysis.com/quote/bcba/LONG/company/",
+    "activity_SEMI": "https://stockanalysis.com/quote/bcba/SEMI/company/",
+    "activity_MORI": "https://stockanalysis.com/quote/bcba/MORI/company/",
+    "activity_POLL": "https://stockanalysis.com/quote/bcba/POLL/company/",
+    "activity_SAMI": "https://stockanalysis.com/quote/bcba/SAMI/company/",
+    "activity_GAMI": "https://stockanalysis.com/quote/bcba/GAMI/company/",
+    "activity_BOLT": "https://stockanalysis.com/quote/bcba/BOLT/company/",
+    "activity_GCLA": "https://stockanalysis.com/quote/bcba/GCLA/company/",
+    "activity_CTIO": "https://stockanalysis.com/quote/bcba/CTIO/company/",
+    "activity_INVJ": "https://stockanalysis.com/quote/bcba/INVJ/company/",
+    "activity_HAVA": "https://stockanalysis.com/quote/bcba/HAVA/company/",
+    "activity_MOLA": "https://stockanalysis.com/quote/bcba/MOLA/company/",
+    "agro": "https://www.agrometal.com/",
+    "capt": "https://capex.com.ar/nuestros-negocios/petroleo-y-gas/",
+    "argshares": "https://es.tradingview.com/markets/stocks-argentina/market-movers-all-stocks/",
+    "lede": "https://www.ledesma.com.ar/quienes-somos",
+    "ragh": "https://www.raghsa.com.ar/wp-content/uploads/reportes_de_sustentabilidad/sp/Raghsa_ReporteSustentabilidad_2025.pdf#page=6",
+    "stockxd": "https://www.cnv.gov.ar/SitioWeb/Empresas/Empresa/33657865279?fdesde=5%2F5%2F2021",
+    "stockgcdi": "https://mercadosargentina.com.ar/renta-fija/emisores/gcdi",
+    "stockhsat": "https://holdsat.com.ar/wp-content/uploads/2026/02/Holdsat-S.A.-EEFF-31.10.2025-Legalizados.pdf#page=68",
+    "stockZond": "https://www.zondabtc.com/es/por-que-zonda",
+    "brazil0": "https://www.byma.com.ar/newsroom/byma-incorpora-14-nuevos-cedears-para-su-negociacin",
+    "brazil2": "https://www.byma.com.ar/newsroom/byma-incorpora-6-nuevos-cedears-para-su-negociacin",
+    "msci0": "https://www.byma.com.ar/newsroom/se-incorporan-13-nuevos-cedears-de-etf-al-mercado-argentino",
+    "msci2": "https://www.byma.com.ar/newsroom/byma-incorpora-5-cedears-de-etf",
+    "msci4": "https://www.byma.com.ar/newsroom/byma-incorpora-3-cedears-de-etf-al-mercado-argentino",
+    "cee2": "https://www.byma.com.ar/newsroom/nuevos-cedears-de-etf-habilitados",
+    "ETF_msci": "https://www.comafi.com.ar/custodiaglobal/585-IWDA-LN.product.aspx",
+    "cea0": "https://www.bancopiano.com.ar/Inversiones/Servicios/Noticias/Nota/byma-incorpora13-nuevos-cedears-para-diversificar-tus-inversiones",
+    "ceb1": "https://www.rankia.com.ar/blog/cedear/7454977-18-nuevos-cedears-argentina-listado-completo",
+    "cee0": "https://www.iprofesional.com/finanzas/469717-nuevos-cedears-de-etf-que-ofrece-cada-uno",
+    "ceth": "https://www.byma.com.ar/en/newsroom/byma-incorpora-6-nuevos-cedears-de-etf",
+    "ceglobal2": "https://www.max.capital/blog-educacion-financiera/todos-los-cedears-disponibles-en-argentina-acciones-y-etfs-ordenados-por-sector/",
+    "ZMRVL": "https://www.marvell.com/company/newsroom/marvell-industry-first-2nm-optical-technology-ai-data-center-infrastructure-ecoc-2026.html",
+    "ZNU": "https://international.nubank.com.br/es/compania/ni-tan-villano-nu-celebra-con-campana-llena-de-humor-ser-el-banco-digital-mas-grande-de-mexico/",
+    "ZPYPL": "https://www.paypal.com/us/enterprise/business-roadmap",
+    "ZLAC": "https://www.lithiumamericas.com/investor/overview/default.aspx",
+    "ZAAP": "https://corp.advanceautoparts.com/investors/overview/default.aspx",
+    "ZBLOCK": "https://block.xyz/documents/modern-approach-to-credit.pdf#page=2",
+    "debt_71090": "https://www.argentina.gob.ar/normativa/378500_AnexoI_pdf/archivo#page=1",
+    "debt_BA37E": "https://www.ec.gba.gov.ar/areas/finanzas/deuda/reestructuracion/Prospectus%20-%202021.pdf#page=1",
+    "economics_BA37E": "https://mercadosargentina.com.ar/activos/ba37e",
+    "debt_BAM27": "https://mercadosargentina.com.ar/activos/bam27",
+    "economics_BAM27": "https://www.larueda.com.ar/datos/emisores/municipalidad-de-la-ciudad-de-cordoba-86/",
+    "debt_BAS27": "https://mercadosargentina.com.ar/activos/bas27",
+    "economics_BB37E": "https://mercadosargentina.com.ar/activos/bb37e",
+    "debt_BBA27": "https://mercadosargentina.com.ar/activos/bba27",
+    "economics_BBA27": "https://www.larueda.com.ar/datos/emisores/provincia-de-buenos-aires-85/",
+    "debt_BBD26": "https://mercadosargentina.com.ar/activos/bbd26",
+    "debt_BBE27": "https://mercadosargentina.com.ar/activos/bbe27",
+    "debt_BBY27": "https://mercadosargentina.com.ar/activos/bby27",
+    "debt_BGS27": "https://mercadosargentina.com.ar/activos/bgs27",
+    "debt_BL2E7": "https://larueda.com.ar/datos/emisores/89/",
+    "debt_BLA27": "https://mercadosargentina.com.ar/activos/bla27",
+    "debt_BLM27": "https://mercadosargentina.com.ar/activos/blm27",
+    "debt_BU2M7": "https://mercadosargentina.com.ar/activos/bu2m7",
+    "debt_BUF27": "https://mercadosargentina.com.ar/activos/buf27",
+    "debt_BUM27": "https://mercadosargentina.com.ar/activos/bum27",
+    "debt_CO35": "https://mercadosargentina.com.ar/activos/co35",
+    "debt_D15E7": "https://www.argentina.gob.ar/noticias/llamado-licitacion-de-instrumentos-del-tesoro-nacional-denominados-en-pesos-y-en-dolares-15",
+    "economics_D15E7": "https://mercadosargentina.com.ar/activos/d15e7",
+    "debt_ERM33": "https://mercadosargentina.com.ar/activos/erm33",
+    "debt_LBD26": "https://mercadosargentina.com.ar/activos/lbd26",
+    "debt_NDG34": "https://mercadosargentina.com.ar/activos/ndg34",
+    "debt_PARA": "https://www.argentina.gob.ar/sites/default/files/ssn_200818_reestructuracioncomunicadocajavalores.pdf#page=6",
+    "economics_PARA": "https://mercadosargentina.com.ar/activos/para",
+    "debt_PBA27": "https://mercadosargentina.com.ar/activos/pba27",
+    "debt_PBA28": "https://mercadosargentina.com.ar/activos/pba28",
+    "debt_PBM28": "https://mercadosargentina.com.ar/activos/pbm28",
+    "debt_PMA28": "https://mercadosargentina.com.ar/activos/pma28",
+    "economics_PMA28": "https://larueda.com.ar/datos/emisores/227/",
+    "debt_PMA29": "https://mercadosargentina.com.ar/activos/pma29",
+    "debt_PMD26": "https://mercadosargentina.com.ar/activos/pmd26",
+    "debt_PR17": "https://mercadosargentina.com.ar/activos/pr17",
+    "economics_PR17": "https://www.larueda.com.ar/datos/emisores/gobierno-nacional-84/",
+    "debt_PUA36": "https://mercadosargentina.com.ar/activos/pua36",
+    "debt_RIE27": "https://mercadosargentina.com.ar/activos/rie27",
+    "debt_RIL32": "https://mercadosargentina.com.ar/activos/ril32",
+    "debt_SFN27": "https://mercadosargentina.com.ar/activos/sfn27",
+    "debt_TMF27": "https://www.argentina.gob.ar/noticias/llamado-licitacion-de-instrumentos-del-tesoro-nacional-denominados-en-pesos-y-en-dolares-1",
+    "economics_TMF27": "https://mercadosargentina.com.ar/activos/tmf27",
+    "economics_TMG27": "https://mercadosargentina.com.ar/activos/tmg27",
+    "debt_TVPA": "https://www.argentina.gob.ar/sites/default/files/comunicado_5to_pago_unidad_pbi.pdf#page=1",
+    "economics_TVPA": "https://www.argentina.gob.ar/sites/default/files/ssn_anexo_tipocambio.pdf#page=2",
+    "debt_TZV27": "https://www.argentina.gob.ar/node/513407",
+    "economics_TZV27": "https://mercadosargentina.com.ar/activos/tzv27",
+    "economics_TZV28": "https://mercadosargentina.com.ar/activos/tzv28",
+    "debt_TZVD8": "https://www.argentina.gob.ar/noticias/llamado-licitacion-de-instrumentos-del-tesoro-nacional-denominados-en-pesos-y-en-dolares-6",
+    "economics_TZVD8": "https://mercadosargentina.com.ar/activos/tzvd8",
+    "debt_TZXD8": "https://mercadosargentina.com.ar/activos/tzxd8",
+    "economics_TZXM8": "https://mercadosargentina.com.ar/activos/tzxm8",
+    "economics_TZXM9": "https://mercadosargentina.com.ar/activos/tzxm9",
+    "debt_TZXS7": "https://www.argentina.gob.ar/noticias/llamado-licitacion-de-instrumentos-del-tesoro-nacional-denominados-en-pesos-y-en-dolares-3",
+    "economics_TZXS7": "https://mercadosargentina.com.ar/activos/tzxs7",
+    "economics_TZXS8": "https://mercadosargentina.com.ar/activos/tzxs8",
+    "economics_X29E7": "https://mercadosargentina.com.ar/activos/x29e7",
+    "debt_XBF27": "https://mercadosargentina.com.ar/activos/xbf27",
+    "debt_XBM27": "https://mercadosargentina.com.ar/activos/xbm27",
+    "debt_GE30": "https://www.sec.gov/Archives/edgar/data/1506001/000141036825042424/primary_doc.xml",
+    "economics_GE30": "https://cambriacp.prod.ingecloud.com/Bursatil/Especie/GE30/MERVAL/24hours",
+    "debt_SJO35": "https://www.larueda.com.ar/datos/bonos/SJO5D/",
+    "economics_SJO35": "https://www.cohen.com.ar/Bursatil/Especie/SJO35/MERVAL/",
+    "debt_BAO27": "https://mercadosargentina.com.ar/activos/bao27",
+    "economics_BAO27": "https://app.docta.com.ar/dashboard/market/SUB_SOBERANO_TAMAR/ticker/BAO27",
+    "debt_TMF28": "https://app.docta.com.ar/dashboard/market/TAMAR/ticker/TMF28",
+    "debt_AEC3O": "https://larueda.com.ar/datos/ons/?denominacion=ARS&direccion=desc&ordenar=emisor&page=9",
+    "debt_AFCJO": "https://larueda.com.ar/datos/ons/?denominacion=ARS&direccion=desc&ordenar=emisor&page=8",
+    "debt_CAC5O": "https://larueda.com.ar/datos/ons/?denominacion=ARS&direccion=desc&ordenar=emisor&page=7",
+    "economics_CAC5O": "https://www.hipotecario.com.ar/media/informe-obligaciones-negociables.pdf#page=1",
+    "economics_CP36O": "https://www.cgc.com.ar/inv/investors/index.php",
+    "debt_CS53O": "https://larueda.com.ar/datos/ons/?denominacion=ARS&direccion=desc&ordenar=emisor&page=6",
+    "economics_CWC6O": "https://crownpointenergy.com/?p=3508",
+    "economics_DHSOO": "https://www.credicuotas.com.ar/",
+    "economics_DKC1O": "https://www.argentina.gob.ar/noticias/autorizacion-de-aumento-de-potencia-para-un-proyecto-de-almacenamiento-de-energia-electrica",
+    "debt_EAC3O": "https://larueda.com.ar/datos/ons/?denominacion=ARS&direccion=desc&ordenar=emisor&page=5",
+    "economics_EAC3O": "https://msugreenenergy.com/wp-content/uploads/2026/11/MSU-Green-Energy-3Q26-Earnings-Presentation.pdf#page=23",
+    "economics_EMC1O": "https://www.ciamega.com.ar/",
+    "economics_EOC1O": "https://www.epec.com.ar/institucional/generacion-transporte-y-distribucion",
+    "economics_FO4AO": "https://www.cnv.gov.ar/SitioWeb/RegistrosPublicos/DetallesRegistrosPublicos/30902?tipoEntidadId=2",
+    "economics_FYC1O": "https://www.farmacity.com/farmacity/terminos-y-condiciones",
+    "economics_HJCGO": "https://www.bcra.gob.ar/sistema-financiero-nomina-de-entidades/?bco=AAA30&tipo=5",
+    "economics_HVS1O": "https://www.havanna.com.ar/nosotros/historia/",
+    "economics_ICC6O": "https://www.bcra.gob.ar/sistema-financiero-nomina-de-entidades/?bco=AAA20&tipo=3",
+    "economics_LDCGO": "https://www.ledesma.com.ar/productos/envases",
+    "economics_LOC6O": "https://investors.lomanegra.com/~/media/Files/L/Loma-Negra-IR/reports-and-presentations/financial-statement-4q24-esp.pdf#page=10",
+    "debt_LQC1O": "https://larueda.com.ar/datos/ons/?denominacion=ARS&direccion=desc&ordenar=emisor&page=3",
+    "economics_LQC1O": "https://www.pcr.energy/wp-content/uploads/2026/01/LDTP_CNV_CA_22.12.2025.pdf#page=2",
+    "debt_MCC3O": "https://larueda.com.ar/datos/ons/?denominacion=ARS&direccion=desc&ordenar=emisor&page=4",
+    "economics_MJC1O": "https://www.argentina.gob.ar/sites/default/files/informe_sectorial_oro_20252410.pdf#page=31",
+    "economics_MR43O": "https://fixscr.com/site/download?file=Il0LJXFzNWpNC_PU47a-s58duGDCSCdM.pdf#page=3",
+    "economics_MSSFO": "https://www.msu.com.ar/pdf/balances/ES_1793705715_MSUSA-EEFF30.06.2026CONSOLIDADO.pdf#page=23",
+    "economics_MTC2O": "https://www.mastellone.com.ar/home/Descargar?contentTypeID=7&fileID=2116#page=43",
+    "economics_MUC4O": "https://s3.us-east-2.amazonaws.com/cdn.fixscr.com/prod/data/FA9RShcMUvR3PXFTQBRIamQgIE69FFYu.pdf#page=2",
+    "economics_OLC2O": "https://www.oldelval.com/wp-content/uploads/2025/11/EEFF2025T3.pdf#page=12",
+    "economics_OT41O": "https://www.argentina.gob.ar/normativa/nacional/norma-430434/texto",
+    "debt_PECKO": "https://larueda.com.ar/datos/ons/?denominacion=ARS&direccion=desc&ordenar=emisor&page=2",
+    "economics_PECKO": "https://tangoenergia.com/",
+    "economics_PFC2O": "https://www.profertil.com.ar/index.php/productos/urea",
+    "economics_PZCEO": "https://plazalogistica.com.ar/archivos/download/774#page=123",
+    "economics_RZBAO": "https://rizobacter.com.ar/ar/es/who-we-are",
+    "economics_SBC1O": "https://www.scania.com/ar-finance/es/home.html",
+    "economics_SIC2O": "https://www.boletinoficial.gob.ar/pdf/aviso/primera/328690/20250722#page=2",
+    "economics_STCFO": "https://grupost.com.ar/",
+    "economics_SXC3O": "https://fixscr.com/site/download?file=uu6xVkDfPdp1VUKUZOuKY3IUxYpamnOc.pdf#page=2",
+    "economics_T641O": "https://www.bcra.gob.ar/emisoras-tarjetas-credito-compra/",
+    "debt_VAC3P": "https://larueda.com.ar/datos/ons/?denominacion=ARS&direccion=desc&ordenar=emisor",
+    "economics_VAC3P": "https://vitalcan.com/sobre-nosotros/",
+    "economics_VMC1O": "https://www.argentina.gob.ar/normativa/nacional/norma-421557",
+    "economics_XMC1O": "https://www.argentina.gob.ar/sites/default/files/portfolio_lithium_2025ok.pdf#page=7",
+    "economics_YFCGO": "https://fixscr.com/site/download?file=rbuflD4GPAkQHRz-ax0n3AsXY3NtAzyX.pdf#page=1",
+    "debt_CAC7O": "https://larueda.com.ar/datos/emisores/capex-sa-16/",
+    "debt_CS40O": "https://larueda.com.ar/datos/emisores/cresud-sa-25/",
+    "debt_EAC2O": "https://www.larueda.com.ar/datos/emisores/msu-green-energy-sa-172/",
+    "debt_OLC3O": "https://www.larueda.com.ar/datos/emisores/oleoductos-del-valle-sa-177/",
+    "debt_PBS1M": "https://www.larueda.com.ar/datos/emisores/promedon-sa-192/",
+    "economics_PBS1M": "https://www.promedon.com/ar/es/sobre-nosotros/",
+    "debt_PQCQO": "https://www.larueda.com.ar/datos/emisores/petroquimica-comodoro-rivadavia-sa-183/",
+    "debt_RB66O": "https://mercadosargentina.com.ar/activos/rb66o",
+    "debt_PECLO": "https://www.larueda.com.ar/datos/emisores/tango-energy-argentina-sa-209/",
+    "abe": "https://www.afip.gov.ar/gananciasYBienes/bienes-personales/valuaciones/documentos/Bienes-Personales-2024/PDF/Valuaciones-2024-Valores-Negociables.pdf#page=1",
+    "keel": "https://cajadevalores.com.ar/Servicios/Cedears",
+    "klg": "https://ir.keelinfra.com/",
+    "uscl": "https://stockanalysis.com/stocks/industry/specialty-chemicals/",
+    "antdiag": "https://www.larueda.com.ar/datos/acciones/ANTC/?denominacion=EXT",
+    "anth": "https://www.byma.com.ar/newsroom/byma-incorpora-el-cedear-de-anthropic",
+    "review_ANET": "https://www.sec.gov/Archives/edgar/data/1596532/000159653226000013/anet-20251231.htm",
+    "review_ASML": "https://www.comafi.com.ar/custodiaglobal/Multimedios/pdfs/18884.pdf#page=1",
+    "review_B": "https://www.comafi.com.ar/custodiaglobal/Multimedios/pdfs/15525.pdf#page=1",
+    "yieldc": "https://inversores.ypf.com/documents/emisiones/internacionales/Clase-XVI-Aviso-de-Resultados-2021Feb11.pdf#page=5"
+  },
+  "issuers": {
+    "30500003193": ["FINANCIERO", "sector_acc"],
+    "30500010084": ["FINANCIERO", "sector_acc"],
+    "30704962807": ["FINANCIERO", "sector_acc"],
+    "30617442937": ["FINANCIERO", "sector_acc"],
+    "30576124275": ["FINANCIERO", "sector_acc"],
+    "30715471953": ["FINANCIERO", "sector_acc"],
+    "30500006613": ["FINANCIERO", "financiero"],
+    "30500011072": ["FINANCIERO", "bhip"],
+    "30525698412": ["FINANCIERO", "a3"],
+    "33650305499": ["ENERGIA", "sector_acc"],
+    "30655116202": ["ENERGIA", "sector_acc"],
+    "30526552659": ["ENERGIA", "sector_acc"],
+    "30657863056": ["ENERGIA", "sector_acc"],
+    "30657862068": ["ENERGIA", "sector_acc"],
+    "30657863676": ["ENERGIA", "sector_acc"],
+    "30663148776": ["ENERGIA", "sector_acc"],
+    "30546689979": ["ENERGIA", "sector_acc"],
+    "30658275522": ["ENERGIA", "sector_acc"],
+    "30652254248": ["ENERGIA", "costanera"],
+    "30657864281": ["ENERGIA", "sector_on"],
+    "30522780606": ["MATERIALES", "sector_acc"],
+    "30500530851": ["MATERIALES", "sector_acc"],
+    "30516888241": ["MATERIALES", "sector_acc"],
+    "30639453738": ["COMUNICACIONES", "sector_acc"],
+    "30677237119": ["INDUSTRIALES", "auso"],
+    "30525322749": ["INMOBILIARIO", "sector_on"],
+    "30509300700": ["AGROPECUARIO", "cresud"],
+    "33526316989": ["HOLDINGS", "holding"],
+    "30546676117": ["SOBERANO_ARGENTINA", "arca_tp"],
+    "30500011382": ["SOBERANO_ARGENTINA", "arca_tp"],
+    "30708187123": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "34999032089": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "30650208389": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "30999074843": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "30712134506": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "30689235545": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "30999176905": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "30674619851": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "30673377544": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "30670494604": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "30681304513": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "30999216931": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "30546662434": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "30708076852": ["SUBSOBERANO_ARGENTINA", "arca_tp"],
+    "30714813583": ["ENERGIA", "sector_on"],
+    "33515950899": ["ENERGIA", "sector_on"],
+    "30665234114": ["ENERGIA", "sector_on"],
+    "30678224010": ["ENERGIA", "sector_on"],
+    "30592665472": ["ENERGIA", "sector_on"],
+    "30714378402": ["ENERGIA", "sector_on"],
+    "30682434720": ["ENERGIA", "sector_on"],
+    "30663461113": ["ENERGIA", "sector_on"],
+    "30699542454": ["ENERGIA", "sector_on"],
+    "30690633635": ["ENERGIA", "sector_on"],
+    "33715184139": ["ENERGIA", "sector_on"],
+    "30654424698": ["ENERGIA", "sector_on"],
+    "33652607689": ["ENERGIA", "sector_on"],
+    "30500001735": ["FINANCIERO", "sector_on"],
+    "33500005179": ["FINANCIERO", "sector_on"],
+    "30604731018": ["FINANCIERO", "sector_on"],
+    "30714322938": ["FINANCIERO", "sector_on"],
+    "30704960995": ["FINANCIERO", "sector_on"],
+    "30500008454": ["FINANCIERO", "sector_on"],
+    "30707847367": ["FINANCIERO", "sector_on"],
+    "30999228565": ["FINANCIERO", "sector_on"],
+    "30576614299": ["FINANCIERO", "financiero"],
+    "30516420444": ["FINANCIERO", "financiero"],
+    "30517637498": ["FINANCIERO", "financiero"],
+    "30685029959": ["FINANCIERO", "financiero"],
+    "30670157799": ["FINANCIERO", "financiero"],
+    "30696170580": ["INDUSTRIALES", "sector_on"],
+    "30710850395": ["INDUSTRIALES", "sector_on"],
+    "30663498513": ["INDUSTRIALES", "activity_OEST"],
+    "30657864117": ["ENERGIA", "activity_GBAN"],
+    "30525406756": ["INDUSTRIALES", "activity_CADO"],
+    "30501062150": ["MATERIALES", "activity_CELU"],
+    "30500526935": ["CONSUMO_NO_CICLICO", "activity_RIGO"],
+    "33657865589": ["ENERGIA", "activity_DGCU2"],
+    "30501999470": ["CONSUMO_CICLICO", "activity_DOME"],
+    "30502112259": ["CONSUMO_CICLICO", "activity_FIPL"],
+    "30509284861": ["INDUSTRIALES", "activity_GARO"],
+    "30500781293": ["CONSUMO_CICLICO", "activity_GRIM"],
+    "30506730038": ["CONSUMO_CICLICO", "activity_PATA"],
+    "30501407093": ["SALUD", "activity_ROSE"],
+    "30501290323": ["CONSUMO_NO_CICLICO", "activity_INTR"],
+    "30500833781": ["CONSUMO_CICLICO", "activity_LONG"],
+    "30536928703": ["AGROPECUARIO", "activity_SEMI"],
+    "30525346389": ["AGROPECUARIO", "activity_MORI"],
+    "30538748478": ["INDUSTRIALES", "activity_POLL"],
+    "30511190238": ["AGROPECUARIO", "activity_SAMI"],
+    "30709967424": ["TECNOLOGIA", "activity_GAMI"],
+    "30500179151": ["TECNOLOGIA", "activity_BOLT"],
+    "30707001735": ["COMUNICACIONES", "activity_GCLA"],
+    "30587480359": ["INMOBILIARIO", "activity_CTIO"],
+    "30640285431": ["AGROPECUARIO", "activity_INVJ"],
+    "30708544082": ["CONSUMO_CICLICO", "activity_HAVA"],
+    "30715118773": ["AGROPECUARIO", "activity_MOLA"],
+    "30503087967": ["INDUSTRIALES", "agro"],
+    "30629827060": ["ENERGIA", "capt"],
+    "30501111127": ["MATERIALES", "argshares"],
+    "30578036071": ["INDUSTRIALES", "argshares"],
+    "30525341263": ["INDUSTRIALES", "argshares"],
+    "30504249227": ["INDUSTRIALES", "argshares"],
+    "30501152826": ["SALUD", "argshares"],
+    "30500858628": ["CONSUMO_NO_CICLICO", "argshares"],
+    "30501250305": ["AGROPECUARIO", "lede"],
+    "30712506497": ["ENERGIA", "argshares"],
+    "30715591231": ["COMUNICACIONES", "argshares"],
+    "30620880600": ["INMOBILIARIO", "ragh"],
+    "33657865279": ["ENERGIA", "stockxd"],
+    "30709282537": ["INMOBILIARIO", "stockgcdi"],
+    "30718288718": ["COMUNICACIONES", "stockhsat"],
+    "30709346268": ["ENERGIA", "economics_CWC6O"],
+    "30710911580": ["FINANCIERO", "economics_DHSOO"],
+    "30696139888": ["ENERGIA", "economics_EMC1O"],
+    "30703605105": ["FINANCIERO", "economics_FO4AO"],
+    "33697235049": ["CONSUMO_NO_CICLICO", "economics_HVS1O"],
+    "30607597193": ["AGROPECUARIO", "economics_MSSFO"],
+    "30658840165": ["ENERGIA", "economics_OLC2O"],
+    "30691576511": ["MATERIALES", "economics_PFC2O"],
+    "30695542476": ["ENERGIA", "issuer_PN43O"],
+    "30563598111": ["ENERGIA", "economics_CAC5O"],
+    "30655942382": ["INMOBILIARIO", "economics_PZCEO"],
+    "30502793175": ["CONSUMO_NO_CICLICO", "sector_on"],
+    "30593174057": ["AGROPECUARIO", "economics_RZBAO"],
+    "30717023990": ["FINANCIERO", "economics_SBC1O"],
+    "30615368292": ["MATERIALES", "economics_SIC2O"],
+    "30708633417": ["FINANCIERO", "economics_STCFO"],
+    "30716999498": ["FINANCIERO", "economics_SXC3O"],
+    "30709667587": ["MATERIALES", "economics_XMC1O"],
+    "30714128309": ["ENERGIA", "economics_YFCGO"],
+    "30714155128": ["ENERGIA", "economics_EAC3O"],
+    "30619780635": ["SALUD", "economics_PBS1M"],
+    "33707124909": ["FINANCIERO", "economics_HJCGO"],
+    "30714814229": ["ENERGIA", "economics_PECKO"]
+  },
+  "batches": [
+    {
+      "family": "ACCIONES",
+      "currency": "ARS",
+      "source": "arca_acc",
+      "economic_source": "",
+      "records": [
+        ["AGRO", "30503087967", "19", "ARAGRO010015"],
+        ["ALUA", "30522780606", "7", "ARALUA010258"],
+        ["AUSO", "30677237119", "66", "ARASOL010033"],
+        ["BBAR", "30500003193", "94", "ARP125991090"],
+        ["BHIP", "30500011072", "751", "ARBHIP010161"],
+        ["BMA", "30500010084", "111", "ARBANS010010"],
+        ["BMA.5", "30500010084", "109", ""],
+        ["BOLT", "30500179151", "30013", "ARBOLD010054"],
+        ["BPAT", "30500006613", "30015", "ARMERI013163"],
+        ["BYMA", "30715471953", "30038", "ARBYMA300018"],
+        ["CADO", "30525406756", "204", "ARCADO010023"],
+        ["CAPX", "30629827060", "628", "ARP2006N1025"],
+        ["CARC", "30504249227", "927", "ARP8723U1058"],
+        ["CECO2", "30652254248", "386", "ARP2341J1058"],
+        ["CELU", "30501062150", "223", "ARP219751426"],
+        ["CEPU", "33650305499", "322", "ARP2354W1188"],
+        ["CGPA2", "30657864281", "169", "ARCGSU010048"],
+        ["COME", "33526316989", "251", "ARP290071462"],
+        ["CRES", "30509300700", "274", "ARP331091024"],
+        ["CTIO", "30587480359", "30019", "ARCTIO010019"],
+        ["CVH", "30715591231", "30042", "ARCABH300011"],
+        ["DGCE", "33657865279", "30061", "AR0097356114"],
+        ["DGCU2", "33657865589", "307", "ARP3568E1180"],
+        ["DOME", "30501999470", "336", "ARP3577N1097"],
+        ["ECOG", "30658275522", "30069", "AR0831273179"],
+        ["EDN", "30655116202", "508", "ARENOR010020"],
+        ["EDSH", "30712506497", "30029", "AREDEH010018"],
+        ["FERR", "30525341263", "424", "ARP395611576"],
+        ["FIPL", "30502112259", "443", "ARP416191426"],
+        ["GAMI", "30709967424", "30011", "ARBOLG010010"],
+        ["GARO", "30509284861", "480", "ARP460221020"],
+        ["GBAN", "30657864117", "67", "ARGASB010027"],
+        ["GCDI", "30709282537", "30022", "ARTGLT010015"],
+        ["GCLA", "30707001735", "30017", "ARGCLA010015"],
+        ["GGAL", "30704962807", "534", "ARP495251018"],
+        ["GRIM", "30500781293", "526", "ARP493071046"],
+        ["HARG", "30501111127", "733", "ARP6806N1051"],
+        ["HAVA", "30708544082", "30037", "ARHAVH300038"],
+        ["HSAT", "30718288718", "30062", "AR0956262361"],
+        ["INTR", "30501290323", "620", "ARP577611352"],
+        ["INVJ", "30640285431", "30024", "ARINJU010010"],
+        ["IRSA", "30525322749", "633", "ARP588091073"],
+        ["LEDE", "30501250305", "655", "ARP624571096"],
+        ["LOMA", "30500530851", "30043", "ARLOMA300018"],
+        ["LONG", "30500833781", "666", "ARP6356B1059"],
+        ["METR", "30657863676", "565", "ARP6558L1178"],
+        ["MIRG", "30578036071", "798", "ARP6823S1295"],
+        ["MOLA", "30715118773", "30041", "ARMOAG300023"],
+        ["MOLI", "30500858628", "742", "ARP689251337"],
+        ["MORI", "30525346389", "748", "ARP698141040"],
+        ["MTR", "30525698412", "30023", ""],
+        ["OEST", "30663498513", "49", "ARGCAO010012"],
+        ["PAMP", "30526552659", "457", "ARP432631215"],
+        ["PATA", "30506730038", "558", "ARP530571735"],
+        ["POLL", "30538748478", "830", "ARP7905G1652"],
+        ["RAGH", "30620880600", "30070", "AR0174950912"],
+        ["RICH", "30501152826", "30045", "ARLRIC300027"],
+        ["RIGO", "30500526935", "283", "ARP809061780"],
+        ["ROSE", "30501407093", "611", "ARROSE010025"],
+        ["SAMI", "30511190238", "859", "ARSMIG010018"],
+        ["SEMI", "30536928703", "740", "ARP689031069"],
+        ["SUPV", "30617442937", "30035", "ARGRSU300079"],
+        ["TECO2", "30639453738", "807", "ARP9028N1016"],
+        ["TGNO4", "30657863056", "30005", "ARTGNO010117"],
+        ["TGSU2", "30657862068", "617", "ARP9308R1039"],
+        ["TRAN", "30663148776", "849", "ARTRAN010011"],
+        ["TXAR", "30516888241", "839", "ARSIDE010029"],
+        ["VALO", "30576124275", "30059", "ARBVAL3024G2"],
+        ["YPFD", "30546689979", "710", "ARP9897X1319"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "comafi",
+      "economic_source": "",
+      "records": [
+        ["AAL", "CONSUMO_CICLICO", "8564", "ARBCOM4603W8"],
+        ["AAPL", "TECNOLOGIA", "8445", "ARDEUT116183"],
+        ["ABEV", "CONSUMO_NO_CICLICO", "8502", "ARBCOM4601V4"],
+        ["ACN", "TECNOLOGIA", "8635", "AR0334997050"],
+        ["ADBE", "TECNOLOGIA", "8470", "ARBCOM460192"],
+        ["ADGO", "CONSUMO_NO_CICLICO", "8498", "ARBCOM460143"],
+        ["ADI", "TECNOLOGIA", "8066", "ARDEUT110616"],
+        ["ADP", "CONSUMO_NO_CICLICO", "8073", "ARDEUT110681"],
+        ["ADS", "CONSUMO_CICLICO", "8570", "ARBCOM460424"],
+        ["AEG", "FINANCIERO", "8242", "ARDEUT112398"],
+        ["AEM", "MATERIALES", "8416", "ARDEUT115383"],
+        ["AIG", "FINANCIERO", "8069", "ARDEUT110640"],
+        ["AKO.B", "CONSUMO_NO_CICLICO", "8558", "ARBCOM4603Q0"],
+        ["AMAT", "TECNOLOGIA", "8070", "ARDEUT110657"],
+        ["AMD", "TECNOLOGIA", "8481", "ARBCOM4601M3"],
+        ["AMX", "COMUNICACIONES", "8268", "ARDEUT112646"],
+        ["AMZN", "COMUNICACIONES", "8468", "ARBCOM460176"],
+        ["ANF", "CONSUMO_CICLICO", "8484", "ARBCOM4601P6"],
+        ["ARCO", "CONSUMO_CICLICO", "8496", "ARBCOM460135"],
+        ["ARM", "TECNOLOGIA", "8656", "AR0489277225"],
+        ["ASR", "INDUSTRIALES", "8406", "ARDEUT115185"],
+        ["AVGO", "TECNOLOGIA", "8531", "ARBCOM4603J5"],
+        ["AVY", "CONSUMO_NO_CICLICO", "8075", "ARDEUT110707"],
+        ["AXP", "FINANCIERO", "8009", "ARDEUT110046"],
+        ["BA", "INDUSTRIALES", "8011", "ARDEUT110061"],
+        ["BABA", "COMUNICACIONES", "8523", "ARBCOM4601T8"],
+        ["BAC", "FINANCIERO", "8281", "ARDEUT112851"],
+        ["BAK", "MATERIALES", "8591", "AR0261973801"],
+        ["BAS", "MATERIALES", "8245", "ARDEUT112497"],
+        ["BB", "TECNOLOGIA", "8441", "ARDEUT116142"],
+        ["BBD", "FINANCIERO", "8431", "ARDEUT116001"],
+        ["BBVA", "FINANCIERO", "8229", "ARDEUT112232"],
+        ["BCS", "FINANCIERO", "8183", "ARDEUT111770"],
+        ["BHP", "MATERIALES", "8295", "ARDEUT112992"],
+        ["BIDU", "COMUNICACIONES", "8501", "ARBCOM4601U6"],
+        ["BIOX", "CONSUMO_NO_CICLICO", "8530", "ARBCOM4603K3"],
+        ["BK", "FINANCIERO", "8080", "ARDEUT110756"],
+        ["BKNG", "COMUNICACIONES", "8639", "AR0171546572"],
+        ["BKR", "ENERGIA", "8647", "AR0302010498"],
+        ["BNG", "CONSUMO_NO_CICLICO", "8399", "ARDEUT115029"],
+        ["BP", "ENERGIA", "8063", "ARDEUT110582"],
+        ["BRFS", "CONSUMO_NO_CICLICO", "8510", "ARBCOM460218"],
+        ["BRKB", "FINANCIERO", "8529", "ARBCOM4603L1"],
+        ["BSBR", "FINANCIERO", "8430", "ARDEUT115995"],
+        ["BSN", "CONSUMO_NO_CICLICO", "8053", "ARDEUT110491"],
+        ["C", "FINANCIERO", "8046", "ARDEUT110426"],
+        ["CAAP", "CONSUMO_NO_CICLICO", "8532", "ARBCOM4603I7"],
+        ["CAR", "CONSUMO_NO_CICLICO", "8087", "ARDEUT110822"],
+        ["CAT", "INDUSTRIALES", "8012", "ARDEUT110079"],
+        ["CBD", "CONSUMO_NO_CICLICO", "8511", "ARBCOM460234"],
+        ["CCL", "CONSUMO_CICLICO", "8634", "AR0180391374"],
+        ["CDE", "MATERIALES", "8418", "ARDEUT115409"],
+        ["CL", "CONSUMO_NO_CICLICO", "8090", "ARDEUT110855"],
+        ["COIN", "FINANCIERO", "8562", "ARBCOM4603U2"],
+        ["COST", "CONSUMO_CICLICO", "8091", "ARDEUT110863"],
+        ["CRM", "TECNOLOGIA", "8478", "ARBCOM4601J9"],
+        ["CSCO", "COMUNICACIONES", "8014", "ARDEUT110095"],
+        ["CVX", "ENERGIA", "8013", "ARDEUT110087"],
+        ["CX", "INDUSTRIALES", "8227", "ARDEUT112216"],
+        ["DAL", "CONSUMO_CICLICO", "8633", "AR0051689021"],
+        ["DD", "MATERIALES", "8018", "ARDEUT110145"],
+        ["DE", "INDUSTRIALES", "8095", "ARDEUT110905"],
+        ["DEO", "CONSUMO_NO_CICLICO", "8248", "ARDEUT112505"],
+        ["DESP", "COMUNICACIONES", "8497", "ARBCOM4600X2"],
+        ["DHR", "CONSUMO_NO_CICLICO", "8648", "AR0002457668"],
+        ["DISN", "COMUNICACIONES", "8017", "ARDEUT110137"],
+        ["DOCU", "TECNOLOGIA", "8533", "ARBCOM4603H9"],
+        ["DOW", "MATERIALES", "8569", "ARBCOM460416"],
+        ["DTEA", "COMUNICACIONES", "8189", "ARDEUT111838"],
+        ["E", "ENERGIA", "8265", "ARDEUT112612"],
+        ["EA", "TECNOLOGIA", "8566", "ARBCOM4603Y4"],
+        ["EBAY", "COMUNICACIONES", "8443", "ARDEUT116167"],
+        ["EBR", "SERVICIOS_PUBLICOS", "8519", "ARBCOM4602G3"],
+        ["EFX", "CONSUMO_NO_CICLICO", "8544", "ARBCOM460325"],
+        ["ELP", "SERVICIOS_PUBLICOS", "8520", "ARBCOM460283"],
+        ["EOAN", "SERVICIOS_PUBLICOS", "8216", "ARDEUT112109"],
+        ["EQNR", "ENERGIA", "8655", "AR0626892837"],
+        ["ERIC", "COMUNICACIONES", "8056", "ARDEUT110525"],
+        ["ERJ", "INDUSTRIALES", "8515", "ARBCOM460291"],
+        ["ETSY", "COMUNICACIONES", "8534", "ARBCOM4603G1"],
+        ["FCX", "MATERIALES", "8434", "ARDEUT116076"],
+        ["FDX", "INDUSTRIALES", "8101", "ARDEUT110962"],
+        ["FMCC", "FINANCIERO", "8238", "ARDEUT112323"],
+        ["FMX", "CONSUMO_NO_CICLICO", "8191", "ARDEUT111853"],
+        ["FNMA", "FINANCIERO", "8102", "ARDEUT110970"],
+        ["FSLR", "ENERGIA", "8439", "ARDEUT116126"],
+        ["GE", "INDUSTRIALES", "8020", "ARDEUT110160"],
+        ["GFI", "MATERIALES", "8420", "ARDEUT115425"],
+        ["GGB", "MATERIALES", "8509", "ARBCOM460200"],
+        ["GLOB", "TECNOLOGIA", "8499", "ARBCOM460150"],
+        ["GLW", "COMUNICACIONES", "8105", "ARDEUT111002"],
+        ["GM", "CONSUMO_CICLICO", "8568", "ARBCOM460408"],
+        ["GOOGL", "COMUNICACIONES", "8442", "ARDEUT116159"],
+        ["GPRK", "ENERGIA", "8535", "ARBCOM4603F3"],
+        ["GRMN", "INDUSTRIALES", "8487", "ARBCOM4601G5"],
+        ["GS", "FINANCIERO", "8494", "ARBCOM460119"],
+        ["GT", "CONSUMO_CICLICO", "8649", "AR0539172129"],
+        ["HAL", "ENERGIA", "8536", "ARBCOM4603E6"],
+        ["HD", "CONSUMO_CICLICO", "8176", "ARDEUT111705"],
+        ["HDB", "FINANCIERO", "8368", "ARDEUT114022"],
+        ["HL", "MATERIALES", "8419", "ARDEUT115417"],
+        ["HMC", "CONSUMO_CICLICO", "8291", "ARDEUT112950"],
+        ["HMY", "MATERIALES", "8421", "ARDEUT115433"],
+        ["HOG", "CONSUMO_CICLICO", "8111", "ARDEUT111069"],
+        ["HON", "INDUSTRIALES", "8008", "ARDEUT110038"],
+        ["HPQ", "TECNOLOGIA", "8023", "ARDEUT110194"],
+        ["HSBC", "FINANCIERO", "8231", "ARDEUT112257"],
+        ["HSY", "CONSUMO_NO_CICLICO", "8117", "ARDEUT111127"],
+        ["HWM", "INDUSTRIALES", "8007", "ARDEUT110020"],
+        ["IBM", "TECNOLOGIA", "8024", "ARDEUT110202"],
+        ["IBN", "FINANCIERO", "8370", "ARDEUT114048"],
+        ["IFF", "MATERIALES", "8118", "ARDEUT111135"],
+        ["INFY", "TECNOLOGIA", "8360", "ARDEUT113941"],
+        ["ING", "FINANCIERO", "8199", "ARDEUT111937"],
+        ["INTC", "TECNOLOGIA", "8025", "ARDEUT110210"],
+        ["IP", "MATERIALES", "8026", "ARDEUT110228"],
+        ["ITUB", "FINANCIERO", "8514", "ARBCOM460267"],
+        ["JCI", "INDUSTRIALES", "8169", "ARDEUT111630"],
+        ["JD", "COMUNICACIONES", "8505", "ARBCOM4601Y8"],
+        ["JPM", "FINANCIERO", "8028", "ARDEUT110244"],
+        ["KB", "FINANCIERO", "8410", "ARDEUT115268"],
+        ["KEP", "SERVICIOS_PUBLICOS", "8409", "ARDEUT115250"],
+        ["KGC", "MATERIALES", "8417", "ARDEUT115391"],
+        ["KMB", "CONSUMO_NO_CICLICO", "8122", "ARDEUT111176"],
+        ["KO", "CONSUMO_NO_CICLICO", "8006", "ARDEUT110111"],
+        ["KOFM", "CONSUMO_NO_CICLICO", "8401", "ARDEUT115201"],
+        ["LAR", "MATERIALES", "8651", "AR0527954207"],
+        ["LMT", "INDUSTRIALES", "8125", "ARDEUT111200"],
+        ["LND", "CONSUMO_NO_CICLICO", "8590", "AR0315369394"],
+        ["LRCX", "TECNOLOGIA", "8565", "ARBCOM4603X6"],
+        ["LVS", "CONSUMO_CICLICO", "8436", "ARDEUT116092"],
+        ["LYG", "FINANCIERO", "8250", "ARDEUT112513"],
+        ["MA", "FINANCIERO", "8537", "ARBCOM4603D8"],
+        ["MBG", "CONSUMO_CICLICO", "8188", "ARDEUT111820"],
+        ["MBT", "COMUNICACIONES", "8372", "ARDEUT114063"],
+        ["MCD", "CONSUMO_CICLICO", "8030", "ARDEUT110269"],
+        ["MDLZ", "CONSUMO_NO_CICLICO", "8632", "AR0774942129"],
+        ["MELI", "COMUNICACIONES", "8444", "ARDEUT116175"],
+        ["META", "COMUNICACIONES", "8467", "ARBCOM460168"],
+        ["MFG", "FINANCIERO", "8395", "ARDEUT114733"],
+        ["MMC", "FINANCIERO", "8135", "ARDEUT111309"],
+        ["MMM", "INDUSTRIALES", "8033", "ARDEUT110293"],
+        ["MO", "CONSUMO_NO_CICLICO", "8036", "ARDEUT110327"],
+        ["MSFT", "TECNOLOGIA", "8032", "ARDEUT110285"],
+        ["MSI", "COMUNICACIONES", "8034", "ARDEUT110301"],
+        ["MUFG", "FINANCIERO", "8182", "ARDEUT111762"],
+        ["MUX", "MATERIALES", "8595", "AR0829300257"],
+        ["NEC1", "TECNOLOGIA", "8304", "ARDEUT113081"],
+        ["NEM", "MATERIALES", "8261", "ARDEUT112570"],
+        ["NFLX", "COMUNICACIONES", "8474", "ARBCOM4601D2"],
+        ["NG", "MATERIALES", "8482", "ARBCOM4601N1"],
+        ["NGG", "SERVICIOS_PUBLICOS", "8266", "ARDEUT112620"],
+        ["NIO", "CONSUMO_CICLICO", "8559", "ARBCOM4603R8"],
+        ["NKE", "CONSUMO_CICLICO", "8139", "ARDEUT111341"],
+        ["NLM", "MATERIALES", "8398", "ARDEUT114725"],
+        ["NMR", "FINANCIERO", "8298", "ARDEUT113024"],
+        ["NOKA", "COMUNICACIONES", "8057", "ARDEUT110533"],
+        ["NSAN", "CONSUMO_CICLICO", "8299", "ARDEUT113032"],
+        ["NTES", "TECNOLOGIA", "8506", "ARBCOM4601Z5"],
+        ["NUE", "MATERIALES", "8140", "ARDEUT111358"],
+        ["NVDA", "TECNOLOGIA", "8469", "ARBCOM460184"],
+        ["NXE", "MATERIALES", "8652", "AR0220648593"],
+        ["ORANY", "COMUNICACIONES", "8192", "ARDEUT111861"],
+        ["ORCL", "TECNOLOGIA", "8142", "ARDEUT111374"],
+        ["ORLY", "CONSUMO_CICLICO", "8653", "AR0876089472"],
+        ["PAAS", "MATERIALES", "8538", "ARBCOM4603C0"],
+        ["PAC", "INDUSTRIALES", "8405", "ARDEUT115177"],
+        ["PAGS", "TECNOLOGIA", "8597", "AR0651353770"],
+        ["PBI", "TECNOLOGIA", "8143", "ARDEUT111382"],
+        ["PBR", "ENERGIA", "8526", "ARBCOM4602U4"],
+        ["PCAR", "CONSUMO_CICLICO", "8144", "ARDEUT111390"],
+        ["PEP", "CONSUMO_NO_CICLICO", "8146", "ARDEUT111416"],
+        ["PG", "CONSUMO_NO_CICLICO", "8037", "ARDEUT110335"],
+        ["PINS", "COMUNICACIONES", "8646", "AR0752208279"],
+        ["PKS", "MATERIALES", "8411", "ARDEUT115276"],
+        ["PLTR", "TECNOLOGIA", "8598", "AR0132889822"],
+        ["PM", "CONSUMO_NO_CICLICO", "8630", "AR0361136887"],
+        ["PSO", "COMUNICACIONES", "8362", "ARDEUT113966"],
+        ["PSX", "ENERGIA", "8539", "ARBCOM460333"],
+        ["QCOM", "TECNOLOGIA", "8151", "ARDEUT111457"],
+        ["RACE", "CONSUMO_CICLICO", "8644", "AR0227017768"],
+        ["RIO", "MATERIALES", "8267", "ARDEUT112638"],
+        ["ROKU", "COMUNICACIONES", "8643", "AR0187927956"],
+        ["ROST", "CONSUMO_CICLICO", "8492", "ARBCOM4600Z7"],
+        ["RTX", "INDUSTRIALES", "8042", "ARDEUT110384"],
+        ["SAN", "FINANCIERO", "8525", "ARBCOM4602T6"],
+        ["SAP", "TECNOLOGIA", "8209", "ARDEUT112034"],
+        ["SBS", "SERVICIOS_PUBLICOS", "8512", "ARBCOM4602F5"],
+        ["SBUX", "CONSUMO_CICLICO", "8154", "ARDEUT111481"],
+        ["SCCO", "MATERIALES", "8435", "ARDEUT116084"],
+        ["SCHW", "FINANCIERO", "8636", "AR0368313562"],
+        ["SDA", "CONSUMO_NO_CICLICO", "8629", "AR0097548348"],
+        ["SE", "COMUNICACIONES", "8560", "ARBCOM4603S6"],
+        ["SHEL", "ENERGIA", "8255", "ARDEUT112547"],
+        ["SHOP", "COMUNICACIONES", "8546", "ARBCOM460341"],
+        ["SID", "MATERIALES", "8522", "ARBCOM4602B4"],
+        ["SIEGY", "INDUSTRIALES", "8256", "ARDEUT112372"],
+        ["SLB", "ENERGIA", "8157", "ARDEUT111515"],
+        ["SMSN", "TECNOLOGIA", "8413", "ARDEUT115359"],
+        ["SNA", "INDUSTRIALES", "8160", "ARDEUT111549"],
+        ["SNAP", "COMUNICACIONES", "8488", "ARBCOM4601H3"],
+        ["SNOW", "TECNOLOGIA", "8548", "ARBCOM460358"],
+        ["SONY", "CONSUMO_CICLICO", "8294", "ARDEUT112984"],
+        ["SPCE", "CONSUMO_CICLICO", "8641", "AR0212589896"],
+        ["SPGI", "CONSUMO_NO_CICLICO", "8563", "ARBCOM4603V0"],
+        ["SPOT", "COMUNICACIONES", "8547", "ARBCOM460366"],
+        ["STLA", "CONSUMO_CICLICO", "8638", "AR0940941575"],
+        ["STNE", "FINANCIERO", "8628", "AR0657424591"],
+        ["SUZ", "MATERIALES", "8518", "ARBCOM4602E8"],
+        ["SWKS", "TECNOLOGIA", "8645", "AR0061200025"],
+        ["SYY", "CONSUMO_NO_CICLICO", "8165", "ARDEUT111598"],
+        ["T", "COMUNICACIONES", "8177", "ARDEUT111713"],
+        ["TCOM", "COMUNICACIONES", "8507", "ARBCOM460226"],
+        ["TEFO", "COMUNICACIONES", "8062", "ARDEUT110574"],
+        ["TEN", "INDUSTRIALES", "8524", "ARBCOM4602S8"],
+        ["TGT", "CONSUMO_CICLICO", "8493", "ARBCOM460101"],
+        ["TIIAY", "COMUNICACIONES", "8211", "ARDEUT112059"],
+        ["TJX", "CONSUMO_CICLICO", "8654", "AR0831219149"],
+        ["TM", "CONSUMO_CICLICO", "8214", "ARDEUT112083"],
+        ["TMUS", "COMUNICACIONES", "8640", "AR0964115726"],
+        ["TRIP", "COMUNICACIONES", "8483", "ARBCOM4601O9"],
+        ["TRV", "FINANCIERO", "8437", "ARDEUT116100"],
+        ["TSLA", "CONSUMO_CICLICO", "8479", "ARBCOM4601K7"],
+        ["TSM", "TECNOLOGIA", "8297", "ARDEUT113016"],
+        ["TSU", "COMUNICACIONES", "8521", "ARBCOM4602A6"],
+        ["TTE", "ENERGIA", "8213", "ARDEUT112075"],
+        ["TV", "COMUNICACIONES", "8219", "ARDEUT112133"],
+        ["TWLO", "TECNOLOGIA", "8561", "ARBCOM4603T4"],
+        ["TXN", "TECNOLOGIA", "8168", "ARDEUT111622"],
+        ["TXR", "MATERIALES", "8432", "ARDEUT116019"],
+        ["UGP", "ENERGIA", "8516", "ARBCOM4602C2"],
+        ["UL", "CONSUMO_NO_CICLICO", "8215", "ARDEUT112091"],
+        ["UNP", "INDUSTRIALES", "8540", "ARBCOM460382"],
+        ["URBN", "CONSUMO_CICLICO", "8485", "ARBCOM4601Q4"],
+        ["USB", "FINANCIERO", "8287", "ARDEUT112919"],
+        ["V", "FINANCIERO", "8495", "ARBCOM460127"],
+        ["VALE", "MATERIALES", "8358", "ARDEUT113925"],
+        ["VIST", "ENERGIA", "8527", "ARBCOM4602V2"],
+        ["VIV", "COMUNICACIONES", "8503", "ARBCOM4601W2"],
+        ["VOD", "COMUNICACIONES", "8064", "ARDEUT110590"],
+        ["VRSN", "COMUNICACIONES", "8489", "ARBCOM4600U8"],
+        ["VZ", "COMUNICACIONES", "8288", "ARDEUT112927"],
+        ["WBO", "COMUNICACIONES", "8513", "ARBCOM460259"],
+        ["WFC", "FINANCIERO", "8047", "ARDEUT110434"],
+        ["WMT", "CONSUMO_CICLICO", "8044", "ARDEUT110400"],
+        ["X", "MATERIALES", "8433", "ARDEUT116068"],
+        ["XOM", "ENERGIA", "8019", "ARDEUT110152"],
+        ["XP", "FINANCIERO", "8567", "ARBCOM4603Z1"],
+        ["XRX", "TECNOLOGIA", "8490", "ARBCOM4600W4"],
+        ["YELP", "COMUNICACIONES", "8491", "ARBCOM4600Y0"],
+        ["YY", "COMUNICACIONES", "8508", "ARBCOM460242"],
+        ["YZCA", "ENERGIA", "8397", "ARDEUT114758"],
+        ["ZM", "TECNOLOGIA", "8543", "ARBCOM4603B2"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "byma_new",
+      "economic_source": "astera",
+      "records": [
+        ["ALAB", "TECNOLOGIA", "8713", "AR0717084534"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "byma_new",
+      "economic_source": "ast",
+      "records": [
+        ["ASTS", "COMUNICACIONES", "8714", "AR0908449421"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "byma_etf",
+      "economic_source": "",
+      "records": [
+        ["DIA", "INDICE_ACCIONES_EEUU", "8555", "ARCAVA460107"],
+        ["EEM", "INDICE_MERCADOS_EMERGENTES", "8552", "ARCAVA4600X4"],
+        ["EWZ", "INDICE_ACCIONES_BRASIL", "8556", "ARCAVA460115"],
+        ["IWM", "INDICE_ACCIONES_EEUU", "8551", "ARCAVA4600W6"],
+        ["QQQ", "INDICE_ACCIONES_EEUU", "8550", "ARCAVA4600V8"],
+        ["SPY", "INDICE_ACCIONES_EEUU", "8549", "ARCAVA460131"],
+        ["XLE", "ENERGIA", "8554", "ARCAVA4600Z9"],
+        ["XLF", "FINANCIERO", "8553", "ARCAVA4600Y2"]
+      ]
+    },
+    {
+      "family": "ETFS",
+      "currency": "ARS",
+      "source": "etf",
+      "economic_source": "",
+      "records": [
+        ["MERV", "INDICE_ACCIONES_ARGENTINA", "", ""]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "arca_tp",
+      "economic_source": "",
+      "records": [
+        ["AE38", "30546676117", "5923", "ARARGE3209U2"],
+        ["AL29", "30546676117", "5927", "ARARGE3209Y4"],
+        ["AL30", "30546676117", "5921", "ARARGE3209S6"],
+        ["AL35", "30546676117", "5922", "ARARGE3209T4"],
+        ["AL41", "30546676117", "5924", "ARARGE3209V0"],
+        ["AN29", "30546676117", "9366", "AR0963787574"],
+        ["BA37D", "30650208389", "81150", "XS2385150334"],
+        ["BAF27", "30999074843", "42961", "AR0562543014"],
+        ["BB37D", "30650208389", "81152", "XS2385151738"],
+        ["BC37D", "30650208389", "81160", "XS2385150847"],
+        ["BC37E", "30650208389", "81161", "XS2385151142"],
+        ["BDC28", "34999032089", "32976", "ARCBAS3201J5"],
+        ["BDC33", "34999032089", "84874", "XS3237223311"],
+        ["BPO28", "30500011382", "9335", "AR0036254453"],
+        ["BPOA7", "30500011382", "9234", "AR0684877571"],
+        ["BPOA8", "30500011382", "9349", "AR0029227748"],
+        ["BPOB7", "30500011382", "9235", "AR0772251226"],
+        ["BPOB8", "30500011382", "9350", "AR0868821510"],
+        ["BPOC7", "30500011382", "9236", "AR0763285209"],
+        ["BPOD7", "30500011382", "9237", "AR0314171247"],
+        ["CH24D", "30999176905", "91734", "USP2389CAA10"],
+        ["CO24D", "30708187123", "92556", "USP79171AE79"],
+        ["CO27D", "30708187123", "92616", "USP79171AF45"],
+        ["CO2D7", "30708187123", "42976", "AR0569903542"],
+        ["CO32", "30708187123", "84457", "USP79171AG28"],
+        ["COD7", "30708187123", "42876", "AR0465108931"],
+        ["COY27", "30708187123", "42825", "AR0401732018"],
+        ["CUAP", "30546676117", "45697", "ARARGE03E139"],
+        ["DICP", "30546676117", "45696", "ARARGE03E121"],
+        ["DIP0", "30546676117", "5444", "ARARGE03G696"],
+        ["ERF25", "30999216931", "92548", "USP37341AA50"],
+        ["GD29", "30546676117", "81274", "US040114HX11"],
+        ["GD30", "30546676117", "81086", "US040114HS26"],
+        ["GD35", "30546676117", "81088", "US040114HT09"],
+        ["GD38", "30546676117", "81090", "US040114HU71"],
+        ["GD41", "30546676117", "81092", "US040114HV54"],
+        ["GD46", "30546676117", "81093", "US040114HW38"],
+        ["GE29", "30546676117", "81276", ""],
+        ["GE38", "30546676117", "81098", "XS2177365017"],
+        ["GE41", "30546676117", "81100", "XS2177365363"],
+        ["NDT11", "30712134506", "91690", "USP71695AC75"],
+        ["NDT25", "30712134506", "92587", "USP7169GAA78"],
+        ["PAP0", "30546676117", "5446", "ARARGE03G712"],
+        ["PARP", "30546676117", "45695", "ARARGE03E105"],
+        ["PAY0", "30546676117", "44675", "XS0501195647"],
+        ["PMM27", "30689235545", "42803", "AR0970492929"],
+        ["PMM29", "30689235545", "81435", "USP6480JAH07"],
+        ["PUL26", "30670494604", "91727", "USP25619AB67"],
+        ["RND25", "30673377544", "93377", "USP7920RCL70"],
+        ["SA24D", "30681304513", "91722", "USP8388TAB00"],
+        ["SFD34", "30674619851", "84893", "USP84641AD49"],
+        ["T15E7", "30546676117", "9325", "AR0350916307"],
+        ["T30A7", "30546676117", "9356", "AR0224546884"],
+        ["T31Y7", "30546676117", "9370", "AR0571277315"],
+        ["TB27", "30546676117", "9166", "ARARGE320D33"],
+        ["TFU27", "30546662434", "92577", "USP91528AA03"],
+        ["TTD26", "30546676117", "9323", "AR0021930364"],
+        ["TX28", "30546676117", "5926", "ARARGE3209X6"],
+        ["TX31", "30546676117", "9157", ""],
+        ["TY30P", "30546676117", "9334", "AR0193433734"],
+        ["TZX27", "30546676117", "9241", "AR0487777218"],
+        ["TZX28", "30546676117", "9242", "AR0404416296"],
+        ["TZXA7", "30546676117", "9364", "AR0320223842"],
+        ["TZXD6", "30546676117", "9249", "AR0465304779"],
+        ["TZXD7", "30546676117", "9250", "AR0611949808"],
+        ["TZXM7", "30546676117", "9264", "AR0465885959"],
+        ["TZXY7", "30546676117", "9372", "AR0286465007"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "govOther",
+      "economic_source": "",
+      "records": [
+        ["AO27", "30546676117", "9385", "AR0676997536"],
+        ["AO28", "30546676117", "9396", "AR0474258297"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "govAug",
+      "economic_source": "",
+      "records": [
+        ["AO29", "30546676117", "9422", "AR0550263393"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "govOct",
+      "economic_source": "",
+      "records": [
+        ["TMG28", "30546676117", "9403", "AR0175438917"],
+        ["TMVE8", "30546676117", "9424", "AR0821229090"],
+        ["TXMD9", "30546676117", "9414", "AR0917535343"]
+      ]
+    },
+    {
+      "family": "LETRAS",
+      "currency": "ARS",
+      "source": "govOct",
+      "economic_source": "",
+      "records": [
+        ["S29E7", "30546676117", "9430", "AR0048313164"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "govOct2",
+      "economic_source": "",
+      "records": [
+        ["TML27", "30546676117", "9420", "AR0033716868"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "govDec",
+      "economic_source": "",
+      "records": [
+        ["TXMD8", "30546676117", "9413", "AR0926114783"],
+        ["TXMJ9", "30546676117", "9404", "AR0585812156"],
+        ["TZXO7", "30546676117", "9418", "AR0919348364"]
+      ]
+    },
+    {
+      "family": "LETRAS",
+      "currency": "ARS",
+      "source": "govDec",
+      "economic_source": "",
+      "records": [
+        ["D31M7", "30546676117", "9410", "AR0637963668"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "arca_on",
+      "economic_source": "",
+      "records": [
+        ["AEC2O", "30663461113", "83305", "USP1000CAE41"],
+        ["AER4O", "30696170580", "82083", ""],
+        ["AER5O", "30696170580", "55944", ""],
+        ["ARC1O", "30696170580", "82078", "USP0092MAJ29"],
+        ["BA1GO", "30500010084", "84544", "USP1047VAM92"],
+        ["BACGO", "30500010084", "84446", "USP1047VAL10"],
+        ["BPCTO", "33500005179", "58861", "AR0325784970"],
+        ["BYCHO", "30500001735", "84000", "USP0R66CAB48"],
+        ["CIC8O", "30714322938", "58219", "AR0624205800"],
+        ["CIC9O", "30714322938", "58649", "AR0073116151"],
+        ["CICAO", "30714322938", "59037", "AR0027069092"],
+        ["CLI1O", "30710850395", "84384", "USP3063XAK48"],
+        ["CS44O", "30509300700", "57540", "AR0941280056"],
+        ["CS46O", "30509300700", "57899", "AR0792642578"],
+        ["CS47O", "30509300700", "58236", "AR0892513117"],
+        ["CS48O", "30509300700", "58776", "AR0587739282"],
+        ["CS49O", "30509300700", "58866", "AR0682514259"],
+        ["CS50O", "30509300700", "59055", "AR0394353335"],
+        ["DEC2O", "30690633635", "58477", "AR0021181018"],
+        ["DN17O", "30655116202", "84861", "USP3710FAY09"],
+        ["DNC5O", "30655116202", "57928", "AR0674196495"],
+        ["GMCGO", "30682434720", "55488", ""],
+        ["GN39O", "30665234114", "57194", "AREMGA5600R7"],
+        ["GN42O", "30665234114", "57479", "AR0329026279"],
+        ["GN43O", "30665234114", "57644", "AR0667572231"],
+        ["GN47O", "30665234114", "58140", "AR0341140462"],
+        ["GN48O", "30665234114", "58507", "AR0580434501"],
+        ["GN49O", "30665234114", "84883", "USP46756BQ76"],
+        ["GOC4O", "33715184139", "58159", "AR0855924731"],
+        ["IRCFO", "30525322749", "82404", "USP58809BH95"],
+        ["IRCJO", "30525322749", "57596", "AR0961375257"],
+        ["IRCNO", "30525322749", "58149", "AR0275431465"],
+        ["IRCOO", "30525322749", "58150", "AR0084572384"],
+        ["IRCPO", "30525322749", "84313", "USP58809BU07"],
+        ["LMS6O", "30522780606", "57003", "ARALUA560047"],
+        ["LMS7O", "30522780606", "57437", "AR0183513875"],
+        ["LMS8O", "30522780606", "57663", "AR0787528089"],
+        ["LOC5O", "30500530851", "58803", "AR0579536985"],
+        ["MCC1O", "30654424698", "58508", "AR0518594251"],
+        ["MCC2O", "30654424698", "58671", "AR0713356035"],
+        ["MGCEO", "30526552659", "56698", "ARPAMP5600G7"],
+        ["MGCNO", "30526552659", "58107", "AR0765746752"],
+        ["MGCQO", "30526552659", "58809", "AR0519406398"],
+        ["NPCCO", "33650305499", "58857", "AR0630055561"],
+        ["OZC3O", "30699542454", "58271", "AR0428738048"],
+        ["OZC6O", "30699542454", "84528", "USP37213AG34"],
+        ["PL4TO", "30678224010", "84453", ""],
+        ["PLC1O", "30678224010", "58415", "AR0502588418"],
+        ["PLC2O", "30678224010", "58416", "AR0036431960"],
+        ["PLC3O", "30678224010", "58604", "AR0808016403"],
+        ["PLC5O", "30678224010", "84857", "USP7924AAC29"],
+        ["PN34O", "30714813583", "58084", "AR0770773957"],
+        ["PN35O", "30714813583", "58085", "AR0623274765"],
+        ["PN36O", "30714813583", "58229", "AR0677571967"],
+        ["PN37O", "30714813583", "58230", "AR0098578880"],
+        ["PN38O", "30714813583", "58447", "AR0554009248"],
+        ["PN41O", "30714813583", "58849", "AR0299198264"],
+        ["PN42O", "30714813583", "58940", "AR0081130814"],
+        ["PNDCO", "30714813583", "95806", "USE7S78BAB82"],
+        ["PNECO", "30714813583", "55476", "ARAXIO5600L2"],
+        ["PNICO", "30714813583", "55908", "ARAXIO5600Q1"],
+        ["PNJCO", "30714813583", "55909", "ARAXIO5600P3"],
+        ["PNRCO", "30714813583", "57275", "ARAXIO5600X7"],
+        ["PNZCO", "30714813583", "57878", "AR0614200928"],
+        ["PUC2O", "33652607689", "58496", "AR0069816632"],
+        ["TL1MO", "30639453738", "84045", "USP9028NBX86"],
+        ["TLCDO", "30639453738", "55985", "ARTECO5600E0"],
+        ["TLCFO", "30639453738", "56848", "ARTECO5600G5"],
+        ["TLCJO", "30639453738", "57484", "AR0041103448"],
+        ["TLCOO", "30639453738", "58256", "AR0241562484"],
+        ["TLCPO", "30639453738", "84410", "USP9028NCA74"],
+        ["TLCQO", "30639453738", "58769", "AR0006792755"],
+        ["TSC4O", "30657862068", "84870", "USP9308RBB89"],
+        ["TTC8O", "30592665472", "58165", "AR0166027471"],
+        ["TTC9O", "30592665472", "58166", "AR0482976963"],
+        ["TTCAO", "30592665472", "84203", "USP90187AR99"],
+        ["TTCBO", "30592665472", "58935", "AR0152326457"],
+        ["VBC1O", "30576124275", "58530", "AR0935778958"],
+        ["VSCJO", "33515950899", "56887", "AROILG5600I0"],
+        ["VSCKO", "33515950899", "56888", "AROILG5600J8"],
+        ["VSCMO", "33515950899", "57289", "AROILG5600L4"],
+        ["VSCOO", "33515950899", "57636", "AR0399155156"],
+        ["VSCPO", "33515950899", "57736", "AR0637277028"],
+        ["VSCQO", "33515950899", "57884", "AR0941463967"],
+        ["VSCRO", "33515950899", "58133", "AR0138120560"],
+        ["VSCUO", "33515950899", "58509", "AR0707929003"],
+        ["VSCVO", "33515950899", "84434", "USP9659RAB44"],
+        ["VSCWO", "33515950899", "58930", "AR0652555118"],
+        ["YCAMO", "30546689979", "92799", "USP989MJBL47"],
+        ["YM35O", "30546689979", "58484", "AR0929824099"],
+        ["YM37O", "30546689979", "58610", "AR0657794191"],
+        ["YM38O", "30546689979", "58790", "AR0419238511"],
+        ["YM39O", "30546689979", "58793", "AR0081455617"],
+        ["YM40O", "30546689979", "58858", "AR0963751125"],
+        ["YM41O", "30546689979", "58919", "AR0675705039"],
+        ["YM42O", "30546689979", "59036", "AR0123407162"],
+        ["YMC1O", "30546689979", "80534", "USP989MJBP50"],
+        ["YMCIO", "30546689979", "95612", "USP989MJBS99"],
+        ["YMCJO", "30546689979", "95611", "USP989MJBT72"],
+        ["YMCPO", "30546689979", "56995", "ARYPFS5601V2"],
+        ["YMCRO", "30546689979", "57356", "ARYPFS5601X8"],
+        ["YMCXO", "30546689979", "83928", "USP989MJBV29"],
+        ["YMCYO", "30546689979", "58129", "AR0417757066"],
+        ["YMCZO", "30546689979", "58130", "AR0079616063"],
+        ["ZZC1O", "30657864281", "58473", "AR0352269929"]
+      ]
+    },
+    {
+      "family": "LETRAS",
+      "currency": "ARS",
+      "source": "issuer_S26F7",
+      "economic_source": "",
+      "records": [
+        ["S26F7", "30546676117", "9432", "AR0195982894"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "issuer_T30J7",
+      "economic_source": "",
+      "records": [
+        ["T30J7", "30546676117", "9373", "AR0987861058"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "issuer_PLC6O",
+      "economic_source": "",
+      "records": [
+        ["PLC6O", "30678224010", "59219", "AR0559091100"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "issuer_TLCTO",
+      "economic_source": "",
+      "records": [
+        ["TLCTO", "30639453738", "84977", "USP9028NCE96"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "issuer_MGCTO",
+      "economic_source": "",
+      "records": [
+        ["MGCTO", "30526552659", "59315", "AR0145481872"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "issuer_PN43O",
+      "economic_source": "",
+      "records": [
+        ["PN43O", "30714813583", "84974", "USE7S78BAD49"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "issuer_RUCDO",
+      "economic_source": "",
+      "records": [
+        ["RUCDO", "30714378402", "84114", "USP7000QAJ96"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "issuer_DNC7O",
+      "economic_source": "",
+      "records": [
+        ["DNC7O", "30655116202", "84038", "USP3710FAU86"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "issuer_BACHO",
+      "economic_source": "",
+      "records": [
+        ["BACHO", "30500010084", "84979", "USP1047VAN75"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "issuer_PLC4O",
+      "economic_source": "",
+      "records": [
+        ["PLC4O", "30678224010", "84413", "USP7924AAA62"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "issuer_BDC36",
+      "economic_source": "",
+      "records": [
+        ["BDC36", "34999032089", "85245", "USP1911JAE75"]
+      ]
+    },
+    {
+      "family": "ACCIONES",
+      "currency": "ARS",
+      "source": "stockZond",
+      "economic_source": "",
+      "records": [
+        ["ZOND", "ACTIVOS_DIGITALES", "30072", "AR0445379578"]
+      ]
+    },
+    {
+      "family": "ACCIONES",
+      "currency": "ARS",
+      "source": "argshares",
+      "economic_source": "sector_on",
+      "records": [
+        ["IEB", "INDUSTRIALES", "342", "ARP3594C1107"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "brazil0",
+      "economic_source": "",
+      "records": [
+        ["ABEV3", "CONSUMO_NO_CICLICO", "8612", "ARCAVA4601Y0"],
+        ["BBDC3", "FINANCIERO", "8603", "ARCAVA4601M5"],
+        ["BPA11", "FINANCIERO", "8618", "ARCAVA460263"],
+        ["CSNA3", "MATERIALES", "8617", "ARCAVA460255"],
+        ["ITUB3", "FINANCIERO", "8605", "ARCAVA4601O1"],
+        ["JBSS3", "CONSUMO_NO_CICLICO", "8610", "ARCAVA4601U8"],
+        ["PETR3", "ENERGIA", "8602", "ARCAVA4601L7"],
+        ["SBSP3", "SERVICIOS_PUBLICOS", "8623", "ARCAVA4601W4"],
+        ["SUZB3", "MATERIALES", "8611", "ARCAVA4601V6"],
+        ["TIMS3", "COMUNICACIONES", "8625", "ARCAVA4601Z7"],
+        ["VALE3", "MATERIALES", "8601", "ARCAVA4601K9"],
+        ["VIVT3", "COMUNICACIONES", "8624", "ARCAVA4601X2"],
+        ["WEGE3", "INDUSTRIALES", "8620", "ARCAVA460289"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "brazil2",
+      "economic_source": "",
+      "records": [
+        ["BBAS3", "FINANCIERO", "8607", "ARCAVA4601R4"],
+        ["HAPV3", "SALUD", "8613", "ARCAVA460206"],
+        ["LREN3", "CONSUMO_CICLICO", "8615", "ARCAVA4601Q6"],
+        ["MGLU3", "CONSUMO_CICLICO", "8604", "ARCAVA4601N3"],
+        ["PRIO3", "ENERGIA", "8606", "ARCAVA4601P8"],
+        ["RENT3", "CONSUMO_CICLICO", "8608", "ARCAVA4601S2"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "msci0",
+      "economic_source": "",
+      "records": [
+        ["IBB", "SALUD", "8663", "AR0377480402"],
+        ["IEUR", "INDICE_MERCADOS_DESARROLLADOS", "8662", "AR0405465953"],
+        ["IVE", "INDICE_ACCIONES_EEUU", "8665", "AR0864733115"],
+        ["IVW", "INDICE_ACCIONES_EEUU", "8666", "AR0344353757"],
+        ["VEA", "INDICE_MERCADOS_DESARROLLADOS", "8664", "AR0810570678"],
+        ["XLB", "MATERIALES", "8669", "AR0441163851"],
+        ["XLC", "COMUNICACIONES", "8667", "AR0515201439"],
+        ["XLI", "INDUSTRIALES", "8670", "AR0595844538"],
+        ["XLK", "TECNOLOGIA", "8671", "AR0824137712"],
+        ["XLP", "CONSUMO_NO_CICLICO", "8673", "AR0887077425"],
+        ["XLRE", "INMOBILIARIO", "8674", "AR0068390027"],
+        ["XLV", "SALUD", "8672", "AR0216856044"],
+        ["XLY", "CONSUMO_CICLICO", "8668", "AR0427103855"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "msci2",
+      "economic_source": "",
+      "records": [
+        ["CIBR", "TECNOLOGIA", "8698", "AR0110444327"],
+        ["SMH", "TECNOLOGIA", "8695", "AR0998039140"],
+        ["SPXL", "INDICE_ACCIONES_EEUU", "8696", "AR0748859532"],
+        ["URA", "MATERIALES", "8694", "AR0460285759"],
+        ["XLU", "SERVICIOS_PUBLICOS", "8697", "AR0449817581"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "msci4",
+      "economic_source": "",
+      "records": [
+        ["ITA", "INDUSTRIALES", "8707", "AR0674108979"],
+        ["TQQQ", "INDICE_ACCIONES_EEUU", "8705", "AR0866630731"],
+        ["VXX", "VOLATILIDAD_EEUU", "8706", "AR0691521022"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "cee2",
+      "economic_source": "",
+      "records": [
+        ["COPX", "MATERIALES", "8719", "AR0315114816"],
+        ["ESGU", "INDICE_ACCIONES_EEUU", "8721", "AR0572847066"],
+        ["ILF", "INDICE_MERCADOS_EMERGENTES", "8720", "AR0872435588"],
+        ["IVV", "INDICE_ACCIONES_EEUU", "8722", "AR0218736103"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "ETF_msci",
+      "economic_source": "",
+      "records": [
+        ["IWDA", "INDICE_MERCADOS_DESARROLLADOS", "8704", "AR0352918277"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "cea0",
+      "economic_source": "",
+      "records": [
+        ["DELL", "TECNOLOGIA", "8746", "AR0195486730"],
+        ["IBKR", "FINANCIERO", "8750", "AR0479909407"],
+        ["KLAC", "TECNOLOGIA", "8745", "AR0664014096"],
+        ["MS", "FINANCIERO", "8748", "AR0298258051"],
+        ["NTRA", "SALUD", "8755", "AR0776810878"],
+        ["PLD", "INMOBILIARIO", "8752", "AR0793346641"],
+        ["WDC", "TECNOLOGIA", "8747", "AR0307648912"],
+        ["WELL", "INMOBILIARIO", "8751", "AR0474385009"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "ceb1",
+      "economic_source": "",
+      "records": [
+        ["BBAX", "INDICE_MERCADOS_DESARROLLADOS", "8757", "AR0846288451"],
+        ["BBCA", "INDICE_MERCADOS_DESARROLLADOS", "8756", "AR0757349532"],
+        ["CORN", "AGROPECUARIO", "8759", "AR0893303633"],
+        ["GEV", "ENERGIA", "8743", "AR0796715107"],
+        ["GSG", "MATERIAS_PRIMAS", "8758", "AR0257579893"],
+        ["LIN", "MATERIALES", "8753", "AR0550890435"],
+        ["SHW", "MATERIALES", "8754", "AR0273529450"],
+        ["SKHY", "TECNOLOGIA", "8742", "AR0272347318"],
+        ["SOYB", "AGROPECUARIO", "8760", "AR0903802343"],
+        ["TLN", "ENERGIA", "8744", "AR0644704279"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "cee0",
+      "economic_source": "",
+      "records": [
+        ["CQQQ", "TECNOLOGIA", "8767", "AR0176891395"],
+        ["IGPT", "TECNOLOGIA", "8770", "AR0491130974"],
+        ["INDA", "INDICE_MERCADOS_EMERGENTES", "8768", "AR0320214718"],
+        ["XSMO", "INDICE_ACCIONES_EEUU", "8769", "AR0813276257"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "ceth",
+      "economic_source": "",
+      "records": [
+        ["DBA", "AGROPECUARIO", "8762", "AR0232004892"],
+        ["DBB", "MATERIALES", "8761", "AR0413690758"],
+        ["ILIT", "MATERIALES", "8765", "AR0732320202"],
+        ["JMOM", "INDICE_ACCIONES_EEUU", "8764", "AR0800971753"],
+        ["REMX", "MATERIALES", "8766", "AR0772482573"],
+        ["WEAT", "AGROPECUARIO", "8763", "AR0719322569"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "ceglobal2",
+      "economic_source": "",
+      "records": [
+        ["ABNB", "CONSUMO_CICLICO", "8585", "ARCAVA4601I3"],
+        ["ACWI", "INDICE_ACCIONES_GLOBALES", "8702", "AR0219286272"],
+        ["AI", "TECNOLOGIA", "8679", "AR0979595433"],
+        ["ARKK", "INNOVACION_DISRUPTIVA", "8557", "ARCAVA460123"],
+        ["BMNR", "ACTIVOS_DIGITALES", "8717", "AR0701450691"],
+        ["BX", "FINANCIERO", "8718", "AR0103922032"],
+        ["CAJ", "TECNOLOGIA", "8292", "ARDEUT112968"],
+        ["CCJ", "MATERIALES", "8738", "AR0270854455"],
+        ["CEG", "ENERGIA", "8681", "AR0100063491"],
+        ["CLS", "TECNOLOGIA", "8680", "AR0777424190"],
+        ["COP", "ENERGIA", "8735", "AR0313306612"],
+        ["CRWD", "TECNOLOGIA", "8727", "AR0766021650"],
+        ["CRWV", "TECNOLOGIA", "8710", "AR0478754218"],
+        ["DECK", "CONSUMO_CICLICO", "8682", "AR0571828273"],
+        ["EFA", "INDICE_MERCADOS_DESARROLLADOS", "8700", "AR0406299526"],
+        ["ETHA", "ACTIVOS_DIGITALES", "8659", "AR0904623763"],
+        ["EWJ", "INDICE_MERCADOS_DESARROLLADOS", "8690", "AR0582556699"],
+        ["EWY", "INDICE_MERCADOS_EMERGENTES", "8724", "AR0757236192"],
+        ["F", "CONSUMO_CICLICO", "8571", "ARCAVA460149"],
+        ["FISV", "FINANCIERO", "8739", "AR0997854325"],
+        ["FXI", "INDICE_MERCADOS_EMERGENTES", "8661", "AR0033445195"],
+        ["GDX", "MATERIALES", "8703", "AR0727034941"],
+        ["GLD", "MATERIALES", "8658", "AR0082060689"],
+        ["GLNG", "ENERGIA", "8730", "AR0051097142"],
+        ["HHPD", "TECNOLOGIA", "8412", "ARDEUT115342"],
+        ["HIMS", "SALUD", "8733", "AR0162508391"],
+        ["HNPIY", "ENERGIA", "8369", "ARDEUT114030"],
+        ["HOOD", "FINANCIERO", "8709", "AR0780848096"],
+        ["HUT", "ACTIVOS_DIGITALES", "8584", "ARCAVA4601H5"],
+        ["IBIT", "ACTIVOS_DIGITALES", "8660", "AR0626566167"],
+        ["ICLN", "ENERGIA", "8723", "AR0342969240"],
+        ["IEMG", "INDICE_MERCADOS_EMERGENTES", "8701", "AR0787089710"],
+        ["IJH", "INDICE_ACCIONES_EEUU", "8689", "AR0425509392"],
+        ["IREN", "ACTIVOS_DIGITALES", "8715", "AR0862704266"],
+        ["JMIA", "COMUNICACIONES", "8586", "ARCAVA4601J1"],
+        ["LFC", "FINANCIERO", "8371", "ARDEUT114055"],
+        ["MOS", "MATERIALES", "8580", "ARCAVA4601D4"],
+        ["MP", "MATERIALES", "8737", "AR0290795639"],
+        ["MSTR", "ACTIVOS_DIGITALES", "8581", "ARCAVA4601E2"],
+        ["MU", "TECNOLOGIA", "8575", "ARCAVA460180"],
+        ["NATU3", "CONSUMO_NO_CICLICO", "8619", "ARCAVA460271"],
+        ["NBIS", "TECNOLOGIA", "8732", "AR0321947183"],
+        ["NEE", "ENERGIA", "8736", "AR0204516899"],
+        ["NOW", "TECNOLOGIA", "8684", "AR0253474594"],
+        ["NVO", "SALUD", "8740", "AR0229808610"],
+        ["O", "INMOBILIARIO", "8729", "AR0245808040"],
+        ["OKLO", "ENERGIA", "8711", "AR0393658452"],
+        ["ONDS", "TECNOLOGIA", "8734", "AR0247723296"],
+        ["OXY", "ENERGIA", "8576", "ARCAVA460198"],
+        ["PANW", "TECNOLOGIA", "8579", "ARCAVA4601C6"],
+        ["PATH", "TECNOLOGIA", "8686", "AR0343130982"],
+        ["PCRF", "TECNOLOGIA", "8201", "ARDEUT111952"],
+        ["PDD", "COMUNICACIONES", "8675", "AR0101251947"],
+        ["PSQ", "INDICE_ACCIONES_EEUU", "8692", "AR0734794420"],
+        ["RBLX", "COMUNICACIONES", "8572", "ARCAVA460156"],
+        ["RCTB4", "COMUNICACIONES", "8003", "ARITAU110094"],
+        ["RGTI", "TECNOLOGIA", "8683", "AR0662506531"],
+        ["RIOT", "ACTIVOS_DIGITALES", "8642", "AR0375251839"],
+        ["RKLB", "INDUSTRIALES", "8712", "AR0864768848"],
+        ["RSP", "INDICE_ACCIONES_EEUU", "8726", "AR0436041906"],
+        ["SATL", "INDUSTRIALES", "8574", "ARCAVA460172"],
+        ["SH", "INDICE_ACCIONES_EEUU", "8657", "AR0798622483"],
+        ["SLV", "MATERIALES", "8691", "AR0863747074"],
+        ["SNDK", "TECNOLOGIA", "8731", "AR0142846093"],
+        ["SPCX", "INDUSTRIALES", "8741", "AR0922353138"],
+        ["SPHQ", "INDICE_ACCIONES_EEUU", "8708", "AR0754647243"],
+        ["TEAM", "TECNOLOGIA", "8678", "AR0234754239"],
+        ["TEM", "SALUD", "8685", "AR0520934156"],
+        ["TTM", "CONSUMO_CICLICO", "8375", "ARDEUT114097"],
+        ["UAL", "CONSUMO_CICLICO", "8573", "ARCAVA460164"],
+        ["UBER", "CONSUMO_CICLICO", "8577", "ARCAVA4601A0"],
+        ["UPST", "FINANCIERO", "8578", "ARCAVA4601B8"],
+        ["USO", "ENERGIA", "8699", "AR0388535277"],
+        ["VIG", "INDICE_ACCIONES_EEUU", "8693", "AR0625060907"],
+        ["VRTX", "SALUD", "8688", "AR0468655268"],
+        ["VST", "ENERGIA", "8687", "AR0659507682"],
+        ["XME", "MATERIALES", "8725", "AR0235356091"],
+        ["XPEV", "CONSUMO_CICLICO", "8676", "AR0453271709"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "comafi",
+      "economic_source": "ZMRVL",
+      "records": [
+        ["MRVL", "TECNOLOGIA", "8594", "AR0557997514"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "comafi",
+      "economic_source": "ZNU",
+      "records": [
+        ["NU", "FINANCIERO", "8596", "AR0512295764"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "comafi",
+      "economic_source": "ZPYPL",
+      "records": [
+        ["PYPL", "FINANCIERO", "8477", "ARBCOM4601S0"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "comafi",
+      "economic_source": "ZLAC",
+      "records": [
+        ["LAC", "MATERIALES", "8593", "AR0925694561"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "comafi",
+      "economic_source": "ZAAP",
+      "records": [
+        ["AAP", "CONSUMO_CICLICO", "8592", "AR0402038027"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "comafi",
+      "economic_source": "ZBLOCK",
+      "records": [
+        ["XYZ", "FINANCIERO", "8545", "ARBCOM460374"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "comafi",
+      "economic_source": "ceglobal2",
+      "records": [
+        ["ABBV", "SALUD", "8528", "ARBCOM4603M9"],
+        ["ABT", "SALUD", "8065", "ARDEUT110608"],
+        ["AMGN", "SALUD", "8071", "ARDEUT110665"],
+        ["AZN", "SALUD", "8244", "ARDEUT112489"],
+        ["BAYN", "SALUD", "8246", "ARDEUT112414"],
+        ["BIIB", "SALUD", "8471", "ARBCOM4601A8"],
+        ["BMY", "SALUD", "8283", "ARDEUT112877"],
+        ["CAH", "SALUD", "8084", "ARDEUT110798"],
+        ["CVS", "SALUD", "8631", "AR0107022060"],
+        ["GILD", "SALUD", "8473", "ARBCOM4601C4"],
+        ["GSK", "SALUD", "8052", "ARDEUT110483"],
+        ["ISRG", "SALUD", "8650", "AR0902369476"],
+        ["JNJ", "SALUD", "8027", "ARDEUT110236"],
+        ["LLY", "SALUD", "8124", "ARDEUT111192"],
+        ["MDT", "SALUD", "8133", "ARDEUT111283"],
+        ["MRK", "SALUD", "8031", "ARDEUT110277"],
+        ["MRNA", "SALUD", "8637", "AR0666228538"],
+        ["NVS", "SALUD", "8251", "ARDEUT112521"],
+        ["PFE", "SALUD", "8147", "ARDEUT111424"],
+        ["PHG", "SALUD", "8059", "ARDEUT110558"],
+        ["TMO", "SALUD", "8476", "ARBCOM4601F7"],
+        ["UNH", "SALUD", "8541", "ARBCOM460390"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_71090",
+      "economic_source": "",
+      "records": [
+        ["71090", "SOBERANO_ARGENTINA", "71090", "US040114HU71"],
+        ["71092", "SOBERANO_ARGENTINA", "71092", "US040114HV54"],
+        ["81377", "SOBERANO_ARGENTINA", "81377", "ARARGE3209S6"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BA37E",
+      "economic_source": "economics_BA37E",
+      "records": [
+        ["BA37E", "SUBSOBERANO_ARGENTINA", "81154", "XS2385150508"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BAM27",
+      "economic_source": "economics_BAM27",
+      "records": [
+        ["BAM27", "SUBSOBERANO_ARGENTINA", "42908", "AR0971566150"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BAS27",
+      "economic_source": "economics_BAM27",
+      "records": [
+        ["BAS27", "SUBSOBERANO_ARGENTINA", "43090", "AR0285492838"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BA37E",
+      "economic_source": "economics_BB37E",
+      "records": [
+        ["BB37E", "SUBSOBERANO_ARGENTINA", "81156", "XS2385150177"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BBA27",
+      "economic_source": "economics_BBA27",
+      "records": [
+        ["BBA27", "SUBSOBERANO_ARGENTINA", "43653", "AR0794124195"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BBD26",
+      "economic_source": "economics_BBA27",
+      "records": [
+        ["BBD26", "SUBSOBERANO_ARGENTINA", "43065", "AR0231473957"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BBE27",
+      "economic_source": "economics_BBA27",
+      "records": [
+        ["BBE27", "SUBSOBERANO_ARGENTINA", "43651", "AR0601372359"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BBY27",
+      "economic_source": "economics_BBA27",
+      "records": [
+        ["BBY27", "SUBSOBERANO_ARGENTINA", "43086", "AR0519152000"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BGS27",
+      "economic_source": "",
+      "records": [
+        ["BGS27", "SUBSOBERANO_ARGENTINA", "43644", "AR0958447481"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BL2E7",
+      "economic_source": "",
+      "records": [
+        ["BL2E7", "SUBSOBERANO_ARGENTINA", "43072", "AR0216497872"],
+        ["BL3E7", "SUBSOBERANO_ARGENTINA", "43646", "AR0656413561"],
+        ["BLG27", "SUBSOBERANO_ARGENTINA", "43082", "AR0649123301"],
+        ["BLL27", "SUBSOBERANO_ARGENTINA", "43073", "AR0748527071"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BLA27",
+      "economic_source": "debt_BL2E7",
+      "records": [
+        ["BLA27", "SUBSOBERANO_ARGENTINA", "43647", "AR0576372137"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BLM27",
+      "economic_source": "debt_BL2E7",
+      "records": [
+        ["BLM27", "SUBSOBERANO_ARGENTINA", "43094", "AR0214808237"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BU2M7",
+      "economic_source": "",
+      "records": [
+        ["BU2M7", "SUBSOBERANO_ARGENTINA", "43097", "AR0607796569"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BUF27",
+      "economic_source": "",
+      "records": [
+        ["BUF27", "SUBSOBERANO_ARGENTINA", "43657", "AR0777312668"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BUM27",
+      "economic_source": "",
+      "records": [
+        ["BUM27", "SUBSOBERANO_ARGENTINA", "43067", "AR0432120571"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_CO35",
+      "economic_source": "",
+      "records": [
+        ["CO35", "SUBSOBERANO_ARGENTINA", "85012", "USP79171AH01"]
+      ]
+    },
+    {
+      "family": "LETRAS",
+      "currency": "ARS",
+      "source": "debt_D15E7",
+      "economic_source": "economics_D15E7",
+      "records": [
+        ["D15E7", "SOBERANO_ARGENTINA", "9425", "AR0420048891"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_ERM33",
+      "economic_source": "",
+      "records": [
+        ["ERM33", "SUBSOBERANO_ARGENTINA", "85089", "USP37341AC17"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_LBD26",
+      "economic_source": "economics_BBA27",
+      "records": [
+        ["LBD26", "SUBSOBERANO_ARGENTINA", "43650", "AR0409884456"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_NDG34",
+      "economic_source": "",
+      "records": [
+        ["NDG34", "SUBSOBERANO_ARGENTINA", "85457", "USP7169GAB51"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_PARA",
+      "economic_source": "economics_PARA",
+      "records": [
+        ["PARA", "SOBERANO_ARGENTINA", "45699", "ARARGE03E097"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_PBA27",
+      "economic_source": "economics_BBA27",
+      "records": [
+        ["PBA27", "SUBSOBERANO_ARGENTINA", "43048", "AR0647160248"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_PBA28",
+      "economic_source": "economics_BBA27",
+      "records": [
+        ["PBA28", "SUBSOBERANO_ARGENTINA", "43049", "AR0983438406"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_PBM28",
+      "economic_source": "economics_BBA27",
+      "records": [
+        ["PBM28", "SUBSOBERANO_ARGENTINA", "43039", "AR0683752304"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_PMA28",
+      "economic_source": "economics_PMA28",
+      "records": [
+        ["PMA28", "SUBSOBERANO_ARGENTINA", "43040", "AR0289288976"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_PMA29",
+      "economic_source": "",
+      "records": [
+        ["PMA29", "SUBSOBERANO_ARGENTINA", "43041", "AR0637699536"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_PMD26",
+      "economic_source": "economics_PMA28",
+      "records": [
+        ["PMD26", "SUBSOBERANO_ARGENTINA", "42904", "AR0769321784"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_PR17",
+      "economic_source": "economics_PR17",
+      "records": [
+        ["PR17", "SOBERANO_ARGENTINA", "9153", "ARARGE320CT6"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_PUA36",
+      "economic_source": "",
+      "records": [
+        ["PUA36", "SUBSOBERANO_ARGENTINA", "85233", "USP25619AC41"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_RIE27",
+      "economic_source": "",
+      "records": [
+        ["RIE27", "SUBSOBERANO_ARGENTINA", "42715", "ARPRJA3200B1"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_RIL32",
+      "economic_source": "",
+      "records": [
+        ["RIL32", "SUBSOBERANO_ARGENTINA", "42716", "ARPRJA3200C9"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_SFN27",
+      "economic_source": "",
+      "records": [
+        ["SFN27", "SUBSOBERANO_ARGENTINA", "42874", "AR0810026069"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_TMF27",
+      "economic_source": "economics_TMF27",
+      "records": [
+        ["TMF27", "SOBERANO_ARGENTINA", "9380", "AR0466764872"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_TMF27",
+      "economic_source": "economics_TMG27",
+      "records": [
+        ["TMG27", "SOBERANO_ARGENTINA", "9397", "AR0845182473"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_TVPA",
+      "economic_source": "economics_TVPA",
+      "records": [
+        ["TVPA", "SOBERANO_ARGENTINA", "45701", "ARARGE03E154"],
+        ["TVPE", "SOBERANO_ARGENTINA", "40785", "XS0209139244"],
+        ["TVPP", "SOBERANO_ARGENTINA", "45698", "ARARGE03E147"],
+        ["TVPY", "SOBERANO_ARGENTINA", "40790", "US040114GM64"],
+        ["TVY0", "SOBERANO_ARGENTINA", "44673", "XS0501197262"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_TZV27",
+      "economic_source": "economics_TZV27",
+      "records": [
+        ["TZV27", "SOBERANO_ARGENTINA", "9383", "AR0668642587"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_TMF27",
+      "economic_source": "economics_TZV28",
+      "records": [
+        ["TZV28", "SOBERANO_ARGENTINA", "9393", "AR0691226150"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_TZVD8",
+      "economic_source": "economics_TZVD8",
+      "records": [
+        ["TZVD8", "SOBERANO_ARGENTINA", "9412", "AR0781107484"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_TZXD8",
+      "economic_source": "",
+      "records": [
+        ["TZXD8", "SOBERANO_ARGENTINA", "9419", "AR0695340130"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_TMF27",
+      "economic_source": "economics_TZXM8",
+      "records": [
+        ["TZXM8", "SOBERANO_ARGENTINA", "9398", "AR0721284450"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_TMF27",
+      "economic_source": "economics_TZXM9",
+      "records": [
+        ["TZXM9", "SOBERANO_ARGENTINA", "9399", "AR0624565625"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_TZXS7",
+      "economic_source": "economics_TZXS7",
+      "records": [
+        ["TZXS7", "SOBERANO_ARGENTINA", "9391", "AR0612098712"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_TMF27",
+      "economic_source": "economics_TZXS8",
+      "records": [
+        ["TZXS8", "SOBERANO_ARGENTINA", "9392", "AR0667778010"]
+      ]
+    },
+    {
+      "family": "LETRAS",
+      "currency": "ARS",
+      "source": "debt_TZV27",
+      "economic_source": "economics_X29E7",
+      "records": [
+        ["X29E7", "SOBERANO_ARGENTINA", "9426", "AR0744490605"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_XBF27",
+      "economic_source": "economics_BBA27",
+      "records": [
+        ["XBF27", "SUBSOBERANO_ARGENTINA", "43207", "AR0193896989"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_XBM27",
+      "economic_source": "economics_BBA27",
+      "records": [
+        ["XBM27", "SUBSOBERANO_ARGENTINA", "43652", "AR0306543239"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BA37E",
+      "economic_source": "",
+      "records": [
+        ["81153", "SUBSOBERANO_ARGENTINA", "81153", "XS2385151811"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_GE30",
+      "economic_source": "economics_GE30",
+      "records": [
+        ["GE30", "SOBERANO_ARGENTINA", "81094", "XS2177363665"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_SJO35",
+      "economic_source": "economics_SJO35",
+      "records": [
+        ["SJO35", "SUBSOBERANO_ARGENTINA", "85630", "USP84469AC23"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_BAO27",
+      "economic_source": "economics_BAO27",
+      "records": [
+        ["BAO27", "SUBSOBERANO_ARGENTINA", "42954", "AR0966036656"]
+      ]
+    },
+    {
+      "family": "BONOS",
+      "currency": "ARS",
+      "source": "debt_TMF28",
+      "economic_source": "govOther",
+      "records": [
+        ["TMF28", "SOBERANO_ARGENTINA", "9401", "AR0895380514"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_AEC3O",
+      "economic_source": "",
+      "records": [
+        ["AEC3O", "30663461113", "59615", "AR0382592001"],
+        ["AERBO", "30696170580", "58361", "AR0162186347"],
+        ["RC1CO", "30502793175", "84533", "USP04559BE29"],
+        ["RC3CO", "30502793175", "59072", "AR0417951990"],
+        ["RC4CO", "30502793175", "59208", "AR0328747875"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_AFCJO",
+      "economic_source": "",
+      "records": [
+        ["AFCJO", "30604731018", "59175", "AR0089654062"],
+        ["AFCKO", "30604731018", "59176", "AR0500799496"],
+        ["AFCLO", "30604731018", "59177", "AR0754966056"],
+        ["AFCMO", "30604731018", "59355", "AR0771613376"],
+        ["BF40O", "30500003193", "59197", "AR0078136758"],
+        ["BF44O", "30500003193", "59393", "AR0576992660"],
+        ["BF46O", "30500003193", "59425", "AR0798003882"],
+        ["BF48O", "30500003193", "59579", "AR0751637247"],
+        ["BF49O", "30500003193", "59580", "AR0705166111"],
+        ["BF50O", "30500003193", "59581", "AR0379091751"],
+        ["BGC5O", "30500006613", "59762", "AR0091590619"],
+        ["BPCWO", "33500005179", "59623", "AR0652618148"],
+        ["BY34O", "30500001735", "59691", "AR0956995044"],
+        ["BYCXO", "30500001735", "59103", "AR0185542955"],
+        ["BYY2O", "30500001735", "59477", "AR0040043033"],
+        ["BYY3O", "30500001735", "59478", "AR0455473527"],
+        ["BYZ1O", "30500001735", "59606", "AR0528891382"],
+        ["BYZ2O", "30500001735", "59607", "AR0033784361"],
+        ["HBCFO", "30500011072", "59192", "AR0325357397"],
+        ["HBCGO", "30500011072", "59665", "AR0036470588"],
+        ["HBCHO", "30500011072", "59862", "AR0620710142"],
+        ["RC5CO", "30502793175", "59438", "AR0634275322"],
+        ["RC6CO", "30502793175", "59439", "AR0322335479"],
+        ["RC7CO", "30502793175", "59789", "AR0939227226"],
+        ["RC8CO", "30502793175", "59790", "AR0965588467"],
+        ["RCCRO", "30502793175", "58624", "AR0016944933"],
+        ["WBS3O", "30516420444", "59520", "AR0148949040"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CAC5O",
+      "economic_source": "",
+      "records": [
+        ["CAC5O", "30629827060", "83286", "USP20058AE63"],
+        ["CACBO", "30629827060", "58728", "AR0561391449"],
+        ["CACDO", "30629827060", "59048", "AR0629138345"],
+        ["CICBO", "30714322938", "59183", "AR0416016134"],
+        ["CRCJO", "30501062150", "57760", "AR0904133144"],
+        ["DHSOO", "30710911580", "59639", "AR0681916059"],
+        ["EMC1O", "30696139888", "58770", "AR0339892116"],
+        ["NPCDO", "33650305499", "59373", "AR0670326856"],
+        ["NPCEO", "33650305499", "59584", "AR0738225512"],
+        ["NPCFO", "33650305499", "59792", "AR0447164242"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CAC5O",
+      "economic_source": "sector_on",
+      "records": [
+        ["CLSIO", "INDUSTRIALES", "81976", "USP3063XAJ74"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CAC5O",
+      "economic_source": "economics_CP36O",
+      "records": [
+        ["CP36O", "ENERGIA", "58123", "AR0015464982"],
+        ["CP37O", "ENERGIA", "58525", "AR0172788611"],
+        ["CP38O", "ENERGIA", "84877", "USP3063DAC67"],
+        ["CP40O", "ENERGIA", "59256", "AR0360181769"],
+        ["CP41O", "ENERGIA", "59710", "AR0619007161"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CAC5O",
+      "economic_source": "cresud",
+      "records": [
+        ["CS51O", "AGROPECUARIO", "59144", "AR0452589218"],
+        ["CS52O", "AGROPECUARIO", "59380", "AR0122431304"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CS53O",
+      "economic_source": "cresud",
+      "records": [
+        ["CS53O", "AGROPECUARIO", "59381", "AR0092809794"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CS53O",
+      "economic_source": "",
+      "records": [
+        ["CWC6O", "30709346268", "58192", "AR0134464806"],
+        ["FO4AO", "30703605105", "59139", "AR0854004584"],
+        ["FPC1O", "30502112259", "58420", "AR0285659717"],
+        ["GN50O", "30665234114", "59861", "AR0295910670"],
+        ["HVS1O", "33697235049", "58775", "AR0105218975"],
+        ["STCFO", "30708633417", "59186", "AR0633927196"],
+        ["STCHO", "30708633417", "59357", "AR0209488755"],
+        ["STCIO", "30708633417", "59847", "AR0724241150"],
+        ["STCJO", "30708633417", "59848", "AR0411494187"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CS53O",
+      "economic_source": "sector_on",
+      "records": [
+        ["DEC3O", "ENERGIA", "59548", "AR0862258230"],
+        ["DEC4O", "ENERGIA", "59549", "AR0236391766"],
+        ["OZC8O", "ENERGIA", "85319", "USP37213AH17"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CAC5O",
+      "economic_source": "economics_DKC1O",
+      "records": [
+        ["DKC1O", "ENERGIA", "59770", "AR0582644073"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CS53O",
+      "economic_source": "issuer_DNC7O",
+      "records": [
+        ["DNCAO", "ENERGIA", "85224", "USP3710FBA14"],
+        ["DNCBO", "ENERGIA", "59546", "AR0585477562"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_EAC3O",
+      "economic_source": "economics_EAC3O",
+      "records": [
+        ["EAC3O", "ENERGIA", "58364", "AR0333366083"],
+        ["EAC4O", "ENERGIA", "85341", "USP7000TAA27"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CS53O",
+      "economic_source": "economics_EOC1O",
+      "records": [
+        ["EOC1O", "ENERGIA", "59685", "AR0729695640"],
+        ["EOC2O", "ENERGIA", "59686", "AR0295116229"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CS53O",
+      "economic_source": "economics_FYC1O",
+      "records": [
+        ["FYC1O", "SALUD", "59404", "AR0766650987"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_EAC3O",
+      "economic_source": "economics_HJCGO",
+      "records": [
+        ["HJCGO", "FINANCIERO", "58139", "AR0756895030"],
+        ["HJCHO", "FINANCIERO", "58387", "AR0262204990"],
+        ["HJCIO", "FINANCIERO", "58650", "AR0861451372"],
+        ["HJCJO", "FINANCIERO", "58795", "AR0924785071"],
+        ["HJCKO", "FINANCIERO", "59130", "AR0021407595"],
+        ["HJCLO", "FINANCIERO", "59472", "AR0438063809"],
+        ["HJCMO", "FINANCIERO", "59758", "AR0687629284"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_EAC3O",
+      "economic_source": "economics_ICC6O",
+      "records": [
+        ["ICC6O", "FINANCIERO", "59447", "AR0529985522"],
+        ["ICC9O", "FINANCIERO", "59684", "AR0780343197"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_EAC3O",
+      "economic_source": "sector_on",
+      "records": [
+        ["IES1M", "INDUSTRIALES", "59628", "AR0113044645"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_EAC3O",
+      "economic_source": "",
+      "records": [
+        ["IRCQO", "30525322749", "59479", "AR0336616088"],
+        ["JNC6O", "30640285431", "58908", "AR0959790582"],
+        ["JNC7O", "30640285431", "59515", "AR0284427983"],
+        ["LR8BO", "30501152826", "59593", "AR0094117535"],
+        ["MIC4O", "30578036071", "59166", "AR0262817601"],
+        ["MIC6O", "30578036071", "59462", "AR0958484906"],
+        ["MSSFO", "30607597193", "57900", "AR0820572623"],
+        ["MSSGO", "30607597193", "58580", "AR0268611834"],
+        ["RUCEO", "30714378402", "59180", "AR0207865277"],
+        ["SXC3O", "30716999498", "59196", "AR0844003837"],
+        ["XMC1O", "30709667587", "58210", "AR0778941762"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_EAC3O",
+      "economic_source": "economics_LDCGO",
+      "records": [
+        ["LDCGO", "AGROPECUARIO", "58426", "AR0079775596"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_EAC3O",
+      "economic_source": "economics_LOC6O",
+      "records": [
+        ["LOC6O", "MATERIALES", "59161", "AR0204516451"],
+        ["LOC7O", "MATERIALES", "59825", "AR0095365026"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_LQC1O",
+      "economic_source": "economics_LQC1O",
+      "records": [
+        ["LQC1O", "ENERGIA", "85458", "USP7865PAA41"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_EAC3O",
+      "economic_source": "economics_LQC1O",
+      "records": [
+        ["LUC5O", "ENERGIA", "59209", "AR0305664218"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_MCC3O",
+      "economic_source": "sector_on",
+      "records": [
+        ["MCC3O", "ENERGIA", "59398", "AR0922852063"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_MCC3O",
+      "economic_source": "",
+      "records": [
+        ["MGCMO", "30526552659", "83929", "USP7464EAS56"],
+        ["MGCOO", "30526552659", "84122", "USP7464EAT30"],
+        ["MGCRO", "30526552659", "84856", "USP7464EAY25"],
+        ["MGCUO", "30526552659", "59658", "AR0502646802"],
+        ["OLC2O", "30658840165", "57108", "AROLDV560021"],
+        ["OLC5O", "30658840165", "58720", "AR0467419146"],
+        ["OLC6O", "30658840165", "59050", "AR0828163235"],
+        ["OLC7O", "30658840165", "59193", "AR0888142434"],
+        ["PNXCO", "30695542476", "83675", "USE7S78BAC65"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_EAC3O",
+      "economic_source": "economics_MJC1O",
+      "records": [
+        ["MJC1O", "MATERIALES", "59188", "AR0207947562"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CS53O",
+      "economic_source": "economics_MR43O",
+      "records": [
+        ["MR43O", "ENERGIA", "59566", "AR0870185862"],
+        ["MR44O", "ENERGIA", "59567", "AR0896413520"],
+        ["MR45O", "ENERGIA", "85445", "USP46214AJ49"],
+        ["MR46O", "ENERGIA", "85321", "USP46214AK12"],
+        ["MR47O", "ENERGIA", "85320", "USP46214AM77"],
+        ["MR48O", "ENERGIA", "59420", "AR0864141772"],
+        ["MR49O", "ENERGIA", "59423", "AR0479211648"],
+        ["MR50O", "ENERGIA", "59424", "AR0973181313"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_EAC3O",
+      "economic_source": "economics_MTC2O",
+      "records": [
+        ["MTC2O", "CONSUMO_NO_CICLICO", "59496", "AR0469473414"],
+        ["MTC3O", "CONSUMO_NO_CICLICO", "59497", "AR0494875476"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_EAC3O",
+      "economic_source": "economics_MUC4O",
+      "records": [
+        ["MUC4O", "AGROPECUARIO", "59369", "AR0136472021"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_MCC3O",
+      "economic_source": "economics_OT41O",
+      "records": [
+        ["OT41O", "ENERGIA", "58392", "AR0369871972"],
+        ["OT42O", "ENERGIA", "58393", "AR0061093123"],
+        ["OTS2O", "ENERGIA", "57697", "AR0182698750"],
+        ["OTS3O", "ENERGIA", "58193", "AR0912860969"],
+        ["OTS6O", "ENERGIA", "59168", "AR0110435994"],
+        ["OTS7O", "ENERGIA", "59746", "AR0216321130"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_PECKO",
+      "economic_source": "economics_PECKO",
+      "records": [
+        ["PECKO", "ENERGIA", "58819", "AR0176873831"],
+        ["PECMO", "ENERGIA", "58823", "AR0990368851"],
+        ["PECNO", "ENERGIA", "58824", "AR0199819753"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_LQC1O",
+      "economic_source": "",
+      "records": [
+        ["PFC2O", "30691576511", "58783", "AR0416362439"],
+        ["PFC3O", "30691576511", "59397", "AR0645095644"],
+        ["PFC4O", "30691576511", "59688", "AR0930079246"],
+        ["PLC7O", "30678224010", "85380", "USP7924AAD02"],
+        ["PQCOO", "30563598111", "57379", "ARPETQ5600N8"],
+        ["PQCRO", "30563598111", "58155", "AR0530125704"],
+        ["PQCSO", "30563598111", "58468", "AR0309447628"],
+        ["PQCTO", "30563598111", "58798", "AR0998747122"],
+        ["PZCEO", "30655942382", "57807", "AR0500841934"],
+        ["RZBAO", "30593174057", "59366", "AR0900508240"],
+        ["RZBBO", "30593174057", "59367", "AR0725094301"],
+        ["RZBCO", "30593174057", "59368", "AR0336169369"],
+        ["SNEAO", "30511190238", "59070", "AR0077785621"],
+        ["SNEBO", "30511190238", "59071", "AR0295506908"],
+        ["ZPC2O", "30655942382", "58688", "AR0411671628"],
+        ["ZPC3O", "30655942382", "58877", "AR0723157217"],
+        ["ZPC4O", "30655942382", "59235", "AR0912205223"],
+        ["ZPC5O", "30655942382", "59517", "AR0514899985"],
+        ["ZPC6O", "30655942382", "59808", "AR0099281955"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_PECKO",
+      "economic_source": "",
+      "records": [
+        ["SBC1O", "30717023990", "58876", "AR0200205687"],
+        ["SBC2O", "30717023990", "59133", "AR0318379242"],
+        ["SBC3O", "30717023990", "59430", "AR0183143921"],
+        ["SBC4O", "30717023990", "59706", "AR0604784964"],
+        ["SIC2O", "30615368292", "59492", "AR0800532910"],
+        ["TLCMO", "30639453738", "83785", "USP9028NBT74"],
+        ["TLCUO", "30639453738", "59239", "AR0857544677"],
+        ["TLCWO", "30639453738", "59466", "AR0931859976"],
+        ["TTCDO", "30592665472", "84811", "USP90187AT55"],
+        ["TTCEO", "30592665472", "59437", "AR0121767674"],
+        ["VS1XO", "33515950899", "85629", "USP9659RAE82"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_PECKO",
+      "economic_source": "economics_T641O",
+      "records": [
+        ["T641O", "FINANCIERO", "58590", "AR0501573346"],
+        ["T672O", "FINANCIERO", "59445", "AR0409953244"],
+        ["T682O", "FINANCIERO", "59846", "AR0782455353"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_PECKO",
+      "economic_source": "economics_HJCGO",
+      "records": [
+        ["TY40O", "FINANCIERO", "59503", "AR0303996810"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_VAC3P",
+      "economic_source": "economics_VAC3P",
+      "records": [
+        ["VAC3P", "CONSUMO_NO_CICLICO", "58960", "AR0843720712"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_VAC3P",
+      "economic_source": "economics_VMC1O",
+      "records": [
+        ["VMC1O", "ENERGIA", "59745", "AR0735310937"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_VAC3P",
+      "economic_source": "",
+      "records": [
+        ["VSCTO", "33515950899", "84118", "USP9659RAA60"],
+        ["VSCXO", "33515950899", "85182", "USP9659RAD00"],
+        ["VSCYO", "33515950899", "59570", "AR0844430410"],
+        ["VSCZO", "33515950899", "59571", "AR0647284436"],
+        ["YFCGO", "30714128309", "57592", "AR0704160875"],
+        ["YFCIO", "30714128309", "57829", "AR0947502206"],
+        ["YFCJO", "30714128309", "84023", "USP9897PAS31"],
+        ["YFCLO", "30714128309", "58246", "AR0338531962"],
+        ["YFCMO", "30714128309", "58639", "AR0975634988"],
+        ["YFCOO", "30714128309", "59075", "AR0594130012"],
+        ["YFCPO", "30714128309", "59637", "AR0458859128"],
+        ["YM34O", "30546689979", "84183", "USP989MJBY67"],
+        ["YM43O", "30546689979", "59330", "AR0156884063"],
+        ["YM44O", "30546689979", "85578", "USP989MJCB55"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CAC7O",
+      "economic_source": "",
+      "records": [
+        ["CAC7O", "30629827060", "57328", "ARCAPX560089"],
+        ["CACAO", "30629827060", "57880", "AR0669378199"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_CS40O",
+      "economic_source": "",
+      "records": [
+        ["CS40O", "30509300700", "56704", "ARCRES5600X5"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_EAC2O",
+      "economic_source": "",
+      "records": [
+        ["EAC2O", "30714155128", "57456", "AR0047526246"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_OLC3O",
+      "economic_source": "",
+      "records": [
+        ["OLC3O", "30658840165", "57187", "AROLDV560039"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_PBS1M",
+      "economic_source": "",
+      "records": [
+        ["PBS1M", "30619780635", "59107", "AR0896115646"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_PQCQO",
+      "economic_source": "",
+      "records": [
+        ["PQCQO", "30563598111", "57895", "AR0761744397"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_RB66O",
+      "economic_source": "",
+      "records": [
+        ["RB66O", "33707124909", "59083", "AR0006343054"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "debt_PECLO",
+      "economic_source": "",
+      "records": [
+        ["PECLO", "30714814229", "58820", "AR0277195662"]
+      ]
+    },
+    {
+      "family": "ACCIONES",
+      "currency": "ARS",
+      "source": "abe",
+      "economic_source": "",
+      "records": [
+        ["CADO5", "30525406756", "203", "ARCADO010015"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "keel",
+      "economic_source": "klg",
+      "records": [
+        ["KEEL", "TECNOLOGIA", "8583", "ARCAVA4601G7"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "byma_new",
+      "economic_source": "uscl",
+      "records": [
+        ["ECL", "MATERIALES", "8716", "AR0866277863"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "keel",
+      "economic_source": "ceglobal2",
+      "records": [
+        ["SI", "FINANCIERO", "8582", "ARCAVA4601F9"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "USD_CCL",
+      "source": "antdiag",
+      "economic_source": "anth",
+      "records": [
+        ["ANTC", "TECNOLOGIA", "8771", "AR0057992361"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "review_ANET",
+      "economic_source": "",
+      "records": [
+        ["ANET", "TECNOLOGIA", "8728", "AR0827075372"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "review_ASML",
+      "economic_source": "",
+      "records": [
+        ["ASML", "TECNOLOGIA", "8677", "AR0725224551"]
+      ]
+    },
+    {
+      "family": "CEDEARS",
+      "currency": "ARS",
+      "source": "review_B",
+      "economic_source": "",
+      "records": [
+        ["B", "MATERIALES", "8260", "ARDEUT112562"]
+      ]
+    },
+    {
+      "family": "OBLIGACIONES",
+      "currency": "ARS",
+      "source": "yieldc",
+      "economic_source": "",
+      "records": [
+        ["81662", "30546689979", "81662", "USP989MJBT72"],
+        ["81663", "30546689979", "81663", "USP989MJBS99"]
+      ]
+    }
+  ],
+  "additional_identity_evidence": {
+    "PECLO": {
+      "issuer_cuit": "30714814229",
+      "rename": "https://otslist.boletinoficial.gob.ar/ots/download/db089b0c44eed888f1bfb9ba9d60b20d15dfe2e93acc0bf9082a79fea22047e7/0/#page=11",
+      "prior_name_reference": "https://www.afip.gob.ar/gananciasYBienes/bienes-personales/valuaciones/documentos/Bienes-Personales-2025/Obligaciones-negociables/2025-Obligaciones-Negociables.pdf",
+      "market_confirmation": "https://www.rava.com/perfil/PECLO"
+    }
+  }
+}

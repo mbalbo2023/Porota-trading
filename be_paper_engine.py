@@ -1216,8 +1216,33 @@ class PaperBroker:
         return ledger_leg_rate(family, currency=currency,
                                rebated=rebated and self.intraday_fee_rebate)
 
+    @staticmethod
+    def _specialized_signal_strategy(family, features):
+        candidate = str(features.get("strategy") or "")
+        if (0 < len(candidate) <= 100 and
+                all(letter.isupper() or letter.isdigit() or letter == "_" for letter in candidate)):
+            return candidate
+        return "OPTION_EVIDENCE_GATED_PAPER_V1" if family == "OPCIONES" else "FI_EVIDENCE_GATED_PAPER_V1"
+
+    @staticmethod
+    def _scanner_decision_receipt(receipt, key, persisted, action, features):
+        """Link only this invocation to a newly committed PAPER decision."""
+        if receipt is None:
+            return
+        if not persisted:
+            receipt.update(decision_state="NO_NEW_DECISION", attempted_key=key)
+            return
+        lineage = features.get("performance_lineage") or {}
+        observed = features.get("observed_signal") or {}
+        signal = observed or features
+        receipt.update(decision_state="RECORDED", decision_key=key, action=action,
+                       strategy_id=lineage.get("strategy_id"), decision_at=lineage.get("decision_at"),
+                       signal_at=lineage.get("signal_at"), observed_action=observed.get("action"),
+                       signal_veto=(signal.get("entry_gate_trace") or {}).get("first_veto")
+                       if not features.get("pre_signal_rejection") else None)
+
     def record_observation_rejection(self, q, reason_code, *, observed_signal=None,
-                                     scanner_opening_block_reason=""):
+                                     scanner_opening_block_reason="", scanner_receipt=None):
         """Record a withheld PAPER entry without reserving the native decision key."""
         if str(q.asset_class).upper() == "FUTUROS":
             return
@@ -1226,13 +1251,19 @@ class PaperBroker:
                    "strategy_id": "SPOT_MOMENTUM_BASELINE",
                    "decision_at": native_clock(self), "signal_at": None,
                    "clock_mode": "NATIVE" if self.clock_fn else "EVENT_TIME_SIMULATION_UNVERIFIED"}
+        family = str(q.asset_class).upper()
+        if family in {"BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES"}:
+            detail = observed_signal[3] if observed_signal is not None else {}
+            lineage.update(strategy_id=self._specialized_signal_strategy(family, detail),
+                           scope="FAMILY_SPECIALIZED_PAPER_STRATEGY")
+        veto = scanner_opening_block_reason or reason_code
         features = {"performance_lineage": lineage, "pre_signal_rejection": observed_signal is None,
-                    "reason_code": reason_code,
+                    "reason_code": reason_code, "entry_authority": False,
                     "entry_gate_trace": {
                         "stage": "PRE_SIGNAL" if observed_signal is None else "OBSERVATION_ONLY",
-                        "first_veto": reason_code,
+                        "first_veto": veto,
                         "checks": [{"gate": "OPENING_AUTHORITY", "passed": False,
-                                    "inputs": {"opening_block_reason": reason_code}}],
+                                    "inputs": {"opening_block_reason": veto, "outcome": reason_code}}],
                     }}
         if scanner_opening_block_reason:
             features["scanner_opening_block_reason"] = scanner_opening_block_reason
@@ -1244,10 +1275,12 @@ class PaperBroker:
                     features[field] = detail[field]
             features["observed_signal"] = _evidence_safe({
                 "action": action, "score": str(score), "reason": reason,
+                "reason_code": detail.get("reason_code"), "strategy_id": lineage["strategy_id"],
                 "entry_gate_trace": detail.get("entry_gate_trace"),
             })
         key = f"{STRATEGY_VERSION}:{q.symbol}:{q.asset_class}:{q.settlement}:{q.currency}:{q.market}:{q.observed_at[:16]}:OBSERVATION_REJECTED:{reason_code}"
-        self.store.record_decision(key, q, "HOLD", ZERO, reason_code, features)
+        persisted = self.store.record_decision(key, q, "HOLD", ZERO, reason_code, features)
+        self._scanner_decision_receipt(scanner_receipt, key, persisted, "HOLD", features)
 
     @staticmethod
     def _quantity_in_budget(unit_amount, budget, extra_cost):
@@ -1645,10 +1678,11 @@ class PaperBroker:
         audit.update(status="UNDERLYING_CONTRACT_MISSING", entry_authority=False)
         if q.contract is None or not q.contract.underlying:
             return None
-        from rc6_option_paper_strategy import UnderlyingEvidence, UnderlyingTrade
+        from rc6_option_paper_strategy import UnderlyingEvidence, UnderlyingTrade, iol_underlying_identity
         from rc6_paper_admission_gate import iol_market_quote_reason
         from rc6_paper_runtime_safety import runtime_admission_context
-        from rc6_ppi_option_contract_policy import PPI_OPTION_UNDERLYING_SETTLEMENT
+        from rc6_ppi_option_contract_policy import (
+            OPTION_LOT_BY_UNDERLYING_FAMILY, PPI_OPTION_UNDERLYING_SETTLEMENT)
         runtime_book, safety_error = runtime_admission_context(self.store)
         if safety_error:
             audit["status"] = "UNDERLYING_RUNTIME_UNVERIFIED"
@@ -1658,9 +1692,11 @@ class PaperBroker:
             audit["status"] = "OPTION_IOL_QUOTE_UNVERIFIED"
             return None
         iol_generation = q.iol_trade_evidence["gateway_generation"] if iol else None
-        # Runtime admission verifies this settlement for the underlying.
-        # An independent replay can still study other ARS settlements.
+        # Only the immediate parent can qualify for runtime admission.
+        # IOL's distinct T+1 book may support a labelled SHADOW trend.
         settlement = PPI_OPTION_UNDERLYING_SETTLEMENT if runtime_book else None
+        observe_t1 = runtime_book and iol
+        observation_only = False
         audit.update(symbol=q.contract.underlying, market="BYMA", currency="ARS",
                      required_settlement=settlement, status="UNDERLYING_RECEIPT_UNVERIFIED")
         try:
@@ -1672,11 +1708,27 @@ class PaperBroker:
                         (ticker, instrument_type, market, currency, settlement)
                     WHERE f.ticker=? AND f.instrument_type IN ('ACCIONES','CEDEARS')
                       AND f.market='BYMA' AND f.currency='ARS'
-                      AND (? IS NULL OR f.settlement=?)
+                      AND (? IS NULL OR f.settlement=? OR (? AND f.settlement='A-24HS'))
                       AND f.status='AVAILABLE' AND f.capability='READY_PAPER_SPOT'
                       AND ci.status='AVAILABLE' AND (ci.can_simulate=1 OR ?)
-                    LIMIT 8""", (q.contract.underlying, settlement, settlement, iol)).fetchall()
+                    LIMIT 8""", (q.contract.underlying, settlement, settlement, observe_t1, iol)).fetchall()
             audit["catalog_matches"] = len(matches)
+            if observe_t1 and matches:
+                parent = iol_underlying_identity(q.contract.underlying, matches)
+                if not parent or len(matches) == 8:
+                    audit["status"] = "UNDERLYING_IDENTITY_AMBIGUOUS"
+                    return None
+                observation_only = parent[4] != settlement
+                audit.update(observation_only=observation_only, identity=list(parent))
+                if observation_only:
+                    from bu_instrument_catalog import iol_spot_catalog
+                    # Never use an unavailable, paused, ambiguous or non-PPI
+                    # variant as a reference via an incidental DB join.
+                    if (q.contract.cash_multiplier != Decimal(OPTION_LOT_BY_UNDERLYING_FAMILY[parent[1]])
+                            or parent not in iol_spot_catalog(self.store, now=aware_datetime(at), identity=parent)):
+                        audit["status"] = "UNDERLYING_REFERENCE_UNVERIFIED"
+                        return None
+                matches = [parent]
             if not matches or iol and len(matches) != 1:
                 audit["status"] = "UNDERLYING_IDENTITY_AMBIGUOUS" if matches else "UNDERLYING_IDENTITY_MISSING"
                 return None
@@ -1807,7 +1859,8 @@ class PaperBroker:
                 ask=underlying.ask, bid_size=underlying.bid_size,
                 ask_size=underlying.ask_size, book_at=underlying.book_at,
                 received_at=underlying.observed_at,
-                metadata_source=underlying.metadata_source, trades=trades)
+                metadata_source=underlying.metadata_source, trades=trades,
+                observation_only=observation_only)
         except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
             return None
 
@@ -1828,6 +1881,13 @@ class PaperBroker:
             features = dict(result.features)
             features.update(family="OPCIONES", underlying_receipt=receipt, signal_ready=result.action == "BUY",
                             paper_candidate_only=True)
+            if (result.reason == "OPTION_UNDERLYING_EVIDENCE_MISSING" and q.metadata_source == "IOL_REST"
+                    and receipt.get("required_settlement") and receipt.get("status", "").startswith("UNDERLYING_")):
+                # Preserve the actual first veto for both decisions and
+                # scanner-only observations, including a missing parent book.
+                reason = "OPTION_" + receipt["status"]
+                features.update(reason_code=reason, evidence_reason=result.reason)
+                return "HOLD", ZERO, reason, features
             return result.action, result.score, result.reason, features
         except (ImportError, sqlite3.Error, OSError, ValueError, TypeError,
                 ArithmeticError, AttributeError) as exc:
@@ -2471,7 +2531,7 @@ class PaperBroker:
 
     def on_quote(self, q: Quote, *, allow_new_openings=True,
                  opening_block_reason="", evaluate_when_blocked=False, observation_only=False,
-                 scanner_opening_block_reason=""):
+                 scanner_opening_block_reason="", scanner_receipt=None):
         try:
             family = family_name(q.asset_class)
         except ValueError:
@@ -2483,25 +2543,24 @@ class PaperBroker:
                 opening_block_reason=opening_block_reason,
                 evaluate_when_blocked=evaluate_when_blocked)
         if self._maybe_close(q):
+            if scanner_receipt is not None:
+                scanner_receipt["decision_state"] = "EXIT_HANDLED"
             return
         if self.store.open_position(q.symbol):
+            if scanner_receipt is not None:
+                scanner_receipt["decision_state"] = "POSITION_ALREADY_OPEN"
             return
         if observation_only or (not allow_new_openings and not evaluate_when_blocked):
             signal = self.decide(q) if observation_only else None
             self.record_observation_rejection(q, opening_block_reason or "OPENING_NOT_AUTHORIZED",
                                               observed_signal=signal,
-                                              scanner_opening_block_reason=scanner_opening_block_reason)
+                                              scanner_opening_block_reason=scanner_opening_block_reason,
+                                              scanner_receipt=scanner_receipt)
             return
         action, score, reason, features = self.decide(q)
         signal_strategy = STRATEGY_VERSION
         if family in {"BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES"}:
-            candidate = str(features.get("strategy") or "")
-            if (0 < len(candidate) <= 100 and
-                    all(letter.isupper() or letter.isdigit() or letter == "_"
-                        for letter in candidate)):
-                signal_strategy = candidate
-            else:
-                signal_strategy = "FI_EVIDENCE_GATED_PAPER_V1" if family != "OPCIONES" else "OPTION_EVIDENCE_GATED_PAPER_V1"
+            signal_strategy = self._specialized_signal_strategy(family, features)
             # The legacy @trace_spot_signal decorator annotates every
             # non-future decision SPOT_MOMENTUM_BASELINE. Correct the exact
             # provenance before persisting any specialized family decision.
@@ -2513,7 +2572,9 @@ class PaperBroker:
         bucket = q.observed_at[:16]
         key = f"{signal_strategy}:{q.symbol}:{q.asset_class}:{q.settlement}:{q.currency}:{q.market}:{bucket}:{action}"
         features["native_decision_key"] = key
-        if not self.store.record_decision(key, q, action, score, reason, features):
+        persisted = self.store.record_decision(key, q, action, score, reason, features)
+        self._scanner_decision_receipt(scanner_receipt, key, persisted, action, features)
+        if not persisted:
             return
         self.store.event("DECISION_PAPER", f"{q.symbol} {action}: {reason}")
         if action == "BUY":
@@ -3608,10 +3669,11 @@ class PaperBroker:
                         "symbol": q.symbol, "family": family, "market": market,
                         "currency": currency, "settlement": q.settlement,
                         "underlying": q.contract.underlying if q.contract else None,
-                    })
+                    }, at=at)
                     locked_sector = policy_gate.sector_verdict(
                         locked_context["sectors"], locked_context["candidate_sector"])
                     features["sector_mapping"] = locked_context["candidate_sector_mapping"]
+                    features["sector_locked_reason"] = locked_context.get("sector_reason")
                     features["sector_locked"] = locked_sector
                     if locked_sector["state"] != "PASS":
                         return False, locked_sector["reason"] + "_BINDING", None

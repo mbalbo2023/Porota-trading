@@ -575,6 +575,8 @@ def paper_scalping_priority(capacity, report, *, as_of, limit):
 
 def prioritize_paper_equities(symbols, plan, identities, opened, capacity, report, *, as_of):
     """Prioritize exact observations in the funded batch while keeping opening grants."""
+    from .iol_coverage import assign_signal_observations, fair_reads
+
     at = stamp(as_of)
     dispatch_limit = plan.get("iol_dispatch_limit", plan["iol_rest_budget"]["scanner_batch_limit"])
     decision = {"status": "BASELINE", "reason_codes": capacity["reason_codes"],
@@ -591,6 +593,7 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
         pinned = {request for request in symbols if request in opened}
         turns = (plan.get("iol_mature_turn"), (plan.get("iol_specialized_turn") or {}).get("planned"))
         urgent = pinned | {tuple(turn) for turn in turns if turn}
+        urgent.update(map(tuple, plan.get("iol_specialized_openings", ())))
         opening = set(map(tuple, plan["opening_identities"]))
         funded = urgent | cold | opening
         retained = sum(request in funded for request in symbols)
@@ -630,7 +633,10 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
         return symbols, plan
 
     priorities = {}
-    for request, priority in sorted(eligible, key=lambda item: item[1] != "STRATEGY_HOT"):
+    ranked = [(request, priority) for priority in ("STRATEGY_HOT", "WARM")
+              for request in fair_reads((r for r, p in eligible if p == priority),
+                                        identities, plan, "EQUITY_" + priority)]
+    for request, priority in ranked:
         if len(priorities) >= slots:
             exclude(identities[request], "IOL_PAPER_PRIORITY_LIMIT")
             continue
@@ -678,6 +684,10 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
                 turns.append({"identity": key, "strategy_source_at": row["strategy_source_at"],
                               "book_at": row["book_at"]})
         plan["iol_equity_turns"] = turns
+        assign_signal_observations(plan, (
+            *plan["iol_signal_observation"],
+            *(tuple(scope["request"]) for scope in plan["read_scopes"]
+              if scope["priority"] in {"HOT", "WARM", "STRATEGY_HOT"})))
         decision.update(funded_hot_turns=len(turns), expires_at=capacity.get("expires_at"))
     decision.update(status="APPLIED", reason_codes=[], measured_limit=capacity.get("recommended_limit", capacity["safe_limit"]),
                     applied_limit=max(0, slots), promoted_slots=len(priorities),

@@ -7,7 +7,11 @@ versioned sector evidence needed by the configured RC6 focus is absent.
 """
 from __future__ import annotations
 
+import argparse
 import csv
+from datetime import datetime, timezone
+import json
+import os
 from pathlib import Path
 
 import ck_policy_gate_hf6 as gate
@@ -67,7 +71,26 @@ def _norm(row, name):
     return str(row.get(name) or "").strip()
 
 
-def main() -> int:
+def census_receipt(database, now):
+    from rc6_sector_coverage import snapshot
+    if Path(os.getenv("POROTA_SECTOR_MAP_PATH", str(MAP))).resolve() != MAP.resolve():
+        raise SystemExit("W10_ALTERNATE_POLICY_IN_UNIVERSE_PREFLIGHT")
+    result = snapshot(database, now)
+    # Structural coverage is mandatory. Missing evidence holds that key,
+    # never the whole family. The actual book is not consulted by this probe.
+    totals = result["totals"]
+    if (not totals["physical"] or not totals["scanner"] or not totals["mapped"]
+            or not result["by_family"] or result["paper_entry_authority"] is not False):
+        raise SystemExit("W10_UNIVERSE_NOT_READY")
+    result.pop("rows")
+    return dict(result, schema="porota.w10.universe.v1", policy="BINDING",
+                source_sha=os.environ.get("POROTA_BUILD_SHA"),
+                source_tree=os.environ.get("POROTA_CANDIDATE_TREE_SHA"))
+
+
+def main(database=None) -> int:
+    from rc6_sector_identity import validate_registry
+    registry = validate_registry()
     if not MAP.is_file():
         raise SystemExit("W10_SECTOR_MAP_NOT_READY: file missing")
 
@@ -138,10 +161,16 @@ def main() -> int:
     print("W10_SECTORS=" + ",".join(sectors))
     print("W10_UNMAPPED_FAIL_CLOSED=GREEN")
     print("W10_VALID_CANDIDATES_EVALUABLE=GREEN")
+    print("W10_REVIEWED_SOURCES=" + json.dumps(registry, sort_keys=True))
+    if database is not None:
+        receipt = census_receipt(database, datetime.now(timezone.utc))
+        print("W10_UNIVERSE=" + json.dumps(receipt, sort_keys=True, allow_nan=False))
     print("REAL_ORDER_ROUTES=NOT_CALLED")
     print("W10_PREFLIGHT=GREEN")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--database", type=Path)
+    raise SystemExit(main(parser.parse_args().database))

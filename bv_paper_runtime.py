@@ -180,53 +180,27 @@ def run_ppi_gateway_worker(store, stop):
         _run_ppi_gateway_owned_loop(store, stop)
 
 
-def iol_reference_inventory(store, *, now=None, routes=None, daily_only=None):
+def iol_reference_inventory(store, *, now=None, routes=None, daily_only=None, identity_counts=None,
+                            spot_catalog=None, row_causes=None):
     from datetime import datetime, timezone
     from bu_instrument_catalog import iol_spot_catalog
     from rc6_iol_market_gateway import iol_gateway_identities
+    from rc6_reference_identity import reference_plan
 
     now = now or datetime.now(timezone.utc)
-    scan_keys = iol_gateway_identities(iol_spot_catalog(store, now=now, include_contracts=True))
+    if spot_catalog is None:
+        spot_catalog = iol_spot_catalog(store, now=now, include_contracts=True)
+    scan_keys = iol_gateway_identities(spot_catalog)
     # Reference collection needs provider metadata for catalogue candidates before PAPER admission.
     with closing(store.connect()) as connection:
+        if not connection.in_transaction:
+            connection.execute("BEGIN")
         inventory = connection.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,settlement_source
             FROM financial_instrument_catalog""").fetchall()
-    rows = [row for row in inventory if row[5] in ("AVAILABLE","STALE")]
-    venues = {key[:3] for key in scan_keys if key[3] in {"USD_MEP", "USD_CCL"}}
-    reference_keys = scan_keys | iol_gateway_identities((tuple(row[:5]) for row in rows
-        if not (row[3] == "USD" and row[6] in {"IOL_COMPLEMENTARY", "BYMA_PUBLIC_COMPLEMENTARY"}
-                and tuple(row[:3]) in venues)), daily_reference=True)
-    if daily_only is not None or routes is not None:
-        from rc6_multisource_discovery import canonical_family
-        def daily_key(row):
-            return (row[0], canonical_family(row[1]), *row[2:5])
-        # Do not let complementary labels replace the currency or family of
-        # an exact native key. Daily-only additions cannot receive live reads.
-        exact = {(key[0],key[2]) for key in reference_keys}
-        extra = iol_gateway_identities((daily_key(row) for row in inventory
-            if row[5] in ("AVAILABLE","STALE","OBSERVED_SHADOW")
-            and (row[0],row[2]) not in exact), daily_reference=True)
-        if daily_only is not None:
-            daily_only.update(extra)
-    if routes is not None:
-        # Account for each catalog row. A route denotes which selector can
-        # process such an observation, never that a source has delivered it.
-        for row in inventory:
-            family, market = row[1], row[2]
-            if row[5] not in ("AVAILABLE","STALE","OBSERVED_SHADOW"):
-                route = "OUTSIDE_REFERENCE_STATUS"
-            elif family == "FCI" and market == "BYMA":
-                route = "FUND_NAV"
-            elif family == "CAUCIONES" and market == "BYMA":
-                route = "CAUCION_RATE_AND_TERM"
-            elif family in {"FUTUROS", "OPCIONES"} and market in {"A3", "ROFEX"}:
-                route = "A3_CONTRACT_CLOSE"
-            elif daily_key(row) in reference_keys or daily_key(row) in extra:
-                route = "NATIVE_OHLCV"
-            else:
-                route = "UNVERIFIED_IDENTITY"
-            routes[route] += 1
-    verified_t1 = iol_gateway_identities(tuple(row[:5]) for row in rows
+        reference_keys = reference_plan(connection, inventory, scan_keys, now, routes=routes,
+                                        identity_counts=identity_counts, daily_only=daily_only,
+                                        row_causes=row_causes)
+    verified_t1 = iol_gateway_identities(tuple(row[:5]) for row in inventory
         if row[2] == "BYMA" and row[4] == "A-24HS" and row[5:] == ("AVAILABLE", "PPI_FIELD"))
     return scan_keys, reference_keys, verified_t1
 
