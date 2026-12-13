@@ -26,7 +26,7 @@ ENTRY = {"HOLD": "Bloqueada", "OUT_OF_SCOPE": "Fuera de alcance",
 LABELS = {
     "SECTOR_UNMAPPED_BINDING": "Sector sin acreditar",
     "SECTOR_EVIDENCE_MISSING": "Fuente sectorial revisada",
-    "SECTOR_PRIMARY_ID_OR_REVIEWED_PRODUCT": "ISIN, Caja, CUIT de emisor o producto acreditado",
+    "SECTOR_PRIMARY_ID_OR_REVIEWED_PRODUCT": "ISIN, código de Caja o identidad acreditada del emisor o producto",
     "SECTOR_IDENTITY_INCOMPLETE": "Identidad completa del contrato",
     "SECTOR_IDENTITY_CONFLICT": "Resolución del conflicto sectorial",
     "SECTOR_UNDERLYING_MISSING": "Identidad del subyacente",

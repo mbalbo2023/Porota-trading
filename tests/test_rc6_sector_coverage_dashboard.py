@@ -69,6 +69,7 @@ def test_all_keys_are_searchable_with_distinct_terms_and_one_table(desk, monkeyp
         assert "FCI" in sector.text and "FUTUROS" in sector.text and "ACCIONES" in sector.text
         first = show(channel="claves", family="ACCIONES")
         assert len(first.select("tr[data-row]")) == 10 and "SECTOR_UNMAPPED_BINDING" in first.text
+        assert "código de Caja" in first.text and "[REDACTED]" not in first.text
         assert "Evidencia faltante" in first.text and "Primer motivo excluyente" in first.text
         link = first.select_one(".pager a")["href"]
         params = dict(parse_qsl(urlsplit(link).query))
