@@ -1,4 +1,4 @@
-name: RC6 Isolate catalogue read timing in the auditor READ_ONLY
+name: RC6 Compare EOD read budgets with the same catalog READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]

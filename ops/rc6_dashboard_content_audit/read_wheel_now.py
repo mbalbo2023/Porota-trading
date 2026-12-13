@@ -41,57 +41,127 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     def code(x):
         if not x:return "NONE"
         return x if isinstance(x,str) and re.fullmatch("[A-Z][A-Z0-9_]{0,94}",x) else "OTHER"
-    import rc6_iol_eod_catalog as native
-    import contextlib
+    # Only the reader functions from the reviewed diff, isolated in the test process.
+    # sha bbd282a47f0c4a92de7056fd72fc863413f933b6 (not installed).
+    from contextlib import closing
     from unittest.mock import patch
-    from bv_paper_runtime import iol_reference_inventory
-    def sample(mode):
-        starts=[]
-        spent=0.0
-        started=time.monotonic()
-        expired=[]
-        class Timed(native._Reader):
+    import rc6_iol_eod_catalog as native
+    import sys
+    READ_SECONDS = 2.0
+    # Keep the existing two seconds across all open handles. Allow at most one
+    # more such window for parsing identities between them, inside the five
+    # seconds held back by resume_references for local work.
+    WALL_SECONDS = 2 * READ_SECONDS
+
+
+    class _ReadConnection(sqlite3.Connection):
+        owner = None
+
+        def close(self):
+            owner, self.owner = self.owner, None
+            try:
+                super().close()
+            finally:
+                if owner is not None:
+                    owner.remaining -= time.monotonic() - self.opened
+
+
+    class _Reader:
+        def __init__(self, database):
+            self.path = str(database)
+            self.uri = database.as_uri() + "?mode=ro"
+            self.deadline = time.monotonic() + WALL_SECONDS
+            self.remaining = READ_SECONDS
+
+        def check(self):
+            if time.monotonic() >= self.deadline:
+                raise sqlite3.OperationalError("EOD_INVENTORY_WALL_LIMIT")
+            if self.remaining <= 0:
+                raise sqlite3.OperationalError("EOD_INVENTORY_READ_LIMIT")
+
+        def connect(self):
+            self.check()
+            started = time.monotonic()
+            stop = min(self.deadline, started + self.remaining)
+            read = sqlite3.connect(self.uri, uri=True, timeout=.2, factory=_ReadConnection)
+            read.owner, read.opened = self, started
+            try:
+                read.row_factory = sqlite3.Row
+                read.execute("PRAGMA query_only=ON")
+                read.set_progress_handler(lambda: int(time.monotonic() >= stop), 1000)
+                return read
+            except BaseException:
+                read.close()
+                raise
+
+
+    def _inventory(database, now, include_candidates, routes, identity_counts):
+        reader = _Reader(database)
+        try:
+            result = _read_inventory(reader, now, include_candidates, routes, identity_counts)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                # Handles are closed here. Distinguish wall expiry from actual
+                # read exhaustion and from an unrelated SQLite interruption.
+                reader.check()
+            raise
+        reader.check()
+        return result
+
+
+    def _read_inventory(reader, now, include_candidates, routes, identity_counts):
+        from bv_paper_runtime import iol_reference_inventory
+        from rc6_iol_market_gateway import iol_gateway_identities
+        with closing(reader.connect()) as read:
+            overflow = frozenset()
+            if include_candidates:
+                overflow = iol_gateway_identities((tuple(row) for row in read.execute("""
+                    SELECT ticker,instrument_type,market,currency,settlement FROM candidate_identity_v2
+                    WHERE can_simulate=1 AND status='AVAILABLE' AND market='BYMA'""")), daily_reference=True)
+            present = read.execute("""SELECT 1 FROM sqlite_master
+                    WHERE type='table' AND name='financial_instrument_catalog'""").fetchone()
+            if present:
+                present = read.execute("SELECT 1 FROM financial_instrument_catalog LIMIT 1").fetchone()
+        reader.check()
+        if not present:
+            return (), overflow
+        daily = set()
+        scan, references, _ = iol_reference_inventory(reader, now=now, routes=routes, daily_only=daily,
+                                                       identity_counts=identity_counts)
+        # A candidate row cannot widen the Gateway's current read scope.
+        return scan, references | daily
+
+
+
+    def sample(candidate,simulate_late_open):
+        module=sys.modules[__name__] if candidate else native
+        base_reader=module._Reader
+        start=time.monotonic()
+        stats=[]
+        class Measured(base_reader):
             def connect(self):
-                nonlocal spent
-                read=super().connect()
-                t=time.monotonic()
-                n=len(starts)
-                point=dict(at_ms=round((t-started)*1000))
-                starts.append(point)
-                assert read.execute("PRAGMA query_only").fetchone()[0]==1
-                def check():
-                    cur=time.monotonic()
-                    late=cur>self.deadline if mode=="BASE" else (cur-started>4 or spent+cur-t>2)
-                    if late:expired.append(n)
-                    return int(late)
-                read.set_progress_handler(check,1000)
-                class Wrap:
-                    def __getattr__(self,k):return getattr(read,k)
-                    def close(self):
-                        nonlocal spent
-                        read.close()
-                        delta=time.monotonic()-t
-                        point["open_ms"]=round(1000*delta)
-                        spent+=delta
-                return Wrap()
-        metrics=Counter()
+                current=time.monotonic()
+                if simulate_late_open and len(stats)==2:
+                    # Model 2127 ms since start on entry to the last read. Do not sleep
+                    # or change system time. Only the test reader sees the elapsed gap.
+                    self.deadline-=max(0,2.127-(current-start))
+                stats.append(round((current-start)*1000))
+                return super().connect()
+        routes=Counter()
         causes=Counter()
-        outcome="OK"
+        outcome="COMPLETE"
         scan=refs=()
         try:
-            with patch.object(native,"_Reader",Timed):
-                scan,refs=native._inventory(path,now,False,metrics,causes)
+            with patch.object(module,"_Reader",Measured):
+                scan,refs=module._inventory(path,now,False,routes,causes)
         except sqlite3.OperationalError as exc:
-            outcome="SQLITE_INTERRUPTED" if str(exc)=="interrupted" else "SQLITE_ERROR"
-        elapsed=time.monotonic()-started
-        return dict(mode=mode,state=outcome,elapsed_ms=round(1000*elapsed),opened_ms=round(1000*spent),
-            between_ms=round(1000*(elapsed-spent)),physical=sum(metrics.values()),scanner=len(scan),
-            references=len(refs),scanner_sha256=hashlib.sha256(json.dumps(sorted(scan),separators=(",",":")).encode()).hexdigest(),
-            connections=starts,expired=expired)
-    records=[]
-    for mode in ("BASE","BOUNDED","BASE","BOUNDED"):
-        if time.monotonic()>until-5:break
-        records.append(sample(mode))
+            outcome="SQLITE_INTERRUPTED" if str(exc)=="interrupted" else code(str(exc))
+        return dict(candidate=candidate,simulation=simulate_late_open,state=outcome,
+           elapsed_ms=round((time.monotonic()-start)*1000),open_at_ms=stats,physical=sum(routes.values()),
+           scanner=len(scan),references=len(refs),
+           scanner_sha256=hashlib.sha256(json.dumps(sorted(scan),separators=(",",":")).encode()).hexdigest(),
+           reference_sha256=hashlib.sha256(json.dumps(sorted(refs),separators=(",",":")).encode()).hexdigest())
+    records=[sample(True,False),sample(False,False),sample(False,True),sample(True,True),sample(True,False)]
     assert raw["receipt_sha256"]==_read(receipt_path(path))["receipt_sha256"]
     assert db.execute("select mode, real_orders_sent from observer_state where id=1").fetchone()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,
