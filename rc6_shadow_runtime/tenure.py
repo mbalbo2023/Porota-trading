@@ -17,7 +17,10 @@ TERMS = (1, 3, 12)
 ELIGIBLE = {"ACCIONES", "CEDEARS", "ETFS"}
 # Same proportional slip as the PAPER spot baseline, adverse on both sides.
 SLIP = Decimal("0.0002")
-MAX_CASES = 3000
+# The existing 3,000 slots and 4 MiB read budget apply to each horizon.
+# Reserve a full set for each identity, including any partially recorded v1 set.
+MAX_IDENTITIES = 3000
+REPORT_BYTES = len(TERMS) * 4 * 1024**2
 
 
 def anniversary(day, months):
@@ -78,9 +81,12 @@ def advance(previous, catalog, quotes, at, dataset):
     if previous is not None:
         if (previous["schema"] != SCHEMA or previous["dataset"] != dataset or stamp(previous["as_of"]) > at
                 or previous["entry_authority"] is not False or previous["real_routes_used"] != []
-                or not isinstance(previous["cases"], dict) or len(previous["cases"]) > MAX_CASES):
+                or not isinstance(previous["cases"], dict) or len(previous["cases"]) > MAX_IDENTITIES * len(TERMS)):
             raise ValueError("TENURE_CONTINUITY")
     cases = {k: dict(r) for k, r in (previous or {}).get("cases", {}).items()}
+    reserved = {tuple(r["identity"]) for r in cases.values()}
+    if len(reserved) > MAX_IDENTITIES:
+        raise ValueError("TENURE_CONTINUITY")
     issues = Counter()
     updated = 0
     ready = Counter(identity(r) for r in catalog if r["instrument_type"] in ELIGIBLE
@@ -100,13 +106,21 @@ def advance(previous, catalog, quotes, at, dataset):
             reason = str(exc)
             issues[reason if re.fullmatch("TENURE_[A-Z]+", reason) else "INVALID_INPUT"] += 1
             continue
+        # Capacity and capital apply to new entries only. Existing cases must
+        # continue to observe prices and close even when the book is full.
+        reason = ("TENURE_CAPITAL" if Decimal(buy["cash"]) > limit else
+                  "TENURE_CAPACITY" if key not in reserved and len(reserved) >= MAX_IDENTITIES else None)
+        counted = False
         for months in TERMS:
             case_id = digest([dataset, SCHEMA, key, months])
             case = cases.get(case_id)
             if case is None:
-                if len(cases) >= MAX_CASES or Decimal(buy["cash"]) > limit:
-                    issues["SIZE_OR_CAPACITY"] += 1
+                if reason:
+                    if not counted:
+                        issues[reason] += 1
+                        counted = True
                     continue
+                reserved.add(key)
                 case = cases[case_id] = {"identity": list(key), "months": months, "entry": buy, "qty": qty,
                     "due": anniversary(day, months).isoformat(), "contract": contract, "cap": str(limit),
                     "state": "OPEN", "observations": 0}
@@ -125,27 +139,29 @@ def advance(previous, catalog, quotes, at, dataset):
             updated += 1
     return {"schema": SCHEMA, "mode": "SHADOW", "entry_authority": False, "real_routes_used": [],
             "as_of": at.isoformat(), "dataset": dataset, "cases": cases, "updates": updated,
-            "eligible_identities": len(ready), "issues": dict(issues), "session_open": active,
+            "eligible_identities": len(ready), "reserved_identities": len(reserved),
+            "identity_capacity": MAX_IDENTITIES, "issues": dict(issues), "session_open": active,
             "source_sha": os.getenv("POROTA_BUILD_SHA"), "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA")}
 
 
 def publish(files, catalog, quotes, at, dataset):
     previous = files.read(FILE)
     report = advance(previous, catalog, quotes, at, dataset)
-    files.write(FILE, report)
+    files.write(FILE, report, payload_limit=REPORT_BYTES)
 
 
 def read(root, now):
     from .persistence import EvidenceFiles
     try:
-        report = EvidenceFiles(root, payload_limit=4 * 1024**2).read(FILE)
+        report = EvidenceFiles(root, payload_limit=REPORT_BYTES).read(FILE)
         if not report or report["schema"] != SCHEMA or stamp(report["as_of"]) > stamp(now):
             return None
         for k, env in (("source_sha", "POROTA_BUILD_SHA"), ("source_tree", "POROTA_CANDIDATE_TREE_SHA")):
             if not re.fullmatch("[a-f0-9]{40}", os.getenv(env, "")) or report[k] != os.environ[env]:
                 return None
         if (report["mode"] != "SHADOW" or report["entry_authority"] is not False or report["real_routes_used"] != []
-                or not isinstance(report["cases"], dict) or len(report["cases"]) > MAX_CASES):
+                or not isinstance(report["cases"], dict) or len(report["cases"]) > MAX_IDENTITIES * len(TERMS)
+                or len({tuple(r["identity"]) for r in report["cases"].values()}) > MAX_IDENTITIES):
             return None
         return report
     except (ValueError, ArithmeticError, TypeError, KeyError, OSError, EOFError):

@@ -648,9 +648,14 @@ class EvidenceFiles:
             finally:
                 tmp.unlink(missing_ok=True)
 
-    def write(self, name, payload, *, immutable=False):
+    def write(self, name, payload, *, immutable=False, payload_limit=None):
         if self.lock is None:
             raise ValueError("SHADOW_WRITER_LOCK_REQUIRED")
+        # A narrower reader budget must be enforced before atomic replacement.
+        # A caller can only tighten the existing limit for this one publication.
+        if payload_limit is not None and (type(payload_limit) is not int or payload_limit <= 0):
+            raise ValueError("INVALID_EVIDENCE_BUDGET")
+        effective_limit = self.payload_limit if payload_limit is None else min(payload_limit, self.payload_limit)
         target = self.path(name)
         if immutable and target.exists():
             existing = self.read(name)
@@ -671,8 +676,8 @@ class EvidenceFiles:
             sink.write(prefix)
             for chunk in _canonical_chunks(encoder, payload):
                 payload_bytes += len(chunk)
-                if payload_bytes + overhead > self.payload_limit:
-                    raise EvidencePayloadLimit(name, payload_bytes + overhead, self.payload_limit)
+                if payload_bytes + overhead > effective_limit:
+                    raise EvidencePayloadLimit(name, payload_bytes + overhead, effective_limit)
                 hasher.update(chunk)
                 sink.write(chunk)
             sink.write(b',"digest":"' + hasher.hexdigest().encode() + b'"}')
