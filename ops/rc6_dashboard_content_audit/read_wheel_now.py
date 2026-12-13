@@ -24,8 +24,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.execute("PRAGMA query_only=ON")
     assert db.execute("PRAGMA query_only").fetchone()==(1,)
     assert db.execute("select mode, real_orders_sent from observer_state where id=1").fetchone()==("PRODUCTION_PAPER",0)
-    from collections import Counter
-    from rc6_iol_market_gateway import iol_gateway_identities
+    from collections import Counter, defaultdict
     from rc6_iol_eod_catalog import _Reader
     from bu_instrument_catalog import iol_spot_catalog, contract_for
     from rc6_iol_market_gateway import iol_gateway_identities
@@ -88,6 +87,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         f=code(k[1])
         classification="YES" if k in mapped else ("NO" if k in allkeys else "OUT")
         groups["ALL"].add(k)
+        reason=reason.removeprefix("STRATEGY_NOT_VALIDATED: ")
         primary=code(reason) if code(reason)!="OTHER" else code(why)
         breakdown[f+"|"+code(action)+"|"+primary]+=1
         if veto=="SECTOR_UNMAPPED_BINDING":
@@ -144,6 +144,10 @@ def on_host(check_continuity):
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",OBSERVER,SOURCE,TREE,str(top),timeout=50)
             if result.returncode:
+                import re as pattern
+                positions=pattern.findall(r'File "<string>", line ([0-9]{1,4})',str(result.stderr))
+                if positions:
+                    return dict(state="BLOQUEADO",read_only=True,line=int(positions[-1]))
                 raise ValueError("OBSERVER_READ_UNVERIFIED")
             page=json.loads(result.stdout)
             if page.get("probe_error"):
@@ -183,6 +187,8 @@ def main():
         receipt=json.loads(received.stdout)
     except (OSError, ValueError):
         receipt={"state":"NO_VERIFICADO","reason":"REMOTE_OBSERVATION_UNAVAILABLE"}
+    if receipt.get("state")!="OBSERVED":
+        print("Read-only audit incomplete",receipt.get("state"),receipt.get("line"))
     body=json.dumps(receipt,ensure_ascii=False,sort_keys=True,allow_nan=False)+"\n"
     Path(sys.argv[1]).write_text(body)
     if receipt.get("state") != "OBSERVED" or receipt.get("read_only") is not True:
