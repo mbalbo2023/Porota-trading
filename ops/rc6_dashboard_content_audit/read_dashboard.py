@@ -17,13 +17,37 @@ from rc6_trader_dashboard.family_sources import FAMILIES as SOURCE_FAMILIES
 from urllib.parse import parse_qs, urlencode
 from scripts import rc6_dashboard_playwright_postdeploy as release
 
+JOURNALS = os.environ.get("AUDIT_SCOPE") == "JOURNALS"
 RELATED = {
-    **{execution_url("/trading",key)+"&offset="+str(k): "trading/resumen"
-       for key,size in (("FCI",100),("BONOS",39),("OBLIGACIONES",55)) for k in range(10,size,10)},
-    "/analitica/salidas?offset=10":"analitica/salidas",
-    **{"/analitica/contrafactuales?channel=resultados&rueda=2026-12-11&offset="+str(k):"analitica/contrafactuales"
-        for k in range(10,474,10)},
+    **release.SECONDARY_ROUTES,
+    "/trading?inversion=cartera&family=FCI&horizonte=1": "trading/resumen",
+    "/trading?inversion=cartera&family=ACCIONES&q=BBAR&horizonte=3":"trading/resumen",
+    "/trading?inversion=cartera&family=CEDEARS&q=AAPL&horizonte=12":"trading/resumen",
+    "/analitica/contrafactuales?channel=receipts":"analitica/contrafactuales",
+    "/analitica/contrafactuales?channel=receipt-history":"analitica/contrafactuales",
+    "/analitica/contrafactuales?channel=rendimiento":"analitica/contrafactuales",
+    "/analitica/contrafactuales?channel=profiles":"analitica/contrafactuales",
+    "/analitica/cierre-diario?rueda=2026-12-11":"analitica/cierre-diario",
+    "/universo/familias?family_view=motores": "universo/familias",
+    "/trading?family_view=shadow":"trading/resumen",
+    **{"/analitica/contrafactuales?channel=resultados&"+key:"analitica/contrafactuales"
+       for key in ("q=BBAR","engine=SCALPING","rueda=2026-12-11&currency=ARS&engine=SPOT")},
+    **{"/riesgo?caja=cobros&currency=" + c: "riesgo/resumen" for c in ("ARS","USD","USD_MEP","USD_CCL")},
+    **{"/instrumentos?family="+key: "instrumentos/buscador" for key in sorted(FAMILIES)},
 }
+if JOURNALS:
+    RELATED = {
+        **{execution_url("/trading",key):"trading/resumen" for key in MODEL_FAMILIES},
+        **{"/trading?family_view=fuentes&family="+key:"trading/resumen" for key in SOURCE_FAMILIES},
+        **{"/analitica/salidas?offset="+str(k):"analitica/salidas" for k in range(10,163,10)},
+        "/trading?family_view=motores&family=FCI&state=HOLD":"trading/resumen",
+        "/trading?family_view=motores&family=FCI&state=CLOSED":"trading/resumen",
+        "/trading?family_view=motores&family=FCI&state=OPEN":"trading/resumen",
+        "/trading?family_view=motores&family=FCI&state=EVALUATED":"trading/resumen",
+        "/universo/familias?family_view=shadow":"universo/familias",
+        "/trading?family_view=fuentes":"trading/resumen",
+    }
+
 def add_identity_routes(root, path, visits, chosen):
     # A real rendered catalog link supplies all five fields. Never construct
     # an identity from a ticker or guess the venue.
@@ -54,6 +78,7 @@ TEXT = """root => {
         text: root.innerText,
         review: collect('[data-evidence-kind="review-criterion"]', node => [
             node.dataset.criterion, node.dataset.status, node.dataset.reviewSource, node.innerText]),
+        structured: collect("data[value]", node => [node.dataset.field || "",node.value,node.innerText]),
         progress: collect('[data-review-progress]', node => [
             node.dataset.reviewProgress, node.querySelector('[data-review-state]')?.dataset.reviewState, node.innerText]),
         clocks: collect('time', node => [node.innerText, node.dateTime]),
@@ -63,7 +88,6 @@ TEXT = """root => {
             rows: [...table.querySelectorAll('tbody tr')].filter(visible).map(row =>
                 [...row.cells].filter(visible).map(cell => cell.innerText)),
         })),
-        blank: collect("dt,th[data-label]",node=>[node.tagName,node.className,node.innerText.length,node.nextElementSibling?.tagName,node.nextElementSibling?.innerText?.length,node.getAttribute("aria-label")]).filter(x=>!x[2]||!x[4]),
         fields: collect('dt,th[data-label]', node => [node.innerText, node.nextElementSibling?.innerText || '']),
         explained: collect('.unverified-reason,[data-status]', node => [
             node.closest('dd')?.previousElementSibling?.innerText || node.closest('td')?.dataset.label || '',
@@ -150,7 +174,9 @@ def browse(base, captured, receipt):
         page.on("pageerror", lambda _: errors.append(1))
         page.goto(base + "/", wait_until="domcontentloaded", timeout=10_000)
         chosen = set()
-        visits = [(path,view,True) for path,view in RELATED.items()]
+        visits = [] if JOURNALS else [(path, view, False) for path, view in release.CANONICAL_PATHS.items()]
+        visits.extend((path, view, True) for path, view in RELATED.items() if path not in release.CANONICAL_PATHS)
+        seen = set(x[0] for x in visits)
         results = "/analitica/contrafactuales"
         visited_offsets = {0}
         receipt["views_expected"] = len(visits)
@@ -176,16 +202,12 @@ def browse(base, captured, receipt):
                     add_identity_routes(root, path, visits, chosen)
                     receipt["views_expected"] = len(visits)
                 header = page.locator("#terminal-header")
-                viewport = "tablet" if path.startswith("/analitica/") else "desktop"
-                if viewport=="tablet":
-                    page.set_viewport_size({"width":800,"height":1100})
-                observed["primary_viewport"]=viewport
-                item = {"path":path,"observed_at":clock(),"declared_view":root.get_attribute("data-view"),
-                        "header":header.evaluate(TEXT),**contents(page, root, deadline)}
+                item = {"path": path, "observed_at": clock(), "declared_view": root.get_attribute("data-view"),
+                        "header": header.evaluate(TEXT), **contents(page, root, deadline)}
                 captured.append(item)
-                item["viewport"]=viewport
-                observed["primary_overflow"]=root.evaluate("n => Math.max(0, document.documentElement.scrollWidth-window.innerWidth)")
-                if viewport=="desktop":
+                item["viewport"]="desktop"
+                observed["desktop_overflow"]=root.evaluate("n => Math.max(0, document.documentElement.scrollWidth-window.innerWidth)")
+                if not related or (JOURNALS and ("family_view=motores" in path or path.startswith("/analitica/salidas?"))) or path.startswith(("/trading?inversion=", "/analitica/cierre-diario", "/analitica/contrafactuales?channel=receipts", "/sistema/validacion", "/validacion")):
                     page.set_viewport_size({"width":800,"height":1100})
                     try:
                         tablet = {"path":path,"observed_at":clock(),"declared_view":item["declared_view"],"viewport":"tablet",
@@ -214,7 +236,31 @@ def browse(base, captured, receipt):
                         if target_path not in targets:
                             targets.append(target_path)
                 observed["second_pages"] = []
-                targets=[]
+                if JOURNALS:
+                    for linked in targets:
+                        params = parse_qs(urlsplit(linked).query)
+                        if (params.get("family_view") == ["motores"] and params.get("family",[""])[0] in MODEL_FAMILIES
+                                and "state" not in params and "q" not in params and "offset" in params
+                                and int(params["offset"][0]) in range(10,8100,10)
+                                and linked not in seen and len(visits)<860):
+                            seen.add(linked)
+                            visits.append((linked,"trading/resumen",True))
+                            receipt["views_expected"] = len(visits)
+                    targets=[]
+                # Follow each rendered cursor in the published comparison, once.
+                if following == results and (path == results or "offset=" in path):
+                    for linked in targets:
+                        params = parse_qs(urlsplit(linked).query)
+                        if params.get("channel") != ["resultados"] or params.get("rueda") != ["2026-12-11"]:
+                            continue
+                        pos = int(params["offset"][0])
+                        if pos not in visited_offsets:
+                            visited_offsets.add(pos)
+                            visits.append((linked, "analitica/contrafactuales", True))
+                            receipt["views_expected"] = len(visits)
+                    targets = []
+                if following not in ("/analitica/salidas","/trading/tesoreria","/sistema/scheduler","/trading/equity-spot"):
+                    targets=[]
                 for target in targets:
                     if time.monotonic() >= deadline:
                         break
@@ -235,7 +281,7 @@ def browse(base, captured, receipt):
                 observed["error"] = "DASHBOARD_VIEW_READ_FAILED"
                 page.keyboard.press("Escape")
         receipt["families_with_exact_link"] = sorted(chosen)
-        receipt["scope"]="REMAINING_SHADOW_FAMILY_PAGES_AND_TABLET_RESULTS"
+        receipt["families_without_exact_link_on_first_page"] = sorted(set(FAMILIES)-chosen)
         receipt["javascript_error_count"] = len(errors)
 
 
@@ -251,22 +297,23 @@ def main():
     parser.add_argument("private_capture", type=Path)
     parser.add_argument("public_receipt", type=Path)
     args = parser.parse_args()
-    assert clock().startswith("2026-12-12")
+    assert clock().startswith("2026-12-13")
     receipt = {"state": "BLOQUEADO", "read_only": True, "views": [], "started_at": clock()}
     captured = []
     try:
         runtime = release.decode_receipt(args.runtime.read_bytes())
-        assert runtime["deployment_sha"] == "3fbbf0b2f9db831f33cef9ed69b4711262acfde8" and runtime["source_tree"] == "e601e007fa1c72f161d256005431649e9891b301"
+        assert runtime["deployment_sha"] == "4b83119bd14aa0a279a39cfa0ffba89e7b7eb7ca" and runtime["source_tree"] == "64dbffd0ed339a240133bd07cae091640ba2848a"
         expected = release.coordinates(runtime)
         release.validate_runtime_receipt(runtime, expected, 0)
         receipt.update({key: expected[key] for key in ("source_sha", "source_tree", "image_id", "attempt")})
         receipt["deployment_sha"] = runtime["deployment_sha"]
+        receipt["scope"]="JOURNALS" if JOURNALS else "ALL_MENUS"
         with release.dashboard_tunnel(expected, os.environ) as base:
             browse(base, captured, receipt)
         receipt["real_orders_sent"] = 0
         receipt["runtime_attested"] = True
         views = receipt["views"]
-        if (views and len(views) == receipt["views_expected"] and not receipt["javascript_error_count"] and
+        if (views and (JOURNALS or receipt.get("families_with_exact_link")) and len(views) == receipt["views_expected"] and not receipt["javascript_error_count"] and
             all(view["verified"] and valid_view(view) and ("tablet" not in view or valid_view(view["tablet"])) and all(map(valid_view, view["second_pages"])) for view in views)):
             receipt["state"] = "OBSERVED"
     except (Error, OSError, ValueError, AssertionError):
