@@ -1,4 +1,4 @@
-name: RC6 HOLD census across catalog, scanner and decisions READ_ONLY
+name: RC6 W10 sector coverage for every scanner key READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -40,7 +40,7 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 5ee8bcba83fa273cbc801419cb6a9aa9b016e8df
           gh run download 49142115517 --name porota-runtime-49142115517-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Reconcile native catalog and exact PAPER decisions in query only mode
+      - name: Compare the installed sector guard and observed decision cohorts without any orders
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}

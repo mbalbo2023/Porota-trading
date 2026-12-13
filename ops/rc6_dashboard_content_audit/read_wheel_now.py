@@ -26,158 +26,90 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     assert db.execute("select mode, real_orders_sent from observer_state where id=1").fetchone()==("PRODUCTION_PAPER",0)
     from collections import Counter
     from rc6_iol_market_gateway import iol_gateway_identities
-    from collections import defaultdict
-    from rc6_iol_market_data import MARKETS, TERMS, SPOT
-    from rc6_iol_eod_catalog import _inventory, Catalog
-    from rc6_multisource_discovery import canonical_family
-    from rc6_iol_daily_eod import MAX_STEPS
-    from iol_rest_readonly_rc6 import SYMBOL, CURRENCIES
-    from ak_byma_calendar import es_dia_habil_operativo
-    from co_market_sessions_hf6 import byma_eod_publication_floor
+    from rc6_iol_eod_catalog import _Reader
+    from bu_instrument_catalog import iol_spot_catalog, contract_for
+    from rc6_iol_market_gateway import iol_gateway_identities
+    from es_policy_context_rc6 import _explicit_sector_map, _candidate_mapping
+    import ck_policy_gate_hf6 as gate
     import time
-    deadline=time.monotonic()+20
-    db.set_progress_handler(lambda: int(time.monotonic()>deadline),10000)
+    until=time.monotonic()+20
+    db.set_progress_handler(lambda: int(time.monotonic()>until),10000)
     db.execute("PRAGMA temp_store=MEMORY")
     raw=_read(receipt_path(path))
     info=read_receipt(path,now)
     assert info["receipt_sha256"]==raw["receipt_sha256"] and info["source_sha"]==sys.argv[1]
     assert raw["session"]=="2026-12-11" and not raw["paper_entry_authority"]
-    routes=Counter()
-    scan,refs=_inventory(path,now,False,routes)
-    assert scan<=refs
     def code(x):
         if not x:return "NONE"
-        return x if isinstance(x,str) and re.fullmatch("[A-Z][A-Z0-9_]{0,89}",x) else "UNCLASSIFIED"
-    groups=defaultdict(set)
-    for k in refs:groups[k[0],k[2]].add((k[1],k[3]))
-    conflicts={label:keys for label,keys in groups.items() if len(keys)>1}
-    unique={k for k in refs if (k[0],k[2]) not in conflicts}
-    def families(keys):return Counter(code(k[1]) for k in keys)
-    def conflict(keys):
-        cross=len({k[0] for k in keys})>1
-        money=len({k[1] for k in keys})>1
-        return ("FAMILY_CURRENCY" if money else "FAMILY") if cross else "CURRENCY"
-    collision=Counter(conflict(g)+"|"+"+".join(sorted({code(k[0]) for k in g})) for g in conflicts.values())
-    catalog=defaultdict(set)
-    physical=defaultdict(Counter)
-    unknown_sources=Counter()
-    unknown_overlaps=Counter()
-    reference_reason=Counter()
-    records=db.execute("""SELECT f.ticker,f.instrument_type,f.market,f.currency,f.settlement,f.status,
-           f.capability,p.can_simulate,p.status,f.settlement_source,f.last_seen_at
-           FROM financial_instrument_catalog f LEFT JOIN candidate_identity_v2 p
-           USING(ticker,instrument_type,market,currency,settlement)""").fetchall()
-    unverified=Counter()
-    for sym,fam,mkt,ccy,term,status,capability,allowed,ledger,source,seen in records:
-        k=(sym,canonical_family(fam),mkt,ccy,term)
-        f=code(k[1])
-        category="EXCLUDED"
-        if status not in ("AVAILABLE","STALE","OBSERVED_SHADOW"):category="STATUS"
-        elif fam in {"FCI","CAUCIONES"} and mkt=="BYMA":category="NAV" if fam=="FCI" else "RATE"
-        elif fam in {"FUTUROS","OPCIONES"} and mkt in {"A3","ROFEX"}:category="A3"
-        elif k in refs:
-            category="AMBIGUOUS" if k not in unique else ("IN_SCAN" if k in scan else "DAILY_ONLY")
-            if k in unique and k not in scan:
-                if fam!=k[1]:why="ALIAS"
-                elif status!="AVAILABLE":why=code(status)
-                elif fam=="OPCIONES" and (ccy!="ARS" or term!="INMEDIATA"):why="OPTION_TERMS"
-                elif capability!=("READY_PAPER_OPTION_LONG" if fam=="OPCIONES" else "READY_PAPER_SPOT"):why="CAPABILITY"
-                elif ledger is None:why="NO_LEDGER"
-                elif ledger!="AVAILABLE":why="LEDGER_NOT_AVAILABLE"
-                elif allowed!=1:why="SIMULATION_NOT_ATTESTED"
-                else:why="OTHER"
-                catalog[k].add(why)
+        return x if isinstance(x,str) and re.fullmatch("[A-Z][A-Z0-9_]{0,94}",x) else "OTHER"
+    inventory=iol_spot_catalog(_Reader(path),now=now,include_contracts=True)
+    allkeys=iol_gateway_identities(inventory)
+    mode=gate.active_policies()["sector_concentration"]
+    assert mode=="BINDING"
+    mapping=_explicit_sector_map()
+    sector,contracts,by_currency=Counter(),Counter(),Counter()
+    mapped=set()
+    for k in allkeys:
+        cand=dict(zip(("symbol","family","market","currency","settlement"),k))
+        if k[1]=="OPCIONES":
+            try:
+                cand["underlying"]=contract_for(inventory[k]).underlying
+                contracts["UNDERLYING_PRESENT" if cand["underlying"] else "UNDERLYING_ABSENT"]+=1
+            except (AttributeError,KeyError,TypeError,ValueError):
+                contracts["NO_CONTRACT"]+=1
+        row=_candidate_mapping(mapping,cand)
+        check=gate.evaluate(sectors={"groups":[]},candidate_sector=(row or {}).get("sector"))["gates"]["sector"]
+        if row:
+            assert check["state"]=="PASS" and not check["execute_block"]
+            outcome=code(row["resolution"])
+            mapped.add(k)
         else:
-            related=groups.get((sym,mkt),set())
-            if mkt not in MARKETS:category="UNKNOWN_MARKET"
-            elif ccy not in CURRENCIES:category="UNKNOWN_CURRENCY"
-            elif not SYMBOL.fullmatch(sym):category="SYMBOL_FORMAT"
-            elif term not in TERMS:category="SETTLEMENT"
-            elif related:
-                if (k[1],ccy) in related:category="OTHER_TERM"
-                elif any(x[0]==k[1] for x in related):
-                    category="GENERIC_USD_ALIAS" if ccy=="USD" and any(x[0]==k[1] and x[1] in {"USD_MEP","USD_CCL"} for x in related) else "CURRENCY_COLLISION"
-                else:category="FAMILY_COLLISION"
-            else:category="NO_ELIGIBLE_KEY"
-            unverified[category]+=1
-            unknown_sources[category+"|"+code(source)+"|"+code(status)]+=1
-            unknown_overlaps[category+"|"+("BOTH" if mkt not in MARKETS and ccy not in CURRENCIES else "SINGLE_OR_OTHER")]+=1
-        physical[f][category]+=1
-    assert len(records)==sum(routes.values()) and sum(unverified.values())==routes["UNVERIFIED_IDENTITY"]
-    for k in unique-scan:
-        v=catalog.get(k,set())
-        reference_reason[code(k[1])+"|"+(next(iter(v)) if len(v)==1 else ("MULTIPLE_ROWS" if v else "NO_ROW"))]+=1
-    # Recalculate the next batch without making a request or updating the cursor.
-
-    from rc6_iol_daily_eod import _cohort
-    _,base,_,_= _cohort(path,raw["session"])
-    upcoming=Catalog(path,now,base,raw,MAX_STEPS)
-    assert upcoming.state=="OBSERVED" and len(upcoming.series)+len(base)==len(groups)-len(conflicts)
-    queue=Counter()
-    for label,target in raw["targets"].items():
-        e=raw["entries"].get(label,{})
-        bucket="REQUIRED" if target["required"] else ("FIXED" if label in base else "ROTATING")
-        queue[bucket+"|"+code(e.get("state","NOT_QUERIED"))+"|"+code(e.get("reason"))]+=1
-    upcoming_status=Counter(code(raw['entries'].get(label,{}).get("state","UNSEEN")) for label in upcoming.batch)
-    receipt=dict(session=raw["session"],known=raw["known_at"],digest=raw["receipt_sha256"],
-        periodic_archive=raw["periodic_archive"],market_day=es_dia_habil_operativo(now.date()),
-        publication_floor=byma_eod_publication_floor(now).isoformat(),max_steps=MAX_STEPS,
-        attempted=raw["attempted_this_run"],queue=queue,extension=raw["catalog_extension"],
-        next_batch_if_due=upcoming_status,simulated_only=True,authority=raw["paper_entry_authority"])
-    report=dict(physical=physical,unverified=unverified,unknown_sources=unknown_sources,overlap=unknown_overlaps,
-        routes=routes,unambiguous_series=len(groups)-len(conflicts),ambiguous_series=collision,
-        ambiguous_scan=families(scan-unique),ambiguous_rows=families(refs-unique),scan=families(scan),
-        daily_contracts=families(unique),daily_only=families(unique-scan),reference_reason=reference_reason,
-        ledger={code(s)+"|"+str(int(v)):n for s,v,n in db.execute(
-            "SELECT status,can_simulate,count(*) FROM candidate_identity_v2 GROUP BY 1,2")},receipt=receipt)
+            assert check["execute_block"] and check["execute_reason"]=="SECTOR_UNMAPPED_BINDING"
+            outcome="UNMAPPED"
+        sector[code(k[1])+"|"+outcome]+=1
+        by_currency[code(k[3])+"|"+outcome]+=1
+    assert sum(sector.values())==len(allkeys)
+    report=dict(mode=mode,sector_rows=len(mapping),keys=len(allkeys),sector=sector,options=contracts,
+        by_currency=by_currency,matched=len(mapped),missing=len(allkeys-mapped),
+        test_only=True,empty_sector_portfolio=True,entry_authority=False)
     start,end="2026-12-11T03:00:00+00:00","2026-12-12T03:00:00+00:00"
-    def date_window(c):return "julianday("+c+")>=julianday(?) AND julianday("+c+")<julianday(?)"
-    totals,breakdown,underlying,outcome,gate=Counter(),Counter(),Counter(),Counter(),Counter()
-    decided,hold,buy,other,scalp=set(),set(),set(),set(),set()
-    missing=0
-    snapshot={tuple(r) for r in db.execute("""SELECT DISTINCT symbol,asset_class,market,currency,settlement
-                FROM market_snapshots WHERE last_kind='TRADE' AND """+date_window("observed_at"),(start,end))}
-    for symbol,key,action,reason,detail,result,veto in db.execute("""
+    def window(c):return "julianday("+c+")>=julianday(?) AND julianday("+c+")<julianday(?)"
+    breakdown,observed,causes,coverage=Counter(),Counter(),Counter(),Counter()
+    groups=defaultdict(set)
+    for symbol,key,action,reason,why,obs,veto,trace in db.execute("""
         SELECT d.symbol,d.decision_key,d.action,d.reason,
-        CASE WHEN d.reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY' THEN d.features_json END,
-        g.final_result,g.reason FROM paper_decisions d
-        LEFT JOIN trade_gate_evaluations g ON g.decision_key=d.decision_key
-        WHERE d.source='PRODUCTION_PAPER' AND """+date_window("d.decided_at"),(start,end)):
+        json_extract(d.features_json,'$.reason_code'),json_extract(d.features_json,'$.observed_signal.action'),
+        g.reason,json_extract(d.features_json,'$.observed_signal.entry_gate_trace.first_veto')
+        FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON g.decision_key=d.decision_key
+        WHERE d.source='PRODUCTION_PAPER' AND """+window("d.decided_at"),(start,end)):
         parts=key.split(":")
-        if len(parts)<7 or parts[1]!=symbol or parts[2] not in SPOT:
-            missing+=1
-            continue
-        k=(parts[1],parts[2],parts[5],parts[4],parts[3])
+        assert len(parts)>=7 and parts[1]==symbol
+        k=(symbol,parts[2],parts[5],parts[4],parts[3])
         f=code(k[1])
-        decided.add(k)
-        if action=="HOLD":hold.add(k)
-        elif action=="BUY":buy.add(k)
-        else:other.add(k)
-        totals[code(action)]+=1
-        breakdown[f+"|"+code(action)+"|"+code(reason)]+=1
-        if result:gate[f+"|"+code(action)+"|"+code(result)+"|"+code(veto)]+=1
-        if detail:
-            d=json.loads(detail)
-            obs=d.get("observed_signal") or {}
-            underlying[f+"|"+code(d.get("scanner_opening_block_reason"))]+=1
-            outcome[code(obs.get("action"))+"|"+code(obs.get("reason"))]+=1
-    scalping=Counter()
-    for sym,f,m,c,t,action,reason in db.execute("""SELECT symbol,asset_class,market,currency,settlement,
-        action,reason FROM scalping_candidates WHERE """+date_window("evaluated_at"),(start,end)):
-        scalp.add((sym,f,m,c,t))
-        scalping[code(f)+"|"+code(action)+"|"+code(reason)]+=1
-    report["friday"]=dict(actions=totals,by_family=breakdown,trigger=underlying,
-        embedded_signal=outcome,gates=gate,unparsed=missing,unique_decided=families(decided),
-        keys_with_hold=families(hold),only_hold=families(hold-buy-other),keys_with_buy=families(buy),
-        keys_hold_and_buy=families(hold&buy),observed_trades=families(snapshot),
-        decisions_without_trade=families(decided-snapshot),trades_without_decision=families(snapshot-decided),
-        friday_keys_outside_sunday_scan=families(decided-scan),scalping=scalping,
-        scalping_distinct=families(scalp),scalping_without_spot=families(scalp-decided))
-    report["health"]={code(comp):[code(state),datetime.fromisoformat(ts).isoformat()] for comp,state,ts in
-        db.execute("SELECT component,state,checked_at FROM api_health WHERE component IN ('IOL_REST_AUTH','IOL_REST_MARKETDATA')")}
-    report["candle"]=db.execute("""SELECT state,(select count(*) from candle_dirty),
-        (select count(*) from market_snapshots where id>cursor) FROM candle_worker_state WHERE id=1""").fetchone()
-    assert report["candle"][0] in ("RUNNING","ERROR","STOPPED","BACKLOG")
+        classification="YES" if k in mapped else ("NO" if k in allkeys else "OUT")
+        groups["ALL"].add(k)
+        primary=code(reason) if code(reason)!="OTHER" else code(why)
+        breakdown[f+"|"+code(action)+"|"+primary]+=1
+        if veto=="SECTOR_UNMAPPED_BINDING":
+            groups["HISTORICAL_SECTOR_VETO"].add(k)
+            coverage["HISTORICAL_SECTOR_VETO|"+classification]+=1
+        if action=="BUY":
+            groups["BUY"].add(k)
+            coverage["BUY|"+classification]+=1
+        if reason=="IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY":
+            observed[f+"|"+code(obs)]+=1
+            causes[code(obs)+"|"+code(trace)]+=1
+            if obs=="BUY":
+                groups["OBSERVED_BUY"].add(k)
+                coverage["OBSERVED_BUY|"+classification]+=1
+    def count_keys(pool):return Counter(code(k[1])+"|"+("YES" if k in mapped else ("NO" if k in allkeys else "OUT")) for k in pool)
+    report.update(decisions=breakdown,observed=observed,trace=causes,coverage=coverage,
+        groups={k:count_keys(g) for k,g in groups.items()},outside_map_cohorts=count_keys(groups["OBSERVED_BUY"]-groups["BUY"]))
+    report["other_family_events"]={code(f)+"|"+code(s):n for f,s,n in db.execute(
+        "SELECT family,to_state,count(*) FROM paper_family_lifecycle_events WHERE "+window("occurred_at")+" GROUP BY 1,2",(start,end))}
+    report["current_family"]={code(f)+"|"+code(s):n for f,s,n in db.execute(
+        "SELECT family,state,count(*) FROM paper_family_lifecycle GROUP BY 1,2")}
+    report["outside_hours"]=True
     assert raw["receipt_sha256"]==_read(receipt_path(path))["receipt_sha256"]
     assert db.execute("select mode, real_orders_sent from observer_state where id=1").fetchone()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,
