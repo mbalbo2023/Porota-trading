@@ -46,41 +46,34 @@ def section(fn, seconds=3):
         db.set_progress_handler(None, 0)
 
 
-def native_eod():
-    from rc6_iol_daily_eod import receipt_path, _read, digest, read_receipt
-    from rc6_iol_daily_bar import valid_normalization_diagnostic
-    path=receipt_path(store.path)
-    verified=read_receipt(store.path,now)
-    raw=_read(path)
-    assert digest({k:v for k,v in raw.items() if k!="receipt_sha256"})==raw["receipt_sha256"]==verified["receipt_sha256"]
-    assert raw["source_sha"]==sys.argv[1] and raw["session"]=="2026-12-11"
-    assert raw["density_authority"] is False and raw["paper_entry_authority"] is False
-    info=[]
-    for key,target in raw["targets"].items():
-        assert len(info)<12
-        value=raw["entries"].get(key,{})
-        data=value.get("normalization_diagnostic") or {}
-        detail={k:value.get(k) for k in ("state","reason","normalization_policy","last_query_at","first_known_at","capture_sha256")}
-        if valid_normalization_diagnostic(data):
-            detail["diagnostic"]={k:data.get(k) for k in ("specific_validation_reason","hash_scope","response_sha256","row_count","declared_row_count","root_field_types","first_bar_field_types","clock_flags","bar_layout")}
-        capture=value.get("capture") or {}
-        detail.update(symbol=tag(target["symbol"]),required=target["required"],market=tag(target["market"]),session=capture.get("session"),settlement=capture.get("settlement"),source_at=capture.get("source_at"))
-        info.append(detail)
-    return dict(when=raw["known_at"],digest=raw["receipt_sha256"],expected="b86de0b4d8ff426b6b9b91741344f36ffc509b3bbcba150096a2f5eeb7251a19",items=info)
+def focused_books():
+    names=("DLR/DIC26","DLR/ENE27","DLR/FEB27","AD1LD","BDCLD","BUE7D","GP39D","MGCVD","RC8CD","SOC3D","AD1LC","BDCLC","BUE7C","GP39C","MGCVC")
+    records=[]
+    for name in names:
+        for x in rows("""SELECT ticker,instrument_type,market,currency,settlement FROM financial_instrument_catalog WHERE ticker=? LIMIT 50""",(name,)):
+            history=rows("""SELECT id,source,book_at,trade_at,metadata_source,bid,bid_size,ask,ask_size,observed_at,opening_block_reason
+              FROM market_snapshots INDEXED BY idx_snapshot_identity WHERE (symbol,asset_class,market,currency,settlement)=(?,?,?,?,?)
+              ORDER BY id DESC LIMIT 1""",tuple(x[k] for k in CATALOG_KEY))
+            records.append(dict(x,last=history[0] if history else None))
+    return records
 
-def eod_sale_evidence():
-    # A temporal cause can persist across partial fills. Tie each sale to the original intent and settlement.
-    return rows("""SELECT f.id,f.paper_id,f.filled_at,f.price,f.quantity,f.costs,f.slippage,
-        p.symbol,p.currency,p.closed_at,p.close_reason,i.cause,i.due_at,i.attempts,
-        s.entry_cost,s.gross_pnl,s.net_pnl,s.net_proceeds,s.available_at,s.basis,s.reason,
-        c.decision,c.evaluated_at,c.resume_at,c.deadline_at
-        FROM paper_fills f JOIN paper_positions p ON f.paper_id=p.paper_id
-        LEFT JOIN paper_spot_sales s ON s.fill_id=f.id AND p.paper_id=s.paper_id
-        LEFT JOIN paper_exit_intents i ON i.paper_id=f.paper_id
-        LEFT JOIN paper_spot_carry c ON c.paper_id=f.paper_id
-        WHERE f.side='SELL_SIMULATED' AND p.status='CLOSED' AND p.source='PRODUCTION_PAPER'
-          AND f.source='PRODUCTION_PAPER' AND p.close_reason IN ('EOD_PAPER','MAX_HOLD_PAPER','SCALPING_MAX_HOLD_PAPER')
-        ORDER BY f.id LIMIT 901""")
+def schema_check():
+    keys={r[1] for r in db.execute("PRAGMA table_info(market_snapshots)")}
+    return {k:k in keys for k in ("book_at","observed_at","trade_at","received_at","metadata_source","opening_block_reason")}
+
+def transitions():
+    # Compact summary per transition state. No free text and no event tail cutoff.
+    items=[]
+    for r in rows("""SELECT e.paper_id, substr(e.detail,1,instr(e.detail,';')-1) code, count(*) n, min(e.event_at) lo, max(e.event_at) hi
+        FROM paper_events e INDEXED BY idx_shadow_event_type_at_jd JOIN paper_positions p ON p.paper_id=e.paper_id
+        JOIN paper_exit_intents i ON i.paper_id=e.paper_id
+        WHERE e.event_type='PAPER_EXIT_STATE' AND p.source='PRODUCTION_PAPER' AND p.status='CLOSED'
+          AND julianday(e.event_at)>=julianday('2026-08-30') AND julianday(e.event_at)<julianday('2026-12-12T12:00:00Z')
+          AND julianday(e.event_at)>=julianday(i.due_at) AND julianday(e.event_at)<=julianday(p.closed_at)
+        GROUP BY e.paper_id,code ORDER BY e.paper_id,lo LIMIT 2001"""):
+        if not re.fullmatch("[A-Z_0-9]{1,80}",r.get("code") or ""):r["code"]="UNRECOGNIZED"
+        items.append(r)
+    return dict(rows=items[:2000],clipped=len(items)>2000)
 
 with Store(database_path(),now=now) as store:
     db = store.connection
@@ -88,7 +81,7 @@ with Store(database_path(),now=now) as store:
     runtime = Projection(store).runtime
     assert now.date().isoformat()=="2026-12-13"
     assert runtime["mode"] == "PRODUCTION_PAPER" and runtime["real_orders_sent"] == 0
-    records = dict(native_eod=section(native_eod,8),eod_sale_evidence=section(eod_sale_evidence,4))
+    records = dict(focused_books=section(focused_books,6),transitions=section(transitions,8),schema_check=section(schema_check))
     assert db.execute("PRAGMA query_only").fetchone()[0] == 1 and db.in_transaction
     packed = base64.b64encode(gzip.compress(json.dumps(records,default=str,separators=(",",":"),allow_nan=False).encode(),5)).decode()
     if len(packed)>11000000:

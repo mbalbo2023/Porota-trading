@@ -1,4 +1,4 @@
-name: RC6 279 native EOD response shape and ledger reconciliation READ_ONLY
+name: RC6 279 additional tablet details and historical exit timing READ_ONLY
 on:
   push:
     branches: [audit/rc6-279-horizons-20261213]
@@ -20,7 +20,7 @@ jobs:
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -39,7 +39,11 @@ jobs:
           test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 4b83119bd14aa0a279a39cfa0ffba89e7b7eb7ca
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 64dbffd0ed339a240133bd07cae091640ba2848a
           gh run download 49057245682 --name porota-runtime-49057245682-1 --dir "$RUNNER_TEMP/rc6-attestation"
-      - name: Verify installed release and read redacted native EOD structure without network calls
+          python3 -m venv "$RUNNER_TEMP/rc6-audit-venv"
+          "$RUNNER_TEMP/rc6-audit-venv/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome >/dev/null
+
+      - name: Confirm the installed image and read bounded historical records without provider calls
         id: sql
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -62,6 +66,28 @@ jobs:
           PYCODE
           gzip -f "$private"
           openssl cms -encrypt -aes-256-gcm -binary -in "$private.gz" -outform DER -out "$RUNNER_TEMP/rc6-audit-output/wheel.cms" ./ops/rc6_dashboard_content_audit/review.crt
+          exit "$result"
+      - name: Complete the remaining tablet views and secondary page details
+        if: success()
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/rc6-audit-output"
+          private="$RUNNER_TEMP/rc6-semantics.json.gz"
+          trap 'rm -f "$private"' EXIT
+          result=0
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/rc6-audit-venv/bin/python" -B \
+            ./ops/rc6_dashboard_content_audit/read_dashboard.py "$RUNNER_TEMP/rc6-attestation/runtime.json" \
+            "$private" "$RUNNER_TEMP/rc6-audit-output/receipt.json" || result=$?
+          test -s "$private"
+
+          openssl cms -encrypt -aes-256-gcm -binary -in "$private" -outform DER \
+            -out "$RUNNER_TEMP/rc6-audit-output/dashboard-content.cms" ./ops/rc6_dashboard_content_audit/review.crt
           exit "$result"
       - name: Preserve review evidence
         if: always()
