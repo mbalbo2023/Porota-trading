@@ -1,4 +1,4 @@
-name: RC6 Full universe and HOLD after Fix Forward inspect bars panel READ_ONLY
+name: RC6 Universe and HOLD, separate read receipts READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -50,10 +50,14 @@ jobs:
           set -Eeuo pipefail
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
+          result=0
           for mode in inspect bars panel; do
-            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode"
+            echo "Checking $mode"
+            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
           done
+          exit "$result"
       - name: Publish aggregate counts and receipt consistency
+        if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
           name: rc6-eod-${{ github.run_id }}

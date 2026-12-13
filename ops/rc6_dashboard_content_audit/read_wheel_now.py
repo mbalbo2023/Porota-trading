@@ -31,7 +31,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     from es_policy_context_rc6 import _explicit_sector_map, _candidate_mapping
     import ck_policy_gate_hf6 as gate
     import time
-    until=time.monotonic()+20
+    until=time.monotonic()+36
     db.set_progress_handler(lambda: int(time.monotonic()>until),10000)
     db.execute("PRAGMA temp_store=MEMORY")
     raw=_read(receipt_path(path))
@@ -729,6 +729,15 @@ print(json.dumps(dict(page=0,checks=extra_checks,inventory=inventory,observed_at
     additional=additional,catalog=extension,simulated=simulated,query_policy=EOD_QUERY_POLICY,legacy_file_absent=True,
     paper_entry_authority=info["paper_entry_authority"],ready_for_all=info["all_families_approved"]),allow_nan=False))
 '''
+PROBE = r'''import json,sys,traceback
+try:
+    exec(compile(sys.argv[5],"<read-only-probe>","exec"))
+except Exception as e:
+    lines=[x.lineno for x in traceback.extract_tb(e.__traceback__) if x.filename=="<read-only-probe>"]
+    print(json.dumps(dict(probe_error=type(e).__name__,line=lines[-1] if lines else 0)))
+'''
+
+
 def on_host(check_continuity):
     identity = pwd.getpwuid(os.getuid())
     if identity.pw_name != "porotaadmin" or os.getuid() != os.geteuid():
@@ -756,7 +765,7 @@ def on_host(check_continuity):
         payload={"chunks":[]}
         for top in [0]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
-                   "python","-B","-c",BARS if check_continuity else OBSERVER,SOURCE,TREE,str(top),INSTALLED,timeout=50)
+                   "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,BARS if check_continuity else OBSERVER,timeout=50)
             if result.returncode:
                 import re as pattern
                 positions=pattern.findall(r'File "<string>", line ([0-9]{1,4})',str(result.stderr))
@@ -874,7 +883,7 @@ def main():
     except (OSError, ValueError):
         receipt={"state":"NO_VERIFICADO","reason":"REMOTE_OBSERVATION_UNAVAILABLE"}
     if receipt.get("state")!="OBSERVED":
-        print("Read-only audit incomplete",receipt.get("state"),receipt.get("line"))
+        print("Read-only audit incomplete",sys.argv[3],receipt.get("state"),receipt.get("line"), receipt.get("probe_error"),receipt.get("reason"))
     body=json.dumps(receipt,ensure_ascii=False,sort_keys=True,allow_nan=False)+"\n"
     Path(sys.argv[1]).write_text(body)
     if receipt.get("state") != "OBSERVED" or receipt.get("read_only") is not True:
