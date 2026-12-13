@@ -45,7 +45,7 @@ MAX_KEYS = 2048
 MAX_STEPS = 16
 FILE_LIMIT = 4 * 1024 * 1024
 RETRY_SECONDS = 30 * 60
-EOD_QUERY_POLICY = DAILY_BAR_POLICY_VERSION + ".completed-session-selection.v3"
+EOD_QUERY_POLICY = DAILY_BAR_POLICY_VERSION + ".completed-session-selection.v4"
 INTRADAY = "IOL_EOD_INTRADAY_NOT_NATIVE_DAILY"
 PREVIOUS_INTRADAY = "IOL_EOD_PREVIOUS_DATE_INTRADAY_IN_ENVELOPE"
 NORMALIZATION_FAILURES = frozenset({INTRADAY, PREVIOUS_INTRADAY, "IOL_GATEWAY_MARKET_PAYLOAD_INVALID", "IOL_EOD_DAILY_BARS_UNVERIFIED",
@@ -175,6 +175,33 @@ def _update(row):
     return price, volume, prices
 
 
+def _split_volume_snapshots(possible, updates, close):
+    """Separate trade sizes from a terminal day total on a mixed tape.
+
+    The same OHLC can accompany an individual print and a session snapshot,
+    including within the same second. Require actual pre-close price variation
+    across clocks, identical terminal prices, a unique dominating total and
+    no later superseding observation. Two bare daily rows never suffice.
+    """
+    conflict = "IOL_EOD_CONFLICTING_SAME_SESSION_BARS"
+    if len({tuple(v[k] for k in ("open", "high", "low", "close")) for _, _, v in possible}) != 1:
+        raise ValueError(conflict)
+    tape = [(stamp, _update(row)) for stamp, row in updates if stamp < close and _interval(row) is None]
+    trades = [(stamp, price) for stamp, (price, size, _) in tape if size > 0]
+    if (len({t for t, _ in trades}) < 2 or len({p for _, p in trades}) < 2
+            or any(v["volume"] <= 0 for _, _, v in possible)):
+        raise ValueError(conflict)
+    total = max(v["volume"] for _, _, v in possible)
+    summaries = [item for item in possible if item[2]["volume"] == total]
+    published = min(t for t, _, _ in summaries)
+    prints = [(t, row) for t, row, v in possible if v["volume"] < total]
+    # The common session guard below also checks *every* intraday clock,
+    # range and volume against the selected native row.
+    if not prints or any(t > published for t, _ in prints):
+        raise ValueError(conflict)
+    return summaries, updates + prints
+
+
 def _session_rows(asset, bars, session, at, *, root_interval=None):
     """Select an actual provider row. No lookup by symbol, date or price."""
     rows = []
@@ -222,8 +249,10 @@ def _session_rows(asset, bars, session, at, *, root_interval=None):
         if not possible:
             raise ValueError("IOL_EOD_GRANULARITY_UNVERIFIED")
         first = possible[0][2]
-        if any(values != first for _, _, values in possible[1:]):
-            raise ValueError("IOL_EOD_CONFLICTING_SAME_SESSION_BARS")
+        volume_snapshot = any(values != first for _, _, values in possible[1:])
+        if volume_snapshot:
+            possible, updates = _split_volume_snapshots(possible, updates, close)
+            first = possible[0][2]
         candidates = [r for _, r, _ in possible]
         if updates:
             published = min(stamp for stamp, _, _ in possible)
@@ -234,7 +263,7 @@ def _session_rows(asset, bars, session, at, *, root_interval=None):
                 if (stamp > published or size >= first["volume"]
                         or min(prices) < first["low"] or max(prices) > first["high"]):
                     raise ValueError("IOL_EOD_GRANULARITY_UNVERIFIED")
-            method = "SESSION_SUMMARY"
+            method = "SESSION_VOLUME_SNAPSHOT" if volume_snapshot else "SESSION_SUMMARY"
         else:
             method = "NATIVE_SESSION_CLOSE"
     if len(candidates) > MAX_DAILY_SOURCE_ROWS:
@@ -270,7 +299,8 @@ def _valid_session_selection(proof, selection, bar, asset, session):
         return False
     if proof["method"] == "NATIVE_SESSION_CLOSE":
         return proof["excluded_session_rows"] == 0
-    return (proof["method"] == "SESSION_SUMMARY" and proof["excluded_session_rows"] > 0
+    return ((proof["method"] == "SESSION_SUMMARY" and proof["excluded_session_rows"] > 0
+             or proof["method"] == "SESSION_VOLUME_SNAPSHOT" and proof["excluded_session_rows"] >= 3)
             and _amount(bar["volume"]) > 0 and _amount(bar["high"]) > _amount(bar["low"]))
 
 
