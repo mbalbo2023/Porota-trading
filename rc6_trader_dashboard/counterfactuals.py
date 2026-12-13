@@ -251,11 +251,14 @@ def gates(p):
             ident=(policy,currency,position.get('asset_class'),position.get('market'),position.get('settlement'))
             group=groups.setdefault(ident,{'policy':policy,'currency':currency,'family':ident[2],
                 'market':ident[3],'settlement':ident[4],'evaluated':0,'would_block':0,'would_allow':0,
-                'outcome_closed':0,'outcome_pending':0,'losses_avoided':0,'gains_removed':0,
+                'outcome_closed':0,'outcome_pending':0,'unlinked':0,'open_cases':0,'unmeasured':0,'losses_avoided':0,'gains_removed':0,
                 '_actual':Decimal(0),'_model':Decimal(0),'as_of':row.get('evaluated_at'),
                 'entry_authority':False,'automatic_promotion':False,'economic_edge_validated':False})
             group['evaluated']+=1;group['would_block' if block else 'would_allow']+=1
-            if net is None: group['outcome_pending']+=1
+            if net is None:
+                group['outcome_pending']+=1
+                group['unlinked' if not row.get("paper_id") else
+                      'open_cases' if position.get('status') == 'OPEN' else 'unmeasured']+=1
             else:
                 group['outcome_closed']+=1;group['_actual']+=net
                 if not block: group['_model']+=net
@@ -269,13 +272,19 @@ def gates(p):
         if not group['outcome_closed']:
             reason = f"Sin cierres comparables entre las {group['evaluated']} evaluaciones de este grupo."
             group['actual_paper_pnl_reason'] = group['counterfactual_if_bound_reason'] = reason
+        group.update(source="trade_gate_evaluations × paper_positions", scope="Últimas 100 evaluaciones, por regla y posición",
+                     reason=(f"{group['unlinked']} sin ID PAPER, {group['open_cases']} abiertas, "
+                             f"{group['unmeasured']} sin resultado conciliable. Una evaluación sin ID no implica una orden."))
+        if group["currency"] == UNKNOWN:
+            for field in ("currency", "family", "market", "settlement"):
+                group[field + "_reason"] = "Sin identidad contractual de posición conciliada en esta muestra."
         group['state']='HISTORICAL_OBSERVABLE'
         result.append(group)
     result.sort(key=lambda row:(row['policy'],row['currency'],str(row['family'])))
     return Page('Latest100 gate records /1000id window → exact paper_id ledger',result[p.offset:p.offset+10],
         len(result) if result else None,'HISTORICAL_OBSERVABLE' if result else UNKNOWN,p.offset,
         rows[0].get('evaluated_at') if rows else None,
-        'BOUNDED_SAMPLE; deduplicated per policy/position; closed subsets only; no portfolio feedback')
+        'Muestra de hasta 100 evaluaciones. Una por regla y posición. Sólo cierres conciliados, sin alterar la cartera.')
 
 
 def exits(p):
@@ -310,4 +319,4 @@ def exits(p):
         rows.append(row)
     return Page('CURRENT.json → committed HISTORICAL economic_exit_lab',rows[p.offset:p.offset+10],
         len(rows) if rows else None,'HISTORICAL_OBSERVABLE' if rows else UNKNOWN,p.offset,report.get('as_of'),
-        'LATEST_100_POLICY_OBSERVATIONS; model ≠ factual fill; no automatic promotion')
+        'Últimas 100 observaciones por política de salida. Los importes modelados no son ejecuciones ni autorizan cambios.')

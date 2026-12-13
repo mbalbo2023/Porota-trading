@@ -377,6 +377,7 @@ def book_window(store, row, side, as_of, budget, deadline):
     start = opening
     identities = defaultdict(dict)
     scanned = rejected = repeated = conflicted = 0
+    discarded = defaultdict(int)
     db = store.connection
     db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 500)
     try:
@@ -391,8 +392,11 @@ def book_window(store, row, side, as_of, budget, deadline):
                     continue
                 scanned += 1
                 source = book_source(record, identity_fields)
-                if (record["source"] != "PRODUCTION_PAPER" or not source
-                    or not event or not opening <= event <= read_at or (read_at-event).total_seconds() > budget):
+                problem = ("procedencia sin acreditar" if record["source"] != "PRODUCTION_PAPER" or not source
+                           else "hora fuera de la posición o posterior a recepción" if not event or not opening <= event <= read_at
+                           else "libro vencido al recibir" if (read_at-event).total_seconds() > budget else None)
+                if problem:
+                    discarded[problem] += 1
                     rejected += 1
                     continue
                 values = tuple(number(record[name]) for name in ("bid", "ask", "bid_size", "ask_size"))
@@ -422,14 +426,17 @@ def book_window(store, row, side, as_of, budget, deadline):
         values, (arrival, sources) = next(iter(versions.items()))
         source = " + ".join(sorted(sources))
         if None in values:
+            discarded["campo numérico ausente"] += 1
             rejected += 1
             continue
         bid, ask, demand, offer = values
         if bid <= 0 or ask < bid or demand < 0 or offer < 0:
+            discarded["precio o cantidad incoherente"] += 1
             rejected += 1
             continue
         price, depth, kind = (bid,demand,"BID") if side == "LONG" else (ask,offer,"ASK")
         if depth <= 0:
+            discarded["sin cantidad disponible para salir"] += 1
             rejected += 1
             continue
         evidence.append(PriceObservation(contract,arrival.isoformat(),price,kind,source,event.isoformat()))
@@ -449,7 +456,7 @@ def book_window(store, row, side, as_of, budget, deadline):
                                       "fuentes de mercado":sorted({observation.source for observation in evidence}),
                                       "frescura máxima al recibir (s)":budget,
                                       "recapturas idénticas":repeated, "relojes contradictorios":conflicted,
-                                      "descartados":rejected, "alcance":"Precios observados con profundidad positiva; sin garantía de continuidad o tamaño total."}
+                                      "descartados":rejected, "motivos de descarte": dict(discarded), "alcance":"Precios observados con profundidad positiva; sin garantía de continuidad o tamaño total."}
     if times:
         result["trajectory_coverage"].update({"primer libro":times[0].isoformat(),"último libro":times[-1].isoformat(),
                                               "desde apertura hasta primer libro (s)":(times[0] - opening).total_seconds(),
@@ -607,7 +614,8 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
         row["sale_summary"] = "Sin ventas parciales"
     else:
         row["sale_summary"] = "El ledger no pudo conciliar las ventas de esta posición."
-    row["exit_fills"] = [{"asiento":f["id"],"hora":f["filled_at"],"cantidad":f["quantity"],"precio":f["price"],
+    row["exit_fills"] = [{"tipo": "Cierre final" if f is final else "Venta parcial" if not closed or final else "Venta sin cierre conciliado",
+                          "asiento":f["id"],"hora":f["filled_at"],"cantidad":f["quantity"],"precio":f["price"],
                           "costo":f["costs"],"reloj del libro":f.get("book_at"),
                           "bid de ejecución":json_object(f.get("book_json")).get("bid")} for f in sellers]
     row["exit_fills_reason"] = "El ledger no acredita ventas simuladas para esta posición."
@@ -641,7 +649,9 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
     else:
         row.update(book_window(store,row,side,end,budget,deadline))
     row["mfe_reason"] = row["mae_reason"] = row.get("trajectory_reason")
-    row["bid_depth_reason"] = row.get("executable_mark_reason")
+    row["trajectory_coverage_reason"] = row.get("trajectory_reason")
+    for key in ("bid_depth", "exit_quote_price", "exit_quote_at", "exit_quote_received_at"):
+        row[key + "_reason"] = row.get("executable_mark_reason") or row.get("trajectory_reason")
     row["estimated_exit_cost_reason"] = "Sin libro fresco y contrato de costos validado para estimar la salida."
     book_price = number(row.get("exit_quote_price"))
     qty = number(row.get("remaining_quantity"))

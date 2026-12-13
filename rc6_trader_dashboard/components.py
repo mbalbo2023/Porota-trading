@@ -218,6 +218,17 @@ def field_reason(row, field, value):
     return f"El productor de esta fila{scope} no publicó {field.label}."
 
 
+def _complete_detail(text):
+    # Preserve complete clocks and receipts. Beyond the response budget
+    # never display a fragment that could be mistaken for an intact field.
+    if len(text) > 32768:
+        return unverified(f"Detalle de {len(text)} caracteres. Excede el límite de lectura de 32.768.")
+    if len(text) <= 4096:
+        return e(text)
+    return ("<details><summary>Ver evidencia extensa completa</summary>"
+            "<pre style='white-space:pre-wrap;overflow-wrap:anywhere'>" + e(text) + "</pre></details>")
+
+
 def value_html(row, field):
     value = lookup(row, field.key)
     if field.kind == "daily_risk_evaluations":
@@ -244,7 +255,7 @@ def value_html(row, field):
     if field.kind == "paper_exit_fills":
         if not isinstance(value, list) or not value:
             return unverified(field_reason(row, field, value))
-        fill_fields = fields("asiento|Asiento del ledger;hora|Hora de ejecución|datetime;"
+        fill_fields = fields("tipo|Aplicación de la venta;asiento|Asiento del ledger;hora|Hora de ejecución|datetime;"
                              "cantidad|Cantidad ejecutada|exact_number;precio|Precio de ejecución|exact_cash;"
                              "costo|Costo de la venta|exact_cash;reloj del libro|Hora del libro|datetime;"
                              "bid de ejecución|Bid del libro|exact_cash")
@@ -359,8 +370,8 @@ def value_html(row, field):
         if EMBEDDED_UNKNOWN.search(text):
             reason = ("Los lectores o supervisores marcados no aportan un estado o reloj acreditado al corte."
                       if field.key == "workers" else f"Falta un recibo para los campos indicados en {field.label}.")
-            return e(operator_text(text)[:4096]) + " " + unverified(reason)
-        return e(text[:4096])
+            return _complete_detail(operator_text(text)) + " " + unverified(reason)
+        return _complete_detail(text)
     text = str(sanitized(value))
     if field.key == "detail" and row.get("source") == "paper_exit_reader_state":
         reasons = []
@@ -369,8 +380,8 @@ def value_html(row, field):
         if "budget_round=NO_VERIFICADO" in text:
             reasons.append("El presupuesto compartido aún no acredita este recorrido de salidas.")
         if reasons:
-            return e(operator_text(text)[:4096]) + " " + unverified(" ".join(reasons))
-    return e(operator_text(text)[:4096])
+            return _complete_detail(operator_text(text)) + " " + unverified(" ".join(reasons))
+    return _complete_detail(operator_text(text))
 
 
 IDENTITY = fields("symbol|Ticker;family|Familia;market|Mercado;currency|Moneda;settlement|Settlement")

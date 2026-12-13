@@ -29,6 +29,10 @@ def render(p, destination, tab):
         # DailyRisk is a risk state, not a heartbeat-bearing worker.
         watched = [r for r in workers.rows if r.get("source") != "paper_daily_risk"]
         verified = sum(r.get("freshness") == "FRESH" and r.get("state") in {"RUNNING", "OK", "LIVE_SELECTION"} for r in watched)
+        fresh = [r for r in watched if r.get("freshness") == "FRESH"]
+        waiting = sum(str(r.get("state", "")).startswith("WAIT") for r in fresh)
+        cards += metric("Workers con latido vigente", len(fresh),
+                        f"De {len(watched)} con latido exigido · {waiting} en espera con latido vigente", kind="count")
         cards += metric("Workers críticos en RUNNING u OK", verified,
                         f"De {len(watched)} con heartbeat exigido · incluye sólo heartbeats vigentes", kind="count")
         content = "<div class='metric-grid'>" + cards + "</div>" + committed_funnel(p)

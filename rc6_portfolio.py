@@ -77,6 +77,12 @@ def attribution(store):
             SUM(CASE WHEN close_reason IN ('MAX_HOLD_PAPER','SCALPING_MAX_HOLD_PAPER') THEN 1 ELSE 0 END) timed,
             decimal_sum(CASE WHEN close_reason IN ('EOD_PAPER','MAX_HOLD_PAPER','SCALPING_MAX_HOLD_PAPER')
                              THEN net_pnl ELSE '0' END) temporal_net,
+            SUM(CASE WHEN close_reason='STOP_PAPER' THEN 1 ELSE 0 END) stops,
+            decimal_sum(CASE WHEN close_reason='STOP_PAPER' THEN net_pnl ELSE '0' END) stop_net,
+            decimal_sum(CASE WHEN close_reason='STOP_PAPER' THEN gross_pnl ELSE '0' END) stop_gross,
+            decimal_sum(CASE WHEN close_reason='EOD_PAPER' THEN net_pnl ELSE '0' END) eod_net,
+            decimal_sum(CASE WHEN close_reason IN ('EOD_PAPER','MAX_HOLD_PAPER','SCALPING_MAX_HOLD_PAPER')
+                        THEN gross_pnl ELSE '0' END) temporal_gross,
             decimal_sum(gross_pnl) gross,decimal_sum(decimal_add(entry_cost,exit_cost)) fees,
             decimal_sum(net_pnl) net,
             decimal_sum(CASE WHEN decimal_sign(net_pnl)>0 THEN net_pnl ELSE '0' END) gains,
@@ -94,6 +100,9 @@ def attribution(store):
                 or None in (gross, fees, net, gains, lost) or fees < 0 or gross - fees != net):
             row["problem"] = "Verificar identidad y conciliación de bruto, costos y neto."
             continue
+        row["stop_cost"] = Decimal(row["stop_gross"]) - Decimal(row["stop_net"])
+        row["temporal_cost"] = Decimal(row["temporal_gross"]) - Decimal(row["temporal_net"])
+        row["timed_net"] = Decimal(row["temporal_net"]) - Decimal(row["eod_net"])
         row["expectancy"] = net / row["n"]
         row["profit_factor"] = gains / -lost if lost else None
         if row["wins"] and row["losses"]:

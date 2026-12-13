@@ -818,13 +818,13 @@ def instrument_market(p):
 def config(p):
     # Only allowlisted non-secret settings; no process-environment dumping.
     names = ("DASHBOARD_REFRESH_SECONDS", "SERVER_TIMEZONE", "PAPER_SCALPING_MODE", "PAPER_ECONOMIC_GATE_MODE",
-             "PAPER_ACTIVE_SYMBOL_LIMIT", "PAPER_DAILY_LOSS_LIMIT_PCT", "PAPER_MAX_HOLD_MINUTES")
+             "PAPER_ACTIVE_SYMBOL_LIMIT", "MAX_DAILY_LOSS_PCT", "PAPER_DAILY_SOFT_STOP_PCT", "PAPER_MAX_HOLD_MINUTES")
     rows = [{"setting": name, "value": os.getenv(name, UNKNOWN), "origin": "configured environment" if name in os.environ else UNKNOWN,
              "state": "CONFIGURED" if name in os.environ else UNKNOWN,
              "state_reason": f"{name} no está configurada en el entorno del dashboard.",
              "value_reason": f"El entorno del dashboard no publica {name}.",
              "origin_reason": "No hay un valor de entorno configurado para esta variable."} for name in names]
-    return Page("non-secret environment allowlist (configuration, not runtime authority)", rows, len(rows), "AVAILABLE")
+    return Page("Entorno del dashboard. Ver el límite aplicado por moneda en Riesgo diario (paper_daily_risk).", rows, len(rows), "AVAILABLE")
 
 
 def artifact(p, kind):

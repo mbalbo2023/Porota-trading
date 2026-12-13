@@ -839,10 +839,18 @@ class ShadowRuntime:
                     LOG.exception("SHADOW_FAMILY_PUBLICATION_UNAVAILABLE")
                     family_cut = family_execution.journal_unavailable(at)
                 measured("family_execution")
-            inputs = read_runtime(self.database, as_of=at, row_limit=self.row_limit, market_provider=self.market_provider,
+            tenure_quotes = {}
+            inputs = read_runtime(self.database, as_of=at, tenure_quotes=tenure_quotes, row_limit=self.row_limit, market_provider=self.market_provider,
                                   query_budget_seconds=2.0,
                                   diagnostics=self.last_sqlite_diagnostics,
                                   live_selection=live_selection)
+            if self.market_provider == "IOL_REST":
+                from . import tenure
+                try:
+                    tenure.publish(files, inputs["catalog"], tenure_quotes, at, source_id)
+                except (OSError, EOFError, KeyError, TypeError, ValueError, ArithmeticError):
+                    LOG.exception("SHADOW_TENURE_PUBLICATION_UNAVAILABLE")
+                tenure_quotes.clear()
             reuse = (previous.get("source_identity") == source_id and
                      previous.get("runtime_configuration") == configuration)
             if not reuse:

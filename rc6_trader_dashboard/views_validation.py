@@ -392,6 +392,9 @@ def render_receipts(p, *, activity_url, campaign_url, campaign):
              + metric("Criterios acreditados al corte", f"{criteria}/{total}" if measured else "Sin revisión",
                       "M0 a M9. M10 y M11 quedan fuera del avance PAPER.")
              + metric("Órdenes reales", "BLOCKED", "M10 y M11 bloqueados por política RC6", kind="status") + "</div>")
+    title += ("<p>El avance exige un recibo vigente por criterio. Gris indica que el corte no lo acredita. "
+              "Los datos históricos y las pruebas de código se presentan por separado. "
+              "Una observación de rueda no certifica por sí sola un día de campaña.</p>")
     if measured:
         title += notice(f"Revisión actual · {clock_text(snapshot['current_review']['evaluated_at'])}. "
                         "Cada hito indica qué está implementado y qué se pudo comprobar con el release instalado. "

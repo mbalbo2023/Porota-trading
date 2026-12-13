@@ -19,7 +19,8 @@ CUTS = {"FAMILY_MODEL_CUT": "Publicación de los motores de familia",
         "FAMILY_MODEL_ARCHIVE": "Recibo archivado de los motores de familia",
         "LIVE_SELECTION": "Selección de rueda", "COMMITTED": "Publicación integral del worker",
         "HISTORICAL": "Última publicación integral archivada"}
-BASIS = {"HISTORICAL_REPLAY": "Reproducción histórica", "FORWARD_SHADOW": "Simulación en seguimiento",
+BASIS = {"IOL_NAV_HOLD_MONTHS": "Tenencia mensual por VCP IOL · capital independiente y costos supuestos",
+         "HISTORICAL_REPLAY": "Reproducción histórica", "FORWARD_SHADOW": "Simulación en seguimiento",
          "OBSERVED_INPUT_MODEL": "Modelo con datos observados",
          "IOL_SYMBOL_FORWARD_SCENARIO": "Escenario en seguimiento del símbolo nativo de IOL"}
 FUND_VALUATION = {
@@ -226,6 +227,8 @@ def _row(original, now):
                state_label=STATES[row["state"]], source_age_seconds=age(row.get("source_at"), now))
     row["basis"] = row.get("basis") or row.get("execution_basis")
     row["basis_label"] = BASIS.get(row["basis"]) if isinstance(row["basis"], str) else None
+    if row["basis"] == "IOL_NAV_HOLD_MONTHS":
+        row["basis_label"] += f" · {row.get('tenure_months')} mes(es) · rescate desde {row.get('review_from')} en ventana hábil"
     if row["family"] == "FCI" and isinstance(row.get("valuation_basis"), str):
         row["valuation_source_label"] = FUND_VALUATION.get(row["valuation_basis"])
     if isinstance(row.get("reason"), str):
@@ -365,7 +368,9 @@ def render_execution(p, path):
                "<button class='button' type='submit'>Filtrar resultados</button></form></section>")
     if not payload:
         return header
-    retained = [r for r in payload["rows"] if not family or r["family"] == family]
+    from rc6_shadow_runtime.family_execution import additional_rows
+    indexed = additional_rows(p.shadow_root, payload)
+    retained = [r for r in payload["rows"] + indexed if not family or r["family"] == family]
     rows = [r for r in retained if (not state or r["state"] == state)
             and query.strip().casefold() in str(r.get("instrument") or "").casefold()]
     rows.sort(key=lambda r: tuple(STATES).index(r["state"]))
@@ -382,6 +387,7 @@ def render_execution(p, path):
         header += f"<p class='source-line'>Estados de todos los casos al corte · {summary}.</p>"
         if count > len(retained):
             header += notice(f"El worker evaluó {number(count, 0)} casos en estas familias "
-                             f"y publicó el detalle de {number(len(retained), 0)}.")
+                             f"y publicó el detalle de {number(len(retained), 0)}. "
+                             "Cobertura parcial. Un filtro vacío no descarta casos fuera del corte legible.")
     return header + table(page, "Casos de los motores SHADOW", COLUMNS, _details, path=path,
                           filters=p.filters, table_id="family-cases", identity=False, evidence=False)

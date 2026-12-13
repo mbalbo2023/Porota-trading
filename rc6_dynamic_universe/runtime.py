@@ -15,7 +15,7 @@ OBSERVATION_SOURCE_CAP = 3000
 
 
 def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
-                 diagnostics=None, market_provider="PPI", live_selection=False):
+                 diagnostics=None, market_provider="PPI", live_selection=False, tenure_quotes=None):
     """No schema/init/writer, history ingestion, provider calls or broker creation.
 
     Current revisions require last_verified_at at/before cutoff; older values
@@ -141,6 +141,10 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
                     if (quote_matches(quote, window) and not quote.opening_block_reason
                             and not quote.time_error(at.isoformat(), require_trade=True)
                             and 0 < quote.bid <= quote.ask and min(quote.bid_size, quote.ask_size) > 0):
+                        # Ephemeral caller-owned references. Never serialize quote objects
+                        # or re-query a later book for the same decision clock.
+                        if tenure_quotes is not None:
+                            tenure_quotes[key] = quote
                         iol_windows[key] = {"samples": [p["event_at"] for p in points],
                             "book_at": quote.book_at, "received_at": quote.observed_at}
         if market_provider != "IOL_REST" and "ppi_intraday_points" in tables:

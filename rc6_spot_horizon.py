@@ -50,7 +50,7 @@ def _session_sensitivity(samples):
     return result
 
 
-def _prior_results(store, q, at, version, horizon, minutes):
+def _prior_results(store, q, at, version, horizon, minutes, *, full_rate=None):
     """Condition on the planned, never the realized, exit window.
 
     Same-session closures only identify re-entry. They are excluded from the
@@ -59,11 +59,11 @@ def _prior_results(store, q, at, version, horizon, minutes):
     current = aware_datetime(at).astimezone(TZ)
     count = rejected = temporal = 0
     by_cause, latest, horizons = {}, None, []
-    sessions = {}
+    sessions, stressed, incomplete = {}, {}, 0
     reassess = os.getenv("PAPER_SPOT_CARRY_POLICY") == "RISK_CHECKED_NEXT_SESSION"
     with store.connect() as db:
         rows = db.execute("""SELECT paper_id,opened_at,closed_at,close_reason,entry_price,
-            quantity,net_pnl,features_json FROM paper_positions
+            quantity,net_pnl,gross_pnl,entry_cost,exit_cost,features_json FROM paper_positions
             WHERE status='CLOSED' AND source='PRODUCTION_PAPER' AND strategy_version=?
               AND symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?
               AND COALESCE(currency_source,'') NOT LIKE 'LEGACY_ASSUMED%'
@@ -111,13 +111,32 @@ def _prior_results(store, q, at, version, horizon, minutes):
                 day = opened.date()
                 total, n = sessions.get(day, (Decimal(0), 0))
                 sessions[day] = total + net_return, n + 1
+                # Preserve all fills and realised spread/slippage. Charge at
+                # least the current proportional round trip, without adding
+                # the booked fees twice. A missing leg voids the comparison.
+                try:
+                    gross = decimal_value(row["gross_pnl"], "gross")
+                    fees = sum(decimal_value(row[k], k, nonnegative=True) for k in ("entry_cost", "exit_cost"))
+                    if (full_rate is None or nominal + gross <= 0
+                            or gross - fees != decimal_value(row["net_pnl"], "net")):
+                        raise ValueError("HORIZON_COST_UNRECONCILED")
+                    cost = max(fees, full_rate * (2 * nominal + gross))
+                    value, size = stressed.get(day, (Decimal(0), 0))
+                    stressed[day] = value + (gross - cost) / nominal, size + 1
+                except (TypeError, ValueError, ArithmeticError):
+                    incomplete += 1
             horizons.append(planned["seconds_to_deadline"])
             count += 1
             temporal += reason in TEMPORAL
             n, total = by_cause.get(reason, (0, Decimal(0)))
             by_cause[reason] = n + 1, total + net_return
     mean = sum((v[1] for v in by_cause.values()), Decimal(0)) / count if count else None
-    return {"same_session_prior_exit": latest, "matched_window": _session_sensitivity(sessions),
+    stress = _session_sensitivity(stressed)
+    stress.update(model="NO_REBATE_COST_FLOOR_V1", missing_cost_rows=incomplete,
+                  full_rate=str(full_rate) if full_rate is not None else None)
+    if incomplete or rejected:
+        stress.update(shadow_filter="NO_VERIFICADO", evidence="INCOMPLETE_MATCHED_HISTORY")
+    return {"stressed_window": stress, "same_session_prior_exit": latest, "matched_window": _session_sensitivity(sessions),
             "prior_sessions": {
         "scope": "SAME_IDENTITY_STRATEGY_HOLD_POLICY_AND_FIRST_CLOCK",
         "count": count, "unverified_rows": rejected, "temporal_count": temporal,
@@ -135,8 +154,7 @@ def entry_horizon(broker, q, at, signal, version):
     plan = clocks(at, minutes, signal.get("eod_at"))
     result = {**OBSERVE, "schema": "rc6.spot-horizon.v1", "available_at": at,
               "clocks": plan, "max_hold_minutes": minutes,
-              "signal_span_s": signal["temporal_contract"].get("observed_span_seconds"),
-              **_prior_results(broker.store, q, at, version, plan, minutes)}
+              "signal_span_s": signal["temporal_contract"].get("observed_span_seconds")}
     costs = paper_quote_cost_contract(q, at)
     eligible = (broker.intraday_fee_rebate and q.market == "BYMA" and
                 aware_datetime(plan["first_deadline"]).astimezone(TZ).date()
@@ -150,6 +168,7 @@ def entry_horizon(broker, q, at, signal, version):
     else:
         full = broker._leg_rate(q.asset_class, currency=q.currency)
         low = broker._leg_rate(q.asset_class, currency=q.currency, rebated=eligible)
+    result.update(_prior_results(broker.store, q, at, version, plan, minutes, full_rate=full))
     if plan["seconds_to_deadline"] <= 0 or q.bid <= 0 or q.ask < q.bid or q.ask_size <= 0 or q.bid_size <= 0:
         return {**result, "state": "NO_VERIFICADO", "reason": "NO_WINDOW_OR_INVALID_BOOK"}
     entry = broker._spot_fill_price(q.ask, side="BUY", contract=q.contract, at=at)
@@ -351,6 +370,12 @@ def settlement_comparison(db, p, reason, at, total_net):
         result["matched_window_sessions"] = matched["sessions"]
         if matched["shadow_filter"] == "ABSTAIN":
             result["matched_abstention_minus_actual"] = str(-total_net)
+    stress = (features.get("entry_horizon_shadow") or {}).get("stressed_window") or {}
+    if stress.get("model") == "NO_REBATE_COST_FLOOR_V1":
+        result["stressed_window_filter"] = stress.get("shadow_filter")
+        result["stressed_window_sessions"] = stress.get("sessions")
+        if result["stressed_window_filter"] in {"ABSTAIN", "KEEP_BASELINE"}:
+            result["stressed_delta"] = str(-total_net if result["stressed_window_filter"] == "ABSTAIN" else Decimal(0))
     best = path.get("best_net_before_intent")
     if best:
         result.update(best_observed_net_mark=best["net_mark"],

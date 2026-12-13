@@ -70,6 +70,9 @@ def decision_detail(row):
                      "features.entry_horizon_shadow.bid_move_to_breakeven|Movimiento hasta equilibrio (fracción);"
                      "features.entry_horizon_shadow.prior_sessions.net_mean_return|Retorno medio previo SHADOW;"
                      "features.entry_horizon_shadow.prior_sessions.temporal_count|Salidas temporales previas|count;"
+                     "features.entry_horizon_shadow.stressed_window.shadow_filter|Escenario sin bonificación SHADOW · sin efecto operativo;"
+                     "features.entry_horizon_shadow.stressed_window.sessions|Ruedas comparadas al mismo plazo o menor|count;"
+                     "features.entry_horizon_shadow.stressed_window.missing_cost_rows|Casos sin costos conciliados|count;"
                      "features.entry_horizon_shadow.prior_sessions.count|Operaciones comparables de ruedas previas|count")
     return (_DECISION_STAGE + tuple(field for field in horizon if lookup(row, field.key) is not None) + tuple(field for field in _DECISION_STAGE_DETAIL if row.get(field.key))
             + _DECISION_EVIDENCE)
