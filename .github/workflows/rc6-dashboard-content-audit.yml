@@ -1,4 +1,4 @@
-name: RC6 Check public catalog identifier format and settlement READ_ONLY
+name: RC6 Full universe and HOLD after Fix Forward inspect bars panel READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 95230b70b63d4f92db8fe1f7d0d774d3258e8de8
+          ref: 69a584e4cd4c38bdff57af0f68c072b371abcc31
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,11 +36,11 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(date -u +%F)" = 2026-12-13
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 95230b70b63d4f92db8fe1f7d0d774d3258e8de8
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 5ee8bcba83fa273cbc801419cb6a9aa9b016e8df
-          gh run download 49142115517 --name porota-runtime-49142115517-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 69a584e4cd4c38bdff57af0f68c072b371abcc31
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 93428ef39cb60035b1a8b8942430c7fee7004080
+          gh run download 49154691303 --name porota-runtime-49154691303-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Measure field availability and check digit consistency in read-only mode
+      - name: Reconcile scanner, decision cohorts, daily and intraday bars, and dashboard in read-only mode
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -49,11 +49,14 @@ jobs:
         run: |
           set -Eeuo pipefail
           umask 077
-          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/receipt.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" inspect
+          mkdir -p "$RUNNER_TEMP/evidence"
+          for mode in inspect bars panel; do
+            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode"
+          done
       - name: Publish aggregate counts and receipt consistency
         uses: actions/upload-artifact@v4
         with:
           name: rc6-eod-${{ github.run_id }}
-          path: ${{ runner.temp }}/receipt.json
+          path: ${{ runner.temp }}/evidence/
           retention-days: 3
           if-no-files-found: error
