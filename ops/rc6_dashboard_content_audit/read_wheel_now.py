@@ -25,55 +25,33 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     assert db.execute("PRAGMA query_only").fetchone()==(1,)
     assert db.execute("select mode, real_orders_sent from observer_state where id=1").fetchone()==("PRODUCTION_PAPER",0)
     from collections import Counter
-    from rc6_iol_market_gateway import iol_gateway_identities
-    inventory={}
+    from iol_rest_readonly_rc6 import SYMBOL
+    from rc6_iol_market_data import MARKETS, TERMS
+    from rc6_multisource_discovery import canonical_family
+    def enum(value):
+        return value if isinstance(value,str) and re.fullmatch("[A-Z0-9_./ -]{1,44}",value) else "NONSTANDARD"
+    breakdown={}
     for table in ("financial_instrument_catalog","candidate_identity_v2"):
-        if not db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone()[0]:
-            continue
-        items=db.execute("SELECT ticker,instrument_type,market,currency,settlement FROM "+table+" WHERE status IN ('AVAILABLE','STALE')").fetchall()
-        identities=iol_gateway_identities(items)
-        def families(pool):
-            return dict(Counter(market+"|"+family for symbol,family,market in set(row[:3] for row in pool)
-              if all(type(s)==str and re.fullmatch("[A-Z0-9_]{1,25}",s) for s in (market,family))))
-        inventory[table]={"rows":len(items),"distinct":families(items),"gateway":families(identities)}
-info = read_receipt(path, now)
-raw = _read(receipt_path(path))
-assert info["source_sha"] == sys.argv[1] and info["receipt_sha256"] == raw["receipt_sha256"]
-assert raw["session"] == "2026-12-11" and not info["paper_entry_authority"]
-series = {}
-for symbol in ("BMA","BBAR","AL30","AL35","AO29"):
-    entry = raw["entries"].get(symbol+"|BCBA",{})
-    diag = entry.get("normalization_diagnostic")
-    item = series[symbol] = {}
-    if valid_normalization_diagnostic(diag):
-        item["rows"] = diag["row_count"]
-        item["validation"] = diag["specific_validation_reason"]
-        item["fields"] = diag["first_bar_field_types"]
-        item["flags"] = diag["clock_flags"]
-        item["hash"] = diag["response_sha256"]
-    cap = entry.get("capture") or {}
-    if cap.get("bar"):
-        row = cap["bar"]
-        stamp = datetime.fromisoformat(row["provider_bar_at"])
-        assert stamp.tzinfo and stamp.microsecond==0
-        item["bar_sha256"] = digest([symbol,cap["market"],cap["session"],int(stamp.timestamp()),
-            *[format(Decimal(row[f]).normalize(),'f') for f in ("open","high","low","close","volume")]])
-        item["native_rows"] = cap.get("response_selection",{}).get("raw_rows")
-        proof = cap.get("session_selection") or {}
-        for field in ("wire_rows", "excluded_session_rows", "outside_session_rows"):
-            if type(proof.get(field)) is int:
-                item[field] = proof[field]
-        if proof.get("method") in ("IOL_DAILY_EXACT_MATCH", "EXPLICIT_DAILY", "SINGLE_SESSION_ROW", "SESSION_SUMMARY"):
-            item["method"] = proof["method"]
-        if "daily_sha256" in proof:
-            item["daily_match"] = proof["daily_sha256"] == item["bar_sha256"]
-        item["session_market_match"] = (cap["symbol"],cap["market"],cap["session"]) == (symbol,"BCBA","2026-12-11")
-        item["first_known_at"] = datetime.fromisoformat(entry["first_known_at"]).isoformat()
-        item["record_valid"] = _read(receipt_path(path).parent/"iol_daily_eod_records"/(digest(cap)+".json")) == cap
-print(json.dumps(dict(page=0, inventory=inventory, observed_at_utc=now.isoformat(), real_orders_sent=0, query_only=True,
-    receipt=info["receipt_sha256"], required=info["verified_native_series"], references=info["reference_verified_native_series"],
-    series=series, attempted=info["attempted_this_run"], pending=info["pending_series"],
-    paper_entry_authority=info["paper_entry_authority"], ready_for_all=info["all_families_approved"]),allow_nan=False))
+        extra="settlement_source" if table=="financial_instrument_catalog" else "cast(can_simulate as text)"
+        cursor=db.execute("SELECT ticker,instrument_type,market,currency,settlement,status,"+extra+" FROM "+table)
+        counts,missing,invalid=Counter(),Counter(),Counter()
+        distinct,keys=set(),set()
+        for symbol,kind,venue,ccy,term,status,source in cursor:
+            bad_symbol=not isinstance(symbol,str) or not SYMBOL.fullmatch(symbol)
+            group="|".join(map(enum,(status,venue,kind,ccy,term,source)))
+            counts[group]+=1
+            if bad_symbol:
+                invalid[group]+=1
+            if (venue not in MARKETS or term not in TERMS or ccy not in ("ARS","USD","USD_CCL","USD_MEP")
+                  or bad_symbol or canonical_family(kind)!=kind):
+                missing[group]+=1
+            distinct.add((symbol,venue,kind))
+            keys.add((symbol,venue,kind,ccy,term))
+        assert len(counts)<500
+        breakdown[table]=dict(rows=sum(counts.values()),keys=len(keys),distinct=len(distinct),
+                              groups=dict(counts),invalid_symbols=dict(invalid),outside_scope=dict(missing))
+    print(json.dumps(dict(page=0,query_only=True,real_orders_sent=0,observed_at_utc=now.isoformat(),census=breakdown),
+                     allow_nan=False))
 '''
 def on_host(check_continuity):
     identity = pwd.getpwuid(os.getuid())
@@ -136,7 +114,7 @@ def main():
     try:
         with connection(os.environ) as (ssh,_,_target):
             received=ssh_run(ssh,["/usr/bin/python3","-I","-B","-"],data=source.encode(),timeout=85)
-        if received.returncode or len(received.stdout)>15000:
+        if received.returncode or len(received.stdout)>196608:
             raise ValueError("REMOTE_OBSERVATION_UNAVAILABLE")
         receipt=json.loads(received.stdout)
     except (OSError, ValueError):
@@ -150,3 +128,4 @@ def main():
 
 if __name__=="__main__":
     raise SystemExit(main())
+
