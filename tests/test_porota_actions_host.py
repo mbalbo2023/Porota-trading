@@ -100,8 +100,20 @@ class HostTransportTests(unittest.TestCase):
                     host.execute('deploy', repo, release_dir, env=env)
 
     def promotion_evidence(self):
+        from scripts.rc6_iol_installed_inventory import OBSERVER_TABLES, HISTORY_TABLES
         from tests.test_porota_rootless_jobs import release_details, eod_details, FUND_MARKER
         from scripts.porota_rootless_jobs import fund_collection_receipt
+        def snapshot(tables):
+            return dict(state='OBSERVED', query_only=True, schema_version=1, tables_missing=[],
+                        query_failures={}, rows={k: 1 for k in tables})
+        stamp = '2026-12-11T19:50:00+00:00'
+        databases = {
+            'observer': dict(snapshot(OBSERVER_TABLES), paper_mode='PRODUCTION_PAPER', real_orders_sent=0,
+                             observer_state_quick_check=True, latest_candle_at=stamp, last_ingested_candle_at=stamp,
+                             candle_series_by_source=[dict(source='IOL_REST_TRADE_SAMPLE', rows=1, resolution='1m')]),
+            'history': dict(snapshot(HISTORY_TABLES), canonical_by_source=[dict(source='IOL_REST', rows=1)],
+                            versions_by_source=[dict(source='IOL_REST', rows=1)]),
+        }
         coordinates = {**self.release, 'attempt': '99-1'}
         details = {**release_details(self.release['source_sha']), 'native_eod': eod_details(self.release['source_sha'])}
         runtime = {**self.receipt, **coordinates, 'market_provider': 'IOL_REST',
@@ -109,7 +121,8 @@ class HostTransportTests(unittest.TestCase):
                    'release_evidence': {**coordinates, 'state': 'OBSERVED', 'result': 'REFRESHED',
                                         'source': 'RC6_RELEASE_EVIDENCE', 'exit_code': 0, 'details': details,
                                         'fund_collection': 'UPDATED', 'fund_collection_receipt': fund_collection_receipt(FUND_MARKER)},
-                   'installed_inventory': {**coordinates, 'scheduler': {'state': 'OBSERVED', 'requested_units': 5,
+                   'installed_inventory': {**coordinates, 'runtime': databases,
+                       'scheduler': {'state': 'OBSERVED', 'requested_units': 5,
                        'observed_units': 5, 'operational_ppi_units': {}, 'scheduled_t10': {'state': 'NOT_DUE'},
                        'critical_bindings': {'state': 'VALIDADO_RUNTIME'}},
                        'runtime_metrics': {**coordinates, 'state': 'OBSERVED', 'real_orders_sent': 0}},
@@ -218,6 +231,36 @@ class HostTransportTests(unittest.TestCase):
         self.assertEqual(phases['integral_audit']['state'], 'VALIDADO_RUNTIME')
         self.assertTrue(all(phases['integral_audit']['checks'].values()))
         self.assertEqual(runtime['installed_inventory']['scheduler']['scheduled_t10']['state'], 'NOT_DUE')
+
+    def test_installed_inventory_must_reconcile_both_snapshots_even_with_healthy_scheduler(self):
+        # Promote 284 reported a successful inventory while four queries were missing.
+        for name, changes in (
+            ('observer', dict(state='PARTIAL', query_failures={'latest_candle_at': 'INVENTORY_DB_QUERY_BUDGET'})),
+            ('history', dict(state='PARTIAL')),
+            ('observer', dict(query_only=False)), ('history', dict(schema_version=None)),
+            ('observer', dict(tables_missing=['candle_series'])), ('history', dict(rows={})),
+            ('history', dict(query_failures={'canonical_by_source': 'INVENTORY_DB_QUERY_BUDGET'})),
+            ('observer', dict(latest_candle_at=None)), ('observer', dict(candle_series_by_source=[])),
+            ('observer', dict(observer_state_quick_check=False)), ('observer', dict(real_orders_sent=False)),
+            ('history', dict(canonical_by_source=[dict(source='IOL_REST', rows=2)])),
+            ('history', dict(versions_by_source=[dict(source='IOL_REST', rows=True)])),
+        ):
+            with self.subTest(name=name, changes=changes):
+                runtime, dashboard = self.promotion_evidence()
+                runtime['installed_inventory']['runtime'][name].update(changes)
+                self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy',
+                                 host_succeeded=True, dashboard_succeeded=True))
+                phases = runtime['deployment_phases']
+                self.assertFalse(phases['integral_audit']['checks']['installed_inventory'])
+                self.assertEqual(phases['physical_installation']['state'], 'DESPLEGADO')
+
+    def test_empty_candle_tables_are_a_measured_zero(self):
+        runtime, dashboard = self.promotion_evidence()
+        observer = runtime['installed_inventory']['runtime']['observer']
+        observer['rows'].update(candle_versions=0, candle_series=0)
+        observer.update(latest_candle_at=None, last_ingested_candle_at=None, candle_series_by_source=[])
+        self.assertTrue(host.audit_promotion(runtime, dashboard, operation='deploy',
+                        host_succeeded=True, dashboard_succeeded=True))
 
     def test_late_failures_retain_physical_receipt_and_block_the_integral_audit(self):
         runtime, dashboard = self.promotion_evidence()

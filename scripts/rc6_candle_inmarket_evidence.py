@@ -362,6 +362,19 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def _pending_boundary(summary, max_age):
+    # A worker tick commits at most 100 due bars. If any remain, it writes
+    # BACKLOG and the new heartbeat in that same transaction.
+    failures = {k for k, v in summary["checks"].items() if not v}
+    expected = {"dirty_due_bars_zero"}
+    if summary.get("worker_state") == "BACKLOG":
+        expected.add("candle_worker_running")
+    age = summary.get("oldest_due_age_s")
+    return (summary.get("sample_source") == IOL_SAMPLE_SOURCE and summary["status"] == "RED"
+            and failures == expected and summary["dirty_due_bars"] > 0
+            and age is not None and 0 <= age <= max_age)
+
+
 def confirm_boundary(first, collect, *, sleep=time.sleep):
     """Re-read only an IOL boundary race in the existing verification process.
 
@@ -369,27 +382,42 @@ def confirm_boundary(first, collect, *, sleep=time.sleep):
     A stalled heartbeat, backlog beyond that interval or any other defect
     remains red. Never move the clock for a requested historical cut.
     """
-    if (first.get("sample_source") != IOL_SAMPLE_SOURCE
-            or first.get("oldest_due_age_s") is None or first["oldest_due_age_s"] > 2 * 2
-            or {k for k, v in first["checks"].items() if not v} != {"dirty_due_bars_zero"}):
+    if not _pending_boundary(first, 4):
         return first
     samples = []
     current = first
+    repeated_snapshot = False
     for _ in range(6):
-        samples.append({k: current[k] for k in ("observed_at", "heartbeat_at", "dirty_due_bars",
-                                                "oldest_due_age_s", "status")})
+        samples.append({k: current.get(k) for k in ("observed_at", "heartbeat_at", "dirty_due_bars",
+                                                    "oldest_due_age_s", "worker_state", "status")})
         sleep(2)
         later = collect()
         elapsed = (_parse_iso(later["observed_at"]) - _parse_iso(first["observed_at"])).total_seconds()
         if (later.get("sample_source") != IOL_SAMPLE_SOURCE or not 0 < elapsed <= 14
-                or _parse_iso(later["observed_at"]) <= _parse_iso(current["observed_at"])
-                or not later["checks"]["candle_heartbeat_fresh"]
-                or _parse_iso(later["heartbeat_at"]) <= _parse_iso(current["heartbeat_at"])):
-            if later["status"] == "RED":
+                or _parse_iso(later["observed_at"]) <= _parse_iso(current["observed_at"])):
+            break
+        if not later["checks"]["candle_heartbeat_fresh"]:
+            current = later
+            break
+        heartbeat = _parse_iso(later["heartbeat_at"])
+        previous = _parse_iso(current["heartbeat_at"])
+        if later["status"] == "GREEN":
+            if heartbeat > previous and later["dirty_due_bars"] == 0 and all(later["checks"].values()):
                 current = later
             break
-        current = later
-        if {k for k, v in current["checks"].items() if not v} != {"dirty_due_bars_zero"}:
+        prior, current = current, later
+        # A newly arrived, older interval is a different failure. Allow for
+        # the two ages rounded to milliseconds in collect_inputs.
+        if not _pending_boundary(later, first["oldest_due_age_s"] + elapsed + .002):
+            break
+        # The read and worker both poll every two seconds. One read can
+        # precede the commit. It consumes a poll and proves no progress.
+        if heartbeat == previous:
+            if repeated_snapshot or any(later.get(k) != prior.get(k)
+                                        for k in ("dirty_due_bars", "worker_state", "current_cursor")):
+                break
+            repeated_snapshot = True
+        elif heartbeat < previous or later["dirty_due_bars"] >= prior["dirty_due_bars"]:
             break
     return {**current, "boundary_observations": samples}
 

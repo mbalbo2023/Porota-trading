@@ -14,7 +14,8 @@ from pathlib import Path
 import pytest
 
 from scripts.rc6_candle_inmarket_evidence import (
-    IOL_SAMPLE_SOURCE, atomic_write_json, build_summary, collect_inputs, is_fresh, main,
+    DELEGATED_CHECK, IOL_SAMPLE_SOURCE, PPI_SAMPLE_SOURCE, REQUIRED_CANDLE_TABLES,
+    atomic_write_json, build_summary, collect_inputs, confirm_boundary, is_fresh, main,
 )
 
 
@@ -291,6 +292,103 @@ def test_iol_candles_accept_archived_day_counter_and_still_bind_price_to_receipt
     result = evidence()
     assert result["status"] == "RED"
     assert result["checks"]["iol_receipts_both_resolutions"] is False
+
+
+BOUNDARY = datetime(2026, 12, 11, 19, 50, 2, 90181, tzinfo=timezone.utc)
+
+
+def test_iol_boundary_observes_real_worker_draining_137_bars(tmp_path):
+    from be_paper_engine import PaperStore
+    from bl_candle_engine import SampleMaterializer, _insert_sampled_trade, stamp
+
+    store = PaperStore(str(tmp_path / "boundary.db"))
+    store.state(mode="PRODUCTION_PAPER", real_orders_sent=0)
+    worker = SampleMaterializer(store)
+    # One completed pair, one 5m close and 68 pairs due at 16:50 ART.
+    with store.connect() as db:
+        for number, age in enumerate([320, 80] + [10] * 68):
+            event = stamp(BOUNDARY - timedelta(seconds=age))
+            digest = f"{number:064x}"
+            key = (f"TEST{number}", "ACCIONES", "BYMA", "ARS", "A-24HS")
+            assert _insert_sampled_trade(db, key, source=IOL_SAMPLE_SOURCE, price="100",
+                event=event, received=event, receipt_id=digest, wire_sha256=digest, cash_multiplier="1")
+    assert worker.tick(BOUNDARY - timedelta(seconds=3))["versions"] == 3
+
+    readings = []
+    def collect():
+        at = BOUNDARY + timedelta(seconds=2 * len(readings))
+        if readings:
+            worker.tick(at)
+        inputs = collect_inputs(db_path=store.path, observed_at=at.isoformat(), sample_source=IOL_SAMPLE_SOURCE)
+        result = build_summary(baseline_cursor=None, observed_at=at.isoformat(), **inputs)
+        readings.append((result["worker_state"], result["dirty_due_bars"], result["status"]))
+        return result
+
+    final = confirm_boundary(collect(), collect, sleep=lambda _: None)
+    assert readings == [("RUNNING", 137, "RED"), ("BACKLOG", 37, "RED"), ("RUNNING", 0, "GREEN")]
+    assert final["status"] == "GREEN" and all(final["checks"].values())
+    assert [r["dirty_due_bars"] for r in final["boundary_observations"]] == [137, 37]
+
+
+def _cut(seconds, due, state="RUNNING", *, heartbeat=None, **overrides):
+    at = BOUNDARY + timedelta(seconds=seconds)
+    values = dict(sample_source=IOL_SAMPLE_SOURCE, baseline_cursor=1, current_cursor=2,
+                  worker_state=state, observed_at=at.isoformat(), quick_check=DELEGATED_CHECK,
+                  table_quick_checks=dict.fromkeys(REQUIRED_CANDLE_TABLES, "ok"),
+                  heartbeat_at=(at if heartbeat is None else BOUNDARY + timedelta(seconds=heartbeat)).isoformat(),
+                  dirty_due_bars=due, dirty_open_bars=0, invalid_dirty_timestamp_count=0,
+                  oldest_due_age_s=2 + seconds if due else None, iol_sampled_progress={"identity": ["TEST"]})
+    return build_summary(**(values | overrides))
+
+
+def test_initial_fresh_backlog_can_span_one_uncommitted_poll_but_requires_a_new_heartbeat():
+    first = _cut(0, 37, "BACKLOG")
+    polls = iter([_cut(2, 37, "BACKLOG", heartbeat=0), _cut(4, 0)])
+    result = confirm_boundary(first, polls.__next__, sleep=lambda _: None)
+    assert result["status"] == "GREEN"
+    assert [r["dirty_due_bars"] for r in result["boundary_observations"]] == [37, 37]
+
+
+@pytest.mark.parametrize("first", [
+    _cut(0, 37, "BACKLOG", oldest_due_age_s=4.001),
+    _cut(0, 37, "STOPPED"), _cut(0, 37, "ERROR"), _cut(0, 0, "BACKLOG"),
+    _cut(0, 37, "BACKLOG", sample_source=PPI_SAMPLE_SOURCE),
+    _cut(0, 37, sample_source=PPI_SAMPLE_SOURCE),
+    _cut(0, 37, heartbeat=-901), _cut(0, 37, invalid_dirty_timestamp_count=1),
+    _cut(0, 37, table_quick_checks={}), _cut(0, 37, iol_sampled_progress={}),
+])
+def test_boundary_does_not_retry_unrelated_failures(first):
+    assert first["status"] == "RED"
+    assert confirm_boundary(first, pytest.fail, sleep=pytest.fail) is first
+
+
+@pytest.mark.parametrize("later", [
+    _cut(2, 37, "ERROR"), _cut(2, 37, "STOPPED"), _cut(2, 0, "BACKLOG"),
+    _cut(2, 137, "BACKLOG"), _cut(2, 138, "BACKLOG"), _cut(2, 137),
+    _cut(2, 37, "BACKLOG", heartbeat=0), _cut(2, 0, heartbeat=0), _cut(2, 0, heartbeat=-1),
+    _cut(2, 37, "BACKLOG", oldest_due_age_s=65), _cut(2, 37, "BACKLOG", heartbeat=-901),
+    _cut(2, 37, "BACKLOG", table_quick_checks={}), _cut(2, 37, "BACKLOG", iol_sampled_progress={}),
+    _cut(2, 37, "BACKLOG", invalid_dirty_timestamp_count=1), _cut(2, 0, sample_source=PPI_SAMPLE_SOURCE),
+    _cut(0, 0), _cut(14.001, 0),
+])
+def test_boundary_rejects_stalls_and_other_defects_without_waiting_for_green(later):
+    result = confirm_boundary(_cut(0, 137), iter([later]).__next__, sleep=lambda _: None)
+    assert result["status"] == "RED"
+
+
+def test_boundary_remains_red_after_six_polls_even_with_progress():
+    polls = iter([_cut(t, 137 - t, "BACKLOG") for t in range(2, 13, 2)] + [_cut(14, 0)])
+    result = confirm_boundary(_cut(0, 137), polls.__next__, sleep=lambda _: None)
+    assert result["status"] == "RED" and result["dirty_due_bars"] == 125
+    assert len(result["boundary_observations"]) == 6
+    assert next(polls)["status"] == "GREEN"
+
+
+def test_two_polls_without_worker_commit_stop_red():
+    polls = iter([_cut(2, 37, "BACKLOG", heartbeat=0), _cut(4, 37, "BACKLOG", heartbeat=0)])
+    result = confirm_boundary(_cut(0, 37, "BACKLOG"), polls.__next__, sleep=lambda _: None)
+    assert result["status"] == "RED" and result["dirty_due_bars"] == 37
+    assert len(result["boundary_observations"]) == 2
 
 
 if __name__ == "__main__":

@@ -72,7 +72,8 @@ def test_sqlite_inventory_preserves_small_checks_under_large_scan_pressure(tmp_p
 
     def measured_query(connection, deadline, sql, *args, **kwargs):
         nonlocal exhausted
-        if sql == f"SELECT COUNT(*) FROM {slow_table}" or sql.startswith("SELECT source, COUNT(*)"):
+        if (sql == f"SELECT COUNT(*) FROM {slow_table}" or sql.startswith("SELECT source, COUNT(*)")
+                or sql.startswith("SELECT COUNT(*), MAX(bar_end)")):
             exhausted = True
         if exhausted:
             return None, "INVENTORY_DB_QUERY_BUDGET"
@@ -92,6 +93,124 @@ def test_sqlite_inventory_preserves_small_checks_under_large_scan_pressure(tmp_p
     else:
         assert result["rows"]["history_local_daily_v1"] == 0
         assert result["rows"]["local_eod_receipts_v1"] == 0
+
+
+def test_inventory_single_pass_preserves_revision_clock_exact_totals_and_other(tmp_path, monkeypatch):
+    db = tmp_path / "inventory.db"
+    with closing(sqlite3.connect(db)) as writer:
+        writer.executescript("""
+            CREATE TABLE observer_state(id INTEGER PRIMARY KEY, mode, real_orders_sent, ppi_auth, heartbeat_at);
+            INSERT INTO observer_state VALUES(1,'PRODUCTION_PAPER',0,'NOT_ATTEMPTED','2026-12-09T13:20:00Z');
+            CREATE TABLE candle_series(identity_json TEXT);
+            INSERT INTO candle_series VALUES
+                ('{"resolution":"1m","source":"IOL_REST"}'),
+                ('{"resolution":"1m","source":"IOL_REST"}'),
+                ('{"resolution":"5m","source":"PRIVATE"}'),
+                ('{"resolution":"5m","source":"PRIVATE2"}'),
+                ('{"resolution":"unrecognized","source":"IOL_REST"}'),
+                ('{"resolution":"unrecognized","source":"PRIVATE"}'), ('malformed');
+            CREATE TABLE candle_versions(id INTEGER PRIMARY KEY,bar_end TEXT);
+            INSERT INTO candle_versions VALUES(1,'2026-12-04T20:00:00Z'),(2,'2026-12-04T15:00:00Z');
+            CREATE TABLE history_versions_v2(source TEXT,version_known_at TEXT);
+            CREATE INDEX idx_history_versions_v2_source ON history_versions_v2(source,version_known_at);
+            CREATE TABLE history_canonical_v2(source TEXT);
+            INSERT INTO history_versions_v2(source) VALUES('IOL_REST'),('IOL_REST'),('PRIVATE'),('PRIVATE2');
+            INSERT INTO history_canonical_v2 VALUES('IOL_REST'),('PRIVATE');
+        """)
+        for table in set(inventory.OBSERVER_TABLES + inventory.HISTORY_TABLES) - {
+                "observer_state", "candle_series", "candle_versions", "history_versions_v2", "history_canonical_v2"}:
+            writer.execute(f"CREATE TABLE {table}(source TEXT)")
+        writer.commit()
+    statements = []
+    plans = {}
+    query = inventory._bounded_query
+
+    def track(connection, deadline, sql, *args, **kwargs):
+        statements.append(sql)
+        for table in ("history_versions_v2", "history_canonical_v2"):
+            if f"FROM {table}" in sql:
+                plans[table] = [row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + sql, *args)]
+        return query(connection, deadline, sql, *args, **kwargs)
+
+    monkeypatch.setattr(inventory, "_bounded_query", track)
+    observer = inventory._observe_database(db, inventory.OBSERVER_TABLES, time.monotonic() + 5, observer=True)
+    history = inventory._observe_database(db, inventory.HISTORY_TABLES, time.monotonic() + 5)
+    for receipt in (observer, history):
+        assert receipt["query_only"] is True
+        assert receipt["state"] == "OBSERVED"
+        assert receipt["query_failures"] == {}
+        assert "PRIVATE" not in str(receipt)
+    assert observer["latest_candle_at"] == "2026-12-04T20:00:00+00:00"
+    assert observer["last_ingested_candle_at"] == "2026-12-04T15:00:00+00:00"
+    assert observer["rows"]["candle_versions"] == 2
+    assert observer["rows"]["candle_series"] == 7
+    assert observer["candle_series_by_source"] == [
+        {"resolution": "1m", "source": "IOL_REST", "rows": 2},
+        {"resolution": "5m", "source": "OTHER", "rows": 2},
+        {"resolution": "OTHER", "source": "IOL_REST", "rows": 1},
+        {"resolution": "OTHER", "source": "OTHER", "rows": 2}]
+    for field, table, each in (("versions_by_source", "history_versions_v2", 2),
+                               ("canonical_by_source", "history_canonical_v2", 1)):
+        assert history[field] == [{"source": "IOL_REST", "rows": each}, {"source": "OTHER", "rows": each}]
+        assert history["rows"][table] == 2 * each
+    for table in ("candle_versions", "candle_series", "history_versions_v2", "history_canonical_v2"):
+        assert f"SELECT COUNT(*) FROM {table}" not in statements
+    assert any("COVERING INDEX" in detail for detail in plans["history_versions_v2"])
+    assert not any("TEMP B-TREE" in detail for plan in plans.values() for detail in plan)
+
+
+def test_candle_series_budget_preserves_exact_reason_and_count(tmp_path, monkeypatch):
+    db = tmp_path / "observer.db"
+    with closing(sqlite3.connect(db)) as writer:
+        writer.executescript("""
+            CREATE TABLE observer_state(id INTEGER PRIMARY KEY, mode, real_orders_sent, ppi_auth, heartbeat_at);
+            INSERT INTO observer_state VALUES(1,'PRODUCTION_PAPER',0,'NOT_ATTEMPTED','2026-12-09T13:20:00Z');
+            CREATE TABLE candle_series(identity_json TEXT);
+            INSERT INTO candle_series VALUES('{}');
+            CREATE TABLE candle_versions(id INTEGER PRIMARY KEY,bar_end TEXT);
+        """)
+    query = inventory._bounded_query
+
+    def exhausted(connection, deadline, sql, *args, **kwargs):
+        if "identity_json" in sql:
+            return None, "INVENTORY_DB_QUERY_BUDGET"
+        return query(connection, deadline, sql, *args, **kwargs)
+
+    monkeypatch.setattr(inventory, "_bounded_query", exhausted)
+    result = inventory._observe_database(db, ("observer_state", "candle_series", "candle_versions"),
+                                         time.monotonic() + 2, observer=True)
+    assert result["state"] == "PARTIAL"
+    assert result["query_failures"] == {"candle_series_by_source": "INVENTORY_DB_QUERY_BUDGET"}
+    assert result["rows"]["candle_series"] == 1
+    assert result["rows"]["candle_versions"] == 0
+    assert result["latest_candle_at"] is None
+
+
+def test_history_uses_remaining_shared_budget_and_outer_watchdog_has_headroom(monkeypatch):
+    deadlines = {}
+    clock = [100.0]
+
+    def record(path, expected, deadline, *, observer=False):
+        deadlines[path] = deadline
+        clock[0] += 5
+        return {}
+
+    monkeypatch.setattr(inventory, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(inventory, "_observe_database", record)
+    inventory._runtime_inventory()
+    assert deadlines[inventory.OBSERVER] == 100 + inventory.OBSERVER_READ_SECONDS
+    assert deadlines[inventory.HISTORY] == 100 + inventory.DATABASE_READ_SECONDS
+
+    def interrupted(*args, timeout):
+        watchdog = int(args[args.index("--kill-after=1s") + 1].removesuffix("s"))
+        assert inventory.OBSERVER_READ_SECONDS < inventory.DATABASE_READ_SECONDS <= watchdog - 3
+        assert watchdog + 2 <= timeout
+        return SimpleNamespace(returncode=124)
+
+    manager = SimpleNamespace(docker=SimpleNamespace(command_result=interrupted))
+    result = inventory._runtime_from_container(manager, {"roles": {"observer": "id"}}, {}, None)
+    assert result["state"] == "NO_VERIFICADO"
+    assert result["failure_signature"] == "INVENTORY_RUNTIME_EXEC_TIMEOUT"
 
 
 def test_iol_preopen_names_stale_observer_and_separates_missing_gateway(tmp_path, monkeypatch):
