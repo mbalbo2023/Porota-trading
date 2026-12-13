@@ -1,4 +1,4 @@
-name: RC6 intraday contracts and actual Friday scope READ_ONLY
+name: RC6 EOD volume selector and installed runtime READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 3e094d97a27b1092a307d5c1a5bf3ed7b07f7833
+          ref: 95230b70b63d4f92db8fe1f7d0d774d3258e8de8
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,11 +36,11 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(date -u +%F)" = 2026-12-13
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 3e094d97a27b1092a307d5c1a5bf3ed7b07f7833
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 49784ed283f44b7d8c327e947c7a5367f18e8249
-          gh run download 49135016435 --name porota-runtime-49135016435-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 95230b70b63d4f92db8fe1f7d0d774d3258e8de8
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 5ee8bcba83fa273cbc801419cb6a9aa9b016e8df
+          gh run download 49142115517 --name porota-runtime-49142115517-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Confirm scanner eligibility and separate exact contracts with distinct simulated prices
+      - name: Read installed session records and exercise isolated sample cases
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
