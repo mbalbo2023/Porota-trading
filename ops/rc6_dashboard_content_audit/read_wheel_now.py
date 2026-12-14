@@ -111,7 +111,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return rows
     observe("pulses",pulses)
     report["health"]=[[safe(c),safe(s),stamp(a),stamp(b)] for c,s,a,b in db.execute(
-        "select component,state,checked_at,last_success_at from api_health where component like 'IOL%' limit 50")]
+        "select component,state,checked_at,last_success_at from api_health where component like 'IOL%' or component in ('PAPER_SPOT_PIT_READINESS','PAPER_FOCUS_COVERAGE','PAPER_SIGNAL_ROTATION','PAPER_SIGNAL_SAMPLING') limit 50")]
     report["db"]=[path.stat().st_size,Path(str(path)+"-wal").stat().st_size if Path(str(path)+"-wal").is_file() else 0]
     report["candles"]=list(db.execute("""select state,heartbeat_at,cursor,(select count(*) from candle_dirty),
         (select count(*) from market_snapshots where id>cursor) from candle_worker_state where id=1""").fetchone())
