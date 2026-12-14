@@ -1439,7 +1439,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                         plans["window"]=[x[3][:125]for x in self.c.execute("EXPLAIN QUERY PLAN "+sql,args)]
                     if "FROM history_versions_v2" in sql:
                         assert self.c.execute("PRAGMA query_only").fetchone()[0]==1
-                        sql=sql.replace("FROM history_versions_v2","FROM history_versions_v2 INDEXED BY idx_history_versions_v2_identity")
+                        sql=sql.replace("WHERE date IN (","WHERE id IN (SELECT id FROM history_versions_v2 INDEXED BY idx_history_versions_v2_identity WHERE settlement<>'UNKNOWN' AND date IN (").replace(") AND julianday(observed_at)", ")) AND julianday(observed_at)")
                         plans["versions"]=[x[3][:125]for x in self.c.execute("EXPLAIN QUERY PLAN "+sql,args)]
                     label=re.search(r"FROM (market_snapshots|history_versions_v2|ppi_intraday_points|financial_instrument_catalog|production_history|historical_raw_archive)\b",sql)
                     if label:timings.append([label[1],round(1000*(time.monotonic()-st),2)])
@@ -1577,6 +1577,59 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 rows[pairs[k][0]].append([i,safe(fields[0]),safe(act),safe(r),safe(trace.get("first_veto")),safe(g.get("reader_state")),safe(g.get("reason"))])
             return rows
         observe("existing_evaluations",repeated_evaluations)
+    if int(sys.argv[3])==26:
+        def history_cohort():
+            from rc6_shadow_runtime import preopen
+            from rc6_shadow_runtime.worker import session_context
+            ctx=session_context(now)
+            assert ctx["session"]=="2026-12-15"
+            days,status=preopen._audited_sessions(ctx["cutoff"],ctx["opening"],now)
+            assert status=="VERIFIED_INPUT"
+            history=Path(os.getenv("HIST_DB_PATH",str(Path(os.getenv("DATA_DIR","data"))/"market_history.db")))
+            st=time.monotonic()
+            with preopen._source(history,st+2)as c:
+                sql="""SELECT market,settlement,count(*) FROM history_versions_v2 INDEXED BY idx_history_versions_v2_identity
+                       WHERE date IN ("""+",".join("?"for x in days)+") GROUP BY market,settlement LIMIT 64"
+                plans=[r[3]for r in c.execute("EXPLAIN QUERY PLAN "+sql,tuple(days))]
+                data=[[safe(k),safe(s),n]for k,s,n in c.execute(sql,tuple(days))]
+            return dict(scope="DATE_ONLY_NO_CLOCK_CREDIT",counts=data,plans=plans,ms=round(1000*(time.monotonic()-st),2))
+        observe("history_cohort",history_cohort)
+    if int(sys.argv[3])==27:
+        def follow_gates():
+            results=[]
+            for i,sym,act,reason,ok in db.execute("""SELECT d.id,d.symbol,g.final_result,substr(g.reason,1,105),
+                       g.evaluated_at=d.decided_at AND g.symbol=d.symbol
+                    FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON d.decision_key=g.decision_key
+                    WHERE d.id in (141041,141049,141408,141411) and d.action='BUY' and d.source='PRODUCTION_PAPER'"""):
+                results.append([i,safe(sym),safe(act),safe(reason),ok])
+            return results
+        observe("follow_gates",follow_gates)
+        def jpm_signal():
+            from be_paper_engine import PaperStore,PaperBroker
+            from rc6_signal_contracts import register_exact_time
+            from types import SimpleNamespace
+            from contextlib import nullcontext
+            register_exact_time(db)
+            store=SimpleNamespace(connect=lambda:nullcontext(db),quote_from_snapshot=PaperStore.quote_from_snapshot)
+            broker=object.__new__(PaperBroker)
+            broker.signal_min_samples=int(os.getenv("PAPER_SIGNAL_MIN_SAMPLES","6"))
+            broker.trade_max_age_seconds=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS","900"))
+            window=int(os.getenv("PAPER_SIGNAL_WINDOW_MINUTES","90"))
+            target=Decimal(os.getenv("PAPER_SCORE_THRESHOLD","0.62"))
+            m=db.execute("select * from market_snapshots where id=382539 and symbol='JPM' and asset_class='CEDEARS' and source='PRODUCTION_PAPER' and metadata_source='IOL_REST'").fetchone()
+            q=PaperStore.quote_from_snapshot(m)
+            assert not admission.iol_market_quote_reason(q,datetime.fromisoformat(q.observed_at))
+            vals=PaperStore.signal_prices(store,q,q.observed_at,limit=max(20,broker.signal_min_samples),window_minutes=window)
+            result=dict(id=382539,observed=stamp(q.observed_at),samples=len(vals),minimum=broker.signal_min_samples,target=str(target))
+            if len(vals)<broker.signal_min_samples:return dict(result,skip="SIGNAL_WARMUP")
+            v,temporal=broker._signal_prices_for_scoring(vals,q,q.observed_at)
+            if not temporal["temporal_ready"]:return dict(result,skip=safe(temporal["reason_code"]))
+            short=sum(v[-3:])/Decimal(3)
+            long=sum(v[-8:])/Decimal(min(8,len(v)))
+            spread=q.ask/q.bid-1
+            score=max(Decimal(0),min(Decimal(1),Decimal("0.5")+(short/long-1)*40-spread*10))
+            return dict(result,score=str(score),skip="SPREAD" if spread>Decimal("0.02") else "SCORE" if score<target else "UNVERIFIED")
+        observe("jpm_signal",jpm_signal)
     if int(sys.argv[3])==5:observe("ranking_proof",ranking_proof)
     if int(sys.argv[3])==4:observe("live_history",live_history)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -1696,7 +1749,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [22,25]:
+        for top in [22,26,27]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
