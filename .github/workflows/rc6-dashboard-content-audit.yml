@@ -1,4 +1,4 @@
-name: RC6 Repeat catalog, decisions, candles and panel audit after promotion READ_ONLY
+name: RC6 Reconcile FCI pages with one cut and refresh timer evidence READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -40,7 +40,7 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = a427b96ffbb91a970fe7a264b0aeb8d69993f128
           gh run download 49181070987 --name porota-runtime-49181070987-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Reconcile scanner, decision cohorts, daily and intraday bars, and dashboard in read-only mode
+      - name: Reconcile all FCI rows from one model cut and inspect scheduler evidence
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -51,7 +51,7 @@ jobs:
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
           result=0
-          for mode in inspect bars panel; do
+          for mode in inspect; do
             echo "Checking $mode"
             PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
           done
