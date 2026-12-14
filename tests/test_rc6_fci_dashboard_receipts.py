@@ -29,6 +29,47 @@ def render(receipt, *, now=NOW):
     return BeautifulSoup(fund_paper_status(p), "html.parser")
 
 
+@pytest.mark.parametrize("state", ["NO_BARS_RETURNED", "READ_FAILED", None])
+def test_nav_attempt_dashboard_contract_without_a_dated_nav(receipt, state):
+    from scripts.rc6_dashboard_playwright_postdeploy import FCI_SOURCE_FIELDS, validate_fci_receipt_contract
+
+    item = {"symbol": "FUND", "state": "HOLD", "real_routes_used": [], "code": "FCI_NATIVE_CALENDAR_CLOSED_OR_UNKNOWN"}
+    if state:
+        item.update(nav_attempt_at=(NOW - timedelta(minutes=1)).isoformat(),
+                    nav_attempt_stage="DAILY_BARS", nav_attempt_state=state)
+        if state == "READ_FAILED":
+            item["nav_attempt_reason"] = "FCI_DAILY_NAV_CONFLICTING_SAME_DATE"
+    receipt.update(native_symbols=1, native_ars=1, instrument_results=[item])
+    page = render(receipt)
+    detail = page.select_one("[data-fci-symbol='FUND'] div[data-fci-nav-attempt-at]")
+    assert bool(detail) == bool(state)
+    assert not page.select_one("[data-fci-source]")
+    observed = {"symbol": "FUND", "reason": item["code"]}
+    if state:
+        assert "Último intento" in detail.get_text() and state not in detail.get_text()
+        assert ("cuotapartes incompatibles" if state == "READ_FAILED" else "sin barras") in detail.get_text()
+        observed.update({k: detail.get("data-fci-" + k.replace("_", "-")) for k in FCI_SOURCE_FIELDS})
+    actual = {"state": receipt["state"], "code": receipt["code"], "at": receipt["evaluated_at"],
+              "native": "1", "ars": "1", "instruments": [observed]}
+    validate_fci_receipt_contract(actual, receipt)
+    if state:
+        observed["nav_attempt_state"] = "BARS_OBSERVED"
+        with pytest.raises(ValueError, match="SOURCE_CLOCKS_MISMATCH"):
+            validate_fci_receipt_contract(actual, receipt)
+
+
+@pytest.mark.parametrize("corrupt", [{"nav_attempt_at": NOW.isoformat()}, {"nav_attempt_reason": "PRIVATE_PROVIDER_DATA"},
+                                    {"nav_attempt_stage": "ASSET_INFO"}, {"nav_attempt_state": ["PRIVATE_PROVIDER_DATA"]}])
+def test_invalid_nav_attempt_is_not_republished_from_worker(receipt, corrupt):
+    item = {"symbol": "FUND", "state": "HOLD", "real_routes_used": [], "code": "FCI_NATIVE_CALENDAR_CLOSED_OR_UNKNOWN",
+            "nav_attempt_at": (NOW - timedelta(minutes=1)).isoformat(), "nav_attempt_state": "NO_BARS_RETURNED",
+            "nav_attempt_stage": "DAILY_BARS", **corrupt}
+    receipt.update(native_symbols=1, native_ars=1, instrument_results=[item])
+    page = render(receipt)
+    assert page.select_one("[data-fci-symbol='FUND']") and not page.select_one("[data-fci-nav-attempt-at]")
+    assert "PRIVATE_PROVIDER_DATA" not in str(page)
+
+
 def test_missing_native_inventory_counts_retain_their_field_causes(receipt):
     page = render(receipt)
     panel = page.select_one("[data-fci-paper='FRESH']")

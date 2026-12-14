@@ -141,23 +141,96 @@ def test_http_throttle_is_not_a_local_wait_or_instrument_failure(tmp_path, monke
 
 
 @pytest.mark.parametrize("status", [401, 403, 429])
-def test_periodic_poll_cannot_skip_shared_pause_by_advancing_to_another_symbol(tmp_path, monkeypatch, status):
+@pytest.mark.parametrize("first_periodic", [True, False])
+@pytest.mark.parametrize("next_periodic", [True, False])
+def test_release_and_periodic_share_pause_before_advancing_to_another_symbol(
+        tmp_path, monkeypatch, status, first_periodic, next_periodic):
     path = database(tmp_path, monkeypatch, (GGAL,))
     keys = [("R0", "ACCIONES", *GGAL[2:])]
     financial(path, keys)
     source = Source(keys)
     source.errors["GGAL"] = IOLRestError("IOL_REST_HTTP_ERROR", status_code=status, retry_after=330)
-    first = eod.collect(db_path=path, now=AT, periodic=True, client=source)
-    assert first["batch_diagnostic"]["next_turn"] == "SHARED_COOLDOWN"
+    first = eod.collect(db_path=path, now=AT, periodic=first_periodic, client=source)
+    before = eod.receipt_path(path).read_bytes()
     source.errors.clear()
     source.at = AT + timedelta(minutes=5)
-    second = eod.collect(db_path=path, now=source.at, periodic=True, client=source)
+    second = eod.collect(db_path=path, now=source.at, periodic=next_periodic, client=source)
     assert source.calls == ["GGAL"]
-    assert second["state"] == "NOT_DUE" and second["reason"] == "SHARED_COOLDOWN"
+    assert first["batch_diagnostic"]["next_turn"] == "SHARED_COOLDOWN"
+    assert second["state"] == ("NOT_DUE" if next_periodic else "DEFERRED")
+    assert second["reason"] == "SHARED_COOLDOWN" and second["attempted_this_run"] == 0
+    assert second["resume_after"] == (AT + timedelta(seconds=330)).isoformat()
+    assert eod.receipt_path(path).read_bytes() == before
     assert eod.read_receipt(path, source.at)["receipt_sha256"] == first["receipt_sha256"]
     source.at += timedelta(seconds=30)
     eod.resume_references(path, lambda: source.at, client=source)
+    if not first_periodic:
+        # An idle poll cannot start the archive from a release checkpoint.
+        assert source.calls == ["GGAL"]
+        eod.collect(db_path=path, now=source.at, periodic=True, client=source)
     assert Counter(source.calls) == Counter(["GGAL", "GGAL", "R0", "MERV"])
+
+
+def test_shared_pause_across_release_and_session_rollover_preserves_evidence(tmp_path, monkeypatch):
+    from scripts.porota_rootless_jobs import Hold, native_eod_receipt
+
+    path = database(tmp_path, monkeypatch, (GGAL,))
+    at = AT.replace(day=9, minute=14, second=59)
+    keys = [("R0", "ACCIONES", *GGAL[2:])]
+    financial(path, keys)
+    source = Source(keys, at)
+    source.errors["GGAL"] = IOLRestError("IOL_REST_HTTP_ERROR", status_code=429)
+    first = eod.collect(db_path=path, now=at, periodic=True, client=source)
+    assert first["session"] == "2026-12-04"
+    # The readiness probe must also respect the active shared pause.
+    assert not eod._resume_pending(first, at)
+    before = eod.receipt_path(path).read_bytes()
+    current = "b" * 40
+    monkeypatch.setenv("POROTA_BUILD_SHA", current)
+    monkeypatch.setattr(eod, "EOD_QUERY_POLICY", "test-new-policy")
+    source.errors.clear()
+    source.at += timedelta(seconds=1)
+    assert eod.latest_complete_session(source.at).isoformat() == "2026-12-09"
+    paused = eod.collect(db_path=path, now=source.at, client=source)
+    assert source.calls == ["GGAL"] and eod.receipt_path(path).read_bytes() == before
+    assert paused["state"] == "DEFERRED" and paused["http_status"] == 429
+    assert paused["prior_receipt_sha256"] == first["receipt_sha256"]
+    assert paused["prior_source_sha"] == first["source_sha"] and paused["source_sha"] == current
+    assert paused["prior_known_at"] == first["known_at"] and paused["observed_at"] == source.at.isoformat()
+    assert paused["resume_after"] == (at + timedelta(seconds=eod.RETRY_SECONDS)).isoformat()
+    assert native_eod_receipt(json.dumps(paused), current) == paused
+    for change in (dict(source_sha=first["source_sha"]), dict(prior_source_sha=None),
+                   dict(prior_receipt_sha256="x"*64), dict(attempted_this_run=False),
+                   dict(attempted_this_run=1), dict(http_status=500), dict(http_status=429.0),
+                   dict(resume_after=paused["observed_at"]), dict(prior_known_at=paused["resume_after"]),
+                   dict(resume_after=(at+timedelta(days=1, seconds=1)).isoformat()),
+                   dict(observed_at="2026-12-09T18:15:00"), dict(entries={}),
+                   dict(reason="IOL_EOD_PRODUCER_BUSY"), dict(paper_entry_authority=True)):
+        with pytest.raises(Hold):
+            native_eod_receipt(json.dumps({**paused, **change}), current)
+    source.at = at + timedelta(seconds=eod.RETRY_SECONDS)
+    next_day = eod.collect(db_path=path, now=source.at, periodic=True, client=source)
+    assert next_day["session"] == "2026-12-09" and next_day["source_sha"] == current
+    assert Counter(source.calls) == Counter(["GGAL", "GGAL", "R0", "MERV"])
+
+
+def test_pause_requires_matching_deferred_entry_and_original_clock(tmp_path, monkeypatch):
+    path = database(tmp_path, monkeypatch, (GGAL,))
+    source = Source([])
+    source.errors["GGAL"] = IOLRestError("IOL_REST_HTTP_ERROR", status_code=403)
+    eod.collect(db_path=path, now=AT, client=source)
+    receipt = eod.receipt_path(path)
+    original = eod._read(receipt)
+    for change in (dict(entries={}), dict(known_at=(AT + timedelta(minutes=1)).isoformat()),
+                   dict(known_at=(AT - timedelta(days=1)).isoformat()),
+                   dict(batch_diagnostic={**original["batch_diagnostic"], "http_status": 401})):
+        body = {k: v for k, v in original.items() if k != "receipt_sha256"}
+        body.update(change)
+        eod._write(receipt, dict(body, receipt_sha256=eod.digest(body)))
+        before = receipt.read_bytes()
+        with pytest.raises(ValueError, match="IOL_EOD_SHARED_PAUSE_UNVERIFIED"):
+            eod.collect(db_path=path, now=AT, client=source)
+        assert source.calls == ["GGAL"] and receipt.read_bytes() == before
 
 
 def test_one_step_rotation_finishes_interrupted_asset_before_changing_family(tmp_path, monkeypatch):

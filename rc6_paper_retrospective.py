@@ -18,7 +18,7 @@ from tempfile import NamedTemporaryFile
 import time
 
 from cg_paper_workspace import artifact_root, capital_profile, checked_path, database_path, identity_from_connection
-from rc6_counterfactual_close import _clock, _error, source_reader
+from rc6_counterfactual_close import MAX_INPUT_BYTES, _clock, _error, source_reader
 from rc6_postclose_source_contract import ART
 
 SCHEMA = "rc6.paper-retrospective.v1"
@@ -146,7 +146,60 @@ class Reader:
         return output
 
 
-def _entry(read, position, features, gates, buys):
+def _atomic_entry(reader, position, features, sample, at):
+    """The financial receipt is linked after the position INSERT, in the same transaction."""
+    from be_paper_engine import PaperStore
+
+    key_field = "financial_admission_snapshot_key"
+    digest_field = "financial_admission_snapshot_sha256"
+    invalid = {"reason": "ENTRY_ATOMIC_RECEIPT_UNRECONCILED"}
+    try:
+        learning = json.loads(sample["features_json"]) if sample else {}
+    except (TypeError, ValueError, RecursionError):
+        return invalid
+    if not isinstance(learning, dict):
+        return invalid
+    links = [(data.get(key_field), data.get(digest_field)) for data in (features, learning)
+             if key_field in data or digest_field in data]
+    if not links:
+        return {}
+    key, digest = links[0]
+    if (not isinstance(key, str) or not 0 < len(key) <= 1024 or not isinstance(digest, str)
+            or not re.fullmatch("[0-9a-f]{64}", digest) or links[-1] != links[0]
+            or sample and any(sample[k] != position[k] for k in ("source", "strategy_version"))):
+        return invalid
+    receipt = None
+    if "decision_evidence_snapshots" in reader.tables:
+        receipt = reader.conn.execute("""SELECT captured_at,length(CAST(payload_json AS BLOB))
+            FROM decision_evidence_snapshots WHERE decision_key=?""", (key,)).fetchone()
+    if not receipt:
+        return {"reason": "ENTRY_ATOMIC_RECEIPT_NOT_RETAINED"}
+    if receipt[1] is None or receipt[1] > MAX_INPUT_BYTES:
+        return invalid
+    reader.body_bytes += receipt[1]
+    if reader.body_bytes > MAX_BODY_BYTES:
+        raise ReadBudget("RETROSPECTIVE_JSON_READ_BUDGET")
+    try:
+        body = PaperStore.financial_admission_snapshot(reader.conn, key, digest, paper_id=position["paper_id"])
+        capture = _clock(body["captured_at"])
+        admission = _clock(body["admission_at"])
+        if (admission != _clock(position["opened_at"]) or not admission <= capture <= at
+                or capture != _clock(receipt[0]) or body["decision"]["final_result"] != "OPENED_SIMULATED"
+                or body["runtime"]["real_money_authorized"] is not False
+                or body["runtime"]["execution_mode"] != "PRODUCTION_PAPER_SIMULATED"
+                or any(d.get("native_decision_key") and d["native_decision_key"] != body.get("native_decision_key")
+                       for d in (features, learning))
+                or any(not position[k] or body["quote_used"][k] != position[k]
+                       for k in ("symbol", "asset_class", "market", "currency", "settlement"))):
+            return invalid
+    except (AttributeError, KeyError, ValueError, TypeError):
+        return invalid
+    return {"state": "RECORDED_ATOMIC_ADMISSION", "reason": "LOCAL_RECEIPT_HASH_AND_IDENTITY_MATCHED",
+            "atomic_admission_key": key, "atomic_admission_sha256": digest,
+            "admission_at": body["admission_at"], "captured_at": body["captured_at"]}
+
+
+def _entry(reader, position, features, gates, sample, at):
     result = {"state": "HISTORICAL_INPUTS_NOT_RETAINED", "correctness": "NO_VERIFICADO",
               "reason": "ENTRY_DECISION_OR_GATES_NOT_RETAINED", "safe_error_types": _safe_error_types(features)}
     linked = gates.get(position["paper_id"], [])
@@ -162,36 +215,11 @@ def _entry(read, position, features, gates, buys):
                 ("passed", "net_return_pct", "gross_return_pct", "round_trip_cost_pct", "hurdle_prorated_pct", "reason")
                 if key in economics and _economic_value(economics[key])}
     result["gate_receipts_truncated"] = len(linked) > 8
-    key = features.get("financial_admission_snapshot_key")
-    if isinstance(key, str) and len(key) <= 1024:
-        receipt = read.execute("""SELECT payload_sha256,CASE WHEN length(CAST(payload_json AS BLOB))<=65536
-                                 THEN payload_json END FROM decision_evidence_snapshots WHERE decision_key=?""", (key,)).fetchone()
-        result["atomic_admission_key"] = key
-        if receipt and receipt[1] is not None:
-            body = _object(receipt[1])
-            quote, decision = body.get("quote_used", {}), body.get("decision", {})
-            from rc6_performance.common import decision_snapshot_phase
-            try:
-                phase = decision_snapshot_phase(body)
-                ordered = _clock(body.get("captured_at")) <= _clock(position["opened_at"])
-            except (ValueError, TypeError):
-                phase, ordered = None, False
-            valid = (sha256(receipt[1].encode()).hexdigest() == receipt[0] == features.get("financial_admission_snapshot_sha256")
-                     and body.get("decision_key") == key and phase == "ATOMIC_PAPER_ADMISSION" and ordered
-                     and isinstance(quote, dict) and isinstance(decision, dict)
-                     and decision.get("paper_id") == position["paper_id"]
-                     and all(quote.get(field) == position.get(field) for field in
-                             ("symbol", "asset_class", "market", "currency", "settlement")))
-            result["atomic_admission_sha256"] = receipt[0]
-            if valid:
-                result.update(state="RECORDED_ATOMIC_ADMISSION", reason="LOCAL_RECEIPT_HASH_AND_IDENTITY_MATCHED")
-            else:
-                result["reason"] = "ENTRY_ATOMIC_RECEIPT_UNRECONCILED"
-        else:
-            result["reason"] = "ENTRY_ATOMIC_RECEIPT_NOT_RETAINED"
+    atomic = _atomic_entry(reader, position, features, sample, at)
+    result.update(atomic)
     approved = [gate for gate in linked if gate["final_result"] == "OPENED_SIMULATED"
                 and gate["technical_gate"] == "APPROVE" and gate["patrimonial_gate"] == "APPROVE"]
-    if approved and result["state"] == "HISTORICAL_INPUTS_NOT_RETAINED":
+    if approved and not atomic:
         result.update(state="RECORDED_GATE_ADMISSION", reason="MUTABLE_GATE_RECEIPT_ONLY")
     outcomes = set()
     for gate in linked:
@@ -240,7 +268,7 @@ def _exit(position, originals, triggers):
     return result
 
 
-def _operation(reader, position, fills, gates, originals, triggers, at):
+def _operation(reader, position, fills, gates, samples, originals, triggers, at):
     from cd_spot_ledger import partition
 
     reader.phase = "OPERATION_RECONCILIATION"
@@ -254,7 +282,7 @@ def _operation(reader, position, fills, gates, originals, triggers, at):
     row["features_sha256"] = sha256((position["features_json"] or "").encode()).hexdigest()
     row["fills"] = legs
     buys = [leg for leg in legs if leg["side"] == "BUY_SIMULATED"]
-    row["entry_assessment"] = _entry(reader.conn, position, features, gates, buys)
+    row["entry_assessment"] = _entry(reader, position, features, gates, samples.get(key), at)
     row["exit_assessment"] = _exit(position, originals, triggers)
     try:
         if (position["features_json"] is None or position["source"] != "PRODUCTION_PAPER"
@@ -313,12 +341,77 @@ def _specialized(reader, at):
                    {"ledger_state": "RECORDED_NATIVE_EVENTS", "metadata_sha256": sha256((item["metadata_json"] or "").encode()).hexdigest()}
                    for item in families]
     event_rows = [{key: item[key] for key in ("event_id", "lifecycle_id", "family", "from_state", "to_state", "amount", "occurred_at")} |
-                  {"detail_sha256": sha256((item["detail_json"] or "").encode()).hexdigest()} for item in events]
+                  {"detail_sha256": sha256(item["detail_json"].encode()).hexdigest()
+                   if item["detail_json"] else None} for item in events]
     future_rows = [{key: value for key, value in item.items() if key != "metadata_json"} |
                    {"recorded_realized_pnl": _object(item["metadata_json"]).get("realized_pnl"),
                     "ledger_state": "RECORDED_NATIVE_FUTURE_POSITION"} for item in futures]
     return {"cauciones": projected, "family_lifecycles": family_rows, "family_events": event_rows,
             "futures": future_rows, "fixed_income_cash_entries": fi_cash}
+
+
+def _specialized_realized(reader, at, spot, specialized, operations):
+    """Reconcile realized PAPER net, never purchasing power, broker cash or unrealized marks."""
+    from rc6_fund_paper_runtime import validate_native_lifecycle
+
+    if specialized["futures"] or specialized["fixed_income_cash_entries"]:
+        raise ValueError("SPECIALIZED_CROSS_LEDGER_PROOF_REQUIRED")
+    cash, funds, repos = defaultdict(Decimal), defaultdict(Decimal), defaultdict(Decimal)
+    latest = {}
+
+    def movement(unit, stamp):
+        point = _clock(stamp)
+        if unit not in CURRENCIES or point > at:
+            raise ValueError("SPECIALIZED_CURRENCY_OR_CLOCK_UNVERIFIED")
+        latest[unit] = max(latest.get(unit, point), point)
+
+    for position in operations:
+        for fill in position["fills"]:
+            movement(position["currency"], fill["filled_at"])
+        if position["closed_at"]:
+            movement(position["currency"], position["closed_at"])
+    for repo in specialized["cauciones"]:
+        # Already verified by paper_caucion_economic_projection, including
+        # any sealed fee restatement. Principal never enters realized PnL.
+        if repo["ledger_state"] != "RECONCILED" or repo["source"] != "PRODUCTION_PAPER":
+            raise ValueError("SPECIALIZED_CAUCION_UNRECONCILED")
+        unit = repo["currency"]
+        movement(unit, repo["settled_at"] or repo["opened_at"])
+        repos[unit] += _decimal(repo["realized_net_pnl"])
+    families = specialized["family_lifecycles"]
+    events = specialized["family_events"]
+    if ({item["lifecycle_id"] for item in families} != {event["lifecycle_id"] for event in events}
+            or any(event["family"] != "FCI" or not event["detail_sha256"]
+                   or _clock(event["occurred_at"]) > at for event in events)):
+        raise ValueError("SPECIALIZED_EVENT_SCOPE_UNVERIFIED")
+    for item in families:
+        reader.check()
+        unit = item["currency"]
+        movement(unit, item["updated_at"])
+        if item["family"] != "FCI" or unit != "ARS":
+            raise ValueError("SPECIALIZED_CROSS_LEDGER_PROOF_REQUIRED")
+        # Replay the frozen NAV, units, fees and the actual payment date.
+        # An allocated subscription remains invested until REDEEMED.
+        native = validate_native_lifecycle(reader.conn, item["lifecycle_id"], at)
+        realized = native["realized"] if native["state"] == "REDEEMED" else Decimal(0)
+        expected_cash = realized if native["state"] == "REDEEMED" else -native["paid"]
+        if native["state"] != item["state"] or _decimal(item["ledger_total"]) != expected_cash:
+            raise ValueError("SPECIALIZED_FCI_CASH_UNRECONCILED")
+        cash[unit] += expected_cash
+        funds[unit] += realized
+    proof = {}
+    for unit in sorted(latest):
+        reader.check()
+        value = reader.conn.execute("""SELECT measured_at,realized_pnl FROM paper_equity_by_currency
+            WHERE currency=? ORDER BY id DESC LIMIT 1""", (unit,)).fetchone()
+        realized = spot.get(unit, Decimal(0)) + funds[unit] + repos[unit]
+        if (not value or not latest[unit] <= _clock(value["measured_at"]) <= at
+                or _decimal(value["realized_pnl"]) != realized):
+            raise ValueError("PAPER_REALIZED_VALUATION_UNRECONCILED")
+        proof[unit] = {"measured_at": value["measured_at"], "fund_cash_effect": str(cash[unit]),
+                       "fund_realized": str(funds[unit]), "caucion_realized": str(repos[unit]),
+                       "paper_realized": str(realized)}
+    return proof
 
 
 def _roster(positions, fills, decisions, specialized):
@@ -421,6 +514,8 @@ def _build(reader, identity, at, source):
     gates = reader.rows("trade_gate_evaluations", "id evaluated_at decision_key symbol technical_gate ai_gate patrimonial_gate final_result reason paper_id detail_json", MAX_POSITIONS * 4, where="paper_id IS NOT NULL")
     originals = reader.rows("paper_exit_assessments", "paper_id phase evaluated_at clock_us evidence_json", MAX_POSITIONS, where="phase='ORIGINAL'")
     triggers = reader.rows("paper_exit_triggers", "paper_id cause evaluated_at book_at received_at threshold_price bid bid_size market_source", MAX_POSITIONS)
+    samples = {row["paper_id"]: row for row in reader.rows("paper_learning_samples",
+        "paper_id source strategy_version features_json", MAX_POSITIONS)}
     by_position, by_gate = defaultdict(list), defaultdict(list)
     for leg in fills:
         by_position[leg["paper_id"]].append(leg)
@@ -428,7 +523,7 @@ def _build(reader, identity, at, source):
         by_gate[row["paper_id"]].append(row)
     original_map = {row["paper_id"]: row for row in originals}
     trigger_map = {row["paper_id"]: row for row in triggers}
-    operations = [_operation(reader, row, by_position, by_gate, original_map, trigger_map, at) for row in positions]
+    operations = [_operation(reader, row, by_position, by_gate, samples, original_map, trigger_map, at) for row in positions]
     specialized = _specialized(reader, at)
     family_ids = {row["lifecycle_id"] for row in specialized["family_lifecycles"]}
     orphan_futures = sum(row["lifecycle_id"] not in family_ids for row in specialized["futures"])
@@ -445,8 +540,29 @@ def _build(reader, identity, at, source):
     for row in reconciled:
         net[row["currency"]] += _decimal(row["realized_net_pnl"])
         fees[row["currency"]] += _decimal(row["realized_fees"])
-    extra_economics = any(specialized[key] for key in ("cauciones", "family_lifecycles", "futures", "fixed_income_cash_entries"))
-    full_account = len(reconciled) == len(positions) and not orphans and not extra_economics and not invalid
+    proof = {}
+    account_net = None
+    account_state = "NO_VERIFICADO"
+    account_reason = "SPECIALIZED_CASH_OR_UNRECONCILED_POSITION_REQUIRES_SEPARATE_ACCOUNT_PROOF"
+    books = ("paper_cauciones", "paper_family_lifecycle", "paper_family_lifecycle_events",
+             "paper_future_positions", "paper_fi_cash_entries")
+    if any(reader.coverage[name]["state"] != "ALL_RETAINED_ROWS" or reader.coverage[name]["missing_columns"]
+           for name in books):
+        account_reason = "SPECIALIZED_LEDGER_COVERAGE_UNVERIFIED"
+    elif len(reconciled) == len(positions) and not orphans and not invalid:
+        if not any(specialized.values()):
+            account_net = {key: str(value) for key, value in net.items()}
+            account_state, account_reason = "RECONCILED_SPOT_ACCOUNT", ""
+        elif "paper_equity_by_currency" in reader.tables:
+            reader.phase = "PAPER_REALIZED_RECONCILIATION"
+            try:
+                proof = _specialized_realized(reader, at, net, specialized, operations)
+                account_net = {key: item["paper_realized"] for key, item in proof.items()}
+                account_state, account_reason = "RECONCILED_PAPER_REALIZED", ""
+            except ReadBudget:
+                raise
+            except (KeyError, TypeError, AttributeError, IndexError, ArithmeticError, ValueError) as exc:
+                account_reason = _error(exc)
     reader.check()
     return {"schema": SCHEMA, "state": "COMPLETE", "source": "NATIVE_PAPER_WAL", "known_at": at.isoformat(),
         "release_sha": os.getenv("POROTA_BUILD_SHA"), "dataset_id": identity["dataset_id"],
@@ -465,9 +581,8 @@ def _build(reader, identity, at, source):
         "totals": {"reconciled_spot_positions": len(reconciled), "unreconciled_spot_positions": len(positions)-len(reconciled),
             "spot_realized_net_by_currency": {key: str(value) for key, value in net.items()},
             "spot_realized_fees_by_currency": {key: str(value) for key, value in fees.items()},
-            "account_realized_net_by_currency": {key: str(value) for key, value in net.items()} if full_account else None,
-            "account_net_state": "RECONCILED_SPOT_ACCOUNT" if full_account else "NO_VERIFICADO",
-            "account_net_reason": "" if full_account else "SPECIALIZED_CASH_OR_UNRECONCILED_POSITION_REQUIRES_SEPARATE_ACCOUNT_PROOF",
+            "account_realized_net_by_currency": account_net, "specialized_proof": proof,
+            "account_net_state": account_state, "account_net_reason": account_reason,
             "open_positions": sum(row.get("effective_state") == "OPEN" for row in operations),
             "original_exit_assessments": len(originals), "first_triggers": len(triggers),
             "no_optimality_claim": True}}

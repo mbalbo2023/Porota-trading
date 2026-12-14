@@ -92,7 +92,16 @@ def _review_checks(code, technical, live, campaign, daily):
             checks["market publication provenance"] = post
         return "LIVE_SESSION", checks
     if code == "M2":
-        return "DAILY", daily.get(code, {}).get("criteria_evidence", {})
+        # The compact is usually written before the session. The current
+        # postclose campaign can have a newer measurement of the same day.
+        # Pick one cut, never the one with the most verified criteria.
+        compact = daily.get(code, {})
+        closing = campaign.get(code, {})
+        compact_at = instant(compact.get("evaluated_at"))
+        closing_at = instant(closing.get("evaluated_at"))
+        if closing_at and (not compact_at or closing_at > compact_at):
+            return "CAMPAIGN", closing.get("criteria_evidence", {})
+        return "DAILY", compact.get("criteria_evidence", {})
     return "CAMPAIGN", campaign.get(code, {}).get("criteria_evidence", {})
 
 
@@ -119,13 +128,16 @@ def current_review(live, campaign, marker, now, db):
         checks = {name: _current_check(offered.get(name), marker, now, origin, fallback)
                   for name, fallback in missing.items()}
         if code == "M2":
-            # A previous provider's credit or a stored percentage is never
-            # accepted. Revalidate the compact's original facts against M1.
-            context = daily.get(code, {}).get("context_evidence") or {}
+            # A live M1 cannot repair an unverified guard at publication,
+            # and an earlier safety receipt cannot replace the current one.
+            source = campaign if origin == "CAMPAIGN" else daily
+            context = source.get(code, {}).get("context_evidence") or {}
             coverage = context.get("iol_coverage") or {}
-            safety = technical.get("M1") or {}
-            check = dynamic.iol_read_check(coverage, safety, marker, now)
-            checks["IOL REST read-only"] = _current_check(check, marker, now, "DAILY", missing["IOL REST read-only"])
+            at_cut = source.get("M1", {}).get("criteria_evidence") or {}
+            check = dynamic.iol_read_check(coverage, at_cut, marker, now)
+            if check["status"] == "VERIFICADO":
+                check = dynamic.iol_read_check(coverage, technical.get("M1"), marker, now)
+            checks["IOL REST read-only"] = _current_check(check, marker, now, origin, missing["IOL REST read-only"])
             if coverage:
                 row["context_evidence"]["iol_coverage"] = coverage
             for name, context in _catalog_observation(db, now, marker).items():

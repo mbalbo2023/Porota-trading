@@ -1055,6 +1055,42 @@ def intraday_cost_comparison(quote, costs, *, at, spread, observed_range, net_ma
             "force_close_from": _stamp(close_at - timedelta(minutes=policy.exit_minutes))}
 
 
+def _iol_input_clock_error(snapshot, at, points=()):
+    """Guard every native decision input, including samples of rejected signals."""
+    try:
+        cutoff = utc_microseconds(at)
+        if snapshot is not None:
+            received = utc_microseconds(snapshot["observed_at"])
+            if received > cutoff:
+                return "IOL_RECEIPT_OUTSIDE_DECISION_CUT"
+            if any(utc_microseconds(snapshot[name]) > received for name in ("book_at", "trade_at")
+                   if snapshot[name] is not None):
+                return "IOL_QUOTE_CLOCK_INCONSISTENT"
+        for point in points:
+            if not (utc_microseconds(point["event_at"]) <= utc_microseconds(point["first_received_at"])
+                    <= utc_microseconds(point["last_verified_at"]) <= cutoff):
+                return "IOL_WINDOW_CLOCK_INCONSISTENT"
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return "IOL_INPUT_CLOCK_INVALID"
+    return ""
+
+
+def _confirmation_cursor(snapshot, error):
+    # An otherwise valid receipt after the cutoff can confirm a later cycle
+    # without a new id. An internally inconsistent receipt must be replaced.
+    if snapshot is None or error == "IOL_RECEIPT_OUTSIDE_DECISION_CUT":
+        return 0
+    return snapshot["id"]
+
+
+def _defer_iol_confirmation(window, reason, *, seen=0):
+    # Only the cycle records this wait. There was no candidate to commit.
+    if window is not None:
+        window["confirmation_pending"] = {"reason": reason}
+        window["confirmation_after_id"] = seen
+    return "IOL_SCALPING_REST_CONFIRMATION_PENDING"
+
+
 def evaluate_candidate(store, record, *, at, iol_windows=None):
     identity = _identity(record)
     reason = ""
@@ -1082,6 +1118,10 @@ def evaluate_candidate(store, record, *, at, iol_windows=None):
                warmup_after, warmup_after)).fetchall()
             points = list(reversed(points))
         quote = PaperStore.latest_quote_row(connection, _quote_identity(record))
+    # The scanner can publish between selection and this second read. Never
+    # backdate that pair into the decision or recover an older superseded book.
+    if iol and (error := _iol_input_clock_error(quote, at, points)):
+        return _defer_iol_confirmation(window, error, seen=_confirmation_cursor(quote, error))
     temporal = event_window_contract(points, at)
     economics["temporal_contract"] = temporal
     freshness_reason = _intraday_freshness_reason(
@@ -1103,6 +1143,8 @@ def evaluate_candidate(store, record, *, at, iol_windows=None):
     elif temporal["reason_code"]:
         reason = temporal["reason_code"]
     elif not quote:
+        if iol and window:
+            return _defer_iol_confirmation(window, "NO_CURRENT_BOOK")
         reason = "NO_CURRENT_BOOK"
     else:
         try:
@@ -1113,7 +1155,9 @@ def evaluate_candidate(store, record, *, at, iol_windows=None):
                 if not allowed:
                     raise ValueError(calendar_reason)
                 if not iol_intraday.quote_matches(executable_quote, window):
-                    raise ValueError("IOL_SCALPING_CURRENT_MISMATCH")
+                    reason = ("IOL_SCALPING_CURRENT_MISMATCH" if executable_quote.trade_at
+                              else "IOL_SCALPING_REST_TRADE_MISSING")
+                    return _defer_iol_confirmation(window, reason, seen=quote["id"])
             spread = scalping_book_spread(executable_quote, at)
             prices = [_decimal(row["price"], positive=True) for row in points]
             if iol:
@@ -1503,7 +1547,8 @@ def _merge_iol_stream_windows(reader, store, windows, priority, at, *, watch=Non
         try:
             rows, generation = receive(key)
             snapshot = snapshots[key]
-            quote = PaperStore.quote_from_snapshot(snapshot) if snapshot else None
+            clock_error = _iol_input_clock_error(snapshot, at)
+            quote = PaperStore.quote_from_snapshot(snapshot) if snapshot and not clock_error else None
             live = iol_intraday.stream_window(rows, generation, key, at, quote=quote)
         except (IOLRestError, SharedFeedUnavailable, ValueError, TypeError, ArithmeticError):
             live = None
@@ -1535,8 +1580,8 @@ def _merge_iol_stream_windows(reader, store, windows, priority, at, *, watch=Non
             vetoes[key] = temporal["reason_code"]
         else:
             if watch is not None:
-                watch[key] = snapshot["id"] if snapshot else 0
-            confirmation = ("NO_CURRENT_BOOK" if not quote else
+                watch[key] = _confirmation_cursor(snapshot, clock_error)
+            confirmation = clock_error or ("NO_CURRENT_BOOK" if not quote else
                             "IOL_SCALPING_CURRENT_MISMATCH" if not iol_intraday.quote_matches(quote, live)
                             else _book_time_error(quote, at))
             if confirmation:
@@ -1738,6 +1783,10 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                         attempted_key = key
                         phase = "EVALUATE_CANDIDATE"
                         action = evaluate_candidate(store, eligible[key], at=at, iol_windows=windows)
+                        if action == "IOL_SCALPING_REST_CONFIRMATION_PENDING":
+                            stream_vetoes[key] = action
+                            watched[key] = windows[key]["confirmation_after_id"]
+                            continue
                         evaluated.append(key)
                         phase = "EVALUATION_WINDOW"
                         points, _ = iol_intraday.inputs(windows[key])

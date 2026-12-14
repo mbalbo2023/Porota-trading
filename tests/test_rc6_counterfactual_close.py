@@ -379,3 +379,45 @@ def test_session_budget_preserves_last_committed_generation(source, monkeypatch)
         close.materialize(at=NOW+timedelta(seconds=1))
     page = close.read_page(as_of=NOW+timedelta(seconds=1), offset=0)
     assert page["manifest"] == first["manifest"] and page["decision_total"] == 1
+
+
+def test_specialized_native_clocks_do_not_turn_causal_signals_into_late_quotes(source):
+    """#73: debt and option signals followed capture, but preceded the decision."""
+    _, db = source
+    from rc6_fixed_income_paper_model import STRATEGY_IDS
+    from rc6_option_paper_strategy import STRATEGY_ID
+    cases = [(f, s) for f, s in STRATEGY_IDS.items()]
+    cases += [(f, "FI_EVIDENCE_GATED_PAPER_V1") for f in STRATEGY_IDS]
+    cases += [("OPCIONES", STRATEGY_ID), ("OPCIONES", "OPTION_EVIDENCE_GATED_PAPER_V1")]
+
+    def change(family, strategy, fault=None):
+        def prepare(payload):
+            native_spot_clock(payload)
+            q, rt = payload["quote_used"], payload["runtime"]
+            q["asset_class"] = family
+            rt["strategy_id"] = strategy
+            if fault == "future":
+                q["book_at"] = (FIRST + timedelta(microseconds=1)).isoformat()
+            if fault == "contradiction":
+                rt["decision_at"] = FIRST.isoformat()
+            if fault == "unverified":
+                rt["clock_mode"] = "EVENT_TIME_SIMULATION_UNVERIFIED"
+        return prepare
+
+    expected = {}
+    for family, strategy in cases:
+        key = family + "-" + strategy
+        add(db, key, change=change(family, strategy))
+        expected[key] = "ENTRY_PROFILE_FAMILY_NOT_APPLICABLE"
+    for fault, reason in (("future", "DECISION_QUOTE_AFTER_RECEIPT"),
+                          ("contradiction", "DECISION_NATIVE_CLOCK_MISMATCH"),
+                          ("unverified", "DECISION_INPUT_AFTER_CAPTURE")):
+        add(db, fault, change=change("BONOS", STRATEGY_IDS["BONOS"], fault))
+        expected[fault] = reason
+    add(db, "wrong-family", change=change("BONOS", STRATEGY_IDS["LETRAS"]))
+    expected["wrong-family"] = "DECISION_INPUT_AFTER_CAPTURE"
+    db.commit()
+    close.materialize(at=NOW)
+    view = close.read_page(as_of=NOW, offset=0, limit=50)
+    assert view["counts"]["INSUFFICIENT_EVIDENCE"] == 3 * len(expected)
+    assert {r["decision_key"]: r["reason"] for r in view["rows"]} == expected

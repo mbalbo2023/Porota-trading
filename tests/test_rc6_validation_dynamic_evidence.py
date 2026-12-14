@@ -7,6 +7,40 @@ import rc6_validation_dynamic as dynamic
 from rc6_validation_runtime import EXPORT_UNIT, POSTCLOSE_UNIT, scheduler_status
 
 
+def test_iol_multiday_rotation_counts_only_captures_from_publication_day_art(tmp_path, monkeypatch):
+    from rc6_validation_runtime import IDENTITY
+
+    monkeypatch.delenv("POROTA_IOL_SHADOW_CACHE_PATH", raising=False)
+    now = datetime(2026, 12, 9, 3, 1, tzinfo=timezone.utc)
+    release = {key: str(i) * 40 for i, key in enumerate(IDENTITY, 1)}
+    release.update(image_id="sha256:" + "d" * 64, download_receipt_sha256="e" * 64)
+    installed = dict(release, recorded_at="2026-12-08T12:00:00Z")
+    before = "2026-12-09T02:59:59.999999Z"
+    boundary = "2026-12-09T00:00:00-03:00"
+    path = tmp_path / dynamic.IOL_CACHE
+    path.parent.mkdir()
+    row = {"market": "BCBA", "term": "t1", "asset_type": "ACCIONES", "currency": "ARS",
+           "state": "READY", "source": "IOL_REST", "captured_at": before,
+           "quote": {"provider_observed_at": before, "last": 10}}
+    payload = {"source": "IOL_REST", "mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
+               "market": "BCBA", "term": "t1", "refreshed_at": now.isoformat(),
+               "progress": {"generation_started_at": "2026-12-08T16:00:00Z", "release": release,
+                            "scheduled": 2, "scheduled_symbols": ["GGAL", "PAMP"], "cycle_id": 1,
+                            "universe_fingerprint": sha256(b"GGAL,PAMP").hexdigest()[:16]},
+               "symbols": [dict(row, symbol="GGAL"), dict(row, symbol="PAMP")]}
+    path.write_text(json.dumps(payload))
+    prior = dynamic._iol_coverage(tmp_path, now=now, release=installed)
+    assert (prior["observed"], prior["previous_keys"], prior["missing_keys"]) == (0, 2, 2)
+
+    # The last trade can be older. M2 measures when the response was received.
+    payload["symbols"][1]["captured_at"] = boundary
+    path.write_text(json.dumps(payload))
+    current = dynamic._iol_coverage(tmp_path, now=now, release=installed)
+    assert (current["observed"], current["previous_keys"], current["missing_keys"]) == (1, 1, 1)
+    assert current["observed_at"] == now.isoformat()
+    assert datetime.fromisoformat(current["last_capture_at"]) == datetime.fromisoformat(boundary)
+
+
 def test_iol_coverage_counts_only_unique_valid_scheduled_keys_of_the_same_generation(tmp_path):
     from rc6_validation_runtime import IDENTITY
 

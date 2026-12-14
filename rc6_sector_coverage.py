@@ -116,6 +116,24 @@ def _scan_row(key, record, mapping, now, parents, debt_input):
                 reason="PENDING_LIVE_EVALUATION", missing=missing)
 
 
+def _stream_holds(scanner):
+    """Match IOLMarketGateway.refresh_scope using only scanner identities."""
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_iol_market_data import iol_trade_stream_key
+
+    by_transport, blocked = defaultdict(list), {}
+    for key in scanner:
+        try:
+            by_transport[iol_trade_stream_key(key)].append(key)
+        except IOLRestError:
+            blocked[key] = ("IOL_MARKET_IDENTITY_UNSUPPORTED", "EXACT_PRIMARY_IDENTITY")
+    for keys in by_transport.values():
+        if len(keys) > 1:
+            for key in keys:
+                blocked[key] = ("IOL_STREAM_AMBIGUOUS_IDENTITY", "UNIQUE_STREAM_IDENTITY")
+    return blocked
+
+
 def _census(now, inventory, scanner, references, mapping, physical, routes, causes, *, debt_input=None):
     from rc6_iol_market_data import MARKETS
     # EOD has just one label per venue and symbol. Multiple settlements
@@ -124,6 +142,7 @@ def _census(now, inventory, scanner, references, mapping, physical, routes, caus
     for symbol, family, market, currency, _ in references:
         wires[symbol, MARKETS[market]].add((family, currency))
     ambiguous = {wire for wire, identities in wires.items() if len(identities) > 1}
+    stream_holds = _stream_holds(scanner)
     stats = defaultdict(lambda: dict.fromkeys(COUNTS, 0))
     rows, resolutions, holds, gaps = [], Counter(), Counter(), Counter()
     parents = defaultdict(list)
@@ -165,9 +184,13 @@ def _census(now, inventory, scanner, references, mapping, physical, routes, caus
             counts["ambiguous"] += 1
             counts["scanner_ambiguous"] += int(scanning)
             route = "AMBIGUOUS"
-            values.update(entry="HOLD", reason="EOD_AMBIGUOUS_IDENTITY",
-                          missing="UNIQUE_FAMILY_AND_CURRENCY")
+            values["daily_hold"] = "EOD_AMBIGUOUS_IDENTITY"
+            if not scanning:
+                values.update(entry="HOLD", reason=values["daily_hold"], missing="UNIQUE_FAMILY_AND_CURRENCY")
         if scanning:
+            if key in stream_holds:
+                reason, missing = stream_holds[key]
+                values.update(entry="HOLD", reason=reason, missing=missing)
             if values["entry"] == "HOLD":
                 counts["scanner_hold"] += 1
                 holds[values["reason"]] += 1

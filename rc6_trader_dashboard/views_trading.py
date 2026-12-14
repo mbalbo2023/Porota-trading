@@ -375,7 +375,7 @@ def fund_paper_status(p):
     def symbol_details(item):
         from datetime import date
         from rc6_scheduler_snapshot import instant
-        from rc6_fund_nav_history import nav_text, valid_nav_clock
+        from rc6_fund_nav_history import nav_text, valid_nav_attempt_kind, valid_nav_clock
         from .projection import TZ
 
         observed = instant(at)
@@ -415,6 +415,24 @@ def fund_paper_status(p):
                           nav_provider_at_reason="El recibo no acredita la hora nativa del valor.")
         attrs = "".join(f" data-fci-{key.replace('_', '-')}='{e(item.get('source') if key == 'source' else value)}'" for key, value in values.items()
                         if not key.endswith("_reason") and value is not None)
+        attempt = instant(item.get("nav_attempt_at"))
+        stage, result = item.get("nav_attempt_stage"), item.get("nav_attempt_state")
+        rejection = item.get("nav_attempt_reason")
+        attempt_details = ""
+        if (attempt and attempt <= observed and (read is None or read <= attempt)
+                and valid_nav_attempt_kind(stage, result, rejection)):
+            labels = {"BARS_OBSERVED": "Histórico recibido con barras.", "NO_BARS_RETURNED": "Respuesta sin barras.",
+                      "HISTORY_NOT_FOUND": "Histórico no encontrado.", "SYMBOL_NOT_FOUND": "Símbolo no encontrado.",
+                      "READ_FAILED": "Lectura fallida.", "DEFERRED": "Lectura diferida por la fuente compartida."}
+            attrs += (f" data-fci-nav-attempt-at='{e(attempt.isoformat())}' data-fci-nav-attempt-stage='{e(stage)}'"
+                      f" data-fci-nav-attempt-state='{e(result)}'")
+            if rejection:
+                attrs += f" data-fci-nav-attempt-reason='{e(rejection)}'"
+            attempt_details = definition_list(
+                {"attempt": attempt.isoformat(), "stage": "Histórico diario" if stage == "DAILY_BARS" else "Identidad del fondo",
+                 "outcome": reasons[rejection] if rejection else labels[result]},
+                fields("attempt|Último intento de lectura IOL|time;stage|Etapa de consulta;outcome|Resultado del intento"))
+
         def day_field(key):
             try:
                 return date.fromisoformat(item.get(key))
@@ -440,10 +458,10 @@ def fund_paper_status(p):
                                       fields("expected|Fecha de valuación pendiente;lifecycle|Estado en el ledger PAPER"))
         native_fields = ("nav_value|Valor cuotaparte (ARS);nav_provider_at|Hora nativa de la cuotaparte|time;"
                          if "nav_value" in values else "")
-        return (f"<div{attrs}>" + waiting + definition_list(values, fields(
+        return (f"<div{attrs}>" + waiting + attempt_details + definition_list(values, fields(
             "source|Fuente de la cuotaparte;nav_valuation_date|Fecha de valuación;" + native_fields +
             "nav_known_at|Primera recepción del valor|time;"
-            "last_read_at|Última consulta del histórico|time;redemption_business_days|Plazo de rescate IOL (días hábiles)|count;"
+            "last_read_at|Última consulta del histórico aceptada|time;redemption_business_days|Plazo de rescate IOL (días hábiles)|count;"
             "redemption_known_at|Plazo de rescate conocido desde|time")) + "</div>")
 
     results = tick.get("instrument_results")

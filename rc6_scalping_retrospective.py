@@ -114,6 +114,11 @@ CREATE TABLE IF NOT EXISTS scalping_audit_evaluations(
 CREATE TABLE IF NOT EXISTS scalping_audit_claims(
  run_id INTEGER NOT NULL, k TEXT NOT NULL, cycle_id INTEGER NOT NULL,
  PRIMARY KEY(run_id,k,cycle_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS scalping_audit_cycle_links(
+ dataset TEXT NOT NULL, source_dev INTEGER NOT NULL, source_inode INTEGER NOT NULL,
+ k TEXT NOT NULL, source_sha256 TEXT NOT NULL, source_rowid INTEGER NOT NULL,
+ attempted_at TEXT NOT NULL, completed_at TEXT NOT NULL, run_id INTEGER NOT NULL,
+ PRIMARY KEY(dataset,source_dev,source_inode,k,source_sha256)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS scalping_audit_details(
  run_id INTEGER NOT NULL, source_id INTEGER NOT NULL, evaluated_at TEXT NOT NULL,
  k TEXT NOT NULL, record TEXT NOT NULL,
@@ -500,7 +505,52 @@ def _chunk(out, read, run, aggregate, deadline):
     return scanned, "ROW_OR_TIME_BUDGET" if run["stage"] in {"CYCLES", "CANDIDATES"} else None
 
 
-def _records(out, run, table, order):
+def _archive_cycle_links(out, run):
+    """Keep compact witnesses in the learning DB, never copies of native payloads."""
+    # Only a complete, published cohort may attest a unique, reconciled cycle.
+    # The same source row can be present at many closes. Keep one witness per
+    # hash and preserve conflicting attestations instead of overwriting them.
+    out.execute("""INSERT INTO scalping_audit_cycle_links
+        SELECT ?,?,?,j.k,c.source_sha256,c.source_id,c.attempted_at,
+               json_extract(c.record,'$.completed_at'),j.run_id
+        FROM scalping_audit_claims j
+        JOIN scalping_audit_evaluations e ON e.run_id=j.run_id AND e.k=j.k
+        JOIN scalping_audit_cycles c ON c.run_id=j.run_id AND c.source_id=j.cycle_id
+        WHERE j.run_id=? AND e.claim_count=1 AND e.candidate_count=1 AND e.invalid_claim_count=0
+          AND json_type(c.record,'$.incomplete')='false'
+          AND json_type(c.record,'$.pre_evaluation_exclusions')='array'
+        ON CONFLICT DO NOTHING""", (run["dataset"], run["source_dev"], run["source_inode"], run["id"]))
+
+
+def _historical_links(out, run, counts, days):
+    """Supplement, never replace, the native census after its cycles rotate."""
+    visible = {r[0] for r in out.execute("SELECT k FROM scalping_audit_details WHERE run_id=?", (run["id"],))}
+    links = {}
+    for row in out.execute("""SELECT h.k,h.run_id,h.source_rowid,h.source_sha256,h.attempted_at,
+            h.completed_at,e.day,COUNT(*) AS witnesses
+        FROM scalping_audit_cycle_links h
+        JOIN scalping_audit_evaluations e ON e.run_id=? AND e.k=h.k
+        JOIN scalping_audit_publications p ON p.run_id=h.run_id AND p.published_sha256 IS NOT NULL
+        WHERE h.dataset=? AND h.source_dev=? AND h.source_inode=? AND h.run_id<? AND h.completed_at<=?
+          AND e.candidate_count=1 AND e.claim_count=0 AND e.invalid_claim_count=0 GROUP BY h.k""",
+        (run["id"], run["dataset"], run["source_dev"], run["source_inode"], run["id"], run["cutoff"])):
+        unique = row["witnesses"] == 1
+        label = "historically_linked_candidates" if unique else "historical_conflicts"
+        counts[label] += 1
+        days[row["day"]][label] += 1
+        if unique and row["k"] in visible:
+            links[row["k"]] = {name: row[name] for name in
+                ("run_id", "source_rowid", "source_sha256", "attempted_at", "completed_at")}
+    for group in (counts, *days.values()):
+        group.setdefault("historically_linked_candidates", 0)
+        group.setdefault("historical_conflicts", 0)
+        group["unlinked_after_history"] = group["unlinked_candidate_rows"] - group["historically_linked_candidates"]
+        if group["unlinked_after_history"] < group["historical_conflicts"]:
+            raise ValueError("SCALPING_RETROSPECTIVE_ROW_ACCOUNTING_FAILED")
+    return links
+
+
+def _records(out, run, table, order, *, history=None):
     records, consumed = [], 0
     for row in out.execute(f"SELECT * FROM {table} WHERE run_id=? ORDER BY {order} LIMIT ?", (run["id"], MAX_DETAIL)):
         encoded = row["record"]
@@ -525,6 +575,8 @@ def _records(out, run, table, order):
                     if record.get("evaluated_at") == value["evaluated_at"] and tuple(value["identity"]) in {tuple(k) for k in record.get("evaluated", [])}:
                         value["cycle_attempts"].append(record["attempted_at"])
                 value["cycle_attempts_truncated"] = len(value["cycle_attempts"]) < linked[0]
+            if history and row["k"] in history:
+                value["historical_cycle_link"] = history[row["k"]]
         else:
             value.update(source_rowid=row["source_id"], source_sha256=row["source_sha256"])
         size = len(_encode(value).encode())
@@ -604,7 +656,9 @@ def _report(out, run, aggregate, at, reason):
         counts.setdefault(name, 0)
     if reason:
         issues[reason] += 1
-    candidates, candidate_bytes = _records(out, run, "scalping_audit_details", "evaluated_at DESC,source_id DESC")
+    history = _historical_links(out, run, counts, days) if run["stage"] == "DONE" else None
+    candidates, candidate_bytes = _records(out, run, "scalping_audit_details", "evaluated_at DESC,source_id DESC",
+                                          history=history)
     cycles, cycle_bytes = _records(out, run, "scalping_audit_cycles", "source_id DESC")
     complete = run["stage"] == "DONE"
     raw_candidates = counts["candidate_rows"] + counts["future_candidate_rows_excluded"] + counts["invalid_candidate_clock_rows"]
@@ -637,6 +691,7 @@ def _report(out, run, aggregate, at, reason):
             "snapshot_consistency": "PINNED_UPPER_IDS_AND_FROZEN_CYCLE_CLAIMS",
             "working_state_retention": "CURRENT_COHORT_AND_LAST_PUBLISHED_COMPLETE_ONLY",
             "historical_summary_retention": "RUN_AGGREGATES_MANIFESTS_AND_PUBLICATION_HASHES",
+            "historical_cycle_join": "UNIQUE_PUBLISHED_WITNESS_FOR_UNLINKED_NATIVE_ROWS_ONLY",
             "candidate_rows_scanned": run["candidate_scanned"], "cycle_upper_rowid": run["cycle_upper"],
             "cycle_source_rows": run["cycle_expected"], "cycle_rows_scanned": run["cycle_scanned"],
             "row_accounting": {
@@ -705,6 +760,8 @@ def _confirm_publication(out, run, report, digest, deadline):
             (digest, report["known_at"], run["id"], digest))
         if updated.rowcount != 1:
             raise ValueError("SCALPING_RETROSPECTIVE_PREPARED_REPORT_UNVERIFIED")
+        if run["stage"] == "DONE":
+            _archive_cycle_links(out, run)
         keep = [run["id"]]
         if run["stage"] != "DONE":
             previous = out.execute("""SELECT MAX(r.id) FROM scalping_audit_runs r

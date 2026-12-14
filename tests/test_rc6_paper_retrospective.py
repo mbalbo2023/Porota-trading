@@ -1,4 +1,5 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from hashlib import sha256
 import json
 import sqlite3
@@ -53,6 +54,199 @@ def read_report(summary):
     raw = Path(summary["path"]).read_bytes()
     assert sha256(raw).hexdigest() == summary["sha256"]
     return json.loads(raw)
+
+
+def test_atomic_sample_after_position_insert_is_linked_without_rewriting_the_ledger(tmp_path, monkeypatch):
+    """Exercise the two actual writes inside the broker's offline BUY transaction."""
+    from be_paper_engine import PaperBroker, PaperStore
+    from test_rc6_performance_runtime import AT as opened, quote
+
+    monkeypatch.setenv("PAPER_SECTOR_CONCENTRATION_POLICY", "OBSERVATION_ONLY")
+    monkeypatch.setenv("PAPER_HISTORICAL_CANDLE_SHADOW", "OFF")
+    store = PaperStore(str(tmp_path / "simulation.db"))
+    tick = opened + timedelta(seconds=1)
+
+    def clock():
+        nonlocal tick
+        tick += timedelta(microseconds=100)
+        return tick.isoformat()
+
+    broker = PaperBroker(store, clock_fn=clock, signal_min_samples=3,
+                         score_threshold=".50", ai_mode="OFF", daily_loss_pct="100")
+    for i in range(6):
+        q = quote(str(95+i), opened + timedelta(minutes=i-5))
+        store.add_quote(q)
+    broker.on_quote(q)
+    with store.connect() as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        before = db.total_changes
+        position_json, sample_json = db.execute("""SELECT p.features_json,s.features_json FROM
+            paper_positions p JOIN paper_learning_samples s USING(paper_id)""").fetchone()
+        assert "financial_admission_snapshot_key" not in json.loads(position_json)
+        digest = json.loads(sample_json)["financial_admission_snapshot_sha256"]
+        out = retrospective._build(retrospective.Reader(db), {"dataset_id":"offline"}, tick, store.path)
+        row, = out["operations"]
+        entry = row["entry_assessment"]
+        assert entry["state"] == "RECORDED_ATOMIC_ADMISSION"
+        assert entry["atomic_admission_sha256"] == digest
+        assert entry["admission_at"] == row["opened_at"] < entry["captured_at"]
+        assert entry["edge_state"] == "NO_VERIFICADO" and db.total_changes == before
+
+
+@pytest.mark.parametrize("fault", ["digest", "identity", "admission", "future", "conflict", "mode", "missing",
+                                   "malformed_sample", "oversize_sample", "missing_table"])
+def test_mutable_approval_cannot_overwrite_a_rejected_atomic_sample(native, fault):
+    from be_paper_engine import Quote, _atomic_admission_snapshot, _insert_evidence_snapshot
+    _, store = native
+    opened = "2026-12-01T15:00:00+00:00"
+    captured = "2026-12-01T15:00:01+00:00"
+    q = Quote("GGAL", "ACCIONES", "INMEDIATA", *(Decimal(n) for n in (100,99,100,10,10)),
+              opened, currency="ARS", market="BYMA", metadata_source="TEST")
+    with store.connect() as db:
+        position(db, "lot", opened=opened, closed=None)
+        db.execute("""INSERT INTO trade_gate_evaluations VALUES(NULL,?,'gate','GGAL','APPROVE',
+            'NOT_USED','APPROVE','OPENED_SIMULATED','ok','lot','{}')""", (opened,))
+        atomic = _atomic_admission_snapshot(q, {"native_decision_key":"gate"}, "lot", opened, captured, ".8")
+        if fault == "identity":
+            atomic["quote_used"]["settlement"] = "A-24HS"
+        if fault == "admission":
+            atomic["admission_at"] = "2026-12-01T14:59:59+00:00"
+        if fault == "future":
+            atomic["entry_fill_recorded_at"] = atomic["captured_at"] = (AT + timedelta(seconds=1)).isoformat()
+        if fault == "mode":
+            atomic["runtime"]["real_money_authorized"] = True
+        digest = _insert_evidence_snapshot(db, atomic) if fault != "missing" else "a"*64
+        link = {"financial_admission_snapshot_key": atomic["decision_key"],
+                "financial_admission_snapshot_sha256": "c"*64 if fault == "digest" else digest}
+        db.execute("""INSERT INTO paper_learning_samples VALUES('lot','PRODUCTION_PAPER','TEST',?,?,NULL,NULL,NULL,NULL)""",
+                   (opened, json.dumps(link)))
+        if fault == "conflict":
+            link["financial_admission_snapshot_sha256"] = "c"*64
+            db.execute("UPDATE paper_positions SET features_json=?", (json.dumps(link),))
+        if fault == "malformed_sample":
+            db.execute("UPDATE paper_learning_samples SET features_json='{'")
+        if fault == "oversize_sample":
+            db.execute("UPDATE paper_learning_samples SET features_json=?", (json.dumps(link) + " "*65536,))
+        if fault == "missing_table":
+            db.execute("DROP TABLE decision_evidence_snapshots")
+    entry = read_report(retrospective.materialize(at=AT))["operations"][0]["entry_assessment"]
+    assert entry["reason"] == ("ENTRY_ATOMIC_RECEIPT_NOT_RETAINED" if fault in {"missing", "missing_table"}
+                               else "ENTRY_ATOMIC_RECEIPT_UNRECONCILED")
+    assert entry["correctness"] == "NO_VERIFICADO" and entry["gate_receipts"]
+
+
+def _fund_history(db, symbol, *, redeemed):
+    """Synthetic ARS allocation. Only a completed redemption contributes to realized PnL."""
+    import rc6_fund_paper_runtime as funds
+    from rc6_fund_nav_history import observed_iol_redemption_terms
+    from rc6_paper_family_lifecycle import PaperFundTerms, fund_subscription_detail
+
+    start = "2026-12-09T13:00:00-03:00"
+    key = funds.PREFIX + "2026-12-09:" + symbol
+    policy = funds.NATIVE_PAPER_POLICY
+    terms = PaperFundTerms(symbol, "FCI", "ARS", "BCBA", "INMEDIATA", "IOL_NATIVE_SYMBOL_PAPER_V2",
+                           paper_subscription_policy="INTERNAL_RISK_BUDGET_BY_AMOUNT")
+    paid = Decimal("1000")
+    entry = dict(schema=funds.NATIVE_SCHEMA, currency="ARS", market="BCBA", symbol=symbol,
+                 real_routes_used=[], paper_policy=policy, paper_policy_sha256=funds.digest(policy),
+                 dataset_id=funds.identity_from_connection(db)["dataset_id"],
+                 redemption_terms=observed_iol_redemption_terms(symbol, "ARS", start))
+
+    def mark(day, nav):
+        return {"nav":nav, "valuation_date":day, "reference":"a"*64 + ":" + symbol + ":" + day,
+                "provider_bar_at":day+"T19:10:00-03:00", "known_at":day+"T19:12:00-03:00"}
+
+    opening = mark("2026-12-09", "10")
+    allocation = funds._native_allocation(paid, opening, policy)
+    at = "2026-12-10T12:00:00-03:00"
+    rows = [
+        ("SUBSCRIBE_REQUESTED", start, "-1000", fund_subscription_detail(terms, paid) | {"fci_entry_v1":entry}),
+        ("PENDING", at, "0", funds._native_event_detail(entry)),
+        ("NAV_APPLIED", at, "0", funds._native_event_detail(entry, mark=opening)),
+        ("SETTLED", at, "0", funds._native_event_detail(entry, mark=opening, **allocation))]
+    if redeemed:
+        rows.extend([
+            ("REDEEM_REQUESTED", at, "0", funds._native_event_detail(entry, units=allocation["units"])),
+            ("REDEEMED", "2026-12-11T12:00:00-03:00", "1100", funds._native_event_detail(
+                entry, mark=mark("2026-12-10", "11"), units=allocation["units"],
+                redemption_fee_ars="0", rounding_cash_ars="0"))])
+    db.execute("INSERT INTO paper_family_lifecycle VALUES(?,'FCI',?,'ARS',?,?,?,'{}')",
+               (key, symbol, rows[-1][0], rows[-1][1], "100" if redeemed else "-1000"))
+    previous = None
+    for state, stamp, amount, detail in rows:
+        db.execute("INSERT INTO paper_family_lifecycle_events VALUES(?,?,'FCI',?,?,?,?,?)",
+                   (key+":"+state,key,previous,state,amount,stamp,json.dumps(detail)))
+        previous = state
+    assert funds.validate_native_lifecycle(db, key, rows[-1][1])["state"] == rows[-1][0]
+
+
+def _valuation(db, value, at):
+    db.execute("""INSERT INTO paper_equity_by_currency VALUES(NULL,?,'ARS','0','0','0','0','0','0',?,'0')""",
+               (at.isoformat(), str(value)))
+
+
+def test_specialized_realized_paper_net_requires_native_events_and_same_currency_valuation(native):
+    _, store = native
+    at = datetime(2026, 12, 11, 20, tzinfo=timezone.utc)
+    with store.connect() as db:
+        position(db, "lot", opened="2026-12-09T17:00:00+00:00", closed="2026-12-09T18:00:00+00:00")
+        _fund_history(db, "IOLCAMA", redeemed=True)
+        _fund_history(db, "IOLPORA", redeemed=False)
+
+    def totals():
+        return read_report(retrospective.materialize(at=at))["totals"]
+
+    assert totals()["account_net_state"] == "NO_VERIFICADO"
+    for value, stamp in ((103, at-timedelta(days=1)), (104, at)):
+        with store.connect() as db:
+            _valuation(db, value, stamp)
+        assert totals()["account_realized_net_by_currency"] is None
+    with store.connect() as db:
+        _valuation(db, 103, at)
+    report = totals()
+    assert report["account_net_state"] == "RECONCILED_PAPER_REALIZED"
+    assert Decimal(report["account_realized_net_by_currency"]["ARS"]) == 103
+    assert Decimal(report["specialized_proof"]["ARS"]["fund_cash_effect"]) == -900
+    assert Decimal(report["specialized_proof"]["ARS"]["fund_realized"]) == 100
+    with store.connect() as db:
+        db.execute("UPDATE paper_family_lifecycle_events SET amount='1101' WHERE to_state='REDEEMED'")
+    assert totals()["account_net_state"] == "NO_VERIFICADO"
+    assert totals()["spot_realized_net_by_currency"] == {"ARS":"3"}
+
+
+def test_missing_specialized_table_does_not_imply_no_specialized_trades(native):
+    _, store = native
+    with store.connect() as db:
+        position(db, "lot", opened="2026-12-01T17:00:00+00:00", closed="2026-12-01T18:00:00+00:00")
+        db.execute("DROP TABLE paper_fi_cash_entries")
+    totals = read_report(retrospective.materialize(at=AT))["totals"]
+    assert totals["account_net_state"] == "NO_VERIFICADO"
+    assert totals["account_realized_net_by_currency"] is None
+    assert totals["spot_realized_net_by_currency"] == {"ARS":"3"}
+
+
+def test_matured_paper_repo_net_counts_interest_less_fees_only(tmp_path):
+    from au_fee_schedule import CAUCION_PAPER_FEE_AUTHORITY
+    from be_paper_engine import PaperStore
+    from bt_caucion_paper import CaucionBook, CaucionOffer
+
+    store = PaperStore(str(tmp_path/"simulation.db"))
+    book = CaucionBook(store)
+    offer = CaucionOffer(instrument_id="CAUCION-PAPER-TEST", currency="ARS",
+        annual_rate_fraction=Decimal(".365"), start_date="2026-08-28", maturity_at="2026-08-31T15:00:00-03:00",
+        quoted_at="2026-08-28T11:00:00-03:00", available_principal=Decimal("100000"),
+        minimum_principal=Decimal("100"), principal_step=Decimal("1"), day_count_basis=365,
+        fee_payment="MATURITY", paper_fill_policy="CONSERVATIVE_NOTIONAL_CAP",
+        metadata_source="CONTRACT_EVIDENCE_V2:SYNTHETIC_TEST_ONLY", fee_authority=CAUCION_PAPER_FEE_AUTHORITY)
+    book.place(offer, 1000, "paper", offer.quoted_at, lambda *_: Decimal(2000))
+    book.settle_due(offer.maturity_at)
+    net = book.cash_effect("ARS", AT)
+    with store.connect() as db:
+        _valuation(db, net, AT)
+        db.execute("PRAGMA query_only=ON")
+        out = retrospective._build(retrospective.Reader(db), {"dataset_id":"offline"}, AT, store.path)
+    assert Decimal(out["totals"]["account_realized_net_by_currency"]["ARS"]) == net
 
 
 def test_all_retained_months_partial_fills_and_open_position_reconcile_without_duplicate_pnl(native):

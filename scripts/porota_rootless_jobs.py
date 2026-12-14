@@ -754,8 +754,26 @@ def native_eod_receipt(raw, source_sha):
             and result.get("source") == "IOL_REST" and result.get("scope") == "NATIVE_IOL_SYMBOL_MARKET_DAILY"
             and result.get("state") in {"DEFERRED", "NO_VERIFICADO", "NATIVE_BARS_OBSERVED"}, "NATIVE_EOD_RELEASE_RECEIPT_UNVERIFIED")
     if result["state"] == "DEFERRED":
-        require(result.get("reason") == "IOL_EOD_PRODUCER_BUSY" and result.get("attempted_this_run") == 0,
+        fields = {"schema", "source", "scope", "state", "reason", "attempted_this_run"}
+        require(type(result.get("attempted_this_run")) is int and result["attempted_this_run"] == 0,
                 "NATIVE_EOD_RELEASE_RECEIPT_UNVERIFIED")
+        if result.get("reason") == "SHARED_COOLDOWN":
+            # Validate at the recorded observation time, including on later
+            # evidence reads. A prior release can attest only the pause.
+            fields.update({"source_sha", "prior_source_sha", "prior_receipt_sha256", "http_status",
+                           "prior_known_at", "observed_at", "resume_after"})
+            prior, observed, until = (instant(result.get(k)) for k in ("prior_known_at", "observed_at", "resume_after"))
+            require(set(result) == fields and result["source_sha"] == source_sha
+                    and all(isinstance(result[k], str) and re.fullmatch("[0-9a-f]{40}", result[k])
+                            for k in ("source_sha", "prior_source_sha"))
+                    and isinstance(result["prior_receipt_sha256"], str)
+                    and re.fullmatch("[0-9a-f]{64}", result["prior_receipt_sha256"])
+                    and type(result["http_status"]) is int and result["http_status"] in (401, 403, 429)
+                    and prior and observed and until and prior <= observed < until
+                    and (until - prior).total_seconds() <= 86400, "NATIVE_EOD_RELEASE_RECEIPT_UNVERIFIED")
+        else:
+            require(set(result) == fields and result["reason"] == "IOL_EOD_PRODUCER_BUSY",
+                    "NATIVE_EOD_RELEASE_RECEIPT_UNVERIFIED")
     else:
         required, verified = result.get("required_native_series"), result.get("verified_native_series")
         require(result.get("source_sha") == source_sha and type(required) is int and type(verified) is int

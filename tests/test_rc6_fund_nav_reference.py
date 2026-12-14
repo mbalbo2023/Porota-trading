@@ -10,6 +10,7 @@ import pytest
 from rc6_fund_nav_history import (NATIVE_NAV_REFERENCE_POLICY, daily_read_due, latest_eligible_nav,
                                  market_capture, observed_history, required_valuation_date)
 from rc6_fund_paper_runtime import _latest_native_mark
+from rc6_iol_daily_bar import normalization_diagnostic
 from rc6_iol_family_reference import _fund_due
 from scripts.rc6_learning_release_refresh import _fci_metadata
 
@@ -141,3 +142,60 @@ def test_nav_availability_does_not_authorize_a_symbol_with_unpublished_redemptio
     assert result["required_nav_ready"] == 1 and result["availability"] == "AVAILABLE"
     assert result["dated_terms_ready"] == 0 and result["symbols"][0]["dated_terms_ready"] is False
     assert result["paper_entry_authority"] is False
+
+
+def release_symbol(tmp_path, monkeypatch, ref, at):
+    (tmp_path / "iol_family_reference_latest.json").write_text(json.dumps(ref))
+    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    summary = _fci_metadata(SimpleNamespace(path=str(tmp_path / "paper.db")), at)
+    assert summary["paper_entry_authority"] is False
+    return summary["symbols"][0]
+
+
+def test_nav_attempt_conflict_does_not_refresh_accepted_history_or_pick_majority(tmp_path, monkeypatch):
+    ref = reference()
+    ref["fci_nav_reads"][SYMBOL]["stage"] = "DAILY_BARS"
+    previous = release_symbol(tmp_path, monkeypatch, ref, AT)
+    assert previous["nav_attempt_at"] == previous["last_read_at"]
+    assert previous["nav_attempt_state"] == previous["last_read_state"] == "BARS_OBSERVED"
+    at = AT + timedelta(days=5)
+    asset = ref["fci_asset_references"][SYMBOL]
+    asset["observed_at"] = (at - timedelta(minutes=1)).isoformat()
+    day = date(2026, 12, 11)
+    stamps = [datetime.fromisoformat(f"{day}T{hour}:00:00-03:00") for hour in (19, 20, 21)]
+    raw = {"symbol": SYMBOL, "market": "BCBA", "total_bars": 3,
+           "bars": [{"datetime": stamp.isoformat(), "timestamp": int(stamp.timestamp()), "close": nav}
+                    for stamp, nav in zip(stamps, (10, 11, 11))]}
+    with pytest.raises(ValueError, match="FCI_DAILY_NAV_CONFLICTING_SAME_DATE") as exc:
+        market_capture(dict(asset, symbol=SYMBOL, type="FCI"), raw, day, day, received_at=at)
+    ref["fci_nav_reads"][SYMBOL] = {
+        "symbol": SYMBOL, "market": "BCBA", "currency": "ARS", "stage": "DAILY_BARS", "state": "READ_FAILED",
+        "attempted_at": at.isoformat(), "reason": "IOL_FUND_DAILY_BARS_UNVERIFIED",
+        "normalization_diagnostic": normalization_diagnostic(raw, str(exc.value))}
+    row = release_symbol(tmp_path, monkeypatch, ref, at)
+    assert row["nav_freshness"] == "NAV_STALE" and row["selected_native_nav_date"] is None
+    assert row["last_read_state"] == "BARS_OBSERVED" and row["latest_nav_date"] == "2026-12-07"
+    assert row["last_read_at"] == previous["last_read_at"] and row["nav_known_at"] == previous["nav_known_at"]
+    assert row["nav_attempt_at"] == at.isoformat() and row["nav_attempt_state"] == "READ_FAILED"
+    assert row["nav_attempt_stage"] == "DAILY_BARS"
+    assert row["nav_attempt_reason"] == "FCI_DAILY_NAV_CONFLICTING_SAME_DATE"
+    ref["fci_nav_reads"][SYMBOL]["normalization_diagnostic"]["specific_validation_reason"] = "PRIVATE_PROVIDER_DATA"
+    row = release_symbol(tmp_path, monkeypatch, ref, at)
+    assert row["nav_attempt_state"] == "READ_FAILED" and "nav_attempt_reason" not in row
+    assert "PRIVATE_PROVIDER_DATA" not in json.dumps(row)
+
+
+@pytest.mark.parametrize("change", [None, {"currency": "USD"}, {"market": "FOREIGN"}, {"symbol": "OTHER"},
+                                   {"state": "UNTRUSTED"}, {"stage": "ASSET_INFO"}, {"response_sha256": "0" * 64},
+                                   {"attempted_at": (AT + timedelta(seconds=1)).isoformat()},
+                                   {"attempted_at": "2026-12-08T12:00:00", "state": "READ_FAILED"},
+                                   {"attempted_at": (AT - timedelta(hours=2)).isoformat(), "state": "READ_FAILED"}])
+def test_invalid_or_absent_nav_attempt_never_changes_dated_observations(tmp_path, monkeypatch, change):
+    ref = reference()
+    if change is None:
+        del ref["fci_nav_reads"]
+    else:
+        ref["fci_nav_reads"][SYMBOL].update({"stage": "DAILY_BARS", **change})
+    row = release_symbol(tmp_path, monkeypatch, ref, AT)
+    assert not any(key.startswith("nav_attempt_") for key in row)
+    assert row["nav_freshness"] == "REQUIRED_NAV_AVAILABLE" and row["last_read_state"] == "BARS_OBSERVED"

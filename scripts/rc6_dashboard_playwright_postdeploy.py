@@ -48,7 +48,8 @@ HISTORICAL_ANNUAL_PATH = "/analitica/anual"
 DETAIL_LIMIT = 60
 DETAIL_CHECKS = ("attempted", "opened", "labels_match", "fields_match", "layout_match", "focus_restored")
 FCI_SOURCE_FIELDS = ("source", "nav_valuation_date", "nav_value", "nav_provider_at", "nav_known_at",
-                     "last_read_at", "redemption_business_days", "redemption_known_at")
+                     "last_read_at", "redemption_business_days", "redemption_known_at",
+                     "nav_attempt_at", "nav_attempt_stage", "nav_attempt_state", "nav_attempt_reason")
 DAILY_RISK_WORKER_ROUTES = frozenset(("/sistema", "/sistema/salud", "/sistema/workers", "/en-vivo/workers"))
 SEMANTIC_PATH = "/__rc6_readonly_source_evidence"
 REPORT_LIMIT = 16 * 1024 * 1024
@@ -1345,9 +1346,10 @@ def audit_fci_paper(page, base_url, receipt, *, installed):
         symbol, code = item.get_attribute("data-fci-symbol"), item.get_attribute("data-fci-reason")
         require(bool(symbol and code) and code not in item.inner_text(), "DASHBOARD_FCI_UNTRANSLATED_REASON")
         values = {"symbol": symbol, "reason": code}
+        details = item.locator("div[data-fci-source],div[data-fci-redemption-known-at],div[data-fci-nav-attempt-at]")
+        source = details.first if details.count() else None
         for key in FCI_SOURCE_FIELDS:
-            values[key] = item.locator("div[data-fci-source],div[data-fci-redemption-known-at]").first.get_attribute(
-                "data-fci-" + key.replace("_", "-")) if item.locator("div[data-fci-source],div[data-fci-redemption-known-at]").count() else None
+            values[key] = source.get_attribute("data-fci-" + key.replace("_", "-")) if source is not None else None
         actual["instruments"].append(values)
     policy = fund.locator("[data-fci-policy]")
     actual["policy"] = policy.get_attribute("data-fci-policy") if policy.count() else None

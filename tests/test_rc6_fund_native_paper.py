@@ -31,6 +31,70 @@ DESCRIPTION = "IOL Cash Management"
 KEY = runtime.PREFIX + OPEN[:10] + ":" + SYMBOL
 
 
+def test_nav_attempt_empty_then_deferred_without_inventing_a_mark(tmp_path):
+    store = PaperStore(str(tmp_path / "paper.db"))
+    at = datetime.fromisoformat("2026-12-12T12:00:00-03:00")
+    history = capture(SYMBOL, "ARS", [], at, description=DESCRIPTION)
+    read = {"symbol": SYMBOL, "market": "BCBA", "currency": "ARS", "stage": "DAILY_BARS",
+            "state": "NO_BARS_RETURNED", "response_sha256": history["last_response_sha256"],
+            "attempted_at": history["last_read_at"]}
+    ref = {"fci_asset_references": {SYMBOL: {"asset": SYMBOL, "market": "BCBA", "currency": "ARS",
+           "description": DESCRIPTION, "observed_at": at.isoformat(), "transport": "IOL_REST"}},
+           "fci_nav_histories": {SYMBOL: history}, "fci_nav_reads": {SYMBOL: read}}
+    report = {}
+    runtime._native_tick(store, at, ref, report)
+    item = report["instrument_results"][0]
+    assert item["nav_attempt_state"] == "NO_BARS_RETURNED" and item["nav_attempt_at"] == at.isoformat()
+    assert item["state"] == "HOLD" and item["real_routes_used"] == []
+    assert "nav_value" not in item and "nav_known_at" not in item and "source" not in item
+    later = at + timedelta(minutes=5)
+    ref["fci_nav_reads"][SYMBOL] = {
+        "symbol": SYMBOL, "market": "BCBA", "requested_currency": "ARS", "stage": "ASSET_INFO",
+        "state": "DEFERRED", "scope": "SHARED_SOURCE", "retry_policy": "NEXT_NORMAL_COLLECTOR_TICK",
+        "reason": "PRIVATE_PROVIDER_DATA", "attempted_at": later.isoformat()}
+    runtime._native_tick(store, later, ref, report)
+    deferred = report["instrument_results"][0]
+    assert deferred["nav_attempt_at"] == later.isoformat() and deferred["nav_attempt_stage"] == "ASSET_INFO"
+    assert deferred["nav_attempt_state"] == "DEFERRED" and deferred["code"] == item["code"]
+    assert "PRIVATE_PROVIDER_DATA" not in json.dumps(report)
+    ref["fci_nav_reads"] = []
+    runtime._native_tick(store, later, ref, report)
+    legacy = report["instrument_results"][0]
+    assert "nav_attempt_at" not in legacy and legacy["code"] == item["code"]
+    assert legacy["redemption_known_at"] == item["redemption_known_at"]
+
+
+def test_nav_attempt_duplicate_success_does_not_displace_symbols_from_a_full_tick(tmp_path, monkeypatch):
+    store = PaperStore(str(tmp_path / "paper.db"))
+    lifecycle.FamilyPaperExecutor(store)
+    monkeypatch.setattr(operator, "OPERATOR_DIR_RUNTIME", tmp_path / "missing")
+    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    at = datetime.fromisoformat("2026-12-12T12:00:00.123456-03:00")
+    assets, histories, reads = {}, {}, {}
+    for i in range(64):
+        symbol = f"FUND{i:036d}"
+        assets[symbol] = {"asset": symbol, "market": "BCBA", "currency": "ARS", "transport": "IOL_REST",
+                          "description": symbol, "observed_at": at.isoformat()}
+        stamp = (at - timedelta(days=1)).replace(microsecond=0)
+        histories[symbol] = capture(symbol, "ARS", [bar(stamp, "123456789012345678.1234567890123456")], at,
+                                    description=symbol)
+        reads[symbol] = {"symbol": symbol, "market": "BCBA", "currency": "ARS", "stage": "DAILY_BARS",
+                         "attempted_at": at.isoformat(), "state": "BARS_OBSERVED",
+                         "response_sha256": histories[symbol]["last_response_sha256"]}
+    reads[symbol].update(state="READ_FAILED", reason="IOL_FUND_DAILY_BARS_UNVERIFIED")
+    (tmp_path / "iol_family_reference_latest.json").write_text(json.dumps({
+        "schema": "rc6-iol-family-reference-v1", "source": "IOL_REST", "decision_effect": "OBSERVE_ONLY",
+        "real_money_authorized": False, "fci_asset_references": assets, "fci_nav_histories": histories,
+        "fci_nav_reads": reads}))
+    report = runtime.run_tick(store, at)
+    assert len(report["instrument_results"]) == 64 and "truncated_instruments" not in report
+    assert all(item["last_read_at"] == at.isoformat() for item in report["instrument_results"])
+    assert report["instrument_results"][-1]["nav_attempt_state"] == "READ_FAILED"
+    with store.connect() as db:
+        row = db.execute("SELECT detail FROM paper_events WHERE event_type='FCI_PAPER_TICK'").fetchone()
+        assert json.loads(row[0])["instrument_results"] == report["instrument_results"]
+
+
 @pytest.fixture
 def native(tmp_path, monkeypatch):
     if os.geteuid() != 0:

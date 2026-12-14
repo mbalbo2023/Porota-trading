@@ -772,7 +772,14 @@ def read_page(*, as_of, offset, limit=10, db_path=None, root=None, session=None,
         if ((rules is not None and rules not in RULE_VERSIONS) or
                 (revision is not None and (type(revision) is not int or not 1 <= revision < 2**63))):
             raise SnapshotError("INVALID_LEARNING_CUT")
-        stat = checked_path(source).stat()
+        source = checked_path(source)
+        stat = source.stat()
+        # The same SQLite inode can contain a new PAPER dataset. Bind the
+        # comparison panel to its workspace just as the profile results are.
+        with source_reader(source) as native:
+            dataset = identity_from_connection(native)["dataset_id"]
+        if not os.path.samestat(stat, source.stat()):
+            raise SnapshotError("PAPER_SOURCE_REPLACED")
         with closing(sqlite3.connect(checked_path(path).as_uri() + "?mode=ro", uri=True, timeout=.2)) as c:
             c.row_factory = sqlite3.Row
             deadline = time.monotonic() + .25
@@ -781,11 +788,11 @@ def read_page(*, as_of, offset, limit=10, db_path=None, root=None, session=None,
             c.execute("BEGIN")
             cutoff = _clock(as_of).isoformat()
             cut = c.execute("""SELECT h.id,h.session,h.rules,v.* FROM closures h JOIN close_revisions v ON v.closure_id=h.id
-                         WHERE h.source_dev=? AND h.source_inode=? AND h.rules IN (?,?,?)
+                         WHERE h.source_dev=? AND h.source_inode=? AND h.dataset=? AND h.rules IN (?,?,?)
                          AND v.completed_at<=? AND (? IS NULL OR h.session=?) AND (? IS NULL OR h.rules=?)
                          AND (? IS NULL OR v.revision=?)
                          ORDER BY h.session DESC,h.rules DESC,v.revision DESC LIMIT 1""",
-                         (stat.st_dev, stat.st_ino, *RULE_VERSIONS, cutoff, session, session,
+                         (stat.st_dev, stat.st_ino, dataset, *RULE_VERSIONS, cutoff, session, session,
                           rules, rules, revision, revision)).fetchone()
             attempt = c.execute("SELECT * FROM attempts WHERE id=1 AND attempted_at<=?", (cutoff,)).fetchone()
             issue = (f" · Intento de la rueda {attempt['session']} · {attempt['error']}"

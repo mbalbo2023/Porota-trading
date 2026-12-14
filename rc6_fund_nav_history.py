@@ -65,6 +65,44 @@ def same_day_nav_conflict(read, symbol, currency, at):
         return False
 
 
+def valid_nav_attempt_kind(stage, state, reason=None):
+    """The only detailed rejection published is a verified same-date conflict."""
+    if reason is not None:
+        return (stage, state, reason) == ("DAILY_BARS", "READ_FAILED", SAME_DAY_NAV_CONFLICT)
+    return ((stage == "DAILY_BARS" and state in ("BARS_OBSERVED", "NO_BARS_RETURNED", "HISTORY_NOT_FOUND",
+                                                "READ_FAILED", "DEFERRED"))
+            or (stage == "ASSET_INFO" and state in ("SYMBOL_NOT_FOUND", "READ_FAILED", "DEFERRED")))
+
+
+def nav_attempt(read, symbol, currency, at, history):
+    """Describe the latest collector attempt separately from the validated history, if any."""
+    if (not isinstance(read, dict) or (read.get("symbol"), read.get("market")) != (symbol, "BCBA")
+            or not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol) or currency not in CURRENCIES):
+        return {}
+    stage, state = read.get("stage"), read.get("state")
+    if (not valid_nav_attempt_kind(stage, state)
+            or read.get("currency" if stage == "DAILY_BARS" else "requested_currency") != currency
+            or read.get("currency", currency) != currency or read.get("requested_currency", currency) != currency):
+        return {}
+    try:
+        stamp = aware_datetime(read["attempted_at"])
+        if stamp > at or (history is not None and stamp < aware_datetime(history["last_read_at"])):
+            return {}
+        if state in ("BARS_OBSERVED", "NO_BARS_RETURNED"):
+            if (not history or (state, read["attempted_at"], read["response_sha256"]) !=
+                    (history["last_read_state"], history["last_read_at"], history["last_response_sha256"])):
+                return {}
+        if state == "DEFERRED" and (read.get("scope"), read.get("retry_policy")) != (
+                "SHARED_SOURCE", "NEXT_NORMAL_COLLECTOR_TICK"):
+            return {}
+        result = {"nav_attempt_at": stamp.isoformat(), "nav_attempt_stage": stage, "nav_attempt_state": state}
+        if same_day_nav_conflict(read, symbol, currency, at):
+            result["nav_attempt_reason"] = SAME_DAY_NAV_CONFLICT
+        return result
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return {}
+
+
 @lru_cache(maxsize=1)
 def _iol_redemption_terms():
     raw = IOL_REDEMPTION_FILE.read_bytes()

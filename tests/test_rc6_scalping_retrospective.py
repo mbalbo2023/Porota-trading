@@ -780,3 +780,90 @@ def test_old_checkpoint_schema_migrates_additively_without_reusing_unknown_proce
         assert row[3] == "COMPACTED"
         assert working_run_ids(db) == {current["coverage"]["continuation"]["run_id"]}
         assert db.execute("SELECT * FROM attempts").fetchall() == [(1, "LEGACY_CF", "unchanged", "KEEP")]
+
+
+def test_published_cycle_evidence_survives_native_rotation_and_working_compaction(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    add_census_receipt(store, AT, census_receipt(AT), replace=True)
+    old = body(materialize(store, root))
+    source = next(c for c in old["cycle_records"] if c["day"] == "2026-12-04")
+    old_id = old["coverage"]["continuation"]["run_id"]
+    with store.connect() as db:
+        db.execute("DELETE FROM intraday_scalping_iol_cycles")
+    append_candidate(store, 1)  # Same contract, different evaluation clock.
+    for attempt in range(2):
+        if attempt:
+            append_candidate(store, 2)
+        new = body(materialize(store, root))
+        assert new["counts"]["cycle_rows"] == new["counts"]["exactly_linked_candidates"] == 0
+        assert new["counts"]["unlinked_candidate_rows"] == 4 + attempt
+        assert new["counts"]["historically_linked_candidates"] == 2
+        assert new["counts"]["unlinked_after_history"] == 2 + attempt
+        assert new["days"]["2026-12-04"]["historically_linked_candidates"] == 2
+        assert new["days"]["2026-12-03"]["historically_linked_candidates"] == 0
+        for row in new["candidate_records"]:
+            assert row["linkage_state"] == "UNLINKED_RETAINED_EVIDENCE"
+            if row["id"] in (1, 2):
+                archived = row["historical_cycle_link"]
+                assert archived["source_sha256"] == source["source_sha256"]
+                assert archived["attempted_at"] == source["attempted_at"]
+                assert archived["run_id"] == old_id
+            else:
+                assert "historical_cycle_link" not in row
+        assert_accounted(new)
+    with sqlite3.connect(root / retrospective.DB_NAME) as db:
+        assert db.execute("SELECT COUNT(*) FROM scalping_audit_cycle_links").fetchone()[0] == 2
+        assert working_run_ids(db) == {new["coverage"]["continuation"]["run_id"]}
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM intraday_scalping_iol_cycles").fetchone()[0] == 0
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
+def test_history_never_chooses_between_distinct_cycle_attestations(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    for index in (0, 1):
+        detail = census_receipt(AT)
+        detail["native_revision"] = index
+        add_census_receipt(store, AT, detail, replace=True)
+        body(materialize(store, root))
+    with store.connect() as db:
+        db.execute("DELETE FROM intraday_scalping_iol_cycles")
+    new = body(materialize(store, root))
+    assert new["counts"]["historically_linked_candidates"] == 0
+    assert new["counts"]["historical_conflicts"] == 2
+    assert new["counts"]["unlinked_after_history"] == 3
+    assert all("historical_cycle_link" not in row for row in new["candidate_records"])
+
+
+def test_cycle_links_commit_only_with_publication_and_stay_in_the_source_dataset(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    add_census_receipt(store, AT, census_receipt(AT), replace=True)
+
+    def interrupted(out):
+        assert out.execute("SELECT COUNT(*) FROM scalping_audit_cycle_links").fetchone()[0] == 2
+        raise RuntimeError("interrupted publication")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(retrospective, "_compact_working", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted publication"):
+            materialize(store, root)
+    with sqlite3.connect(root / retrospective.DB_NAME) as db:
+        assert db.execute("SELECT COUNT(*) FROM scalping_audit_cycle_links").fetchone()[0] == 0
+
+    first = body(materialize(store, root))
+    assert body(materialize(store, root)) == first
+    with sqlite3.connect(root / retrospective.DB_NAME) as db:
+        assert db.execute("SELECT COUNT(*) FROM scalping_audit_cycle_links").fetchone()[0] == 2
+
+    # An unrelated source can contain the very same symbols and clocks.
+    folder = tmp_path / "other"
+    folder.mkdir()
+    other = setup(folder, monkeypatch)
+    with other.connect() as db:
+        db.execute("DELETE FROM intraday_scalping_iol_cycles")
+    result = body(materialize(other, root))
+    assert result["counts"]["historically_linked_candidates"] == 0
+    assert result["counts"]["unlinked_after_history"] == 3
