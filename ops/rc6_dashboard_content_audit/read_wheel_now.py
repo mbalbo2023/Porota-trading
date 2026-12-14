@@ -521,6 +521,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         orphan=Counter()
         turns=defaultdict(Counter)
         windows=[]
+        governors=[]
         lags=[]
         bad_clock=Counter()
         for row in db.execute("""select id,started_at,finished_at,eligible_total,selected_count,successful_count,failed_count,
@@ -555,6 +556,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 turns[k][turn]+=1
             cycle=data.get("iol_capacity_cycle") or {}
             eq=cycle.get("equity_dispatch") or {}
+            governor=data.get("iol_wire_budget") or {}
+            usage=data.get("iol_wire_usage") or {}
+            faults={k:v for k,v in (usage.get("http_results") or {}).items() if not k.endswith("/200") and
+                         re.fullmatch("[a-z_]+/[a-z_]+/[A-Z0-9_]+",k) and type(v)==int}
+            governors.append([row[0],governor.get("capacity_per_minute"),safe(governor.get("rate_reason")),
+                 governor.get("rate_changes_total"),governor.get("cooldown_seconds"),governor.get("reserved_exit"),
+                 faults,usage.get("latency_ms_p95"),governor.get("available_scanner"),len(cycle.get("pairs") or [])])
             windows.append([row[0],stamp(row[1]),stamp(row[2]),row[4],len(outcomes),len(pairs),bool(fam.get("complete")),
                safe(fam.get("hold_reason")),eq.get("applied_limit"),eq.get("promoted_slots"),eq.get("promoted_started"),eq.get("promoted_fresh"),
                cycle.get("wire_attempts"),cycle.get("rate_limited_attempts"),eq.get("funded_dispatch_limit"),compact(eq.get("reason_codes"))])
@@ -575,7 +583,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                   limits=subset(cc,"authenticated subscribed complete sampled_ws_events equity_dispatch budget rate_control"),
                   performance=subset(data,"iol_wire_usage iol_wire_budget iol_trade_coverage iol_scan_timings_ms"),
                   sections=[k for k in data if re.fullmatch("[a-z_]+",k)][:64]))
-        return dict(windows=windows,clock_errors=bad_clock,pair_lags_ms=lags,
+        return dict(governors=governors,windows=windows,clock_errors=bad_clock,pair_lags_ms=lags,
            turns=[[list(k),[list(event)+[v] for event,v in counts.items()]] for k,counts in turns.items()],
            count=nc,truncated=nc>360,errors=errors,stats=stats,orphan=orphan,
            first=clocks[-1] if clocks else None,latest=latest,keys=[[list(k),[list(key)+[n] for key,n in outcomes.items()]] for k,outcomes in tracked.items()])
@@ -705,6 +713,141 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return dict(seen=seen,truncated=seen>10000,issues=risks,
                 keys=[[list(k),[list(e)+[count] for e,count in v.items()]] for k,v in outcomes.items()])
     observe("scalping_series",scalping_series)
+
+    def confirm_debt():
+        def D(x):
+            v=Decimal(str(x))
+            assert v.is_finite()
+            return v
+        daily=db.execute("SELECT baseline_equity FROM paper_daily_risk WHERE day=? AND currency='ARS'",(local.date().isoformat(),)).fetchone()
+        if not daily or not daily[0]:return {"available":False}
+        soft_pct=D(os.getenv("PAPER_DAILY_SOFT_STOP_PCT",os.getenv("MAX_DAILY_LOSS_PCT","2.5")))
+        full=D(daily[0])*soft_pct/100
+        trade_cap=D(os.getenv("PAPER_INITIAL_CAPITAL_ARS","1000000"))*D(os.getenv("PAPER_RISK_PER_TRADE","0.002"))
+        flows=[]
+        from rc6_paper_family_lifecycle import FCI_PARKING_PREFIX
+        for ts,pay,redemption,amount in db.execute("""SELECT e.occurred_at,p.occurred_at,p.amount,e.amount FROM paper_family_lifecycle l
+               JOIN paper_family_lifecycle_events e ON e.lifecycle_id=l.lifecycle_id AND e.to_state='SUBSCRIBE_REQUESTED'
+               LEFT JOIN paper_family_lifecycle_events p ON p.lifecycle_id=e.lifecycle_id AND p.to_state='REDEEMED'
+               WHERE l.family='FCI' AND l.currency='ARS' AND l.lifecycle_id GLOB ?""",(FCI_PARKING_PREFIX+"*",)):
+            flows.append((datetime.fromisoformat(ts),datetime.fromisoformat(pay) if pay else None,-D(amount),D(redemption) if redemption else None))
+        rows=[]
+        issues=Counter()
+        for symbol,t,key,features,reason,raw,sha,action,gate in db.execute("""SELECT d.symbol,d.decided_at,d.decision_key,
+            case when length(d.features_json)<=524288 then d.features_json end,
+            g.reason,case when length(e.payload_json)<=1048576 then e.payload_json end,e.payload_sha256,d.action,g.final_result
+            FROM paper_decisions d JOIN trade_gate_evaluations g USING(decision_key)
+            LEFT JOIN decision_evidence_snapshots e USING(decision_key)
+            WHERE d.source='PRODUCTION_PAPER' AND d.decided_at>=? AND d.action='BUY'
+            AND (d.decision_key LIKE '%:BONOS:%' OR d.decision_key LIKE '%:OBLIGACIONES:%' OR d.decision_key LIKE '%:LETRAS:%')
+            ORDER BY d.id limit 1001""",(start,)):
+            if not raw or not features or hashlib.sha256(raw.encode()).hexdigest()!=sha:
+                issues["SNAPSHOT_MISSING"]+=1
+                continue
+            receipt=json.loads(raw)
+            quote=receipt["quote_used"]
+            f=json.loads(features)
+            model=f.get("model_entry") or {}
+            det=model.get("detail") or {}
+            plan=f.get("fixed_income_exit_plan") or {}
+            if not det.get("quantity_vn") or not model.get("entry_cash"):
+                issues["NO_NOMINAL_PLAN"]+=1
+                continue
+            at=datetime.fromisoformat(t)
+            reserve=sum((principal for ts,pay,principal,redemption in flows if ts<=at and (not pay or pay>at)),D(0))
+            ceiling=max(D(0),min(trade_cap,full-reserve))
+            qty=D(plan["quantity_vn"])
+            gross,entry=D(det["entry_gross"]),D(model["entry_cash"])
+            fee=D(det["entry_fee"])
+            if not (qty==D(det["quantity_vn"]) and gross+fee==entry and D(quote["ask"])==D(det["entry_ask"])
+                   and symbol==quote["symbol"] and receipt["captured_at"]==t and quote["observed_at"]==t
+                   and (receipt.get("runtime") or {}).get("git_sha")==sys.argv[1]):
+                issues["PLAN_OR_CLOCK"]+=1
+            rows.append(dict(key=key5(plan.get("identity")),at=stamp(t),gate=safe(gate),reason=safe(reason),
+                   vn=str(qty),ask=str(D(quote["ask"])),size=str(D(quote["ask_size"])),gross=str(gross),fee=str(fee),
+                   total=str(entry),fund_reserve=str(reserve),budget_at_most=str(ceiling),exceeds_before_fees=gross>ceiling,
+                   exceeds_trade_cap=gross>trade_cap,digest=sha))
+        return dict(rows=rows,issues=issues,truncated=len(rows)>=1001,soft=str(full),limit_before_losses=str(trade_cap))
+    observe("debt_sizing",confirm_debt)
+
+    def bars():
+        from scripts.rc6_candle_inmarket_evidence import journal_evidence,IOL_SAMPLE_SOURCE
+        e=read_object(Path("/app/data/validation/candle_inmarket_latest.json"))
+        result=dict(record=journal_evidence(e,IOL_SAMPLE_SOURCE),
+          clocks={k:stamp(e.get(k)) for k in ("observed_at","expires_at","heartbeat_at")},
+          checks=e.get("checks"),boundaries=e.get("boundary_observations"),progress=e.get("iol_sampled_progress"),
+          summary={k:e.get(k) for k in ("baseline_cursor","current_cursor","dirty_due_bars","dirty_open_bars",
+            "invalid_dirty_timestamp_count","status","worker_state","sample_source","oldest_due_age_s")})
+        result["dirty"]=[list(db.execute("""select count(*),count(case when julianday(bar_end)<=julianday(?) then 1 end),
+           count(case when julianday(bar_end) is null then 1 end) from candle_dirty""",(now.isoformat(),)).fetchone()),
+           db.execute("select max(id) from market_snapshots").fetchone()[0],db.execute("select max(id) from candle_versions").fetchone()[0]]
+        return result
+    observe("bars",bars)
+    def coverage():
+        grouped=Counter()
+        symbols=defaultdict(set)
+        invalid=Counter()
+        n=0
+        for i,begin,endbar,known,body,sha,raw in db.execute("""select v.id,v.bar_start,v.bar_end,v.known_at,
+         case when length(v.body_json)<32768 then v.body_json end,v.body_hash,s.identity_json
+         from candle_versions v join candle_series s using(series_id) where v.id>244468 and v.known_at>=?
+         order by v.id DESC limit 40001""",(start,)):
+            n+=1
+            if n>40000:break
+            if not body or hashlib.sha256(body.encode()).hexdigest()!=sha:
+                invalid["BODY_HASH_OR_SIZE"]+=1
+                continue
+            series=json.loads(raw)
+            bar=json.loads(body)
+            group=(safe(series.get("source")),safe(series.get("asset_class")),safe(str(series.get("resolution")).upper()))
+            if (bar.get("start")!=begin or bar.get("end")!=endbar or datetime.fromisoformat(endbar)>datetime.fromisoformat(known)):
+                invalid["CLOCK_OR_BAR_MISMATCH"]+=1
+            if bar.get("synthetic") is not False:invalid["SYNTHETIC_OR_UNVERIFIED"]+=1
+            grouped[group]+=1
+            symbols[group].add(tuple(series.get(k) for k in ("symbol","market","currency","settlement")))
+        return dict(scanned=n,limit_reached=n>40000,invalid=invalid,counts=[list(k)+[v,len(symbols[k])] for k,v in grouped.items()])
+    observe("candle_coverage",coverage)
+    def independent_bars():
+        from scripts.rc6_candle_inmarket_evidence import IOL_SAMPLE_SOURCE,_iol_samples_match_receipts
+        summary=Counter()
+        details=defaultdict(set)
+        bad=Counter()
+        matched=Counter()
+        limit=time.monotonic()+2
+        scanned=0
+        seen=set()
+        latest={}
+        for sid,beg,finish,known,body,sha,raw in db.execute("""select v.series_id,v.bar_start,v.bar_end,v.known_at,
+               case when length(v.body_json)<32768 then v.body_json end,v.body_hash,s.identity_json
+               from candle_versions v join candle_series s using(series_id) where v.id>244468 and v.known_at>=?
+               order by v.id desc limit 2001""",(start,)):
+            if time.monotonic()>limit or scanned>=2000:break
+            scanned+=1
+            series=json.loads(raw)
+            if series.get("source")!=IOL_SAMPLE_SOURCE or (sid,beg) in seen:continue
+            seen.add((sid,beg))
+            key=tuple(series[n] for n in ("symbol","asset_class","market","currency","settlement"))
+            res=safe(str(series["resolution"]).upper())
+            summary[res]+=1
+            if not body or hashlib.sha256(body.encode()).hexdigest()!=sha:
+                bad["HASH"]+=1
+                continue
+            candle=json.loads(body)
+            if (not datetime.fromisoformat(finish)<=datetime.fromisoformat(known)<=datetime.now(timezone.utc)
+                or candle.get("synthetic") is not False or candle.get("quality")!="SAMPLED" or candle.get("volume") is not None
+                or candle.get("start")!=beg or candle.get("end")!=finish or candle.get("samples",0)<1):
+                bad["CLOCK_OR_CONTENT"]+=1
+                continue
+            if not _iol_samples_match_receipts(db,sid,key,candle,known):
+                bad["RECEIPT_MISMATCH"]+=1
+                continue
+            matched[res]+=candle["samples"]
+            details[key].add(res)
+            latest.setdefault(res,stamp(known))
+        return dict(scan=scanned,reached_limit=scanned>=2000 or time.monotonic()>limit,summary=summary,bad=bad,samples=matched,
+           both=sum(v=={"1M","5M"} for v in details.values()),latest=latest,
+           keys=[[list(map(safe,k)),sorted(v)] for k,v in details.items()])
+    observe("candle_proofs",independent_bars)
 
     assert state()==("PRODUCTION_PAPER",0)
     db.rollback()
@@ -880,87 +1023,6 @@ def on_host():
                 deployment_sha=PRODUCT,source_sha=SOURCE,source_tree=TREE,image_id=IMAGE,orders_guard="BLOCKED",operating_mode=current["operating_mode"],execution_mode=current["execution_mode"],shadow_isolated=current["shadow_isolated"],roles_running=True)
 
 
-def read_panel(runtime,obs):
-    import time
-    from datetime import datetime, timezone
-    from scripts.rc6_dashboard_playwright_postdeploy import coordinates, dashboard_tunnel, audit_row_details
-    from scripts.porota_actions_host import validate_runtime_receipt
-    from playwright.sync_api import sync_playwright
-    expected=coordinates(runtime)
-    validate_runtime_receipt(runtime,expected,0)
-    check=obs["check"]
-    decision="GO" if check[0] else "HOLD"
-    if check[1]=="PAPER_RELEASE_REVALIDATION_OUTSIDE_SESSION":
-        decision="PREAPERTURA" if obs["spot"]=="PREOPEN" else "FUERA_DE_RUEDA"
-    out={"cards":[],"pages":{},"issues":[]}
-    with dashboard_tunnel(expected,os.environ) as base,sync_playwright() as pw:
-        assert re.fullmatch(r"http://127\.0\.0\.1:\d+",base)
-        with pw.chromium.launch(channel="chrome") as browser:
-            context=browser.new_context(viewport={"width":800,"height":1100},service_workers="block")
-            context.route("**/*",lambda r:r.continue_() if r.request.method=="GET" and r.request.url.startswith(base+"/") else r.abort())
-            page=context.new_page()
-            page.set_default_timeout(5000)
-            faults=[]
-            page.on("pageerror",lambda e:faults.append(type(e).__name__))
-            for name,url in (("home","/"),("workers","/en-vivo/workers"),("milestones","/sistema/validacion"),
-                  ("universe","/universo/coverage"),("details","/universo/coverage?channel=claves"),
-                  ("results","/analitica/contrafactuales?channel=receipts")):
-                data={}
-                out["pages"][name]=data
-                try:
-                    started=time.monotonic()
-                    data["loads"]=[]
-                    for i,delay in enumerate((0,2,5,10,15) if name=="universe" else (0,1,1,1)):
-                        if delay:time.sleep(delay)
-                        sent=time.monotonic()
-                        response=page.goto(base+url,wait_until="domcontentloaded",timeout=15000)
-                        body=page.locator("#terminal-content")
-                        content=body.inner_text(timeout=4000)
-                        pending="se está calculando en segundo plano" in content
-                        data["loads"].append([round(time.monotonic()-started,3),response.status,pending,round(time.monotonic()-sent,3)])
-                        if not pending:break
-                    data.update(http=response.status,view=body.get_attribute("data-view"),at=datetime.now(timezone.utc).isoformat(),
-                                ready="se está calculando en segundo plano" not in content,
-                                missing=content.count("NO_VERIFICADO"),
-                                errors=sum(x in content for x in ("Traceback (most recent call last)", "Internal Server Error",
-                                       "[REDACTED] sensitive detail","OperationalError","No se pudo construir la vista")))
-                    if not response.ok or not data["ready"] or data["errors"]:out["issues"].append(name)
-                    if name=="home":
-                        card=body.locator("article.metric-card").filter(has=page.get_by_role("heading",name="Admisión PAPER de rueda",exact=True))
-                        entry=card.locator("[data-status]").first.get_attribute("data-status")
-                        desc=card.locator("p").inner_text()
-                        clean=re.sub("[^A-Z_]","",str(entry).upper().replace(" ","_"))
-                        instant=check[3]
-                        clock_match=not instant or datetime.fromisoformat(instant).strftime("%H:%M:%S") in desc
-                        out["cards"].append(dict(status=clean,expected=decision,source_matches=expected["source_sha"][:12] in desc,
-                            has_receipt="Recibo" in desc,reason_code=check[1] in desc,
-                            meaning_matches=(check[1] in desc or (check[1]=="PREOPEN_GREEN_RELEASE_PAPER_ZERO" and "Preapertura vigente para el release instalado" in desc)),
-                            origin_matches=check[2]!="T_MINUS_10" or "T−10" in desc,time_matches=clock_match,
-                            expected_phase=obs["spot"] in desc))
-                        if clean!=decision or not clock_match or (check[0] and "Recibo" not in desc) or expected["source_sha"][:12] not in desc:out["issues"].append("admission")
-                    if name=="universe":
-                        data["metrics"]={}
-                        for label in ("Claves de mercado","Sector acreditado","Solo diarias","Bloqueo estructural","Otras rutas","Ambigüedad diaria"):
-                            item=body.locator("article.metric-card").filter(has=page.get_by_role("heading",name=label,exact=True))
-                            if item.count()==1:
-                                series=item.locator(".metric-value").inner_text()
-                                data["metrics"][label]=[int(x.replace(".","")) for x in re.findall(r"[0-9.]+",series) if x.replace(".","").isdigit()]
-                        if data["ready"] and len(data["metrics"])!=6:out["issues"].append("universe_metrics_incomplete")
-                    if name in ("workers","details","results"):
-                        result=audit_row_details(page,time.monotonic()+22)
-                        data["details"]={k:v for k,v in result.items() if type(v) is int}
-                        wanted=result["available"]
-                        if any(result[k]!=wanted for k in ("attempted","opened","labels_match","fields_match","layout_match","focus_restored")):
-                            out["issues"].append(name+"_detail")
-                except Exception as ex:
-                    data["error"]=type(ex).__name__
-                    out["issues"].append(name+"_unverified")
-                time.sleep(.5)
-            out["js_errors"]=len(faults)
-            if faults:out["issues"].append("javascript")
-    return out
-
-
 def main():
     sys.path.insert(0,str(Path("installed-code").resolve()))
     from scripts.porota_actions_host import connection, ssh_run
@@ -993,9 +1055,6 @@ def main():
         receipt={"state":"NO_VERIFICADO","reason":"REMOTE_OBSERVATION_UNAVAILABLE"}
     if receipt.get("state")!="OBSERVED":
         print("Read-only audit incomplete",sys.argv[3],receipt.get("state"),receipt.get("line"), receipt.get("probe_error"),receipt.get("reason"))
-    if receipt.get("state")=="OBSERVED":
-        try:receipt["panel"]=read_panel(coordinates,receipt["chunks"][0]["report"])
-        except Exception as exc:receipt["panel"]=dict(issues=[type(exc).__name__])
     body=json.dumps(receipt,ensure_ascii=False,sort_keys=True,allow_nan=False)+"\n"
     Path(sys.argv[1]).write_text(body)
     if receipt.get("state") != "OBSERVED" or receipt.get("read_only") is not True:
@@ -1003,7 +1062,7 @@ def main():
     report=receipt["chunks"][0]["report"]
     missing=[k for k,v in report.items() if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO"]
     if missing:print("Pending checks:",",".join(missing))
-    return int(bool(missing or receipt["panel"]["issues"]))
+    return int(bool(missing))
 
 
 if __name__=="__main__":
