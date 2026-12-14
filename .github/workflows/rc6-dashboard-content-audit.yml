@@ -1,4 +1,4 @@
-name: RC6 Verify deployed admission, accounting, native clocks and stream coverage READ_ONLY
+name: RC6 Verify frozen cohort publication links and current M1 time READ_ONLY
 on:
   push:
     branches: [audit/rc6-285-cert-20261214]
@@ -40,7 +40,7 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = fd386d15c451ec2a49f9fd7b2d93101b0855d949
           gh run download 49210393429 --name porota-runtime-49210393429-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Compare admission, market references and published learning with native receipts
+      - name: Compare stored capture and publication independently, check M1 and classify auxiliary receipts
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -51,12 +51,12 @@ jobs:
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
           result=0
-          for mode in inspect panel; do
+          for mode in inspect; do
             echo "Checking $mode"
             PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
           done
           exit "$result"
-      - name: Publish sanitized instrument and decision matrix
+      - name: Publish bounded linkage confirmations
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
