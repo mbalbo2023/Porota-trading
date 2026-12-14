@@ -156,25 +156,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 events[(safe(ev),safe(codes) if codes else None)]+=1
         return dict(since=since,through=last,out=out,reasons=reasons.most_common(40),events=[[*k,v] for k,v in events.items()])
 
-    def future_ledger():
-        clocks=[]
-        missing=[]
-        since=datetime.fromisoformat(sys.argv[4])
-        for i,t,s,raw in db.execute("""select id,decided_at,symbol,features_json from paper_decisions
-            where id between 135180 and 141447 and decided_at>=? and source='PRODUCTION_PAPER'
-            and reason='EXIT_READER_UNAVAILABLE' order by id""",(start,)):
-            f=json.loads(raw)
-            lin=f.get("performance_lineage") or {}
-            a,b=lin.get("signal_started_at"),lin.get("signal_at")
-            h=f.get("exit_admission") or f.get("signal_exit_admission") or {}
-            if h.get("reader_heartbeat_at") and h.get("evaluated_at"):
-                attr=dict(re.findall(r"\b(round_seconds|open_positions|verified_books)=([0-9.]+)",h.get("reader_detail")or""))
-                clocks.append([stamp(h["reader_heartbeat_at"]),stamp(h["evaluated_at"]),attr])
-            elif f.get("family")=="FUTUROS":
-                missing.append(dict(id=i,at=stamp(t),symbol=safe(s),from287=datetime.fromisoformat(t)>=since,a=stamp(a),b=stamp(b)))
-        return dict(clocks=clocks,missing=missing,installed=since.isoformat())
-    if int(sys.argv[3])==5:
-        observe("future_ledger",future_ledger)
     def exit_intents():
         items=[]
         for r in db.execute("""SELECT p.symbol,p.status,p.opened_at,p.closed_at,p.close_reason,
@@ -216,147 +197,94 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 lag=round((last-dt).total_seconds(),3),events=dict(summary),chain=chain[::-1],books=snapshots[::-1]))
         return result
     if int(sys.argv[3])==2:observe("exit_latencies",exit_latencies)
-    def replay_spot():
-        from be_paper_engine import PaperStore, PaperBroker
-        from rc6_signal_contracts import register_exact_time
-        from types import SimpleNamespace
-        from contextlib import nullcontext
-        register_exact_time(db)
-        store=SimpleNamespace(connect=lambda:nullcontext(db),quote_from_snapshot=PaperStore.quote_from_snapshot)
-        broker=object.__new__(PaperBroker)
-        broker.signal_min_samples=int(os.getenv("PAPER_SIGNAL_MIN_SAMPLES","6"))
-        broker.trade_max_age_seconds=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS","900"))
-        window=int(os.getenv("PAPER_SIGNAL_WINDOW_MINUTES","90"))
-        target=Decimal(os.getenv("PAPER_SCORE_THRESHOLD","0.62"))
-        data=[]
-        for i,key,t,raw in db.execute("select id,decision_key,decided_at,features_json from paper_decisions where id in (140526,141347) and source='PRODUCTION_PAPER' and reason='EXIT_READER_UNAVAILABLE'"):
-            fields=key.split(':',6)[1:6]
-            if fields[0] not in ("JPM","DIA") or fields[1] not in ("ACCIONES","CEDEARS"):continue
-            g=json.loads(raw).get("exit_admission") or {}
-            at=g["evaluated_at"]
-            matches=db.execute("""SELECT * FROM market_snapshots indexed by idx_snapshot_identity
-                WHERE symbol=? and asset_class=? and settlement=? and currency=? and market=? and observed_at=?
-                and source='PRODUCTION_PAPER' and metadata_source='IOL_REST' order by id desc limit 2""",(*fields,t)).fetchall()
-            row=dict(id=i,identity=list(map(safe,fields)),asof=stamp(at),seen=stamp(t),matches=len(matches),entry_authority=False,threshold=str(target),window=window,minimum=broker.signal_min_samples)
-            data.append(row)
-            if len(matches)!=1:continue
-            q=PaperStore.quote_from_snapshot(matches[0])
-            if not (q.ask>=q.bid>0 and q.ask_size>0):
-                row["block"]="BOOK_DEPTH_INVALID"
-                continue
-            vals=PaperStore.signal_prices(store,q,at,limit=max(20,broker.signal_min_samples),window_minutes=window)
-            row.update(samples=len(vals),snapshot=matches[0]["id"])
-            if len(vals)<broker.signal_min_samples:
-                row["block"]="SIGNAL_WARMUP"
-                continue
-            v,temporal=broker._signal_prices_for_scoring(vals,q,at)
-            row.update(events=len(v),time_pass=temporal["temporal_ready"])
-            if not temporal["temporal_ready"]:
-                row["block"]=safe(temporal["reason_code"])
-                continue
-            short=sum(v[-3:])/Decimal(3)
-            long=sum(v[-8:])/Decimal(min(8,len(v)))
-            spread=q.ask/q.bid-1
-            score=max(Decimal(0),min(Decimal(1),Decimal("0.5")+(short/long-1)*40-spread*10))
-            row.update(spread=str(spread),score=str(score),block="SPREAD_LIMIT" if spread>Decimal("0.02") else "BASELINE_SCORE_THRESHOLD" if score<target else "LATER_GATES_UNVERIFIED")
-        return data
-    def incomplete_reasons():
-        bins=Counter()
-        for i,t,raw in db.execute("""select id,decided_at,features_json from paper_decisions where id between 135180 and 141447
-                and source='PRODUCTION_PAPER' and reason='EXIT_READER_UNAVAILABLE' and decided_at>=?""",(start,)):
-            f=json.loads(raw or "{}")
-            g=f.get("exit_admission") or f.get("signal_exit_admission") or {}
-            detail=g.get("reader_detail") or ""
-            if "round_seconds=" in detail and "provider=IOL_REST" in detail and "critical_cadence_seconds=5" in detail and g.get("reader_heartbeat_at"):continue
-            tags=re.findall(r"\b([a-z_]{3,32})=",detail)
-            bits=re.findall(r"\b[A-Z][A-Z_]{4,44}\b",detail)
-            k=db.execute("select decision_key,action from paper_decisions where id=?",(i,)).fetchone()
-            fields=k[0].split(":",6)
-            bins[(safe(fields[0]),safe(fields[2]),safe(k[1]),bool(g),safe(g.get("reader_state")),bool(g.get("reader_heartbeat_at")),tuple(safe(x.upper()) for x in sorted(f)[:18]),safe(f.get("reason_code")))]+=1
-        return [[*k,v] for k,v in bins.items()][:25]
-    if int(sys.argv[3])==4:
-        pass
-
-    def exit_cutoffs():
+    def retrospective_checkpoint():
+        from cg_paper_workspace import artifact_root
+        from rc6_scalping_retrospective import DB_NAME
+        db2=artifact_root(path)/"reports"/DB_NAME
+        assert db2.is_file() and not db2.is_symlink()
+        with sqlite3.connect(db2.as_uri()+"?mode=ro",uri=True,timeout=.20) as r:
+            r.execute("PRAGMA query_only=ON")
+            r.set_progress_handler(lambda:int(time.monotonic()>deadline),4000)
+            return [dict(id=i,at=stamp(a),stage=safe(s),cycles=[c,e],candidates=[u,v],prepared=bool(p),published=stamp(t),same=bool(eq),working=safe(w))
+                for i,a,s,c,e,u,v,p,t,eq,w in r.execute("""SELECT r.id,r.cutoff,r.stage,r.cycle_scanned,r.cycle_expected,
+                    r.candidate_scanned,r.candidate_expected,p.prepared_sha256 is not null,p.published_at,
+                    p.prepared_sha256=p.published_sha256,p.working_state FROM scalping_audit_runs r LEFT JOIN scalping_audit_publications p on p.run_id=r.id order by r.id desc limit 4""")]
+    if int(sys.argv[3])==7:observe("checkpoint",retrospective_checkpoint)
+    def ack_ledger():
+        def dt(x):return datetime.fromisoformat(x)
         from datetime import timedelta
-        upper=int(db.execute("select max(id) from paper_decisions").fetchone()[0]or 0)
-        lower=max(1,upper-8191)
-        moves=[]
-        hist={}
-        def book(t):
-            return {i for i,(a,b) in hist.items() if a<=t and (b is None or b>t)}
-        for i,a,b in db.execute("select rowid,opened_at,closed_at from paper_positions where source='PRODUCTION_PAPER' order by rowid desc limit 256"):
-            hist[i]=(datetime.fromisoformat(a),datetime.fromisoformat(b) if b else None)
-            moves.extend(t for t in hist[i] if t)
-        stats=Counter()
-        first=upper
-        first_time=None
-        late=[]
-        rounds=defaultdict(set)
-        seen=defaultdict(list)
-        for i,t,s,action,reason,key,raw in db.execute("""SELECT id,decided_at,symbol,action,reason,decision_key,
-            case when reason='EXIT_READER_UNAVAILABLE' and length(features_json)<262144 then features_json end
-            FROM paper_decisions WHERE id BETWEEN ? AND ? and source='PRODUCTION_PAPER' order by id desc""",(lower,upper)):
-            if time.monotonic()>deadline-.30:break
-            first=i
-            first_time=stamp(t)
-            day=first_time[:10]
-            ident=tuple(key.split(":",6)[:6])
-            stats[(day,"decisions")]+=1
-            if reason=="EXIT_READER_UNAVAILABLE":
-                f=json.loads(raw or "{}")
-                g=f.get("exit_admission") or f.get("signal_exit_admission") or {}
-                txt=g.get("reader_detail") or ""
-                attrs=dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]+)",txt))
-                group="unknown"
-                beat=g.get("reader_heartbeat_at")
-                if beat and "round_seconds" in attrs and "provider=IOL_REST" in txt and attrs.get("critical_cadence_seconds")=="5":
-                    elapsed=float(attrs["round_seconds"])
-                    size=int(attrs["open_positions"])
-                    done=int(attrs["verified_books"])
-                    b=datetime.fromisoformat(beat)
-                    a=b-timedelta(seconds=elapsed)
-                    q=datetime.fromisoformat(g.get("evaluated_at") or t)
-                    group="partial" if size!=done else "other" if elapsed<=5 else "slow"
-                    if group=="slow":
-                        nearby=[x for x in seen[ident] if 0<=(x[0]-q).total_seconds()<=120]
-                        crossing=[(v-a).total_seconds() for v in moves if a<=v<=max(q,b)]
-                        forward=next((x for x in reversed(nearby) if x[1]!="EXIT_READER_UNAVAILABLE"),None)
-                        if len(late)<256:
-                            late.append(dict(id=i,day=day,symbol=safe(s),beat=stamp(beat),at=stamp(g.get("evaluated_at")),
-                                reader_age=round((q-b).total_seconds(),3),elapsed=elapsed,n=size,counts=[len(book(z)) for z in (a,b,q)],
-                                changed=bool(crossing),positions_match=book(a)==book(b)==book(q) and len(book(a))==size,
-                                pre_signal=f.get("samples")==0,locked=g.get("locked"),action=safe(action),
-                                next=[round((forward[0]-q).total_seconds(),3),safe(forward[1]),safe(forward[2])] if forward else None))
-                stats[(day,group)]+=1
-                rounds[(day,group)].add(beat)
-            seen[ident].append((datetime.fromisoformat(t),reason,action))
-        return dict(upper=upper,lower=lower,first=first,first_time=first_time,late=late,
-                    totals=[[*k,v,len(rounds[k])] for k,v in stats.items()],positions=len(hist))
-    if int(sys.argv[3])==3:observe("exit_cutoffs",exit_cutoffs)
-    def late_rounds():
-        from datetime import timedelta
-        tests=[(140526,"2026-12-14T17:12:44.743627+00:00",6.261812,2),
-               (141339,"2026-12-14T18:19:03.981991+00:00",6.608792,1),
-               (141347,"2026-12-14T18:20:36.138606+00:00",6.435860,2)]
-        windows=[]
-        for case,ts,seconds,npos in tests:
-            end_at=datetime.fromisoformat(ts)
-            windows.append([case,end_at-timedelta(seconds=seconds),end_at,npos,[]])
-        for i,ts,detail in db.execute("""SELECT id,event_at,substr(detail,1,3000) FROM paper_events
-            WHERE id>? AND id<=? AND event_type='IOL_EXIT_BOOK_PERSISTED' order by id desc""",(731991-4096,731991)):
-            if time.monotonic()>deadline-.32:raise ValueError("LATE_WINDOW_CUT")
-            at=datetime.fromisoformat(ts)
-            for case,a,b,npos,items in windows:
-                if a<=at<=b:
-                    r=json.loads(detail)
-                    def rel(t):return round((t-a).total_seconds()*1000,2)
-                    reads=r.get("reads") or []
-                    items.append(dict(event=i,ms=rel(at),qty=len(reads),
-                        received=rel(datetime.fromisoformat(r["received_at"])),
-                        clocks=[[safe(y["endpoint"].upper()),rel(datetime.fromisoformat(y["received_at"])),round(y["rpc_elapsed_ms"],2)] for y in reads]))
-        return [dict(decision=case,elapsed=round((b-a).total_seconds()*1000,2),n=npos,events=items[::-1]) for case,a,b,npos,items in windows]
-
+        items=[]
+        for s,op,due,closed,hand,state,ack,received,provider,millis in db.execute("""
+            SELECT p.symbol,p.opened_at,x.due_at,p.closed_at,h.state,x.state,a.decision_known_at,
+                   json_extract(h.witness_json,'$.payload.book2.received_at_utc'),
+                   json_extract(h.witness_json,'$.payload.book2.depth.last_updated'),
+                   json_extract(d.features_json,'$.fixed_income_market_sale.minimum_post_ack_ms')
+            FROM paper_positions p JOIN paper_exit_intents x USING(paper_id)
+            LEFT JOIN paper_fi_sale_witness_handoff h ON h.paper_id=p.paper_id
+            LEFT JOIN paper_causal_decision_receipts a ON a.decision_key=h.decision_key
+            LEFT JOIN paper_decisions d ON d.decision_key=h.decision_key
+            WHERE p.rowid>(SELECT max(rowid)-128 FROM paper_positions) AND p.source='PRODUCTION_PAPER'
+              AND p.opened_at>=? AND x.due_at IS NOT NULL AND p.asset_class in ('BONOS','OBLIGACIONES','LETRAS')
+            ORDER BY p.rowid DESC LIMIT 16""",(start,)):
+            record=dict(symbol=safe(s),open=stamp(op),due=stamp(due),closed=stamp(closed),handoff=safe(hand),
+                intent=safe(state),ack=stamp(ack),received=stamp(received),origin=stamp(provider),min_ms=millis)
+            items.append(record)
+            if not (ack and closed and received and provider and type(millis)==int and 0<=millis<=1000):continue
+            origin=dt(due)
+            cut=dt(ack)+timedelta(milliseconds=millis)
+            end=dt(closed)
+            def dtime(u,v):return round((u-v).total_seconds(),6)
+            record.update(ack_after_due=dtime(dt(ack),origin),book_after_ack=dtime(dt(provider),cut),
+                receipt_after_due=dtime(dt(received),origin),closed_after_receipt=dtime(end,dt(received)),
+                elapsed=dtime(end,origin),clock_valid=origin<=dt(ack)<=cut<dt(provider)<=dt(received)<=end)
+            n=Counter()
+            for t,raw in db.execute("""select event_at,substr(detail,1,300) from paper_events where
+                id>(select max(id)-8192 from paper_events) and event_type='PAPER_EXIT_STATE'
+                and event_at between ? and ? and paper_id=(select paper_id from paper_positions
+                   where rowid>(select max(rowid)-128 from paper_positions) and opened_at=? and source='PRODUCTION_PAPER' and symbol=? limit 1)
+                order by id desc limit 128""",(due,closed,op,s)):
+                tags=raw.split('; ',2)
+                if len(tags)==3:
+                    code=safe(tags[-1]) if re.fullmatch(r"[A-Z][A-Z0-9_]{2,97}",tags[-1]) else safe(tags[0])
+                    n[code]+=1
+            record["states"]=dict(n)
+        return items
+    if int(sys.argv[3])==6:observe("ack_ledger",ack_ledger)
+    def option_clock():
+        upper=db.execute("select max(id) from paper_decisions").fetchone()[0]
+        hits=[]
+        for i,s,t,reason,raw in db.execute("""SELECT id,symbol,decided_at,reason,features_json
+            FROM paper_decisions WHERE id between ? and ? and source='PRODUCTION_PAPER' and decided_at>=?
+            and (reason like 'OPTION_UNDERLYING_%' or symbol='GFGC5400DI') order by id desc limit 64""",(max(1,upper-4095),upper,start)):
+            f=json.loads(raw)
+            receipt=f.get("underlying_receipt") or {}
+            ident=receipt.get("identity") or []
+            lin=f.get("performance_lineage")or{}
+            a,b=lin.get("signal_started_at"),lin.get("signal_at")
+            z=dict(id=i,sym=safe(s),quote=stamp(t),state=safe(receipt.get("status")),reason=safe(f.get("reason_code")),underlying=safe(receipt.get("symbol")),
+                 identity=list(map(safe,ident)),required=safe(receipt.get("required_settlement")),observation_only=receipt.get("observation_only")==True,
+                 first=stamp(a),last=stamp(b))
+            hits.append(z)
+            if len(ident)!=5 or not a or not b or ident[1] not in ("ACCIONES","CEDEARS"):continue
+            rows=db.execute("""select observed_at,book_at,trade_at from market_snapshots indexed by idx_snapshot_identity
+                where symbol=? and asset_class=? and market=? and currency=? and settlement=? and source='PRODUCTION_PAPER'
+                and observed_at<=? order by id desc limit 2""",(*ident,b)).fetchall()
+            if not rows:continue
+            z["observed_by_end"]=stamp(rows[0][0])
+            if datetime.fromisoformat(rows[0][0])<=datetime.fromisoformat(a):
+                z["min_age"]=[round((datetime.fromisoformat(a)-datetime.fromisoformat(v)).total_seconds(),3) if v else None for v in rows[0]]
+        return dict(upper=upper,lower=max(1,upper-4095),items=hits)
+    def catalog_timestamps():
+        c=db.execute("select state,checked_at from candidate_refresh_state where id=1").fetchone()
+        rows=[[safe(f),n,stamp(ts),stamp(rej),n_today,n_rej]
+              for f,n,ts,rej,n_today,n_rej in db.execute("""SELECT instrument_type, count(*), max(settlement_received_at),max(rejected_at),
+                  sum(case when settlement_received_at>=? and settlement_received_at<=? then 1 else 0 end),
+                  sum(case when rejected_at>=? and rejected_at<=? then 1 else 0 end)
+                  FROM iol_catalog_receipts GROUP BY instrument_type LIMIT 32""",(start,now.isoformat(),start,now.isoformat()))]
+        return dict(refresh=[safe(c[0]),stamp(c[1])] if c else None,receipt_rows=rows)
+    if int(sys.argv[3])==7:
+        observe("catalog_timestamps",catalog_timestamps)
+        observe("option_clock",option_clock)
     def exit_rpcs():
         since=stamp(marker["recorded_at"])
         last=db.execute("SELECT max(id) from paper_events").fetchone()[0] or 0
@@ -381,6 +309,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 if len(examples)<12:examples.append([stamp(t),safe(code),val])
                 continue
             r=json.loads(raw)
+            for name in ("connect","serialize","insert"):
+                if name in (r.get("store_us") or {}):groups[name].append(r["store_us"][name]/1000)
             for name in ("asset","depth"):
                 for y in r["reads"]:
                     if y["endpoint"]==name:groups[name].append(float(y["rpc_elapsed_ms"]))
@@ -450,6 +380,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             q["started"]=m.get("discovery_started")
             q["reserved_cold"]=m.get("reserved_discovery")
             q["retained"]=p.get("warm_retained")
+            timing=d.get("iol_scan_timings_ms") or {}
+            q["window"]=[p.get("cadence_seconds"),m.get("setup_ms"),m.get("service_ms_per_key"),
+                        timing.get("dispatch_setup"),timing.get("readiness")]
+            q["sample"]={k:(cyc.get("sampled_ws_events") or {}).get(k)for k in ("new_events","new_when_no_slot","confirmed","expired_without_pair","mature_expired_without_pair","pending")}
             q["warm_epoch"]=p.get("started_at")
             q["signal"]=[(p.get("iol_signal_budget") or {}).get(k) for k in ("slots","recurring","specialized","equity_hot")]
             q["dispatched"]=dict(Counter(safe(z.get("priority")) for z in scan["outcomes"] if z.get("read_started")))
@@ -1056,7 +990,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [0,1,2]:
+        for top in [0,1,2,6,7]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
@@ -1150,9 +1084,9 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "1cc831a50509f4059661437459cb9cdf93b3da53" and coordinates["source_tree"] == "45f6a882c01fb8f62b6d3c9cbd83a378a149d271"
-    assert coordinates["source_sha"] == "827dfead191f564f7e0cbd6d491a40e28e281ab9" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:57181f00d076d2264d8f1ddec2c4c2990c0b697ba04856ed19aa24f86a19d0e9" and coordinates["attempt"]=="49338990014-1"
+    assert coordinates["deployment_sha"] == "87de37c3d819ed829b40972f26a195f02c4e9988" and coordinates["source_tree"] == "f35d0e001461576519290b7dbb8f2f36bd07ff95"
+    assert coordinates["source_sha"] == "5c702bef7af1d696e5ebf9fe05eb3b965ce905f0" and coordinates["real_orders_sent"] == 0
+    assert coordinates["image_id"] == "sha256:74cbdc5c075eaf53c4d611dab0b35fa79cc4e674d25615d1cda57d61d9886b0b" and coordinates["attempt"]=="49365212143-1"
     from datetime import datetime
     installed=datetime.fromisoformat(coordinates["deployment_phases"]["physical_installation"]["observed_at"]).isoformat()
     source += f"\nINSTALLED={installed!r}\n"
