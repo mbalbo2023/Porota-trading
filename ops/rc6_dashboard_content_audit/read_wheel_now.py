@@ -694,6 +694,64 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     sizes=[[*k,v] for k,v in sizes.items()],limits=[[*k,v] for k,v in details.items()][:350],
                     buckets=[[*k,v] for k,v in buckets.items()],exit_rows=exit_rows)
     if int(sys.argv[3]) in (8,9,10,11):observe("day_evidence",day_evidence)
+    def follow_up():
+        from be_paper_engine import PaperStore
+        from rc6_paper_admission_gate import iol_market_quote_reason
+        from rc6_performance.costs import paper_quote_cost_contract
+        from datetime import timedelta
+        ids=[138715, 138724, 138735, 138757, 138776, 138865, 138881, 138906, 138915, 138929, 138957, 138982, 138984, 138995, 138996, 139008, 139022, 139026, 139070, 139079, 139139, 139152, 139207, 139276, 139308, 139466, 139802, 141266, 141327, 141337]
+        offset=(int(sys.argv[3])-17)*10
+        data=[]
+        for i in ids[offset:offset+10]:
+            if time.monotonic()>deadline-.12:raise TimeoutError
+            row=db.execute("""select decision_key,decided_at,action,reason from paper_decisions
+                         where id=? and source='PRODUCTION_PAPER'""",(i,)).fetchone()
+            assert row[2]=="HOLD" and row[3]=="IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY"
+            key=row[0].split(":",6)[1:6]
+            assert key[1] in ("ACCIONES","CEDEARS") and key[3:]==["ARS","BYMA"]
+            start_at=datetime.fromisoformat(row[1])
+            rec=dict(id=i,stamp=stamp(row[1]),key=list(map(safe,key)),samples=0,marks={},authority=False)
+            data.append(rec)
+            matches=db.execute("""select * from market_snapshots indexed by idx_snapshot_identity
+                where symbol=? and asset_class=? and settlement=? and currency=? and market=? and observed_at=?
+                and source='PRODUCTION_PAPER' and metadata_source='IOL_REST' order by id desc limit 2""",(*key,row[1])).fetchall()
+            if len(matches)!=1:rec["unmatched"]=len(matches);continue
+            src=PaperStore.quote_from_snapshot(matches[0])
+            rec["origin_error"]=safe(iol_market_quote_reason(src,start_at) or "OK")
+            if rec["origin_error"]!="OK":continue
+            rec["snapshot"]=matches[0]["id"]
+            # First causal, newly observed trade AND book. Each mark is a
+            # separate ex-post scenario, not an order or choice of best price.
+            window=(start_at+timedelta(seconds=420)).isoformat()
+            for x in db.execute("""select * from market_snapshots indexed by idx_snapshot_identity
+                  where symbol=? and asset_class=? and settlement=? and currency=? and market=? and id>?
+                    and source='PRODUCTION_PAPER' and metadata_source='IOL_REST'
+                    and julianday(observed_at)<=julianday(?) order by id limit 128""",(*key,rec["snapshot"],window)):
+                rec["samples"]+=1
+                q=PaperStore.quote_from_snapshot(x)
+                t=datetime.fromisoformat(q.observed_at)
+                delta=(t-start_at).total_seconds()
+                if (not 0<delta<=420 or iol_market_quote_reason(q,t) or
+                    q.iol_trade_evidence["gateway_generation"]!=src.iol_trade_evidence["gateway_generation"] or
+                    datetime.fromisoformat(q.trade_at)<=datetime.fromisoformat(src.trade_at) or
+                    datetime.fromisoformat(q.book_at)<=datetime.fromisoformat(src.book_at)):continue
+                for horizon in (0,300):
+                    if horizon<=delta<=horizon+120 and str(horizon) not in rec["marks"]:
+                        mark=dict(wait_s=round(delta,3),id=x["id"],gross_bps=round(float((q.bid/src.ask-1)*10000),3))
+                        rec["marks"][str(horizon)]=mark
+                        try:
+                            one=paper_quote_cost_contract(src,start_at)
+                            two=paper_quote_cost_contract(q,t)
+                            if (one.market_data_identity is not None and not one.binding_error(start_at)
+                                    and not two.binding_error(t) and one.policy_sha256==two.policy_sha256):
+                                cost=one.leg_cost(src.ask,decision_at=start_at)+two.leg_cost(q.bid,decision_at=t)
+                                mark["fees_bps"]=round(float(cost/src.ask*10000),3)
+                                mark["adjusted_bps"]=round(float((q.bid-src.ask-cost)/src.ask*10000),3)
+                        except (ArithmeticError,AttributeError,KeyError,TypeError,ValueError):
+                            mark["cost"]="NO_VERIFICADO"
+                if len(rec["marks"])==2:break
+        return data
+    if int(sys.argv[3]) in (17,18,19):observe("follow_up",follow_up)
     def family_min(db, now, safe, deadline):
         """RC6 2026-12-14. Call with an existing query_only connection and 2s SQL progress deadline."""
         import json, time
@@ -1410,7 +1468,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [12,13,14,15,16]:
+        for top in [17,18,19]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
