@@ -121,6 +121,9 @@ class UniverseOrchestrator:
                              "source_failures": s.get("source_failures", []),
                              "source_at": s.get("source_at"),
                              "last_useful_observation_at": s.get("last_useful_observation_at")}
+        # Match all three clocks to a measured cycle. Never carry this proof
+        # across checkpoints, or splice a new book onto an unrelated trade.
+        sampling_pairs = {}
         # Both provider AND receipt clocks must exist; no retrospective receipt rewrite.
         for obs in sorted(observations, key=lambda r: (stamp(r["received_at"]), stamp(r["source_at"]), tuple(r["identity"]))):
             k = tuple(obs["identity"])
@@ -130,6 +133,10 @@ class UniverseOrchestrator:
                 raise ValueError("FUTURE_OBSERVATION")
             if s is None or source < opening or received < last_plan:
                 continue
+            # The worker also retains a radar projection of this same tick.
+            # A newer native receipt supersedes the proof. Radar cannot do so.
+            if iol and obs.get("endpoint") == "current" and obs.get("source") == "IOL_REST":
+                sampling_pairs.pop(k, None)
             s["last_touched_at"] = received.isoformat()
             if not s["source_at"] or source >= stamp(s["source_at"]):
                 s["source"], s["source_at"] = obs.get("source"), source.isoformat()
@@ -152,6 +159,13 @@ class UniverseOrchestrator:
                 book_at = stamp(obs["book_at"])
                 if book_at > received:
                     raise ValueError("FUTURE_BOOK_OBSERVATION")
+                if iol and k in eligible and ranks.get(k, {}).get("tradeable") is False:
+                    from .iol_capacity import valid_sampling_pair
+                    proof = {"clocks": [source.isoformat(), book_at.isoformat(), received.isoformat()],
+                             "spread_bps": (obs.get("fields") or {}).get("spread_bps"),
+                             "missing_preopen": ranks[k].get("reason_codes")}
+                    if valid_sampling_pair(proof, k, capacity, at):
+                        sampling_pairs[k] = proof
                 if not s.get("book_at") or book_at > stamp(s["book_at"]):
                     s["book_at"] = book_at.isoformat()
             attempt = [received.isoformat(), source.isoformat(), bool(obs.get("useful")) and
@@ -346,6 +360,10 @@ class UniverseOrchestrator:
                     "TRADEABLE": k in tradeable, "OBSERVABLE": bool(fresh(s)), "SIGNAL_READY": signal_ready,
                     "ECONOMICS": "NO_VERIFICADO", "RISK": "NOT_CALLED", "PAPER": "NOT_CALLED"},
                 "entry_authority": False})
+            if (k in sampling_pairs and phase == "OPEN" and valid_capacity and k in measured
+                    and k not in opened_keys and s.get("event_at") and not s["source_failures"]
+                    and state in {"WARM", "HOT"}):
+                telemetry[-1]["iol_sampling_pair"] = sampling_pairs[k]
         discovery_count = sum(s["state"] == "DISCOVERY" for s in current.values())
         groups = {}
         for row in telemetry:

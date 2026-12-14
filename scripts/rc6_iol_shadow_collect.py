@@ -252,8 +252,11 @@ def _rotation(universe: list[str], fingerprint: str, source: str | None = None) 
     marker = bind_deploy(DEFAULT_ROOT.parent, build=build, tree=tree, now=now)
     release = {key: marker[key] for key in IDENTITY if key in marker}
     started = _parse_time(state.get("generation_started_at"))
+    # A retry of the same package keeps every release ID. Match the
+    # validator's installation boundary without restarting the rotation.
+    installed = _parse_time(marker.get("recorded_at"))
     if (state.get("release") != release or state.get("universe_source") != source
-            or started is None or started > now):
+            or started is None or started > now or (installed and started < installed)):
         state.update(generation_started_at=now.isoformat(), release=release, universe_source=source)
     start = int(state.get("next_index") or 0) % max(1, len(universe))
     priority = _priority_symbols(universe)
