@@ -156,6 +156,63 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 events[(safe(ev),safe(codes) if codes else None)]+=1
         return dict(since=since,through=last,out=out,reasons=reasons.most_common(40),events=[[*k,v] for k,v in events.items()])
 
+    def exit_cutoffs():
+        from datetime import timedelta
+        upper=int(db.execute("select max(id) from paper_decisions").fetchone()[0]or 0)
+        lower=max(1,upper-8191)
+        moves=[]
+        hist={}
+        def book(t):
+            return {i for i,(a,b) in hist.items() if a<=t and (b is None or b>t)}
+        for i,a,b in db.execute("select rowid,opened_at,closed_at from paper_positions where source='PRODUCTION_PAPER' order by rowid desc limit 256"):
+            hist[i]=(datetime.fromisoformat(a),datetime.fromisoformat(b) if b else None)
+            moves.extend(t for t in hist[i] if t)
+        stats=Counter()
+        first=upper
+        first_time=None
+        late=[]
+        rounds=defaultdict(set)
+        seen=defaultdict(list)
+        for i,t,s,action,reason,key,raw in db.execute("""SELECT id,decided_at,symbol,action,reason,decision_key,
+            case when reason='EXIT_READER_UNAVAILABLE' and length(features_json)<262144 then features_json end
+            FROM paper_decisions WHERE id BETWEEN ? AND ? and source='PRODUCTION_PAPER' order by id desc""",(lower,upper)):
+            if time.monotonic()>deadline-.30:break
+            first=i
+            first_time=stamp(t)
+            day=first_time[:10]
+            ident=tuple(key.split(":",6)[:6])
+            stats[(day,"decisions")]+=1
+            if reason=="EXIT_READER_UNAVAILABLE":
+                f=json.loads(raw or "{}")
+                g=f.get("exit_admission") or f.get("signal_exit_admission") or {}
+                txt=g.get("reader_detail") or ""
+                attrs=dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]+)",txt))
+                group="unknown"
+                beat=g.get("reader_heartbeat_at")
+                if beat and "round_seconds" in attrs and "provider=IOL_REST" in txt and attrs.get("critical_cadence_seconds")=="5":
+                    elapsed=float(attrs["round_seconds"])
+                    size=int(attrs["open_positions"])
+                    done=int(attrs["verified_books"])
+                    b=datetime.fromisoformat(beat)
+                    a=b-timedelta(seconds=elapsed)
+                    q=datetime.fromisoformat(g.get("evaluated_at") or t)
+                    group="partial" if size!=done else "other" if elapsed<=5 else "slow"
+                    if group=="slow":
+                        nearby=[x for x in seen[ident] if 0<=(x[0]-q).total_seconds()<=120]
+                        crossing=[(v-a).total_seconds() for v in moves if a<=v<=max(q,b)]
+                        forward=next((x for x in reversed(nearby) if x[1]!="EXIT_READER_UNAVAILABLE"),None)
+                        if len(late)<256:
+                            late.append(dict(id=i,day=day,symbol=safe(s),beat=stamp(beat),at=stamp(g.get("evaluated_at")),
+                                reader_age=round((q-b).total_seconds(),3),elapsed=elapsed,n=size,counts=[len(book(z)) for z in (a,b,q)],
+                                changed=bool(crossing),positions_match=book(a)==book(b)==book(q) and len(book(a))==size,
+                                pre_signal=f.get("samples")==0,locked=g.get("locked"),action=safe(action),
+                                next=[round((forward[0]-q).total_seconds(),3),safe(forward[1]),safe(forward[2])] if forward else None))
+                stats[(day,group)]+=1
+                rounds[(day,group)].add(beat)
+            seen[ident].append((datetime.fromisoformat(t),reason,action))
+        return dict(upper=upper,lower=lower,first=first,first_time=first_time,late=late,
+                    totals=[[*k,v,len(rounds[k])] for k,v in stats.items()],positions=len(hist))
+    if int(sys.argv[3])==3:observe("exit_cutoffs",exit_cutoffs)
     def late_rounds():
         from datetime import timedelta
         tests=[(140526,"2026-12-14T17:12:44.743627+00:00",6.261812,2),
@@ -231,7 +288,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         errs=[]
         for i,a,b,old,new,raw in db.execute("""select id,started_at,finished_at,cursor_before,cursor_after,
             case when length(detail)<=2097152 then detail end from universe_cycle_metrics
-            where id>? and started_at>=? order by id DESC limit 64""",(19875,start)):
+            where id>? and started_at>=? order by id DESC limit 64""",(19879,start)):
             if time.monotonic()>deadline-.32:break
             if not raw or "{" not in raw:
                 errs.append(i)
@@ -473,7 +530,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         audit=(snap.get("caucion_observations") or {}).get("ARS") or {}
         terms=[dict(days=z.get("term_days") if type(z.get("term_days")) is int else None,
                     checked=stamp(z.get("checked_at")),status=safe(z.get("status")),
-                    bid=z.get("bid") is True, ask=z.get("ask") is True)
+                    reason=safe(z.get("book_reason")),bid=z.get("bid") is True, ask=z.get("ask") is True)
                for z in audit.get("terms",[])[:12] if isinstance(z,dict)]
         return dict(cut=now.isoformat(),attempt_at=stamp(audit.get("cycle_at")),terms=terms,state=safe(snap.get("section_states",{}).get("caucion:ARS")),reference=when,
                     qualified=len(offers),holds=list(map(safe,holds))[:15],attempts=attempts,
@@ -878,7 +935,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [0,1,2]:
+        for top in [0,1,3]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
