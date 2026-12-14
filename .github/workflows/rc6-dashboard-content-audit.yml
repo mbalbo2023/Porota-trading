@@ -1,4 +1,4 @@
-name: RC6 capture thirty cycles of shared and family-specific PAPER capacity READ_ONLY
+name: RC6 check actual EXIT clocks and three DLR books before release READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]
