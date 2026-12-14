@@ -498,7 +498,8 @@ def run_batch(symbols: Iterable[str], client: ReadOnlyMarketData, *, root: Path 
               primary_last_by_symbol: dict[str, Any] | None = None,
               policy: CollectionPolicy = CollectionPolicy(), run_id: str | None = None,
               resume: bool = False, governor: RateGovernor | None = None,
-              now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> dict:
+              now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+              publish_cache: bool = True) -> dict:
     """Collect one *new* quote cycle; resume only when callers explicitly supply run_id."""
     policy.validate()
     universe = _symbols(symbols)
@@ -607,5 +608,6 @@ def run_batch(symbols: Iterable[str], client: ReadOnlyMarketData, *, root: Path 
             "calls_429": getattr(client, "calls_429", rate_governor.calls_429),
             "errors_total": errors_total},
         "symbols": [prior_rows[symbol] for symbol in sorted(prior_rows)]}
-    _atomic_json(cache_path(root), payload)
+    if publish_cache:
+        _atomic_json(cache_path(root), payload)
     return payload

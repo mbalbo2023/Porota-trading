@@ -946,6 +946,15 @@ class PaperStore:
             # untrusted; preserve decision, strip the fabricated provenance.
             features.pop("ppi_book1_event_sha256", None)
             features["ppi_book1_provenance_state"] = "CLAIM_UNBOUND_HOLD"
+        # Read the observational cache before taking SQLite's writer lock.
+        # The decision and its immutable evidence still commit together.
+        action_code = str(action or "").upper()
+        evidence = None
+        if action_code not in EVIDENCE_GATE_ACTIONS:
+            evidence = _decision_evidence_payload(
+                q, key, "NOT_CANDIDATE", "NOT_USED", "NOT_EVALUATED",
+                action_code, reason, None, features,
+                action=action_code, score=score, include_iol=True)
         try:
             with self.connect() as c:
                 features_json = json.dumps(features, ensure_ascii=False)
@@ -961,16 +970,7 @@ class PaperStore:
                         score=str(score), reason=reason, features=features,
                         features_json=features_json, source=SOURCE,
                         strategy_version=STRATEGY_VERSION)
-                # Entry candidates receive their fuller snapshot in record_gates
-                # after their final gates are known. Every other decision is
-                # captured here with the current IOL cache as a SHADOW input.
-                # That local read cannot change the factual PAPER action.
-                action_code = str(action or "").upper()
-                if action_code not in EVIDENCE_GATE_ACTIONS:
-                    evidence = _decision_evidence_payload(
-                        q, key, "NOT_CANDIDATE", "NOT_USED", "NOT_EVALUATED",
-                        action_code, reason, None, features,
-                        action=action_code, score=score, include_iol=True)
+                if evidence is not None:
                     _insert_evidence_snapshot(c, evidence)
             return True
         except sqlite3.IntegrityError:

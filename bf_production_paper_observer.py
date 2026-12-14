@@ -355,7 +355,7 @@ def _market_open(now=None):
     return _market_phase(now) == "OPEN"
 
 
-def _cooldown_session_state(phase, now=None):
+def _cooldown_session_state(phase, now=None, *, iol=False):
     """Certify the local postclose window even when PPI login is cooling down.
 
     The local EOD copier needs a fresh, explicit closed heartbeat. A failed
@@ -363,6 +363,8 @@ def _cooldown_session_state(phase, now=None):
     Only the independently audited BYMA calendar and postclose clock can
     produce MARKET_CLOSED here; an unknown year or calendar error stays boot.
     """
+    if iol and phase == "OPEN":
+        return "IOL_GATEWAY_REATTACH_PENDING"
     local = (now or datetime.now(TZ)).astimezone(TZ)
     if phase != "CLOSED" or local.hour * 60 + local.minute < 17 * 60 + 15:
         return "BOOT_CALENDAR"
@@ -2743,6 +2745,11 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
                   window_seconds=SIGNAL_WINDOW_MINUTES * 60)
     if adaptive_batch is not None:
         from rc6_performance.common import digest
+        from rc6_dynamic_universe.iol_coverage import returning_pairs
+        lookup = {identity: request for request, identity in exact.items()}
+        returning = returning_pairs(iol_trades, iol_confirmed, iol_metrics, at=checked_at)
+        budget.update(returning=[lookup[key] for key in returning if key in lookup],
+                      active_requests=fresh | {lookup[key] for key in (iol_confirmed or {}) if key in lookup})
         # Suppressed retries are temporary. Keep the exact catalogue boundary
         # independent of those retries and of service/latency measurements.
         budget.update(continuity_scope=digest([generation, sorted(all_exact.values())]),
@@ -2797,7 +2804,6 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
             # The feasible warm basket can already contain every catalog key,
             # leaving the model's reserved cold slot empty. Give unused room
             # to a fresh ranked key before ending this batch.
-            lookup = {identity: request for request, identity in exact.items()}
             live_requests = (lookup[key] for key in priorities if key in lookup)
             symbols = tuple(dict.fromkeys((*symbols, *live_requests)))[:dispatch_limit]
         plan["iol_rest_budget"] = {
@@ -3290,6 +3296,9 @@ def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair,
     from rc6_dynamic_universe.iol_coverage import SPECIALIZED_SCANNER_FAMILIES
 
     allow_openings, reason = _scanner_opening_capacity(request, focus=focus, feasibility=feasibility)
+    if (allow_openings and not confirmed_pair
+            and request in map(tuple, feasibility["active_plan"].get("confirmed_warm", ()))):
+        allow_openings, reason = False, "IOL_SIGNAL_OBSERVATION_PAIR_UNVERIFIED"
     cedear_allowed, cedear_reason = cedear_window
     if not cedear_allowed:
         allow_openings, reason = False, cedear_reason
@@ -4378,7 +4387,7 @@ def run():
             if attached:
                 if time.time() < next_login_at:
                     store.state(process_state="DEGRADED", ppi_auth="NOT_ATTEMPTED" if iol else "COOLDOWN",
-                                session_state=_cooldown_session_state(phase),
+                                session_state=_cooldown_session_state(phase, iol=iol),
                                 heartbeat_at=now_iso(), real_orders_sent=0,
                                 detail=f"Gateway {source_label} en espera de reconexión local.")
                     time.sleep(COMMAND_POLL_SECONDS)
@@ -4512,6 +4521,7 @@ def run():
             if reader is not activity_reader:
                 activity_reader, activity_after, new_trades = reader, None, ()
                 confirmed_trades = {}
+                confirmed_generation = None
             iol_metrics = None
             ws_rows = ()
             ws_elapsed_ms = None
@@ -4529,6 +4539,10 @@ def run():
                     from rc6_iol_intraday import FRESH_SECONDS
 
                     cutoff = datetime.now(timezone.utc) - timedelta(seconds=FRESH_SECONDS)
+                    generation = iol_metrics.get("session_generation")
+                    if not generation or generation != confirmed_generation:
+                        confirmed_trades.clear()
+                        confirmed_generation = generation
                     confirmed_trades = {key: clocks for key, clocks in confirmed_trades.items()
                                         if clocks[0] >= cutoff}
                     prior_confirmed = confirmed_trades.copy()
@@ -4960,6 +4974,11 @@ def run():
             if cycle_session_invalid:
                 reader.close()
                 reader = None
+                if iol:
+                    # Only the local IPC consumer is being reattached. The
+                    # owner enforces broker authentication and rate limits.
+                    next_login_at = time.time() + GATEWAY_LOCAL_ATTACH_RETRY_SECONDS
+                    continue
                 next_login_at = time.time() + 60
             cadence = active_plan.get("cadence_seconds", INTERVAL)
             if iol and reader is not None and not observation_hold:

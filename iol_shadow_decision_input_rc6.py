@@ -1,9 +1,13 @@
 """Cache-only IOL input for RC6 SHADOW dual evaluation; no side effects."""
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timezone
+from functools import lru_cache
 import json
+import os
 from pathlib import Path
+import stat
 from typing import Any
 
 from iol_shadow_observation_rc6 import cache_path
@@ -24,12 +28,38 @@ def _as_utc(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
 
 
-def _read_cache(path: Path) -> dict[str, Any]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
-        return {}
-    return value if isinstance(value, dict) else {}
+def _version(meta):
+    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+        raise ValueError("IOL_CACHE_FILE_UNVERIFIED")
+    return meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns
+
+
+@lru_cache(maxsize=1)
+def _index(path, version):
+    """One compact index per atomic publication, never a cached decision."""
+    with path.open("rb") as stream:
+        if _version(os.fstat(stream.fileno())) != version:
+            raise ValueError("IOL_CACHE_REPLACED")
+        payload = json.loads(stream.read().decode("utf-8"))
+    if not isinstance(payload, dict) or payload.get("schema_version") not in CACHE_SCHEMA_VERSIONS:
+        raise ValueError("IOL_CACHE_SCHEMA")
+    rows = payload.get("symbols")
+    index = None
+    if isinstance(rows, list):
+        index = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("symbol") or "").upper().strip()
+            if not key or key in index:
+                continue  # Preserve the first matching row of the original reader.
+            index[key] = {k: row[k] for k in ("source", "market", "term", "state", "captured_at",
+                          "asset_type", "currency", "units_per_lot", "primary_comparison", "reason") if k in row}
+            quote = row.get("quote")
+            if isinstance(quote, dict):
+                index[key]["quote"] = {k: quote[k] for k in ("provider_observed_at", "last", "bid", "ask",
+                                       "spread_pct", "variation_pct", "cash_volume") if k in quote}
+    return payload.get("source"), _coverage(payload), index
 
 
 def _coverage(payload: dict[str, Any]) -> dict[str, Any]:
@@ -62,18 +92,20 @@ def read_for_decision(symbol: str, *, root: Path | str | None = None,
     if max_age_seconds < 0:
         raise ValueError("max_age_seconds must be non-negative")
     path = Path(root) / "iol_shadow_latest.json" if root is not None else cache_path()
-    payload = _read_cache(path)
-    if payload.get("schema_version") not in CACHE_SCHEMA_VERSIONS:
+    try:
+        version = _version(path.lstat())
+        default_source, summary, rows = _index(path, version)
+        if _version(path.lstat()) != version:
+            raise ValueError("IOL_CACHE_REPLACED")
+    except (OSError, ValueError, TypeError, RecursionError):
         return _unavailable(normalized, "CACHE_MISSING_OR_INVALID")
-    coverage = _coverage(payload)
-    rows = payload.get("symbols")
-    if not isinstance(rows, list):
+    coverage = deepcopy(summary)
+    if rows is None:
         return _unavailable(normalized, "CACHE_ROWS_MISSING", coverage)
-    row = next((item for item in rows if isinstance(item, dict) and
-                str(item.get("symbol") or "").upper().strip() == normalized), None)
+    row = deepcopy(rows.get(normalized))
     if row is None:
         return _unavailable(normalized, "SYMBOL_NOT_COVERED", coverage)
-    source = row.get("source") or payload.get("source") or SOURCE
+    source = row.get("source") or default_source or SOURCE
     quote = row.get("quote") if isinstance(row.get("quote"), dict) else {}
     captured_at = _as_utc(row.get("captured_at"))
     reference = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)

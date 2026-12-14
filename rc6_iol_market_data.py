@@ -62,7 +62,13 @@ def _wire_currency(asset, identity):
             field = "dollar" if currency == "USD_MEP" else "cable"
             if (not isinstance(related, dict) or related.get(field) != symbol
                     or any(related.get(k) == symbol for k in ("ars", "dollar", "cable") if k != field)):
-                raise IOLRestError("IOL_ASSET_DOLLAR_VENUE_UNVERIFIED")
+                error = IOLRestError("IOL_ASSET_DOLLAR_VENUE_UNVERIFIED")
+                cause = ("LINKS_ABSENT" if related is None else
+                         "LINKS_INVALID" if not isinstance(related, dict) else
+                         "LINK_MISSING" if not related.get(field) else
+                         "LINK_MISMATCH" if related.get(field) != symbol else "LINK_DUPLICATE")
+                error.scanner_evidence = {"venue_field": field, "venue_reason": cause}
+                raise error
         if native == "USD":
             return native
     if native != currency:
@@ -211,8 +217,14 @@ class IOLMarketReader:
         venue_key = symbol, MARKETS[market], TERMS[term]
         # The depth response can omit currency. Bind it to an independent exact
         # asset response as well as to the symbol/market/term depth response.
-        asset, _ = self._read("asset", identity)
-        validate_asset_identity(asset, identity)
+        asset, asset_at = self._read("asset", identity)
+        try:
+            validate_asset_identity(asset, identity)
+        except IOLRestError as exc:
+            if str(exc) == "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED" and self.gateway_evidence:
+                from rc6_ppi_shared_feed import _sha
+                exc.scanner_evidence.update(asset_at=asset_at.isoformat(), asset_sha256=_sha(asset))
+            raise
         # Preserve the unmodified asset, quote, depth and hashes. The quote
         # emitted to the ledger always uses the exact five-part local key.
         wire_currency = asset["currency"]

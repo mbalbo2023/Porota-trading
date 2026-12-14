@@ -43,6 +43,7 @@ STATES = {
     'RUNNING', 'STARTUP_WAIT', 'STARTING', 'READY', 'READY_PREOPEN', 'WAITING_MARKET', 'WAITING_WINDOW',
     'DEGRADED', 'STOPPED', 'RESTART_WAIT', 'EXITED', 'FAILED', 'BACKOFF', 'COOLDOWN', 'IDLE',
     'MARKET_CLOSED', 'MARKET_OPEN', 'CLOSED', 'OPEN', 'PREOPEN', 'CHECKING', 'STOPPING',
+    'IOL_GATEWAY_REATTACH_PENDING',
     'SHADOW_OBSERVING', 'SHADOW_IDLE_MARKET_CLOSED', 'FAIL_CLOSED', 'LOCAL_EOD_READY', 'BACKLOG',
     'PREOPEN_SNAPSHOT_REQUIRED_DURING_SESSION', 'COMPLETE', 'COMMITTED', 'NOT_ATTEMPTED', 'OK', 'ERROR',
 }
@@ -219,6 +220,21 @@ def publication_window(files, worker, status, sha, tree):
             'open_cycle_p95_seconds': p95,
             'open_cycle_p95_state': 'OBSERVED' if p95 is not None else 'NO_VERIFICADO'}
 
+def live_selection_metrics(root, worker, sha, tree):
+    """A live plan is independent of a complete archive publication."""
+    from rc6_shadow_runtime.persistence import read_live_selection
+    if sha != os.getenv('POROTA_BUILD_SHA') or tree != os.getenv('POROTA_CANDIDATE_TREE_SHA'):
+        return {'state': 'NO_VERIFICADO', 'reason': 'LIVE_SELECTION_RELEASE_MISMATCH'}
+    live = read_live_selection(root, as_of=datetime.now(timezone.utc))
+    if live['state'] != 'LIVE_SELECTION':
+        return {'state': 'NO_VERIFICADO', 'reason': live['reason']}
+    clock = live['report']['as_of']
+    started, observed = instant(worker.get('started_at')), instant(clock)
+    if (worker.get('pid_alive') is not True or not started or not observed or observed < started):
+        return {'state': 'NO_VERIFICADO', 'reason': 'SHADOW_RECEIPT_NOT_FROM_CURRENT_WORKER'}
+    return {'state': 'LIVE_SELECTION', 'at': timestamp(clock), 'age_s': age(clock),
+            'after_worker_start': True, 'real_orders_sent': 0}
+
 def shadow_metrics(worker, sha, tree):
     files = EvidenceFiles(artifact_root(HOT) / 'dynamic-shadow', payload_limit=131072)
     result = {}
@@ -250,6 +266,7 @@ def shadow_metrics(worker, sha, tree):
             result[name] = receipt
         else:
             result[name] = {'state': 'NO_VERIFICADO', 'reason': 'SHADOW_RECEIPT_SAFETY_CONTRACT_UNVERIFIED'}
+    result['live_selection'] = live_selection_metrics(artifact_root(HOT) / 'dynamic-shadow', worker, sha, tree)
     result['publication_window'] = publication_window(files, worker, status, sha, tree)
     result['cold_queue'] = cold_queue(files, result['publication_window'].get('last_generation', {}))
     return result

@@ -1,4 +1,5 @@
 """Capacity is distinct from contract readiness and from economic edge."""
+from collections import Counter
 import math
 from dataclasses import dataclass
 from datetime import timedelta
@@ -67,7 +68,7 @@ def plan_active_universe(ranked_identities, budget):
 
 def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samples,
                   window_seconds, now, cursor=0, previous=None, dispatch_limit=None,
-                  continuity_scope=None, discovery_candidates=()):
+                  continuity_scope=None, discovery_candidates=(), returning=(), active_requests=()):
     """Keep a warm basket for a whole window and reserve bounded cold discovery.
 
     Catalog order is the existing point-in-time family-balanced order. No return
@@ -121,7 +122,12 @@ def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samp
         # Rechecks can temporarily remove an identity. Only exact survivors
         # remain. A resize cannot extend the window or increase its budget.
         remaining = set(pool)
-        warm = [req for req in warm if req in remaining][:cap]
+        warm = [req for req in warm if req in remaining]
+        if len(warm) > cap and active_requests:
+            # On contraction retain active exact series before idle names.
+            active = set(active_requests)
+            warm.sort(key=lambda req: req not in active)
+        warm = warm[:cap]
         retained = len(warm)
         remaining.difference_update(warm)
         while len(warm) < cap:
@@ -134,6 +140,38 @@ def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samp
         warm = [pool[(start + i) % len(pool)] for i in range(cap)]
         started = at
         start = (start + cap) % max(1, len(pool))
+    # A later, independently observed trade may replace an idle name.
+    # A cursor deep in the catalog can leave an entire family absent.
+    # In that case take an idle slot from a better represented family.
+    # Never extend the window or evict an active series. Choose before
+    # discovery so cold and warm stay disjoint.
+    promoted = []
+    if continuity is not None and returning and warm:
+        protected = set(active_requests)
+        used = pinned_set | set(warm)
+        idle = {}
+        counts = Counter(request[1] for request in warm)
+        prior_count = retained
+        for index, request in enumerate(warm):
+            if request not in protected:
+                idle.setdefault(request[1], []).append(index)
+        for request in returning:
+            if request in used or request not in available:
+                continue
+            family = request[1]
+            donor = family if idle.get(family) else max(
+                (k for k in idle if idle[k] and counts[k] > counts[family] + 1),
+                key=counts.get, default=None)
+            if donor is None:
+                continue
+            index = idle[donor].pop()
+            counts[donor] -= 1
+            counts[family] += 1
+            if index < prior_count:
+                retained -= 1
+            warm[index] = request
+            used.add(request)
+            promoted.append(request)
     selected_pinned = pinned
     dispatch_cold, dispatch_warm = cold_slots, warm_slots
     if dispatch_limit is not None:
@@ -174,5 +212,7 @@ def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samp
             "opening_identities": pinned + warm if feasible else []}
     if continuity is not None:
         plan.update(continuity_fingerprint=continuity, warm_retained=retained)
+        if promoted:
+            plan["confirmed_warm"] = promoted
     advance = visited if cold else (0 if continuity is not None else len(hot))
     return tuple(selected_pinned + hot + cold), cursor, (cursor + advance) % max(1, len(catalog)), plan

@@ -120,6 +120,9 @@ _CAPACITY_SAMPLE = fields(
     "scanner.funded_batch_limit|Menor techo financiado por lote en los tres ciclos|count;"
     "scanner.sustained_pair_count|Variantes con pares frescos sostenidos en tres ciclos|count;"
     "scanner.distinct_pairs_per_cycle|Pares con negocio nuevo por ciclo, del primero al último;"
+    "scanner.fresh_measured_identities|Variantes distintas todavía frescas|count;"
+    "scanner.cohort_turns|Turnos respaldados en la ventana de tres ciclos|count;"
+    "scanner.cohort_reserved|Variantes frescas en reserva en esa ventana|count;"
     "scanner.scanner_batch_limit|Techo calculado del scanner por lote|count;scanner.planned_exit_calls|Llamadas planificadas para salidas por minuto|count;"
     "scanner.planned_collector_calls|Llamadas asignadas al colector por minuto|count;scanner.calls_per_minute|Presupuesto REST usado para el plan por minuto|count;"
     "scanner.rate_mode|Control de frecuencia REST;scanner.capacity_per_minute|Ritmo REST efectivo al cierre del ciclo por minuto|count;"
@@ -146,6 +149,10 @@ _CAPACITY_WORKER = fields(
     "paper_worker.capacity_reason|Motivo del cupo aplicado por Scalping")
 _EQUITY_DISPATCH = fields(
     "equity_dispatch.funded_dispatch_limit|Turnos financiados para el lote EQUITY PAPER|count;"
+    "equity_dispatch.pinned_slots|Posiciones protegidas en el lote|count;"
+    "equity_dispatch.pinned_equity_slots|Posiciones que descuentan cupo de Equity|count;"
+    "equity_dispatch.priority_room|Turnos disponibles para prioridad de Equity|count;"
+    "equity_dispatch.eligible_candidates|Candidatas con prioridad verificada|count;"
     "equity_dispatch.applied_limit|Límite de prioridades SHADOW en ese lote|count;"
     "equity_dispatch.promoted_slots|Prioridades SHADOW aplicadas por Equity|count;"
     "equity_dispatch.status|Estado de asignación Equity;"

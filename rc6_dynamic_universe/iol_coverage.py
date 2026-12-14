@@ -175,6 +175,33 @@ def stream_priorities(rows, *, at, confirmed=None):
     return priorities
 
 
+def returning_pairs(rows, confirmed, metrics, *, at):
+    """Prior REST pair followed by a strictly newer trade in this reader.
+
+    A second frame reporting the same print is not a new sample. This ranks
+    future reads only. No price, signal or entry decision is carried forward.
+    """
+    if (not confirmed or not isinstance(metrics, dict) or metrics.get("provider") != "IOL_REST"
+            or metrics.get("authenticated") is not True or not metrics.get("session_generation")
+            or metrics.get("trade_stream_state") != "SUBSCRIBED"):
+        return ()
+    candidates = {}
+    checked = stamp(at)
+    for row in rows:
+        try:
+            key = tuple(row["identity"])
+            if len(key) != 5 or key not in confirmed or key[1] not in EQUITY_FAMILIES:
+                continue
+            last_trade, last_receive = confirmed[key]
+            trade, received = stamp(row["trade_at"]), stamp(row["received_at"])
+            if (row["state"] == "TRADE_OBSERVED" and last_trade <= last_receive < received <= checked
+                    and last_trade < trade <= received and (checked - last_trade).total_seconds() <= FRESH_SECONDS):
+                candidates[key] = None
+        except (ValueError, KeyError, TypeError, OverflowError):
+            continue
+    return tuple(candidates)
+
+
 def assign_signal_observations(plan, fresh_requests):
     opening = set(map(tuple, plan["opening_identities"]))
     pinned = set(map(tuple, plan.get("pinned", ())))
