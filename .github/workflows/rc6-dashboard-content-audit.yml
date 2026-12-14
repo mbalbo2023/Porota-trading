@@ -1,4 +1,4 @@
-name: RC6 289 isolate scanner attach timestamps from IOL authorization and clock READ_ONLY
+name: RC6 290 confirm PAPER intent publication and postclose status READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 87de37c3d819ed829b40972f26a195f02c4e9988
+          ref: c52c0fbd5747d54ab55ee4715c651f150ff831c4
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,9 +36,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-14
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 87de37c3d819ed829b40972f26a195f02c4e9988
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = f35d0e001461576519290b7dbb8f2f36bd07ff95
-          gh run download 49365212143 --name porota-runtime-49365212143-2 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = c52c0fbd5747d54ab55ee4715c651f150ff831c4
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 0e08fe3c7a411aa34ceacb109bc7b4c98204d2cb
+          gh run download 49376160996 --name porota-runtime-49376160996-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
       - name: Cross-check scheduler, scanner and PAPER evidence
         env:

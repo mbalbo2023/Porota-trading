@@ -209,7 +209,28 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 for i,a,s,c,e,u,v,p,t,eq,w in r.execute("""SELECT r.id,r.cutoff,r.stage,r.cycle_scanned,r.cycle_expected,
                     r.candidate_scanned,r.candidate_expected,p.prepared_sha256 is not null,p.published_at,
                     p.prepared_sha256=p.published_sha256,p.working_state FROM scalping_audit_runs r LEFT JOIN scalping_audit_publications p on p.run_id=r.id order by r.id desc limit 4""")]
-    if int(sys.argv[3])==7:observe("checkpoint",retrospective_checkpoint)
+    def retrospective_file():
+        from cg_paper_workspace import artifact_root,checked_path
+        from rc6_scalping_retrospective import DB_NAME,FILENAME
+        parent=artifact_root(path)/"reports"
+        target=checked_path(parent/FILENAME)
+        db2=checked_path(parent/DB_NAME)
+        assert target.is_file() and not (parent/FILENAME).is_symlink() and not (parent/DB_NAME).is_symlink()
+        with sqlite3.connect(db2.as_uri()+"?mode=ro",uri=True,timeout=.20) as r:
+            r.execute("PRAGMA query_only=ON")
+            r.set_progress_handler(lambda:int(time.monotonic()>deadline),4000)
+            record=r.execute("""SELECT run_id,prepared_sha256,published_sha256,prepared_at,published_at
+                 FROM scalping_audit_publications where published_at IS NOT NULL ORDER BY run_id DESC LIMIT 1""").fetchone()
+        with target.open("rb") as f:
+            raw=f.read(16*1024*1024+1)
+        assert 0<len(raw)<=16*1024*1024
+        digest=hashlib.sha256(raw).hexdigest()
+        if not record:return dict(file=digest,verified=False)
+        i,prepared,published,t,u=record
+        return dict(id=i,file=digest,verified=digest==prepared==published,prepared=stamp(t),published=stamp(u))
+    if int(sys.argv[3])==7:
+        observe("checkpoint",retrospective_checkpoint)
+        observe("physical_learning",retrospective_file)
     def ack_ledger():
         def dt(x):return datetime.fromisoformat(x)
         from datetime import timedelta
@@ -389,12 +410,32 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             marks=[]
             for name in ("IOL_GATEWAY_ATTACHED","IOL_GATEWAY_REATTACH_REQUIRED",
                          "IOL_GATEWAY_METRICS_UNVERIFIED","IOL_GATEWAY_UNAVAILABLE"):
-                for i,t in db.execute("""SELECT id,event_at FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                for i,t,role in db.execute("""SELECT id,event_at,case detail when 'consumer=scanner;no_sdk_login' then 'SCANNER'
+                    when 'consumer=exit_reader;no_sdk_login' then 'EXIT' else 'OTHER' end FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
                     WHERE event_type=? AND julianday(event_at)>=julianday(?) ORDER BY julianday(event_at) DESC,id DESC LIMIT 48""",
                     (name,start)):
-                    marks.append([i,stamp(t),name])
+                    marks.append([i,stamp(t),name,role])
             return sorted(marks)
         observe("local_attaches",attach_times)
+        def resume_interval():
+            kinds=Counter()
+            for ev,ts in db.execute("""SELECT event_type,event_at FROM paper_events where id BETWEEN 733700 AND 734200
+                    and event_at BETWEEN ? AND ? order by id limit 240""",
+                    ("2026-12-14T19:37:07+00:00","2026-12-14T19:38:36+00:00")):
+                kinds[(safe(ev),stamp(ts)[11:19])]+=1
+            return [[k,s,n] for (k,s),n in kinds.items()]
+        observe("recovery_events",resume_interval)
+        def symbol_continuity():
+            return [[stamp(ts),safe(state),count,round(latency,3),bool(present)]
+                for ts,state,count,latency,present in db.execute("""WITH detail AS
+                  (select cycle_started_at,state,count(*) as cnt,max(latency_ms) as latency
+                   from symbol_cycle_metrics where id>(select max(id)-10010 from symbol_cycle_metrics)
+                     and cycle_started_at between ? and ? group by cycle_started_at,state)
+                  select cycle_started_at,state,cnt,latency,exists(
+                     select 1 from universe_cycle_metrics where id BETWEEN 20015 AND 20024
+                     and started_at=cycle_started_at) from detail order by cycle_started_at limit 32""",
+                     ("2026-12-14T19:36:48+00:00","2026-12-14T19:39:07+00:00"))]
+        observe("recovery_symbols",symbol_continuity)
         observe("exit_history",exit_history)
         observe("exit_rpcs",exit_rpcs)
     def discovery():
@@ -561,7 +602,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         # Rowid-bounded tail, never read features or the full decisions table.
         highest = db.execute("SELECT id FROM paper_decisions WHERE id>0 ORDER BY id DESC LIMIT 1").fetchone()
         top = int(highest[0]) if highest else 0
-        bottom = max(1,top-4095)
+        bottom = max(1,top-8191)
         oldest = db.execute("SELECT decided_at FROM paper_decisions WHERE id BETWEEN ? AND ? ORDER BY id LIMIT 1",
                             (bottom,top)).fetchone()
         if bottom>1 and (not oldest or datetime.fromisoformat(oldest[0])>=datetime.fromisoformat(lo)):
@@ -574,7 +615,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 ON g.decision_key=CASE WHEN d.action IN ('BUY','SELL') THEN d.decision_key END
               WHERE d.id BETWEEN ? AND ? AND d.source='PRODUCTION_PAPER'
                 AND julianday(d.decided_at) BETWEEN julianday(?) AND julianday(?)
-              ORDER BY d.id LIMIT 4096""",(bottom,top,lo,now.isoformat())):
+              ORDER BY d.id LIMIT 8192""",(bottom,top,lo,now.isoformat())):
             if end():
                 result["incomplete"].append("DECISIONS_DEADLINE")
                 break
@@ -605,6 +646,27 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     if int(sys.argv[3])==1:
         observe("trades",lambda:family_min(db,now,safe,deadline))
         db.rollback()
+    def budget_observations():
+        items=[]
+        for i,t,sym,key,act,raw in db.execute("""SELECT id,decided_at,symbol,decision_key,action,
+                  case when length(features_json)<=196608 then features_json end
+             FROM paper_decisions where id between 138400 and 141700 and source='PRODUCTION_PAPER'
+             and reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY'
+             and decided_at between ? and ? order by id limit 1001""",
+             ("2026-12-14T17:12:30.445103+00:00","2026-12-14T18:39:54.736227+00:00")):
+            if time.monotonic()>deadline:raise TimeoutError
+            parts=key.split(":",6)
+            if len(parts)!=7 or parts[1]!=sym or parts[2] not in ("ACCIONES","CEDEARS"):continue
+            feat=json.loads(raw or '{}')
+            observed=feat.get("observed_signal") or {}
+            gate=observed.get("entry_gate_trace") or {}
+            sha=(feat.get("performance_lineage") or {}).get("git_sha")
+            items.append([i,stamp(t),list(map(safe,(sym,parts[2],parts[5],parts[4],parts[3]))),
+                safe(act),safe(feat.get("scanner_opening_block_reason")),safe(observed.get("action")),
+                safe(observed.get("reason_code")),safe(gate.get("first_veto")),feat.get("entry_authority") is False,
+                sha if isinstance(sha,str) and re.fullmatch("[0-9a-f]{40}",sha) else None])
+        return items
+    if int(sys.argv[3])==6:observe("budget_observations",budget_observations)
     def nav():
         file=Path("/app/data/market/iol_family_reference_latest.json")
         assert file.is_file() and not file.is_symlink() and file.stat().st_size<4194304
@@ -936,7 +998,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         measured=live.get("M2",{}).get("context_evidence",{}).get("iol_coverage") or {}
         def slim(a):
             return {k:a[k] for k in ("status","review_source","observed_at","observed","target","missing_keys","extra_keys",
-                       "previous_keys","unresolved_keys","last_capture_at") if k in a}
+                       "previous_keys","unresolved_keys","last_capture_at","generation_started_at","generation") if k in a}
         return dict(producer=slim(measured),review=slim(ctx),criterion=slim(check),same=bool(ctx and measured and measured==ctx))
     if int(sys.argv[3])==0:observe("m2_compact",current_m2)
     def proof_clock():
@@ -978,6 +1040,65 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
 
     assert state()==("PRODUCTION_PAPER",0)
     db.rollback()
+    def ranking_proof():
+        from cg_paper_workspace import artifact_root
+        from rc6_shadow_runtime.persistence import EvidenceFiles,streamed_digest
+        files=EvidenceFiles(artifact_root(path)/"dynamic-shadow")
+        name="preopen-2026-12-14.json.gz"
+        ranking=files.read(name,compact_preopen=True)
+        if not ranking:return {"state":"ABSENT"}
+        q=ranking["quality"]
+        proof=dict(quality=subset(q,"status calendar_status cutoff source_rows_read accepted_rows rejected_inputs truncated_sources unavailable_sources ready_catalog_count"),engines={})
+        for engine,item in ranking["frozen"].items():
+            if engine not in ("EQUITY_SPOT","SCALPING"):continue
+            origin=item["payload"]
+            assert streamed_digest(origin)==item["digest"]
+            rows=origin["rows"]
+            byfamily=defaultdict(Counter)
+            examples=[]
+            for x in rows:
+                symbol,family,market,currency,term=x["identity"]
+                if family not in ("ACCIONES","CEDEARS","ETFS"):continue
+                stats=byfamily[family]
+                stats["denominator"]+=1
+                stats["accepted"]+=int(x["tradeable"] is True)
+                reasons=[safe(k) for k in x.get("reason_codes",[])]
+                stats.update(reasons)
+                if symbol in ("GGAL","BYMA","CRES","BMA","AVGO","DIA","JPM","MERV") and currency=="ARS" and term=="A-24HS":
+                    stats0=x.get("provenance",{})
+                    examples.append([list(map(safe,x["identity"])),reasons,stats0.get("history_rows"),
+                                    stats0.get("observation_rows"),stamp(stats0.get("latest_observation_at"))])
+            proof["engines"][engine]=dict(status="VERIFIED_DIGEST",sha256=item["digest"],cutoff=stamp(origin["cutoff"]),
+                frozen_at=stamp(origin["frozen_at"]),families=byfamily,examples=examples[:15])
+        return proof
+    def live_history():
+        from cg_paper_workspace import artifact_root
+        from rc6_shadow_runtime.persistence import EvidenceFiles
+        archive=EvidenceFiles(artifact_root(path)/"dynamic-shadow"/"live-receipts-0",payload_limit=2*1024**2)
+        verified=[]
+        for index in range(40,81):
+            body=archive.read("quarter-%02d.json.gz"%index)
+            if not body:continue
+            assert body["schema"]=="rc6.live-selection-receipts.v1"
+            for z in body["entries"]:
+                when=datetime.fromisoformat(z["as_of"])
+                if when.astimezone(TZ).date()!=local.date() or z.get("phase")!="OPEN":continue
+                assert z.pop("receipt_sha256")==evidence_digest(z)
+                assert re.fullmatch("[0-9a-f]{40}",z["source_sha"])
+                engines={}
+                for label,pl in z["plans"].items():
+                    if label not in ("EQUITY_SPOT","SCALPING"):continue
+                    cap0=pl.get("capacity") or {}
+                    engines[label]=[pl.get("evaluated"),pl.get("retained_total"),cap0.get("safe_limit"),
+                        list(map(safe,cap0.get("reason_codes") or []))[:5]]
+                agg=Counter()
+                for values in (z.get("by_currency") or {}).values():
+                    for k in ("evaluated","eligible","tradeable","hot","warm","signal_evaluated","signals"):
+                        if type(values.get(k)) is int:agg[k]+=values[k]
+                verified.append([stamp(z["as_of"]),z["source_sha"],agg,engines])
+        return verified[-800:]
+    if int(sys.argv[3])==5:observe("ranking_proof",ranking_proof)
+    if int(sys.argv[3])==4:observe("live_history",live_history)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
                      separators=(",",":"),allow_nan=False))
 '''
@@ -1095,7 +1216,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [0,1,2,4,5,7]:
+        for top in [0,1,2,4,5,6,7]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
@@ -1147,7 +1268,9 @@ def on_host():
                     "critical":r"(?i)(?:^|\s)(?:FATAL|CRITICAL|ERROR)(?:\s|:|$)",
                     "http5xx":r'HTTP/[0-9.]+[" ]+5[0-9]{2}(?: |$)',
                     "sqlite":r"sqlite3\.(?:Database|Operational|Integrity|Programming)Error",
-                    "memory":r"MemoryError|out of memory|no space left on device"}
+                    "memory":r"MemoryError|out of memory|no space left on device",
+                    "scanner_metrics_deferred":r"SCANNER_METRICS_DEFERRED",
+                    "scanner_health_deferred":r"SCANNER_HEALTH_DEFERRED"}
                 payload["postflight"]["logs"][role]=dict(state="OBSERVED",since=cutoff,
                     lines=sum(bool(line) for line in lines),may_be_truncated=sum(bool(x) for x in lines)>=10000,
                     counts={k:sum(bool(re.search(rx,line)) for line in lines) for k,rx in counts.items()})
@@ -1189,9 +1312,9 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "87de37c3d819ed829b40972f26a195f02c4e9988" and coordinates["source_tree"] == "f35d0e001461576519290b7dbb8f2f36bd07ff95"
-    assert coordinates["source_sha"] == "5c702bef7af1d696e5ebf9fe05eb3b965ce905f0" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:74cbdc5c075eaf53c4d611dab0b35fa79cc4e674d25615d1cda57d61d9886b0b" and coordinates["attempt"]=="49365212143-2"
+    assert coordinates["deployment_sha"] == "c52c0fbd5747d54ab55ee4715c651f150ff831c4" and coordinates["source_tree"] == "0e08fe3c7a411aa34ceacb109bc7b4c98204d2cb"
+    assert coordinates["source_sha"] == "3c09aa9094162bba84e20858267ff4c4a34530da" and coordinates["real_orders_sent"] == 0
+    assert coordinates["image_id"] == "sha256:2395dd3692270cd60c6009774ba8da8cd1af0a616d3a209f5ec7e9c23449b4d6" and coordinates["attempt"]=="49376160996-1"
     from datetime import datetime
     installed=datetime.fromisoformat(coordinates["deployment_phases"]["physical_installation"]["observed_at"]).isoformat()
     source += f"\nINSTALLED={installed!r}\n"
