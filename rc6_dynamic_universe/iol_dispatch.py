@@ -13,6 +13,9 @@ def _asset_rejection(identity, reason):
     if (not isinstance(identity, (tuple, list)) or len(identity) != 5
             or not all(isinstance(part, str) and part for part in identity)):
         return False
+    if reason == "IOL_LOCAL_ETF_UNIT_UNVERIFIED":
+        from rc6_etf_native_paper_model import exact_variant
+        return exact_variant(identity)
     return reason == FAMILY_ERROR or (
         reason == DOLLAR_VENUE_ERROR and identity[2] == "BYMA" and identity[1] != "OPCIONES"
         and identity[3] in ("USD_MEP", "USD_CCL"))

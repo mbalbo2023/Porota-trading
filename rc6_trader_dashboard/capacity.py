@@ -25,6 +25,9 @@ TURNS = {"ENTRY_EVALUATION": "evaluación de entrada", "OBSERVATION_ONLY": "solo
          "DEFERRED": "postergadas", "NOT_DISPATCHED": "sin despacho",
          "BLOCKED": "bloqueadas", "REJECTED": "rechazadas"}
 REASONS = {**SELECTION_REASONS, **HOLD_REASONS, **PAPER_FAMILY_REASONS,
+           "IOL_LOCAL_ETF_UNIT_UNVERIFIED": "Falta confirmar la unidad por lote de MERV con IOL",
+           "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED": "Falta acreditar la variante MEP o cable en la ficha de IOL",
+           "IOL_TRADE_QUOTE_MISMATCH": "El último negocio no coincide con la cotización de esa variante",
            "IOL_RECURRING_TURN_DEFERRED": "Turno recurrente postergado",
            "IOL_SPECIALIZED_TURN_UNAVAILABLE": "Sin turno de entrada para el motor especializado",
            "IOL_EQUITY_HOT_TURN_UNVERIFIED": "Falta acreditar el turno HOT de Equity Spot"}
@@ -192,7 +195,8 @@ def capacity_panel(p):
             "<div class='metric-grid'>" + admission_card(p.now) + "</div>"
             "<p class='source-line'>" + e(operator_text(page.reason)) + " El corte reúne todas las monedas. "
             "Equity Spot, renta fija y opciones comparten las lecturas del escáner IOL. "
-            "Scalping publica su lote por separado. Cada detalle distingue turnos, fuentes y motivos. "
+            "Scalping publica su lote por separado. Futuros, cauciones y fondos tienen circuitos propios. "
+            "La tabla SHADOW mide los cupos dinámicos de Equity Spot y Scalping. "
             "Los pares frescos acreditan negocio y libro. Cada entrada exige admisión de rueda y controles por instrumento.</p>"
             + "".join(_details(row) for row in page.rows)
             + "<nav class='pager' aria-label='Evidencia por motor'>"

@@ -95,6 +95,22 @@ DAILY_RATE_CAUSES = frozenset({"CIRCUIT_OPEN", "RESERVED_CAPACITY", "MINUTE_BUDG
 PROFILE_ENV = "POROTA_RC6_MARKET_PROVIDER"
 
 
+def _fi_book_rejection(error):
+    """Expose a closed vocabulary across IPC, never exception or provider text."""
+    nested = error.__cause__
+    if isinstance(nested, IOLRestError) and str(nested) in {
+            "IOL_BOOK_TWO_SIDED_UNVERIFIED", "IOL_BOOK_BEST_LEVEL_AMBIGUOUS",
+            "IOL_MARKET_CLOCK_IN_FUTURE", "IOL_MARKET_CLOCK_UNVERIFIED",
+            "IOL_MARKET_IDENTITY_MISMATCH", "IOL_MARKET_CURRENCY_MISMATCH",
+            "IOL_MARKET_NUMERIC_UNVERIFIED", "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED"}:
+        return "IOL_FI_" + str(nested)[4:]
+    if str(error) in {"FI_IOL_GATEWAY_BOOK_STALE", "FI_IOL_GATEWAY_BOOK_CROSSED",
+                      "FI_IOL_GATEWAY_BOOK_CAPTURE_CLOCK_UNVERIFIED", "FI_IOL_GATEWAY_BOOK_ASSET_MISMATCH",
+                      "FI_IOL_GATEWAY_BOOK_OVERSIZE", "FI_IOL_GATEWAY_BOOK_DEPTH_OR_CLOCK_UNVERIFIED"}:
+        return str(error).replace("FI_IOL_GATEWAY_", "IOL_FI_")
+    return "IOL_FI_BOOK_RECEIPT_UNVERIFIED"
+
+
 def _normalization_proof(generation, consumer, method, arguments, state, diagnostic):
     return {"provider": SOURCE, "session_generation": generation, "consumer": consumer,
             "method": method, "arguments": arguments, "state": state,
@@ -945,7 +961,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                         depth_at=received.isoformat(), depth_monotonic_ns=received_ns,
                         generation=self._generation, consumer=consumer, depth_sha256=_sha(payload))
                 except (KeyError, ValueError, TypeError, IOLRestError) as exc:
-                    raise IOLRestError("IOL_FI_BOOK_RECEIPT_UNVERIFIED") from exc
+                    raise IOLRestError(_fi_book_rejection(exc)) from exc
                 fields["native_book"] = receipt
                 if len(_canonical_bytes({**body, **fields})) > 126_000:
                     raise IOLRestError("IOL_FI_BOOK_RECEIPT_OVERSIZE")

@@ -319,6 +319,7 @@ def safe_iol_capacity(cycles, *, as_of):
         sustained = None
         last_pair = {}
         distinct_counts = []
+        cycle_keys = []
         previous_config = None
         common_limit = config["funded_batch_limit"]
         max_gap = 0
@@ -360,6 +361,7 @@ def safe_iol_capacity(cycles, *, as_of):
             distinct = {key: row for key, row in pairs.items() if key not in last_pair or (
                 row[0] > last_pair[key][0] and row[1] >= last_pair[key][1] and row[2] > last_pair[key][2])}
             distinct_counts.append(len(distinct))
+            cycle_keys.append(set(distinct))
             sustained = distinct if sustained is None else {
                 key: row for key, row in distinct.items() if key in sustained
                 and (row[2] - sustained[key][2]).total_seconds() <= CADENCE_SECONDS}
@@ -378,8 +380,23 @@ def safe_iol_capacity(cycles, *, as_of):
             raise ValueError("IOL_CAPACITY_NO_SCANNER_SLOT")
         measured = min(verified_pairs, len(fresh))
         safe = min(common_limit, math.floor(measured * 0.75))
+        # Rounding a single serviced turn down on every cycle loses the
+        # entire lane. Only fund that turn if the currently fresh cohort
+        # alone covers one distinct identity per cycle *after* reserving 25%.
+        # A zero cycle, repeated identity or lone spike cannot fund the lane.
+        if measured == 1 and math.floor(len(fresh) * 0.75) >= len(cycles):
+            # For three cycles a distinct representative exists iff no
+            # two windows depend on the same singleton (the union is >=4).
+            serviced = [keys.intersection(fresh) for keys in cycle_keys]
+            singletons = [next(iter(keys)) for keys in serviced if len(keys) == 1]
+        else:
+            serviced, singletons = [], []
+        if serviced and all(serviced) and len(set(singletons)) == len(singletons):
+            safe = 1
+            observation.update(reserve_basis="FRESH_COHORT", cohort_turns=len(cycles),
+                               cohort_reserved=len(fresh) - len(cycles))
         observation.update(minimum_useful_batch=measured, safety_fraction=0.75,
-                           safety_reserved=measured - math.floor(measured * 0.75))
+                           safety_reserved=measured - safe)
         if safe < 1:
             raise ValueError("IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS")
         result.update(status="SHADOW_RECOMMENDATION", safe_limit=safe,
@@ -600,7 +617,10 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
         limit = min(dispatch_limit, len(symbols))
         free = limit - retained
         reserved = urgent | cold
-        slots = min(capacity["safe_limit"] - len(pinned), limit - len(reserved))
+        # Every open position consumes physical space. Only Equity positions
+        # also consume the limit derived exclusively from Equity pairs.
+        pinned_equity = sum(request[1] in EQUITY_FAMILIES for request in pinned)
+        slots = min(capacity["safe_limit"] - pinned_equity, limit - len(reserved))
         eligible, exclusions = [], []
 
         def exclude(identity, reason):
@@ -648,7 +668,8 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
         priorities[request] = priority
     plan["iol_equity_exclusions"] = exclusions
     decision.update(excluded_by_reason=dict(Counter(row["reason"] for row in exclusions)),
-                    reserved_slots=len(reserved), pinned_slots=len(pinned), eligible_candidates=len(eligible),
+                    reserved_slots=len(reserved), pinned_slots=len(pinned), pinned_equity_slots=pinned_equity,
+                    eligible_candidates=len(eligible),
                     priority_room=max(0, slots), measured_limit=capacity.get("recommended_limit", capacity["safe_limit"]))
     if not priorities:
         decision["reason_codes"] = ["IOL_PAPER_NO_VERIFIED_DYNAMIC_SLOT"]

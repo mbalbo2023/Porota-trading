@@ -251,7 +251,7 @@ def capacity_observation(capacity, report_at, now):
     observed = {"observed_at": raw["observed_at"], "age_seconds": age(raw["observed_at"], now),
                 "freshness": "FRESH" if (now - end).total_seconds() <= CADENCE_SECONDS else "STALE"}
     for key in ("completed_cycles", "latest_pair_count", "funded_batch_limit", "sustained_pair_count", "fresh_measured_identities",
-                "scanner_batch_limit", "planned_exit_calls",
+                "scanner_batch_limit", "planned_exit_calls", "cohort_turns", "cohort_reserved",
                 "planned_collector_calls", "calls_per_minute", "capacity_per_minute", "rate_changes_total"):
         value = raw.get(key)
         if type(value) is int and value >= 0:
@@ -552,6 +552,7 @@ def shadow_rows(p, kind):
                         if native.get("status") in {"APPLIED", "BASELINE"}:
                             dispatch = {key: native[key] for key in
                                         ("funded_dispatch_limit", "applied_limit", "promoted_slots",
+                                         "pinned_slots", "pinned_equity_slots", "priority_room", "eligible_candidates",
                                          "promoted_started", "promoted_fresh")
                                         if type(native.get(key)) is int and native[key] >= 0}
                             dispatch["status"] = native["status"]
