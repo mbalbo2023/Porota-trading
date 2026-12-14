@@ -175,6 +175,17 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return dict(clocks=clocks,missing=missing,installed=since.isoformat())
     if int(sys.argv[3])==5:
         observe("future_ledger",future_ledger)
+    def exit_intents():
+        items=[]
+        for r in db.execute("""SELECT p.symbol,p.status,p.opened_at,p.closed_at,p.close_reason,
+            x.state,x.cause,x.due_at,x.blocked_reason,x.supervised_at,x.attempts
+            FROM paper_positions p LEFT JOIN paper_exit_intents x USING(paper_id)
+            WHERE p.rowid>(SELECT max(rowid)-128 FROM paper_positions) AND p.source='PRODUCTION_PAPER'
+            AND (p.opened_at>=? OR p.status='OPEN') ORDER BY p.rowid desc LIMIT 64""",(start,)):
+            items.append([safe(r[0]),safe(r[1]),stamp(r[2]),stamp(r[3]),safe(r[4]),safe(r[5]),safe(r[6]),stamp(r[7]),
+                safe(r[8]) if r[8] else None,stamp(r[9]),r[10]])
+        return items
+    if int(sys.argv[3])==0:observe("exit_intents",exit_intents)
     def replay_spot():
         from be_paper_engine import PaperStore, PaperBroker
         from rc6_signal_contracts import register_exact_time

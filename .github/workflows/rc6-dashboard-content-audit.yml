@@ -1,4 +1,4 @@
-name: RC6 287 verify first maturity under operator pause and refreshed EXIT READ_ONLY
+name: RC6 287 reconcile closing intents and exact EXIT retry clocks READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
