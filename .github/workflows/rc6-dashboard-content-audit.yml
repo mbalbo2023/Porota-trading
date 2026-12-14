@@ -1,4 +1,4 @@
-name: RC6 verify the three measured cycles and actual PAPER and EXIT receipts READ_ONLY
+name: RC6 refresh current family activity and dated NAV coverage READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]
