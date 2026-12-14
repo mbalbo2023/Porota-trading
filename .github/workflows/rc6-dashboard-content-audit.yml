@@ -1,4 +1,4 @@
-name: RC6 verify open close book costs and settlement READ_ONLY
+name: RC6 reconcile midday scanner intervals and native decisions READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]
