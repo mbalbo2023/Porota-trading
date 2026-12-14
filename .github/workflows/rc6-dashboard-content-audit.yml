@@ -1,4 +1,4 @@
-name: RC6 289 match admission to scalping candidates and collect term receipts READ_ONLY
+name: RC6 289 recheck flat EXIT and natural PAPER sweep before publication repair READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
