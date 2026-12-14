@@ -1,4 +1,4 @@
-name: RC6 equity window rate comparison and stock selection READ_ONLY
+name: RC6 scalping signal proofs and debt ceilings READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]
