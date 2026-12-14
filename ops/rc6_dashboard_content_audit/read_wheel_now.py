@@ -320,6 +320,32 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return dict(since=low.isoformat(),events=events[::-1],errors=errors,
                     evaluated_by_family=dict(families),variants=[[*k,n] for k,n in reasons.items()])
     if int(sys.argv[3])==7:observe("scalp_window",scalp_window)
+    def scalp_evidence():
+        import os
+        keys={(stamp(at),sym,fam,mkt,cur,term):[] for at,sym,fam,mkt,cur,term in db.execute(
+             """SELECT evaluated_at,symbol,asset_class,market,currency,settlement FROM scalping_candidates
+             INDEXED BY idx_shadow_candidate_evaluated_jd WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?)
+             AND action='BUY_CANDIDATE' ORDER BY julianday(evaluated_at) LIMIT 64""",(start,now.isoformat()))}
+        times={k[0]for k in keys}
+        clocks=[]
+        incomplete=False
+        for idx,at,raw in db.execute("""SELECT rowid,attempted_at,case when length(detail)<=32768 then detail end
+             FROM intraday_scalping_iol_cycles WHERE evaluated_count>0 ORDER BY rowid DESC LIMIT 1024"""):
+            if time.monotonic()>deadline-.25:
+                incomplete=True
+                break
+            clocks.append(stamp(at))
+            if not raw:continue
+            v=json.loads(raw)
+            t=stamp(v.get("evaluated_at"))
+            if t not in times:continue
+            for row in v.get("variant_results") or []:
+                k=(t,*(row.get("identity") or []))
+                if k in keys:
+                    keys[k].append([idx,safe(row.get("result")),safe(row.get("admission_result"))])
+        return dict(limit=int(os.getenv("PAPER_SCALPING_MAX_OPEN_POSITIONS","1")),partial=incomplete,
+             earliest=min(clocks) if clocks else None, cases=[[k[0],safe(k[1]),v]for k,v in keys.items()])
+    if int(sys.argv[3])==7:observe("scalp_evidence",scalp_evidence)
     def exit_rpcs():
         since=stamp(marker["recorded_at"])
         last=db.execute("SELECT max(id) from paper_events").fetchone()[0] or 0
