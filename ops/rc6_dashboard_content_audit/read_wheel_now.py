@@ -438,6 +438,9 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return out
     observe("dlr_sizing",dlr_sizing_bound)
 
+    def key5(item):
+        if not isinstance(item,(list,tuple)) or len(item)!=5:return ()
+        return tuple(safe(v) for v in item)
     def compact(v,depth=0):
         if v is None or type(v) in (int,float,bool):return v
         if depth>=6:return None
@@ -470,12 +473,26 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
            snapshot_capacity=cap(raw),recheck_capacity=cap(group),bound=bool(plan),published=subset(live,"state reason last_attempt_at last_success_at"),engines={})
         receipt=live.get("retained_receipt") or {}
         result["retention"]=subset(receipt,"status as_of sha256")
-        for name,engine in (live.get("report",{}).get("engines") or {}).items():
+        publication=live.get("report") or {}
+        result["as_of"]=stamp(publication.get("as_of"))
+        if publication:
+            assert publication.get("mode")=="SHADOW" and publication.get("real_orders_sent")==0 and publication.get("real_routes")=="NOT_CALLED"
+        for name,engine in (publication.get("engines") or {}).items():
             if name not in ("EQUITY_SPOT","SCALPING"):continue
             selected=engine.get("selected") or []
-            result["engines"][name]=dict(capacity=cap(engine.get("capacity") or {}),count=len(selected),
+            exact={tuple(x) for x in selected if isinstance(x,(list,tuple)) and len(x)==5}
+            population=engine.get("telemetry") or []
+            assert len(population)<=20000
+            cohort=[]
+            for m in population:
+                k=key5(m.get("identity"))
+                z=m.get("pipeline") or {}
+                cohort.append([list(k),k in exact,safe(m.get("state")),safe(m.get("signal_result")),
+                    safe(m.get("reason")),safe(m.get("first_veto")),z.get("STRATEGY_ELIGIBLE"),z.get("TRADEABLE"),
+                    z.get("SIGNAL_READY")])
+            result["engines"][name]=dict(cohort=cohort,capacity=cap(engine.get("capacity") or {}),count=len(selected),
                 fields=sorted(k for k in engine if re.fullmatch("[a-z_]+",k)),
-                summary=subset(engine,"status phase telemetry pipeline reason_codes exclusions_by_reason"),
+                summary=subset(engine,"status phase pipeline reason_codes exclusions_by_reason"),
                 sample=[subset(y,"symbol family settlement market currency identity score state reason") for y in selected[:30] if type(y)==dict])
         return result
     observe("telemetry",telemetry)
@@ -494,9 +511,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             timing=dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]+)",detail)),
             active=db.execute("""SELECT count(*) from paper_positions WHERE status NOT IN ('CLOSED','CANCELLED_ADMIN')""").fetchone()[0])
     observe("exit_check",exit_check)
-    def key5(item):
-        if not isinstance(item,(list,tuple)) or len(item)!=5:return ()
-        return tuple(safe(v) for v in item)
     def scan_cycles():
         tracked=defaultdict(Counter)
         latest=[]
@@ -505,6 +519,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         stats=Counter()
         clocks=[]
         orphan=Counter()
+        turns=defaultdict(Counter)
+        windows=[]
+        lags=[]
+        bad_clock=Counter()
         for row in db.execute("""select id,started_at,finished_at,eligible_total,selected_count,successful_count,failed_count,
                duration_seconds,recommended_limit,case when length(detail)<=2097152 then detail end
                from universe_cycle_metrics where started_at>=? order by id desc limit 361""",(start,)):
@@ -533,6 +551,23 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     continue
                 outcome=tuple(safe(m.get(field)) for field in ("stage","reason","action","decision_state","gate_result","gate_veto"))
                 tracked[k][outcome+(k in pairs,)]+=1
+                turn=tuple(safe(m.get(field)) for field in ("engine","priority","planned_turn","scanner_turn","first_veto","budget_cause","observed_action","action","fill_state"))
+                turns[k][turn]+=1
+            cycle=data.get("iol_capacity_cycle") or {}
+            eq=cycle.get("equity_dispatch") or {}
+            windows.append([row[0],stamp(row[1]),stamp(row[2]),row[4],len(outcomes),len(pairs),bool(fam.get("complete")),
+               safe(fam.get("hold_reason")),eq.get("applied_limit"),eq.get("promoted_slots"),eq.get("promoted_started"),eq.get("promoted_fresh"),
+               cycle.get("wire_attempts"),cycle.get("rate_limited_attempts"),eq.get("funded_dispatch_limit"),compact(eq.get("reason_codes"))])
+            for pair in cycle.get("pairs",[]):
+                if not isinstance(pair,list) or len(pair)!=5:bad_clock["MISSING"]+=1;continue
+                ident,trade,book,observed,owner=pair
+                try:
+                    times=[delta(observed,trade),delta(observed,book),delta(book,trade)]
+                    if any(t is None for t in times):bad_clock["PARTIAL"]+=1;continue
+                    if min(times[:2])<0:bad_clock["FUTURE"]+=1
+                    if owner!=cycle.get("generation"):bad_clock["OWNER"]+=1
+                    lags.append([key5(ident),row[0],*times])
+                except (TypeError,ValueError,ArithmeticError):bad_clock["BAD_TIME"]+=1
             if len(latest)<5:
                 cc=data.get("iol_capacity_cycle",{})
                 latest.append(dict(id=row[0],window=clocks[-1],counts=list(row[3:9]),families=subset(fam,"eligible selected reads_started fresh_pairs complete hold_reason interrupted_before_dispatch"),
@@ -540,7 +575,9 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                   limits=subset(cc,"authenticated subscribed complete sampled_ws_events equity_dispatch budget rate_control"),
                   performance=subset(data,"iol_wire_usage iol_wire_budget iol_trade_coverage iol_scan_timings_ms"),
                   sections=[k for k in data if re.fullmatch("[a-z_]+",k)][:64]))
-        return dict(count=nc,truncated=nc>360,errors=errors,stats=stats,orphan=orphan,
+        return dict(windows=windows,clock_errors=bad_clock,pair_lags_ms=lags,
+           turns=[[list(k),[list(event)+[v] for event,v in counts.items()]] for k,counts in turns.items()],
+           count=nc,truncated=nc>360,errors=errors,stats=stats,orphan=orphan,
            first=clocks[-1] if clocks else None,latest=latest,keys=[[list(k),[list(key)+[n] for key,n in outcomes.items()]] for k,outcomes in tracked.items()])
     observe("scanner",scan_cycles)
     def scalper():
@@ -548,6 +585,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         stats=Counter()
         latest=[]
         n=0
+        cadence=[]
         for ts,done,ev,detail in db.execute("""select attempted_at,completed_at,evaluated_count,
            case when length(detail)<1048576 then detail end from intraday_scalping_iol_cycles
            where attempted_at>=? order by rowid desc limit 721""",(start,)):
@@ -563,10 +601,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             for m in rec.get("variant_results",[]):
                 k=key5(m.get("identity"))
                 bykey[k][(safe(m.get("result")),safe(m.get("admission_result")),safe((m.get("confirmation_pending") or {}).get("reason")))]+=1
+            cadence.append([stamp(ts),stamp(done),ev,safe(rec.get("cycle_trigger")),safe(rec.get("capacity_reason")),
+                safe(rec.get("priority_reason")),safe(rec.get("limit_source")),rec.get("batch_limit"),rec.get("measured_safe_limit"),
+                rec.get("prioritized_count"),rec.get("shadow_prioritized_count"),rec.get("dispatched_count"),rec.get("deferred_count")])
             if len(latest)<8:
                 latest.append([stamp(ts),stamp(done),subset(rec,"cycle_trigger incomplete reason priority_reason limit_source batch_limit base_batch_limit measured_safe_limit prioritized_count shadow_prioritized_count dispatched_count deferred_count fresh_count evaluated_count with_window_count")])
         keys=[[list(k),[list(outcome)+[v] for outcome,v in counts.items()]] for k,counts in bykey.items()]
-        return dict(cycles=n,truncated=n>720,stats=stats,latest=latest,keys=keys)
+        return dict(cadence=cadence,cycles=n,truncated=n>720,stats=stats,latest=latest,keys=keys)
     observe("scalping",scalper)
 
     def signals():
@@ -601,7 +642,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if ts<before:tally["pre_spot"]+=1
             err=block or veto or gate1 or code or gcode or (why or "").removeprefix("STRATEGY_NOT_VALIDATED: ")
             event=tuple(map(safe,(action,err,result,tech,risk,opening)))
-            groups[identity][event+(bool(pid),)]+=1
+            groups[identity][event+(bool(pid),ts<before)]+=1
             c=clocks.setdefault(identity,[stamp(ts),stamp(ts)])
             c[0],c[1]=min(c[0],stamp(ts)),max(c[1],stamp(ts))
             releases[release if re.fullmatch(r"[0-9a-f]{40}",str(release)) else "UNKNOWN"]+=1
