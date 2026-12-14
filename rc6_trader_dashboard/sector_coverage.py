@@ -48,6 +48,9 @@ LABELS = {
     "SCANNER_ELIGIBILITY": "Aptitud para el escáner",
     "EOD_AMBIGUOUS_IDENTITY": "Serie diaria ambigua",
     "UNIQUE_FAMILY_AND_CURRENCY": "Familia y moneda inequívocas",
+    "IOL_STREAM_AMBIGUOUS_IDENTITY": "Suscripción intradiaria ambigua",
+    "IOL_MARKET_IDENTITY_UNSUPPORTED": "Identidad intradiaria incompatible",
+    "UNIQUE_STREAM_IDENTITY": "Identidad única por símbolo, mercado y plazo",
     "NAV_AND_FUND_RULES": "Valor de cuotaparte y reglas del fondo",
     "A3_BOOK_AND_CLOCK": "Libro A3 con hora acreditada",
     "REPO_BOOK_AND_TERM": "Libro y plazo de caución",
@@ -193,6 +196,8 @@ def _structural(p, view):
     content = (f"<section class='panel' id='sector-coverage'><h2>Universo de claves de mercado</h2>"
                f"<p class='source-line'>Catálogo del {e(clock(report['observed_at'], include_year=True))}. "
                "Cada clave distingue ticker, familia, mercado, moneda y plazo. Las rutas describen acceso potencial. "
+               "Las series diarias ambiguas quedan bloqueadas. El escáner verifica por separado la suscripción "
+               "intradiaria por símbolo, mercado y plazo. "
                "La cotización y la admisión PAPER exigen evidencia en rueda.</p><div class='metric-grid'>"
                + metric("Claves de mercado", len(report["rows"]),
                         f"{number(counts['physical'], 0)} filas en el catálogo físico", kind="count")
@@ -213,9 +218,9 @@ def _structural(p, view):
         rows = [dict(counts, family=f) for f, counts in sorted(report["by_family"].items(), key=lambda pair: pair[0] or "")]
         content += _paging(p, view, "Cobertura sectorial por familia", rows,
                            "family|Familia;scanner|Escáner|count;mapped|Con sector|count;unmapped|Sin sector|count;"
-                           "daily_only|Solo diarias|count;ambiguous|Ambiguas|count",
+                           "daily_only|Solo diarias|count;ambiguous|Ambigüedad diaria|count",
                            "physical|Filas físicas|count;other|Otras rutas|count;"
-                           "scanner_ambiguous|Ambiguas del escáner|count;scanner_hold|Bloqueo estructural|count;"
+                           "scanner_ambiguous|Claves del escáner con serie diaria ambigua|count;scanner_hold|Bloqueo estructural|count;"
                            "requires_live|Requieren evaluación en rueda|count",
                            "Catálogo estructural IOL", report["observed_at"])
     elif view == "claves":

@@ -111,6 +111,22 @@ def test_native_eod_progress_is_independent_from_the_structural_inventory(desk, 
     assert "recibo diario IOL verificable" in show(channel="diarias").text
 
 
+def test_daily_ambiguity_is_visible_even_with_a_unique_scanner_term(desk):
+    from tests.test_rc6_etf_native_paper_model import _store_merv_stock_reference
+
+    path, show = desk
+    now = AT + timedelta(days=11)
+    _store_merv_stock_reference(PaperStore(path), now, attested=True)
+    view = show(now=now, channel="claves", q="MERV", family="ETFS")
+    rows = view.select("tr[data-row]")
+    assert len(rows) == 2 and all("Escáner · serie diaria ambigua" in row.text for row in rows)
+    t0 = next(row for row in rows if "INMEDIATA" in row.text)
+    t1 = next(row for row in rows if "A-24HS" in row.text)
+    assert "Requiere controles en rueda" in t0.text
+    assert "Bloqueada" in t1.text and "Suscripción intradiaria ambigua" in t1.text
+    assert "Identidad única por símbolo, mercado y plazo" in view.text
+
+
 def test_unverified_extension_does_not_borrow_previous_observations(desk, monkeypatch):
     _, show = desk
     receipt = dict(session="2026-12-04", known_at=AT.isoformat(), verified_native_series=0,

@@ -695,11 +695,14 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
     future_feed = None
     future_thread = None
     if getattr(children, "gateway_role", None) == "iol_gateway":
+        from functools import partial
         from rc6_futures_visor import VisorFuturesFeed
+        from rc6_paper_admission_gate import visor_futures_admission_guard
 
         future_feed = VisorFuturesFeed(book_seconds=broker.quote_max_age_seconds,
                                       trade_seconds=broker.trade_max_age_seconds)
         broker.a3_future_feed = future_feed
+        broker.admission_guard = partial(visor_futures_admission_guard, feed=future_feed)
         future_thread = threading.Thread(target=future_feed.serve, args=(stop,), daemon=True,
                                          name="porota-a3-futures-data")
         future_thread.start()

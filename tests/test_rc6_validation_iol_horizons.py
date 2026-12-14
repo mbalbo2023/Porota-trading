@@ -1,5 +1,9 @@
 """Release and evidence tests for the IOL milestone contract in #1093."""
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
+from unittest.mock import patch
+
 import pytest
 from bs4 import BeautifulSoup
 
@@ -23,7 +27,7 @@ KEY = "IOL REST read-only"
 def evidence():
     coverage = dict(criterion("OBSERVADO", source="IOL_REST · "+dynamic.IOL_CACHE, observed_at=NOW,
                               release=MARKER, scope="IOL_SHADOW"), observed=1, target=4,
-                    generation_started_at=(NOW-timedelta(minutes=1)).isoformat())
+                    generation_started_at=(NOW-timedelta(minutes=1)).isoformat(), last_capture_at=NOW.isoformat())
     safety = {k: criterion("VERIFICADO", source="observer", observed_at=NOW, release=MARKER)
               for k in M["M1"].exit_criteria}
     return coverage, safety
@@ -31,6 +35,8 @@ def evidence():
 
 @pytest.mark.parametrize("change", [{"source":"PPI"}, {"observed":0}, {"observed":True},
     {"observed":5}, {"status":"STALE"}, {"deployment_sha":"0"*40}, {"source_sha":"f"*40},
+    {"last_capture_at":None}, {"last_capture_at":(NOW-timedelta(seconds=61)).isoformat()},
+    {"last_capture_at":(NOW+timedelta(microseconds=1)).isoformat()},
     {"generation_started_at":(NOW-timedelta(days=1)).isoformat()},
     {"observed_at":(NOW+timedelta(seconds=1)).isoformat()}])
 def test_wrong_provenance_cannot_credit_a_read(change):
@@ -38,10 +44,88 @@ def test_wrong_provenance_cannot_credit_a_read(change):
     assert dynamic.iol_read_check({**coverage, **change}, safety, MARKER, NOW)["status"] != "VERIFICADO"
 
 
+@pytest.mark.parametrize("scenario", ["no_compact", "earlier_compact", "missing_guard"])
+def test_current_campaign_read_reaches_m2_without_borrowing_a_grade(scenario, monkeypatch):
+    from em_validation_campaign_rc6 import ledger_path
+    import rc6_validation_projection as projection
+    from tests.test_rc6_postclose_validation_publish import Campaign, RELEASE
+
+    case = Campaign()
+    case.setUp()
+    try:
+        monkeypatch.delenv("POROTA_IOL_SHADOW_CACHE_PATH", raising=False)
+        path = case.data / "deploy" / "CURRENT_STATE_V2.json"
+        marker = dict(json.loads(path.read_bytes()), market_provider="IOL_REST")
+        case.write_json(path, marker)
+        now = case.now
+        if scenario == "earlier_compact":
+            earlier = now - timedelta(hours=1)
+            case.mark_session(earlier)
+            with patch.object(projection, "datetime") as clock:
+                clock.now.return_value = earlier
+                projection.refresh(case.root, daily_audit=True, full_verify=False)
+            case.mark_session(now)
+        captured = (now - timedelta(minutes=30)).isoformat()
+        case.write_json(case.data / dynamic.IOL_CACHE, {
+            "source": "IOL_REST", "mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
+            "market": "BCBA", "term": "t1", "refreshed_at": (now - timedelta(minutes=29)).isoformat(),
+            "progress": {"scheduled": 1, "scheduled_symbols": ["BBAR"], "cycle_id": 1, "release": RELEASE,
+                         "universe_fingerprint": sha256(b"BBAR").hexdigest()[:16],
+                         "generation_started_at": (now - timedelta(minutes=45)).isoformat()},
+            "symbols": [{"symbol": "BBAR", "market": "BCBA", "term": "t1", "currency": "ARS",
+                         "family": "ACCIONES", "state": "READY", "source": "IOL_REST", "captured_at": captured,
+                         "quote": {"provider_observed_at": captured, "last": 100}}]})
+        proof = {"orders_guard": None} if scenario == "missing_guard" else {}
+        assert case.publish(now, **proof)["state"] == "PUBLISHED"
+        ledger = ledger_path(case.root)
+        before = ledger.read_bytes()
+        snapshot = projection.read(case.root, now=now)
+        reviews = views_validation._review_at_cut(snapshot, now)
+        view = reviews["M2"]
+        if scenario == "missing_guard":
+            assert snapshot["milestones"]["M2"]["criteria_status"][KEY] == "NO_VERIFICADO"
+            assert snapshot["current_review"]["milestones"]["M1"]["verified_count"] == 4
+            assert view["verified"] == 0
+            return
+        assert snapshot["milestones"]["M2"]["criteria_status"][KEY] == "VERIFICADO"
+        assert (view["status"], view["verified"], len(view["checks"])) == ("PARTIAL", 1, 5)
+        assert view["checks"][KEY]["review_source"] == "CAMPAIGN"
+        assert view["checks"][KEY]["observed_at"] == captured
+        assert view["context"]["iol_coverage"]["observed"] == 1
+        html = views_validation._milestone_cards(snapshot["milestones"], {}, snapshot["technical_evidence"],
+                                                 snapshot["live_preopen"], reviews, snapshot["daily_evidence"])
+        doc = BeautifulSoup(html, "html.parser")
+        assert "1/5 criterios acreditados" in doc.select_one("[data-review-progress=M2]").get_text()
+        item = doc.select_one(f"#validation-M2-dialog [data-evidence-kind=review-criterion][data-criterion='{KEY}']")
+        assert item["data-observed-at"] == captured and item["data-review-source"] == "CAMPAIGN"
+
+        def denied():
+            cut = projection.read(case.root, now=now)
+            assert views_validation._review_at_cut(cut, now)["M2"]["verified"] == 0
+
+        case.mark_session(now, real_orders=1)
+        denied()
+        case.mark_session(now, heartbeat=now - timedelta(seconds=121))
+        denied()
+        case.mark_session(now)
+        case.write_json(path, dict(marker, image_id="sha256:" + "f" * 64))
+        denied()
+        case.write_json(path, marker)
+        campaign = projection.snapshot_path(case.root)
+        payload = json.loads(campaign.read_bytes())
+        payload["milestones"]["M2"]["context_evidence"].pop("iol_coverage")
+        case.write_json(campaign, payload)
+        denied()
+        assert ledger.read_bytes() == before
+    finally:
+        case.doCleanups()
+
+
 def test_current_m2_credits_only_the_iol_read_and_keeps_the_denominator(tmp_path):
     coverage, safety = evidence()
     live = {"technical_evidence":{"M1":safety}, "daily_evidence":{"status":"OBSERVADO",
-            "milestones":{"M2":{"criteria_evidence":{"PPI read-only":next(iter(safety.values()))},
+            "milestones":{"M1":{"criteria_evidence":evidence()[1]},
+                          "M2":{"criteria_evidence":{"PPI read-only":next(iter(safety.values()))},
                                  "context_evidence":{"iol_coverage":coverage}}}}}
     def review():
         return current_review(live, {}, MARKER, NOW, tmp_path/"paper.db")

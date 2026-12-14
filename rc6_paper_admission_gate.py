@@ -717,6 +717,36 @@ def _iol_spot_admission_reason(quote, store, now):
     return ""
 
 
+def visor_futures_admission_guard(quote, store, *, feed):
+    """Only the IOL runtime clock can supply its current reviewed A3 book."""
+    from rc6_futures_visor import CONTRACTS, VisorFuturesFeed, snapshot_identity_valid
+    from rc6_paper_runtime_safety import runtime_admission_context
+    from rc6_ppi_future_contract_policy import admission_error
+
+    if os.getenv("POROTA_RC6_MARKET_PROVIDER") != IOL_PROVIDER:
+        return False, "A3_VISOR_PROFILE_REQUIRED"
+    runtime_book, error = runtime_admission_context(store)
+    if error or not runtime_book:
+        return False, error or "PAPER_RUNTIME_DATASET_UNTRUSTED"
+    now = datetime.now(TZ)
+    allowed, reason = admission_status(now=now)
+    if not allowed:
+        return False, reason
+    try:
+        if not isinstance(feed, VisorFuturesFeed) or not snapshot_identity_valid(vars(quote)):
+            return False, "IOL_FUTURES_BOOK_UNVERIFIED"
+        if quote.contract != CONTRACTS[quote.symbol]:
+            return False, "PAPER_EXACT_CONTRACT_MISMATCH"
+        if not feed.current(quote, now):
+            return False, "IOL_FUTURES_BOOK_UNVERIFIED"
+        reason = (quote.opening_block_reason or admission_error(now, quote.contract)
+                  or quote.time_error(now, require_trade=True, max_age_seconds=feed.book_seconds,
+                                      max_trade_age_seconds=feed.trade_seconds))
+        return not reason, reason
+    except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
+        return False, "PAPER_EXACT_CONTRACT_UNAVAILABLE"
+
+
 def paper_admission_guard(quote, store):
     """Recheck global GO and exact candidate terms at the final PAPER admission."""
     allowed, reason = admission_status()

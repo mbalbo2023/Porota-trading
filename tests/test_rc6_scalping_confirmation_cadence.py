@@ -261,3 +261,109 @@ def test_whole_art_wheel_survives_fast_cycles_and_dashboard_counts_rows(tmp_path
         html = scalping_status(Projection(db))
         assert "Ciclos registrados en la rueda" in html and "1.026" in html
         assert "Cupo por selección completa" in html
+
+
+@pytest.mark.parametrize("arrival", ["future_before_selection", "future_book", "future_trade", "book_without_trade"])
+def test_iol_confirmation_race_defers_without_consuming_trade_or_backdating_snapshot(tmp_path, monkeypatch, arrival):
+    # 11 Dec: a later scanner receipt or a book without a trade could supersede
+    # the pair after the worker matched its window, before the evaluator read it.
+    store = PaperStore(tmp_path / "quote-race.db")
+    scalping.init_schema(store)
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    elapsed = 0
+    stop = Event()
+    monkeypatch.setattr(scalping, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    record = dict(zip(("ticker", "instrument_type", "market", "currency", "settlement"), KEY))
+    record["capability"] = "READY_PAPER_SPOT"
+
+    def clock():
+        return AT + timedelta(seconds=elapsed)
+
+    def trade(at, counter):
+        return {"trade_at": at.isoformat(), "received_at": at.isoformat(), "price": "100",
+                "day_nominals": str(counter), "stream_session": "b" * 64,
+                "transport_key": list(iol_trade_stream_key(KEY))}
+
+    series = [trade(AT - timedelta(minutes=15-i), i+1) for i in range(16)]
+
+    def confirm(at, *, with_trade=True):
+        sample = series[-1]
+        store.add_quote(Quote(symbol=KEY[0], asset_class=KEY[1], settlement=KEY[4], currency=KEY[3], market=KEY[2],
+            last=Decimal(100), bid=Decimal(99), ask=Decimal(101), bid_size=Decimal(10), ask_size=Decimal(10),
+            observed_at=at.isoformat(), book_at=at.isoformat(), trade_at=sample["trade_at"] if with_trade else None,
+            last_kind="TRADE" if with_trade else "UNKNOWN", metadata_source="IOL_REST",
+            iol_trade_evidence={**sample, "identity": list(KEY), "gateway_generation": GENERATION} if with_trade else None))
+
+    later = AT + timedelta(microseconds=1)
+    confirm(later if arrival == "future_before_selection" else AT)
+
+    class Reader:
+        def recent_trades(self, *, limit):
+            return [{"state": "TRADE_OBSERVED", "identity": KEY, "trade_at": series[-1]["trade_at"],
+                     "received_at": series[-1]["received_at"], "scalping_span": True}]
+
+        def scalping_trades(self, key):
+            return list(series), GENERATION
+
+        def close(self):
+            pass
+
+    def catalogue(store, *, now):
+        if now == AT and arrival != "future_before_selection":
+            if arrival == "future_trade":
+                series.append(trade(later, 17))
+            confirm(AT if arrival == "book_without_trade" else later, with_trade=arrival != "book_without_trade")
+        return {KEY: record}
+
+    def wait(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        if (elapsed == 5 and arrival == "book_without_trade") or elapsed == 10:
+            confirm(clock())
+        if elapsed >= 15:
+            stop.set()
+        return stop.is_set()
+
+    monkeypatch.setattr("rc6_iol_market_gateway.connect_iol_gateway_reader", lambda *a, **k: Reader())
+    monkeypatch.setattr("bu_instrument_catalog.iol_spot_catalog", catalogue)
+    monkeypatch.setattr(stop, "wait", wait)
+    scalping._run_iol_scalping(store, stop, clock_fn=clock, interval=60, batch_limit=40)
+    with store.connect() as db:
+        rows = [json.loads(row[0]) for row in db.execute(
+            "SELECT detail FROM intraday_scalping_iol_cycles ORDER BY attempted_at")]
+        assert rows[0]["variant_results"][0]["result"] == "IOL_SCALPING_REST_CONFIRMATION_PENDING"
+        assert [row["evaluated_count"] for row in rows] == [0, 1, 0]
+        assert rows[1]["cycle_trigger"] == "REST_CONFIRMATION"
+        assert rows[-1]["variant_results"][0]["result"] == "IOL_SCALPING_TRADE_ALREADY_EVALUATED"
+        expected = scalping._stamp(AT + timedelta(seconds=5))
+        assert [tuple(row) for row in db.execute("SELECT evaluated_at,action FROM scalping_candidates")] == [(expected, "HOLD")]
+        snapshot, = [json.loads(row[0]) for row in db.execute("SELECT payload_json FROM decision_evidence_snapshots")]
+        assert snapshot["decision_at"] == expected
+        assert datetime.fromisoformat(snapshot["quote_used"]["observed_at"]) <= datetime.fromisoformat(expected)
+        assert not db.execute("SELECT 1 FROM paper_fills").fetchone()
+        assert db.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("future", ["observed_at", "book_at", "trade_at", "event_at", "first_received_at", "last_verified_at"])
+def test_insufficient_points_never_freeze_future_inputs(tmp_path, future):
+    store = PaperStore(tmp_path / "short-window.db")
+    scalping.init_schema(store)
+    record = dict(zip(("ticker", "instrument_type", "market", "currency", "settlement"), KEY))
+    record["capability"] = "READY_PAPER_SPOT"
+
+    def stamp(field):
+        return (AT + timedelta(microseconds=int(future == field))).isoformat()
+
+    store.add_quote(Quote(symbol=KEY[0], asset_class=KEY[1], settlement=KEY[4], currency=KEY[3], market=KEY[2],
+        last=Decimal(100), bid=Decimal(99), ask=Decimal(101), bid_size=Decimal(10), ask_size=Decimal(10),
+        observed_at=stamp("observed_at"), book_at=stamp("book_at"), trade_at=stamp("trade_at"),
+        last_kind="TRADE", metadata_source="IOL_REST"))
+    window = {"points": [{"event_at": stamp("event_at"), "first_received_at": stamp("first_received_at"),
+              "last_verified_at": stamp("last_verified_at"), "price": "100", "volume": "1",
+              "source": scalping.iol_intraday.SOURCE, "interval_start": (AT - timedelta(minutes=1)).isoformat(),
+              "start_receipt": "a" * 64, "end_receipt": "b" * 64}]}
+    assert scalping.evaluate_candidate(store, record, at=AT, iol_windows={KEY: window}) == "IOL_SCALPING_REST_CONFIRMATION_PENDING"
+    with store.connect() as db:
+        assert not db.execute("SELECT 1 FROM scalping_candidates").fetchone()
+        assert not db.execute("SELECT 1 FROM decision_evidence_snapshots").fetchone()
+        assert not db.execute("SELECT 1 FROM paper_fills").fetchone()

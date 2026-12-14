@@ -143,14 +143,16 @@ def _iol_coverage(data, *, now, release):
     recorded_release = progress.get("release")
     recorded_release = recorded_release if isinstance(recorded_release, dict) else {}
     installed = instant(release.get("recorded_at"))
+    publication_day = published.astimezone(_ART).date()
     active = bool(installed and started >= installed
-                  and published.astimezone(_ART).date() == now.astimezone(_ART).date()
+                  and publication_day == now.astimezone(_ART).date()
                   and all(recorded_release.get(key) and recorded_release[key] == release.get(key) for key in IDENTITY))
     scope = {(symbol, market, term) for symbol in scheduled}
     keys = Counter((row.get("symbol"), row.get("market"), row.get("term"))
                    for row in rows if isinstance(row, dict)
                    and all(isinstance(row.get(k), str) and row[k] for k in ("symbol", "market", "term")))
     valid, aged, unresolved = set(), set(), set()
+    last_capture = None
     for row in rows:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("symbol", "market", "term")):
             continue
@@ -158,8 +160,11 @@ def _iol_coverage(data, *, now, release):
         if key not in scope or keys[key] != 1 or row.get("source") != IOL_REST:
             continue
         captured = instant(row.get("captured_at"))
-        if captured and captured < started:
+        # The same rotation may continue across trading days. Republishing
+        # its cache does not turn a prior-day response into today's IOL read.
+        if captured and (captured < started or captured.astimezone(_ART).date() < publication_day):
             aged.add(key)
+            continue
         quote = row.get("quote")
         native = instant(quote.get("provider_observed_at")) if isinstance(quote, dict) else None
         last = quote.get("last") if isinstance(quote, dict) else None
@@ -172,11 +177,14 @@ def _iol_coverage(data, *, now, release):
                 unresolved.add(key)
                 continue
             valid.add(key)
+            if last_capture is None or captured > last_capture:
+                last_capture = captured
     evidence = criterion("OBSERVADO" if active else "STALE", source=f"{IOL_REST} · {IOL_CACHE}",
                          observed_at=published, release=recorded_release,
                          detail="Solicitudes IOL por símbolo, mercado y plazo con familia y moneda observadas. La autoridad de identidad, calendario y settlement se acreditan por variante.",
                          scope="IOL_SHADOW")
     evidence.update(observed=len(valid), target=count,
+                    last_capture_at=last_capture.isoformat() if last_capture else None,
                     missing_keys=len(scope - valid),
                     extra_keys=len(set(keys) - scope), previous_keys=len(aged),
                     ambiguous_keys=sum(keys[key] > 1 for key in scope),
@@ -207,10 +215,12 @@ def iol_read_check(coverage, safety, release, now):
                     and bound(safety[k]) for k in required)):
         return criterion("NO_VERIFICADO", detail="IOL configurado. Falta conciliar los cuatro controles de seguridad del corte.")
     observed, target = coverage.get("observed"), coverage.get("target")
-    read_at, start = instant(coverage.get("observed_at")), instant(coverage.get("generation_started_at"))
+    published = instant(coverage.get("observed_at"))
+    start = instant(coverage.get("generation_started_at"))
+    read_at = instant(coverage.get("last_capture_at"))
     if (coverage.get("status") != "OBSERVADO" or coverage.get("scope") != "IOL_SHADOW"
             or coverage.get("source") != f"{IOL_REST} · {IOL_CACHE}" or not bound(coverage)
-            or not start or not installed <= start <= read_at
+            or not start or not read_at or not installed <= start <= read_at <= published
             or read_at.astimezone(_ART).date() != now.astimezone(_ART).date()
             or type(observed) is not int or type(target) is not int or not 0 < observed <= target):
         return criterion("NO_VERIFICADO", detail="IOL REST instalado. Falta una lectura válida de la generación de hoy "

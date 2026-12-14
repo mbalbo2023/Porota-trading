@@ -169,7 +169,8 @@ class VisorFuturesFeed:
     def record(self, frame, at):
         if not isinstance(frame, str) or not frame.startswith("M:"):
             return
-        symbol = SECURITIES.get(frame[2:].split("|", 1)[0])
+        header = frame[2:].split("|", 2)
+        symbol = SECURITIES.get(header[0])
         if symbol is None:
             return
         from be_paper_engine import Quote
@@ -178,31 +179,43 @@ class VisorFuturesFeed:
             if self.session is None:
                 return
             try:
-                snapshot = parse_snapshot(frame, at)
-            except (ValueError, TypeError, ArithmeticError):
+                sequence = int(header[1])
+                if sequence <= 0:
+                    raise ValueError("A3_VISOR_SEQUENCE_INVALID")
+            except (ValueError, IndexError):
                 self.quotes.pop(symbol, None)
                 return
             if at < self.subscribed_at:
                 self._invalidate_locked("A3_VISOR_RECEIPT_BEFORE_SESSION")
                 raise ValueError("A3_VISOR_RECEIPT_BEFORE_SESSION")
             previous = self.sequences.get(symbol, 0)
-            if snapshot.sequence == previous:
+            if sequence == previous:
                 existing = self.quotes.get(symbol)
-                # A conflicting anchor invalidates every contract which
-                # borrowed that stream clock, even if its own book is fresh.
+                digest = sha256(frame.encode()).hexdigest()
+                # Other books may still use an older anchor after rotation.
                 anchor = self.anchor
-                if (anchor and anchor.symbol == symbol and anchor.sequence == previous
-                        and anchor.frame_sha256 != snapshot.frame_sha256):
+                borrowed = (quote.a3_book_evidence for quote in self.quotes.values())
+                if ((anchor and anchor.symbol == symbol and anchor.sequence == previous
+                     and anchor.frame_sha256 != digest)
+                        or any(proof["anchor_symbol"] == symbol and proof["anchor_sequence"] == previous
+                               and proof["anchor_frame_sha256"] != digest for proof in borrowed)):
                     self._invalidate_locked("A3_VISOR_ANCHOR_CONFLICT")
                     raise ValueError("A3_VISOR_ANCHOR_CONFLICT")
-                if existing and existing.a3_book_evidence["frame_sha256"] != snapshot.frame_sha256:
+                if existing and existing.a3_book_evidence["frame_sha256"] != digest:
                     self.quotes.pop(symbol, None)
                 return
-            if snapshot.sequence < previous:
+            if sequence < previous:
                 # Invalidate every book before the transport reconnects.
                 self._invalidate_locked("A3_VISOR_SEQUENCE_REGRESSED")
                 raise ValueError("A3_VISOR_SEQUENCE_REGRESSED")
-            self.sequences[symbol] = snapshot.sequence
+            # An empty, crossed or otherwise unexecutable book still supersedes
+            # the previous sequence. It must never become a clock anchor.
+            self.sequences[symbol] = sequence
+            try:
+                snapshot = parse_snapshot(frame, at)
+            except (ValueError, TypeError, ArithmeticError):
+                self.quotes.pop(symbol, None)
+                return
             trade = snapshot.trade_at
             if (trade and self.subscribed_at <= trade <= at
                     and (at - trade).total_seconds() <= self.book_seconds

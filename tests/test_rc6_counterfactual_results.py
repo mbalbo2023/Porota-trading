@@ -171,11 +171,14 @@ def test_workspace_id_cannot_be_replaced_even_with_same_inode(source):
     close.materialize(at=NOW)
     inode=path.stat().st_ino
     assert results.read_page(as_of=NOW,source_connection=db)["total"]==1
+    assert close.read_page(as_of=NOW,offset=0)["decision_total"] == 1
     db.execute("UPDATE paper_workspace SET dataset_id=?",(str(uuid.uuid4()),))
     db.commit()
     assert path.stat().st_ino==inode
     assert results.read_page(as_of=NOW)["state"]=="NO_VERIFICADO"
     assert results.read_page(as_of=NOW,source_connection=db)["rows"]==[]
+    assert close.read_page(as_of=NOW,offset=0)["state"] == "NO_VERIFICADO"
+    assert close.read_page(as_of=NOW,offset=0,session=NOW.date().isoformat(),revision=1)["rows"] == []
 
 
 def test_exact_symbol_and_currency_filters_preserve_closed_first_order(source):

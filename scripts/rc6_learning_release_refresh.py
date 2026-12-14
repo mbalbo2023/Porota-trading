@@ -40,9 +40,8 @@ def _paper_guard(source):
 
 def _fci_metadata(store, now):
     """Inspect the already received typed FCI reference; never construct a client."""
-    from rc6_fund_nav_history import (NATIVE_NAV_REFERENCE_POLICY, SAME_DAY_NAV_CONFLICT, latest_eligible_nav,
-                                      observed_history, observed_iol_redemption_terms, required_valuation_date,
-                                      same_day_nav_conflict)
+    from rc6_fund_nav_history import (NATIVE_NAV_REFERENCE_POLICY, latest_eligible_nav, nav_attempt,
+                                      observed_history, observed_iol_redemption_terms, required_valuation_date)
     from rc6_fund_paper_runtime import _native_source, _reference
     from rc6_iol_family_reference import _fund_asset_reference_valid
 
@@ -73,11 +72,10 @@ def _fci_metadata(store, now):
                 terms_ready += int(terms is not None)
                 row["dated_terms_ready"] = terms is not None
                 history = histories.get(symbol)
+                marks = observed_history(history, symbol, asset["currency"], now) if history is not None else None
+                row.update(nav_attempt(reads.get(symbol), symbol, asset["currency"], now, history))
                 if history is None:
-                    reason = SAME_DAY_NAV_CONFLICT if same_day_nav_conflict(
-                        reads.get(symbol), symbol, asset["currency"], now) else "FCI_NATIVE_IDENTITY_OR_HISTORY_MISSING"
-                    raise ValueError(reason)
-                marks = observed_history(history, symbol, asset["currency"], now)
+                    raise ValueError(row.get("nav_attempt_reason", "FCI_NATIVE_IDENTITY_OR_HISTORY_MISSING"))
                 valid_histories += 1
                 selected = latest_eligible_nav(marks, now)
                 required_ready += int(selected is not None)

@@ -569,6 +569,32 @@ def _first_record(path, original, capture, target, session):
     return None
 
 
+def _shared_pause(payload, at, *, release):
+    """An account pause outlives the batch, session and release that saw it."""
+    batch = payload.get("batch_diagnostic", {})
+    pause = batch.get("resume_after")
+    until = aware_datetime(pause) if pause else None
+    if until is None or until <= at:
+        return None
+    status = batch.get("http_status")
+    known = aware_datetime(payload["known_at"])
+    if (payload.get("source") != "IOL_REST" or payload.get("scope") != SCOPE
+            or batch.get("backpressure") is not True or type(status) is not int or status not in (401, 403, 429)
+            or known > at or (until - known).total_seconds() > 86400
+            or not any(isinstance(row, dict) and row.get("state") == "DEFERRED"
+                       and row.get("http_status") == status and row.get("retry_after") == pause
+                       for row in payload["entries"].values())):
+        raise ValueError("IOL_EOD_SHARED_PAUSE_UNVERIFIED")
+    result = dict(state="NOT_DUE", reason="SHARED_COOLDOWN", resume_after=pause, attempted_this_run=0)
+    if release:
+        # Link the old receipt without reissuing its coverage under a new SHA.
+        result.update(state="DEFERRED", schema=SCHEMA, source="IOL_REST", scope=SCOPE,
+                      source_sha=os.getenv("POROTA_BUILD_SHA"), observed_at=at.isoformat(), http_status=status,
+                      prior_receipt_sha256=payload["receipt_sha256"], prior_source_sha=payload["source_sha"],
+                      prior_known_at=payload["known_at"])
+    return result
+
+
 def _resume_pending(payload, at):
     """A deferred read or a due retry still needs a turn after the first sweep."""
     pause = payload.get("batch_diagnostic", {}).get("resume_after")
@@ -615,15 +641,11 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
     same_dataset = (previous.get("schema") == SCHEMA and previous.get("paper_dataset_id") == dataset
             and isinstance(previous.get("entries"), dict) and previous.get("receipt_sha256") == digest(
                 {key: value for key, value in previous.items() if key != "receipt_sha256"}))
+    if same_dataset:
+        paused = _shared_pause(previous, at, release=not (periodic or resume))
+        if paused:
+            return paused
     keep = same_dataset and previous.get("session") == session
-    if (periodic and keep and previous.get("periodic_archive") is True
-            and previous.get("query_policy") == EOD_QUERY_POLICY):
-        # A timer tick must not advance to the next symbol during the
-        # provider's shared pause, including after a Gateway restart.
-        pause = previous.get("batch_diagnostic", {}).get("resume_after")
-        if pause and aware_datetime(pause) > at:
-            return {"state": "NOT_DUE", "reason": "SHARED_COOLDOWN", "resume_after": pause,
-                    "attempted_this_run": 0}
     if resume and not (keep and previous.get("periodic_archive") is True
             and previous.get("source_sha") == os.environ.get("POROTA_BUILD_SHA")
             and HASH.fullmatch(str(previous.get("receipt_sha256")))
@@ -779,10 +801,10 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
     extension = checkpoint["catalog_extension"]
     batch["last_family"] = catalog.cursor.get("last")
     batch["next_family"] = extension.get("next_family") if catalog.state == "OBSERVED" else None
-    if not (periodic or resume):
-        batch["next_turn"] = "PERIODIC_ARCHIVE_REQUIRED"
-    elif batch["resume_after"]:
+    if batch["resume_after"]:
         batch["next_turn"] = "SHARED_COOLDOWN"
+    elif not (periodic or resume):
+        batch["next_turn"] = "PERIODIC_ARCHIVE_REQUIRED"
     elif batch["backpressure"]:
         batch["next_turn"] = "NEXT_NORMAL_POLL"
     elif catalog.state != "OBSERVED":

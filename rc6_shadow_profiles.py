@@ -226,6 +226,13 @@ ENTRY_RECEIPT = "entry_profiles_v1"
 ENTRY_SCHEMA = "rc6.native-entry-profiles.v1"
 ENTRY_FAMILIES = frozenset({"ACCIONES", "CEDEARS", "ETFS"})
 ENTRY_STRATEGIES = frozenset({"SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE"})
+# These producers record both native clocks, but never feed the spot profiles.
+# A family-specific signal is computed after receiving its quote.
+SPECIALIZED_CLOCKS = {
+    **{family: ("FI_EVIDENCE_GATED_PAPER_V1", f"FI_NATIVE_INTRADAY_{family}_PAPER_V1")
+       for family in ("BONOS", "LETRAS", "OBLIGACIONES")},
+    "OPCIONES": ("OPTION_EVIDENCE_GATED_PAPER_V1", "OPTION_LONG_UNDERLYING_TREND_PAPER_V1"),
+}
 SIGNAL_BASIS = "NATIVE_ENTRY_SIGNAL_V1"
 
 
@@ -282,9 +289,12 @@ def input_clock_error(payload, quote, captured_at, cutoff, *, same_session=True,
         captured = _clock(captured_at)
         prices = [_clock(quote[k]) for k in ("observed_at", "book_at", "trade_at") if quote.get(k) is not None]
         signal = _clock(payload["signal_at"]) if payload.get("signal_at") is not None else None
+        strategy = runtime.get("strategy_id") if isinstance(runtime, dict) else None
+        specialized = (payload.get("capture_phase") == "NATIVE_DECISION"
+                       and strategy in SPECIALIZED_CLOCKS.get(quote.get("asset_class"), ()))
         native = (payload.get("schema") == "rc6.decision-inputs.v1" and isinstance(runtime, dict)
                   and runtime.get("clock_mode") == "NATIVE"
-                  and runtime.get("strategy_id") in ENTRY_STRATEGIES)
+                  and (strategy in ENTRY_STRATEGIES or specialized))
         if not native:
             # Older producers have no independently recorded decision clock.
             inputs = prices + ([signal] if signal is not None else [])
@@ -292,7 +302,7 @@ def input_clock_error(payload, quote, captured_at, cutoff, *, same_session=True,
         inputs = payload.get("inputs_used")
         inputs = inputs if isinstance(inputs, dict) else {}
         trace = inputs.get("entry_gate_trace")
-        pre_signal = (runtime.get("strategy_id") == "SPOT_MOMENTUM_BASELINE"
+        pre_signal = ((strategy == "SPOT_MOMENTUM_BASELINE" or specialized)
                       and inputs.get("pre_signal_rejection") is True
                       and isinstance(trace, dict) and trace.get("stage") == "PRE_SIGNAL"
                       and signal is None and runtime.get("signal_at") is None)
@@ -305,7 +315,7 @@ def input_clock_error(payload, quote, captured_at, cutoff, *, same_session=True,
             return "DECISION_NATIVE_CLOCK_MISMATCH"
         if same_session and decision.astimezone(ART).date() != captured.astimezone(ART).date():
             return "DECISION_NATIVE_SESSION_MISMATCH"
-        prospective = freezing or ENTRY_RECEIPT in inputs
+        prospective = specialized or freezing or ENTRY_RECEIPT in inputs
         if prospective and runtime.get("signal_started_at") is not None and (
                 signal is None or _clock(runtime["signal_started_at"]) > signal):
             return "DECISION_SIGNAL_CLOCK_INVALID"

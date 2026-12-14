@@ -806,7 +806,7 @@ def _native_tick(store, at, ref, report):
         # Display first-receipt and valuation clocks separately from poll time.
         # A bad symbol loses its own diagnostics, not the rest of the cohort.
         try:
-            from rc6_fund_nav_history import observed_iol_redemption_terms
+            from rc6_fund_nav_history import nav_attempt, observed_iol_redemption_terms
             history = ref.get("fci_nav_histories", {}).get(symbol)
             if history:
                 marks = observed_history(history, symbol, "ARS", at)
@@ -815,6 +815,9 @@ def _native_tick(store, at, ref, report):
                     item.update(source="IOL_REST_NATIVE_DAILY_NAV", nav_valuation_date=latest_mark["valuation_date"],
                                 nav_provider_at=latest_mark["provider_bar_at"], nav_value=latest_mark["nav"],
                                 nav_known_at=latest_mark["known_at"], last_read_at=history["last_read_at"])
+            reads = ref.get("fci_nav_reads")
+            if isinstance(reads, dict):
+                item.update(nav_attempt(reads.get(symbol), symbol, "ARS", at, history))
             redemption = observed_iol_redemption_terms(symbol, "ARS", at)
             if redemption:
                 item.update(redemption_business_days=redemption["business_days"], redemption_known_at=redemption["known_at"])
@@ -932,6 +935,15 @@ def run_tick(store, at):
                           else "FCI_RUNTIME_INPUT_OR_LEDGER_INVALID")
     try:
         raw = json.dumps(report, separators=(",", ":"))
+        # Prefer the compact legacy form for a duplicate success over losing
+        # a whole symbol. Empty, deferred and failed attempts are distinct.
+        if len(raw.encode("utf-8")) > FCI_PAPER_TICK_DETAIL_LIMIT:
+            for item in report.get("instrument_results", ()):
+                if (item.get("nav_attempt_state") == "BARS_OBSERVED"
+                        and item.get("nav_attempt_at") == item.get("last_read_at")):
+                    for field in ("nav_attempt_state", "nav_attempt_at", "nav_attempt_stage"):
+                        item.pop(field, None)
+            raw = json.dumps(report, separators=(",", ":"))
         while len(raw.encode("utf-8")) > FCI_PAPER_TICK_DETAIL_LIMIT and report.get("instrument_results"):
             report["instrument_results"].pop()
             report["truncated_instruments"] = report.get("truncated_instruments", 0) + 1
