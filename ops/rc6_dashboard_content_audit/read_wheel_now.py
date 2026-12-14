@@ -169,7 +169,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         errs=[]
         for i,a,b,old,new,raw in db.execute("""select id,started_at,finished_at,cursor_before,cursor_after,
             case when length(detail)<=2097152 then detail end from universe_cycle_metrics
-            where id>? and started_at>=? order by id DESC limit 64""",(19784,start)):
+            where id>? and started_at>=? order by id DESC limit 64""",(19798,start)):
             if time.monotonic()>deadline-.32:break
             if not raw or "{" not in raw:
                 errs.append(i)
@@ -224,6 +224,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             q["hold"]=safe(scan.get("hold_reason"))
             q["timings"]=d.get("iol_scan_timings_ms",{}).get("stages",{})
             q["safe_turns"]=dict(Counter((safe(z.get('scanner_turn')) or 'NONE') for z in scan["outcomes"]))
+            q["tx"]=[[token(y.get("identity")),stamp(y.get("started_at")),stamp(y.get("quote_at")),stamp(y.get("at")),safe(y.get("decision_state")),safe(y.get("decision_action"))] for y in scan["outcomes"] if y.get("read_started")]
             q["clocks"]=[[token(y[0]),stamp(y[1]),stamp(y[2]),stamp(y[3])] for y in cyc.get("pairs",[])]
             q["rank_at"]=stamp(p.get("iol_ranking_at"))
             q["cap_pairs"]=[token(row[0]) for row in cyc.get("pairs",[])]
@@ -636,6 +637,35 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                        "previous_keys","unresolved_keys","last_capture_at") if k in a}
         return dict(producer=slim(measured),review=slim(ctx),criterion=slim(check),same=bool(ctx and measured and measured==ctx))
     if int(sys.argv[3])==0:observe("m2_compact",current_m2)
+    def proof_clock():
+        from rc6_validation_dynamic import IOL_REVIEW, iol_cache_path,iol_cache_identity,IOL_REVIEW_SCHEMA
+        from rc6_validation_runtime import IDENTITY
+        import iol_shadow_decision_input_rc6 as adapter
+        p=iol_cache_path(path.parent.parent)
+        assert p.is_file() and not p.is_symlink() and p.stat().st_size<64*1024**2
+        first=iol_cache_identity(p)
+        receipt=read_object(p.with_name(IOL_REVIEW),max_bytes=16384)
+        sha=receipt.pop("sha256",None)
+        audit=dict(size=first[1],mtime=datetime.fromtimestamp(first[2]/1e9,timezone.utc).isoformat(),
+                    receipt_at=stamp(receipt.get('evaluated_at')),digest=sha==evidence_digest(receipt),
+                    release=receipt.get("release")=={k:marker[k] for k in IDENTITY},
+                    schema=receipt.get("schema")==IOL_REVIEW_SCHEMA,
+                    exact=receipt.get("publication")==first,shares_path=adapter.cache_path()==p)
+        a=time.monotonic()
+        cpu=time.process_time()
+        row=adapter.read_for_decision("GGAL",root=p.parent)
+        audit.update(wall_ms=round((time.monotonic()-a)*1000,2),cpu_ms=round((time.process_time()-cpu)*1000,2),
+                    cycle=(row.get("coverage") or {}).get("cycle_id"),
+                    covered=(row.get("coverage") or {}).get("universe_source") not in (None,"UNKNOWN"),
+                    same_before_after=iol_cache_identity(p)==first)
+        return audit
+    def repo_config():
+        from di_caucion_cash_sweep_runtime_hf6 import configured_paper_schedule,paper_sweep_enabled
+        window=configured_paper_schedule(now)
+        return dict(enabled=paper_sweep_enabled(),start=window["sweep_start_at"].isoformat(),
+                    cutoff=window["order_cutoff_at"].isoformat())
+    observe("repo_config",repo_config)
+    observe("proof_clock",proof_clock)
 
     assert state()==("PRODUCTION_PAPER",0)
     db.rollback()
@@ -746,7 +776,7 @@ def on_host():
                 store_available=shutil.disk_usage(user.store).free,data_available=shutil.disk_usage(ROOT/"data").free,
                 roles=hosts)}
         payload["schedule"]=scheduler(user,current)
-        for top in [0,1]:
+        for top in [0]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
