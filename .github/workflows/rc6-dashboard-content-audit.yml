@@ -1,4 +1,4 @@
-name: RC6 verify post exit risk capacity and simulated fee policy READ_ONLY
+name: RC6 audit DLR sequences and measure current IOL coverage READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]
