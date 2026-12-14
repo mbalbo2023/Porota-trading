@@ -1,4 +1,4 @@
-name: RC6 287 compare exact signal inputs after slow EXIT READ_ONLY
+name: RC6 287 isolate contract reads and attribute missing EXIT receipts READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

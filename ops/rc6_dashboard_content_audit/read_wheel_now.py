@@ -210,7 +210,9 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if "round_seconds=" in detail and "provider=IOL_REST" in detail and "critical_cadence_seconds=5" in detail and g.get("reader_heartbeat_at"):continue
             tags=re.findall(r"\b([a-z_]{3,32})=",detail)
             bits=re.findall(r"\b[A-Z][A-Z_]{4,44}\b",detail)
-            bins[(bool(g),safe(g.get("reader_state")),bool(g.get("reader_heartbeat_at")),tuple(tags[:12]),tuple(bits[:6]),safe(g.get("reason")))]+=1
+            k=db.execute("select decision_key,action from paper_decisions where id=?",(i,)).fetchone()
+            fields=k[0].split(":",6)
+            bins[(safe(fields[0]),safe(fields[2]),safe(k[1]),bool(g),safe(g.get("reader_state")),bool(g.get("reader_heartbeat_at")),tuple(safe(x.upper()) for x in sorted(f)[:18]),safe(f.get("reason_code")))]+=1
         return [[*k,v] for k,v in bins.items()][:25]
     if int(sys.argv[3])==4:
         observe("spot_cut",replay_spot)
@@ -560,7 +562,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return dict(gate=status,reads=records,catalog=data,ticks=ticks,
                     collector={k:safe(native.get("fci_collection",{}).get(k)) for k in ("symbol","state","stage","reason")},
                     broker_inventory=len(native.get("fci",[])))
-    if int(sys.argv[3])==1:observe("fund_activity",fund_activity)
+    if int(sys.argv[3])==4:observe("fund_activity",fund_activity)
     def lifecycle():
         def pub(v):return hashlib.sha256(v.encode()).hexdigest()[:16]
         events=[[pub(lid),safe(f),safe(b),safe(a),stamp(ts),str(Decimal(x))] for lid,f,b,a,ts,x in db.execute("""
@@ -713,7 +715,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             under.append([safe(sym),safe(parent)])
         result.update(underlying=under,limited=len(under)==1501)
         return result
-    if int(sys.argv[3])==0:observe("contract_sources",contract_sources)
+    if int(sys.argv[3])==4:observe("contract_sources",contract_sources)
     db.rollback()
     def short_check():
         return dict(journal=safe(db.execute("pragma journal_mode").fetchone()[0].upper()),
