@@ -1,4 +1,4 @@
-name: RC6 measure actual Discovery service and eligible queue contention READ_ONLY
+name: RC6 distinguish warm retention and actual dispatch from logical cursor progress READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]
