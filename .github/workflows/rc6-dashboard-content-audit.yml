@@ -1,4 +1,4 @@
-name: RC6 289 measure first scanner resumption after cycle 20020 and confirm EXIT READ_ONLY
+name: RC6 289 isolate scanner attach timestamps from IOL authorization and clock READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

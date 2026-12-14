@@ -385,6 +385,16 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             return dict(n=len(a),p50=a[math.ceil(len(a)*.5)-1],p95=a[math.ceil(len(a)*.95)-1],max=a[-1],over5=sum(x>5000 for x in a))
         return dict(loaded=loaded,oldest=stamp(oldest),last=last,complete=complete,errors=list(events.items()),examples=examples,ms={k:measure(v) for k,v in groups.items()})
     if int(sys.argv[3])==2:
+        def attach_times():
+            marks=[]
+            for name in ("IOL_GATEWAY_ATTACHED","IOL_GATEWAY_REATTACH_REQUIRED",
+                         "IOL_GATEWAY_METRICS_UNVERIFIED","IOL_GATEWAY_UNAVAILABLE"):
+                for i,t in db.execute("""SELECT id,event_at FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                    WHERE event_type=? AND julianday(event_at)>=julianday(?) ORDER BY julianday(event_at) DESC,id DESC LIMIT 48""",
+                    (name,start)):
+                    marks.append([i,stamp(t),name])
+            return sorted(marks)
+        observe("local_attaches",attach_times)
         observe("exit_history",exit_history)
         observe("exit_rpcs",exit_rpcs)
     def discovery():
