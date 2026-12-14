@@ -542,6 +542,91 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return dict(keys=list(idx),cycles=ans[::-1],issues=errs,through=db.execute("select max(id) from universe_cycle_metrics").fetchone()[0],
            ttl=SCANNER_ASSET_TTL_SECONDS,fresh=FRESH_SECONDS,connections=MAX_CONNECTIONS,per_socket=MAX_TRADES,heartbeat=HEARTBEAT_SECONDS)
     if int(sys.argv[3])==0:observe("discovery",discovery)
+    def replay_spot():
+        from be_paper_engine import PaperStore, PaperBroker
+        from rc6_signal_contracts import register_exact_time
+        from types import SimpleNamespace
+        from contextlib import nullcontext
+        register_exact_time(db)
+        store=SimpleNamespace(connect=lambda:nullcontext(db),quote_from_snapshot=PaperStore.quote_from_snapshot)
+        broker=object.__new__(PaperBroker)
+        broker.signal_min_samples=int(os.getenv("PAPER_SIGNAL_MIN_SAMPLES","6"))
+        broker.trade_max_age_seconds=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS","900"))
+        window=int(os.getenv("PAPER_SIGNAL_WINDOW_MINUTES","90"))
+        target=Decimal(os.getenv("PAPER_SCORE_THRESHOLD","0.62"))
+        data=[]
+        for i,key,t,raw in db.execute("select id,decision_key,decided_at,features_json from paper_decisions where id=141536 and source='PRODUCTION_PAPER' and reason='EXIT_READER_UNAVAILABLE'"):
+            fields=key.split(':',6)[1:6]
+            if fields[0] !="V" or fields[1] not in ("ACCIONES","CEDEARS"):continue
+            g=json.loads(raw).get("exit_admission") or {}
+            at=g["evaluated_at"]
+            matches=db.execute("""SELECT * FROM market_snapshots indexed by idx_snapshot_identity
+                WHERE symbol=? and asset_class=? and settlement=? and currency=? and market=? and observed_at=?
+                and source='PRODUCTION_PAPER' and metadata_source='IOL_REST' order by id desc limit 2""",(*fields,t)).fetchall()
+            row=dict(id=i,identity=list(map(safe,fields)),asof=stamp(at),seen=stamp(t),matches=len(matches),entry_authority=False,threshold=str(target),window=window,minimum=broker.signal_min_samples)
+            data.append(row)
+            if len(matches)!=1:continue
+            q=PaperStore.quote_from_snapshot(matches[0])
+            if not (q.ask>=q.bid>0 and q.ask_size>0):
+                row["block"]="BOOK_DEPTH_INVALID"
+                continue
+            vals=PaperStore.signal_prices(store,q,at,limit=max(20,broker.signal_min_samples),window_minutes=window)
+            row.update(samples=len(vals),snapshot=matches[0]["id"])
+            if len(vals)<broker.signal_min_samples:
+                row["block"]="SIGNAL_WARMUP"
+                continue
+            v,temporal=broker._signal_prices_for_scoring(vals,q,at)
+            row.update(events=len(v),time_pass=temporal["temporal_ready"])
+            if not temporal["temporal_ready"]:
+                row["block"]=safe(temporal["reason_code"])
+                continue
+            short=sum(v[-3:])/Decimal(3)
+            long=sum(v[-8:])/Decimal(min(8,len(v)))
+            spread=q.ask/q.bid-1
+            score=max(Decimal(0),min(Decimal(1),Decimal("0.5")+(short/long-1)*40-spread*10))
+            row.update(spread=str(spread),score=str(score),block="SPREAD_LIMIT" if spread>Decimal("0.02") else "BASELINE_SCORE_THRESHOLD" if score<target else "LATER_GATES_UNVERIFIED")
+        return data
+    def clock_and_size():
+        part=int(sys.argv[3])
+        lo=137700+1350*(part-12)
+        hi=min(lo+1349,142947)
+        why=Counter()
+        outcomes=Counter()
+        alerts=[]
+        for i,t,key,action,reason,raw,gcode,matched,proof,age in db.execute("""
+          SELECT d.id,d.decided_at,d.decision_key,d.action,d.reason,
+            CASE WHEN d.reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY' AND length(d.features_json)<=262144 THEN d.features_json END,
+            g.reason,g.evaluated_at=d.decided_at AND g.symbol=d.symbol,
+            CASE WHEN g.reason=? AND JSON_VALID(g.detail_json) THEN JSON_TYPE(g.detail_json,'$.size_diagnostics') END,
+            CASE WHEN g.reason=? AND JSON_VALID(g.detail_json) THEN JSON_EXTRACT(g.detail_json,'$.performance_lineage.git_sha') END
+          FROM paper_decisions d LEFT JOIN trade_gate_evaluations g
+            ON g.decision_key=CASE WHEN d.action='BUY' THEN d.decision_key END
+          WHERE d.id BETWEEN ? AND ? AND d.source='PRODUCTION_PAPER'
+            AND (d.action='BUY' OR d.reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY')
+            AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<julianday(?)
+          ORDER BY d.id LIMIT 1351""",("FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY",)*2+(lo,hi,start,end)):
+            if time.monotonic()>deadline-.12:raise TimeoutError
+            parts=key.split(":",6)
+            family=safe(parts[2])
+            if gcode=="FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY":
+                assert matched
+                sha=age if isinstance(age,str) and re.fullmatch("[a-f0-9]{40}",age) else "NO_SHA"
+                why[family,sha,proof=="object",t<"2026-12-14T16:55:31.742644+00:00"]+=1
+            if reason!="IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY":continue
+            feat=json.loads(raw or "{}")
+            act=feat.get("observed_signal") or {}
+            gate=act.get("entry_gate_trace")or {}
+            state=safe(act.get("action"))
+            hold=safe(feat.get("scanner_opening_block_reason"))
+            authority=feat.get("entry_authority") is False
+            outcomes[family,state,hold,authority]+=1
+            if state=="BUY" and len(alerts)<80:
+                alerts.append([i,stamp(t),list(map(safe,parts[1:6])),safe(action),hold,state,safe(act.get("reason_code")),
+                               safe(gate.get("first_veto")),authority])
+        return dict(lo=lo,hi=hi,lot_reasons=[[*k,v]for k,v in why.items()],
+                    observations=[[*k,v]for k,v in outcomes.items()],buy=alerts)
+    if int(sys.argv[3]) in (12,13,14,15):observe("sampling",clock_and_size)
+    if int(sys.argv[3])==16:observe("spot_cut",replay_spot)
     def day_evidence():
         # Compare four disjoint ranges against #133. Use the immutable snapshot
         # as well as the mutable gate. No personal data, raw messages or prices.
@@ -1325,7 +1410,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [8,9,10,11]:
+        for top in [12,13,14,15,16]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:

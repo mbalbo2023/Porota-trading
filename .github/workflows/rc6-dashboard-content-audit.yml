@@ -1,4 +1,4 @@
-name: RC6 290 verify reviewed lots and EXIT receipts across session READ_ONLY
+name: RC6 290 verify fourth EXIT case and full session signal outcomes READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
