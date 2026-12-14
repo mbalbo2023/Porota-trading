@@ -1,4 +1,4 @@
-name: RC6 291 check whether depth last updated tracks bid ask changes READ_ONLY
+name: RC6 291 check if renewed pairs survive until possible exit recovery READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

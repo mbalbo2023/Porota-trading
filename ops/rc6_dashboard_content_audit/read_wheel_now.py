@@ -1710,6 +1710,53 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                              max_gap=max(gaps,default=None),over120=sum(x>120 for x in gaps),errors=reasons))
             return results
         observe("book_turnover",book_turnover)
+    if int(sys.argv[3])==31:
+        def renewal_overlap():
+            # #138 / #141. Can an observation waiting for EXIT still pass
+            # the installed quote clocks at the earliest possible recovery?
+            # No authorisation, order or live revalidation. Check exact keys.
+            from be_paper_engine import PaperStore
+            age=int(os.getenv("PAPER_BOOK_MAX_AGE_SECONDS","120"))
+            trade_age=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS","900"))
+            cuts=[("2026-12-14T17:15:53.713054+00:00",729798,[382466,382488]),
+                  ("2026-12-14T17:47:37.137550+00:00",730975,[383645,383657,383659,383663,383671,383672,383685,383687,
+                   383702,383703,383714,383715,383727,383728,383737,383738,383739,383760,383772])]
+            rows={}
+            pairs={}
+            for ts,event,ids in cuts:
+                at=datetime.fromisoformat(ts)
+                item=db.execute("select event_at,detail from paper_events where id=? and event_type='IOL_EXIT_BOOK_PERSISTED'",(event,)).fetchone()
+                assert datetime.fromisoformat(item[0])==at
+                g=json.loads(item[1])["reads"][0]["generation"]
+                for idx in ids:
+                    if time.monotonic()>deadline-.1:raise TimeoutError
+                    m=db.execute("""SELECT * FROM market_snapshots WHERE id=? and metadata_source='IOL_REST'
+                        and source='PRODUCTION_PAPER' and last_kind='TRADE'""",(idx,)).fetchone()
+                    q=PaperStore.quote_from_snapshot(m)
+                    t=datetime.fromisoformat(q.observed_at)
+                    assert t<at and not admission.iol_market_quote_reason(q,t)
+                    key=tuple(m[x]for x in ("symbol","asset_class","settlement","currency","market"))
+                    assert (*key,m["observed_at"]) not in pairs
+                    pairs[(*key,m["observed_at"])]=idx
+                    reason=q.time_error(at,require_trade=True,max_age_seconds=age,max_trade_age_seconds=trade_age)
+                    if not reason:reason=admission.iol_market_quote_reason(q,at)
+                    if q.iol_trade_evidence["gateway_generation"]!=g:reason="GENERATION_MISMATCH"
+                    newer=db.execute("""select id from market_snapshots indexed by idx_shadow_snapshot_observed_jd
+                        where julianday(observed_at) between julianday(?) and julianday(?) and observed_at>? and observed_at<=?
+                        and symbol=? and asset_class=? and settlement=? and currency=? and market=? and metadata_source='IOL_REST'
+                        and source='PRODUCTION_PAPER' order by julianday(observed_at) desc,id desc limit 1""",
+                        (m["observed_at"],ts,m["observed_at"],ts,*key)).fetchone()
+                    rows[idx]=dict(symbol=safe(key[0]),event=event,wait_ms=round((at-t).total_seconds()*1000),
+                           new_id=newer[0] if newer else None,clock=safe(reason or "PASS"),decisions=[])
+            assert len(pairs)==21
+            times=[k[-1] for k in pairs]
+            for i,t,key,act,reason in db.execute("""SELECT id,decided_at,decision_key,action,substr(reason,1,100)
+                    FROM paper_decisions WHERE id BETWEEN 140552 AND 142947 AND source='PRODUCTION_PAPER'
+                    AND decided_at BETWEEN ? AND ? ORDER BY id LIMIT 2396""",(min(times),max(times))):
+                k=(*key.split(":",6)[1:6],t)
+                if k in pairs:rows[pairs[k]]["decisions"].append([i,safe(act),safe(reason)])
+            return dict(scenario="READ_ONLY_OPTIMISTIC",entry_authority=False,age=age,trade_age=trade_age,rows=rows)
+        observe("renewal_overlap",renewal_overlap)
     if int(sys.argv[3])==5:observe("ranking_proof",ranking_proof)
     if int(sys.argv[3])==4:observe("live_history",live_history)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -1829,7 +1876,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [28,29,30]:
+        for top in [31]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
