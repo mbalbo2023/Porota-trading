@@ -314,16 +314,36 @@ def _read_daily(connection, tables, indexes, sessions, cutoff, quality, rejected
     return records
 
 
+def _has_index(connection, table, index):
+    return connection.execute("""SELECT 1 FROM sqlite_master
+      WHERE type='index' AND tbl_name=? AND name=?""", (table, index)).fetchone() is not None
+
+
 def _read_history_versions(connection, tables, indexes, sessions, cutoff, quality, rejected, limit):
     if "history_versions_v2" not in tables:
         if "history_canonical_v2" in tables:
             rejected["APPEND_ONLY_HISTORY_VERSIONS_UNAVAILABLE"] += 1
         return []
     slots = ",".join("?" for _ in sessions)
+    scope = ""
+    params = ()
+    if _has_index(connection, "history_versions_v2", "idx_history_versions_v2_identity"):
+        # Candle.normalized writes canonical symbol, family and settlement.
+        # Seek distinct request keys before reading payloads. Market/currency
+        # resolution still uses the full source catalog, including non-ready
+        # siblings. Never promote a termless daily reference to a dated lot.
+        requests = sorted({(key[0], key[1], key[4]) for key in indexes[0]})
+        scope = """id IN (
+          SELECT h.id FROM json_each(?) r CROSS JOIN history_versions_v2 h
+          INDEXED BY idx_history_versions_v2_identity
+          WHERE h.symbol=json_extract(r.value,'$[0]') AND h.instrument_type=json_extract(r.value,'$[1]')
+            AND h.settlement=json_extract(r.value,'$[2]') AND h.date BETWEEN ? AND ?
+        ) AND"""
+        params = (json.dumps(requests), min(sessions), max(sessions))
     rows = _fetch(connection, f"""SELECT * FROM history_versions_v2
-      WHERE date IN ({slots}) AND julianday(observed_at)<=julianday(?)
+      WHERE {scope} date IN ({slots}) AND julianday(observed_at)<=julianday(?)
       ORDER BY date DESC,julianday(observed_at) DESC,id DESC LIMIT ?""",
-      (*sessions, cutoff.isoformat()), limit, quality, "history_versions_v2")
+      (*params, *sessions, cutoff.isoformat()), limit, quality, "history_versions_v2")
     records = []
     for sqlite_row in rows:
         row = dict(sqlite_row)
@@ -367,10 +387,16 @@ def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected
         rejected["BOOK_SCHEMA_NO_VERIFICADO"] += 1
         return []
     fields = sorted(needed | ({"contract_json", "depth_unit", "source", "metadata_source"} & columns))
-    rows = _fetch(connection, f"""SELECT {','.join(fields)} FROM market_snapshots
-      WHERE julianday(observed_at)<=julianday(?) AND julianday(book_at)<=julianday(?)
-        AND julianday(book_at)>=julianday(?)
-      ORDER BY id DESC LIMIT ?""", (cutoff.isoformat(), cutoff.isoformat(), (cutoff-timedelta(minutes=15)).isoformat()),
+    # A usable receipt cannot precede its book. Bound both ends of the
+    # existing receipt index before sorting by id. Otherwise a quiet close
+    # scans every old payload looking for row_limit + 1 matching books.
+    indexed = _has_index(connection, "market_snapshots", "idx_shadow_snapshot_observed_jd")
+    hint = "INDEXED BY idx_shadow_snapshot_observed_jd" if indexed else ""
+    first, last = (cutoff-timedelta(minutes=15)).isoformat(), cutoff.isoformat()
+    rows = _fetch(connection, f"""SELECT {','.join(fields)} FROM market_snapshots {hint}
+      WHERE julianday(observed_at) BETWEEN julianday(?) AND julianday(?)
+        AND julianday(book_at) BETWEEN julianday(?) AND julianday(?)
+      ORDER BY id DESC LIMIT ?""", (first, last, first, last),
       limit, quality, "market_snapshots")
     records = []
     for sqlite_row in rows:

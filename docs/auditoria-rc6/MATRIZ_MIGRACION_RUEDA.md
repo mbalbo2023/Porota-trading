@@ -1,5 +1,17 @@
 # Porota RC6 · Matriz de migración a IOL para la rueda PAPER
 
+## Cobertura de EXIT y preapertura del 14 de diciembre de 2026
+
+El [recibo de #291 y el control #138](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7714662907) acreditan el despliegue y la reactivación de PAPER con mercado cerrado. La preapertura congelada para el 15/12 se había calculado a las 17:00:08 ART con el lector anterior. Se conservan sus huellas. Una repetición posterior de la consulta sólo aporta diagnóstico.
+
+| Control | Error observado y causa | Corrección y límite |
+|---|---|---|
+| Libros de cierre | El orden por ID hacía recorrer instantáneas antiguas hasta agotar el presupuesto de lectura. | Acotar recepción y origen a los 15 minutos del corte. El índice existente de recepción permitió leer 395 libros en la [sonda #139](https://github.com/mbalbo2023/Porota-trading/actions/runs/49398946502). Ninguno acreditó unidad de profundidad. |
+| Histórico | Filtrar sólo por fecha recorría el archivo completo. En las fechas analizadas se observaron 727 versiones sin plazo identificado, antes del control de disponibilidad. | Consultar el índice de versiones por símbolo, familia y plazo del catálogo. La [sonda #145](https://github.com/mbalbo2023/Porota-trading/actions/runs/49401403977) terminó la lectura en 1,71 s y no halló versiones compatibles. Mercado, moneda, revisión y relojes siguen requiriendo evidencia propia. |
+| Cobertura de salida | En 30 rondas con 64 vetos, los 39 libros faltantes por posición ya no tenían un antecedente vigente. Todas las rondas duraron menos de tres segundos. | Separar vigilancia, observación y autorización de entrada. El [cruce por evento](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7715101788) identificó siete reevaluaciones que ya hacía el motor y una octava cotización sin separación temporal suficiente. Evitar duplicar decisiones o cambiar la hora de una punta vencida. |
+
+Las [regresiones del lector](../../tests/test_rc6_shadow_preopen_runtime.py) controlan el trabajo de SQLite con filas ajenas a la ventana, el orden de relojes, la identidad y el comportamiento de bases sin los índices. La operatividad de cada instrumento se verifica con datos de su sesión.
+
 ## Decisiones de FCI, cauciones, bonos y ON · 5 de diciembre de 2026
 
 El worker SHADOW lee las observaciones del colector IOL y evalúa cada familia con su propio reloj. Escribe el débito y el crédito simulados por moneda en un SQLite separado, dentro de su directorio de evidencias. Cada posición conserva su referencia, desde la apertura hasta la liquidación. El recibo publicado tiene el SHA y el árbol del proceso que lo generó. **Trading → Resultados SHADOW por familia** muestra los importes y la procedencia por caso. Los movimientos de la cuenta PAPER conservan su ledger independiente. [Investigación y alcance](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-7441049322)
