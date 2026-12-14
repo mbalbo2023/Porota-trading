@@ -52,78 +52,54 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return tuple(db.execute("select mode,real_orders_sent from observer_state where id=1").fetchone())
     assert state()==("PRODUCTION_PAPER",0)
     from rc6_shadow_profiles import input_clock_error, profile_scope_error
-    import rc6_performance.lineage as lineage
     start,end="2026-12-11T03:00:00+00:00","2026-12-12T03:00:00+00:00"
     report={}
     def delta(a,b):
         if a and b:return round((datetime.fromisoformat(a)-datetime.fromisoformat(b)).total_seconds()*1000,3)
-    native=_read(Path("/app/data/market/iol_family_reference_latest.json"))
-    assert native["real_money_authorized"] is False
-    attempted={}
-    for sym,r in native["fci_nav_reads"].items():
-        item={k:safe(r.get(k)) for k in ("state","stage","reason","requested_valuation_date","currency","requested_currency")}
-        item["at"]=stamp(r.get("attempted_at"))
-        diag=r.get("normalization_diagnostic")
-        if valid_normalization_diagnostic(diag):
-            item["normalization"]=diag
-        attempted[safe(sym)]=item
-    report["nav_latest_attempts"]=attempted
-    report["lineage_status"]=safe(lineage.frozen_source().get("source_status"))
-    exit_checks=[]
-    for sym,at,reason,raw in db.execute("""select symbol,decided_at,reason,json_extract(features_json,'$.exit_admission') from paper_decisions
-        where source='PRODUCTION_PAPER' and julianday(decided_at)>=julianday(?) and julianday(decided_at)<julianday(?)
-        and (reason like '%EXIT_%' or reason like '%SUPERVISION%') order by id limit 101""",(start,end)):
-        evidence=json.loads(raw or '{}')
-        reader=evidence.get("reader_detail") or ""
-        fields={k:v for k,v in re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]+)",reader)}
-        exit_checks.append([safe(sym),stamp(at),safe(reason),stamp(evidence.get("evaluated_at")),
-          safe(evidence.get("reader_state")),delta(evidence.get("evaluated_at"),evidence.get("reader_heartbeat_at")),fields])
-    report["exit"]=exit_checks
     tracks=[]
     for opened,closed,symbol,fam,market,ccy,term,entry in db.execute("""select opened_at,closed_at,symbol,asset_class,market,currency,settlement,entry_price
         from paper_positions where status='CLOSED' and julianday(opened_at)>=julianday(?) and julianday(opened_at)<julianday(?) limit 10""",(start,end)):
         marks=[]
         rejects=Counter()
-        for bid,qty,observed,book,source in db.execute("""select bid,bid_size,observed_at,book_at,metadata_source
+        for i,(bid,qty,observed,book,source) in enumerate(db.execute("""select bid,bid_size,observed_at,book_at,metadata_source
           from market_snapshots where source='PRODUCTION_PAPER' and symbol=? and asset_class=? and market=? and currency=? and settlement=?
-          and julianday(observed_at)>=julianday(?) and julianday(observed_at)<=julianday(?) order by id limit 3001""",
-          (symbol,fam,market,ccy,term,opened,closed)):
+          and julianday(observed_at)>=julianday(?) and julianday(observed_at)<=julianday(?) order by id limit 15001""",
+          (symbol,fam,market,ccy,term,opened,closed))):
+            assert i<15000
             if source!="IOL_REST" or not bid or not book or not qty or Decimal(str(qty))<=0 or Decimal(str(bid))<=0:
                 rejects["unpriced"]+=1
             elif delta(observed,book)<0 or delta(book,opened)<0 or delta(closed,observed)<0:
                 rejects["clock"]+=1
             else:
                 change=Decimal(str(bid))/Decimal(str(entry))-1
-                marks.append((change,stamp(book),stamp(observed),str(Decimal(str(qty)))))
+                marks.append((change,stamp(book),stamp(observed),str(Decimal(str(qty))),delta(observed,book)))
         clocks=sorted(set([opened,closed]+[v[2] for v in marks]),key=datetime.fromisoformat)
         def point(m):return [str(m[0]),*m[1:]]
+        gaps=[delta(a,b) for a,b in zip(clocks[1:],clocks)]
         tracks.append(dict(symbol=safe(symbol),open=stamp(opened),closed=stamp(closed),count=len(marks),
-            rejected=rejects,max_gap_ms=max(delta(a,b) for a,b in zip(clocks[1:],clocks)),
+            distinct_books=len({r[1] for r in marks}),rejected=rejects,max_gap_ms=max(gaps),
             lowest=point(min(marks)) if marks else None,highest=point(max(marks)) if marks else None))
     report["sampled_bids_only"]=tracks
-    results=Counter()
-    hashes=Counter()
+    # Separate older, unclocked payloads from attested specialized signals.
+    outcomes=Counter()
+    mismatches=[]
     for i,(at,raw,sha) in enumerate(db.execute("""select captured_at,case when length(payload_json)<262144 then payload_json end,payload_sha256
             from decision_evidence_snapshots where captured_at>=? and captured_at<? order by captured_at,decision_key limit 6001""",(start,end))):
-        assert i<6000
-        if not raw or hashlib.sha256(raw.encode()).hexdigest()!=sha:
-            hashes["UNVERIFIED"]+=1
-            continue
+        assert i<6000 and raw and hashlib.sha256(raw.encode()).hexdigest()==sha
         obj=json.loads(raw)
         quote=obj.get("quote_used") or {}
         rt=obj.get("runtime") or {}
-        release=rt.get("git_sha")
-        hashes[release if re.fullmatch("[0-9a-f]{40}",str(release)) else "NO_SHA"]+=1
-        strategy,clock=safe(rt.get("strategy_id")),safe(rt.get("clock_mode"))
         issue=input_clock_error(obj,quote,at,now)
-        if issue:
-            scope=profile_scope_error(obj)
-            signal_later=(delta(obj.get("signal_at"),at) or 0)>0
-            market_later=any((delta(quote.get(k),at) or 0)>0 for k in ("trade_at","book_at"))
-            after_decision=any((delta(quote.get(k),obj.get("decision_at")) or 0)>0 for k in ("observed_at","trade_at","book_at"))
-            results[issue,scope,safe(quote.get("asset_class")),strategy,clock,signal_later,market_later,after_decision]+=1
-    report["sources"]=hashes
-    report["timing"]=[list(k)+[v] for k,v in results.items()]
+        if issue=="DECISION_INPUT_AFTER_CAPTURE":
+            valid=(obj.get("signal_at") and obj.get("decision_at") and obj.get("signal_at")==rt.get("signal_at")
+                    and obj.get("decision_at")==rt.get("decision_at") and delta(obj["decision_at"],obj["signal_at"])>=0
+                    and delta(obj["signal_at"],at)>=0 and delta(quote.get("observed_at"),at)==0)
+            outcomes[safe(quote.get("asset_class")),bool(valid)]+=1
+        if issue=="DECISION_INPUT_AFTER_DECISION":
+            mismatches.append([safe(quote.get("symbol")),stamp(obj.get("decision_at")),safe(obj.get("decision",{}).get("reason")),
+                *[delta(quote.get(k),obj.get("decision_at")) for k in ("observed_at","trade_at","book_at")]])
+    report["native_clocks"]=[list(k)+[v] for k,v in outcomes.items()]
+    report["future_data"]=mismatches
     assert state()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),allow_nan=False))
 '''

@@ -1,4 +1,4 @@
-name: RC6 Trace native clocks, received bids and dated NAV attempts READ_ONLY
+name: RC6 Complete bounded BBAR and BMA paths and contrast specialized clocks READ_ONLY
 on:
   push:
     branches: [audit/rc6-285-cert-20261214]
@@ -40,7 +40,7 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = a427b96ffbb91a970fe7a264b0aeb8d69993f128
           gh run download 49181070987 --name porota-runtime-49181070987-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Distinguish last NAV attempt, sampled bids and profile boundaries
+      - name: Check complete retained bids and strict decision chronology
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
