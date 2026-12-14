@@ -1,4 +1,4 @@
-name: RC6 fund nav risk Visor and exact history at T20 READ_ONLY
+name: RC6 panel fund T15 receipt and futures limits READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]
@@ -40,6 +40,12 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = fd386d15c451ec2a49f9fd7b2d93101b0855d949
           gh run download 49210393429 --name porota-runtime-49210393429-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
+      - name: Prepare pinned browser on the off-host runner
+        run: |
+          set -Eeuo pipefail
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome >/dev/null
       - name: Cross-check scheduler, scanner and PAPER evidence
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -53,7 +59,7 @@ jobs:
           result=0
           for mode in inspect; do
             echo "Checking $mode"
-            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
+            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/browser/bin/python" -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
           done
           exit "$result"
       - name: Preserve sanitized observations by session
