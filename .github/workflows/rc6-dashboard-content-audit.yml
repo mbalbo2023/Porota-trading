@@ -1,4 +1,4 @@
-name: RC6 panel fund T15 receipt and futures limits READ_ONLY
+name: RC6 panel fund T10 intent versus scheduled receipt READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]

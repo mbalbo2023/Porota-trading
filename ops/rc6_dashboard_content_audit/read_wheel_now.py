@@ -190,6 +190,23 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 stamp(history["last_read_at"]),safe(history.get("last_read_state")),history.get("cafci_class_id"),observed])
         return rows
     observe("nav",nav)
+    def m2_evidence():
+        from rc6_validation_projection import read
+        from rc6_validation_dynamic import _observer_evidence,_iol_coverage,iol_read_check
+        from rc6_validation_runtime import technical_observations
+        a=_observer_evidence(path)
+        clock=datetime.now(timezone.utc)
+        assert a["mode"]=="PRODUCTION_PAPER" and a["real_orders_sent"]==0
+        safety=technical_observations(path.parent.parent,a,marker,clock)["M1"]
+        coverage=_iol_coverage(path.parent.parent, now=clock, release=marker)
+        sign=iol_read_check(coverage,safety,marker,clock)
+        screen=read()["current_review"]["milestones"]["M2"].get("context_evidence",{}).get("iol_coverage") or {}
+        def slim(item):
+            return {k:item[k] for k in ("status","observed_at","observed","target","missing_keys","extra_keys","previous_keys",
+                    "ambiguous_keys","unresolved_keys","generation_started_at","generation","last_capture_at") if k in item}
+        return dict(as_of=clock.isoformat(),cache=slim(coverage),read_check=slim(sign),screen=slim(screen))
+    observe("m2",m2_evidence)
+
     def fund_activity():
         from rc6_fund_paper_runtime import _native_gate
         status="IN_WINDOW_AND_INTENT"
@@ -420,43 +437,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 total_possible=by_total>=notional,cash_possible=Decimal(cash)>=notional)
         return out
     observe("dlr_sizing",dlr_sizing_bound)
-
-    def source_scope():
-        from contextlib import closing
-        from dd_history_metrics_hf6 import history_db_path
-        file=history_db_path()
-        assert file.is_file() and not file.is_symlink()
-        keys=[]
-        with closing(sqlite3.connect(file.absolute().as_uri()+"?mode=ro",uri=True,timeout=.1)) as view:
-            view.execute("PRAGMA query_only=ON")
-            assert view.execute("PRAGMA query_only").fetchone()==(1,)
-            limit=time.monotonic()+2
-            view.set_progress_handler(lambda:int(time.monotonic()>limit),2000)
-            view.execute("BEGIN")
-            tables={v[0] for v in view.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            for tab in ("history_canonical_v2","history_close_canonical_v1","history_versions_v2"):
-                if tab not in tables:continue
-                columns=[x[1] for x in view.execute("PRAGMA table_info("+tab+")")]
-                good=[k for k in ("symbol","instrument_type","market","currency","settlement","price_basis","adjustment_basis","date","source") if k in columns]
-                row=view.execute("SELECT "+",".join(good)+" FROM "+tab+" LIMIT 1").fetchone()
-                examples=[]
-                if tab=="history_canonical_v2":
-                    sql="SELECT "+",".join(good)+" FROM "+tab+" WHERE symbol=? LIMIT 1"
-                    if any("SEARCH" in x[3] and "symbol=?" in x[3] for x in view.execute("EXPLAIN QUERY PLAN "+sql,("AAPL",))):
-                        for sym in ("AAPL","ALUA","AMZN","BMA","BBAR","KO","GGAL","YPFD","PAMP","AAL","A3"):
-                            rec=view.execute(sql,(sym,)).fetchone()
-                            examples.append([sym,list(map(safe,rec)) if rec else None])
-                keys.append(dict(table=tab,columns=good,empty=row is None,sample=list(map(safe,row or [])),examples=examples))
-        out=dict(history=keys)
-        obj=_read(receipt_path(path))
-        check=obj.get("receipt_sha256")
-        assert digest({k:v for k,v in obj.items() if k!="receipt_sha256"})==check
-        assert not obj["paper_entry_authority"]
-        out["eod"]=dict(day=safe(obj["session"]),sha256=check,release=obj["source_sha"]==sys.argv[1],
-            phase=safe(obj.get("state")),clock=stamp(obj["known_at"]),settlement=safe(obj["settlement"]),
-            targets=len(obj["targets"]),results=Counter(safe(x.get("state")) for x in obj["entries"].values()))
-        return out
-    observe("source_scope",source_scope)
 
     def compact(v,depth=0):
         if v is None or type(v) in (int,float,bool):return v
