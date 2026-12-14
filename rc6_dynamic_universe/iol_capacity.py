@@ -404,7 +404,9 @@ def safe_iol_capacity(cycles, *, as_of):
                       shared_global_slots=safe, configuration_fingerprint=digest(policy),
                       evidence_digest=digest(cycles), generated_at=previous_end.isoformat(),
                       expires_at=expires.isoformat(), completed_cycles=len(cycles),
-                      max_cycle_gap_seconds=max_gap, measured_identities=fresh)
+                      max_cycle_gap_seconds=max_gap, measured_identities=fresh,
+                      measured_clocks={digest(key): [clock.isoformat() for clock in last_pair[key]]
+                                       for key in fresh})
     except (KeyError, TypeError, ValueError, OverflowError) as error:
         code = str(error)
         result["reason_codes"] = [code if fullmatch(r"IOL_CAPACITY_[A-Z_]+", code)
@@ -558,6 +560,44 @@ def _verified_shadow_engine(report, capacity, name, at):
     return engine
 
 
+# Missing preopen evidence can justify collecting data. A measured adverse
+# condition (e.g. low activity, excessive spread or stale quotes) cannot.
+_MISSING_PREOPEN = frozenset({
+    "INSUFFICIENT_ACTIVITY_EVIDENCE", "LIQUIDITY_UNITS_NO_VERIFICADO",
+    "SPREAD_NO_VERIFICADO", "DEPTH_NO_VERIFICADO", "SOURCE_UNAVAILABLE",
+    "INSUFFICIENT_USEFUL_OBSERVATIONS",
+})
+
+
+def valid_sampling_pair(proof, key, capacity, at):
+    from .tradeability import DEFAULT_CONFIG
+    from .common import number
+    try:
+        clocks = proof["clocks"]
+        missing = proof["missing_preopen"]
+        return (isinstance(missing, list) and bool(missing) and set(missing) <= _MISSING_PREOPEN
+                and number(proof["spread_bps"]) <= DEFAULT_CONFIG["max_spread_bps"]
+                and len(clocks) == 3 and clocks == capacity["measured_clocks"][digest(key)]
+                and all(0 <= (at - stamp(clock)).total_seconds() <= FRESH_SECONDS for clock in clocks))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _sampling_eligible(row, capacity, at):
+    pipeline = row["pipeline"]
+    if pipeline.get("STRATEGY_ELIGIBLE") is not True:
+        return False
+    if pipeline.get("TRADEABLE") is True:
+        return True
+    return (pipeline.get("TRADEABLE") is False and pipeline.get("CATALOG_READY") is True
+            and pipeline.get("OBSERVABLE") is True and row.get("entry_authority") is False
+            and row.get("exit_priority") is False and not row.get("capacity_rejection")
+            and row.get("state") in {"WARM", "HOT"}
+            and (row.get("rejection_reason") == [] or
+                 (row["state"] == "WARM" and row.get("rejection_reason") == ["WARMUP_INCOMPLETE"]))
+            and valid_sampling_pair(row.get("iol_sampling_pair"), row["identity"], capacity, at))
+
+
 def _hot_signal_ready(row, at):
     return (row["state"] == "HOT" and row.get("signal_result") == "SAMPLES_READY"
             and row["pipeline"].get("SIGNAL_READY") is True
@@ -580,9 +620,7 @@ def paper_scalping_priority(capacity, report, *, as_of, limit):
             if key not in measured or key in opened or key[1] not in EQUITY_FAMILIES:
                 continue
             row = telemetry[key]
-            pipeline = row["pipeline"]
-            if (pipeline.get("STRATEGY_ELIGIBLE") is True and pipeline.get("TRADEABLE") is True
-                    and _hot_signal_ready(row, at)):
+            if _sampling_eligible(row, capacity, at) and _hot_signal_ready(row, at):
                 selected.append(key)
     except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError):
         return None, "IOL_SCALPING_SHADOW_SELECTION_UNVERIFIED"
@@ -637,8 +675,7 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
                 exclude(key, "IOL_PAPER_RESERVED_TURN")
                 continue
             row = telemetry[key]
-            pipeline = row["pipeline"]
-            if pipeline.get("STRATEGY_ELIGIBLE") is not True or pipeline.get("TRADEABLE") is not True:
+            if not _sampling_eligible(row, capacity, at):
                 exclude(key, "IOL_PAPER_PIPELINE_UNVERIFIED")
                 continue
             state = row["state"]
@@ -704,6 +741,8 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
                     and not row.get("capacity_rejection") and row.get("exit_priority") is False):
                 turns.append({"identity": key, "strategy_source_at": row["strategy_source_at"],
                               "book_at": row["book_at"]})
+                if row["pipeline"]["TRADEABLE"] is False:
+                    turns[-1]["sampled_clocks"] = row["iol_sampling_pair"]["clocks"]
         plan["iol_equity_turns"] = turns
         assign_signal_observations(plan, (
             *plan["iol_signal_observation"],
@@ -711,6 +750,8 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
               if scope["priority"] in {"HOT", "WARM", "STRATEGY_HOT"})))
         decision.update(funded_hot_turns=len(turns), expires_at=capacity.get("expires_at"))
     decision.update(status="APPLIED", reason_codes=[], measured_limit=capacity.get("recommended_limit", capacity["safe_limit"]),
+                    live_sampling_slots=sum(telemetry[identities[r]]["pipeline"]["TRADEABLE"] is False
+                                            for r in priorities),
                     applied_limit=max(0, slots), promoted_slots=len(priorities),
                     evidence_digest=capacity["evidence_digest"],
                     live_evidence_digest=capacity.get("live_evidence_digest"))
@@ -737,6 +778,15 @@ def verified_equity_turn(plan, request, pair, at):
                 or max(stamp(trade), stamp(book)) > stamp(observed)):
             return False
         turn = next(row for row in plan["iol_equity_turns"] if tuple(row["identity"]) == key)
+        if "sampled_clocks" in turn:
+            # A live discovery sample cannot confirm itself, even on cache replay.
+            old_trade, old_book, old_receipt = map(stamp, turn["sampled_clocks"])
+            if (stamp(trade) <= max(old_trade, stamp(turn["strategy_source_at"]))
+                    or stamp(book) <= max(old_book, stamp(turn["book_at"]))
+                    or stamp(observed) <= old_receipt
+                    or not all(0 <= (now - clock).total_seconds() <= FRESH_SECONDS
+                               for clock in (old_trade, old_book, old_receipt))):
+                return False
         return all(0 <= (now - stamp(clock)).total_seconds() <= FRESH_SECONDS
                    for clock in (trade, book, observed, turn["strategy_source_at"], turn["book_at"]))
     except (StopIteration, KeyError, IndexError, ValueError, TypeError, OverflowError):

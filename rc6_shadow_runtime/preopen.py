@@ -254,13 +254,16 @@ def _raw_daily(payload, metadata, *, available_at, source, indexes, sessions, cu
 def _read_daily(connection, tables, indexes, sessions, cutoff, quality, rejected, limit, deadline):
     records, payload_bytes = [], 0
     cut = cutoff.isoformat()
+    # A daily total cannot be present before the first audited session.
+    # Prune before decoding payloads, retaining the per-row causal checks.
+    earliest = min(sessions)
     # The append-only raw archive preserves prior versions even when the latest
     # mutable production_history payload was downloaded after the preopen cut.
     if "historical_raw_archive" in tables:
         rows = _fetch(connection, f"""SELECT CASE WHEN length(CAST(body_json AS BLOB))<={MAX_PAYLOAD_BYTES}
           THEN body_json END AS body_json,recorded_at FROM historical_raw_archive
-          WHERE origin='PPI_HISTORY' AND julianday(recorded_at)<=julianday(?)
-          ORDER BY julianday(recorded_at) DESC,id DESC LIMIT ?""", (cut,), min(limit, 1000), quality, "historical_raw_archive",
+          WHERE origin='PPI_HISTORY' AND julianday(recorded_at) BETWEEN julianday(?) AND julianday(?)
+          ORDER BY julianday(recorded_at) DESC,id DESC LIMIT ?""", (earliest, cut), min(limit, 1000), quality, "historical_raw_archive",
           payload_field="body_json", byte_budget=MAX_TOTAL_PAYLOAD_BYTES, deadline=deadline)
         for row in rows:
             size = len(row["body_json"].encode("utf-8"))
@@ -285,9 +288,9 @@ def _read_daily(connection, tables, indexes, sessions, cutoff, quality, rejected
         rows = _fetch(connection, f"""SELECT symbol,instrument_type,settlement,downloaded_at,
           CASE WHEN length(CAST(payload_json AS BLOB))<={MAX_PAYLOAD_BYTES}
           THEN payload_json END AS payload_json
-          FROM production_history WHERE julianday(downloaded_at)<=julianday(?) AND row_count>0
+          FROM production_history WHERE julianday(downloaded_at) BETWEEN julianday(?) AND julianday(?) AND row_count>0
           ORDER BY julianday(downloaded_at) DESC,symbol,instrument_type,settlement LIMIT ?""",
-          (cut,), min(limit, 10000), quality, "production_history", payload_field="payload_json",
+          (earliest, cut), min(limit, 10000), quality, "production_history", payload_field="payload_json",
           byte_budget=MAX_TOTAL_PAYLOAD_BYTES-payload_bytes, deadline=deadline)
         for row in rows:
             body = row["payload_json"] or ""
@@ -359,10 +362,12 @@ def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected
     if "market_snapshots" not in tables:
         return []
     needed = {"symbol", "asset_class", "market", "currency", "settlement", "observed_at", "book_at", "bid", "ask", "bid_size", "ask_size"}
-    if not needed <= _columns(connection, "market_snapshots"):
+    columns = _columns(connection, "market_snapshots")
+    if not needed <= columns:
         rejected["BOOK_SCHEMA_NO_VERIFICADO"] += 1
         return []
-    rows = _fetch(connection, """SELECT * FROM market_snapshots
+    fields = sorted(needed | ({"contract_json", "depth_unit", "source", "metadata_source"} & columns))
+    rows = _fetch(connection, f"""SELECT {','.join(fields)} FROM market_snapshots
       WHERE julianday(observed_at)<=julianday(?) AND julianday(book_at)<=julianday(?)
         AND julianday(book_at)>=julianday(?)
       ORDER BY id DESC LIMIT ?""", (cutoff.isoformat(), cutoff.isoformat(), (cutoff-timedelta(minutes=15)).isoformat()),
@@ -390,7 +395,7 @@ def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected
         if unit not in {"SHARES", "UNITS"}:
             rejected["DEPTH_UNIT_NO_VERIFICADO"] += 1
         records.append({**key, "session": session, "observed_at": clocks[0], "published_at": clocks[1],
-                        "source": row.get("source") or "PPI_MARKETDATA_BOOK", "usable": usable,
+                        "source": row.get("source") or row.get("metadata_source") or "PPI_MARKETDATA_BOOK", "usable": usable,
                         "spread_bps": (ask-bid)/((ask+bid)/2)*10000 if bid is not None and ask is not None and bid <= ask else None,
                         "depth_units": min(bid_size, ask_size) if bid_size is not None and ask_size is not None else None,
                         "depth_unit": unit})
@@ -513,10 +518,11 @@ def build_preopen_inputs(database, history_database=None, *, as_of, session_open
             indexes = _identity_indexes([dict(row) for row in catalog], [dict(row) for row in source_catalog])
             quality["ready_catalog_count"] = len(catalog)
             if sessions:
-                records.extend(_read_daily(connection, tables, indexes, set(sessions), cut, quality, rejected, row_limit, deadline))
-                records.extend(_read_history_versions(connection, tables, indexes, sessions, cut, quality, rejected, row_limit))
+                # Preserve accepted near-cut books even if legacy history is interrupted.
                 books = _read_books(connection, tables, indexes, set(sessions), cut, quality, rejected, row_limit)
+                records.extend(_read_history_versions(connection, tables, indexes, sessions, cut, quality, rejected, row_limit))
                 intraday = _read_intraday(connection, tables, indexes, sessions, cut, quality, rejected, row_limit)
+                records.extend(_read_daily(connection, tables, indexes, set(sessions), cut, quality, rejected, row_limit, deadline))
     except (sqlite3.Error, OSError) as exc:
         quality["unavailable_sources"].append(f"trading:{type(exc).__name__}")
     if history_database is not None and sessions and "indexes" in locals():

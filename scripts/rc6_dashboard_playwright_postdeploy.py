@@ -535,8 +535,31 @@ def click_document(page, link, target, proof):
     proof["stage"] = "VIEW"
     return response
 
+
+def menu_document(page, link, target, proof, timeout_error):
+    """Retry one timed-out document GET. A direct visit never proves a click."""
+    origin = page.url
+    try:
+        return click_document(page, link, target, proof)
+    except timeout_error:
+        if (proof.get("stage") != "GET_RESPONSE" or "click_ms" not in proof
+                or page.url not in (origin, target) or origin == target
+                or urlsplit(origin)[:2] != urlsplit(target)[:2]):
+            raise
+        proof["retry_after"] = {"stage": proof["stage"], "click_ms": proof.pop("click_ms")}
+        proof["stage"] = "RESTORE_ORIGIN"
+        # Cancel the outstanding navigation and bind the existing locator to
+        # the same menu, with identical filters, before a second real click.
+        restored = page.goto(origin, wait_until="domcontentloaded", timeout=8_000)
+        if (restored is None or restored.status != 200 or restored.url != origin or page.url != origin
+                or link.count() != 1 or not link.is_visible()
+                or urljoin(origin, link.get_attribute("href") or "") != target):
+            raise
+        return click_document(page, link, target, proof)
+
+
 def audit_route(page, base_url, path, view, row):
-    from playwright.sync_api import Error
+    from playwright.sync_api import Error, TimeoutError as PlaywrightTimeout
 
     target = base_url + path
     selector = "#porota-canonical-nav" if path in PRIMARY_ROUTES else ".subnav"
@@ -563,7 +586,7 @@ def audit_route(page, base_url, path, view, row):
             row["retained_filter_count"] = len(parse_qs(clicked.query, keep_blank_values=True))
             proof = row["menu_event"] = {}
             try:
-                response = click_document(page, link, clicked_url, proof)
+                response = menu_document(page, link, clicked_url, proof, PlaywrightTimeout)
                 expected_url = clicked_url
                 row["navigation"] = navigation
             except Error:
