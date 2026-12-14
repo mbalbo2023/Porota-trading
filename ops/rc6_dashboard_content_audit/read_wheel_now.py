@@ -1521,8 +1521,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     r["other"]=True
                     continue
                 args=(*fields,when,(t+timedelta(seconds=120)).isoformat())
-                found=db.execute("""SELECT * from market_snapshots indexed by idx_snapshot_identity
-                   WHERE symbol=? and asset_class=? and settlement=? and currency=? and market=? and observed_at between ? and ?
+                found=db.execute("""SELECT * from market_snapshots indexed by idx_shadow_snapshot_observed_jd
+                   WHERE symbol=? and asset_class=? and settlement=? and currency=? and market=? and julianday(observed_at) between julianday(?) and julianday(?)
                    and source='PRODUCTION_PAPER' and metadata_source='IOL_REST' and last_kind='TRADE'
                    order by id limit 32""",args).fetchall()
                 original=None
@@ -1666,7 +1666,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [23,24]:
+        for top in [24]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
