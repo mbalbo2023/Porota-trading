@@ -96,7 +96,15 @@ def test_dispatch_uses_fresh_demand_effective_reservations_and_service_window(tm
         assert len(selected) == 7
     hot = {tuple(row["identity"]) for row in plan["read_scopes"] if row["priority"] == "HOT"}
     assert hot and hot <= set(ranked[1:])
-    assert len(hot) == min(len(ranked)-1, len(selected)-4)
+    probes = [row for row in plan["read_scopes"] if row["priority"] == "DISCOVERY"]
+    reserved = int(scenario in {"slow_rest", "slow_local"})
+    assert len(plan["cold"]) == rule["reserved_discovery"] == reserved
+    assert len(probes) == (1 if scenario == "few_events" else reserved)
+    if reserved:
+        assert selected[4] == plan["cold"][0] == probes[0]["request"]
+        assert selected[4] not in plan["opening_identities"]
+        assert probes[0]["identity"] in ranked[1:]
+    assert len(hot) == min(len(ranked)-1, len(selected)-4-reserved)
 
 
 def test_warm_basket_survives_service_jitter_with_the_same_funded_capacity(tmp_path, monkeypatch):
@@ -126,3 +134,97 @@ def test_warm_basket_survives_service_jitter_with_the_same_funded_capacity(tmp_p
     assert second["basket_reused"]
     assert second["started_at"] == first["started_at"]
     assert second["opening_identities"] == first["opening_identities"]
+
+
+def test_warm_resize_preserves_only_the_funded_exact_scope_until_expiry():
+    from rc6_performance.scanner import sampling_plan
+
+    keys = [(f"NEW{i}", "ACCIONES", "A-24HS") for i in range(300)]
+
+    def plan(previous=None, *, seconds=50, limit=8, at=AT, scope="exact", catalog=keys):
+        return sampling_plan(catalog, [], [], cycle_seconds=seconds, limit=limit,
+            required_samples=6, window_seconds=5400, now=at, continuity_scope=scope,
+            previous=json.loads(json.dumps(previous)))[3]
+
+    first = plan()
+    smaller = plan(first, seconds=50.1, at=AT + timedelta(seconds=30))
+    assert len(first["warm"]) == 126 and len(smaller["warm"]) == 119
+    assert first["warm"][:119] == smaller["warm"] and smaller["warm_retained"] == 119
+    expanded = plan(smaller, limit=10, catalog=keys[1:], at=AT + timedelta(seconds=60))
+    assert expanded["warm_retained"] == 118 and expanded["warm"][:118] == smaller["warm"][1:]
+    assert len(set(expanded["warm"])) == 162 and keys[0] not in expanded["warm"]
+    assert first["started_at"] == expanded["started_at"] and expanded["active_budget"]["status"] == "FEASIBLE"
+    assert not plan(expanded, scope="changed", at=AT + timedelta(seconds=90))["basket_reused"]
+    assert not plan(expanded, at=AT + timedelta(seconds=5400))["basket_reused"]
+    empty = plan(first, limit=0, at=AT + timedelta(seconds=10))
+    assert not empty["warm"] and not empty["opening_identities"]
+
+
+def test_elastic_ack_and_real_discovery_start_control_cadence_and_checkpoint(tmp_path, monkeypatch):
+    store = PaperStore(tmp_path / "paper.db")
+    with store.connect() as db:
+        db.execute("CREATE TABLE universe_cycle_metrics(id INTEGER PRIMARY KEY,cursor_after,detail)")
+    keys = [(f"OBS{i:04}", *GGAL[1:]) for i in range(1000)]
+    monkeypatch.setattr(observer.financial_catalog, "iol_spot_catalog", lambda *a, **kw: keys)
+    monkeypatch.setattr(observer, "now_iso", lambda: AT.isoformat())
+    monkeypatch.setattr(observer, "INTERVAL", 60)
+    metrics = {"session_generation": "f"*64, "trade_coverage": {"continuous_subscribed": 0, "live_subscribed": 500},
+               "wire_budget": {"rate_mode": "AUTO", "capacity_per_minute": 60, "available_scanner": 30}}
+    events = [{"identity": k, "state": "TRADE_OBSERVED", "trade_at": AT, "received_at": AT} for k in keys[-30:]]
+    symbols, _, before, after, plan = observer._cycle_plan(store, iol=True, iol_metrics=metrics, iol_trades=events)
+    assert plan["cadence_seconds"] == 30 and before == after == 0
+    assert len(symbols) == plan["iol_dispatch_limit"] and len(symbols) >= 2
+    cold, = plan["cold"]
+    assert symbols[0] == cold and cold[0] == keys[-30][0] and cold not in plan["opening_identities"]
+    row = dict(request=cold, read_started=True, priority="DISCOVERY")
+    for hold in [[], [dict(row, read_started=False)], [dict(row, request=symbols[-1])],
+                 [dict(row, priority="OPENED_CRITICAL")]]:
+        assert observer._confirmed_discovery_cursor(plan, hold, before) == before
+    assert observer._confirmed_discovery_cursor(plan, [row], before) == 971
+    assert plan["iol_adaptive_batch"]["discovery_started"] is True
+
+
+@pytest.mark.parametrize("priority", ["WARM", "HOT", "STRATEGY_HOT"])
+def test_observation_label_distinguishes_fresh_unfunded_signal_from_cold(priority):
+    request = (GGAL[0], GGAL[1], GGAL[4])
+    plan = dict(opening_identities=[], iol_signal_observation=[request],
+                read_scopes=[dict(request=request, priority=priority)])
+    options = observer._scanner_quote_entry_options(request, focus={"matched": []},
+        feasibility={"feasible": True, "active_plan": plan}, confirmed_pair=True, cedear_window=(True, ""))
+    assert options["observation_only"] and not options["allow_new_openings"]
+    assert options["scanner_opening_block_reason"] == "OBSERVATION_NO_SIGNAL_BUDGET"
+
+
+def test_gateway_hints_respect_sector_ambiguity_expiry_and_leave_exit_untouched(tmp_path, monkeypatch):
+    import es_policy_context_rc6 as policy
+    from bv_paper_runtime import _iol_gateway_scopes
+    from rc6_iol_market_gateway import SCANNER_ASSET_TTL_SECONDS
+    from rc6_sector_coverage import StreamCandidateHints
+    from tests.test_rc6_sector_coverage_dashboard import seed
+
+    store = PaperStore(str(seed(tmp_path, monkeypatch)))
+    hints = StreamCandidateHints()
+    now = AT.replace(year=2026, month=12, day=14)
+    original = policy._explicit_sector_map
+    calls = []
+    def sector(*a, **kw):
+        calls.append(kw["at"])
+        return original(*a, **kw)
+    monkeypatch.setattr(policy, "_explicit_sector_map", sector)
+    scan, _, _, _ = _iol_gateway_scopes(store, now=now, hints=hints)
+    assert hints.candidates == {("MERV", "ETFS", "BYMA", "ARS", term) for term in ("A-24HS", "INMEDIATA")}
+    assert hints.candidates < scan["scanner"]
+    assert scan["scanner"] == scan["exit_reader"]
+    assert not any(k[0].startswith("X00") for k in hints.candidates)
+    _iol_gateway_scopes(store, now=now + timedelta(seconds=1), hints=hints)
+    assert calls == [now]
+    _iol_gateway_scopes(store, now=now + timedelta(seconds=SCANNER_ASSET_TTL_SECONDS), hints=hints)
+    assert len(calls) == 2
+    etf = ("MERV", "ETFS", "BYMA", "ARS", "A-24HS")
+    other = (etf[0], "CEDEARS", *etf[2:])
+    catalog = {etf: {}, other: {}}
+    hints.refresh(store, catalog, frozenset(catalog), now)
+    assert not hints.candidates
+    monkeypatch.setattr(policy, "_explicit_sector_map", lambda *a, **kw: (_ for _ in ()).throw(ValueError()))
+    assert _iol_gateway_scopes(store, now=now, hints=hints)[0] == scan
+    assert not hints.candidates

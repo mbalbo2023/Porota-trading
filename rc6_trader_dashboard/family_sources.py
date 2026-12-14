@@ -9,6 +9,7 @@ from rc6_multisource_discovery import (
 )
 
 from .components import clock_text, e, notice, pager
+from .paper_evidence import NO_SIGNAL_BUDGET
 from .projection import Page
 
 
@@ -24,7 +25,7 @@ CONDITIONS = {
     "SIGNAL_EVENT_SPAN_INSUFFICIENT": "duración de la ventana de señal",
     "PATRIMONIAL_ADMISSION_REJECTED": "disponibilidad de capital y riesgo",
     "TRADE_STALE": "vigencia del último negocio",
-    "COLD_DISCOVERY_NO_SIGNAL_BUDGET": "capacidad de evaluar la señal en descubrimiento",
+    **dict.fromkeys(NO_SIGNAL_BUDGET, "observación sin presupuesto de señal"),
     "CEDEAR_UNDERLYING_US_PREOPEN": "apertura del mercado del subyacente",
     "SIGNAL_WARMUP": "muestras para completar la señal",
     "FI_EVIDENCE_RELEASE_PIN_MISSING": "vinculación de la evidencia con la versión desplegada",

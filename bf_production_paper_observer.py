@@ -759,20 +759,41 @@ def _support_schema(store):
 
 def _health(store, component, state, detail, source, success=False):
     checked = now_iso()
-    with store.connect() as c:
-        previous = c.execute("SELECT state,last_success_at FROM api_health WHERE component=?", (component,)).fetchone()
-        previous_state = previous[0] if previous else None
-        previous_success = previous[1] if previous else None
-        last_success = checked if success else previous_success
-        c.execute("""INSERT INTO api_health VALUES(?,?,?,?,?,?)
-          ON CONFLICT(component) DO UPDATE SET state=excluded.state,detail=excluded.detail,checked_at=excluded.checked_at,last_success_at=excluded.last_success_at,source=excluded.source""",
-          (component,state,str(detail)[:1000],checked,last_success,source))
-        try:
-            from rc6_operational_alerts import enqueue_transition
-            row=c.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()
-            enqueue_transition(c,component=component,previous_state=previous_state,state=state,detail=detail,checked_at=checked,last_success_at=last_success,source=source,real_orders_sent=(row[0] if row else 0))
-        except Exception as exc:
-            c.execute("INSERT INTO paper_events(event_at,source,event_type,paper_id,detail) VALUES(?,?,?,?,?)",(checked,'OPERATIONAL_ALERT_BRIDGE','OPERATIONAL_ALERT_ERROR',None,type(exc).__name__))
+    # Scanner health is telemetry, distinct from the current gateway receipt.
+    # Keep the transaction and its alert atomic even under writer contention.
+    optional = component in {"IOL_REST_AUTH", "IOL_REST_MARKETDATA", "PAPER_FOCUS_COVERAGE",
+                             "PAPER_SPOT_PIT_READINESS", "PAPER_SIGNAL_SAMPLING", "PAPER_SIGNAL_ROTATION"}
+    try:
+        with closing(store.connect()) as c, c:
+            if optional:
+                c.execute("PRAGMA busy_timeout=200")
+                c.execute("BEGIN IMMEDIATE")
+            _record_health(c, component, state, detail, source, success, checked)
+    except sqlite3.OperationalError as exc:
+        code = getattr(exc, "sqlite_errorcode", None)
+        if not optional or not isinstance(code, int) or code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        print(json.dumps({"event": "SCANNER_HEALTH_DEFERRED", "component": component,
+                          "sqlite_errorcode": code, "observed_at": checked, "persisted": False}),
+              file=sys.stderr, flush=True)
+        return False
+    return True
+
+
+def _record_health(c, component, state, detail, source, success, checked):
+    previous = c.execute("SELECT state,last_success_at FROM api_health WHERE component=?", (component,)).fetchone()
+    previous_state = previous[0] if previous else None
+    previous_success = previous[1] if previous else None
+    last_success = checked if success else previous_success
+    c.execute("""INSERT INTO api_health VALUES(?,?,?,?,?,?)
+      ON CONFLICT(component) DO UPDATE SET state=excluded.state,detail=excluded.detail,checked_at=excluded.checked_at,last_success_at=excluded.last_success_at,source=excluded.source""",
+      (component,state,str(detail)[:1000],checked,last_success,source))
+    try:
+        from rc6_operational_alerts import enqueue_transition
+        row=c.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()
+        enqueue_transition(c,component=component,previous_state=previous_state,state=state,detail=detail,checked_at=checked,last_success_at=last_success,source=source,real_orders_sent=(row[0] if row else 0))
+    except Exception as exc:
+        c.execute("INSERT INTO paper_events(event_at,source,event_type,paper_id,detail) VALUES(?,?,?,?,?)",(checked,'OPERATIONAL_ALERT_BRIDGE','OPERATIONAL_ALERT_ERROR',None,type(exc).__name__))
 
 
 def _iol_market_health(before, after, *, requested, samples, at, broker, interruption):
@@ -2665,8 +2686,11 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         auth_reserve = reported.get("reserved_auth")
         auth_calls = auth_reserve if type(auth_reserve) is int and auth_reserve >= 1 else 1
         stream_status = iol_metrics.get("trade_coverage") if isinstance(iol_metrics, dict) else None
-        subscribed = stream_status.get("continuous_subscribed") if isinstance(stream_status, dict) else None
-        if type(subscribed) is int and subscribed > 0:
+        # With elastic subscriptions, a live reader can have 600 ACKs and
+        # zero permanently assigned positions. Count confirmed activity only.
+        if isinstance(stream_status, dict) and any(
+                type(stream_status.get(field)) is int and stream_status[field] > 0
+                for field in ("continuous_subscribed", "live_subscribed")):
             cadence = min(cadence, IOL_CONTINUOUS_DISPATCH_SECONDS)
         batches_per_minute = math.ceil(60 / cadence)
         collector_slots = reported.get("collector_slots_per_minute", 0)
@@ -2690,7 +2714,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
             fresh = {request for request, key in exact.items() if key in priorities}
             protected = set(opened)
             demand = len(protected | fresh)
-            # One normal discovery slot is useful when the proven work leaves room.
+            # One discovery turn inside, never above, the funded wire budget.
             requested = demand + int(len(exact) > demand)
             seconds_per_key, setup = _iol_batch_service(iol_metrics, previous_receipt, checked_at,
                 seconds_per_key / scanner_calls, scanner_calls, catalog_ms)
@@ -2717,6 +2741,16 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     cycle_seconds = cadence + max(plan_limit, len(opened)) * seconds_per_key
     budget = dict(limit=plan_limit, cycle_seconds=cycle_seconds, required_samples=SIGNAL_MIN_SAMPLES,
                   window_seconds=SIGNAL_WINDOW_MINUTES * 60)
+    if adaptive_batch is not None:
+        from rc6_performance.common import digest
+        # Suppressed retries are temporary. Keep the exact catalogue boundary
+        # independent of those retries and of service/latency measurements.
+        budget.update(continuity_scope=digest([generation, sorted(all_exact.values())]),
+                      discovery_candidates=fresh - {
+                          (key[0], key[1], key[4]) for event in iol_trades
+                          if isinstance(event, dict) and event.get("scalping_span") is True
+                          and isinstance((key := event.get("identity")), (tuple, list))
+                          and len(key) == 5 and all(isinstance(part, str) for part in key)})
     symbols, before, after, plan = sampling_plan(
         universe, opened, focus, **budget, dispatch_limit=dispatch_limit,
         now=checked_at, cursor=row[0] if row else 0, previous=previous)
@@ -2757,10 +2791,9 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         if adaptive_batch is not None:
             plan["iol_adaptive_batch"] = adaptive_batch
             plan["iol_read_rotation"] = scanner_rotation(previous_receipt, generation)
-            if adaptive_batch["candidate_demand"] >= dispatch_limit:
-                # Release the rotation slot to the ranked fresh candidate. Cold
-                # discovery resumes when verified demand is smaller than room.
+            if not adaptive_batch["requested_discovery"]:
                 plan["cold"] = []
+            adaptive_batch["reserved_discovery"] = len(plan["cold"])
             # The feasible warm basket can already contain every catalog key,
             # leaving the model's reserved cold slot empty. Give unused room
             # to a fresh ranked key before ending this batch.
@@ -2799,6 +2832,8 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
                                                            budget=plan["iol_rest_budget"])
                 symbols, plan = prioritize_paper_equities(symbols, plan, exact, opened, capacity, selection,
                                                           as_of=checked_at)
+                from rc6_dynamic_universe.iol_coverage import prioritize_funded_discovery
+                symbols = prioritize_funded_discovery(symbols, plan)
             next_symbols, _, _, _ = sampling_plan(
                 universe, opened, focus, **budget, now=checked_at, cursor=after, previous=plan)
             plan["next_iol_subscriptions"] = [exact[request] for request in next_symbols if request in exact]
@@ -2842,9 +2877,26 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         plan["iol_stream_coverage"] = coverage
     if iol:
         trace_plan(plan, iol_keys, priorities, exact, symbols, pending, generation=generation, at=checked_at)
+        if adaptive_batch is not None:
+            # Only the dispatch receipt commits the cold cursor. A plan can
+            # be deferred, interrupted or replaced by a fresher WS probe.
+            if plan["cold"]:
+                adaptive_batch.update(discovery_request=plan["cold"][0], proposed_cursor=after)
+            after = before
         if plan.get("iol_equity_turns"):
             plan["iol_equity_owner"] = generation
     return symbols, eligible_total, before, after, plan
+
+
+def _confirmed_discovery_cursor(plan, outcomes, fallback):
+    batch = plan.get("iol_adaptive_batch")
+    if not batch or not batch.get("discovery_request"):
+        return fallback
+    request = tuple(batch["discovery_request"])
+    started = any(row.get("read_started") is True and row.get("priority") == "DISCOVERY"
+                  and tuple(row["request"]) == request for row in outcomes)
+    batch["discovery_started"] = started
+    return batch["proposed_cursor"] if started else fallback
 
 
 def _advance_iol_discovery(reader, coverage, *, active_plan=None, recent_rows=None):
@@ -3221,10 +3273,12 @@ def _scanner_opening_capacity(request, *, focus, feasibility):
         return False, "CATALOG_READ_ERROR"
     if not feasibility["feasible"]:
         return False, "SCANNER_INFEASIBLE"
-    if request not in {tuple(key) for key in plan["opening_identities"]}:
-        return False, "COLD_DISCOVERY_NO_SIGNAL_BUDGET"
-    if ("iol_recurring_turns" in plan and request not in map(tuple, plan.get("pinned", ()))
-            and request not in map(tuple, plan["iol_recurring_turns"])):
+    if (request not in {tuple(key) for key in plan["opening_identities"]}
+            or ("iol_recurring_turns" in plan and request not in map(tuple, plan.get("pinned", ()))
+                and request not in map(tuple, plan["iol_recurring_turns"]))):
+        if any(tuple(row["request"]) == request and row["priority"] in {"HOT", "WARM", "STRATEGY_HOT"}
+               for row in plan.get("read_scopes", ())):
+            return False, "OBSERVATION_NO_SIGNAL_BUDGET"
         return False, "COLD_DISCOVERY_NO_SIGNAL_BUDGET"
     if request[1] in PAPER_SPOT_FAMILIES and request not in {
             tuple(key) for key in focus["matched"]}:
@@ -3240,7 +3294,8 @@ def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair,
     if not cedear_allowed:
         allow_openings, reason = False, cedear_reason
     plan = feasibility["active_plan"]
-    funded_observation = (reason in {"COLD_DISCOVERY_NO_SIGNAL_BUDGET", "SCANNER_INFEASIBLE"}
+    no_signal_budget = reason in {"COLD_DISCOVERY_NO_SIGNAL_BUDGET", "OBSERVATION_NO_SIGNAL_BUDGET"}
+    funded_observation = ((no_signal_budget or reason == "SCANNER_INFEASIBLE")
                           and request in map(tuple, plan.get("iol_signal_observation", ())))
     scanner_opening_block_reason = ""
     native_turn = request in map(tuple, plan.get("iol_specialized_openings", ()))
@@ -3250,7 +3305,7 @@ def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair,
         # funded turn. The broker still owns GO, exact contract, risk and EXIT.
         allow_openings, reason, funded_observation = True, "", False
     elif (funded_observation and confirmed_pair and feasibility["feasible"]
-          and reason == "COLD_DISCOVERY_NO_SIGNAL_BUDGET" and plan.get("iol_equity_turns")):
+          and no_signal_budget and plan.get("iol_equity_turns")):
         from rc6_dynamic_universe.iol_capacity import verified_equity_turn
 
         if verified_equity_turn(plan, request, pair, now_iso()):
@@ -4500,7 +4555,11 @@ def run():
             if not observation_hold and active_plan.get("iol_dispatch_limit") == 0:
                 if active_plan.get("iol_family_rechecks") and not active_plan.get("read_scopes") and (
                         active_plan.get("catalog_status") == "NO_ELIGIBLE_INSTRUMENTS"):
-                    observation_hold = "IOL_ASSET_FAMILY_RECHECK_PENDING"
+                    from rc6_dynamic_universe.iol_dispatch import DOLLAR_VENUE_ERROR, FAMILY_ERROR
+                    reasons = {row["reason"] for row in active_plan["iol_family_rechecks"]}
+                    observation_hold = ("IOL_ASSET_DOLLAR_VENUE_RECHECK_PENDING" if reasons == {DOLLAR_VENUE_ERROR}
+                                        else "IOL_ASSET_FAMILY_RECHECK_PENDING" if reasons == {FAMILY_ERROR}
+                                        else "IOL_ASSET_RECHECK_PENDING")
                 elif active_plan.get("iol_adaptive_batch", {}).get("window_slots") == 0:
                     observation_hold = "IOL_SERVICE_WINDOW_DEFERRED"
                 else:
@@ -4550,6 +4609,9 @@ def run():
                 symbols, matched = _iol_activity_order(symbols, active_plan, new_trades)
                 feasibility["iol_activity_dispatch"] = {"observed": len(new_trades), "scheduled": matched}
                 new_trades = ()
+            if iol:
+                from rc6_dynamic_universe.iol_coverage import prioritize_funded_discovery
+                symbols = prioritize_funded_discovery(symbols, active_plan)
             scopes = {tuple(s["request"]): s for s in active_plan.get("read_scopes", [])}
             ws_receipt_times = {tuple(row["identity"]): datetime.fromisoformat(row["received_at"]) for row in ws_rows}
             ws_trade_times = {tuple(row["identity"]): datetime.fromisoformat(row["trade_at"]) for row in ws_rows}
@@ -4807,6 +4869,7 @@ def run():
                             type(exc).__name__)
             if iol:
                 outcomes = dispatch.finish(cycle_finished, stopped=STOP)
+                cursor_after = _confirmed_discovery_cursor(active_plan, outcomes, cursor_after)
                 _link_scanner_gates(store, outcomes)
                 hold_reason = (observation_hold or dispatch.abort_reason or
                                ("IOL_SESSION_UNVERIFIED" if cycle_session_invalid else

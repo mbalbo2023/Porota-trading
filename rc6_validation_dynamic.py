@@ -7,6 +7,7 @@ from hashlib import sha256
 import math
 import os
 import sqlite3
+import stat
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -38,12 +39,12 @@ def _db_ok(*, deep=False):
         return False, type(exc).__name__
 
 
-def _observer_evidence(db_path=None):
+def _observer_evidence(db_path=None, *, timeout=3):
     path = Path(db_path or _db_path())
     if not path.exists():
         return {}
     try:
-        with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3) as conn:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout) as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
                 "SELECT mode,process_state,session_state,ppi_auth,heartbeat_at,"
@@ -56,6 +57,8 @@ def _observer_evidence(db_path=None):
 
 FUTURE_MILESTONES = frozenset({"M10", "M11"})
 IOL_CACHE = "market/iol_shadow_latest.json"
+IOL_REVIEW = "iol_shadow_validation_latest.json"
+IOL_REVIEW_SCHEMA = "rc6.iol-shadow-validation.v1"
 _SIZE_LIMIT = 48 * 1024**2
 _ART = ZoneInfo("America/Argentina/Buenos_Aires")
 
@@ -117,9 +120,25 @@ def pending_criteria(milestone):
             for label in milestone.exit_criteria}
 
 
+def iol_cache_path(data):
+    return Path(os.getenv("POROTA_IOL_SHADOW_CACHE_PATH") or data / IOL_CACHE)
+
+
+def iol_cache_identity(path):
+    """Match the atomic publication across host and container bind mounts."""
+    meta = path.lstat()
+    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or not 0 < meta.st_size <= _SIZE_LIMIT:
+        raise ValueError("IOL_VALIDATION_CACHE_UNVERIFIED")
+    return [meta.st_ino, meta.st_size, meta.st_mtime_ns]
+
+
 def _iol_coverage(data, *, now, release):
-    path = Path(os.getenv("POROTA_IOL_SHADOW_CACHE_PATH") or data / IOL_CACHE)
-    payload = read_object(path, max_bytes=_SIZE_LIMIT)
+    payload = read_object(iol_cache_path(data), max_bytes=_SIZE_LIMIT)
+    return iol_coverage_from_payload(payload, now=now, release=release)
+
+
+def iol_coverage_from_payload(payload, *, now, release):
+    """Evaluate the same exact scope at collection, daily audit and close."""
     progress = payload.get("progress")
     rows = payload.get("symbols")
     progress = progress if isinstance(progress, dict) else {}

@@ -1166,6 +1166,31 @@ class PaperBroker:
         return self.clock_fn() if self.clock_fn else q.observed_at
 
     def admission_error(self, q, at, *, connection=None, exit_evidence=None):
+        """Check a supplied event time, including in deterministic simulations."""
+        exit_error = ""
+        if self.require_supervisor:
+            from bm_exit_supervisor import admission_error
+            exit_error = admission_error(self.store, at, evidence=exit_evidence, connection=connection)
+        return self._market_admission_error(q, at, exit_error, connection)
+
+    def _timed_admission(self, q, *, connection=None, exit_evidence=None, features=None):
+        """Price, session, risk and EXIT share the same instant on each check."""
+        if not getattr(self, "require_supervisor", False):
+            at = self.execution_time(q)
+            error = (self.admission_error(q, at) if connection is None
+                     else self.admission_error(q, at, connection=connection))
+            return at, error
+        from bm_exit_supervisor import admission_at_snapshot
+        evidence = {} if exit_evidence is None else exit_evidence
+        at, exit_error = admission_at_snapshot(
+            self.store, lambda: self.execution_time(q), connection=connection, evidence=evidence)
+        error = self._market_admission_error(q, at, exit_error, connection)
+        if features is not None and error == exit_error:
+            features["exit_admission"] = {**evidence, "reason": exit_error or "READY",
+                                          "locked": connection is not None}
+        return at, error
+
+    def _market_admission_error(self, q, at, exit_error, connection):
         error = q.time_error(at, require_trade=True,
                              max_age_seconds=self.quote_max_age_seconds,
                              max_trade_age_seconds=self.trade_max_age_seconds)
@@ -1186,11 +1211,8 @@ class PaperBroker:
             error = self.session_policy.admission_error(q, at)
             if error:
                 return error
-        if self.require_supervisor:
-            from bm_exit_supervisor import admission_error
-            error = admission_error(self.store, at, evidence=exit_evidence)
-            if error:
-                return error
+        if exit_error:
+            return exit_error
         if self.daily_risk:
             try:
                 currency, _ = q.monetary_identity()
@@ -2058,10 +2080,8 @@ class PaperBroker:
                             {"samples": 0, "family": family})
         if not check("QUOTE_OPENING", not q.opening_block_reason, reason=q.opening_block_reason):
             return hold("PRE_SIGNAL", q.opening_block_reason, q.opening_block_reason)
-        at = self.execution_time(q)
         exit_evidence = {}
-        error = (self.admission_error(q, at, exit_evidence=exit_evidence)
-                 if getattr(self, "require_supervisor", False) else self.admission_error(q, at))
+        at, error = self._timed_admission(q, exit_evidence=exit_evidence)
         if not check("MARKET_ADMISSION", not error, at=at, reason=error,
                      quote_max_age_seconds=getattr(self, "quote_max_age_seconds", None),
                      trade_max_age_seconds=getattr(self, "trade_max_age_seconds", None), exit_evidence=exit_evidence):
@@ -2076,6 +2096,8 @@ class PaperBroker:
                 veto = features.get("reason_code") or reason
                 check("SPECIALIZED_SIGNAL", False, family=family, score=score, reason=veto)
                 return hold("SPECIALIZED_SIGNAL", veto, reason, features, score=score)
+            if exit_evidence:
+                features["signal_exit_admission"] = exit_evidence
             return action, score, reason, features
         # Contract readiness is not a validated directional strategy. Existing
         # specialized lifecycle and native contract/admission gaps take priority;
@@ -2190,6 +2212,8 @@ class PaperBroker:
             "reason": "RETIRED_OPERATOR_DECISION_2026-10-02",
             "decision_effect": "EXCLUDED", "source": "NONE",
         }
+        if exit_evidence:
+            features["signal_exit_admission"] = exit_evidence
         return "BUY", score, "Momentum positivo y friccion admisible", features
 
     def _economic_admission(self, q, features, *, quantity=None):
@@ -2775,8 +2799,7 @@ class PaperBroker:
                 contract.price(q.last, price_kind="TRADE")
         except ValueError as exc:
             return False, str(exc), None
-        at = self.execution_time(q)
-        error = self.admission_error(q, at)
+        at, error = self._timed_admission(q, features=features)
         if error:
             return False, error, None
         if q.opening_block_reason:
@@ -3216,9 +3239,11 @@ class PaperBroker:
                 raise ValueError("FUTURES_PPI_PRIMARY_IDENTITY_REQUIRED")
             if q.contract.key != (q.symbol, q.asset_class, q.market, q.currency, q.settlement):
                 raise ValueError("FUTURES_QUOTE_CONTRACT_IDENTITY_MISMATCH")
-            at = self.execution_time(q)
-            error = self.admission_error(q, at)
+            exit_evidence = {}
+            at, error = self._timed_admission(q, exit_evidence=exit_evidence)
             if error:
+                if exit_evidence and (error.startswith("EXIT_") or "NEEDS_SUPERVISION" in error):
+                    features["exit_admission"] = {**exit_evidence, "reason": error}
                 raise ValueError(error)
             if not _family_operable("FUTUROS") or q.opening_block_reason:
                 raise ValueError(q.opening_block_reason or "FUTURES_DISABLED_BY_SCOPE")
@@ -3251,6 +3276,8 @@ class PaperBroker:
             return "HOLD", score, "FUTURES_SPREAD_TOO_WIDE", features
         if score < self.threshold(at):
             return "HOLD", score, "FUTURES_SCORE_BELOW_VERSIONED_THRESHOLD", features
+        if exit_evidence:
+            features["signal_exit_admission"] = exit_evidence
         return "BUY", score, "FUTURES_SPECIALIZED_DLR_SIGNAL", features
 
     def supervise_futures(self, at):
@@ -3299,8 +3326,7 @@ class PaperBroker:
         # an expiry/session problem.
         if family == "OPCIONES" and q.contract is None:
             return False, "Opción sin contrato financiero explícito", None
-        at = self.execution_time(q)
-        error = self.admission_error(q, at)
+        at, error = self._timed_admission(q, features=features)
         if error:
             return False, error, None
         if q.opening_block_reason:
@@ -3478,6 +3504,22 @@ class PaperBroker:
         if income_plan is not None:
             reviewed_quantity = D(income_plan["quantity_vn"])
             if qty < reviewed_quantity:
+                # Preserve the actual limits before the early return. Never
+                # resize the reviewed lot or repeat a cost/portfolio lookup.
+                if not exact_etf:
+                    limits = {"risk": by_risk, "cash": by_cash, "liquidity": by_book,
+                              "position_cap": by_position_cap, "total_cap": by_total_cap}
+                    tightest = min(limits.values())
+                    features["size_diagnostics"] = {
+                        "stage": "REVIEWED_LOT_SIZING",
+                        "reviewed_quantity_vn": str(reviewed_quantity),
+                        "max_quantity_vn": str(qty), "quantity_step": str(step),
+                        **{"qty_by_" + key: str(value) for key, value in limits.items()},
+                        "binding_limits": [key for key, value in limits.items() if value == tightest],
+                        "insufficient_limits": [key for key, value in limits.items() if value < reviewed_quantity],
+                        "per_trade_risk_budget": str(per_trade_risk_budget),
+                        "concurrent_risk_remaining": str(concurrent_before.remaining_before_candidate),
+                    }
                 return False, income_capacity_error, None
             qty = reviewed_quantity
         if family == "OPCIONES" and features.get("strategy") == "OPTION_LONG_UNDERLYING_TREND_PAPER_V1":
@@ -3601,8 +3643,7 @@ class PaperBroker:
             specialized_error = self._specialized_decision_error(c, q, score, features)
             if specialized_error:
                 return False, specialized_error, None
-            at = self.execution_time(q)
-            error = self.admission_error(q, at, connection=c)
+            at, error = self._timed_admission(q, connection=c, features=features)
             if error:
                 return False, error, None
             scalping = features.get("execution_style") == "SCALPING_PAPER"

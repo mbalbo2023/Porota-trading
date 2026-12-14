@@ -4,7 +4,18 @@ from collections import Counter
 from .common import digest, stamp
 
 FAMILY_ERROR = "IOL_ASSET_FAMILY_UNVERIFIED"
+DOLLAR_VENUE_ERROR = "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED"
 DEFERRED = "IOL_SERVICE_WINDOW_DEFERRED"
+
+
+def _asset_rejection(identity, reason):
+    """Only deterministic failures of the exact asset lookup can wait for its TTL."""
+    if (not isinstance(identity, (tuple, list)) or len(identity) != 5
+            or not all(isinstance(part, str) and part for part in identity)):
+        return False
+    return reason == FAMILY_ERROR or (
+        reason == DOLLAR_VENUE_ERROR and identity[2] == "BYMA" and identity[1] != "OPCIONES"
+        and identity[3] in ("USD_MEP", "USD_CCL"))
 
 
 def family_rechecks(previous, catalog, opened, *, at, generation, ttl):
@@ -19,9 +30,11 @@ def family_rechecks(previous, catalog, opened, *, at, generation, ttl):
     rows = previous.get("iol_family_rechecks")
     for row in rows if isinstance(rows, list) else ():
         try:
+            if not _asset_rejection(row["identity"], row["reason"]):
+                continue
             key = tuple(row["identity"])
-            if (len(key) == 5 and row["generation"] == generation and row["reason"] == FAMILY_ERROR
-                    and (key[0], key[1], key[4]) not in opened and key in catalog
+            if (row["generation"] == generation and key in catalog
+                    and (key[0], key[1], key[4]) not in opened and key not in opened
                     and 0 <= (stamp(at) - stamp(row["at"])).total_seconds() < ttl
                     and row["catalog_digest"] == digest(catalog[key])):
                 pending[key] = row
@@ -76,11 +89,14 @@ class Dispatch:
     def record(self, request, at, stage, reason, **evidence):
         row = self.rows[request]
         row.update(at=at, stage=stage, reason=reason, **evidence)
-        if (reason == FAMILY_ERROR and stage == "QUOTE_READ" and self.generation
-                and row["priority"] != "OPENED_CRITICAL"
-                and self.scopes.get(request, {}).get("catalog_digest")):
-            self.plan["iol_family_rechecks"].append(dict(identity=row["identity"], at=at, reason=reason,
-                generation=self.generation, catalog_digest=self.scopes[request]["catalog_digest"]))
+        key, scope = row["identity"], self.scopes.get(request, {})
+        if (stage == "QUOTE_READ" and row["read_started"] is True and self.generation
+                and row["priority"] in ("DISCOVERY", "WARM", "HOT", "STRATEGY_HOT")
+                and _asset_rejection(key, reason)
+                and (key[0], key[1], key[4]) == request and tuple(key) == tuple(scope.get("identity") or ())
+                and scope.get("catalog_digest")):
+            self.plan["iol_family_rechecks"].append(dict(identity=key, at=at, reason=reason,
+                generation=self.generation, catalog_digest=scope["catalog_digest"]))
 
     def finish(self, at, *, stopped=False):
         for request, row in self.rows.items():

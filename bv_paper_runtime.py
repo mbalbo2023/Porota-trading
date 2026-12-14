@@ -205,9 +205,21 @@ def iol_reference_inventory(store, *, now=None, routes=None, daily_only=None, id
     return scan_keys, reference_keys, verified_t1
 
 
-def _iol_gateway_scopes(store, *, now=None, daily_only=None):
+def _iol_gateway_scopes(store, *, now=None, daily_only=None, hints=None):
+    from datetime import datetime, timezone
+    from bu_instrument_catalog import iol_spot_catalog
     from rc6_iol_market_gateway import iol_gateway_identities
-    scan_keys, reference_keys, verified_t1 = iol_reference_inventory(store, now=now, daily_only=daily_only)
+    now = now or datetime.now(timezone.utc)
+    inventory = iol_spot_catalog(store, now=now, include_contracts=True)
+    scan_keys, reference_keys, verified_t1 = iol_reference_inventory(
+        store, now=now, daily_only=daily_only, spot_catalog=inventory)
+    if hints is not None:
+        try:
+            hints.refresh(store, inventory, scan_keys, now)
+        except (sqlite3.Error, ValueError, TypeError, KeyError, OSError) as exc:
+            # A scheduling hint cannot invalidate the independent EXIT scope.
+            hints.clear()
+            LOG.warning("IOL_STREAM_CANDIDATE_HINTS_UNVERIFIED: %s", type(exc).__name__)
     opened, _ = store.exit_positions()
     # A repeated exact key still consumes a traversal for each position.
     exit_keys = tuple(key for position in opened for key in iol_gateway_identities((
@@ -216,15 +228,17 @@ def _iol_gateway_scopes(store, *, now=None, daily_only=None):
     return {"scanner": scan_keys, "exit_reader": scan_keys}, exit_keys, reference_keys, verified_t1
 
 
-def _make_iol_gateway_owner(store, socket_path):
+def _make_iol_gateway_owner(store, socket_path, *, hints=None):
     from co_market_sessions_hf6 import byma_paper_spot_open
     from iol_rest_readonly_rc6 import IOLRestReadOnly
     from iol_shadow_collector_rc6 import CollectionPolicy, RateGovernor
     from rc6_iol_market_gateway import IOLMarketGateway
     from rc6_iol_trade_stream import IOLTradeStreamPool
 
+    from rc6_sector_coverage import StreamCandidateHints
+    hints = hints if hints is not None else StreamCandidateHints()
     daily = set()
-    allowed, opened, references, verified_t1 = _iol_gateway_scopes(store,daily_only=daily)
+    allowed, opened, references, verified_t1 = _iol_gateway_scopes(store, daily_only=daily, hints=hints)
     config = os.getenv("POROTA_IOL_REST_CONFIG")
     credentials = {"config": config} if config else {}
     setting = os.getenv("POROTA_IOL_READS_PER_MINUTE", "AUTO")
@@ -245,15 +259,18 @@ def _make_iol_gateway_owner(store, socket_path):
     return IOLMarketGateway(rest, allowed=allowed, opened=opened, socket_path=socket_path,
                             supervisor_pid=os.getppid(), trade_stream=stream,
                             scheduled_references=True, reference_allowed=references, verified_t1=verified_t1,
-                            collector_slots_per_minute=collector_slots,daily_only=daily)
+                            collector_slots_per_minute=collector_slots, daily_only=daily,
+                            live_candidates=hints.candidates)
 
 
 def run_iol_gateway_worker(store, stop):
     from rc6_iol_market_gateway import iol_gateway_socket_path
+    from rc6_sector_coverage import StreamCandidateHints
 
     socket_path = iol_gateway_socket_path(store.path)
     with ppi_gateway_lifetime_lease(socket_path):
-        owner = _make_iol_gateway_owner(store, socket_path)
+        hints = StreamCandidateHints()
+        owner = _make_iol_gateway_owner(store, socket_path, hints=hints)
         owner.start()
         trade_stop = threading.Event()
         trade_reader = threading.Thread(target=owner.trade_stream.run, args=(trade_stop,),
@@ -270,9 +287,11 @@ def run_iol_gateway_worker(store, stop):
                 if time.monotonic() >= next_scope_refresh:
                     try:
                         daily = set()
-                        allowed, opened, references, verified_t1 = _iol_gateway_scopes(store,daily_only=daily)
+                        allowed, opened, references, verified_t1 = _iol_gateway_scopes(
+                            store, daily_only=daily, hints=hints)
                         owner.refresh_scope(allowed, opened=opened, reference_allowed=references,
-                                            verified_t1=verified_t1,daily_only=daily)
+                                            verified_t1=verified_t1, daily_only=daily,
+                                            live_candidates=hints.candidates)
                     except sqlite3.Error as exc:
                         owner.note_scope_refresh_failed()
                         LOG.warning("IOL_GATEWAY_CATALOG_REFRESH_FAILED: %s",

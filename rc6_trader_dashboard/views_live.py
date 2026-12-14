@@ -1,6 +1,7 @@
 """The live wheel: observation, factual decisions, exits and coverage."""
 from .components import metric, funnel, timeline, notice, fields, definition_list, e
 from .datasets import shadow_rows
+from .capacity import capacity_panel
 from .views_home import preview
 from .view_common import (render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, POSITIONS, POSITION_DETAIL,
                           CLOSES, CLOSE_DETAIL, DECISIONS, decision_detail, capacity_columns, CAPACITY_DETAIL,
@@ -44,7 +45,7 @@ def render(p, destination, tab):
             clocks=fields("opened_at|Apertura|datetime;closed_at|Cierre|datetime")) + "</div>"
         content += preview(p.decisions(), "Decisiones en vivo", "/en-vivo/decisiones",
                            clocks=fields("decided_at|Decisión|datetime"))
-        content += preview(shadow_rows(p, "capacity"), "Capacidad & Coverage", "/en-vivo/capacidad", key="engine")
+        content += preview(shadow_rows(p, "capacity"), "Capacidad & Coverage · selección SHADOW", "/en-vivo/capacidad", key="engine")
         content += "<a class='text-link' href='/trading/scalping'>Abrir Scalping en Trading</a>"
         return content
     if tab == "oportunidades":
@@ -78,8 +79,8 @@ def render(p, destination, tab):
     if tab == "capacidad":
         coverage = ("<p class='source-line'><a class='button' href='/universo/familias'>"
                     "Cobertura PAPER por familia</a></p>")
-        return coverage + render_table(
-            p, destination, tab, shadow_rows(p, "capacity"), "Capacidad & Coverage", capacity_columns(p), CAPACITY_DETAIL,
+        return coverage + capacity_panel(p) + render_table(
+            p, destination, tab, shadow_rows(p, "capacity"), "Capacidad & Coverage · selección SHADOW", capacity_columns(p), CAPACITY_DETAIL,
             identity=False, evidence=False,
             note="Mediciones OPEN por motor de selección SHADOW. Las decisiones y ejecuciones por instrumento se consultan en Decisiones y Posiciones.")
     if tab == "workers":

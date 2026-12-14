@@ -66,7 +66,8 @@ def plan_active_universe(ranked_identities, budget):
 
 
 def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samples,
-                  window_seconds, now, cursor=0, previous=None, dispatch_limit=None):
+                  window_seconds, now, cursor=0, previous=None, dispatch_limit=None,
+                  continuity_scope=None, discovery_candidates=()):
     """Keep a warm basket for a whole window and reserve bounded cold discovery.
 
     Catalog order is the existing point-in-time family-balanced order. No return
@@ -80,7 +81,8 @@ def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samp
     focus = [x for x in configured_focus if x not in opened]
     focus = focus[:min(len(focus), max(1, limit // 2), max(0, limit - len(opened)))]
     pinned = opened + focus
-    pool = [x for x in catalog if x not in set(pinned)]
+    pinned_set = set(pinned)
+    pool = [x for x in catalog if x not in pinned_set]
     free = max(0, limit - len(pinned))
     cold_slots = 1 if len(pool) > free and free >= 2 else 0
     warm_slots = free - cold_slots
@@ -93,6 +95,12 @@ def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samp
     old = previous or {}
     at = stamp(now)
     warm = [tuple(x) for x in old.get("warm", [])]
+    # The adaptive scanner changes BOTH its funded slots and its measured
+    # service time on each batch. Never carry a grant across a scope change.
+    continuity = (digest({"scope": continuity_scope, "samples": required_samples,
+                          "window": window_seconds, "pinned": pinned})
+                  if continuity_scope is not None else None)
+    retained = 0
     try:
         started = stamp(old["started_at"])
         # Service latency changes on each IOL measurement. Keep the existing
@@ -100,13 +108,28 @@ def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samp
         prior_config = old.get("configuration_fingerprint")
         same_policy = (prior_config == config or
                        prior_config == digest({**basket_policy, "cycle": old["active_budget"]["cycle_seconds"]}))
-        keep = (same_policy and
-                started <= at < started + timedelta(seconds=window_seconds) and
-                len(warm) == cap and len(set(warm)) == len(warm) and
-                set(warm) <= set(pool))
+        current = (started <= at < started + timedelta(seconds=window_seconds)
+                   and len(set(warm)) == len(warm))
+        if continuity is None:
+            keep = current and same_policy and len(warm) == cap and set(warm) <= set(pool)
+        else:
+            keep = current and old.get("continuity_fingerprint") == continuity
     except (KeyError, ValueError, TypeError):
         keep = False
     start = int(old.get("basket_cursor", 0)) % max(1, len(pool))
+    if keep and continuity is not None:
+        # Rechecks can temporarily remove an identity. Only exact survivors
+        # remain. A resize cannot extend the window or increase its budget.
+        remaining = set(pool)
+        warm = [req for req in warm if req in remaining][:cap]
+        retained = len(warm)
+        remaining.difference_update(warm)
+        while len(warm) < cap:
+            member = pool[start]
+            start = (start + 1) % len(pool)
+            if member in remaining:
+                warm.append(member)
+                remaining.remove(member)
     if not keep:
         warm = [pool[(start + i) % len(pool)] for i in range(cap)]
         started = at
@@ -125,10 +148,14 @@ def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samp
     # Cold observations never gain opening authority until promoted to warm.
     cold, visited = [], 0
     cursor = int(cursor) % max(1, len(catalog))
+    recurring = pinned_set | set(warm)
+    # Spend the discovery turn on an exact, newly observed trade when
+    # possible. An inactive symbol must not block the whole cold queue.
+    fresh_cold = (set(discovery_candidates) & available) - recurring if dispatch_cold else set()
     while len(cold) < dispatch_cold and visited < len(catalog):
         item = catalog[(cursor + visited) % len(catalog)]
         visited += 1
-        if item not in set(pinned) | set(warm):
+        if item not in recurring and (not fresh_cold or item in fresh_cold):
             cold.append(item)
     active = ScanBudget(len(pool), len(warm), warm_slots, cycle_seconds,
                         required_samples, window_seconds).report()
@@ -145,5 +172,7 @@ def sampling_plan(catalog, opened, focus, *, limit, cycle_seconds, required_samp
             "focus_feasible": focus_feasible, "feasible": feasible,
             "catalog_effect": "NONE", "basket_reused": keep,
             "opening_identities": pinned + warm if feasible else []}
-    advance = visited if cold else len(hot)
+    if continuity is not None:
+        plan.update(continuity_fingerprint=continuity, warm_retained=retained)
+    advance = visited if cold else (0 if continuity is not None else len(hot))
     return tuple(selected_pinned + hot + cold), cursor, (cursor + advance) % max(1, len(catalog)), plan

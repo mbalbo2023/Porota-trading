@@ -114,7 +114,7 @@ def scanner_turns(outcomes, plan):
                                "EQUITY_HOT" if tuple(row.get("identity") or ()) in equities else "OBSERVATION")
         if request in deferred:
             row["budget_cause"] = "IOL_RECURRING_TURN_DEFERRED"
-        elif row.get("scanner_reason") == "COLD_DISCOVERY_NO_SIGNAL_BUDGET":
+        elif row.get("scanner_reason") in ("COLD_DISCOVERY_NO_SIGNAL_BUDGET", "OBSERVATION_NO_SIGNAL_BUDGET"):
             if family in EQUITY_FAMILIES:
                 reasons = plan.get("iol_shadow_selection", {}).get("reason_codes") or []
                 row["budget_cause"] = excluded.get(tuple(row.get("identity") or ())) or (
@@ -206,6 +206,37 @@ def assign_signal_observations(plan, fresh_requests):
     plan["iol_signal_budget"] = {"slots": slots, "recurring": len(funded),
                                  "specialized": len(plan["iol_specialized_openings"]),
                                  "equity_hot": hot, "deferred_recurring": recurring[room:]}
+
+
+def prioritize_funded_discovery(symbols, plan):
+    """Keep one funded probe within the service window after EXIT and the mature turn.
+
+    Reapply after shadow ranking or a live substitution. Neither membership nor
+    the previously assigned signal budget can change here.
+    """
+    batch = plan.get("iol_adaptive_batch") or {}
+    if (batch.get("requested_discovery") != 1 or batch.get("reserved_discovery", 1) != 1
+            or not plan.get("cold")):
+        return symbols
+    cold = tuple(plan["cold"][0])
+    scopes = plan.get("read_scopes", ())
+    priority = {tuple(row["request"]): row["priority"] for row in scopes}
+    if cold not in symbols or priority.get(cold) != "DISCOVERY":
+        return symbols
+    pinned = set(map(tuple, plan.get("pinned", ())))
+    mature = tuple(plan.get("iol_mature_turn") or ())
+
+    def order(request):
+        if request in pinned or priority.get(request) == "OPENED_CRITICAL":
+            return 0
+        if request == mature:
+            return 1
+        return 2 if request == cold else 3
+
+    ordered = tuple(sorted(symbols, key=order))
+    ordinal = {request: i for i, request in enumerate(ordered)}
+    plan["read_scopes"] = sorted(scopes, key=lambda row: ordinal.get(tuple(row["request"]), len(ordered)))
+    return ordered
 
 
 def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirmed=None,
@@ -301,7 +332,7 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
         "source": "IOL_WEBSOCKET", "warm_slots": sum(p == "WARM" for p in selected.values()),
         "hot_slots": sum(p == "HOT" for p in selected.values()), "promoted_slots": len(selected),
         "reason_codes": [] if selected else ["IOL_WS_NO_FRESH_CONFIRMATION_SLOT"]}
-    return ordered_chosen
+    return prioritize_funded_discovery(ordered_chosen, plan)
 
 
 def plan_stream_coverage(identities, priority, previous, *, slots, rest_budget):

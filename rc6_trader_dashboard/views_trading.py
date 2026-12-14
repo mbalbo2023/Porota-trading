@@ -140,9 +140,20 @@ def family_view_link(destination, tab, *, shadow):
     return f"<p class='source-line'><a class='button' href='{e(href)}'>{label}</a></p>"
 
 
+def scalping_evaluations(detail):
+    from rc6_iol_trade_stream import MAX_TRADES
+
+    evaluated = detail.get("evaluated")
+    if (not isinstance(evaluated, list) or len(evaluated) > MAX_TRADES or
+            not all(isinstance(key, list) and len(key) == 5 and
+                    all(isinstance(part, str) and 0 < len(part) <= 64 and part.isprintable() and part not in {"UNKNOWN", UNKNOWN}
+                        for part in key) for key in evaluated)):
+        evaluated = None
+    return evaluated
+
+
 def scalping_status(p):
     from datetime import timezone
-    from rc6_iol_trade_stream import MAX_TRADES
     from .projection import TZ
 
     row = p.scalping_worker
@@ -167,12 +178,7 @@ def scalping_status(p):
         cut += " · Prioridad WebSocket IOL"
     if detail.get("cycle_trigger") == "REST_CONFIRMATION":
         cut += " · Nueva confirmación REST"
-    evaluated = detail.get("evaluated")
-    if (not isinstance(evaluated, list) or len(evaluated) > MAX_TRADES or
-            not all(isinstance(key, list) and len(key) == 5 and
-                    all(isinstance(part, str) and 0 < len(part) <= 64 and part.isprintable() and part not in {"UNKNOWN", UNKNOWN}
-                        for part in key) for key in evaluated)):
-        evaluated = None
+    evaluated = scalping_evaluations(detail)
     idle = row.get("state") == "WAITING_MARKET"
     cycle_reason = "El worker espera la rueda. Este latido no contiene una evaluación de mercado."
     cards = "".join((
@@ -277,25 +283,19 @@ def caucion_detail(row):
         "caucion_model.fee_provenance.market_rights_basis|Base de derechos de mercado")
 
 
-def fund_paper_status(p):
-    """One indexed, release-bound liquidity worker receipt. Never merge with SHADOW."""
+def fund_paper_receipt(p):
+    """Return a release-bound worker receipt, separating unreadable JSON from absent evidence."""
     import os
     import re
     from .projection import age
 
-    heading = "<h2>FCI · última evaluación PAPER</h2>"
-    missing = ("<section class='panel' data-fci-paper='NO_VERIFICADO'>" + heading +
-               notice("Falta un recibo de tesorería verificable para esta versión.") + "</section>")
     rows = p.store.query(FCI_TICK_SQL)
     if not rows:
-        return missing
+        return None
     row = rows[0]
     tick = json_object(row["detail"])
     if not tick:
-        return ("<section class='panel' data-fci-paper='NO_VERIFICADO'>" + heading
-                + notice("El último recibo de evaluación FCI quedó incompleto o inválido. "
-                         "Los asientos de suscripción y rescate se consultan en el ledger PAPER.")
-                + "</section>")
+        return {}
     at = tick.get("evaluated_at")
     release = [os.getenv("POROTA_BUILD_SHA", ""), os.getenv("POROTA_CANDIDATE_TREE_SHA", "")]
     code, state = tick.get("code"), tick.get("state")
@@ -308,13 +308,33 @@ def fund_paper_status(p):
             or not isinstance(code, str) or not re.fullmatch("[A-Z][A-Z0-9_]{2,100}", code)
             or state not in ("HOLD", "SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "NAV_MARKED", "SETTLED",
                              "REDEEM_REQUESTED", "REDEEMED")):
-        return missing
+        return None
     native, ars, mandates = (tick.get(k) for k in ("native_symbols", "native_ars", "mandated_classes"))
     unevaluated, truncated = (tick.get(k) for k in ("unevaluated_instruments", "truncated_instruments"))
     if (any(v is not None and (type(v) is not int or v < 0) for v in (native, ars, mandates))
             or any(v is not None and (type(v) is not int or v < 0) for v in (unevaluated, truncated))
             or (ars is not None and (native is None or ars > native)) or mandates not in (None, 0, 1)):
+        return None
+    return tick
+
+
+def fund_paper_status(p):
+    import re
+
+    heading = "<h2>FCI · última evaluación PAPER</h2>"
+    missing = ("<section class='panel' data-fci-paper='NO_VERIFICADO'>" + heading +
+               notice("Falta un recibo de tesorería verificable para esta versión.") + "</section>")
+    tick = fund_paper_receipt(p)
+    if tick is None:
         return missing
+    if not tick:
+        return ("<section class='panel' data-fci-paper='NO_VERIFICADO'>" + heading
+                + notice("El último recibo de evaluación FCI quedó incompleto o inválido. "
+                         "Los asientos de suscripción y rescate se consultan en el ledger PAPER.")
+                + "</section>")
+    at, release, code, state = (tick[k] for k in ("evaluated_at", "release", "code", "state"))
+    native, ars, mandates = (tick.get(k) for k in ("native_symbols", "native_ars", "mandated_classes"))
+    unevaluated, truncated = (tick.get(k) for k in ("unevaluated_instruments", "truncated_instruments"))
     fresh = freshness(at, p.now, 360)
     reasons = {
         "FCI_NATIVE_REFERENCE_MISSING": "El colector no publicó la referencia nativa de FCI de IOL.",

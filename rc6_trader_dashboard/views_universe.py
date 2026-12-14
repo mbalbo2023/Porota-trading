@@ -1,5 +1,6 @@
 """Readiness, eligibility, tradeability and discovery remain separate."""
 from .components import fields, metric, number
+from .capacity import capacity_panel
 from .catalog_controls import CATALOG_CLOCK_NOTE
 from .datasets import shadow_rows, family_summary
 from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, capacity_columns, CAPACITY_DETAIL, committed_funnel
@@ -48,11 +49,11 @@ def render(p, destination, tab):
             panel, dedicated = coverage_panel(p)
             if dedicated:
                 return panel
-            coverage = panel + coverage
+            coverage = panel + coverage + capacity_panel(p)
         return coverage + render_table(
-            p, destination, tab, shadow_rows(p, "capacity"), "Coverage causal", capacity_columns(p), CAPACITY_DETAIL,
+            p, destination, tab, shadow_rows(p, "capacity"), "Coverage causal · selección SHADOW", capacity_columns(p), CAPACITY_DETAIL,
             identity=False, evidence=False,
-            note="El cupo de apertura se mide en rueda para Equity Spot y Scalping. La detección tardía requiere evidencia causal.")
+            note="El selector SHADOW mide capacidad en rueda para Equity Spot y Scalping. La detección tardía requiere evidencia causal.")
     kind = {"discovery": "discovery", "tradeability": "tradeability", "excluidos": "exclusions"}[tab]
     page = shadow_rows(p, kind)
     note = "Cada fila identifica un contrato y una estrategia de observación. El detalle muestra la prioridad y los motivos."
@@ -60,4 +61,9 @@ def render(p, destination, tab):
         note = page.reason or note
         if page.state == "AVAILABLE":
             page.reason = ""
-    return render_table(p, destination, tab, page, dict(destination.tabs)[tab], OPPORTUNITIES, OPPORTUNITY_DETAIL, note=note)
+    title = dict(destination.tabs)[tab]
+    coverage = ""
+    if kind == "discovery":
+        coverage = capacity_panel(p)
+        title += " · selección SHADOW"
+    return coverage + render_table(p, destination, tab, page, title, OPPORTUNITIES, OPPORTUNITY_DETAIL, note=note)
