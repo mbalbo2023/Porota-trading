@@ -84,19 +84,31 @@ class _CycleReadClient:
     def __init__(self,client):
         self._client=client
         self._blocked=False
+        self.repo_observation = None
 
     def trip(self):
         self._blocked=True
 
     def call(self,name,arguments):
+        repo = name == "get_caucion_rates"
+        if repo:
+            self.repo_observation = None
         if self._blocked:
             raise IOLReferenceCircuitOpen("IOL_REFERENCE_SOURCE_CIRCUIT_OPEN")
+        prior = getattr(self._client, "repo_observation", None) if repo else None
         try:
             return self._client.call(name,arguments)
         except Exception as exc:
             if _auth_failure(exc):
                 self.trip()
             raise
+        finally:
+            # The gateway replaces this evidence for each request, even on
+            # partial failure. Never re-date it when the circuit is open.
+            if repo:
+                current = getattr(self._client, "repo_observation", None)
+                if current is not prior:
+                    self.repo_observation = current
 
 
 def _brief_call(client, name, arguments):

@@ -140,6 +140,42 @@ def test_paper_sweep_refreshes_ars_book_before_other_references_on_the_existing_
     assert payload["section_observed_at"]["caucion:ARS"] == AT.isoformat()
 
 
+def test_collector_preserves_repo_evidence_per_currency_and_per_attempt(tmp_path, monkeypatch):
+    import rc6_iol_family_reference as reference
+    from rc6_iol_market_gateway import IOLGatewayReferenceClient
+    from iol_rest_readonly_rc6 import IOLRestError
+
+    monkeypatch.setattr(reference, "_catalog", lambda _: [])
+    client = IOLGatewayReferenceClient("unused.db", consumer="collector")
+    calls = []
+
+    def read(method, args):
+        calls.append((method, args["currency"]))
+        if method == "get_caucion_terms":
+            return {"term_days": [1, 2, 3] if args["currency"] == "ARS" else []}
+        if args["term_days"] == "2":
+            raise IOLRestError("IOL_REST_HTTP_ERROR", status_code=404)
+        return {"rate": None, "book_reason": "REPO_EMPTY_RESPONSE" if args["term_days"] == "1" else "unknown"}
+
+    monkeypatch.setattr(client, "_read_reference", read)
+    result = reference.collect(client, root=tmp_path, db_path=tmp_path/"unused.db", now=AT)
+    audit = result["caucion_observations"]
+    assert len(calls) == 5
+    assert audit["USD"]["terms"] == []
+    assert audit["ARS"]["entry_authority"] is False and result["cauciones"]["ARS"] == []
+    assert [(x["term_days"], x["status"], x.get("book_reason")) for x in audit["ARS"]["terms"]] == [
+        (1, "NO_VERIFIED_BOOK", "REPO_EMPTY_RESPONSE"),
+        (2, "TENOR_NOT_FOUND", None), (3, "NO_VERIFIED_BOOK", None)]
+    assert "caucion:ARS" not in result["section_observed_at"]
+    wrapped = reference._CycleReadClient(client)
+    wrapped.call("get_caucion_rates", {"currency": "ARS"})
+    assert wrapped.repo_observation["terms"]
+    wrapped.trip()
+    with pytest.raises(reference.IOLReferenceCircuitOpen):
+        wrapped.call("get_caucion_rates", {"currency": "ARS"})
+    assert wrapped.repo_observation is None
+
+
 def test_repo_empty_books_clear_old_quotes_and_explain_every_tenor(monkeypatch):
     from rc6_iol_family_reference import _collect_caucion_reference
     from rc6_iol_market_gateway import IOLGatewayReferenceClient

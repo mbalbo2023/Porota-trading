@@ -199,6 +199,23 @@ def test_invalid_restored_contract_cannot_free_the_sleeve_or_issue_credit(change
     assert result["reason"] == "REPO_OPENING_RECEIPT_INVALID" and "exit_cash" not in result
 
 
+@pytest.mark.parametrize("response,code", [
+    ({}, "REPO_FORMAT_UNVERIFIED"), ([], "REPO_EMPTY_RESPONSE"),
+    ([{"position": 2}], "REPO_FIRST_LEVEL_MISSING"),
+    ([{"position": 1}] * 2, "REPO_FIRST_LEVEL_AMBIGUOUS"),
+    ([{"position": 1, "currency": "USD"}], "REPO_IDENTITY_MISMATCH"),
+    ([{"position": 1, "due_date": "?"}], "REPO_MATURITY_INVALID"),
+    ([{"position": 1, "due_date": "2026-12-29"}], "REPO_MATURITY_MISMATCH"),
+    ([{"position": 1, "bid": {"amount": 0, "rate": 30}}], "REPO_NO_POSITIVE_RATE_AND_AMOUNT"),
+])
+def test_repo_rejection_is_explained_without_granting_entry(tmp_path, monkeypatch, response, code):
+    client = IOLRestReadOnly(tmp_path, clock=lambda: SESSION.timestamp())
+    monkeypatch.setattr(client, "_get", lambda *args: response)
+    reason = {}
+    assert client._repo_quote("ARS", 5, {"term_id": 671, "due_date": "2026-12-28"}, diagnostic=reason) is None
+    assert reason == {"book_reason": code}
+
+
 def test_conflicting_native_echo_and_unranked_single_level_remain_reference_only(tmp_path, monkeypatch):
     client = IOLRestReadOnly(tmp_path, clock=lambda: SESSION.timestamp())
     term = {"term_id": 671, "term_days": 5, "due_date": "2026-12-28", "min_amount": 100000}
