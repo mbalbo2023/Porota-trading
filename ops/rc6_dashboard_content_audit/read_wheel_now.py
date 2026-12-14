@@ -118,6 +118,135 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     assert report["candles"][0] in ("RUNNING","ERROR","STOPPED","BACKLOG")
     def delta(a,b):
         if a and b:return round((datetime.fromisoformat(a)-datetime.fromisoformat(b)).total_seconds()*1000,3)
+    def family_min(db, now, safe, deadline, after_cycle=19514):
+        """RC6 2026-12-14. Call with an existing query_only connection and 2s SQL progress deadline."""
+        import json, time
+        from collections import Counter
+        from datetime import datetime
+        if db.execute("PRAGMA query_only").fetchone()[0] != 1:
+            raise ValueError("READ_ONLY_REQUIRED")
+        if tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()) != ("PRODUCTION_PAPER",0):
+            raise ValueError("PAPER_STATE_UNVERIFIED")
+        limit = min(time.monotonic() + 1.65, deadline - .12)
+        lo, hi = "2026-12-14T03:00:00+00:00", "2026-12-15T03:00:00+00:00"
+        if not datetime.fromisoformat(lo) <= now < datetime.fromisoformat(hi):
+            raise ValueError("WINDOW_MISMATCH")
+        result = {"as_of":now.isoformat(), "incomplete":[]}
+        def end():
+            return time.monotonic() >= limit
+        def rows(c):
+            return [list(k)+[n] for k,n in c.items()]
+        if end():
+            return dict(result, incomplete=["NO_REMAINING_BUDGET"])
+        # #91 first fill of 14 Dec is 379. This path verifies subsequent fills and their owning strategy.
+        fills = []
+        for a in db.execute("""SELECT f.id,f.filled_at,f.side,f.quantity,f.price,f.costs,p.symbol,p.asset_class,
+                  p.market,p.currency,p.settlement,p.status,p.close_reason,p.net_pnl,
+                  CASE WHEN json_valid(p.features_json) THEN json_extract(p.features_json,'$.execution_style') END
+               FROM paper_fills f LEFT JOIN paper_positions p ON p.paper_id=f.paper_id AND p.source=f.source
+               WHERE f.id BETWEEN 379 AND 635 AND f.source='PRODUCTION_PAPER'
+               AND julianday(f.filled_at) >= julianday(?) AND julianday(f.filled_at) <= julianday(?)
+               ORDER BY f.id LIMIT 257""", (lo,now.isoformat())):
+            fills.append([a[0],datetime.fromisoformat(a[1]).isoformat(),safe(a[2]),*a[3:6],*map(safe,a[6:13]),a[13],safe(a[14])])
+            if end():
+                result["incomplete"].append("FILLS_DEADLINE")
+                break
+        if db.execute("SELECT 1 FROM paper_fills WHERE id>635 LIMIT 1").fetchone():
+            result["incomplete"].append("FILLS_ID_RANGE")
+        result["fills"] = fills
+        # Each evaluated candidate is recorded separately from its later PAPER authorization.
+        scalp = Counter()
+        if not end():
+            for i,row in enumerate(db.execute("""SELECT symbol,asset_class,market,currency,settlement,action,reason
+                FROM scalping_candidates INDEXED BY idx_shadow_candidate_evaluated_jd
+                WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?)
+                ORDER BY julianday(evaluated_at),id LIMIT 1025""", (lo,now.isoformat()))):
+                if i==1024 or end():
+                    result["incomplete"].append("SCALPING_LIMIT")
+                    break
+                scalp[tuple(map(safe,row))]+=1
+            result["scalp_rows"]=rows(scalp)
+        else:
+            result["incomplete"].append("SCALPING_NOT_READ")
+        if end():
+            result["incomplete"].append("DECISIONS_AND_WINDOWS_NOT_READ")
+            return result
+        # Rowid-bounded tail, never read features or the full decisions table.
+        highest = db.execute("SELECT id FROM paper_decisions WHERE id>0 ORDER BY id DESC LIMIT 1").fetchone()
+        top = int(highest[0]) if highest else 0
+        bottom = max(1,top-4095)
+        oldest = db.execute("SELECT decided_at FROM paper_decisions WHERE id BETWEEN ? AND ? ORDER BY id LIMIT 1",
+                            (bottom,top)).fetchone()
+        if bottom>1 and (not oldest or datetime.fromisoformat(oldest[0])>=datetime.fromisoformat(lo)):
+            result["incomplete"].append("DECISIONS_ONLY_TAIL")
+        agg = Counter()
+        bad = 0
+        for row in db.execute("""SELECT d.id,d.decision_key,d.symbol,d.action,g.final_result,substr(g.reason,1,120),
+                       g.evaluated_at=d.decided_at AND g.symbol=d.symbol
+              FROM paper_decisions d LEFT JOIN trade_gate_evaluations g
+                ON g.decision_key=CASE WHEN d.action IN ('BUY','SELL') THEN d.decision_key END
+              WHERE d.id BETWEEN ? AND ? AND d.source='PRODUCTION_PAPER'
+                AND julianday(d.decided_at) BETWEEN julianday(?) AND julianday(?)
+              ORDER BY d.id LIMIT 4096""",(bottom,top,lo,now.isoformat())):
+            if end():
+                result["incomplete"].append("DECISIONS_DEADLINE")
+                break
+            i,key,sym,action,gate,reason,match=row
+            parts=key.split(":",6)
+            if len(parts)!=7 or parts[1]!=sym:
+                bad+=1
+                continue
+            if parts[0]=="SCALPING":
+                k=tuple(parts[1:6])
+                engine="SCALPING"
+            else:
+                k=(sym,parts[2],parts[5],parts[4],parts[3])
+                engine={"FUTUROS":"FUTURES_LIFECYCLE","BONOS":"FIXED_INCOME_ANALYTICS",
+                        "OBLIGACIONES":"FIXED_INCOME_ANALYTICS","LETRAS":"FIXED_INCOME_ANALYTICS",
+                        "OPCIONES":"OPTION_STRUCTURE"}.get(k[1],"EQUITY_SPOT")
+            agg[(*map(safe,k),engine,safe(action),safe(gate),safe(reason),match)]+=1
+        result["decisions"]=dict(lo=bottom,hi=top,unclassified=bad,rows=rows(agg))
+        if end():
+            result["incomplete"].append("WINDOWS_NOT_READ")
+            return result
+        # Increment from the last covered scanner cycle. No overlapping cumulative counters.
+        stop = db.execute("SELECT id FROM universe_cycle_metrics WHERE id>0 ORDER BY id DESC LIMIT 1").fetchone()
+        last = stop[0] if stop else after_cycle
+        prev = after_cycle
+        observed = Counter()
+        size = 0
+        failed = []
+        for ident,ts,te,expected,good,body in db.execute("""SELECT id,started_at,finished_at,selected_count,
+               successful_count, CASE WHEN length(CAST(detail AS BLOB))<=524288 THEN detail END
+               FROM universe_cycle_metrics WHERE id>? AND id<=? ORDER BY id LIMIT 96""", (after_cycle,last)):
+            size += len(body) if body else 0
+            if end() or size > 12582912:
+                break
+            if ident!=prev+1 or not body or not datetime.fromisoformat(lo)<=datetime.fromisoformat(ts)<=datetime.fromisoformat(te)<=now:
+                failed.append(ident)
+                break
+            try:
+                scan=json.loads(body.split("factibilidad=",1)[1])["paper_family_scan"]
+                outcomes=scan["outcomes"]
+                if scan["source_sha"]!="a1f8a7c0816e733cd2723a5c199f654cb207608c" or len(outcomes)!=expected:
+                    raise ValueError()
+                if sum(bool(o.get("fresh_pair")) for o in outcomes)!=sum(scan["fresh_pairs"].values()):
+                    raise ValueError()
+                if any(not isinstance(o.get("identity"),list) or len(o["identity"])!=5 for o in outcomes):
+                    raise ValueError()
+            except (ValueError,IndexError,KeyError,TypeError):
+                failed.append(ident)
+                break
+            for o in outcomes:
+                observed[(*map(safe,o["identity"]),bool(o["read_started"]),bool(o.get("fresh_pair")),
+                          safe(o.get("scanner_turn")),safe(o.get("first_veto")),safe(o.get("budget_cause")))]+=1
+            prev=ident
+        if prev!=last or failed:
+            result["incomplete"].append("WINDOWS_PARTIAL")
+        result["windows"]=dict(after=after_cycle,through=prev,latest=last,failed=failed,rows=rows(observed))
+        return result
+    observe("family_min", lambda: family_min(db,now,safe,deadline,19514))
+
     db.rollback()
     def short_check():
         return dict(journal=safe(db.execute("pragma journal_mode").fetchone()[0].upper()),
