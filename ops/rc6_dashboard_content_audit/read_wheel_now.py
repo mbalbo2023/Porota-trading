@@ -208,7 +208,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         errs=[]
         for i,a,b,old,new,raw in db.execute("""select id,started_at,finished_at,cursor_before,cursor_after,
             case when length(detail)<=2097152 then detail end from universe_cycle_metrics
-            where id>? and started_at>=? order by id DESC limit 64""",(19858,start)):
+            where id>? and started_at>=? order by id DESC limit 64""",(19861,start)):
             if time.monotonic()>deadline-.32:break
             if not raw or "{" not in raw:
                 errs.append(i)
