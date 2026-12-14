@@ -1,4 +1,4 @@
-name: RC6 check actual EXIT clocks and three DLR books before release READ_ONLY
+name: RC6 measure live discovery leases and verified PAPER pairs after promotion READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: bfeaf6bec2c87694656ce8203cfd67aead0e228f
+          ref: 1cc831a50509f4059661437459cb9cdf93b3da53
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,9 +36,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-14
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = bfeaf6bec2c87694656ce8203cfd67aead0e228f
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = fd386d15c451ec2a49f9fd7b2d93101b0855d949
-          gh run download 49210393429 --name porota-runtime-49210393429-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 1cc831a50509f4059661437459cb9cdf93b3da53
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 45f6a882c01fb8f62b6d3c9cbd83a378a149d271
+          gh run download 49338990014 --name porota-runtime-49338990014-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
       - name: Cross-check scheduler, scanner and PAPER evidence
         env:
