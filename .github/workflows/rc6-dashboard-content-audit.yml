@@ -1,4 +1,4 @@
-name: RC6 Check integrated inventory queries against installed databases READ_ONLY
+name: RC6 Repeat catalog, decisions, candles and panel audit after promotion READ_ONLY
 on:
   push:
     branches: [audit/rc6-280-integration-20261213]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 69a584e4cd4c38bdff57af0f68c072b371abcc31
+          ref: 34c75ccf6c31b198720ec7c2f322747742ca6f27
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,9 +36,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-13
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 69a584e4cd4c38bdff57af0f68c072b371abcc31
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 93428ef39cb60035b1a8b8942430c7fee7004080
-          gh run download 49154691303 --name porota-runtime-49154691303-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 34c75ccf6c31b198720ec7c2f322747742ca6f27
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = a427b96ffbb91a970fe7a264b0aeb8d69993f128
+          gh run download 49181070987 --name porota-runtime-49181070987-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
       - name: Reconcile scanner, decision cohorts, daily and intraday bars, and dashboard in read-only mode
         env:
@@ -51,7 +51,7 @@ jobs:
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
           result=0
-          for mode in inspect; do
+          for mode in inspect bars panel; do
             echo "Checking $mode"
             PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
           done
