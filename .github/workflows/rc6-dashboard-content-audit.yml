@@ -1,4 +1,4 @@
-name: RC6 287 check obligations at first FI horizon before 1394 READ_ONLY
+name: RC6 287 confirm residual FI handoff at 1512 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
