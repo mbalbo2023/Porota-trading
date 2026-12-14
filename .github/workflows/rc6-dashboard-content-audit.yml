@@ -1,4 +1,4 @@
-name: RC6 panel fund OPEN receipt and first effective decisions READ_ONLY
+name: RC6 panel fund market recovery and LIVE SELECTION READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]

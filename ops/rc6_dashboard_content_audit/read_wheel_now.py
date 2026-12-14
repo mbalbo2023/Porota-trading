@@ -908,12 +908,17 @@ def read_panel(runtime,obs):
                 data={}
                 out["pages"][name]=data
                 try:
-                    for i in range(4):
+                    started=time.monotonic()
+                    data["loads"]=[]
+                    for i,delay in enumerate((0,2,5,10,15) if name=="universe" else (0,1,1,1)):
+                        if delay:time.sleep(delay)
+                        sent=time.monotonic()
                         response=page.goto(base+url,wait_until="domcontentloaded",timeout=15000)
                         body=page.locator("#terminal-content")
                         content=body.inner_text(timeout=4000)
-                        if "se está calculando en segundo plano" not in content:break
-                        time.sleep(1)
+                        pending="se está calculando en segundo plano" in content
+                        data["loads"].append([round(time.monotonic()-started,3),response.status,pending,round(time.monotonic()-sent,3)])
+                        if not pending:break
                     data.update(http=response.status,view=body.get_attribute("data-view"),at=datetime.now(timezone.utc).isoformat(),
                                 ready="se está calculando en segundo plano" not in content,
                                 missing=content.count("NO_VERIFICADO"),
@@ -928,7 +933,9 @@ def read_panel(runtime,obs):
                         instant=check[3]
                         clock_match=not instant or datetime.fromisoformat(instant).strftime("%H:%M:%S") in desc
                         out["cards"].append(dict(status=clean,expected=decision,source_matches=expected["source_sha"][:12] in desc,
-                            has_receipt="Recibo" in desc,reason_code=check[1] in desc,time_matches=clock_match,
+                            has_receipt="Recibo" in desc,reason_code=check[1] in desc,
+                            meaning_matches=(check[1] in desc or (check[1]=="PREOPEN_GREEN_RELEASE_PAPER_ZERO" and "Preapertura vigente para el release instalado" in desc)),
+                            origin_matches=check[2]!="T_MINUS_10" or "T−10" in desc,time_matches=clock_match,
                             expected_phase=obs["spot"] in desc))
                         if clean!=decision or not clock_match or (check[0] and "Recibo" not in desc) or expected["source_sha"][:12] not in desc:out["issues"].append("admission")
                     if name=="universe":
@@ -938,6 +945,7 @@ def read_panel(runtime,obs):
                             if item.count()==1:
                                 series=item.locator(".metric-value").inner_text()
                                 data["metrics"][label]=[int(x.replace(".","")) for x in re.findall(r"[0-9.]+",series) if x.replace(".","").isdigit()]
+                        if data["ready"] and len(data["metrics"])!=6:out["issues"].append("universe_metrics_incomplete")
                     if name in ("workers","details","results"):
                         result=audit_row_details(page,time.monotonic()+22)
                         data["details"]={k:v for k,v in result.items() if type(v) is int}
