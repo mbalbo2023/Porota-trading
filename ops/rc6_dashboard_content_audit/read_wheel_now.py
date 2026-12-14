@@ -118,7 +118,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     def pulses():
         rows={}
         for name in ("paper_supervisor_state","paper_exit_reader_state","paper_notification_worker","observer_state"):
-            cols=[k for k in ("state","heartbeat_at","updated_at","last_cycle_at","cooldown_until","market_phase",
+            cols=[k for k in ("state","heartbeat_at","updated_at","last_cycle_at","cooldown_until","market_phase","session_state","process_state","last_market_data_at",
                     "market_status","phase","last_success_at","last_run_at","mode","real_orders_sent") if k in report["columns"][name]]
             if cols:
                 row=db.execute("select "+",".join(cols)+" from "+name+" where id=1").fetchone()
@@ -190,77 +190,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 stamp(history["last_read_at"]),safe(history.get("last_read_state")),history.get("cafci_class_id"),observed])
         return rows
     observe("nav",nav)
-    report["catalog_clocks"]={}
-    for table,field in (("financial_instrument_catalog","last_seen_at"),("candidate_identity_v2","checked_at")):
-        report["catalog_clocks"][table]=[[safe(f),safe(s),n,stamp(a),stamp(b)] for f,s,n,a,b in db.execute(
-            "select instrument_type,status,count(*),min("+field+"),max("+field+") from "+table+" group by 1,2 limit 150")]
-    from rc6_iol_reference_inventory import family_catalog_assessments
-    report["assessments"]={safe(k):{n:v.get(n) for n in ("assessment_at","source_as_of","checked","contract_verified","corroborated","reasons")}
-        for k,v in family_catalog_assessments(path,now).items()}
-    report["receipt_times"]=[[safe(f),n,stamp(t),stamp(u),r] for f,n,t,u,r in db.execute(
-        "select instrument_type,count(*),max(asset_received_at),max(settlement_received_at),count(rejected_at) from iol_catalog_receipts group by 1 limit 50")]
-    def m1_cut():
-        from rc6_validation_projection import read as review
-        from rc6_validation_dynamic import _observer_evidence
-        from rc6_validation_runtime import technical_observations
-        a=_observer_evidence(path)
-        clock=datetime.now(timezone.utc)
-        assert a["mode"]=="PRODUCTION_PAPER" and a["real_orders_sent"]==0
-        started=datetime.fromisoformat(marker["recorded_at"])
-        beat=datetime.fromisoformat(a["heartbeat_at"])
-        def measured(at):
-            result=technical_observations(path.parent.parent,a,marker,at)
-            return {k:safe(v["status"]) for k,v in result["M1"].items()}
-        fresh=measured(clock)
-        view=review()
-        cut=view["current_review"]
-        assert cut["source_sha"]==sys.argv[1] and cut["entry_authority"] is False
-        assert cut["deployment_sha"]==marker["deployment_sha"] and cut["campaign_modified"] is False
-        evidence={key:[[k,safe(v["status"]),stamp(v.get("observed_at")),safe(v.get("review_source"))]
-                     for k,v in check.get("criteria_evidence",{}).items()]
-                for key,check in cut["milestones"].items() if re.fullmatch(r"M(?:10|11|[0-9])",key)}
-        after=_observer_evidence(path)
-        assert after["mode"]=="PRODUCTION_PAPER" and after["real_orders_sent"]==0
-        assert len(evidence["M1"])==4
-        return dict(heartbeat=stamp(a["heartbeat_at"]),measurement=clock.isoformat(),fresh=fresh,
-                    after=stamp(after["heartbeat_at"]),criteria=evidence,
-                    evaluated_at=stamp(cut["evaluated_at"]),scheduler=stamp(read_object(path.parent.parent/SCHEDULER_REF).get("recorded_at")))
-    observe("criteria",m1_cut)
-    def stable_values(rows,from_dashboard):
-        def cash(v):
-            return None if v is None or v=="" else format(Decimal(str(v)).normalize(),'f')
-        keys=[]
-        for row in rows:
-            ref=row.get("reference_sha256") if from_dashboard else hashlib.sha256(row["reference"].encode()).hexdigest()
-            assert re.fullmatch(r"[a-f0-9]{64}",ref)
-            keys.append([ref,row.get("instrument"),row.get("basis") or row.get("execution_basis"),
-               row.get("reason"),row.get("state"),row.get("currency"),
-               *[cash(row.get(field)) for field in ("entry_cash","exit_cash","net_pnl")]])
-        def sha(obj):
-            return hashlib.sha256(json.dumps(obj,separators=(',',':'),ensure_ascii=True).encode()).hexdigest()
-        return dict(records=len(keys),unique=len({v[0] for v in keys}),ordered_sha256=sha(keys),
-            fields=[sha([v[i] for v in keys]) for i in range(9)],batches=[sha(keys[k:k+10]) for k in range(0,len(keys),10)])
-
-    def shadow():
-        from cg_paper_workspace import artifact_root
-        from rc6_shadow_runtime.family_execution import read_cut,additional_rows
-        root=Path(os.getenv("POROTA_SHADOW_RUNTIME_ROOT",str(artifact_root(path)/"dynamic-shadow")))
-        cut=read_cut(root,as_of=now)
-        v=cut["report"]["family_execution"]
-        assert v["source_sha"]==sys.argv[1] and not v["entry_authority"] and v["real_routes_used"]==[]
-        rows=v["rows"]+additional_rows(root,v)
-        assert cut["state"]=="FAMILY_MODEL_CUT" and v["source_tree"]==sys.argv[2]
-        from rc6_trader_dashboard.family_execution import STATES
-        report["shadow_generation"]=cut["pointer"]["generation_id"]
-        assert re.fullmatch("[a-f0-9]{64}",report["shadow_generation"])
-        report["shadow_digests"]={}
-        for fam in ("FCI","BONOS","OBLIGACIONES","LETRAS","CAUCIONES"):
-            values=[item for item in rows if item["family"]==fam]
-            values.sort(key=lambda r:tuple(STATES).index(r["state"]))
-            report["shadow_digests"][fam]=stable_values(values,False)
-        return [stamp(v["as_of"]),[list(k)+[n] for k,n in Counter(
-            tuple(safe(r.get(i)) for i in ("family","state","reason")) for r in rows).items()]]
-    observe("shadow",shadow)
     def m2_evidence():
         from rc6_validation_projection import read
         from rc6_validation_dynamic import _observer_evidence,_iol_coverage,iol_read_check
@@ -278,45 +207,94 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return dict(as_of=clock.isoformat(),cache=slim(coverage),read_check=slim(sign),screen=slim(screen))
     observe("m2",m2_evidence)
 
+    def fund_activity():
+        from rc6_fund_paper_runtime import _native_gate
+        status="IN_WINDOW_AND_INTENT"
+        try:_native_gate(now)
+        except ValueError as e:status=safe(str(e))
+        f=Path("/app/data/market/iol_family_reference_latest.json")
+        assert f.is_file() and not f.is_symlink() and f.stat().st_size<8388608
+        native=_read(f)
+        assert native["real_money_authorized"] is False
+        reads=native.get("fci_nav_reads",{})
+        assert len(reads)<3000
+        references=native.get("fci_asset_references",{})
+        histories=native.get("fci_nav_histories",{})
+        records=[]
+        for key,v in reads.items():
+            records.append([safe(key),safe(v.get("requested_currency") or v.get("currency")),stamp(v["attempted_at"]),
+                safe(v.get("stage")),safe(v.get("state")),safe(v.get("reason")),key in references,key in histories])
+        data=[[safe(t),safe(c),safe(s),stamp(when)] for t,c,s,when in db.execute(
+            "SELECT ticker,currency,status,last_seen_at FROM financial_instrument_catalog WHERE instrument_type='FCI' limit 3000")]
+        ticks=[]
+        for ts,detail in db.execute("""select event_at,case when length(detail)<200000 then detail end from paper_events
+          INDEXED BY idx_shadow_event_type_at_jd where event_type='FCI_PAPER_TICK'
+          and julianday(event_at)>=julianday(?) order by julianday(event_at) desc,id desc limit 5""",(start,)):
+            d=json.loads(detail)
+            items=[]
+            for m in d.get("instrument_results",[]):
+                assert m.get("real_routes_used",[])==[]
+                items.append([safe(m.get(k)) for k in ("symbol","state","code","lifecycle_state",
+                    "expected_valuation_date","nav_valuation_date","nav_attempt_state")]+[m.get("redemption_business_days")])
+            ticks.append([stamp(ts),safe(d.get("state")),d.get("unevaluated_instruments"),d.get("truncated_instruments"),items])
+        return dict(gate=status,reads=records,catalog=data,ticks=ticks,
+                    collector={k:safe(native.get("fci_collection",{}).get(k)) for k in ("symbol","state","stage","reason")},
+                    broker_inventory=len(native.get("fci",[])))
+    observe("fund_activity",fund_activity)
+    def lifecycle():
+        def pub(v):return hashlib.sha256(v.encode()).hexdigest()[:16]
+        events=[[pub(lid),safe(f),safe(b),safe(a),stamp(ts),str(Decimal(x))] for lid,f,b,a,ts,x in db.execute("""
+            SELECT lifecycle_id,family,from_state,to_state,occurred_at,amount FROM paper_family_lifecycle_events
+            WHERE occurred_at>=? order by occurred_at DESC LIMIT 501""",(start,))]
+        states=[[pub(lid),safe(f),safe(i),safe(c),safe(a),stamp(ts),str(Decimal(x))] for lid,f,i,c,a,ts,x in db.execute("""
+            SELECT lifecycle_id,family,instrument,currency,state,updated_at,ledger_total FROM paper_family_lifecycle
+            ORDER BY updated_at DESC LIMIT 501""")]
+        return dict(events=events,states=states,truncated=501 in (len(states),len(events)))
+    observe("lifecycle",lifecycle)
+    def balances():
+        from rc6_trader_dashboard.projection import Store,Projection
+        from bt_caucion_paper import pending_proceeds
+        with Store(path,now=now) as view:
+            assert view.connection.execute("PRAGMA query_only").fetchone()[0]==1
+            view.connection.set_progress_handler(lambda:int(time.monotonic()>deadline),4000)
+            marks={}
+            for v in Projection(view).balances().rows:
+                cur=safe(v["currency"])
+                pending=pending_proceeds(None,now,cur,connection=view.connection)
+                marks[cur]=dict(measured=stamp(v["measured_at"]),state=safe(v["valuation_state"]),
+                       reconciled=v["reconciliation_state"]=="Conciliado",delta=v.get("reconciliation_delta"),
+                       pending=str(v["pending_proceeds"]),computed_pending=str(pending),stale=v["stale_positions"])
+            assert not view.errors and marks
+        current=[[safe(cur),stamp(t),Decimal(cash)>0,Decimal(exposure)>0,str(Decimal(pending)),str(Decimal(pnl))]
+            for cur,t,cash,exposure,pending,pnl in db.execute("""SELECT currency,measured_at,cash,exposure,pending_proceeds,realized_pnl
+                FROM paper_equity_by_currency WHERE id IN (SELECT MAX(id) FROM paper_equity_by_currency GROUP BY currency)""")]
+        return dict(marks=marks,current=current)
+    observe("balances",balances)
+
+    def preopen():
+        from rc6_preopen_freshness_audit import snapshot_path,previous_expected_byma_session
+        from rc6_validation_runtime import IDENTITY
+        obj=read_object(snapshot_path())
+        expected=previous_expected_byma_session(local.date()).isoformat()
+        metrics=obj.get("metrics") or {}
+        return dict(at=stamp(obj.get("generated_at")),session=safe(obj.get("session_date_ar")),state=safe(obj.get("state")),
+            match=all(marker.get(k) and obj.get(k)==marker.get(k) for k in IDENTITY),
+            expected=expected,actual=safe(obj.get("expected_session_date")),
+            fresh=obj.get("fresh_total"),target=obj.get("target_total"),stale_90=obj.get("stale_ge90_count"),
+            depth=metrics.get("depth_counts"),metric_keys=sorted(k for k in metrics if re.fullmatch("[a-z_0-9]{1,60}",k)))
+    observe("preopen",preopen)
+    def incident():
+        return [[bool(z),stamp(a),stamp(p),stamp(t)] for z,a,p,t in db.execute(
+            "SELECT incident_key,auth_at,first_pair_at,checked_at FROM paper_iol_health_incident WHERE id=1")]
+    observe("incident",incident)
+    def tally():
+        return [[safe(kind),safe(st),num,stamp(first),stamp(last),ok] for kind,st,num,first,last,ok in db.execute(
+            """SELECT kind,state,count(*),min(created_at),max(sent_at),sum(case when cast(message_id as integer)>0 then 1 else 0 end)
+              FROM paper_notification_outbox WHERE created_at>=? GROUP BY kind,state LIMIT 120""",(start,))]
+    observe("outbox_summary",tally)
+
     assert state()==("PRODUCTION_PAPER",0)
     db.rollback()
-    # Use a single catalog transaction for the original first veto and the independent second check.
-    from bu_instrument_catalog import iol_spot_catalog
-    from bv_paper_runtime import iol_reference_inventory
-    from es_policy_context_rc6 import _explicit_sector_map
-    from rc6_fixed_income_paper_model import reference_snapshot
-    routes, causes, dayonly, physical = Counter(), Counter(), set(), {}
-    deadline=time.monotonic()+20
-    db.execute("BEGIN")
-    store=sectors._Snapshot(path,db)
-    inventory=iol_spot_catalog(store,now=now,include_contracts=True)
-    scanner,references,_=iol_reference_inventory(store,now=now,routes=routes,identity_counts=causes,
-                   daily_only=dayonly,spot_catalog=inventory,row_causes=physical)
-    mapping=_explicit_sector_map(db,at=now)
-    assert len(physical)==db.execute("select count(*) from financial_instrument_catalog").fetchone()[0]
-    db.rollback()
-    try: model=reference_snapshot(store)
-    except ValueError: model=None
-    census=sectors._census(now,inventory,scanner,references|dayonly,mapping,physical,routes,causes,debt_input=model)
-    def debt_overlap():
-        detail=[]
-        for row in census["rows"]:
-            key=tuple(row[x] for x in sectors.FIELDS)
-            if not row["scanner"] or key[1] not in {"BONOS","LETRAS","OBLIGACIONES"}:continue
-            verdict=sectors._contract_block(key,inventory[key],now,{},None,model)
-            cause=safe(verdict[0]) if verdict else "PENDING_LIVE_EVALUATION"
-            if row["sector"] and row["reason"]!="IOL_STREAM_AMBIGUOUS_IDENTITY":
-                assert cause==row["reason"]
-            detail.append([*[safe(k) for k in key],safe(row["reason"]),cause])
-        return detail
-    observe("debt_overlap",debt_overlap)
-    assert not census["paper_entry_authority"]
-    rows=census.pop("rows")
-    report["census"]=census
-    fields=(*sectors.FIELDS,"data_route","entry","reason","missing","resolution")
-    report["keys"]=[[*[safe(row[k]) for k in fields],row["scanner"],bool(row["sector"]),safe(row.get("daily_hold"))] for row in rows]
-    assert len(rows)<=30000 and len({tuple(k[:5]) for k in report["keys"]})==len(rows)
-    assert state()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
                      separators=(",",":"),allow_nan=False))
 '''
@@ -378,7 +356,7 @@ def scheduler(user,current):
                 item["at"]=datetime.fromtimestamp(int(event["__REALTIME_TIMESTAMP"])/1e6,timezone.utc).isoformat()
                 item["match"]=d.get("source_sha")==SOURCE and d.get("image_id")==IMAGE
                 item["commands"]=[fields(c,"result source exit_code http_status") for c in d.get("commands",[]) if type(c)==dict][:5]
-                item["recovery"]=fields(d.get("paper_recovery") or {},"result reason exit_code")
+                item["recovery"]=fields(d.get("paper_recovery") or {},"result reason exit_code preopen_red_checks preopen_red_reasons t10_timer_state t10_state")
                 report["journal"]["receipts"].append(item)
             except (ValueError,KeyError,TypeError,AttributeError):continue
     except Exception as exc:report["journal"]={"state":"NO_VERIFICADO","error":type(exc).__name__}
@@ -489,6 +467,79 @@ def on_host():
                 deployment_sha=PRODUCT,source_sha=SOURCE,source_tree=TREE,image_id=IMAGE,orders_guard="BLOCKED",operating_mode=current["operating_mode"],execution_mode=current["execution_mode"],shadow_isolated=current["shadow_isolated"],roles_running=True)
 
 
+def read_panel(runtime,obs):
+    import time
+    from datetime import datetime, timezone
+    from scripts.rc6_dashboard_playwright_postdeploy import coordinates, dashboard_tunnel, audit_row_details
+    from scripts.porota_actions_host import validate_runtime_receipt
+    from playwright.sync_api import sync_playwright
+    expected=coordinates(runtime)
+    validate_runtime_receipt(runtime,expected,0)
+    check=obs["check"]
+    decision="GO" if check[0] else "HOLD"
+    if check[1]=="PAPER_RELEASE_REVALIDATION_OUTSIDE_SESSION":
+        decision="PREAPERTURA" if obs["spot"]=="PREOPEN" else "FUERA_DE_RUEDA"
+    out={"cards":[],"pages":{},"issues":[]}
+    with dashboard_tunnel(expected,os.environ) as base,sync_playwright() as pw:
+        assert re.fullmatch(r"http://127\.0\.0\.1:\d+",base)
+        with pw.chromium.launch(channel="chrome") as browser:
+            context=browser.new_context(viewport={"width":800,"height":1100},service_workers="block")
+            context.route("**/*",lambda r:r.continue_() if r.request.method=="GET" and r.request.url.startswith(base+"/") else r.abort())
+            page=context.new_page()
+            page.set_default_timeout(5000)
+            faults=[]
+            page.on("pageerror",lambda e:faults.append(type(e).__name__))
+            for name,url in (("home","/"),("workers","/en-vivo/workers"),("milestones","/sistema/validacion"),
+                  ("universe","/universo/coverage"),("details","/universo/coverage?channel=claves"),
+                  ("results","/analitica/contrafactuales?channel=receipts")):
+                data={}
+                out["pages"][name]=data
+                try:
+                    for i in range(4):
+                        response=page.goto(base+url,wait_until="domcontentloaded",timeout=15000)
+                        body=page.locator("#terminal-content")
+                        content=body.inner_text(timeout=4000)
+                        if "se está calculando en segundo plano" not in content:break
+                        time.sleep(1)
+                    data.update(http=response.status,view=body.get_attribute("data-view"),at=datetime.now(timezone.utc).isoformat(),
+                                ready="se está calculando en segundo plano" not in content,
+                                missing=content.count("NO_VERIFICADO"),
+                                errors=sum(x in content for x in ("Traceback (most recent call last)", "Internal Server Error",
+                                       "[REDACTED] sensitive detail","OperationalError","No se pudo construir la vista")))
+                    if not response.ok or not data["ready"] or data["errors"]:out["issues"].append(name)
+                    if name=="home":
+                        card=body.locator("article.metric-card").filter(has=page.get_by_role("heading",name="Admisión PAPER de rueda",exact=True))
+                        entry=card.locator("[data-status]").first.get_attribute("data-status")
+                        desc=card.locator("p").inner_text()
+                        clean=re.sub("[^A-Z_]","",str(entry).upper().replace(" ","_"))
+                        instant=check[3]
+                        clock_match=not instant or datetime.fromisoformat(instant).strftime("%H:%M") in desc
+                        out["cards"].append(dict(status=clean,expected=decision,source_matches=expected["source_sha"][:12] in desc,
+                            has_receipt="Recibo" in desc,reason_code=check[1] in desc,time_matches=clock_match,
+                            expected_phase=obs["spot"] in desc))
+                        if clean!=decision or not clock_match or expected["source_sha"][:12] not in desc:out["issues"].append("admission")
+                    if name=="universe":
+                        data["metrics"]={}
+                        for label in ("Claves de mercado","Sector acreditado","Solo diarias","Bloqueo estructural","Otras rutas","Ambigüedad diaria"):
+                            item=body.locator("article.metric-card").filter(has=page.get_by_role("heading",name=label,exact=True))
+                            if item.count()==1:
+                                series=item.locator(".metric-value").inner_text()
+                                data["metrics"][label]=[int(x.replace(".","")) for x in re.findall(r"[0-9.]+",series) if x.replace(".","").isdigit()]
+                    if name in ("workers","details","results"):
+                        result=audit_row_details(page,time.monotonic()+22)
+                        data["details"]={k:v for k,v in result.items() if type(v) is int}
+                        wanted=result["available"]
+                        if any(result[k]!=wanted for k in ("attempted","opened","labels_match","fields_match","layout_match","focus_restored")):
+                            out["issues"].append(name+"_detail")
+                except Exception as ex:
+                    data["error"]=type(ex).__name__
+                    out["issues"].append(name+"_unverified")
+                time.sleep(.5)
+            out["js_errors"]=len(faults)
+            if faults:out["issues"].append("javascript")
+    return out
+
+
 def main():
     sys.path.insert(0,str(Path("installed-code").resolve()))
     from scripts.porota_actions_host import connection, ssh_run
@@ -521,6 +572,9 @@ def main():
         receipt={"state":"NO_VERIFICADO","reason":"REMOTE_OBSERVATION_UNAVAILABLE"}
     if receipt.get("state")!="OBSERVED":
         print("Read-only audit incomplete",sys.argv[3],receipt.get("state"),receipt.get("line"), receipt.get("probe_error"),receipt.get("reason"))
+    if receipt.get("state")=="OBSERVED":
+        try:receipt["panel"]=read_panel(coordinates,receipt["chunks"][0]["report"])
+        except Exception as exc:receipt["panel"]=dict(issues=[type(exc).__name__])
     body=json.dumps(receipt,ensure_ascii=False,sort_keys=True,allow_nan=False)+"\n"
     Path(sys.argv[1]).write_text(body)
     if receipt.get("state") != "OBSERVED" or receipt.get("read_only") is not True:
@@ -528,7 +582,7 @@ def main():
     report=receipt["chunks"][0]["report"]
     missing=[k for k,v in report.items() if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO"]
     if missing:print("Pending checks:",",".join(missing))
-    return int(bool(missing))
+    return int(bool(missing or receipt["panel"]["issues"]))
 
 
 if __name__=="__main__":
