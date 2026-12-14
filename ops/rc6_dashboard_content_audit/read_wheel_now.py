@@ -139,7 +139,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         events=Counter()
         last=db.execute("select max(id) from paper_decisions").fetchone()[0]
         for i,t,r,raw in db.execute("""select id,decided_at,reason,case when reason LIKE 'EXIT_%' and length(features_json)<=262144 then features_json end
-           from paper_decisions where id>? and decided_at>=? and source='PRODUCTION_PAPER' order by id desc""",(last-1536,since)):
+           from paper_decisions where id>? and decided_at>=? and source='PRODUCTION_PAPER' order by id desc""",(last-2048,since)):
             if time.monotonic()>deadline-.4: break
             reasons[safe(r)]+=1
             if "EXIT_" not in str(r) or len(out)>=350: continue
@@ -208,7 +208,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         errs=[]
         for i,a,b,old,new,raw in db.execute("""select id,started_at,finished_at,cursor_before,cursor_after,
             case when length(detail)<=2097152 then detail end from universe_cycle_metrics
-            where id>? and started_at>=? order by id DESC limit 64""",(19798,start)):
+            where id>? and started_at>=? order by id DESC limit 64""",(19821,start)):
             if time.monotonic()>deadline-.32:break
             if not raw or "{" not in raw:
                 errs.append(i)
@@ -264,6 +264,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             q["timings"]=d.get("iol_scan_timings_ms",{}).get("stages",{})
             q["safe_turns"]=dict(Counter((safe(z.get('scanner_turn')) or 'NONE') for z in scan["outcomes"]))
             q["tx"]=[[token(y.get("identity")),stamp(y.get("started_at")),stamp(y.get("quote_at")),stamp(y.get("at")),safe(y.get("decision_state")),safe(y.get("decision_action"))] for y in scan["outcomes"] if y.get("read_started")]
+            q["venue"]=[[token(y.get("identity")),safe((y.get("source_evidence") or {}).get("venue_reason")),bool((y.get("source_evidence") or {}).get("asset_sha256")),stamp((y.get("source_evidence") or {}).get("asset_at"))] for y in scan["outcomes"] if (y.get("source_evidence") or {}).get("venue_reason")]
             q["clocks"]=[[token(y[0]),stamp(y[1]),stamp(y[2]),stamp(y[3])] for y in cyc.get("pairs",[])]
             q["rank_at"]=stamp(p.get("iol_ranking_at"))
             q["cap_pairs"]=[token(row[0]) for row in cyc.get("pairs",[])]
@@ -433,6 +434,23 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     if int(sys.argv[3])==1:observe("lifecycle",lifecycle)
 
 
+    def p2_clock():
+        from types import SimpleNamespace
+        from rc6_caucion_repo_book import iol_offers_from_store
+        from rc6_fixed_income_paper_model import reference_snapshot
+        store=SimpleNamespace(path=path)
+        snap=reference_snapshot(store) or {}
+        when=stamp(snap.get("section_observed_at",{}).get("caucion:ARS"))
+        offers, holds=iol_offers_from_store(store, at=now,connection=db)
+        attempts=[]
+        for at,status,code,res in db.execute("""select evaluated_at,status,code,case when length(result_json)<65536 then result_json end
+            from paper_caucion_cash_sweep_attempts where evaluated_at>=? order by rowid desc limit 6""",(start,)):
+            obj=json.loads(res or '{}')
+            attempts.append([stamp(at),safe(status),safe(code),list(map(safe,obj.get("offer_rejections") or []))[:8]])
+        return dict(cut=now.isoformat(),state=safe(snap.get("section_states",{}).get("caucion:ARS")),reference=when,
+                    qualified=len(offers),holds=list(map(safe,holds))[:15],attempts=attempts,
+                    open_count=db.execute("select count(*) from paper_cauciones where status='OPEN'").fetchone()[0])
+    if int(sys.argv[3])==1:observe("p2_clock",p2_clock)
     def cash_window():
         row=db.execute("SELECT heartbeat_at,state,code,real_orders_sent,last_attempt_at FROM paper_caucion_cash_sweep_state WHERE id=1").fetchone()
         return list((stamp(row[0]),safe(row[1]),safe(row[2]),row[3],stamp(row[4])))
@@ -697,6 +715,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     cycle=(row.get("coverage") or {}).get("cycle_id"),
                     covered=(row.get("coverage") or {}).get("universe_source") not in (None,"UNKNOWN"),
                     same_before_after=iol_cache_identity(p)==first)
+        if hasattr(adapter,"_index") and audit["same_before_after"]:
+            hit=adapter._index.cache_info().hits
+            a=time.monotonic()
+            again=adapter.read_for_decision("GGAL", root=p.parent)
+            audit.update(repeat_ms=round(1000*(time.monotonic()-a),4),repeat_hit=adapter._index.cache_info().hits-hit,
+                        same_publication=iol_cache_identity(p)==first,
+                        same_identity=all(row.get(k)==again.get(k) for k in ("symbol","mode","source","coverage","decision_effect")))
         return audit
     def repo_config():
         from di_caucion_cash_sweep_runtime_hf6 import configured_paper_schedule,paper_sweep_enabled
