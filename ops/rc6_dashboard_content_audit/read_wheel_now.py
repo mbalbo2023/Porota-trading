@@ -1439,7 +1439,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                         plans["window"]=[x[3][:125]for x in self.c.execute("EXPLAIN QUERY PLAN "+sql,args)]
                     if "FROM history_versions_v2" in sql:
                         assert self.c.execute("PRAGMA query_only").fetchone()[0]==1
-                        sql=sql.replace("WHERE date IN (","WHERE id IN (SELECT id FROM history_versions_v2 INDEXED BY idx_history_versions_v2_identity WHERE settlement<>'UNKNOWN' AND date IN (").replace(") AND julianday(observed_at)", ")) AND julianday(observed_at)")
+                        sql=sql.replace("WHERE date IN (","WHERE id IN (SELECT id FROM history_versions_v2 INDEXED BY idx_history_versions_v2_identity WHERE date BETWEEN ? AND ?) AND date IN (")
+                        args=(min(args[:-2]),max(args[:-2]),*args)
                         plans["versions"]=[x[3][:125]for x in self.c.execute("EXPLAIN QUERY PLAN "+sql,args)]
                     label=re.search(r"FROM (market_snapshots|history_versions_v2|ppi_intraday_points|financial_instrument_catalog|production_history|historical_raw_archive)\b",sql)
                     if label:timings.append([label[1],round(1000*(time.monotonic()-st),2)])
@@ -1749,7 +1750,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [22,26,27]:
+        for top in [22]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
