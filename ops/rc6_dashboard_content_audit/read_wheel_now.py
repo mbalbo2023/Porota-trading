@@ -118,139 +118,169 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     assert report["candles"][0] in ("RUNNING","ERROR","STOPPED","BACKLOG")
     def delta(a,b):
         if a and b:return round((datetime.fromisoformat(a)-datetime.fromisoformat(b)).total_seconds()*1000,3)
-    def family_min(db, now, safe, deadline, after_cycle=19514):
-        """RC6 2026-12-14. Call with an existing query_only connection and 2s SQL progress deadline."""
-        import json, time
-        from collections import Counter
-        from datetime import datetime
-        if db.execute("PRAGMA query_only").fetchone()[0] != 1:
-            raise ValueError("READ_ONLY_REQUIRED")
-        if tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()) != ("PRODUCTION_PAPER",0):
-            raise ValueError("PAPER_STATE_UNVERIFIED")
-        limit = min(time.monotonic() + 1.65, deadline - .12)
-        lo, hi = "2026-12-14T03:00:00+00:00", "2026-12-15T03:00:00+00:00"
-        if not datetime.fromisoformat(lo) <= now < datetime.fromisoformat(hi):
-            raise ValueError("WINDOW_MISMATCH")
-        result = {"as_of":now.isoformat(), "incomplete":[]}
-        def end():
-            return time.monotonic() >= limit
-        def rows(c):
-            return [list(k)+[n] for k,n in c.items()]
-        if end():
-            return dict(result, incomplete=["NO_REMAINING_BUDGET"])
-        # #91 first fill of 14 Dec is 379. This path verifies subsequent fills and their owning strategy.
-        fills = []
-        for a in db.execute("""SELECT f.id,f.filled_at,f.side,f.quantity,f.price,f.costs,p.symbol,p.asset_class,
-                  p.market,p.currency,p.settlement,p.status,p.close_reason,p.net_pnl,
-                  CASE WHEN json_valid(p.features_json) THEN json_extract(p.features_json,'$.execution_style') END
-               FROM paper_fills f LEFT JOIN paper_positions p ON p.paper_id=f.paper_id AND p.source=f.source
-               WHERE f.id BETWEEN 379 AND 635 AND f.source='PRODUCTION_PAPER'
-               AND julianday(f.filled_at) >= julianday(?) AND julianday(f.filled_at) <= julianday(?)
-               ORDER BY f.id LIMIT 257""", (lo,now.isoformat())):
-            fills.append([a[0],datetime.fromisoformat(a[1]).isoformat(),safe(a[2]),*a[3:6],*map(safe,a[6:13]),a[13],safe(a[14])])
-            if end():
-                result["incomplete"].append("FILLS_DEADLINE")
-                break
-        if db.execute("SELECT 1 FROM paper_fills WHERE id>635 LIMIT 1").fetchone():
-            result["incomplete"].append("FILLS_ID_RANGE")
-        result["fills"] = fills
-        # Each evaluated candidate is recorded separately from its later PAPER authorization.
-        scalp = Counter()
-        if not end():
-            for i,row in enumerate(db.execute("""SELECT symbol,asset_class,market,currency,settlement,action,reason
-                FROM scalping_candidates INDEXED BY idx_shadow_candidate_evaluated_jd
-                WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?)
-                ORDER BY julianday(evaluated_at),id LIMIT 1025""", (lo,now.isoformat()))):
-                if i==1024 or end():
-                    result["incomplete"].append("SCALPING_LIMIT")
-                    break
-                scalp[tuple(map(safe,row))]+=1
-            result["scalp_rows"]=rows(scalp)
-        else:
-            result["incomplete"].append("SCALPING_NOT_READ")
-        if end():
-            result["incomplete"].append("DECISIONS_AND_WINDOWS_NOT_READ")
-            return result
-        # Rowid-bounded tail, never read features or the full decisions table.
-        highest = db.execute("SELECT id FROM paper_decisions WHERE id>0 ORDER BY id DESC LIMIT 1").fetchone()
-        top = int(highest[0]) if highest else 0
-        bottom = max(1,top-4095)
-        oldest = db.execute("SELECT decided_at FROM paper_decisions WHERE id BETWEEN ? AND ? ORDER BY id LIMIT 1",
-                            (bottom,top)).fetchone()
-        if bottom>1 and (not oldest or datetime.fromisoformat(oldest[0])>=datetime.fromisoformat(lo)):
-            result["incomplete"].append("DECISIONS_ONLY_TAIL")
-        agg = Counter()
-        bad = 0
-        for row in db.execute("""SELECT d.id,d.decision_key,d.symbol,d.action,g.final_result,substr(g.reason,1,120),
-                       g.evaluated_at=d.decided_at AND g.symbol=d.symbol
-              FROM paper_decisions d LEFT JOIN trade_gate_evaluations g
-                ON g.decision_key=CASE WHEN d.action IN ('BUY','SELL') THEN d.decision_key END
-              WHERE d.id BETWEEN ? AND ? AND d.source='PRODUCTION_PAPER'
-                AND julianday(d.decided_at) BETWEEN julianday(?) AND julianday(?)
-              ORDER BY d.id LIMIT 4096""",(bottom,top,lo,now.isoformat())):
-            if end():
-                result["incomplete"].append("DECISIONS_DEADLINE")
-                break
-            i,key,sym,action,gate,reason,match=row
-            parts=key.split(":",6)
-            if len(parts)!=7 or parts[1]!=sym:
-                bad+=1
-                continue
-            if parts[0]=="SCALPING":
-                k=tuple(parts[1:6])
-                engine="SCALPING"
-            else:
-                k=(sym,parts[2],parts[5],parts[4],parts[3])
-                engine={"FUTUROS":"FUTURES_LIFECYCLE","BONOS":"FIXED_INCOME_ANALYTICS",
-                        "OBLIGACIONES":"FIXED_INCOME_ANALYTICS","LETRAS":"FIXED_INCOME_ANALYTICS",
-                        "OPCIONES":"OPTION_STRUCTURE"}.get(k[1],"EQUITY_SPOT")
-            agg[(*map(safe,k),engine,safe(action),safe(gate),safe(reason),match)]+=1
-        result["decisions"]=dict(lo=bottom,hi=top,unclassified=bad,rows=rows(agg))
-        if end():
-            result["incomplete"].append("WINDOWS_NOT_READ")
-            return result
-        # Increment from the last covered scanner cycle. No overlapping cumulative counters.
-        stop = db.execute("SELECT id FROM universe_cycle_metrics WHERE id>0 ORDER BY id DESC LIMIT 1").fetchone()
-        last = stop[0] if stop else after_cycle
-        prev = after_cycle
-        observed = Counter()
-        size = 0
-        failed = []
-        versions,by_version = {},{}
-        for ident,ts,te,expected,good,body in db.execute("""SELECT id,started_at,finished_at,selected_count,
-               successful_count, CASE WHEN length(CAST(detail AS BLOB))<=524288 THEN detail END
-               FROM universe_cycle_metrics WHERE id>? AND id<=? ORDER BY id LIMIT 96""", (after_cycle,last)):
-            size += len(body) if body else 0
-            if end() or size > 12582912:
-                break
-            if ident!=prev+1 or not body or not datetime.fromisoformat(lo)<=datetime.fromisoformat(ts)<=datetime.fromisoformat(te)<=now:
-                failed.append(ident)
-                break
-            try:
-                scan=json.loads(body.split("factibilidad=",1)[1])["paper_family_scan"]
-                outcomes=scan["outcomes"]
-                if (scan["source_sha"],scan["source_tree"]) not in {("a1f8a7c0816e733cd2723a5c199f654cb207608c","fd386d15c451ec2a49f9fd7b2d93101b0855d949"),tuple(sys.argv[1:3])} or len(outcomes)!=expected:
-                    raise ValueError()
-                if sum(bool(o.get("fresh_pair")) for o in outcomes)!=sum(scan["fresh_pairs"].values()):
-                    raise ValueError()
-                if any(not isinstance(o.get("identity"),list) or len(o["identity"])!=5 for o in outcomes):
-                    raise ValueError()
-            except (ValueError,IndexError,KeyError,TypeError):
-                failed.append(ident)
-                break
-            source=scan['source_sha'][:12]
-            versions.setdefault(source,[ident,ident,0]); versions[source][1]=ident; versions[source][2]+=1
-            via=by_version.setdefault(source,Counter())
-            for o in outcomes:
-                via[(*map(safe,o["identity"]),bool(o["read_started"]),bool(o.get("fresh_pair")),safe(o.get("scanner_turn")),safe(o.get("first_veto")),safe(o.get("budget_cause")))]+=1
-                observed[(*map(safe,o["identity"]),bool(o["read_started"]),bool(o.get("fresh_pair")),
-                          safe(o.get("scanner_turn")),safe(o.get("first_veto")),safe(o.get("budget_cause")))]+=1
-            prev=ident
-        if prev!=last or failed:
-            result["incomplete"].append("WINDOWS_PARTIAL")
-        result["windows"]=dict(after=after_cycle,through=prev,latest=last,failed=failed,versions=versions,rows=rows(observed),parts={key:rows(v) for key,v in by_version.items()})
+    def contract_sources():
+        f=Path("/app/data/market/iol_family_reference_latest.json")
+        assert f.is_file() and not f.is_symlink() and f.stat().st_size<8388608
+        native=_read(f)
+        assert native["real_money_authorized"] is False and native["decision_effect"]=="OBSERVE_ONLY"
+        groups=native.get("section_states",{})
+        opt=Counter(safe(v) for k,v in groups.items() if k.startswith('options:'))
+        fixed=native.get('fixed_income_shadow_books') or {}
+        candidates=[x for x in native.get("records",[]) if x.get("instrument_type") in ("BONOS","ON","LETRAS","OBLIGACIONES")]
+        has=[x.get("fixed_income_analytics")or{} for x in candidates]
+        result=dict(collected=stamp(native.get("refreshed_at")),source=safe(native.get("source")),
+            scope=safe(native.get("collection_scope")),options=opt,debt=safe(groups.get("fixed_income")),
+            fixed_books=len(fixed),fixed_refs=len(has),fixed_flows=sum(bool(x.get("flows"))for x in has),
+            cash=safe(groups.get("cauciones")))
+        under=[]
+        for sym,fam,ccy,venue,sett,parent in db.execute("""SELECT f.ticker,f.instrument_type,f.currency,f.market,
+                     f.settlement,CASE WHEN json_valid(f.metadata_json) THEN json_extract(f.metadata_json,'$.financial_contract_v17.underlying') END
+                     FROM financial_instrument_catalog f JOIN candidate_identity_v2 ci USING
+                     (ticker,instrument_type,market,currency,settlement)
+                     WHERE f.instrument_type='OPCIONES' AND f.market='BYMA' AND f.currency='ARS' AND f.settlement='INMEDIATA'
+                     AND f.status='AVAILABLE' AND f.capability='READY_PAPER_OPTION_LONG' AND
+                     (ci.status='AVAILABLE' OR (ci.can_simulate=0 and ci.status='PAUSED_EXPLICIT' and ci.detail like 'PAUSED_EXPLICIT:OPTION_CONTRACT_UNRESOLVED;%'))
+                     ORDER BY f.ticker LIMIT 1501"""):
+            under.append([safe(sym),safe(parent)])
+        result.update(underlying=under,limited=len(under)==1501)
         return result
-    observe("family_min", lambda: family_min(db,now,safe,deadline,19643))
+    observe("contract_sources",contract_sources)
+    def recent_gates():
+        source = sys.argv[1]
+        since=stamp(marker["recorded_at"])
+        assert datetime.fromisoformat(since)<=now
+        reason="FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY"
+        last=db.execute("SELECT id FROM paper_decisions ORDER BY id DESC LIMIT 1").fetchone()[0]
+        lim=max(1,last-1023)
+        res={"since":since,"through":last,"issues":[],"limited":False}
+        first=db.execute("select decided_at from paper_decisions where id>=? order by id limit 1",(lim,)).fetchone()
+        res['limited']=bool(lim>1 and first and stamp(first[0])>since)
+        out=[]
+        tally=Counter()
+        limits=("risk","cash","liquidity","position_cap","total_cap")
+        for i,t,sym,key,action,g,err,de,body,h in db.execute("""SELECT d.id,d.decided_at,d.symbol,d.decision_key,d.action,
+            g.final_result,g.reason,CASE WHEN length(g.detail_json)<131072 THEN g.detail_json END,
+            CASE WHEN length(s.payload_json)<=524288 THEN s.payload_json END,s.payload_sha256
+            FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON g.decision_key=d.decision_key
+            LEFT JOIN decision_evidence_snapshots s ON s.decision_key=d.decision_key
+            WHERE d.id between ? and ? and d.source='PRODUCTION_PAPER' and d.action in ('BUY','SELL')
+            and julianday(d.decided_at) between julianday(?) and julianday(?) order by d.id desc limit 257""",
+            (lim,last,since,now.isoformat())):
+            if sum(tally.values())>=256 or time.monotonic()>deadline-.30:
+                res['limited']=True
+                break
+            tally[safe(action),safe(g),safe(err)]+=1
+            if not body or hashlib.sha256(body.encode()).hexdigest()!=h:
+                res['issues'].append([i,'BODY']);continue
+            snap=json.loads(body)
+            if snap.get("runtime",{}).get("git_sha")!=source:
+                res['issues'].append([i,'SOURCE']);continue
+            if err!=reason:continue
+            detail=json.loads(de) if de else {}
+            d=detail.get("size_diagnostics")
+            if not d or d!=snap.get("inputs_used",{}).get("size_diagnostics") or d.get("stage")!="REVIEWED_LOT_SIZING":
+                res["issues"].append([i,"SIZE_MISSING"]);continue
+            qs=[Decimal(d["qty_by_"+k]) for k in limits]
+            lot=Decimal(d["reviewed_quantity_vn"])
+            maxq=Decimal(d["max_quantity_vn"])
+            bound=[k.upper() for q,k in zip(qs,limits) if q==min(qs)]
+            insufficient=[k.upper() for q,k in zip(qs,limits) if q<lot]
+            if not (g=="BLOCKED" and maxq<lot and bound==[k.upper() for k in d["binding_limits"]] and
+                    insufficient==[k.upper() for k in d["insufficient_limits"]] and insufficient):
+                res["issues"].append([i,"SIZE_MISMATCH"]);continue
+            out.append([i,stamp(t),safe(sym),str(lot),str(maxq),bound,insufficient])
+        res.update(diagnostics=out,reasons=[[k,j,r,n]for (k,j,r),n in tally.items()])
+        return res
+    observe("gate_sizes",recent_gates)
+    def cash_window():
+        row=db.execute("SELECT heartbeat_at,state,code,real_orders_sent,last_attempt_at FROM paper_caucion_cash_sweep_state WHERE id=1").fetchone()
+        return list((stamp(row[0]),safe(row[1]),safe(row[2]),row[3],stamp(row[4])))
+    observe("cash_window",cash_window)
+    def futures_read():
+        from rc6_futures_visor import CONTRACTS, SOURCE, book_clock_error
+        receipt={"snapshots":{},"evidence":{},"source":safe(SOURCE)}
+        for sym in sorted(CONTRACTS):
+            rows=db.execute("""select observed_at,trade_at,book_at,bid,ask,bid_size,ask_size,opening_block_reason from market_snapshots
+                where symbol=? and metadata_source=? and source='PRODUCTION_PAPER' and observed_at>=? order by id desc limit 4""",
+                    (sym,SOURCE,start)).fetchall()
+            receipt["snapshots"][safe(sym)]=[[stamp(t),stamp(tr),stamp(b),str(Decimal(bid)),str(Decimal(ask)),str(Decimal(bs)),
+                        str(Decimal(az)),safe(hold)] for t,tr,b,bid,ask,bs,az,hold in rows]
+        events=[[safe(ev),stamp(t)] for ev,t in db.execute("""select event_type,event_at from paper_events 
+               where event_type in ('A3_FUTURES_PAPER_SOURCE','A3_FUTURES_PAPER_TICK_FAILED') and event_at>=?
+               order by id desc limit 16""",(start,))]
+        receipt["events"]=events
+        transitions=[]
+        for ts,body in db.execute("""SELECT event_at,detail FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                  WHERE event_type='A3_FUTURES_PAPER_SOURCE' and julianday(event_at)>=julianday(?)
+                  ORDER BY julianday(event_at) DESC,id DESC LIMIT 1001""",(start,)):
+            event=json.loads(body)
+            assert set(event["observed_contracts"])<=set(CONTRACTS)
+            transitions.append([stamp(ts),safe(event["state"]),event["observed_contracts"]])
+        receipt["changes"]=transitions
+        receipt["terms"]={k:[str(v.cash_multiplier),str(v.minimum_quantity),str(v.quantity_step),safe(v.paper_margin_policy),
+             str(v.paper_margin_rate)] for k,v in CONTRACTS.items()}
+        receipt["positions"]=[[safe(s),safe(state),stamp(o),stamp(cl),str(Decimal(q)),str(Decimal(marg)),stamp(last)]
+            for s,state,o,cl,q,marg,last in db.execute("""select symbol,status,opened_at,closed_at,quantity,margin_reserved,last_book_at
+             from paper_future_positions where opened_at>=? or closed_at is null or closed_at>=? limit 51""",(start,start))]
+        return receipt
+    observe("a3",futures_read)
+    def dlr_clock():
+        from rc6_futures_visor import CONTRACTS, book_clock_error
+        out=defaultdict(list)
+        faults=Counter()
+        cutoff=0
+        for key,ts,sha,payload in db.execute("""select decision_key,captured_at,payload_sha256,
+            case when length(payload_json)<=524288 then payload_json end from decision_evidence_snapshots
+            where captured_at>=? and (decision_key glob 'futures-dlr-paper-v1:*' or decision_key glob 'PAPER_FUTURE_*'
+            or decision_key glob 'PAPER_ADMISSION:futures-dlr-paper-v1:*') order by captured_at desc limit 36""",(start,)):
+            cutoff+=1
+            if not payload or hashlib.sha256(payload.encode()).hexdigest()!=sha:
+                faults["DIGEST_OR_SIZE"]+=1
+                continue
+            obj=json.loads(payload)
+            q=obj.get("quote_used") or obj.get("quote") or {}
+            symbol=q.get("symbol")
+            if symbol not in CONTRACTS:
+                faults["NO_CONTRACT"]+=1
+                continue
+            ev=q.get("a3_book_evidence") or {}
+            if not ev:
+                faults["NO_ANCHOR"]+=1
+                continue
+            at=datetime.fromisoformat(ts)
+            err=book_clock_error(q,at,book_seconds=int(os.getenv("PAPER_BOOK_MAX_AGE_SECONDS","120")),
+                            trade_seconds=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS","900")))
+            if err:faults[safe(err)]+=1
+            out[symbol].append(dict(ts=stamp(ts),quote_at=stamp(q.get("observed_at")),trade_at=stamp(q.get("trade_at")),
+                book_at=stamp(q.get("book_at")),bid=str(Decimal(str(q["bid"]))),ask=str(Decimal(str(q["ask"]))),
+                size=[str(Decimal(str(q[k]))) for k in ("bid_size","ask_size")],anchor=safe(ev.get("anchor_symbol")),
+                anchor_sequence=ev.get("anchor_sequence"),anchor_trade_at=stamp(ev.get("anchor_trade_at")),
+                anchor_received=stamp(ev.get("anchor_received_at")),sequence=ev.get("sequence"),previous=ev.get("previous_sequence"),
+                release=(obj.get("runtime") or {}).get("git_sha")==sys.argv[1],verdict=safe(err or "CLOCK_VALID"),
+                session=hashlib.sha256(str(ev.get("session")).encode()).hexdigest()[:12]))
+        return dict(checked=cutoff,truncated=cutoff==36,issues=faults,proof=out)
+    observe("dlr",dlr_clock)
+    def dlr_sizing_bound():
+        from rc6_futures_visor import CONTRACTS
+        from rc6_ppi_future_contract_policy import standard_dlr_terms
+        at,cash,equity=db.execute("""SELECT measured_at,cash,equity FROM paper_equity_by_currency WHERE currency='ARS'
+                    ORDER BY id DESC LIMIT 1""").fetchone()
+        capital=min(Decimal(os.getenv("PAPER_INITIAL_CAPITAL_ARS","1000000")),max(Decimal("0"),Decimal(equity)))
+        by_position=capital*Decimal(os.getenv("PAPER_MAX_POSITION_PCT","0.25"))
+        by_total=capital*Decimal(os.getenv("PAPER_MAX_TOTAL_EXPOSURE_PCT","0.60"))
+        by_trade=capital*Decimal(os.getenv("PAPER_RISK_PER_TRADE","0.002"))
+        out=dict(capital=str(capital),position_limit=str(by_position),total_limit=str(by_total),
+            single_risk=str(by_trade),measured=stamp(at),quotes={})
+        for sym,contract in CONTRACTS.items():
+            data=report.get("a3",{}).get("snapshots",{}).get(sym,[])
+            if not data:continue
+            capture,trade,book,bid,ask,bs,az,reason=data[0]
+            notional=contract.notional(Decimal(ask),contract.quantity_step)
+            out["quotes"][sym]=dict(quote=capture,trade=trade,expiry=stamp(standard_dlr_terms(sym,visor=True)["expires_at"]),
+                minimum_before_costs=str(notional),position_possible=by_position>=notional,
+                total_possible=by_total>=notional,cash_possible=Decimal(cash)>=notional)
+        return out
+    observe("dlr_sizing",dlr_sizing_bound)
 
     db.rollback()
     def short_check():

@@ -1,4 +1,4 @@
-name: RC6 join scanner cycles and new PAPER executions in bounded tranches READ_ONLY
+name: RC6 cross-check post-release debt lots DLR contracts and underlying terms READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]
