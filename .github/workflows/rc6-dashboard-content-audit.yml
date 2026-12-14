@@ -1,4 +1,4 @@
-name: RC6 290 verify next native bid after observed Equity signals READ_ONLY
+name: RC6 290 cost both sides of matched signals from audit 136 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
