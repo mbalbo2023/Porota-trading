@@ -180,3 +180,111 @@ def test_exact_session_planner_recovers_funded_acciones_after_cursor_passed_them
             req, focus={"matched": [req]}, feasibility={"active_plan": plan, "feasible": True},
             confirmed_pair=confirmed, cedear_window=(True, ""))
         assert entry["allow_new_openings"] is confirmed
+
+
+def test_shadow_index_reuses_only_one_exact_publication_and_rechecks_each_clock(tmp_path):
+    import json
+    import os
+    import iol_shadow_decision_input_rc6 as adapter
+
+    path = tmp_path / "iol_shadow_latest.json"
+    row = {"symbol": "GGAL", "state": "READY", "captured_at": OPEN.isoformat(),
+           "quote": {"provider_observed_at": OPEN.isoformat(), "last": 100},
+           "primary_comparison": {"source": ["native"]}}
+    data = {"schema_version": 3, "source": "IOL_REST", "progress": {"cycle_id": 2},
+            "symbols": [row, dict(row, symbol="BMA"), dict(row, quote={"last": 55})]}
+    path.write_text(json.dumps(data))
+    def read(symbol, seconds=0):
+        return adapter.read_for_decision(symbol, root=tmp_path, now=OPEN + timedelta(seconds=seconds))
+    before = adapter._index.cache_info()
+    first = read("GGAL")
+    assert first["quote"]["last"] == 100 and first["freshness"] == "FRESH"
+    first["comparison"]["source"].clear()
+    first["coverage"].clear()
+    assert read("BMA")["quote"]["last"] == 100
+    later = read("GGAL", 121)
+    assert later["freshness"] == "STALE" and later["comparison"]["source"] == ["native"]
+    assert later["coverage"]["cycle_id"] == 2
+    assert adapter._index.cache_info().misses == before.misses + 1
+    replacement = tmp_path / "replacement"
+    row["quote"]["last"] = 101
+    replacement.write_text(json.dumps(data))
+    same_time = path.stat().st_mtime_ns
+    os.utime(replacement, ns=(same_time, same_time))
+    assert replacement.stat().st_size == path.stat().st_size
+    os.replace(replacement, path)
+    assert read("GGAL")["quote"]["last"] == 101
+    path.write_text("{")
+    assert read("GGAL")["state"] == "UNAVAILABLE"
+    path.unlink()
+    assert read("GGAL")["state"] == "UNAVAILABLE"
+
+
+def test_hold_evidence_reads_shadow_before_lock_and_commits_atomically(tmp_path, monkeypatch):
+    import sqlite3
+    from decimal import Decimal
+    from be_paper_engine import PaperStore
+    from tests.test_decision_evidence_snapshots_rc6 import quote
+    import iol_shadow_decision_input_rc6 as adapter
+
+    store = PaperStore(tmp_path / "decision.db")
+    reads = []
+    def read(symbol):
+        with sqlite3.connect(store.path, timeout=0) as second:
+            second.execute("BEGIN IMMEDIATE")
+            second.rollback()
+            reads.append(symbol)
+        return {"symbol": symbol, "state": "UNAVAILABLE"}
+    monkeypatch.setattr(adapter, "read_for_decision", read)
+    assert store.record_decision("test-hold", quote(), "HOLD", Decimal("0"), "TEST", {})
+    assert reads == ["GGAL"]
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM decision_evidence_snapshots").fetchone()[0] == 1
+    def reject(*args):
+        raise ValueError("failed freeze")
+    monkeypatch.setattr("be_paper_engine._insert_evidence_snapshot", reject)
+    with pytest.raises(ValueError, match="failed freeze"):
+        store.record_decision("test-fail", quote(), "HOLD", Decimal("0"), "TEST", {})
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM paper_decisions").fetchone()[0] == 1
+
+
+def test_collector_stages_new_batch_until_progress_and_generation_are_ready(tmp_path, monkeypatch):
+    import json
+    from iol_shadow_collector_rc6 import run_batch
+    from scripts import rc6_iol_shadow_collect as collector
+    from tests.test_iol_shadow_collector_rc6 import FakeClient, policy
+
+    monkeypatch.setattr(collector, "DEFAULT_ROOT", tmp_path)
+    path = tmp_path / "iol_shadow_latest.json"
+    path.write_text('{"progress": {"cycle_id": 1}}')
+    batch = run_batch(["YPFD"], FakeClient(), root=tmp_path, policy=policy(), publish_cache=False)
+    assert json.loads(path.read_text()) == {"progress": {"cycle_id": 1}}
+    cycle = collector._commit_rotation(["YPFD"], "abc", 0, ["YPFD"], {"cycle_id": 2}, persist=False)
+    assert not (tmp_path / "iol_shadow_rotation.json").exists()
+    collector._publish_progress(["YPFD"], ["YPFD"], "OBSERVER_OPERATIONAL_CATALOG", "abc", cycle, {}, batch)
+    snapshot = json.loads(path.read_text())
+    assert snapshot["progress"]["cycle_id"] == 2 and snapshot["symbols"][0]["symbol"] == "YPFD"
+
+
+@pytest.mark.parametrize("currency,links,reason", [
+    ("USD_MEP", None, "LINKS_ABSENT"),
+    ("USD_CCL", [], "LINKS_INVALID"),
+    ("USD_MEP", {"cable": "OTHER"}, "LINK_MISSING"),
+    ("USD_CCL", {"cable": "OTHER"}, "LINK_MISMATCH"),
+    ("USD_CCL", {"cable": "AAA", "dollar": "AAA"}, "LINK_DUPLICATE"),
+])
+def test_dollar_venue_holds_keep_only_bounded_reason_digest_and_clock(currency, links, reason):
+    from rc6_iol_market_data import IOLMarketReader
+    from rc6_ppi_shared_feed import _sha
+    key = ("AAA", "ACCIONES", "BYMA", currency, "A-24HS")
+    asset = {"symbol": key[0], "market": "BCBA", "currency": "USD", "type": "ACCIONES",
+             "related_symbols": links, "unrelated": "private"}
+    def capture(endpoint, identity):
+        assert endpoint == "asset" and identity == key
+        return asset, OPEN
+    reader = IOLMarketReader(None, capture=capture, gateway_evidence=True)
+    with pytest.raises(IOLRestError, match="IOL_ASSET_DOLLAR_VENUE_UNVERIFIED") as veto:
+        reader.observe(key)
+    assert veto.value.scanner_evidence == {"venue_reason": reason, "asset_sha256": _sha(asset),
+        "asset_at": OPEN.isoformat(), "venue_field": "dollar" if currency == "USD_MEP" else "cable"}

@@ -271,7 +271,8 @@ def _rotation(universe: list[str], fingerprint: str, source: str | None = None) 
     return selected, start, state
 
 
-def _commit_rotation(universe: list[str], fingerprint: str, start: int, selected: list[str], state: dict[str, Any]) -> dict[str, Any]:
+def _commit_rotation(universe: list[str], fingerprint: str, start: int, selected: list[str],
+                     state: dict[str, Any], *, persist=True) -> dict[str, Any]:
     seen = {str(x).upper() for x in state.get("seen", [])}
     background_count = int(state.get("background_count") or 0)
     # run_batch records an outcome for every selected symbol before returning;
@@ -295,7 +296,8 @@ def _commit_rotation(universe: list[str], fingerprint: str, start: int, selected
         "release": state.get("release"),
         "universe_source": state.get("universe_source"),
     }
-    _atomic_json(DEFAULT_ROOT / "iol_shadow_rotation.json", committed)
+    if persist:
+        _atomic_json(DEFAULT_ROOT / "iol_shadow_rotation.json", committed)
     return committed
 
 def _parse_time(value: Any) -> datetime | None:
@@ -448,9 +450,11 @@ def _publish_validation(path, payload):
     _atomic_json(path.with_name(validation.IOL_REVIEW), {**receipt, "sha256": digest(receipt)})
 
 
-def _publish_progress(universe: list[str] | int, batch: list[str], source: str, fingerprint: str, cycle: dict[str, Any], primary_contract: dict[str, Any]) -> dict[str, Any]:
+def _publish_progress(universe: list[str] | int, batch: list[str], source: str, fingerprint: str,
+                      cycle: dict[str, Any], primary_contract: dict[str, Any], payload=None) -> dict[str, Any]:
     path = DEFAULT_ROOT / "iol_shadow_latest.json"
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    if payload is None:
+        payload = json.loads(path.read_text(encoding="utf-8"))
     rows = payload.get("symbols") if isinstance(payload.get("symbols"), list) else []
     by_symbol = {str(row.get("symbol") or "").upper(): row for row in rows if isinstance(row, dict)}
     scope = universe if isinstance(universe, list) else list(cycle.get("seen", []))
@@ -697,15 +701,19 @@ def main(now: datetime | None = None) -> int:
         if used:
             batch = batch[:-1]
             prior_cycle["background_count"] -= 1
-    run_batch(batch, client, root=DEFAULT_ROOT, primary_last_by_symbol=primary, policy=policy)
+    # A raw batch lacks the generation, exact universe and release binding.
+    # Keep the last complete publication visible until its replacement is ready.
+    collected = run_batch(batch, client, root=DEFAULT_ROOT, primary_last_by_symbol=primary,
+                          policy=policy, publish_cache=False)
     if not exact_t1:
         if not family_first:
             family_reference_state = _collect_family_references(client, now=now)
         prior_cycle["family_first"] = not next_family
 
     _publish_asset_evidence(client, now=now, assess=not exact_t1)
-    cycle = _commit_rotation(universe, fingerprint, rotation_start, batch, prior_cycle)
-    payload = _publish_progress(universe, batch, universe_source, fingerprint, cycle, primary_contract)
+    cycle = _commit_rotation(universe, fingerprint, rotation_start, batch, prior_cycle, persist=False)
+    payload = _publish_progress(universe, batch, universe_source, fingerprint, cycle, primary_contract, collected)
+    _atomic_json(DEFAULT_ROOT / "iol_shadow_rotation.json", cycle)
     ppi_rows = []
     for symbol, quote in primary.items():
         row = dict(quote) if isinstance(quote, dict) else {"last": quote}
