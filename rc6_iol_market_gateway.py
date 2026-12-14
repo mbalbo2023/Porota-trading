@@ -77,7 +77,11 @@ TRADE_POOL_COUNTS = ("catalog_transport_keys", "continuous_desired", "continuous
                      "rotating_desired", "rotating_subscribed", "open_connections",
                      "accepted_trade_frames_total", "accepted_quote_frames_total", "rotating_eligible",
                      "rotating_sweep_acknowledged", "rotating_sweeps_completed",
-                     "rotating_last_full_acknowledged", "rotating_last_full_seconds", "rotating_rejected")
+                     "rotating_last_full_acknowledged", "rotating_last_full_seconds", "rotating_rejected",
+                     "protected_desired", "protected_subscribed", "live_candidates", "live_subscribed",
+                     "live_eligible", "live_rejected",
+                     "live_sweep_acknowledged", "live_sweeps_completed", "live_last_full_acknowledged",
+                     "live_last_full_seconds", "rotating_sockets", "retained_for_continuity")
 TRADE_POOL_STATES = frozenset({"WAITING_FOR_SESSION", "WAITING_FOR_SCANNER", "WAITING_FOR_BEARER",
                                "SUBSCRIBING", "SUBSCRIBED", "DEGRADED"})
 TRADE_POOL_REASONS = frozenset({"", "IOL_WS_ROTATION_CAPACITY", "IOL_WS_RATE_LIMITED", "IOL_WS_FORBIDDEN",
@@ -272,7 +276,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
 
     def __init__(self, rest, *, allowed, socket_path, supervisor_pid, clock=None, trade_stream=None,
                  opened=(), scheduled_references=False, reference_allowed=None, verified_t1=(),
-                 collector_slots_per_minute=0, daily_only=()):
+                 collector_slots_per_minute=0, daily_only=(), live_candidates=()):
         if (not isinstance(rest, IOLRestReadOnly) or not isinstance(rest.governor, RateGovernor)
                 or rest.governor.max_wait_seconds is None
                 or rest.governor.max_wait_seconds >= NATIVE_RPC_WAIT_SECONDS):
@@ -289,6 +293,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._reference_repo_terms = {}
         self._scope = None
         self._scope_lock = Lock()
+        self._live_candidates = frozenset()
         self._last_scanner_attempts = {}
         self._last_scanner_books = {}
         self._last_unfunded_trade = {}
@@ -298,7 +303,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._scanner_wire = None
         self.trade_stream = trade_stream
         self.refresh_scope(allowed, opened=opened, reference_allowed=reference_allowed,
-                           verified_t1=verified_t1, daily_only=daily_only)
+                           verified_t1=verified_t1, daily_only=daily_only, live_candidates=live_candidates)
         # The effective rate can change within the minute. Expire by native
         # attempt time so a previous rate cannot evict still-active EXIT reads.
         self._wire = deque()
@@ -317,10 +322,13 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
     def allowed(self):
         return self._scope.allowed
 
-    def refresh_scope(self, allowed, *, opened=(), reference_allowed=None, verified_t1=(), daily_only=()):
+    def refresh_scope(self, allowed, *, opened=(), reference_allowed=None, verified_t1=(), daily_only=(),
+                      live_candidates=()):
         if set(allowed) != set(ROLE_PRIORITIES):
             raise ValueError("IOL_GATEWAY_ROLE_SCOPE_REQUIRED")
         scoped = {role: frozenset(_identity(key) for key in keys) for role, keys in allowed.items()}
+        # Ranking information only. It can neither extend the read scope nor resolve a collision.
+        live_candidates = scoped["scanner"].intersection(map(_identity, live_candidates))
         opened = tuple(sorted(_identity(key) for key in opened))
         scoped["exit_reader"] |= frozenset(opened)
         references = scoped["scanner"] if reference_allowed is None else frozenset(
@@ -336,6 +344,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             with self._scope_lock:
                 if previous.state != "CURRENT":
                     self._scope = replace(previous, state="CURRENT")
+                # A ranking refresh must not invalidate in-flight EXIT and daily reads.
+                self._live_candidates = live_candidates
                 self._sync_trade_catalog()
             return
         by_transport = defaultdict(list)
@@ -363,6 +373,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             self._scope = _CatalogScope(scoped, references, verified_t1, dict(reference_symbols), stream_keys, stream_identities,
                                         exit_round_calls, planned_exit_calls, opened, opened_digest, revision,
                                         daily_only, dict(daily_symbols))
+            self._live_candidates = live_candidates
             self._assets.clear()
             if previous is not None and self.trade_stream is not None:
                 retired = {key for key, identity in previous.stream_identities.items()
@@ -376,6 +387,13 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             self._sync_trade_catalog()
 
     def _sync_trade_catalog(self):
+        schedule = getattr(self.trade_stream, "sync_market_catalog", None)
+        if callable(schedule):
+            scope = self._scope
+            schedule(scope.stream_identities,
+                     opened=(scope.stream_keys[k] for k in scope.opened if k in scope.stream_keys),
+                     live_candidates=(scope.stream_keys[k] for k in self._live_candidates if k in scope.stream_keys))
+            return
         sync = getattr(self.trade_stream, "sync_catalog", None)
         if callable(sync):
             sync(self._scope.stream_identities)
@@ -970,8 +988,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         except (ValueError, TypeError, OSError):
             return wire_response("IOL_GATEWAY_MARKET_PAYLOAD_INVALID")
         finally:
-            if (consumer == "scanner" and endpoint in ("quote", "depth")
-                    and self._rest.wire_attempts > before):
+            # An asset rejection consumed a turn too. Do not charge an OAuth-only
+            # failure, cache hit or a reservation denied before the wire.
+            if (consumer == "scanner" and endpoint in ROLE_ENDPOINTS["scanner"]
+                    and self._rest.wire_attempts - before > self._rest.oauth_attempts - oauth_before):
                 with self._scope_lock:
                     if identity in self._scope.stream_keys:
                         self._last_scanner_attempts[identity] = time.monotonic_ns()
@@ -1041,10 +1061,15 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             stream_keys = self._scope.stream_keys
             keys = tuple(dict.fromkeys(stream_keys[identity] for identity in identities if identity in stream_keys))
             if not keys:
-                return self._response("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
-            if self.trade_stream is None:
-                return self._response("IOL_TRADE_STREAM_NOT_READY")
-            self.trade_stream.want_many(keys)
+                error = "IOL_GATEWAY_IDENTITY_SCOPE_DENIED"
+            elif self.trade_stream is None:
+                error = "IOL_TRADE_STREAM_NOT_READY"
+            else:
+                error = None
+                self.trade_stream.want_many(keys)
+        # Status measures the protected EXIT budget under this same lock.
+        if error:
+            return self._response(error)
         return self._response("OK", scheduled_subscriptions=len(keys))
 
     def _trade_coverage(self, identities):
@@ -1084,7 +1109,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         with self._scope_lock:
             scope = self._scope
             if scope.state != "CURRENT":
-                return self._response("IOL_GATEWAY_CATALOG_SCOPE_UNVERIFIED")
+                raise IOLRestError("IOL_GATEWAY_CATALOG_SCOPE_UNVERIFIED")
             samples = recent() if callable(recent) else ()
             checked_at = aware_datetime(self._clock())
             for key, sample in samples:
@@ -1112,19 +1137,37 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             ranking = {
                 identity: (scalping and identity not in native_spans,
                            scalping and self._last_scanner_books.get(identity, 0) < recent_book_floor,
-                           self._last_scanner_books.get(identity, 0),
-                           self._last_scanner_attempts.get(identity, 0),
+                           max(self._last_scanner_books.get(identity, 0),
+                               self._last_scanner_attempts.get(identity, 0)),
                            bbo.get("spread_bps", inf),
                            -trade_at.timestamp(), identity)
                 for identity, (trade_at, _, bbo) in observations.items()
             }
             ordered = sorted(observations, key=ranking.get)
+            if not scalping and self._live_candidates:
+                # Keep an opportunity for each family even if the IPC envelope
+                # fills with equities. T/Q is a reason to seek the REST pair,
+                # never evidence of a book. A recent failed asset yields its turn.
+                ordered.sort(key=lambda k: (k not in scope.opened,
+                    k in self._last_scanner_attempts and self._last_scanner_attempts[k] >= recent_book_floor,
+                    k not in self._live_candidates, not observations[k][2]))
+                family_seen = set()
+                first, rest = [], []
+                for key in ordered:
+                    if key in scope.opened or key[1] not in family_seen:
+                        first.append(key)
+                    else:
+                        rest.append(key)
+                    if key not in scope.opened:
+                        family_seen.add(key[1])
+                ordered = first + rest
             if not scalping and native_spans:
                 # Reuse one normal confirmation slot for a mature stream
                 # window. Keep the original ordering for the rest of the scan.
                 next_window = min(native_spans, key=ranking.get)
                 ordered.remove(next_window)
-                ordered.insert(0, next_window)
+                ordered.insert(0 if next_window in scope.opened else
+                               sum(key in scope.opened for key in ordered), next_window)
         rows = [{"identity": list(identity), "state": "TRADE_OBSERVED",
                  "trade_at": observations[identity][0].isoformat(),
                  "received_at": observations[identity][1].isoformat(), **observations[identity][2],
@@ -1183,7 +1226,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             transport = scope.stream_keys.get(identity)
             if (scope.state != "CURRENT" or identity[1] not in EQUITY_FAMILIES
                     or transport is None or scope.stream_identities.get(transport) != identity):
-                return self._response("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
+                raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
             series = getattr(self.trade_stream, "trade_series", None)
             trades = list(series(transport)) if callable(series) else []
         proof = {"provider": SOURCE, "session_generation": self._generation,

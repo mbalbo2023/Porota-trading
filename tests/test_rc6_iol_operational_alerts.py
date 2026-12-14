@@ -42,6 +42,32 @@ def notices(store):
         return c.execute('SELECT * FROM paper_notification_outbox ORDER BY id').fetchall()
 
 
+def test_busy_scanner_health_cannot_kill_dispatch_or_claim_a_recovery(store, monkeypatch, capsys):
+    import json
+    import time
+    import sqlite3
+
+    pair(store, monkeypatch, 0)
+    observe(store, monkeypatch, AUTH, 'ROJO', 2)
+    with store.connect() as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        start = time.monotonic()
+        assert observer._health(store, AUTH, "VERDE", "PRIVATE", "IOL REST", success=True) is False
+        assert time.monotonic() - start < 2
+        logged = json.loads(capsys.readouterr().err)
+        assert logged["event"] == "SCANNER_HEALTH_DEFERRED" and logged["persisted"] is False
+        assert "PRIVATE" not in str(logged)
+        assert blocker.execute("SELECT state FROM api_health WHERE component=?", (AUTH,)).fetchone()[0] == "ROJO"
+    pair(store, monkeypatch, 3)
+    assert [r["kind"] for r in notices(store)] == [RED]
+    pair(store, monkeypatch, 5)
+    assert [r["kind"] for r in notices(store)] == [RED, RECOVERY]
+    with store.connect() as c:
+        c.execute("DROP TABLE api_health")
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        observe(store, monkeypatch, AUTH, 'ROJO', 7)
+
+
 def test_iol_incident_survives_restart_and_recovers_once(store, monkeypatch):
     pair(store, monkeypatch, 0)
     observe(store, monkeypatch, AUTH, 'ROJO', 2)

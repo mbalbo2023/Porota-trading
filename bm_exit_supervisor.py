@@ -5,8 +5,9 @@ import os
 import re
 import sqlite3
 import stat
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 from bs_instrument_contracts import aware_datetime, decimal_value, family_name, utc_microseconds
@@ -86,46 +87,58 @@ def init_schema(store):
         """)
 
 
-def admission_error(store, at, max_silence_seconds=20, *, evidence=None):
-    with store.connect() as c:
-        c.execute("BEGIN")
+def admission_error(store, at, max_silence_seconds=20, *, evidence=None, connection=None):
+    """Explicit event instants must never advance to the current wall clock."""
+    return admission_at_snapshot(store, lambda: at, max_silence_seconds,
+                                 evidence=evidence, connection=connection)[1]
+
+
+def admission_at_snapshot(store, clock_fn, max_silence_seconds=20, *, evidence=None, connection=None):
+    """Pin both EXIT rows before sampling the broker's single admission clock.
+
+    SQLite BEGIN is deferred until the first read. A live READY can commit while
+    the broker opens its connection. A locked BUY reuses its own transaction.
+    """
+    with closing(store.connect()) if connection is None else nullcontext(connection) as c:
+        if connection is None:
+            c.execute("BEGIN")
+        elif not c.in_transaction:
+            raise ValueError("EXIT_ADMISSION_TRANSACTION_REQUIRED")
         health = c.execute("SELECT * FROM paper_supervisor_state WHERE id=1").fetchone()
-        if evidence is not None:
-            evidence.update(evaluated_at=at, max_silence_seconds=max_silence_seconds,
-                            supervisor_state=health["state"] if health else None,
-                            supervisor_heartbeat_at=health["heartbeat_at"] if health else None)
-        if not health or health["state"] != "RUNNING":
-            return "EXIT_SUPERVISOR_UNAVAILABLE"
-        try:
-            age = (utc_microseconds(at) - utc_microseconds(health["heartbeat_at"])) / 1_000_000
-            if not 0 <= age <= max_silence_seconds:
-                return "EXIT_SUPERVISOR_STALE"
-        except (ValueError, TypeError):
-            return "EXIT_SUPERVISOR_INVALID_CLOCK"
         reader = c.execute("SELECT * FROM paper_exit_reader_state WHERE id=1").fetchone()
+        at = clock_fn()
         if evidence is not None:
-            evidence.update(reader_state=reader["state"] if reader else None,
+            evidence.update(evaluated_at=at.isoformat() if isinstance(at, datetime) else at,
+                            max_silence_seconds=max_silence_seconds,
+                            supervisor_state=health["state"] if health else None,
+                            supervisor_heartbeat_at=health["heartbeat_at"] if health else None,
+                            reader_state=reader["state"] if reader else None,
                             reader_heartbeat_at=reader["heartbeat_at"] if reader else None,
                             reader_detail=reader["detail"] if reader else "Sin fila del lector de salidas.")
-        if not reader or reader["state"] != "READY":
-            return "EXIT_READER_UNAVAILABLE"
-        try:
-            age = (utc_microseconds(at) - utc_microseconds(reader["heartbeat_at"])) / 1_000_000
-            if not 0 <= age <= max_silence_seconds:
-                return "EXIT_READER_STALE"
-        except (ValueError, TypeError):
-            return "EXIT_READER_INVALID_CLOCK"
+        for role, row, ready in (("SUPERVISOR", health, "RUNNING"), ("READER", reader, "READY")):
+            if not row or row["state"] != ready:
+                return at, f"EXIT_{role}_UNAVAILABLE"
+            try:
+                age_us = utc_microseconds(at) - utc_microseconds(row["heartbeat_at"])
+                if evidence is not None:
+                    evidence[role.lower() + "_age_us"] = age_us
+                if age_us < 0:
+                    return at, f"EXIT_{role}_FUTURE"
+                if not age_us <= max_silence_seconds * 1_000_000:
+                    return at, f"EXIT_{role}_STALE"
+            except (ValueError, TypeError):
+                return at, f"EXIT_{role}_INVALID_CLOCK"
         if iol_exit_proof_required():
             if why := _iol_reader_proof_error(c, store, reader["detail"], at):
-                return why
+                return at, why
         if c.execute("""SELECT 1 FROM paper_positions p LEFT JOIN paper_exit_intents x USING(paper_id)
           WHERE p.status='OPEN' AND (x.state IS NULL OR x.state<>'OPEN') LIMIT 1""").fetchone():
-            return "OPEN_POSITION_NEEDS_SUPERVISION_OR_EXIT"
+            return at, "OPEN_POSITION_NEEDS_SUPERVISION_OR_EXIT"
         if c.execute("""SELECT 1 FROM paper_future_positions p
           LEFT JOIN paper_future_exit_intents x USING(lifecycle_id)
           WHERE p.status='ACTIVE' AND (x.state IS NULL OR x.state<>'OPEN') LIMIT 1""").fetchone():
-            return "OPEN_FUTURE_NEEDS_SUPERVISION_OR_EXIT"
-    return ""
+            return at, "OPEN_FUTURE_NEEDS_SUPERVISION_OR_EXIT"
+    return at, ""
 
 
 @dataclass(frozen=True)

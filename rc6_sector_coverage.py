@@ -212,6 +212,46 @@ def _census(now, inventory, scanner, references, mapping, physical, routes, caus
                 daily_series=len(wires)-len(ambiguous), paper_entry_authority=False)
 
 
+class StreamCandidateHints:
+    """Bounded, read-only scheduling hints. Never a grant to trade or a filter on EXIT."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.candidates = frozenset()
+        self._keys = self._as_of = None
+
+    def refresh(self, store, inventory, scanner, now):
+        from datetime import timedelta, timezone
+        from es_policy_context_rc6 import _explicit_sector_map
+        from rc6_fixed_income_paper_model import reference_snapshot
+        from rc6_iol_market_gateway import SCANNER_ASSET_TTL_SECONDS
+
+        art = timezone(timedelta(hours=-3))
+        if (self._keys == scanner and self._as_of is not None
+                and self._as_of <= now < self._as_of + timedelta(seconds=SCANNER_ASSET_TTL_SECONDS)
+                and now.astimezone(art).date() == self._as_of.astimezone(art).date()):
+            return
+        # Use the catalogue already read by the owner. Close SQLite before
+        # resolving any cash flows. No prices, scanner permissions or previous
+        # market observations are reused here.
+        with closing(store.connect()) as db:
+            mapping = _explicit_sector_map(db, at=now)
+        try:
+            debt_input = reference_snapshot(store)
+        except ValueError:
+            debt_input = None
+        parents = defaultdict(list)
+        for key in scanner:
+            if key[1] in {"ACCIONES", "CEDEARS"}:
+                parents[key[0]].append(key)
+        unambiguous = scanner.difference(_stream_holds(scanner))
+        candidates = frozenset(key for key in unambiguous if
+            _scan_row(key, inventory[key], mapping, now, parents, debt_input)["entry"] == "REQUIRES_LIVE_GATES")
+        self._keys, self._as_of, self.candidates = scanner, now, candidates
+
+
 def snapshot(db_path, now):
     """Census with the same production selectors. No broker, write or order path."""
     from bu_instrument_catalog import iol_spot_catalog

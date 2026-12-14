@@ -23,9 +23,16 @@ EXIT_REASONS = {
 EXIT_PRICE_STATE = {**EXIT_REASONS, "WITHIN_THRESHOLDS": "Bid dentro de los umbrales",
                     "BOOK_UNAVAILABLE": "La ronda no acreditó un libro válido",
                     "THRESHOLDS_UNVERIFIED": "Umbrales sin verificar"}
+NO_SIGNAL_BUDGET = dict.fromkeys(
+    ("COLD_DISCOVERY_NO_SIGNAL_BUDGET", "OBSERVATION_NO_SIGNAL_BUDGET"),
+    "Observación sin presupuesto de señal. La variante quedó fuera del turno de entrada PAPER del escáner.",
+)
 HOLD_REASONS = {
+    **NO_SIGNAL_BUDGET,
     "EXIT_READER_UNAVAILABLE": "El lector de salidas no estaba disponible para admitir nuevas posiciones",
     "EXIT_READER_STALE": "Venció el latido del lector de salidas",
+    "EXIT_READER_FUTURE": "El latido del lector de salidas es posterior al control de admisión",
+    "EXIT_SUPERVISOR_FUTURE": "El latido del supervisor de salidas es posterior al control de admisión",
     "EXIT_READER_INVALID_CLOCK": "El reloj del lector de salidas no permitió acreditar el latido",
     "EXIT_READER_COVERAGE_UNVERIFIED": "Falta el recibo de cobertura del lector de salidas",
     "EXIT_READER_COVERAGE_EXPIRED": "Venció la cobertura acreditada de los libros de salida",
@@ -33,13 +40,12 @@ HOLD_REASONS = {
     "EXIT_READER_PORTFOLIO_CHANGED": "La cartera cambió desde la última ronda de salidas",
     "SIGNAL_EVENT_SPAN_INSUFFICIENT": "Los negocios observados cubrieron menos tiempo del requerido",
     "BASELINE_SCORE_THRESHOLD": "El puntaje quedó debajo del umbral de la estrategia",
-    "COLD_DISCOVERY_NO_SIGNAL_BUDGET": "La variante quedó fuera del turno de entrada PAPER del scanner.",
     "SCANNER_INFEASIBLE": "El plan del scanner quedó sin capacidad acreditada para entradas PAPER.",
     "IOL_SIGNAL_OBSERVATION_PAIR_UNVERIFIED": "El lote asignó cupo de observación. Faltó confirmar un par fresco de negocio y libro para evaluar la señal.",
     "IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY": "El par fresco se evaluó en un turno de observación IOL.",
 }
 OBSERVATION_REASONS = {"IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY", "IOL_SIGNAL_OBSERVATION_PAIR_UNVERIFIED"}
-SCANNER_OPENING_REASONS = {"COLD_DISCOVERY_NO_SIGNAL_BUDGET", "SCANNER_INFEASIBLE"}
+SCANNER_OPENING_REASONS = {*NO_SIGNAL_BUDGET, "SCANNER_INFEASIBLE"}
 
 
 def object_terms(value):
@@ -165,6 +171,9 @@ def decision_terms(row, facts, gate, pit, *, frozen_quote=None):
     inputs = object_terms(pit.get("inputs_used"))
     if row.get("action") == "HOLD" and gate_reason in OBSERVATION_REASONS:
         _observation_terms(row, gate_reason, inputs if trusted else {})
+    elif row.get("action") == "HOLD" and gate_reason in NO_SIGNAL_BUDGET:
+        row.update(result_display="OBSERVATION_ONLY", first_filter=NO_SIGNAL_BUDGET[gate_reason],
+                   signal="NOT_EVALUATED", score=None, score_reason="Sin turno para evaluar la señal de entrada.")
     elif row.get("action") == "HOLD" and values[1] in {"BONOS", "LETRAS", "OBLIGACIONES"}:
         _fixed_income_hold_terms(row, facts, gate_reason)
     retained = facts.get("exit_admission") or inputs.get("exit_admission")

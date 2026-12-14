@@ -421,6 +421,33 @@ def _primary_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     return {}, {"state": "UNAVAILABLE", "provider_available": None, "reason": "PRIMARY_CACHE_AND_SQLITE_NOT_FOUND"}
 
 
+def _publish_validation(path, payload):
+    """Project the in-memory SHADOW publication, never a second market read."""
+    import rc6_validation_dynamic as validation
+    from rc6_dynamic_universe.common import digest
+    from rc6_validation_runtime import technical_observations
+
+    data = path.parent.parent
+    if Path(DEFAULT_DB).parent.parent != data:
+        return
+    publication = validation.iol_cache_identity(path)
+    # A busy observer must not stall collection or earn an M1 credit.
+    observer = validation._observer_evidence(DEFAULT_DB, timeout=0)
+    now = datetime.now(timezone.utc)
+    marker = bind_deploy(data, build=os.getenv("POROTA_BUILD_SHA"),
+                         tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"), now=now)
+    if marker.get("market_provider") != "IOL_REST":
+        return
+    coverage = validation.iol_coverage_from_payload(payload, now=now, release=marker)
+    if coverage.get("status") != "OBSERVADO":
+        return
+    receipt = {"schema": validation.IOL_REVIEW_SCHEMA, "evaluated_at": now.isoformat(),
+               "release": {k: marker[k] for k in IDENTITY}, "publication": publication,
+               "entry_authority": False, "coverage": coverage,
+               "safety": technical_observations(data, observer, marker, now)["M1"]}
+    _atomic_json(path.with_name(validation.IOL_REVIEW), {**receipt, "sha256": digest(receipt)})
+
+
 def _publish_progress(universe: list[str] | int, batch: list[str], source: str, fingerprint: str, cycle: dict[str, Any], primary_contract: dict[str, Any]) -> dict[str, Any]:
     path = DEFAULT_ROOT / "iol_shadow_latest.json"
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -496,6 +523,13 @@ def _publish_progress(universe: list[str] | int, batch: list[str], source: str, 
     payload["primary_comparison_contract"] = primary_contract
     payload["telemetry"] = {**telemetry, "ready_total": ready, "last_batch_size": len(batch)}
     _atomic_json(path, payload)
+    if rest and cycle.get("release"):
+        try:
+            _publish_validation(path, payload)
+        except Exception as exc:
+            # Keep the original cache, rotation, consolidation and wire budget
+            # independent of this optional proof. Never log provider payloads.
+            print("IOL_SHADOW_VALIDATION=UNAVAILABLE REASON=" + type(exc).__name__)
     return payload
 
 def _publish_asset_evidence(client, *, now=None, assess=False):

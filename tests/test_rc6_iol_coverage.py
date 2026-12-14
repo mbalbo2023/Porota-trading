@@ -10,6 +10,65 @@ def key(index, family="ACCIONES"):
 BUDGET = {"scanner_batch_limit": 12, "scanner_calls_per_instrument": 3, "batches_per_minute": 1}
 
 
+def test_funded_discovery_precedes_ordinary_reads_but_preserves_exit_mature_and_signal_turns():
+    from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
+
+    at = "2026-12-14T14:00:00+00:00"
+    exact = {(k[0], k[1], k[4]): k for k in map(key, range(5))}
+    opened, recurring, mature, hot, cold = exact
+    trades = [{"identity": exact[request], "state": "TRADE_OBSERVED", "trade_at": at,
+               "received_at": at, "quote_at": at, "spread_bps": 12, "scalping_span": request == mature}
+              for request in (recurring, mature, hot)]
+    plan = {"pinned": [opened], "cold": [cold], "opening_identities": [opened, recurring],
+            "warm_slots": 1, "feasible": True,
+            "iol_adaptive_batch": {"dispatch_limit": len(exact), "requested_discovery": 1}}
+    chosen = prioritize_ws_reads(tuple(exact), plan, exact, [opened], trades, at=at)
+    assert chosen == (opened, mature, cold, recurring, hot)
+    assert [scope["request"] for scope in plan["read_scopes"]] == list(chosen)
+    assert plan["read_scopes"][2]["priority"] == "DISCOVERY"
+    assert plan["iol_recurring_turns"] == [recurring]
+    assert plan["iol_signal_observation"] == [mature, hot]
+    assert plan["iol_signal_budget"]["slots"] == 1
+
+
+def test_funded_discovery_tracks_the_replacement_and_does_not_resurrect_a_missing_turn():
+    from rc6_dynamic_universe.iol_coverage import follow_fresh_discovery, prioritize_funded_discovery
+
+    exact = {(k[0], k[1], k[4]): k for k in map(key, range(5))}
+    opened, hot, cold, pending, observed = exact
+    coverage = {"priority": (exact[hot], exact[cold]), "discovery": (exact[pending], exact[observed])}
+    plan = {"cold": [cold], "warm": [], "pinned": [opened], "opening_identities": [],
+            "iol_family_rechecks": [{"identity": exact[pending]}],
+            "read_scopes": [{"request": hot, "identity": exact[hot], "priority": "HOT"},
+                            {"request": cold, "identity": exact[cold], "priority": "DISCOVERY",
+                             "catalog_digest": "old"}],
+            "next_iol_subscriptions": [], "feasible": True, "warm_slots": 0,
+            "iol_adaptive_batch": {"dispatch_limit": 3, "requested_discovery": 1}}
+    states = {exact[pending]: "TRADE_FRESH", exact[observed]: "TRADE_FRESH"}
+    assert follow_fresh_discovery(plan, coverage, states) == (cold, observed)
+    assert prioritize_funded_discovery((hot, opened, observed), plan) == (opened, observed, hot)
+    assert plan["read_scopes"][0] == {"request": observed, "identity": exact[observed], "priority": "DISCOVERY"}
+    assert prioritize_funded_discovery((opened, hot), plan) == (opened, hot)
+    plan["iol_adaptive_batch"]["reserved_discovery"] = 0
+    assert prioritize_funded_discovery((opened, hot, observed), plan) == (opened, hot, observed)
+    plan["iol_adaptive_batch"]["reserved_discovery"] = 1
+    plan["iol_adaptive_batch"]["requested_discovery"] = 0
+    assert prioritize_funded_discovery((opened, hot, observed), plan) == (opened, hot, observed)
+
+
+def test_observation_and_legacy_cold_budget_veto_keep_the_actual_exclusion():
+    from rc6_dynamic_universe.iol_coverage import scanner_turns
+
+    identity = key(1)
+    request = identity[0], identity[1], identity[4]
+    plan = {"iol_equity_exclusions": [{"identity": identity, "reason": "IOL_PAPER_NO_REPLACEABLE_SLOT"}]}
+    for reason in ("OBSERVATION_NO_SIGNAL_BUDGET", "COLD_DISCOVERY_NO_SIGNAL_BUDGET"):
+        row = {"identity": identity, "request": request, "priority": "WARM", "stage": "PAPER_ENTRY",
+               "scanner_reason": reason, "reason": reason, "observation_only": True, "allow_new_openings": False}
+        assert scanner_turns([row], plan)["ACCIONES"] == {"OBSERVATION_ONLY": 1}
+        assert row["first_veto"] == reason and row["budget_cause"] == "IOL_PAPER_NO_REPLACEABLE_SLOT"
+
+
 def test_sampled_trades_count_blocked_mature_events_and_only_their_exact_pairs():
     from datetime import datetime, timedelta, timezone
 

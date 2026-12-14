@@ -10,10 +10,12 @@ from co_market_sessions_hf6 import byma_paper_spot_phase
 from rc6_scheduler_snapshot import freshness_budget, instant, scheduled_export_published, systemd_clock
 
 from .components import PAGE_REASONS, clock_text
+from .paper_evidence import NO_SIGNAL_BUDGET
 from .projection import Page, UNKNOWN, age, freshness, json_object, contract_labels, utc_clock, validated_metrics
 
 
 SELECTION_REASONS = {
+    **NO_SIGNAL_BUDGET,
     "DISCOVERY_ONLY": "La variante continúa en observación inicial.",
     "WARMUP_INCOMPLETE": "Faltan muestras para completar la ventana.",
     "DEPTH_NO_VERIFICADO": "El libro no acredita profundidad utilizable.",
@@ -100,6 +102,7 @@ FAMILY_MOTORS = {
     "FUTUROS": "Mercado A3 y margen por contrato",
 }
 PAPER_FAMILY_REASONS = {
+    **NO_SIGNAL_BUDGET,
     "BASELINE_SCORE_THRESHOLD": "La señal quedó por debajo del umbral",
     "CEDEAR_UNDERLYING_US_PREOPEN": "El subyacente todavía está en preapertura",
     "FI_EVIDENCE_RELEASE_PIN_MISSING": "Falta el manifiesto aprobado de renta fija",
@@ -116,20 +119,18 @@ PAPER_FAMILY_REASONS = {
 }
 
 
-def paper_family_activity(p):
+def paper_family_scan(p):
     """Use the latest finished IOL cycle for the running release, including partial cuts."""
     phase = byma_paper_spot_phase(p.now)
-    inventory = family_catalog_counts(p)
     cycle = {}
     scan = {}
-    decisions = {}
     note = "El escáner publica el próximo corte durante la rueda."
     columns = {"id", "started_at", "finished_at", "detail"}
     if phase == "OPEN" and columns <= p.store.columns("universe_cycle_metrics"):
         cycle = next(iter(p.store.query("""SELECT started_at, finished_at,
             CASE WHEN length(CAST(detail AS BLOB)) <= 262144 THEN detail END AS detail
             FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1""")), {})
-        detail = cycle.get("detail") or ""
+        detail = cycle.get("detail") if isinstance(cycle.get("detail"), str) else ""
         try:
             payload = json.loads(detail[detail.index("{"):])
             scan = payload.get("paper_family_scan", {}) if isinstance(payload, dict) else {}
@@ -145,9 +146,17 @@ def paper_family_activity(p):
         if scan:
             note = ("Último ciclo completo del escáner IOL. Los pares acreditan negocio y libro de la misma variante."
                     if scan.get("complete") is True else "Corte parcial del escáner IOL. Los conteos corresponden al tramo observado.")
-            decisions = _paper_family_decision_reasons(p, started, finished)
         else:
             note = "El release no publicó un corte vigente del escáner IOL."
+    return scan, cycle, note
+
+
+def paper_family_activity(p):
+    inventory = family_catalog_counts(p)
+    phase = byma_paper_spot_phase(p.now)
+    scan, cycle, note = paper_family_scan(p)
+    decisions = (_paper_family_decision_reasons(p, instant(cycle["started_at"]), instant(cycle["finished_at"]))
+                 if scan else {})
     sweep = p.store.one("paper_caucion_cash_sweep_state")
     caucion_reason = (PAPER_FAMILY_REASONS.get(sweep.get("code"), sweep.get("code"))
                       if type(sweep.get("real_orders_sent")) is int and sweep["real_orders_sent"] == 0

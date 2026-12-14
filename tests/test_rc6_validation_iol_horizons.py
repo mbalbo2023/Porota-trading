@@ -151,6 +151,113 @@ def test_current_m2_credits_only_the_iol_read_and_keeps_the_denominator(tmp_path
     assert review()["milestones"]["M2"]["verified_count"] == 0
 
 
+@pytest.mark.parametrize("case", ["current", "unsafe_at_publication", "write_failed"])
+def test_live_shadow_read_supersedes_preopen_without_reading_large_cache(case, monkeypatch):
+    from pathlib import Path
+    import rc6_validation_projection as projection
+    import scripts.rc6_iol_shadow_collect as collector
+    from tests.test_rc6_postclose_validation_publish import Campaign, RELEASE
+
+    runtime = Campaign()
+    runtime.setUp()
+    try:
+        runtime.now = datetime(2026, 12, 14, 15, 36, tzinfo=timezone.utc)
+        installed = "2026-12-14T04:15:09+00:00"
+        marker = runtime.data / "deploy" / "CURRENT_STATE_V2.json"
+        release = dict(json.loads(marker.read_bytes()), market_provider="IOL_REST", recorded_at=installed)
+        runtime.write_json(marker, release)
+        mode = runtime.data / "operation_mode.json"
+        runtime.write_json(mode, dict(json.loads(mode.read_bytes()), changed_at=installed))
+        path = runtime.data / dynamic.IOL_CACHE
+        monkeypatch.setattr(collector, "DEFAULT_ROOT", path.parent)
+        monkeypatch.setattr(collector, "DEFAULT_DB", str(runtime.db))
+        monkeypatch.delenv("POROTA_IOL_SHADOW_CACHE_PATH", raising=False)
+        # The compact was taken before today's collector. Its previous-session
+        # context must remain immutable, including on a failed live refresh.
+        preopen = runtime.now.replace(hour=13, minute=10)
+        runtime.mark_session(preopen)
+        scope = ["BMA", "GGAL"]
+        cycle = dict(release=RELEASE, seen=scope, cycle_id=3, generation_started_at="2026-12-14T13:30:08Z")
+        fingerprint = collector._fingerprint(scope)
+        friday = "2026-12-11T19:55:32+00:00"
+        row = dict(market="BCBA", term="t1", currency="ARS", family="ACCIONES",
+                   state="READY", source="IOL_REST", captured_at=friday,
+                   quote={"last": 10, "provider_observed_at": friday})
+        payload = dict(source="IOL_REST", mode="SHADOW", decision_effect="OBSERVE_ONLY",
+                       market="BCBA", term="t1", refreshed_at=friday,
+                       symbols=[dict(row, symbol=k) for k in scope],
+                       progress=dict(cycle, generation_started_at=friday, scheduled=2,
+                                     scheduled_symbols=scope, universe_fingerprint=fingerprint))
+        runtime.write_json(path, payload)
+        with patch.object(projection, "datetime") as clock:
+            clock.now.return_value = preopen
+            morning = projection.refresh(runtime.root, daily_audit=True, full_verify=False)
+        old = morning["milestones"]["M2"]["context_evidence"]["iol_coverage"]
+        assert old["status"] == "STALE" and old["last_capture_at"] == friday
+        compact = runtime.root / projection.COMPACT_NAME
+        before = compact.read_bytes()
+        runtime.mark_session(runtime.now, real_orders=int(case == "unsafe_at_publication"))
+        captured = "2026-12-14T15:33:26+00:00"
+        payload["refreshed_at"] = "2026-12-14T15:35:21+00:00"
+        payload["symbols"][0].update(captured_at=captured, quote={"last": 11, "provider_observed_at": captured})
+        runtime.write_json(path, payload)
+        if case == "write_failed":
+            write = collector._atomic_json
+
+            def fail_summary(target, payload):
+                if target != path:
+                    raise OSError("summary unavailable")
+                write(target, payload)
+
+            monkeypatch.setattr(collector, "_atomic_json", fail_summary)
+        with patch.object(collector, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = runtime.now
+            collector._publish_progress(scope, ["BMA"], "ALL_AUDITABLE_CATALOG", fingerprint, cycle, {})
+        expected = dynamic._iol_coverage(runtime.data, now=runtime.now, release=release)
+        assert (expected["observed"], expected["target"], expected["previous_keys"]) == (1, 2, 1)
+        runtime.mark_session(runtime.now)
+        original = Path.open
+
+        def bounded(self, *args, **kwargs):
+            assert self != path, "a dashboard read must not open the full market cache"
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", bounded)
+
+        def inspect():
+            snap = projection.read(runtime.root, now=runtime.now)
+            assert compact.read_bytes() == before and not projection.snapshot_path(runtime.root).exists()
+            return views_validation._review_at_cut(snap, runtime.now)["M2"]
+
+        view = inspect()
+        if case != "current":
+            assert view["verified"] == 0
+            return
+        assert (view["verified"], len(view["checks"])) == (1, 5)
+        assert view["checks"][KEY]["review_source"] == "LIVE_SESSION"
+        assert view["checks"][KEY]["observed_at"] == captured
+        assert view["context"]["iol_coverage"] == expected
+        runtime.mark_session(runtime.now, heartbeat=runtime.now - timedelta(seconds=121))
+        assert inspect()["verified"] == 0
+        runtime.mark_session(runtime.now)
+        runtime.write_json(marker, dict(release, image_id="sha256:" + "f" * 64))
+        assert inspect()["verified"] == 0
+        runtime.write_json(marker, release)
+        sidecar = path.with_name(dynamic.IOL_REVIEW)
+        actual = sidecar.read_bytes()
+        assert 0 < len(actual) <= 16 * 1024
+        altered = json.loads(actual)
+        altered["coverage"]["observed"] = 2
+        runtime.write_json(sidecar, altered)
+        assert inspect()["verified"] == 0
+        sidecar.write_bytes(actual)
+        assert inspect()["verified"] == 1
+        path.unlink()
+        assert inspect()["verified"] == 0
+    finally:
+        runtime.doCleanups()
+
+
 def test_scalping_distinguishes_endpoints_from_trades_and_uses_only_closed_intervals():
     points = [_trade(NOW-timedelta(seconds=t), 30) for t in (90,60,30,0)]
     points.append(_trade(NOW+timedelta(seconds=30),30,volume=4000))

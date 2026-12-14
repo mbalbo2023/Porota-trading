@@ -295,7 +295,8 @@ def test_540_acknowledged_trades_are_simultaneous_with_stable_assignments_and_ex
         assert market.peak_open == status["open_connections"] == 12
         assert pool.coverage_receipt(all_keys[-1]) == {"mode": "ROTATING", "status": "ACKNOWLEDGED",
                                                        "reason": "IOL_WS_ROTATION_CAPACITY"}
-        assert any(call["trades"] and not call["quotes"] for _, call in market.calls if call["action"] == "subscribe")
+        assert all(call["trades"] == call["quotes"] for _, call in market.calls if call["action"] == "subscribe")
+        wait_for(lambda: "spread_bps" in dict(pool.recent_trades()).get(all_keys[-1], {}))
     with pytest.raises(ValueError, match="IOL_STREAM_POOL_INVALID_LIMITS"):
         stream.IOLTradeStreamPool(lambda: None, max_connections=13)
 
@@ -305,15 +306,17 @@ def test_gateway_sweeps_every_overflow_key_after_acks_without_scanner_cycles(mon
     monkeypatch.setattr(stream.time, "monotonic", lambda: ticks[0])
     pool = stream.IOLTradeStreamPool(lambda: "demo", clock=lambda: RECEIVED, max_connections=2)
     keys = catalogue(166)
-    pool.sync_catalog(keys)
+    pool.sync_market_catalog(keys, opened=keys[:50])
     pool._rotation_enabled = True
     pool._advance_rotation()
     rotating = pool._streams[pool._rotating_slot]
-    assert rotating._keys() == set(keys[50:100])
-    pool.want_many([*keys[:50], keys[-1]])
+    first = rotating._keys()
+    assert len(first) == 50 and first.isdisjoint(keys[:50])
+    hinted = next(k for k in reversed(keys) if k not in first)
+    pool.want_many([*keys[:50], hinted])
     ticks[0] += stream.HEARTBEAT_SECONDS * 2
     pool._advance_rotation()
-    assert rotating._keys() == set(keys[50:100])
+    assert rotating._keys() == first
     assert pool.coverage_metrics()["rotating_sweep_acknowledged"] == 0
 
     def complete_slice():
@@ -322,13 +325,13 @@ def test_gateway_sweeps_every_overflow_key_after_acks_without_scanner_cycles(mon
         ticks[0] += stream.HEARTBEAT_SECONDS
         pool._advance_rotation()
 
-    key = keys[50]
+    key = min(first)
     evidence = {"trade_at": AT.isoformat(), "received_at": RECEIVED.isoformat(),
                 "price": WIRE_PRICE, "shares": "1"}
     pool.record_trade_activity(key, evidence, RECEIVED, 0, token="demo",
                                slot=pool._rotating_slot, revision=rotating._wanted[key])
     complete_slice()
-    assert key not in rotating._keys() and keys[-1] in rotating._keys()
+    assert key not in rotating._keys() and hinted in rotating._keys()
     assert pool.evidence(key)["trade_at"] == AT.isoformat()
     assert dict(pool.recent_trades())[key]["scalping_span"] is False
     assert pool.coverage_metrics()["rotating_sweep_acknowledged"] == 50
@@ -338,7 +341,7 @@ def test_gateway_sweeps_every_overflow_key_after_acks_without_scanner_cycles(mon
     assert status["rotating_sweeps_completed"] == 1
     assert status["rotating_last_full_acknowledged"] == status["rotating_eligible"] == 116
     assert status["continuous_desired"] == 50
-    pool.sync_catalog(keys[:50] + keys[51:])
+    pool.sync_catalog(set(keys) - {key})
     pool.sync_catalog(keys)
     assert pool.evidence(key) is None
 
@@ -460,3 +463,182 @@ def test_shared_forbidden_receipt_halts_authentication_on_an_inflight_socket():
             release.set()
         wait_for(lambda: not market.open)
         assert [number for number, request in market.calls if request["action"] == "auth_token"] == [0]
+
+
+@pytest.mark.parametrize("busy", (False, True))
+def test_oversubscribed_live_sweep_preserves_open_and_never_claims_the_full_catalog(monkeypatch, busy):
+    ticks = [100.]
+    clock = [RECEIVED]
+    monkeypatch.setattr(stream.time, "monotonic", lambda: ticks[0])
+    pool = stream.IOLTradeStreamPool(lambda: "session", clock=lambda: clock[0])
+    keys = catalogue(8286)
+    live, opened = set(keys[-1334:]), keys[0]
+    pool.sync_market_catalog(keys, opened=[opened], live_candidates=live)
+    pool._rotation_enabled = True
+    initial = [s._keys() for s in pool._streams]
+    assert len(set.union(*initial) & live) == 599
+    assert opened in initial[0] and all(s._quotes_enabled for s in pool._streams)
+    revision = pool._streams[0]._wanted[opened]
+    for elapsed in range(stream.FRESH_SECONDS + 1):
+        clock[0] = RECEIVED + timedelta(seconds=elapsed)
+        ticks[0] = 100. + elapsed
+        before = [s._keys() for s in pool._streams]
+        for s, wanted in zip(pool._streams, before):
+            s._set_state("SUBSCRIBED", "session", wanted)
+            if busy:
+                s._trades = {k: {"trade_at": clock[0].isoformat()} for k in wanted}
+        pool._advance_rotation()
+        after = [s._keys() for s in pool._streams]
+        assert sum(a != b for a, b in zip(before, after)) <= 1
+        assert all(len(batch) == 50 for batch in after)
+        assert len(set.union(*after)) == 600
+        assert pool._streams[0]._wanted[opened] == revision
+        if elapsed < stream.HEARTBEAT_SECONDS:
+            assert initial == after
+        status = pool.coverage_metrics(include_keys=False)
+        if status["live_sweeps_completed"]:
+            break
+    assert status["live_last_full_acknowledged"] == status["live_candidates"] == len(live)
+    assert 0 < status["live_last_full_seconds"] <= stream.FRESH_SECONDS
+    assert status["protected_subscribed"] == 1
+    assert (status["retained_for_continuity"] > 0) is busy
+    assert status["rotating_sweeps_completed"] == 0
+    assert status["rotating_last_full_acknowledged"] == 0
+    assert status["degradation_reason"] == "IOL_WS_ROTATION_CAPACITY"
+    assert set.union(*after) - live - {opened}  # general discovery remains funded
+
+
+def test_catalog_change_preserves_open_and_maturing_window_and_expires_stale_activity(monkeypatch):
+    tick = [100.]
+    now = [RECEIVED]
+    monkeypatch.setattr(stream.time, "monotonic", lambda: tick[0])
+    keys = catalogue(300)
+    pool = stream.IOLTradeStreamPool(lambda: "owner", max_connections=3, clock=lambda: now[0])
+    opened = keys[0]
+    pool.sync_market_catalog(keys, opened=[opened], live_candidates=keys)
+    pool._rotation_enabled = True
+    first = pool._streams[0]
+    active = min(first._keys() - {opened})
+    unseen = max(set(keys) - set.union(*(s._keys() for s in pool._streams)))
+    first._set_state("SUBSCRIBED", "owner", first._keys())
+    original = first._wanted[active]
+    for minute in range(16):
+        tick[0] = 100. + minute * 60
+        now[0] = RECEIVED + timedelta(minutes=minute)
+        row = {"trade_at": (now[0] - timedelta(microseconds=1)).isoformat(),
+               "received_at": now[0].isoformat(), "price": WIRE_PRICE, "shares": "12",
+               "day_nominals": str(12 * (minute + 1)), "stream_session": "a" * 64}
+        first._trades[active] = row
+        first._remember_trade(active, row)
+        pool._advance_rotation()
+        tick[0] += stream.HEARTBEAT_SECONDS
+        pool._advance_rotation()
+        if minute == 0:
+            pool.sync_market_catalog(keys, opened=(opened, unseen), live_candidates=keys)
+            assert pool.coverage_receipt(unseen)["status"] == "PENDING"
+            assert pool.coverage_receipt(opened)["status"] == "ACKNOWLEDGED"
+        assert first._wanted[active] == original
+        first._set_state("SUBSCRIBED", "owner", first._keys())
+    assert len(pool.trade_series(active)) == 16
+    assert dict(pool.recent_trades())[active]["scalping_span"] is True
+    # Neither a quote nor a duplicate hint renews the trade window.
+    now[0] += timedelta(seconds=stream.FRESH_SECONDS + 1)
+    first._quotes[active] = {"quote_at": now[0].isoformat(), "spread_bps": 1}
+    pool.want_many([active] * 100)
+    pool._advance_rotation()
+    tick[0] += stream.HEARTBEAT_SECONDS
+    pool._advance_rotation()
+    assert active not in first._keys()
+    assert pool.trade_series(active) == ()
+    assert pool.coverage_receipt(opened)["status"] == "ACKNOWLEDGED"
+
+
+@pytest.mark.parametrize("code", (400, 404))
+def test_sweep_needs_new_bearer_acks_and_rejected_live_keys_are_visible_holds(monkeypatch, code):
+    tick, token = [100.], ["first"]
+    monkeypatch.setattr(stream.time, "monotonic", lambda: tick[0])
+    keys = catalogue(8286)
+    live = keys[-1334:]
+    pool = stream.IOLTradeStreamPool(lambda: token[0], clock=lambda: RECEIVED)
+    pool.sync_market_catalog(keys, live_candidates=live)
+    pool._rotation_enabled = True
+
+    def acknowledged_tick():
+        for s in pool._streams:
+            s._set_state("SUBSCRIBED", token[0], s._keys())
+        pool._advance_rotation()
+        tick[0] += 1
+
+    for _ in range(21):
+        acknowledged_tick()
+    assert pool.coverage_metrics()["live_sweep_acknowledged"] == 300
+    token[0] = "renewed"
+    pool._advance_rotation()
+    status = pool.coverage_metrics()
+    assert not status["rotating_subscribed"] and not status["live_subscribed"]
+    assert not status["rotating_sweep_acknowledged"] and not status["live_sweep_acknowledged"]
+    assert not status["live_last_full_seconds"] and not status["rotating_last_full_seconds"]
+    for _ in range(20):
+        acknowledged_tick()
+    failed = min(pool._streams[0]._keys())
+    error = stream.StreamError(code)
+    error.keys = (failed,)
+    pool._streams[0]._set_state("WAITING_FOR_RECONNECT")
+    pool._connection_closed(0, token[0], error)
+    assert pool.coverage_receipt(failed)["status"] == "HOLD"
+    for _ in range(stream.FRESH_SECONDS):
+        acknowledged_tick()
+        status = pool.coverage_metrics(include_keys=False)
+        if status["live_sweeps_completed"]:
+            break
+    assert status["live_last_full_acknowledged"] == status["live_eligible"] == 1333
+    assert status["live_candidates"] == 1334 and status["live_rejected"] == 1
+    assert status["live_last_full_seconds"] > 0
+    pool.sync_market_catalog(keys, opened=keys[:1], live_candidates=live)
+    after = pool.coverage_metrics()
+    assert after["live_last_full_seconds"] == status["live_last_full_seconds"]
+    assert after["live_last_full_acknowledged"] == 1333
+    token[0] = "third"
+    reset = pool.coverage_metrics()
+    assert reset["live_eligible"] == 1334 and reset["live_rejected"] == 0
+    assert reset["live_last_full_acknowledged"] == reset["live_sweeps_completed"] == 0
+
+
+def test_next_socket_does_not_reuse_an_unacknowledged_unsubscribe(monkeypatch):
+    tick = [100.]
+    monkeypatch.setattr(stream.time, "monotonic", lambda: tick[0])
+    pool = stream.IOLTradeStreamPool(lambda: "owner", max_connections=2)
+    pool.sync_catalog(catalogue(101))
+    pool._rotation_enabled = True
+    left, right = pool._streams
+    for s in pool._streams:
+        s._set_state("SUBSCRIBED", "owner", s._keys())
+    pool._advance_rotation()
+    tick[0] += stream.HEARTBEAT_SECONDS
+    pool._advance_rotation()
+    pending, = left._retiring()
+    tick[0] += 1
+    pool._advance_rotation()
+    assert pending not in right._keys()
+
+
+@pytest.mark.parametrize("size", (130, 8286))
+def test_forbidden_keeps_open_on_only_authorized_socket(size):
+    keys = catalogue(size)
+    opened = keys[-1]
+    pool = stream.IOLTradeStreamPool(lambda: "owner", max_connections=4)
+    pool.sync_market_catalog(keys, opened=[opened], live_candidates=keys)
+    pool._rotation_enabled = True
+    first = pool._streams[0]
+    pool._socket_authenticated(0, "owner")
+    first._set_state("SUBSCRIBED", "owner", first._keys())
+    first._trades[opened] = {"trade_at": AT.isoformat(), "received_at": RECEIVED.isoformat()}
+    original = first._wanted[opened]
+    pool._connection_closed(1, "owner", stream.StreamError(403))
+    pool.want_many(keys[:-1])
+    assert pool._rotating_slot == 0
+    assert len(first._keys()) == 50 and first._wanted[opened] == original
+    assert pool.coverage_metrics()["protected_subscribed"] == 1
+    assert pool.evidence(opened)["trade_at"] == AT.isoformat()
+    assert not pool._start_connection(1, "owner")
+    assert not pool._session_allowed("owner", authenticate=True)

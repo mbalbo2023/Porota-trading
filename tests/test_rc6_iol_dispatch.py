@@ -60,6 +60,79 @@ def test_family_failure_replans_without_an_extra_wire_attempt(tmp_path, monkeypa
     assert not family_rechecks(plan, catalog, [], at=AT, generation=GEN, ttl=ttl)
 
 
+@pytest.mark.parametrize("symbol, currency", [("AAPLD", "USD_MEP"), ("AAPLC", "USD_CCL")])
+def test_dollar_venue_recheck_is_exact_and_skipped_cycles_do_not_extend_the_ttl(tmp_path, monkeypatch,
+                                                                               symbol, currency):
+    rejected = (symbol, "CEDEARS", "BYMA", currency, "INMEDIATA")
+    other_term = (*rejected[:4], "A-24HS")
+    request = symbol, rejected[1], rejected[4]
+    sibling = symbol, other_term[1], other_term[4]
+    catalog = {key: {"raw": {"version": 1}} for key in (rejected, other_term)}
+    plan = {"read_scopes": [{"identity": rejected, "request": request, "priority": "HOT"}]}
+    trace_plan(plan, catalog, {}, {request: rejected}, [request], {}, generation=GEN, at=AT.isoformat())
+    with pytest.raises(IOLRestError, match="IOL_ASSET_DOLLAR_VENUE_UNVERIFIED") as failure:
+        validate_asset_identity(dict(symbol=symbol, market="BCBA", currency="USD", type="CEDEARS"), rejected)
+    dispatch = Dispatch([request], {request: plan["read_scopes"][0]}, plan, GEN)
+    dispatch.record(request, AT.isoformat(), "QUOTE_READ", str(failure.value), read_started=True)
+    store = PaperStore(tmp_path / "paper.db")
+    with store.connect() as db:
+        db.execute("CREATE TABLE universe_cycle_metrics(id INTEGER PRIMARY KEY,cursor_after,detail)")
+    monkeypatch.setattr(store, "open_positions", lambda: [])
+    monkeypatch.setattr(observer.financial_catalog, "iol_spot_catalog", lambda *a, **kw: catalog)
+    ttl = SCANNER_ASSET_TTL_SECONDS
+    for elapsed in (30, ttl - .01, ttl):
+        with store.connect() as db:
+            db.execute("INSERT INTO universe_cycle_metrics(cursor_after,detail) VALUES(0,?)",
+                       (json.dumps({"active_plan": plan}),))
+        monkeypatch.setattr(observer, "now_iso", lambda: (AT + timedelta(seconds=elapsed)).isoformat())
+        symbols, eligible, _, _, current = observer._cycle_plan(
+            store, iol=True, iol_metrics={"session_generation": GEN})
+        assert eligible == 2 and sibling in symbols
+        if elapsed == ttl:
+            assert request in symbols and current["iol_family_rechecks"] == []
+            break
+        assert request not in symbols
+        receipt, = current["iol_family_rechecks"]
+        assert tuple(receipt["identity"]) == rejected and receipt["at"] == AT.isoformat()
+        assert receipt["reason"] == str(failure.value)
+        plan = current
+    assert not family_rechecks(plan, catalog, [request], at=AT, generation=GEN, ttl=ttl)
+    assert not family_rechecks(plan, catalog, [], at=AT, generation="b" * 64, ttl=ttl)
+    assert not family_rechecks(plan, catalog, [], at=AT - timedelta(seconds=1), generation=GEN, ttl=ttl)
+    catalog[rejected]["raw"]["version"] += 1
+    assert not family_rechecks(plan, catalog, [], at=AT, generation=GEN, ttl=ttl)
+
+
+def test_only_started_exact_non_exit_identity_errors_create_rechecks():
+    key = ("AAPLD", "CEDEARS", "BYMA", "USD_MEP", "A-24HS")
+    request = key[0], key[1], key[4]
+    venue_error = "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED"
+
+    def record(reason=venue_error, *, priority="HOT", phase="QUOTE_READ", started=True,
+               identity=key, generation=GEN, catalog_digest=GEN, actual=None):
+        plan = {"iol_family_rechecks": []}
+        scope = {"identity": identity, "priority": priority, "catalog_digest": catalog_digest}
+        dispatch = Dispatch([request], {request: scope}, plan, generation)
+        dispatch.rows[request]["identity"] = actual or identity
+        dispatch.record(request, AT.isoformat(), phase, reason, read_started=started)
+        return plan["iol_family_rechecks"]
+
+    assert record()
+    assert not record(started=False)
+    assert not record(FAMILY_ERROR, started=False)
+    assert not record(priority="OPENED_CRITICAL")
+    assert not record(priority="EXIT")
+    assert not record(phase="BEFORE_REST")
+    assert not record(generation=None)
+    assert not record(catalog_digest=None)
+    assert not record(actual=(*key[:3], "USD_CCL", key[4]))
+    assert not record(identity=(*key[:3], "ARS", key[4]))
+    assert not record(identity=(*key[:4], "INMEDIATA"))
+    for reason in ("IOL_HTTP_401", "IOL_HTTP_429", "IOL_TRADE_QUOTE_MISMATCH",
+                   "IOL_GATEWAY_RATE_HOLD", "IOL_ASSET_CURRENCY_UNVERIFIED", DEFERRED):
+        assert not record(reason)
+
+
 def test_equity_rejections_reconcile_with_verified_candidates(monkeypatch):
     engine = {"telemetry": [{"identity": key, "state": "WARM",
               "pipeline": {"TRADEABLE": True, "STRATEGY_ELIGIBLE": True}} for key in KEYS], "selected": KEYS}

@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 import rc6_validation_dynamic as dynamic
 from em_validation_campaign_rc6 import MILESTONE_BY_CODE, load_records
+from rc6_dynamic_universe.common import digest
 from rc6_scheduler_snapshot import instant
 from rc6_validation_runtime import IDENTITY, bind_deploy, criterion, read_object, technical_observations
 from rc6_validation_review import current_review
@@ -308,6 +309,32 @@ def _daily_evidence(root, *, now, marker):
                            and isinstance(row, dict)}}
 
 
+def _live_iol_evidence(data, *, now, marker):
+    """Read only the collector's small receipt and stat the exact cache it covers."""
+    installed = instant(marker.get("recorded_at"))
+    if not installed or marker.get("market_provider") != "IOL_REST":
+        return {}
+    try:
+        path = dynamic.iol_cache_path(data)
+        receipt = read_object(path.with_name(dynamic.IOL_REVIEW), max_bytes=16 * 1024)
+        expected = receipt.pop("sha256", None)
+        if receipt.get("schema") != dynamic.IOL_REVIEW_SCHEMA or expected != digest(receipt):
+            return {}
+        cut = instant(receipt.get("evaluated_at"))
+        coverage, safety = receipt["coverage"], receipt["safety"]
+        published = instant(coverage.get("observed_at")) if isinstance(coverage, dict) else None
+        if (receipt.get("entry_authority") is not False or not isinstance(safety, dict)
+                or receipt.get("release") != {k: marker[k] for k in IDENTITY}
+                or not published or not cut or not installed <= published <= cut <= now
+                or published.astimezone(TZ_AR).date() != now.astimezone(TZ_AR).date()
+                or receipt.get("publication") != dynamic.iol_cache_identity(path)):
+            return {}
+    except (KeyError, OSError, TypeError, ValueError, OverflowError, RecursionError):
+        return {}
+    return {"M1": {"criteria_evidence": safety},
+            "M2": {"evaluated_at": cut.isoformat(), "context_evidence": {"iol_coverage": coverage}}}
+
+
 def _grade_at_cut(row, *, now, published, current, release, schema, installed=None):
     row = dict(row)
     status = row.get("claim_status")
@@ -385,6 +412,7 @@ def read(root=None, *, data=None, now=None):
     business, reason = phase_status(now, "business_day")
     live = {
         "technical_evidence": technical,
+        "live_iol": _live_iol_evidence(data, now=now, marker=marker),
         "live_preopen": _freshness_pulse(root, now=now, release=marker),
         "live_postclose": _postclose_pulse(now, db, marker) if marker.get("market_provider") == "IOL_REST" else None,
         "daily_evidence": _daily_evidence(root, now=now, marker=marker),

@@ -1,0 +1,201 @@
+"""Read-only PAPER coverage. The two SHADOW selection plans keep their own table."""
+from collections import Counter
+import re
+
+from rc6_dynamic_universe.iol_coverage import SPECIALIZED_SCANNER_FAMILIES
+from rc6_dynamic_universe.routing import EQUITY_FAMILIES, strategy_route
+from rc6_futures_visor import CONTRACTS
+from rc6_iol_intraday import SOURCE as SCALPING_SOURCE
+from rc6_operator_family_hold import paper_entry_hold_reason
+
+from .components import clock_text, definition_list, e, fields, operator_text
+from .datasets import FAMILY_MOTORS, PAPER_FAMILY_REASONS, SELECTION_REASONS, paper_family_scan
+from .family_sources import FAMILIES
+from .paper_evidence import HOLD_REASONS
+from .projection import Page, age, freshness, json_object
+from .views_home import admission_card
+from .views_trading import SCALPING_REASONS, fund_paper_receipt, scalping_evaluations
+
+
+ENGINES = {"EQUITY_SPOT": "Equity Spot", "FIXED_INCOME_ANALYTICS": "Renta fija",
+           "OPTION_STRUCTURE": "Opciones", "FUTURES_LIFECYCLE": "Futuros A3",
+           "TREASURY": "Tesorería · cauciones", "FUND_NAV": "Fondos · NAV"}
+TURNS = {"ENTRY_EVALUATION": "evaluación de entrada", "OBSERVATION_ONLY": "solo observación",
+         "PAIR_UNVERIFIED": "sin par confirmado", "POSITION_MANAGEMENT": "gestión de posición",
+         "DEFERRED": "postergadas", "NOT_DISPATCHED": "sin despacho",
+         "BLOCKED": "bloqueadas", "REJECTED": "rechazadas"}
+REASONS = {**SELECTION_REASONS, **HOLD_REASONS, **PAPER_FAMILY_REASONS,
+           "IOL_RECURRING_TURN_DEFERRED": "Turno recurrente postergado",
+           "IOL_SPECIALIZED_TURN_UNAVAILABLE": "Sin turno de entrada para el motor especializado",
+           "IOL_EQUITY_HOT_TURN_UNVERIFIED": "Falta acreditar el turno HOT de Equity Spot"}
+
+
+def _code(value):
+    return value if isinstance(value, str) and re.fullmatch("[A-Z][A-Z0-9_]{1,100}", value) else None
+
+
+def _count(values, key):
+    value = values.get(key, 0) if isinstance(values, dict) else None
+    return value if type(value) is int and value >= 0 else None
+
+
+def _turns(scan, family, measures):
+    counts = scan.get("scanner_turns")
+    turns = counts.get(family, {}) if isinstance(counts, dict) else None
+    values = {label: _count(turns, code) for code, label in TURNS.items()}
+    selected = measures["selected"]
+    entries = values[TURNS["ENTRY_EVALUATION"]]
+    if (selected is None or None in values.values() or sum(values.values()) != selected
+            or (entries and (measures["fresh_pairs"] is None or entries > measures["fresh_pairs"]))):
+        return "Sin desglose de turnos conciliado con la selección.", "Falta evidencia de evaluación de entrada."
+    if not selected:
+        return "Sin turnos en este corte.", ("Fuera de la selección del ciclo." if measures["eligible"]
+                                             else "Sin variantes seleccionadas en este corte.")
+    status = ("El escáner permitió evaluar entradas. Los permisos se verifican por instrumento." if entries
+              else "El escáner no registró evaluaciones de entrada en este corte.")
+    return " · ".join(f"{k} {v}" for k, v in values.items() if v), status
+
+
+def _vetoes(scan):
+    """Keep family-level causes separate from global interruptions and per-contract permission."""
+    found = {}
+    rows = scan.get("outcomes")
+    for row in rows if isinstance(rows, list) else ():
+        request = row.get("request") if isinstance(row, dict) else None
+        if not (isinstance(request, list) and len(request) == 3 and all(isinstance(x, str) for x in request)):
+            continue
+        veto = _code(row.get("first_veto")) or _code(row.get("scanner_reason"))
+        budget = _code(row.get("budget_cause"))
+        if veto or budget:
+            found.setdefault(request[1], Counter())[(veto, budget)] += 1
+    return found
+
+
+def _worker_valid(row):
+    return (row.get("freshness") == "FRESH" and type(row.get("real_orders_sent")) is int
+            and row["real_orders_sent"] == 0)
+
+
+def _scalping(p):
+    worker = p.scalping_worker
+    source = "intraday_scalping_worker_state"
+    if not _worker_valid(worker):
+        return {}, source + " · Falta un latido vigente con cero órdenes reales."
+    detail = json_object(worker.get("detail"))
+    evaluated = scalping_evaluations(detail)
+    label = SCALPING_REASONS.get(_code(worker.get("reason_code"))) or _code(worker.get("state"))
+    status = f"{source} · {clock_text(worker['as_of'])} · {label or 'Sin estado publicado'}"
+    evaluated_age = age(detail.get("evaluated_at"), p.now)
+    if (evaluated is None or detail.get("incomplete") is not False or detail.get("source") != SCALPING_SOURCE
+            or evaluated_age is None or not worker["age_seconds"] <= evaluated_age <= worker["heartbeat_budget_seconds"]
+            or type(detail.get("evaluated_count")) is not int or detail["evaluated_count"] != len(evaluated)
+            or any(key[1] not in EQUITY_FAMILIES for key in evaluated)):
+        return {}, status + " · Sin desglose por familia para este ciclo."
+    counts = Counter(key[1] for key in evaluated)
+    return {f: counts[f] for f in EQUITY_FAMILIES}, status
+
+
+def _independent(p):
+    sweep = p.worker_status("paper_caucion_cash_sweep_state", "Cauciones")
+    reason = _code(sweep.get("code")) if _worker_valid(sweep) else None
+    rows = {
+        "CAUCIONES": (PAPER_FAMILY_REASONS.get(reason, reason) or "Sin latido vigente y verificable del motor",
+                      "paper_caucion_cash_sweep_state", sweep.get("as_of") if reason else None),
+        "FCI": ("Sin evaluación vigente del release", "FCI_PAPER_TICK", None),
+        "FUTUROS": ("Sin cambio de estado documentado", "A3_FUTURES_PAPER_SOURCE", None),
+    }
+    # The A3 source publishes transitions, not recurring confirmation of an actionable book.
+    if not p.store.query("""SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='paper_events'
+                            AND name='idx_shadow_event_type_at_jd'"""):
+        return rows
+    tick = fund_paper_receipt(p)
+    if tick and freshness(tick["evaluated_at"], p.now, 360) == "FRESH":
+        rows["FCI"] = (f"{tick['state']} · {tick['code']}", "FCI_PAPER_TICK", tick["evaluated_at"])
+    last = next(iter(p.store.query("""SELECT event_at,source,substr(detail,1,1000) AS detail
+        FROM paper_events INDEXED BY idx_shadow_event_type_at_jd WHERE event_type='A3_FUTURES_PAPER_SOURCE'
+        ORDER BY julianday(event_at) DESC,id DESC LIMIT 1""")), {})
+    data = json_object(last.get("detail"))
+    state, keys = _code(data.get("state")), data.get("observed_contracts")
+    if (last.get("source") == "PRODUCTION_PAPER" and age(last.get("event_at"), p.now) is not None
+            and state and isinstance(keys, list) and all(isinstance(k, str) and k in CONTRACTS for k in keys)
+            and len(set(keys)) == len(keys)):
+        rows["FUTUROS"] = (f"Último cambio · {state} · Contratos observados {len(keys)}. Libro actual sin acreditar.",
+                           "A3_FUTURES_PAPER_SOURCE", last["event_at"])
+    return rows
+
+
+def capacity_by_family(p):
+    scan, cycle, note = paper_family_scan(p)
+    independent = _independent(p)
+    scalp_counts, scalp_source = _scalping(p)
+    causes = _vetoes(scan)
+    rows = []
+    for family in FAMILIES:
+        engine = strategy_route(family)["engine"]
+        row = {"family": family, "engine": ENGINES.get(engine, engine),
+               "admission": "Requiere controles de entrada por instrumento."}
+        if family in independent:
+            status, source, at = independent[family]
+            row.update(resource="Circuito propio", measurement=status, turns=FAMILY_MOTORS[family],
+                       origin=source + (" · " + clock_text(at) if at else " · Sin recibo verificable"))
+        elif family in EQUITY_FAMILIES | SPECIALIZED_SCANNER_FAMILIES:
+            values = {key: _count(scan.get(key), family) for key in ("eligible", "selected", "reads_started", "fresh_pairs")}
+            labels = {"eligible": "Universo", "selected": "Selección", "reads_started": "Lecturas iniciadas",
+                      "fresh_pairs": "Pares frescos"}
+            measured = [f"{labels[key]} {n}" for key, n in values.items() if n is not None]
+            origin = "universe_cycle_metrics · paper_family_scan"
+            row.update(resource="Escáner IOL compartido", measurement=" · ".join(measured) or "Sin medición vigente",
+                       origin=origin + (" · " + clock_text(cycle["finished_at"]) if scan else " · " + note))
+            row["turns"], row["admission"] = _turns(scan, family, values)
+            if family in causes:
+                reasons = []
+                for codes, count in causes[family].most_common(3):
+                    reasons.append(f"{count} × " + " · ".join(REASONS.get(c, c) for c in codes if c))
+                row["causes"] = " / ".join(reasons)
+            if family in EQUITY_FAMILIES:
+                row["scalping"] = scalp_source
+                row["scalping_count"] = (f"evaluadas {scalp_counts[family]}" if family in scalp_counts
+                                          else "sin desglose vigente")
+        else:
+            row.update(resource="Sin ruta verificada", measurement="Sin medición", turns="Falta acreditar el motor.",
+                       origin="Política de rutas de familia")
+        if paper_entry_hold_reason(family):
+            row["admission"] = "Pausa del operador."
+        rows.append(row)
+    if _code(scan.get("hold_reason")):
+        reason = scan["hold_reason"]
+        note += " " + REASONS.get(reason, reason)
+    return Page("Rutas de familia, escáner IOL y recibos de motores PAPER", rows, len(rows), "AVAILABLE", reason=note)
+
+
+def _details(row):
+    extra = fields("turns|Turnos o circuito;origin|Fuente y hora;admission|Admisión PAPER")
+    if "causes" in row:
+        extra += fields("causes|Principales motivos del corte (hasta tres)")
+    if "scalping" in row:
+        extra += fields("scalping|Scalping PAPER · lote propio del worker")
+    family = e(row["family"])
+    scalp = (" · Scalping · " + e(row["scalping_count"]) if "scalping" in row else "")
+    return (f"<details class='row-detail' id='capacity-{family}'>"
+            f"<summary><strong>{family} · {e(row['engine'])}</strong> · {e(row['resource'])} · "
+            f"{e(operator_text(row['measurement']))}{scalp}</summary>"
+            + definition_list(row, extra)
+            + f"<a class='button' href='/universo/coverage?channel=claves&amp;family={family}'>"
+            f"Consultar claves de {family}</a></details>")
+
+
+def capacity_panel(p):
+    if getattr(p, "market_provider", None) != "IOL_REST":
+        return ""
+    page = capacity_by_family(p)
+    return ("<section class='panel' id='paper-capacity'><h2>Cobertura PAPER por motor y familia</h2>"
+            "<div class='metric-grid'>" + admission_card(p.now) + "</div>"
+            "<p class='source-line'>" + e(operator_text(page.reason)) + " El corte reúne todas las monedas. "
+            "Equity Spot, renta fija y opciones comparten las lecturas del escáner IOL. "
+            "Scalping publica su lote por separado. Cada detalle distingue turnos, fuentes y motivos. "
+            "Los pares frescos acreditan negocio y libro. Cada entrada exige admisión de rueda y controles por instrumento.</p>"
+            + "".join(_details(row) for row in page.rows)
+            + "<nav class='pager' aria-label='Evidencia por motor'>"
+            "<a class='button' href='/universo/coverage?channel=claves'>Admisión por instrumento</a>"
+            "<a class='button' href='/trading/scalping'>Lote de Scalping</a>"
+            "<a class='button' href='/universo/familias?family_view=motores'>Resultados SHADOW por familia</a></nav></section>")

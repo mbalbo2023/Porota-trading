@@ -76,7 +76,19 @@ def _catalog_observation(db, now, marker):
                                       ("Contract Evidence", contracts, "contrato estático verificado"))}
 
 
-def _review_checks(code, technical, live, campaign, daily):
+def _iol_cut(live, campaign, daily):
+    # Keep the publication and its own M1 proof together. A morning
+    # compact, an intraday collector and a close may all run the same day.
+    origin, selected = "DAILY", daily
+    for name, source in (("CAMPAIGN", campaign), ("LIVE_SESSION", live.get("live_iol") or {})):
+        current = instant(selected.get("M2", {}).get("evaluated_at"))
+        offered = instant(source.get("M2", {}).get("evaluated_at"))
+        if offered and (not current or offered > current):
+            origin, selected = name, source
+    return origin, selected
+
+
+def _review_checks(code, technical, live, campaign):
     # Do not union green cells from different cuts. Runtime safety and the
     # host timer must be checked again even when today's compact was green.
     if code in {"M0", "M1", "M7"}:
@@ -91,17 +103,6 @@ def _review_checks(code, technical, live, campaign, daily):
         if post:
             checks["market publication provenance"] = post
         return "LIVE_SESSION", checks
-    if code == "M2":
-        # The compact is usually written before the session. The current
-        # postclose campaign can have a newer measurement of the same day.
-        # Pick one cut, never the one with the most verified criteria.
-        compact = daily.get(code, {})
-        closing = campaign.get(code, {})
-        compact_at = instant(compact.get("evaluated_at"))
-        closing_at = instant(closing.get("evaluated_at"))
-        if closing_at and (not compact_at or closing_at > compact_at):
-            return "CAMPAIGN", closing.get("criteria_evidence", {})
-        return "DAILY", compact.get("criteria_evidence", {})
     return "CAMPAIGN", campaign.get(code, {}).get("criteria_evidence", {})
 
 
@@ -123,18 +124,22 @@ def current_review(live, campaign, marker, now, db):
         implementation, detail = _IMPLEMENTATION[code]
         row.update(implementation_status=implementation if marker else "UNKNOWN",
                    implementation_detail=detail if marker else "Falta vincular la instalación con esta versión.")
-        origin, offered = _review_checks(code, technical, live, campaign, daily)
+        if code == "M2":
+            origin, source = _iol_cut(live, campaign, daily)
+            offered = source.get(code, {}).get("criteria_evidence", {})
+        else:
+            origin, offered = _review_checks(code, technical, live, campaign)
         missing = dynamic.pending_criteria(definition)
         checks = {name: _current_check(offered.get(name), marker, now, origin, fallback)
                   for name, fallback in missing.items()}
         if code == "M2":
             # A live M1 cannot repair an unverified guard at publication,
             # and an earlier safety receipt cannot replace the current one.
-            source = campaign if origin == "CAMPAIGN" else daily
             context = source.get(code, {}).get("context_evidence") or {}
             coverage = context.get("iol_coverage") or {}
             at_cut = source.get("M1", {}).get("criteria_evidence") or {}
-            check = dynamic.iol_read_check(coverage, at_cut, marker, now)
+            evaluated = instant(source.get(code, {}).get("evaluated_at"))
+            check = dynamic.iol_read_check(coverage, at_cut, marker, min(now, evaluated or now))
             if check["status"] == "VERIFICADO":
                 check = dynamic.iol_read_check(coverage, technical.get("M1"), marker, now)
             checks["IOL REST read-only"] = _current_check(check, marker, now, origin, missing["IOL REST read-only"])
