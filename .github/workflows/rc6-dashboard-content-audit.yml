@@ -1,4 +1,4 @@
-name: RC6 287 revalidate live portfolio after blocked preflight 288 READ_ONLY
+name: RC6 287 correlate slow EXIT rounds and tenure observations READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

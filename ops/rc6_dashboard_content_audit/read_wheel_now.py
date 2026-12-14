@@ -156,6 +156,29 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 events[(safe(ev),safe(codes) if codes else None)]+=1
         return dict(since=since,through=last,out=out,reasons=reasons.most_common(40),events=[[*k,v] for k,v in events.items()])
 
+    def late_rounds():
+        from datetime import timedelta
+        tests=[(140526,"2026-12-14T17:12:44.743627+00:00",6.261812,2),
+               (141339,"2026-12-14T18:19:03.981991+00:00",6.608792,1),
+               (141347,"2026-12-14T18:20:36.138606+00:00",6.435860,2)]
+        windows=[]
+        for case,ts,seconds,npos in tests:
+            end_at=datetime.fromisoformat(ts)
+            windows.append([case,end_at-timedelta(seconds=seconds),end_at,npos,[]])
+        for i,ts,detail in db.execute("""SELECT id,event_at,substr(detail,1,3000) FROM paper_events
+            WHERE id>? AND id<=? AND event_type='IOL_EXIT_BOOK_PERSISTED' order by id desc""",(731991-4096,731991)):
+            if time.monotonic()>deadline-.32:raise ValueError("LATE_WINDOW_CUT")
+            at=datetime.fromisoformat(ts)
+            for case,a,b,npos,items in windows:
+                if a<=at<=b:
+                    r=json.loads(detail)
+                    def rel(t):return round((t-a).total_seconds()*1000,2)
+                    reads=r.get("reads") or []
+                    items.append(dict(event=i,ms=rel(at),qty=len(reads),
+                        received=rel(datetime.fromisoformat(r["received_at"])),
+                        clocks=[[safe(y["endpoint"].upper()),rel(datetime.fromisoformat(y["received_at"])),round(y["rpc_elapsed_ms"],2)] for y in reads]))
+        return [dict(decision=case,elapsed=round((b-a).total_seconds()*1000,2),n=npos,events=items[::-1]) for case,a,b,npos,items in windows]
+    if int(sys.argv[3])==2:observe("late_rounds",late_rounds)
     def exit_rpcs():
         since=stamp(marker["recorded_at"])
         last=db.execute("SELECT max(id) from paper_events").fetchone()[0] or 0
@@ -208,7 +231,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         errs=[]
         for i,a,b,old,new,raw in db.execute("""select id,started_at,finished_at,cursor_before,cursor_after,
             case when length(detail)<=2097152 then detail end from universe_cycle_metrics
-            where id>? and started_at>=? order by id DESC limit 64""",(19861,start)):
+            where id>? and started_at>=? order by id DESC limit 64""",(19875,start)):
             if time.monotonic()>deadline-.32:break
             if not raw or "{" not in raw:
                 errs.append(i)
@@ -447,7 +470,12 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             from paper_caucion_cash_sweep_attempts where evaluated_at>=? order by rowid desc limit 6""",(start,)):
             obj=json.loads(res or '{}')
             attempts.append([stamp(at),safe(status),safe(code),list(map(safe,obj.get("offer_rejections") or []))[:8]])
-        return dict(cut=now.isoformat(),state=safe(snap.get("section_states",{}).get("caucion:ARS")),reference=when,
+        audit=(snap.get("caucion_observations") or {}).get("ARS") or {}
+        terms=[dict(days=z.get("term_days") if type(z.get("term_days")) is int else None,
+                    checked=stamp(z.get("checked_at")),status=safe(z.get("status")),
+                    bid=z.get("bid") is True, ask=z.get("ask") is True)
+               for z in audit.get("terms",[])[:12] if isinstance(z,dict)]
+        return dict(cut=now.isoformat(),attempt_at=stamp(audit.get("cycle_at")),terms=terms,state=safe(snap.get("section_states",{}).get("caucion:ARS")),reference=when,
                     qualified=len(offers),holds=list(map(safe,holds))[:15],attempts=attempts,
                     open_count=db.execute("select count(*) from paper_cauciones where status='OPEN'").fetchone()[0])
     if int(sys.argv[3])==1:observe("p2_clock",p2_clock)
@@ -631,7 +659,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         raw=safe_iol_capacity(cycles,as_of=now)
         group,plan=read_paper_selection(SimpleNamespace(path=path),m,as_of=at)
         live=read_live_selection(artifact_root(path)/"dynamic-shadow",as_of=at)
-        result=dict(measured=at.isoformat(),gateway=subset(m,"authenticated trade_stream_state wire_attempts rate_limited_attempts catalog_scope_state planned_exit_calls_per_minute exit_wire_plan wire_budget wire_usage trade_coverage"),
+        result=dict(measured=at.isoformat(),gateway=subset(m,"native_router authenticated trade_stream_state wire_attempts rate_limited_attempts catalog_scope_state planned_exit_calls_per_minute exit_wire_plan wire_budget wire_usage trade_coverage"),
            snapshot_capacity=cap(raw),recheck_capacity=cap(group),bound=bool(plan),published=subset(live,"state reason last_attempt_at last_success_at"),engines={})
         receipt=live.get("retained_receipt") or {}
         result["retention"]=subset(receipt,"status as_of sha256")
