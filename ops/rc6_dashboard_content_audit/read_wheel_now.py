@@ -542,6 +542,73 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return dict(keys=list(idx),cycles=ans[::-1],issues=errs,through=db.execute("select max(id) from universe_cycle_metrics").fetchone()[0],
            ttl=SCANNER_ASSET_TTL_SECONDS,fresh=FRESH_SECONDS,connections=MAX_CONNECTIONS,per_socket=MAX_TRADES,heartbeat=HEARTBEAT_SECONDS)
     if int(sys.argv[3])==0:observe("discovery",discovery)
+    def day_evidence():
+        # Compare four disjoint ranges against #133. Use the immutable snapshot
+        # as well as the mutable gate. No personal data, raw messages or prices.
+        page=int(sys.argv[3])
+        lo=137700+1350*(page-8)
+        hi=min(lo+1349,142947)
+        assert db.execute("SELECT max(id) FROM paper_decisions").fetchone()[0]==142947
+        name="FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY"
+        rows=Counter()
+        sizes=Counter()
+        details=Counter()
+        exit_rows=[]
+        n=0
+        buckets=Counter()
+        for i,t,sym,key,act,reason,raw,gcode,sizing,original,matched in db.execute("""
+          SELECT d.id,d.decided_at,d.symbol,d.decision_key,d.action,substr(d.reason,1,100),
+             case when d.reason like 'EXIT_%' and length(d.features_json)<=262144 then d.features_json end,
+             substr(g.reason,1,100),
+             case when g.reason=? and length(g.detail_json)<=262144 and json_valid(g.detail_json)
+               then json_extract(g.detail_json,'$.size_diagnostics') end,
+             case when g.reason=? and length(s.payload_json)<=524288 and json_valid(s.payload_json)
+               then json_extract(s.payload_json,'$.inputs_used.size_diagnostics') end,
+             g.evaluated_at=d.decided_at AND g.symbol=d.symbol
+          FROM paper_decisions d LEFT JOIN trade_gate_evaluations g
+            ON g.decision_key=CASE WHEN d.action='BUY' THEN d.decision_key END
+          LEFT JOIN decision_evidence_snapshots s ON s.decision_key=CASE WHEN g.reason=? THEN d.decision_key END
+          WHERE d.id BETWEEN ? AND ? AND d.source='PRODUCTION_PAPER'
+            AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<julianday(?)
+          ORDER BY d.id LIMIT 1351""",(name,name,name,lo,hi,start,end)):
+            if time.monotonic()>deadline-.10:raise TimeoutError
+            n+=1
+            parts=key.split(":",6)
+            family="FI_SELL" if key.startswith("FI_SELL:") else safe(parts[2])
+            engine="SCALPING" if key.startswith("SCALPING:") else "PRIMARY"
+            rows[(family,engine,safe(act),safe(reason))]+=1
+            if gcode and gcode.startswith("Portón patrimonial/liquidez"):
+                bucket=next((b for b in ("riesgo","caja","liquidez","tope_posicion","exposicion_total")
+                              if f": {b} " in gcode),"OTHER")
+                buckets[(engine,family,bucket)]+=1
+            if str(reason).startswith("EXIT_"):
+                data=json.loads(raw or "{}")
+                evidence=data.get("exit_admission") or data.get("signal_exit_admission") or {}
+                clocks=dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]+)",evidence.get("reader_detail") or ""))
+                exit_rows.append([i,stamp(t),safe(sym),family,safe(reason),safe(evidence.get("reader_state")),clocks])
+            if name!=gcode:continue
+            assert matched
+            proofs=json.loads(sizing or "{}")
+            confirmed=json.loads(original or "{}")
+            if not proofs or proofs!=confirmed:
+                sizes[(family,"NO_DIAGNOSTIC" if not proofs else "SNAPSHOT_MISMATCH","",False,False)]+=1
+                continue
+            assert proofs["stage"]=="REVIEWED_LOT_SIZING"
+            reviewed=Decimal(proofs["reviewed_quantity_vn"])
+            available=Decimal(proofs["max_quantity_vn"])
+            step=Decimal(proofs["quantity_step"])
+            values={k:Decimal(proofs["qty_by_"+k]) for k in ("risk","cash","liquidity","position_cap","total_cap")}
+            binding=sorted(k for k,x in values.items() if x==min(values.values()))
+            low=sorted(k for k,x in values.items() if x<reviewed)
+            assert binding==sorted(proofs["binding_limits"]) and low==sorted(proofs["insufficient_limits"])
+            assert 0<=available<reviewed and 0<step and available==(min(values.values())//step)*step
+            concurrent=Decimal(proofs["concurrent_risk_remaining"])<Decimal(proofs["per_trade_risk_budget"])
+            sizes[(family,"+".join(binding),"+".join(low),concurrent,available>0)]+=1
+            details[(family,safe(sym),str(reviewed),str(available),str(step),"+".join(binding))]+=1
+        return dict(lo=lo,hi=hi,n=n,reasons=[[*k,v] for k,v in rows.items()],
+                    sizes=[[*k,v] for k,v in sizes.items()],limits=[[*k,v] for k,v in details.items()][:350],
+                    buckets=[[*k,v] for k,v in buckets.items()],exit_rows=exit_rows)
+    if int(sys.argv[3]) in (8,9,10,11):observe("day_evidence",day_evidence)
     def family_min(db, now, safe, deadline):
         """RC6 2026-12-14. Call with an existing query_only connection and 2s SQL progress deadline."""
         import json, time
@@ -1258,7 +1325,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [1,2,3]:
+        for top in [8,9,10,11]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
