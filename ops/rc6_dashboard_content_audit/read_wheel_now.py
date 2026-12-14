@@ -849,6 +849,77 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
            keys=[[list(map(safe,k)),sorted(v)] for k,v in details.items()])
     observe("candle_proofs",independent_bars)
 
+    def m2_internal():
+        from rc6_validation_dynamic import IOL_CACHE,_SIZE_LIMIT,instant,IOL_REST
+        inp=Path(os.getenv("POROTA_IOL_SHADOW_CACHE_PATH") or path.parent.parent/IOL_CACHE)
+        if not inp.is_file() or inp.is_symlink():return {"status":"NO_SAFE_READ"}
+        before=inp.stat()
+        v=read_object(inp,max_bytes=_SIZE_LIMIT)
+        clock=datetime.now(timezone.utc)
+        p=v.get("progress") or {}
+        symbols=p.get("scheduled_symbols") or []
+        updated=instant(v.get("refreshed_at"))
+        started=instant(p.get("generation_started_at"))
+        data=v.get("symbols") or []
+        n=p.get("scheduled")
+        checks={"provider":v.get("source")==IOL_REST,"shadow":v.get("mode")=="SHADOW","decision":v.get("decision_effect")=="OBSERVE_ONLY",
+            "market":(v.get("market"),v.get("term"))==("BCBA","t1"),"rows":isinstance(v.get("symbols"),list),
+            "schedule":isinstance(p.get("scheduled_symbols"),list) and 0<len(symbols)==n and len(set(symbols))==n,
+            "valid":all(isinstance(x,str) and x and x==x.strip().upper() and "," not in x for x in symbols),
+            "digest":hashlib.sha256(",".join(symbols).encode()).hexdigest()[:16]==p.get("universe_fingerprint"),
+            "cycle_id":type(p.get("cycle_id")) is int and p.get("cycle_id")>0,
+            "clock":bool(started and updated and started<=updated<=clock)}
+        return dict(clock=clock.isoformat(),read_count=len(data),scheduled=n,size=before.st_size,limit=_SIZE_LIMIT,
+            within_size_limit=before.st_size<=_SIZE_LIMIT,generation=p.get("cycle_id"),published=updated.isoformat() if updated else None,
+            start=started.isoformat() if started else None,same_file=before.st_ino==inp.stat().st_ino,
+            failed=[k for k,v in checks.items() if not v],states=Counter(safe(z.get("state")) for z in data if type(z)==dict))
+    observe("m2_internal",m2_internal)
+    def checklist():
+        from rc6_validation_projection import read
+        current=read()["current_review"]
+        assert current["source_sha"]==sys.argv[1] and current["entry_authority"] is False
+        assert current["deployment_sha"]==marker["deployment_sha"] and current["campaign_modified"] is False
+        return dict(evaluated_at=stamp(current["evaluated_at"]),criteria={key:[[k,safe(v["status"]),stamp(v.get("observed_at")),safe(v.get("review_source"))]
+                     for k,v in check.get("criteria_evidence",{}).items()]
+                for key,check in current["milestones"].items() if re.fullmatch(r"M(?:10|11|[0-9])",key)})
+    observe("checklist",checklist)
+
+    def stable_values(rows,from_dashboard):
+        def cash(v):
+            return None if v is None or v=="" else format(Decimal(str(v)).normalize(),'f')
+        keys=[]
+        for row in rows:
+            ref=row.get("reference_sha256") if from_dashboard else hashlib.sha256(row["reference"].encode()).hexdigest()
+            assert re.fullmatch(r"[a-f0-9]{64}",ref)
+            keys.append([ref,row.get("instrument"),row.get("basis") or row.get("execution_basis"),
+               row.get("reason"),row.get("state"),row.get("currency"),
+               *[cash(row.get(field)) for field in ("entry_cash","exit_cash","net_pnl")]])
+        def sha(obj):
+            return hashlib.sha256(json.dumps(obj,separators=(',',':'),ensure_ascii=True).encode()).hexdigest()
+        return dict(records=len(keys),unique=len({v[0] for v in keys}),ordered_sha256=sha(keys),
+            fields=[sha([v[i] for v in keys]) for i in range(9)],batches=[sha(keys[k:k+10]) for k in range(0,len(keys),10)])
+
+    def shadow():
+        from cg_paper_workspace import artifact_root
+        from rc6_shadow_runtime.family_execution import read_cut,additional_rows
+        root=Path(os.getenv("POROTA_SHADOW_RUNTIME_ROOT",str(artifact_root(path)/"dynamic-shadow")))
+        cut=read_cut(root,as_of=now)
+        v=cut["report"]["family_execution"]
+        assert v["source_sha"]==sys.argv[1] and not v["entry_authority"] and v["real_routes_used"]==[]
+        rows=v["rows"]+additional_rows(root,v)
+        assert cut["state"]=="FAMILY_MODEL_CUT" and v["source_tree"]==sys.argv[2]
+        from rc6_trader_dashboard.family_execution import STATES
+        report["shadow_generation"]=cut["pointer"]["generation_id"]
+        assert re.fullmatch("[a-f0-9]{64}",report["shadow_generation"])
+        report["shadow_digests"]={}
+        for fam in ("FCI","BONOS","OBLIGACIONES","LETRAS","CAUCIONES"):
+            values=[item for item in rows if item["family"]==fam]
+            values.sort(key=lambda r:tuple(STATES).index(r["state"]))
+            report["shadow_digests"][fam]=stable_values(values,False)
+        return [stamp(v["as_of"]),[list(k)+[n] for k,n in Counter(
+            tuple(safe(r.get(i)) for i in ("family","state","reason")) for r in rows).items()]]
+    observe("shadow",shadow)
+
     assert state()==("PRODUCTION_PAPER",0)
     db.rollback()
     print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),

@@ -1,4 +1,4 @@
-name: RC6 fund intraday candle provenance and debt lot limits READ_ONLY
+name: RC6 fund second candles SHADOW checklist and rate READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]
