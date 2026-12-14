@@ -172,6 +172,54 @@ def test_validation_counts_same_generation_exact_scope_and_excludes_extra_rows(m
     assert legacy["status"] == "NO_VERIFICADO" and "observed" not in legacy
 
 
+def test_same_package_reinstalled_advances_proof_clock_without_replaying_scope(monkeypatch, tmp_path):
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    import rc6_validation_dynamic as validation
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return point.astimezone(tz)
+
+    point = datetime(2026, 12, 14, 19, 38, tzinfo=timezone.utc)
+    installed = point - timedelta(minutes=16)
+    old = (installed - timedelta(minutes=5)).isoformat()
+    release = dict(candidate_sha="a"*40, candidate_tree_sha="b"*40, deployment_sha="c"*40,
+                   image_id="sha256:"+"d"*64, download_receipt_sha256="e"*64)
+    marker = dict(release, recorded_at=installed.isoformat())
+    monkeypatch.setattr(runtime, "datetime", Clock)
+    monkeypatch.setattr(runtime, "bind_deploy", lambda *args, **kwargs: marker)
+    monkeypatch.setattr(runtime, "DEFAULT_ROOT", tmp_path)
+    monkeypatch.setattr(runtime, "BATCH_SIZE", 1)
+    monkeypatch.setattr(runtime, "_priority_symbols", lambda universe: [])
+    source = "ALL_AUDITABLE_CATALOG"
+    scope = ["A", "B", "C"]
+    fp = runtime._fingerprint(scope)
+    prior = dict(transport="IOL_REST", universe_size=3, universe_fingerprint=fp, cycle_id=3,
+                 next_index=1, seen=["A"], release=release, generation_started_at=old,
+                 universe_source=source, catalog_cursor=17)
+    (tmp_path / "iol_shadow_rotation.json").write_text(json.dumps(prior))
+    batch, start, state = runtime._rotation(scope, fp, source)
+    assert (batch, start, state["seen"], state["catalog_cursor"]) == (["B"], 1, ["A"], 17)
+    assert state["generation_started_at"] == point.isoformat()
+    cycle = runtime._commit_rotation(scope, fp, start, batch, state)
+    point += timedelta(seconds=3)
+    captured = (point - timedelta(seconds=1)).isoformat()
+    rows = [dict(symbol=sym, market="BCBA", term="t1", currency="ARS", asset_type="ACCIONES",
+                 state="READY", source="IOL_REST", captured_at=t, quote=dict(last=10, provider_observed_at=t))
+            for sym, t in (("A", old), ("B", captured))]
+    payload = dict(source="IOL_REST", mode="SHADOW", decision_effect="OBSERVE_ONLY",
+                   market="BCBA", term="t1", refreshed_at=point.isoformat(), symbols=rows,
+                   progress=dict(cycle, scheduled_symbols=scope, scheduled=3))
+    proof = validation.iol_coverage_from_payload(payload, now=point, release=marker)
+    assert (proof["status"], proof["observed"], proof["previous_keys"]) == ("OBSERVADO", 1, 1)
+    following, index, continued = runtime._rotation(scope, fp, source)
+    assert (following, index, continued["seen"]) == (["C"], 2, ["A", "B"])
+    assert continued["generation_started_at"] == cycle["generation_started_at"]
+
+
 def test_rotation_cycle_resets_seen_and_advances_cursor(monkeypatch, tmp_path):
     import json
     monkeypatch.setattr(runtime, "DEFAULT_ROOT", tmp_path)
