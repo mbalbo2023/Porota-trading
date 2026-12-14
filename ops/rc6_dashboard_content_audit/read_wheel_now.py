@@ -229,135 +229,58 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             orders=x.get("real_orders_sent"),decisions=m.get("decisions_observed"),closed=m.get("closed_operations"))
     observe("snapshot",snapshot_view)
 
-    report["catalog_clocks"]={}
-    for table,field in (("financial_instrument_catalog","last_seen_at"),("candidate_identity_v2","checked_at")):
-        report["catalog_clocks"][table]=[[safe(f),safe(s),n,stamp(a),stamp(b)] for f,s,n,a,b in db.execute(
-            "select instrument_type,status,count(*),min("+field+"),max("+field+") from "+table+" group by 1,2 limit 150")]
-    from rc6_iol_reference_inventory import family_catalog_assessments
-    report["assessments"]={safe(k):{n:v.get(n) for n in ("assessment_at","source_as_of","checked","contract_verified","corroborated","reasons")}
-        for k,v in family_catalog_assessments(path,now).items()}
-    report["receipt_times"]=[[safe(f),n,stamp(t),stamp(u),r] for f,n,t,u,r in db.execute(
-        "select instrument_type,count(*),max(asset_received_at),max(settlement_received_at),count(rejected_at) from iol_catalog_receipts group by 1 limit 50")]
-    def receipt_review():
-        from rc6_iol_reference_inventory import native_receipt,_bucket,_load,_assessment
-        root=Path(os.getenv("POROTA_IOL_SHADOW_ROOT",path.parent.parent/"market"))
-        focus=[[["AALD","CEDEARS","BYMA","USD_MEP","A-24HS"],["AAPLD","CEDEARS","BYMA","USD_MEP","A-24HS"],["ABBVC","CEDEARS","BYMA","USD_CCL","A-24HS"],["ACWID","CEDEARS","BYMA","USD_MEP","A-24HS"],["ADBED","CEDEARS","BYMA","USD_MEP","A-24HS"],["AE38C","BONOS","BYMA","USD_CCL","A-24HS"],["AE38D","BONOS","BYMA","USD_MEP","A-24HS"],["AEC3D","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["AL29C","BONOS","BYMA","USD_CCL","A-24HS"],["AL29D","BONOS","BYMA","USD_MEP","A-24HS"],["AL30C","BONOS","BYMA","USD_CCL","A-24HS"],["AL30D","BONOS","BYMA","USD_MEP","A-24HS"],["AL35C","BONOS","BYMA","USD_CCL","A-24HS"],["AL35D","BONOS","BYMA","USD_MEP","A-24HS"],["AL41C","BONOS","BYMA","USD_CCL","A-24HS"],["AL41D","BONOS","BYMA","USD_MEP","A-24HS"],["ALAD","CEDEARS","BYMA","USD_MEP","A-24HS"],["ALUAD","ACCIONES","BYMA","USD_MEP","A-24HS"],["AMATD","CEDEARS","BYMA","USD_MEP","A-24HS"],["AMDD","CEDEARS","BYMA","USD_MEP","A-24HS"],["AMZNC","CEDEARS","BYMA","USD_CCL","A-24HS"],["AMZND","CEDEARS","BYMA","USD_MEP","A-24HS"],["AN29C","BONOS","BYMA","USD_CCL","A-24HS"],["AN29D","BONOS","BYMA","USD_MEP","A-24HS"],["ANETD","CEDEARS","BYMA","USD_MEP","A-24HS"],["ANTC","CEDEARS","BYMA","USD_CCL","A-24HS"],["AO27C","BONOS","BYMA","USD_CCL","A-24HS"],["AO27D","BONOS","BYMA","USD_MEP","A-24HS"],["AO28C","BONOS","BYMA","USD_CCL","A-24HS"],["AO28D","BONOS","BYMA","USD_MEP","A-24HS"],["AO29C","BONOS","BYMA","USD_CCL","A-24HS"],["AO29D","BONOS","BYMA","USD_MEP","A-24HS"],["ARC1D","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["ARMD","CEDEARS","BYMA","USD_MEP","A-24HS"],["ASMLD","CEDEARS","BYMA","USD_MEP","A-24HS"],["ASTSD","CEDEARS","BYMA","USD_MEP","A-24HS"],["AVGOC","CEDEARS","BYMA","USD_CCL","A-24HS"],["AVGOD","CEDEARS","BYMA","USD_MEP","A-24HS"],["AXPD","CEDEARS","BYMA","USD_MEP","A-24HS"],["B.D","CEDEARS","BYMA","USD_MEP","A-24HS"],["BA.CD","CEDEARS","BYMA","USD_MEP","A-24HS"],["BA7DC","BONOS","BYMA","USD_CCL","A-24HS"],["BA7DD","BONOS","BYMA","USD_MEP","A-24HS"],["BABAD","CEDEARS","BYMA","USD_MEP","A-24HS"],["BACGD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["BACHD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["DNC5D","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["DNCAD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["EAC4D","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["IRCPC","OBLIGACIONES","BYMA","USD_CCL","A-24HS"],["IRCPD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["MGCOD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["MUC","CEDEARS","BYMA","USD_CCL","A-24HS"],["MUD","CEDEARS","BYMA","USD_MEP","A-24HS"],["PLC3D","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["SPYD","CEDEARS","BYMA","USD_MEP","A-24HS"],["TLCPD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["YFCJD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["YM34C","OBLIGACIONES","BYMA","USD_CCL","A-24HS"],["YM44D","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["YMCYD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"]],[["A3","ACCIONES","BYMA","ARS","A-24HS"],["AAL","CEDEARS","BYMA","ARS","A-24HS"],["ADBE","CEDEARS","BYMA","ARS","A-24HS"],["AL30","BONOS","BYMA","ARS","A-24HS"],["AL35","BONOS","BYMA","ARS","A-24HS"],["AMD","CEDEARS","BYMA","ARS","A-24HS"],["ANET","CEDEARS","BYMA","ARS","A-24HS"],["AO29","BONOS","BYMA","ARS","A-24HS"],["ASML","CEDEARS","BYMA","ARS","A-24HS"],["AUSO","ACCIONES","BYMA","ARS","A-24HS"],["AVGO","CEDEARS","BYMA","ARS","A-24HS"],["B","CEDEARS","BYMA","ARS","A-24HS"],["BABA","CEDEARS","BYMA","ARS","A-24HS"],["BAK","CEDEARS","BYMA","ARS","A-24HS"],["BIDU","CEDEARS","BYMA","ARS","A-24HS"],["BPOD7","BONOS","BYMA","ARS","A-24HS"],["YMCJO","OBLIGACIONES","BYMA","ARS","A-24HS"]],[["MERV","ETFS","BYMA","ARS","A-24HS"],["MERV","ETFS","BYMA","ARS","INMEDIATA"],["VALOC","ACCIONES","BYMA","USD_CCL","A-24HS"]]]
-        checks=[]
-        for category,group in enumerate(focus):
-            for item in group:
-                k=tuple(item)
-                s=k[0]
-                rec=_load(_bucket(root,s)).get(s)
-                row=db.execute("""select asset_received_at,settlement_received_at,rejected_at
-                    from iol_catalog_receipts where ticker=? and instrument_type=? and market=? and currency=? and settlement=?""",k).fetchone()
-                d=dict(sample=category,key=k,latest=[stamp(x) for x in row] if row else None,receipt=bool(rec))
-                if rec:
-                    when,asset=native_receipt(rec,s)
-                    probe=_assessment(db,k,rec,now)
-                    links=asset.get("related_symbols")
-                    d.update(observed=when.isoformat(),recent=when.astimezone(TZ).date()==local.date(),
-                        verdict=safe(probe["state"]),reason=safe(probe["reason"]),currency=safe(asset.get("currency")),
-                        linked=isinstance(links,dict),matched=[x.upper() for x in ("ars","dollar","cable") if isinstance(links,dict) and links.get(x)==s],
-                        populated=[x.upper() for x in ("ars","dollar","cable") if isinstance(links,dict) and links.get(x)])
-                checks.append(d)
-        return checks
-    observe("venue_evidence",receipt_review)
-    def measurable():
-        ids=[19292,19220,19219,19218,19217,19351,19370,19376,19377,19403,19415,19424,19445,19455,19456,19457,19473]
-        windows=[]
-        for i in ids:
-            rec=db.execute("select started_at,detail from universe_cycle_metrics where id=?",(i,)).fetchone()
-            raw=rec[1]
-            data=json.loads(raw[raw.index("{"):])
-            eq=data["iol_capacity_cycle"]["equity_dispatch"]
-            windows.append([i,stamp(rec[0]),{k:eq[k] for k in ("applied_limit","promoted_slots","funded_dispatch_limit","eligible_candidates",
-              "measured_limit","reserved_slots","pinned_slots","priority_room") if type(eq.get(k)) is int},
-              {safe(k):n for k,n in (eq.get("excluded_by_reason") or {}).items() if type(n) is int},[safe(z) for z in eq["reason_codes"]]])
-        return windows
-    observe("dispatch_receipts",measurable)
-
-    def stable_values(rows,from_dashboard):
-        def cash(v):
-            return None if v is None or v=="" else format(Decimal(str(v)).normalize(),'f')
-        keys=[]
-        for row in rows:
-            ref=row.get("reference_sha256") if from_dashboard else hashlib.sha256(row["reference"].encode()).hexdigest()
-            assert re.fullmatch(r"[a-f0-9]{64}",ref)
-            keys.append([ref,row.get("instrument"),row.get("basis") or row.get("execution_basis"),
-               row.get("reason"),row.get("state"),row.get("currency"),
-               *[cash(row.get(field)) for field in ("entry_cash","exit_cash","net_pnl")]])
-        def sha(obj):
-            return hashlib.sha256(json.dumps(obj,separators=(',',':'),ensure_ascii=True).encode()).hexdigest()
-        return dict(records=len(keys),unique=len({v[0] for v in keys}),ordered_sha256=sha(keys),
-            fields=[sha([v[i] for v in keys]) for i in range(9)],batches=[sha(keys[k:k+10]) for k in range(0,len(keys),10)])
-
-    def shadow():
-        from cg_paper_workspace import artifact_root
-        from rc6_shadow_runtime.family_execution import read_cut,additional_rows
-        root=Path(os.getenv("POROTA_SHADOW_RUNTIME_ROOT",str(artifact_root(path)/"dynamic-shadow")))
-        measured=datetime.now(timezone.utc)
-        cut=read_cut(root,as_of=measured)
-        if cut.get("state")!="FAMILY_MODEL_CUT":
-            from rc6_shadow_runtime.family_execution import CUT,SCHEMA
-            from rc6_shadow_runtime.persistence import EvidenceFiles
-            env=EvidenceFiles(root,payload_limit=4*1024**2).read(CUT) or {}
-            when=datetime.now(timezone.utc)
-            report["shadow_bound"]={"measured":measured.isoformat(),"observed_at":stamp(env.get("as_of")),
-                   "source":env.get("source_sha")==sys.argv[1],"tree":env.get("source_tree")==sys.argv[2],
-                   "schema":env.get("schema")==SCHEMA,"shadow":env.get("mode")=="SHADOW","entry_disabled":env.get("entry_authority") is False,
-                   "denied":env.get("real_routes_used")==[],"at_end":when.isoformat()}
-            cut=read_cut(root,as_of=when)
-            if cut.get("state")!="FAMILY_MODEL_CUT":raise ValueError("FAMILY_MODEL_UNAVAILABLE")
-        v=cut["report"]["family_execution"]
-        assert v["source_sha"]==sys.argv[1] and not v["entry_authority"] and v["real_routes_used"]==[]
-        rows=v["rows"]+additional_rows(root,v)
-        assert cut["state"]=="FAMILY_MODEL_CUT" and v["source_tree"]==sys.argv[2]
-        from rc6_trader_dashboard.family_execution import STATES
-        report["shadow_generation"]=cut["pointer"]["generation_id"]
-        assert re.fullmatch("[a-f0-9]{64}",report["shadow_generation"])
-        report["shadow_digests"]={}
-        for fam in ("FCI","BONOS","OBLIGACIONES","LETRAS","CAUCIONES"):
-            values=[item for item in rows if item["family"]==fam]
-            values.sort(key=lambda r:tuple(STATES).index(r["state"]))
-            report["shadow_digests"][fam]=stable_values(values,False)
-        return [stamp(v["as_of"]),[list(k)+[n] for k,n in Counter(
-            tuple(safe(r.get(i)) for i in ("family","state","reason")) for r in rows).items()]]
-    observe("shadow",shadow)
-
-
-    def money_markets():
-        from di_caucion_cash_sweep_runtime_hf6 import configured_paper_schedule,daily_sweep_request_id,paper_sweep_enabled
-        win=configured_paper_schedule(now)
-        ref=daily_sweep_request_id(now)
-        row=db.execute("""SELECT state,code,heartbeat_at,last_attempt_at,request_id,paper_id,real_orders_sent,routes_json
-            FROM paper_caucion_cash_sweep_state WHERE id=1""").fetchone()
-        assert row and row[6]==0 and json.loads(row[7])==[]
-        receipt=dict(enabled=paper_sweep_enabled(),schedule={n:t.isoformat() for n,t in win.items() if isinstance(t,datetime)},
-            state=safe(row[0]),code=safe(row[1]),heartbeat=stamp(row[2]),last_attempt=stamp(row[3]),
-            today=ref==row[4],linked=bool(row[5]),attempts=[],book=[])
-        for ts,sha,state,code,raw in db.execute("""select evaluated_at,evidence_hash,status,code,result_json
-            from paper_caucion_cash_sweep_attempts where request_id=? order by evaluated_at desc limit 31""",(ref,)):
-            result=json.loads(raw)
-            assert hashlib.sha256(raw.encode()).hexdigest()==sha
-            alloc=result.get("allocation") if isinstance(result.get("allocation"),dict) else {}
-            receipt["attempts"].append(dict(at=stamp(ts),state=safe(state),code=safe(code),sha=sha,
-                in_window=win["sweep_start_at"]<=datetime.fromisoformat(ts)<win["order_cutoff_at"],
-                fields=sorted(k for k in result if re.fullmatch("[a-z_0-9]{1,58}",k)),
-                allocation={k:safe(alloc[k]) for k in ("state","status","code","instrument_id","currency") if k in alloc},
-                rejected=Counter(safe(x.get("code") or x.get("reason")) for x in result.get("rejected",[]) if type(x)==dict)))
-        for inst,cc,state,amount,rate,days,basis,gross,fees,t,mat,settled,request,orig,pid in db.execute("""
-           SELECT instrument_id,currency,status,principal,annual_rate_fraction,interest_days,day_count_basis,
-                  gross_interest,total_fees,opened_at,maturity_at,settled_at,request_id,source,paper_id
-           FROM paper_cauciones WHERE opened_at>=? OR settled_at>=? OR settled_at IS NULL ORDER BY opened_at DESC LIMIT 51""",(start,start)):
-            nominal=Decimal(amount)
-            expected=nominal*Decimal(rate)*Decimal(days)/Decimal(basis)
-            receipt["book"].append(dict(key=safe(inst),currency=safe(cc),state=safe(state),source=safe(orig),
-              opened=stamp(t),maturity=stamp(mat),settled=stamp(settled),principal=str(nominal),rate=str(Decimal(rate)),
-              days=days,basis=basis,gross=str(Decimal(gross)),fees=str(Decimal(fees)),net=str(Decimal(gross)-Decimal(fees)),
-              interest_within_cent=abs(expected-Decimal(gross))<=Decimal(".01"),today=request==ref,worker_link=pid==row[5]))
-        return receipt
-    observe("repos",money_markets)
-
+    def discovery():
+        from rc6_iol_market_gateway import SCANNER_ASSET_TTL_SECONDS
+        from rc6_iol_trade_stream import MAX_TRADES,MAX_CONNECTIONS,HEARTBEAT_SECONDS
+        from rc6_iol_intraday import FRESH_SECONDS
+        idx={}
+        def token(k):
+            if not isinstance(k,(tuple,list)) or len(k)!=5:return -1
+            key=tuple(map(safe,k))
+            return idx.setdefault(key,len(idx))
+        ans=[]
+        errs=[]
+        for i,a,b,old,new,raw in db.execute("""select id,started_at,finished_at,cursor_before,cursor_after,
+            case when length(detail)<=2097152 then detail end from universe_cycle_metrics
+            where id>? and started_at>=? order by id limit 481""",(19141,start)):
+            if len(ans)>=480:break
+            if not raw or "{" not in raw:
+                errs.append(i)
+                continue
+            d=json.loads(raw[raw.index("{"):])
+            scan=d["paper_family_scan"]
+            if not (scan.get("source_sha")==sys.argv[1] and scan.get("source_tree")==sys.argv[2]):
+                errs.append(i)
+                continue
+            p=d["active_plan"]
+            m=p.get("iol_adaptive_batch") or {}
+            cov=p.get("iol_stream_coverage") or {}
+            wire=d.get("iol_trade_coverage") or {}
+            budget=d.get("iol_wire_budget") or {}
+            cyc=d.get("iol_capacity_cycle") or {}
+            g=cyc.get("generation")
+            by_key={token(z["identity"]):z.get("catalog_digest") for z in p.get("read_scopes",[]) if z.get("identity")}
+            def stamp_digest(v):
+                return hashlib.sha256(str(v).encode()).hexdigest()[:16] if v else None
+            items=[]
+            for z in scan["outcomes"]:
+                kt=token(z.get("identity"))
+                items.append([kt,safe(z.get("priority")),z.get("read_started")==True,safe(z.get("stage")),safe(z.get("reason")),
+                    safe(z.get("scanner_turn")),safe(z.get("first_veto")),safe(z.get("planned_turn")),stamp(z.get("at")),
+                    stamp_digest(by_key.get(kt)),z.get("fresh_pair")==True])
+            missed=[[token(y.get("identity")),safe(y.get("priority"))] for y in p.get("iol_ws_not_selected",[])]
+            assert len(missed)<4000
+            q=dict(id=i,start=stamp(a),end=stamp(b),cursor=[old,new],gen=stamp_digest(g),
+              budget=[m.get(k) for k in "candidate_demand requested_discovery dispatch_limit rolling_slots window_slots funded_per_batch protected_positions deferred_by_capacity".split()],
+              pool=[wire.get(k) for k in "continuous_subscribed rotating_subscribed rotating_eligible rotating_sweeps_completed rotating_last_full_seconds".split()],
+              cold=len(p.get("cold") or []),warm=len(p.get("warm") or []),pending=len(p.get("iol_family_rechecks") or []),
+              prepared=cov.get("prepared"),discovery=[token(x) for x in cov.get("discovery",[])],follow=token(cov.get("rest_followed_trade")),
+              reserved=[token(x) for x in cov.get("priority",[])],outcomes=items,ranked_out=missed,
+              available=budget.get("available_scanner"),exit_minimum=budget.get("reserved_exit"))
+            ans.append(q)
+        return dict(keys=list(idx),cycles=ans,issues=errs,through=db.execute("select max(id) from universe_cycle_metrics").fetchone()[0],
+           ttl=SCANNER_ASSET_TTL_SECONDS,fresh=FRESH_SECONDS,connections=MAX_CONNECTIONS,per_socket=MAX_TRADES,heartbeat=HEARTBEAT_SECONDS)
+    observe("discovery",discovery)
 
     assert state()==("PRODUCTION_PAPER",0)
     db.rollback()
