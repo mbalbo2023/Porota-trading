@@ -1966,7 +1966,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [33]:
+        for top in [34]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
@@ -2025,6 +2025,19 @@ def on_host():
                     lines=sum(bool(line) for line in lines),may_be_truncated=sum(bool(x) for x in lines)>=10000,
                     counts={k:sum(bool(re.search(rx,line)) for line in lines) for k,rx in counts.items()})
                 if role=="observer":
+                    deferred={}
+                    for line in lines:
+                        if 'SCANNER_HEALTH_DEFERRED' not in line:continue
+                        try: item=json.loads(line[line.index("{"):])
+                        except (ValueError,TypeError):continue
+                        name=item.get("component") if isinstance(item,dict) else None
+                        if name not in ("IOL_REST_AUTH","IOL_REST_MARKETDATA","PAPER_FOCUS_COVERAGE","PAPER_SPOT_PIT_READINESS","PAPER_SIGNAL_SAMPLING","PAPER_SIGNAL_ROTATION"):continue
+                        stamp=item.get("observed_at")
+                        if not isinstance(stamp,str) or not re.fullmatch(r"[0-9T:.+Z-]{19,40}",stamp):continue
+                        bucket=deferred.setdefault(name,{"n":0,"first":stamp,"last":stamp})
+                        bucket["n"]+=1
+                        bucket["last"]=stamp
+                    payload["postflight"]["logs"][role]["health_contention"]=deferred
                     frames=[]
                     for line in lines:
                         match=re.search(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)",line)
