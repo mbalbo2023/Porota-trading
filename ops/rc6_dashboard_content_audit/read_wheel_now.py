@@ -138,11 +138,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         reasons=Counter()
         events=Counter()
         last=db.execute("select max(id) from paper_decisions").fetchone()[0]
-        for i,t,r,raw in db.execute("""select id,decided_at,reason,case when length(features_json)<=262144 then features_json end
-           from paper_decisions where id>? and decided_at>=? and source='PRODUCTION_PAPER' order by id desc""",(last-2048,since)):
+        for i,t,r,raw in db.execute("""select id,decided_at,reason,case when reason LIKE 'EXIT_%' and length(features_json)<=262144 then features_json end
+           from paper_decisions where id>? and decided_at>=? and source='PRODUCTION_PAPER' order by id desc""",(last-1536,since)):
             if time.monotonic()>deadline-.4: break
             reasons[safe(r)]+=1
-            if "EXIT_" not in str(r) or len(out)>=80: continue
+            if "EXIT_" not in str(r) or len(out)>=350: continue
             a=json.loads(raw or "{}")
             b=a.get("exit_admission") or a.get("signal_exit_admission") or {}
             detail=b.get("reader_detail") or ""
@@ -150,12 +150,51 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
               dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]+)",detail)),
               safe(b.get("reason"))])
         last_ev=db.execute("SELECT max(id) from paper_events").fetchone()[0]
-        for t,ev,raw in db.execute("select event_at,event_type,substr(detail,1,500) from paper_events where id>? and event_at>=? order by id desc",(last_ev-3500,since)):
+        for t,ev,raw in db.execute("select event_at,event_type,substr(detail,1,500) from paper_events where id>? and event_at>=? order by id desc",(last_ev-1000,since)):
             if "EXIT_" in ev or "GATEWAY" in ev:
                 codes=".".join(re.findall(r"\b(?:stage|iol_reason|sqlite)=([A-Z0-9_]+)",raw or ""))
                 events[(safe(ev),safe(codes) if codes else None)]+=1
         return dict(since=since,through=last,out=out,reasons=reasons.most_common(40),events=[[*k,v] for k,v in events.items()])
 
+    def exit_rpcs():
+        since=stamp(marker["recorded_at"])
+        last=db.execute("SELECT max(id) from paper_events").fetchone()[0] or 0
+        groups=defaultdict(list)
+        examples=[]
+        events=Counter()
+        loaded=0
+        oldest=None
+        complete=True
+        for t,ev,raw in db.execute("""select event_at,event_type,substr(detail,1,3000) from paper_events where id>? and event_at>=? and event_type in ('EXIT_BOOK_ERROR','IOL_EXIT_BOOK_PERSISTED') order by id desc""",(last-4096,since)):
+            if time.monotonic()>deadline-.4:
+                complete=False
+                break
+            oldest=t
+            loaded+=1
+            if ev=="EXIT_BOOK_ERROR":
+                code=".".join(re.findall(r"\b(?:stage|iol_reason|sqlite)=([A-Z0-9_]+)",raw or ""))
+                ms=re.search(r"elapsed_ms=([\d.]+)",raw or "")
+                val=float(ms[1]) if ms else None
+                events[safe(code)]+=1
+                if val is not None:groups["error"].append(val)
+                if len(examples)<12:examples.append([stamp(t),safe(code),val])
+                continue
+            r=json.loads(raw)
+            for name in ("asset","depth"):
+                for y in r["reads"]:
+                    if y["endpoint"]==name:groups[name].append(float(y["rpc_elapsed_ms"]))
+            groups["rpc_sum"].append(sum(float(y["rpc_elapsed_ms"]) for y in r["reads"]))
+            for key,u,v in (("to_event",t,r["received_at"]),("book_age",r["received_at"],r["book_at"])):
+                if u and v:
+                    groups[key].append(round(1e3*(datetime.fromisoformat(u)-datetime.fromisoformat(v)).total_seconds(),2))
+        def measure(a):
+            import math
+            a=sorted(a)
+            return dict(n=len(a),p50=a[math.ceil(len(a)*.5)-1],p95=a[math.ceil(len(a)*.95)-1],max=a[-1],over5=sum(x>5000 for x in a))
+        return dict(loaded=loaded,oldest=stamp(oldest),last=last,complete=complete,errors=list(events.items()),examples=examples,ms={k:measure(v) for k,v in groups.items()})
+    if int(sys.argv[3])==2:
+        observe("exit_history",exit_history)
+        observe("exit_rpcs",exit_rpcs)
     def discovery():
         from rc6_iol_market_gateway import SCANNER_ASSET_TTL_SECONDS
         from rc6_iol_trade_stream import MAX_TRADES,MAX_CONNECTIONS,HEARTBEAT_SECONDS
@@ -665,7 +704,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return dict(enabled=paper_sweep_enabled(),start=window["sweep_start_at"].isoformat(),
                     cutoff=window["order_cutoff_at"].isoformat())
     observe("repo_config",repo_config)
-    observe("proof_clock",proof_clock)
+    if int(sys.argv[3])==0:observe("proof_clock",proof_clock)
 
     assert state()==("PRODUCTION_PAPER",0)
     db.rollback()
@@ -775,8 +814,18 @@ def on_host():
         payload={"chunks":[],"resources":dict(cpus=os.cpu_count(),load=os.getloadavg(),memory=mem,
                 store_available=shutil.disk_usage(user.store).free,data_available=shutil.disk_usage(ROOT/"data").free,
                 roles=hosts)}
+        from scripts.porota_rootless_host import paper_exit_handoff, Hold
+        try:
+            carried={}
+            with paper_exit_handoff(ROOT / DB_RELATIVE,current["database"],allow_native_fund_handoff=True,
+                                    carried_by_state=carried,read_only=True) as count:
+                payload["handoff"]=dict(state="FLAT_EXCEPT_NATIVE_FUNDS",pending=count,carried=carried)
+        except Hold as exc:
+            payload["handoff"]=dict(state="HOLD",code=str(exc) if re.fullmatch(r"[A-Z0-9_]{1,110}",str(exc)) else "UNVERIFIED")
+        except Exception as exc:
+            payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [0]:
+        for top in [0,1,2]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:

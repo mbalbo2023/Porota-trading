@@ -1,4 +1,4 @@
-name: RC6 attribute scanner latency and verify collector proof at 287 READ_ONLY
+name: RC6 287 EXIT latency attribution and read-only handoff READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
