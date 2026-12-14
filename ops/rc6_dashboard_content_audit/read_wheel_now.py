@@ -584,6 +584,91 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
            keys=[[list(map(safe,k)),sorted(v)] for k,v in details.items()])
     observe("candle_proofs",independent_bars)
 
+    def money_markets():
+        from di_caucion_cash_sweep_runtime_hf6 import configured_paper_schedule,daily_sweep_request_id,paper_sweep_enabled
+        win=configured_paper_schedule(now)
+        ref=daily_sweep_request_id(now)
+        row=db.execute("""SELECT state,code,heartbeat_at,last_attempt_at,request_id,paper_id,real_orders_sent,routes_json
+            FROM paper_caucion_cash_sweep_state WHERE id=1""").fetchone()
+        assert row and row[6]==0 and json.loads(row[7])==[]
+        receipt=dict(enabled=paper_sweep_enabled(),schedule={n:t.isoformat() for n,t in win.items() if isinstance(t,datetime)},
+            state=safe(row[0]),code=safe(row[1]),heartbeat=stamp(row[2]),last_attempt=stamp(row[3]),
+            today=ref==row[4],linked=bool(row[5]),attempts=[],book=[])
+        for ts,sha,state,code,raw in db.execute("""select evaluated_at,evidence_hash,status,code,result_json
+            from paper_caucion_cash_sweep_attempts where request_id=? order by evaluated_at desc limit 31""",(ref,)):
+            result=json.loads(raw)
+            assert hashlib.sha256(raw.encode()).hexdigest()==sha
+            alloc=result.get("allocation") if isinstance(result.get("allocation"),dict) else {}
+            receipt["attempts"].append(dict(at=stamp(ts),state=safe(state),code=safe(code),sha=sha,
+                in_window=win["sweep_start_at"]<=datetime.fromisoformat(ts)<win["order_cutoff_at"],
+                fields=sorted(k for k in result if re.fullmatch("[a-z_0-9]{1,58}",k)),
+                allocation={k:safe(alloc[k]) for k in ("state","status","code","instrument_id","currency") if k in alloc},
+                rejected=Counter(safe(x.get("code") or x.get("reason")) for x in result.get("rejected",[]) if type(x)==dict)))
+        for inst,cc,state,amount,rate,days,basis,gross,fees,t,mat,settled,request,orig,pid in db.execute("""
+           SELECT instrument_id,currency,status,principal,annual_rate_fraction,interest_days,day_count_basis,
+                  gross_interest,total_fees,opened_at,maturity_at,settled_at,request_id,source,paper_id
+           FROM paper_cauciones WHERE opened_at>=? OR settled_at>=? OR settled_at IS NULL ORDER BY opened_at DESC LIMIT 51""",(start,start)):
+            nominal=Decimal(amount)
+            expected=nominal*Decimal(rate)*Decimal(days)/Decimal(basis)
+            receipt["book"].append(dict(key=safe(inst),currency=safe(cc),state=safe(state),source=safe(orig),
+              opened=stamp(t),maturity=stamp(mat),settled=stamp(settled),principal=str(nominal),rate=str(Decimal(rate)),
+              days=days,basis=basis,gross=str(Decimal(gross)),fees=str(Decimal(fees)),net=str(Decimal(gross)-Decimal(fees)),
+              interest_within_cent=abs(expected-Decimal(gross))<=Decimal(".01"),today=request==ref,worker_link=pid==row[5]))
+        return receipt
+    observe("repos",money_markets)
+
+    def fund_ledger_risk():
+        from rc6_fund_paper_runtime import _native_redemption_schedule
+        from rc6_paper_family_lifecycle import FCI_PARKING_PREFIX
+        from de_concurrent_risk_capacity_hf6 import capacity
+        from co_market_sessions_hf6 import byma_eod_publication_floor
+        from dataclasses import asdict
+        entries=[]
+        live=Decimal("0")
+        actual=Decimal("0")
+        candidate=None
+        for ticker,lid,st,submitted,ts,paid,redeemed,amt,opening in db.execute("""
+             SELECT l.instrument,l.lifecycle_id,l.state,e.occurred_at,r.occurred_at,p.occurred_at,p.amount,e.amount,e.detail_json
+             FROM paper_family_lifecycle l JOIN paper_family_lifecycle_events e ON e.lifecycle_id=l.lifecycle_id
+             AND e.to_state='SUBSCRIBE_REQUESTED'
+             LEFT JOIN paper_family_lifecycle_events r ON r.lifecycle_id=e.lifecycle_id AND r.to_state='REDEEM_REQUESTED'
+             LEFT JOIN paper_family_lifecycle_events p ON p.lifecycle_id=e.lifecycle_id AND p.to_state='REDEEMED'
+             WHERE l.family='FCI' AND l.currency='ARS' AND l.lifecycle_id glob ? AND (p.occurred_at>=? OR p.occurred_at IS NULL)
+             ORDER BY e.occurred_at LIMIT 101""",(FCI_PARKING_PREFIX+"*",start)):
+            item=json.loads(opening)["fci_entry_v1"]
+            assert item["real_routes_used"]==[]
+            money=-Decimal(amt)
+            assert money>0
+            if paid: actual+=max(Decimal("0"),money-Decimal(redeemed))
+            else: live+=money
+            if submitted>=start:candidate=money
+            due=_native_redemption_schedule(opening,ts) if ts else {}
+            terms=item["redemption_terms"]
+            entries.append(dict(symbol=safe(ticker),state=safe(st),requested=stamp(submitted),principal=str(money),
+                days=terms["business_days"],redeem_time=stamp(ts),paid=stamp(paid),
+                rate=str(Decimal(item["risk_inputs"]["risk_pct"])),base=str(Decimal(item["capital_ars"])),
+                full_day=stamp(byma_eod_publication_floor(datetime.fromisoformat(ts or submitted)).isoformat()),
+                earliest_clock=safe(item["paper_policy"]["settlement_hhmm"].replace(":",".")),dates=due))
+        assert len(entries)<101
+        rows=db.execute("""select currency,baseline_equity,limit_pct,state,evaluated_at,latched_at
+                          from paper_daily_risk where day=?""",(local.date().isoformat(),)).fetchall()
+        hard=Decimal(os.getenv("MAX_DAILY_LOSS_PCT","2.5"))
+        soft=Decimal(os.getenv("PAPER_DAILY_SOFT_STOP_PCT",str(hard)))
+        data=dict(entries=entries,principal=str(live),fund_losses=str(actual),soft=str(soft),hard=str(hard),
+                  gates=[[safe(cr),safe(st),stamp(t),stamp(p)] for cr,base,limit,st,t,p in rows])
+        active=0
+        for tbl in ("paper_positions","paper_future_positions"):
+            source=" AND source='PRODUCTION_PAPER'" if tbl=="paper_positions" else ""
+            active+=db.execute("SELECT count(*) FROM "+tbl+" WHERE currency='ARS' AND (closed_at IS NULL OR closed_at>=?)"+source,(start,)).fetchone()[0]
+        data["other_positions_or_closures"]=active
+        for cr,base,limit,st,t,p in rows:
+            if cr!="ARS" or not base or not candidate or st!="READY" or not soft<=hard or hard!=Decimal(limit):continue
+            snapshot=capacity(baseline_equity=base,soft_stop_pct=soft,realized_loss_consumed=actual,
+                               open_stop_risk=live,candidate_stop_risk=candidate)
+            data["fund_only_upper_bound"]={k:str(v) if isinstance(v,Decimal) else v for k,v in asdict(snapshot).items()}
+        return data
+    observe("fund_risk",fund_ledger_risk)
+
     assert state()==("PRODUCTION_PAPER",0)
     db.rollback()
     print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
