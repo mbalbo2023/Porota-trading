@@ -867,3 +867,45 @@ def test_cycle_links_commit_only_with_publication_and_stay_in_the_source_dataset
     result = body(materialize(other, root))
     assert result["counts"]["historically_linked_candidates"] == 0
     assert result["counts"]["unlinked_after_history"] == 3
+
+
+@pytest.mark.parametrize("prior_partial", [False, True])
+def test_publish_done_289_before_admitting_new_cohort(tmp_path, monkeypatch, prior_partial):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    previous = "5faa1d113350329400431b9e5be6e75a0f9e2ec48da21103a9c54f128978d9c6"
+    with monkeypatch.context() as old:
+        old.setattr(retrospective, "PROCESSING_SHA256", previous)
+        if prior_partial:
+            with monkeypatch.context() as small:
+                small.setattr(retrospective, "MAX_ROWS", 1)
+                assert materialize(store, root)["state"] == "PARTIAL"
+
+        def interrupted(*args):
+            raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
+
+        old.setattr(retrospective, "_report", interrupted)
+        with pytest.raises(ValueError, match="TIME_BUDGET"):
+            materialize(store, root)
+    with sqlite3.connect(root / retrospective.DB_NAME) as journal:
+        run_id, stage, upper, count = journal.execute(
+            "SELECT id,stage,candidate_upper,candidate_scanned FROM scalping_audit_runs").fetchone()
+        assert stage == "DONE"
+    append_candidate(store, 8)
+    with monkeypatch.context() as publishing:
+        publishing.setattr(retrospective, "_cycle", lambda *a: pytest.fail("rescanned before publishing"))
+        result = retrospective.materialize_until_complete(at=AT + timedelta(minutes=2), db_path=store.path, root=root)
+    report = body(result)
+    assert report["state"] == "OBSERVED"
+    assert report["coverage"]["continuation"]["run_id"] == run_id
+    assert report["coverage"]["candidate_upper_id"] == upper
+    assert report["coverage"]["candidate_rows_scanned"] == count
+    assert report["processing_module_sha256"] == previous
+    assert report["publication_module_sha256"] == retrospective.PROCESSING_SHA256
+    with sqlite3.connect(root / retrospective.DB_NAME) as journal:
+        digest, = journal.execute("SELECT published_sha256 FROM scalping_audit_publications WHERE run_id=?",
+                                  (run_id,)).fetchone()
+    assert digest == result["sha256"] == sha256(Path(result["path"]).read_bytes()).hexdigest()
+    newer = retrospective.materialize_until_complete(at=AT + timedelta(minutes=3), db_path=store.path, root=root)
+    assert newer["coverage"]["continuation"]["run_id"] > run_id
+    assert newer["coverage"]["candidate_rows_scanned"] == count + 1

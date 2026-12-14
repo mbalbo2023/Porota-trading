@@ -61,6 +61,43 @@ def _positive(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
+def _repo_first_level(rows):
+    """Only reconcile identical copies or two non-overlapping sides in one term response."""
+    if not rows:
+        return None, "REPO_FIRST_LEVEL_MISSING"
+    if len(rows) == 1:
+        return rows[0], None
+    sides = {}
+    labels = []
+    metadata = None
+    for row in rows:
+        extra = {k: v for k, v in row.items() if k not in ("bid", "ask")}
+        native = json.dumps(extra, sort_keys=True)
+        if metadata is not None and native != metadata:
+            return None, "REPO_FIRST_LEVEL_METADATA_CONFLICT"
+        metadata = native
+        present = set()
+        for side in ("bid", "ask"):
+            level = row.get(side)
+            if level is None:
+                continue
+            if (not isinstance(level, dict) or not _positive(level.get("rate"))
+                    or not _positive(level.get("amount"))):
+                return None, "REPO_FIRST_LEVEL_INCOMPLETE"
+            if side in sides and json.dumps(sides[side], sort_keys=True) != json.dumps(level, sort_keys=True):
+                return None, "REPO_FIRST_LEVEL_" + side.upper() + "_CONFLICT"
+            present.add(side)
+            sides[side] = level
+        if not present:
+            return None, "REPO_FIRST_LEVEL_AMBIGUOUS"
+        labels.append(present)
+    if all(keys == labels[0] for keys in labels):
+        return rows[0], "REPEATED_LEVEL"
+    if len(labels) == 2 and labels[0].isdisjoint(labels[1]):
+        return {**rows[0], **sides}, "SEPARATE_SIDES"
+    return None, "REPO_FIRST_LEVEL_AMBIGUOUS"
+
+
 def _aware_time(value):
     if isinstance(value, str) and len(value) <= 40:
         try:
@@ -486,32 +523,35 @@ class IOLRestReadOnly:
                  and type(row.get("position")) is int and row["position"] == 1]
         if len(book) == 1 and isinstance(book[0], dict) and "position" not in book[0]:
             first = book  # Historical single-level responses remain reference only.
-        if len(first) != 1:
-            return unavailable("REPO_FIRST_LEVEL_AMBIGUOUS" if first else "REPO_FIRST_LEVEL_MISSING")
-        if any(key in first[0] and (type(first[0][key]) is not type(expected) or first[0][key] != expected)
+        best, resolution = _repo_first_level(first)
+        if best is None:
+            return unavailable(resolution)
+        if any(key in best and (type(best[key]) is not type(expected) or best[key] != expected)
                for key, expected in (
                 ("term_id", term["term_id"]), ("term_days", days), ("currency", currency))):
             return unavailable("REPO_IDENTITY_MISMATCH")
-        if "due_date" in first[0]:
+        if "due_date" in best:
             try:
                 dates = [datetime.fromisoformat(record["due_date"].replace("Z", "+00:00")).date()
-                         for record in (first[0], term)]
+                         for record in (best, term)]
             except (KeyError, TypeError, AttributeError, ValueError):
                 return unavailable("REPO_MATURITY_INVALID")
             if dates[0] != dates[1]:
                 return unavailable("REPO_MATURITY_MISMATCH")
         sides = {}
         for side in ("bid", "ask"):
-            level = _object(first[0].get(side))
+            level = _object(best.get(side))
             if _positive(level.get("rate")) and _positive(level.get("amount")):
                 sides[side] = {"rate": level["rate"], "amount": level["amount"]}
         if not sides:
             return unavailable("REPO_NO_POSITIVE_RATE_AND_AMOUNT")
+        if resolution and diagnostic is not None:
+            diagnostic["first_level_resolution"] = resolution
         bid = sides.get("bid", {})
         return {"term_days": days, "term_id": term["term_id"], "side": "COLOCADORA", "currency": currency,
                 "due_date": term.get("due_date"), "minimum_amount": term.get("min_amount"),
                 "tna": bid.get("rate"), "available_amount": bid.get("amount"),
-                "provider_book_sides": sides, "book_position": first[0].get("position"),
+                "provider_book_sides": sides, "book_position": best.get("position"),
                 "received_at": datetime.fromtimestamp(self.clock(), timezone.utc).isoformat(),
                 # The published envelope has no per-book provider timestamp.
                 "reference_only": True, "transport": SOURCE}

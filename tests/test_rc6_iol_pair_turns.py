@@ -288,3 +288,40 @@ def test_dollar_venue_holds_keep_only_bounded_reason_digest_and_clock(currency, 
         reader.observe(key)
     assert veto.value.scanner_evidence == {"venue_reason": reason, "asset_sha256": _sha(asset),
         "asset_at": OPEN.isoformat(), "venue_field": "dollar" if currency == "USD_MEP" else "cable"}
+
+
+@pytest.mark.parametrize("currency,field,reason", [
+    ("USD_MEP", "dollar", "LINKS_ABSENT"), ("USD_CCL", "cable", "LINK_MISMATCH")])
+def test_venue_rejection_survives_gateway_without_asset_or_promotion(tmp_path, tmp_path_factory,
+                                                                    monkeypatch, currency, field, reason):
+    from tests.test_rc6_iol_dollar_venues import MEP, CCL
+    from tests.test_rc6_iol_migration_offhost import open_fixture_iol_gateway, register
+
+    key = MEP if currency == "USD_MEP" else CCL
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, key) as (owner, client, transport, _):
+        register(client, "scanner")
+        transport.currency = "USD"
+        if key == CCL:
+            transport.overrides[key[0]] = {"related_symbols": {"cable": "OTHER"}}
+        request = client._request
+        wire = {}
+
+        def save_request(*args, **kwargs):
+            wire.update(request(*args, **kwargs))
+            return wire
+
+        monkeypatch.setattr(client, "_request", save_request)
+        with pytest.raises(IOLRestError, match="IOL_ASSET_DOLLAR_VENUE_UNVERIFIED") as error:
+            client.market_read("asset", key, consumer="scanner", priority="HOT")
+        diag = error.value.scanner_evidence
+        assert set(diag) == {"venue_field", "venue_reason", "asset_at", "asset_sha256"}
+        assert (diag["venue_field"], diag["venue_reason"]) == (field, reason)
+        assert len(diag["asset_sha256"]) == 64 and datetime.fromisoformat(diag["asset_at"]).tzinfo
+        assert not owner._assets and not owner._last_scanner_books
+        assert "payload" not in wire and "receipt_sha256" not in wire and wire["paper_ready"] is False
+        monkeypatch.setattr(client, "_request", lambda *a, **kw: wire)
+        for other in ((key[0] + "X", *key[1:]), key):
+            if other == key:
+                wire["scanner_evidence"]["asset_sha256"] = "0" * 64
+            with pytest.raises(IOLRestError, match="IOL_GATEWAY_RECEIPT_UNVERIFIED"):
+                client.market_read("asset", other, consumer="scanner", priority="HOT")

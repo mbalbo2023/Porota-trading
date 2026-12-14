@@ -111,6 +111,27 @@ def _fi_book_rejection(error):
     return "IOL_FI_BOOK_RECEIPT_UNVERIFIED"
 
 
+def _venue_rejection_digest(generation, consumer, endpoint, identity, state, evidence):
+    if (state != "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED" or consumer != "scanner" or endpoint != "asset"
+            or identity[1] not in EQUITY_FAMILIES or identity[2] != "BYMA"
+            or identity[3] not in ("USD_MEP", "USD_CCL")
+            or not isinstance(evidence, dict)
+            or set(evidence) != {"venue_field", "venue_reason", "asset_at", "asset_sha256"}
+            or evidence["venue_field"] != ("dollar" if identity[3] == "USD_MEP" else "cable")
+            or evidence["venue_reason"] not in ("LINKS_ABSENT", "LINKS_INVALID", "LINK_MISSING",
+                                                 "LINK_MISMATCH", "LINK_DUPLICATE")
+            or not isinstance(evidence["asset_sha256"], str)
+            or not re.fullmatch("[a-f0-9]{64}", evidence["asset_sha256"])):
+        return None
+    try:
+        if datetime.fromisoformat(evidence["asset_at"]).tzinfo is None:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return _sha({"provider": SOURCE, "session_generation": generation, "consumer": consumer,
+                 "endpoint": endpoint, "identity": list(identity), "state": state, "scanner_evidence": evidence})
+
+
 def _normalization_proof(generation, consumer, method, arguments, state, diagnostic):
     return {"provider": SOURCE, "session_generation": generation, "consumer": consumer,
             "method": method, "arguments": arguments, "state": state,
@@ -938,7 +959,17 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             if len(_canonical_bytes(body)) > 120_000:
                 raise ValueError("IOL_GATEWAY_MARKET_PAYLOAD_INVALID")
             if reusable and asset is None:
-                validate_asset_identity(payload, identity)
+                try:
+                    validate_asset_identity(payload, identity)
+                except IOLRestError as exc:
+                    if consumer == "scanner" and str(exc) == "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED":
+                        evidence = {**exc.scanner_evidence, "asset_at": received.isoformat(),
+                                    "asset_sha256": _sha(payload)}
+                        proof = _venue_rejection_digest(self._generation, consumer, endpoint, identity,
+                                                        str(exc), evidence)
+                        if proof:
+                            return wire_response(str(exc), scanner_evidence=evidence, scanner_evidence_sha256=proof)
+                    raise
                 bearer = self._rest.stream_bearer()
                 with self._scope_lock:
                     if bearer is not None and scope is self._scope:
@@ -1527,8 +1558,16 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
             if (not isinstance(state, str) or not _REASON.fullmatch(state)
                     or "payload" in response or "receipt_sha256" in response):
                 raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED")
-            raise IOLRestError(state, status_code=response.get("http_status"),
-                               retry_after=response.get("retry_after_seconds"))
+            error = IOLRestError(state, status_code=response.get("http_status"),
+                                 retry_after=response.get("retry_after_seconds"))
+            if "scanner_evidence" in response or "scanner_evidence_sha256" in response:
+                evidence = response.get("scanner_evidence")
+                proof = _venue_rejection_digest(generation, consumer, endpoint, identity, state, evidence)
+                if (not proof or proof != response.get("scanner_evidence_sha256")
+                        or type(response.get("wire_calls")) is not int or response["wire_calls"] < 1):
+                    raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED")
+                error.scanner_evidence = evidence
+            raise error
         proof = {key: response.get(key) for key in
                  ("provider", "session_generation", "endpoint", "identity", "received_at", "payload")}
         wire_calls = response.get("wire_calls")
@@ -1716,10 +1755,14 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
                     sides = rate.get("provider_book_sides") or {}
                     attempt.update(status="BOOK_REFERENCE", term_id=rate.get("term_id"),
                                    due_date=rate.get("due_date"), bid="bid" in sides, ask="ask" in sides)
+                    if result.get("first_level_resolution") in ("SEPARATE_SIDES", "REPEATED_LEVEL"):
+                        attempt["first_level_resolution"] = result["first_level_resolution"]
                 else:
                     attempt["status"] = "NO_VERIFIED_BOOK"
                     if result.get("book_reason") in (
                             "REPO_FORMAT_UNVERIFIED", "REPO_EMPTY_RESPONSE", "REPO_FIRST_LEVEL_AMBIGUOUS",
+                            "REPO_FIRST_LEVEL_METADATA_CONFLICT", "REPO_FIRST_LEVEL_INCOMPLETE",
+                            "REPO_FIRST_LEVEL_BID_CONFLICT", "REPO_FIRST_LEVEL_ASK_CONFLICT",
                             "REPO_FIRST_LEVEL_MISSING", "REPO_IDENTITY_MISMATCH", "REPO_MATURITY_INVALID",
                             "REPO_MATURITY_MISMATCH", "REPO_NO_POSITIVE_RATE_AND_AMOUNT"):
                         attempt["book_reason"] = result["book_reason"]

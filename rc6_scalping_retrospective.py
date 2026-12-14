@@ -84,9 +84,10 @@ def _comparison(encoded, evaluated, currency):
 
 ALGORITHM = "rc6.scalping-stream-reconciliation.v3"
 PROCESSING_SHA256 = sha256(Path(__file__).read_bytes()).hexdigest()
-# #274 used the same native projection. Only its finished census can cross
+# #274 and #289 used the same native projection. Only a finished census can cross
 # this publisher change, keeping the source SHA and processing hash intact.
 _COMPATIBLE_COMPLETED_PROJECTION = "707b023f865c62b53d9b630a78f5beefe381000ad3aab068632e17c1cbc0f4ee"
+_COMPLETED_PROJECTION_289 = "5faa1d113350329400431b9e5be6e75a0f9e2ec48da21103a9c54f128978d9c6"
 BATCH = 128
 DETAIL_BYTES = 4 * 1024 * 1024
 MAX_CYCLE_LINK_DETAIL = 32
@@ -208,11 +209,11 @@ def _run(out, read, source_meta, dataset, at):
              "cycle_table": int("intraday_scalping_iol_cycles" in tables)}
     previous = out.execute("""SELECT r.* FROM scalping_audit_runs r WHERE dataset=? AND source_dev=?
         AND source_inode=? AND algorithm=?
-        AND (processing_sha256=? OR (processing_sha256=? AND stage='DONE')) AND NOT EXISTS
+        AND (processing_sha256=? OR (processing_sha256 IN (?,?) AND stage='DONE')) AND NOT EXISTS
         (SELECT 1 FROM scalping_audit_publications p WHERE p.run_id=r.id AND p.working_state='COMPACTED')
         ORDER BY id DESC LIMIT 1""",
         (dataset, source_meta.st_dev, source_meta.st_ino, ALGORITHM, PROCESSING_SHA256,
-         _COMPATIBLE_COMPLETED_PROJECTION)).fetchone()
+         _COMPATIBLE_COMPLETED_PROJECTION, _COMPLETED_PROJECTION_289)).fetchone()
     if previous is not None:
         run = dict(previous)
         if aware_datetime(run["cutoff"]) > at:
@@ -228,8 +229,18 @@ def _run(out, read, source_meta, dataset, at):
                 raise ValueError("SCALPING_RETROSPECTIVE_CANDIDATE_COHORT_CHANGED")
         if run["stage"] not in {"DONE", "MISSING"}:
             return run
-        prepared = out.execute("SELECT prepared_sha256,published_sha256 FROM scalping_audit_publications WHERE run_id=?",
+        prepared = out.execute("SELECT prepared_sha256,published_sha256,published_summary "
+                               "FROM scalping_audit_publications WHERE run_id=?",
                                (run["id"],)).fetchone()
+        if run["stage"] == "DONE":
+            if any(run[k + "_scanned"] != run[k + "_expected"] for k in ("candidate", "cycle")):
+                raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_ROSTER_CHANGED")
+            # DONE is committed before _report. An interruption there leaves
+            # no publication row or a previously published PARTIAL summary.
+            # Publish that frozen census first, even if the source grew.
+            if (not prepared or not prepared[1] or not prepared[2]
+                    or json.loads(prepared[2]).get("state") != "OBSERVED"):
+                return run
         if prepared is not None and prepared[0] != prepared[1]:
             # Finish publication/compaction before allocating another full
             # working cohort, including after a crash just after replace().

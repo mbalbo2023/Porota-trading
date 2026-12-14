@@ -311,3 +311,43 @@ def test_allocation_rechecks_evidence_and_cash_under_ledger_lock(runtime, publis
     with runtime.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM paper_cauciones").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM paper_caucion_allocations").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("kind,expected", [
+    ("duplicate", "REPEATED_LEVEL"), ("split", "SEPARATE_SIDES"),
+    ("rate", "REPO_FIRST_LEVEL_BID_CONFLICT"), ("volume", "REPO_FIRST_LEVEL_BID_CONFLICT"),
+    ("ask", "REPO_FIRST_LEVEL_ASK_CONFLICT"), ("bad", "REPO_FIRST_LEVEL_INCOMPLETE"),
+    ("term", "REPO_FIRST_LEVEL_METADATA_CONFLICT"), ("currency", "REPO_FIRST_LEVEL_METADATA_CONFLICT"),
+    ("date", "REPO_FIRST_LEVEL_METADATA_CONFLICT"), ("clock", "REPO_FIRST_LEVEL_METADATA_CONFLICT"),
+])
+def test_first_level_must_be_unique_by_side_without_summing_liquidity(
+        tmp_path, tmp_path_factory, kind, expected):
+    from tests.test_rc6_iol_migration_offhost import open_fixture_iol_gateway, _scheduled_reference_clients
+
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, collector_slots=20, rate=150) as (
+            server, client, http, _):
+        http.now = datetime.fromisoformat("2026-12-09T19:40:00+00:00")
+        term = {"term_days": 1, "term_id": 10, "due_date": "2026-12-10", "min_amount": 1000}
+        http.responses["terms"] = [term]
+        meta = {**term, "currency": "ARS", "position": 1}
+        bid, ask = {"rate": 30, "amount": 100000}, {"rate": 31, "amount": 200000}
+        first = {**meta, "bid": bid, "ask": ask}
+        changes = {"rate": {"bid": {**bid, "rate": 31}}, "volume": {"bid": {**bid, "amount": 50000}},
+                   "ask": {"ask": {**ask, "rate": 32}}, "bad": {"bid": {"amount": 1}},
+                   "term": {"term_id": 11}, "currency": {"currency": "USD"},
+                   "date": {"due_date": "2026-12-11"}, "clock": {"as_of": "unknown"}}
+        rows = [{**meta, "ask": ask, "bid": None}, {**meta, "bid": bid}] if kind == "split" else [
+            first, {**first, **changes.get(kind, {})}]
+        http.responses["quotes"] = [{"position": 2, "bid": {"rate": 99, "amount": 999}}, *rows]
+        collector, _ = _scheduled_reference_clients(server, client)
+        result = collector.call("get_caucion_rates", {"currency": "ARS", "caucion_type": "colocadora"})
+        assert http.calls[-2:] == ["terms", "quotes"]
+        attempt, = collector.repo_observation["terms"]
+        assert collector.repo_observation["entry_authority"] is False
+        if kind in ("split", "duplicate"):
+            quote, = result["rates"]
+            assert quote["provider_book_sides"] == {"bid": bid, "ask": ask}
+            assert quote["reference_only"] and quote["available_amount"] == bid["amount"]
+            assert attempt["first_level_resolution"] == expected
+        else:
+            assert not result["rates"] and attempt["book_reason"] == expected
