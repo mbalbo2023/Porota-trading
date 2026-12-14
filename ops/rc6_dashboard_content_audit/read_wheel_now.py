@@ -118,6 +118,94 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     assert report["candles"][0] in ("RUNNING","ERROR","STOPPED","BACKLOG")
     def delta(a,b):
         if a and b:return round((datetime.fromisoformat(a)-datetime.fromisoformat(b)).total_seconds()*1000,3)
+    def rebind():
+        original,raw=trusted(admission.RUNTIME_V2_RECEIPT)
+        current,_=trusted(admission.RUNTIME_V2_RECEIPT.with_name(admission.REVALIDATION_NAME))
+        auth,reason,intent=admission.evaluate_rearm(now=local)
+        t10,digest,issued=admission._iol_t10_state(admission.RUNTIME_V2_RECEIPT,trusted,now=local,candidate=sys.argv[1])
+        return dict(as_of=local.isoformat(),t10=safe(t10),t10_at=stamp(original["issued_at_ar"]),
+            prior_status=safe(original.get("status")),operator_present=bool(auth and intent),
+            original_input=bool(hashlib.sha256(raw).hexdigest()==digest==current.get("daily_gate_sha256")),
+            installed=all(current.get(k)==marker[k] for k in ("image_id",)) and
+                current.get("candidate_sha")==sys.argv[1] and current.get("candidate_tree_sha")==sys.argv[2],
+            valid=bool(auth and admission._valid_iol_revalidation(current,t10,digest,now=local,intent=intent)),
+            public_api=bool(check.allowed),at=stamp(current["issued_at_ar"]),status=safe(current.get("status")),
+            reason=safe(current.get("reason")))
+    observe("rebind",rebind)
+    def discovery():
+        from rc6_iol_market_gateway import SCANNER_ASSET_TTL_SECONDS
+        from rc6_iol_trade_stream import MAX_TRADES,MAX_CONNECTIONS,HEARTBEAT_SECONDS
+        from rc6_iol_intraday import FRESH_SECONDS
+        idx={}
+        def token(k):
+            if not isinstance(k,(tuple,list)) or len(k)!=5:return -1
+            key=tuple(map(safe,k))
+            return idx.setdefault(key,len(idx))
+        ans=[]
+        errs=[]
+        for i,a,b,old,new,raw in db.execute("""select id,started_at,finished_at,cursor_before,cursor_after,
+            case when length(detail)<=2097152 then detail end from universe_cycle_metrics
+            where id>? and started_at>=? order by id DESC limit 64""",(19728,start)):
+            if time.monotonic()>deadline-.32:break
+            if not raw or "{" not in raw:
+                errs.append(i)
+                continue
+            d=json.loads(raw[raw.index("{"):])
+            scan=d["paper_family_scan"]
+            if not (scan.get("source_sha")==sys.argv[1] and scan.get("source_tree")==sys.argv[2]):
+                break   # boundary of the current deployment
+            p=d["active_plan"]
+            m=p.get("iol_adaptive_batch") or {}
+            cov=p.get("iol_stream_coverage") or {}
+            wire=d.get("iol_trade_coverage") or {}
+            budget=d.get("iol_wire_budget") or {}
+            cyc=d.get("iol_capacity_cycle") or {}
+            g=cyc.get("generation")
+            by_key={token(z["identity"]):z.get("catalog_digest") for z in p.get("read_scopes",[]) if z.get("identity")}
+            def stamp_digest(v):
+                return hashlib.sha256(str(v).encode()).hexdigest()[:16] if v else None
+            items=[]
+            for z in scan["outcomes"]:
+                kt=token(z.get("identity"))
+                items.append([kt,safe(z.get("priority")),z.get("read_started")==True,safe(z.get("stage")),safe(z.get("reason")),
+                    safe(z.get("scanner_turn")),safe(z.get("first_veto")),safe(z.get("planned_turn")),stamp(z.get("at")),
+                    stamp_digest(by_key.get(kt)),z.get("fresh_pair")==True])
+            missed=[[token(y.get("identity")),safe(y.get("priority"))] for y in p.get("iol_ws_not_selected",[])]
+            assert len(missed)<4000
+            q=dict(id=i,start=stamp(a),end=stamp(b),cursor=[old,new],gen=stamp_digest(g),
+              budget=[m.get(k) for k in "candidate_demand requested_discovery dispatch_limit rolling_slots window_slots funded_per_batch protected_positions deferred_by_capacity".split()],
+              pool=[wire.get(k) for k in "continuous_subscribed rotating_subscribed rotating_eligible rotating_sweeps_completed rotating_last_full_seconds".split()],
+              cold=len(p.get("cold") or []),warm=len(p.get("warm") or []),pending=len(p.get("iol_family_rechecks") or []),
+              prepared=cov.get("prepared"),discovery=[token(x) for x in cov.get("discovery",[])],follow=token(cov.get("rest_followed_trade")),
+              reserved=[token(x) for x in cov.get("priority",[])],outcomes=items,ranked_out=missed,
+              available=budget.get("available_scanner"),exit_minimum=budget.get("reserved_exit"))
+            q["lease"]={k:wire.get(k) for k in "open_connections continuous_desired live_candidates live_eligible live_rejected live_subscribed live_sweep_acknowledged live_sweeps_completed live_last_full_acknowledged live_last_full_seconds rotating_sockets retained_for_continuity protected_desired protected_subscribed accepted_quote_frames_total accepted_trade_frames_total".split()}
+            q["rechecks"]=dict(Counter(safe(x.get("reason")) for x in p.get("iol_family_rechecks",[])))
+            q["safety"]=[cyc.get(k) for k in ("complete","authenticated","subscribed","wire_attempts","rate_limited_attempts")]
+            q["rate"]=[budget.get(k) for k in ("rate_mode","capacity_per_minute","reserved_exit","reserved_auth","collector_slots_per_minute","available_scanner","cooldown_seconds")]
+            q["started"]=m.get("discovery_started")
+            q["reserved_cold"]=m.get("reserved_discovery")
+            q["retained"]=p.get("warm_retained")
+            q["warm_epoch"]=p.get("started_at")
+            q["signal"]=[(p.get("iol_signal_budget") or {}).get(k) for k in ("slots","recurring","specialized","equity_hot")]
+            q["dispatched"]=dict(Counter(safe(z.get("priority")) for z in scan["outcomes"] if z.get("read_started")))
+            q["precluded"]=dict(Counter(safe(z.get("budget_cause")) for z in scan["outcomes"] if z.get("budget_cause")))
+            eq=p.get("iol_shadow_selection") or {}
+            q["equity"]=[safe(eq.get("status")),list(map(safe,eq.get("reason_codes") or [])),eq.get("promoted_slots"),eq.get("promoted_started"),eq.get("promoted_fresh")]
+            q["by_family"]={k:scan.get(k) for k in ("eligible","selected","reads_started","fresh_pairs")}
+            q["complete"]=scan.get("complete")
+            q["hold"]=safe(scan.get("hold_reason"))
+            q["timings"]=d.get("iol_scan_timings_ms",{}).get("stages",{})
+            q["safe_turns"]=dict(Counter((safe(z.get('scanner_turn')) or 'NONE') for z in scan["outcomes"]))
+            q["cap_pairs"]=[token(row[0]) for row in cyc.get("pairs",[])]
+            q["revisions"]=(cyc.get("rate_control") or {}).get("rate_changes_total")
+            q["rates"]=dict((safe(k.upper()),v) for k,v in (d.get("iol_wire_usage") or {}).get("http_results",{}).items()
+                      if type(v)==int and not k.endswith("/200"))
+            ans.append(q)
+        return dict(keys=list(idx),cycles=ans[::-1],issues=errs,through=db.execute("select max(id) from universe_cycle_metrics").fetchone()[0],
+           ttl=SCANNER_ASSET_TTL_SECONDS,fresh=FRESH_SECONDS,connections=MAX_CONNECTIONS,per_socket=MAX_TRADES,heartbeat=HEARTBEAT_SECONDS)
+    observe("discovery",discovery)
+
     def contract_sources():
         f=Path("/app/data/market/iol_family_reference_latest.json")
         assert f.is_file() and not f.is_symlink() and f.stat().st_size<8388608
@@ -145,143 +233,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         result.update(underlying=under,limited=len(under)==1501)
         return result
     observe("contract_sources",contract_sources)
-    def recent_gates():
-        source = sys.argv[1]
-        since=stamp(marker["recorded_at"])
-        assert datetime.fromisoformat(since)<=now
-        reason="FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY"
-        last=db.execute("SELECT id FROM paper_decisions ORDER BY id DESC LIMIT 1").fetchone()[0]
-        lim=max(1,last-1023)
-        res={"since":since,"through":last,"issues":[],"limited":False}
-        first=db.execute("select decided_at from paper_decisions where id>=? order by id limit 1",(lim,)).fetchone()
-        res['limited']=bool(lim>1 and first and stamp(first[0])>since)
-        out=[]
-        tally=Counter()
-        limits=("risk","cash","liquidity","position_cap","total_cap")
-        for i,t,sym,key,action,g,err,de,body,h in db.execute("""SELECT d.id,d.decided_at,d.symbol,d.decision_key,d.action,
-            g.final_result,g.reason,CASE WHEN length(g.detail_json)<131072 THEN g.detail_json END,
-            CASE WHEN length(s.payload_json)<=524288 THEN s.payload_json END,s.payload_sha256
-            FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON g.decision_key=d.decision_key
-            LEFT JOIN decision_evidence_snapshots s ON s.decision_key=d.decision_key
-            WHERE d.id between ? and ? and d.source='PRODUCTION_PAPER' and d.action in ('BUY','SELL')
-            and julianday(d.decided_at) between julianday(?) and julianday(?) order by d.id desc limit 257""",
-            (lim,last,since,now.isoformat())):
-            if sum(tally.values())>=256 or time.monotonic()>deadline-.30:
-                res['limited']=True
-                break
-            tally[safe(action),safe(g),safe(err)]+=1
-            if not body or hashlib.sha256(body.encode()).hexdigest()!=h:
-                res['issues'].append([i,'BODY']);continue
-            snap=json.loads(body)
-            if snap.get("runtime",{}).get("git_sha")!=source:
-                res['issues'].append([i,'SOURCE']);continue
-            if err!=reason:continue
-            detail=json.loads(de) if de else {}
-            d=detail.get("size_diagnostics")
-            if not d or d!=snap.get("inputs_used",{}).get("size_diagnostics") or d.get("stage")!="REVIEWED_LOT_SIZING":
-                res["issues"].append([i,"SIZE_MISSING"]);continue
-            qs=[Decimal(d["qty_by_"+k]) for k in limits]
-            lot=Decimal(d["reviewed_quantity_vn"])
-            maxq=Decimal(d["max_quantity_vn"])
-            bound=[k.upper() for q,k in zip(qs,limits) if q==min(qs)]
-            insufficient=[k.upper() for q,k in zip(qs,limits) if q<lot]
-            if not (g=="BLOCKED" and maxq<lot and bound==[k.upper() for k in d["binding_limits"]] and
-                    insufficient==[k.upper() for k in d["insufficient_limits"]] and insufficient):
-                res["issues"].append([i,"SIZE_MISMATCH"]);continue
-            out.append([i,stamp(t),safe(sym),str(lot),str(maxq),bound,insufficient])
-        res.update(diagnostics=out,reasons=[[k,j,r,n]for (k,j,r),n in tally.items()])
-        return res
-    observe("gate_sizes",recent_gates)
-    def cash_window():
-        row=db.execute("SELECT heartbeat_at,state,code,real_orders_sent,last_attempt_at FROM paper_caucion_cash_sweep_state WHERE id=1").fetchone()
-        return list((stamp(row[0]),safe(row[1]),safe(row[2]),row[3],stamp(row[4])))
-    observe("cash_window",cash_window)
-    def futures_read():
-        from rc6_futures_visor import CONTRACTS, SOURCE, book_clock_error
-        receipt={"snapshots":{},"evidence":{},"source":safe(SOURCE)}
-        for sym in sorted(CONTRACTS):
-            rows=db.execute("""select observed_at,trade_at,book_at,bid,ask,bid_size,ask_size,opening_block_reason from market_snapshots
-                where symbol=? and metadata_source=? and source='PRODUCTION_PAPER' and observed_at>=? order by id desc limit 4""",
-                    (sym,SOURCE,start)).fetchall()
-            receipt["snapshots"][safe(sym)]=[[stamp(t),stamp(tr),stamp(b),str(Decimal(bid)),str(Decimal(ask)),str(Decimal(bs)),
-                        str(Decimal(az)),safe(hold)] for t,tr,b,bid,ask,bs,az,hold in rows]
-        events=[[safe(ev),stamp(t)] for ev,t in db.execute("""select event_type,event_at from paper_events 
-               where event_type in ('A3_FUTURES_PAPER_SOURCE','A3_FUTURES_PAPER_TICK_FAILED') and event_at>=?
-               order by id desc limit 16""",(start,))]
-        receipt["events"]=events
-        transitions=[]
-        for ts,body in db.execute("""SELECT event_at,detail FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
-                  WHERE event_type='A3_FUTURES_PAPER_SOURCE' and julianday(event_at)>=julianday(?)
-                  ORDER BY julianday(event_at) DESC,id DESC LIMIT 1001""",(start,)):
-            event=json.loads(body)
-            assert set(event["observed_contracts"])<=set(CONTRACTS)
-            transitions.append([stamp(ts),safe(event["state"]),event["observed_contracts"]])
-        receipt["changes"]=transitions
-        receipt["terms"]={k:[str(v.cash_multiplier),str(v.minimum_quantity),str(v.quantity_step),safe(v.paper_margin_policy),
-             str(v.paper_margin_rate)] for k,v in CONTRACTS.items()}
-        receipt["positions"]=[[safe(s),safe(state),stamp(o),stamp(cl),str(Decimal(q)),str(Decimal(marg)),stamp(last)]
-            for s,state,o,cl,q,marg,last in db.execute("""select symbol,status,opened_at,closed_at,quantity,margin_reserved,last_book_at
-             from paper_future_positions where opened_at>=? or closed_at is null or closed_at>=? limit 51""",(start,start))]
-        return receipt
-    observe("a3",futures_read)
-    def dlr_clock():
-        from rc6_futures_visor import CONTRACTS, book_clock_error
-        out=defaultdict(list)
-        faults=Counter()
-        cutoff=0
-        for key,ts,sha,payload in db.execute("""select decision_key,captured_at,payload_sha256,
-            case when length(payload_json)<=524288 then payload_json end from decision_evidence_snapshots
-            where captured_at>=? and (decision_key glob 'futures-dlr-paper-v1:*' or decision_key glob 'PAPER_FUTURE_*'
-            or decision_key glob 'PAPER_ADMISSION:futures-dlr-paper-v1:*') order by captured_at desc limit 36""",(start,)):
-            cutoff+=1
-            if not payload or hashlib.sha256(payload.encode()).hexdigest()!=sha:
-                faults["DIGEST_OR_SIZE"]+=1
-                continue
-            obj=json.loads(payload)
-            q=obj.get("quote_used") or obj.get("quote") or {}
-            symbol=q.get("symbol")
-            if symbol not in CONTRACTS:
-                faults["NO_CONTRACT"]+=1
-                continue
-            ev=q.get("a3_book_evidence") or {}
-            if not ev:
-                faults["NO_ANCHOR"]+=1
-                continue
-            at=datetime.fromisoformat(ts)
-            err=book_clock_error(q,at,book_seconds=int(os.getenv("PAPER_BOOK_MAX_AGE_SECONDS","120")),
-                            trade_seconds=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS","900")))
-            if err:faults[safe(err)]+=1
-            out[symbol].append(dict(ts=stamp(ts),quote_at=stamp(q.get("observed_at")),trade_at=stamp(q.get("trade_at")),
-                book_at=stamp(q.get("book_at")),bid=str(Decimal(str(q["bid"]))),ask=str(Decimal(str(q["ask"]))),
-                size=[str(Decimal(str(q[k]))) for k in ("bid_size","ask_size")],anchor=safe(ev.get("anchor_symbol")),
-                anchor_sequence=ev.get("anchor_sequence"),anchor_trade_at=stamp(ev.get("anchor_trade_at")),
-                anchor_received=stamp(ev.get("anchor_received_at")),sequence=ev.get("sequence"),previous=ev.get("previous_sequence"),
-                release=(obj.get("runtime") or {}).get("git_sha")==sys.argv[1],verdict=safe(err or "CLOCK_VALID"),
-                session=hashlib.sha256(str(ev.get("session")).encode()).hexdigest()[:12]))
-        return dict(checked=cutoff,truncated=cutoff==36,issues=faults,proof=out)
-    observe("dlr",dlr_clock)
-    def dlr_sizing_bound():
-        from rc6_futures_visor import CONTRACTS
-        from rc6_ppi_future_contract_policy import standard_dlr_terms
-        at,cash,equity=db.execute("""SELECT measured_at,cash,equity FROM paper_equity_by_currency WHERE currency='ARS'
-                    ORDER BY id DESC LIMIT 1""").fetchone()
-        capital=min(Decimal(os.getenv("PAPER_INITIAL_CAPITAL_ARS","1000000")),max(Decimal("0"),Decimal(equity)))
-        by_position=capital*Decimal(os.getenv("PAPER_MAX_POSITION_PCT","0.25"))
-        by_total=capital*Decimal(os.getenv("PAPER_MAX_TOTAL_EXPOSURE_PCT","0.60"))
-        by_trade=capital*Decimal(os.getenv("PAPER_RISK_PER_TRADE","0.002"))
-        out=dict(capital=str(capital),position_limit=str(by_position),total_limit=str(by_total),
-            single_risk=str(by_trade),measured=stamp(at),quotes={})
-        for sym,contract in CONTRACTS.items():
-            data=report.get("a3",{}).get("snapshots",{}).get(sym,[])
-            if not data:continue
-            capture,trade,book,bid,ask,bs,az,reason=data[0]
-            notional=contract.notional(Decimal(ask),contract.quantity_step)
-            out["quotes"][sym]=dict(quote=capture,trade=trade,expiry=stamp(standard_dlr_terms(sym,visor=True)["expires_at"]),
-                minimum_before_costs=str(notional),position_possible=by_position>=notional,
-                total_possible=by_total>=notional,cash_possible=Decimal(cash)>=notional)
-        return out
-    observe("dlr_sizing",dlr_sizing_bound)
-
     db.rollback()
     def short_check():
         return dict(journal=safe(db.execute("pragma journal_mode").fetchone()[0].upper()),
@@ -312,6 +263,101 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         finally:
             db.rollback()
     observe("instant_exit",instant_exit)
+    def key5(item):
+        if not isinstance(item,(list,tuple)) or len(item)!=5:return ()
+        return tuple(safe(v) for v in item)
+    def compact(v,depth=0):
+        if v is None or type(v) in (int,float,bool):return v
+        if depth>=6:return None
+        if isinstance(v,str):
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9T:.Z+-]{5,44}",v):return stamp(v)
+            if re.fullmatch("[0-9a-f]{64}",v):return v[:16]
+            return safe(v)
+        if isinstance(v,list):return [compact(x,depth+1) for x in v[:32]]
+        if isinstance(v,dict):
+            return {k:compact(x,depth+1) for k,x in list(v.items())[:90]
+                    if re.fullmatch(r"[A-Za-z0-9_./:-]{1,86}",k) and not re.search(
+                    "password|credential|client|token|session_id|account|user_id|raw|debug|detail|message|cookie|bearer|path",k,re.I)}
+    def subset(d,ks):return {k:compact(d[k]) for k in ks.split() if k in d}
+    def cap(x):
+        return subset(x,"status safe_limit shared_global_slots recommended_limit reason_codes expires_at generated_at observation completed_cycles max_cycle_gap_seconds evidence_digest configuration_fingerprint live_evidence_digest")
+    def telemetry():
+        from rc6_iol_market_gateway import IOLGatewayClient,iol_gateway_socket_path
+        from rc6_dynamic_universe.iol_capacity import safe_iol_capacity,read_cycles,read_paper_selection
+        from cg_paper_workspace import artifact_root
+        from rc6_shadow_runtime.persistence import read_live_selection
+        from types import SimpleNamespace
+        m=IOLGatewayClient(socket_path=iol_gateway_socket_path(path),timeout_seconds=3).owner_status()
+        assert m["provider"]=="IOL_REST"
+        at=datetime.now(timezone.utc)
+        cycles=read_cycles(db,through=now)
+        raw=safe_iol_capacity(cycles,as_of=now)
+        group,plan=read_paper_selection(SimpleNamespace(path=path),m,as_of=at)
+        live=read_live_selection(artifact_root(path)/"dynamic-shadow",as_of=at)
+        result=dict(measured=at.isoformat(),gateway=subset(m,"authenticated trade_stream_state wire_attempts rate_limited_attempts catalog_scope_state planned_exit_calls_per_minute exit_wire_plan wire_budget wire_usage trade_coverage"),
+           snapshot_capacity=cap(raw),recheck_capacity=cap(group),bound=bool(plan),published=subset(live,"state reason last_attempt_at last_success_at"),engines={})
+        receipt=live.get("retained_receipt") or {}
+        result["retention"]=subset(receipt,"status as_of sha256")
+        publication=live.get("report") or {}
+        result["as_of"]=stamp(publication.get("as_of"))
+        if publication:
+            assert publication.get("mode")=="SHADOW" and publication.get("real_orders_sent")==0 and publication.get("real_routes")=="NOT_CALLED"
+        for name,engine in (publication.get("engines") or {}).items():
+            if name not in ("EQUITY_SPOT","SCALPING"):continue
+            selected=engine.get("selected") or []
+            exact={tuple(x) for x in selected if isinstance(x,(list,tuple)) and len(x)==5}
+            population=engine.get("telemetry") or []
+            assert len(population)<=20000
+            cohort=[]
+            for m in population:
+                k=key5(m.get("identity"))
+                z=m.get("pipeline") or {}
+                cohort.append([list(k),k in exact,safe(m.get("state")),safe(m.get("signal_result")),
+                    safe(m.get("reason")),safe(m.get("first_veto")),z.get("STRATEGY_ELIGIBLE"),z.get("TRADEABLE"),
+                    z.get("SIGNAL_READY")])
+            result["engines"][name]=dict(cohort_size=len(cohort),by_family=dict(Counter(x[0][1]for x in cohort if x[0])),
+                selected_by_family=dict(Counter(safe(x[1])for x in exact)),
+                eligibility_by_family=dict(Counter(x[0][1]for x in cohort if x[0] and x[-3] and x[-2])),
+                exclusions=dict(Counter(x[5] or x[4] or "NONE" for x in cohort if not x[1])),capacity=cap(engine.get("capacity") or {}),count=len(selected),
+                fields=sorted(k for k in engine if re.fullmatch("[a-z_]+",k)),
+                summary=subset(engine,"status phase pipeline reason_codes exclusions_by_reason"),
+                sample=[subset(y,"symbol family settlement market currency identity score state reason") for y in selected[:30] if type(y)==dict])
+        return result
+
+    def exit_check():
+        from types import SimpleNamespace
+        from bm_exit_supervisor import _iol_reader_proof_error
+        fields=db.execute("select heartbeat_at,state,detail from paper_exit_reader_state where id=1").fetchone()
+        point=datetime.now(timezone.utc)
+        detail=fields[2] or ""
+        why=_iol_reader_proof_error(db,SimpleNamespace(path=path),detail,point)
+        clocks={}
+        for nm in ("paper_exit_reader_state","paper_supervisor_state"):
+            hb,st=db.execute("select heartbeat_at,state from "+nm+" where id=1").fetchone()
+            clocks[nm]=[stamp(hb),safe(st),round((point-datetime.fromisoformat(hb)).total_seconds(),3)]
+        return dict(at=point.isoformat(),pulse=clocks,proof=safe(why or "OK"),
+            timing=dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]+)",detail)),
+            active=db.execute("""SELECT count(*) from paper_positions WHERE status NOT IN ('CLOSED','CANCELLED_ADMIN')""").fetchone()[0])
+    observe("exit_check",exit_check)
+    db.rollback()
+    observe("telemetry",telemetry)
+
+
+    def current_m2():
+        from rc6_validation_projection import read, _live_iol_evidence
+        point=datetime.now(timezone.utc)
+        data=path.parent.parent
+        live=_live_iol_evidence(data,now=point,marker=marker)
+        ch=read()["current_review"]["milestones"]["M2"]
+        ctx=ch.get("context_evidence",{}).get("iol_coverage") or {}
+        check=ch.get("criteria_evidence",{}).get("IOL REST read-only") or {}
+        measured=live.get("M2",{}).get("context_evidence",{}).get("iol_coverage") or {}
+        def slim(a):
+            return {k:a[k] for k in ("status","review_source","observed_at","observed","target","missing_keys","extra_keys",
+                       "previous_keys","unresolved_keys","last_capture_at") if k in a}
+        return dict(producer=slim(measured),review=slim(ctx),criterion=slim(check),same=bool(ctx and measured and measured==ctx))
+    observe("m2_compact",current_m2)
+
     assert state()==("PRODUCTION_PAPER",0)
     db.rollback()
     print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
