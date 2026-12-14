@@ -694,6 +694,56 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     sizes=[[*k,v] for k,v in sizes.items()],limits=[[*k,v] for k,v in details.items()][:350],
                     buckets=[[*k,v] for k,v in buckets.items()],exit_rows=exit_rows)
     if int(sys.argv[3]) in (8,9,10,11):observe("day_evidence",day_evidence)
+    def exit_replay():
+        # Read the exact #134 cohort and persisted EXIT events. Output event
+        # times in microseconds from 17 UTC and local ordinal IDs only.
+        origin=datetime.fromisoformat("2026-12-14T17:00:00+00:00")
+        def us(x):
+            if not x:return None
+            td=datetime.fromisoformat(x)-origin
+            return (td.days*86400+td.seconds)*1000000+td.microseconds
+        samples=[]
+        for i,when,raw in db.execute("""SELECT id,decided_at,case when length(features_json)<=262144
+                  then features_json end FROM paper_decisions WHERE id BETWEEN 140552 AND 141393 AND
+                  source='PRODUCTION_PAPER' AND reason='EXIT_READER_UNAVAILABLE' ORDER BY id LIMIT 850"""):
+            f=json.loads(raw or "{}")
+            g=f.get("exit_admission") or f.get("signal_exit_admission") or {}
+            d=dict(re.findall(r"\b(round_seconds|verified_books|open_positions)=([0-9.]+)",g.get("reader_detail") or ""))
+            if d.get("open_positions")=="2" and d.get("verified_books") in ("0","1"):
+                samples.append([i,us(when),us(g.get("evaluated_at")),us(g.get("reader_heartbeat_at")),
+                                int(d["verified_books"]),int(Decimal(d["round_seconds"])*1000000)])
+        positions={}
+        for key,sym,a,b in db.execute("""SELECT paper_id,symbol,opened_at,closed_at FROM paper_positions
+            WHERE rowid>(SELECT max(rowid)-128 FROM paper_positions) AND source='PRODUCTION_PAPER'
+            AND opened_at>=? AND opened_at<? AND asset_class='BONOS' ORDER BY opened_at LIMIT 12""",
+            (origin.isoformat(),"2026-12-14T18:25:00+00:00")):
+            positions[key]=[len(positions),safe(sym),us(a),us(b)]
+        events=[]
+        generations={}
+        for kind in ("EXIT_BOOK_ERROR","IOL_EXIT_BOOK_PERSISTED"):
+            for idx,at,pid,raw in db.execute("""select id,event_at,paper_id,case when length(detail)<=8192
+                  then detail end from paper_events INDEXED BY idx_shadow_event_type_at_jd
+                  where event_type=? and julianday(event_at) between julianday(?) and julianday(?)
+                  order by julianday(event_at) desc,id desc limit 4097""",
+                  (kind,"2026-12-14T17:11:00+00:00","2026-12-14T18:28:00+00:00")):
+                if time.monotonic()>deadline-.05:raise TimeoutError
+                if pid not in positions:continue
+                k=positions[pid][0]
+                if kind=="EXIT_BOOK_ERROR":
+                    why=".".join(re.findall(r"\b(?:stage|iol_reason|sqlite)=([A-Z0-9_]+)",raw or ""))
+                    events.append([us(at),idx,k,safe(why) if why else "UNVERIFIED"])
+                    continue
+                r=json.loads(raw or "{}")
+                reads=r.get("reads",[])
+                assert r["reader"]=="exit_reader" and [x["endpoint"] for x in reads]==["asset","depth"]
+                gen=reads[0]["generation"]
+                assert re.fullmatch("[0-9a-f]{64}",gen) and gen==reads[1]["generation"]
+                stamp_id=generations.setdefault(gen,len(generations))
+                events.append([us(at),idx,k,"BOOK",us(r["received_at"]),us(r["book_at"]),stamp_id,
+                      round(sum(x["rpc_elapsed_ms"] for x in reads),3),sum(r.get("store_us",{}).values())])
+        assert len(events)<4097
+        return dict(samples=samples,positions=list(positions.values()),events=sorted(events))
+    if int(sys.argv[3])==21:observe("exit_replay",exit_replay)
     def follow_up():
         from be_paper_engine import PaperStore
         from rc6_paper_admission_gate import iol_market_quote_reason
@@ -1253,6 +1303,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
 
     assert state()==("PRODUCTION_PAPER",0)
     db.rollback()
+    replay_keys=[]
     def ranking_proof(day="2026-12-14"):
         from cg_paper_workspace import artifact_root
         from rc6_shadow_runtime.persistence import EvidenceFiles,streamed_digest
@@ -1272,6 +1323,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             for x in rows:
                 symbol,family,market,currency,term=x["identity"]
                 if family not in ("ACCIONES","CEDEARS","ETFS"):continue
+                if day=="2026-12-15" and engine=="EQUITY_SPOT":
+                    replay_keys.append(tuple(x["identity"]))
                 stats=byfamily[family]
                 stats["denominator"]+=1
                 stats["accepted"]+=int(x["tradeable"] is True)
@@ -1310,6 +1363,38 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                         if type(values.get(k)) is int:agg[k]+=values[k]
                 verified.append([stamp(z["as_of"]),z["source_sha"],agg,engines])
         return verified[-800:]
+    def score_read_only(pre,cutoff):
+        # Same frozen identities. Invoke the installed pure scoring function
+        # on the exact observations just read. Never construct a new freeze.
+        from rc6_dynamic_universe.tradeability import rank_tradeability, IDENTITY_KEYS
+        from rc6_dynamic_universe.common import identity
+        expected=report["frozen_next"]["engines"]["EQUITY_SPOT"]
+        assert expected["sha256"]=="78a2c431388cdd2a395dafe442a6028aa5979a497d493906baa66c21c8951127"
+        keys=set(replay_keys)
+        assert len(keys)==len(replay_keys)==sum(v["denominator"] for v in expected["families"].values())
+        catalog=[dict(zip(IDENTITY_KEYS,k)) for k in replay_keys]
+        books=pre["preopen_observations"]
+        by_family=defaultdict(Counter)
+        for x in books:
+            t=by_family[safe(x["instrument_type"])]
+            t["rows"]+=1
+            t["two_sided"]+=int(x["usable"] is True)
+            t["depth_attested"]+=int(x["usable"] is True and x.get("depth_unit") in ("UNITS","SHARES"))
+            t["in_cohort"]+=int(identity(x) in keys)
+        score=rank_tradeability(catalog,[x for x in pre["history"] if identity(x) in keys],
+              [x for x in books if identity(x) in keys],cutoff=cutoff,sessions=pre["sessions"])
+        assert score["real_orders_sent"]==0 and score["mode"]=="SHADOW" and len(score["rows"])==len(keys)
+        reasons=defaultdict(Counter)
+        for r in score["rows"]:
+            family=safe(r["identity"][1])
+            t=by_family[family]
+            t["variants"]+=1
+            t["with_daily"]+=int(r["provenance"]["history_rows"]>0)
+            t["with_book"]+=int(r["provenance"]["observation_rows"]>0)
+            t["would_qualify"]+=int(r["tradeable"] is True)
+            reasons[family].update(map(safe,r["reason_codes"]))
+        return dict(mode="DIAGNOSTIC_ONLY",cohort=expected["sha256"],counts=by_family,reasons=reasons,
+                    config=score["config_fingerprint"],inputs=score["inputs_hash"])
     def check_preopen():
         from rc6_shadow_runtime.preopen import build_preopen_inputs
         from rc6_shadow_runtime.worker import session_context
@@ -1320,7 +1405,9 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         pre=build_preopen_inputs(path,history if history.is_file() else None,as_of=now,
                 session_open=context["opening"],cutoff=context["cutoff"])
         quality=pre["quality"]
-        return dict(elapsed_ms=round(1000*(time.monotonic()-mark),2),sources=bool(history.is_file()),
+        elapsed=round(1000*(time.monotonic()-mark),2)
+        observe("score_same_cut",lambda:score_read_only(pre,context["cutoff"]))
+        return dict(elapsed_ms=elapsed,sources=bool(history.is_file()),
                     quality=subset(quality,"status calendar_status cutoff source_rows_read accepted_rows rejected_inputs truncated_sources unavailable_sources ready_catalog_count"),
                     books=Counter((safe(v["depth_unit"]) or "UNKNOWN") for v in pre["preopen_observations"]),
                     provenance=Counter(safe(v["source"]) for v in pre["preopen_observations"]))
@@ -1446,7 +1533,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [20]:
+        for top in [0,1,2,3,4,5,7,21]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
@@ -1542,9 +1629,9 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "c52c0fbd5747d54ab55ee4715c651f150ff831c4" and coordinates["source_tree"] == "0e08fe3c7a411aa34ceacb109bc7b4c98204d2cb"
-    assert coordinates["source_sha"] == "3c09aa9094162bba84e20858267ff4c4a34530da" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:2395dd3692270cd60c6009774ba8da8cd1af0a616d3a209f5ec7e9c23449b4d6" and coordinates["attempt"]=="49376160996-1"
+    assert coordinates["deployment_sha"] == "be85cad017502e3dff470be663bf5f58903b6b66" and coordinates["source_tree"] == "77a5901ede63b8c4b2568e06b5ea5f246cb9d99c"
+    assert coordinates["source_sha"] == "c5d6ed020ffc2593cc5fb75c879818ac675b32c8" and coordinates["real_orders_sent"] == 0
+    assert coordinates["image_id"] == "sha256:e55de2d08a8940c0998b64073f151b35a27f2128d4a5e14c57b6392ac3102633" and coordinates["attempt"]=="49393675073-1"
     from datetime import datetime
     installed=datetime.fromisoformat(coordinates["deployment_phases"]["physical_installation"]["observed_at"]).isoformat()
     source += f"\nINSTALLED={installed!r}\n"

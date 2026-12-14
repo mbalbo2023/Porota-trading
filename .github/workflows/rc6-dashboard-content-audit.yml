@@ -1,4 +1,4 @@
-name: RC6 290 cost both sides of matched signals from audit 136 READ_ONLY
+name: RC6 291 confirm PAPER intent learning close books and EXIT coverage READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: c52c0fbd5747d54ab55ee4715c651f150ff831c4
+          ref: be85cad017502e3dff470be663bf5f58903b6b66
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,9 +36,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-14
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = c52c0fbd5747d54ab55ee4715c651f150ff831c4
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 0e08fe3c7a411aa34ceacb109bc7b4c98204d2cb
-          gh run download 49376160996 --name porota-runtime-49376160996-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = be85cad017502e3dff470be663bf5f58903b6b66
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 77a5901ede63b8c4b2568e06b5ea5f246cb9d99c
+          gh run download 49393675073 --name porota-runtime-49393675073-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
       - name: Cross-check scheduler, scanner and PAPER evidence
         env:
