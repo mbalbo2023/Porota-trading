@@ -1,4 +1,4 @@
-"""Read only the installed PAPER scenario and closed-market evidence for issue 1093."""
+"""Read only the installed PAPER scenario and the session of 14 December 2026 for issue 1093."""
 
 import json
 import os
@@ -20,7 +20,6 @@ assert (os.getenv("POROTA_BUILD_SHA"), os.getenv("POROTA_CANDIDATE_TREE_SHA"),
 now = datetime.now(timezone.utc)
 path = database_path()
 from zoneinfo import ZoneInfo
-assert now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).hour<9
 assert now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).date().isoformat()=="2026-12-14"
 with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.execute("PRAGMA query_only=ON")
@@ -55,71 +54,151 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     check=admission.paper_admission_check(now=now)
     report=dict(weekday=calendar.es_dia_habil_operativo(local.date()),spot=byma_paper_spot_phase(now),
              futures=paper_session_state(now),admission=[check.allowed,safe(check.reason),safe(check.source)])
-    assert not check.allowed and report["spot"]!="OPEN"
     marker=bind_deploy(path.parent.parent,build=sys.argv[1],tree=sys.argv[2],now=now)
     assert marker["real_orders_sent"]==0
-    def lineage():
-        from cg_paper_workspace import artifact_root,checked_path
-        from rc6_scalping_retrospective import DB_NAME, _guard, _encode,MAX_CELL
-        from contextlib import closing
-        dataset=_guard(db)
-        source=path.stat()
-        ledger=checked_path(artifact_root(path)/"reports"/DB_NAME)
-        assert ledger.is_file() and not os.path.samestat(ledger.stat(),source)
-        with closing(sqlite3.connect(ledger.as_uri()+"?mode=ro",uri=True,timeout=.25)) as learning:
-            learning.execute("PRAGMA query_only=ON")
-            assert learning.execute("PRAGMA query_only").fetchone()==(1,)
-            learning.set_progress_handler(lambda:int(time.monotonic()>deadline),4000)
-            learning.execute("BEGIN")
-            from rc6_scalping_retrospective import PROCESSING_SHA256
-            # The processing checkpoint persists across compatible publication releases.
-            # Use the verified SHA256 of this exact publication, plus independent capture identity.
-            run=learning.execute("""SELECT r.id,p.published_sha256,r.candidate_scanned,r.cycle_scanned,r.cutoff,
-                    r.release_sha, r.processing_sha256, r.manifest, json_extract(p.published_summary,'$.release_sha'),
-                    json_extract(p.published_summary,'$.publication_module_sha256'),p.published_at
-                FROM scalping_audit_runs r JOIN scalping_audit_publications p ON r.id=p.run_id
-                WHERE r.dataset=? AND r.source_dev=? AND r.source_inode=? AND r.id=?
-                AND r.stage='DONE' AND p.published_sha256=? AND p.working_state='RETAINED'""",
-                (dataset,source.st_dev,source.st_ino,8,'9f0318f44f0346089cb1645d41d8216544cdf8f28c946a97926db3e8af844660')).fetchone()
-            assert run is not None
-            assert run[5:8]==('a48ee2a2bf0577dd3e5d2cabd61739660917df74', '707b023f865c62b53d9b630a78f5beefe381000ad3aab068632e17c1cbc0f4ee', '232c941f9c6e68570e22bf8ed78c7a3384a118396f475dd0c12117b13076bd71')
-            assert run[8]==sys.argv[1] and run[9]==PROCESSING_SHA256=='5faa1d113350329400431b9e5be6e75a0f9e2ec48da21103a9c54f128978d9c6'
-            assert run[10]=='2026-12-14T04:20:14.908244+00:00'
-            assert run[4]=='2026-12-11T23:47:01.525906+00:00'
-            former=learning.execute("""SELECT count(*) FROM scalping_audit_runs WHERE id=? AND release_sha=?""",(run[0],sys.argv[1])).fetchone()[0]
-            assert former==0
-            links=learning.execute("""SELECT count(*),count(distinct h.k),count(distinct h.source_sha256)
-                FROM scalping_audit_cycle_links h JOIN scalping_audit_publications p ON p.run_id=h.run_id
-                WHERE h.dataset=? AND h.source_dev=? AND h.source_inode=? AND p.published_sha256 IS NOT NULL""",
-                (dataset,source.st_dev,source.st_ino)).fetchone()
-            matched,missing=0,0
-            witnesses=Counter()
-            for k,h,key,received,completed in learning.execute("""SELECT j.k,c.source_sha256,c.source_id,c.attempted_at,
-                json_extract(c.record,'$.completed_at') FROM scalping_audit_claims j
-                JOIN scalping_audit_evaluations e ON e.run_id=j.run_id AND e.k=j.k
-                JOIN scalping_audit_cycles c ON c.run_id=j.run_id AND c.source_id=j.cycle_id
-                WHERE j.run_id=? AND e.claim_count=1 AND e.candidate_count=1 AND e.invalid_claim_count=0
-                AND json_type(c.record,'$.incomplete')='false' AND json_type(c.record,'$.pre_evaluation_exclusions')='array'
-                LIMIT 5001""",(run[0],)):
-                assert matched+missing<5000
-                link=learning.execute("""SELECT 1 FROM scalping_audit_cycle_links WHERE dataset=? AND source_dev=?
-                    AND source_inode=? AND k=? AND source_sha256=? AND source_rowid=? AND attempted_at=? AND completed_at=?""",
-                    (dataset,source.st_dev,source.st_ino,k,h,key,received,completed)).fetchone()
-                if not link:
-                    missing+=1
-                    continue
-                matched+=1
-                witnesses[key,h]+=1
-            native=0
-            for key,h in witnesses:
-                row=db.execute("""SELECT rowid,attempted_at,completed_at,evaluated_count,
-                    CASE WHEN length(CAST(detail AS BLOB))<=? THEN detail END
-                    FROM intraday_scalping_iol_cycles WHERE rowid=?""",(MAX_CELL,key)).fetchone()
-                if row and hashlib.sha256(_encode(list(row)).encode()).hexdigest()==h:
-                    native+=witnesses[key,h]
-            assert native==matched and matched>0 and not missing
-            return dict(dataset_hash=hashlib.sha256(dataset.encode()).hexdigest(),published_sha256=run[1],
-                capture_sha=run[5],publication_sha=run[8],published_at=stamp(run[10]),run_id=run[0],old_query_count=former,scanned=run[2],cycles=run[3],cutoff=stamp(run[4]),witnesses=links,matched=matched,missing=missing,native=native)
+    sched=read_object(path.parent.parent/SCHEDULER_REF)
+    report["scheduler"]=[stamp(sched.get("recorded_at")),len(sched.get("timers",[])),_scheduler_evidence(sched,now,marker)]
+    def trusted(p):return admission._read_gate(p,root_owned=True)
+    start,end="2026-12-14T03:00:00+00:00","2026-12-15T03:00:00+00:00"
+    def observe(name, fn):
+        try:
+            value=fn()
+            json.dumps(value,allow_nan=False)
+            report[name]=value
+        except Exception as exc:
+            import traceback
+            tb=traceback.extract_tb(exc.__traceback__)
+            report[name]=dict(state="NO_VERIFICADO", error=type(exc).__name__,
+                location=[t.lineno for t in tb if t.filename=="<read-only-probe>"][-3:],
+                reason=str(exc) if re.fullmatch(r"[A-Z_0-9]{4,96}",str(exc)) else None)
+    report["check"]=[check.allowed,safe(check.reason),safe(check.source),
+                     check.receipt_at.isoformat() if check.receipt_at else None,safe(check.t10_state)]
+    def authorized():
+        auth,reason,intent=admission.evaluate_rearm(now=local)
+        return dict(allowed=auth,reason=safe(reason),source_match=(intent or {}).get("candidate_sha")==sys.argv[1],
+                    tree_match=(intent or {}).get("candidate_tree_sha")==sys.argv[2])
+    observe("intent",authorized)
+    def daily():
+        status,sha,ts=admission._iol_t10_state(admission.RUNTIME_V2_RECEIPT,trusted,now=local,candidate=sys.argv[1])
+        return [status,sha,ts.isoformat() if ts else None]
+    observe("t10",daily)
+    def receipt(p):
+        try: d,body=trusted(p)
+        except FileNotFoundError:return {"state":"ABSENT"}
+        return dict(state="READ",digest=hashlib.sha256(body).hexdigest(),source=d.get("candidate_sha")==sys.argv[1],
+            at=stamp(d["issued_at_ar"]),day=str(datetime.fromisoformat(d["trade_day_ar"]).date()),
+            fields={k:safe(d.get(k)) for k in ("status","reason","market_provider","phase","t10_state","schema")})
+    observe("daily",lambda:receipt(admission.RUNTIME_V2_RECEIPT))
+    observe("revalidation",lambda:receipt(admission.RUNTIME_V2_RECEIPT.with_name(admission.REVALIDATION_NAME)))
+    def notification():
+        rows=[]
+        for k,s,t,sent,ack,n,b in db.execute("""select kind,state,created_at,sent_at,cast(message_id as integer)>0,
+                attempts,body from paper_notification_outbox where created_at>=? and
+                (event_key LIKE 'session-phase:%' or kind like '%PREOPEN%') order by id desc limit 24""",(start,)):
+            m=re.search(r"Admisión PAPER (GO|HOLD) · ([A-Z0-9_]+) · (\d\d:\d\d:\d\d) ART",b or "")
+            rows.append([safe(k),safe(s),stamp(t),stamp(sent),bool(ack),n,list(m.groups()) if m else None])
+        return rows
+    observe("notifications",notification)
+    def gateway():
+        from scripts.porota_rootless_host import observe_iol_owner
+        o=observe_iol_owner(str(path))
+        assert o and set(o["registered"])=={"scanner","exit_reader"}
+        return {k:o.get(k) for k in ("authenticated","trade_stream_configured","wire_attempts",
+            "reads_per_minute","rate_mode","initial_reads_per_minute","rate_reason","rate_changes_total",
+            "collector_slots_per_minute")}
+    observe("owner",gateway)
+    def sqlshape():
+        names=("paper_supervisor_state","paper_exit_reader_state","paper_notification_worker",
+          "observer_state","paper_family_lifecycle","paper_family_lifecycle_events","candle_versions",
+          "candle_dirty","universe_cycle_metrics","intraday_scalping_iol_cycles","market_snapshots",
+          "paper_events","financial_instrument_catalog","paper_decisions","paper_positions",
+          "decision_evidence_snapshots","iol_catalog_receipts","paper_fills","paper_equity_by_currency")
+        return {name:[x[1] for x in db.execute("PRAGMA table_info("+name+")")] for name in names}
+    report["columns"]=sqlshape()
+    def pulses():
+        rows={}
+        for name in ("paper_supervisor_state","paper_exit_reader_state","paper_notification_worker","observer_state"):
+            cols=[k for k in ("state","heartbeat_at","updated_at","last_cycle_at","cooldown_until","market_phase",
+                    "market_status","phase","last_success_at","last_run_at","mode","real_orders_sent") if k in report["columns"][name]]
+            if cols:
+                row=db.execute("select "+",".join(cols)+" from "+name+" where id=1").fetchone()
+                rows[name]={k:(stamp(v) if k.endswith(("_at","_until")) else v if type(v)==int else safe(v))
+                            for k,v in zip(cols,row or [])}
+        return rows
+    observe("pulses",pulses)
+    def recent():
+        return [[safe(a),n,stamp(b)] for a,n,b in db.execute("""select event_type,count(*),max(event_at)
+            from (select event_type,event_at from paper_events order by id desc limit 1200)
+            where event_at>=? group by 1 limit 140""",(start,))]
+    observe("recent",recent)
+    def card():
+        from rc6_trader_dashboard.views_home import admission_card
+        m=admission_card(now)
+        line=str(m)
+        return dict(type=type(m).__name__,has_build=sys.argv[1][:12] in line,has_reason=check.reason in line,
+          has_label="Admisión PAPER" in line,display=[x for x in ("GO","HOLD","Fuera de rueda","Preapertura","Recibo","Evaluado")
+            if re.search(r"\b"+x+r"\b",line)])
+    observe("dashboard_model",card)
+
+    report["health"]=[[safe(c),safe(s),stamp(a),stamp(b)] for c,s,a,b in db.execute(
+        "select component,state,checked_at,last_success_at from api_health where component like 'IOL%' limit 50")]
+    report["db"]=[path.stat().st_size,Path(str(path)+"-wal").stat().st_size if Path(str(path)+"-wal").is_file() else 0]
+    report["candles"]=list(db.execute("""select state,heartbeat_at,cursor,(select count(*) from candle_dirty),
+        (select count(*) from market_snapshots where id>cursor) from candle_worker_state where id=1""").fetchone())
+    assert report["candles"][0] in ("RUNNING","ERROR","STOPPED","BACKLOG")
+    def workers():
+        from cg_paper_workspace import checked_path,artifact_root
+        from rc6_futures_visor import CONTRACTS
+        data=read_object(checked_path(artifact_root(path)/"runtime-health.json"))
+        assert data and data["market_provider"]=="IOL_REST" and data["mode"]=="PRODUCTION_PAPER"
+        assert data["source_sha"]==sys.argv[1] and data["candidate_tree_sha"]==sys.argv[2]
+        assert data["real_orders_sent"]==0 and data["real_routes"]=="NOT_CALLED"
+        components={}
+        for name,row in data["children"].items():
+            assert re.fullmatch("[a-z_0-9]{1,42}",name)
+            components[name]=[safe(row.get("state")),row.get("restarts"),row.get("spawn_failures"),stamp(row.get("started_at"))]
+        result=dict(observed_at=stamp(data["recorded_at"]),children=components,visor_contracts=sorted(CONTRACTS))
+        latest=db.execute("""SELECT event_at,detail FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+            WHERE event_type='A3_FUTURES_PAPER_SOURCE' ORDER BY julianday(event_at) DESC,id DESC LIMIT 1""").fetchone()
+        if latest:
+            content=json.loads(latest[1])
+            assert set(content["observed_contracts"])<=set(CONTRACTS)
+            result.update(visor_at=stamp(latest[0]),visor_state=safe(content["state"]),observed=len(set(content["observed_contracts"])))
+        result.update(engine_data_pages=db.execute("PRAGMA page_count").fetchone()[0],
+                      reserved_pages=db.execute("PRAGMA freelist_count").fetchone()[0],
+                      page_size=db.execute("PRAGMA page_size").fetchone()[0])
+        return result
+    observe("workers",workers)
+    def delta(a,b):
+        if a and b:return round((datetime.fromisoformat(a)-datetime.fromisoformat(b)).total_seconds()*1000,3)
+    def nav():
+        file=Path("/app/data/market/iol_family_reference_latest.json")
+        assert file.is_file() and not file.is_symlink() and file.stat().st_size<4194304
+        native=_read(file)
+        assert native["real_money_authorized"] is False
+        keys={k:set(native.get(k,{})) for k in ("fci_nav_histories","fci_nav_reads","fci_asset_references")}
+        report["fund_sets"]={k:len(v) for k,v in keys.items()}
+        report["attempts_without_history"]=dict(Counter(safe((native["fci_nav_reads"].get(k) or {}).get("state") or "UNKNOWN")
+            for k in keys["fci_nav_reads"]-keys["fci_nav_histories"]))
+        rows=[]
+        for symbol,history in native.get("fci_nav_histories",{}).items():
+            series=observed_history(history,symbol,history["currency"],now)
+            day=max(series,default=None)
+            from rc6_fund_nav_history import nav_attempt
+            observed=nav_attempt(native.get("fci_nav_reads",{}).get(symbol),symbol,history["currency"],now,history)
+            rows.append([safe(symbol),safe(history["currency"]),day,stamp(series[day]["known_at"]) if day else None,
+                stamp(history["last_read_at"]),safe(history.get("last_read_state")),history.get("cafci_class_id"),observed])
+        return rows
+    observe("nav",nav)
+    report["catalog_clocks"]={}
+    for table,field in (("financial_instrument_catalog","last_seen_at"),("candidate_identity_v2","checked_at")):
+        report["catalog_clocks"][table]=[[safe(f),safe(s),n,stamp(a),stamp(b)] for f,s,n,a,b in db.execute(
+            "select instrument_type,status,count(*),min("+field+"),max("+field+") from "+table+" group by 1,2 limit 150")]
+    from rc6_iol_reference_inventory import family_catalog_assessments
+    report["assessments"]={safe(k):{n:v.get(n) for n in ("assessment_at","source_as_of","checked","contract_verified","corroborated","reasons")}
+        for k,v in family_catalog_assessments(path,now).items()}
+    report["receipt_times"]=[[safe(f),n,stamp(t),stamp(u),r] for f,n,t,u,r in db.execute(
+        "select instrument_type,count(*),max(asset_received_at),max(settlement_received_at),count(rejected_at) from iol_catalog_receipts group by 1 limit 50")]
     def m1_cut():
         from rc6_validation_projection import read as review
         from rc6_validation_dynamic import _observer_evidence
@@ -129,15 +208,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         assert a["mode"]=="PRODUCTION_PAPER" and a["real_orders_sent"]==0
         started=datetime.fromisoformat(marker["recorded_at"])
         beat=datetime.fromisoformat(a["heartbeat_at"])
-        stale_cut=datetime.fromisoformat("2026-12-14T04:25:22.028490+00:00")
-        assert started<stale_cut<beat<=clock
         def measured(at):
             result=technical_observations(path.parent.parent,a,marker,at)
             return {k:safe(v["status"]) for k,v in result["M1"].items()}
-        old=measured(stale_cut)
         fresh=measured(clock)
-        assert old["real_orders_sent=0"]==old["PRODUCTION_PAPER"]=="NO_VERIFICADO"
-        assert len(fresh)==4 and set(fresh.values())=={"VERIFICADO"}
         view=review()
         cut=view["current_review"]
         assert cut["source_sha"]==sys.argv[1] and cut["entry_authority"] is False
@@ -147,54 +221,102 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 for key,check in cut["milestones"].items() if re.fullmatch(r"M(?:10|11|[0-9])",key)}
         after=_observer_evidence(path)
         assert after["mode"]=="PRODUCTION_PAPER" and after["real_orders_sent"]==0
-        assert len(evidence["M1"])==4 and all(v[1]=="VERIFICADO" for v in evidence["M1"])
+        assert len(evidence["M1"])==4
         return dict(heartbeat=stamp(a["heartbeat_at"]),measurement=clock.isoformat(),fresh=fresh,
-                    older_cut_control=old,after=stamp(after["heartbeat_at"]),criteria=evidence,
+                    after=stamp(after["heartbeat_at"]),criteria=evidence,
                     evaluated_at=stamp(cut["evaluated_at"]),scheduler=stamp(read_object(path.parent.parent/SCHEDULER_REF).get("recorded_at")))
-    def auxiliaries():
-        from rc6_counterfactual_close import _classify
-        from rc6_shadow_profiles import input_clock_error
-        receipts=[]
-        for row in db.execute("""SELECT d.captured_at,d.payload_sha256,d.decision_key,
-            CASE WHEN length(d.payload_json)<262144 THEN d.payload_json END AS payload
-            FROM decision_evidence_snapshots d WHERE d.captured_at>=? AND d.captured_at<?
-            AND json_extract(d.payload_json,'$.capture_phase')='ATOMIC_PAPER_ADMISSION'
-            ORDER BY d.captured_at LIMIT 40""",("2026-12-11T03:00:00+00:00","2026-12-12T03:00:00+00:00")):
-            obj=json.loads(row["payload"])
-            tag,reason=_classify(obj,row)
-            assert tag=="AUXILIARY" and reason=="ATOMIC_ADMISSION_RECEIPT"
-            issue=input_clock_error(obj,obj.get("quote_used") or {},row["captured_at"],now)
-            receipts.append([stamp(row["captured_at"]),safe(tag),safe(reason),safe(issue)])
-        return receipts
-    def fills():
-        from decimal import ROUND_HALF_EVEN
-        result=Counter()
-        differences=[]
-        for i,(side,price,moved,when,book,ccy) in enumerate(db.execute("""SELECT f.side,f.price,f.slippage,
-            f.filled_at,b.book_json,p.currency FROM paper_fills f JOIN paper_book_consumption b ON b.fill_id=f.id
-            JOIN paper_positions p ON p.paper_id=f.paper_id WHERE f.source='PRODUCTION_PAPER'
-            AND p.source=f.source AND length(b.book_json)<4096 ORDER BY f.id LIMIT 501""")):
-            assert i<500
-            buy=side=="BUY_SIMULATED"
-            ref=Decimal(json.loads(book)["ask" if buy else "bid"])
-            theoretical=ref*(Decimal("1.0002") if buy else Decimal("0.9998"))
-            paid=Decimal(price)
-            assert abs(paid-ref)==Decimal(moved)
-            if theoretical==paid:result["raw"]+=1
-            elif theoretical.quantize(Decimal("0.0001"),rounding=ROUND_HALF_EVEN)==paid:
-                result["rounded_4"]+=1
-            else:
-                result["other"]+=1
-                if len(differences)<30:differences.append([safe(ccy),stamp(when),str(paid-theoretical)])
-        return dict(counts=result,unclassified=differences)
-    for name,fn in [("m1",m1_cut),("lineage",lineage),("auxiliary",auxiliaries),("slippage",fills)]:
-        try:report[name]=fn()
-        except Exception as e:
-            import traceback
-            report[name]=dict(state="NO_VERIFICADO",kind=type(e).__name__,line=traceback.extract_tb(e.__traceback__)[-1].lineno)
+    observe("criteria",m1_cut)
+    def stable_values(rows,from_dashboard):
+        def cash(v):
+            return None if v is None or v=="" else format(Decimal(str(v)).normalize(),'f')
+        keys=[]
+        for row in rows:
+            ref=row.get("reference_sha256") if from_dashboard else hashlib.sha256(row["reference"].encode()).hexdigest()
+            assert re.fullmatch(r"[a-f0-9]{64}",ref)
+            keys.append([ref,row.get("instrument"),row.get("basis") or row.get("execution_basis"),
+               row.get("reason"),row.get("state"),row.get("currency"),
+               *[cash(row.get(field)) for field in ("entry_cash","exit_cash","net_pnl")]])
+        def sha(obj):
+            return hashlib.sha256(json.dumps(obj,separators=(',',':'),ensure_ascii=True).encode()).hexdigest()
+        return dict(records=len(keys),unique=len({v[0] for v in keys}),ordered_sha256=sha(keys),
+            fields=[sha([v[i] for v in keys]) for i in range(9)],batches=[sha(keys[k:k+10]) for k in range(0,len(keys),10)])
+
+    def shadow():
+        from cg_paper_workspace import artifact_root
+        from rc6_shadow_runtime.family_execution import read_cut,additional_rows
+        root=Path(os.getenv("POROTA_SHADOW_RUNTIME_ROOT",str(artifact_root(path)/"dynamic-shadow")))
+        cut=read_cut(root,as_of=now)
+        v=cut["report"]["family_execution"]
+        assert v["source_sha"]==sys.argv[1] and not v["entry_authority"] and v["real_routes_used"]==[]
+        rows=v["rows"]+additional_rows(root,v)
+        assert cut["state"]=="FAMILY_MODEL_CUT" and v["source_tree"]==sys.argv[2]
+        from rc6_trader_dashboard.family_execution import STATES
+        report["shadow_generation"]=cut["pointer"]["generation_id"]
+        assert re.fullmatch("[a-f0-9]{64}",report["shadow_generation"])
+        report["shadow_digests"]={}
+        for fam in ("FCI","BONOS","OBLIGACIONES","LETRAS","CAUCIONES"):
+            values=[item for item in rows if item["family"]==fam]
+            values.sort(key=lambda r:tuple(STATES).index(r["state"]))
+            report["shadow_digests"][fam]=stable_values(values,False)
+        return [stamp(v["as_of"]),[list(k)+[n] for k,n in Counter(
+            tuple(safe(r.get(i)) for i in ("family","state","reason")) for r in rows).items()]]
+    observe("shadow",shadow)
+    def m2_evidence():
+        from rc6_validation_projection import read
+        from rc6_validation_dynamic import _observer_evidence,_iol_coverage,iol_read_check
+        from rc6_validation_runtime import technical_observations
+        a=_observer_evidence(path)
+        clock=datetime.now(timezone.utc)
+        assert a["mode"]=="PRODUCTION_PAPER" and a["real_orders_sent"]==0
+        safety=technical_observations(path.parent.parent,a,marker,clock)["M1"]
+        coverage=_iol_coverage(path.parent.parent, now=clock, release=marker)
+        sign=iol_read_check(coverage,safety,marker,clock)
+        screen=read()["current_review"]["milestones"]["M2"].get("context_evidence",{}).get("iol_coverage") or {}
+        def slim(item):
+            return {k:item[k] for k in ("status","observed_at","observed","target","missing_keys","extra_keys","previous_keys",
+                    "ambiguous_keys","unresolved_keys","generation_started_at","generation","last_capture_at") if k in item}
+        return dict(as_of=clock.isoformat(),cache=slim(coverage),read_check=slim(sign),screen=slim(screen))
+    observe("m2",m2_evidence)
+
     assert state()==("PRODUCTION_PAPER",0)
-    report["completed"]=datetime.now(timezone.utc).isoformat()
     db.rollback()
+    # Use a single catalog transaction for the original first veto and the independent second check.
+    from bu_instrument_catalog import iol_spot_catalog
+    from bv_paper_runtime import iol_reference_inventory
+    from es_policy_context_rc6 import _explicit_sector_map
+    from rc6_fixed_income_paper_model import reference_snapshot
+    routes, causes, dayonly, physical = Counter(), Counter(), set(), {}
+    deadline=time.monotonic()+20
+    db.execute("BEGIN")
+    store=sectors._Snapshot(path,db)
+    inventory=iol_spot_catalog(store,now=now,include_contracts=True)
+    scanner,references,_=iol_reference_inventory(store,now=now,routes=routes,identity_counts=causes,
+                   daily_only=dayonly,spot_catalog=inventory,row_causes=physical)
+    mapping=_explicit_sector_map(db,at=now)
+    assert len(physical)==db.execute("select count(*) from financial_instrument_catalog").fetchone()[0]
+    db.rollback()
+    try: model=reference_snapshot(store)
+    except ValueError: model=None
+    census=sectors._census(now,inventory,scanner,references|dayonly,mapping,physical,routes,causes,debt_input=model)
+    def debt_overlap():
+        detail=[]
+        for row in census["rows"]:
+            key=tuple(row[x] for x in sectors.FIELDS)
+            if not row["scanner"] or key[1] not in {"BONOS","LETRAS","OBLIGACIONES"}:continue
+            verdict=sectors._contract_block(key,inventory[key],now,{},None,model)
+            cause=safe(verdict[0]) if verdict else "PENDING_LIVE_EVALUATION"
+            if row["sector"] and row["reason"]!="IOL_STREAM_AMBIGUOUS_IDENTITY":
+                assert cause==row["reason"]
+            detail.append([*[safe(k) for k in key],safe(row["reason"]),cause])
+        return detail
+    observe("debt_overlap",debt_overlap)
+    assert not census["paper_entry_authority"]
+    rows=census.pop("rows")
+    report["census"]=census
+    fields=(*sectors.FIELDS,"data_route","entry","reason","missing","resolution")
+    report["keys"]=[[*[safe(row[k]) for k in fields],row["scanner"],bool(row["sector"]),safe(row.get("daily_hold"))] for row in rows]
+    assert len(rows)<=30000 and len({tuple(k[:5]) for k in report["keys"]})==len(rows)
+    assert state()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
                      separators=(",",":"),allow_nan=False))
 '''
@@ -207,6 +329,60 @@ except Exception as e:
     print(json.dumps(dict(probe_error=type(e).__name__,line=lines[-1] if lines else 0)))
 '''
 
+
+def scheduler(user,current):
+    import subprocess
+    from datetime import datetime,timezone
+    from scripts.porota_rootless_host import read_regular
+    from scripts.porota_rootless_jobs import PREOPEN, IOL_HEALTH, INMARKET, PREOPEN_T10_FILE, PREOPEN_T10_COORDINATES
+    units=[PREOPEN,IOL_HEALTH,INMARKET,"porota-byma-morning-watch-rc6.service","porota-snapshot-preopen-rc6.service","porota-iol-shadow-collector-rc6.service"]
+    def run(cmd):
+        return subprocess.run(cmd,cwd="/",env=user.environment(),capture_output=True,text=True,timeout=4)
+    def redact(x):
+        if type(x) in (int,bool) or x is None:return x
+        if isinstance(x,str): return x if re.fullmatch(r"[-A-Za-z_0-9:.+]{1,100}",x) else None
+        if type(x)==list:return [redact(v) for v in x[:24]]
+        if type(x)==dict:return {k:redact(v) for k,v in x.items() if re.fullmatch("[a-z_]{1,50}",k)}
+    def fields(row,names):return {k:redact(row.get(k)) for k in names.split() if k in row}
+    report={}
+    p=user.state/PREOPEN_T10_FILE
+    try:
+        if not p.exists():report["scheduled"]={"state":"ABSENT"}
+        else:
+            t=json.loads(read_regular(p,8192))
+            a=fields(t,"schema state phase session_date_ar started_at generated_at exit_code admission_result preopen_red_checks preopen_red_reasons reason")
+            a["matching"]={k:current[k]==t.get(k) for k in PREOPEN_T10_COORDINATES}
+            report["scheduled"]=a
+    except Exception as exc:report["scheduled"]={"state":"NO_VERIFICADO","error":type(exc).__name__}
+    try:
+        timed=units+[u.replace(".service",".timer") for u in units]
+        keys="Id LoadState ActiveState SubState Result LastTriggerUSec NextElapseUSecRealtime ExecMainStartTimestamp ExecMainExitTimestamp ExecMainStatus"
+        r=run(["/usr/bin/systemctl","show","--no-pager","--property="+keys.replace(" ",","),*timed])
+        report["systemctl"]=r.returncode
+        report["units"]={}
+        for block in r.stdout.strip().split("\n\n"):
+            v=dict(l.split("=",1) for l in block.splitlines() if "=" in l)
+            if v.get("Id") in timed:report["units"][v["Id"]]={k:v[k][:72] for k in keys.split() if k in v}
+    except Exception as exc:report["systemctl"]=type(exc).__name__
+    try:
+        r=run(["/usr/bin/journalctl","--no-pager","-o","json","--since","2026-12-14 11:25:00 UTC","-n","300",
+              *["--unit="+u for u in units]])
+        lines=r.stdout.splitlines()
+        report["journal"]={"code":r.returncode,"sampled":len(lines),"receipts":[]}
+        for line in lines:
+            try:
+                event=json.loads(line)
+                d=json.loads(event.get("MESSAGE",""))
+                if d.get("schema")!="porota.rootless.job.v1" or d.get("unit") not in units:continue
+                item=fields(d,"unit state exit_code failure_signature preopen_red_checks preopen_red_reasons")
+                item["at"]=datetime.fromtimestamp(int(event["__REALTIME_TIMESTAMP"])/1e6,timezone.utc).isoformat()
+                item["match"]=d.get("source_sha")==SOURCE and d.get("image_id")==IMAGE
+                item["commands"]=[fields(c,"result source exit_code http_status") for c in d.get("commands",[]) if type(c)==dict][:5]
+                item["recovery"]=fields(d.get("paper_recovery") or {},"result reason exit_code")
+                report["journal"]["receipts"].append(item)
+            except (ValueError,KeyError,TypeError,AttributeError):continue
+    except Exception as exc:report["journal"]={"state":"NO_VERIFICADO","error":type(exc).__name__}
+    return report
 
 def on_host():
     identity = pwd.getpwuid(os.getuid())
@@ -232,7 +408,22 @@ def on_host():
         for role in ("observer","dashboard","shadow"):
             if manager.check_role(current, role)["State"].get("Running") is not True:
                 raise ValueError("ROLE_NOT_RUNNING")
-        payload={"chunks":[]}
+        import shutil
+        hosts={}
+        for role in ("observer","dashboard","shadow"):
+            container=manager.check_role(current,role)
+            state=container["State"]
+            assert state["Running"] and container.get("Image")==IMAGE
+            config=container["HostConfig"]
+            hosts[role]=dict(started=state.get("StartedAt"),oom=state.get("OOMKilled"),
+                restarts=container.get("RestartCount"),memory=config.get("Memory"),
+                nano_cpus=config.get("NanoCpus"),cpu_quota=config.get("CpuQuota"))
+        mem={k:int(v)*1024 for k,v in re.findall(r"^(MemAvailable|MemTotal|SwapTotal|SwapFree):\s+(\d+) kB$",
+                                               Path("/proc/meminfo").read_text(),re.M)}
+        payload={"chunks":[],"resources":dict(cpus=os.cpu_count(),load=os.getloadavg(),memory=mem,
+                store_available=shutil.disk_usage(user.store).free,data_available=shutil.disk_usage(ROOT/"data").free,
+                roles=hosts)}
+        payload["schedule"]=scheduler(user,current)
         for top in [0]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
@@ -247,6 +438,50 @@ def on_host():
                 return dict(page,state="BLOQUEADO",read_only=True)
             assert page["page"]==top and page["real_orders_sent"]==0 and page["query_only"]
             payload["chunks"].append(page)
+        from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
+        pulse=observe_runtime_metrics(manager,current)
+        assert pulse["state"]=="OBSERVED" and pulse["real_orders_sent"]==0
+        assert pulse["provider_traffic_generated"]==0 and pulse["read_only"] is True
+        obs=pulse["containers"]["observer"]
+        shadow=pulse["containers"]["shadow"]
+        ctr=obs["controller"]
+        workers=ctr["workers"]
+        status=shadow["dynamic_shadow"]
+        payload["postflight"]=dict(
+            observed_at=pulse["observed_at"],source_sha=pulse["source_sha"],
+            controller=ctr["state"],roles_match=ctr["roles_match"],fresh=ctr["fresh_within_120s"],
+            workers={k:dict(alive=v["pid_alive"],state=v["state"]) for k,v in workers.items()},
+            shadow_worker=shadow["worker"]["state"],shadow_alive=shadow["worker"]["pid_alive"],
+            shadow_idle=status["idle"],shadow_status=status["status"],publication=status.get("publication_window"),cold_queue=status["cold_queue"],
+            gateway=obs["gateway_control"],candles=obs["hot"]["candles"],catalog=obs["hot"]["catalog_refresh"],
+            hot=obs["hot"]["state"],cold=obs["cold"]["state"],orders=obs["hot"]["real_orders_sent"],
+            containers={k:dict(state=v["state"],oom=v["cgroup"]["memory_events"]["oom"],
+                killed=v["cgroup"]["memory_events"]["oom_kill"]) for k,v in pulse["containers"].items()})
+        # Keep raw logs on the host. Emit counts of exceptions and HTTP failures only.
+        import subprocess
+        from datetime import datetime,timezone
+        cutoff=datetime.fromisoformat(INSTALLED).astimezone(timezone.utc).isoformat().replace("+00:00","Z")
+        payload["postflight"]["logs"]={}
+        for role in ("observer","dashboard","shadow"):
+            unit=current["roles"][role]
+            assert re.fullmatch("[0-9a-f]{64}",unit)
+            command=("/usr/bin/docker","--host",f"unix://{user.socket}","logs","--since",cutoff,
+                     "--tail","10000",unit)
+            try:
+                output=subprocess.run(command,cwd="/",env=user.environment(),capture_output=True,timeout=5)
+                if output.returncode or len(output.stdout)+len(output.stderr)>8*1024*1024:
+                    raise ValueError("LOG_READ_LIMIT")
+                lines=(output.stdout+b"\n"+output.stderr).decode("utf-8","replace").splitlines()
+                counts={"http_401_403_429":r'HTTP/[0-9.]+[" ]+(?:401|403|429)(?: |$)', "traceback":r"Traceback \(most recent call last\)",
+                    "critical":r"(?i)(?:^|\s)(?:FATAL|CRITICAL|ERROR)(?:\s|:|$)",
+                    "http5xx":r'HTTP/[0-9.]+[" ]+5[0-9]{2}(?: |$)',
+                    "sqlite":r"sqlite3\.(?:Database|Operational|Integrity|Programming)Error",
+                    "memory":r"MemoryError|out of memory|no space left on device"}
+                payload["postflight"]["logs"][role]=dict(state="OBSERVED",since=cutoff,
+                    lines=sum(bool(line) for line in lines),may_be_truncated=sum(bool(x) for x in lines)>=10000,
+                    counts={k:sum(bool(re.search(rx,line)) for line in lines) for k,rx in counts.items()})
+            except (ValueError,OSError,subprocess.TimeoutExpired):
+                payload["postflight"]["logs"][role]=dict(state="READ_FAILED")
         latest,_=read_release_state(user)
         if current != latest or database_snapshot(ROOT / DB_RELATIVE) != current["database"]:
             raise ValueError("INSTALLED_RELEASE_CHANGED")
