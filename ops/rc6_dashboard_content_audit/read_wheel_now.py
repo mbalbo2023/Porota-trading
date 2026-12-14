@@ -156,6 +156,65 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 events[(safe(ev),safe(codes) if codes else None)]+=1
         return dict(since=since,through=last,out=out,reasons=reasons.most_common(40),events=[[*k,v] for k,v in events.items()])
 
+    def replay_spot():
+        from be_paper_engine import PaperStore, PaperBroker
+        from rc6_signal_contracts import register_exact_time
+        from types import SimpleNamespace
+        from contextlib import nullcontext
+        register_exact_time(db)
+        store=SimpleNamespace(connect=lambda:nullcontext(db),quote_from_snapshot=PaperStore.quote_from_snapshot)
+        broker=object.__new__(PaperBroker)
+        broker.signal_min_samples=int(os.getenv("PAPER_SIGNAL_MIN_SAMPLES","6"))
+        broker.trade_max_age_seconds=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS","900"))
+        window=int(os.getenv("PAPER_SIGNAL_WINDOW_MINUTES","90"))
+        target=Decimal(os.getenv("PAPER_SCORE_THRESHOLD","0.62"))
+        data=[]
+        for i,key,t,raw in db.execute("select id,decision_key,decided_at,features_json from paper_decisions where id in (140526,141347) and source='PRODUCTION_PAPER' and reason='EXIT_READER_UNAVAILABLE'"):
+            fields=key.split(':',6)[1:6]
+            if fields[0] not in ("JPM","DIA") or fields[1] not in ("ACCIONES","CEDEARS"):continue
+            g=json.loads(raw).get("exit_admission") or {}
+            at=g["evaluated_at"]
+            matches=db.execute("""SELECT * FROM market_snapshots indexed by idx_snapshot_identity
+                WHERE symbol=? and asset_class=? and settlement=? and currency=? and market=? and observed_at=?
+                and source='PRODUCTION_PAPER' and metadata_source='IOL_REST' order by id desc limit 2""",(*fields,t)).fetchall()
+            row=dict(id=i,identity=list(map(safe,fields)),asof=stamp(at),seen=stamp(t),matches=len(matches),entry_authority=False,threshold=str(target),window=window,minimum=broker.signal_min_samples)
+            data.append(row)
+            if len(matches)!=1:continue
+            q=PaperStore.quote_from_snapshot(matches[0])
+            if not (q.ask>=q.bid>0 and q.ask_size>0):
+                row["block"]="BOOK_DEPTH_INVALID"
+                continue
+            vals=PaperStore.signal_prices(store,q,at,limit=max(20,broker.signal_min_samples),window_minutes=window)
+            row.update(samples=len(vals),snapshot=matches[0]["id"])
+            if len(vals)<broker.signal_min_samples:
+                row["block"]="SIGNAL_WARMUP"
+                continue
+            v,temporal=broker._signal_prices_for_scoring(vals,q,at)
+            row.update(events=len(v),time_pass=temporal["temporal_ready"])
+            if not temporal["temporal_ready"]:
+                row["block"]=safe(temporal["reason_code"])
+                continue
+            short=sum(v[-3:])/Decimal(3)
+            long=sum(v[-8:])/Decimal(min(8,len(v)))
+            spread=q.ask/q.bid-1
+            score=max(Decimal(0),min(Decimal(1),Decimal("0.5")+(short/long-1)*40-spread*10))
+            row.update(spread=str(spread),score=str(score),block="SPREAD_LIMIT" if spread>Decimal("0.02") else "BASELINE_SCORE_THRESHOLD" if score<target else "LATER_GATES_UNVERIFIED")
+        return data
+    def incomplete_reasons():
+        bins=Counter()
+        for i,t,raw in db.execute("""select id,decided_at,features_json from paper_decisions where id between 135180 and 141447
+                and source='PRODUCTION_PAPER' and reason='EXIT_READER_UNAVAILABLE' and decided_at>=?""",(start,)):
+            f=json.loads(raw or "{}")
+            g=f.get("exit_admission") or f.get("signal_exit_admission") or {}
+            detail=g.get("reader_detail") or ""
+            if "round_seconds=" in detail and "provider=IOL_REST" in detail and "critical_cadence_seconds=5" in detail and g.get("reader_heartbeat_at"):continue
+            tags=re.findall(r"\b([a-z_]{3,32})=",detail)
+            bits=re.findall(r"\b[A-Z][A-Z_]{4,44}\b",detail)
+            bins[(bool(g),safe(g.get("reader_state")),bool(g.get("reader_heartbeat_at")),tuple(tags[:12]),tuple(bits[:6]),safe(g.get("reason")))]+=1
+        return [[*k,v] for k,v in bins.items()][:25]
+    if int(sys.argv[3])==4:
+        observe("spot_cut",replay_spot)
+        observe("missing",incomplete_reasons)
     def exit_cutoffs():
         from datetime import timedelta
         upper=int(db.execute("select max(id) from paper_decisions").fetchone()[0]or 0)
@@ -935,7 +994,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [0,1,3]:
+        for top in [0,1,4]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
