@@ -229,129 +229,135 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             orders=x.get("real_orders_sent"),decisions=m.get("decisions_observed"),closed=m.get("closed_operations"))
     observe("snapshot",snapshot_view)
 
-    def screen_trace():
-        from rc6_validation_projection import read
-        from rc6_validation_review import _review_checks
-        x=read()
-        day=x.get("daily_evidence") or {}
-        daily=day.get("milestones") if day.get("status")=="OBSERVADO" else {}
-        campaign=x.get("milestones") or {}
-        focus=x["current_review"]["milestones"]["M2"]
-        origin,offered=_review_checks("M2",x["technical_evidence"],x,campaign,daily)
-        def cut(row):
-            row=row or {}
-            e=(row.get("context_evidence") or {}).get("iol_coverage") or {}
-            return dict(at=stamp(row.get("evaluated_at")),coverage=stamp(e.get("observed_at")),
-                        generation_start=stamp(e.get("generation_started_at")),observed=e.get("observed"),
-                        status=safe(e.get("status")),read=safe(((row.get("criteria_evidence") or {}).get("IOL REST read-only") or {}).get("status")))
-        return dict(origin=safe(origin),campaign=cut(campaign.get("M2")),daily=cut(daily.get("M2")),screen=cut(focus),
-               daily_clock=stamp(day.get("observed_at")),campaign_state=safe(x.get("snapshot_status")),daily_state=safe(day.get("status")))
-    observe("screen_trace",screen_trace)
+    report["catalog_clocks"]={}
+    for table,field in (("financial_instrument_catalog","last_seen_at"),("candidate_identity_v2","checked_at")):
+        report["catalog_clocks"][table]=[[safe(f),safe(s),n,stamp(a),stamp(b)] for f,s,n,a,b in db.execute(
+            "select instrument_type,status,count(*),min("+field+"),max("+field+") from "+table+" group by 1,2 limit 150")]
+    from rc6_iol_reference_inventory import family_catalog_assessments
+    report["assessments"]={safe(k):{n:v.get(n) for n in ("assessment_at","source_as_of","checked","contract_verified","corroborated","reasons")}
+        for k,v in family_catalog_assessments(path,now).items()}
+    report["receipt_times"]=[[safe(f),n,stamp(t),stamp(u),r] for f,n,t,u,r in db.execute(
+        "select instrument_type,count(*),max(asset_received_at),max(settlement_received_at),count(rejected_at) from iol_catalog_receipts group by 1 limit 50")]
+    def receipt_review():
+        from rc6_iol_reference_inventory import native_receipt,_bucket,_load,_assessment
+        root=Path(os.getenv("POROTA_IOL_SHADOW_ROOT",path.parent.parent/"market"))
+        focus=[[["AALD","CEDEARS","BYMA","USD_MEP","A-24HS"],["AAPLD","CEDEARS","BYMA","USD_MEP","A-24HS"],["ABBVC","CEDEARS","BYMA","USD_CCL","A-24HS"],["ACWID","CEDEARS","BYMA","USD_MEP","A-24HS"],["ADBED","CEDEARS","BYMA","USD_MEP","A-24HS"],["AE38C","BONOS","BYMA","USD_CCL","A-24HS"],["AE38D","BONOS","BYMA","USD_MEP","A-24HS"],["AEC3D","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["AL29C","BONOS","BYMA","USD_CCL","A-24HS"],["AL29D","BONOS","BYMA","USD_MEP","A-24HS"],["AL30C","BONOS","BYMA","USD_CCL","A-24HS"],["AL30D","BONOS","BYMA","USD_MEP","A-24HS"],["AL35C","BONOS","BYMA","USD_CCL","A-24HS"],["AL35D","BONOS","BYMA","USD_MEP","A-24HS"],["AL41C","BONOS","BYMA","USD_CCL","A-24HS"],["AL41D","BONOS","BYMA","USD_MEP","A-24HS"],["ALAD","CEDEARS","BYMA","USD_MEP","A-24HS"],["ALUAD","ACCIONES","BYMA","USD_MEP","A-24HS"],["AMATD","CEDEARS","BYMA","USD_MEP","A-24HS"],["AMDD","CEDEARS","BYMA","USD_MEP","A-24HS"],["AMZNC","CEDEARS","BYMA","USD_CCL","A-24HS"],["AMZND","CEDEARS","BYMA","USD_MEP","A-24HS"],["AN29C","BONOS","BYMA","USD_CCL","A-24HS"],["AN29D","BONOS","BYMA","USD_MEP","A-24HS"],["ANETD","CEDEARS","BYMA","USD_MEP","A-24HS"],["ANTC","CEDEARS","BYMA","USD_CCL","A-24HS"],["AO27C","BONOS","BYMA","USD_CCL","A-24HS"],["AO27D","BONOS","BYMA","USD_MEP","A-24HS"],["AO28C","BONOS","BYMA","USD_CCL","A-24HS"],["AO28D","BONOS","BYMA","USD_MEP","A-24HS"],["AO29C","BONOS","BYMA","USD_CCL","A-24HS"],["AO29D","BONOS","BYMA","USD_MEP","A-24HS"],["ARC1D","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["ARMD","CEDEARS","BYMA","USD_MEP","A-24HS"],["ASMLD","CEDEARS","BYMA","USD_MEP","A-24HS"],["ASTSD","CEDEARS","BYMA","USD_MEP","A-24HS"],["AVGOC","CEDEARS","BYMA","USD_CCL","A-24HS"],["AVGOD","CEDEARS","BYMA","USD_MEP","A-24HS"],["AXPD","CEDEARS","BYMA","USD_MEP","A-24HS"],["B.D","CEDEARS","BYMA","USD_MEP","A-24HS"],["BA.CD","CEDEARS","BYMA","USD_MEP","A-24HS"],["BA7DC","BONOS","BYMA","USD_CCL","A-24HS"],["BA7DD","BONOS","BYMA","USD_MEP","A-24HS"],["BABAD","CEDEARS","BYMA","USD_MEP","A-24HS"],["BACGD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["BACHD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["DNC5D","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["DNCAD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["EAC4D","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["IRCPC","OBLIGACIONES","BYMA","USD_CCL","A-24HS"],["IRCPD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["MGCOD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["MUC","CEDEARS","BYMA","USD_CCL","A-24HS"],["MUD","CEDEARS","BYMA","USD_MEP","A-24HS"],["PLC3D","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["SPYD","CEDEARS","BYMA","USD_MEP","A-24HS"],["TLCPD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["YFCJD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["YM34C","OBLIGACIONES","BYMA","USD_CCL","A-24HS"],["YM44D","OBLIGACIONES","BYMA","USD_MEP","A-24HS"],["YMCYD","OBLIGACIONES","BYMA","USD_MEP","A-24HS"]],[["A3","ACCIONES","BYMA","ARS","A-24HS"],["AAL","CEDEARS","BYMA","ARS","A-24HS"],["ADBE","CEDEARS","BYMA","ARS","A-24HS"],["AL30","BONOS","BYMA","ARS","A-24HS"],["AL35","BONOS","BYMA","ARS","A-24HS"],["AMD","CEDEARS","BYMA","ARS","A-24HS"],["ANET","CEDEARS","BYMA","ARS","A-24HS"],["AO29","BONOS","BYMA","ARS","A-24HS"],["ASML","CEDEARS","BYMA","ARS","A-24HS"],["AUSO","ACCIONES","BYMA","ARS","A-24HS"],["AVGO","CEDEARS","BYMA","ARS","A-24HS"],["B","CEDEARS","BYMA","ARS","A-24HS"],["BABA","CEDEARS","BYMA","ARS","A-24HS"],["BAK","CEDEARS","BYMA","ARS","A-24HS"],["BIDU","CEDEARS","BYMA","ARS","A-24HS"],["BPOD7","BONOS","BYMA","ARS","A-24HS"],["YMCJO","OBLIGACIONES","BYMA","ARS","A-24HS"]],[["MERV","ETFS","BYMA","ARS","A-24HS"],["MERV","ETFS","BYMA","ARS","INMEDIATA"],["VALOC","ACCIONES","BYMA","USD_CCL","A-24HS"]]]
+        checks=[]
+        for category,group in enumerate(focus):
+            for item in group:
+                k=tuple(item)
+                s=k[0]
+                rec=_load(_bucket(root,s)).get(s)
+                row=db.execute("""select asset_received_at,settlement_received_at,rejected_at
+                    from iol_catalog_receipts where ticker=? and instrument_type=? and market=? and currency=? and settlement=?""",k).fetchone()
+                d=dict(sample=category,key=k,latest=[stamp(x) for x in row] if row else None,receipt=bool(rec))
+                if rec:
+                    when,asset=native_receipt(rec,s)
+                    probe=_assessment(db,k,rec,now)
+                    links=asset.get("related_symbols")
+                    d.update(observed=when.isoformat(),recent=when.astimezone(TZ).date()==local.date(),
+                        verdict=safe(probe["state"]),reason=safe(probe["reason"]),currency=safe(asset.get("currency")),
+                        linked=isinstance(links,dict),matched=[x.upper() for x in ("ars","dollar","cable") if isinstance(links,dict) and links.get(x)==s],
+                        populated=[x.upper() for x in ("ars","dollar","cable") if isinstance(links,dict) and links.get(x)])
+                checks.append(d)
+        return checks
+    observe("venue_evidence",receipt_review)
+    def measurable():
+        ids=[19292,19220,19219,19218,19217,19351,19370,19376,19377,19403,19415,19424,19445,19455,19456,19457,19473]
+        windows=[]
+        for i in ids:
+            rec=db.execute("select started_at,detail from universe_cycle_metrics where id=?",(i,)).fetchone()
+            raw=rec[1]
+            data=json.loads(raw[raw.index("{"):])
+            eq=data["iol_capacity_cycle"]["equity_dispatch"]
+            windows.append([i,stamp(rec[0]),{k:eq[k] for k in ("applied_limit","promoted_slots","funded_dispatch_limit","eligible_candidates",
+              "measured_limit","reserved_slots","pinned_slots","priority_room") if type(eq.get(k)) is int},
+              {safe(k):n for k,n in (eq.get("excluded_by_reason") or {}).items() if type(n) is int},[safe(z) for z in eq["reason_codes"]]])
+        return windows
+    observe("dispatch_receipts",measurable)
 
-    def nav():
-        file=Path("/app/data/market/iol_family_reference_latest.json")
-        assert file.is_file() and not file.is_symlink() and file.stat().st_size<4194304
-        native=_read(file)
-        assert native["real_money_authorized"] is False
-        keys={k:set(native.get(k,{})) for k in ("fci_nav_histories","fci_nav_reads","fci_asset_references")}
-        report["fund_sets"]={k:len(v) for k,v in keys.items()}
-        report["attempts_without_history"]=dict(Counter(safe((native["fci_nav_reads"].get(k) or {}).get("state") or "UNKNOWN")
-            for k in keys["fci_nav_reads"]-keys["fci_nav_histories"]))
-        rows=[]
-        for symbol,history in native.get("fci_nav_histories",{}).items():
-            series=observed_history(history,symbol,history["currency"],now)
-            day=max(series,default=None)
-            from rc6_fund_nav_history import nav_attempt
-            observed=nav_attempt(native.get("fci_nav_reads",{}).get(symbol),symbol,history["currency"],now,history)
-            rows.append([safe(symbol),safe(history["currency"]),day,stamp(series[day]["known_at"]) if day else None,
-                stamp(history["last_read_at"]),safe(history.get("last_read_state")),history.get("cafci_class_id"),observed])
-        return rows
-    observe("nav",nav)
+    def stable_values(rows,from_dashboard):
+        def cash(v):
+            return None if v is None or v=="" else format(Decimal(str(v)).normalize(),'f')
+        keys=[]
+        for row in rows:
+            ref=row.get("reference_sha256") if from_dashboard else hashlib.sha256(row["reference"].encode()).hexdigest()
+            assert re.fullmatch(r"[a-f0-9]{64}",ref)
+            keys.append([ref,row.get("instrument"),row.get("basis") or row.get("execution_basis"),
+               row.get("reason"),row.get("state"),row.get("currency"),
+               *[cash(row.get(field)) for field in ("entry_cash","exit_cash","net_pnl")]])
+        def sha(obj):
+            return hashlib.sha256(json.dumps(obj,separators=(',',':'),ensure_ascii=True).encode()).hexdigest()
+        return dict(records=len(keys),unique=len({v[0] for v in keys}),ordered_sha256=sha(keys),
+            fields=[sha([v[i] for v in keys]) for i in range(9)],batches=[sha(keys[k:k+10]) for k in range(0,len(keys),10)])
 
-    def fund_activity():
-        from rc6_fund_paper_runtime import _native_gate
-        status="IN_WINDOW_AND_INTENT"
-        try:_native_gate(now)
-        except ValueError as e:status=safe(str(e))
-        f=Path("/app/data/market/iol_family_reference_latest.json")
-        assert f.is_file() and not f.is_symlink() and f.stat().st_size<8388608
-        native=_read(f)
-        assert native["real_money_authorized"] is False
-        reads=native.get("fci_nav_reads",{})
-        assert len(reads)<3000
-        references=native.get("fci_asset_references",{})
-        histories=native.get("fci_nav_histories",{})
-        records=[]
-        for key,v in reads.items():
-            records.append([safe(key),safe(v.get("requested_currency") or v.get("currency")),stamp(v["attempted_at"]),
-                safe(v.get("stage")),safe(v.get("state")),safe(v.get("reason")),key in references,key in histories])
-        data=[[safe(t),safe(c),safe(s),stamp(when)] for t,c,s,when in db.execute(
-            "SELECT ticker,currency,status,last_seen_at FROM financial_instrument_catalog WHERE instrument_type='FCI' limit 3000")]
-        ticks=[]
-        for ts,detail in db.execute("""select event_at,case when length(detail)<200000 then detail end from paper_events
-          INDEXED BY idx_shadow_event_type_at_jd where event_type='FCI_PAPER_TICK'
-          and julianday(event_at)>=julianday(?) order by julianday(event_at) desc,id desc limit 5""",(start,)):
-            d=json.loads(detail)
-            items=[]
-            for m in d.get("instrument_results",[]):
-                assert m.get("real_routes_used",[])==[]
-                items.append([safe(m.get(k)) for k in ("symbol","state","code","lifecycle_state",
-                    "expected_valuation_date","nav_valuation_date","nav_attempt_state")]+[m.get("redemption_business_days")])
-            ticks.append([stamp(ts),safe(d.get("state")),d.get("unevaluated_instruments"),d.get("truncated_instruments"),items])
-        return dict(gate=status,reads=records,catalog=data,ticks=ticks,
-                    collector={k:safe(native.get("fci_collection",{}).get(k)) for k in ("symbol","state","stage","reason")},
-                    broker_inventory=len(native.get("fci",[])))
-    observe("fund_activity",fund_activity)
-    def lifecycle():
-        def pub(v):return hashlib.sha256(v.encode()).hexdigest()[:16]
-        events=[[pub(lid),safe(f),safe(b),safe(a),stamp(ts),str(Decimal(x))] for lid,f,b,a,ts,x in db.execute("""
-            SELECT lifecycle_id,family,from_state,to_state,occurred_at,amount FROM paper_family_lifecycle_events
-            WHERE occurred_at>=? order by occurred_at DESC LIMIT 501""",(start,))]
-        states=[[pub(lid),safe(f),safe(i),safe(c),safe(a),stamp(ts),str(Decimal(x))] for lid,f,i,c,a,ts,x in db.execute("""
-            SELECT lifecycle_id,family,instrument,currency,state,updated_at,ledger_total FROM paper_family_lifecycle
-            ORDER BY updated_at DESC LIMIT 501""")]
-        return dict(events=events,states=states,truncated=501 in (len(states),len(events)))
-    observe("lifecycle",lifecycle)
+    def shadow():
+        from cg_paper_workspace import artifact_root
+        from rc6_shadow_runtime.family_execution import read_cut,additional_rows
+        root=Path(os.getenv("POROTA_SHADOW_RUNTIME_ROOT",str(artifact_root(path)/"dynamic-shadow")))
+        measured=datetime.now(timezone.utc)
+        cut=read_cut(root,as_of=measured)
+        if cut.get("state")!="FAMILY_MODEL_CUT":
+            from rc6_shadow_runtime.family_execution import CUT,SCHEMA
+            from rc6_shadow_runtime.persistence import EvidenceFiles
+            env=EvidenceFiles(root,payload_limit=4*1024**2).read(CUT) or {}
+            when=datetime.now(timezone.utc)
+            report["shadow_bound"]={"measured":measured.isoformat(),"observed_at":stamp(env.get("as_of")),
+                   "source":env.get("source_sha")==sys.argv[1],"tree":env.get("source_tree")==sys.argv[2],
+                   "schema":env.get("schema")==SCHEMA,"shadow":env.get("mode")=="SHADOW","entry_disabled":env.get("entry_authority") is False,
+                   "denied":env.get("real_routes_used")==[],"at_end":when.isoformat()}
+            cut=read_cut(root,as_of=when)
+            if cut.get("state")!="FAMILY_MODEL_CUT":raise ValueError("FAMILY_MODEL_UNAVAILABLE")
+        v=cut["report"]["family_execution"]
+        assert v["source_sha"]==sys.argv[1] and not v["entry_authority"] and v["real_routes_used"]==[]
+        rows=v["rows"]+additional_rows(root,v)
+        assert cut["state"]=="FAMILY_MODEL_CUT" and v["source_tree"]==sys.argv[2]
+        from rc6_trader_dashboard.family_execution import STATES
+        report["shadow_generation"]=cut["pointer"]["generation_id"]
+        assert re.fullmatch("[a-f0-9]{64}",report["shadow_generation"])
+        report["shadow_digests"]={}
+        for fam in ("FCI","BONOS","OBLIGACIONES","LETRAS","CAUCIONES"):
+            values=[item for item in rows if item["family"]==fam]
+            values.sort(key=lambda r:tuple(STATES).index(r["state"]))
+            report["shadow_digests"][fam]=stable_values(values,False)
+        return [stamp(v["as_of"]),[list(k)+[n] for k,n in Counter(
+            tuple(safe(r.get(i)) for i in ("family","state","reason")) for r in rows).items()]]
+    observe("shadow",shadow)
 
-    assert state()==("PRODUCTION_PAPER",0)
-    db.rollback()
-    # Use a single catalog transaction for the original first veto and the independent second check.
-    from bu_instrument_catalog import iol_spot_catalog
-    from bv_paper_runtime import iol_reference_inventory
-    from es_policy_context_rc6 import _explicit_sector_map
-    from rc6_fixed_income_paper_model import reference_snapshot
-    routes, causes, dayonly, physical = Counter(), Counter(), set(), {}
-    deadline=time.monotonic()+20
-    db.execute("BEGIN")
-    store=sectors._Snapshot(path,db)
-    inventory=iol_spot_catalog(store,now=now,include_contracts=True)
-    scanner,references,_=iol_reference_inventory(store,now=now,routes=routes,identity_counts=causes,
-                   daily_only=dayonly,spot_catalog=inventory,row_causes=physical)
-    mapping=_explicit_sector_map(db,at=now)
-    assert len(physical)==db.execute("select count(*) from financial_instrument_catalog").fetchone()[0]
-    db.rollback()
-    try: model=reference_snapshot(store)
-    except ValueError: model=None
-    census=sectors._census(now,inventory,scanner,references|dayonly,mapping,physical,routes,causes,debt_input=model)
-    def debt_overlap():
-        detail=[]
-        for row in census["rows"]:
-            key=tuple(row[x] for x in sectors.FIELDS)
-            if not row["scanner"] or key[1] not in {"BONOS","LETRAS","OBLIGACIONES"}:continue
-            verdict=sectors._contract_block(key,inventory[key],now,{},None,model)
-            cause=safe(verdict[0]) if verdict else "PENDING_LIVE_EVALUATION"
-            if row["sector"] and row["reason"]!="IOL_STREAM_AMBIGUOUS_IDENTITY":
-                assert cause==row["reason"]
-            detail.append([*[safe(k) for k in key],safe(row["reason"]),cause])
-        return detail
-    observe("debt_overlap",debt_overlap)
-    assert not census["paper_entry_authority"]
-    rows=census.pop("rows")
-    report["census"]=census
-    fields=(*sectors.FIELDS,"data_route","entry","reason","missing","resolution")
-    report["keys"]=[[*[safe(row[k]) for k in fields],row["scanner"],bool(row["sector"]),safe(row.get("daily_hold"))] for row in rows]
-    assert len(rows)<=30000 and len({tuple(k[:5]) for k in report["keys"]})==len(rows)
-    assert state()==("PRODUCTION_PAPER",0)
+
+    def money_markets():
+        from di_caucion_cash_sweep_runtime_hf6 import configured_paper_schedule,daily_sweep_request_id,paper_sweep_enabled
+        win=configured_paper_schedule(now)
+        ref=daily_sweep_request_id(now)
+        row=db.execute("""SELECT state,code,heartbeat_at,last_attempt_at,request_id,paper_id,real_orders_sent,routes_json
+            FROM paper_caucion_cash_sweep_state WHERE id=1""").fetchone()
+        assert row and row[6]==0 and json.loads(row[7])==[]
+        receipt=dict(enabled=paper_sweep_enabled(),schedule={n:t.isoformat() for n,t in win.items() if isinstance(t,datetime)},
+            state=safe(row[0]),code=safe(row[1]),heartbeat=stamp(row[2]),last_attempt=stamp(row[3]),
+            today=ref==row[4],linked=bool(row[5]),attempts=[],book=[])
+        for ts,sha,state,code,raw in db.execute("""select evaluated_at,evidence_hash,status,code,result_json
+            from paper_caucion_cash_sweep_attempts where request_id=? order by evaluated_at desc limit 31""",(ref,)):
+            result=json.loads(raw)
+            assert hashlib.sha256(raw.encode()).hexdigest()==sha
+            alloc=result.get("allocation") if isinstance(result.get("allocation"),dict) else {}
+            receipt["attempts"].append(dict(at=stamp(ts),state=safe(state),code=safe(code),sha=sha,
+                in_window=win["sweep_start_at"]<=datetime.fromisoformat(ts)<win["order_cutoff_at"],
+                fields=sorted(k for k in result if re.fullmatch("[a-z_0-9]{1,58}",k)),
+                allocation={k:safe(alloc[k]) for k in ("state","status","code","instrument_id","currency") if k in alloc},
+                rejected=Counter(safe(x.get("code") or x.get("reason")) for x in result.get("rejected",[]) if type(x)==dict)))
+        for inst,cc,state,amount,rate,days,basis,gross,fees,t,mat,settled,request,orig,pid in db.execute("""
+           SELECT instrument_id,currency,status,principal,annual_rate_fraction,interest_days,day_count_basis,
+                  gross_interest,total_fees,opened_at,maturity_at,settled_at,request_id,source,paper_id
+           FROM paper_cauciones WHERE opened_at>=? OR settled_at>=? OR settled_at IS NULL ORDER BY opened_at DESC LIMIT 51""",(start,start)):
+            nominal=Decimal(amount)
+            expected=nominal*Decimal(rate)*Decimal(days)/Decimal(basis)
+            receipt["book"].append(dict(key=safe(inst),currency=safe(cc),state=safe(state),source=safe(orig),
+              opened=stamp(t),maturity=stamp(mat),settled=stamp(settled),principal=str(nominal),rate=str(Decimal(rate)),
+              days=days,basis=basis,gross=str(Decimal(gross)),fees=str(Decimal(fees)),net=str(Decimal(gross)-Decimal(fees)),
+              interest_within_cent=abs(expected-Decimal(gross))<=Decimal(".01"),today=request==ref,worker_link=pid==row[5]))
+        return receipt
+    observe("repos",money_markets)
+
 
     assert state()==("PRODUCTION_PAPER",0)
     db.rollback()
