@@ -1425,6 +1425,12 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             history=Path(os.getenv("HIST_DB_PATH",str(Path(os.getenv("DATA_DIR","data"))/"market_history.db")))
             timings=[]
             plans={}
+            requests=[]
+            build_indexes=preopen._identity_indexes
+            def capture(catalog,source_catalog):
+                indexes=build_indexes(catalog,source_catalog)
+                requests.extend(sorted({(k[0],k[1],k[4]) for k in indexes[0]}))
+                return indexes
             orig=preopen._source
             class RangeRead:
                 def __init__(self,c):self.c=c
@@ -1439,8 +1445,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                         plans["window"]=[x[3][:125]for x in self.c.execute("EXPLAIN QUERY PLAN "+sql,args)]
                     if "FROM history_versions_v2" in sql:
                         assert self.c.execute("PRAGMA query_only").fetchone()[0]==1
-                        sql=sql.replace("WHERE date IN (","WHERE id IN (SELECT id FROM history_versions_v2 INDEXED BY idx_history_versions_v2_identity WHERE date BETWEEN ? AND ?) AND date IN (")
-                        args=(min(args[:-2]),max(args[:-2]),*args)
+                        sql=sql.replace("WHERE date IN (","""WHERE id IN (
+                            SELECT h.id FROM json_each(?) r CROSS JOIN history_versions_v2 h INDEXED BY idx_history_versions_v2_identity
+                            WHERE h.symbol=json_extract(r.value,'$[0]') AND h.instrument_type=json_extract(r.value,'$[1]')
+                              AND h.settlement=json_extract(r.value,'$[2]') AND h.date BETWEEN ? AND ?) AND date IN (""")
+                        args=(json.dumps(requests),min(args[:-2]),max(args[:-2]),*args)
                         plans["versions"]=[x[3][:125]for x in self.c.execute("EXPLAIN QUERY PLAN "+sql,args)]
                     label=re.search(r"FROM (market_snapshots|history_versions_v2|ppi_intraday_points|financial_instrument_catalog|production_history|historical_raw_archive)\b",sql)
                     if label:timings.append([label[1],round(1000*(time.monotonic()-st),2)])
@@ -1454,14 +1463,16 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             # Adapter is private to this isolated, short-lived query process.
             try:
                 preopen._source=watch
+                preopen._identity_indexes=capture
                 pre=preopen.build_preopen_inputs(path,history if history.is_file() else None,as_of=now,
                     session_open=ctx["opening"],cutoff=ctx["cutoff"])
             finally:
                 preopen._source=orig
+                preopen._identity_indexes=build_indexes
             ms=round(1000*(time.monotonic()-st),2)
             observe("score_same_cut",lambda:score_read_only(pre,ctx["cutoff"]))
             q=pre["quality"]
-            return dict(ms=ms,plans=plans,starts=timings,quality=subset(q,"status cutoff source_rows_read accepted_rows rejected_inputs truncated_sources unavailable_sources ready_catalog_count"),
+            return dict(ms=ms,plans=plans,requests=len(requests),starts=timings,quality=subset(q,"status cutoff source_rows_read accepted_rows rejected_inputs truncated_sources unavailable_sources ready_catalog_count"),
                         books=Counter(safe(v["depth_unit"])for v in pre["preopen_observations"]),
                         provenance=Counter(safe(v["source"]) for v in pre["preopen_observations"]))
         observe("bounded_index",query_plan)

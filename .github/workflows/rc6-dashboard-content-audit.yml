@@ -1,4 +1,4 @@
-name: RC6 291 test complete historical window without relabeling terms READ_ONLY
+name: RC6 291 seek admissible history by ticker family and settlement READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
