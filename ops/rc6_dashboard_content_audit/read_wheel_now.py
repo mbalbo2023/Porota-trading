@@ -156,6 +156,25 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 events[(safe(ev),safe(codes) if codes else None)]+=1
         return dict(since=since,through=last,out=out,reasons=reasons.most_common(40),events=[[*k,v] for k,v in events.items()])
 
+    def future_ledger():
+        clocks=[]
+        missing=[]
+        since=datetime.fromisoformat(sys.argv[4])
+        for i,t,s,raw in db.execute("""select id,decided_at,symbol,features_json from paper_decisions
+            where id between 135180 and 141447 and decided_at>=? and source='PRODUCTION_PAPER'
+            and reason='EXIT_READER_UNAVAILABLE' order by id""",(start,)):
+            f=json.loads(raw)
+            lin=f.get("performance_lineage") or {}
+            a,b=lin.get("signal_started_at"),lin.get("signal_at")
+            h=f.get("exit_admission") or f.get("signal_exit_admission") or {}
+            if h.get("reader_heartbeat_at") and h.get("evaluated_at"):
+                attr=dict(re.findall(r"\b(round_seconds|open_positions|verified_books)=([0-9.]+)",h.get("reader_detail")or""))
+                clocks.append([stamp(h["reader_heartbeat_at"]),stamp(h["evaluated_at"]),attr])
+            elif f.get("family")=="FUTUROS":
+                missing.append(dict(id=i,at=stamp(t),symbol=safe(s),from287=datetime.fromisoformat(t)>=since,a=stamp(a),b=stamp(b)))
+        return dict(clocks=clocks,missing=missing,installed=since.isoformat())
+    if int(sys.argv[3])==5:
+        observe("future_ledger",future_ledger)
     def replay_spot():
         from be_paper_engine import PaperStore, PaperBroker
         from rc6_signal_contracts import register_exact_time
@@ -215,8 +234,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             bins[(safe(fields[0]),safe(fields[2]),safe(k[1]),bool(g),safe(g.get("reader_state")),bool(g.get("reader_heartbeat_at")),tuple(safe(x.upper()) for x in sorted(f)[:18]),safe(f.get("reason_code")))]+=1
         return [[*k,v] for k,v in bins.items()][:25]
     if int(sys.argv[3])==4:
-        observe("spot_cut",replay_spot)
-        observe("missing",incomplete_reasons)
+        pass
+
     def exit_cutoffs():
         from datetime import timedelta
         upper=int(db.execute("select max(id) from paper_decisions").fetchone()[0]or 0)
@@ -296,7 +315,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                         received=rel(datetime.fromisoformat(r["received_at"])),
                         clocks=[[safe(y["endpoint"].upper()),rel(datetime.fromisoformat(y["received_at"])),round(y["rpc_elapsed_ms"],2)] for y in reads]))
         return [dict(decision=case,elapsed=round((b-a).total_seconds()*1000,2),n=npos,events=items[::-1]) for case,a,b,npos,items in windows]
-    if int(sys.argv[3])==2:observe("late_rounds",late_rounds)
+
     def exit_rpcs():
         since=stamp(marker["recorded_at"])
         last=db.execute("SELECT max(id) from paper_events").fetchone()[0] or 0
@@ -715,7 +734,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             under.append([safe(sym),safe(parent)])
         result.update(underlying=under,limited=len(under)==1501)
         return result
-    if int(sys.argv[3])==4:observe("contract_sources",contract_sources)
+    if int(sys.argv[3])==5:observe("contract_sources",contract_sources)
     db.rollback()
     def short_check():
         return dict(journal=safe(db.execute("pragma journal_mode").fetchone()[0].upper()),
@@ -996,7 +1015,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [0,1,4]:
+        for top in [0,1,2,4,5]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
