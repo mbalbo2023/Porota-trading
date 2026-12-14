@@ -1,4 +1,4 @@
-name: RC6 291 compare index window at identical cut only READ_ONLY
+name: RC6 291 source clocks and renewed pairs after EXIT READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

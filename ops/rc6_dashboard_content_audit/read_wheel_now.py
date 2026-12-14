@@ -1460,6 +1460,93 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                         books=Counter(safe(v["depth_unit"])for v in pre["preopen_observations"]),
                         provenance=Counter(safe(v["source"]) for v in pre["preopen_observations"]))
         observe("bounded_index",query_plan)
+    if int(sys.argv[3])==23:
+        def source_clock_inventory():
+            from rc6_shadow_runtime import preopen
+            from rc6_shadow_runtime.worker import session_context
+            ctx=session_context(now)
+            assert ctx["session"]=="2026-12-15"
+            cut=ctx["cutoff"]
+            days,calendar_status=preopen._audited_sessions(cut,ctx["opening"],now)
+            assert calendar_status=="VERIFIED_INPUT"
+            history=Path(os.getenv("HIST_DB_PATH",str(Path(os.getenv("DATA_DIR","data"))/"market_history.db")))
+            result=dict(start=min(days),last=max(days),sources={})
+            report["history_seen"]=result
+            with preopen._source(history,time.monotonic()+2)as c:
+                assert c.execute("PRAGMA query_only").fetchone()[0]==1
+                result["last_id"]=c.execute("select max(id)from history_versions_v2").fetchone()[0]
+                result["current"]=[x[3][:130]for x in c.execute("EXPLAIN QUERY PLAN SELECT * FROM history_versions_v2 WHERE date IN ("+",".join("?" for _ in days)+") AND julianday(observed_at)<=julianday(?) ORDER BY date DESC,julianday(observed_at) DESC,id DESC LIMIT 50001",(*days,cut.isoformat()))]
+                prev=""
+                for _ in range(24):
+                    one=c.execute("SELECT source FROM history_versions_v2 INDEXED BY idx_history_versions_v2_source WHERE source>? ORDER BY source LIMIT 1",(prev,)).fetchone()
+                    if not one:break
+                    prev=one[0]
+                    args=(prev,min(days),cut.isoformat(timespec="microseconds"))
+                    rows=c.execute("SELECT count(*),min(version_known_at),max(version_known_at) FROM history_versions_v2 INDEXED BY idx_history_versions_v2_source WHERE source=? and version_known_at BETWEEN ? and ?",args).fetchone()
+                    r=dict(n=rows[0],a=stamp(rows[1]),b=stamp(rows[2]),sample=Counter())
+                    result["sources"][safe(prev)]=r
+                    if not rows[0]:continue
+                    for d,kind,market,term,unit,provider,raw in c.execute("""SELECT date,instrument_type,market,settlement,volume_kind,provider_at,
+                           case when length(metadata_json)<=12000 then metadata_json end
+                      FROM history_versions_v2 INDEXED BY idx_history_versions_v2_source WHERE source=? and version_known_at BETWEEN ? and ?
+                      ORDER BY version_known_at DESC LIMIT 256""",args):
+                        x=json.loads(raw or "{}")
+                        cts=r["sample"]
+                        cts["rows"]+=1
+                        cts["in_session"]+=int(d in days)
+                        cts["provider"]+=int(bool(provider))
+                        cts["metadata_clock"]+=int(bool(x.get("source_at")or x.get("event_at")or x.get("provider_observed_at")))
+                        cts["units"]+=int(x.get("volume_unit")in("SHARES","UNITS"))
+                        cts[safe(str(kind)+"."+str(market)+"."+str(term)+"."+str(unit))]+=1
+            return "COMPLETE"
+        observe("history_status",source_clock_inventory)
+    if int(sys.argv[3])==24:
+        def recovery_pairs():
+            from be_paper_engine import PaperStore
+            from rc6_paper_admission_gate import iol_market_quote_reason
+            from datetime import timedelta
+            result=[]
+            for i,when,key,raw in db.execute("""SELECT id,decided_at,decision_key,case when length(features_json)<=262144
+                 then features_json end FROM paper_decisions WHERE id BETWEEN 140552 AND 141393 AND
+                 source='PRODUCTION_PAPER' AND reason='EXIT_READER_UNAVAILABLE' ORDER BY id LIMIT 850"""):
+                f=json.loads(raw or "{}")
+                g=f.get("exit_admission")or f.get("signal_exit_admission")or{}
+                d=dict(re.findall(r"\b(verified_books|open_positions)=([0-9]+)",g.get("reader_detail")or ""))
+                if d.get("open_positions")!="2" or d.get("verified_books")not in("0","1"):continue
+                t=datetime.fromisoformat(g["evaluated_at"])
+                fields=key.split(":",6)[1:6]
+                r=dict(id=i,initial=0,errors=Counter(),later=[],examined=0)
+                result.append(r)
+                if len(fields)!=5 or fields[1]=="FUTUROS":
+                    r["other"]=True
+                    continue
+                args=(*fields,when,(t+timedelta(seconds=120)).isoformat())
+                found=db.execute("""SELECT * from market_snapshots indexed by idx_snapshot_identity
+                   WHERE symbol=? and asset_class=? and settlement=? and currency=? and market=? and observed_at between ? and ?
+                   and source='PRODUCTION_PAPER' and metadata_source='IOL_REST' and last_kind='TRADE'
+                   order by id limit 32""",args).fetchall()
+                original=None
+                r["examined"]=len(found)
+                for m in found:
+                    if time.monotonic()>deadline-.1:raise TimeoutError
+                    q=PaperStore.quote_from_snapshot(m)
+                    z=datetime.fromisoformat(q.observed_at)
+                    try:
+                        why=iol_market_quote_reason(q,z)
+                    except (TypeError,ValueError,KeyError,ArithmeticError):
+                        why="UNVERIFIED"
+                    if why:
+                        r["errors"][safe(why)]+=1
+                        continue
+                    if q.observed_at==when:
+                        r["initial"]+=1
+                        original=q
+                    elif original and z>t and q.iol_trade_evidence["gateway_generation"]==original.iol_trade_evidence["gateway_generation"]:
+                        elapsed=(z-t).total_seconds()
+                        if datetime.fromisoformat(q.trade_at)>datetime.fromisoformat(original.trade_at)and datetime.fromisoformat(q.book_at)>datetime.fromisoformat(original.book_at):
+                            r["later"].append([m["id"],round(elapsed*1e6)])
+            return result
+        observe("recovery_pairs",recovery_pairs)
     if int(sys.argv[3])==5:observe("ranking_proof",ranking_proof)
     if int(sys.argv[3])==4:observe("live_history",live_history)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -1579,7 +1666,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [22]:
+        for top in [23,24]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
