@@ -1,4 +1,4 @@
-name: RC6 291 isolate renewed pairs via observation clock READ_ONLY
+name: RC6 291 compare historical index and reconcile the eight snapshots READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

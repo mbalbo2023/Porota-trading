@@ -1437,6 +1437,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                           "WHERE julianday(observed_at)<=","WHERE julianday(observed_at)>=julianday(?) AND julianday(observed_at)<=")
                         args=(args[2],*args)
                         plans["window"]=[x[3][:125]for x in self.c.execute("EXPLAIN QUERY PLAN "+sql,args)]
+                    if "FROM history_versions_v2" in sql:
+                        assert self.c.execute("PRAGMA query_only").fetchone()[0]==1
+                        sql=sql.replace("FROM history_versions_v2","FROM history_versions_v2 INDEXED BY idx_history_versions_v2_identity")
+                        plans["versions"]=[x[3][:125]for x in self.c.execute("EXPLAIN QUERY PLAN "+sql,args)]
                     label=re.search(r"FROM (market_snapshots|history_versions_v2|ppi_intraday_points|financial_instrument_catalog|production_history|historical_raw_archive)\b",sql)
                     if label:timings.append([label[1],round(1000*(time.monotonic()-st),2)])
                     return self.c.execute(sql,args)
@@ -1547,6 +1551,32 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                             r["later"].append([m["id"],round(elapsed*1e6)])
             return result
         observe("recovery_pairs",recovery_pairs)
+    if int(sys.argv[3])==25:
+        def repeated_evaluations():
+            # #141 exact first-party snapshot ids, narrowed by #138 portfolio
+            # evidence. Verify fresh decisions, never request a new quote.
+            pairs=defaultdict(list)
+            for idx,sym,fam,term,cur,mkt,at in db.execute("""select id,symbol,asset_class,settlement,currency,market,observed_at
+                           from market_snapshots where id in (382515,382514,382539,382956,383790,383816,385168,385140)
+                           and metadata_source='IOL_REST' and source='PRODUCTION_PAPER' and last_kind='TRADE'"""):
+                pairs[(sym,fam,term,cur,mkt,at)].append(idx)
+            assert len(pairs)==8
+            low=min(k[-1]for k in pairs)
+            high=max(k[-1]for k in pairs)
+            rows={v[0]:[]for v in pairs.values()}
+            for i,t,key,act,r,raw in db.execute("""select id,decided_at,decision_key,action,substr(reason,1,112),
+                     case when length(features_json)<=262144 then features_json end
+                     from paper_decisions where id between 140552 and 142947 and decided_at between ? and ? and source='PRODUCTION_PAPER'
+                     and symbol in ('NFLX','JPM','AL35','AN29','CICAO','GD38') order by id limit 2400""",(low,high)):
+                fields=key.split(":",6)[1:6]
+                k=(*fields,t)
+                if k not in pairs:continue
+                f=json.loads(raw or "{}")
+                trace=f.get("entry_gate_trace")or{}
+                g=f.get("exit_admission")or f.get("signal_exit_admission")or{}
+                rows[pairs[k][0]].append([i,safe(fields[0]),safe(act),safe(r),safe(trace.get("first_veto")),safe(g.get("reader_state")),safe(g.get("reason"))])
+            return rows
+        observe("existing_evaluations",repeated_evaluations)
     if int(sys.argv[3])==5:observe("ranking_proof",ranking_proof)
     if int(sys.argv[3])==4:observe("live_history",live_history)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -1666,7 +1696,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [24]:
+        for top in [22,25]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
