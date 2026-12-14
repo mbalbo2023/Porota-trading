@@ -1,4 +1,4 @@
-name: RC6 fund DLR and cadence at first session READ_ONLY
+name: RC6 fund nav risk Visor and exact history at T20 READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]
