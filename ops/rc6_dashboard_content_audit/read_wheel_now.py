@@ -1757,6 +1757,63 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 if k in pairs:rows[pairs[k]]["decisions"].append([i,safe(act),safe(reason)])
             return dict(scenario="READ_ONLY_OPTIMISTIC",entry_authority=False,age=age,trade_age=trade_age,rows=rows)
         observe("renewal_overlap",renewal_overlap)
+    if int(sys.argv[3])==32:
+        def eventual_review():
+            from datetime import timedelta
+            from be_paper_engine import PaperStore
+            age=int(os.getenv("PAPER_BOOK_MAX_AGE_SECONDS","120"))
+            ttl=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS","900"))
+            windows=[("2026-12-14T17:15:53.713054+00:00",[382466,382488]),
+                     ("2026-12-14T17:47:37.137550+00:00",[383714,383737,383738,383739,383760,383772])]
+            result=[]
+            for ts,ids in windows:
+                cut=datetime.fromisoformat(ts)
+                until=cut+timedelta(seconds=120)
+                decisions=defaultdict(list)
+                ready=[]
+                for i,t,key,act,reason,raw,gate,matched in db.execute("""select d.id,d.decided_at,d.decision_key,
+                    d.action,substr(d.reason,1,100),case when length(d.features_json)<=262144 then d.features_json end,
+                    substr(g.reason,1,100),d.symbol=g.symbol and d.decided_at=g.evaluated_at
+                    from paper_decisions d left join trade_gate_evaluations g on g.decision_key=case when d.action='BUY' then d.decision_key end
+                    where d.id between 140552 and 142947 and d.source='PRODUCTION_PAPER' and d.decided_at between ? and ?
+                    order by d.id limit 2396""",(ts,until.isoformat())):
+                    if time.monotonic()>deadline-.1:raise TimeoutError
+                    f=json.loads(raw or "{}")
+                    e=f.get("signal_exit_admission")or f.get("exit_admission")or{}
+                    if e.get("reader_state")=="READY" and e.get("supervisor_state")=="RUNNING" and e.get("reader_heartbeat_at") and e.get("evaluated_at"):
+                        hb=datetime.fromisoformat(e["reader_heartbeat_at"])
+                        ev=datetime.fromisoformat(e["evaluated_at"])
+                        if cut<=hb<=ev<=until and (ev-hb).total_seconds()<=20:ready.append((hb,ev,i))
+                    decisions[(*key.split(":",6)[1:6],t)].append([i,safe(act),safe(reason),safe(gate)if matched else None])
+                witness=min(ready) if ready else None
+                for idx in ids:
+                    m=db.execute("select * from market_snapshots where id=?",(idx,)).fetchone()
+                    q=PaperStore.quote_from_snapshot(m)
+                    key=tuple(m[x]for x in ("symbol","asset_class","settlement","currency","market"))
+                    out=dict(id=idx,symbol=safe(key[0]),later=[],seen=0)
+                    result.append(out)
+                    if witness:
+                        hb,ev,num=witness
+                        age_err=q.time_error(hb,require_trade=True,max_age_seconds=age,max_trade_age_seconds=ttl)
+                        out["witness"]=[num,round((hb-cut).total_seconds()*1000),round((ev-hb).total_seconds()*1000),safe(age_err or "PASS")]
+                    for n in db.execute("""select * from market_snapshots indexed by idx_shadow_snapshot_observed_jd
+                         where julianday(observed_at) between julianday(?) and julianday(?) and symbol=? and asset_class=?
+                         and settlement=? and currency=? and market=? and metadata_source='IOL_REST' and source='PRODUCTION_PAPER'
+                         order by julianday(observed_at),id limit 65""",(ts,until.isoformat(),*key)):
+                        if time.monotonic()>deadline-.1:raise TimeoutError
+                        u=datetime.fromisoformat(n["observed_at"])
+                        if not cut<=u<=until:continue
+                        out["seen"]+=1
+                        if witness and u<=witness[0]:out["newer_at_witness"]=n["id"]
+                        if n["last_kind"]!="TRADE":continue
+                        q2=PaperStore.quote_from_snapshot(n)
+                        if q2.time_error(u,require_trade=True,max_age_seconds=age,max_trade_age_seconds=ttl) or admission.iol_market_quote_reason(q2,u):continue
+                        if q2.iol_trade_evidence["gateway_generation"]!=q.iol_trade_evidence["gateway_generation"]:continue
+                        if datetime.fromisoformat(q2.trade_at)<=datetime.fromisoformat(q.trade_at) or datetime.fromisoformat(q2.book_at)<=datetime.fromisoformat(q.book_at):continue
+                        out["later"].append([n["id"],round((u-cut).total_seconds()*1000),decisions[(*key,n["observed_at"])]])
+                    assert out["seen"]<65
+            return result
+        observe("eventual_review",eventual_review)
     if int(sys.argv[3])==5:observe("ranking_proof",ranking_proof)
     if int(sys.argv[3])==4:observe("live_history",live_history)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -1876,7 +1933,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [31]:
+        for top in [32]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
