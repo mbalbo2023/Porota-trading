@@ -169,7 +169,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         errs=[]
         for i,a,b,old,new,raw in db.execute("""select id,started_at,finished_at,cursor_before,cursor_after,
             case when length(detail)<=2097152 then detail end from universe_cycle_metrics
-            where id>? and started_at>=? order by id DESC limit 64""",(19761,start)):
+            where id>? and started_at>=? order by id DESC limit 64""",(19784,start)):
             if time.monotonic()>deadline-.32:break
             if not raw or "{" not in raw:
                 errs.append(i)
@@ -224,6 +224,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             q["hold"]=safe(scan.get("hold_reason"))
             q["timings"]=d.get("iol_scan_timings_ms",{}).get("stages",{})
             q["safe_turns"]=dict(Counter((safe(z.get('scanner_turn')) or 'NONE') for z in scan["outcomes"]))
+            q["clocks"]=[[token(y[0]),stamp(y[1]),stamp(y[2]),stamp(y[3])] for y in cyc.get("pairs",[])]
+            q["rank_at"]=stamp(p.get("iol_ranking_at"))
             q["cap_pairs"]=[token(row[0]) for row in cyc.get("pairs",[])]
             q["revisions"]=(cyc.get("rate_control") or {}).get("rate_changes_total")
             q["rates"]=dict((safe(k.upper()),v) for k,v in (d.get("iol_wire_usage") or {}).get("http_results",{}).items()
@@ -231,7 +233,165 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             ans.append(q)
         return dict(keys=list(idx),cycles=ans[::-1],issues=errs,through=db.execute("select max(id) from universe_cycle_metrics").fetchone()[0],
            ttl=SCANNER_ASSET_TTL_SECONDS,fresh=FRESH_SECONDS,connections=MAX_CONNECTIONS,per_socket=MAX_TRADES,heartbeat=HEARTBEAT_SECONDS)
-    observe("discovery",discovery)
+    if int(sys.argv[3])==0:observe("discovery",discovery)
+    def family_min(db, now, safe, deadline):
+        """RC6 2026-12-14. Call with an existing query_only connection and 2s SQL progress deadline."""
+        import json, time
+        from collections import Counter
+        from datetime import datetime
+        if db.execute("PRAGMA query_only").fetchone()[0] != 1:
+            raise ValueError("READ_ONLY_REQUIRED")
+        if tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()) != ("PRODUCTION_PAPER",0):
+            raise ValueError("PAPER_STATE_UNVERIFIED")
+        limit = min(time.monotonic() + 1.65, deadline - .12)
+        lo, hi = "2026-12-14T03:00:00+00:00", "2026-12-15T03:00:00+00:00"
+        if not datetime.fromisoformat(lo) <= now < datetime.fromisoformat(hi):
+            raise ValueError("WINDOW_MISMATCH")
+        result = {"as_of":now.isoformat(), "incomplete":[]}
+        def end():
+            return time.monotonic() >= limit
+        def rows(c):
+            return [list(k)+[n] for k,n in c.items()]
+        if end():
+            return dict(result, incomplete=["NO_REMAINING_BUDGET"])
+        # #91 first fill of 14 Dec is 379. This path verifies subsequent fills and their owning strategy.
+        fills = []
+        for a in db.execute("""SELECT f.id,f.filled_at,f.side,f.quantity,f.price,f.costs,p.symbol,p.asset_class,
+                  p.market,p.currency,p.settlement,p.status,p.close_reason,p.net_pnl,
+                  CASE WHEN json_valid(p.features_json) THEN json_extract(p.features_json,'$.execution_style') END
+               FROM paper_fills f LEFT JOIN paper_positions p ON p.paper_id=f.paper_id AND p.source=f.source
+               WHERE f.id BETWEEN 379 AND 635 AND f.source='PRODUCTION_PAPER'
+               AND julianday(f.filled_at) >= julianday(?) AND julianday(f.filled_at) <= julianday(?)
+               ORDER BY f.id LIMIT 257""", (lo,now.isoformat())):
+            fills.append([a[0],datetime.fromisoformat(a[1]).isoformat(),safe(a[2]),*a[3:6],*map(safe,a[6:13]),a[13],safe(a[14])])
+            if end():
+                result["incomplete"].append("FILLS_DEADLINE")
+                break
+        if db.execute("SELECT 1 FROM paper_fills WHERE id>635 LIMIT 1").fetchone():
+            result["incomplete"].append("FILLS_ID_RANGE")
+        result["fills"] = fills
+        # Each evaluated candidate is recorded separately from its later PAPER authorization.
+        scalp = Counter()
+        if not end():
+            for i,row in enumerate(db.execute("""SELECT symbol,asset_class,market,currency,settlement,action,reason
+                FROM scalping_candidates INDEXED BY idx_shadow_candidate_evaluated_jd
+                WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?)
+                ORDER BY julianday(evaluated_at),id LIMIT 1025""", (lo,now.isoformat()))):
+                if i==1024 or end():
+                    result["incomplete"].append("SCALPING_LIMIT")
+                    break
+                scalp[tuple(map(safe,row))]+=1
+            result["scalp_rows"]=rows(scalp)
+        else:
+            result["incomplete"].append("SCALPING_NOT_READ")
+        if end():
+            result["incomplete"].append("DECISIONS_AND_WINDOWS_NOT_READ")
+            return result
+        # Rowid-bounded tail, never read features or the full decisions table.
+        highest = db.execute("SELECT id FROM paper_decisions WHERE id>0 ORDER BY id DESC LIMIT 1").fetchone()
+        top = int(highest[0]) if highest else 0
+        bottom = max(1,top-4095)
+        oldest = db.execute("SELECT decided_at FROM paper_decisions WHERE id BETWEEN ? AND ? ORDER BY id LIMIT 1",
+                            (bottom,top)).fetchone()
+        if bottom>1 and (not oldest or datetime.fromisoformat(oldest[0])>=datetime.fromisoformat(lo)):
+            result["incomplete"].append("DECISIONS_ONLY_TAIL")
+        agg = Counter()
+        bad = 0
+        for row in db.execute("""SELECT d.id,d.decision_key,d.symbol,d.action,g.final_result,substr(g.reason,1,120),
+                       g.evaluated_at=d.decided_at AND g.symbol=d.symbol
+              FROM paper_decisions d LEFT JOIN trade_gate_evaluations g
+                ON g.decision_key=CASE WHEN d.action IN ('BUY','SELL') THEN d.decision_key END
+              WHERE d.id BETWEEN ? AND ? AND d.source='PRODUCTION_PAPER'
+                AND julianday(d.decided_at) BETWEEN julianday(?) AND julianday(?)
+              ORDER BY d.id LIMIT 4096""",(bottom,top,lo,now.isoformat())):
+            if end():
+                result["incomplete"].append("DECISIONS_DEADLINE")
+                break
+            i,key,sym,action,gate,reason,match=row
+            parts=key.split(":",6)
+            if len(parts)!=7 or parts[1]!=sym:
+                bad+=1
+                continue
+            if parts[0]=="SCALPING":
+                k=tuple(parts[1:6])
+                engine="SCALPING"
+            else:
+                k=(sym,parts[2],parts[5],parts[4],parts[3])
+                engine={"FUTUROS":"FUTURES_LIFECYCLE","BONOS":"FIXED_INCOME_ANALYTICS",
+                        "OBLIGACIONES":"FIXED_INCOME_ANALYTICS","LETRAS":"FIXED_INCOME_ANALYTICS",
+                        "OPCIONES":"OPTION_STRUCTURE"}.get(k[1],"EQUITY_SPOT")
+            agg[(*map(safe,k),engine,safe(action),safe(gate),safe(reason),match)]+=1
+        result["decisions"]=dict(lo=bottom,hi=top,unclassified=bad,rows=rows(agg))
+        return result
+
+    if int(sys.argv[3])==1:
+        observe("trades",lambda:family_min(db,now,safe,deadline))
+        db.rollback()
+    def nav():
+        file=Path("/app/data/market/iol_family_reference_latest.json")
+        assert file.is_file() and not file.is_symlink() and file.stat().st_size<4194304
+        native=_read(file)
+        assert native["real_money_authorized"] is False
+        keys={k:set(native.get(k,{})) for k in ("fci_nav_histories","fci_nav_reads","fci_asset_references")}
+        report["fund_sets"]={k:len(v) for k,v in keys.items()}
+        report["attempts_without_history"]=dict(Counter(safe((native["fci_nav_reads"].get(k) or {}).get("state") or "UNKNOWN")
+            for k in keys["fci_nav_reads"]-keys["fci_nav_histories"]))
+        rows=[]
+        for symbol,history in native.get("fci_nav_histories",{}).items():
+            series=observed_history(history,symbol,history["currency"],now)
+            day=max(series,default=None)
+            from rc6_fund_nav_history import nav_attempt
+            observed=nav_attempt(native.get("fci_nav_reads",{}).get(symbol),symbol,history["currency"],now,history)
+            rows.append([safe(symbol),safe(history["currency"]),day,stamp(series[day]["known_at"]) if day else None,
+                stamp(history["last_read_at"]),safe(history.get("last_read_state")),history.get("cafci_class_id"),observed])
+        return rows
+    if int(sys.argv[3])==1:observe("nav",nav)
+
+    def fund_activity():
+        from rc6_fund_paper_runtime import _native_gate
+        status="IN_WINDOW_AND_INTENT"
+        try:_native_gate(now)
+        except ValueError as e:status=safe(str(e))
+        f=Path("/app/data/market/iol_family_reference_latest.json")
+        assert f.is_file() and not f.is_symlink() and f.stat().st_size<8388608
+        native=_read(f)
+        assert native["real_money_authorized"] is False
+        reads=native.get("fci_nav_reads",{})
+        assert len(reads)<3000
+        references=native.get("fci_asset_references",{})
+        histories=native.get("fci_nav_histories",{})
+        records=[]
+        for key,v in reads.items():
+            records.append([safe(key),safe(v.get("requested_currency") or v.get("currency")),stamp(v["attempted_at"]),
+                safe(v.get("stage")),safe(v.get("state")),safe(v.get("reason")),key in references,key in histories])
+        data=[[safe(t),safe(c),safe(s),stamp(when)] for t,c,s,when in db.execute(
+            "SELECT ticker,currency,status,last_seen_at FROM financial_instrument_catalog WHERE instrument_type='FCI' limit 3000")]
+        ticks=[]
+        for ts,detail in db.execute("""select event_at,case when length(detail)<200000 then detail end from paper_events
+          INDEXED BY idx_shadow_event_type_at_jd where event_type='FCI_PAPER_TICK'
+          and julianday(event_at)>=julianday(?) order by julianday(event_at) desc,id desc limit 5""",(start,)):
+            d=json.loads(detail)
+            items=[]
+            for m in d.get("instrument_results",[]):
+                assert m.get("real_routes_used",[])==[]
+                items.append([safe(m.get(k)) for k in ("symbol","state","code","lifecycle_state",
+                    "expected_valuation_date","nav_valuation_date","nav_attempt_state")]+[m.get("redemption_business_days")])
+            ticks.append([stamp(ts),safe(d.get("state")),d.get("unevaluated_instruments"),d.get("truncated_instruments"),items])
+        return dict(gate=status,reads=records,catalog=data,ticks=ticks,
+                    collector={k:safe(native.get("fci_collection",{}).get(k)) for k in ("symbol","state","stage","reason")},
+                    broker_inventory=len(native.get("fci",[])))
+    if int(sys.argv[3])==1:observe("fund_activity",fund_activity)
+    def lifecycle():
+        def pub(v):return hashlib.sha256(v.encode()).hexdigest()[:16]
+        events=[[pub(lid),safe(f),safe(b),safe(a),stamp(ts),str(Decimal(x))] for lid,f,b,a,ts,x in db.execute("""
+            SELECT lifecycle_id,family,from_state,to_state,occurred_at,amount FROM paper_family_lifecycle_events
+            WHERE occurred_at>=? order by occurred_at DESC LIMIT 501""",(start,))]
+        states=[[pub(lid),safe(f),safe(i),safe(c),safe(a),stamp(ts),str(Decimal(x))] for lid,f,i,c,a,ts,x in db.execute("""
+            SELECT lifecycle_id,family,instrument,currency,state,updated_at,ledger_total FROM paper_family_lifecycle
+            ORDER BY updated_at DESC LIMIT 501""")]
+        return dict(events=events,states=states,truncated=501 in (len(states),len(events)))
+    if int(sys.argv[3])==1:observe("lifecycle",lifecycle)
+
 
     def cash_window():
         row=db.execute("SELECT heartbeat_at,state,code,real_orders_sent,last_attempt_at FROM paper_caucion_cash_sweep_state WHERE id=1").fetchone()
@@ -264,7 +424,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             for s,state,o,cl,q,marg,last in db.execute("""select symbol,status,opened_at,closed_at,quantity,margin_reserved,last_book_at
              from paper_future_positions where opened_at>=? or closed_at is null or closed_at>=? limit 51""",(start,start))]
         return receipt
-    observe("a3",futures_read)
+    if int(sys.argv[3])==0:observe("a3",futures_read)
     def dlr_clock():
         from rc6_futures_visor import CONTRACTS, book_clock_error
         out=defaultdict(list)
@@ -300,7 +460,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 release=(obj.get("runtime") or {}).get("git_sha")==sys.argv[1],verdict=safe(err or "CLOCK_VALID"),
                 session=hashlib.sha256(str(ev.get("session")).encode()).hexdigest()[:12]))
         return dict(checked=cutoff,truncated=cutoff==36,issues=faults,proof=out)
-    observe("dlr",dlr_clock)
+    if int(sys.argv[3])==0:observe("dlr",dlr_clock)
     def dlr_sizing_bound():
         from rc6_futures_visor import CONTRACTS
         from rc6_ppi_future_contract_policy import standard_dlr_terms
@@ -321,7 +481,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 minimum_before_costs=str(notional),position_possible=by_position>=notional,
                 total_possible=by_total>=notional,cash_possible=Decimal(cash)>=notional)
         return out
-    observe("dlr_sizing",dlr_sizing_bound)
+    if int(sys.argv[3])==0:observe("dlr_sizing",dlr_sizing_bound)
 
     db.rollback()
 
@@ -351,7 +511,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             under.append([safe(sym),safe(parent)])
         result.update(underlying=under,limited=len(under)==1501)
         return result
-    observe("contract_sources",contract_sources)
+    if int(sys.argv[3])==0:observe("contract_sources",contract_sources)
     db.rollback()
     def short_check():
         return dict(journal=safe(db.execute("pragma journal_mode").fetchone()[0].upper()),
@@ -459,7 +619,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             active=db.execute("""SELECT count(*) from paper_positions WHERE status NOT IN ('CLOSED','CANCELLED_ADMIN')""").fetchone()[0])
     observe("exit_check",exit_check)
     db.rollback()
-    observe("telemetry",telemetry)
+    if int(sys.argv[3])==0:observe("telemetry",telemetry)
 
 
     def current_m2():
@@ -475,11 +635,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             return {k:a[k] for k in ("status","review_source","observed_at","observed","target","missing_keys","extra_keys",
                        "previous_keys","unresolved_keys","last_capture_at") if k in a}
         return dict(producer=slim(measured),review=slim(ctx),criterion=slim(check),same=bool(ctx and measured and measured==ctx))
-    observe("m2_compact",current_m2)
+    if int(sys.argv[3])==0:observe("m2_compact",current_m2)
 
     assert state()==("PRODUCTION_PAPER",0)
     db.rollback()
-    print(json.dumps(dict(page=0,observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
+    print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
                      separators=(",",":"),allow_nan=False))
 '''
 
@@ -586,7 +746,7 @@ def on_host():
                 store_available=shutil.disk_usage(user.store).free,data_available=shutil.disk_usage(ROOT/"data").free,
                 roles=hosts)}
         payload["schedule"]=scheduler(user,current)
-        for top in [0]:
+        for top in [0,1]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
@@ -614,7 +774,7 @@ def on_host():
             controller=ctr["state"],roles_match=ctr["roles_match"],fresh=ctr["fresh_within_120s"],
             workers={k:dict(alive=v["pid_alive"],state=v["state"]) for k,v in workers.items()},
             shadow_worker=shadow["worker"]["state"],shadow_alive=shadow["worker"]["pid_alive"],
-            shadow_idle=status["idle"],shadow_status=status["status"],publication=status.get("publication_window"),cold_queue=status["cold_queue"],
+            live_selection=status.get("live_selection"),shadow_idle=status["idle"],shadow_status=status["status"],publication=status.get("publication_window"),cold_queue=status["cold_queue"],
             gateway=obs["gateway_control"],candles=obs["hot"]["candles"],catalog=obs["hot"]["catalog_refresh"],
             hot=obs["hot"]["state"],cold=obs["cold"]["state"],orders=obs["hot"]["real_orders_sent"],
             containers={k:dict(state=v["state"],oom=v["cgroup"]["memory_events"]["oom"],
