@@ -631,7 +631,9 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             days = int(arguments["term_days"])
             if expires <= time.monotonic() or days not in terms:
                 raise IOLRestError("IOL_GATEWAY_REPO_TERM_UNVERIFIED")
-            return {"rate": self._rest._repo_quote(currency, days, terms[days])}
+            diagnostic = {}
+            rate = self._rest._repo_quote(currency, days, terms[days], diagnostic=diagnostic)
+            return {"rate": rate, **diagnostic}
         symbol, market = arguments["symbol"], arguments["market"]
         if method == "get_daily_eod_reference":
             from rc6_iol_daily_eod import market_capture, read_session_envelope
@@ -1700,7 +1702,8 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
                 attempt = {"term_days": days, "status": "READ_FAILED"}
                 attempts.append(attempt)
                 try:
-                    rate = self._read_reference("get_caucion_rate", {**arguments, "term_days": str(days)})["rate"]
+                    result = self._read_reference("get_caucion_rate", {**arguments, "term_days": str(days)})
+                    rate = result["rate"]
                 except IOLRestError as exc:
                     if exc.status_code != 404:
                         raise  # Keep auth, rate and shared source failures on the existing circuit.
@@ -1715,6 +1718,11 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
                                    due_date=rate.get("due_date"), bid="bid" in sides, ask="ask" in sides)
                 else:
                     attempt["status"] = "NO_VERIFIED_BOOK"
+                    if result.get("book_reason") in (
+                            "REPO_FORMAT_UNVERIFIED", "REPO_EMPTY_RESPONSE", "REPO_FIRST_LEVEL_AMBIGUOUS",
+                            "REPO_FIRST_LEVEL_MISSING", "REPO_IDENTITY_MISMATCH", "REPO_MATURITY_INVALID",
+                            "REPO_MATURITY_MISMATCH", "REPO_NO_POSITIVE_RATE_AND_AMOUNT"):
+                        attempt["book_reason"] = result["book_reason"]
             if rates:
                 return {"rates": rates}
             return {"rates": [], "observation": "REST_NO_REPO_BOOK" if terms else "REST_NO_VERIFIED_REPO_TERMS"}

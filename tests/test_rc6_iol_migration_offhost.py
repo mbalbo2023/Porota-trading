@@ -1025,6 +1025,8 @@ def replay_iol_spot_paper(tmp_path, monkeypatch, gateway, identity, *, price_sca
                               (proof["snapshot_id"],)).fetchone()
         assert event["paper_id"] == position["paper_id"] and proof["reader"] == "exit_reader"
         assert tuple(snapshot) == (proof["book_at"], proof["received_at"])
+        assert set(proof["store_us"]) == {"connect", "serialize", "insert"}
+        assert all(type(x) is int and x >= 0 for x in proof["store_us"].values())
         assert [read["endpoint"] for read in proof["reads"]] == ["asset", "depth"]
         assert all(read["receipt_sha256"] and read["wire_calls"] >= 1 for read in proof["reads"])
         assert tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()) == (

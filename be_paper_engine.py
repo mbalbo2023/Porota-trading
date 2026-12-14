@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
+from time import monotonic_ns
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -641,20 +642,30 @@ class PaperStore:
         # Invalid latest evidence remains a tombstone for its requested identity.
         # A validation error must not move it to UNKNOWN and revive an old book.
         currency, market = str(q.currency or "UNKNOWN"), str(q.market or "UNKNOWN")
+        trace_exit = iol_exit_observation is not None
+        if trace_exit:
+            connect_start = monotonic_ns()
         with self.connect() as c:
-            snapshot = c.execute("""INSERT INTO market_snapshots
+            if trace_exit:
+                connected = monotonic_ns()
+            statement = """INSERT INTO market_snapshots
               (source,observed_at,symbol,asset_class,settlement,last,bid,ask,bid_size,ask_size,currency,market,
                book_at,trade_at,last_kind,contract_json,metadata_source,opening_block_reason,ppi_native_rest_book,
                iol_trade_evidence,iol_native_rest_book)
-              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                      (SOURCE, q.observed_at, q.symbol, q.asset_class, q.settlement,
-                       str(q.last), str(q.bid), str(q.ask), str(q.bid_size), str(q.ask_size),
-                       currency, market, q.book_at, q.trade_at, q.last_kind,
-                       json.dumps(asdict(q.contract), default=str) if q.contract else None,
-                       q.metadata_source, q.opening_block_reason,
-                       json.dumps(q.ppi_native_rest_book, allow_nan=False) if q.ppi_native_rest_book else None,
-                       json.dumps(q.iol_trade_evidence, allow_nan=False) if q.iol_trade_evidence else None,
-                       json.dumps(q.iol_native_rest_book, allow_nan=False) if q.iol_native_rest_book else None))
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+            values = (SOURCE, q.observed_at, q.symbol, q.asset_class, q.settlement,
+                      str(q.last), str(q.bid), str(q.ask), str(q.bid_size), str(q.ask_size),
+                      currency, market, q.book_at, q.trade_at, q.last_kind,
+                      json.dumps(asdict(q.contract), default=str) if q.contract else None,
+                      q.metadata_source, q.opening_block_reason,
+                      json.dumps(q.ppi_native_rest_book, allow_nan=False) if q.ppi_native_rest_book else None,
+                      json.dumps(q.iol_trade_evidence, allow_nan=False) if q.iol_trade_evidence else None,
+                      json.dumps(q.iol_native_rest_book, allow_nan=False) if q.iol_native_rest_book else None)
+            if trace_exit:
+                insert_start = monotonic_ns()
+            snapshot = c.execute(statement, values)
+            if trace_exit:
+                inserted = monotonic_ns()
             if iol_catalog_receipt is not None:
                 from rc6_iol_catalog_receipt import persist
 
@@ -704,6 +715,13 @@ class PaperStore:
                 receipt = {"snapshot_id": snapshot.lastrowid, "reader": "exit_reader",
                            "book_at": observation.book.provider_at, "received_at": observation.book.received_at,
                            "book_sha256": observation.book.data_sha256, "reads": observation.reads}
+                # Existing event, same transaction. The first INSERT includes
+                # writer acquisition and execution, never the subsequent COMMIT.
+                receipt["store_us"] = {
+                    "connect": (connected - connect_start) // 1000,
+                    "serialize": (insert_start - connected) // 1000,
+                    "insert": (inserted - insert_start) // 1000,
+                }
                 c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
                           (now_iso(), SOURCE, "IOL_EXIT_BOOK_PERSISTED", paper_id,
                            json.dumps(receipt, separators=(",", ":"), allow_nan=False)))

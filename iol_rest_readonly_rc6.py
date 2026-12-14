@@ -471,35 +471,42 @@ class IOLRestReadOnly:
         return {days: by_days[days] for days in sessions
                 if by_days.get(days) and by_days[days]["term_id"] not in repeated_ids}
 
-    def _repo_quote(self, currency, days, term):
-        book = self._get("/broker/market-data/repos/quotes", {"currency": currency, "term_id": term["term_id"]})
-        if not isinstance(book, list) or not book:
+    def _repo_quote(self, currency, days, term, *, diagnostic=None):
+        def unavailable(code):
+            if diagnostic is not None:
+                diagnostic["book_reason"] = code
             return None
+
+        book = self._get("/broker/market-data/repos/quotes", {"currency": currency, "term_id": term["term_id"]})
+        if not isinstance(book, list):
+            return unavailable("REPO_FORMAT_UNVERIFIED")
+        if not book:
+            return unavailable("REPO_EMPTY_RESPONSE")
         first = [row for row in book if isinstance(row, dict)
                  and type(row.get("position")) is int and row["position"] == 1]
         if len(book) == 1 and isinstance(book[0], dict) and "position" not in book[0]:
             first = book  # Historical single-level responses remain reference only.
         if len(first) != 1:
-            return None
+            return unavailable("REPO_FIRST_LEVEL_AMBIGUOUS" if first else "REPO_FIRST_LEVEL_MISSING")
         if any(key in first[0] and (type(first[0][key]) is not type(expected) or first[0][key] != expected)
                for key, expected in (
                 ("term_id", term["term_id"]), ("term_days", days), ("currency", currency))):
-            return None
+            return unavailable("REPO_IDENTITY_MISMATCH")
         if "due_date" in first[0]:
             try:
                 dates = [datetime.fromisoformat(record["due_date"].replace("Z", "+00:00")).date()
                          for record in (first[0], term)]
             except (KeyError, TypeError, AttributeError, ValueError):
-                return None
+                return unavailable("REPO_MATURITY_INVALID")
             if dates[0] != dates[1]:
-                return None
+                return unavailable("REPO_MATURITY_MISMATCH")
         sides = {}
         for side in ("bid", "ask"):
             level = _object(first[0].get(side))
             if _positive(level.get("rate")) and _positive(level.get("amount")):
                 sides[side] = {"rate": level["rate"], "amount": level["amount"]}
         if not sides:
-            return None
+            return unavailable("REPO_NO_POSITIVE_RATE_AND_AMOUNT")
         bid = sides.get("bid", {})
         return {"term_days": days, "term_id": term["term_id"], "side": "COLOCADORA", "currency": currency,
                 "due_date": term.get("due_date"), "minimum_amount": term.get("min_amount"),
