@@ -132,6 +132,30 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             public_api=bool(check.allowed),at=stamp(current["issued_at_ar"]),status=safe(current.get("status")),
             reason=safe(current.get("reason")))
     observe("rebind",rebind)
+    def exit_history():
+        since=stamp(marker["recorded_at"])
+        out=[]
+        reasons=Counter()
+        events=Counter()
+        last=db.execute("select max(id) from paper_decisions").fetchone()[0]
+        for i,t,r,raw in db.execute("""select id,decided_at,reason,case when length(features_json)<=262144 then features_json end
+           from paper_decisions where id>? and decided_at>=? and source='PRODUCTION_PAPER' order by id desc""",(last-2048,since)):
+            if time.monotonic()>deadline-.4: break
+            reasons[safe(r)]+=1
+            if "EXIT_" not in str(r) or len(out)>=80: continue
+            a=json.loads(raw or "{}")
+            b=a.get("exit_admission") or a.get("signal_exit_admission") or {}
+            detail=b.get("reader_detail") or ""
+            out.append([i,stamp(t),safe(r),safe(b.get("reader_state")),stamp(b.get("reader_heartbeat_at")),
+              dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]+)",detail)),
+              safe(b.get("reason"))])
+        last_ev=db.execute("SELECT max(id) from paper_events").fetchone()[0]
+        for t,ev,raw in db.execute("select event_at,event_type,substr(detail,1,500) from paper_events where id>? and event_at>=? order by id desc",(last_ev-3500,since)):
+            if "EXIT_" in ev or "GATEWAY" in ev:
+                codes=".".join(re.findall(r"\b(?:stage|iol_reason|sqlite)=([A-Z0-9_]+)",raw or ""))
+                events[(safe(ev),safe(codes) if codes else None)]+=1
+        return dict(since=since,through=last,out=out,reasons=reasons.most_common(40),events=[[*k,v] for k,v in events.items()])
+    observe("exit_history",exit_history)
     def discovery():
         from rc6_iol_market_gateway import SCANNER_ASSET_TTL_SECONDS
         from rc6_iol_trade_stream import MAX_TRADES,MAX_CONNECTIONS,HEARTBEAT_SECONDS
@@ -145,7 +169,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         errs=[]
         for i,a,b,old,new,raw in db.execute("""select id,started_at,finished_at,cursor_before,cursor_after,
             case when length(detail)<=2097152 then detail end from universe_cycle_metrics
-            where id>? and started_at>=? order by id DESC limit 64""",(19728,start)):
+            where id>? and started_at>=? order by id DESC limit 64""",(19761,start)):
             if time.monotonic()>deadline-.32:break
             if not raw or "{" not in raw:
                 errs.append(i)
@@ -191,6 +215,9 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             q["dispatched"]=dict(Counter(safe(z.get("priority")) for z in scan["outcomes"] if z.get("read_started")))
             q["precluded"]=dict(Counter(safe(z.get("budget_cause")) for z in scan["outcomes"] if z.get("budget_cause")))
             eq=p.get("iol_shadow_selection") or {}
+            q["cost"]={k:eq.get(k) for k in "eligible_candidates priority_room pinned_slots pinned_equity_slots reserved_slots measured_limit excluded_by_reason".split()}
+            q["warm_families"]=dict(Counter(safe(y[1]) for y in p.get("warm",[])))
+            q["warm_changes"]=dict(Counter(safe(y[1]) for y in p.get("confirmed_warm",[])))
             q["equity"]=[safe(eq.get("status")),list(map(safe,eq.get("reason_codes") or [])),eq.get("promoted_slots"),eq.get("promoted_started"),eq.get("promoted_fresh")]
             q["by_family"]={k:scan.get(k) for k in ("eligible","selected","reads_started","fresh_pairs")}
             q["complete"]=scan.get("complete")
