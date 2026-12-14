@@ -1414,6 +1414,52 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     if int(sys.argv[3])==3:
         observe("frozen_next",lambda:ranking_proof("2026-12-15"))
         observe("read_preopen_now",check_preopen)
+    if int(sys.argv[3])==22:
+        from rc6_shadow_runtime import preopen
+        from rc6_shadow_runtime.worker import session_context
+        import contextlib
+        observe("frozen_next",lambda:ranking_proof("2026-12-15"))
+        def query_plan():
+            ctx=session_context(now)
+            assert ctx["session"]=="2026-12-15"
+            history=Path(os.getenv("HIST_DB_PATH",str(Path(os.getenv("DATA_DIR","data"))/"market_history.db")))
+            timings=[]
+            plans={}
+            orig=preopen._source
+            class RangeRead:
+                def __init__(self,c):self.c=c
+                def execute(self,sql,args=()):
+                    if "FROM market_snapshots" in sql:
+                        assert "WHERE julianday(observed_at)<=julianday(?)" in sql
+                        assert len(args)==4 and self.c.execute("PRAGMA query_only").fetchone()[0]==1
+                        plans["current"]=[x[3][:125]for x in self.c.execute("EXPLAIN QUERY PLAN "+sql,args)]
+                        sql=sql.replace("FROM market_snapshots","FROM market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd").replace(
+                          "WHERE julianday(observed_at)<=","WHERE julianday(observed_at)>=julianday(?) AND julianday(observed_at)<=")
+                        args=(args[2],*args)
+                        plans["window"]=[x[3][:125]for x in self.c.execute("EXPLAIN QUERY PLAN "+sql,args)]
+                    label=re.search(r"FROM (market_snapshots|history_versions_v2|ppi_intraday_points|financial_instrument_catalog|production_history|historical_raw_archive)\b",sql)
+                    if label:timings.append([label[1],round(1000*(time.monotonic()-st),2)])
+                    return self.c.execute(sql,args)
+            @contextlib.contextmanager
+            def watch(path,until):
+                with orig(path,until)as c:
+                    assert c.execute("PRAGMA query_only").fetchone()[0]==1
+                    yield RangeRead(c)
+            st=time.monotonic()
+            # Adapter is private to this isolated, short-lived query process.
+            try:
+                preopen._source=watch
+                pre=preopen.build_preopen_inputs(path,history if history.is_file() else None,as_of=now,
+                    session_open=ctx["opening"],cutoff=ctx["cutoff"])
+            finally:
+                preopen._source=orig
+            ms=round(1000*(time.monotonic()-st),2)
+            observe("score_same_cut",lambda:score_read_only(pre,ctx["cutoff"]))
+            q=pre["quality"]
+            return dict(ms=ms,plans=plans,starts=timings,quality=subset(q,"status cutoff source_rows_read accepted_rows rejected_inputs truncated_sources unavailable_sources ready_catalog_count"),
+                        books=Counter(safe(v["depth_unit"])for v in pre["preopen_observations"]),
+                        provenance=Counter(safe(v["source"]) for v in pre["preopen_observations"]))
+        observe("bounded_index",query_plan)
     if int(sys.argv[3])==5:observe("ranking_proof",ranking_proof)
     if int(sys.argv[3])==4:observe("live_history",live_history)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -1533,7 +1579,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [0,1,2,3,4,5,7,21]:
+        for top in [22]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:

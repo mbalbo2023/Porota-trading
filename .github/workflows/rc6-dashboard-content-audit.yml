@@ -1,4 +1,4 @@
-name: RC6 291 confirm PAPER intent learning close books and EXIT coverage READ_ONLY
+name: RC6 291 compare index window at identical cut only READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
