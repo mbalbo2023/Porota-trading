@@ -425,6 +425,24 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 kinds[(safe(ev),stamp(ts)[11:19])]+=1
             return [[k,s,n] for (k,s),n in kinds.items()]
         observe("recovery_events",resume_interval)
+        def recovery_causes():
+            results=[]
+            for i,ts,raw in db.execute("""SELECT id,event_at,case when length(detail)<=1000 then detail end
+                    FROM paper_events WHERE id BETWEEN 733700 AND 734200 AND event_type='SCANNER_FAILURE'
+                      AND event_at BETWEEN ? AND ? ORDER BY id LIMIT 12""",
+                    ("2026-12-14T19:37:07+00:00","2026-12-14T19:38:36+00:00")):
+                item=json.loads(raw or "{}")
+                assert item["schema"]=="rc6.scanner.failure.v1"
+                error=item["exception"]
+                name=error.get("class","")
+                results.append(dict(id=i,at=stamp(ts),started=stamp(item.get("cycle_started")),
+                    stage=safe(item.get("phase")),reason=safe(item.get("reason")),cause=safe(item.get("cause_code")),
+                    identity=list(map(safe,item.get("identity",[]))),symbol=safe(item.get("symbol")),
+                    kind=name if re.fullmatch("[A-Za-z_][A-Za-z_0-9]{0,47}",name) else None,
+                    sqlite=safe(error.get("sqlite_code")),sha=item.get("source_sha") if
+                    re.fullmatch("[a-f0-9]{40}",item.get("source_sha","")) else None))
+            return results
+        observe("recovery_causes",recovery_causes)
         def symbol_continuity():
             return [[stamp(ts),safe(state),count,round(latency,3),bool(present)]
                 for ts,state,count,latency,present in db.execute("""WITH detail AS
@@ -602,10 +620,17 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         # Rowid-bounded tail, never read features or the full decisions table.
         highest = db.execute("SELECT id FROM paper_decisions WHERE id>0 ORDER BY id DESC LIMIT 1").fetchone()
         top = int(highest[0]) if highest else 0
-        bottom = max(1,top-8191)
+        # #126 verified 137764 predates this session. Bound each query
+        # independently and prove both sides of the split at the same tail.
+        result["tail"]=top
+        if int(sys.argv[3])==3:
+            bottom,top=137700,140249
+        else:
+            bottom=140250
+        assert 140250<=result["tail"]<=143600
         oldest = db.execute("SELECT decided_at FROM paper_decisions WHERE id BETWEEN ? AND ? ORDER BY id LIMIT 1",
                             (bottom,top)).fetchone()
-        if bottom>1 and (not oldest or datetime.fromisoformat(oldest[0])>=datetime.fromisoformat(lo)):
+        if bottom==137700 and (not oldest or datetime.fromisoformat(oldest[0])>=datetime.fromisoformat(lo)):
             result["incomplete"].append("DECISIONS_ONLY_TAIL")
         agg = Counter()
         bad = 0
@@ -643,8 +668,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         result["decisions"]=dict(lo=bottom,hi=top,unclassified=bad,rows=rows(agg))
         return result
 
-    if int(sys.argv[3])==1:
-        observe("trades",lambda:family_min(db,now,safe,deadline))
+    if int(sys.argv[3]) in (1,3):
+        observe("trades" if int(sys.argv[3])==1 else "early_trades",lambda:family_min(db,now,safe,deadline))
         db.rollback()
     def budget_observations():
         items=[]
@@ -1040,11 +1065,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
 
     assert state()==("PRODUCTION_PAPER",0)
     db.rollback()
-    def ranking_proof():
+    def ranking_proof(day="2026-12-14"):
         from cg_paper_workspace import artifact_root
         from rc6_shadow_runtime.persistence import EvidenceFiles,streamed_digest
         files=EvidenceFiles(artifact_root(path)/"dynamic-shadow")
-        name="preopen-2026-12-14.json.gz"
+        name="preopen-"+day+".json.gz"
         ranking=files.read(name,compact_preopen=True)
         if not ranking:return {"state":"ABSENT"}
         q=ranking["quality"]
@@ -1097,6 +1122,23 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                         if type(values.get(k)) is int:agg[k]+=values[k]
                 verified.append([stamp(z["as_of"]),z["source_sha"],agg,engines])
         return verified[-800:]
+    def check_preopen():
+        from rc6_shadow_runtime.preopen import build_preopen_inputs
+        from rc6_shadow_runtime.worker import session_context
+        context=session_context(now)
+        assert context["session"]=="2026-12-15"
+        history=Path(os.getenv("HIST_DB_PATH",str(Path(os.getenv("DATA_DIR","data"))/"market_history.db")))
+        mark=time.monotonic()
+        pre=build_preopen_inputs(path,history if history.is_file() else None,as_of=now,
+                session_open=context["opening"],cutoff=context["cutoff"])
+        quality=pre["quality"]
+        return dict(elapsed_ms=round(1000*(time.monotonic()-mark),2),sources=bool(history.is_file()),
+                    quality=subset(quality,"status calendar_status cutoff source_rows_read accepted_rows rejected_inputs truncated_sources unavailable_sources ready_catalog_count"),
+                    books=Counter((safe(v["depth_unit"]) or "UNKNOWN") for v in pre["preopen_observations"]),
+                    provenance=Counter(safe(v["source"]) for v in pre["preopen_observations"]))
+    if int(sys.argv[3])==3:
+        observe("frozen_next",lambda:ranking_proof("2026-12-15"))
+        observe("read_preopen_now",check_preopen)
     if int(sys.argv[3])==5:observe("ranking_proof",ranking_proof)
     if int(sys.argv[3])==4:observe("live_history",live_history)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -1216,7 +1258,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [0,1,2,4,5,6,7]:
+        for top in [1,2,3]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
