@@ -906,7 +906,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         result["decisions"]=dict(lo=bottom,hi=top,unclassified=bad,rows=rows(agg))
         return result
 
-    if int(sys.argv[3]) in (1,3):
+    if int(sys.argv[3])==1:
         observe("trades" if int(sys.argv[3])==1 else "early_trades",lambda:family_min(db,now,safe,deadline))
         db.rollback()
     def budget_observations():
@@ -1016,7 +1016,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     bid=z.get("bid") is True, ask=z.get("ask") is True)
                for z in audit.get("terms",[])[:12] if isinstance(z,dict)]
         return dict(cut=now.isoformat(),attempt_at=stamp(audit.get("cycle_at")),terms=terms,state=safe(snap.get("section_states",{}).get("caucion:ARS")),reference=when,
-                    qualified=len(offers),holds=list(map(safe,holds))[:15],attempts=attempts,
+                    failure=safe(audit.get("failure")),qualified=len(offers),holds=list(map(safe,holds))[:15],attempts=attempts,
                     open_count=db.execute("select count(*) from paper_cauciones where status='OPEN'").fetchone()[0])
     if int(sys.argv[3])==1:observe("p2_clock",p2_clock)
     def cash_window():
@@ -1312,7 +1312,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         ranking=files.read(name,compact_preopen=True)
         if not ranking:return {"state":"ABSENT"}
         q=ranking["quality"]
-        proof=dict(quality=subset(q,"status calendar_status cutoff source_rows_read accepted_rows rejected_inputs truncated_sources unavailable_sources ready_catalog_count"),engines={})
+        proof=dict(quality=subset(q,"status calendar_status cutoff iol_activity_only source_rows_read accepted_rows rejected_inputs truncated_sources unavailable_sources ready_catalog_count"),engines={})
         for engine,item in ranking["frozen"].items():
             if engine not in ("EQUITY_SPOT","SCALPING"):continue
             origin=item["payload"]
@@ -1408,445 +1408,28 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         elapsed=round(1000*(time.monotonic()-mark),2)
         observe("score_same_cut",lambda:score_read_only(pre,context["cutoff"]))
         return dict(elapsed_ms=elapsed,sources=bool(history.is_file()),
-                    quality=subset(quality,"status calendar_status cutoff source_rows_read accepted_rows rejected_inputs truncated_sources unavailable_sources ready_catalog_count"),
+                    quality=subset(quality,"status calendar_status cutoff iol_activity_only source_rows_read accepted_rows rejected_inputs truncated_sources unavailable_sources ready_catalog_count"),
                     books=Counter((safe(v["depth_unit"]) or "UNKNOWN") for v in pre["preopen_observations"]),
                     provenance=Counter(safe(v["source"]) for v in pre["preopen_observations"]))
     if int(sys.argv[3])==3:
         observe("frozen_next",lambda:ranking_proof("2026-12-15"))
         observe("read_preopen_now",check_preopen)
-    if int(sys.argv[3])==22:
-        from rc6_shadow_runtime import preopen
-        from rc6_shadow_runtime.worker import session_context
-        import contextlib
-        observe("frozen_next",lambda:ranking_proof("2026-12-15"))
-        def query_plan():
-            ctx=session_context(now)
-            assert ctx["session"]=="2026-12-15"
-            history=Path(os.getenv("HIST_DB_PATH",str(Path(os.getenv("DATA_DIR","data"))/"market_history.db")))
-            timings=[]
-            plans={}
-            requests=[]
-            build_indexes=preopen._identity_indexes
-            def capture(catalog,source_catalog):
-                indexes=build_indexes(catalog,source_catalog)
-                requests.extend(sorted({(k[0],k[1],k[4]) for k in indexes[0]}))
-                return indexes
-            orig=preopen._source
-            class RangeRead:
-                def __init__(self,c):self.c=c
-                def execute(self,sql,args=()):
-                    if "FROM market_snapshots" in sql:
-                        assert "WHERE julianday(observed_at)<=julianday(?)" in sql
-                        assert len(args)==4 and self.c.execute("PRAGMA query_only").fetchone()[0]==1
-                        plans["current"]=[x[3][:125]for x in self.c.execute("EXPLAIN QUERY PLAN "+sql,args)]
-                        sql=sql.replace("FROM market_snapshots","FROM market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd").replace(
-                          "WHERE julianday(observed_at)<=","WHERE julianday(observed_at)>=julianday(?) AND julianday(observed_at)<=")
-                        args=(args[2],*args)
-                        plans["window"]=[x[3][:125]for x in self.c.execute("EXPLAIN QUERY PLAN "+sql,args)]
-                    if "FROM history_versions_v2" in sql:
-                        assert self.c.execute("PRAGMA query_only").fetchone()[0]==1
-                        sql=sql.replace("WHERE date IN (","""WHERE id IN (
-                            SELECT h.id FROM json_each(?) r CROSS JOIN history_versions_v2 h INDEXED BY idx_history_versions_v2_identity
-                            WHERE h.symbol=json_extract(r.value,'$[0]') AND h.instrument_type=json_extract(r.value,'$[1]')
-                              AND h.settlement=json_extract(r.value,'$[2]') AND h.date BETWEEN ? AND ?) AND date IN (""")
-                        args=(json.dumps(requests),min(args[:-2]),max(args[:-2]),*args)
-                        plans["versions"]=[x[3][:125]for x in self.c.execute("EXPLAIN QUERY PLAN "+sql,args)]
-                    label=re.search(r"FROM (market_snapshots|history_versions_v2|ppi_intraday_points|financial_instrument_catalog|production_history|historical_raw_archive)\b",sql)
-                    if label:timings.append([label[1],round(1000*(time.monotonic()-st),2)])
-                    return self.c.execute(sql,args)
-            @contextlib.contextmanager
-            def watch(path,until):
-                with orig(path,until)as c:
-                    assert c.execute("PRAGMA query_only").fetchone()[0]==1
-                    yield RangeRead(c)
-            st=time.monotonic()
-            # Adapter is private to this isolated, short-lived query process.
-            try:
-                preopen._source=watch
-                preopen._identity_indexes=capture
-                pre=preopen.build_preopen_inputs(path,history if history.is_file() else None,as_of=now,
-                    session_open=ctx["opening"],cutoff=ctx["cutoff"])
-            finally:
-                preopen._source=orig
-                preopen._identity_indexes=build_indexes
-            ms=round(1000*(time.monotonic()-st),2)
-            observe("score_same_cut",lambda:score_read_only(pre,ctx["cutoff"]))
-            q=pre["quality"]
-            return dict(ms=ms,plans=plans,requests=len(requests),starts=timings,quality=subset(q,"status cutoff source_rows_read accepted_rows rejected_inputs truncated_sources unavailable_sources ready_catalog_count"),
-                        books=Counter(safe(v["depth_unit"])for v in pre["preopen_observations"]),
-                        provenance=Counter(safe(v["source"]) for v in pre["preopen_observations"]))
-        observe("bounded_index",query_plan)
-    if int(sys.argv[3])==23:
-        def source_clock_inventory():
-            from rc6_shadow_runtime import preopen
-            from rc6_shadow_runtime.worker import session_context
-            ctx=session_context(now)
-            assert ctx["session"]=="2026-12-15"
-            cut=ctx["cutoff"]
-            days,calendar_status=preopen._audited_sessions(cut,ctx["opening"],now)
-            assert calendar_status=="VERIFIED_INPUT"
-            history=Path(os.getenv("HIST_DB_PATH",str(Path(os.getenv("DATA_DIR","data"))/"market_history.db")))
-            result=dict(start=min(days),last=max(days),sources={})
-            report["history_seen"]=result
-            with preopen._source(history,time.monotonic()+2)as c:
-                assert c.execute("PRAGMA query_only").fetchone()[0]==1
-                result["last_id"]=c.execute("select max(id)from history_versions_v2").fetchone()[0]
-                result["current"]=[x[3][:130]for x in c.execute("EXPLAIN QUERY PLAN SELECT * FROM history_versions_v2 WHERE date IN ("+",".join("?" for _ in days)+") AND julianday(observed_at)<=julianday(?) ORDER BY date DESC,julianday(observed_at) DESC,id DESC LIMIT 50001",(*days,cut.isoformat()))]
-                prev=""
-                for _ in range(24):
-                    one=c.execute("SELECT source FROM history_versions_v2 INDEXED BY idx_history_versions_v2_source WHERE source>? ORDER BY source LIMIT 1",(prev,)).fetchone()
-                    if not one:break
-                    prev=one[0]
-                    args=(prev,min(days),cut.isoformat(timespec="microseconds"))
-                    rows=c.execute("SELECT count(*),min(version_known_at),max(version_known_at) FROM history_versions_v2 INDEXED BY idx_history_versions_v2_source WHERE source=? and version_known_at BETWEEN ? and ?",args).fetchone()
-                    r=dict(n=rows[0],a=stamp(rows[1]),b=stamp(rows[2]),sample=Counter())
-                    result["sources"][safe(prev)]=r
-                    if not rows[0]:continue
-                    for d,kind,market,term,unit,provider,raw in c.execute("""SELECT date,instrument_type,market,settlement,volume_kind,provider_at,
-                           case when length(metadata_json)<=12000 then metadata_json end
-                      FROM history_versions_v2 INDEXED BY idx_history_versions_v2_source WHERE source=? and version_known_at BETWEEN ? and ?
-                      ORDER BY version_known_at DESC LIMIT 256""",args):
-                        x=json.loads(raw or "{}")
-                        cts=r["sample"]
-                        cts["rows"]+=1
-                        cts["in_session"]+=int(d in days)
-                        cts["provider"]+=int(bool(provider))
-                        cts["metadata_clock"]+=int(bool(x.get("source_at")or x.get("event_at")or x.get("provider_observed_at")))
-                        cts["units"]+=int(x.get("volume_unit")in("SHARES","UNITS"))
-                        cts[safe(str(kind)+"."+str(market)+"."+str(term)+"."+str(unit))]+=1
-            return "COMPLETE"
-        observe("history_status",source_clock_inventory)
-    if int(sys.argv[3])==24:
-        def recovery_pairs():
-            from be_paper_engine import PaperStore
-            from rc6_paper_admission_gate import iol_market_quote_reason
-            from datetime import timedelta
-            result=[]
-            for i,when,key,raw in db.execute("""SELECT id,decided_at,decision_key,case when length(features_json)<=262144
-                 then features_json end FROM paper_decisions WHERE id BETWEEN 140552 AND 141393 AND
-                 source='PRODUCTION_PAPER' AND reason='EXIT_READER_UNAVAILABLE' ORDER BY id LIMIT 850"""):
-                f=json.loads(raw or "{}")
-                g=f.get("exit_admission")or f.get("signal_exit_admission")or{}
-                d=dict(re.findall(r"\b(verified_books|open_positions)=([0-9]+)",g.get("reader_detail")or ""))
-                if d.get("open_positions")!="2" or d.get("verified_books")not in("0","1"):continue
-                t=datetime.fromisoformat(g["evaluated_at"])
-                fields=key.split(":",6)[1:6]
-                r=dict(id=i,initial=0,errors=Counter(),later=[],examined=0)
-                result.append(r)
-                if len(fields)!=5 or fields[1]=="FUTUROS":
-                    r["other"]=True
-                    continue
-                args=(*fields,when,(t+timedelta(seconds=120)).isoformat())
-                found=db.execute("""SELECT * from market_snapshots indexed by idx_shadow_snapshot_observed_jd
-                   WHERE symbol=? and asset_class=? and settlement=? and currency=? and market=? and julianday(observed_at) between julianday(?) and julianday(?)
-                   and source='PRODUCTION_PAPER' and metadata_source='IOL_REST' and last_kind='TRADE'
-                   order by id limit 32""",args).fetchall()
-                original=None
-                r["examined"]=len(found)
-                for m in found:
-                    if time.monotonic()>deadline-.1:raise TimeoutError
-                    q=PaperStore.quote_from_snapshot(m)
-                    z=datetime.fromisoformat(q.observed_at)
-                    try:
-                        why=iol_market_quote_reason(q,z)
-                    except (TypeError,ValueError,KeyError,ArithmeticError):
-                        why="UNVERIFIED"
-                    if why:
-                        r["errors"][safe(why)]+=1
-                        continue
-                    if q.observed_at==when:
-                        r["initial"]+=1
-                        original=q
-                    elif original and z>t and q.iol_trade_evidence["gateway_generation"]==original.iol_trade_evidence["gateway_generation"]:
-                        elapsed=(z-t).total_seconds()
-                        if datetime.fromisoformat(q.trade_at)>datetime.fromisoformat(original.trade_at)and datetime.fromisoformat(q.book_at)>datetime.fromisoformat(original.book_at):
-                            r["later"].append([m["id"],round(elapsed*1e6)])
-            return result
-        observe("recovery_pairs",recovery_pairs)
-    if int(sys.argv[3])==25:
-        def repeated_evaluations():
-            # #141 exact first-party snapshot ids, narrowed by #138 portfolio
-            # evidence. Verify fresh decisions, never request a new quote.
-            pairs=defaultdict(list)
-            for idx,sym,fam,term,cur,mkt,at in db.execute("""select id,symbol,asset_class,settlement,currency,market,observed_at
-                           from market_snapshots where id in (382515,382514,382539,382956,383790,383816,385168,385140)
-                           and metadata_source='IOL_REST' and source='PRODUCTION_PAPER' and last_kind='TRADE'"""):
-                pairs[(sym,fam,term,cur,mkt,at)].append(idx)
-            assert len(pairs)==8
-            low=min(k[-1]for k in pairs)
-            high=max(k[-1]for k in pairs)
-            rows={v[0]:[]for v in pairs.values()}
-            for i,t,key,act,r,raw in db.execute("""select id,decided_at,decision_key,action,substr(reason,1,112),
-                     case when length(features_json)<=262144 then features_json end
-                     from paper_decisions where id between 140552 and 142947 and decided_at between ? and ? and source='PRODUCTION_PAPER'
-                     and symbol in ('NFLX','JPM','AL35','AN29','CICAO','GD38') order by id limit 2400""",(low,high)):
-                fields=key.split(":",6)[1:6]
-                k=(*fields,t)
-                if k not in pairs:continue
-                f=json.loads(raw or "{}")
-                trace=f.get("entry_gate_trace")or{}
-                g=f.get("exit_admission")or f.get("signal_exit_admission")or{}
-                rows[pairs[k][0]].append([i,safe(fields[0]),safe(act),safe(r),safe(trace.get("first_veto")),safe(g.get("reader_state")),safe(g.get("reason"))])
-            return rows
-        observe("existing_evaluations",repeated_evaluations)
-    if int(sys.argv[3])==26:
-        def history_cohort():
-            from rc6_shadow_runtime import preopen
-            from rc6_shadow_runtime.worker import session_context
-            ctx=session_context(now)
-            assert ctx["session"]=="2026-12-15"
-            days,status=preopen._audited_sessions(ctx["cutoff"],ctx["opening"],now)
-            assert status=="VERIFIED_INPUT"
-            history=Path(os.getenv("HIST_DB_PATH",str(Path(os.getenv("DATA_DIR","data"))/"market_history.db")))
-            st=time.monotonic()
-            with preopen._source(history,st+2)as c:
-                sql="""SELECT market,settlement,count(*) FROM history_versions_v2 INDEXED BY idx_history_versions_v2_identity
-                       WHERE date IN ("""+",".join("?"for x in days)+") GROUP BY market,settlement LIMIT 64"
-                plans=[r[3]for r in c.execute("EXPLAIN QUERY PLAN "+sql,tuple(days))]
-                data=[[safe(k),safe(s),n]for k,s,n in c.execute(sql,tuple(days))]
-            return dict(scope="DATE_ONLY_NO_CLOCK_CREDIT",counts=data,plans=plans,ms=round(1000*(time.monotonic()-st),2))
-        observe("history_cohort",history_cohort)
-    if int(sys.argv[3])==27:
-        def follow_gates():
-            results=[]
-            for i,sym,act,reason,ok in db.execute("""SELECT d.id,d.symbol,g.final_result,substr(g.reason,1,105),
-                       g.evaluated_at=d.decided_at AND g.symbol=d.symbol
-                    FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON d.decision_key=g.decision_key
-                    WHERE d.id in (141041,141049,141408,141411) and d.action='BUY' and d.source='PRODUCTION_PAPER'"""):
-                results.append([i,safe(sym),safe(act),safe(reason),ok])
-            return results
-        observe("follow_gates",follow_gates)
-        def jpm_signal():
-            from be_paper_engine import PaperStore,PaperBroker
-            from rc6_signal_contracts import register_exact_time
-            from types import SimpleNamespace
-            from contextlib import nullcontext
-            register_exact_time(db)
-            store=SimpleNamespace(connect=lambda:nullcontext(db),quote_from_snapshot=PaperStore.quote_from_snapshot)
-            broker=object.__new__(PaperBroker)
-            broker.signal_min_samples=int(os.getenv("PAPER_SIGNAL_MIN_SAMPLES","6"))
-            broker.trade_max_age_seconds=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS","900"))
-            window=int(os.getenv("PAPER_SIGNAL_WINDOW_MINUTES","90"))
-            target=Decimal(os.getenv("PAPER_SCORE_THRESHOLD","0.62"))
-            m=db.execute("select * from market_snapshots where id=382539 and symbol='JPM' and asset_class='CEDEARS' and source='PRODUCTION_PAPER' and metadata_source='IOL_REST'").fetchone()
-            q=PaperStore.quote_from_snapshot(m)
-            assert not admission.iol_market_quote_reason(q,datetime.fromisoformat(q.observed_at))
-            vals=PaperStore.signal_prices(store,q,q.observed_at,limit=max(20,broker.signal_min_samples),window_minutes=window)
-            result=dict(id=382539,observed=stamp(q.observed_at),samples=len(vals),minimum=broker.signal_min_samples,target=str(target))
-            if len(vals)<broker.signal_min_samples:return dict(result,skip="SIGNAL_WARMUP")
-            v,temporal=broker._signal_prices_for_scoring(vals,q,q.observed_at)
-            if not temporal["temporal_ready"]:return dict(result,skip=safe(temporal["reason_code"]))
-            short=sum(v[-3:])/Decimal(3)
-            long=sum(v[-8:])/Decimal(min(8,len(v)))
-            spread=q.ask/q.bid-1
-            score=max(Decimal(0),min(Decimal(1),Decimal("0.5")+(short/long-1)*40-spread*10))
-            return dict(result,score=str(score),skip="SPREAD" if spread>Decimal("0.02") else "SCORE" if score<target else "UNVERIFIED")
-        observe("jpm_signal",jpm_signal)
-    if int(sys.argv[3]) in (28,29,30):
-        def book_turnover():
-            from datetime import timedelta
-            positions=db.execute("""SELECT paper_id,symbol,asset_class,market,currency,settlement,opened_at,closed_at
-                  FROM paper_positions WHERE rowid>(SELECT max(rowid)-128 FROM paper_positions)
-                   AND source='PRODUCTION_PAPER' AND opened_at>=? AND opened_at<? AND asset_class='BONOS' ORDER BY opened_at LIMIT 7""",
-                  (start,end)).fetchall()
-            assert len(positions)==6
-            group=(int(sys.argv[3])-28)*2
-            results=[]
-            for pid,sy,family,market,cur,term,op,closed in positions[group:group+2]:
-                a,b=map(datetime.fromisoformat,(op,closed))
-                key=(sy,family,market,cur,term)
-                prior=defaultdict(set)
-                during=defaultdict(set)
-                counts=Counter()
-                previous={}
-                for i,t,book,trade,bid,ask,bs,sz,native in db.execute("""SELECT id,observed_at,book_at,trade_at,bid,ask,bid_size,ask_size,
-                      case when length(iol_native_rest_book)<=18000 then iol_native_rest_book end
-                     FROM market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd
-                     WHERE julianday(observed_at) between julianday(?) and julianday(?)
-                     AND symbol=? and asset_class=? and market=? and currency=? and settlement=?
-                     AND metadata_source='IOL_REST' and source='PRODUCTION_PAPER'
-                     ORDER BY julianday(observed_at),id LIMIT 2049""",((a-timedelta(minutes=10)).isoformat(),closed,*key)):
-                    counts["rows"]+=1
-                    if time.monotonic()>deadline-.05:raise TimeoutError
-                    at=datetime.fromisoformat(t)
-                    if not native or not book or not a-timedelta(minutes=10)<=at<=b:
-                        counts["missing"]+=1
-                        continue
-                    raw=json.loads(native)
-                    assert raw["identity"]==list(key)
-                    g=raw["session_fingerprint"]
-                    ts=datetime.fromisoformat(book)
-                    assert ts==datetime.fromisoformat(raw["depth"]["last_updated"].replace("Z","+00:00"))
-                    if at<a and raw["consumer"]=="scanner":
-                        prior[g].add(ts)
-                        counts["before"]+=1
-                        counts["trade_match"]+=int(bool(trade) and ts==datetime.fromisoformat(trade))
-                        counts["last_age_ms"]=round(1000*(at-ts).total_seconds())
-                    if at<a or raw["consumer"]!="exit_reader":continue
-                    counts["exit"]+=1
-                    during[g].add(ts)
-                    point=tuple(map(Decimal,(bid,ask,bs,sz)))
-                    if g in previous:
-                        last_t,last_point,last_digest=previous[g]
-                        counts["older"]+=int(ts<last_t)
-                        if ts==last_t:
-                            counts["same_clock"]+=1
-                            counts["same_clock_top_changed"]+=int(point!=last_point)
-                            counts["same_clock_payload_changed"]+=int(raw["raw_depth_sha256"]!=last_digest)
-                        else:
-                            counts["renewed"]+=1
-                            counts["renewed_top_changed"]+=int(point!=last_point)
-                    previous[g]=(ts,point,raw["raw_depth_sha256"])
-                assert counts["rows"]<2049
-                reasons=Counter()
-                for t,k,raw in db.execute("""SELECT event_at,event_type,substr(detail,1,350) FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
-                        WHERE event_type='EXIT_BOOK_ERROR' and julianday(event_at) between julianday(?) and julianday(?)
-                        and paper_id=? order by julianday(event_at) limit 1025""",(op,closed,pid)):
-                    code=re.search(r"\biol_reason=([A-Z0-9_]+)",raw or "")
-                    reasons[safe(code[1]) if code else "OTHER"]+=1
-                gaps=[(y-x).total_seconds() for vals in during.values() for x,y in zip(sorted(vals),sorted(vals)[1:])]
-                results.append(dict(symbol=safe(sy),opened=stamp(op),prior_generations=len(prior),generations=len(during),
-                             before_clocks=sum(map(len,prior.values())),during_clocks=sum(map(len,during.values())),counts=counts,
-                             max_gap=max(gaps,default=None),over120=sum(x>120 for x in gaps),errors=reasons))
-            return results
-        observe("book_turnover",book_turnover)
-    if int(sys.argv[3])==31:
-        def renewal_overlap():
-            # #138 / #141. Can an observation waiting for EXIT still pass
-            # the installed quote clocks at the earliest possible recovery?
-            # No authorisation, order or live revalidation. Check exact keys.
-            from be_paper_engine import PaperStore
-            age=int(os.getenv("PAPER_BOOK_MAX_AGE_SECONDS","120"))
-            trade_age=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS","900"))
-            cuts=[("2026-12-14T17:15:53.713054+00:00",729798,[382466,382488]),
-                  ("2026-12-14T17:47:37.137550+00:00",730975,[383645,383657,383659,383663,383671,383672,383685,383687,
-                   383702,383703,383714,383715,383727,383728,383737,383738,383739,383760,383772])]
-            rows={}
-            pairs={}
-            for ts,event,ids in cuts:
-                at=datetime.fromisoformat(ts)
-                item=db.execute("select event_at,detail from paper_events where id=? and event_type='IOL_EXIT_BOOK_PERSISTED'",(event,)).fetchone()
-                assert datetime.fromisoformat(item[0])==at
-                g=json.loads(item[1])["reads"][0]["generation"]
-                for idx in ids:
-                    if time.monotonic()>deadline-.1:raise TimeoutError
-                    m=db.execute("""SELECT * FROM market_snapshots WHERE id=? and metadata_source='IOL_REST'
-                        and source='PRODUCTION_PAPER' and last_kind='TRADE'""",(idx,)).fetchone()
-                    q=PaperStore.quote_from_snapshot(m)
-                    t=datetime.fromisoformat(q.observed_at)
-                    assert t<at and not admission.iol_market_quote_reason(q,t)
-                    key=tuple(m[x]for x in ("symbol","asset_class","settlement","currency","market"))
-                    assert (*key,m["observed_at"]) not in pairs
-                    pairs[(*key,m["observed_at"])]=idx
-                    reason=q.time_error(at,require_trade=True,max_age_seconds=age,max_trade_age_seconds=trade_age)
-                    if not reason:reason=admission.iol_market_quote_reason(q,at)
-                    if q.iol_trade_evidence["gateway_generation"]!=g:reason="GENERATION_MISMATCH"
-                    newer=db.execute("""select id from market_snapshots indexed by idx_shadow_snapshot_observed_jd
-                        where julianday(observed_at) between julianday(?) and julianday(?) and observed_at>? and observed_at<=?
-                        and symbol=? and asset_class=? and settlement=? and currency=? and market=? and metadata_source='IOL_REST'
-                        and source='PRODUCTION_PAPER' order by julianday(observed_at) desc,id desc limit 1""",
-                        (m["observed_at"],ts,m["observed_at"],ts,*key)).fetchone()
-                    rows[idx]=dict(symbol=safe(key[0]),event=event,wait_ms=round((at-t).total_seconds()*1000),
-                           new_id=newer[0] if newer else None,clock=safe(reason or "PASS"),decisions=[])
-            assert len(pairs)==21
-            times=[k[-1] for k in pairs]
-            for i,t,key,act,reason in db.execute("""SELECT id,decided_at,decision_key,action,substr(reason,1,100)
-                    FROM paper_decisions WHERE id BETWEEN 140552 AND 142947 AND source='PRODUCTION_PAPER'
-                    AND decided_at BETWEEN ? AND ? ORDER BY id LIMIT 2396""",(min(times),max(times))):
-                k=(*key.split(":",6)[1:6],t)
-                if k in pairs:rows[pairs[k]]["decisions"].append([i,safe(act),safe(reason)])
-            return dict(scenario="READ_ONLY_OPTIMISTIC",entry_authority=False,age=age,trade_age=trade_age,rows=rows)
-        observe("renewal_overlap",renewal_overlap)
-    if int(sys.argv[3])==32:
-        def eventual_review():
-            from datetime import timedelta
-            from be_paper_engine import PaperStore
-            age=int(os.getenv("PAPER_BOOK_MAX_AGE_SECONDS","120"))
-            ttl=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS","900"))
-            windows=[("2026-12-14T17:15:53.713054+00:00",[382466,382488]),
-                     ("2026-12-14T17:47:37.137550+00:00",[383714,383737,383738,383739,383760,383772])]
-            result=[]
-            for ts,ids in windows:
-                cut=datetime.fromisoformat(ts)
-                until=cut+timedelta(seconds=120)
-                decisions=defaultdict(list)
-                ready=[]
-                for i,t,key,act,reason,raw,gate,matched in db.execute("""select d.id,d.decided_at,d.decision_key,
-                    d.action,substr(d.reason,1,100),case when length(d.features_json)<=262144 then d.features_json end,
-                    substr(g.reason,1,100),d.symbol=g.symbol and d.decided_at=g.evaluated_at
-                    from paper_decisions d left join trade_gate_evaluations g on g.decision_key=case when d.action='BUY' then d.decision_key end
-                    where d.id between 140552 and 142947 and d.source='PRODUCTION_PAPER' and d.decided_at between ? and ?
-                    order by d.id limit 2396""",(ts,until.isoformat())):
-                    if time.monotonic()>deadline-.1:raise TimeoutError
-                    f=json.loads(raw or "{}")
-                    e=f.get("signal_exit_admission")or f.get("exit_admission")or{}
-                    if e.get("reader_state")=="READY" and e.get("supervisor_state")=="RUNNING" and e.get("reader_heartbeat_at") and e.get("evaluated_at"):
-                        hb=datetime.fromisoformat(e["reader_heartbeat_at"])
-                        ev=datetime.fromisoformat(e["evaluated_at"])
-                        if cut<=hb<=ev<=until and (ev-hb).total_seconds()<=20:ready.append((hb,ev,i))
-                    decisions[(*key.split(":",6)[1:6],t)].append([i,safe(act),safe(reason),safe(gate)if matched else None])
-                witness=min(ready) if ready else None
-                for idx in ids:
-                    m=db.execute("select * from market_snapshots where id=?",(idx,)).fetchone()
-                    q=PaperStore.quote_from_snapshot(m)
-                    key=tuple(m[x]for x in ("symbol","asset_class","settlement","currency","market"))
-                    out=dict(id=idx,symbol=safe(key[0]),later=[],seen=0)
-                    result.append(out)
-                    if witness:
-                        hb,ev,num=witness
-                        age_err=q.time_error(hb,require_trade=True,max_age_seconds=age,max_trade_age_seconds=ttl)
-                        out["witness"]=[num,round((hb-cut).total_seconds()*1000),round((ev-hb).total_seconds()*1000),safe(age_err or "PASS")]
-                    for n in db.execute("""select * from market_snapshots indexed by idx_shadow_snapshot_observed_jd
-                         where julianday(observed_at) between julianday(?) and julianday(?) and symbol=? and asset_class=?
-                         and settlement=? and currency=? and market=? and metadata_source='IOL_REST' and source='PRODUCTION_PAPER'
-                         order by julianday(observed_at),id limit 65""",(ts,until.isoformat(),*key)):
-                        if time.monotonic()>deadline-.1:raise TimeoutError
-                        u=datetime.fromisoformat(n["observed_at"])
-                        if not cut<=u<=until:continue
-                        out["seen"]+=1
-                        if witness and u<=witness[0]:out["newer_at_witness"]=n["id"]
-                        if n["last_kind"]!="TRADE":continue
-                        q2=PaperStore.quote_from_snapshot(n)
-                        if q2.time_error(u,require_trade=True,max_age_seconds=age,max_trade_age_seconds=ttl) or admission.iol_market_quote_reason(q2,u):continue
-                        if q2.iol_trade_evidence["gateway_generation"]!=q.iol_trade_evidence["gateway_generation"]:continue
-                        if datetime.fromisoformat(q2.trade_at)<=datetime.fromisoformat(q.trade_at) or datetime.fromisoformat(q2.book_at)<=datetime.fromisoformat(q.book_at):continue
-                        out["later"].append([n["id"],round((u-cut).total_seconds()*1000),decisions[(*key,n["observed_at"])]])
-                    assert out["seen"]<65
-            return result
-        observe("eventual_review",eventual_review)
-    if int(sys.argv[3])==33:
-        def exposure_replay():
-            # Only the sector policy. No writes, replayed orders, price
-            # substitution, or assumption that the other gates passed.
-            import ck_policy_gate_hf6 as policy
-            import es_policy_context_rc6 as ctx
-            result=[]
-            cols="symbol,asset_class,market,currency,settlement"
-            for decision,ids in [(140575,[382466,382488]),(141039,[383714,383737,383738,383739,383760,383772])]:
-                f=json.loads(db.execute("""select features_json from paper_decisions where id=? and
-                    source='PRODUCTION_PAPER' and length(features_json)<=262144""",(decision,)).fetchone()[0])
-                g=f.get("signal_exit_admission") or f["exit_admission"]
-                assert g["reader_state"]=="READY" and g["supervisor_state"]=="RUNNING"
-                t=datetime.fromisoformat(g["reader_heartbeat_at"])
-                held=[dict(m)for m in db.execute("SELECT "+cols+""" FROM paper_positions
-                      WHERE rowid>(SELECT max(rowid)-128 FROM paper_positions) AND source='PRODUCTION_PAPER'
-                      AND julianday(opened_at)<=julianday(?) AND julianday(closed_at)>julianday(?) LIMIT 3""",(t.isoformat(),t.isoformat()))]
-                assert len(held)==2
-                items={i:dict(db.execute("SELECT "+cols+" FROM market_snapshots WHERE id=? and source='PRODUCTION_PAPER'",(i,)).fetchone())for i in ids}
-                symbols={m['symbol'] for m in held+list(items.values())}
-                sectors_now=ctx._explicit_sector_map(db,symbols=symbols,at=t)
-                resolved=[ctx._candidate_mapping(sectors_now,x) or {} for x in held]
-                obs=ctx.sector_observation(resolved)
-                assert not obs["unmapped_positions"]
-                tests=[]
-                for i,m in items.items():
-                    mapping=ctx._candidate_mapping(sectors_now,m)or{}
-                    check=policy.sector_verdict(obs,mapping.get("sector"))
-                    tests.append([i,list(map(safe,m.values())),safe(mapping.get("resolution")),safe(check["reason"]),check.get("open_positions")])
-                result.append(dict(time=t.isoformat(),held=[list(map(safe,m.values()))for m in held],checks=tests))
-            cfg=policy.active_policies()
-            return dict(tests=result,authority=safe(cfg["sector_concentration"]),limit=cfg["sector_limit"],mode="DIAGNOSTIC_ONLY")
-        observe("exposure_replay",exposure_replay)
+    def timeline():
+        earliest=datetime.fromisoformat(sys.argv[4])
+        rows=db.execute("""SELECT event_at,source,event_type FROM paper_events ORDER BY id DESC LIMIT 5000""")
+        events=[]
+        complete=False
+        for at,component,kind in rows:
+            when=datetime.fromisoformat(at)
+            if when<earliest:
+                complete=True
+                break
+            events.append([when.isoformat(),safe(component.upper()) if isinstance(component,str) else None,safe(kind)])
+        return dict(complete=complete,events=events)
+    if int(sys.argv[3])==34:
+        observe("timeline",timeline)
+        observe("m2_compact",current_m2)
+        observe("p2_clock",p2_clock)
     if int(sys.argv[3])==5:observe("ranking_proof",ranking_proof)
     if int(sys.argv[3])==4:observe("live_history",live_history)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -2020,23 +1603,42 @@ def on_host():
                     "sqlite":r"sqlite3\.(?:Database|Operational|Integrity|Programming)Error",
                     "memory":r"MemoryError|out of memory|no space left on device",
                     "scanner_metrics_deferred":r"SCANNER_METRICS_DEFERRED",
-                    "scanner_health_deferred":r"SCANNER_HEALTH_DEFERRED"}
+                    "scanner_health_deferred":r"SCANNER_HEALTH_DEFERRED",
+                    "scanner_health_persisted":r"SCANNER_HEALTH_PERSISTED"}
                 payload["postflight"]["logs"][role]=dict(state="OBSERVED",since=cutoff,
                     lines=sum(bool(line) for line in lines),may_be_truncated=sum(bool(x) for x in lines)>=10000,
                     counts={k:sum(bool(re.search(rx,line)) for line in lines) for k,rx in counts.items()})
                 if role=="observer":
                     deferred={}
+                    timeline=payload["chunks"][0]["report"].get("timeline",{})
+                    events=timeline.pop("events",[])
+                    timeline["sample_count"]=len(events)
+                    timeline["deferred"]=[]
+
                     for line in lines:
-                        if 'SCANNER_HEALTH_DEFERRED' not in line:continue
+                        if not any(event in line for event in ('SCANNER_HEALTH_DEFERRED','SCANNER_HEALTH_PERSISTED')):continue
                         try: item=json.loads(line[line.index("{"):])
                         except (ValueError,TypeError):continue
                         name=item.get("component") if isinstance(item,dict) else None
                         if name not in ("IOL_REST_AUTH","IOL_REST_MARKETDATA","PAPER_FOCUS_COVERAGE","PAPER_SPOT_PIT_READINESS","PAPER_SIGNAL_SAMPLING","PAPER_SIGNAL_ROTATION"):continue
                         stamp=item.get("observed_at")
                         if not isinstance(stamp,str) or not re.fullmatch(r"[0-9T:.+Z-]{19,40}",stamp):continue
-                        bucket=deferred.setdefault(name,{"n":0,"first":stamp,"last":stamp})
+                        bucket=deferred.setdefault(name,{"n":0,"first":stamp,"last":stamp,"persisted":0})
+                        if item.get("event")=="SCANNER_HEALTH_PERSISTED":
+                            bucket["persisted"]+=1
+                            at=item.get("persisted_at")
+                            if isinstance(at,str) and re.fullmatch(r"[0-9T:.+Z-]{19,40}",at):bucket.setdefault("first_persisted",at)
+                            continue
                         bucket["n"]+=1
                         bucket["last"]=stamp
+                        if len(timeline["deferred"])<100:
+                            overlaps=[]
+                            for event_time,source,kind in events:
+                                delta=int((datetime.fromisoformat(event_time)-datetime.fromisoformat(stamp)).total_seconds()*1000)
+                                if -1000<=delta<=2000:overlaps.append([delta,source,kind])
+                            code=item.get("sqlite_errorcode")
+                            timeline["deferred"].append([stamp,name,code if type(code) is int else None,overlaps[:6]])
+
                     payload["postflight"]["logs"][role]["health_contention"]=deferred
                     frames=[]
                     for line in lines:

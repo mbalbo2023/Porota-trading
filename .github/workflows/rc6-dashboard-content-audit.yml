@@ -1,4 +1,4 @@
-name: RC6 1398 verify last persisted scanner health by component READ_ONLY
+name: RC6 1398 trace scanner SQLite contention before integration READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -36,7 +36,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-14
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = be85cad017502e3dff470be663bf5f58903b6b66
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 82361b53984c6e71845d179021854a06e83ee14e
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 77a5901ede63b8c4b2568e06b5ea5f246cb9d99c
           gh run download 49393675073 --name porota-runtime-49393675073-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
