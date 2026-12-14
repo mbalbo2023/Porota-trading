@@ -1,4 +1,4 @@
-name: RC6 reconcile intraday distinct pairs and family routes READ_ONLY
+name: RC6 measure three cycle quota before WS rotation and reconcile starts READ_ONLY
 on:
   push:
     branches: [audit/rc6-286-wheel-20261214]

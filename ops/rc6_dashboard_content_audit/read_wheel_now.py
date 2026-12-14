@@ -118,6 +118,74 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     assert report["candles"][0] in ("RUNNING","ERROR","STOPPED","BACKLOG")
     def delta(a,b):
         if a and b:return round((datetime.fromisoformat(a)-datetime.fromisoformat(b)).total_seconds()*1000,3)
+    def discovery():
+        from rc6_iol_market_gateway import SCANNER_ASSET_TTL_SECONDS
+        from rc6_iol_trade_stream import MAX_TRADES,MAX_CONNECTIONS,HEARTBEAT_SECONDS
+        from rc6_iol_intraday import FRESH_SECONDS
+        idx={}
+        def token(k):
+            if not isinstance(k,(tuple,list)) or len(k)!=5:return -1
+            key=tuple(map(safe,k))
+            return idx.setdefault(key,len(idx))
+        ans=[]
+        errs=[]
+        for i,a,b,old,new,raw in db.execute("""select id,started_at,finished_at,cursor_before,cursor_after,
+            case when length(detail)<=2097152 then detail end from universe_cycle_metrics
+            where id>? and started_at>=? order by id DESC limit 30""",(0,start)):
+            if time.monotonic()>deadline-.32:break
+            if not raw or "{" not in raw:
+                errs.append(i)
+                continue
+            d=json.loads(raw[raw.index("{"):])
+            scan=d["paper_family_scan"]
+            if not (scan.get("source_sha")==sys.argv[1] and scan.get("source_tree")==sys.argv[2]):
+                break   # boundary of the current deployment
+            p=d["active_plan"]
+            m=p.get("iol_adaptive_batch") or {}
+            cov=p.get("iol_stream_coverage") or {}
+            wire=d.get("iol_trade_coverage") or {}
+            budget=d.get("iol_wire_budget") or {}
+            cyc=d.get("iol_capacity_cycle") or {}
+            g=cyc.get("generation")
+            by_key={token(z["identity"]):z.get("catalog_digest") for z in p.get("read_scopes",[]) if z.get("identity")}
+            def stamp_digest(v):
+                return hashlib.sha256(str(v).encode()).hexdigest()[:16] if v else None
+            items=[]
+            for z in scan["outcomes"]:
+                kt=token(z.get("identity"))
+                items.append([kt,safe(z.get("priority")),z.get("read_started")==True,safe(z.get("stage")),safe(z.get("reason")),
+                    safe(z.get("scanner_turn")),safe(z.get("first_veto")),safe(z.get("planned_turn")),stamp(z.get("at")),
+                    stamp_digest(by_key.get(kt)),z.get("fresh_pair")==True])
+            missed=[[token(y.get("identity")),safe(y.get("priority"))] for y in p.get("iol_ws_not_selected",[])]
+            assert len(missed)<4000
+            q=dict(id=i,start=stamp(a),end=stamp(b),cursor=[old,new],gen=stamp_digest(g),
+              budget=[m.get(k) for k in "candidate_demand requested_discovery dispatch_limit rolling_slots window_slots funded_per_batch protected_positions deferred_by_capacity".split()],
+              pool=[wire.get(k) for k in "continuous_subscribed rotating_subscribed rotating_eligible rotating_sweeps_completed rotating_last_full_seconds".split()],
+              cold=len(p.get("cold") or []),warm=len(p.get("warm") or []),pending=len(p.get("iol_family_rechecks") or []),
+              prepared=cov.get("prepared"),discovery=[token(x) for x in cov.get("discovery",[])],follow=token(cov.get("rest_followed_trade")),
+              reserved=[token(x) for x in cov.get("priority",[])],outcomes=items,ranked_out=missed,
+              available=budget.get("available_scanner"),exit_minimum=budget.get("reserved_exit"))
+            q["lease"]={k:wire.get(k) for k in "open_connections continuous_desired live_candidates live_eligible live_rejected live_subscribed live_sweep_acknowledged live_sweeps_completed live_last_full_acknowledged live_last_full_seconds rotating_sockets retained_for_continuity protected_desired protected_subscribed accepted_quote_frames_total accepted_trade_frames_total".split()}
+            q["rechecks"]=dict(Counter(safe(x.get("reason")) for x in p.get("iol_family_rechecks",[])))
+            q["safety"]=[cyc.get(k) for k in ("complete","authenticated","subscribed","wire_attempts","rate_limited_attempts")]
+            q["rate"]=[budget.get(k) for k in ("rate_mode","capacity_per_minute","reserved_exit","reserved_auth","collector_slots_per_minute","available_scanner","cooldown_seconds")]
+            q["started"]=m.get("discovery_started")
+            q["reserved_cold"]=m.get("reserved_discovery")
+            q["retained"]=p.get("warm_retained")
+            q["warm_epoch"]=p.get("started_at")
+            q["signal"]=[(p.get("iol_signal_budget") or {}).get(k) for k in ("slots","recurring","specialized","equity_hot")]
+            q["dispatched"]=dict(Counter(safe(z.get("priority")) for z in scan["outcomes"] if z.get("read_started")))
+            q["precluded"]=dict(Counter(safe(z.get("budget_cause")) for z in scan["outcomes"] if z.get("budget_cause")))
+            eq=p.get("iol_shadow_selection") or {}
+            q["equity"]=[safe(eq.get("status")),list(map(safe,eq.get("reason_codes") or [])),eq.get("promoted_slots"),eq.get("promoted_started"),eq.get("promoted_fresh")]
+            q["by_family"]={k:scan.get(k) for k in ("eligible","selected","reads_started","fresh_pairs")}
+            q["complete"]=scan.get("complete")
+            q["hold"]=safe(scan.get("hold_reason"))
+            ans.append(q)
+        return dict(keys=list(idx),cycles=ans[::-1],issues=errs,through=db.execute("select max(id) from universe_cycle_metrics").fetchone()[0],
+           ttl=SCANNER_ASSET_TTL_SECONDS,fresh=FRESH_SECONDS,connections=MAX_CONNECTIONS,per_socket=MAX_TRADES,heartbeat=HEARTBEAT_SECONDS)
+    observe("discovery",discovery)
+
     def family_min(db, now, safe, deadline, after_cycle=19514):
         """RC6 2026-12-14. Call with an existing query_only connection and 2s SQL progress deadline."""
         import json, time
@@ -245,7 +313,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             result["incomplete"].append("WINDOWS_PARTIAL")
         result["windows"]=dict(after=after_cycle,through=prev,latest=last,failed=failed,rows=rows(observed))
         return result
-    observe("family_min", lambda: family_min(db,now,safe,deadline,19514))
+    observe("family_min", lambda: family_min(db,now,safe,deadline,19562))
 
     db.rollback()
     def short_check():
