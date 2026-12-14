@@ -1,4 +1,4 @@
-name: RC6 287 reconcile closing intents and exact EXIT retry clocks READ_ONLY
+name: RC6 287 verify last maturity and measured exit book latency READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

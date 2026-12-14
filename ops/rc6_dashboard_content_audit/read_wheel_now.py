@@ -186,6 +186,36 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 safe(r[8]) if r[8] else None,stamp(r[9]),r[10]])
         return items
     if int(sys.argv[3])==0:observe("exit_intents",exit_intents)
+    def exit_latencies():
+        from datetime import timedelta
+        result=[]
+        for pid,sym,op,due,closed in db.execute("""SELECT p.paper_id,p.symbol,p.opened_at,x.due_at,p.closed_at
+            FROM paper_positions p JOIN paper_exit_intents x USING(paper_id)
+            WHERE p.rowid>(SELECT max(rowid)-128 FROM paper_positions) AND p.source='PRODUCTION_PAPER'
+            AND p.opened_at>=? AND x.due_at IS NOT NULL ORDER BY p.rowid DESC LIMIT 8""",(start,)):
+            dt=datetime.fromisoformat(due)
+            last=datetime.fromisoformat(closed) if closed else now
+            summary=Counter()
+            chain=[]
+            for at,ev,raw in db.execute("""SELECT event_at,event_type,substr(detail,1,600) FROM paper_events
+                WHERE id>(select max(id)-3072 from paper_events) AND paper_id=? AND event_at between ? and ? ORDER BY id desc limit 160""",
+                (pid,(dt-timedelta(seconds=12)).isoformat(),last.isoformat())):
+                why=safe(ev)
+                if ev=="EXIT_BOOK_ERROR":
+                    match=re.search(r"\biol_reason=([A-Z0-9_]+)",raw or "")
+                    if match:why=safe(match[1])
+                delta=round((datetime.fromisoformat(at)-dt).total_seconds(),3)
+                chain.append([delta,why])
+                if delta>=0:summary[why]+=1
+            snapshots=[]
+            for ts,book,yes in db.execute("""SELECT observed_at,book_at,case when json_valid(iol_native_rest_book) then json_extract(iol_native_rest_book,'$.consumer')='exit_reader' else 0 end FROM market_snapshots
+                 where id>(select max(id)-4096 from market_snapshots) and source='PRODUCTION_PAPER' and symbol=? and observed_at between ? and ? order by id desc limit 96""",
+                 (sym,(dt-timedelta(seconds=12)).isoformat(),last.isoformat())):
+                snapshots.append([round((datetime.fromisoformat(ts)-dt).total_seconds(),3),round((datetime.fromisoformat(ts)-datetime.fromisoformat(book)).total_seconds(),3) if book else None,bool(yes)])
+            result.append(dict(symbol=safe(sym),opened=stamp(op),due=stamp(due),closed=stamp(closed),
+                lag=round((last-dt).total_seconds(),3),events=dict(summary),chain=chain[::-1],books=snapshots[::-1]))
+        return result
+    if int(sys.argv[3])==2:observe("exit_latencies",exit_latencies)
     def replay_spot():
         from be_paper_engine import PaperStore, PaperBroker
         from rc6_signal_contracts import register_exact_time
