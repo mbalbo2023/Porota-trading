@@ -1,7 +1,7 @@
-name: RC6 Reconcile FCI pages with one cut and refresh timer evidence READ_ONLY
+name: RC6 Audit PAPER decisions, lineage and full instrument exclusions READ_ONLY
 on:
   push:
-    branches: [audit/rc6-280-integration-20261213]
+    branches: [audit/rc6-285-cert-20261214]
     paths: ['.github/workflows/rc6-dashboard-content-audit.yml']
 
 permissions:
@@ -16,7 +16,7 @@ jobs:
   authenticated-content:
     if: >-
       github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/audit/rc6-280-integration-20261213' &&
+      github.ref == 'refs/heads/audit/rc6-285-cert-20261214' &&
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
@@ -35,12 +35,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-13
+          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-14
           test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 34c75ccf6c31b198720ec7c2f322747742ca6f27
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = a427b96ffbb91a970fe7a264b0aeb8d69993f128
           gh run download 49181070987 --name porota-runtime-49181070987-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Reconcile all FCI rows from one model cut and inspect scheduler evidence
+      - name: Reconcile per-key eligibility, admission clocks and learning
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -56,11 +56,11 @@ jobs:
             PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
           done
           exit "$result"
-      - name: Publish aggregate counts and receipt consistency
+      - name: Publish sanitized instrument and decision matrix
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
           name: rc6-eod-${{ github.run_id }}
           path: ${{ runner.temp }}/evidence/
-          retention-days: 3
+          retention-days: 30
           if-no-files-found: error
