@@ -1,4 +1,4 @@
-name: RC6 289 inspect installed release and scalping audit checkpoint READ_ONLY
+name: RC6 289 confirm second checkpoint and repo sweep under pause READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -38,7 +38,7 @@ jobs:
           test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-14
           test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 87de37c3d819ed829b40972f26a195f02c4e9988
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = f35d0e001461576519290b7dbb8f2f36bd07ff95
-          gh run download 49365212143 --name porota-runtime-49365212143-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          gh run download 49365212143 --name porota-runtime-49365212143-2 --dir "$RUNNER_TEMP/rc6-attestation"
 
       - name: Cross-check scheduler, scanner and PAPER evidence
         env:

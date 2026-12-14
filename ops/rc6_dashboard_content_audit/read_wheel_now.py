@@ -285,6 +285,41 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     if int(sys.argv[3])==7:
         observe("catalog_timestamps",catalog_timestamps)
         observe("option_clock",option_clock)
+    def scalp_window():
+        events=[]
+        reasons=Counter()
+        families=Counter()
+        errors=[]
+        low=datetime.fromisoformat(marker["recorded_at"])
+        for rowid,at,done,n,raw in db.execute("""select rowid,attempted_at,completed_at,evaluated_count,
+            case when length(detail)<=32768 then detail end from intraday_scalping_iol_cycles
+            order by rowid desc limit 320"""):
+            if datetime.fromisoformat(at)<low:continue
+            if time.monotonic()>deadline-.2:
+                errors.append("TIME")
+                break
+            if not raw:
+                errors.append(rowid)
+                continue
+            v=json.loads(raw)
+            def tag(k):
+                x=v.get(k)
+                return hashlib.sha256(str(x).encode()).hexdigest()[:16] if x else None
+            variants=v.get("variant_results") or []
+            for case in variants:
+                key=case.get("identity")
+                if isinstance(key,list) and len(key)==5:
+                    reasons[(safe(key[1]),safe(case.get("result")),safe(case.get("admission_result")))]+=1
+            for key in v.get("evaluated") or []:
+                if isinstance(key,list) and len(key)==5:families[safe(key[1])]+=1
+            events.append([rowid,stamp(at),stamp(done),n,safe(v.get("limit_source")),
+                safe(v.get("capacity_reason")),v.get("batch_limit"),v.get("measured_safe_limit"),
+                v.get("shadow_prioritized_count"),v.get("fresh_count"),v.get("dispatched_count"),
+                v.get("deferred_count"),v.get("incomplete"),tag("capacity_evidence_digest"),
+                tag("live_capacity_evidence_digest"),safe(v.get("reason"))])
+        return dict(since=low.isoformat(),events=events[::-1],errors=errors,
+                    evaluated_by_family=dict(families),variants=[[*k,n] for k,n in reasons.items()])
+    if int(sys.argv[3])==7:observe("scalp_window",scalp_window)
     def exit_rpcs():
         since=stamp(marker["recorded_at"])
         last=db.execute("SELECT max(id) from paper_events").fetchone()[0] or 0
@@ -389,6 +424,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             q["dispatched"]=dict(Counter(safe(z.get("priority")) for z in scan["outcomes"] if z.get("read_started")))
             q["precluded"]=dict(Counter(safe(z.get("budget_cause")) for z in scan["outcomes"] if z.get("budget_cause")))
             eq=p.get("iol_shadow_selection") or {}
+            q["excluded"]=[[token(y.get("identity")),safe(y.get("state")),safe(y.get("reason"))]
+                for y in (p.get("iol_equity_exclusions") or [])[:64]]
             q["cost"]={k:eq.get(k) for k in "eligible_candidates priority_room pinned_slots pinned_equity_slots reserved_slots measured_limit excluded_by_reason".split()}
             q["warm_families"]=dict(Counter(safe(y[1]) for y in p.get("warm",[])))
             q["warm_changes"]=dict(Counter(safe(y[1]) for y in p.get("confirmed_warm",[])))
@@ -434,18 +471,40 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         fills = []
         for a in db.execute("""SELECT f.id,f.filled_at,f.side,f.quantity,f.price,f.costs,p.symbol,p.asset_class,
                   p.market,p.currency,p.settlement,p.status,p.close_reason,p.net_pnl,
-                  CASE WHEN json_valid(p.features_json) THEN json_extract(p.features_json,'$.execution_style') END
+                  CASE WHEN json_valid(p.features_json) THEN json_extract(p.features_json,'$.execution_style') END,
+                  CASE WHEN json_valid(p.features_json) THEN json_extract(p.features_json,'$.contract_cash_multiplier') END,
+                  p.gross_pnl, p.entry_cost, p.exit_cost, p.opened_at, p.closed_at
                FROM paper_fills f LEFT JOIN paper_positions p ON p.paper_id=f.paper_id AND p.source=f.source
                WHERE f.id BETWEEN 379 AND 635 AND f.source='PRODUCTION_PAPER'
                AND julianday(f.filled_at) >= julianday(?) AND julianday(f.filled_at) <= julianday(?)
                ORDER BY f.id LIMIT 257""", (lo,now.isoformat())):
-            fills.append([a[0],datetime.fromisoformat(a[1]).isoformat(),safe(a[2]),*a[3:6],*map(safe,a[6:13]),a[13],safe(a[14])])
+            fills.append([a[0],datetime.fromisoformat(a[1]).isoformat(),safe(a[2]),*a[3:6],*map(safe,a[6:13]),a[13],safe(a[14]),
+                *[safe(str(v)) if v is not None else None for v in a[15:19]],stamp(a[19]),stamp(a[20])])
             if end():
                 result["incomplete"].append("FILLS_DEADLINE")
                 break
         if db.execute("SELECT 1 FROM paper_fills WHERE id>635 LIMIT 1").fetchone():
             result["incomplete"].append("FILLS_ID_RANGE")
         result["fills"] = fills
+        candidates=[]
+        for ts,sym,family,market,cur,term in db.execute("""SELECT evaluated_at,symbol,asset_class,market,currency,settlement
+              FROM scalping_candidates INDEXED BY idx_shadow_candidate_evaluated_jd WHERE julianday(evaluated_at)
+              BETWEEN julianday(?) AND julianday(?) AND action='BUY_CANDIDATE' ORDER BY julianday(evaluated_at) LIMIT 64""",
+              (lo,now.isoformat())):
+            decision=":".join(["SCALPING",sym,family,market,cur,term,ts])
+            receipt=db.execute("""SELECT d.id,d.decided_at,g.final_result,substr(g.reason,1,120)
+                 FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON d.decision_key=g.decision_key
+                 WHERE d.decision_key=? and d.source='PRODUCTION_PAPER'""",(decision,)).fetchone()
+            match=None
+            if receipt:
+                code=receipt[3] or ""
+                buckets=("portón patrimonial","ya existe","posición abierta","portón técnico","saldo","exposición",
+                        "caja","stop","costo","riesgo","límite","recompra","enfriamiento","instrumento","operación",
+                        "señal","ganancia","spread","pérdida","bloqueo","liquidez","capital","precio","horario")
+                match=[receipt[0],stamp(receipt[1]),safe(receipt[2]),safe(receipt[3]),
+                       [k for k in buckets if k in code.lower()]]
+            candidates.append([stamp(ts),safe(sym),safe(family),safe(cur),safe(term),match])
+        result["scalp_buys"]=candidates
         # Each evaluated candidate is recorded separately from its later PAPER authorization.
         scalp = Counter()
         if not end():
@@ -484,6 +543,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 result["incomplete"].append("DECISIONS_DEADLINE")
                 break
             i,key,sym,action,gate,reason,match=row
+            if action=="SELL" and re.fullmatch(r"FI_SELL:[a-f0-9]{64}",key):
+                k=db.execute("""SELECT json_extract(features_json,'$.fixed_income_market_sale.identity')
+                       FROM paper_decisions WHERE id=? AND json_valid(features_json)""",(i,)).fetchone()
+                exact=json.loads(k[0]) if k and k[0] else []
+                if len(exact)==5 and exact[0]==sym and exact[1] in ("BONOS","LETRAS","OBLIGACIONES"):
+                    agg[(*map(safe,exact),"FIXED_INCOME_ANALYTICS","SELL",safe(gate),safe(reason),match)]+=1
+                    continue
             parts=key.split(":",6)
             if len(parts)!=7 or parts[1]!=sym:
                 bad+=1
@@ -585,7 +651,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         audit=(snap.get("caucion_observations") or {}).get("ARS") or {}
         terms=[dict(days=z.get("term_days") if type(z.get("term_days")) is int else None,
                     checked=stamp(z.get("checked_at")),status=safe(z.get("status")),
-                    reason=safe(z.get("book_reason")),bid=z.get("bid") is True, ask=z.get("ask") is True)
+                    reason=safe(z.get("book_reason")),resolution=safe(z.get("first_level_resolution")),
+                    bid=z.get("bid") is True, ask=z.get("ask") is True)
                for z in audit.get("terms",[])[:12] if isinstance(z,dict)]
         return dict(cut=now.isoformat(),attempt_at=stamp(audit.get("cycle_at")),terms=terms,state=safe(snap.get("section_states",{}).get("caucion:ARS")),reference=when,
                     qualified=len(offers),holds=list(map(safe,holds))[:15],attempts=attempts,
@@ -793,6 +860,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     safe(m.get("reason")),safe(m.get("first_veto")),z.get("STRATEGY_ELIGIBLE"),z.get("TRADEABLE"),
                     z.get("SIGNAL_READY")])
             result["engines"][name]=dict(cohort_size=len(cohort),by_family=dict(Counter(x[0][1]for x in cohort if x[0])),
+                selected_keys=[list(map(safe,k)) for k in sorted(exact)[:40]],
+                selected_telemetry=[x for x in cohort if x[1]][:40],
                 selected_by_family=dict(Counter(safe(x[1])for x in exact)),
                 eligibility_by_family=dict(Counter(x[0][1]for x in cohort if x[0] and x[-3] and x[-2])),
                 exclusions=dict(Counter(x[5] or x[4] or "NONE" for x in cohort if not x[1])),capacity=cap(engine.get("capacity") or {}),count=len(selected),
@@ -990,7 +1059,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [0,1,2,6,7]:
+        for top in [0,1,2,4,5,7]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
@@ -1086,7 +1155,7 @@ def main():
         source += f"\n{label}={value!r}\n"
     assert coordinates["deployment_sha"] == "87de37c3d819ed829b40972f26a195f02c4e9988" and coordinates["source_tree"] == "f35d0e001461576519290b7dbb8f2f36bd07ff95"
     assert coordinates["source_sha"] == "5c702bef7af1d696e5ebf9fe05eb3b965ce905f0" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:74cbdc5c075eaf53c4d611dab0b35fa79cc4e674d25615d1cda57d61d9886b0b" and coordinates["attempt"]=="49365212143-1"
+    assert coordinates["image_id"] == "sha256:74cbdc5c075eaf53c4d611dab0b35fa79cc4e674d25615d1cda57d61d9886b0b" and coordinates["attempt"]=="49365212143-2"
     from datetime import datetime
     installed=datetime.fromisoformat(coordinates["deployment_phases"]["physical_installation"]["observed_at"]).isoformat()
     source += f"\nINSTALLED={installed!r}\n"
