@@ -1,4 +1,4 @@
-name: RC6 Complete bounded BBAR and BMA paths and contrast specialized clocks READ_ONLY
+name: RC6 Verify deployed admission, accounting, native clocks and stream coverage READ_ONLY
 on:
   push:
     branches: [audit/rc6-285-cert-20261214]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 34c75ccf6c31b198720ec7c2f322747742ca6f27
+          ref: bfeaf6bec2c87694656ce8203cfd67aead0e228f
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,11 +36,11 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-14
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 34c75ccf6c31b198720ec7c2f322747742ca6f27
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = a427b96ffbb91a970fe7a264b0aeb8d69993f128
-          gh run download 49181070987 --name porota-runtime-49181070987-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = bfeaf6bec2c87694656ce8203cfd67aead0e228f
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = fd386d15c451ec2a49f9fd7b2d93101b0855d949
+          gh run download 49210393429 --name porota-runtime-49210393429-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Check complete retained bids and strict decision chronology
+      - name: Compare admission, market references and published learning with native receipts
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -51,7 +51,7 @@ jobs:
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
           result=0
-          for mode in inspect; do
+          for mode in inspect panel; do
             echo "Checking $mode"
             PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
           done
