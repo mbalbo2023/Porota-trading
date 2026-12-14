@@ -515,6 +515,9 @@ def _collect_caucion_reference(client, collection, states, clocks, errors, *, cu
             observations[currency] = {"currency": currency, "side": "COLOCADORA",
                                       "cycle_at": clock, "status": states.get(key),
                                       "terms": details.get("terms", []), "entry_authority": False}
+            cause = details.get("failure")
+            if isinstance(cause, str) and re.fullmatch("(TERMS|BOOK)_(AUTH|RATE_LIMIT|SERVER|UNVERIFIED)", cause):
+                observations[currency]["failure"] = cause
     return False
 
 

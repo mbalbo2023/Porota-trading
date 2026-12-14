@@ -20,6 +20,41 @@ EXACT = {(k[0], k[1], k[4]): k for k in KEYS}
 A, B, C, D = EXACT
 
 
+@pytest.mark.parametrize("engine", ["SCANNER", "SCALPING"])
+def test_three_completed_cycles_must_match_the_release_generation_and_exact_consumption(engine):
+    from rc6_iol_intraday import SOURCE
+    def measure(rows):
+        return iol_capacity.measured_dispatch(rows, engine=engine, source_sha="b"*40, source_tree="c"*40, now=AT)
+    rows = []
+    for i in (3, 2, 1):
+        start = AT - timedelta(seconds=10*i)
+        receipt = dict(source_sha="b"*40, source_tree="c"*40)
+        if engine == "SCANNER":
+            receipt.update(complete=True, outcomes=[dict(request=A, scanner_turn="ENTRY_EVALUATION",
+                read_started=True, fresh_pair=True, equity_priority=True)],
+                selected={"ACCIONES":1}, reads_started={"ACCIONES":1}, fresh_pairs={"ACCIONES":1})
+            cap = dict(schema=iol_capacity.SCHEMA, provider="IOL_REST", generation=GEN, complete=True,
+                       authenticated=True, subscribed=True, budget={"scanner_batch_limit":2},
+                       equity_dispatch={"promoted_slots":1})
+            receipt = dict(paper_family_scan=receipt, iol_capacity_cycle=cap)
+        else:
+            receipt.update(scan_generation=GEN, source=SOURCE, incomplete=False, attempted_at=start.isoformat(),
+                           cycle_trigger="FULL_SELECTION", batch_limit=2, dispatched_count=1, deferred_count=1,
+                           evaluated=[KEYS[0]], evaluated_count=1, variant_results=[
+                               dict(identity=KEYS[0],result="EVALUATED"),
+                               dict(identity=KEYS[1],result="IOL_SCALPING_BASELINE_DEFERRED")])
+        rows.append((start, start+timedelta(seconds=5), json.dumps(receipt)))
+    proof = measure(rows)
+    assert not proof["entry_authority"] and len(proof["cycles"]) == 3
+    assert all(c["started"] == 1 and c["families"]["ACCIONES"]["evaluated"] == 1 for c in proof["cycles"])
+    assert measure(rows[:2])["state"] == "NO_VERIFICADO"
+    for old, new in [(GEN, "d"*64), ("b"*40, "d"*40), ("c"*40, "a"*40), ("true", "false" if engine == "SCANNER" else "true")]:
+        if old == new: continue
+        tampered = rows[:]
+        tampered[1] = (*rows[1][:2], rows[1][2].replace(old, new))
+        assert measure(tampered)["state"] == "NO_VERIFICADO"
+
+
 def test_dispatch_counts_actual_reads_not_selected_on_window_and_401():
     plan = {"iol_shadow_priorities": [A, B], "iol_shadow_selection": {"promoted_slots": 2},
             "read_scopes": [{"identity": key, "request": req, "priority": "WARM"} for req, key in EXACT.items()]}
@@ -176,6 +211,18 @@ def test_family_diagnostic_has_no_arbitrary_payload():
     with pytest.raises(IOLRestError, match=FAMILY_ERROR) as exc:
         validate_asset_identity(dict(symbol="AA", market="BCBA", currency="ARS", type="raw\nsecret"), KEYS[0])
     assert exc.value.scanner_evidence == {"mapping": "canonical_family.v1", "source_family": "UNVERIFIED"}
+
+
+def test_reported_depth_units_require_two_sides_and_never_inherit_lot_size():
+    from rc6_iol_market_data import _book_unit
+    d = dict(bids=[dict(price=10, size_unit="SHARES")], asks=[dict(price=11)], units_per_lot=1)
+    assert _book_unit(d, 10, 11) is None
+    d["asks"][0]["size_unit"] = "UNITS"
+    assert _book_unit(d, 10, 11) is None
+    d["asks"][0]["size_unit"] = "SHARES"
+    assert _book_unit(d, 10, 11) == "SHARES"
+    d["size_unit"] = "UNITS"
+    assert _book_unit(d, 10, 11) is None
 
 
 def test_distinct_merv_terms_have_independent_hold_reasons():

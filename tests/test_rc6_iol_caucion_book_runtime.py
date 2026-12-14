@@ -176,6 +176,24 @@ def test_collector_preserves_repo_evidence_per_currency_and_per_attempt(tmp_path
     assert wrapped.repo_observation is None
 
 
+@pytest.mark.parametrize("phase,code,expected", [
+    ("get_caucion_terms", 401, "TERMS_AUTH"), ("get_caucion_rate", 429, "BOOK_RATE_LIMIT"),
+    ("get_caucion_rate", 503, "BOOK_SERVER")])
+def test_caucion_failed_stage_is_explicit_and_preserves_the_circuit(monkeypatch, phase, code, expected):
+    from rc6_iol_market_gateway import IOLGatewayReferenceClient
+    from iol_rest_readonly_rc6 import IOLRestError
+    client = IOLGatewayReferenceClient("unused.db", consumer="collector")
+    def fail(name, args):
+        if name == phase:
+            raise IOLRestError("private", status_code=code)
+        return {"term_days": [1]}
+    monkeypatch.setattr(client, "_read_reference", fail)
+    with pytest.raises(IOLRestError):
+        client.call("get_caucion_rates", {"currency":"ARS"})
+    assert client.repo_observation["failure"] == expected
+    assert "private" not in str(client.repo_observation) and not client.repo_observation["entry_authority"]
+
+
 def test_repo_empty_books_clear_old_quotes_and_explain_every_tenor(monkeypatch):
     from rc6_iol_family_reference import _collect_caucion_reference
     from rc6_iol_market_gateway import IOLGatewayReferenceClient

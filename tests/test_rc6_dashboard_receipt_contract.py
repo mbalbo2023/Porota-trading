@@ -15,6 +15,16 @@ from scripts import rc6_dashboard_playwright_postdeploy as browser
 from tests import test_porota_actions_host as host_fixtures
 
 
+def test_projection_timing_never_credits_or_copies_an_unverified_header():
+    proof = {"response_ms": 870}
+    for header in (None, "unknown", "projection;dur=8712.00", "projection;dur=30.99, store;dur=INVALID"):
+        browser.capture_menu_timing(proof, header)
+        assert proof == {"response_ms": 870}
+    browser.capture_menu_timing(proof, "projection;dur=730.11, store;dur=306.12")
+    assert proof == dict(response_ms=870, server_projection_ms=730.11,
+                         store_query_ms=306.12, outside_projection_ms=139.89)
+
+
 def evidence():
     case = host_fixtures.HostTransportTests()
     case.setUp()

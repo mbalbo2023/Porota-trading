@@ -139,6 +139,20 @@ def scanner_turns(outcomes, plan):
             or row.get("signal_veto") or row.get("gate_veto"))
         counts = by_family[family]
         counts[turn] += 1
+        # Keep the counterfactual on the original request. It never creates
+        # another scanner turn, a native BUY or a successful admission.
+        shadow = row.get("exit_signal_shadow")
+        if isinstance(shadow, dict):
+            observed = (shadow.get("mode") == "SHADOW" and shadow.get("entry_authority") is False
+                        and shadow.get("decision_effect") == "NONE" and shadow.get("state") == "OBSERVED"
+                        and shadow.get("signal") in ("BUY", "HOLD") and row.get("action") == "HOLD")
+            if observed:
+                counts["EXIT_SHADOW_" + shadow["signal"]] += 1
+                if shadow["signal"] == "BUY" and family != "FUTUROS":
+                    state = (shadow.get("sector") or {}).get("state")
+                    counts["EXIT_SHADOW_SECTOR_" + (state if state in ("FAIL", "PASS") else "UNVERIFIED")] += 1
+            else:
+                counts["EXIT_SHADOW_UNVERIFIED"] += 1
         for name, present in (("DECISIONS", row.get("decision_state") == "RECORDED"),
                               ("OBSERVED_BUY", row.get("observed_action") == "BUY"),
                               ("NATIVE_BUY", row.get("action") == "BUY"),

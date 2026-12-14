@@ -759,26 +759,49 @@ def _support_schema(store):
     financial_catalog.init_schema(store)
 
 
-def _health(store, component, state, detail, source, success=False):
+def _health(store, component, state, detail, source, success=False, *, deferred=None):
     checked = now_iso()
     # Scanner health is telemetry, distinct from the current gateway receipt.
     # Keep the transaction and its alert atomic even under writer contention.
     optional = component in {"IOL_REST_AUTH", "IOL_REST_MARKETDATA", "PAPER_FOCUS_COVERAGE",
                              "PAPER_SPOT_PIT_READINESS", "PAPER_SIGNAL_SAMPLING", "PAPER_SIGNAL_ROTATION"}
+    # Only advisory readings from this readiness pass can share the next
+    # successful transaction. Never replay authentication, market or alert state.
+    pending = deferred if deferred is not None and component.startswith("PAPER_") and optional else {}
+    pending.pop(component, None)
+    recovered = []
     try:
         with closing(store.connect()) as c, c:
             if optional:
                 c.execute("PRAGMA busy_timeout=200")
                 c.execute("BEGIN IMMEDIATE")
+            for name, args in pending.items():
+                row = c.execute("SELECT checked_at FROM api_health WHERE component=?", (name,)).fetchone()
+                if row:
+                    try:
+                        if datetime.fromisoformat(row[0]) >= datetime.fromisoformat(args[-1]):
+                            continue
+                    except (TypeError, ValueError, OverflowError):
+                        # Unknown order. Preserve the stored row and continue the live pass.
+                        continue
+                _record_health(c, name, *args)
+                recovered.append((name, args[-1]))
             _record_health(c, component, state, detail, source, success, checked)
     except sqlite3.OperationalError as exc:
         code = getattr(exc, "sqlite_errorcode", None)
         if not optional or not isinstance(code, int) or code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             raise
+        if component in {"PAPER_FOCUS_COVERAGE", "PAPER_SPOT_PIT_READINESS", "PAPER_SIGNAL_SAMPLING"}:
+            pending[component] = (state, str(detail)[:1000], source, success, checked)
         print(json.dumps({"event": "SCANNER_HEALTH_DEFERRED", "component": component,
                           "sqlite_errorcode": code, "observed_at": checked, "persisted": False}),
               file=sys.stderr, flush=True)
         return False
+    pending.clear()
+    for name, at in recovered:
+        print(json.dumps({"event": "SCANNER_HEALTH_PERSISTED", "component": name,
+                          "observed_at": at, "persisted_at": now_iso(), "persisted": True}),
+              file=sys.stderr, flush=True)
     return True
 
 
@@ -2508,7 +2531,7 @@ def _exact_pit_ready_spot_requests(store):
     return tuple(tuple(row) for row in rows)
 
 
-def _publish_focus_health(store, coverage):
+def _publish_focus_health(store, coverage, *, deferred=None):
     missing = "; ".join(
         f"{item['identity'][0]}={item['reason']}" for item in coverage["missing"]
     ) or "ninguno"
@@ -2522,7 +2545,7 @@ def _publish_focus_health(store, coverage):
     # fallo operativo ROJO ni una autorización/veto de nuevas entradas.
     advisory_state = "AMARILLO" if coverage["state"] == "ROJO" else coverage["state"]
     _health(store, "PAPER_FOCUS_COVERAGE", advisory_state, detail,
-            "Catálogo PPI normalizado", success=coverage["state"] == "VERDE")
+            "Catálogo normalizado", success=coverage["state"] == "VERDE", deferred=deferred)
 
 
 def _iol_batch_service(metrics, previous, checked_at, wire_seconds, calls, catalog_ms):
@@ -3180,7 +3203,7 @@ def _publish_economic_shadow_health(store):
 def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trades=(), iol_confirmed=None):
     """Distingue cobertura histórica, presupuesto de señales y PIT exacto."""
     focus = _focus_coverage(store)
-    _publish_focus_health(store, focus)
+    deferred = {}
     from rc6_iol_market_gateway import iol_primary_enabled
     iol = iol_primary_enabled()
     pit_ready = () if iol else _exact_pit_ready_spot_requests(store)
@@ -3196,6 +3219,8 @@ def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trade
         iol_confirmed=iol_confirmed,
     )
     catalog_read_error = active_plan["catalog_status"] == "CATALOG_READ_ERROR"
+    if iol or not active_plan.get("dynamic_selection"):
+        _publish_focus_health(store, focus, deferred=deferred)
     if iol:
         # Static candidates may accumulate signals. Their exact market proof
         # and session GO still belong to the final broker admission.
@@ -3212,7 +3237,7 @@ def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trade
             allow_new_openings=bool(native_ready), state="VERDE" if native_ready else "AMARILLO",
             missing=[{"identity": symbol, "reason": "NATIVE_SIGNAL_WINDOW_NOT_READY"}
                 for symbol in symbols if symbol not in native_ready])
-        _publish_focus_health(store, focus)
+        _publish_focus_health(store, focus, deferred=deferred)
     else:
         # Sólo la capacidad exacta de cada identidad seleccionada puede abrir
         # una señal Spot en fallback. El diagnóstico 4/8 ya no decide GO.
@@ -3232,7 +3257,7 @@ def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trade
             f"Identidades Spot candidatas en lote: {focus['matched_count']}/{focus['configured_count']}; "
             f"fuente {focus['source']}; cobertura histórica 4/8 sin veto; "
             "sesión, fuente, contrato y riesgo siguen por instrumento.",
-            "Catálogo y candidate_identity_v2", success=not iol and bool(focus["matched"]))
+            "Catálogo y candidate_identity_v2", success=not iol and bool(focus["matched"]), deferred=deferred)
     matched_set = set(focus["matched"])
     selected_focus = sum(symbol in matched_set for symbol in symbols)
     feasibility = _sampling_feasibility(
@@ -3255,15 +3280,15 @@ def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trade
         if record_event:
             store.event(reason, json.dumps(feasibility, sort_keys=True))
         _health(store, "PAPER_SIGNAL_SAMPLING", "ROJO",
-                reason + " " + json.dumps(feasibility, sort_keys=True), "Runtime PAPER")
+                reason + " " + json.dumps(feasibility, sort_keys=True), "Runtime PAPER", deferred=deferred)
     else:
         _health(store, "PAPER_SIGNAL_SAMPLING", "VERDE",
                 "Canasta activa con capacidad teórica suficiente; catálogo completo separado: " +
-                json.dumps(feasibility, sort_keys=True), "Runtime PAPER", success=True)
+                json.dumps(feasibility, sort_keys=True), "Runtime PAPER", success=True, deferred=deferred)
     rotation_state = "VERDE" if feasibility["rotation_feasible"] else "AMARILLO"
     _health(store, "PAPER_SIGNAL_ROTATION", rotation_state,
             "Factibilidad rotativa: " + json.dumps(feasibility, sort_keys=True),
-            "Runtime PAPER", success=rotation_state == "VERDE")
+            "Runtime PAPER", success=rotation_state == "VERDE", deferred=deferred)
     return focus, symbols, eligible_total, cursor_before, cursor_after, feasibility
 
 

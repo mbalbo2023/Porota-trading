@@ -1,5 +1,6 @@
 """Read-only PAPER coverage. The two SHADOW selection plans keep their own table."""
 from collections import Counter
+import os
 import re
 
 from rc6_dynamic_universe.iol_coverage import SPECIALIZED_SCANNER_FAMILIES
@@ -56,6 +57,12 @@ def _turns(scan, family, measures):
                                              else "Sin variantes seleccionadas en este corte.")
     status = ("El escáner permitió evaluar entradas. Los permisos se verifican por instrumento." if entries
               else "El escáner no registró evaluaciones de entrada en este corte.")
+    buys, holds, unknown, sector = (_count(turns, name) for name in (
+        "EXIT_SHADOW_BUY", "EXIT_SHADOW_HOLD", "EXIT_SHADOW_UNVERIFIED", "EXIT_SHADOW_SECTOR_FAIL"))
+    if None not in (buys, holds, unknown, sector) and sector <= buys and 0 < buys + holds + unknown <= selected:
+        status += (f" Señal SHADOW bajo veto de salida · favorables {buys}, en espera {holds}, "
+                   f"sin verificar {unknown}. De las favorables, {sector} con límite sectorial. "
+                   "Sin permiso de compra ni turnos adicionales.")
     return " · ".join(f"{k} {v}" for k, v in values.items() if v), status
 
 
@@ -187,6 +194,46 @@ def _details(row):
             f"Consultar claves de {family}</a></details>")
 
 
+def _three_cycles(p):
+    from co_market_sessions_hf6 import byma_paper_spot_open
+    from rc6_dynamic_universe.iol_capacity import measured_dispatch
+    if not byma_paper_spot_open(p.now):
+        return "<p>Los tres ciclos de consumo por motor se verifican en rueda.</p>"
+    parts = []
+    for engine, label, table, query in (
+        ("SCANNER", "Escáner IOL", "universe_cycle_metrics",
+         """SELECT started_at AS a, finished_at AS b, CASE WHEN length(CAST(detail AS BLOB))<=262144
+              THEN detail END AS payload FROM universe_cycle_metrics ORDER BY id DESC LIMIT 3"""),
+        ("SCALPING", "Scalping", "intraday_scalping_iol_cycles",
+         """SELECT attempted_at AS a, completed_at AS b, CASE WHEN length(CAST(detail AS BLOB))<=32768
+              THEN detail END AS payload FROM intraday_scalping_iol_cycles ORDER BY attempted_at DESC LIMIT 12""")):
+        samples = []
+        for row in p.store.query(query) if p.store.columns(table) else ():
+            if engine == "SCALPING" and json_object(row["payload"]).get("cycle_trigger") == "REST_CONFIRMATION":
+                continue
+            samples.append((row["a"], row["b"], row["payload"]))
+            if len(samples) == 3:
+                break
+        summary = measured_dispatch(samples[::-1], engine=engine, now=p.now, source_sha=os.getenv("POROTA_BUILD_SHA"),
+                                    source_tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"))
+        parts.append(f"<strong>{label}</strong>")
+        if summary["state"] != "OBSERVED":
+            parts.append("<p>Faltan tres ciclos completos y conciliados de esta versión y sesión.</p>")
+            continue
+        for sample in summary["cycles"]:
+            detail = []
+            for family, counts in sorted(sample["families"].items()):
+                detail.append(f"{family} · iniciadas {counts['started']}, evaluadas {counts['evaluated']}, "
+                              f"postergadas {counts['deferred']}" +
+                              (f", pares frescos {counts['fresh']}, priorizadas {counts['promoted']}"
+                               if engine == "SCANNER" else ""))
+            parts.append("<p>" + e(f"{clock_text(sample['finished_at'])} · consumo {sample['started']}/{sample['limit']} · "
+                                    + " / ".join(detail)) + "</p>")
+    return ("<section><h3>Últimos tres ciclos · consumo por motor y familia</h3>"
+            "<p>El denominador es el límite del lote de lectura. Cada motor tiene su propio reloj. "
+            "Una evaluación puede terminar en espera.</p>" + "".join(parts) + "</section>")
+
+
 def capacity_panel(p):
     if getattr(p, "market_provider", None) != "IOL_REST":
         return ""
@@ -198,7 +245,7 @@ def capacity_panel(p):
             "Scalping publica su lote por separado. Futuros, cauciones y fondos tienen circuitos propios. "
             "La tabla SHADOW mide los cupos dinámicos de Equity Spot y Scalping. "
             "Los pares frescos acreditan negocio y libro. Cada entrada exige admisión de rueda y controles por instrumento.</p>"
-            + "".join(_details(row) for row in page.rows)
+            + _three_cycles(p) + "".join(_details(row) for row in page.rows)
             + "<nav class='pager' aria-label='Evidencia por motor'>"
             "<a class='button' href='/universo/coverage?channel=claves'>Admisión por instrumento</a>"
             "<a class='button' href='/trading/scalping'>Lote de Scalping</a>"

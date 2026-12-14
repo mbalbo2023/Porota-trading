@@ -91,6 +91,93 @@ def read_cycles(connection, *, through=None):
     return cycles
 
 
+def measured_dispatch(rows, *, engine, source_sha, source_tree, now):
+    """Three consecutive local receipts for display only. No authority to size a batch."""
+    from rc6_iol_intraday import SOURCE as STREAM_SOURCE
+    missing = {"state": "NO_VERIFICADO", "entry_authority": False}
+    if engine not in ("SCANNER", "SCALPING") or len(rows) != _CYCLE_COUNT:
+        return missing
+    try:
+        if not all(fullmatch("[0-9a-f]{40}", s) for s in (source_sha, source_tree)):
+            return missing
+        previous = generation = None
+        records = []
+        for start, end, raw in rows:
+            start, end = stamp(start), stamp(end)
+            if (not start <= end <= now or (now - end).total_seconds() > (_CYCLE_COUNT + 1)*CADENCE_SECONDS
+                    or (previous is not None and (previous > start or (start-previous).total_seconds() > CADENCE_SECONDS))
+                    or not byma_paper_spot_open(start) or not byma_paper_spot_open(end)):
+                return missing
+            previous = end
+            payload = json.loads(raw[raw.index("{"):])
+            families = {}
+            if engine == "SCANNER":
+                scan = payload["paper_family_scan"]
+                capacity = payload["iol_capacity_cycle"]
+                owner = _cycle_owner(capacity)
+                if not all(x is True for x in (scan["complete"], capacity["complete"],
+                                               capacity["authenticated"], capacity["subscribed"])):
+                    return missing
+                budget = _wire_count(capacity["budget"]["scanner_batch_limit"])
+                outcomes = scan["outcomes"]
+                if len({tuple(item["request"]) for item in outcomes}) != len(outcomes):
+                    return missing
+                dispatch = capacity.get("equity_dispatch") or {}
+                for item in outcomes:
+                    count = families.setdefault(item["request"][1], Counter())
+                    count["selected"] += 1
+                    count["started"] += int(item["read_started"] is True)
+                    count["fresh"] += int(item.get("fresh_pair") is True)
+                    count["promoted"] += int(item.get("equity_priority") is True)
+                    count["evaluated"] += int(item["scanner_turn"] == "ENTRY_EVALUATION")
+                    count["deferred"] += int(item["scanner_turn"] in ("NOT_DISPATCHED", "DEFERRED"))
+                if sum(c["promoted"] for c in families.values()) != _wire_count(dispatch.get("promoted_slots", 0)):
+                    return missing
+                for family, counts in families.items():
+                    if (not counts["evaluated"] <= counts["fresh"] <= counts["started"] <= counts["selected"]
+                            or counts["selected"] != _wire_count(scan["selected"][family])
+                            or counts["started"] != _wire_count(scan["reads_started"].get(family, 0))
+                            or counts["fresh"] != _wire_count(scan["fresh_pairs"].get(family, 0))):
+                        return missing
+            else:
+                scan = payload
+                owner = scan["scan_generation"]
+                if (scan["incomplete"] is not False or scan["source"] != STREAM_SOURCE or
+                        scan["cycle_trigger"] != "FULL_SELECTION" or stamp(scan["attempted_at"]) != start):
+                    return missing
+                budget = _wire_count(scan["batch_limit"])
+                checked = set()
+                evaluated = set()
+                for item in scan["variant_results"]:
+                    key = tuple(item["identity"])
+                    if len(key) != 5 or key in checked or key[1] not in EQUITY_FAMILIES:
+                        return missing
+                    checked.add(key)
+                    count = families.setdefault(key[1], Counter())
+                    deferred = item["result"].endswith("_DEFERRED")
+                    count["selected"] += 1
+                    count["started"] += int(not deferred)
+                    count["deferred"] += int(deferred)
+                    if item["result"] == "EVALUATED":
+                        count["evaluated"] += 1
+                        evaluated.add(key)
+                if (evaluated != set(map(tuple, scan["evaluated"])) or len(evaluated) != _wire_count(scan["evaluated_count"])
+                        or sum(c["started"] for c in families.values()) != _wire_count(scan["dispatched_count"])
+                        or sum(c["deferred"] for c in families.values()) != _wire_count(scan["deferred_count"])):
+                    return missing
+            if (not fullmatch("[0-9a-f]{64}", owner) or (generation and generation != owner)
+                    or (scan["source_sha"], scan["source_tree"]) != (source_sha, source_tree)):
+                return missing
+            generation = owner
+            used = sum(c["started"] for c in families.values())
+            if used > budget:
+                return missing
+            records.append(dict(finished_at=end.isoformat(), limit=budget, started=used, families=families))
+        return {"state": "OBSERVED", "cycles": records, "entry_authority": False}
+    except (TypeError, ValueError, OverflowError, AttributeError, KeyError, IndexError, RecursionError):
+        return missing
+
+
 def _wire_count(value):
     if type(value) is not int or value < 0:
         raise ValueError("IOL_CAPACITY_WIRE_COUNTER_INVALID")

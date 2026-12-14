@@ -120,6 +120,41 @@ def _production(path, *, payload=None, available=CUT):
                            (_sessions()[0], _sessions()[-1], available, json.dumps(payload if payload is not None else _payload())))
 
 
+def test_exact_iol_trade_activity_and_depth_never_manufacture_daily_volume(tmp_path):
+    path = _make_database(tmp_path/"native.db")
+    _books(path)
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+          ALTER TABLE market_snapshots ADD COLUMN metadata_source TEXT;
+          ALTER TABLE market_snapshots ADD COLUMN iol_trade_evidence TEXT;
+          ALTER TABLE market_snapshots ADD COLUMN trade_at TEXT;
+          ALTER TABLE market_snapshots ADD COLUMN last TEXT;
+          ALTER TABLE market_snapshots ADD COLUMN last_kind TEXT;
+          CREATE INDEX idx_snapshot_trade_window ON market_snapshots(symbol,asset_class,settlement,currency,market,
+             julianday(trade_at),julianday(substr(trade_at,1,10)),id) WHERE trade_at IS NOT NULL;
+        """)
+        for i, at, book in db.execute("SELECT id,observed_at,book_at FROM market_snapshots").fetchall():
+            proof = dict(identity=list(preopen.identity(A)), gateway_generation="c"*64,
+                         trade_at=book, received_at=book, quote_received_at=at, price="100", day_nominals="512",
+                         depth_basis=dict(source="IOL_REST_DEPTH_SIZE_UNIT", unit="SHARES", digest="d"*64,
+                                          book_at=book, received_at=at, bid_size="20", ask_size="30"))
+            if i == 1: proof["identity"][-1] = "INMEDIATA"
+            if i == 2: proof["depth_basis"]["ask_size"] = "31"
+            db.execute("""UPDATE market_snapshots SET metadata_source='IOL_REST', trade_at=book_at,
+                        last='100',last_kind='TRADE',iol_trade_evidence=? WHERE id=?""",(json.dumps(proof), i))
+    inputs = _read(path)
+    assert Counter(row["depth_unit"] for row in inputs["preopen_observations"]) == {"SHARES":1,"NO_VERIFICADO":2}
+    assert inputs["quality"]["status"] == "NO_VERIFICADO"
+    witness, = inputs["history"]
+    assert witness["activity_only"] and "volume" not in witness and "trades" not in witness
+    assert preopen.identity(witness) == preopen.identity(A)
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE market_snapshots SET observed_at=? WHERE id=3", (AS_OF,))
+    assert not _read(path)["history"]
+    _production(path)
+    assert len(_read(path)["history"]) == 20
+
+
 def test_book_lookup_bounds_the_existing_receipt_index_on_both_sides(tmp_path):
     source = _make_database(tmp_path/"trading.db")
     _books(source)

@@ -150,6 +150,79 @@ def running(pool):
         assert not worker.is_alive()
 
 
+@pytest.mark.parametrize("rejected", ["subscribe", "unsubscribe", None])
+def test_extra_depth_subscription_never_acks_or_retires_a_trade(monkeypatch, rejected):
+    key = catalogue(1)[0]
+    market = Market()
+    old = Socket.send
+    messages = []
+
+    def send(self, data):
+        request = json.loads(data)
+        if not request.get("order_book"):
+            return old(self, data)
+        assert request["order_book"] == ["|".join(key)]
+        assert not request["quotes"] and not request["trades"]
+        messages.append(request["action"])
+        if request["action"] == rejected:
+            self.receive_error(403)
+            if rejected == "unsubscribe":
+                # An already queued depth frame must not repopulate this slot.
+                self.incoming.put(json.dumps(dict(type="B", code=200, msg={})))
+                self.publish("|".join(key))
+        elif request["action"] == "unsubscribe":
+            self.receive_success("Unsubscribed")
+        else:
+            book = json.dumps({"type":"B", "code":200, "msg": dict(
+                S=key[0], M=key[1], T=key[2], D=AT.isoformat(),
+                V=[dict(T="BID", N=1, X=2, P=100), dict(T="OFFER", N=1, X=2, P=101)])})
+            self.incoming.put(book)
+            self.receive_success("Subscribed")
+            self.incoming.put(book)
+
+    monkeypatch.setattr(Socket, "send", send)
+    monkeypatch.setattr(stream, "SUBSCRIPTION_SYNC_SECONDS", 0.01)
+    pool = stream.IOLTradeStreamPool(lambda: "mock", clock=lambda: RECEIVED, connect=market.connect)
+    pool.sync_market_catalog([key], opened=[key])
+    depth = pool.depth_shadow
+    depth.track({key: (key[0], "BONOS", "BYMA", "ARS", "A-24HS")})
+    with running(pool):
+        wait_for(lambda: depth.metrics()["disabled" if rejected == "subscribe" else "observed"])
+        assert pool.evidence(key) and pool.coverage_metrics()["continuous_subscribed"] == 1
+        assert messages == ["subscribe"]
+        if rejected != "subscribe":
+            assert depth.metrics()["updates"] == 1 and not depth.metrics().get("repeats")
+            depth.track({})
+            wait_for(lambda: messages == ["subscribe", "unsubscribe"])
+            if rejected == "unsubscribe":
+                wait_for(lambda: depth.metrics()["disabled"])
+                wait_for(lambda: depth.metrics().get("late_frames") == 1)
+                assert depth.metrics()["unsubscribe_errors"] == 1
+                assert pool.coverage_metrics()["continuous_subscribed"] == 1
+                assert not depth.metrics()["observed"] and market.open == {0}
+                assert messages == ["subscribe", "unsubscribe"]
+            assert pool.evidence(key)
+    assert market.peak_open == 1 and not depth.metrics()["observed"]
+
+
+def test_reconnect_clock_ends_at_a_real_subscription_ack_and_resets_on_token(monkeypatch):
+    token = ["first"]
+    pool = stream.IOLTradeStreamPool(lambda: token[0], clock=lambda: RECEIVED)
+    pool.sync_market_catalog(catalogue(1))
+    pool._socket_authenticated(0, "first")
+    pool._connection_closed(0, "first", stream.StreamError(500))
+    assert pool._reconnect_started
+    pool._reconnect_started[0] -= 1.5
+    pool._socket_authenticated(0, "first")
+    assert "ws_resubscriptions" not in pool.coverage_metrics()
+    pool._subscription_restored(0, "first")
+    pool._subscription_restored(0, "first")
+    result = pool.coverage_metrics()
+    assert result["ws_resubscriptions"] == 1 and result["ws_last_resubscribe_ms"] >= 1500
+    token[0] = "second"
+    assert "ws_resubscriptions" not in pool.coverage_metrics()
+
+
 def test_duplicate_trade_keeps_first_socket_observation():
     market = Market()
     clock = [RECEIVED]

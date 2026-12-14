@@ -242,6 +242,7 @@ class Store(AbstractContextManager):
         self.schema = {}
         self.errors = []
         self.query_count = 0
+        self.query_seconds = 0.0
         self.trace = trace
 
     def __enter__(self):
@@ -268,11 +269,14 @@ class Store(AbstractContextManager):
         self.query_count += 1
         if self.connection is None:
             return []
+        start = time.perf_counter()
         try:
             return [dict(row) for row in self.connection.execute(sql, params)]
         except sqlite3.Error:
             self.errors.append("QUERY_UNAVAILABLE")
             return []
+        finally:
+            self.query_seconds += time.perf_counter() - start
 
     def columns(self, table):
         if table not in TABLE_FIELDS:

@@ -509,6 +509,22 @@ def audit_row_details(page, deadline):
 
 
 
+def capture_menu_timing(proof, header):
+    """Only record aggregate durations, never the upstream header or query text."""
+    if not isinstance(header, str) or len(header) > 128:
+        return
+    match = re.fullmatch(r"projection;dur=(\d{1,7}\.\d{2})(?:, store;dur=(\d{1,7}\.\d{2}))?", header)
+    if not match:
+        return
+    total = float(match[1])
+    if total > proof["response_ms"] + 1:
+        return
+    proof["server_projection_ms"] = total
+    proof["outside_projection_ms"] = round(max(0, proof["response_ms"] - total), 2)
+    if match[2] and float(match[2]) <= total:
+        proof["store_query_ms"] = float(match[2])
+
+
 def click_document(page, link, target, proof):
     # A slow projection must not consume the pointer-action timeout. Listen to
     # the main-frame GET before clicking, then wait for that document to load.
@@ -526,6 +542,7 @@ def click_document(page, link, target, proof):
         response = observed.value
         proof["get_status"] = response.status
         proof["response_ms"] = round((time.monotonic() - start) * 1000)
+        capture_menu_timing(proof, getattr(response, "headers", {}).get("server-timing"))
         proof["stage"] = "DOCUMENT_COMMIT"
     # An href may reload the current URL. Only the new main-frame commit is
     # allowed to satisfy this load-state check.
