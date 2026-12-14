@@ -1,4 +1,4 @@
-name: RC6 291 trace the eight unsuperseded pairs after coverage returns READ_ONLY
+name: RC6 291 replay sector capacity for the eight remaining observations READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

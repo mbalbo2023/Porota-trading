@@ -1814,6 +1814,39 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     assert out["seen"]<65
             return result
         observe("eventual_review",eventual_review)
+    if int(sys.argv[3])==33:
+        def exposure_replay():
+            # Only the sector policy. No writes, replayed orders, price
+            # substitution, or assumption that the other gates passed.
+            import ck_policy_gate_hf6 as policy
+            import es_policy_context_rc6 as ctx
+            result=[]
+            cols="symbol,asset_class,market,currency,settlement"
+            for decision,ids in [(140575,[382466,382488]),(141039,[383714,383737,383738,383739,383760,383772])]:
+                f=json.loads(db.execute("""select features_json from paper_decisions where id=? and
+                    source='PRODUCTION_PAPER' and length(features_json)<=262144""",(decision,)).fetchone()[0])
+                g=f.get("signal_exit_admission") or f["exit_admission"]
+                assert g["reader_state"]=="READY" and g["supervisor_state"]=="RUNNING"
+                t=datetime.fromisoformat(g["reader_heartbeat_at"])
+                held=[dict(m)for m in db.execute("SELECT "+cols+""" FROM paper_positions
+                      WHERE rowid>(SELECT max(rowid)-128 FROM paper_positions) AND source='PRODUCTION_PAPER'
+                      AND julianday(opened_at)<=julianday(?) AND julianday(closed_at)>julianday(?) LIMIT 3""",(t.isoformat(),t.isoformat()))]
+                assert len(held)==2
+                items={i:dict(db.execute("SELECT "+cols+" FROM market_snapshots WHERE id=? and source='PRODUCTION_PAPER'",(i,)).fetchone())for i in ids}
+                symbols={m['symbol'] for m in held+list(items.values())}
+                sectors_now=ctx._explicit_sector_map(db,symbols=symbols,at=t)
+                resolved=[ctx._candidate_mapping(sectors_now,x) or {} for x in held]
+                obs=ctx.sector_observation(resolved)
+                assert not obs["unmapped_positions"]
+                tests=[]
+                for i,m in items.items():
+                    mapping=ctx._candidate_mapping(sectors_now,m)or{}
+                    check=policy.sector_verdict(obs,mapping.get("sector"))
+                    tests.append([i,list(map(safe,m.values())),safe(mapping.get("resolution")),safe(check["reason"]),check.get("open_positions")])
+                result.append(dict(time=t.isoformat(),held=[list(map(safe,m.values()))for m in held],checks=tests))
+            cfg=policy.active_policies()
+            return dict(tests=result,authority=safe(cfg["sector_concentration"]),limit=cfg["sector_limit"],mode="DIAGNOSTIC_ONLY")
+        observe("exposure_replay",exposure_replay)
     if int(sys.argv[3])==5:observe("ranking_proof",ranking_proof)
     if int(sys.argv[3])==4:observe("live_history",live_history)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -1933,7 +1966,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [32]:
+        for top in [33]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
