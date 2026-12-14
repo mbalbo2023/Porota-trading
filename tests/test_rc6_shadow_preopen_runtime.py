@@ -1,4 +1,5 @@
 """Real SQLite contracts for the causal read-only SHADOW preopen bridge."""
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from contextlib import contextmanager
 import json
@@ -117,6 +118,82 @@ def _production(path, *, payload=None, available=CUT):
     with sqlite3.connect(path) as connection:
         connection.execute("INSERT INTO production_history VALUES('A','ACCIONES','A-24HS',?,?,?,20,?)",
                            (_sessions()[0], _sessions()[-1], available, json.dumps(payload if payload is not None else _payload())))
+
+
+def test_book_lookup_bounds_the_existing_receipt_index_on_both_sides(tmp_path):
+    source = _make_database(tmp_path/"trading.db")
+    _books(source)
+    with sqlite3.connect(source) as c:
+        c.execute("CREATE INDEX idx_shadow_snapshot_observed_jd ON market_snapshots(julianday(observed_at),id)")
+        # Enough unrelated rows to fail a full scan under the instruction budget.
+        c.execute("""WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<20000)
+                     INSERT INTO market_snapshots(id,observed_at,book_at)
+                     SELECT 3+n, '2026-09-30T13:30:00Z','2026-09-30T13:30:00Z' FROM seq""")
+        c.execute("PRAGMA query_only=ON")
+        c.row_factory = sqlite3.Row
+        # Counts VM work, independently of the CI machine's wall clock.
+        c.set_progress_handler(lambda: 1, 10000)
+        quality = {"source_rows_read": {}, "truncated_sources": []}
+        rejected = Counter()
+        records = preopen._read_books(c, {"market_snapshots"},
+              preopen._identity_indexes(CATALOG, CATALOG), set(_sessions()),
+              datetime.fromisoformat(CUT), quality, rejected, 50000)
+        assert len(records) == quality["source_rows_read"]["market_snapshots"] == 3
+        assert rejected == {"DEPTH_UNIT_NO_VERIFICADO": 3}
+
+
+def test_indexed_preopen_keeps_cut_clock_order_and_rejects_reversed_clocks(tmp_path):
+    source = _make_database(tmp_path/"trading.db")
+    _books(source, explicit_units=True)
+    with sqlite3.connect(source) as c:
+        c.execute("UPDATE market_snapshots SET observed_at=?,book_at=? WHERE id=1",
+                  ("2026-10-02T16:45:05-03:00", "2026-10-02T19:45:05Z"))
+        c.execute("UPDATE market_snapshots SET observed_at=? WHERE id=2", (CUT,))
+        c.execute("UPDATE market_snapshots SET observed_at=? WHERE id=3", ("2026-10-02T19:59:53Z",))
+    legacy = _read(source)
+    with sqlite3.connect(source) as c:
+        c.execute("CREATE INDEX idx_shadow_snapshot_observed_jd ON market_snapshots(julianday(observed_at),id)")
+    indexed = _read(source)
+    assert indexed == legacy
+    assert len(indexed["preopen_observations"]) == 2
+    assert indexed["quality"]["rejected_inputs"]["SOURCE_CLOCK_ORDER_INVALID"] == 1
+
+
+def test_history_seek_keeps_exact_term_and_does_not_scan_unrelated_versions(tmp_path):
+    history = tmp_path/"history.db"
+    _history(history)
+    with sqlite3.connect(history) as c:
+        # Non-matching terms must not consume the limited output of the reader.
+        fields = [v[1] for v in c.execute("PRAGMA table_info(history_versions_v2)") if v[1] != "id"]
+        projection = ",".join("'UNKNOWN'" if name == "settlement" else name for name in fields)
+        c.execute(f"INSERT INTO history_versions_v2 ({','.join(fields)}) SELECT {projection} FROM history_versions_v2")
+        projection = ",".join("'OTHER'||seq.n" if name == "symbol" else name for name in fields)
+        c.execute(f"""WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<12000)
+                    INSERT INTO history_versions_v2 ({','.join(fields)})
+                    SELECT {projection} FROM history_versions_v2 CROSS JOIN seq WHERE id=1""")
+        c.execute("PRAGMA query_only=ON")
+        c.row_factory = sqlite3.Row
+        c.set_progress_handler(lambda: 1, 15000)
+        quality = {"source_rows_read": {}, "truncated_sources": []}
+        # Currency siblings share a seek. They do not grant an ambiguous match.
+        catalog = [A, {**A, "currency": "USD"}]
+        records = preopen._read_history_versions(c, {"history_versions_v2"},
+            preopen._identity_indexes(catalog, catalog), _sessions(), datetime.fromisoformat(CUT),
+            quality, Counter(), 20)
+        assert len(records) == quality["source_rows_read"]["history_versions_v2"] == 20
+        assert not quality["truncated_sources"]
+        assert all((r["currency"], r["settlement"]) == ("ARS", "A-24HS") for r in records)
+
+
+def test_unindexed_history_preserves_valid_results(tmp_path):
+    trading = _make_database(tmp_path/"trading.db")
+    history = tmp_path/"history.db"
+    _history(history)
+    before = _read(trading, history)
+    with sqlite3.connect(history) as c:
+        c.execute("DROP INDEX idx_history_versions_v2_identity")
+    after = _read(trading, history)
+    assert before["history"] == after["history"] and len(after["history"]) == 20
 
 
 def test_history_store_real_versions_feed_frozen_rank_and_keep_full_catalogue(tmp_path):
