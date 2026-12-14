@@ -1642,6 +1642,74 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             score=max(Decimal(0),min(Decimal(1),Decimal("0.5")+(short/long-1)*40-spread*10))
             return dict(result,score=str(score),skip="SPREAD" if spread>Decimal("0.02") else "SCORE" if score<target else "UNVERIFIED")
         observe("jpm_signal",jpm_signal)
+    if int(sys.argv[3]) in (28,29,30):
+        def book_turnover():
+            from datetime import timedelta
+            positions=db.execute("""SELECT paper_id,symbol,asset_class,market,currency,settlement,opened_at,closed_at
+                  FROM paper_positions WHERE rowid>(SELECT max(rowid)-128 FROM paper_positions)
+                   AND source='PRODUCTION_PAPER' AND opened_at>=? AND opened_at<? AND asset_class='BONOS' ORDER BY opened_at LIMIT 7""",
+                  (start,end)).fetchall()
+            assert len(positions)==6
+            group=(int(sys.argv[3])-28)*2
+            results=[]
+            for pid,sy,family,market,cur,term,op,closed in positions[group:group+2]:
+                a,b=map(datetime.fromisoformat,(op,closed))
+                key=(sy,family,market,cur,term)
+                prior=defaultdict(set)
+                during=defaultdict(set)
+                counts=Counter()
+                previous={}
+                for i,t,book,trade,bid,ask,bs,sz,native in db.execute("""SELECT id,observed_at,book_at,trade_at,bid,ask,bid_size,ask_size,
+                      case when length(iol_native_rest_book)<=18000 then iol_native_rest_book end
+                     FROM market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd
+                     WHERE julianday(observed_at) between julianday(?) and julianday(?)
+                     AND symbol=? and asset_class=? and market=? and currency=? and settlement=?
+                     AND metadata_source='IOL_REST' and source='PRODUCTION_PAPER'
+                     ORDER BY julianday(observed_at),id LIMIT 2049""",((a-timedelta(minutes=10)).isoformat(),closed,*key)):
+                    counts["rows"]+=1
+                    if time.monotonic()>deadline-.05:raise TimeoutError
+                    at=datetime.fromisoformat(t)
+                    if not native or not book or not a-timedelta(minutes=10)<=at<=b:
+                        counts["missing"]+=1
+                        continue
+                    raw=json.loads(native)
+                    assert raw["identity"]==list(key)
+                    g=raw["session_fingerprint"]
+                    ts=datetime.fromisoformat(book)
+                    assert ts==datetime.fromisoformat(raw["depth"]["last_updated"].replace("Z","+00:00"))
+                    if at<a and raw["consumer"]=="scanner":
+                        prior[g].add(ts)
+                        counts["before"]+=1
+                        counts["trade_match"]+=int(bool(trade) and ts==datetime.fromisoformat(trade))
+                        counts["last_age_ms"]=round(1000*(at-ts).total_seconds())
+                    if at<a or raw["consumer"]!="exit_reader":continue
+                    counts["exit"]+=1
+                    during[g].add(ts)
+                    point=tuple(map(Decimal,(bid,ask,bs,sz)))
+                    if g in previous:
+                        last_t,last_point,last_digest=previous[g]
+                        counts["older"]+=int(ts<last_t)
+                        if ts==last_t:
+                            counts["same_clock"]+=1
+                            counts["same_clock_top_changed"]+=int(point!=last_point)
+                            counts["same_clock_payload_changed"]+=int(raw["raw_depth_sha256"]!=last_digest)
+                        else:
+                            counts["renewed"]+=1
+                            counts["renewed_top_changed"]+=int(point!=last_point)
+                    previous[g]=(ts,point,raw["raw_depth_sha256"])
+                assert counts["rows"]<2049
+                reasons=Counter()
+                for t,k,raw in db.execute("""SELECT event_at,event_type,substr(detail,1,350) FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                        WHERE event_type='EXIT_BOOK_ERROR' and julianday(event_at) between julianday(?) and julianday(?)
+                        and paper_id=? order by julianday(event_at) limit 1025""",(op,closed,pid)):
+                    code=re.search(r"\biol_reason=([A-Z0-9_]+)",raw or "")
+                    reasons[safe(code[1]) if code else "OTHER"]+=1
+                gaps=[(y-x).total_seconds() for vals in during.values() for x,y in zip(sorted(vals),sorted(vals)[1:])]
+                results.append(dict(symbol=safe(sy),opened=stamp(op),prior_generations=len(prior),generations=len(during),
+                             before_clocks=sum(map(len,prior.values())),during_clocks=sum(map(len,during.values())),counts=counts,
+                             max_gap=max(gaps,default=None),over120=sum(x>120 for x in gaps),errors=reasons))
+            return results
+        observe("book_turnover",book_turnover)
     if int(sys.argv[3])==5:observe("ranking_proof",ranking_proof)
     if int(sys.argv[3])==4:observe("live_history",live_history)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -1761,7 +1829,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [22]:
+        for top in [28,29,30]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
