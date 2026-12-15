@@ -252,6 +252,40 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     prior_events=sum(i[1] for i in prefix),sha256=hash_value,
                     runtime_receipt_match=hash_value==sys.argv[7] if sys.argv[7] else None)
     observe("fund_dates",fund_dates)
+    def worker_evidence():
+        assert db.execute("PRAGMA query_only").fetchone()[0]==1
+        item=db.execute("""SELECT event_at,CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END
+                          FROM paper_events WHERE event_type='FCI_PAPER_TICK' ORDER BY rowid DESC LIMIT 1""").fetchone()
+        ticks={}
+        if item:
+            tick=json.loads(item[1])
+            details=tick.get("instrument_results") or []
+            assert tick["real_routes_used"]==[] and all(x.get("real_routes_used")==[] for x in details)
+            ticks=dict(at=stamp(item[0]),evaluated=stamp(tick["evaluated_at"]),match=tick["release"]==sys.argv[1:3],
+                       code=safe(tick.get("code")),classes=len(details),truncated=tick.get("truncated_instruments",0),
+                       skipped=tick.get("unevaluated_instruments"),effects=Counter(safe(x.get("code")) for x in details),
+                       tracked=[[safe(x["symbol"]),safe(x.get("state")),safe(x.get("code")),
+                                 safe(x.get("obligation_clock")),safe(x.get("obligation_nav"))]
+                         for x in details if x.get("symbol") in {"ADBARFA","ADBAICA","CONIOLA","CONRETO","CNXPOPA","ADRDOLA","PRCPPEB"}])
+        worker=db.execute("SELECT heartbeat_at,state FROM candle_worker_state WHERE id=1").fetchone()
+        counts=db.execute("""SELECT count(*),count(CASE WHEN julianday(bar_end) IS NULL THEN 1 END),
+            count(CASE WHEN julianday(bar_end)<=julianday(?) THEN 1 END) FROM candle_dirty""",(now.isoformat(),)).fetchone()
+        owned={}
+        import stat
+        parent=Path("/tmp/.porota-iol-collector")
+        if parent.exists():
+            meta=parent.lstat()
+            owned["private_dir"]=(stat.S_ISDIR(meta.st_mode) and stat.S_IMODE(meta.st_mode)==0o700 and meta.st_uid==os.getuid())
+            if owned["private_dir"]:
+                for label in ("owner.lock","claimed"):
+                    p=parent/label
+                    if p.exists():
+                        m=p.lstat()
+                        owned[label]=(stat.S_ISREG(m.st_mode) and m.st_uid==os.getuid() and m.st_nlink==1
+                                     and stat.S_IMODE(m.st_mode)==0o600 and (label!="claimed" or m.st_size==20))
+        return dict(fund=ticks,candles=dict(hb=stamp(worker[0]),state=safe(worker[1]),dirty=counts[0],
+                   invalid=counts[1],due=counts[2]),collector=owned)
+    observe("worker_evidence",worker_evidence)
     def exposure_now():
         assert db.execute('PRAGMA query_only').fetchone()[0]==1
         EXPOSURES=(("spot","paper_positions","OPEN"),("caucion","paper_cauciones","OPEN"),("future","paper_future_positions","ACTIVE"))
@@ -536,11 +570,16 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "6468dfc60eb33c9adc89bf7d6e84cfc6c37f7168" and coordinates["source_tree"] == "6a88a9f34a0248cf5ddb3d5cd554a70138d2b315"
-    assert coordinates["source_sha"] == "741f9ff2228129bc6b6fef99d8cc7822830c8435" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:73a34180ced00c954f359657ce1b4655375ee51e29feb111258250824bab08da" and coordinates["attempt"]=="49548847414-1"
+    assert coordinates["deployment_sha"] == "31e95cad656c3be87bf43e7d467a70a84284e20b" and coordinates["source_tree"] == "f0ef02737a2aa5f11f2fce6b668cb25d7df2f421"
+    assert coordinates["source_sha"] == "e70120139b224f3ce7bbadbd5c252f5414645e50" and coordinates["real_orders_sent"] == 0
+    assert coordinates["image_id"] == "sha256:cf4b6fb557acede4a5e2f17585913515071b06481dce76989063359022776749" and coordinates["attempt"]=="49637744749-1"
     from datetime import datetime
-    cut=expected=""
+    transfer=coordinates["paper_exit_continuity"]
+    assert transfer["native_prefixes_verified_after_start"] and transfer["writer_reserved_through_retire"]
+    assert transfer["predecessor_source_sha"]=="741f9ff2228129bc6b6fef99d8cc7822830c8435" and transfer["predecessor_attempt"]=="49548847414-1"
+    expected=transfer["native_ledger_sha256"]
+    assert re.fullmatch("[0-9a-f]{64}",expected)
+    cut=datetime.fromisoformat(transfer["checked_at"]).isoformat()
     source += f"\nCUT={cut!r}\nEXPECTED={expected!r}\n"
     installed=datetime.fromisoformat(coordinates["deployment_phases"]["physical_installation"]["observed_at"]).isoformat()
     source += f"\nINSTALLED={installed!r}\n"
@@ -564,10 +603,11 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window")}
+    required={35:("exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
+    if pages.get(35,{}).get("fund_dates",{}).get("runtime_receipt_match") is not True:missing.append("fund_prefixes")
     if missing:print("Pending checks:",",".join(missing))
     return int(bool(missing))
 

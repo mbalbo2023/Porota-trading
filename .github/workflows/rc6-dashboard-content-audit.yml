@@ -1,4 +1,4 @@
-name: RC6 · Prefijos del diario FCI y exposición previa al relevo de 298 READ_ONLY
+name: RC6 · Verificación física del relevo de fondos, velas y custodia en 299 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 6468dfc60eb33c9adc89bf7d6e84cfc6c37f7168
+          ref: 31e95cad656c3be87bf43e7d467a70a84284e20b
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,9 +36,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-15-09|2026-12-15-1[0-8]) ;; *) exit 1 ;; esac
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 6468dfc60eb33c9adc89bf7d6e84cfc6c37f7168
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 6a88a9f34a0248cf5ddb3d5cd554a70138d2b315
-          gh run download 49548847414 --name porota-runtime-49548847414-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 31e95cad656c3be87bf43e7d467a70a84284e20b
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = f0ef02737a2aa5f11f2fce6b668cb25d7df2f421
+          gh run download 49637744749 --name porota-runtime-49637744749-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
       - name: Cross-check scheduler, scanner and PAPER evidence
         env:
