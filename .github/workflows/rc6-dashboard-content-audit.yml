@@ -1,4 +1,4 @@
-name: RC6 · Revalidacion de puntas y presupuesto durante cauciones READ_ONLY
+name: RC6 · Relevo de TXAR y obligaciones FCI tras el control de cierre READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
