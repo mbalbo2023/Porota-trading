@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .common import canonical, stamp
+from .common import canonical, digest, stamp
 from .metrics import decision_funnel, exit_latencies, trade_metrics
 from .costs import realized_round_trip_cost
 from .scanner import ScanBudget
@@ -26,6 +26,7 @@ def evidence_report(path, *, event_limit=10000):
     path = Path(path).resolve()
     segments = evidence_paths(path)
     total, rows, state = 0, [], None
+    cycle_cursor = source_key = None
     segment_probes = {}
     probe_duplicates = 0
     # Every segment remains readable.  Newest capture events are selected first
@@ -52,6 +53,11 @@ def evidence_report(path, *, event_limit=10000):
                 segment_probes[key] = probe
             if state is None:
                 state = c.execute("SELECT value_json FROM state WHERE key='last_capture'").fetchone()
+                if state:
+                    source_key = json.loads(state[0]).get("source_key")
+                    cycle_cursor = c.execute(
+                        "SELECT last_rowid FROM cursors WHERE source_key=? AND source_table=?",
+                        (source_key, "universe_cycle_metrics")).fetchone()
             c.rollback()
     if evidence_paths(path) != segments:
         raise ValueError("EVIDENCE_SEGMENTS_CHANGED_DURING_REPORT")
@@ -60,7 +66,9 @@ def evidence_report(path, *, event_limit=10000):
         raise ValueError("EVIDENCE_CROSS_SEGMENT_DUPLICATE_EVENT_KEY")
     probes = sorted(segment_probes.values(), key=lambda p: stamp(p["at"]),
                     reverse=True)[:1000]
-    snapshots, fills, cycles = [], [], []
+    snapshots, fills, latest = [], [], None
+    # Reject stale cycles even for pre-fix archives, source changes and shard rotation.
+    expected = digest([source_key, "universe_cycle_metrics", cycle_cursor[0]]) if cycle_cursor else None
     for row in reversed(rows):
         if hashlib.sha256(row["payload_json"].encode()).hexdigest() != row["payload_sha256"]:
             raise ValueError("EVIDENCE_HASH_MISMATCH")
@@ -69,8 +77,9 @@ def evidence_report(path, *, event_limit=10000):
             snapshots.append(json.loads(payload["payload_json"]))
         elif row["source_table"] == "paper_fills":
             fills.append(payload)
-        elif row["source_table"] == "universe_cycle_metrics":
-            cycles.append(payload)
+        elif row["source_table"] == "universe_cycle_metrics" and row["event_key"] == expected:
+            if row["source_rowid"] == cycle_cursor[0] == payload.get("_rowid"):
+                latest = payload
     funnel = decision_funnel(snapshots)
     by_position = defaultdict(list)
     for fill in fills:
@@ -119,10 +128,14 @@ def evidence_report(path, *, event_limit=10000):
                                ("entry_hour", str(stamp(p["opened_at"]).astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).hour)), ("exit_reason", p["close_reason"])):
             cohorts[(dimension, key, p["currency"])].append(p)
     scanner = {"status": "NO_VERIFICADO"}
-    if cycles:
-        latest = cycles[-1]
+    scanner_source = {"cursor": cycle_cursor[0] if cycle_cursor else None, "rowid": None}
+    if latest is None and cycle_cursor and cycle_cursor[0]:
+        scanner["reason"] = "scanner_cursor_unrepresented"
+    if latest is not None:
+        scanner_source.update(rowid=latest["_rowid"], finished_at=latest.get("finished_at"),
+                              projection=latest.get("scanner_projection"))
         text = latest.get("detail", "")
-        offset = text.find("{")
+        offset = text.find("{") if isinstance(text, str) else -1
         if offset >= 0:
             try:
                 budget = json.loads(text[offset:])
@@ -132,13 +145,17 @@ def evidence_report(path, *, event_limit=10000):
                 scanner["scope"] = "ROTATION_ONLY"
                 scanner["factual_scanner_authority"] = "LEGACY_NO_ACTIVE_PLAN"
                 if budget.get("active_plan"):
+                    if type(budget["feasible"]) is not bool or not all(
+                            isinstance(budget["active_plan"][key], dict)
+                            for key in ("active_budget", "full_catalog_budget")):
+                        raise ValueError("INVALID_ACTIVE_PLAN")
                     scanner = {"status": "FEASIBLE" if budget["feasible"] else "INFEASIBLE",
                                "scope": "ACTIVE_BASKET_OPENING_GATE",
                                "active_budget": budget["active_plan"]["active_budget"],
                                "full_catalog_budget": budget["active_plan"]["full_catalog_budget"],
                                "catalog_effect": "NONE", "signal_ready": "NO_VERIFICADO",
                                "economically_actionable": "NO_VERIFICADO"}
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
                 scanner = {"status": "NO_VERIFICADO", "reason": "scanner_budget_unparseable"}
     return {"schema": "rc6.performance-report.v1", "mode": "SHADOW", "decision_effect": "NONE",
             "real_order_routes": [], "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -147,7 +164,7 @@ def evidence_report(path, *, event_limit=10000):
                           "evidence_segments": len(segments),
                           "cross_segment_probe_duplicates": probe_duplicates},
             "last_capture": json.loads(state[0]) if state else None,
-            "funnel": funnel, "scanner": scanner,
+            "funnel": funnel, "scanner": scanner, "scanner_source": scanner_source,
             "exit_latency": exit_latencies(probes, fills),
             "economic_cohorts": [{"dimension": d, "key": key, "currency": cur, **trade_metrics(ts)}
                                  for (d, key, cur), ts in sorted(cohorts.items())],
