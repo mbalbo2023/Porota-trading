@@ -3251,15 +3251,20 @@ def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trade
             missing=[{"identity": key,
                       "reason": "CATALOG_READ_ERROR" if catalog_read_error else "PIT_SPOT_EXACT_NOT_READY"}
                      for key in selected_spot if key not in native_ready])
-    # La métrica existe tanto en fallback como en capacidad PIT dinámica;
-    # nunca muestra NO_DATA permanente por usar el modo aprobado.
-    _health(store, "PAPER_SPOT_PIT_READINESS", focus["state"],
-            f"Identidades Spot candidatas en lote: {focus['matched_count']}/{focus['configured_count']}; "
-            f"fuente {focus['source']}; cobertura histórica 4/8 sin veto; "
-            "sesión, fuente, contrato y riesgo siguen por instrumento.",
-            "Catálogo y candidate_identity_v2", success=not iol and bool(focus["matched"]), deferred=deferred)
     matched_set = set(focus["matched"])
     selected_focus = sum(symbol in matched_set for symbol in symbols)
+    # The plan can contain many more candidates than the batch. Preserve the
+    # complete set for capacity decisions and count only selected requests here.
+    if iol:
+        pit_detail = (f"Solicitudes candidatas en el lote · {selected_focus}/{len(symbols)}. "
+                      f"Candidatas del plan · {len(matched_set)}. Fuente {focus['source']}. "
+                      "Cada apertura requiere evidencia vigente, contrato y riesgo por instrumento.")
+    else:
+        pit_detail = (f"Identidades Spot candidatas en lote: {focus['matched_count']}/{focus['configured_count']}; "
+                      f"fuente {focus['source']}; cobertura histórica 4/8 sin veto; "
+                      "sesión, fuente, contrato y riesgo siguen por instrumento.")
+    _health(store, "PAPER_SPOT_PIT_READINESS", focus["state"], pit_detail,
+            "Catálogo y candidate_identity_v2", success=not iol and bool(focus["matched"]), deferred=deferred)
     feasibility = _sampling_feasibility(
         len(symbols), eligible_total=eligible_total,
         focus_count=selected_focus, open_count=open_count
@@ -3275,19 +3280,23 @@ def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trade
         feasibility["full_catalog_feasible"] = dispatch.get("rest_full_signal_window_possible", False)
         feasibility["rotation_feasible"] = (feasibility["full_catalog_feasible"] and
                                             dispatch.get("rotation_within_freshness", False))
+    # api_health.detail is limited to 1,000 characters. Keep all scalar
+    # feasibility measures intact, with the full plan in the cycle evidence.
+    metrics_text = json.dumps({k: v for k, v in feasibility.items() if k != "active_plan"},
+                              sort_keys=True, separators=(",", ":"))
     if not feasibility["feasible"]:
         reason = "CATALOG_READ_ERROR" if catalog_read_error else "SAMPLING_INFEASIBLE"
         if record_event:
             store.event(reason, json.dumps(feasibility, sort_keys=True))
         _health(store, "PAPER_SIGNAL_SAMPLING", "ROJO",
-                reason + " " + json.dumps(feasibility, sort_keys=True), "Runtime PAPER", deferred=deferred)
+                reason + " " + metrics_text, "Runtime PAPER", deferred=deferred)
     else:
         _health(store, "PAPER_SIGNAL_SAMPLING", "VERDE",
                 "Canasta activa con capacidad teórica suficiente; catálogo completo separado: " +
-                json.dumps(feasibility, sort_keys=True), "Runtime PAPER", success=True, deferred=deferred)
+                metrics_text, "Runtime PAPER", success=True, deferred=deferred)
     rotation_state = "VERDE" if feasibility["rotation_feasible"] else "AMARILLO"
     _health(store, "PAPER_SIGNAL_ROTATION", rotation_state,
-            "Factibilidad rotativa: " + json.dumps(feasibility, sort_keys=True),
+            "Factibilidad rotativa: " + metrics_text,
             "Runtime PAPER", success=rotation_state == "VERDE", deferred=deferred)
     return focus, symbols, eligible_total, cursor_before, cursor_after, feasibility
 
