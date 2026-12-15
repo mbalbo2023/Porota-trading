@@ -185,7 +185,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             report["rate_transitions"]=dict(state="HOLD",reason=safe(str(exc)))
         group,plan=read_paper_selection(SimpleNamespace(path=path),m,as_of=at)
         live=read_live_selection(artifact_root(path)/"dynamic-shadow",as_of=at)
-        result=dict(measured=at.isoformat(),gateway=subset(m,"native_router authenticated trade_stream_state wire_attempts rate_limited_attempts catalog_scope_state planned_exit_calls_per_minute exit_wire_plan wire_budget wire_usage trade_coverage"),
+        result=dict(measured=at.isoformat(),gateway=subset(m,"native_router authenticated trade_stream_state wire_attempts rate_limited_attempts catalog_scope_state planned_exit_calls_per_minute exit_wire_plan wire_budget wire_usage trade_coverage local_ipc"),
            snapshot_capacity=cap(raw),recheck_capacity=cap(group),bound=bool(plan),published=subset(live,"state reason last_attempt_at last_success_at"),engines={})
         receipt=live.get("retained_receipt") or {}
         result["retention"]=subset(receipt,"status as_of sha256")
@@ -206,7 +206,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 cohort.append([list(k),k in exact,safe(m.get("state")),safe(m.get("signal_result")),
                     safe(m.get("reason")),safe(m.get("first_veto")),z.get("STRATEGY_ELIGIBLE"),z.get("TRADEABLE"),
                     z.get("SIGNAL_READY")])
-            result["engines"][name]=dict(cohort_size=len(cohort),by_family=dict(Counter(x[0][1]for x in cohort if x[0])),
+            result["engines"][name]=dict(cohort_size=len(cohort),
+                observation_only=dict(Counter(safe(m["identity"][1]) for m in population if key5(m.get("identity")) and (m.get("iol_sampling_pair") or {}).get("observation_only") is True)),
+                promotion_reasons=dict(Counter(safe(c) for m in population for c in (m.get("promotion_reasons") or []) if isinstance(c,str))),
+                live_sampling_slots=compact(engine.get("live_sampling_slots")),by_family=dict(Counter(x[0][1]for x in cohort if x[0])),
                 selected_by_family=dict(Counter(safe(x[1])for x in exact)),
                 eligibility_by_family=dict(Counter(x[0][1]for x in cohort if x[0] and x[-3] and x[-2])),
                 exclusions=dict(Counter(x[5] or x[4] or "NONE" for x in cohort if not x[1])),capacity=cap(engine.get("capacity") or {}),count=len(selected),
@@ -480,15 +483,15 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     if int(sys.argv[3])==34:
         db.rollback()
         deadline=time.monotonic()+5
-
+        observe("pending_funds",pending_funds)
         db.rollback()
         deadline=time.monotonic()+6
         db.execute("BEGIN")
-
+        observe("fci_diagnostics",fci_diagnostics)
         db.rollback()
         deadline=time.monotonic()+4
         observe("cycles",cycles)
-
+        observe("depth_since_release",depth_since_release)
         db.rollback()
         deadline=time.monotonic()+4
         observe("telemetry",telemetry)
@@ -620,7 +623,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     fresh=compact(scan.get("fresh_pairs"))))
         return out[:80]
     if int(sys.argv[3])==34:
-        for key,fn in (("notifications",notices),):
+        for key,fn in (("notifications",notices),("bad_cycles",trace_bad)):
             db.rollback()
             deadline=time.monotonic()+4
             observe(key,fn)
@@ -666,7 +669,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     if int(sys.argv[3])==34:
         db.rollback()
         deadline=time.monotonic()+4
-
+        observe("notice_proof",notice_proof)
     def local_events():
         result={}
         for evt in ("IOL_GATEWAY_METRICS_UNVERIFIED","IOL_GATEWAY_REATTACH_REQUIRED","EXIT_READER_GATEWAY_ATTACH_ERROR","EXIT_BOOK_ERROR","OPERATIONAL_ALERT_ERROR","SCANNER_FAILURE","IOL_TRADE_PREPARE_HOLD"):
@@ -682,6 +685,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return result
     deadline=time.monotonic()+2
     observe("local_events",local_events)
+
+    def outbox_schema():
+        return [x[0] for x in db.execute("select name from sqlite_master where type='trigger' and name in ('paper_events_notify_v17','paper_events_notify_native_fi_v1') order by 1")]
+    deadline=time.monotonic()+2
+    observe("outbox_triggers",outbox_schema)
     def portfolio():
         active=[]
         for row in db.execute("""SELECT p.symbol,p.asset_class,p.opened_at,p.features_json,x.state,x.cause,x.due_at,x.supervised_at FROM paper_positions p LEFT JOIN paper_exit_intents x USING(paper_id) WHERE p.source='PRODUCTION_PAPER' AND p.status='OPEN' LIMIT 32"""):
@@ -791,10 +799,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 if specialist:totals["SPECIAL_"+(safe(specialist.get("family")) or "NONE")]+=1
                 if specialist.get("family")=="OPCIONES" and len(option_turns)<8:
                     option_turns.append(dict(at=stamp(begin),turn=compact(specialist),read=[subset(x,"request priority reason read_started fresh_pair stage") for x in s["outcomes"] if x["request"] in (specialist.get("candidate"),specialist.get("planned"))]))
-                if len(recent)<12:
+                if len(recent)<8:
                     t=obj.get("iol_scan_timings_ms") or {}
                     plan=(obj.get("active_plan")or{}).get("iol_adaptive_batch")or{}
                     recent.append(dict(start=stamp(begin),end=stamp(end),hold=safe(s.get("hold_reason")),
+                        previous=stamp(s.get("previous_scanner_started_at")),
+                        funded=subset((obj.get("iol_capacity_cycle") or {}).get("funded_dispatch") or {},"deferred started binding"),
+                        broker_ms=[v.get("broker_ms") for v in (s.get("outcomes") or []) if type(v.get("broker_ms")) in (int,float)][:48],
                         plan=subset(plan0,"iol_specialized_turn iol_mature_turn iol_dynamic_selection iol_signal_observations iol_stream_coverage iol_discovery_turn iol_rest_budget iol_family_rechecks"),
                         summaries={k:compact(v) for k,v in obj.items() if k in ("iol_activity_dispatch","observation_counts","iol_stream_subscriptions","opening_hold_reason","rotation_feasible","iol_trade_coverage") and isinstance(v,(int,bool,str,dict)) and len(str(v))<1800},
                         keys=sorted(k for k in plan0 if re.fullmatch("[a-z_]{1,48}",k)) if not recent else [],
@@ -828,7 +839,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return [[safe(k),safe(a),safe(v),n] for k,a,v,n in db.execute("""SELECT asset_class,action,reason,count(*) FROM scalping_candidates
              WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?) GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 100""",(start,now.isoformat()))]
     if int(sys.argv[3])==34:
-        for key,fn in (("portfolio",portfolio),):
+        for key,fn in (("records",family_records),("scanner",lambda:census("scanner")),("strategy",strategy),("scalping",lambda:census("scalping")),("scalp_reason",scalp_reason),("cash",p2_clock),("contracts",contract_sources),("independent",independent),("portfolio",portfolio)):
             db.rollback()
             deadline=time.monotonic()+5
             observe(key,fn)
@@ -1082,7 +1093,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={34:("portfolio","notifications","cycles","telemetry","exit_check","t10","daily")}
+    required={34:("outbox_triggers","notice_proof","notifications","bad_cycles","portfolio","strategy","records","scanner","scalping","scalp_reason","independent","cash","contracts","pending_funds","fci_diagnostics","cycles","depth_since_release","telemetry","exit_check","t10","daily")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
