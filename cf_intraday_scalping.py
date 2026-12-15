@@ -1531,6 +1531,25 @@ def _iol_scalping_priority(rows, *, at, limit):
     return tuple(key for key, priority in states.items() if priority == "HOT" or key in mature)[:limit]
 
 
+def _iol_unseen_first(priority, clocks, evaluated, shadow):
+    """Keep the verified SHADOW priority and move known WS repeats to the tail.
+
+    A local receipt or book can be newer while the underlying trade is the
+    same. Only the source clock of the exact variant can identify a repeat.
+    The worker still verifies the actual window after dispatch.
+    """
+    repeated = set()
+    for key in priority:
+        if key not in evaluated or key in shadow:
+            continue
+        try:
+            if aware_datetime(clocks[key]) <= evaluated[key]:
+                repeated.add(key)
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+    return tuple(sorted(priority, key=repeated.__contains__)) if repeated else priority
+
+
 def _merge_iol_stream_windows(reader, store, windows, priority, at, *, watch=None):
     from be_paper_engine import PaperStore
     from iol_rest_readonly_rc6 import IOLRestError
@@ -1745,6 +1764,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                             stamps = {tuple(row["identity"]): row.get("trade_at") for row in rows
                                       if isinstance(row, dict) and isinstance(row.get("identity"), (tuple, list))
                                       and all(isinstance(value, str) for value in row["identity"])}
+                            priority = _iol_unseen_first(priority, stamps, evaluated_trades, shadow_priority)
                             deferred = {key: stamps.get(key) for key in priority[limit:]}
                             priority = priority[:limit]
                 except (IOLRestError, SharedFeedUnavailable) as exc:

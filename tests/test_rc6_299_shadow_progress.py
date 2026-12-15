@@ -1,0 +1,130 @@
+"""Daily learning advances independently of the IOL selector and COLD archive."""
+from datetime import timedelta
+from types import SimpleNamespace
+import time
+
+import pytest
+
+from rc6_shadow_runtime import live_learning as learning, worker
+from rc6_shadow_runtime.persistence import EvidenceFiles, read_live_selection
+from rc6_trader_dashboard.counterfactuals import exits
+from rc6_trader_dashboard.datasets import shadow_rows
+from rc6_trader_dashboard.experiments import render_experiments
+from rc6_trader_dashboard.projection import Projection, Store
+from tests.rc6_native_storage import native_storage
+from tests.test_rc6_shadow_entry_signals import insert_book, insert_decision, native_book, native_decision
+from tests.test_rc6_shadow_runtime_wiring import OPEN, PRE, make_store
+
+
+class Once:
+    finished = False
+
+    def is_set(self):
+        return self.finished
+
+    def wait(self, seconds):
+        self.finished = True
+
+
+@pytest.fixture
+def source(tmp_path, monkeypatch):
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a"*40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b"*40)
+    monkeypatch.setenv("POROTA_SHADOW_RUNTIME_ROOT", str(tmp_path / "dynamic-shadow"))
+    monkeypatch.setattr("cg_paper_workspace.artifact_root", lambda database: tmp_path)
+    monkeypatch.setattr(worker.os, "nice", lambda n: 0)
+    store, _ = make_store(tmp_path, count=2)
+    return store, tmp_path / "dynamic-shadow"
+
+
+def tick(store, at):
+    worker.run_worker(store.path, Once(), clock_fn=at.isoformat)
+    return Projection(Store(store.path, now=at))
+
+
+def test_selector_then_incremental_experiments_restart_and_close(source, monkeypatch, tmp_path):
+    monkeypatch.setattr("rc6_shadow_runtime.persistence._native_json_bound", native_storage(tmp_path))
+    store, root = source
+    cold = tick(store, PRE - timedelta(minutes=50))
+    assert cold.shadow["report"]["phase"] == "CLOSED"
+    stamp = (root / "CURRENT.json").read_bytes()
+    tick(store, PRE)
+    first = tick(store, OPEN)
+    assert first.live_selection["state"] == "LIVE_SELECTION"
+    assert first.live_learning["report"]["entry_signal_lab"]["registered"] == 0
+    insert_decision(store, native_decision(OPEN + timedelta(seconds=5)))
+    sample = tick(store, OPEN + timedelta(seconds=30))
+    assert sample.live_learning["report"]["entry_signal_lab"]["registered"] == 1
+    assert shadow_rows(sample, "experiments").as_of == sample.now.isoformat()
+    assert "data-experiment-retained='1'" in render_experiments(sample)
+    assert exits(sample).as_of == sample.now.isoformat()
+    assert (root / "CURRENT.json").read_bytes() == stamp
+    insert_book(store, native_book(OPEN + timedelta(seconds=310)))
+    measured = tick(store, OPEN + timedelta(seconds=320))
+    assert measured.live_learning["report"]["entry_signal_lab"]["registered"] == 1
+    assert shadow_rows(measured, "signals").total > 0
+    closed = tick(store, OPEN + timedelta(hours=8))
+    assert closed.live_learning == {}
+    state = EvidenceFiles(root).read("checkpoint.json.gz")["entry_signals"]
+    assert state["registered"] == 1 and state["retired"] == 1
+    assert state["archive"][0]["labels"][0]["status"] == "MEDIDO"
+
+
+def test_hold_for_learning_error_does_not_revoke_fresh_selector(source):
+    store, root = source
+    tick(store, PRE)
+    tick(store, OPEN)
+    cp = (root / learning.STATE).read_bytes()
+    insert_decision(store, native_decision(OPEN + timedelta(seconds=2)), corrupt=True)
+    at = OPEN + timedelta(minutes=3)
+    cut = tick(store, at)
+    assert cut.live_selection["state"] == "LIVE_SELECTION"
+    assert cut.live_learning == {}
+    assert (root / learning.STATE).read_bytes() == cp
+    assert EvidenceFiles(root).read(learning.REPORT)["as_of"] == OPEN.isoformat()
+
+
+def test_only_verified_learning_is_visible_in_open(source):
+    store, root = source
+    tick(store, PRE)
+    tick(store, OPEN)
+    select = read_live_selection(root, as_of=OPEN)
+    assert learning.read(root, now=OPEN, selection=select)["state"] == "LIVE_LEARNING"
+    assert not learning.read(root, now=OPEN + timedelta(seconds=121), selection=select)
+    assert not learning.read(root, now=OPEN - timedelta(seconds=1), selection=select)
+    assert not learning.read(root, now=OPEN, selection={"state": "UNAVAILABLE"})
+    for key, value in [("source_sha", "f"*40), ("source_tree", "f"*40), ("source_identity", "other"),
+                       ("runtime_configuration", "other"), ("session", "2026-10-04"), ("entry_authority", True),
+                       ("real_routes", "CALLED"), ("real_orders_sent", False), ("provider_requests", 1)]:
+        with EvidenceFiles(root) as files:
+            original = files.read(learning.REPORT)
+            files.write(learning.REPORT, {**original, key: value})
+            assert not learning.read(root, now=OPEN, selection=select)
+            files.write(learning.REPORT, original)
+
+
+def test_slow_selector_consumes_sleep_without_learning_work(monkeypatch):
+    status = {"phase": "OPEN", "status": "SHADOW_OBSERVING", "source_identity": "fixture",
+              "session": "2026-10-05", "runtime_configuration": "fixture"}
+    from contextlib import nullcontext
+    calls = []
+    monkeypatch.setattr(learning, "_prior", lambda *args: calls.append("read"))
+    learning.advance(SimpleNamespace(files=nullcontext()), status, clock=OPEN.isoformat,
+                     started=time.monotonic() - learning.POLL_SECONDS, stop=Once())
+    assert not calls
+
+
+def test_bounded_backlog_visible_and_resumed_without_duplicate_inputs(source):
+    store, root = source
+    tick(store, PRE)
+    tick(store, OPEN)
+    for i in range(201):
+        insert_decision(store, native_decision(OPEN + timedelta(seconds=5), key=f"d{i}"))
+    first = tick(store, OPEN + timedelta(seconds=30))
+    assert "Muestra parcial" in render_experiments(first)
+    assert first.live_learning["report"]["entry_signal_lab"]["registered"] == 200
+    next_cut = tick(store, OPEN + timedelta(seconds=60))
+    assert "Muestra parcial" not in render_experiments(next_cut)
+    assert next_cut.live_learning["report"]["entry_signal_lab"]["registered"] == 201
+    assert (root / learning.REPORT).stat().st_size <= learning.REPORT_LIMIT

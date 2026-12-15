@@ -31,6 +31,19 @@ def dated_reference(key, raw, captured_at):
                        canonical_settlement(asset.get("term")))
             or analytics.get("ticker") != key[0] or simulation.get("ticker") != key[0]):
         raise ValueError("DEBT_RECEIPT_IDENTITY_UNVERIFIED")
+    # Validate every explicit quote identity before accepting prices or
+    # reducing a partial receipt to a payment-only reference. A REST T0
+    # must not pass just because the MCP term on the asset is T1.
+    for view in (quote, quote.get("trade", {})):
+        if (not isinstance(view, dict)
+                or any(name in view and view[name] != expected for name, expected in (
+                    ("symbol", key[0]), ("ticker", key[0]), ("term", "T1"),
+                    ("currency", key[3]), ("market", "BCBA")))
+                or any(name in view and canonical_settlement(view[name]) != key[4]
+                       for name in ("settlement_term", "settlement"))
+                or any(name in view and canonical_family(view[name]) != key[1]
+                       for name in ("asset_type", "provider_asset_type"))):
+            raise ValueError("DEBT_RECEIPT_QUOTE_IDENTITY_UNVERIFIED")
     item = {"identity": list(key), "known_at": clock,
             "public_receipt_sha256": hashlib.sha256(raw).hexdigest()}
     if _quote_price_bases(quote)[0] is None:
@@ -62,11 +75,6 @@ def _check_quote_recovery(key, gap, raw, item):
     at = debt._source_date(item["known_at"])
     quote = json.loads(raw)[3]
     trade = quote.get("trade") or {}
-    for view in (quote, trade):
-        for name, expected in (("symbol", key[0]), ("ticker", key[0]), ("term", "T1"),
-                               ("currency", key[3]), ("market", "BCBA")):
-            if name in view and view[name] != expected:
-                raise ValueError("DEBT_RECEIPT_QUOTE_IDENTITY_UNVERIFIED")
     if "record" not in item or None in _quote_price_bases(quote):
         raise ValueError("DEBT_RECEIPT_QUOTE_BASIS_UNVERIFIED")
     if not debt._source_date(prior["known_at"]) < debt._source_date(trade.get("timestamp")) <= at:

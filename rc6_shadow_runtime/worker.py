@@ -1074,13 +1074,22 @@ class ShadowRuntime:
                 report['catalog_ready'] = _stage_audit(spool, 'catalog_ready', report['catalog_ready'])
                 family = inputs = sources = base = None
                 allocator_phases['family_staged'] = release_idle_heap()
-            if parts and reuse:
+            if self.market_provider == "IOL_REST" and context["phase"] == "CLOSED":
+                from .live_learning import resume_at_close
+                recovered = resume_at_close(files, previous, checkpoint)
+            else:
+                recovered = {}
+            if recovered:
+                previous["lab"] = recovered.pop("lab")
+            elif parts and reuse:
                 previous['lab'] = parts.load('lab')
             report["economic_exit_lab"], checkpoint["lab"] = evaluate_runtime_lab(
                 self.database, as_of=at, previous=previous.get("lab"))
             previous.pop("lab", None)
             measured("economic_exit_lab")
-            if parts and reuse:
+            if recovered:
+                previous["entry_signals"] = recovered.pop("entry_signals")
+            elif parts and reuse:
                 previous['entry_signals'] = parts.load('entry_signals')
             report["entry_signal_lab"], checkpoint["entry_signals"] = evaluate_runtime_entry_signals(
                 self.database, as_of=at, previous=previous.get("entry_signals"))
@@ -1225,7 +1234,10 @@ def run_worker(database, stop, *, clock_fn=None):
                 report = worker.tick(as_of, live_selection=True)
                 LOG.info("DYNAMIC_SHADOW_LIVE_SELECTION status=%s phase=%s real_orders_sent=0",
                          report["status"], report["phase"])
+                from .live_learning import advance, BINDINGS
+                selector = {k: report.get(k) for k in (*BINDINGS, "as_of", "phase", "status")}
                 del report
+                advance(worker, selector, clock=clock_fn, started=tick_started, stop=stop)
                 stop.wait(max(0, POLL_SECONDS - (time.monotonic() - tick_started)))
                 continue
             # Replay the original durable input before observing a new source.

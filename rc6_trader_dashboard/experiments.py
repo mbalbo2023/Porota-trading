@@ -75,6 +75,8 @@ def render_experiments(p):
     cut, _, _, _ = _lab_cut(p)
     lab = cut["report"]["entry_signal_lab"]
     panel += f"<p>{e(page.source)} · {e(clock_text(page.as_of))}</p>"
+    if lab.get("source_read_truncated") is True:
+        panel += notice("Muestra parcial. Quedan registros por leer en los próximos ciclos.")
     if lab.get("experiment_coverage") is None and page.empty_message:
         return panel + notice(page.empty_message) + "</section>"
     try:

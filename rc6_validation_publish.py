@@ -139,12 +139,17 @@ def _session_evidence(row, ledger, report_root, report, day, marker):
 
 
 def publish(proof, *, now=None, db_path=None, root=None):
-    now = now or datetime.now(timezone.utc)
-    due, reason = phase_status(now, "postclose_snapshot")
+    due, reason = phase_status(now or datetime.now(timezone.utc), "postclose_snapshot")
     if not due:
         return {"state": "NOT_DUE", "reason": reason}
     db = Path(db_path or database_path()).absolute()
     observer = dynamic._observer_evidence(db)
+    if now is None:
+        # Align the live cut with the heartbeat just read, without extending the window.
+        now = datetime.now(timezone.utc)
+        due, reason = phase_status(now, "postclose_snapshot")
+        if not due:
+            return {"state": "NOT_DUE", "reason": reason}
     if (observer.get("mode") != "PRODUCTION_PAPER"
             or type(observer.get("real_orders_sent")) is not int or observer["real_orders_sent"] != 0
             or observer.get("session_state") != "MARKET_CLOSED"):

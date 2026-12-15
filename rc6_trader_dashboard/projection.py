@@ -237,6 +237,7 @@ TABLE_FIELDS = {
 class Store(AbstractContextManager):
     def __init__(self, path, *, now=None, trace=None):
         self.path = Path(path)
+        self.live_clock = now is None
         self.now = now or datetime.now(timezone.utc)
         self.connection = None
         self.schema = {}
@@ -502,6 +503,11 @@ class Projection:
             return {"state": "UNAVAILABLE", "reason": "LIVE_SELECTION_NOT_APPLICABLE", "report": {}}
         from rc6_shadow_runtime.persistence import read_live_selection
         return read_live_selection(self.shadow_root, as_of=self.now)
+
+    @cached_property
+    def live_learning(self):
+        from rc6_shadow_runtime.live_learning import read
+        return read(self.shadow_root, now=self.now, selection=self.live_selection)
 
     @cached_property
     def historical_selection(self):

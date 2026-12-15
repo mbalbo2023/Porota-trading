@@ -78,7 +78,10 @@ def _freshness_pulse(root=None, *, now=None, release=None):
                               release=bound, detail=detail, scope="PREOPEN"),
                     expected_session_date=expected, date_ar=day.isoformat(), available=False)
 
-    if not phase_status(now, "business_day")[0]:
+    business, reason = phase_status(now, "business_day")
+    if not business and reason != "NON_TRADING_DAY":
+        return result("NO_VERIFICADO", "Calendario de mercado sin verificar.")
+    if not business:
         return result("NOT_DUE", "Sin rueda PAPER normal en la fecha ART.")
     if (expected is None or not observed or observed > now
             or observed.astimezone(TZ_AR).time() >= BYMA_PAPER_SPOT_OPEN
@@ -123,9 +126,12 @@ def _postclose_pulse(now, db, release):
     business, calendar_reason = phase_status(now, "business_day")
     # The source's publication clock remains valid after the campaign window.
     # Reading its receipt cannot mint a later campaign or change its cut.
-    due = business and (campaign_window or now >= byma_eod_publication_floor(now))
+    floor = byma_eod_publication_floor(now)
+    due = business and (campaign_window or now >= floor)
     if not business:
         reason = calendar_reason
+    elif not due:
+        reason = "BYMA_EOD_PUBLICATION_FLOOR_NOT_REACHED"
     day = now.astimezone(TZ_AR).date().isoformat()
     raw = postclose_eod_receipt(now, db_path=db) if due else {"reason": reason}
     verified = due and verified_current_source(raw, now)
@@ -134,7 +140,7 @@ def _postclose_pulse(now, db, release):
     descriptions = {
         "IOL_EOD_SOURCE_NOT_ATTESTED": "IOL no publicó un recibo de barras diarias certificadas para esta sesión. El archivo local SAMPLED tiene otro alcance.",
         "NON_TRADING_DAY": "Sin rueda PAPER normal en la fecha ART.",
-        "BYMA_EOD_PUBLICATION_FLOOR_NOT_REACHED": "Todavía no se alcanzó la ventana de publicación diaria de la fuente.",
+        "BYMA_EOD_PUBLICATION_FLOOR_NOT_REACHED": f"La consulta diaria de cierre se habilita desde las {floor:%H:%M} ART. La publicación requiere un recibo de la fuente.",
         "NO_VERIFIED_SOURCE_RECEIPT": "Falta el recibo de publicación diaria de la fuente.",
         "IOL_NATIVE_DAILY_COHORT_OBSERVED": "IOL publicó barras diarias de la cohorte nativa por símbolo y mercado. Liquidación y densidad intradía conservan su evidencia independiente.",
         "IOL_NATIVE_DAILY_COHORT_PARTIAL": "IOL publicó una parte de la cohorte diaria nativa. Las series faltantes conservan sus motivos; esta cobertura no acredita todas las variantes de liquidación.",
@@ -143,11 +149,16 @@ def _postclose_pulse(now, db, release):
         "IOL_EOD_REQUIRED_COHORT_CHANGED": "Cambió la cohorte de instrumentos operados o gestionados después del recibo. Se espera la próxima publicación de esa cohorte.",
     }
     reason = raw.get("reason")
+    unknown_calendar = not business and reason != "NON_TRADING_DAY"
+    status = "NO_VERIFICADO" if unknown_calendar else "NOT_DUE"
+    if due:
+        status = "VERIFICADO" if verified else "OBSERVADO" if observed else "PENDIENTE"
     result = criterion(
-        "VERIFICADO" if verified else ("OBSERVADO" if observed else "PENDIENTE" if due else "NOT_DUE"),
+        status,
         source=raw.get("source"), observed_at=instant(raw.get("source_success_at")) if verified or observed else None,
         release=({**release, "candidate_sha": raw.get("source_sha")} if native else release),
-        detail=descriptions.get(reason, "La fuente no acredita una publicación diaria vigente para este corte."),
+        detail="Calendario de mercado sin verificar." if unknown_calendar else descriptions.get(
+            reason, "La fuente no acredita una publicación diaria vigente para este corte."),
         scope=raw.get("scope"),
     )
     count, target = ((raw.get("verified_native_series"), raw.get("required_native_series")) if native
@@ -401,12 +412,14 @@ def _grade_at_cut(row, *, now, published, current, release, schema, installed=No
 
 def read(root=None, *, data=None, now=None):
     """Keep the last campaign and separately read bounded technical evidence."""
-    now = now or datetime.now(timezone.utc)
     db = Path(dynamic._db_path()).absolute()
     data = Path(data) if data is not None else db.parent.parent
     marker = bind_deploy(data, build=os.getenv("POROTA_BUILD_SHA"),
-                         tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"), now=now)
-    technical = technical_observations(data, dynamic._observer_evidence(db) if marker else {}, marker, now)
+                         tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"), now=now or datetime.now(timezone.utc))
+    observer = dynamic._observer_evidence(db) if marker else {}
+    # A live heartbeat may advance during SQLite reads. Explicit replay cuts stay pinned.
+    now = now or datetime.now(timezone.utc)
+    technical = technical_observations(data, observer, marker, now)
     value = _read_raw(root)
     day = now.astimezone(TZ_AR).date()
     business, reason = phase_status(now, "business_day")

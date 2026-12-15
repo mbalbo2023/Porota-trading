@@ -360,6 +360,10 @@ def _published_empty_signal_lab(entry):
 def _lab_cut(p):
     now = getattr(p, "now", None)
     phase = byma_paper_spot_phase(now) if now is not None else None
+    if phase == "OPEN":
+        sample = getattr(p, "live_learning", {})
+        if sample.get("state") == "LIVE_LEARNING":
+            return sample, phase, True, False
     cut = p.shadow
     explicit_empty = _published_empty_signal_lab((cut.get("report") or {}).get("entry_signal_lab"))
     previous_empty_format = explicit_empty and p.shadow_fresh
@@ -376,7 +380,11 @@ def _signal_lab_rows(p):
     cut, phase, live, previous_empty_format = _lab_cut(p)
     source = "CURRENT.json · laboratorio de entrada SHADOW"
     report = cut.get("report") or {}
-    if now is None:
+    if live and cut.get("state") == "LIVE_LEARNING":
+        expected = "LIVE_LEARNING"
+        accepted = True
+        source = "live-learning.json.gz · laboratorio SHADOW de la rueda"
+    elif now is None:
         # Other readers can supply an already observed cut without projection clocks.
         expected = "OBSERVE_ONLY"
         accepted = p.shadow_fresh and utc_clock(report.get("as_of")) is not None

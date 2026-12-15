@@ -116,27 +116,43 @@ class BoundedCapture:
             source_identity.append("REPORT_SOURCES_V1")
         self.source_key = digest(source_identity)
         self.tables = REPORT_TABLES if report_only else TABLES
+        self.stage = "INIT"
+        self.source_deadline_hit = False
 
     def read_batch(self):
+        self.stage = "EVIDENCE_CURSOR"
+        self.source_deadline_hit = False
         deadline = time.monotonic() + self.seconds
+
+        def expired():
+            if time.monotonic() > deadline:
+                self.source_deadline_hit = True
+            return self.source_deadline_hit
+
         data, cursors, starts, dropped, serialized_bytes = [], {}, {}, 0, 0
         with closing(self.evidence.connect()) as target:
             prior = {r["source_table"]: r["last_rowid"] for r in target.execute(
                 "SELECT * FROM cursors WHERE source_key=?", (self.source_key,))}
+        self.stage = "SOURCE_OPEN"
+        if expired():
+            raise TimeoutError("SOURCE_DEADLINE")
         with closing(sqlite3.connect(self.source.as_uri()+"?mode=ro", uri=True, timeout=.005)) as source:
             source.row_factory = sqlite3.Row
             source.execute("PRAGMA query_only=ON")
             source.execute("PRAGMA busy_timeout=5")
-            source.set_progress_handler(lambda: int(time.monotonic() > deadline), 200)
+            source.set_progress_handler(expired, 200)
             if source.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
                 raise ValueError("SOURCE_WAL_REQUIRED")
             source.execute("BEGIN")
+            self.stage = "SOURCE_SAFETY"
             state = source.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
             if not state or tuple(state) != ("PRODUCTION_PAPER", 0):
                 raise ValueError("PAPER_SOURCE_SAFETY_REQUIRED")
+            self.stage = "SOURCE_CATALOG"
             tables = {r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             for table in self.tables:
-                if time.monotonic() > deadline:
+                self.stage = "SOURCE_" + table.upper()
+                if expired():
                     break
                 if table not in tables:
                     continue
@@ -156,7 +172,7 @@ class BoundedCapture:
                 cursors[table] = prior[table]
                 with closing(source.execute(query, (prior[table], self.rows))) as rows:
                     for row in rows:
-                        if time.monotonic() > deadline:
+                        if expired():
                             break
                         payload = dict(row)
                         if table == "decision_evidence_snapshots":
@@ -174,7 +190,15 @@ class BoundedCapture:
                         serialized_bytes += size
                         cursors[table] = row["_rowid"]
                         data.append((digest([self.source_key, table, row["_rowid"]]), table, row["_rowid"], text))
+                if self.source_deadline_hit:
+                    break
+            source.set_progress_handler(None, 0)
             source.rollback()
+        # Preserve completed rows. If the budget expired before *any* progress,
+        # do not publish a fresh empty success or advance a capture cursor.
+        if self.source_deadline_hit and all(prior.get(t) == row for t, row in cursors.items()):
+            raise TimeoutError("SOURCE_DEADLINE")
+        self.stage = "EVIDENCE_ROLLOVER"
         try:
             writable = self.evidence.ensure_writable()
         except ValueError as exc:
@@ -191,6 +215,7 @@ class BoundedCapture:
             return report
         # Rollover and capture commits share one narrow lock.  A probe that was
         # already open may finish on the old shard; it cannot advance cursors.
+        self.stage = "EVIDENCE_COMMIT"
         with capture_write_guard(self.evidence.path):
             active = evidence_paths(self.evidence.path)[-1]
             with closing(self.evidence.connect()) as target, target:
@@ -212,6 +237,20 @@ class BoundedCapture:
                 target.execute("INSERT OR REPLACE INTO state VALUES('last_capture',?)",
                                (canonical(report),))
         return report
+
+
+def _capture_failure(capture, exc):
+    """Report a bounded diagnostic without SQL, paths or exception messages."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if type(code) is not int or not 0 <= code <= 0xffff:
+        code = -1
+    reason = {sqlite3.SQLITE_BUSY: "SQLITE_BUSY", sqlite3.SQLITE_LOCKED: "SQLITE_LOCKED",
+              sqlite3.SQLITE_INTERRUPT: "SQLITE_INTERRUPT"}.get(
+                  code & 255, "SQLITE_OTHER" if isinstance(exc, sqlite3.Error) else "OTHER")
+    if (capture.stage.startswith("SOURCE_") and capture.source_deadline_hit
+            and (reason == "SQLITE_INTERRUPT" or isinstance(exc, TimeoutError))):
+        reason = "SOURCE_DEADLINE"
+    return type(exc).__name__, capture.stage, code, reason
 
 
 def publish_report(store, cycle):
@@ -245,6 +284,7 @@ def run_worker(source, stop, *, minimum_free_bytes=0):
         store = EvidenceStore(evidence_path, minimum_free_bytes=minimum_free_bytes)
         capture = BoundedCapture(source, store, report_only=True)
         next_report = 0.0
+        retry_report = False
         last_status = last_warning = None
         while not stop.is_set():
             try:
@@ -254,13 +294,21 @@ def run_worker(source, stop, *, minimum_free_bytes=0):
                 if changed and report["status"] != "CAPTURED":
                     LOG.warning("PERFORMANCE_CAPTURE:%s", report["status"])
                 last_status = report["status"]
-                if now >= next_report or changed:
-                    next_report = now + 300
+                if now >= next_report or changed or retry_report:
+                    retrying = retry_report and now < next_report and not changed
+                    retry_report = False
+                    if not retrying:
+                        next_report = now + 300
+                    capture.stage = "REPORT"
                     publish_report(store, report)
                 last_warning = None
             except (sqlite3.Error, ValueError, OSError) as exc:
-                failure = type(exc).__name__
+                failure = _capture_failure(capture, exc)
+                # Retry publication once on a normal poll after transient contention.
+                # No trading write, extra capture loop or source timeout extension.
+                if capture.stage == "REPORT" and failure[-1] in ("SQLITE_BUSY", "SQLITE_LOCKED"):
+                    retry_report = not retrying
                 if failure != last_warning:
-                    LOG.warning("PERFORMANCE_CAPTURE_UNVERIFIED:%s", failure)
+                    LOG.warning("PERFORMANCE_CAPTURE_UNVERIFIED:%s stage=%s sqlite_code=%d reason=%s", *failure)
                 last_warning = failure
             stop.wait(5)

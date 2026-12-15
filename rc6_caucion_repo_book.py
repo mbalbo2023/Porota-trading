@@ -276,7 +276,21 @@ def _native_reference_offers(store, connection, at):
                 if (due != theoretical_liquidity_date(start, ticker) or (due - start).days != days
                         or not es_dia_habil_operativo(start) or not es_dia_habil_operativo(due)):
                     raise ValueError("IOL_REPO_REFERENCE_MATURITY_UNVERIFIED")
-                bid = row.get("provider_book_sides", {}).get("bid", {})
+                sides = row.get("provider_book_sides", {})
+                if "first_level_comparison" in row:
+                    # Only repeated levels with the same sides and equal
+                    # economics can carry comparison metadata into an offer.
+                    # A valid conflict diagnostic is never a usable quote.
+                    from rc6_iol_market_gateway import _valid_repo_comparison
+                    proof = row["first_level_comparison"]
+                    if (not _valid_repo_comparison(proof) or not isinstance(sides, dict)
+                            or set(sides) not in ({"bid"}, {"bid", "ask"})
+                            or any(not isinstance(level, dict) for level in sides.values())
+                            or any(proof[side + "_count"] != (proof["rows"] if side in sides else 0)
+                                   or proof[side + "_diff"] not in ([], ["NUMERIC_TYPE"])
+                                   for side in ("bid", "ask"))):
+                        raise ValueError("IOL_REPO_REFERENCE_COMPARISON_UNVERIFIED")
+                bid = sides.get("bid", {})
                 rate = decimal_value(bid.get("rate"), "repo rate", positive=True)
                 amount = decimal_value(bid.get("amount"), "repo amount", positive=True)
                 minimum = decimal_value(row.get("minimum_amount"), "repo minimum", positive=True)

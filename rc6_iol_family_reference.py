@@ -369,7 +369,7 @@ def _fund_due(prior, symbol, variants, at):
         return True
 
 
-def _fund_valuation_obligation(db_path, prior, at):
+def _fund_valuation_obligation(db_path, prior, at, *, reserved=None):
     """Prefer the missing official mark of an open native PAPER obligation."""
     from bs_instrument_contracts import aware_datetime
     from rc6_fund_nav_history import observed_history, valuation_complete
@@ -409,6 +409,18 @@ def _fund_valuation_obligation(db_path, prior, at):
         if not isinstance(symbol, str) or not REST_SYMBOL.fullmatch(symbol) or not valuation_complete(requested, at):
             continue
         day = requested.isoformat()
+        history = histories.get(symbol) if isinstance(histories, dict) else None
+        if history:
+            try:
+                if day in observed_history(history, symbol, "ARS", at):
+                    continue
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass
+        # The range collector becomes due at midnight even when a late empty
+        # exact read is still cooling down. Keep this obligation in its own
+        # lane so a single range read cannot bypass exact NAV confirmation.
+        if reserved is not None:
+            reserved.add(symbol)
         read = reads.get(symbol) if isinstance(reads, dict) else None
         attempted = ""
         if isinstance(read, dict):
@@ -422,13 +434,6 @@ def _fund_valuation_obligation(db_path, prior, at):
                                      and not _prior_exact_close_rejection(read)):
                         continue
                     attempted = last.astimezone(timezone.utc).isoformat()
-            except (AttributeError, KeyError, TypeError, ValueError):
-                pass
-        history = histories.get(symbol) if isinstance(histories, dict) else None
-        if history:
-            try:
-                if day in observed_history(history, symbol, "ARS", at):
-                    continue
             except (AttributeError, KeyError, TypeError, ValueError):
                 pass
         due.append((attempted, day, symbol))
@@ -450,7 +455,8 @@ def fund_daily_read_due(*, root:Path|str|None=None, db_path:str|None=None, now=N
     base = Path(root) if root is not None else DEFAULT_ROOT
     prior = _load(base / "iol_family_reference_latest.json")
     db = db_path or DEFAULT_DB
-    obligation = _fund_valuation_obligation(db, prior, at)
+    reserved = set()
+    obligation = _fund_valuation_obligation(db, prior, at, reserved=reserved)
     inventory = prior.get("fci") if isinstance(prior.get("fci"), list) else []
     if obligation:
         symbol, required = obligation
@@ -458,7 +464,7 @@ def fund_daily_read_due(*, root:Path|str|None=None, db_path:str|None=None, now=N
     elif not pending_only:
         seeds = inventory or _prior_fund_seeds(at)
         symbol, _ = _fund_asset_candidate(_catalog(db), seeds, dict(prior.get("rotation") or {}),
-            due=lambda symbol, variants: _fund_due(prior, symbol, variants, at))
+            due=lambda symbol, variants: symbol not in reserved and _fund_due(prior, symbol, variants, at))
         reason = "FCI_NATIVE_IDENTITY_OR_VALUATION_DUE" if symbol else "FCI_NATIVE_VALUATION_RETAINED_OR_RETRY_PENDING"
     else:
         symbol, reason = None, "FCI_NO_DATED_OBLIGATION_DUE"
@@ -1077,7 +1083,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     at=clock.isoformat()
     path=root/"iol_family_reference_latest.json"
     prior=_load(path)
-    obligation = _fund_valuation_obligation(db, prior, clock) if rest else None
+    reserved = set()
+    obligation = _fund_valuation_obligation(db, prior, clock, reserved=reserved) if rest else None
     if pending_only and obligation is None:
         return {"fci_collection": {"state": "NOT_DUE", "symbol": None}}
     prior_transport = prior.get("source", "IOL_MCP")
@@ -1214,7 +1221,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
         else:
             seeds = fci or _prior_fund_seeds(clock)
             symbol, variants = _fund_asset_candidate(catalog, seeds, state,
-                due=(lambda symbol, variants: _fund_due(prior, symbol, variants, clock)) if funds_only else None)
+                due=lambda symbol, variants: symbol not in reserved and (
+                    not funds_only or _fund_due(prior, symbol, variants, clock)))
         if symbol:
             from rc6_fund_nav_history import (daily_read_due, nav_attempt, required_valuation_date,
                                               same_day_nav_conflict, same_fund_description)
