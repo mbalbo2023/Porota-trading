@@ -817,3 +817,94 @@ def test_rejected_clock_reaches_real_worker_and_treasury_before_settlement(nativ
     tick()
     assert states(store, key) == ["SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED"]
     assert broker._cash(clock[0], "ARS") == cash
+
+
+def _owner_297():
+    return dict(attempt="49533171119-1", source_sha="0349acaad55927ee04e5675b154d12cb2b6101f0",
+                source_tree="d30b7860140f4699892688e4e80383d82104e11a",
+                image_id="sha256:2c98a3039cef8aa135ab8350be61cf5fcab1595a31dc509ee6a881a178922555",
+                market_provider="IOL_REST", operating_mode="PRODUCTION_PAPER",
+                execution_mode="SIMULATION", real_orders_sent=0, state="VALIDADO_RUNTIME")
+
+
+def test_native_owner_297_is_exact_and_expires_at_the_regular_close(native):
+    from scripts import porota_rootless_host as host
+    store, _, clock, _, publish, tick, _ = native
+    clock[0] = "2026-12-14T10:04:00-03:00"
+    publish("2026-12-11", "10")
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    previous = _owner_297()
+    at = datetime.fromisoformat("2026-12-15T10:32:00-03:00")
+    with store.connect() as db:
+        assert host.pending_native_fund_handoff(db, at, predecessor=previous) == 1
+        for field in previous:
+            with pytest.raises(host.Hold, match="OPEN_FUND"):
+                host.pending_native_fund_handoff(db, at, predecessor={**previous, field: None})
+        for instant in (at.replace(hour=17, minute=0), at+timedelta(days=1)):
+            with pytest.raises(host.Hold, match="OPEN_FUND"):
+                host.pending_native_fund_handoff(db, instant, predecessor=previous)
+        db.execute("UPDATE paper_family_lifecycle SET ledger_total='0' WHERE family='FCI'")
+        with pytest.raises(host.Hold, match="FUND_LEDGER_UNVERIFIED"):
+            host.pending_native_fund_handoff(db, at, predecessor=previous)
+
+
+def test_native_owner_297_handoff_pending_due_and_settled_preserves_cash_and_writer(native, monkeypatch):
+    from scripts import porota_rootless_host as host
+    store, broker, clock, _, publish, tick, _ = native
+    monkeypatch.setenv("PAPER_RISK_PER_TRADE", "0.002")
+    clock[0] = "2026-12-11T10:10:00-03:00"
+    publish("2026-12-10", "10")
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    key = runtime.PREFIX + "2026-12-11:" + SYMBOL
+    clock[0] = "2026-12-14T10:10:00-03:00"
+    publish("2026-12-11", "11")
+    assert tick()["state"] == "SETTLED"
+    assert tick()["state"] == "REDEEM_REQUESTED"
+    assets = frozen_native_assets()
+    for symbol in ("ADBAICA", "ADBARFA"):
+        publish("2026-12-11", "10", symbol=symbol, description=assets[symbol]["description"])
+    tick()
+    clock[0] = "2026-12-14T19:30:00-03:00"
+    publish("2026-12-14", "12")
+    publish("2026-12-14", "10", symbol="ADBAICA", description=assets["ADBAICA"]["description"])
+    tick()
+    clock[0] = "2026-12-15T09:53:00-03:00"
+    before = broker._cash(clock[0], "ARS")
+    path = Path(store.path)
+    identity = host.database_snapshot(path)
+
+    class HostClock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime.fromisoformat(clock[0]).astimezone(tz)
+
+    monkeypatch.setattr(host, "datetime", HostClock)
+    with pytest.raises(host.Hold, match="OPEN_FUND_WINDOW"):
+        with host.paper_exit_handoff(path, identity, allow_native_fund_handoff=True, read_only=True):
+            pytest.fail("Unscoped owner change")
+    for read_only in (True, False):
+        counts, report = {}, {}
+        with host.paper_exit_handoff(path, identity, allow_native_fund_handoff=True, read_only=read_only,
+                                    predecessor=_owner_297(), carried_by_state=counts,
+                                    transfer_receipt=report) as carried:
+            assert carried == 3 and counts == dict(SUBSCRIBE_REQUESTED=1, SETTLED=1, REDEEM_REQUESTED=1)
+            assert report == dict(fund_handoff_policy="RC6_297_NATIVE_PAPER_20261215",
+                                  predecessor_attempt="49533171119-1", due_within_handoff_t1=1)
+            if not read_only:
+                with store.connect() as writer:
+                    writer.execute("PRAGMA busy_timeout=0")
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        writer.execute("BEGIN IMMEDIATE")
+    assert broker._cash(clock[0], "ARS") == before
+    assert states(store, key)[-1] == "REDEEM_REQUESTED"
+    tick()
+    assert broker._cash(clock[0], "ARS") == before
+    tick("2026-12-15T10:00:01-03:00")
+    assert states(store, key).count("REDEEMED") == 1
+    assert broker._cash(clock[0], "ARS") > before
+    pending = runtime.PREFIX + "2026-12-14:ADBARFA"
+    assert states(store, pending) == ["SUBSCRIBE_REQUESTED"]
+    with store.connect() as db:
+        assert host.pending_native_fund_handoff(db, datetime.fromisoformat(clock[0]),
+                                                predecessor=_owner_297()) == 2
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0

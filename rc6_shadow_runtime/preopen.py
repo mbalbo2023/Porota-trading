@@ -22,7 +22,7 @@ from time import monotonic
 from zoneinfo import ZoneInfo
 
 import ak_byma_calendar as calendar
-from co_market_sessions_hf6 import BYMA_PAPER_SPOT_CLOSE, BYMA_PAPER_SPOT_OPEN
+from co_market_sessions_hf6 import BYMA_PAPER_SPOT_CLOSE, BYMA_PAPER_SPOT_OPEN, byma_source_session_for
 from cu_history_store_v2_hf6 import SOURCE_REPORTED, source_rank
 from rc6_dynamic_universe.common import identity, stamp
 
@@ -36,6 +36,7 @@ INTRADAY_SESSIONS = 5
 
 @contextmanager
 def _source(database, deadline):
+    _check_budget(deadline)
     path = Path(database).resolve(strict=True)
     connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.005)
     try:
@@ -47,6 +48,30 @@ def _source(database, deadline):
         yield connection
     finally:
         connection.close()
+
+
+def _check_budget(deadline):
+    if deadline is not None and monotonic() >= deadline:
+        raise TimeoutError("PREOPEN_READ_DEADLINE")
+
+
+@contextmanager
+def _stage(quality, source, name, deadline):
+    """Keep optional read failures local. Never record a path or the SQLite message."""
+    started = monotonic()
+    try:
+        yield
+    except (sqlite3.Error, OSError) as exc:
+        code = getattr(exc, "sqlite_errorname", None)
+        if isinstance(exc, TimeoutError) or (code == "SQLITE_INTERRUPT" and monotonic() >= deadline):
+            quality["budget_exhausted"].append(name)
+            quality["truncated_sources"].append(name)
+        else:
+            quality["unavailable_sources"].append(f"{source}:{type(exc).__name__}")
+        quality["read_errors"][name] = code or type(exc).__name__
+    finally:
+        if "stage_ms" in quality:
+            quality["stage_ms"][name] = round((monotonic()-started)*1000, 3)
 
 
 def _tables(connection):
@@ -101,6 +126,15 @@ def _availability(stored_at, *records):
             if name in record:
                 clocks.append(stamp(record[name]))
     return max(clocks).isoformat()
+
+
+def _closed_by(session, key, available):
+    """T+1 daily totals cannot be final at the earlier PAPER cutoff."""
+    day = date.fromisoformat(session)
+    window = byma_source_session_for(day, market=key["market"],
+                                     family=key["instrument_type"], settlement=key["settlement"])
+    close = window.regular_close if window else BYMA_PAPER_SPOT_CLOSE
+    return stamp(available) >= datetime.combine(day, close, TZ)
 
 
 def _audited_sessions(cutoff, opening, as_of):
@@ -198,7 +232,8 @@ def _fetch(connection, query, parameters, limit, quality, source, *, payload_fie
                 quality["truncated_sources"].append(source+"_oversized_payload")
                 continue
             size = len(body.encode("utf-8"))
-            if byte_count+size > byte_budget or monotonic() >= deadline:
+            _check_budget(deadline)
+            if byte_count+size > byte_budget:
                 quality["truncated_sources"].append(source+"_payload_budget")
                 break
             byte_count += size
@@ -207,7 +242,17 @@ def _fetch(connection, query, parameters, limit, quality, source, *, payload_fie
     return rows
 
 
-def _raw_daily(payload, metadata, *, available_at, source, indexes, sessions, cutoff, rejected):
+def _matches_daily_key(row, key):
+    # A field declared on an individual bar cannot redirect the request or
+    # silently contradict its identity. Missing fields retain the request scope.
+    return all(str(row[field]).strip().upper() == key[canonical]
+               for field, canonical in (("ticker", "ticker"), ("symbol", "ticker"),
+                                        ("instrument_type", "instrument_type"), ("asset_class", "instrument_type"),
+                                        ("market", "market"), ("currency", "currency"), ("settlement", "settlement"))
+               if field in row)
+
+
+def _raw_daily(payload, metadata, *, available_at, source, indexes, sessions, cutoff, rejected, deadline):
     if not isinstance(payload, list):
         rejected["HISTORY_PAYLOAD_NO_VERIFICADO"] += 1
         return []
@@ -216,8 +261,13 @@ def _raw_daily(payload, metadata, *, available_at, source, indexes, sessions, cu
                             metadata.get("settlement"), metadata, indexes, rejected)
     if key is None:
         return []
+    if not _matches_daily_key(metadata, key):
+        rejected["SOURCE_IDENTITY_NO_VERIFICADO"] += 1
+        return []
     result = []
-    for raw in payload:
+    for i, raw in enumerate(payload):
+        if i % 128 == 0:
+            _check_budget(deadline)
         if not isinstance(raw, dict):
             rejected["HISTORY_ROW_NO_VERIFICADO"] += 1
             continue
@@ -227,6 +277,9 @@ def _raw_daily(payload, metadata, *, available_at, source, indexes, sessions, cu
         if session not in sessions:
             rejected["SESSION_OUTSIDE_AUDITED_CUT"] += 1
             continue
+        if not _matches_daily_key(raw, key):
+            rejected["SOURCE_IDENTITY_NO_VERIFICADO"] += 1
+            continue
         try:
             availability = _availability(available_at, metadata, raw)
         except (ValueError, TypeError, OverflowError):
@@ -234,6 +287,9 @@ def _raw_daily(payload, metadata, *, available_at, source, indexes, sessions, cu
             continue
         clocks = _clock_pair(raw.get("source_at", raw.get("date")), availability, cutoff, rejected)
         if clocks is None:
+            continue
+        if stamp(clocks[0]) > stamp(available_at):
+            rejected["SOURCE_CLOCK_ORDER_INVALID"] += 1
             continue
         try:
             if date.fromisoformat(session) != date.fromisoformat(clocks[0][:10]):
@@ -243,7 +299,7 @@ def _raw_daily(payload, metadata, *, available_at, source, indexes, sessions, cu
             continue
         # A daily total cannot have been received before that audited session
         # closed even if the provider's label denotes its start.
-        if stamp(clocks[1]) < datetime.combine(date.fromisoformat(session), BYMA_PAPER_SPOT_CLOSE, TZ):
+        if not _closed_by(session, key, available_at):
             rejected["DAILY_SESSION_NOT_CLOSED_AT_AVAILABILITY"] += 1
             continue
         result.append({**key, "session": session, "observed_at": clocks[0], "published_at": clocks[1],
@@ -253,6 +309,7 @@ def _raw_daily(payload, metadata, *, available_at, source, indexes, sessions, cu
 
 
 def _read_daily(connection, tables, indexes, sessions, cutoff, quality, rejected, limit, deadline):
+    _check_budget(deadline)
     records, payload_bytes = [], 0
     cut = cutoff.isoformat()
     # A daily total cannot be present before the first audited session.
@@ -267,36 +324,54 @@ def _read_daily(connection, tables, indexes, sessions, cutoff, quality, rejected
           ORDER BY julianday(recorded_at) DESC,id DESC LIMIT ?""", (earliest, cut), min(limit, 1000), quality, "historical_raw_archive",
           payload_field="body_json", byte_budget=MAX_TOTAL_PAYLOAD_BYTES, deadline=deadline)
         for row in rows:
+            _check_budget(deadline)
             size = len(row["body_json"].encode("utf-8"))
-            if size > MAX_PAYLOAD_BYTES or payload_bytes + size > MAX_TOTAL_PAYLOAD_BYTES or monotonic() >= deadline:
+            if size > MAX_PAYLOAD_BYTES or payload_bytes + size > MAX_TOTAL_PAYLOAD_BYTES:
                 quality["truncated_sources"].append("historical_raw_archive_payload_budget")
                 break
             payload_bytes += size
             wrapper = _object(row["body_json"])
-            metadata = {**_object(wrapper.get("metadata")), **{name: wrapper[name] for name in ("symbol", "asset_class", "settlement") if name in wrapper}}
+            metadata = _object(wrapper.get("metadata"))
+            fields = ("symbol", "asset_class", "settlement", "currency", "market")
+            if any(str(wrapper[k]).strip().upper() != str(metadata[k]).strip().upper()
+                   for k in fields if k in wrapper and k in metadata):
+                rejected["SOURCE_IDENTITY_NO_VERIFICADO"] += 1
+                continue
+            metadata = {**metadata, **{name: wrapper[name] for name in fields if name in wrapper}}
             try:
                 payload = json.loads(wrapper.get("payload_json"))
             except (ValueError, TypeError):
                 rejected["HISTORY_PAYLOAD_NO_VERIFICADO"] += 1
                 continue
             records.extend(_raw_daily(payload, metadata, available_at=row["recorded_at"],
-                source="PPI_PRODUCTION_HISTORY", indexes=indexes, sessions=sessions, cutoff=cutoff, rejected=rejected))
+                source="PPI_PRODUCTION_HISTORY", indexes=indexes, sessions=sessions, cutoff=cutoff, rejected=rejected,
+                deadline=deadline))
             if len(records) > limit:
                 quality["truncated_sources"].append("daily_output_budget")
                 records = records[:limit]
                 break
     if "production_history" in tables and len(records) < limit:
+        # A recent download may contain only much older sessions. Prune
+        # disjoint request ranges before touching the large legacy JSON.
+        overlap = ""
+        bounds = ()
+        if {"date_from", "date_to"} <= _columns(connection, "production_history"):
+            overlap = """AND (date(date_to) IS NULL OR date(date_from) IS NULL
+                          OR (date(date_to) >= ? AND date(date_from) <= ?))"""
+            bounds = (earliest, max(sessions))
         rows = _fetch(connection, f"""SELECT symbol,instrument_type,settlement,downloaded_at,
           CASE WHEN length(CAST(payload_json AS BLOB))<={MAX_PAYLOAD_BYTES}
           THEN payload_json END AS payload_json
           FROM production_history WHERE julianday(downloaded_at) BETWEEN julianday(?) AND julianday(?) AND row_count>0
+          {overlap}
           ORDER BY julianday(downloaded_at) DESC,symbol,instrument_type,settlement LIMIT ?""",
-          (earliest, cut), min(limit, 10000), quality, "production_history", payload_field="payload_json",
+          (earliest, cut, *bounds), min(limit, 10000), quality, "production_history", payload_field="payload_json",
           byte_budget=MAX_TOTAL_PAYLOAD_BYTES-payload_bytes, deadline=deadline)
         for row in rows:
+            _check_budget(deadline)
             body = row["payload_json"] or ""
             size = len(body.encode("utf-8"))
-            if size > MAX_PAYLOAD_BYTES or payload_bytes + size > MAX_TOTAL_PAYLOAD_BYTES or monotonic() >= deadline:
+            if size > MAX_PAYLOAD_BYTES or payload_bytes + size > MAX_TOTAL_PAYLOAD_BYTES:
                 quality["truncated_sources"].append("production_history_payload_budget")
                 break
             payload_bytes += size
@@ -306,7 +381,8 @@ def _read_daily(connection, tables, indexes, sessions, cutoff, quality, rejected
                 rejected["HISTORY_PAYLOAD_NO_VERIFICADO"] += 1
                 continue
             records.extend(_raw_daily(payload, dict(row), available_at=row["downloaded_at"],
-                source="PPI_PRODUCTION_HISTORY", indexes=indexes, sessions=sessions, cutoff=cutoff, rejected=rejected))
+                source="PPI_PRODUCTION_HISTORY", indexes=indexes, sessions=sessions, cutoff=cutoff, rejected=rejected,
+                deadline=deadline))
             if len(records) > limit:
                 quality["truncated_sources"].append("daily_output_budget")
                 records = records[:limit]
@@ -347,7 +423,8 @@ def _sample_iol_scope(connection, sessions, cutoff, stats, limit):
                 stats["iol_sample_unknown_settlement"] += int(row["settlement"] == "UNKNOWN")
 
 
-def _read_history_versions(connection, tables, indexes, sessions, cutoff, quality, rejected, limit):
+def _read_history_versions(connection, tables, indexes, sessions, cutoff, quality, rejected, limit, deadline=None):
+    _check_budget(deadline)
     if "history_versions_v2" not in tables:
         if "history_canonical_v2" in tables:
             rejected["APPEND_ONLY_HISTORY_VERSIONS_UNAVAILABLE"] += 1
@@ -381,6 +458,7 @@ def _read_history_versions(connection, tables, indexes, sessions, cutoff, qualit
         _sample_iol_scope(connection, sessions, cutoff, stats, limit)
     records = []
     for sqlite_row in rows:
+        _check_budget(deadline)
         row = dict(sqlite_row)
         metadata = _object(row.get("metadata_json"))
         event = metadata.get("source_at") or metadata.get("event_at") or metadata.get("provider_observed_at")
@@ -416,14 +494,15 @@ def _read_history_versions(connection, tables, indexes, sessions, cutoff, qualit
         if stamp(clocks[0]).astimezone(TZ).date().isoformat() != row["date"]:
             rejected["SESSION_SOURCE_CLOCK_MISMATCH"] += 1
             continue
-        if stamp(clocks[1]) < datetime.combine(date.fromisoformat(row["date"]), BYMA_PAPER_SPOT_CLOSE, TZ):
+        if not _closed_by(row["date"], row, row["observed_at"]):
             rejected["DAILY_SESSION_NOT_CLOSED_AT_AVAILABILITY"] += 1
             continue
         key = _resolve_identity(row["symbol"], row["instrument_type"], row["settlement"], metadata,
                                 indexes, rejected, market=row["market"])
         # Metadata must never redirect the stored version to a sibling,
         # including on legacy databases without the covering index.
-        if key is not None and (key["market"], key["currency"]) != (row["market"], row.get("currency")):
+        if key is not None and ((key["market"], key["currency"]) != (row["market"], row.get("currency"))
+                                or not _matches_daily_key(metadata, key)):
             rejected["SOURCE_IDENTITY_NO_VERIFICADO"] += 1
             continue
         if key is not None:
@@ -442,6 +521,19 @@ def _reported_unit(row, key, rejected):
     contract = _object(row.get("contract_json"))
     units = {str(x).upper() for x in (row.get("depth_unit"), contract.get("quantity_unit")) if x is not None}
     native = _object(row.get("native_evidence"))
+    if "depth_trace" in native and row.get("metadata_source") == "IOL_REST":
+        from rc6_iol_market_data import depth_trace_error
+        error = depth_trace_error(native, identity(key), row)
+        if error:
+            rejected[error] += 1
+            return "NO_VERIFICADO", error
+        # An order's lot/quantity convention cannot repair a missing or
+        # conflicting label on the two specific levels from this response.
+        if native.get("depth_basis") is None:
+            reason = native.get("depth_unit_reason")
+            if reason in ("IOL_UNIT_MISSING", "IOL_UNIT_ONE_SIDE", "IOL_UNIT_CONFLICT", "IOL_UNIT_UNSUPPORTED"):
+                return "NO_VERIFICADO", reason
+            return "NO_VERIFICADO", "IOL_DEPTH_PROJECTION_MISMATCH"
     basis = native.get("depth_basis")
     if basis is not None and row.get("metadata_source") == "IOL_REST":
         if (not isinstance(basis, dict) or native.get("identity") != list(identity(key))
@@ -475,7 +567,8 @@ def _reported_unit(row, key, rejected):
     return "NO_VERIFICADO", "IOL_BASIS_UNRECORDED"
 
 
-def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected, limit):
+def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected, limit, deadline=None):
+    _check_budget(deadline)
     if "market_snapshots" not in tables:
         return []
     needed = {"symbol", "asset_class", "market", "currency", "settlement", "observed_at", "book_at", "bid", "ask", "bid_size", "ask_size"}
@@ -500,6 +593,7 @@ def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected
       limit, quality, "market_snapshots")
     records, stats = [], Counter()
     for sqlite_row in rows:
+        _check_budget(deadline)
         row = dict(sqlite_row)
         clocks = _clock_pair(row["book_at"], row["observed_at"], cutoff, rejected)
         if clocks is None:
@@ -534,6 +628,7 @@ def _iol_activity(connection, books, sessions, cutoff, quality, rejected, limit,
     never a daily total, an inferred volume unit or a complete closing bar.
     """
     from decimal import Decimal, InvalidOperation
+    _check_budget(deadline)
     keys = {identity(row) for row in books if row["source"] == "IOL_REST" and row["usable"]
             and row["market"] == "BYMA" and row["instrument_type"] in {"ACCIONES", "CEDEARS", "ETFS"}}
     if not keys or not _has_index(connection, "market_snapshots", "idx_snapshot_trade_window"):
@@ -564,6 +659,8 @@ def _iol_activity(connection, books, sessions, cutoff, quality, rejected, limit,
         end = min(cutoff, datetime.combine(start.date(), BYMA_PAPER_SPOT_CLOSE, TZ))
         for sym, family, market, currency, term in keys:
             if seen >= limit or monotonic() >= deadline:
+                if seen < limit:
+                    quality["budget_exhausted"].append(source)
                 quality["truncated_sources"].append(source)
                 quality["source_rows_read"][source] = seen
                 return rows
@@ -596,7 +693,8 @@ def _iol_activity(connection, books, sessions, cutoff, quality, rejected, limit,
     return rows
 
 
-def _read_intraday(connection, tables, indexes, sessions, cutoff, quality, rejected, limit):
+def _read_intraday(connection, tables, indexes, sessions, cutoff, quality, rejected, limit, deadline=None):
+    _check_budget(deadline)
     if "ppi_intraday_points" not in tables:
         return []
     recent = sessions[-INTRADAY_SESSIONS:]
@@ -609,6 +707,7 @@ def _read_intraday(connection, tables, indexes, sessions, cutoff, quality, rejec
       limit, quality, "ppi_intraday_points")
     records = []
     for sqlite_row in rows:
+        _check_budget(deadline)
         row = dict(sqlite_row)
         clocks = _clock_pair(row["event_at"], row["last_verified_at"], cutoff, rejected)
         if clocks is None:
@@ -663,38 +762,48 @@ def _chosen_daily(records):
 
 
 def build_preopen_inputs(database, history_database=None, *, as_of, session_open, cutoff,
-                         row_limit=50000, query_budget_seconds=2.0):
+                         row_limit=50000, query_budget_seconds=2.0, knowledge_cutoff=None):
     """Read real previous-session inputs for rank_tradeability/anomaly_events.
 
-    Output never filters or mutates the catalogue. All source/publication
-    clocks must be at/before cutoff, and all sessions must be prior audited BYMA
-    sessions. A bounded/locked/missing source is explicit in ``quality``. No
-    Store constructor, provider call, backfill, schema change or source write.
+    The prior PAPER close bounds the calendar, books and trade witnesses.
+    Only daily history may incorporate later releases known by knowledge_cutoff
+    (by default the same close). A bounded/locked/missing source is explicit
+    in ``quality``. No Store constructor, provider call, schema change or write.
     """
     at, opening, cut = stamp(as_of), stamp(session_open), stamp(cutoff)
     if not cut < at < opening or cut.date() >= opening.date():
         raise ValueError("PREOPEN_CUT_READ_OPEN_ORDER_REQUIRED")
+    known = cut if knowledge_cutoff is None else stamp(knowledge_cutoff)
+    if not cut <= known <= at:
+        raise ValueError("PREOPEN_KNOWLEDGE_OUTSIDE_CUT_AND_READ")
     if not 1 <= row_limit <= 100000 or not 0 < query_budget_seconds <= 2:
         raise ValueError("INVALID_PREOPEN_READ_BUDGET")
     sessions, calendar_status = _audited_sessions(cut, opening, at)
     quality = {"status": "NO_VERIFICADO", "calendar_status": calendar_status,
                "calendar_source": calendar.FUENTE_OFICIAL,
                "calendar_audited_at": calendar.CALENDARIO_AUDITADO_EL.isoformat(),
-               "cutoff": cut.isoformat(), "source_database_effect": "READ_ONLY",
+               "cutoff": cut.isoformat(), "knowledge_cutoff": known.isoformat(),
+               "source_database_effect": "READ_ONLY",
                "history_database_effect": "READ_ONLY" if history_database is not None else "NOT_CONFIGURED",
                "source_rows_read": {}, "truncated_sources": [], "unavailable_sources": [],
+               "budget_exhausted": [], "read_errors": {},
                "catalog_view": "ALL_READY_PAPER_IDENTITIES_UNCHANGED",
                "daily_clock_policy": "EXPLICIT_PROVIDER_CLOCK_AND_REAL_ENGINE_AVAILABILITY",
                "intraday_revision_policy": "CURRENT_STORED_REVISION_AVAILABLE_BY_CUTOFF",
                "volume_policy": "EXPLICIT_UNIT_AND_SEMANTICS_REQUIRED",
                "real_orders_sent": 0}
+    # Keep old replays reproducible. Timings are operational metadata of
+    # the versioned read only, outside the rank and its input fingerprint.
+    if knowledge_cutoff is not None:
+        quality["stage_ms"] = {}
     rejected = Counter()
     records, books, intraday, activity = [], [], [], []
     deadline = monotonic()+query_budget_seconds
     # Safety failures and catalogue truncation are contract violations, not
     # ordinary unavailable optional evidence, and must propagate to the worker.
-    try:
-        with _source(database, deadline) as connection:
+    with _stage(quality, "trading", "total", deadline), _source(database, deadline) as connection:
+        indexes = None
+        with _stage(quality, "trading", "catalog", deadline):
             tables = _tables(connection)
             state = connection.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
             if not state or state["mode"] != "PRODUCTION_PAPER" or state["real_orders_sent"] != 0:
@@ -711,24 +820,28 @@ def build_preopen_inputs(database, history_database=None, *, as_of, session_open
                 raise ValueError("SOURCE_CATALOG_READ_TRUNCATED")
             indexes = _identity_indexes([dict(row) for row in catalog], [dict(row) for row in source_catalog])
             quality["ready_catalog_count"] = len(catalog)
-            if sessions:
-                # Preserve accepted near-cut books even if legacy history is interrupted.
-                books = _read_books(connection, tables, indexes, set(sessions), cut, quality, rejected, row_limit)
-                records.extend(_read_history_versions(connection, tables, indexes, sessions, cut, quality, rejected, row_limit))
-                intraday = _read_intraday(connection, tables, indexes, sessions, cut, quality, rejected, row_limit)
-                records.extend(_read_daily(connection, tables, indexes, set(sessions), cut, quality, rejected, row_limit, deadline))
+        if sessions and indexes is not None:
+            # Consume the same bounded read snapshot for books and activity.
+            # Neither the legacy payloads nor a locked optional history DB
+            # may erase a successful exact read or prevent the next one.
+            with _stage(quality, "trading", "books", deadline):
+                books = _read_books(connection, tables, indexes, set(sessions), cut, quality,
+                                    rejected, row_limit, deadline)
+            with _stage(quality, "trading", "trading_versions", deadline):
+                records.extend(_read_history_versions(connection, tables, indexes, sessions, known,
+                                                       quality, rejected, row_limit, deadline))
+            if history_database is not None:
+                with _stage(quality, "history", "history_versions", deadline), _source(history_database, deadline) as store:
+                    records.extend(_read_history_versions(store, _tables(store), indexes, sessions, known,
+                                                           quality, rejected, row_limit, deadline))
+            with _stage(quality, "trading", "iol_exact_activity", deadline):
                 activity = _iol_activity(connection, books, sessions, cut, quality, rejected, row_limit, deadline)
-    except (sqlite3.Error, OSError) as exc:
-        quality["unavailable_sources"].append(f"trading:{type(exc).__name__}")
-    if history_database is not None and sessions and "indexes" in locals():
-        try:
-            # Opening a second read-only source cannot create a missing history
-            # DB or renegotiate its journal mode. Repeated aliases are harmless.
-            with _source(history_database, deadline) as connection:
-                records.extend(_read_history_versions(connection, _tables(connection), indexes, sessions,
-                                                      cut, quality, rejected, row_limit))
-        except (sqlite3.Error, OSError) as exc:
-            quality["unavailable_sources"].append(f"history:{type(exc).__name__}")
+            with _stage(quality, "trading", "intraday", deadline):
+                intraday = _read_intraday(connection, tables, indexes, sessions, cut,
+                                          quality, rejected, row_limit, deadline)
+            with _stage(quality, "trading", "legacy_daily", deadline):
+                records.extend(_read_daily(connection, tables, indexes, set(sessions), known,
+                                           quality, rejected, row_limit, deadline))
     history = _chosen_daily(records)
     occupied = {(identity(row), row["session"]) for row in history}
     added = [row for row in activity if (identity(row), row["session"]) not in occupied]

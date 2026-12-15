@@ -28,7 +28,7 @@ from rc6_dynamic_universe.sources import source_observations
 from .persistence import (EvidenceFiles, EvidencePayloadLimit, canonical_ascii_chunks,
                           checkpoint_ascii_chunks)
 from .audit_spool import AuditSpool
-from . import cold_audit
+from . import cold_audit, preopen_revision
 from .checkpoint_parts import CheckpointParts
 from .timing import (POLL_SECONDS, PUBLICATION_COORDINATES, PUBLICATION_HISTORY_FILE,
                      PUBLICATION_HISTORY_LIMIT, PUBLICATION_HISTORY_SCHEMA)
@@ -159,6 +159,9 @@ def closed_input_signature(worker, as_of, *, deep_catalog=False):
             tables = {row[0] for row in c.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' LIMIT 1000")}
             add((path.stat().st_dev, path.stat().st_ino, context["session"]))
+            # A stable DB does not imply that the next morning review has run.
+            if getattr(worker, "market_provider", None) == "IOL_REST":
+                add(preopen_revision.window(context, at))
             for name, limit in _CLOSED_INPUT_TABLES:
                 add(name)
                 if name not in tables:
@@ -915,25 +918,29 @@ class ShadowRuntime:
             capacity = (iol_cycles if self.market_provider == "IOL_REST" else
                         self._capacity(as_of=at, capacity_policy=capacity_policy))
             measured("state_and_inputs")
-            freeze_name = "preopen-" + context["session"] + ".json.gz"
-            frozen = files.read(freeze_name, compact_preopen=True)
-            if frozen and frozen["source_identity"] != source_id:
-                raise ValueError("SHADOW_PREOPEN_SOURCE_IDENTITY_MISMATCH")
-            if frozen is None and at < context["opening"]:
+            def build_cut(known):
                 from .preopen import build_preopen_inputs
                 pre = build_preopen_inputs(self.database, self.history_database, as_of=at,
-                    session_open=context["opening"], cutoff=context["cutoff"])
+                    session_open=context["opening"], cutoff=context["cutoff"], knowledge_cutoff=known)
+                hints = {}
+                if known is not None and pre["sessions"]:
+                    from .preopen_reference import read_references
+                    hints, pre["quality"]["symbol_references"] = read_references(
+                        self.database, catalog=inputs["catalog"], source_identity=source_id,
+                        session=pre["sessions"][-1], knowledge_cutoff=known)
                 bundle = {**inputs, **pre, "as_of": at.isoformat(),
                     "session_open": context["opening"].isoformat(),
                     "preopen_cutoff": context["cutoff"].isoformat(), "frozen_at": at.isoformat(),
+                    "knowledge_cutoff": known, "discovery_references": hints,
                     "capacity_report": capacity, "capacity_policy": capacity_policy,
                     "policies": self.policies, "observations": [], "market_provider": self.market_provider}
                 pre_report = run_shadow(bundle, frozen_only=True, owned_frozen=True)
-                frozen = {"schema": VERSION, "source_identity": source_id,
+                return {"schema": VERSION, "source_identity": source_id,
                     "frozen": pre_report["frozen"], "quality": pre["quality"],
                     "intraday_history": pre.get("intraday_history", [])}
-                files.write(freeze_name, frozen, immutable=True)
-                del pre_report
+            freeze_name, frozen = preopen_revision.resolve(files, source_id=source_id, context=context,
+                at=at, iol=self.market_provider == "IOL_REST", build=build_cut)
+            del build_cut
             if frozen is not None:
                 _share_equal_frozen_rows(frozen)
             measured("preopen")

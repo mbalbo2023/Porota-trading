@@ -174,22 +174,66 @@ def _best_level(levels, *, bid):
     return price, size
 
 
-def _book_unit_result(depth, bid, ask):
-    """Preserve the reason an exact top of book lacks an explicit size basis."""
-    units = []
+def _depth_units(depth, bid, ask):
+    """Use only labels on the response and on the two actual best levels.
+
+    Keep a bounded presence map in that order, without storing provider text.
+    A trade's X/shares, its nominal counter and the asset lot have different
+    meanings. None of them states the unit of a resting order's size.
+    """
+    levels = [depth]
     for name, price in (("bids", bid), ("asks", ask)):
-        level = next(row for row in depth[name] if _positive(row["price"]) == price)
-        values = {str(row["size_unit"]).upper() for row in (depth, level) if "size_unit" in row}
-        if len(values) > 1:
-            return None, "IOL_UNIT_CONFLICT"
-        units.extend(values)
-    if len(units) < 2:
-        return None, "IOL_UNIT_ONE_SIDE" if units else "IOL_UNIT_MISSING"
-    if units[0] != units[1]:
-        return None, "IOL_UNIT_CONFLICT"
-    if units[0] not in {"SHARES", "UNITS"}:
-        return None, "IOL_UNIT_UNSUPPORTED"
-    return units[0], None
+        levels.append(next(row for row in depth[name] if _positive(row["price"]) == price))
+    tags = [{str(row[k]).strip().upper() for k in ("size_unit", "sizeUnit") if k in row}
+            for row in levels]
+    labels = "".join("-" if not values else "C" if len(values) > 1 else
+                     {"SHARES": "S", "UNITS": "U"}.get(next(iter(values)), "X")
+                     for values in tags)
+    units = set.union(*tags)
+    if len(units) > 1:
+        return None, "IOL_UNIT_CONFLICT", labels
+    if not units:
+        return None, "IOL_UNIT_MISSING", labels
+    if not tags[0] and not (tags[1] and tags[2]):
+        return None, "IOL_UNIT_ONE_SIDE", labels
+    unit, = units
+    if unit not in {"SHARES", "UNITS"}:
+        return None, "IOL_UNIT_UNSUPPORTED", labels
+    return unit, None, labels
+
+
+def _book_unit_result(depth, bid, ask):
+    return _depth_units(depth, bid, ask)[:2]
+
+
+def _depth_projection(identity, digest, labels, result, book_at, observed_at, bid, ask, bid_size, ask_size):
+    # Local integrity check, distinct from the authenticated Gateway receipt.
+    fields = [identity, digest, labels, result, book_at, observed_at,
+              str(bid), str(ask), str(bid_size), str(ask_size)]
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
+def depth_trace_error(native, identity, row):
+    """Detect a lost or changed projection before consuming its unit in SHADOW."""
+    bad = "IOL_DEPTH_PROJECTION_MISMATCH"
+    trace = native.get("depth_trace")
+    if not isinstance(trace, dict) or native.get("identity") != list(identity):
+        return bad
+    basis = native.get("depth_basis")
+    reason = native.get("depth_unit_reason")
+    if basis is None and reason is None:
+        return "IOL_DEPTH_PROJECTION_LOST"
+    if basis is not None and (not isinstance(basis, dict) or reason is not None):
+        return bad
+    source = basis if basis is not None else trace
+    digest, labels = source.get("digest"), trace.get("labels")
+    if not (isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest)
+            and isinstance(labels, str) and re.fullmatch("[-SUXC]{3}", labels)):
+        return bad
+    expected = _depth_projection(identity, digest, labels, source.get("unit") if basis is not None else reason,
+                                 row["book_at"], row["observed_at"], row["bid"], row["ask"],
+                                 row["bid_size"], row["ask_size"])
+    return None if trace.get("projection") == expected else bad
 
 
 def _book_unit(depth, bid, ask):
@@ -307,8 +351,12 @@ class IOLMarketReader:
         if isinstance(evidence, dict) and family in {"CEDEARS", "ACCIONES", "ETFS"}:
             # Preserve explicit units with the exact existing receipt. Nothing
             # reported for a different trade, term or snapshot is transferable.
-            unit, reason = _book_unit_result(depth, bid, ask)
-            evidence = {k: v for k, v in evidence.items() if k not in ("depth_basis", "depth_unit_reason")}
+            unit, reason, labels = _depth_units(depth, bid, ask)
+            evidence = {k: v for k, v in evidence.items()
+                        if k not in ("depth_basis", "depth_unit_reason", "depth_trace")}
+            trace = dict(labels=labels, projection=_depth_projection(
+                identity, book.data_sha256, labels, unit or reason, book.provider_at,
+                book.received_at, bid, ask, bid_size, ask_size))
             if unit:
                 evidence["depth_basis"] = dict(
                     unit=unit, source="IOL_REST_DEPTH_SIZE_UNIT", digest=book.data_sha256,
@@ -316,6 +364,8 @@ class IOLMarketReader:
                     bid_size=str(bid_size), ask_size=str(ask_size))
             else:
                 evidence["depth_unit_reason"] = reason
+                trace["digest"] = book.data_sha256
+            evidence["depth_trace"] = trace
         quote = Quote(symbol, family, term, last if current else bid, bid, ask, bid_size, ask_size,
                       book.received_at, contract=contract, currency=currency, market=market,
                       metadata_source="IOL_REST", book_at=book.provider_at,
