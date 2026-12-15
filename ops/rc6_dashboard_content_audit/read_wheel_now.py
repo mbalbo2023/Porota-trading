@@ -1430,6 +1430,55 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         observe("timeline",timeline)
         observe("m2_compact",current_m2)
         observe("p2_clock",p2_clock)
+    def reader_window():
+        # Inspect contention on the observer WAL index only. F_GETLK reports an
+        # existing conflicting lock without acquiring one. No PID leaves this process.
+        import fcntl,struct,stat
+        from cg_paper_workspace import artifact_root
+        from scripts.porota_rootless_host import SHADOW_ISOLATED_ENV,read_controller_health
+        assert path.resolve()==Path("/app/data/paper_v17/observer_v17.db") and not db.in_transaction
+        assert db.execute("PRAGMA journal_mode").fetchone()[0]=="wal"
+        def active():
+            current=read_controller_health(artifact_root(path)/"runtime-health.json",
+                    provider="IOL_REST",shadow_isolated=os.getenv(SHADOW_ISOLATED_ENV)=="1")
+            assert current["source_sha"]==sys.argv[1] and current["candidate_tree_sha"]==sys.argv[2]
+            assert current["roles_match"] and 0<=(datetime.now(timezone.utc)-datetime.fromisoformat(current["recorded_at"])).total_seconds()<120
+            return {v["pid"]:name for name,v in current["children"].items()
+                    if v["alive"] and v["pid"] and v["pid"]>0}
+        workers=active()
+        begin=datetime.now(timezone.utc)
+        assert (begin-now).total_seconds()<10
+        control=struct.pack("hhqqi4x",fcntl.F_RDLCK,os.SEEK_SET,120,1,0)
+        fd=os.open(str(path)+"-shm",os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+        periods=[]
+        try:
+            stat0=os.fstat(fd)
+            assert stat.S_ISREG(stat0.st_mode) and stat0.st_nlink==1 and stat0.st_size>120
+            until=time.monotonic()+34
+            samples=0
+            previous=None
+            while time.monotonic()<until and samples<870:
+                value=fcntl.fcntl(fd,fcntl.F_GETLK,control)
+                kind,_,offset,length,owner=struct.unpack("hhqqi4x",value)
+                assert kind in (fcntl.F_UNLCK,fcntl.F_WRLCK)
+                if kind==fcntl.F_WRLCK:
+                    label=workers.get(owner,"CONTROLLER" if owner==1 else "UNATTRIBUTED")
+                    at=datetime.now(timezone.utc).isoformat()
+                    if previous!=label:periods.append([at,at,label,1])
+                    else:
+                        periods[-1][1]=at
+                        periods[-1][3]+=1
+                    previous=label
+                else:previous=None
+                samples+=1
+                time.sleep(.04)
+            assert os.path.samestat(stat0,os.stat(str(path)+"-shm",follow_symlinks=False))
+        finally:
+            os.close(fd)
+        assert active()==workers
+        return dict(start=begin.isoformat(),end=datetime.now(timezone.utc).isoformat(),
+                    samples=samples,spans=periods[:100],truncated=len(periods)>100)
+    if int(sys.argv[3])==34:observe("writer_observation",reader_window)
     if int(sys.argv[3])==5:observe("ranking_proof",ranking_proof)
     if int(sys.argv[3])==4:observe("live_history",live_history)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),

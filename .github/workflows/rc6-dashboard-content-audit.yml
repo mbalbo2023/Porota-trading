@@ -1,4 +1,4 @@
-name: RC6 1398 trace scanner SQLite contention before integration READ_ONLY
+name: RC6 1399 observe the WAL writer during one closed-market check READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
