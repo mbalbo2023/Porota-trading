@@ -420,7 +420,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     known=stamp(known),sha256=part["digest"],families=counts)
             return result
         cuts={}
-        for tag in ("original","t45","t20","t10"):
+        for tag in ("t45","t20","t10"):
             prefix=stem+("-"+tag if tag!="original" else "")
             cut=one(prefix+".json.gz")
             if cut["state"]=="ABSENT" and tag!="original":
@@ -570,9 +570,9 @@ def on_host():
         payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
     payload["schedule"]=scheduler(user,current)
     payload["scheduler_lock_seconds"]=locked_seconds
-    for top in (34,):
+    for top in (3,):
         result=manager.docker.command_result("container","exec",current["roles"]["observer"],
-               "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=35)
+               "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=58)
         if result.returncode:
             import re as pattern
             positions=pattern.findall(r'File "<string>", line ([0-9]{1,4})',str(result.stderr))
@@ -615,11 +615,11 @@ def main():
     installed=datetime.fromisoformat(coordinates["deployment_phases"]["physical_installation"]["observed_at"]).isoformat()
     source += f"\nINSTALLED={installed!r}\n"
     source += "\ntry:\n print(json.dumps(on_host(), allow_nan=False))\n" \
-              "except Exception as error:\n reason=str(error)\n" \
+              "except Exception as error:\n reason=str(error)\n if reason=='DOCKER_COMMAND_UNAVAILABLE' and getattr(error,'public_details',{}).get('docker_failure',{}).get('result')=='TIMEOUT': reason='READ_ONLY_DOCKER_TIMEOUT'\n" \
               " print(json.dumps({'state':'BLOQUEADO','reason':reason if re.fullmatch('[A-Z_]{3,100}', reason) else type(error).__name__}))\n"
     try:
         with connection(os.environ) as (ssh,_,_target):
-            received=ssh_run(ssh,["/usr/bin/python3","-I","-B","-"],data=source.encode(),timeout=83)
+            received=ssh_run(ssh,["/usr/bin/python3","-I","-B","-"],data=source.encode(),timeout=105)
         if received.returncode or len(received.stdout)>8388608:
             raise ValueError("REMOTE_OBSERVATION_UNAVAILABLE")
         receipt=json.loads(received.stdout)
@@ -634,8 +634,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={34:("pending_funds","fci_diagnostics","cycles","depth_since_release","telemetry","exit_check","t10","daily"),
-              }
+    required={3:("preopen",)}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))

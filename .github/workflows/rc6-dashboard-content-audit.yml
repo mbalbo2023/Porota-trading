@@ -1,4 +1,4 @@
-name: RC6 298 · PAPER admission and fund ledger after opening READ_ONLY
+name: RC6 298 · morning ranking excluding prior archived cut READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
