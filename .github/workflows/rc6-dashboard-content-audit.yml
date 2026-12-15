@@ -1,4 +1,4 @@
-name: RC6 1399 verify installed release, obligations, cycles and same-cut coverage READ_ONLY
+name: RC6 FCI recheck dated NAV rejection and validate all native ledger events READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

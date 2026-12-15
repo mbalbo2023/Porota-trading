@@ -1627,6 +1627,33 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     stamp(z.get("paper_available_at")),stamp(z.get("modeled_available_at")),safe(z.get("net_proceeds"))] for z in rows])
             return {d:inspect(d) for d in ("2026-12-11","2026-12-14")}
     if int(sys.argv[3])==36:observe("accrued_sales",accrued_sales)
+    def fci_diagnostics():
+        from rc6_iol_daily_bar import valid_normalization_diagnostic
+        from rc6_iol_family_reference import _fund_retry_pending
+        from rc6_fund_paper_runtime import validate_native_lifecycle
+        f=Path("/app/data/market/iol_family_reference_latest.json")
+        assert f.is_file() and not f.is_symlink() and f.stat().st_size<8388608
+        prior=_read(f)
+        assert prior['real_money_authorized'] is False
+        result=[]
+        for k,symbol,state in db.execute("SELECT lifecycle_id,instrument,state FROM paper_family_lifecycle WHERE family='FCI' ORDER BY updated_at DESC LIMIT 80"):
+            row=dict(symbol=safe(symbol),state=safe(state))
+            try:
+                hist=validate_native_lifecycle(db,k,now)
+                row["verified"]=hist["state"]==state
+            except Exception as exc:
+                row["reason"]=safe(str(exc)) if re.fullmatch("FCI_[A-Z_0-9]{1,90}",str(exc)) else type(exc).__name__
+            row["events"]=[[safe(s),stamp(t),safe(v)] for s,t,v in db.execute("SELECT to_state,occurred_at,amount FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid LIMIT 32",(k,))]
+            if state in ("SUBSCRIBE_REQUESTED","PENDING","REDEEM_REQUESTED"):
+                rd=prior.get("fci_nav_reads",{}).get(symbol,{})
+                diag=rd.get("normalization_diagnostic")
+                row["read"]=dict(attempt=stamp(rd.get("attempted_at")),stage=safe(rd.get("stage")),reason=safe(rd.get("reason")),
+                   requested=safe(rd.get("requested_valuation_date")),waiting=_fund_retry_pending(rd,now))
+                if valid_normalization_diagnostic(diag):
+                    row["read"]["diagnostic"]={key:diag[key] for key in ("specific_validation_reason","row_count","declared_row_count","first_bar_field_types","bar_layout","clock_flags","response_sha256")}
+            result.append(row)
+        return result
+    if int(sys.argv[3])==37:observe("fci_diagnostics",fci_diagnostics)
     def intent_crosscheck():
         from collections import Counter
         by_state=Counter()
@@ -1762,7 +1789,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [34,3,35,36,7,5,0,4]:
+        for top in [37]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
