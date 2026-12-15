@@ -1,4 +1,4 @@
-name: RC6 299 · Duracion de lecturas del ledger y rotacion READ_ONLY
+name: RC6 299 · Exposicion protegida y continuidad de ciclos READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
