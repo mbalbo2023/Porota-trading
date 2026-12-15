@@ -1,4 +1,4 @@
-name: RC6 299 · Controles de lector y memoria del host READ_ONLY
+name: RC6 299 · Consumo por worker de la instalacion vigente READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

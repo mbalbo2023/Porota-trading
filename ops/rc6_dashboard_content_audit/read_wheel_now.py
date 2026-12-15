@@ -83,6 +83,44 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     report["check"]=[check.allowed,safe(check.reason),safe(check.source),
                      check.receipt_at.isoformat() if check.receipt_at else None,safe(check.t10_state)]
     start="2026-12-15T13:30:00+00:00"
+    db.rollback()
+    def resource_times():
+        from scripts.porota_rootless_host import read_controller_health
+        import os
+        def read():
+            h=read_controller_health("/app/data/paper_v17/artifacts/observer_v17.db/runtime-health.json", provider="IOL_REST",shadow_isolated=True)
+            assert h and (h["source_sha"],h["candidate_tree_sha"])==tuple(sys.argv[1:3]) and h["roles_match"]
+            workers={worker['pid']:role for role,worker in h['children'].items() if worker.get('alive') is True}
+            items={}
+            for location in list(Path("/proc").iterdir())[:512]:
+                if not location.name.isdecimal() or int(location.name)==os.getpid():continue
+                try:
+                    pid=int(location.name)
+                    raw=(location/'stat').read_text().rsplit(") ",1)[1].split()
+                    body=(location/'status').read_text()
+                    usage={key:int(kb) for key,kb in re.findall(r'^(VmRSS|RssAnon|VmSwap|VmHWM):\s+(\d+) kB$',body,re.M)}
+                    if not usage:continue
+                    usage.update(cpu=int(raw[11])+int(raw[12]),major=int(raw[9]))
+                    name=workers.get(pid,'controller' if pid==1 else 'auxiliary')
+                    items[(pid,raw[19])]=[name,usage]
+                except (IndexError,ValueError,OSError):pass
+            return time.monotonic(),items
+        a,first=read()
+        time.sleep(5)
+        b,last=read()
+        timing=defaultdict(Counter)
+        for uid,(name,x) in last.items():
+            bucket=timing[name]
+            bucket.update({k:v for k,v in x.items() if k not in ('cpu','major')})
+            bucket["n"]+=1
+            if uid not in first or first[uid][0]!=name:continue
+            bucket['continuous']+=1
+            was=first[uid][1]
+            bucket['cpu_ms']+=round((x['cpu']-was['cpu'])*1000/os.sysconf('SC_CLK_TCK'),2)
+            bucket["major_faults"]+=x['major']-was['major']
+        return dict(seconds=round(b-a,3),memory_unit="KiB",by_worker=timing)
+    observe("worker_usage",resource_times)
+    deadline=time.monotonic()+3
     def exposure_now():
         assert db.execute('PRAGMA query_only').fetchone()[0]==1
         EXPOSURES=(("spot","paper_positions","OPEN"),("caucion","paper_cauciones","OPEN"),("future","paper_future_positions","ACTIVE"))
@@ -285,7 +323,7 @@ def on_host():
             except (StopIteration,ValueError,OSError,PermissionError):continue
         def delta(a,b):return {k:b[k]-v for k,v in a.items() if k in b and b[k]>=v}
         a=counters()
-        time.sleep(10)
+        time.sleep(5)
         b=counters()
         elapsed=b[0]-a[0]
         raw=[j-i for i,j in zip(a[1],b[1])]
