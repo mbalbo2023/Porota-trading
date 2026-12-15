@@ -1,4 +1,4 @@
-name: RC6 299 · Consumo por worker de la instalacion vigente READ_ONLY
+name: RC6 299 · Picos horarios y finalizacion de los procesos READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
