@@ -322,7 +322,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 reasons=Counter(safe(y.get("reason") or y.get("result") or "NONE") for y in (scan.get("outcomes") or scan.get("variant_results") or [])[:512])
                 inspected.append(dict(start=stamp(a),end=stamp(b),reconnect=counters,depth=depth,reasons=reasons,
                     validity=subset(scan,"complete incomplete cycle_trigger abort_reason"),
-                    capacity=subset(obj.get("iol_capacity_cycle") or {},"authenticated subscribed complete abort_reason"),
+                    capacity=subset(obj.get("iol_capacity_cycle") or {},"authenticated subscribed complete abort_reason funded_dispatch"),
                     this_install=datetime.fromisoformat(a)>=datetime.fromisoformat(sys.argv[4]),
                     counts=counts,limits=subset(scan,"batch_limit evaluated_count dispatched_count deferred_count selected reads_started fresh_pairs"),
                     dispatch=subset((obj.get("iol_capacity_cycle") or {}).get("equity_dispatch") or {},
@@ -512,6 +512,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         terms=[dict(days=z.get("term_days") if type(z.get("term_days")) is int else None,
                     checked=stamp(z.get("checked_at")),status=safe(z.get("status")),
                     reason=safe(z.get("book_reason")),resolution=safe(z.get("first_level_resolution")),
+                    comparison=subset(z.get("first_level_comparison") or {},"rows bid_count ask_count bid_diff ask_diff parsed_rows_sha256"),
                     bid=z.get("bid") is True, ask=z.get("ask") is True)
                for z in audit.get("terms",[])[:12] if isinstance(z,dict)]
         return dict(cut=now.isoformat(),attempt_at=stamp(audit.get("cycle_at")),terms=terms,state=safe(snap.get("section_states",{}).get("caucion:ARS")),reference=when,
@@ -566,6 +567,61 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 snap.append([safe(sym),stamp(t),stamp(tr),stamp(b),all(Decimal(u or '0')>0 for u in (bid,ask,bs,az)),safe(hold)])
         return dict(sweep=paper_sweep_enabled(),cash=cash,clocks={k:v.isoformat() for k,v in schedule.items() if isinstance(v,datetime)},
             changes=changes,snap=snap)
+    def notices():
+        floor="2026-12-15T03:00:00+00:00"
+        snaps=[]
+        by_kind=Counter()
+        delivered=Counter()
+        for row in db.execute("""SELECT event_key,kind,created_at,state,attempts,sent_at,
+                               message_id IS NOT NULL AND message_id<>'',last_error,priority,substr(body,1,3400)
+                     FROM paper_notification_outbox WHERE julianday(created_at)>=julianday(?) OR state IN ('SENDING','PENDING')
+                     ORDER BY id DESC LIMIT 301""",(floor,)):
+            key,kind,created,state0,n,sent,ack,err,priority,body=row
+            item=dict(kind=safe(kind),at=stamp(created),state=safe(state0),attempts=n,sent=stamp(sent),
+                ack=bool(ack),error=safe(err) if err else None,priority=priority)
+            by_kind[safe(kind)]+=1
+            delivered[safe(state0)]+=1
+            if kind.startswith('OPERATIONAL_HEALTH'):
+                item["component"]=safe(key.split(':')[1])
+                item["pair"]=hashlib.sha256(key.replace(':GOOD:',':BAD:').encode()).hexdigest()[:16]
+            if sent:item['latency_s']=round((datetime.fromisoformat(sent)-datetime.fromisoformat(created)).total_seconds(),2)
+            if kind=='INTROSPECTION':
+                codes=[]
+                for part in body.splitlines()[1:10]:
+                    if re.fullmatch("[a-z0-9_:=]{1,96}",part):codes.append(part)
+                    elif 'IOL REST' in part:
+                        codes.append('IOL_RATE' if '429' in part else 'IOL_BOOK' if 'Current/Book' in part else 'IOL_AUTH')
+                    else:codes.append(safe(part))
+                item['codes']=codes
+            if kind in ('SESSION_PHASE','PAPER_EXIT_STATE','OPERATIONAL_HEALTH_RED','OPERATIONAL_HEALTH_RECOVERY','PAPER_ADMISSION_CHANGE') or kind.startswith('IOL_MCP'):
+                item['labels']=list(dict.fromkeys(re.findall(r'\b(?:GO|HOLD|(?:PAPER|IOL|EXIT|OPEN|SESSION)_[A-Z_0-9]{2,80})\b',body)))[:12]
+            snaps.append(item)
+        recent=db.execute("SELECT incident_key IS NOT NULL,auth_at,first_pair_at,checked_at FROM paper_iol_health_incident WHERE id=1").fetchone()
+        incident=[bool(recent[0]),*(stamp(i) for i in recent[1:])] if recent else None
+        return dict(since=floor,truncated=len(snaps)==301,by_kind=by_kind,states=delivered,events=snaps,incident=incident)
+    def trace_bad():
+        out=[]
+        for a,b,selected,ok,detail in db.execute("""SELECT started_at,finished_at,selected_count,successful_count,
+             CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END FROM universe_cycle_metrics ORDER BY id DESC LIMIT 650"""):
+            if datetime.fromisoformat(a)<datetime.fromisoformat(start):break
+            if not b or datetime.fromisoformat(b)>now:continue
+            try: obj=json.loads(detail[detail.index("{"):])
+            except (TypeError,ValueError,AttributeError):continue
+            scan=obj.get("paper_family_scan") or {}
+            if not ok or scan.get('hold_reason') not in (None,'IOL_SERVICE_WINDOW_DEFERRED') or (not scan.get("fresh_pairs")):
+                c=obj.get("iol_capacity_cycle") or {}
+                out.append(dict(begin=stamp(a),end=stamp(b),selected=selected,ok=ok,
+                    cause=safe(scan.get("hold_reason")),reason=Counter(safe(i.get("reason"))for i in scan.get("outcomes",[])),
+                    auth=subset(c,"authenticated subscribed rate_limited_attempts complete"),
+                    service=subset(obj.get("iol_scan_timings_ms") or {},"readiness dispatch_setup stages"),
+                    demand=compact((obj.get("active_plan",{}).get("iol_adaptive_batch")or{}).get("demand_by_family")),
+                    fresh=compact(scan.get("fresh_pairs"))))
+        return out[:80]
+    if int(sys.argv[3])==34:
+        for key,fn in (("notifications",notices),("bad_cycles",trace_bad)):
+            db.rollback()
+            deadline=time.monotonic()+4
+            observe(key,fn)
     def portfolio():
         active=[]
         for row in db.execute("""SELECT p.symbol,p.asset_class,p.opened_at,p.features_json,x.state,x.cause,x.due_at,x.supervised_at FROM paper_positions p LEFT JOIN paper_exit_intents x USING(paper_id) WHERE p.source='PRODUCTION_PAPER' AND p.status='OPEN' LIMIT 32"""):
@@ -581,6 +637,9 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             f=safe(row[0].split(':')[2])
             labels=[label for label in proof.get("binding_limits",[]) if label in ("risk","cash","position_cap","total_cap","liquidity")]
             audit[f][",".join(labels) or "unverified"]+=1
+            if labels:
+                audit[f]["concurrent_tighter" if Decimal(proof["concurrent_risk_remaining"])<Decimal(proof["per_trade_risk_budget"]) else "per_trade_tighter"]+=1
+                audit[f]["one_step_fits" if Decimal(proof["max_quantity_vn"])>=Decimal(proof["quantity_step"]) else "no_step_fits"]+=1
         return dict(active=active,binding=audit)
     def structural():
         sample=sectors.snapshot(path,now)
@@ -709,7 +768,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return [[safe(k),safe(a),safe(v),n] for k,a,v,n in db.execute("""SELECT asset_class,action,reason,count(*) FROM scalping_candidates
              WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?) GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 100""",(start,now.isoformat()))]
     if int(sys.argv[3])==34:
-        for key,fn in (("records",family_records),("scanner",lambda:census("scanner")),("strategy",strategy),("scalping",lambda:census("scalping")),("scalp_reason",scalp_reason),("cash",p2_clock),("contracts",contract_sources),("independent",independent),("portfolio",portfolio),("structural",structural)):
+        for key,fn in (("records",family_records),("scanner",lambda:census("scanner")),("strategy",strategy),("scalping",lambda:census("scalping")),("scalp_reason",scalp_reason),("cash",p2_clock),("contracts",contract_sources),("independent",independent),("portfolio",portfolio)):
             db.rollback()
             deadline=time.monotonic()+5
             observe(key,fn)
@@ -906,7 +965,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={34:("portfolio","structural","strategy","records","scanner","scalping","scalp_reason","independent","cash","contracts","pending_funds","fci_diagnostics","cycles","depth_since_release","telemetry","exit_check","t10","daily")}
+    required={34:("notifications","bad_cycles","portfolio","strategy","records","scanner","scalping","scalp_reason","independent","cash","contracts","pending_funds","fci_diagnostics","cycles","depth_since_release","telemetry","exit_check","t10","daily")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
