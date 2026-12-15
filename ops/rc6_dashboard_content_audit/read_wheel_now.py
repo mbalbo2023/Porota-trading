@@ -484,6 +484,77 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         db.rollback()
         observe("preopen",saved_rankings)
     start="2026-12-15T13:30:00+00:00"
+    def p2_clock():
+        from types import SimpleNamespace
+        from rc6_caucion_repo_book import iol_offers_from_store
+        from rc6_fixed_income_paper_model import reference_snapshot
+        store=SimpleNamespace(path=path)
+        snap=reference_snapshot(store) or {}
+        when=stamp(snap.get("section_observed_at",{}).get("caucion:ARS"))
+        offers, holds=iol_offers_from_store(store, at=now,connection=db)
+        attempts=[]
+        for at,status,code,res in db.execute("""select evaluated_at,status,code,case when length(result_json)<65536 then result_json end
+            from paper_caucion_cash_sweep_attempts where evaluated_at>=? order by rowid desc limit 6""",(start,)):
+            obj=json.loads(res or '{}')
+            attempts.append([stamp(at),safe(status),safe(code),list(map(safe,obj.get("offer_rejections") or []))[:8]])
+        audit=(snap.get("caucion_observations") or {}).get("ARS") or {}
+        terms=[dict(days=z.get("term_days") if type(z.get("term_days")) is int else None,
+                    checked=stamp(z.get("checked_at")),status=safe(z.get("status")),
+                    reason=safe(z.get("book_reason")),resolution=safe(z.get("first_level_resolution")),
+                    bid=z.get("bid") is True, ask=z.get("ask") is True)
+               for z in audit.get("terms",[])[:12] if isinstance(z,dict)]
+        return dict(cut=now.isoformat(),attempt_at=stamp(audit.get("cycle_at")),terms=terms,state=safe(snap.get("section_states",{}).get("caucion:ARS")),reference=when,
+                    failure=safe(audit.get("failure")),qualified=len(offers),holds=list(map(safe,holds))[:15],attempts=attempts,
+                    open_count=db.execute("select count(*) from paper_cauciones where status='OPEN'").fetchone()[0])
+    def contract_sources():
+        f=Path("/app/data/market/iol_family_reference_latest.json")
+        assert f.is_file() and not f.is_symlink() and f.stat().st_size<8388608
+        native=_read(f)
+        assert native["real_money_authorized"] is False and native["decision_effect"]=="OBSERVE_ONLY"
+        groups=native.get("section_states",{})
+        opt=Counter(safe(v) for k,v in groups.items() if k.startswith('options:'))
+        fixed=native.get('fixed_income_shadow_books') or {}
+        candidates=[x for x in native.get("records",[]) if x.get("instrument_type") in ("BONOS","ON","LETRAS","OBLIGACIONES")]
+        has=[x.get("fixed_income_analytics")or{} for x in candidates]
+        result=dict(collected=stamp(native.get("refreshed_at")),source=safe(native.get("source")),
+            scope=safe(native.get("collection_scope")),options=opt,debt=safe(groups.get("fixed_income")),
+            fixed_books=len(fixed),fixed_refs=len(has),fixed_flows=sum(bool(x.get("flows"))for x in has),
+            cash=safe(groups.get("cauciones")))
+        under=[]
+        for sym,fam,ccy,venue,sett,parent in db.execute("""SELECT f.ticker,f.instrument_type,f.currency,f.market,
+                     f.settlement,CASE WHEN json_valid(f.metadata_json) THEN json_extract(f.metadata_json,'$.financial_contract_v17.underlying') END
+                     FROM financial_instrument_catalog f JOIN candidate_identity_v2 ci USING
+                     (ticker,instrument_type,market,currency,settlement)
+                     WHERE f.instrument_type='OPCIONES' AND f.market='BYMA' AND f.currency='ARS' AND f.settlement='INMEDIATA'
+                     AND f.status='AVAILABLE' AND f.capability='READY_PAPER_OPTION_LONG' AND
+                     (ci.status='AVAILABLE' OR (ci.can_simulate=0 and ci.status='PAUSED_EXPLICIT' and ci.detail like 'PAUSED_EXPLICIT:OPTION_CONTRACT_UNRESOLVED;%'))
+                     ORDER BY f.ticker LIMIT 1501"""):
+            under.append([safe(sym),safe(parent)])
+        result.update(underlying=len(under),known=sum(bool(y) for x,y in under),limited=len(under)==1501)
+        return result
+    def independent():
+        from rc6_futures_visor import CONTRACTS,SOURCE
+        from di_caucion_cash_sweep_runtime_hf6 import configured_paper_schedule,paper_sweep_enabled
+        schedule=configured_paper_schedule(now)
+        row=db.execute("SELECT heartbeat_at,state,code,real_orders_sent,last_attempt_at FROM paper_caucion_cash_sweep_state WHERE id=1").fetchone()
+        cash=[stamp(row[0]),safe(row[1]),safe(row[2]),row[3],stamp(row[4])]
+        changes=[]
+        for ts,body in db.execute("""SELECT event_at,detail FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                  WHERE event_type='A3_FUTURES_PAPER_SOURCE' and julianday(event_at)>=julianday(?)
+                  ORDER BY julianday(event_at) DESC,id DESC LIMIT 16""",(start,)):
+            event=json.loads(body)
+            assert set(event["observed_contracts"])<=set(CONTRACTS)
+            changes.append([stamp(ts),safe(event["state"]),event["observed_contracts"]])
+        snap=[]
+        for sym in sorted(CONTRACTS):
+            data=db.execute("""select observed_at,trade_at,book_at,bid,ask,bid_size,ask_size,opening_block_reason from market_snapshots
+                where symbol=? and metadata_source=? and source='PRODUCTION_PAPER' and observed_at>=? order by id desc limit 1""",
+                    (sym,SOURCE,start)).fetchone()
+            if data:
+                t,tr,b,bid,ask,bs,az,hold=data
+                snap.append([safe(sym),stamp(t),stamp(tr),stamp(b),all(Decimal(u or '0')>0 for u in (bid,ask,bs,az)),safe(hold)])
+        return dict(sweep=paper_sweep_enabled(),cash=cash,clocks={k:v.isoformat() for k,v in schedule.items() if isinstance(v,datetime)},
+            changes=changes,snap=snap)
     def family_records():
         when="julianday(?) AND julianday(?)"
         def summary(q):
@@ -499,13 +570,18 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     def strategy():
         cutoff=now.isoformat()
         top=db.execute("SELECT max(id) FROM paper_decisions").fetchone()[0] or 0
-        lo=max(1,top-16383)
+        lo=max(1,top-255)
+        while lo>1 and top-lo<14000:
+            t=db.execute("SELECT decided_at FROM paper_decisions WHERE id>=? ORDER BY id LIMIT 1",(lo,)).fetchone()
+            if t and datetime.fromisoformat(t[0])<datetime.fromisoformat(start):break
+            lo=max(1,lo-256)
         first=db.execute("SELECT decided_at FROM paper_decisions WHERE id>=? ORDER BY id LIMIT 1",(lo,)).fetchone()
         agg=defaultdict(Counter)
         outcomes=defaultdict(Counter)
         reason=defaultdict(Counter)
         asset=defaultdict(set)
         gates=defaultdict(Counter)
+        after=defaultdict(Counter)
         for a,b,k,action,why,result,code,underlying,block in db.execute("""SELECT d.id,d.decided_at,d.decision_key,d.action,d.reason,g.final_result,g.reason,
              CASE WHEN d.reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY' AND json_valid(d.features_json) THEN json_extract(d.features_json,'$.observed_signal.action') END,
              CASE WHEN d.reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY' AND json_valid(d.features_json) THEN json_extract(d.features_json,'$.scanner_opening_block_reason') END
@@ -514,12 +590,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             parts=k.split(":",6)
             f=safe(parts[2]) if len(parts)>=6 else "UNKNOWN"
             agg[f][safe(action)]+=1
+            if datetime.fromisoformat(b)>=datetime.fromisoformat("2026-12-15T14:30:00+00:00"):after[f][safe(why)]+=1
             asset[f].add(tuple(parts[1:6]))
             reason[f][safe(why)]+=1
             if underlying:outcomes[f][safe(underlying)+"_"+(safe(block) or "NONE")]+=1
             if action=="BUY":gates[f][(safe(result)or"UNSEEN")+"_"+(safe(code)or"UNKNOWN")]+=1
         return dict(first_retained=stamp(first[0]) if first else None,last_id=top,lo=lo,
-            actions=agg,variants={k:len(v) for k,v in asset.items()},observed=outcomes,gate=gates,
+            actions=agg,after1130=after,variants={k:len(v) for k,v in asset.items()},observed=outcomes,gate=gates,
             why={k:v.most_common(20) for k,v in reason.items()})
     def census(engine):
         scanner=engine=="scanner"
@@ -546,10 +623,16 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if scanner:
                 ok=s.get("source_sha")==sys.argv[1] and s.get("source_tree")==sys.argv[2]
                 totals["this_release"]+=int(ok)
+                plan0=obj.get("active_plan") or {}
+                specialist=plan0.get("iol_specialized_turn") or {}
+                if specialist:totals["SPECIAL_"+(safe(specialist.get("family")) or "NONE")]+=1
                 if len(recent)<12:
                     t=obj.get("iol_scan_timings_ms") or {}
                     plan=(obj.get("active_plan")or{}).get("iol_adaptive_batch")or{}
                     recent.append(dict(start=stamp(begin),end=stamp(end),hold=safe(s.get("hold_reason")),
+                        plan=subset(plan0,"iol_specialized_turn iol_mature_turn iol_dynamic_selection iol_signal_observations iol_stream_coverage iol_discovery_turn iol_rest_budget iol_family_rechecks"),
+                        summaries={k:compact(v) for k,v in obj.items() if k in ("iol_activity_dispatch","observation_counts","iol_stream_subscriptions","opening_hold_reason","rotation_feasible","iol_trade_coverage") and isinstance(v,(int,bool,str,dict)) and len(str(v))<1800},
+                        keys=sorted(k for k in plan0 if re.fullmatch("[a-z_]{1,48}",k)) if not recent else [],
                         counts=subset(s,"selected reads_started fresh_pairs eligible"),
                         budget=subset((obj.get("iol_capacity_cycle") or {}).get("budget") or {},"planned_exit_calls scanner_batch_limit"),
                         timing=subset(t,"readiness ws_priority_read dispatch_setup stages"),
@@ -569,7 +652,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 if key:unique[f].add(key)
                 if key and row.get("fresh_pair") is True:fresh[f].add(key)
                 stats[f]["counts"]["rows"]+=1
-                for field in ("stage","reason","decision_state","gate_result","gate_reason","priority","result","admission_result"):
+                for field in ("stage","reason","decision_state","gate_result","gate_reason","gate_veto","action","priority","result","admission_result"):
                     if row.get(field):stats[f][field][safe(row[field])]+=1
         else:
             if totals["cycles"]>=limit:bound=False
@@ -580,7 +663,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return [[safe(k),safe(a),safe(v),n] for k,a,v,n in db.execute("""SELECT asset_class,action,reason,count(*) FROM scalping_candidates
              WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?) GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 100""",(start,now.isoformat()))]
     if int(sys.argv[3])==34:
-        for key,fn in (("records",family_records),("scanner",lambda:census("scanner")),("strategy",strategy),("scalping",lambda:census("scalping")),("scalp_reason",scalp_reason)):
+        for key,fn in (("records",family_records),("scanner",lambda:census("scanner")),("strategy",strategy),("scalping",lambda:census("scalping")),("scalp_reason",scalp_reason),("cash",p2_clock),("contracts",contract_sources),("independent",independent)):
             db.rollback()
             deadline=time.monotonic()+5
             observe(key,fn)
@@ -777,7 +860,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={34:("pending_funds","fci_diagnostics","cycles","depth_since_release","telemetry","exit_check","t10","daily")}
+    required={34:("strategy","records","scanner","scalping","scalp_reason","independent","cash","contracts","pending_funds","fci_diagnostics","cycles","depth_since_release","telemetry","exit_check","t10","daily")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))

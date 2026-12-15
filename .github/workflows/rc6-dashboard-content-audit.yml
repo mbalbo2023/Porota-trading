@@ -1,4 +1,4 @@
-name: RC6 299 · session census by PAPER engine, family and decision READ_ONLY
+name: RC6 299 · bounded strategy and independent family census READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
