@@ -1,4 +1,4 @@
-name: RC6 299 · scanner contention and redacted exception trace READ_ONLY
+name: RC6 299 · live TXAR coverage, IOL socket and alert recovery READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

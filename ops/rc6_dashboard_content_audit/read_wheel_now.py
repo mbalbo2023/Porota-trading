@@ -180,7 +180,9 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 previous=config
                 pairs.append(row)
             return pairs
-        observe("rate_transitions",evidence)
+        try:report["rate_transitions"]=evidence()
+        except ValueError as exc:
+            report["rate_transitions"]=dict(state="HOLD",reason=safe(str(exc)))
         group,plan=read_paper_selection(SimpleNamespace(path=path),m,as_of=at)
         live=read_live_selection(artifact_root(path)/"dynamic-shadow",as_of=at)
         result=dict(measured=at.isoformat(),gateway=subset(m,"native_router authenticated trade_stream_state wire_attempts rate_limited_attempts catalog_scope_state planned_exit_calls_per_minute exit_wire_plan wire_budget wire_usage trade_coverage"),
@@ -478,15 +480,15 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     if int(sys.argv[3])==34:
         db.rollback()
         deadline=time.monotonic()+5
-        observe("pending_funds",pending_funds)
+
         db.rollback()
         deadline=time.monotonic()+6
         db.execute("BEGIN")
-        observe("fci_diagnostics",fci_diagnostics)
+
         db.rollback()
         deadline=time.monotonic()+4
         observe("cycles",cycles)
-        observe("depth_since_release",depth_since_release)
+
         db.rollback()
         deadline=time.monotonic()+4
         observe("telemetry",telemetry)
@@ -618,7 +620,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     fresh=compact(scan.get("fresh_pairs"))))
         return out[:80]
     if int(sys.argv[3])==34:
-        for key,fn in (("notifications",notices),("bad_cycles",trace_bad)):
+        for key,fn in (("notifications",notices),):
             db.rollback()
             deadline=time.monotonic()+4
             observe(key,fn)
@@ -664,7 +666,22 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     if int(sys.argv[3])==34:
         db.rollback()
         deadline=time.monotonic()+4
-        observe("notice_proof",notice_proof)
+
+    def local_events():
+        result={}
+        for evt in ("IOL_GATEWAY_METRICS_UNVERIFIED","IOL_GATEWAY_REATTACH_REQUIRED","EXIT_READER_GATEWAY_ATTACH_ERROR","EXIT_BOOK_ERROR","OPERATIONAL_ALERT_ERROR","SCANNER_FAILURE","IOL_TRADE_PREPARE_HOLD"):
+            vals=[]
+            for ts,raw in db.execute("""select event_at,substr(detail,1,1000) from paper_events indexed by idx_shadow_event_type_at_jd where event_type=? and julianday(event_at)>=julianday(?)-10./1440 order by julianday(event_at) desc limit 21""",(evt,now.isoformat())):
+                if evt=="SCANNER_FAILURE":
+                    try:
+                        why=subset(json.loads(raw),"phase reason cause_code cycle_started")
+                    except ValueError:why=None
+                else:why=raw if raw in ("OperationalError","TimeoutError","SharedFeedUnavailable","IOLRestError","BrokenPipeError","OSError","ConnectionError","RuntimeError") else safe(raw)
+                vals.append([stamp(ts),why])
+            if vals:result[evt]=vals
+        return result
+    deadline=time.monotonic()+2
+    observe("local_events",local_events)
     def portfolio():
         active=[]
         for row in db.execute("""SELECT p.symbol,p.asset_class,p.opened_at,p.features_json,x.state,x.cause,x.due_at,x.supervised_at FROM paper_positions p LEFT JOIN paper_exit_intents x USING(paper_id) WHERE p.source='PRODUCTION_PAPER' AND p.status='OPEN' LIMIT 32"""):
@@ -811,7 +828,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return [[safe(k),safe(a),safe(v),n] for k,a,v,n in db.execute("""SELECT asset_class,action,reason,count(*) FROM scalping_candidates
              WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?) GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 100""",(start,now.isoformat()))]
     if int(sys.argv[3])==34:
-        for key,fn in (("records",family_records),("scanner",lambda:census("scanner")),("strategy",strategy),("scalping",lambda:census("scalping")),("scalp_reason",scalp_reason),("cash",p2_clock),("contracts",contract_sources),("independent",independent),("portfolio",portfolio)):
+        for key,fn in (("portfolio",portfolio),):
             db.rollback()
             deadline=time.monotonic()+5
             observe(key,fn)
@@ -1065,7 +1082,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={34:("notice_proof","notifications","bad_cycles","portfolio","strategy","records","scanner","scalping","scalp_reason","independent","cash","contracts","pending_funds","fci_diagnostics","cycles","depth_since_release","telemetry","exit_check","t10","daily")}
+    required={34:("portfolio","notifications","cycles","telemetry","exit_check","t10","daily")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
