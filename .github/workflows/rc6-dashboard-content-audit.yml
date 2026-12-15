@@ -1,4 +1,4 @@
-name: RC6 298 · PAPER after recovery - fund accounting and dispatch READ_ONLY
+name: RC6 298 · three full IOL cycles per engine after GO READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

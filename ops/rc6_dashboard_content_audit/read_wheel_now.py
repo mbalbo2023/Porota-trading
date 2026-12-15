@@ -108,6 +108,12 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 row=db.execute("select "+",".join(cols)+" from "+name+" where id=1").fetchone()
                 rows[name]={k:(stamp(v) if k.endswith(("_at","_until")) else v if type(v)==int else safe(v))
                             for k,v in zip(cols,row or [])}
+                if name=="observer_state" and "detail" in columns[name]:
+                    txt=db.execute("SELECT substr(detail,1,350) FROM observer_state WHERE id=1").fetchone()[0] or ""
+                    cnt=re.search(r"(\d+)/(\d+) instrumentos actualizados de (\d+)",txt)
+                    codes=re.match(r"^([A-Z][A-Z0-9_]{4,95}):",txt)
+                    rows[name]["updated_selected_eligible"]=list(map(int,cnt.groups())) if cnt else None
+                    rows[name]["hold"]=codes[1] if codes else ("LOGIN_FAILED" if "Login fallo:" in txt else None)
         return rows
     observe("pulses",pulses)
     report["health"]=[[safe(c),safe(s),stamp(a),stamp(b)] for c,s,a,b in db.execute(
@@ -190,7 +196,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         clocks={}
         for nm in ("paper_exit_reader_state","paper_supervisor_state"):
             hb,st=db.execute("select heartbeat_at,state from "+nm+" where id=1").fetchone()
-            clocks[nm]=[stamp(hb),safe(st),round((point-datetime.fromisoformat(hb)).total_seconds(),3)]
+            clocks[nm]=[stamp(hb),safe(st),round((datetime.now(timezone.utc)-datetime.fromisoformat(hb)).total_seconds(),3)]
         return dict(at=point.isoformat(),pulse=clocks,proof=safe(why or "OK"),
             timing=dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]+)",detail)),
             active=db.execute("""SELECT count(*) from paper_positions WHERE status NOT IN ('CLOSED','CANCELLED_ADMIN')""").fetchone()[0])
@@ -288,7 +294,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 for item in (scan.get("outcomes") or scan.get("variant_results") or [])[:512]:
                     code=item.get("scanner_turn") or item.get("result") or "NO_VERIFICADO"
                     counts[safe(code)]+=1
-                inspected.append(dict(start=stamp(a),end=stamp(b),reconnect=counters,depth=depth,
+                reasons=Counter(safe(y.get("reason") or y.get("result") or "NONE") for y in (scan.get("outcomes") or scan.get("variant_results") or [])[:512])
+                inspected.append(dict(start=stamp(a),end=stamp(b),reconnect=counters,depth=depth,reasons=reasons,
+                    validity=subset(scan,"complete incomplete cycle_trigger abort_reason"),
+                    capacity=subset(obj.get("iol_capacity_cycle") or {},"authenticated subscribed complete abort_reason"),
                     this_install=datetime.fromisoformat(a)>=datetime.fromisoformat(sys.argv[4]),
                     counts=counts,limits=subset(scan,"batch_limit evaluated_count dispatched_count deferred_count selected reads_started fresh_pairs"),
                     dispatch=subset((obj.get("iol_capacity_cycle") or {}).get("equity_dispatch") or {},
@@ -297,7 +306,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     release=scan.get("source_sha")==sys.argv[1] and scan.get("source_tree")==sys.argv[2],
                     merv=merv[:2]))
                 if len(attempts)==3:break
-            check=measured_dispatch(attempts[::-1],engine=engine,source_sha=sys.argv[1],source_tree=sys.argv[2],now=now)
+            check=measured_dispatch(attempts[::-1],engine=engine,source_sha=sys.argv[1],source_tree=sys.argv[2],now=datetime.now(timezone.utc))
             assert check["entry_authority"] is False
             summary[engine]=dict(state=check["state"],inspected=inspected,measured=compact(check.get("cycles")))
         return summary
