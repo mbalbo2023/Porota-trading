@@ -181,6 +181,47 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     observe("strategy_increment",strategy)
     db.rollback()
     deadline=time.monotonic()+3
+    def equity_gate():
+        assert db.execute('PRAGMA query_only').fetchone()[0]==1
+        stop=db.execute("SELECT max(id) FROM paper_decisions").fetchone()[0]
+        assert 146717<=stop<=149400
+        head=db.execute("SELECT decided_at FROM paper_decisions WHERE id=142878").fetchone()
+        assert head and datetime.fromisoformat(head[0])<datetime.fromisoformat(start)
+        stats=defaultdict(Counter)
+        data=[]
+        def numbers(d,ks):
+            return {k:str(d[k]) for k in ks.split() if k in d and re.fullmatch(r'-?[0-9]{1,24}(?:[.][0-9]{1,40})?(?:E[+-]?[0-9]{1,2})?',str(d[k]))}
+        for did,dt,key,symbol,act in db.execute("""SELECT id,decided_at,decision_key,symbol,action FROM paper_decisions
+                  WHERE id BETWEEN 142878 AND ? AND source='PRODUCTION_PAPER' AND julianday(decided_at) BETWEEN julianday(?) AND julianday(?)""",(stop,start,now.isoformat())):
+            parts=key.split(":",6)
+            if len(parts)<6 or parts[2] not in ("ACCIONES","CEDEARS"):continue
+            f=parts[2];stats[f][safe(act)]+=1
+            if act!='BUY':continue
+            assert len(data)<100 and symbol==parts[1]
+            hit=dict(id=did,at=stamp(dt),identity=list(map(safe,parts[1:6])),bound=False)
+            data.append(hit)
+            row=db.execute("""SELECT g.final_result,g.reason,g.detail_json,e.payload_json,e.payload_sha256
+                FROM trade_gate_evaluations g JOIN decision_evidence_snapshots e USING(decision_key)
+                WHERE g.decision_key=? AND g.symbol=? AND g.evaluated_at=?""",(key,symbol,dt)).fetchone()
+            if not row:continue
+            final,reason,detail,raw,sha=row
+            if hashlib.sha256(raw.encode()).hexdigest()!=sha:continue
+            snap=json.loads(raw)
+            qq=snap.get('quote_used') or {}
+            if [qq.get(k) for k in ('symbol','asset_class','settlement','currency','market')]!=parts[1:6]:continue
+            ff=snap.get('inputs_used') or {}; g=json.loads(detail);decision=snap["decision"]
+            if decision.get("final_result")!=final or decision.get("symbol")!=symbol:continue
+            cost=ff.get("economics")or{}
+            kk="risk_budget per_trade_risk_budget qty_by_risk qty_by_cash qty_by_liquidity qty_by_position_cap qty_by_total_cap contract_quantity_step contract_cash_multiplier max_position_pct max_total_exposure_pct"
+            actual=numbers(ff,kk)
+            hit.update(bound=True,result=safe(final),reason=safe(reason),agreement=actual==numbers(g,kk),limits=actual,
+                price=numbers(qq,"ask bid ask_size bid_size"),capital_source=safe(ff.get("risk_capital_source")),
+                concurrent=numbers(ff.get("concurrent_risk_before")or{},"soft_stop_pct soft_stop_budget realized_loss_consumed open_stop_risk remaining_before_candidate"),
+                economic=numbers(cost,"net_loss_per_unit net_reward_per_unit full_leg_rate rebated_leg_rate net_reward_risk minimum_net_reward_risk"))
+        return dict(through=now.isoformat(),totals=stats,events=data)
+    observe("equity_gate",equity_gate)
+    db.rollback()
+    deadline=time.monotonic()+3
     def exposure_now():
         assert db.execute('PRAGMA query_only').fetchone()[0]==1
         EXPOSURES=(("spot","paper_positions","OPEN"),("caucion","paper_cauciones","OPEN"),("future","paper_future_positions","ACTIVE"))
@@ -489,7 +530,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={34:("exposure_now","latest","exit_check","scheduler","cohort","strategy_increment")}
+    required={34:("exposure_now","latest","exit_check","scheduler","cohort","strategy_increment","equity_gate")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))

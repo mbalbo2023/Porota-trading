@@ -1,4 +1,4 @@
-name: RC6 299 · Cruce de hora de corte y ultimo ID de estrategia READ_ONLY
+name: RC6 299 · Riesgo, lote y evidencia original de Equity READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
