@@ -1414,89 +1414,49 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     if int(sys.argv[3])==3:
         observe("frozen_next",lambda:ranking_proof("2026-12-15"))
         observe("read_preopen_now",check_preopen)
-    def timeline():
-        earliest=datetime.fromisoformat(sys.argv[4])
-        rows=db.execute("""SELECT event_at,source,event_type FROM paper_events ORDER BY id DESC LIMIT 5000""")
-        events=[]
-        complete=False
-        for at,component,kind in rows:
-            when=datetime.fromisoformat(at)
-            if when<earliest:
-                complete=True
-                break
-            events.append([when.isoformat(),safe(component.upper()) if isinstance(component,str) else None,safe(kind)])
-        return dict(complete=complete,events=events)
-    if int(sys.argv[3])==34:
-        observe("timeline",timeline)
-        observe("m2_compact",current_m2)
-        observe("p2_clock",p2_clock)
-    def reader_window():
-        # Inspect contention on the observer WAL index only. F_GETLK reports an
-        # existing conflicting lock without acquiring one. No PID leaves this process.
-        import fcntl,struct,stat
-        from cg_paper_workspace import artifact_root
-        from scripts.porota_rootless_host import SHADOW_ISOLATED_ENV,read_controller_health
-        assert path.resolve()==Path("/app/data/paper_v17/observer_v17.db") and not db.in_transaction
-        assert db.execute("PRAGMA journal_mode").fetchone()[0]=="wal"
-        def active():
-            current=read_controller_health(artifact_root(path)/"runtime-health.json",
-                    provider="IOL_REST",shadow_isolated=os.getenv(SHADOW_ISOLATED_ENV)=="1")
-            assert current["source_sha"]==sys.argv[1] and current["candidate_tree_sha"]==sys.argv[2]
-            assert current["roles_match"] and 0<=(datetime.now(timezone.utc)-datetime.fromisoformat(current["recorded_at"])).total_seconds()<120
-            roles={v["pid"]:name for name,v in current["children"].items()
-                    if v["alive"] and v["pid"] and v["pid"]>0}
-            parents={int(Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rsplit(") ",1)[1].split()[1]) for pid in roles}
-            if len(parents)==1 and min(parents)>0:roles[min(parents)]="SUPERVISOR_PARENT"
-            return roles
-        def risk_clock():
-            with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.04) as snap:
-                snap.execute("PRAGMA query_only=ON")
-                assert snap.execute("PRAGMA query_only").fetchone()==(1,)
-                stop=time.monotonic()+.08
-                snap.set_progress_handler(lambda:int(time.monotonic()>stop),100)
-                times=snap.execute("SELECT DISTINCT evaluated_at FROM paper_daily_risk WHERE day=? LIMIT 5",("2026-12-14",)).fetchall()
-                checked=snap.execute("SELECT checked_at FROM api_health WHERE component='PAPER_FOCUS_COVERAGE' LIMIT 1").fetchone()
-            snap.close()
-            return dict(observed=datetime.now(timezone.utc).isoformat(),evaluated=[stamp(x[0]) for x in times],
-                        focus=stamp(checked[0]) if checked else None)
-        workers=active()
-        clocks=[risk_clock()]
-        begin=datetime.now(timezone.utc)
-        assert (begin-now).total_seconds()<10
-        control=struct.pack("hhqqi4x",fcntl.F_RDLCK,os.SEEK_SET,120,1,0)
-        fd=os.open(str(path)+"-shm",os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
-        periods=[]
-        try:
-            stat0=os.fstat(fd)
-            assert stat.S_ISREG(stat0.st_mode) and stat0.st_nlink==1 and stat0.st_size>120
-            until=time.monotonic()+34
-            samples=0
-            previous=None
-            while time.monotonic()<until and samples<870:
-                value=fcntl.fcntl(fd,fcntl.F_GETLK,control)
-                kind,_,offset,length,owner=struct.unpack("hhqqi4x",value)
-                assert kind in (fcntl.F_UNLCK,fcntl.F_WRLCK)
-                if kind==fcntl.F_WRLCK:
-                    label=workers.get(owner,"CONTROLLER" if owner==1 else "UNATTRIBUTED")
-                    at=datetime.now(timezone.utc).isoformat()
-                    if previous!=label:periods.append([at,at,label,1])
-                    else:
-                        periods[-1][1]=at
-                        periods[-1][3]+=1
-                    previous=label
-                else:
-                    if previous is not None and periods[-1][3]>2 and len(clocks)<16:
-                        clocks.append(risk_clock())
-                    previous=None
-                samples+=1
-                time.sleep(.04)
-            assert os.path.samestat(stat0,os.stat(str(path)+"-shm",follow_symlinks=False))
-        finally:
-            os.close(fd)
-        assert active()==workers
-        return dict(start=begin.isoformat(),end=datetime.now(timezone.utc).isoformat(),
-                    samples=samples,changes=clocks+[risk_clock()],spans=periods[:100],truncated=len(periods)>100)
-    if int(sys.argv[3])==34:observe("writer_observation",reader_window)
+    def close_clocks():
+        from rc6_fixed_income_paper_model import policy_digest
+        from rc6_shadow_runtime.debt_execution import HORIZON
+        result=[]
+        def seconds(t,u):
+            if not t or not u:return None
+            return round((datetime.fromisoformat(u)-datetime.fromisoformat(t)).total_seconds(),4)
+        for p in db.execute("""SELECT p.paper_id,p.symbol,p.asset_class,p.opened_at,p.closed_at,
+              p.close_reason,p.status,x.state AS intent,x.cause,x.due_at,x.attempts,x.supervised_at,
+              w.state AS witness,w.reason AS witness_reason,
+              CASE WHEN length(CAST(p.features_json AS BLOB))<524288 THEN p.features_json END AS frozen
+            FROM paper_positions p LEFT JOIN paper_exit_intents x USING(paper_id)
+            LEFT JOIN paper_fi_sale_witness_handoff w USING(paper_id)
+            WHERE p.rowid>(SELECT max(rowid)-256 FROM paper_positions) AND p.source='PRODUCTION_PAPER'
+             AND p.closed_at>=? AND p.closed_at<? ORDER BY p.rowid LIMIT 65""",(start,end)):
+            frozen=json.loads(p["frozen"] or "{}")
+            plan=frozen.get("fixed_income_exit_plan") or {}
+            evidence=frozen.get("fixed_income_runtime_evidence") or {}
+            op=p["opened_at"];due=p["due_at"];sale=p["closed_at"]
+            decision=evidence.get("decision_at")
+            deadline=plan.get("exit_at")
+            data=dict(symbol=safe(p["symbol"]),family=safe(p["asset_class"]),status=safe(p["status"]),
+                 recorded=safe(p["close_reason"]),intent=safe(p["intent"]),cause=safe(p["cause"]),
+                 attempts=p["attempts"],witness=safe(p["witness"]),decision=stamp(decision),opening=stamp(op),
+                 deadline=stamp(deadline),due=stamp(due),closed=stamp(sale),
+                 strategy=safe(plan.get("strategy_id")),same_policy=bool(plan and plan.get("model_policy_sha256")==policy_digest()),
+                 frozen_minutes=plan.get("max_hold_minutes"),plan_s=seconds(decision,deadline),wait_until_open_s=seconds(decision,op),
+                 threshold_to_due_s=seconds(deadline,due),due_to_close_s=seconds(due,sale),held_s=seconds(op,sale),
+                 oos=evidence.get("oos_edge_verified") is True,
+                 first_state=None,events=[],native_sales=[])
+            for at,raw in db.execute("""SELECT event_at,substr(detail,1,250) FROM paper_events
+             WHERE id>(select max(id)-12000 from paper_events) AND paper_id=? AND event_type='PAPER_EXIT_STATE'
+             AND event_at>=? AND event_at<=? ORDER BY id DESC LIMIT 60""",(p["paper_id"],due,sale)):
+                parts=(raw or "").split("; ",2)
+                code=parts[2] if len(parts)==3 and re.fullmatch("[A-Z0-9_]{2,90}",parts[2]) else None
+                data["events"].append([seconds(due,at),safe(parts[0]),code])
+            data["events"].reverse()
+            for book,applied,nominal in db.execute("""SELECT book_at,applied_at,nominal FROM paper_fi_native_sales
+                         WHERE paper_id=? ORDER BY applied_at LIMIT 8""",(p["paper_id"],)):
+                data["native_sales"].append([seconds(due,book),seconds(book,applied),seconds(applied,sale)])
+            result.append(data)
+        return dict(horizon=HORIZON.total_seconds(),records=result,limit=len(result)==65)
+    if int(sys.argv[3])==34:observe("closed14",close_clocks)
     if int(sys.argv[3])==5:observe("ranking_proof",ranking_proof)
     if int(sys.argv[3])==4:observe("live_history",live_history)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
