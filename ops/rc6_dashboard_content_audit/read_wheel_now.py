@@ -237,6 +237,15 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             attempt=nav_attempt(read,sym,"ARS",now,history)
             proof={k:(stamp(v) if k.endswith("_at") else safe(v)) for k,v in attempt.items()
                 if k in ("nav_attempt_at","nav_attempt_valuation_date","nav_attempt_state","nav_attempt_reason","nav_attempt_provider_at")}
+            if type(attempt.get("nav_attempt_preliminary_rows")) is int:
+                proof["preliminary_rows"]=attempt["nav_attempt_preliminary_rows"]
+            if isinstance(read,dict):
+                proof["exact_day_requested"]=read.get("requested_valuation_date")==date
+                diagnostic=read.get("normalization_diagnostic")
+                if isinstance(diagnostic,dict) and valid_normalization_diagnostic(diagnostic):
+                    proof["diagnostic"]=safe(diagnostic.get("specific_validation_reason"))
+                    proof["declared_rows"]=diagnostic.get("declared_row_count")
+                    proof["returned_rows"]=diagnostic.get("row_count")
             mark=next((json.loads(r["detail_json"])["mark"] for r in events if r["to_state"]=="NAV_APPLIED"),{})
             if mark:
                 assert mark["valuation_date"]==datetime.fromisoformat(opened["occurred_at"]).astimezone(TZ).date().isoformat()
