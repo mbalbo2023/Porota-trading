@@ -649,7 +649,18 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                    WHERE event_key=? OR (event_key LIKE 'paper-event:%' AND instr(body,?)>0 AND julianday(created_at)>=julianday(?)) LIMIT 24""",("paper-exit:"+key,key,start))]
             closed.append(dict(symbol=safe(sym),family=safe(family),status=safe(st),entry=stamp(op),end=stamp(cl),
                                why=safe(cause),events=events,bus=messages))
-        return dict(cycles=samples,investments=closed)
+        failures={}
+        for red in reds[:32]:
+            codes=Counter()
+            for ts,raw in db.execute("""SELECT event_at,detail FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                     WHERE event_type='SCANNER_FAILURE' AND julianday(event_at) BETWEEN julianday(?)-30.0/86400 AND julianday(?)+0.5/86400
+                     ORDER BY julianday(event_at) DESC LIMIT 80""",(red.isoformat(),red.isoformat())):
+                try: f=json.loads(raw)
+                except ValueError:continue
+                if f.get("schema")=="rc6.scanner.failure.v1" and f.get("market_provider")=="IOL_REST":
+                    codes[(safe(f["reason"]),safe(f.get('phase')),stamp(f.get('cycle_started')))]+=1
+            failures[red.isoformat()]=[[*k,n] for k,n in codes.items()]
+        return dict(cycles=samples,investments=closed,failures=failures)
     if int(sys.argv[3])==34:
         db.rollback()
         deadline=time.monotonic()+4
@@ -947,6 +958,27 @@ def on_host():
             return dict(page,state="BLOQUEADO",read_only=True)
         assert page["page"]==top and page["real_orders_sent"]==0 and page["query_only"]
         payload["chunks"].append(page)
+    import subprocess
+    from datetime import datetime,timezone
+    unit=current['roles']['observer']
+    if not re.fullmatch("[0-9a-f]{64}",unit):raise ValueError("INVALID_ROLE")
+    cutoff=datetime.fromisoformat(INSTALLED).astimezone(timezone.utc).isoformat().replace("+00:00","Z")
+    c=("/usr/bin/docker","--host",f"unix://{user.socket}","logs","--timestamps","--since",cutoff,"--tail","12000",unit)
+    output=subprocess.run(c,cwd="/",env=user.environment(),capture_output=True,timeout=7)
+    if output.returncode or len(output.stdout)+len(output.stderr)>12*1024*1024:
+        raise ValueError("LOG_READ_LIMIT")
+    lines=(output.stdout+b"\n"+output.stderr).decode("utf-8","replace").splitlines()
+    notices=[]
+    for line in lines:
+        if "SCANNER_METRICS_DEFERRED" not in line:continue
+        try:entry=json.loads(line[line.index("{"):])
+        except (ValueError,TypeError):continue
+        if not isinstance(entry,dict) or entry.get("stage")!="UNIVERSE":continue
+        notices.append(dict(stage="UNIVERSE",at=datetime.fromisoformat(entry["observed_at"]).isoformat(),
+            end=datetime.fromisoformat(entry["finished_at"]).isoformat(),
+            counts={k:v for k,v in entry.items() if k in ("selected","ok","failed","sqlite_errorcode") and type(v)==int}))
+    payload["logs"]=dict(n=len(lines),deferred=notices[-60:],
+        counts={k:sum(k in line for line in lines) for k in ("SCANNER_METRICS_DEFERRED","SCANNER_HEALTH_DEFERRED","SCANNER_HEALTH_PERSISTED","Traceback (most recent call last)","OperationalError","ProgrammingError","MemoryError","HTTP_401","HTTP_429","SCANNER_TIMEOUT")})
     payload["postflight"]=dict(observed_at=payload["chunks"][-1]["observed_at_utc"],source_sha=SOURCE,orders=0)
     if database_snapshot(ROOT / DB_RELATIVE) != current["database"]:raise ValueError("DATABASE_CHANGED_IDENTITY")
     started=time.monotonic()

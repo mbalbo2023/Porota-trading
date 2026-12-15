@@ -1,4 +1,4 @@
-name: RC6 299 · trace pending bond exits to fills and Telegram receipts READ_ONLY
+name: RC6 299 · reconcile scanner failure receipts with notification gaps READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
