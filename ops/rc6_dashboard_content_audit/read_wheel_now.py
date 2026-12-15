@@ -317,7 +317,12 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 row["verified"]=hist["state"]==state
             except Exception as exc:
                 row["reason"]=safe(str(exc)) if re.fullmatch("FCI_[A-Z_0-9]{1,90}",str(exc)) else type(exc).__name__
-            row["events"]=[[safe(s),stamp(t)] for s,t in db.execute("SELECT to_state,occurred_at FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid LIMIT 32",(k,))]
+            flow=db.execute("SELECT to_state,occurred_at,amount FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid LIMIT 32",(k,)).fetchall()
+            row["events"]=[[safe(s),stamp(t)] for s,t,_ in flow]
+            row["accounting"]=dict(debits=sum(Decimal(value)<0 for _,_,value in flow),
+                                   credits=sum(Decimal(value)>0 for _,_,value in flow),
+                                   dated_credit=sum(s=="REDEEMED" and Decimal(value)>0 and
+                                       datetime.fromisoformat(t).astimezone(TZ).date()==local.date() for s,t,value in flow))
             if state in ("SUBSCRIBE_REQUESTED","PENDING","REDEEM_REQUESTED"):
                 rd=prior.get("fci_nav_reads",{}).get(symbol,{})
                 diag=rd.get("normalization_diagnostic")
@@ -495,7 +500,10 @@ def scheduler(user,current):
             try:
                 event=json.loads(line)
                 d=json.loads(event.get("MESSAGE",""))
-                if d.get("schema")!="porota.rootless.job.v1" or d.get("unit") not in units:continue
+                if d.get("schema")!="porota.rootless.job.v1":continue
+                if d.get("unit") is None and d.get("state")=="SKIPPED" and d.get("failure_signature")=="DEPLOY_IN_PROGRESS":
+                    d["unit"]=event.get("_SYSTEMD_UNIT")
+                if d.get("unit") not in units:continue
                 item=fields(d,"unit state exit_code failure_signature preopen_red_checks preopen_red_reasons")
                 item["at"]=datetime.fromtimestamp(int(event["__REALTIME_TIMESTAMP"])/1e6,timezone.utc).isoformat()
                 item["match"]=d.get("source_sha")==SOURCE and d.get("image_id")==IMAGE
@@ -600,9 +608,9 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "2d81c55de8d12c5302eae93d1c23b8fa917c578e" and coordinates["source_tree"] == "d30b7860140f4699892688e4e80383d82104e11a"
-    assert coordinates["source_sha"] == "0349acaad55927ee04e5675b154d12cb2b6101f0" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:2c98a3039cef8aa135ab8350be61cf5fcab1595a31dc509ee6a881a178922555" and coordinates["attempt"]=="49533171119-1"
+    assert coordinates["deployment_sha"] == "6468dfc60eb33c9adc89bf7d6e84cfc6c37f7168" and coordinates["source_tree"] == "6a88a9f34a0248cf5ddb3d5cd554a70138d2b315"
+    assert coordinates["source_sha"] == "741f9ff2228129bc6b6fef99d8cc7822830c8435" and coordinates["real_orders_sent"] == 0
+    assert coordinates["image_id"] == "sha256:73a34180ced00c954f359657ce1b4655375ee51e29feb111258250824bab08da" and coordinates["attempt"]=="49548847414-1"
     from datetime import datetime
     installed=datetime.fromisoformat(coordinates["deployment_phases"]["physical_installation"]["observed_at"]).isoformat()
     source += f"\nINSTALLED={installed!r}\n"
