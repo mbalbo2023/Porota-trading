@@ -329,16 +329,17 @@ def _read_history_versions(connection, tables, indexes, sessions, cutoff, qualit
     scope = ""
     params = ()
     if _has_index(connection, "history_versions_v2", "idx_history_versions_v2_identity"):
-        # Candle.normalized writes canonical symbol, family and settlement.
-        # Seek distinct request keys before reading payloads. Market/currency
-        # resolution still uses the full source catalog, including non-ready
-        # siblings. Never promote a termless daily reference to a dated lot.
-        requests = sorted({(key[0], key[1], key[4]) for key in indexes[0]})
+        # The index is ordered by the five normalized identity columns
+        # before date. Skipping market/currency scans every historical
+        # revision of the symbol, including other terms and old sessions.
+        # Keep all source siblings in the independent ambiguity check below.
+        requests = sorted(indexes[0])
         scope = """id IN (
           SELECT h.id FROM json_each(?) r CROSS JOIN history_versions_v2 h
           INDEXED BY idx_history_versions_v2_identity
           WHERE h.symbol=json_extract(r.value,'$[0]') AND h.instrument_type=json_extract(r.value,'$[1]')
-            AND h.settlement=json_extract(r.value,'$[2]') AND h.date BETWEEN ? AND ?
+            AND h.market=json_extract(r.value,'$[2]') AND h.currency=json_extract(r.value,'$[3]')
+            AND h.settlement=json_extract(r.value,'$[4]') AND h.date BETWEEN ? AND ?
         ) AND"""
         params = (json.dumps(requests), min(sessions), max(sessions))
     rows = _fetch(connection, f"""SELECT * FROM history_versions_v2
@@ -371,6 +372,11 @@ def _read_history_versions(connection, tables, indexes, sessions, cutoff, qualit
             continue
         key = _resolve_identity(row["symbol"], row["instrument_type"], row["settlement"], metadata,
                                 indexes, rejected, market=row["market"])
+        # Metadata must never redirect the stored version to a sibling,
+        # including on legacy databases without the covering index.
+        if key is not None and (key["market"], key["currency"]) != (row["market"], row.get("currency")):
+            rejected["SOURCE_IDENTITY_NO_VERIFICADO"] += 1
+            continue
         if key is not None:
             records.append({**key, "session": row["date"], "observed_at": clocks[0], "published_at": clocks[1],
                             "source": row["source"], "adjusted": bool(row["adjusted"]),
