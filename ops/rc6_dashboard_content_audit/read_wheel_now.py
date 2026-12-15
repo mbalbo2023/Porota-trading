@@ -397,6 +397,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     dates=["2026-11-13", "2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-09", "2026-12-10", "2026-12-11", "2026-12-14", "2026-12-15"]
     db.execute("BEGIN")
     deadline=time.monotonic()+15
+    current_contracts=[]
     def causal():
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
         daylast={};labels=defaultdict(Counter);equity=[];links=[];missing=Counter()
@@ -432,6 +433,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if not row or hashlib.sha256(row[0].encode()).hexdigest()!=row[1]:continue
             snap=json.loads(row[0]);q=snap.get('quote_used')or{};dd=snap.get('decision')or{}
             if [q.get(k) for k in ('symbol','asset_class','settlement','currency','market')]!=parts[1:6] or dd.get('symbol')!=symbol or dd.get('final_result')!=result or dt!=gdt:continue
+            current_contracts.append(tuple(parts[1:6]))
             features=snap.get('inputs_used') or {}
             detail=json.loads(row[2])
             econ=features.get('economics')or{}
@@ -448,6 +450,33 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         assert len(links)<=190 and len(equity)<=600
         return dict(latest_buy=daylast,links=links,integrity=missing,non_equity=labels,equity=equity)
     observe("causal",causal)
+    db.rollback()
+    def sector_snapshots():
+        import es_policy_context_rc6 as sector
+        assert db.execute("PRAGMA query_only").fetchone()[0]==1
+        assert len(current_contracts)==len(report["causal"]["equity"])==154
+        distinct=sorted(set(current_contracts))
+        syms=sorted({k[0] for k in distinct})
+        assert 1<=len(syms)<=64
+        result={}
+        for label,dt in (("control_at_dec11", datetime.fromisoformat("2026-12-11T12:00:00-03:00")),("at_probe",now)):
+            sectors=sector._explicit_sector_map(db, symbols=syms, at=dt)
+            by_reason=Counter()
+            by_family=defaultdict(Counter)
+            gaps=[]
+            matched=0
+            for token in distinct:
+                item=dict(zip(("symbol","family","settlement","currency","market"),token))
+                m,reason=sector._resolve(sectors,item)
+                by_reason[safe(reason)]+=1
+                by_family[safe(item["family"])]["resolved" if m else "unresolved"]+=1
+                if m:matched+=current_contracts.count(token)
+                else:gaps.append([safe(w)for w in token]+[safe(reason)])
+            result[label]=dict(resolved=len(distinct)-len(gaps),matched=matched,contracts=len(distinct),
+                sample=len(syms),by_family=by_family,reasons=by_reason,gaps=gaps)
+        return result
+    deadline=time.monotonic()+3
+    observe("sector_snapshots",sector_snapshots)
     db.rollback()
     deadline=time.monotonic()+3
     def cycle_sizes():
@@ -475,6 +504,20 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     if k in plan:fields[k]=len(canonical(plan[k]).encode())
                 fields["has_feasible"]=type(budget.get("feasible")) is bool
                 fields["rotation"]=all(k in budget for k in ("rotation_pool","rotation_slots","estimated_cycle_seconds","required_samples","window_minutes"))
+                if length>ceiling:
+                    from rc6_performance.capture import _scanner_projection
+                    small=_scanner_projection(entry,canonical(entry).encode())
+                    assert small and len(small)<=ceiling
+                    kept=json.loads(small)
+                    assert kept["scanner_projection"]=={"schema":"scanner-budget.v1","source_bytes":length,"source_sha256":event_digest(entry)}
+                    for k in ("id","_rowid","started_at","finished_at"):assert kept[k]==entry[k]
+                    reduced=json.loads(kept["detail"])
+                    for k in ("rotation_pool","rotation_slots","estimated_cycle_seconds","required_samples","window_minutes","feasible"):
+                        assert reduced[k]==budget[k]
+                    assert type(reduced["feasible"]) is bool
+                    for k in ("active_budget","full_catalog_budget"):
+                        assert isinstance(plan[k],dict) and reduced["active_plan"][k]==plan[k]
+                    fields.update(projection_matches=True,reduced_bytes=len(small),feasible=reduced["feasible"])
             except (TypeError,AttributeError,ValueError):pass
             sizes.append(dict(id=row["_rowid"],at=stamp(row["finished_at"]),bytes=length,detail=len(detail.encode()),over=length>ceiling,archived=0,schema=fields))
         for archive in reversed(archives):
@@ -488,7 +531,20 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         assert evidence_paths(base)==archives
         report_file=read_object(Path(str(base)+".latest.json"),max_bytes=1048576)
         reported=report_file.get("last_capture")or{}
-        return dict(rows=sizes,max_bytes=ceiling,scanner=safe((report_file.get("scanner")or{}).get("status")),oversize_at_last_capture=reported.get("oversize_rows_not_captured"))
+        published=report_file.get("scanner")or{}
+        binding=report_file.get("scanner_source")or{}
+        publication=report_file.get("publication")or{}
+        assert publication.get("source_sha")==sys.argv[1]
+        assert len(sizes)==20 and all(not x['over'] or x['schema'].get('projection_matches') for x in sizes)
+        assert binding.get("cursor")==sizes[0]["id"]
+        if not sizes[0]["archived"]:
+            assert binding.get("rowid") is None and published.get("status")=="NO_VERIFICADO"
+            assert published.get("reason")=="scanner_cursor_unrepresented"
+        else:
+            assert sizes[0]["archived"]==1 and binding["rowid"]==sizes[0]["id"]
+        return dict(rows=sizes,max_bytes=ceiling,scanner=safe(published.get("status")),reason=published.get("reason"),
+                    stored_row=binding.get("rowid"),cursor=binding.get("cursor"),bound_to_deployment=True,
+                    observed_at=stamp(publication.get("observed_at")),oversize_at_last_capture=reported.get("oversize_rows_not_captured"))
     deadline=time.monotonic()+4
     observe("cycle_sizes",cycle_sizes)
     def daily_and_captures():
@@ -824,13 +880,13 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "04a1767b00320f3c95c94fd66cb1efd13fa939f8" and coordinates["source_tree"] == "7f9f7a798c6f8a65137e08bfe6f85f72d782d008"
-    assert coordinates["source_sha"] == "2f8f9107181dbaa80a859fcf5ed169e3a7440e0a" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:34ea3a7d25768a1fd73fe7714ca5fe8f36e1d7fd0301a9a1d5567dbbd7b09583" and coordinates["attempt"]=="49657254636-1"
+    assert coordinates["deployment_sha"] == "53c27c250cb1684becd2a279b96a0d1e1ee6ea10" and coordinates["source_tree"] == "6649a63fc5de1bce58ebdef760f0cf9f555776aa"
+    assert coordinates["source_sha"] == "81b5f75bb998fddcf81f14eb0ee8a86517ac6e5b" and coordinates["real_orders_sent"] == 0
+    assert coordinates["image_id"] == "sha256:916732230ccc773c19e8048936ac7b94d67fd3b071443b95324667c308b0b4bc" and coordinates["attempt"]=="49669068438-1"
     from datetime import datetime
     transfer=coordinates["paper_exit_continuity"]
     assert transfer["native_prefixes_verified_after_start"] and transfer["writer_reserved_through_retire"]
-    assert transfer["predecessor_source_sha"]=="e70120139b224f3ce7bbadbd5c252f5414645e50" and transfer["predecessor_attempt"]=="49637744749-1"
+    assert transfer["predecessor_source_sha"]=="2f8f9107181dbaa80a859fcf5ed169e3a7440e0a" and transfer["predecessor_attempt"]=="49657254636-1"
     expected=transfer["native_ledger_sha256"]
     assert re.fullmatch("[0-9a-f]{64}",expected)
     cut=datetime.fromisoformat(transfer["checked_at"]).isoformat()
@@ -857,7 +913,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("cycle_sizes","daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
+    required={35:("sector_snapshots","cycle_sizes","daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))

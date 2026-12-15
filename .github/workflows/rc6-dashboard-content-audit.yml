@@ -1,4 +1,4 @@
-name: RC6 · Conciliación del ciclo de fondos y tamaño de las métricas de universo en 300 READ_ONLY
+name: RC6 · Verificación de los 20 ciclos, publicación y fondos en 301 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 04a1767b00320f3c95c94fd66cb1efd13fa939f8
+          ref: 53c27c250cb1684becd2a279b96a0d1e1ee6ea10
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,9 +36,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-15-1[89]|2026-12-15-2[0-3]) ;; *) exit 1 ;; esac
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 04a1767b00320f3c95c94fd66cb1efd13fa939f8
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 7f9f7a798c6f8a65137e08bfe6f85f72d782d008
-          gh run download 49657254636 --name porota-runtime-49657254636-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 53c27c250cb1684becd2a279b96a0d1e1ee6ea10
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 6649a63fc5de1bce58ebdef760f0cf9f555776aa
+          gh run download 49669068438 --name porota-runtime-49669068438-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
       - name: Cross-check scheduler, scanner and PAPER evidence
         env:
