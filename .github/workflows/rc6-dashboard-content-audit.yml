@@ -1,4 +1,4 @@
-name: RC6 · Verificación de claves nativas de Scalping y Equity en veinte jornadas READ_ONLY
+name: RC6 · Continuidad de fondos y evidencia del Droplet posterior a la promoción 300 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 31e95cad656c3be87bf43e7d467a70a84284e20b
+          ref: 04a1767b00320f3c95c94fd66cb1efd13fa939f8
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -35,10 +35,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-15-09|2026-12-15-1[0-8]) ;; *) exit 1 ;; esac
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 31e95cad656c3be87bf43e7d467a70a84284e20b
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = f0ef02737a2aa5f11f2fce6b668cb25d7df2f421
-          gh run download 49637744749 --name porota-runtime-49637744749-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-15-1[89]|2026-12-15-2[0-3]) ;; *) exit 1 ;; esac
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 04a1767b00320f3c95c94fd66cb1efd13fa939f8
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 7f9f7a798c6f8a65137e08bfe6f85f72d782d008
+          gh run download 49657254636 --name porota-runtime-49657254636-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
       - name: Cross-check scheduler, scanner and PAPER evidence
         env:

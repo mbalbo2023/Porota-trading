@@ -21,7 +21,7 @@ os.nice(8)
 now = datetime.now(timezone.utc)
 path = database_path()
 from zoneinfo import ZoneInfo
-assert "2026-12-15T09:45"<=now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).isoformat()<"2026-12-15T19:00"
+assert "2026-12-15T18:45"<=now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).isoformat()<"2026-12-15T23:59"
 with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.execute("PRAGMA query_only=ON")
     assert db.execute("PRAGMA query_only").fetchone()==(1,)
@@ -327,7 +327,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 clock_rejected=stamp(rejection.get("provider_bar_at")),
                 confirmed=safe((exact.get("nav_confirmation") or {}).get("match")))
         return dict(eligible=valuation_complete(local.date(),now),symbols=len(assets),reads=len(reads),last_by_code=other,
-                    since_install=since,release_refresh=refresh,native_ars=native)
+                    since_install=since,prior_299_recovery_window=refresh,native_ars=native)
     observe("source_coverage",source_coverage)
     def worker_evidence():
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
@@ -450,6 +450,46 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     observe("causal",causal)
     db.rollback()
     deadline=time.monotonic()+3
+    def daily_shadow_rotation():
+        from rc6_validation_dynamic import _iol_coverage, iol_exclusions_reconcile
+        coverage=_iol_coverage(path.parent.parent,now=now,release=marker)
+        if "missing_by_reason" not in coverage:
+            return {"available":False,"status":safe(coverage.get("status"))}
+        assert iol_exclusions_reconcile(coverage)
+        result={k:coverage[k] for k in ("observed","target","missing_keys","extra_keys","generation","missing_by_reason")}
+        sha=coverage.get("source_sha")
+        result.update(status=safe(coverage["status"]),at=stamp(coverage.get("observed_at")),
+                      as_of_generation=stamp(coverage.get("generation_started_at")),available=True,
+                      sha=sha if re.fullmatch("[0-9a-f]{40}",str(sha)) else None)
+        return result
+    observe("daily_shadow_rotation",daily_shadow_rotation)
+    def close_query_plans():
+        # Compile the daily aggregate and HOLD queries from the installed
+        # projection. Run no ledger scans and return no row values or SQL text.
+        from rc6_trader_dashboard.projection import Projection, Store
+        from rc6_trader_dashboard.daily import hold_reasons
+        tables=("trade_gate_evaluations","paper_decisions")
+        plans=[]
+        class PlanOnly(Store):
+            def query(self,sql,params=()):
+                if sql in ['PRAGMA table_info("'+name+'")' for name in tables]:
+                    return super().query(sql,params)
+                active=[name for name in tables if name in sql]
+                assert len(active)==1 and sql.lstrip().startswith(("WITH ","SELECT "))
+                table=active[0]
+                steps=[row["detail"] for row in self.connection.execute("EXPLAIN QUERY PLAN "+sql,params)]
+                access=["SEARCH" if x.startswith("SEARCH ") else "SCAN" for x in steps if x.startswith(("SCAN "+table,"SEARCH "+table))]
+                plans.append(dict(table=table,access=access,index=any(table in x and "INDEX" in x for x in steps),
+                                  temp_sort=any("TEMP B-TREE" in x for x in steps)))
+                return []
+        with PlanOnly(path,now=now) as local_store:
+            assert local_store.connection.execute("PRAGMA query_only").fetchone()[0]==1
+            projection=Projection(local_store)
+            hold_reasons(projection,local.date())
+            assert not local_store.errors
+        assert [a["table"] for a in plans]==list(tables)
+        return plans
+    observe("close_query_plans",close_query_plans)
     def latest():
         from rc6_dynamic_universe.iol_capacity import read_cycles,safe_iol_capacity
         cut=datetime.now(timezone.utc)
@@ -704,13 +744,13 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "31e95cad656c3be87bf43e7d467a70a84284e20b" and coordinates["source_tree"] == "f0ef02737a2aa5f11f2fce6b668cb25d7df2f421"
-    assert coordinates["source_sha"] == "e70120139b224f3ce7bbadbd5c252f5414645e50" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:cf4b6fb557acede4a5e2f17585913515071b06481dce76989063359022776749" and coordinates["attempt"]=="49637744749-1"
+    assert coordinates["deployment_sha"] == "04a1767b00320f3c95c94fd66cb1efd13fa939f8" and coordinates["source_tree"] == "7f9f7a798c6f8a65137e08bfe6f85f72d782d008"
+    assert coordinates["source_sha"] == "2f8f9107181dbaa80a859fcf5ed169e3a7440e0a" and coordinates["real_orders_sent"] == 0
+    assert coordinates["image_id"] == "sha256:34ea3a7d25768a1fd73fe7714ca5fe8f36e1d7fd0301a9a1d5567dbbd7b09583" and coordinates["attempt"]=="49657254636-1"
     from datetime import datetime
     transfer=coordinates["paper_exit_continuity"]
     assert transfer["native_prefixes_verified_after_start"] and transfer["writer_reserved_through_retire"]
-    assert transfer["predecessor_source_sha"]=="741f9ff2228129bc6b6fef99d8cc7822830c8435" and transfer["predecessor_attempt"]=="49548847414-1"
+    assert transfer["predecessor_source_sha"]=="e70120139b224f3ce7bbadbd5c252f5414645e50" and transfer["predecessor_attempt"]=="49637744749-1"
     expected=transfer["native_ledger_sha256"]
     assert re.fullmatch("[0-9a-f]{64}",expected)
     cut=datetime.fromisoformat(transfer["checked_at"]).isoformat()
@@ -737,7 +777,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
+    required={35:("daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
