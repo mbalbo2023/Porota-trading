@@ -83,6 +83,24 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     report["check"]=[check.allowed,safe(check.reason),safe(check.source),
                      check.receipt_at.isoformat() if check.receipt_at else None,safe(check.t10_state)]
     start="2026-12-15T13:30:00+00:00"
+    def evidence_sizes():
+        from statistics import median
+        info={}
+        for t,f in (("financial_instrument_catalog","metadata_json"),("candidate_universe","detail"),("candidate_identity_v2","detail"),("complementary_contract_retry","reason")):
+            v=info[t]={}
+            try:
+                n=db.execute("SELECT count(*) FROM "+t).fetchone()[0]
+                v["rows"]=n
+                if n:
+                    vals=[]
+                    for idx in (0,n//4,n//2,n*3//4,max(n-72,0)):
+                        vals.extend([z[0] or 0 for z in db.execute("SELECT length(CAST("+f+" AS BLOB)) FROM "+t+" LIMIT 72 OFFSET ?",(idx,))])
+                    v.update(sample=len(vals),median=median(vals),maximum=max(vals),mean=round(sum(vals)/len(vals),1))
+            except sqlite3.Error as e:v.update(code=getattr(e,"sqlite_errorname","UNAVAILABLE"))
+        return info
+    observe("evidence_sizes",evidence_sizes)
+    db.rollback()
+    deadline=time.monotonic()+3
     def exposure_now():
         assert db.execute('PRAGMA query_only').fetchone()[0]==1
         EXPOSURES=(("spot","paper_positions","OPEN"),("caucion","paper_cauciones","OPEN"),("future","paper_future_positions","ACTIVE"))
@@ -201,6 +219,8 @@ def scheduler(user,current):
                 item["docker_failure"]=fields(d.get("docker_failure") or {},"operation result returncode")
                 item["at"]=datetime.fromtimestamp(int(event["__REALTIME_TIMESTAMP"])/1e6,timezone.utc).isoformat()
                 item["match"]=d.get("source_sha")==SOURCE and d.get("image_id")==IMAGE
+                if d.get("candle_evidence"):
+                    item["candles"]=fields(d["candle_evidence"],"status reason checks worker_state dirty_due_bars dirty_open_bars invalid_dirty_timestamp_count observed_at")
                 item["commands"]=[fields(c,"result source exit_code http_status") for c in d.get("commands",[]) if type(c)==dict][:5]
                 item["funds"]=fields(d.get("fci_pending_nav") or {},"state reason checked_at wire_calls oauth_calls steps observed unavailable nav_values remaining")
                 item["recovery"]=fields(d.get("paper_recovery") or {},"result reason exit_code preopen_red_checks preopen_red_reasons t10_timer_state t10_state")
