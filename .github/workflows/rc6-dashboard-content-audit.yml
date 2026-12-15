@@ -1,4 +1,4 @@
-name: RC6 · Publicador de 1750, custodia y causales FCI en 299 READ_ONLY
+name: RC6 · Prueba de avance de captura, OAuth y VCP del 15 en 299 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

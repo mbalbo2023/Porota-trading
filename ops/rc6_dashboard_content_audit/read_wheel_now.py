@@ -252,6 +252,34 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     prior_events=sum(i[1] for i in prefix),sha256=hash_value,
                     runtime_receipt_match=hash_value==sys.argv[7] if sys.argv[7] else None)
     observe("fund_dates",fund_dates)
+    def performance_progress():
+        from contextlib import closing
+        from types import SimpleNamespace
+        from scripts.porota_rootless_host import read_performance_capture
+        from rc6_performance.capture import BoundedCapture,REPORT_TABLES
+        from rc6_performance.segments import evidence_paths
+        base=Path(str(path)+".performance.sqlite")
+        receipt=read_performance_capture(Path(str(base)+".latest.json"))
+        assert receipt and [receipt["source_sha"],receipt["source_tree"]]==sys.argv[1:3]
+        assert db.execute("PRAGMA query_only").fetchone()[0]==1
+        evidence=evidence_paths(base)[-1]
+        assert evidence.is_file() and not evidence.is_symlink()
+        descriptor=BoundedCapture(path,SimpleNamespace(path=base),report_only=True)
+        with closing(sqlite3.connect(evidence.as_uri()+"?mode=ro",uri=True,timeout=.2)) as store:
+            store.execute("PRAGMA query_only=ON")
+            assert store.execute("PRAGMA query_only").fetchone()==(1,)
+            cursors=dict(store.execute("SELECT source_table,last_rowid FROM cursors WHERE source_key=?",(descriptor.source_key,)))
+        assert evidence==evidence_paths(base)[-1]
+        out={}
+        for table in REPORT_TABLES:
+            if table not in {"paper_fills","decision_evidence_snapshots","universe_cycle_metrics"}:continue
+            high=db.execute("SELECT COALESCE(MAX(rowid),0) FROM "+table).fetchone()[0]
+            cursor=cursors.get(table)
+            out[table]=dict(high=high,cursor=cursor,unread=db.execute(
+                "SELECT count(*) FROM (SELECT rowid FROM "+table+" WHERE rowid>? LIMIT 1001)",(cursor,)).fetchone()[0] if cursor is not None else None)
+        return dict(status=safe(receipt["status"]),at=stamp(receipt["observed_at"]),segments=receipt["segments"],
+                    rows=out,bytes=receipt["retained_bytes"])
+    observe("performance_progress",performance_progress)
     def source_coverage():
         from types import SimpleNamespace
         from rc6_fixed_income_paper_model import reference_snapshot
@@ -440,7 +468,7 @@ def scheduler(user,current):
                 if d.get("unit") is None and d.get("state")=="SKIPPED" and d.get("failure_signature")=="DEPLOY_IN_PROGRESS":
                     d["unit"]=event.get("_SYSTEMD_UNIT")
                 if d.get("unit") not in units:continue
-                item=fields(d,"unit state exit_code failure_signature preopen_red_checks preopen_red_reasons")
+                item=fields(d,"unit state exit_code failure_signature reason phase preopen_red_checks preopen_red_reasons")
                 item["docker_failure"]=fields(d.get("docker_failure") or {},"operation result returncode")
                 item["at"]=datetime.fromtimestamp(int(event["__REALTIME_TIMESTAMP"])/1e6,timezone.utc).isoformat()
                 item["match"]=d.get("source_sha")==SOURCE and d.get("image_id")==IMAGE
@@ -642,7 +670,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage")}
+    required={35:("exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
