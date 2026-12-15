@@ -1,4 +1,4 @@
-name: RC6 299 · compare decisions by family with OPEN and Telegram incidents READ_ONLY
+name: RC6 299 · verify subscription epochs and health notices without provider calls READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
