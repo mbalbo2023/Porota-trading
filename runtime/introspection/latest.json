@@ -6,12 +6,15 @@
     "missing_offer_requirements": [],
     "missing_policy_requirements": [],
     "observed_contracts": 10,
-    "offer_checked_at": "2026-12-15T10:35:05.923376-03:00",
+    "offer_checked_at": "2026-12-15T11:35:05.642377-03:00",
     "placed_today": 0,
     "queries": 0,
     "state": "NO_CURRENT_VALID_OFFER"
   },
   "changes": [
+    "trading.open: 0 -> 1",
+    "trading.closed_today: 0 -> 2",
+    "trading.net_pnl_today: 0 -> -0.7879",
     "ingestion.rows: 15624 -> 242636"
   ],
   "coherence": {
@@ -24,14 +27,14 @@
   "currency_funnel": [
     {
       "currency": "ARS",
-      "last_observed_at": "2026-12-15T13:35:02.635146+00:00",
-      "observed_symbols": 41
+      "last_observed_at": "2026-12-15T14:35:04.523544+00:00",
+      "observed_symbols": 145
     }
   ],
   "economics": {
-    "blocked_1h": 14,
-    "evaluated_1h": 14,
-    "opened_1h": 0
+    "blocked_1h": 103,
+    "evaluated_1h": 106,
+    "opened_1h": 3
   },
   "family_readiness": [
     {
@@ -330,32 +333,32 @@
   ],
   "github_publication": {
     "branch": "runtime-observability",
-    "day": "2026-12-14",
+    "day": "2026-12-15",
     "detail": null,
-    "recorded_at": "2026-12-14T19:42:40.728681+00:00",
+    "recorded_at": "2026-12-15T13:42:17.964837+00:00",
     "retention_days": 90,
     "status": "PUBLISHED"
   },
   "ingestion": {
-    "candle_versions": 252174,
+    "candle_versions": 253358,
     "instruments": 1151,
     "last_download": "2026-09-25T20:02:13.939573+00:00",
     "last_market_date": "2026-09-25",
-    "latest_candle_known_at": "2026-12-15T13:35:01.634160+00:00",
-    "raw": 44394,
+    "latest_candle_known_at": "2026-12-15T14:35:02.975732+00:00",
+    "raw": 45183,
     "rows": 242636
   },
   "learning_expectancy": [
     {
-      "average_loss": "762.6635",
+      "average_loss": "741.6719",
       "average_win": "445.8652",
       "binding": false,
       "currency": "ARS",
-      "empirical_expectancy": "-533.0431",
+      "empirical_expectancy": "-516.0399",
       "losses": 81,
       "minimum_sample": 30,
-      "net_total": "-53304.3053",
-      "profit_factor": "0.1371",
+      "net_total": "-51603.9872",
+      "profit_factor": "0.1410",
       "sample_state": "OBSERVATIONAL",
       "samples": 100,
       "win_rate_pct": "19.0000",
@@ -381,20 +384,20 @@
   ],
   "market_regime_observation": {
     "binding": false,
-    "falling": 7,
+    "falling": 50,
     "method": "FIRST_LAST_TRADE_SAMPLE_BREADTH_NOT_AN_INDEX",
     "minimum_symbols": 4,
     "policy": "ALERT_ONLY",
-    "rising": 13,
+    "rising": 29,
     "state": "MIXED_OR_POSITIVE",
-    "symbols": 41,
-    "unchanged": 21
+    "symbols": 145,
+    "unchanged": 66
   },
   "observer": {
-    "heartbeat_at": "2026-12-15T13:34:47.508247+00:00",
+    "heartbeat_at": "2026-12-15T14:35:02.118585+00:00",
     "http_allowed": 66,
     "http_blocked": 0,
-    "last_market_data_at": "2026-12-15T13:34:59.936842+00:00",
+    "last_market_data_at": "2026-12-15T14:35:02.887550+00:00",
     "market_provider": "IOL_REST",
     "mode": "PRODUCTION_PAPER",
     "ppi_auth": "NOT_ATTEMPTED",
@@ -406,9 +409,9 @@
   "quick_check": "DELEGATED_TO_RC6_FULL_DB_INTEGRITY",
   "scalping": {
     "approved_1h": 0,
-    "evaluated_1h": 0,
+    "evaluated_1h": 108,
     "paper_positions_today": 0,
-    "rejected_1h": 0
+    "rejected_1h": 108
   },
   "schema": "porota-introspection-public-v1",
   "sector_concentration": {
@@ -419,28 +422,28 @@
     "maximum_observed_concentration": 0,
     "policy": "OBSERVATION_ONLY",
     "state": "MAP_UNAVAILABLE",
-    "unmapped_positions": 0
+    "unmapped_positions": 1
   },
   "storage": {
-    "database_bytes": 4439986176,
-    "filesystem_free": 21614063616,
+    "database_bytes": 4476669952,
+    "filesystem_free": 21500649472,
     "filesystem_total": 61285326848,
-    "filesystem_used": 39654486016,
-    "filesystem_used_pct": 64.7,
-    "wal_bytes": 7593192
+    "filesystem_used": 39767900160,
+    "filesystem_used_pct": 64.89,
+    "wal_bytes": 7597312
   },
   "telegram": {
     "DEAD": 1,
-    "SENT": 1025,
+    "SENT": 1036,
     "SUPPRESSED_WEEKEND": 6
   },
-  "timestamp": "2026-12-15T10:35:05-03:00",
+  "timestamp": "2026-12-15T11:35:05-03:00",
   "trading": {
-    "buys_1h": 0,
-    "closed_today": 0,
-    "decisions_1h": 135,
-    "net_pnl_today": 0.0,
-    "open": 0,
+    "buys_1h": 3,
+    "closed_today": 2,
+    "decisions_1h": 751,
+    "net_pnl_today": -0.7879,
+    "open": 1,
     "sells_1h": 0
   },
   "verdict": "WARN",
@@ -450,33 +453,33 @@
   ],
   "workers": {
     "candles": {
-      "heartbeat_age_seconds": 4.289216,
-      "heartbeat_at": "2026-12-15T13:35:01.634160+00:00",
+      "heartbeat_age_seconds": 2.666645,
+      "heartbeat_at": "2026-12-15T14:35:02.975732+00:00",
       "state": "RUNNING"
     },
     "caucion_cash_sweep": {
-      "heartbeat_age_seconds": 19.410005,
-      "heartbeat_at": "2026-12-15T13:34:46.513371+00:00",
+      "heartbeat_age_seconds": 15.163737,
+      "heartbeat_at": "2026-12-15T14:34:50.478640+00:00",
       "state": "WAITING_WINDOW"
     },
     "exit_reader": {
-      "heartbeat_age_seconds": 2.93448,
-      "heartbeat_at": "2026-12-15T13:35:02.988896+00:00",
+      "heartbeat_age_seconds": 0.996493,
+      "heartbeat_at": "2026-12-15T14:35:04.645884+00:00",
       "state": "READY"
     },
     "scalping": {
-      "heartbeat_age_seconds": 61.187418,
-      "heartbeat_at": "2026-12-15T13:34:04.735958+00:00",
-      "state": "OBSERVING_IOL"
+      "heartbeat_age_seconds": 8.494023,
+      "heartbeat_at": "2026-12-15T14:34:57.148354+00:00",
+      "state": "RUNNING"
     },
     "supervisor": {
-      "heartbeat_age_seconds": 7.613403,
-      "heartbeat_at": "2026-12-15T13:34:58.309973+00:00",
+      "heartbeat_age_seconds": 9.593249,
+      "heartbeat_at": "2026-12-15T14:34:56.049128+00:00",
       "state": "RUNNING"
     },
     "telegram": {
-      "heartbeat_age_seconds": 3.70173,
-      "heartbeat_at": "2026-12-15T13:35:02.221646+00:00",
+      "heartbeat_age_seconds": 1.537401,
+      "heartbeat_at": "2026-12-15T14:35:04.104976+00:00",
       "state": "RUNNING"
     }
   }
