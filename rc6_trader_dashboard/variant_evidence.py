@@ -162,6 +162,13 @@ def _native_evidence(p, key, family):
     if len(store.errors) != before:
         return f"Falló la lectura del registro de {ledger} PAPER."
     if not rows:
+        if family == "FCI" and key[2:] == ("BYMA", "ARS", "INMEDIATA"):
+            # Show the other native venue without assigning its identity, state or
+            # trading eligibility to this catalogue variant.
+            other = store.query(sql, (JSON_LIMIT, key[0], family, key[3], key[0], "BCBA", *key[3:]))
+            if other and len(store.errors) == before and age(other[0]["stamp"], p.now) is not None:
+                return ("El registro de FCI usa BCBA para este símbolo, moneda y plazo. "
+                        "Consultá la operación en Movimientos de FCI. La ficha de catálogo usa BYMA.")
         return f"Sin registro de {ledger} PAPER atribuible a los cinco campos."
     record = rows[0]
     if age(record["stamp"], p.now) is None:

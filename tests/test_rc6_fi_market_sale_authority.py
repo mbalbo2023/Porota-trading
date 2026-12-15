@@ -199,6 +199,10 @@ def assert_reviewed_market_roundtrip(store, monkeypatch, opening, key, book, clo
                                         clock_fn=lambda: at["now"].isoformat())
     pending = supervisor.supervise(position, exit_quote, horizon.isoformat())
     assert pending.cause == "MAX_HOLD_PAPER" and pending.reason == "FI_NATIVE_SIGNED_BOOK2_PENDING"
+    with store.connect() as db:
+        first_due = db.execute("SELECT due_at FROM paper_exit_intents WHERE paper_id=?",
+                               (paper_id,)).fetchone()[0]
+        assert first_due == horizon.isoformat()
     witness = ExitReaderSaleWitness(store, key)
     monkeypatch.setattr(causal, "_now", lambda: (horizon + 20 * MILLISECOND).isoformat())
     monkeypatch.setattr(causal, "time", SimpleNamespace(
@@ -214,6 +218,8 @@ def assert_reviewed_market_roundtrip(store, monkeypatch, opening, key, book, clo
     assert final.state == "CLOSED"
     assert not store.open_positions()
     with store.connect() as db:
+        assert tuple(db.execute("""SELECT state,cause,due_at,blocked_reason FROM paper_exit_intents
+            WHERE paper_id=?""", (paper_id,)).fetchone()) == ("CLOSED", pending.cause, first_due, "")
         assert [row[0] for row in db.execute("SELECT side FROM paper_fills ORDER BY id")] == [
             "BUY_SIMULATED", "SELL_SIMULATED"]
         assert snapshot_at(db, paper_id, at["now"]).residual_nominal == 0

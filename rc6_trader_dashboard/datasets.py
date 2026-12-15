@@ -355,8 +355,7 @@ def _published_empty_signal_lab(entry):
     return "cohorts" not in entry and entry.get("rows") == [] and type(count) is int and count == 0
 
 
-def _signal_lab_rows(p):
-    """Read a measured SHADOW sample without treating an archive as live selection."""
+def _lab_cut(p):
     now = getattr(p, "now", None)
     phase = byma_paper_spot_phase(now) if now is not None else None
     cut = p.shadow
@@ -366,6 +365,13 @@ def _signal_lab_rows(p):
             and isinstance(cut["report"].get("entry_signal_lab"), dict))
     if now is not None and not live and not previous_empty_format:
         cut = p.shadow_history
+    return cut, phase, live, previous_empty_format
+
+
+def _signal_lab_rows(p):
+    """Read a measured SHADOW sample without treating an archive as live selection."""
+    now = getattr(p, "now", None)
+    cut, phase, live, previous_empty_format = _lab_cut(p)
     source = "CURRENT.json · laboratorio de entrada SHADOW"
     report = cut.get("report") or {}
     if now is None:

@@ -210,8 +210,15 @@ def test_supervisor_closes_only_already_paid_reviewed_plan_without_book(lot):
     paper = broker(lot)
     sup = PositionExitSupervisor(paper, clock_fn=lambda: NEXT)
     root = lot.store.open_positions()[0]
+    with lot.store.connect() as db:
+        db.execute("INSERT INTO paper_exit_intents VALUES(?, 'OPEN', NULL, NULL, ?, ?, 0)",
+                   (root["paper_id"], "FI_WAIT_REVIEWED_ISSUER_MATURITY", root["opened_at"]))
     assert sup.supervise(root, None, NEXT).state == "CLOSED"
     assert lot.store.open_positions() == []
+    with lot.store.connect() as db:
+        assert tuple(db.execute("SELECT state,cause,blocked_reason FROM paper_exit_intents").fetchone()) == (
+            "CLOSED", None, "")
+        assert not db.execute("SELECT 1 FROM paper_fills WHERE side='SELL_SIMULATED'").fetchone()
 
 
 def test_supervisor_does_not_infer_terminal_from_missing_plan(lot):

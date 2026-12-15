@@ -310,6 +310,9 @@ def test_native_letter_partial_and_final_sales_reconcile_in_historical_consumers
             assert collect() == "READY"
             result = supervisor.supervise(position, store.latest_quote(position), http.now.isoformat())
             assert result.state == expected, result
+            with store.connect() as db:
+                assert db.execute("SELECT state FROM paper_exit_intents WHERE paper_id=?",
+                                  (position["paper_id"],)).fetchone()[0] == expected
             cuts.append(http.now)
             if expected == "EXIT_PARTIAL":
                 position, = PaperStore(str(path)).open_positions()

@@ -356,16 +356,35 @@ def render(p, destination, tab):
         from .annual import render
         return render(p,destination,tab)
     if tab=='contrafactuales':
+        from . import counterfactuals as cf
         selected = p.filters.get("channel", "resultados")
+        current_decisions = cf.current_profiles(p) if selected == "momento" else None
         show_receipts = selected in {"receipts", "receipt-history"}
         show_returns = selected == "rendimiento"
         receipts_url = LEARNING_URL + "?channel=receipts"
-        current = " aria-current='page'"
-        learning_nav = ("<nav class='header-actions' aria-label='Aprendizaje'>"
-                        f"<a class='button' href='{LEARNING_URL}'{'' if show_receipts or show_returns else current}>Contrafácticos</a>"
-                        f"<a class='button' href='{LEARNING_URL}?channel=rendimiento'{current if show_returns else ''}>Rendimiento real</a>"
-                        f"<a class='button' href='{receipts_url}'{current if show_receipts else ''}>Recibos M0 a M11</a>"
-                        "</nav>")
+        labels = {
+            "resultados": ("Ver resultados de los perfiles" if current_decisions is not None and
+                           not current_decisions.rows else "Contrafácticos"),
+            "profiles": "Decisiones del cierre",
+            "momento": "Al momento de decidir", "gates": "Controles de entrada",
+            "exits": "Alternativas de salida", "rendimiento": "Rendimiento real",
+            "receipts": "Recibos M0 a M11",
+        }
+        if selected not in {*labels, "receipt-history", "comparaciones"}:
+            selected = "resultados"
+        active = "receipts" if show_receipts else "profiles" if selected == "comparaciones" else selected
+        if active == "resultados" and (p.filters.get("revision") or p.filters.get("rules")):
+            active = selected = "profiles"
+        tabs = []
+        for key, label in labels.items():
+            query = {} if key == "resultados" else {"channel": key}
+            if key in ("profiles", "resultados"):
+                query.update({k:p.filters[k] for k in ("rueda","q","family","market","currency","settlement","strategy")
+                              if p.filters.get(k)})
+            url = LEARNING_URL + ("?" + urlencode(query) if query else "")
+            current = " aria-current='page'" if active == key else ""
+            tabs.append(f"<a class='button' href='{e(url)}'{current}>{e(label)}</a>")
+        learning_nav = ("<nav class='header-actions' aria-label='Aprendizaje'>" + "".join(tabs) + "</nav>")
         if show_receipts:
             from .views_validation import render_receipts
             return learning_nav + render_receipts(
@@ -374,11 +393,7 @@ def render(p, destination, tab):
         if show_returns:
             return learning_nav + _monthly_returns(p)
 
-        from . import counterfactuals as cf
-        labels={'resultados':'Resultados por perfil','momento':'Al momento de decidir','profiles':'Decisión factual vs perfiles','gates':'Gates SHADOW → BINDING','exits':'Salidas same-entry / replay'}
-        links=learning_nav+"<nav class='section-nav' aria-label='Clases contrafácticas'>"+''.join(
-            f"<a class='button' href='{LEARNING_URL}?channel={key}'{current if selected == key else ''}>{e(label)}</a>"
-            for key, label in labels.items())+"</nav>"
+        links = learning_nav
         note = notice("Evidencia histórica SHADOW. La muestra conserva la fecha de observación y la procedencia de la comparación.")
         if selected == "resultados" and not (p.filters.get("revision") or p.filters.get("rules")):
             from .outcomes import comparison
@@ -389,10 +404,7 @@ def render(p, destination, tab):
                 return links + notice("Sin cierre publicado para el motor y la rueda elegidos.")
             links += notice("No hay una reconstrucción publicada para este corte. Se muestran los recibos originales de aprendizaje.")
         if selected == "momento":
-            from .outcomes import comparison
-            page = cf.current_profiles(p)
-            if not page.rows:
-                links += comparison(p, preview=True)
+            page = current_decisions
             return (links + notice("Hoy en ART · Los perfiles usan los datos disponibles al decidir. "
                                    "La señal observada, el veto de apertura y los umbrales de cada perfil figuran en el detalle. "
                                    "El total cuenta capturas, incluidas las auxiliares.")
@@ -420,8 +432,8 @@ def render(p, destination, tab):
                 note="La publicación histórica por perfil aporta resultados de comparación. Falta la clave necesaria para agruparlos por decisión.")
         decisions = cf.profile_decisions(p)
         if selected == "profiles":
-            from .outcomes import comparison
-            links += comparison(p, preview=True)
+            links += notice("Decisiones registradas al cierre, incluidas las que carecen de resultado comparable. "
+                            "El saldo por perfil se consulta en Contrafácticos.")
         session = p.filters.get("rueda") or getattr(decisions, "learning_session", None)
         lookups = {k: v for k, v in p.filters.items() if k in POSITION_FILTERS and v}
         if selected == "profiles":
@@ -499,11 +511,8 @@ def render(p, destination, tab):
                             identity=False, evidence=False,
                             note="Las series de mercado se consultan por instrumento y variante. La última sesión de la serie y la hora de ingesta tienen alcances distintos. La autorización de estrategias se consulta en Trading.")
     if tab == "experimentos":
-        return render_table(p, destination, tab, shadow_rows(p, "experiments"), "Registro de experimentos SHADOW / validación",
-                            fields("family|Familia;strategy|Evaluador;sample_size|Observaciones|count;state|Fuera de muestra|status"),
-                            (*SIGNAL_DETAIL, *fields("reason|Límite de comparabilidad;promotion|Promoción automática")),
-                            aggregate=True,
-                            note="El registro identifica al evaluador SHADOW de cada cohorte. La promoción automática está deshabilitada.")
+        from .experiments import render_experiments
+        return render_experiments(p)
     if tab == "cierre-diario":
         from .daily import comparison_receipts, current_close, hold_reasons, report_session
         today = p.now.astimezone(TZ).date()

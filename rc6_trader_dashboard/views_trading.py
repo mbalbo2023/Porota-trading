@@ -356,6 +356,7 @@ def fund_paper_status(p):
         "FCI_RUNTIME_ATTESTED_SETTLEMENT_RECEIPT_REQUIRED": "Se espera el siguiente comprobante firmado.",
         "FCI_NAV_REQUIRED_VALUATION_DAY_MISSING": "Falta una cuotaparte con la fecha y la vigencia exigidas por este paso PAPER.",
         "FCI_DAILY_NAV_CONFLICTING_SAME_DATE": "IOL registró cuotapartes incompatibles para la fecha de valuación solicitada.",
+        "FCI_DAILY_NAV_PROVENANCE_INVALID": "La hora de origen de la cuotaparte no acredita el cierre de la fecha solicitada.",
         "FCI_PAPER_SUBSCRIPTION_RECORDED": "El ledger registró la solicitud de suscripción simulada.",
         "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV": "La solicitud simulada espera la cuotaparte de su fecha. Se aplica al recibir el valor diario publicado por IOL después del cierre.",
         "FCI_ATTESTED_SETTLEMENT": "El ledger incorporó un comprobante firmado.",
@@ -466,7 +467,7 @@ def fund_paper_status(p):
         waiting = ""
         if expected and due and expected <= due:
             schedule = {"expected": expected.isoformat(), "due": due.isoformat(),
-                        "earliest": earliest.isoformat() if earliest and earliest >= due and earliest > expected else None,
+                        "earliest": earliest.isoformat() if earliest and earliest >= due else None,
                         "earliest_reason": "Falta la primera ventana acreditada por el calendario PAPER."}
             waiting = definition_list(schedule, fields(
                 "expected|Fecha de valuación del rescate;due|Fecha prevista por el plazo observado;"
@@ -658,6 +659,8 @@ def render(p, destination, tab):
         columns = (Field("symbol", "Símbolo del catálogo"), *TRADING_CATALOG[1:])
     if p.market_provider == "IOL_REST":
         if tab == "tesoreria":
+            from .fund_movements import render_movements
+            lead += render_movements(p, fund_paper_receipt(p))
             lead += fund_paper_status(p)
         if tab in {"tesoreria", "renta-fija"}:
             from .family_execution import execution_link

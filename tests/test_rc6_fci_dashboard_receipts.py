@@ -174,6 +174,16 @@ def test_same_day_close_shows_value_first_receipt_and_native_clock(receipt):
     assert detail["data-fci-last-read-at"] == "2026-12-09T19:12:00-03:00"
 
 
+def test_provenance_rejection_is_specific_and_read_only(receipt):
+    code = "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV"
+    receipt.update(state="SUBSCRIBE_REQUESTED", code=code, native_symbols=1, native_ars=1,
+                   instrument_results=[{"symbol": "FUND", "state":"SUBSCRIBE_REQUESTED",
+                       "code":code, "real_routes_used":[], "nav_attempt_at":receipt["evaluated_at"],
+                       "nav_attempt_stage":"DAILY_BARS", "nav_attempt_state":"READ_FAILED",
+                       "nav_attempt_reason":"FCI_DAILY_NAV_PROVENANCE_INVALID"}])
+    assert "hora de origen de la cuotaparte" in render(receipt).get_text(" ", strip=True)
+
+
 def test_due_redemption_distinguishes_waiting_for_nav_from_waiting_for_the_window(receipt):
     code = "FCI_NATIVE_PAPER_REDEMPTION_WAITING_NAV"
     receipt.update(state="REDEEM_REQUESTED", code=code, native_symbols=1, native_ars=1,

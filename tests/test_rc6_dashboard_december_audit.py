@@ -101,6 +101,28 @@ def test_release_mismatch_keeps_history_separate_and_rejects_digest_tampering(tm
         assert Projection(store).historical_selection == {}
 
 
+def test_daily_hold_queries_use_dated_partial_indexes(tmp_path):
+    from be_paper_engine import PaperStore
+    from rc6_trader_dashboard.daily import hold_reasons
+    from rc6_trader_dashboard.projection import Projection, Store
+
+    path = tmp_path / "paper.db"
+    PaperStore(str(path))
+    plans = []
+
+    class Trace(Store):
+        def query(self, sql, params=()):
+            if "julianday(" in sql and ("paper_decisions" in sql or "trade_gate_evaluations" in sql):
+                plans.extend(row["detail"] for row in self.connection.execute("EXPLAIN QUERY PLAN "+sql, params))
+            return super().query(sql, params)
+
+    with Trace(path, now=datetime.fromisoformat(FRIDAY)) as store:
+        result = hold_reasons(Projection(store))
+        assert "HOLD del motor PAPER 0" in result and not store.errors
+    for index in ("idx_gate_hold_session", "idx_decision_hold_session"):
+        assert any("SEARCH" in step and index in step for step in plans), plans
+
+
 def test_gate_and_decision_totals_are_independent(tmp_path):
     db = tmp_path / "gates.db"
     with sqlite3.connect(db) as conn:

@@ -982,6 +982,11 @@ def audit_learning_receipts(page, base_url, receipt, *, installed=False, milesto
                         "DASHBOARD_PROFILE_SUMMARY_INCOMPLETE")
             expect(comparison.get_by_role("columnheader", name="Balanceado", exact=True)).to_be_visible()
     navigation = page.get_by_role("navigation", name="Aprendizaje", exact=True)
+    links = navigation.get_by_role("link").all()
+    urls = [item.get_attribute("href") for item in links]
+    require(len(set(urls)) == len(urls) == 7 and navigation.locator("a[aria-current=page]").count() == 1,
+            "DASHBOARD_LEARNING_DUPLICATE_LINKS")
+    learning["distinct_sections"] = len(urls)
     returns = navigation.get_by_role("link", name="Rendimiento real", exact=True)
     response = click_document(page, returns, path + "?channel=rendimiento", learning.setdefault("returns_navigation", {}))
     require(response.status == 200, "DASHBOARD_LEARNING_RETURNS_NAVIGATION_FAILED")
@@ -1366,6 +1371,25 @@ def validate_fci_receipt_contract(actual, expected):
 def audit_fci_paper(page, base_url, receipt, *, installed):
     from playwright.sync_api import expect
 
+    ledger = page.locator("[data-fund-ledger]")
+    expect(ledger.get_by_role("heading", name="Movimientos de FCI · PAPER", exact=True)).to_be_visible()
+    groups = [int(h.get_attribute("data-fund-count")) for h in ledger.locator("[data-fund-count]").all()]
+    movements = []
+    for row in ledger.locator("[data-fund-movement]").all():
+        summary = row.locator("summary")
+        summary.click()
+        expect(row.locator("dl")).to_be_visible()
+        status = row.get_attribute("data-fund-movement")
+        symbol = row.get_attribute("data-fund-instrument")
+        require(symbol and symbol in summary.inner_text() and "Secuencia" in row.inner_text()
+                and ("Efectivo acreditado" in row.inner_text()) == (status == "REDEEMED"),
+                "DASHBOARD_FCI_MOVEMENT_INCOHERENT")
+        movements.append([symbol, status])
+        summary.click()
+    if installed:
+        require(len(groups) == 2 and len(movements) == sum(min(10, n) for n in groups),
+                "DASHBOARD_FCI_DURABLE_MOVEMENT_MISSING")
+    receipt["fund_movements"] = {"totals": groups, "opened": movements}
     fund = page.locator("[data-fci-paper]")
     expect(fund.get_by_role("heading", name="FCI · última evaluación PAPER", exact=True)).to_be_visible()
     freshness = fund.get_attribute("data-fci-paper")
@@ -1456,6 +1480,16 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
                                     "href", path + "?family_view=motores")
                         if path == "/trading/tesoreria":
                             audit_fci_paper(page, base_url, receipt, installed=installed)
+                        if path == "/analitica/experimentos":
+                            panel = page.locator("[data-experiment-lab]")
+                            expect(panel).to_be_visible()
+                            retained = panel.locator("[data-experiment-retained]")
+                            if retained.count():
+                                count = int(retained.get_attribute("data-experiment-retained"))
+                                groups = panel.locator("[data-experiment-cases]").all()
+                                require(sum(int(g.get_attribute("data-experiment-cases")) for g in groups) == count,
+                                        "DASHBOARD_EXPERIMENT_COUNT_MISMATCH")
+                                receipt["experiment_coverage"] = {"retained": count, "groups": len(groups)}
                         row["first_page_details"] = audit_row_details(page, deadline - 30)
                         page.set_viewport_size(tablet)
                         try:
