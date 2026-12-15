@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import io
 import zipfile
+import zlib
 from contextlib import closing
 from datetime import date, datetime, timezone, timedelta
 import hashlib
@@ -68,6 +70,10 @@ TRACKED = ("paper_decisions", "trade_gate_evaluations", "paper_fills",
 MAX_JSON_BYTES = 1024 * 1024
 COM19031_EFFECTIVE = date(2026, 11, 2)
 COM19031_REVIEWED_THROUGH = date(2026, 12, 31)
+# The host receives just this script on stdin. Match the runner's bounded
+# December observation review only for its exact audited product calendar.
+OBSERVATION_CALENDAR_BLOB = "add88988456ba8d327c0a239d1172a9a45b36bc2"
+OBSERVATION_REVIEWED_ON = date(2026, 12, 5)
 
 
 def previous_artifact_candidates(current_run, own_artifacts, runs, artifacts_by_run):
@@ -250,6 +256,10 @@ def load_bounded(path, maximum=MAX_JSON_BYTES):
 
 
 def read_performance_report(path, maximum=MAX_JSON_BYTES):
+    return _read_json_report(path, maximum)
+
+
+def _read_json_report(path, maximum, *, compressed=False):
     """Classify a bounded report read without exporting its contents or file identity.
 
     File metadata is informational only; even VALID is not proof of a fresh
@@ -304,8 +314,13 @@ def read_performance_report(path, maximum=MAX_JSON_BYTES):
     try:
         def reject_non_json_constant(_):
             raise ValueError("NON_JSON_NUMBER")
+        if compressed:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
+                raw = stream.read(maximum + 1)
+            if len(raw) > maximum:
+                return failed("OVERSIZE")
         value = json.loads(raw, parse_constant=reject_non_json_constant)
-    except (ValueError, TypeError, RecursionError):
+    except (ValueError, TypeError, RecursionError, OSError, EOFError, zlib.error):
         return failed("MALFORMED")
     return (value, {**record, "status": "VALID"}) if isinstance(value, dict) and value else failed("MALFORMED")
 
@@ -320,6 +335,86 @@ def read_shadow_status(path):
     except (ValueError, TypeError):
         return None
     return value["payload"]
+
+
+def _live_payload(path, maximum, sha, tree):
+    if path.parent.is_symlink():
+        return {}
+    envelope, _ = _read_json_report(path, maximum, compressed=True)
+    payload = (envelope or {}).get("payload")
+    if not isinstance(payload, dict) or payload.get("source_sha") != sha or payload.get("source_tree") != tree:
+        return {}
+    try:
+        return payload if envelope.get("digest") == canonical_digest(payload) else {}
+    except (TypeError, ValueError, RecursionError):
+        return {}
+
+
+def _shadow_zero(report):
+    return (report.get("real_routes") == "NOT_CALLED" and
+            all(type(report.get(key)) is int and report[key] == 0
+                for key in ("real_orders_sent", "provider_requests")))
+
+
+def _live_shadow(directory, at, sha, tree, add, *, live_clock=False):
+    """Independent bounded read of the two IOL OPEN receipts, never their checkpoints."""
+    # The writer publishes selector first. Read the dependent report first so
+    # an intervening tick cannot look like a lab ahead of its own selector.
+    labs = _live_payload(directory / "live-learning.json.gz", MAX_JSON_BYTES, sha, tree)
+    selector = _live_payload(directory / "live-selection.json.gz", 4 * MAX_JSON_BYTES, sha, tree)
+    if live_clock:
+        at = now_utc()
+    if selector.get("status") == "FAIL_CLOSED":
+        if not _shadow_zero(selector):
+            add("DYNAMIC_SHADOW_SAFETY_INVALID", "P0")
+        if selector.get("failure_digest") == canonical_digest(
+                {k: v for k, v in selector.items() if k != "failure_digest"}):
+            add("DYNAMIC_SHADOW_FAIL_CLOSED", "P1")
+        return {}
+    report = selector.get("report")
+    if (selector.get("schema") != "rc6.live-selection.v1" or not isinstance(report, dict)
+            or selector.get("sha256") != canonical_digest(report)):
+        return {}
+    if (not _shadow_zero(report) or report.get("factual_execution") != "NOT_CALLED"
+            or report.get("mode") != "SHADOW" or report.get("source_database_effect") != "READ_ONLY"):
+        add("DYNAMIC_SHADOW_SAFETY_INVALID", "P0")
+        return {}
+    cut = timestamp(report.get("as_of"))
+    day = at.astimezone(ART).date()
+    bindings = ("source_identity", "runtime_configuration")
+    if (report.get("status") != "SHADOW_OBSERVING" or report.get("phase") != "OPEN"
+            or report.get("session") != day.isoformat()
+            or any(not isinstance(report.get(k), str) or not re.fullmatch("[0-9a-f]{64}", report[k])
+                   for k in bindings)
+            or cut is None or cut.astimezone(ART).date() != day or not 0 <= (at-cut).total_seconds() <= 120):
+        return {}
+    current = {"source": "LIVE_SELECTION", "as_of": cut.isoformat(), "checked_at": at.isoformat(), "phase": "OPEN",
+               "status": "SHADOW_OBSERVING", "real_orders_sent": 0, "real_routes": "NOT_CALLED",
+               "provider_requests": 0, "learning": {"source": "NO_VERIFICADO"}}
+    # A lab receipt may belong to the previous selector pulse. Bind source,
+    # configuration and session, but preserve each publication's own clock.
+    if labs and (not _shadow_zero(labs) or labs.get("mode") != "SHADOW"
+                 or labs.get("source_database_effect") != "READ_ONLY"
+                 or labs.get("entry_authority") is not False or labs.get("decision_effect") != "NONE"):
+        add("DYNAMIC_SHADOW_SAFETY_INVALID", "P0")
+        return current
+    measured, parent = timestamp(labs.get("as_of")), timestamp(labs.get("selector_as_of"))
+    entry, exits = labs.get("entry_signal_lab"), labs.get("economic_exit_lab")
+    if (labs.get("schema") != "rc6.live-learning.v1" or labs.get("phase") != "OPEN"
+            or labs.get("session") != day.isoformat() or any(labs.get(k) != report[k] for k in bindings)
+            or measured is None or parent is None or not 0 <= (at-measured).total_seconds() <= 120
+            or parent > cut or not 0 <= (measured-parent).total_seconds() <= 120
+            or parent.astimezone(ART).date() != day
+            or any(not isinstance(lab, dict) or lab.get("as_of") != labs["as_of"]
+                   or type(lab.get("source_read_truncated")) is not bool for lab in (entry, exits))
+            or entry.get("status") not in ("START_AT_CURRENT_TAIL", "PROSPECTIVE_ENTRY_SHADOW_EVALUATED")
+            or exits.get("status") not in ("START_AT_CURRENT_TAIL", "SHADOW_RUNTIME_EVALUATED")):
+        return current
+    current["learning"] = {"source": "LIVE_LEARNING", "as_of": measured.isoformat(),
+                           "age_seconds": age_seconds(measured.isoformat(), at),
+                           "entry_signal_lab_status": entry["status"], "economic_exit_lab_status": exits["status"],
+                           "source_read_truncated": entry["source_read_truncated"] or exits["source_read_truncated"]}
+    return current
 
 
 def finding(code, severity, *, evidence=None):
@@ -408,13 +503,24 @@ def independent_session(at, root=ROOT):
     This never asks observer_state whether the market ought to be open. The
     checked-in spot schedule is scoped to BYMA PAPER spot, not every family.
     """
-    code = '''import json,sys
-from datetime import datetime
+    code = '''import hashlib,json,sys
+from datetime import date,datetime
+from pathlib import Path
 sys.path.insert(0,sys.argv[1])
 import ak_byma_calendar as c
 from co_market_sessions_hf6 import TZ,BYMA_PAPER_SPOT_OPEN,BYMA_PAPER_SPOT_CLOSE
 at=datetime.fromisoformat(sys.argv[2]).astimezone(TZ)
 audited=c.CALENDARIO_ACTUALIZADO_EL
+reviewed=date.fromisoformat(sys.argv[4])
+calendar_path=Path(sys.argv[1])/"ak_byma_calendar.py"
+if (reviewed<=at.date()<=date(2026,12,31) and audited<=reviewed
+        and c.FUENTE_OFICIAL=="https://www.byma.com.ar/mercado/calendario-bursatil"
+        and calendar_path.is_file() and not calendar_path.is_symlink()
+        and Path(c.__file__).resolve()==calendar_path.resolve()):
+    with calendar_path.open("rb") as stream:
+        raw=stream.read(65537)
+    if len(raw)<=65536 and hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes(1)+raw).hexdigest()==sys.argv[3]:
+        audited=reviewed
 known=at.year in c.ANIOS_AUDITADOS and 0<=(at.date()-audited).days<=60
 operational=known and c.es_dia_habil_operativo(at.date())
 opened=operational and BYMA_PAPER_SPOT_OPEN<=at.time().replace(tzinfo=None)<BYMA_PAPER_SPOT_CLOSE
@@ -425,9 +531,10 @@ if known:
         source_day=estado_negociacion_fuente_byma(at.date(),market='BYMA',family='ACCIONES',settlement='T+1')
     except ImportError:
         pass
-print(json.dumps({'state':'OPEN' if opened else 'CLOSED' if known else 'UNKNOWN','scope':'BYMA_PAPER_SPOT','operational_day':operational if known else None,'equity_t1_source_day':source_day,'source':c.FUENTE_OFICIAL,'audited_at':audited.isoformat()}))'''
+print(json.dumps({'state':'OPEN' if opened else 'CLOSED' if known else 'UNKNOWN','scope':'BYMA_PAPER_SPOT','operational_day':operational if known else None,'equity_t1_source_day':source_day,'source':c.FUENTE_OFICIAL,'audited_at':audited.isoformat(),'product_audited_at':c.CALENDARIO_ACTUALIZADO_EL.isoformat()}))'''
     try:
-        out = subprocess.run([sys.executable, '-B', '-c', code, str(root), at.isoformat()],
+        out = subprocess.run([sys.executable, '-B', '-c', code, str(root), at.isoformat(),
+                              OBSERVATION_CALENDAR_BLOB, OBSERVATION_REVIEWED_ON.isoformat()],
                              capture_output=True, text=True, timeout=2, check=True)
         result = json.loads(out.stdout)
         if result.get('state') in {'OPEN','CLOSED','UNKNOWN'}:
@@ -873,6 +980,7 @@ def _docker_inspect(*, diagnostics=None):
                 "image": item.get("Image"),
                 "source_sha": context.current.get("source_sha"),
                 "source_tree": context.current.get("source_tree"),
+                "market_provider": context.current.get("market_provider", "PPI"),
             }
         return parsed or None
     except (KeyError, TypeError, ValueError, RuntimeError, OSError,
@@ -1119,6 +1227,26 @@ def _ppi_gateway_last_events(db, tables):
     return events
 
 
+def _iol_health(db, tables):
+    """Read only the two scanner receipts. Never export provider text or credentials."""
+    if "api_health" not in tables:
+        return {}
+    health = {}
+    try:
+        rows = db.execute("""SELECT component,state,checked_at,last_success_at FROM api_health
+            WHERE component IN ('IOL_REST_AUTH','IOL_REST_MARKETDATA') AND source='IOL REST' LIMIT 3""")
+        for component, state, checked, success in rows:
+            if component in health or component not in ("IOL_REST_AUTH", "IOL_REST_MARKETDATA"):
+                return {}
+            health[component] = {
+                "state": state if state in ("VERDE", "AMARILLO", "ROJO") else "NO_VERIFICADO",
+                "checked_at": parsed.isoformat() if (parsed := timestamp(checked)) else None,
+                "last_success_at": parsed.isoformat() if (parsed := timestamp(success)) else None}
+    except sqlite3.Error:
+        return {}
+    return health
+
+
 def _db_snapshot(path):
     """Finite SQLite reads only; no full scans, schema changes or writes."""
     uri = "file:" + quote(str(path), safe="/") + "?mode=ro"
@@ -1228,6 +1356,7 @@ def _db_snapshot(path):
                                 "events": []})
         return {"observer": observer, "workers": workers,
                 "cursors": cursors, "readiness": readiness, "sqlite_ops": sqlite_ops,
+                "iol_health": _iol_health(db, tables),
                 "ppi_auth_last_attempt": _ppi_auth_last_attempt(db, tables),
                 "ppi_gateway_last_events": _ppi_gateway_last_events(db, tables),
                 "scalping_recent_error_codes": scalping_codes,
@@ -1506,8 +1635,6 @@ def probe(*, root=ROOT, expected_sha, expected_tree_sha=None, at=None, inspect=N
         result["observer_heartbeat_age_seconds"] = heartbeat_age
         if heartbeat_age is None or not 0 <= heartbeat_age <= 180:
             add("OBSERVER_HEARTBEAT_INVALID", "P0")
-        if str(observer.get("ppi_auth") or "").upper() not in {"OK", "AUTHENTICATED"}:
-            add("PPI_AUTH_NOT_OK", "P1" if market_should_be_open else "P2")
         market_open_observed = str(observer.get("session_state") or "").upper() in {
             "OPEN", "MARKET_OPEN", "TRADING"}
         result["market_open_observed"] = market_open_observed
@@ -1518,10 +1645,6 @@ def probe(*, root=ROOT, expected_sha, expected_tree_sha=None, at=None, inspect=N
             add('OBSERVER_LATE_SOURCE_SCOPE_UNVERIFIED' if late_source and market_open_observed
                 else 'OBSERVER_SESSION_DISAGREEMENT', 'P2' if late_source else 'P1')
         market_freshness_required = market_should_be_open or (expected['state']=='UNKNOWN' and market_open_observed)
-        market_age = age_seconds(observer.get("last_market_data_at"), at)
-        result["ppi_market_age_seconds"] = market_age
-        if market_freshness_required and (market_age is None or market_age > 900 or market_age < -30):
-            add("PPI_MARKETDATA_NOT_FRESH", "P1")
         for name, worker in state["workers"].items():
             lag = age_seconds(worker.get("heartbeat_at"), at)
             if lag is None or not 0 <= lag <= 300:
@@ -1611,6 +1734,44 @@ def probe(*, root=ROOT, expected_sha, expected_tree_sha=None, at=None, inspect=N
         source_match = bool(provenance and provenance.get("deploy_sha") == expected_sha)
         provenance_identity = "LEGACY_DEPLOY_SHA_MATCHED" if source_match else "LEGACY_DEPLOY_SHA_MISMATCH"
     result["provenance_identity"] = provenance_identity
+    # Provider selection requires the verified private release, matching
+    # marker, and actual inspected roles. SQLite history cannot select IOL.
+    iol = (rootless and source_match and provenance_fields_valid and paper_counter_verified
+           and inspect is None and not rootless_diagnostics
+           and all(containers[role].get("market_provider") == "IOL_REST"
+                   and containers[role].get("state") == "running"
+                   and containers[role].get("oom") is False
+                   and containers[role].get("image") == provenance.get("image_id")
+                   for role in observed_roles))
+    result["market_provider"] = ("IOL_REST" if iol else "PPI" if not rootless or
+        (source_match and all(containers[r].get("market_provider") == "PPI" for r in observed_roles))
+        else "NO_VERIFICADO")
+    if result.get("observer"):
+        observer = result["observer"]
+        market_age = age_seconds(observer.get("last_market_data_at"), at)
+        ppi_auth = str(observer.get("ppi_auth") or "").upper()
+        if iol:
+            # Same 300s open-market budget and source as ops_introspection_rc6.
+            # The IOL scanner intentionally writes PPI NOT_ATTEMPTED.
+            if ppi_auth != "NOT_ATTEMPTED":
+                add("IOL_PPI_PROFILE_DISAGREEMENT", "P1")
+            health = result.get("iol_health", {})
+            auth = health.get("IOL_REST_AUTH", {})
+            auth_age = age_seconds(auth.get("checked_at"), at)
+            data_age = age_seconds(health.get("IOL_REST_MARKETDATA", {}).get("last_success_at"), at)
+            result.update(iol_auth_age_seconds=auth_age, iol_market_age_seconds=data_age)
+            if market_freshness_required:
+                if auth.get("state") != "VERDE" or auth_age is None or not 0 <= auth_age <= 300:
+                    add("IOL_AUTH_NOT_OK", "P1")
+                if any(age is None or not 0 <= age <= 300 for age in (market_age, data_age)):
+                    add("IOL_MARKETDATA_NOT_FRESH", "P1")
+        else:
+            result.pop("iol_health", None)
+            result["ppi_market_age_seconds"] = market_age
+            if ppi_auth not in {"OK", "AUTHENTICATED"}:
+                add("PPI_AUTH_NOT_OK", "P1" if market_should_be_open else "P2")
+            if market_freshness_required and (market_age is None or market_age > 900 or market_age < -30):
+                add("PPI_MARKETDATA_NOT_FRESH", "P1")
     if release_pending:
         result["release_status"] = "RELEASE_PENDING"
     if rootless and source_match:
@@ -1720,9 +1881,21 @@ def probe(*, root=ROOT, expected_sha, expected_tree_sha=None, at=None, inspect=N
         if shadow.get("status") == "FAIL_CLOSED":
             add("DYNAMIC_SHADOW_FAIL_CLOSED", "P1",
                 result["shadow"].get("error_class"))
-        elif lag is None or lag < -30 or lag > 180:
+        elif not (iol and market_should_be_open) and (lag is None or lag < -30 or lag > 180):
             add("DYNAMIC_SHADOW_NOT_PROGRESSING",
                 "P1" if market_freshness_required else "P2")
+    if iol and market_should_be_open:
+        live = _live_shadow(shadow_path.parent, at, marker_sha, tree, add, live_clock=live_clock)
+        # Preserve the archive, including prior safety/failure findings.
+        # A fresh CLOSED timestamp alone cannot prove OPEN progress.
+        result["shadow_archive_age_seconds"] = result.pop("shadow_age_seconds", None)
+        result["shadow_archive"] = result["shadow"]
+        result["shadow"] = live or {"source": "NO_VERIFICADO"}
+        result["shadow_age_seconds"] = age_seconds(live["as_of"], timestamp(live["checked_at"])) if live else None
+        if not live:
+            add("DYNAMIC_SHADOW_NOT_PROGRESSING", "P1")
+        elif live["learning"]["source"] != "LIVE_LEARNING":
+            add("DYNAMIC_SHADOW_LEARNING_UNVERIFIED", "P1")
 
     perf_path = root / ("data/paper_v17/observer_v17.db.performance.sqlite.latest.json")
     perf, report_file = read_performance_report(perf_path)
