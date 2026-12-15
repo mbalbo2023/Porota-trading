@@ -121,7 +121,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     report["db"]=[path.stat().st_size,Path(str(path)+"-wal").stat().st_size if Path(str(path)+"-wal").is_file() else 0]
     db.rollback()
     def short_check():
+        keys=[k for k in ("symbol","ticker","instrument","asset_class","instrument_type","opened_at","entry_at","currency","settlement","status") if k in columns['paper_positions']]
+        trades=[]
+        if keys:
+            for p in db.execute("SELECT "+",".join(keys)+" FROM paper_positions WHERE status='OPEN' AND source='PRODUCTION_PAPER' LIMIT 32"):
+                trades.append({k:stamp(v) if k.endswith("_at") else safe(v) for k,v in zip(keys,p)})
         return dict(journal=safe(db.execute("pragma journal_mode").fetchone()[0].upper()),
+            active=trades,
             windows=[[i,stamp(a),stamp(b),n,k] for i,a,b,n,k in db.execute("select id,started_at,finished_at,selected_count,successful_count from universe_cycle_metrics order by id desc limit 6")],
             open=db.execute("select count(*) from paper_positions where status='OPEN' and source='PRODUCTION_PAPER'").fetchone()[0])
     observe("current",short_check)
@@ -154,8 +160,27 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         m=IOLGatewayClient(socket_path=iol_gateway_socket_path(path),timeout_seconds=3).owner_status()
         assert m["provider"]=="IOL_REST"
         at=datetime.now(timezone.utc)
-        cycles=read_cycles(db,through=now)
-        raw=safe_iol_capacity(cycles,as_of=now)
+        cycles=read_cycles(db,through=at)
+        raw=safe_iol_capacity(cycles,as_of=at)
+        def evidence():
+            from rc6_dynamic_universe.iol_capacity import _configuration,_policy_basis,_follows
+            pairs=[]
+            previous=None
+            for c in cycles:
+                config=_configuration(c)
+                p=_policy_basis(config)
+                row=dict(start=stamp(c["started_at"]),end=stamp(c["finished_at"]),
+                    proof=subset(c,"complete authenticated subscribed rate_limited_attempts"),
+                    budget=subset(config["budget"],"calls_per_minute scanner_batch_limit planned_collector_calls planned_auth_calls planned_exit_calls exit_scope_sha256"),
+                    rate=subset(config.get("rate_control") or {},"rate_mode capacity_per_minute rate_changes_total rate_reason"))
+                if previous:
+                    old=_policy_basis(previous)
+                    row.update(transition=_follows(previous,config),same_policy=old==p,
+                       changed=[k for k in set(p["budget"])|set(old["budget"]) if p["budget"].get(k)!=old["budget"].get(k)])
+                previous=config
+                pairs.append(row)
+            return pairs
+        observe("rate_transitions",evidence)
         group,plan=read_paper_selection(SimpleNamespace(path=path),m,as_of=at)
         live=read_live_selection(artifact_root(path)/"dynamic-shadow",as_of=at)
         result=dict(measured=at.isoformat(),gateway=subset(m,"native_router authenticated trade_stream_state wire_attempts rate_limited_attempts catalog_scope_state planned_exit_calls_per_minute exit_wire_plan wire_budget wire_usage trade_coverage"),

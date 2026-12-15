@@ -1,4 +1,4 @@
-name: RC6 298 · three full IOL cycles per engine after GO READ_ONLY
+name: RC6 298 · verify IOL pulse and distinguish baseline from SHADOW capacity READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
