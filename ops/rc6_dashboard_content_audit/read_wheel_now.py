@@ -704,86 +704,59 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
 
     if int(sys.argv[3])==34:
         db.rollback()
-        deadline=time.monotonic()+12
-        def capacity_series():
-            # Exact clocks at each historic cutoff. Hash equality-only identifiers.
-            from rc6_dynamic_universe.iol_capacity import _rate_receipt, safe_iol_capacity
-            assert db.execute("PRAGMA query_only").fetchone()[0]==1
-            def hashed(v):
-                if isinstance(v,str) and re.fullmatch('[0-9a-f]{64}',v):
-                    return hashlib.sha256(v.encode()).hexdigest()
-            def shape(d):
-                for k,v in d.items():
-                    if isinstance(v,dict):yield from shape(v)
-                    elif type(v) not in (float,int) and not (isinstance(v,str) and re.fullmatch(r'[A-Z0-9_]{1,70}',v)):raise ValueError
-                yield True
-            base=datetime.fromisoformat(start)
-            history=[]
-            result=dict(raw=[],release=sys.argv[1],complete=False)
-            size=0
-            fields="calls_per_minute scanner_batch_limit scanner_calls_per_instrument batches_per_minute planned_exit_calls planned_auth_calls planned_collector_calls uncached_exit_calls exit_scope_sha256".split()
-            for idx,t0,t1,detail in db.execute("""SELECT id,started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
-                   FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1300"""):
-                if datetime.fromisoformat(t0)<base:
-                    result["complete"]=True;break
-                if time.monotonic()>deadline-.28 or size>4300000:break
-                if not t1 or datetime.fromisoformat(t1)>now:continue
-                meta=dict(id=idx,started_at=stamp(t0),finished_at=stamp(t1))
+        deadline=time.monotonic()+8
+        def risk_cost():
+            from types import SimpleNamespace
+            from bs_instrument_contracts import register_exact_time_sql
+            from rc6_paper_family_lifecycle import future_risk_snapshot, fund_risk_snapshot
+            from bt_caucion_paper import CaucionBook
+            from cd_spot_ledger import positions_at
+            assert db.execute("PRAGMA query_only").fetchone()[0]==1 and state()==("PRODUCTION_PAPER",0)
+            register_exact_time_sql(db)
+            db.execute("BEGIN")
+            out=dict(positions=[[safe(x),safe(y),n] for x,y,n in db.execute("SELECT status,asset_class,count(*) FROM paper_positions GROUP BY 1,2")],counts={},samples=[])
+            currencies=[r[0] for r in db.execute("SELECT DISTINCT currency FROM paper_risk_capital ORDER BY 1 LIMIT 8")]
+            out["currency_count"]=len(currencies)
+            assert 0<len(currencies)<8
+            for label,sql in {"events":"SELECT detail FROM paper_events WHERE paper_id=? AND event_type='PAPER_ADMIN_CANCELLED_NO_MARKET'",
+                              "fills":"SELECT * FROM paper_fills WHERE paper_id=? AND side='SELL_SIMULATED'","fund":"SELECT e.* FROM paper_family_lifecycle_events e JOIN paper_family_lifecycle l ON l.lifecycle_id=e.lifecycle_id WHERE e.family='FCI' AND l.family='FCI' AND l.currency=?"}.items():
+                out[label]=[safe(row[3].upper()) for row in db.execute("EXPLAIN QUERY PLAN "+sql,("none",))]
+            def sample(stage,fn,code=None):
+                if time.monotonic()>=deadline-.3:
+                    out["truncated"]=True
+                    return
+                item=dict(stage=stage,currency=safe(code))
+                out["samples"].append(item)
+                sql_count=[0]
+                def trace(statement):
+                    sql_count[0]+=1
+                db.set_trace_callback(trace)
+                before=time.perf_counter()
+                cpu=time.process_time()
                 try:
-                    obj=json.loads(detail[detail.index("{"):])
-                    c=obj["iol_capacity_cycle"]
-                    scan=obj["paper_family_scan"]
-                    if (scan['source_sha'],scan['source_tree'])!=tuple(sys.argv[1:3]):raise ValueError
-                    if "funded_dispatch" in c:raise ValueError
-                    meta.update(hold=safe(scan.get("hold_reason")),previous=stamp(scan.get("previous_scanner_started_at")))
-                    facts=scan["outcomes"]
-                    if len(facts)>200:raise ValueError
-                    def lane(r):return len(key5(r.get("identity")))==5 and r["identity"][1] in ("ACCIONES","CEDEARS","ETFS")
-                    plan=obj["active_plan"]
-                    unstarted=Counter("|".join(safe(v) or "NONE" for v in [r.get("stage"),r.get("reason"),r.get("scanner_turn"),r.get("priority")]) for r in facts if r.get("read_started") is False)
-                    meta.update(unstarted=unstarted,total=len(facts),started=sum(r.get("read_started") is True for r in facts),turns=Counter(safe(r.get("scanner_turn")) or "NONE" for r in facts if lane(r)),
-                        budget_at_dispatch=subset(plan.get("iol_adaptive_batch") or {},"window_slots dispatch_limit rolling_slots protected_positions requested_reads"),
-                        equity=subset(plan.get("iol_shadow_selection") or {},"status measured_limit applied_limit reserved_slots pinned_equity_slots priority_room eligible_candidates promoted_slots promoted_started promoted_fresh reason_codes excluded_by_reason"),
-                        interrupted=scan.get("interrupted_before_dispatch"),
-                        missing_service=any(r.get('read_started') is False and any(k in r for k in ('started_at','quote_at','trade_at','book_at','fresh_pair')) for r in facts))
-                    if idx==20643:
-                        meta['details']=[subset(r,"stage reason scanner_turn read_started priority at identity") for r in facts if r.get('read_started') is False]
-                    b=c["budget"]
-                    if any(k not in fields or (k!="exit_scope_sha256" and type(v)!=int) for k,v in b.items()):raise ValueError
-                    r=_rate_receipt(obj["iol_wire_budget"])
-                    if not r or not all(shape(r)):raise ValueError
-                    if not c.get('rate_control') or any(r.get(k)!=v for k,v in c["rate_control"].items()):raise ValueError
-                    if c["schema"]!="rc6.iol-scanner-capacity.v1" or c["provider"]!="IOL_REST":raise ValueError
-                    clone=dict(schema=c["schema"],provider=c["provider"],generation=hashed(c["generation"]),
-                         rate_control=r,budget=dict(b),started_at=stamp(t0),finished_at=stamp(t1),pairs=[])
-                    for k in ("complete","authenticated","subscribed","wire_attempts","rate_limited_attempts","scanner_asset_reuses_total"):
-                        if k in c:
-                            if type(c[k]) not in (bool,int):raise ValueError
-                            clone[k]=c[k]
-                    if "exit_scope_sha256" in b:clone["budget"]["exit_scope_sha256"]=hashed(b["exit_scope_sha256"])
-                    if len(c["pairs"])>120:raise ValueError
-                    for key,tr,bk,rec,owner in c["pairs"]:
-                        if len(key5(key))!=5 or any(not re.fullmatch(r'[A-Z0-9_.$/&() -]{1,32}',i) for i in key):raise ValueError
-                        clone["pairs"].append([key,stamp(tr),stamp(bk),stamp(rec),hashed(owner)])
-                    meta["c"]=clone
-                    e=c.get("equity_dispatch") or {}
-                    meta["applied"]=subset(e,"status measured_limit applied_limit eligible_candidates promoted_slots promoted_started promoted_fresh reason_codes")
-                except (ValueError,TypeError,IndexError,KeyError,AttributeError):
-                    meta['gap']=sys.exc_info()[2].tb_lineno
-                history.append(meta)
-                size+=len(json.dumps(meta))
-            history.reverse()
-            for j,meta in enumerate(history):
-                if j<2 or any('gap' in v for v in history[j-2:j+1]):continue
-                a=[v["c"] for v in history[j-2:j+1]]
-                seen=safe_iol_capacity(a,as_of=datetime.fromisoformat(meta["finished_at"]))
-                meta["prior_result"]=[seen["safe_limit"],safe(next(iter(seen["reason_codes"]),"OK"))]
-            result['raw']=history
-            return result
-        observe("capacity_series",capacity_series)
+                    got=fn()
+                    if stage=="spot":
+                        item.update(opened=len(got[0]),closed=len(got[1]))
+                    elif type(got)==list:item["count"]=len(got)
+                except Exception as err:
+                    item["error"]=type(err).__name__
+                finally:
+                    item.update(wall_ms=round((time.perf_counter()-before)*1000,2),cpu_ms=round((time.process_time()-cpu)*1000,2),sql_count=sql_count[0])
+                    db.set_trace_callback(None)
+            store=SimpleNamespace(path=path)
+            at=now.astimezone(TZ)
+            sample("spot",lambda:positions_at(db,at))
+            for cur in currencies:
+                sample("initial_rows",lambda:list(db.execute("SELECT opened_at,closed_at FROM paper_positions WHERE currency=?",(cur,))),cur)
+                sample("repo",lambda:CaucionBook(store).positions(currency=cur,connection=db),cur)
+                for label,cut,exc in (("open",at.replace(hour=0,minute=0,second=0,microsecond=0),True),("current",at,False)):
+                    sample("future_"+label,lambda:future_risk_snapshot(store,cur,cut,connection=db,exclusive=exc),cur)
+                    sample("fund_"+label,lambda:fund_risk_snapshot(store,cur,cut,connection=db,exclusive=exc),cur)
+            assert state()==("PRODUCTION_PAPER",0) and db.execute("PRAGMA query_only").fetchone()[0]==1
+            return out
+        observe("risk_cost",risk_cost)
         db.rollback()
         deadline=time.monotonic()+3
-
 
     def local_events():
         result={}
@@ -1047,11 +1020,66 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         for f in stats:
             stats[f]["counts"].update(unique=len(unique[f]),unique_fresh=len(fresh[f]))
         return dict(earliest=earliest,latest=latest,bounded=bound,totals=totals,stats=stats,recent=recent,option_turns=option_turns,merv=merv,exit_recovery=exit_recovery,wire_epochs=epochs[:36])
+    def mature_probe():
+        from datetime import datetime,timedelta
+        from collections import Counter
+        import re,json,sys,time
+        assert db.execute("PRAGMA query_only").fetchone()[0]==1
+        t=datetime.fromisoformat
+        floor=max(t(start),t(marker["recorded_at"]),now-timedelta(hours=2))
+        counts=Counter()
+        newer=None
+        for i,(a,b,d) in enumerate(db.execute("""SELECT started_at,finished_at,
+               CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
+               FROM universe_cycle_metrics ORDER BY id DESC LIMIT 601""")):
+            if t(a)<floor:break
+            if i>=600 or time.monotonic()>deadline-.15:
+                counts["truncated"]+=1
+                break
+            if not b or t(b)>now:continue
+            counts["cycles"]+=1
+            old,newer=newer,None
+            try:obj=json.loads(d[d.index("{"):])
+            except (AttributeError,ValueError,TypeError):
+                counts["missing"]+=1
+                continue
+            scan=obj.get("paper_family_scan") or {}
+            if (scan.get("source_sha"),scan.get("source_tree"))!=tuple(sys.argv[1:3]):continue
+            plan=obj.get("active_plan") or {}
+            req=plan.get("iol_mature_turn")
+            if not req:continue
+            counts["mature_turns"]+=1
+            counts["yielded"]+=int(plan.get("iol_mature_yielded") is True)
+            proof=obj.get("iol_capacity_cycle") or {}
+            owner=proof.get("generation")
+            matched=[r for r in scan.get("outcomes",[]) if r.get("request")==req and r.get("read_started") is True]
+            if len(matched)!=1:continue
+            row=matched[0]
+            counts["started"]+=1
+            miss=row.get("stage")=="QUOTE_READ" and row.get("reason")=="IOL_TRADE_QUOTE_MISMATCH"
+            counts["quote_mismatch"]+=int(miss)
+            counts["fresh_pair"]+=int(row.get("fresh_pair") is True)
+            k=row.get("identity")
+            if (not owner or proof.get("authenticated") is not True or proof.get("subscribed") is not True
+                  or not isinstance(k,list) or len(k)!=5 or req!=[k[0],k[1],k[4]]):continue
+            digest=plan.get("iol_mature_marker")
+            if not re.fullmatch("[a-f0-9]{64}",str(digest)):digest=None
+            counts["with_marker"]+=int(digest is not None)
+            newer=(owner,k,t(a),miss,digest,scan.get("previous_scanner_started_at"))
+            if miss and old and old[0]==owner and 0<(old[2]-t(a)).total_seconds()<=120:
+                counts["mismatch_with_next_stored_mature_turn"]+=1
+                if old[1]==k:
+                    counts["repeated_identity"]+=1
+                    counts["repeated_mismatch"]+=int(old[3])
+                    counts["same_event_proven"]+=int(bool(digest and digest==old[4]))
+                    counts["direct_successor_proven"]+=int(bool(old[5] and t(old[5])==t(a)))
+        return dict(since=floor.isoformat(),until=now.isoformat(),counts=counts)
+
     def scalp_reason():
         return [[safe(k),safe(a),safe(v),n] for k,a,v,n in db.execute("""SELECT asset_class,action,reason,count(*) FROM scalping_candidates
              WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?) GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 100""",(start,now.isoformat()))]
     if int(sys.argv[3])==34:
-        for key,fn in (("portfolio",portfolio),("pending_funds",pending_funds),("records",family_records),("scanner",lambda:census("scanner")),("scalping",lambda:census("scalping")),("strategy",strategy),("independent",independent)):
+        for key,fn in (("mature",mature_probe),("portfolio",portfolio),("pending_funds",pending_funds),("records",family_records),("scanner",lambda:census("scanner")),("scalping",lambda:census("scalping")),("strategy",strategy),("independent",independent)):
             db.rollback()
             deadline=time.monotonic()+5
             observe(key,fn)
