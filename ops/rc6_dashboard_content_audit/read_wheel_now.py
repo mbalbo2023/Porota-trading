@@ -1017,7 +1017,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         measured=live.get("M2",{}).get("context_evidence",{}).get("iol_coverage") or {}
         def slim(a):
             return {k:a[k] for k in ("status","review_source","observed_at","observed","target","missing_keys","extra_keys",
-                       "previous_keys","unresolved_keys","last_capture_at","generation_started_at","generation") if k in a}
+                       "previous_keys","unresolved_keys","last_capture_at","generation_started_at","generation",
+                       "missing_by_reason","unbound_release_fields") if k in a}
         return dict(producer=slim(measured),review=slim(ctx),criterion=slim(check),same=bool(ctx and measured and measured==ctx))
     if int(sys.argv[3])==0:observe("m2_compact",current_m2)
     def proof_clock():
@@ -1220,6 +1221,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             past=native.get("fci_nav_histories",{}).get(symbol)
             latest=nav_attempt(reads.get(symbol),symbol,"ARS",now,past)
             if latest:
+                item["attempt_evidence"]=subset(latest,"nav_attempt_reason nav_attempt_provider_at nav_attempt_valuation_date nav_attempt_preliminary_rows")
                 item.update(nav_attempt=safe(latest.get("nav_attempt_state")),attempted=stamp(latest["nav_attempt_at"]),
                    requested=safe(reads[symbol].get("requested_valuation_date")),stage=safe(latest["nav_attempt_stage"]))
             try:
@@ -1280,7 +1282,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 if len(attempts)==3:break
             check=measured_dispatch(attempts[::-1],engine=engine,source_sha=sys.argv[1],source_tree=sys.argv[2],now=now)
             assert check["entry_authority"] is False
-            summary[engine]=dict(state=check["state"],inspected=inspected)
+            summary[engine]=dict(state=check["state"],inspected=inspected,measured=compact(check.get("cycles")))
         return summary
     if int(sys.argv[3])==34:
         observe("pending_funds",pending_funds)
@@ -1442,6 +1444,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 entry=rep.get("entry_signal_lab") or {}
                 exp=entry.get("cohorts") or []
                 lab[role]=dict(coverage=entry.get('experiment_coverage'),state=safe(cut.get("state")),reason=safe(cut.get("reason")),as_of=stamp(rep.get("as_of")),
+                    history=compact(entry.get("session_history")),
                     published=safe(entry.get("status")),lab_at=stamp(entry.get("as_of")),exposed=len(exp),fields=sorted(k for k in entry if re.fullmatch('[a-z_]{1,48}',k)),
                     counts={k:v for k,v in entry.items() if type(v) in (int,bool) and re.fullmatch('[a-z_]{1,48}',k)},
                     families=[[safe(i.get("family")),i.get("observations")] for i in exp[:10]])
@@ -1520,6 +1523,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 elif not any(not b[2] and b[0]>registered and datetime.fromisoformat(b[1])>placed for b in scope):group["clock_excluded"]+=1
                 else:group["eligible_in_store"]+=1
         return dict(books_scanned=total,by_horizon=by_horizon,counts={k:cp.get(k) for k in ("registered","retired","censored","native_decisions_observed")},
+            hourly=Counter(stamp(r['input']['decision_at'])[:13] for r in cp["archive"]),history=compact(cp.get("session_history")),
             at=stamp(cp["last_as_of"]),rejected=[[safe(k),v] for k,v in Counter(cp["rejections"]).most_common(20)],
             active=len(cp["active"]),archived=len(cp["archive"]),registry=[safe(k) for k in cp["registries"]],
             decisions=[[list(k),v] for k,v in evaluated.items()],labels=[[list(k),v] for k,v in rows.items()],
@@ -1599,11 +1603,65 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 obj=detail[detail.find("{"):]
                 try:
                     v=json.loads(obj)
-                    data["capacity"]={k:v[k] for k in ("feasible","focus_feasible","rotation_feasible","rotation_pool","rotation_slots","full_catalog_feasible","estimated_cycle_seconds","rotation_turns","required_samples","rotation_estimated_samples_per_window") if type(v.get(k)) in (int,bool,float)}
+                    data["capacity"]=subset(v,"rotation_basis feasible focus_feasible rotation_feasible rotation_pool rotation_slots full_catalog_feasible estimated_cycle_seconds rotation_turns required_samples rotation_estimated_samples_per_window dispatch_interval_seconds dispatch_limit scanner_batch_limit planned_exit_calls planned_auth_calls planned_collector_calls estimated_samples_per_window")
+                    data["checked_on_release"]=datetime.fromisoformat(checked)>=datetime.fromisoformat(sys.argv[4])
                 except ValueError:data["capacity"]=None
             report[safe(name)]=data
         return report
     if int(sys.argv[3])==41:observe("health_reasons",health_reasons)
+    def verify_m2_publication():
+        from rc6_validation_dynamic import iol_cache_path,iol_cache_identity,_iol_coverage,iol_exclusions_reconcile
+        base=path.parent.parent
+        p=iol_cache_path(base)
+        before=iol_cache_identity(p)
+        assert before[1] < 64*1024**2
+        v=_iol_coverage(base,now=now,release=marker)
+        assert before==iol_cache_identity(p)
+        result=subset(v,"status observed_at generation_started_at observed target missing_keys missing_by_reason unbound_release_fields extra_keys previous_keys unresolved_keys")
+        result.update(recomputed=True,entry_authority=False,reconciled=bool("missing_by_reason" in v and iol_exclusions_reconcile(v)))
+        return result
+    def verify_treasury_text():
+        from rc6_trader_dashboard.projection import Store, Projection
+        from rc6_trader_dashboard.views_trading import fund_paper_receipt
+        from rc6_trader_dashboard.fund_movements import render_movements
+        with Store(path,now=now) as st:
+            assert st.connection.execute("PRAGMA query_only").fetchone()[0]==1
+            pp=Projection(st)
+            tick=fund_paper_receipt(pp)
+            view=render_movements(pp,tick)
+            reads=[subset(x,"state code nav_attempt_state nav_attempt_reason nav_attempt_provider_at nav_attempt_valuation_date nav_attempt_at nav_attempt_preliminary_rows")
+                   for x in (tick or {}).get("instrument_results",[]) if x.get("symbol")=="ADBARFA"]
+            row=re.search("data-fund-movement='SUBSCRIBE_REQUESTED' data-fund-instrument='ADBARFA'>(.*?)</details>",view,re.S)
+            fragment=row[1] if row else ""
+            return dict(tick_bound=bool(tick),attempts=reads,active_subscription=bool(row),query_errors=len(st.errors),
+                        retained="Se conserva el importe comprometido" in fragment,
+                        origin_missing="hora de origen de IOL no acredita el cierre" in fragment,
+                        early="anterior" in fragment and "horario de publicación" in fragment,
+                        conflict="cuotapartes incompatibles" in fragment,
+                        counts=list(map(int,re.findall("data-fund-count='([0-9]+)'",view))))
+    def cycle_recheck():
+        from bf_production_paper_observer import _iol_sampling_feasibility
+        out=[]
+        for at,raw in db.execute("""SELECT finished_at,CASE WHEN length(cast(detail AS BLOB))<=262144 THEN detail END
+              FROM universe_cycle_metrics ORDER BY id DESC LIMIT 3"""):
+            row=dict(at=stamp(at),historical=True)
+            out.append(row)
+            if not raw:continue
+            meta=json.loads(raw[raw.index("{"):])
+            plan=meta.get("active_plan") or {}
+            scan=meta.get("paper_family_scan") or {}
+            row["historical"]=(scan.get("source_sha"),scan.get("source_tree"))!=tuple(sys.argv[1:3])
+            if "active_budget" not in plan or "iol_rest_budget" not in plan:continue
+            recomputed=_iol_sampling_feasibility(plan,meta.get("focus_count",0))
+            row.update(original_cycle=meta.get("estimated_cycle_seconds"),
+                       proposed=subset(recomputed,"estimated_cycle_seconds dispatch_limit scanner_batch_limit rotation_turns rotation_slots rotation_basis planned_exit_calls planned_auth_calls planned_collector_calls rotation_pool"),
+                       wire_matches=plan["iol_rest_budget"]==(meta.get("iol_capacity_cycle") or {}).get("budget"),
+                       recovery=Counter(safe(r["exit_shadow_recovery"].get("state")) for r in scan.get("outcomes",[]) if isinstance(r.get("exit_shadow_recovery"),dict)))
+        return out
+    if int(sys.argv[3])==45:
+        observe("cycle_recheck",cycle_recheck)
+        observe("treasury_content",verify_treasury_text)
+        observe("m2_recomputed",verify_m2_publication)
     def ledger_crosscheck():
         from rc6_trader_dashboard.fund_movements import render_movements
         from rc6_trader_dashboard.projection import Projection,Store
@@ -1780,7 +1838,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [34,44]:
+        for top in [34,3,35,36,7,5,0,4,37,38,39,40,41,42,43,44,45]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
@@ -1895,9 +1953,9 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "27fb732290abd564bf10d0145de573175e4c5ccb" and coordinates["source_tree"] == "4de7b51789905c6f903d1e317fd0c91fc2310baf"
-    assert coordinates["source_sha"] == "9a8efb4d0206dbdf106d29c9f7bb235102592095" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:55710e08cd819a94839e2ab528c5a0315d92da175ccc0c1b56d8c59a3b3ca5a0" and coordinates["attempt"]=="49455797609-1"
+    assert coordinates["deployment_sha"] == "2d81c55de8d12c5302eae93d1c23b8fa917c578e" and coordinates["source_tree"] == "d30b7860140f4699892688e4e80383d82104e11a"
+    assert coordinates["source_sha"] == "0349acaad55927ee04e5675b154d12cb2b6101f0" and coordinates["real_orders_sent"] == 0
+    assert coordinates["image_id"] == "sha256:2c98a3039cef8aa135ab8350be61cf5fcab1595a31dc509ee6a881a178922555" and coordinates["attempt"]=="49533171119-1"
     from datetime import datetime
     installed=datetime.fromisoformat(coordinates["deployment_phases"]["physical_installation"]["observed_at"]).isoformat()
     source += f"\nINSTALLED={installed!r}\n"
@@ -1918,8 +1976,8 @@ def main():
     Path(sys.argv[1]).write_text(body)
     if receipt.get("state") != "OBSERVED" or receipt.get("read_only") is not True:
         return 1
-    report=receipt["chunks"][0]["report"]
-    missing=[k for k,v in report.items() if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO"]
+    missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
+             if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if missing:print("Pending checks:",",".join(missing))
     return int(bool(missing))
 
