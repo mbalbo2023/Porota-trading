@@ -47,6 +47,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         entry={'table':label,'start_ms':round((time.monotonic()-t0)*1000,1)}
         entries.append(entry)
         if label=='history_versions_v2':
+            assert scope and "AND h.settlement=json_extract(r.value,'$[2]')" in sql
+            sql=sql.replace("AND h.settlement=json_extract(r.value,'$[2]')", "AND h.market=json_extract(r.value,'$[2]') AND h.currency=json_extract(r.value,'$[3]') AND h.settlement=json_extract(r.value,'$[4]')")
+            params=(json.dumps(sorted(scope[-1][0][0])),*params[1:])
+            entry["read_only_alternative"]=True
             plans=[y[3] for y in c.execute('EXPLAIN QUERY PLAN '+sql,(*params,limit+1))]
             entry.update(indexed=any('idx_history_versions_v2_identity' in t for t in plans),exact=any('settlement=? AND date' in t for t in plans),scan=any('SCAN h' in t for t in plans),prefix=any('symbol=? AND instrument_type=?' in t for t in plans))
         start=time.monotonic()
@@ -65,27 +69,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     report.update(ms=round((time.monotonic()-t0)*1000,1),stages=entries,failures=pre['quality']['unavailable_sources'],accepted=pre['quality']['accepted_rows'])
     m._fetch=base
     m._read_history_versions=prev
-    if scope:
-        i,s,k=scope[-1]
-        for label,selector in [('short','symbol=? AND instrument_type=? AND settlement=? AND date BETWEEN ? AND ?'),('exact','symbol=? AND instrument_type=? AND market=? AND currency=? AND settlement=? AND date BETWEEN ? AND ?')]:
-            v={'keys':0,'rows':0,'matched':0}
-            report[label]=v
-            start=time.monotonic()
-            try:
-                with m._source(hist,start+2) as c:
-                    assert c.execute('PRAGMA query_only').fetchone()[0]
-                    sql="SELECT count(*) FROM history_versions_v2 INDEXED BY idx_history_versions_v2_identity WHERE "+selector
-                    keys=sorted(i[0] if label=='exact' else {(u[0],u[1],u[4]) for u in i[0]})
-                    for key in keys:
-                        if time.monotonic()-start>=2:
-                            v["bounded"]=True
-                            break
-                        n=c.execute(sql,(*key,min(s),max(s))).fetchone()[0]
-                        v['keys']+=1
-                        v['rows']+=n
-                        v['matched']+=int(n>0)
-            except sqlite3.Error as e:v['error']=getattr(e,'sqlite_errorname',type(e).__name__)
-            v['ms']=round((time.monotonic()-start)*1000,1)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),allow_nan=False))
 '''
 
