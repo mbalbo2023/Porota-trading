@@ -1,4 +1,4 @@
-name: RC6 · Contraste causal de entradas, costos y patrimonio de veinte jornadas READ_ONLY
+name: RC6 · Verificación de claves nativas de Scalping y Equity en veinte jornadas READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

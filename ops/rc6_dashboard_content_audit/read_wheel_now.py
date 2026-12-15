@@ -416,6 +416,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 missing["identity"]+=1
                 continue
             family=parts[2]
+            if parts[0]=="SCALPING":parts[3],parts[5]=parts[5],parts[3]
             if result=='OPENED_SIMULATED':
                 p=db.execute("SELECT opened_at,symbol,asset_class,settlement,currency FROM paper_positions WHERE paper_id=? AND source='PRODUCTION_PAPER'",(pid,)).fetchone()
                 bound=bool(p and list(p[1:])==parts[1:5] and datetime.fromisoformat(p[0])>=art)
@@ -423,7 +424,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if family not in ("ACCIONES","CEDEARS"):
                 labels[day][safe(family)+"."+(safe(patr) or "MISSING")]+=1
                 continue
-            item=dict(id=did,art=art.isoformat(),family=family,symbol=safe(symbol),gate=safe(patr),binding=False)
+            item=dict(id=did,engine="SCALPING" if parts[0]=="SCALPING" else "SPOT",art=art.isoformat(),family=family,symbol=safe(symbol),gate=safe(patr),binding=False)
             equity.append(item)
             row=db.execute("""SELECT e.payload_json,e.payload_sha256,g.detail_json FROM decision_evidence_snapshots e
                  JOIN trade_gate_evaluations g USING(decision_key) WHERE e.decision_key=? AND length(e.payload_json)<=2000000
