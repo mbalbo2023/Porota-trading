@@ -450,6 +450,47 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     observe("causal",causal)
     db.rollback()
     deadline=time.monotonic()+3
+    def cycle_sizes():
+        from contextlib import closing
+        from types import SimpleNamespace
+        from rc6_performance.capture import BoundedCapture
+        from rc6_performance.common import digest as event_digest,canonical
+        from rc6_performance.segments import evidence_paths
+        base=Path(str(path)+".performance.sqlite")
+        archives=evidence_paths(base)
+        assert 1<=len(archives)<=12
+        desc=BoundedCapture(path,SimpleNamespace(path=base),report_only=True)
+        unit="universe_cycle_metrics"
+        ceiling=desc.max_payload
+        sizes=[]
+        for row in db.execute("select rowid as _rowid,* from universe_cycle_metrics order by rowid desc limit 20"):
+            entry=dict(row);length=len(canonical(entry).encode())
+            detail=entry["detail"]
+            if not isinstance(detail,str) or length>1048576:raise ValueError("CYCLE_SAMPLE_LIMIT")
+            fields={}
+            try:
+                budget=json.loads(detail[detail.index("{"):])
+                plan=budget.get("active_plan")or{}
+                for k in ("active_budget","full_catalog_budget"):
+                    if k in plan:fields[k]=len(canonical(plan[k]).encode())
+                fields["has_feasible"]=type(budget.get("feasible")) is bool
+                fields["rotation"]=all(k in budget for k in ("rotation_pool","rotation_slots","estimated_cycle_seconds","required_samples","window_minutes"))
+            except (TypeError,AttributeError,ValueError):pass
+            sizes.append(dict(id=row["_rowid"],at=stamp(row["finished_at"]),bytes=length,detail=len(detail.encode()),over=length>ceiling,archived=0,schema=fields))
+        for archive in reversed(archives):
+            assert archive.is_file() and not archive.is_symlink()
+            with closing(sqlite3.connect(archive.as_uri()+"?mode=ro",uri=True,timeout=.15)) as read:
+                read.execute("PRAGMA query_only=ON")
+                read.set_progress_handler(lambda:int(time.monotonic()>deadline),500)
+                for item in sizes:
+                    key=event_digest([desc.source_key,unit,item["id"]])
+                    item["archived"]+=read.execute("SELECT COUNT(*) FROM events WHERE event_key=?",(key,)).fetchone()[0]
+        assert evidence_paths(base)==archives
+        report_file=read_object(Path(str(base)+".latest.json"),max_bytes=1048576)
+        reported=report_file.get("last_capture")or{}
+        return dict(rows=sizes,max_bytes=ceiling,scanner=safe((report_file.get("scanner")or{}).get("status")),oversize_at_last_capture=reported.get("oversize_rows_not_captured"))
+    deadline=time.monotonic()+4
+    observe("cycle_sizes",cycle_sizes)
     def daily_and_captures():
         from contextlib import closing
         from types import SimpleNamespace
@@ -816,7 +857,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
+    required={35:("cycle_sizes","daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
