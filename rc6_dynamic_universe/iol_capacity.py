@@ -111,6 +111,7 @@ def measured_dispatch(rows, *, engine, source_sha, source_tree, now):
             previous = end
             payload = json.loads(raw[raw.index("{"):])
             families = {}
+            limits = {}
             if engine == "SCANNER":
                 scan = payload["paper_family_scan"]
                 capacity = payload["iol_capacity_cycle"]
@@ -120,6 +121,18 @@ def measured_dispatch(rows, *, engine, source_sha, source_tree, now):
                     return missing
                 budget = _wire_count(capacity["budget"]["scanner_batch_limit"])
                 outcomes = scan["outcomes"]
+                plan = payload.get("active_plan", {})
+                if "iol_dispatch_limit" in plan:
+                    # The funded ceiling is not necessarily available during a
+                    # rolling minute. Only report a reconciled per-cycle limit.
+                    wire = _configuration(capacity)["budget"]
+                    dispatch_limit = _wire_count(plan["iol_dispatch_limit"])
+                    if not (plan["iol_rest_budget"] == wire and len(outcomes) <= dispatch_limit <= budget):
+                        return missing
+                    limits = {"dispatch_limit": dispatch_limit,
+                              "planned_exit_calls": _wire_count(wire["planned_exit_calls"]),
+                              "planned_auth_calls": _wire_count(wire.get("planned_auth_calls", 1)),
+                              "planned_collector_calls": _wire_count(wire.get("planned_collector_calls", 0))}
                 if len({tuple(item["request"]) for item in outcomes}) != len(outcomes):
                     return missing
                 dispatch = capacity.get("equity_dispatch") or {}
@@ -172,7 +185,7 @@ def measured_dispatch(rows, *, engine, source_sha, source_tree, now):
             used = sum(c["started"] for c in families.values())
             if used > budget:
                 return missing
-            records.append(dict(finished_at=end.isoformat(), limit=budget, started=used, families=families))
+            records.append(dict(finished_at=end.isoformat(), limit=budget, started=used, families=families, **limits))
         return {"state": "OBSERVED", "cycles": records, "entry_authority": False}
     except (TypeError, ValueError, OverflowError, AttributeError, KeyError, IndexError, RecursionError):
         return missing

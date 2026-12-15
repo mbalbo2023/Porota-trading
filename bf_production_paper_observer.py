@@ -2684,7 +2684,6 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         iol_trades, resumed = resume_fresh(iol_trades, priorities, previous_receipt, iol_metrics, at=checked_at)
     limit = ACTIVE_SYMBOL_LIMIT
     cadence = INTERVAL
-    seconds_per_key = 2 * PPI_CALL_BUDGET_SECONDS
     dispatch_limit = None
     adaptive_batch = None
     if iol:
@@ -2757,6 +2756,8 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
         # The independent EXIT reader supervises the whole portfolio even when
         # existing positions exhaust the scanner's observation budget.
         opened = opened[:limit]
+    else:
+        seconds_per_key = 2 * PPI_CALL_BUDGET_SECONDS
     # Preserve historical focus ordering when starting a new IOL sampling plan.
     if iol:
         focus_candidates = (() if adaptive_batch is not None
@@ -3145,6 +3146,48 @@ def _sampling_feasibility(selected_count, *, eligible_total=None, focus_count=No
     }
 
 
+def _iol_sampling_feasibility(plan, selected_focus):
+    """Report the same conservative budgets used to build the IOL basket.
+
+    The recurring slots in the full-catalog model exclude pinned and cold
+    turns. A temporary change in rolling room affects dispatch, not that model.
+    Neither estimate certifies a trade, a fresh book or admission.
+    """
+    active = plan["active_budget"]
+    full = plan.get("full_catalog_budget", {})
+    wire = plan.get("iol_rest_budget", {})
+    dispatch = plan.get("iol_stream_coverage", {}).get("dispatch", {})
+    cycle = active.get("cycle_seconds")
+    samples = active.get("estimated_samples_per_window")
+    if cycle and not active.get("active_observable_requested") and plan.get("pinned"):
+        # A pinned-only basket has no warm pool and is revisited each turn.
+        samples = math.floor(active["window_seconds"] / cycle)
+    full_feasible = (full.get("status") == "FEASIBLE"
+                     and dispatch.get("rest_full_signal_window_possible") is True
+                     and not plan.get("iol_family_rechecks"))
+    return {
+        "rotation_basis": "IOL_REST_PLAN",
+        "estimated_cycle_seconds": round(cycle, 2) if cycle else None,
+        "estimated_samples_per_window": samples,
+        "focus_estimated_samples_per_window": samples if selected_focus else 0,
+        "focus_count": selected_focus,
+        "rotation_pool": full.get("active_observable_requested"),
+        "rotation_slots": full.get("slots"),
+        "rotation_turns": full.get("full_cycle_turns"),
+        "rotation_estimated_samples_per_window": full.get("estimated_samples_per_window"),
+        "required_samples": active.get("required_samples"),
+        "window_minutes": dispatch.get("signal_window_minutes", SIGNAL_WINDOW_MINUTES),
+        "dispatch_interval_seconds": plan.get("cadence_seconds"),
+        "dispatch_limit": plan.get("iol_dispatch_limit"),
+        "scanner_batch_limit": wire.get("scanner_batch_limit"),
+        "planned_exit_calls": wire.get("planned_exit_calls"),
+        "planned_auth_calls": wire.get("planned_auth_calls", 1) if wire else None,
+        "planned_collector_calls": wire.get("planned_collector_calls", 0) if wire else None,
+        "full_catalog_feasible": full_feasible,
+        "rotation_feasible": full_feasible and dispatch.get("rotation_within_freshness") is True,
+    }
+
+
 def _economic_shadow_summary(store):
     """Resume la jornada local sin reinterpretar decisiones historicas."""
     today = datetime.now(TZ).date()
@@ -3213,7 +3256,8 @@ def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trade
     priority = tuple(dict.fromkeys(
         (*(tuple(key) for key in focus["matched"] if tuple(key) in ready_set),
          *pit_ready)))
-    open_count = len(store.open_positions())
+    # IOL takes its portfolio snapshot inside _cycle_plan with the EXIT proof.
+    open_count = len(store.open_positions()) if not iol else 0
     symbols, eligible_total, cursor_before, cursor_after, active_plan = _cycle_plan(
         store, focus_candidates=priority, iol=iol, iol_metrics=iol_metrics, iol_trades=iol_trades,
         iol_confirmed=iol_confirmed,
@@ -3265,21 +3309,19 @@ def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trade
                       "sesión, fuente, contrato y riesgo siguen por instrumento.")
     _health(store, "PAPER_SPOT_PIT_READINESS", focus["state"], pit_detail,
             "Catálogo y candidate_identity_v2", success=not iol and bool(focus["matched"]), deferred=deferred)
-    feasibility = _sampling_feasibility(
-        len(symbols), eligible_total=eligible_total,
-        focus_count=selected_focus, open_count=open_count
-    )
-    feasibility["full_catalog_feasible"] = feasibility["rotation_feasible"]
+    if iol:
+        feasibility = _iol_sampling_feasibility(active_plan, selected_focus)
+    else:
+        feasibility = _sampling_feasibility(
+            len(symbols), eligible_total=eligible_total,
+            focus_count=selected_focus, open_count=open_count
+        )
+        feasibility["full_catalog_feasible"] = feasibility["rotation_feasible"]
+        feasibility["rotation_feasible"] = (not catalog_read_error and
+                                            active_plan["active_budget"]["status"] == "FEASIBLE")
     feasibility["active_plan"] = active_plan
     feasibility["feasible"] = active_plan["feasible"]
     feasibility["focus_feasible"] = active_plan["focus_feasible"]
-    feasibility["rotation_feasible"] = (not catalog_read_error and
-                                        active_plan["active_budget"]["status"] == "FEASIBLE")
-    if iol:
-        dispatch = active_plan.get("iol_stream_coverage", {}).get("dispatch", {})
-        feasibility["full_catalog_feasible"] = dispatch.get("rest_full_signal_window_possible", False)
-        feasibility["rotation_feasible"] = (feasibility["full_catalog_feasible"] and
-                                            dispatch.get("rotation_within_freshness", False))
     # api_health.detail is limited to 1,000 characters. Keep all scalar
     # feasibility measures intact, with the full plan in the cycle evidence.
     metrics_text = json.dumps({k: v for k, v in feasibility.items() if k != "active_plan"},

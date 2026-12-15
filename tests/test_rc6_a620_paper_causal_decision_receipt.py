@@ -202,11 +202,24 @@ class TestA620CausalDecisionFreeze(unittest.TestCase):
         self.assertFalse(result["fill_accredited"])
 
     def test_future_decision_clock_blocks_observer_not_backdated(self):
-        self.assertTrue(self.record(seconds=3_600_000))
-        outcome = self.attest()
+        # Fix the two test clocks relative to the claim. A fixed date plus
+        # a large offset eventually becomes the past on the CI runner.
+        start = QUOTE_AT.astimezone(timezone.utc)
+        claim = start + timedelta(seconds=2)
+        with patch.object(causal_module, "_now", return_value=start.isoformat()):
+            self.assertTrue(self.record(seconds=2))
+        with patch.object(causal_module, "_now",
+                          return_value=(claim - timedelta(microseconds=1)).isoformat()):
+            outcome = self.attest()
         self.assertEqual(outcome["reason"], "CAUSAL_OBSERVER_CLOCK_BEFORE_DECISION_HOLD")
         self.assertFalse(outcome["signature_created"])
         self.assertIsNone(outcome["decision_known_at"])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM paper_causal_decision_receipts").fetchone()[0], 0)
+        with patch.object(causal_module, "_now", return_value=claim.isoformat()):
+            observed = self.attest()
+        self.assertTrue(observed["signature_created"])
+        self.assertEqual(observed["decision_known_at"], claim.isoformat())
 
     def test_private_signer_key_permission_and_release_enforced(self):
         self.assertTrue(self.record())

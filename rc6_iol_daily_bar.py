@@ -7,7 +7,7 @@ import math
 import re
 
 from bs_instrument_contracts import aware_datetime
-from co_market_sessions_hf6 import TZ
+from co_market_sessions_hf6 import TZ, byma_eod_publication_floor
 
 
 DIAGNOSTIC_SCHEMA = "rc6.iol.daily-normalization-diagnostic.v1"
@@ -171,7 +171,7 @@ def _financial_tuple(row, fields):
     return tuple(values)
 
 
-def daily_bar_layout(raw):
+def daily_bar_layout(raw, *, fund_clocks=False):
     """Bounded cardinality diagnostics: dates/counts only, no quote values."""
     rows = raw.get("bars") if isinstance(raw, dict) else None
     rows = rows if isinstance(rows, list) else []
@@ -186,6 +186,9 @@ def daily_bar_layout(raw):
         group = groups.setdefault(key, {"rows": 0, "clocks": set(), "nav": set(), "ohlcv": set()})
         group["rows"] += 1
         group["clocks"].add(stamp.isoformat())
+        if fund_clocks:
+            before = stamp < byma_eod_publication_floor(stamp)
+            group["before_publication_rows"] = group.get("before_publication_rows", 0) + int(before)
         for name, fields in (("nav", ("close",)), ("ohlcv", ("open", "high", "low", "close", "volume"))):
             values = _financial_tuple(row, fields)
             if values is not None:
@@ -193,7 +196,8 @@ def daily_bar_layout(raw):
     return {"scanned_rows": min(len(rows), MAX_DAILY_SOURCE_ROWS), "invalid_clock_rows": invalid,
         "unique_native_dates": len(groups), "truncated": len(rows) > MAX_DAILY_SOURCE_ROWS or len(groups) > 12,
         "dates": [{"valuation_date": key, "rows": group["rows"], "unique_source_clocks": len(group["clocks"]),
-                   "distinct_nav_values": len(group["nav"]), "distinct_ohlcv_values": len(group["ohlcv"])}
+                   "distinct_nav_values": len(group["nav"]), "distinct_ohlcv_values": len(group["ohlcv"]),
+                   **({"before_publication_rows": group["before_publication_rows"]} if fund_clocks else {})}
                   for key, group in sorted(groups.items())[:12]]}
 
 
@@ -205,7 +209,8 @@ def valid_bar_layout(value):
             or not isinstance(value["dates"], list) or len(value["dates"]) > 12):
         return False
     for row in value["dates"]:
-        if not isinstance(row, dict) or set(row) != {"valuation_date", "rows", "unique_source_clocks", "distinct_nav_values", "distinct_ohlcv_values"}:
+        columns = {"valuation_date", "rows", "unique_source_clocks", "distinct_nav_values", "distinct_ohlcv_values"}
+        if not isinstance(row, dict) or set(row) not in (columns, columns | {"before_publication_rows"}):
             return False
         try:
             if date.fromisoformat(row["valuation_date"]).isoformat() != row["valuation_date"]:
@@ -213,6 +218,8 @@ def valid_bar_layout(value):
         except (TypeError, ValueError):
             return False
         if any(type(v) is not int or not 0 <= v <= MAX_DAILY_SOURCE_ROWS for k, v in row.items() if k != "valuation_date"):
+            return False
+        if row.get("before_publication_rows", 0) > row["rows"]:
             return False
     return True
 
@@ -278,7 +285,8 @@ def normalization_diagnostic(raw, reason):
         "declared_row_count": count if type(count) is int and 0 <= count <= 1048576 else None,
         "root_field_types": {key: _kind(source[key]) if key in source else "ABSENT" for key in ROOT_FIELDS},
         "first_bar_field_types": {key: _kind(sample[key]) if key in sample else "ABSENT" for key in BAR_FIELDS},
-        "clock_flags": _clock_flags(sample), "bar_layout": daily_bar_layout(raw)}
+        "clock_flags": _clock_flags(sample), "bar_layout": daily_bar_layout(raw, fund_clocks=(
+            reason in ("FCI_DAILY_NAV_PROVENANCE_INVALID", "FCI_DAILY_NAV_CONFLICTING_SAME_DATE")))}
 
 
 def valid_normalization_diagnostic(value):

@@ -63,6 +63,11 @@ def _turns(scan, family, measures):
         status += (f" Señal SHADOW bajo veto de salida · favorables {buys}, en espera {holds}, "
                    f"sin verificar {unknown}. De las favorables, {sector} con límite sectorial. "
                    "Sin permiso de compra ni turnos adicionales.")
+    repeated = _count(turns, "EXIT_SHADOW_REOBSERVED")
+    native = _count(turns, "NATIVE_BUY")
+    if repeated and native and repeated <= native <= entries:
+        status += (f" Señales observadas otra vez tras el veto de salida en un nuevo turno con par fresco"
+                   f" · {repeated}. El vínculo SHADOW no confirma una compra.")
     return " · ".join(f"{k} {v}" for k, v in values.items() if v), status
 
 
@@ -227,8 +232,14 @@ def _three_cycles(p):
                               f"postergadas {counts['deferred']}" +
                               (f", pares frescos {counts['fresh']}, priorizadas {counts['promoted']}"
                                if engine == "SCANNER" else ""))
-            parts.append("<p>" + e(f"{clock_text(sample['finished_at'])} · consumo {sample['started']}/{sample['limit']} · "
-                                    + " / ".join(detail)) + "</p>")
+            limit = sample.get("dispatch_limit", sample["limit"])
+            funding = ""
+            if "dispatch_limit" in sample:
+                funding = (f"techo por lote {sample['limit']} · reservas por minuto en llamadas REST "
+                           f"· EXIT {sample['planned_exit_calls']} · autenticación {sample['planned_auth_calls']} "
+                           f"· colector {sample['planned_collector_calls']} · ")
+            parts.append("<p>" + e(f"{clock_text(sample['finished_at'])} · consumo {sample['started']}/{limit} · "
+                                    + funding + " / ".join(detail)) + "</p>")
     return ("<section><h3>Últimos tres ciclos · consumo por motor y familia</h3>"
             "<p>El denominador es el límite del lote de lectura. Cada motor tiene su propio reloj. "
             "Una evaluación puede terminar en espera.</p>" + "".join(parts) + "</section>")

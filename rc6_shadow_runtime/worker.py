@@ -530,6 +530,13 @@ def durable_report_view(report, *, catalog_ready_count, engine_views=None, famil
             "cohorts": [{key: row[key] for key in keys if key in row} for row in selected],
             "score_is_probability": False, "economic_edge_validated": False,
         }
+        if "session_history" in entry:
+            from .entry_signals import checked_session_history
+            try:
+                history = checked_session_history(entry["session_history"], entry["registered"], entry["as_of"])
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                history = None
+            view["entry_signal_lab"]["session_history"] = history
     view["section_status"] = {key: report[key].get("status")
         for key in ("economic_exit_lab", "entry_signal_lab", "operational_funnel")
         if isinstance(report.get(key), dict)}

@@ -290,27 +290,33 @@ def exit_scope_digest(opened):
 
 def scanner_exit_budget(positions, metrics):
     """Accept the owner's cache allowance only for the exact current portfolio."""
-    full = exit_wire_demand(len(positions))
+    fields = ("symbol", "asset_class", "market", "currency", "settlement")
+    try:
+        identity_digest = exit_scope_digest([_identity(tuple(p[field] for field in fields)) for p in positions])
+    except (KeyError, ValueError, TypeError, IndexError, IOLRestError):
+        identity_digest = None
+    return _scoped_exit_budget(len(positions), identity_digest, metrics)
+
+
+def _scoped_exit_budget(count, identity_digest, metrics):
+    """Use one complete, identity-bound EXIT plan for scanner and AUTO demand."""
+    full = exit_wire_demand(count)
     metrics = metrics if isinstance(metrics, dict) else {}
     planned = metrics.get("planned_exit_calls_per_minute")
     fallback = max(full, planned) if type(planned) is int else full
     proof = metrics.get("exit_wire_plan")
     if (not isinstance(proof, dict) or metrics.get("provider") != "IOL_REST"
             or metrics.get("authenticated") is not True or metrics.get("catalog_scope_state") != "CURRENT"
-            or full != planned or proof.get("position_count") != len(positions)
-            or proof.get("uncached_calls") != full):
+            or type(planned) is not int or full != planned
+            or type(proof.get("position_count")) is not int or proof["position_count"] != count
+            or type(proof.get("uncached_calls")) is not int or proof["uncached_calls"] != full):
         return fallback, None
     protected = proof.get("protected_calls")
     # Each position still requires every book plus at least one cold asset.
-    minimum = (1 + ceil(60 / EXIT_POLL_SECONDS)) * len(positions) if positions else full
+    minimum = (1 + ceil(60 / EXIT_POLL_SECONDS)) * count if count else full
     if type(protected) is not int or not minimum <= protected <= full:
         return fallback, None
-    fields = ("symbol", "asset_class", "market", "currency", "settlement")
-    try:
-        identity_digest = exit_scope_digest([_identity(tuple(p[field] for field in fields)) for p in positions])
-    except (KeyError, ValueError, TypeError, IndexError, IOLRestError):
-        return fallback, None
-    if proof.get("scope_sha256") != identity_digest:
+    if identity_digest is None or proof.get("scope_sha256") != identity_digest:
         return fallback, None
     return protected, {"exit_scope_sha256": identity_digest, "uncached_exit_calls": full}
 
@@ -1279,7 +1285,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if budget["cooldown_seconds"] > 0:
             return
         cost = len(ROLE_ENDPOINTS["scanner"])
-        nominal = max(0, budget["capacity_per_minute"] - status["planned_exit_calls_per_minute"]
+        # The uncached upper bound double-counts verified cache savings.
+        # Reuse the scanner's full-minute plan and still cap by live room.
+        planned, _ = _scoped_exit_budget(len(scope.opened), scope.opened_digest, status)
+        nominal = max(0, budget["capacity_per_minute"] - planned
                       - budget["reserved_auth"] - budget.get("collector_slots_per_minute", 0))
         available = budget.get("available_scanner", budget["available_non_exit"])
         funded = min(nominal, available) // cost

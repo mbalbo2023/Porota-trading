@@ -535,6 +535,18 @@ _FUND_NORMALIZATION_FAILURES = frozenset({"IOL_FUND_DAILY_BARS_UNVERIFIED", "IOL
     "IOL_REST_HISTORICAL_IDENTITY_MISMATCH", "IOL_REST_HISTORICAL_RESPONSE_UNVERIFIED", "FCI_DAILY_NAV_PROVENANCE_INVALID"})
 
 
+class _FundCloseRejected(ValueError):
+    """A normalized historical value can still lack a closing timestamp for PAPER."""
+    def __init__(self, day, native, received, response_sha):
+        from co_market_sessions_hf6 import byma_eod_publication_floor
+        from rc6_fund_nav_history import NAV_CLOCK_REJECTED
+
+        super().__init__(NAV_CLOCK_REJECTED)
+        self.proof = {"valuation_date": day.isoformat(), "provider_bar_at": native.isoformat(),
+                      "publication_floor": byma_eod_publication_floor(day).isoformat(),
+                      "received_at": received.isoformat(), "response_sha256": response_sha}
+
+
 def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
     from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION, valid_normalization_diagnostic
     from rc6_fund_nav_history import EXACT_NAV_WINDOW_POLICY
@@ -550,6 +562,8 @@ def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
     diagnostic = getattr(exc, "normalization_diagnostic", None)
     if valid_normalization_diagnostic(diagnostic):
         read["normalization_diagnostic"] = diagnostic
+    if isinstance(exc, _FundCloseRejected):
+        read["nav_close_rejection"] = exc.proof
     requested_currencies = {c for c, _ in variants}
     if len(requested_currencies) == 1:
         read["requested_currency"] = requested_currencies.pop()
@@ -562,7 +576,7 @@ def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
 
 def _fund_daily_reference(client, symbol, currency, history, valuation_date=None, *, paper_obligation=False):
     from bs_instrument_contracts import aware_datetime
-    from rc6_fund_nav_history import merge_history, valuation_complete
+    from rc6_fund_nav_history import merge_history, observed_history, valuation_complete
 
     # The gateway binds this single GET to the preceding exact fund read.
     arguments = {"symbol": symbol, "market": "BCBA"}
@@ -571,9 +585,22 @@ def _fund_daily_reference(client, symbol, currency, history, valuation_date=None
     fresh = client.call("get_fci_daily_closes", arguments)
     if (fresh.get("symbol"), fresh.get("market"), fresh.get("currency")) != (symbol, "BCBA", currency):
         raise ValueError("FCI_DAILY_HISTORY_IDENTITY_CHANGED")
-    mark = fresh["marks"].get(valuation_date) if paper_obligation else None
-    if mark and not valuation_complete(date.fromisoformat(valuation_date), aware_datetime(mark["provider_bar_at"])):
-        raise ValueError("FCI_DAILY_NAV_PROVENANCE_INVALID")
+    if paper_obligation:
+        day = date.fromisoformat(valuation_date)
+        received = aware_datetime(fresh["last_read_at"])
+        if (fresh.get("requested_from"), fresh.get("requested_to")) != (valuation_date, valuation_date):
+            raise ValueError("FCI_DAILY_HISTORY_WINDOW_OR_COUNT_INVALID")
+        marks = observed_history(fresh, symbol, currency, received)
+        if set(fresh["marks"]) - {valuation_date} or fresh.get("last_read_bar_count") != len(fresh["marks"]):
+            raise ValueError("FCI_DAILY_HISTORY_WINDOW_OR_COUNT_INVALID")
+        if valuation_date in fresh["marks"]:
+            mark = marks.get(valuation_date)
+            if (not mark or mark["reference"] != f'{fresh["last_response_sha256"]}:{symbol}:{valuation_date}'
+                    or aware_datetime(mark["known_at"]) != received):
+                raise ValueError("FCI_DAILY_HISTORY_CAPTURE_INVALID")
+            native = aware_datetime(mark["provider_bar_at"])
+            if not valuation_complete(day, native):
+                raise _FundCloseRejected(day, native, received, fresh["last_response_sha256"])
     combined = merge_history(history, fresh)
     read = {"symbol": symbol, "market": "BCBA", "currency": currency, "attempted_at": fresh["last_read_at"],
             "state": fresh["last_read_state"], "stage": "DAILY_BARS", "response_sha256": fresh["last_response_sha256"]}
