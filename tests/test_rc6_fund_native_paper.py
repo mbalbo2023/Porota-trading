@@ -767,3 +767,53 @@ def test_friday_valuation_settled_on_saturday_preserves_monday_rescue(native):
         with pytest.raises(host.Hold, match="OPEN_FUND_WINDOW"):
             host.pending_native_fund_handoff(db, datetime.fromisoformat("2026-12-14T09:05:00-03:00"))
     assert tick("2026-12-14T10:15:00-03:00")["state"] == "REDEEM_REQUESTED"
+
+
+def test_rejected_clock_reaches_real_worker_and_treasury_before_settlement(native):
+    from co_market_sessions_hf6 import byma_eod_publication_floor
+    from rc6_fund_nav_history import EXACT_NAV_WINDOW_POLICY, NAV_CLOCK_REJECTED
+    from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION
+    from rc6_trader_dashboard.fund_movements import render_movements
+    from rc6_trader_dashboard.projection import Projection, Store
+
+    symbol = "ADBARFA"
+    store, broker, clock, path, publish, tick, _ = native
+    path.unlink()
+    description = frozen_native_assets()[symbol]["description"]
+    publish("2026-12-04", frozen_histories()[symbol]["2026-12-04"]["nav"],
+            symbol=symbol, description=description)
+    entered = tick()
+    assert entered["state"] == "SUBSCRIBE_REQUESTED"
+    key = entered["lifecycle_id"]
+    ref = json.loads(path.read_text())
+    identity = dict(symbol=symbol, market="BCBA", currency="ARS")
+    now = datetime.fromisoformat("2026-12-10T00:38:28-03:00")
+    day = datetime.fromisoformat(clock[0]).date()
+    ref["fci_nav_reads"][symbol] = dict(identity, state="READ_FAILED", reason=NAV_CLOCK_REJECTED,
+        stage="DAILY_BARS", attempted_at=now.isoformat(), requested_valuation_date=day.isoformat(),
+        normalization_policy=DAILY_BAR_POLICY_VERSION, nav_window_policy=EXACT_NAV_WINDOW_POLICY)
+    path.write_text(json.dumps(ref))
+    cash = broker._cash(clock[0], "ARS")
+    pending = tick(now.isoformat())
+    assert pending["nav_attempt_reason"] == NAV_CLOCK_REJECTED
+    assert states(store, key) == ["SUBSCRIBE_REQUESTED"] and broker._cash(clock[0], "ARS") == cash
+    with Store(Path(store.path), now=now) as reader:
+        html = render_movements(Projection(reader), pending)
+        assert "no acredita el cierre del 09/12" in html and "Se conserva el importe comprometido" in html
+        assert not reader.errors
+
+    later = now + timedelta(hours=1)
+    closing = byma_eod_publication_floor(day) + timedelta(minutes=15)
+    observed = market_capture(dict(identity, type="FCI", description=description),
+        dict(identity, bars=[bar(closing, "10.21")], total_bars=1), day, day, received_at=later)
+    histories = ref["fci_nav_histories"]
+    histories[symbol] = merge_history(histories[symbol], observed)
+    ref["fci_nav_reads"][symbol] = dict(identity, state="BARS_OBSERVED", stage="DAILY_BARS",
+        attempted_at=later.isoformat(), response_sha256=observed["last_response_sha256"],
+        requested_valuation_date=day.isoformat())
+    path.write_text(json.dumps(ref))
+    resumed = tick(later.isoformat())
+    assert resumed["state"] == "SETTLED" and "nav_attempt_reason" not in resumed
+    tick()
+    assert states(store, key) == ["SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED"]
+    assert broker._cash(clock[0], "ARS") == cash

@@ -1,7 +1,6 @@
 """Replay the two ADBARFA rejection paths with synthetic IOL clocks, no broker calls."""
 from datetime import datetime, timedelta
 import json
-from pathlib import Path
 
 from be_paper_engine import PaperStore
 from co_market_sessions_hf6 import byma_eod_publication_floor
@@ -11,7 +10,6 @@ from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION
 from rc6_iol_family_reference import fund_daily_read_due
 from rc6_paper_family_lifecycle import init_schema
 from rc6_trader_dashboard.fund_movements import _rejected_nav
-from tests.test_rc6_fund_native_paper import native, states
 from tests.test_rc6_iol_native_fund_history import bar, setup_collector
 from tests.test_rc6_iol_migration_offhost import iol_gateway
 
@@ -108,50 +106,3 @@ def test_legacy_direct_failure_only_reports_the_checked_scope():
                    dict(requested_valuation_date="2026-12-15"), dict(nav_window_policy="OTHER"),
                    dict(attempted_at=(RETRY + timedelta(seconds=1)).isoformat())]:
         assert "nav_attempt_reason" not in nav_attempt({**old, **change}, SYMBOL, "ARS", RETRY, None)
-
-
-def test_rejected_clock_reaches_real_worker_and_treasury_before_settlement(native):
-    from rc6_fund_nav_history import frozen_histories, frozen_native_assets, market_capture, merge_history
-    from rc6_trader_dashboard.fund_movements import render_movements
-    from rc6_trader_dashboard.projection import Projection, Store
-
-    store, broker, clock, path, publish, tick, _ = native
-    path.unlink()
-    description = frozen_native_assets()[SYMBOL]["description"]
-    publish("2026-12-04", frozen_histories()[SYMBOL]["2026-12-04"]["nav"],
-            symbol=SYMBOL, description=description)
-    entered = tick()
-    assert entered["state"] == "SUBSCRIBE_REQUESTED"
-    key = entered["lifecycle_id"]
-    ref = json.loads(path.read_text())
-    identity = dict(symbol=SYMBOL, market="BCBA", currency="ARS")
-    now = datetime.fromisoformat("2026-12-10T00:38:28-03:00")
-    day = datetime.fromisoformat(clock[0]).date()
-    ref["fci_nav_reads"][SYMBOL] = dict(identity, state="READ_FAILED", reason=INVALID,
-        stage="DAILY_BARS", attempted_at=now.isoformat(), requested_valuation_date=day.isoformat(),
-        normalization_policy=DAILY_BAR_POLICY_VERSION, nav_window_policy=EXACT_NAV_WINDOW_POLICY)
-    path.write_text(json.dumps(ref))
-    cash = broker._cash(clock[0], "ARS")
-    pending = tick(now.isoformat())
-    assert pending["nav_attempt_reason"] == INVALID
-    assert states(store, key) == ["SUBSCRIBE_REQUESTED"] and broker._cash(clock[0], "ARS") == cash
-    with Store(Path(store.path), now=now) as reader:
-        html = render_movements(Projection(reader), pending)
-        assert "no acredita el cierre del 09/12" in html and "Se conserva el importe comprometido" in html
-        assert not reader.errors
-
-    later = now + timedelta(hours=1)
-    closing = byma_eod_publication_floor(day) + timedelta(minutes=15)
-    observed = market_capture(dict(identity, type="FCI", description=description),
-        dict(identity, bars=[bar(closing, "10.21")], total_bars=1), day, day, received_at=later)
-    histories = ref["fci_nav_histories"]
-    histories[SYMBOL] = merge_history(histories[SYMBOL], observed)
-    ref["fci_nav_reads"][SYMBOL] = dict(identity, state="BARS_OBSERVED", stage="DAILY_BARS",
-        attempted_at=later.isoformat(), response_sha256=observed["last_response_sha256"],
-        requested_valuation_date=day.isoformat())
-    path.write_text(json.dumps(ref))
-    resumed = tick(later.isoformat())
-    assert resumed["state"] == "SETTLED" and "nav_attempt_reason" not in resumed
-    tick()
-    assert states(store, key) == ["SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED"]
-    assert broker._cash(clock[0], "ARS") == cash
