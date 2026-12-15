@@ -870,10 +870,13 @@ def test_cycle_links_commit_only_with_publication_and_stay_in_the_source_dataset
 
 
 @pytest.mark.parametrize("prior_partial", [False, True])
-def test_publish_done_289_before_admitting_new_cohort(tmp_path, monkeypatch, prior_partial):
+@pytest.mark.parametrize("previous", [
+    "5faa1d113350329400431b9e5be6e75a0f9e2ec48da21103a9c54f128978d9c6",
+    "621a62c3a41302537d1a1937ace9a5d60c008b44d36c5cfe6db324a60adcf6af",
+])
+def test_publish_done_289_and_299_before_admitting_new_cohort(tmp_path, monkeypatch, prior_partial, previous):
     store = setup(tmp_path, monkeypatch)
     root = tmp_path / "reports"
-    previous = "5faa1d113350329400431b9e5be6e75a0f9e2ec48da21103a9c54f128978d9c6"
     with monkeypatch.context() as old:
         old.setattr(retrospective, "PROCESSING_SHA256", previous)
         if prior_partial:
@@ -909,3 +912,89 @@ def test_publish_done_289_before_admitting_new_cohort(tmp_path, monkeypatch, pri
     newer = retrospective.materialize_until_complete(at=AT + timedelta(minutes=3), db_path=store.path, root=root)
     assert newer["coverage"]["continuation"]["run_id"] > run_id
     assert newer["coverage"]["candidate_rows_scanned"] == count + 1
+
+
+@pytest.mark.parametrize("step", ["REPORT", "PREPARED", "REPLACED"])
+@pytest.mark.parametrize("reserve,finish,valid", [(0, 46, False), (10, 46, True), (10, 56, False)])
+def test_release_publication_budget_is_separate_only_for_a_completed_cohort(
+        tmp_path, monkeypatch, step, reserve, finish, valid):
+    """Reproduce #289 before digest and #299 on either side of atomic replace."""
+    from types import SimpleNamespace
+
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(retrospective, "time", clock)
+    seen = []
+    original = retrospective._save
+
+    def end_scan(out, run, aggregate):
+        original(out, run, aggregate)
+        seen.append((run["id"], run["stage"]))
+        clock.now = 44
+
+    monkeypatch.setattr(retrospective, "_save", end_scan)
+    name = {"REPORT": "_report", "PREPARED": "_prepare_publication", "REPLACED": "_publish_report"}[step]
+    operation = getattr(retrospective, name)
+
+    def advance(*args, **kwargs):
+        result = operation(*args, **kwargs)
+        clock.now = finish
+        return result
+
+    monkeypatch.setattr(retrospective, name, advance)
+    args = dict(at=AT + timedelta(minutes=1), db_path=store.path, root=root)
+    if valid:
+        result = retrospective.materialize_until_complete(**args, publication_reserve_seconds=reserve)
+    else:
+        with pytest.raises(ValueError, match="SCALPING_RETROSPECTIVE_TIME_BUDGET"):
+            retrospective.materialize_until_complete(**args, publication_reserve_seconds=reserve)
+        with sqlite3.connect(root / retrospective.DB_NAME) as db:
+            assert db.execute("SELECT COUNT(*) FROM scalping_audit_publications "
+                              "WHERE published_sha256 IS NOT NULL").fetchone()[0] == 0
+    assert seen == [(1, "DONE")]
+    if not valid:
+        monkeypatch.setattr(retrospective, name, operation)
+        monkeypatch.setattr(retrospective, "_save", original)
+        monkeypatch.setattr(retrospective, "_candidate", lambda *a: pytest.fail("rescanned candidate"))
+        monkeypatch.setattr(retrospective, "_cycle", lambda *a: pytest.fail("rescanned cycle"))
+        result = retrospective.materialize_until_complete(**args)
+    assert result["state"] == "OBSERVED"
+    assert result["coverage"]["continuation"]["run_id"] == 1
+    assert result["coverage"]["scanned_rows"] == 5
+    with sqlite3.connect(root / retrospective.DB_NAME) as db:
+        prepared, published = db.execute("SELECT prepared_sha256,published_sha256 FROM "
+                                         "scalping_audit_publications WHERE run_id=1").fetchone()
+    assert prepared == published == result["sha256"] == sha256(Path(result["path"]).read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("invalid", [-1, 11, True, float("nan"), float("inf"), "3"])
+def test_release_reserve_cannot_expand_scan_budget(invalid):
+    with pytest.raises(ValueError, match="PUBLICATION_BUDGET_INVALID"):
+        retrospective.materialize_until_complete(at=AT, publication_reserve_seconds=invalid)
+
+
+def test_unfinished_scan_never_spends_release_publication_reserve(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(retrospective, "time", clock)
+    monkeypatch.setattr(retrospective, "MAX_ROWS", 1)
+    original = retrospective._save
+
+    def expire(out, run, aggregate):
+        original(out, run, aggregate)
+        clock.now = 46
+
+    monkeypatch.setattr(retrospective, "_save", expire)
+    with pytest.raises(ValueError, match="SCALPING_RETROSPECTIVE_TIME_BUDGET"):
+        retrospective.materialize_until_complete(at=AT + timedelta(minutes=1), db_path=store.path,
+                                                 root=root, publication_reserve_seconds=10)
+    with sqlite3.connect(root / retrospective.DB_NAME) as journal:
+        assert journal.execute("SELECT stage,cycle_scanned FROM scalping_audit_runs").fetchall() == [("CYCLES", 1)]
+        assert not journal.execute("SELECT 1 FROM scalping_audit_publications").fetchall()
+    assert not (root / retrospective.FILENAME).exists()

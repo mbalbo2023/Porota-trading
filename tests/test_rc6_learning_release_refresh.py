@@ -130,3 +130,34 @@ def test_active_session_defers_postclose_learning_and_still_publishes_native_ret
     assert result["counterfactual"]["state"] == result["monthly"]["state"] == "DEFERRED_ACTIVE_SESSION"
     assert result["paper_retrospective"]["state"] == "COMPLETE" and result["scalping"]["state"] in {"OBSERVED", "PARTIAL"}
     assert result["paper_retrospective"]["coverage"]["all_retained_rows_read"] is True
+
+
+@pytest.mark.parametrize("elapsed,budget", [(0, (45, 10)), (96, (45, 4)), (100, (45, 0)),
+                                            (105, (40, 0)), (141, None)])
+def test_release_limits_scalping_publication_by_parent_slack(native, monkeypatch, elapsed, budget):
+    from types import SimpleNamespace
+    import rc6_scalping_retrospective as scalping
+
+    calls = []
+    materialize = scalping.materialize_until_complete
+    clock = SimpleNamespace(seconds=0)
+    monkeypatch.setattr(release, "time", SimpleNamespace(monotonic=lambda: clock.seconds))
+    fci = release._fci_metadata
+
+    def timed_fci(store, now):
+        clock.seconds = elapsed
+        return fci(store, now)
+
+    def observe(**kwargs):
+        calls.append((kwargs["budget_seconds"], kwargs["publication_reserve_seconds"]))
+        return materialize(**kwargs)
+
+    monkeypatch.setattr(release, "_fci_metadata", timed_fci)
+    monkeypatch.setattr(scalping, "materialize_until_complete", observe)
+    receipt = release.refresh()
+    assert receipt["real_orders_sent"] == 0
+    if budget is None:
+        assert calls == [] and receipt["exit_code"] == 2
+        assert receipt["scalping"] == {"state": "BLOCKED", "reason": "SCALPING_RETROSPECTIVE_TIME_BUDGET"}
+    else:
+        assert calls == [budget] and receipt["exit_code"] == 0

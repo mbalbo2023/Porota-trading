@@ -124,6 +124,7 @@ def _fci_metadata(store, now):
 
 def refresh():
     """No replay clock/path flags: a publication becomes known only now."""
+    started = time.monotonic()
     now = datetime.now(timezone.utc)
     if (os.getenv("ALLOW_REAL_ORDERS", "false").lower() not in {"false", "0", ""}
             or os.getenv("REAL_ORDER_CAPABILITY", "BLOCKED") != "BLOCKED"
@@ -178,9 +179,17 @@ def refresh():
     except (OSError, ValueError, sqlite3.Error) as exc:
         result["paper_retrospective"] = {"state": "BLOCKED", "reason": _error(exc)}
         result["state"] = "PARTIAL"
-    from rc6_scalping_retrospective import materialize_until_complete as scalping_retrospective
+    from rc6_scalping_retrospective import MAX_PUBLICATION_RESERVE, MAX_SECONDS, materialize_until_complete
     try:
-        result["scalping"] = scalping_retrospective(at=now, db_path=source, budget_seconds=45)
+        # The rootless parent limits this command to 150 s. Preserve 5 s for
+        # the final PAPER guard and receipt. Never borrow from a future scan.
+        available = 150 - 5 - (time.monotonic() - started)
+        if available < MAX_SECONDS:
+            raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
+        scan_seconds = min(45, available)
+        reserve = min(MAX_PUBLICATION_RESERVE, available - scan_seconds)
+        result["scalping"] = materialize_until_complete(
+            at=now, db_path=source, budget_seconds=scan_seconds, publication_reserve_seconds=reserve)
         if result["scalping"]["state"] == "PARTIAL" and result["state"] == "COMPLETE":
             result["state"] = "PARTIAL_SCOPE"
     except (OSError, ValueError, sqlite3.Error) as exc:
