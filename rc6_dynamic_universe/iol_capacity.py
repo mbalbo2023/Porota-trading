@@ -53,6 +53,24 @@ def _dispatch_binding(cycle, proof):
         cycle.get(_ASSET_REUSE_COUNTER)])
 
 
+def _local_trade_rejection(row, request):
+    """An exact WS veto before REST is neither a served pair nor a deferred request."""
+    key = row["identity"]
+    return (row["stage"] == "TRADE_REFRESH" and row["scanner_turn"] == "REJECTED"
+            and row["reason"] in ("SUBSCRIPTION_PENDING", "TRADE_OUTSIDE_WINDOW")
+            and row["first_veto"] == row["reason"]
+            and row["priority"] in ("HOT", "WARM", "STRATEGY_HOT", "DISCOVERY")
+            and row["planned_turn"] in ("RECURRING", "SPECIALIZED", "EQUITY_HOT", "OBSERVATION")
+            and isinstance(key, (tuple, list)) and len(key) == 5 and key[2] == "BYMA"
+            and all(isinstance(part, str) and part for part in key)
+            and (key[0], key[1], key[4]) == request
+            # Admit only the pre-read receipt. Reject clocks, pair evidence,
+            # failures from later stages and any broker or EXIT decision.
+            and row.keys() <= {"identity", "request", "priority", "ordinal", "equity_priority",
+                               "read_started", "at", "stage", "reason", "engine", "planned_turn",
+                               "scanner_turn", "first_veto", "budget_cause"})
+
+
 def _dispatch_proof(before, cycle, scan):
     """Bind service to the owner's actual funding and the exact scanner outcomes.
 
@@ -89,6 +107,7 @@ def _dispatch_proof(before, cycle, scan):
             return None
         selected, started, fresh = Counter(), Counter(), Counter()
         requests, served = set(), []
+        deferred = 0
         for row in outcomes:
             request = tuple(row["request"])
             if len(request) != 3 or request in requests or row["stage"] == "NOT_DISPATCHED":
@@ -96,12 +115,15 @@ def _dispatch_proof(before, cycle, scan):
             requests.add(request)
             selected[request[1]] += 1
             if row["read_started"] is False:
+                if row["stage"] == "TRADE_REFRESH" and _local_trade_rejection(row, request):
+                    continue
                 if (row["stage"] != "BEFORE_REST" or row["reason"] != DEFERRED
                         or row["scanner_turn"] != "DEFERRED" or row["priority"] == "OPENED_CRITICAL"
                         or row.get("fresh_pair")):
                     return None
+                deferred += 1
                 continue
-            if (row["read_started"] is not True or row["stage"] == "BEFORE_REST"
+            if (row["read_started"] is not True or row["stage"] in ("BEFORE_REST", "TRADE_REFRESH")
                     or row["scanner_turn"] in ("NOT_DISPATCHED", "DEFERRED") or row["reason"] == DEFERRED):
                 return None
             started[request[1]] += 1
@@ -112,7 +134,6 @@ def _dispatch_proof(before, cycle, scan):
                     if (key[0], key[1], key[4]) != request:
                         return None
                     served.append([key, row["trade_at"], row["book_at"], row["quote_at"], cycle["generation"]])
-        deferred = len(requests) - sum(started.values())
         reused = (_wire_count(cycle.get(_ASSET_REUSE_COUNTER, 0))
                   - _wire_count(before.get("wire_usage", {}).get(_ASSET_REUSE_COUNTER, 0)))
         calls = _wire_count(cycle["wire_attempts"]) - _wire_count(before["wire_attempts"])
@@ -151,8 +172,11 @@ def cycle_evidence(metrics, pairs, budget, *, complete, owner_before=None, scan=
 def _check_scan_binding(recorded, item):
     if "funded_dispatch" in item:
         proof = item["funded_dispatch"]
-        if (proof["scan_digest"] != digest(recorded["paper_family_scan"])
-                or item["budget"] != recorded["active_plan"]["iol_rest_budget"]):
+        scan, plan = recorded["paper_family_scan"], recorded["active_plan"]
+        # Even deferred requests consumed an assignment in this funded batch.
+        limit = _wire_count(plan["iol_dispatch_limit"])
+        if (proof["scan_digest"] != digest(scan) or item["budget"] != plan["iol_rest_budget"]
+                or not len(scan["outcomes"]) <= limit <= _wire_count(item["budget"]["scanner_batch_limit"])):
             raise ValueError("IOL_CAPACITY_CYCLE_UNVERIFIED")
 
 

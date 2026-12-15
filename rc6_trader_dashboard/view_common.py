@@ -152,15 +152,20 @@ _CAPACITY_WORKER = fields(
     "paper_worker.shadow_prioritized_count|Prioridades SHADOW aplicadas por Scalping|count;"
     "paper_worker.capacity_reason|Motivo del cupo aplicado por Scalping")
 _EQUITY_DISPATCH = fields(
-    "equity_dispatch.funded_dispatch_limit|Turnos financiados para el lote EQUITY PAPER|count;"
+    "equity_dispatch.measured_limit|Cupo SHADOW medido para ese lote|count;"
+    "equity_dispatch.funded_dispatch_limit|Turnos financiados del lote compartido|count;"
+    "equity_dispatch.reserved_slots|Turnos reservados, incluidas las posiciones|count;"
     "equity_dispatch.pinned_slots|Posiciones protegidas en el lote|count;"
     "equity_dispatch.pinned_equity_slots|Posiciones que descuentan cupo de Equity|count;"
-    "equity_dispatch.priority_room|Turnos disponibles para prioridad de Equity|count;"
+    "equity_dispatch.priority_room|Turnos de prioridad de Equity antes de asignar|count;"
     "equity_dispatch.eligible_candidates|Candidatas con prioridad verificada|count;"
     "equity_dispatch.applied_limit|Límite de prioridades SHADOW en ese lote|count;"
     "equity_dispatch.promoted_slots|Prioridades SHADOW aplicadas por Equity|count;"
+    "equity_dispatch.unassigned_slots|Saldo de turnos de prioridad sin asignar|count;"
+    "equity_dispatch.funded_hot_turns|Prioridades HOT con turno de señal financiado|count;"
     "equity_dispatch.status|Estado de asignación Equity;"
     "equity_dispatch.promoted_started|Prioridades iniciadas|count;"
+    "equity_dispatch.promoted_not_started|Prioridades asignadas sin iniciar en ese lote|count;"
     "equity_dispatch.promoted_fresh|Prioridades con dato vigente|count;"
     "equity_dispatch.promoted_by_reason|Prioridades por motivo;"
     "equity_dispatch.excluded_by_reason|Exclusiones por motivo;"
@@ -169,7 +174,7 @@ _EQUITY_DISPATCH = fields(
 
 def CAPACITY_DETAIL(row):
     columns = tuple(field for field in (*_CAPACITY_WORKER, *_EQUITY_DISPATCH, *_CAPACITY_SAMPLE)
-                    if lookup(row, field.key) is not None)
+                    if lookup(row, field.key) is not None or lookup(row, field.key + "_reason"))
     if row.get("engine") == "SCALPING":
         columns += tuple(field for field in _CAPACITY_EVENT_TOTALS if lookup(row, field.key) is not None)
     if row.get("safe_capacity") is not None:

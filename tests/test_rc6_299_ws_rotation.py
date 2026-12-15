@@ -1,5 +1,6 @@
 """Reproduce measured IOL session boundaries using only temporary SQLite."""
 from datetime import timedelta
+import json
 
 import pytest
 
@@ -197,3 +198,106 @@ def test_partial_ack_never_certifies_a_recovery_and_second_miss_is_red(store, mo
     pair(store, monkeypatch, 12)
     assert [r["kind"] for r in notices(store)] == [RED, RECOVERY]
     assert all(r["state"] == "PENDING" for r in notices(store))
+
+
+def _mature_cut(seconds, previous=None, *, owner="a"*64, discovery=False, alternate=True,
+                newest=False, reobserved=False, other_mature=True):
+    from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads, scanner_rotation
+
+    pinned, one, two, cold = [(s, "ACCIONES", "A-24HS") for s in ("PIN", "ONE", "TWO", "COLD")]
+    exact = {r: (*r[:2], "BYMA", "ARS", r[2]) for r in (pinned, one, two, cold)}
+    symbols = (pinned, cold, one) if discovery else (pinned, one)
+    plan = dict(pinned=[pinned], cold=[cold] if discovery else [], opening_identities=[pinned],
+                feasible=True, warm_slots=1, iol_read_rotation=scanner_rotation(previous, owner),
+                iol_adaptive_batch=dict(dispatch_limit=len(symbols), requested_discovery=1,
+                                        reserved_discovery=int(discovery)),
+                iol_rest_budget=dict(scanner_batch_limit=62))
+    at = START + timedelta(seconds=seconds)
+    rows = [dict(identity=exact[one], state="TRADE_OBSERVED", scalping_span=True,
+                 trade_at=START+timedelta(seconds=1 if newest else -25),
+                 received_at=START+timedelta(seconds=2 if newest or reobserved else -20))]
+    if alternate:
+        rows.append(dict(identity=exact[two], state="TRADE_OBSERVED", scalping_span=other_mature,
+                         trade_at=START+timedelta(seconds=5 if newest else -5),
+                         received_at=START+timedelta(seconds=6 if newest else -3)))
+    picked = prioritize_ws_reads(symbols, plan, exact, [pinned], rows, at=at)
+    chosen = plan["iol_mature_turn"]
+    assert picked == ((pinned, chosen, cold) if discovery else (pinned, chosen))
+    assert len(plan["read_scopes"]) == len(symbols)
+    assert plan["opening_identities"] == [pinned] and plan["iol_signal_budget"]["slots"] == 1
+    assert chosen in plan["iol_signal_observation"]
+    receipt = dict(active_plan=plan,
+        iol_capacity_cycle=dict(generation=owner, authenticated=True, subscribed=True, pairs=[]),
+        paper_family_scan=dict(hold_reason=None, outcomes=[dict(request=chosen, identity=exact[chosen],
+            priority="WARM", read_started=True, stage="QUOTE_READ", reason="IOL_TRADE_QUOTE_MISMATCH",
+            at=at.isoformat())]))
+    return chosen[0], json.loads(json.dumps(receipt))
+
+
+@pytest.mark.parametrize("discovery", [False, True])
+def test_a_failed_mature_event_cannot_monopolize_the_last_ordinary_read(discovery):
+    prior = None
+    turns = []
+    for seconds in (0, 30, 60, 90):
+        symbol, prior = _mature_cut(seconds, prior, discovery=discovery)
+        turns.append((symbol, prior["active_plan"].get("iol_mature_yielded", False)))
+    assert turns == [("ONE", False), ("TWO", True), ("ONE", False), ("TWO", True)]
+
+
+@pytest.mark.parametrize("case", [
+    "new_trade", "new_receipt", "new_owner", "no_alternative", "not_mature", "not_started",
+    "other_failure", "other_stage", "other_currency", "already_paired", "missing_proof",
+    "changed_proof", "unverified", "other_hold", "missing_marker", "future", "invalid", "old",
+])
+def test_mature_event_yields_only_with_exact_current_failure_and_real_alternative(case):
+    _, prior = _mature_cut(0)
+    scan = prior["paper_family_scan"]
+    row = scan["outcomes"][0]
+    proof = prior["iol_capacity_cycle"]
+    options = {}
+    if case == "new_trade":
+        options["newest"] = True
+    elif case == "new_receipt":
+        options["reobserved"] = True
+    elif case == "new_owner":
+        options["owner"] = "b"*64
+    elif case == "no_alternative":
+        options["alternate"] = False
+    elif case == "not_mature":
+        options["other_mature"] = False
+    elif case == "not_started":
+        row["read_started"] = False
+    elif case == "other_failure":
+        row["reason"] = "IOL_HTTP_401"
+    elif case == "other_stage":
+        row["stage"] = "BEFORE_REST"
+    elif case == "other_currency":
+        row["identity"][3] = "USD_MEP"
+    elif case == "already_paired":
+        row["fresh_pair"] = True
+    elif case == "missing_proof":
+        prior.pop("iol_capacity_cycle")
+    elif case == "changed_proof":
+        proof["generation"] = "e"*64
+    elif case == "unverified":
+        proof["subscribed"] = False
+    elif case == "other_hold":
+        scan["hold_reason"] = "IOL_SESSION_UNVERIFIED"
+    elif case == "missing_marker":
+        prior["active_plan"].pop("iol_mature_marker")
+    elif case == "future":
+        row["at"] = (START + timedelta(seconds=60)).isoformat()
+    elif case == "invalid":
+        row["at"] = "invalid"
+    elif case == "old":
+        row["at"] = (START - timedelta(seconds=FRESH_SECONDS)).isoformat()
+    symbol, next_cycle = _mature_cut(30, prior, **options)
+    assert symbol == "ONE" and "iol_mature_yielded" not in next_cycle["active_plan"]
+
+
+def test_an_expired_event_is_removed_instead_of_yielding_a_mature_turn():
+    _, prior = _mature_cut(0)
+    symbol, next_cycle = _mature_cut(FRESH_SECONDS, prior, newest=True)
+    assert symbol == "ONE" and "iol_mature_yielded" not in next_cycle["active_plan"]
+    symbol, next_cycle = _mature_cut(FRESH_SECONDS - 15, prior)
+    assert symbol == "TWO" and "iol_mature_yielded" not in next_cycle["active_plan"]

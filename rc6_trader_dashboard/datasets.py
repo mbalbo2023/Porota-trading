@@ -565,12 +565,23 @@ def shadow_rows(p, kind):
                     evidence["scanner"] = capacity_observation(capacity, report.get("as_of"), p.now)
                     if engine == "EQUITY_SPOT" and evidence["scanner"].get("freshness") == "FRESH":
                         native = json_object(json_object(capacity.get("observation")).get("equity_dispatch"))
-                        if native.get("status") in {"APPLIED", "BASELINE"}:
+                        if native.get("status") in ("APPLIED", "BASELINE"):
                             dispatch = {key: native[key] for key in
-                                        ("funded_dispatch_limit", "applied_limit", "promoted_slots",
+                                        ("funded_dispatch_limit", "reserved_slots", "measured_limit",
+                                         "applied_limit", "promoted_slots", "funded_hot_turns",
                                          "pinned_slots", "pinned_equity_slots", "priority_room", "eligible_candidates",
                                          "promoted_started", "promoted_fresh")
                                         if type(native.get(key)) is int and native[key] >= 0}
+                            # These counters belong to the same finished batch. The
+                            # new SHADOW recommendation can already have changed.
+                            for name, total, used in (("unassigned_slots", "priority_room", "promoted_slots"),
+                                                       ("promoted_not_started", "promoted_slots", "promoted_started")):
+                                if total in dispatch and used in dispatch and dispatch[used] <= dispatch[total]:
+                                    dispatch[name] = dispatch[total] - dispatch[used]
+                                else:
+                                    dispatch[name + "_reason"] = "El lote carece de contadores conciliados."
+                            if "measured_limit" not in dispatch:
+                                dispatch["measured_limit_reason"] = "El lote no acredita su cupo SHADOW original."
                             dispatch["status"] = native["status"]
                             for key in ("promoted_by_reason", "excluded_by_reason"):
                                 counts = native.get(key)
@@ -584,6 +595,9 @@ def shadow_rows(p, kind):
                                 code = reasons[0]
                                 dispatch["reason"] = CAPACITY_BLOCKER_TEXT.get(code, PAGE_REASONS.get(code, code))
                             evidence["equity_dispatch"] = dispatch
+                    if engine == "EQUITY_SPOT" and "equity_dispatch" not in evidence:
+                        evidence["equity_dispatch"] = {
+                            "status": UNKNOWN, "status_reason": "Falta un registro vigente de la asignación de Equity."}
                 if getattr(p, "market_provider", None) != "IOL_REST":
                     evidence.update(capacity_baseline(report.get("capacity_policy"), engine))
                 if live_selection and engine == "SCALPING":
