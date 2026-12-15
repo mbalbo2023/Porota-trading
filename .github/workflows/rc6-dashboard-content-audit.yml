@@ -1,4 +1,4 @@
-name: RC6 299 · Revalidar Equity y salida antes del cierre READ_ONLY
+name: RC6 299 · Capacidad del host y reserva de salida READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

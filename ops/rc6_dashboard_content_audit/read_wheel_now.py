@@ -238,9 +238,11 @@ def on_host():
     if current!=verified:raise ValueError("INSTALLED_RELEASE_CHANGED")
     import shutil
     hosts={}
+    known_pids={}
     for role in ("observer","dashboard","shadow"):
         container=manager.check_role(current,role)
         state=container["State"]
+        known_pids[role]=state.get("Pid")
         assert state["Running"] and container.get("Image")==IMAGE
         config=container["HostConfig"]
         hosts[role]=dict(started=state.get("StartedAt"),oom=state.get("OOMKilled"),
@@ -251,6 +253,60 @@ def on_host():
     payload={"chunks":[],"resources":dict(cpus=os.cpu_count(),load=os.getloadavg(),memory=mem,
             store_available=shutil.disk_usage(user.store).free,data_available=shutil.disk_usage(ROOT/"data").free,
             roles=hosts)}
+    def host_sample():
+        def counters():
+            cpu=[int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+            vm={k:int(v) for k,v in (line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+                if k in ("pswpin","pswpout","pgmajfault","oom_kill")}
+            psi={}
+            for name in ("cpu","memory","io"):
+                location=Path("/proc/pressure")/name
+                if location.is_file():
+                    for line in location.read_text().splitlines():
+                        if line.startswith(("some ","full ")):
+                            psi[name+"_"+line.split()[0]]=int(line.split("total=")[1])
+            sample={}
+            for name,group in groups.items():
+                try:
+                    vals={k:int(v) for k,v in (s.split() for s in (group/"cpu.stat").read_text().splitlines()) if k in ("usage_usec","nr_throttled","throttled_usec")}
+                    for field in ("memory.current","memory.swap.current"):
+                        if (group/field).is_file():vals[field]=int((group/field).read_text())
+                    sample[name]=vals
+                except (ValueError,FileNotFoundError,OSError,PermissionError):pass
+            return (time.monotonic(),cpu,vm,psi,sample)
+        groups={}
+        for role,pid in known_pids.items():
+            try:
+                if type(pid)!=int or pid<1:continue
+                line=next(x for x in Path(f"/proc/{pid}/cgroup").read_text().splitlines() if x.startswith("0::/"))
+                folder=Path("/sys/fs/cgroup")/line[4:]
+                if ".." in folder.parts or not folder.is_relative_to("/sys/fs/cgroup"):continue
+                if current["roles"][role] in folder.name and folder.resolve()==folder:groups[role]=folder
+            except (StopIteration,ValueError,OSError,PermissionError):continue
+        def delta(a,b):return {k:b[k]-v for k,v in a.items() if k in b and b[k]>=v}
+        a=counters()
+        time.sleep(10)
+        b=counters()
+        elapsed=b[0]-a[0]
+        raw=[j-i for i,j in zip(a[1],b[1])]
+        div=sum(raw)
+        assert div>0
+        by_role={}
+        for role,x in a[4].items():
+            y=b[4].get(role) or {}
+            d=delta(x,y)
+            if "usage_usec" not in d:continue
+            by_role[role]=dict(cpu_cores=round(d["usage_usec"]/elapsed/1000000,3),
+                throttled_us=d.get("throttled_usec"),periods_throttled=d.get("nr_throttled"),
+                bytes_ram=y.get("memory.current"),bytes_swap=y.get("memory.swap.current"))
+        return dict(seconds=round(elapsed,3),cpu_busy_pct=round(100*(div-raw[3]-raw[4]-raw[7])/div,1),
+                    io_wait_pct=round(100*raw[4]/div,1),steal_pct=round(100*raw[7]/div,1),
+                    stall_percent={k:round(v/elapsed/10000,2) for k,v in delta(a[3],b[3]).items()},
+                    vm_change=delta(a[2],b[2]),by_role=by_role)
+    try:
+        payload["resources"]["pressure"]=host_sample()
+    except (OSError,ValueError,IndexError,TypeError) as exc:
+        payload["resources"]["pressure"]=dict(error=type(exc).__name__)
     from scripts.porota_rootless_host import paper_exit_handoff, Hold
     try:
         carried={}
