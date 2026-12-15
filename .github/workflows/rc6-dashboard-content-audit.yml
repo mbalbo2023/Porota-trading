@@ -1,4 +1,4 @@
-name: RC6 299 · verify subscription epochs and health notices without provider calls READ_ONLY
+name: RC6 299 · verify delivery and supervised books after repeat 401 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

@@ -185,7 +185,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             report["rate_transitions"]=dict(state="HOLD",reason=safe(str(exc)))
         group,plan=read_paper_selection(SimpleNamespace(path=path),m,as_of=at)
         live=read_live_selection(artifact_root(path)/"dynamic-shadow",as_of=at)
-        result=dict(measured=at.isoformat(),gateway=subset(m,"native_router authenticated trade_stream_state wire_attempts rate_limited_attempts catalog_scope_state planned_exit_calls_per_minute exit_wire_plan wire_budget wire_usage trade_coverage local_ipc"),
+        result=dict(measured=at.isoformat(),gateway=subset(m,"native_router authenticated trade_stream_state wire_attempts rate_limited_attempts catalog_scope_state planned_exit_calls_per_minute exit_wire_plan wire_budget wire_usage trade_coverage local_ipc access_window"),
            snapshot_capacity=cap(raw),recheck_capacity=cap(group),bound=bool(plan),published=subset(live,"state reason last_attempt_at last_success_at"),engines={})
         receipt=live.get("retained_receipt") or {}
         result["retention"]=subset(receipt,"status as_of sha256")
@@ -667,35 +667,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         db.rollback()
         deadline=time.monotonic()+4
 
-    def stream_history():
-        summary=[]
-        start_at=datetime.fromisoformat("2026-12-15T13:20:00+00:00")
-        bounded=True
-        malformed=0
-        for cid,begin,end,selected,good,detail in db.execute("""SELECT id,started_at,finished_at,selected_count,successful_count,
-                   CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1000"""):
-            if datetime.fromisoformat(begin)<start_at:break
-            if not end or datetime.fromisoformat(end)>now:continue
-            if time.monotonic()>deadline-.15:bounded=False;break
-            try:obj=json.loads(detail[detail.index("{"):])
-            except (TypeError,ValueError,AttributeError):malformed+=1;continue
-            scan=obj.get("paper_family_scan") or {}
-            capacity=obj.get("iol_capacity_cycle") or {}
-            coverage=obj.get("iol_trade_coverage") or {}
-            shadow=coverage.get("depth_shadow") or {}
-            owner=capacity.get("generation")
-            wire=(obj.get("iol_wire_usage") or {}).get("http_results") or {}
-            status={k:v for k,v in wire.items() if re.fullmatch(r"[a-z_]{1,40}/[a-z0-9_]{1,40}/[0-9]{1,3}",k) and ("/oauth/" in k or not k.endswith("/200")) and type(v)==int}
-            causes=Counter(safe(i.get("reason")) for i in scan.get("outcomes",[]) if i.get("read_started") and not i.get("fresh_pair"))
-            summary.append(dict(id=cid,b=stamp(begin),t=stamp(end),n=selected,ok=good,release=scan.get("source_sha")==sys.argv[1],
-              g=shadow.get('generation'),ms=shadow.get('generation_ms'),wire=status,causes=causes,
-              owner=hashlib.sha256(owner.encode()).hexdigest()[:12] if isinstance(owner,str) and re.fullmatch("[0-9a-f]{64}",owner) else None,
-              auth=capacity.get('authenticated'),sub=capacity.get('subscribed'),state=safe(coverage.get("pool_state")),why=safe(coverage.get('degradation_reason')),
-              want=coverage.get("protected_desired"),ack=coverage.get("protected_subscribed"),fixed=coverage.get("continuous_subscribed"),rot=coverage.get("rotating_subscribed"),conn=coverage.get('open_connections')))
-        return dict(rows=summary,bounded=bounded and len(summary)<1000,malformed=malformed)
-    db.rollback()
-    deadline=time.monotonic()+5
-    observe("stream_epochs",stream_history)
     def local_events():
         result={}
         for evt in ("IOL_GATEWAY_METRICS_UNVERIFIED","IOL_GATEWAY_REATTACH_REQUIRED","EXIT_READER_GATEWAY_ATTACH_ERROR","EXIT_BOOK_ERROR","OPERATIONAL_ALERT_ERROR","SCANNER_FAILURE","IOL_TRADE_PREPARE_HOLD"):
@@ -1111,7 +1082,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={34:("stream_epochs","portfolio","notifications","cycles","telemetry","exit_check","t10","daily")}
+    required={34:("portfolio","notifications","cycles","telemetry","exit_check","t10","daily")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
