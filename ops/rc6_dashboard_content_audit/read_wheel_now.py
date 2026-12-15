@@ -719,6 +719,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 yield True
             base=datetime.fromisoformat(start)
             history=[]
+            future_lookup={}
             result=dict(raw=[],release=sys.argv[1],complete=False)
             size=0
             fields="calls_per_minute scanner_batch_limit scanner_calls_per_instrument batches_per_minute planned_exit_calls planned_auth_calls planned_collector_calls uncached_exit_calls exit_scope_sha256".split()
@@ -746,6 +747,49 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                         equity=subset(plan.get("iol_shadow_selection") or {},"status measured_limit applied_limit reserved_slots pinned_equity_slots priority_room eligible_candidates promoted_slots promoted_started promoted_fresh reason_codes excluded_by_reason"),
                         interrupted=scan.get("interrupted_before_dispatch"),
                         missing_service=any(r.get('read_started') is False and any(k in r for k in ('started_at','quote_at','trade_at','book_at','fresh_pair')) for r in facts))
+                    # #298 records the plan and the ordered outcomes. Check whether SHADOW
+                    # had a replaceable physical read and follow each denied candidate.
+                    def shape3(r):
+                        return tuple(r) if isinstance(r,(list,tuple)) and len(r)==3 else ()
+                    def req3(k):
+                        return (k[0],k[1],k[4]) if len(k)==5 else ()
+                    def safe_key(k):
+                        return len(k)==5 and all(isinstance(v,str) and re.fullmatch(r'[A-Z0-9_.$/&() -]{1,32}',v) for v in k)
+                    exposures=meta["equity"]
+                    if exposures.get("measured_limit",0)>0:
+                        scoped=set(req3(r.get("identity") or ()) for r in facts)
+                        def keys(name):
+                            return {shape3(r) for r in (plan.get(name) or ()) if shape3(r)}
+                        protected=keys("pinned") & scoped
+                        specialized=plan.get("iol_specialized_turn") or {}
+                        urgent=protected | keys("iol_specialized_openings") | {shape3(k) for k in (plan.get("iol_mature_turn"),specialized.get("planned")) if shape3(k)}
+                        reserved=urgent|keys("cold")
+                        opening=keys("opening_identities")
+                        bind=("" not in scoped and () not in scoped and len(scoped)==len(facts)
+                            and len(reserved)==exposures.get("reserved_slots") and len(protected)==plan["iol_shadow_selection"].get("pinned_slots")
+                            and all(len(r)==3 for r in reserved|opening))
+                        parsed=dict(physical=len(scoped),n_reserved=len(scoped & reserved),all_reserved=len(reserved),
+                            active=len(protected),native=len((opening-reserved)&scoped),spare=len(scoped-reserved-opening),reconciled=bind)
+                        losers=[]
+                        for exc in plan.get('iol_equity_exclusions',()) or ():
+                            if exc.get("reason") not in ("IOL_PAPER_PRIORITY_LIMIT","IOL_PAPER_NO_REPLACEABLE_SLOT"):continue
+                            key=exc.get("identity")
+                            if isinstance(key,list) and safe_key(key):
+                                losers.append(dict(identity=key,reason=safe(exc["reason"]),state=safe(exc.get("state")),
+                                   in_scope=req3(key) in scoped,assigned=req3(key) in opening))
+                        parsed.update(candidates=losers)
+                        meta["allocation"]=parsed
+                    for row in facts:
+                        k=row.get("identity")
+                        if isinstance(k,list) and safe_key(k) and lane(row):
+                            wh=tuple(k)
+                            if wh in future_lookup:
+                                future_lookup[wh]=[entry for entry in future_lookup[wh] if entry["id"]>idx][:2]
+                            else:future_lookup[wh]=[]
+                            future_lookup[wh].insert(0,dict(id=idx,at=stamp(t1),turn=safe(row.get("scanner_turn")),
+                                started=row.get("read_started") is True,paired=row.get("fresh_pair") is True,reason=safe(row.get("reason"))))
+                    for candidate in meta.get("allocation",{}).get("candidates",[]):
+                        candidate["later"]=[entry for entry in future_lookup.get(tuple(candidate["identity"]),()) if entry["id"]>idx][:2]
                     if idx==20643:
                         meta['details']=[subset(r,"stage reason scanner_turn read_started priority at identity") for r in facts if r.get('read_started') is False]
                     b=c["budget"]

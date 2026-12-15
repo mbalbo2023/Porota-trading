@@ -1,4 +1,4 @@
-name: RC6 299 · Corte de Equity y cupos con pares intradiarios READ_ONLY
+name: RC6 299 · Reserva de lecturas y seguimiento de candidatos Equity READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
