@@ -137,8 +137,11 @@ def test_gdelt_retired_from_engine_and_dashboard_without_active_cards():
     assert "Noticias GDELT — SHADOW" not in page
     assert "Event Risk GDELT — SHADOW" not in page
     assert "GDELT SHADOW sin registro" not in page
-    engine = inspect.getsource(PaperBroker.decide)
-    assert "import rc6_gdelt_shadow" not in engine
+    decision = inspect.getsource(PaperBroker.decide)
+    assert "self._signal_at(" in decision
+    engine = inspect.getsource(PaperBroker._signal_at)
+    assert "rc6_gdelt_shadow" not in decision + engine
+    assert 'features["gdelt_risk_shadow"]' in engine
     assert '"decision_effect": "EXCLUDED"' in engine
     assert '"state": "DEPRECATED_EXCLUDED"' in engine
 

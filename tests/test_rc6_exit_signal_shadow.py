@@ -30,6 +30,24 @@ def broker(tmp_path, monkeypatch):
     return PaperBroker(store, clock_fn=lambda: AT, require_supervisor=True, daily_loss_pct=None)
 
 
+@pytest.mark.parametrize("shadow", [False, True])
+def test_shared_equity_signal_keeps_the_retired_source_excluded(broker, monkeypatch, shadow):
+    q = native()
+    prices = [Decimal(94)] * 17 + [Decimal(100)] * 3
+    monkeypatch.setattr(broker.store, "signal_prices", lambda *a, **kw: prices)
+    monkeypatch.setattr(broker, "_signal_prices_for_scoring",
+                        lambda values, *_: (values, {"temporal_ready": True}))
+    action, _, _, data = broker._signal_at(
+        q, AT, q.asset_class, q.currency, {}, lambda gate, passed, **kw: passed,
+        lambda *a, **kw: pytest.fail("expected eligible synthetic signal"), shadow=shadow)
+    assert action == "BUY"
+    assert data["gdelt_risk_shadow"] == {
+        "mode": "RETIRED", "state": "DEPRECATED_EXCLUDED",
+        "reason": "RETIRED_OPERATOR_DECISION_2026-10-02",
+        "decision_effect": "EXCLUDED", "source": "NONE"}
+    assert not broker.store.open_positions()
+
+
 def test_shadow_scores_the_native_signal_without_replacing_the_veto(broker):
     q = native()
     action, score, reason, data = broker.decide(q)
