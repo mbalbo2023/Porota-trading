@@ -979,6 +979,42 @@ def on_host():
             counts={k:v for k,v in entry.items() if k in ("selected","ok","failed","sqlite_errorcode") and type(v)==int}))
     payload["logs"]=dict(n=len(lines),deferred=notices[-60:],
         counts={k:sum(k in line for line in lines) for k in ("SCANNER_METRICS_DEFERRED","SCANNER_HEALTH_DEFERRED","SCANNER_HEALTH_PERSISTED","Traceback (most recent call last)","OperationalError","ProgrammingError","MemoryError","HTTP_401","HTTP_429","SCANNER_TIMEOUT")})
+    deferred={}
+    for line in lines:
+        if not any(event in line for event in ('SCANNER_HEALTH_DEFERRED','SCANNER_HEALTH_PERSISTED')):continue
+        try: item=json.loads(line[line.index("{"):])
+        except (ValueError,TypeError):continue
+        name=item.get("component") if isinstance(item,dict) else None
+        if name not in ("IOL_REST_AUTH","IOL_REST_MARKETDATA","PAPER_FOCUS_COVERAGE","PAPER_SPOT_PIT_READINESS","PAPER_SIGNAL_SAMPLING","PAPER_SIGNAL_ROTATION"):continue
+        stamp=item.get("observed_at")
+        if not isinstance(stamp,str) or not re.fullmatch(r"[0-9T:.+Z-]{19,40}",stamp):continue
+        bucket=deferred.setdefault(name,{"n":0,"first":stamp,"last":stamp,"persisted":0})
+        if item.get("event")=="SCANNER_HEALTH_PERSISTED":
+            bucket["persisted"]+=1
+            at=item.get("persisted_at")
+            if isinstance(at,str) and re.fullmatch(r"[0-9T:.+Z-]{19,40}",at):bucket.setdefault("first_persisted",at)
+            continue
+        bucket["n"]+=1
+        bucket["last"]=stamp
+    payload["logs"]["health_contention"]=deferred
+    frames=[]
+    for line in lines:
+        match=re.search(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)",line)
+        if "Traceback (most recent call last)" in line:
+            frames.append(dict(at=match[1]+"Z" if match else None,stack=[],error=None))
+            continue
+        if not frames or frames[-1]["error"]:continue
+        step=re.search(r'File "(?:[^"]*/)?([a-z0-9_]{1,68}\.py)", line ([0-9]{1,6}), in ([\w<>]{1,82})$',line)
+        if step and len(frames[-1]["stack"])<32:
+            frames[-1]["stack"].append([step[1],int(step[2]),step[3]])
+        error=re.search(r" (?:[a-zA-Z0-9_.]+\.)?([A-Za-z]{0,55}(?:Error|Exception|Unavailable|Timeout|Interrupt|Closed|Cancelled|Disconnect))(?:: |$)",line)
+        if error:
+            frames[-1]["error"]=error[1]
+            frames[-1]["category"]=next((x for x in ("DATABASE IS LOCKED","DATABASE TABLE IS LOCKED","DATABASE OR DISK IS FULL","READONLY","DISK I/O","INTERRUPTED","GATEWAY","UNAVAILABLE","TIMEOUT","TIMED OUT","REFUSED","RESOURCE","MEMORY","PIPE","RESET","CLOSED","SQLITE") if x in line.upper()),None)
+    payload["logs"]["trace_summary"]=frames[-8:]
+    from collections import Counter
+    payload['logs']['exceptions']=dict(Counter((re.search(r"\b([A-Za-z_0-9]{1,70}Error)\b",x) or ["UNKNOWN","UNKNOWN"])[1] for x in lines if "Error" in x))
+    payload['logs']['sqlite_contention']=sum("database is locked" in x.lower() for x in lines)
     payload["postflight"]=dict(observed_at=payload["chunks"][-1]["observed_at_utc"],source_sha=SOURCE,orders=0)
     if database_snapshot(ROOT / DB_RELATIVE) != current["database"]:raise ValueError("DATABASE_CHANGED_IDENTITY")
     started=time.monotonic()
