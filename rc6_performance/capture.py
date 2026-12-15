@@ -31,6 +31,31 @@ CONFIG_KEYS = ("PAPER_SIGNAL_MIN_SAMPLES", "PAPER_SIGNAL_WINDOW_MINUTES", "PAPER
                "PAPER_INTRADAY_FEE_REBATE")
 
 
+def _scanner_projection(payload, original):
+    """Keep only the report inputs of a large cycle, bound to the original bytes."""
+    if len(original) > 1024 * 1024:
+        return None
+    detail = payload.get("detail")
+    if not isinstance(detail, str):
+        return None
+    try:
+        budget = json.loads(detail[detail.index("{"):])
+        fields = {k: budget[k] for k in ("rotation_pool", "rotation_slots", "estimated_cycle_seconds",
+                                         "required_samples", "window_minutes")}
+        if budget.get("active_plan"):
+            fields["feasible"] = budget["feasible"]
+            fields["active_plan"] = {k: budget["active_plan"][k]
+                                     for k in ("active_budget", "full_catalog_budget")}
+        kept = {k: payload[k] for k in ("_rowid", "id", "started_at", "finished_at") if k in payload}
+        kept["detail"] = canonical(fields)
+        kept["scanner_projection"] = {"schema": "scanner-budget.v1", "source_bytes": len(original),
+                                      "source_sha256": hashlib.sha256(original).hexdigest()}
+        # Also reject an escaped unpaired surrogate in a nested budget.
+        return canonical(kept).encode()
+    except (KeyError, TypeError, ValueError, RecursionError, OverflowError):
+        return None
+
+
 def capture_context():
     inputs = {key: os.environ.get(key) for key in CONFIG_KEYS}
     sha = os.environ.get("POROTA_BUILD_SHA")
@@ -130,6 +155,7 @@ class BoundedCapture:
             return self.source_deadline_hit
 
         data, cursors, starts, dropped, serialized_bytes = [], {}, {}, 0, 0
+        projected = 0
         with closing(self.evidence.connect()) as target:
             prior = {r["source_table"]: r["last_rowid"] for r in target.execute(
                 "SELECT * FROM cursors WHERE source_key=?", (self.source_key,))}
@@ -180,7 +206,14 @@ class BoundedCapture:
                             if actual != payload["payload_sha256"]:
                                 raise ValueError("IMMUTABLE_DECISION_HASH_MISMATCH")
                         text = canonical(payload)
-                        size = len(text.encode())
+                        original = text.encode()
+                        size = len(original)
+                        compact = table == "universe_cycle_metrics" and size > self.max_payload
+                        if compact:
+                            reduced = _scanner_projection(payload, original)
+                            if reduced is not None:
+                                text = reduced.decode()
+                                size = len(reduced)
                         if size > self.max_payload:
                             dropped += 1
                             cursors[table] = row["_rowid"]
@@ -188,6 +221,7 @@ class BoundedCapture:
                         if serialized_bytes + size > 1024*1024:
                             break
                         serialized_bytes += size
+                        projected += int(compact)
                         cursors[table] = row["_rowid"]
                         data.append((digest([self.source_key, table, row["_rowid"]]), table, row["_rowid"], text))
                 if self.source_deadline_hit:
@@ -209,7 +243,7 @@ class BoundedCapture:
             return {"status": "EVIDENCE_CAPACITY_REACHED", "rows": 0}
         at = datetime.now(timezone.utc).isoformat()
         report = {"status": "CAPTURED", "rows": len(data), "oversize_rows_not_captured": dropped,
-                  "started_at_tail": starts, "source_key": self.source_key,
+                  "started_at_tail": starts, "source_key": self.source_key, "projected_scanner_rows": projected,
                   "source_read_seconds": self.seconds-(deadline-time.monotonic()), "context": capture_context()}
         if not data and all(prior.get(table) == cursor for table, cursor in cursors.items()):
             return report
