@@ -1,4 +1,4 @@
-name: RC6 · Auditoría de veinte jornadas por decisión, ejecución y riesgo PAPER READ_ONLY
+name: RC6 · Contraste causal de entradas, costos y patrimonio de veinte jornadas READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
