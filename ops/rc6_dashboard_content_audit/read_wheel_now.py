@@ -704,12 +704,14 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             result=dict(overall=numbers,shown=len(visible),matching=sum(i=="ADBARFA" for k,i in visible),
                      statuses=Counter(k for k,i in visible),unreconciled=html.count("no concilia"),
                      tick=bool(tick),two_pages=len(numbers)==2 and sum(min(n,10)for n in numbers)==len(visible))
-        review=read(now=now)
+        review=read()
         check=review.get("current_review") or {}
-        audits=_review_at_cut(review,now)
+        review_at=datetime.fromisoformat(check["evaluated_at"])
+        audits=_review_at_cut(review,review_at)
         evidence={safe(k):dict(verified=v["verified"],state=safe(v["status"]),flags=Counter(safe(w.get("status"))for w in v.get("checks",{}).values()))for k,v in audits.items()}
         return dict(fci=result,snapshot=safe(review.get("snapshot_status")),source=check.get("source_sha")==sys.argv[1],
-                    deployment=check.get("deployment_sha")==marker["deployment_sha"],milestones=evidence)
+                    deployment=check.get("deployment_sha")==marker["deployment_sha"],milestones=evidence,probe_at=now.isoformat(),review_at=review_at.isoformat(),
+                    checks={k:[(safe(v.get("status")),stamp(v.get("observed_at"))) for v in audits[k].get("checks",{}).values()] for k in ("M1","M2","M3","M7")})
     db.rollback()
     deadline=time.monotonic()+4
     observe("dashboard_read",dashboard_read)
@@ -833,6 +835,9 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         fresh=defaultdict(set)
         totals=Counter()
         recent=[]
+        merv=[]
+        epochs=[]
+        exit_recovery=Counter()
         option_turns=[]
         bound=True
         earliest=latest=None
@@ -860,7 +865,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 if specialist:totals["SPECIAL_"+(safe(specialist.get("family")) or "NONE")]+=1
                 if specialist.get("family")=="OPCIONES" and len(option_turns)<8:
                     option_turns.append(dict(at=stamp(begin),turn=compact(specialist),read=[subset(x,"request priority reason read_started fresh_pair stage") for x in s["outcomes"] if x["request"] in (specialist.get("candidate"),specialist.get("planned"))]))
-                if len(recent)<12:
+                wire=obj.get("iol_wire_usage") or {}
+                calls=wire.get("by_route_status") or wire.get("by_route") or {}
+                if isinstance(calls,dict):
+                    for route,n in calls.items():
+                        if type(n)==int and re.fullmatch("[a-z_]{1,30}/[a-z_]{1,32}/(401|429|403)",str(route)):
+                            epochs.append([stamp(begin),route,n])
+                if len(recent)<2:
                     t=obj.get("iol_scan_timings_ms") or {}
                     plan=(obj.get("active_plan")or{}).get("iol_adaptive_batch")or{}
                     recent.append(dict(start=stamp(begin),end=stamp(end),hold=safe(s.get("hold_reason")),
@@ -883,6 +894,15 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             for row in (s.get("outcomes") if scanner else s.get("variant_results")) or []:
                 key=key5(row.get("identity"))
                 f=key[1] if key else "UNKNOWN"
+                if scanner and key and f=="ETFS" and key[0]=="MERV" and len(merv)<60:
+                    ev=row.get("source_evidence") or row.get("scanner_evidence") or {}
+                    merv.append([stamp(begin),safe(key[-1]),safe(row.get("reason")),safe(ev.get('unit_state'))])
+                if scanner and isinstance(row.get('exit_signal_shadow'),dict):
+                    sh=row['exit_signal_shadow']
+                    exit_recovery["EXIT_SHADOW_"+str(safe(sh.get("signal")))]+=1
+                if scanner and isinstance(row.get("exit_shadow_recovery"),dict):
+                    link=row["exit_shadow_recovery"]
+                    exit_recovery["EXIT_SHADOW_LINK_"+str(safe(link.get("state")))]+=1
                 if key:unique[f].add(key)
                 if key and row.get("fresh_pair") is True:fresh[f].add(key)
                 stats[f]["counts"]["rows"]+=1
@@ -892,12 +912,12 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if totals["cycles"]>=limit:bound=False
         for f in stats:
             stats[f]["counts"].update(unique=len(unique[f]),unique_fresh=len(fresh[f]))
-        return dict(earliest=earliest,latest=latest,bounded=bound,totals=totals,stats=stats,recent=recent,option_turns=option_turns)
+        return dict(earliest=earliest,latest=latest,bounded=bound,totals=totals,stats=stats,recent=recent,option_turns=option_turns,merv=merv,exit_recovery=exit_recovery,wire_epochs=epochs[:36])
     def scalp_reason():
         return [[safe(k),safe(a),safe(v),n] for k,a,v,n in db.execute("""SELECT asset_class,action,reason,count(*) FROM scalping_candidates
              WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?) GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 100""",(start,now.isoformat()))]
     if int(sys.argv[3])==34:
-        for key,fn in (("portfolio",portfolio),):
+        for key,fn in (("portfolio",portfolio),("pending_funds",pending_funds),("records",family_records),("scanner",lambda:census("scanner")),("scalping",lambda:census("scalping")),("strategy",strategy),("independent",independent)):
             db.rollback()
             deadline=time.monotonic()+5
             observe(key,fn)
@@ -1101,6 +1121,10 @@ def on_host():
     from collections import Counter
     payload['logs']['exceptions']=dict(Counter((re.search(r"\b([A-Za-z_0-9]{1,70}Error)\b",x) or ["UNKNOWN","UNKNOWN"])[1] for x in lines if "Error" in x))
     payload['logs']['sqlite_contention']=sum("database is locked" in x.lower() for x in lines)
+    payload['logs']['performance']=dict(Counter(
+        (re.search(r"PERFORMANCE_CAPTURE_UNVERIFIED[: ]+([A-Za-z0-9_]{1,42})",line)[1] if re.search(r"PERFORMANCE_CAPTURE_UNVERIFIED[: ]+([A-Za-z0-9_]{1,42})",line) else "UNKNOWN")
+        + "_" + "_".join(re.findall(r"\b(?:stage|sqlite_code|reason)=([0-9A-Z_]{1,40})\b",line)[:3])
+        for line in lines if "PERFORMANCE_CAPTURE_UNVERIFIED" in line))
     payload["postflight"]=dict(observed_at=payload["chunks"][-1]["observed_at_utc"],source_sha=SOURCE,orders=0)
     if database_snapshot(ROOT / DB_RELATIVE) != current["database"]:raise ValueError("DATABASE_CHANGED_IDENTITY")
     started=time.monotonic()
