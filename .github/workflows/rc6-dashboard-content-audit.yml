@@ -1,4 +1,4 @@
-name: RC6 · Relevo de TXAR y obligaciones FCI tras el control de cierre READ_ONLY
+name: RC6 · Prefijos del diario FCI y exposición previa al relevo de 298 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

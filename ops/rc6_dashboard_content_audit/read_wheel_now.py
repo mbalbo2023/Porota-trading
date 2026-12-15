@@ -83,188 +83,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     report["check"]=[check.allowed,safe(check.reason),safe(check.source),
                      check.receipt_at.isoformat() if check.receipt_at else None,safe(check.t10_state)]
     start="2026-12-15T13:30:00+00:00"
-    def cohort():
-        assert db.execute('PRAGMA query_only').fetchone()[0]==1
-        found=[]
-        for symbol, family, origin, booked in (("SPY","CEDEARS",20484,20486),("GGAL","ACCIONES",20586,20588),
-                 ("BMA","ACCIONES",20655,20661),("MSTR","CEDEARS",20658,20659),("MSTR","CEDEARS",20659,20659),("BMA","ACCIONES",20672,20673)):
-            key=[symbol,family,"BYMA","ARS","A-24HS"]
-            def one(idx):
-                a,b,body=db.execute("SELECT started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END FROM universe_cycle_metrics WHERE id=?",(idx,)).fetchone()
-                assert datetime.fromisoformat(start)<=datetime.fromisoformat(a)<=datetime.fromisoformat(b)<=now
-                obj=json.loads(body[body.index("{"):]);scan=obj["paper_family_scan"]
-                assert (scan.get("source_sha"),scan.get("source_tree"))==tuple(sys.argv[1:3])
-                return a,b,scan,obj["active_plan"]
-            ostart,oend,prior,op=one(origin)
-            event=[ex for ex in op['iol_equity_exclusions'] if ex['identity']==key]
-            assert len(event)==1
-            a,b,scan,plan=one(booked)
-            matches=[r for r in scan['outcomes'] if r.get("identity")==key]
-            assert len(matches)==1
-            row=matches[0]
-            link=row.get('decision_key')
-            evidence=dict(symbol=symbol,family=family,origin=origin,turn=booked,origin_start=stamp(ostart),origin_end=stamp(oend),start=stamp(a),end=stamp(b),
-                state=safe(event[0]['state']),filter=safe(event[0]['reason']),pair=row.get('fresh_pair') is True,
-                admission=safe(row.get("scanner_turn")),native=safe(row.get("reason")),receipt=safe(row.get("decision_state")),quote=stamp(row.get('quote_at')),linked=False)
-            found.append(evidence)
-            if not link or link.split(":")[1:6]!=[symbol,family,"A-24HS","ARS","BYMA"]:continue
-            act=db.execute("""SELECT id,decided_at,action,reason FROM paper_decisions WHERE decision_key=?
-                        AND symbol=? AND source='PRODUCTION_PAPER' AND decided_at=? LIMIT 2""",(link,symbol,row["quote_at"])).fetchall()
-            if len(act)!=1:continue
-            rid,at,action,why=act[0]
-            evidence.update(linked=True,at=stamp(at),action=safe(action),why=safe(why),
-                 elapsed_to_finish_seconds=round((datetime.fromisoformat(b)-datetime.fromisoformat(ostart)).total_seconds(),3))
-            if action=="BUY":
-                stage=db.execute("SELECT final_result,reason FROM trade_gate_evaluations WHERE decision_key=? AND symbol=? AND evaluated_at=? LIMIT 2",(link,symbol,at)).fetchall()
-                if len(stage)==1:evidence.update(result=safe(stage[0][0]),gate=safe(stage[0][1]))
-        return found
-    if int(sys.argv[3])==34:observe('cohort',cohort)
-    db.rollback()
-    deadline=time.monotonic()+6
-    def strategy():
-        cutoff=now.isoformat()
-        top=db.execute("SELECT max(id) FROM paper_decisions").fetchone()[0] or 0
-        # #209 collected the clock before reading the table horizon. Re-read
-        # its tail and reconcile both the timestamp and high-water mark.
-        prior="2026-12-15T19:08:18.548605+00:00"
-        lo=146590
-        anchor=db.execute("SELECT id,decided_at FROM paper_decisions WHERE id=?",(lo,)).fetchone()
-        assert anchor and anchor[0]==lo and datetime.fromisoformat(start)<=datetime.fromisoformat(anchor[1])<datetime.fromisoformat(prior)
-        edge=db.execute("SELECT decided_at FROM paper_decisions WHERE id=146717").fetchone()
-        assert edge and datetime.fromisoformat(start)<=datetime.fromisoformat(edge[0])<=now
-        assert 146717<=top<lo+2600
-        first=db.execute("SELECT decided_at FROM paper_decisions WHERE id=?",(lo,)).fetchone()
-        agg=defaultdict(Counter)
-        outcomes=defaultdict(Counter)
-        reason=defaultdict(Counter)
-        asset=defaultdict(set)
-        gates=defaultdict(Counter)
-        after=defaultdict(Counter)
-        from rc6_signal_contracts import spaced_event_indices
-        fut=defaultdict(Counter)
-        debt=defaultdict(Counter)
-        for a,b,k,action,why,result,code,underlying,block,vector in db.execute("""SELECT d.id,d.decided_at,d.decision_key,d.action,d.reason,g.final_result,g.reason,
-             CASE WHEN d.reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY' AND json_valid(d.features_json) THEN json_extract(d.features_json,'$.observed_signal.action') END,
-             CASE WHEN d.reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY' AND json_valid(d.features_json) THEN json_extract(d.features_json,'$.scanner_opening_block_reason') END,
-             CASE WHEN d.reason IN ('SIGNAL_EVENT_INTERVAL_TOO_SHORT','SIGNAL_EVENT_SPAN_INSUFFICIENT') AND json_valid(d.features_json) THEN json_extract(d.features_json,'$.entry_signal_inputs') END
-            FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON g.decision_key=CASE WHEN d.action='BUY' THEN d.decision_key END
-            WHERE d.id BETWEEN ? AND ? AND (d.id>146717 OR julianday(d.decided_at)>julianday('2026-12-15T19:08:18.548605+00:00')) AND d.source='PRODUCTION_PAPER' AND julianday(d.decided_at) BETWEEN julianday(?) AND julianday(?)""",(lo,top,start,cutoff)):
-            parts=k.split(":",6)
-            f=safe(parts[2]) if len(parts)>=6 else "UNKNOWN"
-            agg[f][safe(action)]+=1
-            if datetime.fromisoformat(b)>=datetime.fromisoformat("2026-12-15T14:30:00+00:00"):after[f][safe(why)]+=1
-            if f=="LETRAS" and len(parts)>=6:
-                ident="_".join(safe(x) for x in parts[1:6])
-                if len(debt)<40 or ident in debt:debt[ident][safe(why)]+=1
-            if f=="FUTUROS" and why in ("SIGNAL_EVENT_INTERVAL_TOO_SHORT","SIGNAL_EVENT_SPAN_INSUFFICIENT"):
-                try:
-                    x=json.loads(vector); contract=x["temporal_contract"];rows=x["price_samples"]
-                    if not rows or not all(z.get('metadata_source')=="A3_VISOR_SEQUENCED" and z.get("asset_class")=="FUTUROS" for z in rows):raise ValueError
-                    if len({tuple(r0[k0] for k0 in ("symbol","asset_class","currency","market","settlement")) for r0 in rows})!=1:raise ValueError
-                    at=datetime.fromisoformat(b)
-                    times=[datetime.fromisoformat(z["source_at"]) for z in rows]
-                    if not all(t<=datetime.fromisoformat(z["received_at"])<=datetime.fromisoformat(z["known_at"])<=at for t,z in zip(times,rows)):raise ValueError
-                    gap=contract["maximum_gap_seconds"]
-                    idx=spaced_event_indices(times,max(contract["scored_event_count"],contract["minimum_samples"]),minimum_gap_seconds=contract["safety_floor_seconds_per_interval"],maximum_gap_seconds=gap)
-                    if (at-times[-1]).total_seconds()>gap:label="STALE"
-                    elif idx and idx[-1]==len(times)-1:label="TEMPORAL_CHAIN"
-                    else:label="NO_CHAIN"
-                    fut[safe(rows[-1]["symbol"])][label]+=1
-                except (ValueError,KeyError,TypeError,AttributeError,IndexError):fut["UNVERIFIED"]["MISSING"]+=1
-            asset[f].add(tuple(parts[1:6]))
-            reason[f][safe(why)]+=1
-            if underlying:outcomes[f][safe(underlying)+"_"+(safe(block) or "NONE")]+=1
-            if action=="BUY":gates[f][(safe(result)or"UNSEEN")+"_"+(safe(code)or"UNKNOWN")]+=1
-        return dict(baseline_run=49623431249,baseline_last_id=146717,edge=stamp(edge[0]),anchor=stamp(anchor[1]),through=cutoff,first_retained=stamp(first[0]) if first else None,last_id=top,lo=lo,
-            futures_spacing=fut,debt=debt,actions=agg,after1130=after,variants={k:len(v) for k,v in asset.items()},observed=outcomes,gate=gates,
-            why={k:v.most_common(20) for k,v in reason.items()})
-    if int(sys.argv[3])==34:observe('strategy_increment',strategy)
-    db.rollback()
-    deadline=time.monotonic()+6
-    def equity_gate():
-        assert db.execute('PRAGMA query_only').fetchone()[0]==1
-        stop=db.execute("SELECT max(id) FROM paper_decisions").fetchone()[0]
-        assert 146717<=stop<=149400
-        head=db.execute("SELECT decided_at FROM paper_decisions WHERE id=142878").fetchone()
-        assert head and datetime.fromisoformat(head[0])<datetime.fromisoformat(start)
-        stats=defaultdict(Counter)
-        data=[]
-        def numbers(d,ks):
-            return {k:str(d[k]) for k in ks.split() if k in d and re.fullmatch(r'-?[0-9]{1,24}(?:[.][0-9]{1,40})?(?:E[+-]?[0-9]{1,2})?',str(d[k]))}
-        gtop=db.execute("SELECT max(id) FROM trade_gate_evaluations").fetchone()[0]
-        low=max(1,gtop-1152)
-        gh=db.execute("SELECT evaluated_at FROM trade_gate_evaluations WHERE id=?",(low,)).fetchone()
-        assert gh and datetime.fromisoformat(gh[0])<datetime.fromisoformat(start)
-        keys=db.execute("""SELECT decision_key FROM trade_gate_evaluations INDEXED BY sqlite_autoindex_trade_gate_evaluations_1
-              WHERE id BETWEEN ? AND ? AND (decision_key LIKE '%:ACCIONES:%' OR decision_key LIKE '%:CEDEARS:%')""",(low,gtop)).fetchall()
-        assert len(keys)<=320
-        for (key,) in keys:
-            drow=db.execute("""SELECT id,decided_at,symbol,action FROM paper_decisions WHERE decision_key=? AND id BETWEEN 142878 AND ?
-                          AND source='PRODUCTION_PAPER' AND julianday(decided_at) BETWEEN julianday(?) AND julianday(?)""",(key,stop,start,now.isoformat())).fetchone()
-            if not drow:continue
-            did,dt,symbol,act=drow
-            parts=key.split(":",6)
-            if len(parts)<6 or parts[2] not in ("ACCIONES","CEDEARS"):continue
-            f=parts[2];stats[f][safe(act)]+=1
-            if act!='BUY':continue
-            assert len(data)<100 and symbol==parts[1]
-            hit=dict(id=did,at=stamp(dt),identity=list(map(safe,parts[1:6])),bound=False)
-            data.append(hit)
-            row=db.execute("""SELECT g.final_result,g.reason,g.detail_json,e.payload_json,e.payload_sha256
-                FROM trade_gate_evaluations g JOIN decision_evidence_snapshots e USING(decision_key)
-                WHERE g.decision_key=? AND g.symbol=? AND g.evaluated_at=?""",(key,symbol,dt)).fetchone()
-            if not row:continue
-            final,reason,detail,raw,sha=row
-            if hashlib.sha256(raw.encode()).hexdigest()!=sha:continue
-            snap=json.loads(raw)
-            qq=snap.get('quote_used') or {}
-            if [qq.get(k) for k in ('symbol','asset_class','settlement','currency','market')]!=parts[1:6]:continue
-            ff=snap.get('inputs_used') or {}; g=json.loads(detail);decision=snap["decision"]
-            if decision.get("final_result")!=final or decision.get("symbol")!=symbol:continue
-            cost=ff.get("economics")or{}
-            kk="risk_budget per_trade_risk_budget qty_by_risk qty_by_cash qty_by_liquidity qty_by_position_cap qty_by_total_cap contract_quantity_step contract_cash_multiplier max_position_pct max_total_exposure_pct"
-            actual=numbers(ff,kk)
-            hit.update(bound=True,result=safe(final),reason=safe(reason),agreement=actual==numbers(g,kk),limits=actual,
-                price=numbers(qq,"ask bid ask_size bid_size"),capital_source=safe(ff.get("risk_capital_source")),
-                concurrent=numbers(ff.get("concurrent_risk_before")or{},"soft_stop_pct soft_stop_budget realized_loss_consumed open_stop_risk remaining_before_candidate"),
-                econ_mode=safe(ff.get('economics_mode') or cost.get('mode')),econ_pass=cost.get('passed') is True,economic=numbers(cost,"net_loss_per_unit net_reward_per_unit full_leg_rate rebated_leg_rate net_reward_risk minimum_net_reward_risk"))
-        return dict(through=now.isoformat(),buy_gate_scan=stats,events=sorted(data,key=lambda v:v["id"]),range_checked=[low,gtop],prior=stamp(gh[0]))
-    observe("equity_gate",equity_gate)
-    db.rollback()
-    deadline=time.monotonic()+3
-    def commitments():
-        from rc6_paper_family_lifecycle import FCI_PARKING_PREFIX
-        assert db.execute("PRAGMA query_only").fetchone()[0]==1
-        lots=[]
-        for symbol,entered,amt,paid,payout in db.execute("""SELECT l.instrument,e.occurred_at,e.amount,p.occurred_at,p.amount
-            FROM paper_family_lifecycle l JOIN paper_family_lifecycle_events e ON e.lifecycle_id=l.lifecycle_id AND e.to_state='SUBSCRIBE_REQUESTED'
-            LEFT JOIN paper_family_lifecycle_events p ON p.lifecycle_id=l.lifecycle_id AND p.to_state='REDEEMED'
-            WHERE l.family='FCI' AND l.currency='ARS' AND l.lifecycle_id GLOB ?
-            ORDER BY e.occurred_at LIMIT 256""",(FCI_PARKING_PREFIX+'*',)):
-            principal=-Decimal(str(amt))
-            assert principal.is_finite() and principal>0
-            lots.append((safe(symbol),datetime.fromisoformat(entered),principal,datetime.fromisoformat(paid) if paid else None,Decimal(str(payout)) if paid else None))
-        assert len(lots)<256
-        def state_as_of(at):
-            opened=[v for v in lots if v[1]<=at and (v[3] is None or v[3]>at)]
-            lost=sum((max(Decimal(0),p-q) for _,_,p,s,q in lots if s and s<=at and s>=datetime.fromisoformat("2026-12-15T03:00:00+00:00")),Decimal(0))
-            return dict(active=len(opened),committed=str(sum((v[2] for v in opened),Decimal(0))),consumed=str(lost))
-        latest=state_as_of(now)
-        latest['commitments']=[dict(instrument=s,entered=e.isoformat(),principal=str(v)) for s,e,v,t,_ in lots if e<=now and (t is None or t>now)]
-        impact=[]
-        for evt in report['equity_gate']['events']:
-            assert evt["bound"] and evt["agreement"] and evt["identity"][3]=="ARS"
-            r=evt.get("concurrent",{})
-            if not r:continue
-            at=datetime.fromisoformat(evt["at"])
-            fci=state_as_of(at);other=Decimal(r['open_stop_risk'])-Decimal(fci["committed"])
-            assert other>=0
-            assert Decimal(r['soft_stop_budget'])-Decimal(r['realized_loss_consumed'])-Decimal(r['open_stop_risk'])==Decimal(r["remaining_before_candidate"])
-            impact.append(dict(id=evt["id"],other_open=str(other),**fci))
-        return dict(asof=now.isoformat(),lots=len(lots),current=latest,impact=impact)
-    observe("commitments",commitments)
-    db.rollback()
-    deadline=time.monotonic()+3
     def p2_clock():
         from di_caucion_cash_sweep_runtime_hf6 import configured_paper_schedule,paper_sweep_enabled
         schedule=configured_paper_schedule(now) or {}
@@ -296,47 +114,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     failure=safe(audit.get("failure")),qualified=len(offers),holds=list(map(safe,holds))[:15],attempts=attempts,
                     open_count=db.execute("select count(*) from paper_cauciones where status='OPEN'").fetchone()[0])
     observe("cash_window",p2_clock)
-    db.rollback()
-    deadline=time.monotonic()+3
-    def equity_tail():
-        # The first 727 plans were audited through the end of #20797.
-        prev=db.execute("SELECT finished_at FROM universe_cycle_metrics WHERE id=20797").fetchone()
-        assert prev and datetime.fromisoformat(prev[0])==datetime.fromisoformat("2026-12-15T19:31:04.990924+00:00")
-        counts=Counter()
-        pairs=Counter()
-        turns=Counter()
-        motives=Counter()
-        scope=Counter()
-        last=20797;last_time=prev[0]
-        deadline_id=20797+350
-        for idx,begin,end,body in db.execute("""SELECT id,started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
-                FROM universe_cycle_metrics WHERE id>20797 ORDER BY id LIMIT 351"""):
-            assert idx<=deadline_id
-            if not end or datetime.fromisoformat(end)>now:break
-            assert idx==last+1
-            last=idx;last_time=end
-            obj=json.loads(body[body.index("{"):])
-            scan=obj["paper_family_scan"]
-            assert (scan["source_sha"],scan["source_tree"])==tuple(sys.argv[1:3])
-            plan=obj["active_plan"]; capacity=obj.get("iol_capacity_cycle") or {}
-            sel=plan['iol_shadow_selection']
-            counts["records"]+=1
-            counts["promoted"]+=int(sel["promoted_slots"])
-            counts["promoted_fresh"]+=int(sel.get("promoted_fresh",0))
-            for k in sel.get('reason_codes',[]):motives[safe(k)]+=1
-            for triplet in capacity.get('pairs',[]):
-                pairs[safe(triplet[0][1])]+=1
-            for item in scan["outcomes"]:
-                key=item.get("identity") or []
-                if len(key)!=5 or key[1] not in ('ACCIONES','CEDEARS','ETFS'):continue
-                turns[safe(item.get("scanner_turn")) or 'NONE']+=1
-            if sel.get('measured_limit'):
-                scope['measured']+=1
-                scope['with_room']+=int(sel["priority_room"]>0)
-                scope['eligible']+=int(sel["eligible_candidates"]>0)
-                scope['both']+=int(sel["eligible_candidates"]>0 and sel["priority_room"]>0)
-        return dict(last=last,at=stamp(last_time),counts=counts,pairs=pairs,turns=turns,motives=motives,scope=scope)
-    observe('equity_tail',equity_tail)
     db.rollback()
     deadline=time.monotonic()+3
     def txar_close():
@@ -416,6 +193,65 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.execute("BEGIN")
     observe("txar_close",txar_close)
     observe("native_funds",native_funds)
+    def fund_dates():
+        from types import SimpleNamespace
+        from rc6_fund_paper_runtime import pending_native_observation,validate_native_lifecycle
+        from rc6_fund_nav_history import nav_attempt
+        from rc6_fixed_income_paper_model import reference_snapshot
+        from rc6_iol_family_reference import fund_daily_read_due
+        assert db.execute('PRAGMA query_only').fetchone()[0]==1
+        cut=datetime.fromisoformat(sys.argv[6]) if sys.argv[6] else now
+        assert cut<=now
+        ref=reference_snapshot(SimpleNamespace(path=path))
+        root=Path(os.environ.get("POROTA_IOL_SHADOW_ROOT",path.parent.parent/"market"))
+        planned=fund_daily_read_due(root=root,db_path=str(path),now=now,pending_only=True)
+        plan={k:(v if type(v) in (int,bool) else safe(v)) for k,v in planned.items()
+              if k in ("due","status","reason","symbol","required_valuation_date","retry_interval_seconds")}
+        def digest_of(obj):
+            return hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
+        rows=db.execute("""SELECT lifecycle_id, instrument, state FROM paper_family_lifecycle
+            WHERE family='FCI' AND (state<>'REDEEMED' OR julianday(updated_at)>=julianday(?))
+            ORDER BY lifecycle_id LIMIT 65""",(cut.isoformat(),)).fetchall()
+        assert len(rows)<=64
+        items=[]
+        prefix=[]
+        for key,sym,st in rows:
+            events=[dict(r) for r in db.execute("""SELECT * FROM paper_family_lifecycle_events
+                      WHERE lifecycle_id=? ORDER BY rowid LIMIT 257""",(key,))]
+            assert 0<len(events)<=256 and events[-1]["to_state"]==st
+            prior=[r for r in events if datetime.fromisoformat(r["occurred_at"])<=cut]
+            assert prior==events[:len(prior)]
+            if prior and prior[-1]["to_state"]!="REDEEMED":
+                prefix.append((key,len(prior),digest_of(prior)))
+            valid=validate_native_lifecycle(db,key,now)
+            assert valid["entry"]["symbol"]==sym and valid["state"]==st
+            opened=events[0]
+            red=next((r for r in events if r['to_state']=='REDEEM_REQUESTED'),None)
+            req=red or opened
+            date=datetime.fromisoformat(req["occurred_at"]).astimezone(TZ).date().isoformat()
+            liab=dict(instrument=sym,detail_json=opened["detail_json"],state=st,
+                      opening_at=opened["occurred_at"],redemption_at=red["occurred_at"] if red else None)
+            pending=pending_native_observation(liab,now,ref)
+            history=ref.get("fci_nav_histories",{}).get(sym)
+            read=ref.get("fci_nav_reads",{}).get(sym)
+            attempt=nav_attempt(read,sym,"ARS",now,history)
+            proof={k:(stamp(v) if k.endswith("_at") else safe(v)) for k,v in attempt.items()
+                if k in ("nav_attempt_at","nav_attempt_valuation_date","nav_attempt_state","nav_attempt_reason","nav_attempt_provider_at")}
+            mark=next((json.loads(r["detail_json"])["mark"] for r in events if r["to_state"]=="NAV_APPLIED"),{})
+            if mark:
+                assert mark["valuation_date"]==datetime.fromisoformat(opened["occurred_at"]).astimezone(TZ).date().isoformat()
+            conf=mark.get("nav_confirmation") or {}
+            items.append(dict(symbol=safe(sym),state=safe(st),requested_day=safe(date),before=len(prior),after=len(events),
+                before_state=safe(prior[-1]['to_state']) if prior else None,
+                attempt=proof,clock=safe(pending.get("obligation_clock")),nav=safe(pending.get("obligation_nav")),
+                due_date=safe(pending.get("redemption_due_date")),applied=safe(mark.get("valuation_date")),
+                known=stamp(mark.get("known_at")),native_time=stamp(mark.get("provider_bar_at")),
+                confirmation=safe(conf.get("match")),first=stamp(conf.get("first_received_at"))))
+        hash_value=digest_of(prefix)
+        return dict(records=items,selected=plan,cut=cut.isoformat(),prior_liabilities=len(prefix),
+                    prior_events=sum(i[1] for i in prefix),sha256=hash_value,
+                    runtime_receipt_match=hash_value==sys.argv[7] if sys.argv[7] else None)
+    observe("fund_dates",fund_dates)
     def exposure_now():
         assert db.execute('PRAGMA query_only').fetchone()[0]==1
         EXPOSURES=(("spot","paper_positions","OPEN"),("caucion","paper_cauciones","OPEN"),("future","paper_future_positions","ACTIVE"))
@@ -594,16 +430,16 @@ def on_host():
         carried={}
         with paper_exit_handoff(ROOT / DB_RELATIVE,current["database"],allow_native_fund_handoff=True,
                                 carried_by_state=carried,read_only=True) as count:
-            payload["handoff"]=dict(state="FLAT_EXCEPT_NATIVE_FUNDS",pending=count,carried=carried)
+            payload["quiet_window_without_successor"]=dict(state="FLAT_EXCEPT_NATIVE_FUNDS",pending=count,carried=carried)
     except Hold as exc:
-        payload["handoff"]=dict(state="HOLD",code=str(exc) if re.fullmatch(r"[A-Z0-9_]{1,110}",str(exc)) else "UNVERIFIED")
+        payload["quiet_window_without_successor"]=dict(state="HOLD",code=str(exc) if re.fullmatch(r"[A-Z0-9_]{1,110}",str(exc)) else "UNVERIFIED")
     except Exception as exc:
-        payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
+        payload["quiet_window_without_successor"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
     payload["schedule"]=scheduler(user,current)
     payload["scheduler_lock_seconds"]=locked_seconds
     for top in (35,):
         result=manager.docker.command_result("container","exec",current["roles"]["observer"],
-               "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=58)
+               "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,CUT,EXPECTED,timeout=58)
         if result.returncode:
             import re as pattern
             positions=pattern.findall(r'File "<string>", line ([0-9]{1,4})',str(result.stderr))
@@ -704,6 +540,8 @@ def main():
     assert coordinates["source_sha"] == "741f9ff2228129bc6b6fef99d8cc7822830c8435" and coordinates["real_orders_sent"] == 0
     assert coordinates["image_id"] == "sha256:73a34180ced00c954f359657ce1b4655375ee51e29feb111258250824bab08da" and coordinates["attempt"]=="49548847414-1"
     from datetime import datetime
+    cut=expected=""
+    source += f"\nCUT={cut!r}\nEXPECTED={expected!r}\n"
     installed=datetime.fromisoformat(coordinates["deployment_phases"]["physical_installation"]["observed_at"]).isoformat()
     source += f"\nINSTALLED={installed!r}\n"
     source += "\ntry:\n print(json.dumps(on_host(), allow_nan=False))\n" \
@@ -726,7 +564,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("exposure_now","latest","exit_check","scheduler","txar_close","native_funds","equity_gate","commitments","cash_window","equity_tail")}
+    required={35:("exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
