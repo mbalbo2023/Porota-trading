@@ -227,9 +227,42 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             hit.update(bound=True,result=safe(final),reason=safe(reason),agreement=actual==numbers(g,kk),limits=actual,
                 price=numbers(qq,"ask bid ask_size bid_size"),capital_source=safe(ff.get("risk_capital_source")),
                 concurrent=numbers(ff.get("concurrent_risk_before")or{},"soft_stop_pct soft_stop_budget realized_loss_consumed open_stop_risk remaining_before_candidate"),
-                economic=numbers(cost,"net_loss_per_unit net_reward_per_unit full_leg_rate rebated_leg_rate net_reward_risk minimum_net_reward_risk"))
+                econ_mode=safe(ff.get('economics_mode') or cost.get('mode')),econ_pass=cost.get('passed') is True,economic=numbers(cost,"net_loss_per_unit net_reward_per_unit full_leg_rate rebated_leg_rate net_reward_risk minimum_net_reward_risk"))
         return dict(through=now.isoformat(),buy_gate_scan=stats,events=sorted(data,key=lambda v:v["id"]),range_checked=[low,gtop],prior=stamp(gh[0]))
     observe("equity_gate",equity_gate)
+    db.rollback()
+    deadline=time.monotonic()+3
+    def commitments():
+        from rc6_paper_family_lifecycle import FCI_PARKING_PREFIX
+        assert db.execute("PRAGMA query_only").fetchone()[0]==1
+        lots=[]
+        for symbol,entered,amt,paid,payout in db.execute("""SELECT l.instrument,e.occurred_at,e.amount,p.occurred_at,p.amount
+            FROM paper_family_lifecycle l JOIN paper_family_lifecycle_events e ON e.lifecycle_id=l.lifecycle_id AND e.to_state='SUBSCRIBE_REQUESTED'
+            LEFT JOIN paper_family_lifecycle_events p ON p.lifecycle_id=l.lifecycle_id AND p.to_state='REDEEMED'
+            WHERE l.family='FCI' AND l.currency='ARS' AND l.lifecycle_id GLOB ?
+            ORDER BY e.occurred_at LIMIT 256""",(FCI_PARKING_PREFIX+'*',)):
+            principal=-Decimal(str(amt))
+            assert principal.is_finite() and principal>0
+            lots.append((safe(symbol),datetime.fromisoformat(entered),principal,datetime.fromisoformat(paid) if paid else None,Decimal(str(payout)) if paid else None))
+        assert len(lots)<256
+        def state_as_of(at):
+            opened=[v for v in lots if v[1]<=at and (v[3] is None or v[3]>at)]
+            lost=sum((max(Decimal(0),p-q) for _,_,p,s,q in lots if s and s<=at and s>=datetime.fromisoformat("2026-12-15T03:00:00+00:00")),Decimal(0))
+            return dict(active=len(opened),committed=str(sum((v[2] for v in opened),Decimal(0))),consumed=str(lost))
+        latest=state_as_of(now)
+        latest['commitments']=[dict(instrument=s,entered=e.isoformat(),principal=str(v)) for s,e,v,t,_ in lots if e<=now and (t is None or t>now)]
+        impact=[]
+        for evt in report['equity_gate']['events']:
+            assert evt["bound"] and evt["agreement"] and evt["identity"][3]=="ARS"
+            r=evt.get("concurrent",{})
+            if not r:continue
+            at=datetime.fromisoformat(evt["at"])
+            fci=state_as_of(at);other=Decimal(r['open_stop_risk'])-Decimal(fci["committed"])
+            assert other>=0
+            assert Decimal(r['soft_stop_budget'])-Decimal(r['realized_loss_consumed'])-Decimal(r['open_stop_risk'])==Decimal(r["remaining_before_candidate"])
+            impact.append(dict(id=evt["id"],other_open=str(other),**fci))
+        return dict(asof=now.isoformat(),lots=len(lots),current=latest,impact=impact)
+    observe("commitments",commitments)
     db.rollback()
     deadline=time.monotonic()+3
     def exposure_now():
@@ -540,7 +573,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={34:("exposure_now","latest","exit_check","scheduler","cohort","strategy_increment","equity_gate")}
+    required={34:("exposure_now","latest","exit_check","scheduler","cohort","strategy_increment","equity_gate","commitments")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
