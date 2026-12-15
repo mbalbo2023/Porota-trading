@@ -1,4 +1,4 @@
-name: RC6 297 before promotion · FCI, clocks and bond horizons READ_ONLY
+name: RC6 297 matched bond horizons · reuse the pinned snapshot READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

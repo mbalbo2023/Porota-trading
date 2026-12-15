@@ -553,73 +553,70 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         def dt(value):return aware_datetime(value)
         frames=(10,15,20,25,30,45,60)
         out=[]
-        db.execute("BEGIN")
-        try:
-            for p in db.execute("""SELECT p.* FROM paper_positions p JOIN paper_exit_intents x USING(paper_id)
-                WHERE p.rowid>(SELECT max(rowid)-256 FROM paper_positions)
-                    AND p.source='PRODUCTION_PAPER' AND p.asset_class='BONOS'
-                    AND p.currency='ARS' AND p.status='CLOSED' AND p.closed_at>=? AND p.closed_at<?
-                    AND x.cause='MAX_HOLD_PAPER' ORDER BY p.opened_at LIMIT 9""",(start,end)):
-                result=dict(symbol=safe(p['symbol']),opened=stamp(p['opened_at']))
-                out.append(result)
-                rows=list(sale_rows_checked(db,p["paper_id"]))
-                assert len(rows)==1
-                sale=rows[0]
-                f=json.loads(p['features_json'])
-                plan=f['fixed_income_exit_plan']
-                key=(p['symbol'],p['asset_class'],p['market'],p['currency'],p['settlement'])
-                contract=contract_from_metadata(key[0],key[1],f["financial_contract"])
-                assert tuple(plan['identity'])==key==tuple(contract.key) and plan['model_policy_sha256']==policy_digest()
-                at=dt(f['fixed_income_runtime_evidence']['decision_at'])
-                assert dt(plan["exit_at"])==at+timedelta(minutes=30)
-                receipt=json.loads(sale['result_json'])
-                broker=object.__new__(PaperBroker)
-                broker.slippage=Decimal(receipt["fee_evidence"]["slippage"])
-                qty=Decimal(sale['nominal'])
-                factor=contract.cash_multiplier*qty
-                assert Decimal(0)<=broker.slippage<Decimal(1) and qty>0 and factor>0
-                entry=Decimal(p['entry_price'])
-                purchase_fee=Decimal(sale['allocated_entry_cost'])
-                costs=paper_cost_contract(key[1],key[3],at,symbol=key[0],market=key[2],settlement=key[4])
-                def value(bid,t):
-                    price=broker._spot_fill_price(bid,side="SELL",contract=contract,at=t)
-                    fee=costs.leg_cost(factor*price,decision_at=t)
-                    return factor*(price-entry)-purchase_fee-fee
-                base=value(Decimal(receipt["book_evidence"]["bid"]),dt(sale["applied_at"]))
-                assert base==Decimal(sale["net_pnl"])
-                result.update(reconciled=True,actual_net=str(base),minutes={})
-                for minutes in frames:
-                    target=at+timedelta(minutes=minutes)
-                    upper=target+timedelta(seconds=120)
-                    seen=0;first=None;mark={"state":"MISSING"}
-                    result['minutes'][minutes]=mark
-                    for r in db.execute("""SELECT observed_at,book_at,bid,ask,bid_size,ask_size
-                          FROM market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd
-                          WHERE julianday(observed_at) BETWEEN julianday(?) AND julianday(?)
-                          AND symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?
-                          AND source='PRODUCTION_PAPER' AND metadata_source='IOL_REST'
-                          ORDER BY julianday(observed_at),id LIMIT 129""",(target.isoformat(),upper.isoformat(),*key)):
-                        seen+=1
-                        if seen>128:
-                            mark["state"]="ROW_LIMIT"
-                            break
-                        if not r['book_at']:continue
-                        t=dt(r["observed_at"]);origin=dt(r['book_at'])
-                        if not (target<=origin<=t<=upper and byma_paper_spot_phase(t)=="OPEN"):continue
-                        bid,ask,bs,az=(Decimal(r[k]) for k in ('bid','ask','bid_size','ask_size'))
-                        if not (0<bid<=ask and bs*Decimal("0.10")>=qty and az>0):continue
-                        if first is None:
-                            first=t
-                            mark['state']='ONE_BOOK'
-                            continue
-                        if origin<=first:continue
-                        net=value(bid,t)
-                        mark.update(state="SHADOW_QUOTE",net=str(net),delta=str(net-base),
-                                    wait_s=round((t-target).total_seconds(),3))
+        assert db.in_transaction
+        for p in db.execute("""SELECT p.* FROM paper_positions p JOIN paper_exit_intents x USING(paper_id)
+            WHERE p.rowid>(SELECT max(rowid)-256 FROM paper_positions)
+                AND p.source='PRODUCTION_PAPER' AND p.asset_class='BONOS'
+                AND p.currency='ARS' AND p.status='CLOSED' AND p.closed_at>=? AND p.closed_at<?
+                AND x.cause='MAX_HOLD_PAPER' ORDER BY p.opened_at LIMIT 9""",(start,end)):
+            result=dict(symbol=safe(p['symbol']),opened=stamp(p['opened_at']))
+            out.append(result)
+            rows=list(sale_rows_checked(db,p["paper_id"]))
+            assert len(rows)==1
+            sale=rows[0]
+            f=json.loads(p['features_json'])
+            plan=f['fixed_income_exit_plan']
+            key=(p['symbol'],p['asset_class'],p['market'],p['currency'],p['settlement'])
+            contract=contract_from_metadata(key[0],key[1],f["financial_contract"])
+            assert tuple(plan['identity'])==key==tuple(contract.key) and plan['model_policy_sha256']==policy_digest()
+            at=dt(f['fixed_income_runtime_evidence']['decision_at'])
+            assert dt(plan["exit_at"])==at+timedelta(minutes=30)
+            receipt=json.loads(sale['result_json'])
+            broker=object.__new__(PaperBroker)
+            broker.slippage=Decimal(receipt["fee_evidence"]["slippage"])
+            qty=Decimal(sale['nominal'])
+            factor=contract.cash_multiplier*qty
+            assert Decimal(0)<=broker.slippage<Decimal(1) and qty>0 and factor>0
+            entry=Decimal(p['entry_price'])
+            purchase_fee=Decimal(sale['allocated_entry_cost'])
+            costs=paper_cost_contract(key[1],key[3],at,symbol=key[0],market=key[2],settlement=key[4])
+            def value(bid,t):
+                price=broker._spot_fill_price(bid,side="SELL",contract=contract,at=t)
+                fee=costs.leg_cost(factor*price,decision_at=t)
+                return factor*(price-entry)-purchase_fee-fee
+            base=value(Decimal(receipt["book_evidence"]["bid"]),dt(sale["applied_at"]))
+            assert base==Decimal(sale["net_pnl"])
+            result.update(reconciled=True,actual_net=str(base),minutes={})
+            for minutes in frames:
+                target=at+timedelta(minutes=minutes)
+                upper=target+timedelta(seconds=120)
+                seen=0;first=None;mark={"state":"MISSING"}
+                result['minutes'][minutes]=mark
+                for r in db.execute("""SELECT observed_at,book_at,bid,ask,bid_size,ask_size
+                      FROM market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd
+                      WHERE julianday(observed_at) BETWEEN julianday(?) AND julianday(?)
+                      AND symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?
+                      AND source='PRODUCTION_PAPER' AND metadata_source='IOL_REST'
+                      ORDER BY julianday(observed_at),id LIMIT 129""",(target.isoformat(),upper.isoformat(),*key)):
+                    seen+=1
+                    if seen>128:
+                        mark["state"]="ROW_LIMIT"
                         break
-                    mark["read"]=seen
-        finally:
-            db.rollback()
+                    if not r['book_at']:continue
+                    t=dt(r["observed_at"]);origin=dt(r['book_at'])
+                    if not (target<=origin<=t<=upper and byma_paper_spot_phase(t)=="OPEN"):continue
+                    bid,ask,bs,az=(Decimal(r[k]) for k in ('bid','ask','bid_size','ask_size'))
+                    if not (0<bid<=ask and bs*Decimal("0.10")>=qty and az>0):continue
+                    if first is None:
+                        first=t
+                        mark['state']='ONE_BOOK'
+                        continue
+                    if origin<=first:continue
+                    net=value(bid,t)
+                    mark.update(state="SHADOW_QUOTE",net=str(net),delta=str(net-base),
+                                wait_s=round((t-target).total_seconds(),3))
+                    break
+                mark["read"]=seen
         return dict(scope="FIXED_HORIZON_TWO_BOOK_MARK_ONLY",entry_authority=False,assumed_vn=True,
                     assumed_participation="0.10",wait_cap_s=120,real_orders_sent=0,positions=out)
     if int(sys.argv[3])==44:observe("bond_study",study_bond_horizons)
@@ -1783,7 +1780,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [34,44,37,36,41,3,0,43]:
+        for top in [34,44]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
