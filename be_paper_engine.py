@@ -1118,6 +1118,7 @@ class PaperBroker:
                  intraday_fee_rebate=None, admission_guard=None, market_sale_witness=None):
         self.store = store
         self.a3_future_feed = None
+        self._exit_shadow_pending = {}
         self.admission_guard = admission_guard
         self.market_sale_witness = market_sale_witness
         self.initial_cash = D(initial_cash)
@@ -2606,10 +2607,12 @@ class PaperBroker:
                 evaluate_when_blocked=evaluate_when_blocked)
         if self._maybe_close(q):
             if scanner_receipt is not None:
+                self._exit_shadow_pending.pop((q.symbol, q.asset_class, q.market, q.currency, q.settlement), None)
                 scanner_receipt["decision_state"] = "EXIT_HANDLED"
             return
         if self.store.open_position(q.symbol):
             if scanner_receipt is not None:
+                self._exit_shadow_pending.pop((q.symbol, q.asset_class, q.market, q.currency, q.settlement), None)
                 scanner_receipt["decision_state"] = "POSITION_ALREADY_OPEN"
             return
         if observation_only or (not allow_new_openings and not evaluate_when_blocked):
@@ -2618,6 +2621,9 @@ class PaperBroker:
                                               observed_signal=signal,
                                               scanner_opening_block_reason=scanner_opening_block_reason,
                                               scanner_receipt=scanner_receipt)
+            if scanner_receipt is not None and self._exit_shadow_pending:
+                from rc6_exit_signal_shadow import follow
+                follow(self._exit_shadow_pending, q, scanner_receipt, {}, funded=False)
             return
         action, score, reason, features = self.decide(q)
         signal_strategy = STRATEGY_VERSION
@@ -2636,8 +2642,16 @@ class PaperBroker:
         features["native_decision_key"] = key
         persisted = self.store.record_decision(key, q, action, score, reason, features)
         self._scanner_decision_receipt(scanner_receipt, key, persisted, action, features)
-        if not persisted:
-            return
+        if persisted:
+            self._finish_paper_decision(q, key, action, score, reason, features,
+                                        allow_new_openings, opening_block_reason)
+        if scanner_receipt is not None and (self._exit_shadow_pending or "exit_signal_shadow" in features):
+            from rc6_exit_signal_shadow import follow
+            follow(self._exit_shadow_pending, q, scanner_receipt, features,
+                   funded=allow_new_openings and not opening_block_reason)
+
+    def _finish_paper_decision(self, q, key, action, score, reason, features,
+                               allow_new_openings, opening_block_reason):
         self.store.event("DECISION_PAPER", f"{q.symbol} {action}: {reason}")
         if action == "BUY":
             if not allow_new_openings:

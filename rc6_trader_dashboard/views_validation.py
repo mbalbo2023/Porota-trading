@@ -84,6 +84,7 @@ EVIDENCE_LABELS = {
 }
 CONTEXT_LABELS = {
     "iol_coverage": "Cobertura de la rotación IOL SHADOW",
+    "catalog_before_install": "Evaluación de catálogo anterior a la instalación",
     "market_profile": "Perfil de mercado instalado",
     "preopen": "Preapertura de históricos",
     "postclose": "Publicación de la fuente al cierre",
@@ -92,10 +93,37 @@ CONTEXT_LABELS = {
     "daily_review": "Revisión de la rueda",
 }
 SCOPES = {"LOCAL_RUNTIME": "Lectura local de runtime", "INSTALLATION": "Al instalar el release",
+          "CATALOG_REVIEW": "Revisión de fichas del catálogo",
           "POLICY": "Política", "IOL_SHADOW": "IOL SHADOW", "PREOPEN": "Preapertura",
           "IOL_CERTIFIED_DAILY_PUBLICATION": "Publicación diaria certificada de IOL",
           "NATIVE_IOL_SYMBOL_MARKET_DAILY": "Series diarias nativas IOL por símbolo y mercado; liquidación sin publicar",
           "BOUNDED_PPI_FULL_KEY_HISTORY_BATCH_ONLY": "Lote acotado de históricos PPI por clave exacta"}
+
+
+def _iol_gaps(check):
+    """Use the producer's disjoint counts. Older receipts only explain part of the total."""
+    labels = {"PREVIOUS": "anteriores a la generación o fecha de publicación", "ABSENT": "sin fila",
+              "DUPLICATE": "con clave duplicada", "SOURCE": "con otro origen",
+              "CAPTURE_CLOCK": "sin reloj de captura válido", "UNAVAILABLE": "sin respuesta disponible",
+              "SOURCE_CLOCK": "sin reloj de origen válido", "PRICE": "sin precio válido",
+              "IDENTITY": "sin identidad acreditada"}
+    total = check.get("missing_keys")
+    if type(total) is not int or total < 0:
+        return "Falta el total de solicitudes sin observación válida."
+    groups = check.get("missing_by_reason")
+    if "missing_by_reason" not in check:
+        groups = {"PREVIOUS": check.get("previous_keys", 0), "DUPLICATE": check.get("ambiguous_keys", 0),
+                  "IDENTITY": check.get("unresolved_keys", 0)}
+    if (not projection.dynamic.iol_exclusions_reconcile(check)
+            or not isinstance(groups, dict) or not groups.keys() <= labels.keys()
+            or any(type(n) is not int or n < 0 for n in groups.values()) or sum(groups.values()) > total):
+        return "El desglose de causas no concilia con el total de solicitudes pendientes."
+    summary = [f"{total} sin observación válida"]
+    summary.extend(f"{groups[key]} {label}" for key, label in labels.items() if groups.get(key))
+    remaining = total - sum(groups.values())
+    if remaining:
+        summary.append(f"{remaining} sin desglose en este recibo")
+    return " · ".join(summary)
 
 
 def _evidence_item(name, check, kind, *, key=None):
@@ -142,11 +170,8 @@ def _evidence_item(name, check, kind, *, key=None):
         if check.get("previous_report"):
             fields_html.append(f"Informe anterior {check['previous_report']}")
     if kind.endswith("context") and key == "iol_coverage" and type(check.get("target")) is int:
-        fields_html.extend((f"{check.get('missing_keys', 0)} claves programadas sin observación válida en esta generación",
-                            f"{check.get('extra_keys', 0)} claves fuera de alcance",
-                            f"{check.get('previous_keys', 0)} anteriores de la lista programada",
-                            f"{check.get('ambiguous_keys', 0)} claves programadas ambiguas",
-                            f"{check.get('unresolved_keys', 0)} claves sin familia o moneda acreditada",
+        fields_html.extend((_iol_gaps(check),
+                            f"{check['extra_keys']} claves fuera de alcance" if type(check.get('extra_keys')) is int else None,
                             f"Generación {check.get('generation', '')} desde {clock_text(check.get('generation_started_at'))}",
                             check.get("universe_source")))
     scope = check.get("scope")

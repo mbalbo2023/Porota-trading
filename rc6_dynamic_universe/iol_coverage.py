@@ -153,6 +153,17 @@ def scanner_turns(outcomes, plan):
                     counts["EXIT_SHADOW_SECTOR_" + (state if state in ("FAIL", "PASS") else "UNVERIFIED")] += 1
             else:
                 counts["EXIT_SHADOW_UNVERIFIED"] += 1
+        # A second native signal is an attribute of the existing turn, not
+        # another decision, an admission or a fill. Ignore partial receipts.
+        link = row.get("exit_shadow_recovery")
+        if (isinstance(link, dict) and link.get("mode") == "SHADOW"
+                and link.get("entry_authority") is False and link.get("decision_effect") == "NONE"
+                and link.get("state") == "SIGNAL_REOBSERVED" and link.get("reader_heartbeat_at")
+                and link.get("gateway_generation") and link.get("prior_decision_key")
+                and turn == "ENTRY_EVALUATION" and row.get("read_started") is True
+                and row.get("decision_state") == "RECORDED" and row.get("action") == "BUY"
+                and row.get("decision_key") and row["decision_key"] != link["prior_decision_key"]):
+            counts["EXIT_SHADOW_REOBSERVED"] += 1
         for name, present in (("DECISIONS", row.get("decision_state") == "RECORDED"),
                               ("OBSERVED_BUY", row.get("observed_action") == "BUY"),
                               ("NATIVE_BUY", row.get("action") == "BUY"),

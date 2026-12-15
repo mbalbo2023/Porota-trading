@@ -1,4 +1,6 @@
 """Separate experiment participation from measured signal cohorts."""
+from datetime import date
+
 from .components import clock_text, e, notice
 from .datasets import _lab_cut, _signal_lab_rows
 
@@ -7,6 +9,34 @@ def _count(v):
     if type(v) is not int or v < 0:
         raise ValueError("EXPERIMENT_COUNT_UNVERIFIED")
     return v
+
+
+def _history(entry):
+    if "session_history" not in entry:
+        return ""
+    from rc6_shadow_runtime.entry_signals import MAX_HISTORY_SESSIONS, checked_session_history
+
+    data = checked_session_history(entry["session_history"], entry["registered"], entry["as_of"])
+    if data is None:
+        return notice("El recuento por rueda no concilia con el total publicado.")
+    html = "<h3>Resultados por rueda</h3>"
+    html += (f"<p>{data['active']} casos en seguimiento. El laboratorio conserva el recuento de casos "
+             f"finalizados de las últimas {MAX_HISTORY_SESSIONS} ruedas con actividad.</p>")
+    if data["prior_retired"]:
+        html += f"<p>{data['prior_retired']} casos anteriores sin desglose histórico.</p>"
+    if data["expired"]:
+        html += f"<p>{data['expired']} casos fuera del período conservado.</p>"
+    for key, row in sorted(data["sessions"].items(), reverse=True):
+        title = date.fromisoformat(key).strftime("%d/%m/%Y")
+        html += (f"<h4>{title} · {row['cases']} casos finalizados</h4>"
+                 f"<p>{row['scored']} de {row['evaluations']} evaluaciones con puntaje.</p><ul>")
+        for horizon, counts in sorted(row["horizons"].items(), key=lambda x: int(x[0])):
+            seconds = int(horizon)
+            span = f"{seconds // 60} min" if not seconds % 60 else f"{seconds} s"
+            html += (f"<li>{span} · {counts['measured']} con medición · {counts['outside']} fuera de horario"
+                     f" · {counts['missing']} sin cotización posterior válida</li>")
+        html += "</ul>"
+    return html + "<p>Para el detalle, el laboratorio selecciona ejemplos de cada hora de la rueda (ART).</p>"
 
 
 def _groups(data):
@@ -57,6 +87,7 @@ def render_experiments(p):
         if not groups:
             panel += "<p>Para medir un resultado se necesita una variante evaluada y una cotización posterior válida en su horizonte.</p>"
         data = lab.get("experiment_coverage")
+        panel += _history(lab)
         panel += _groups(data) if data is not None else notice("La publicación anterior no incluye el desglose de casos por evaluador.")
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
         panel += notice("El desglose de experimentos no concilia con el total publicado.")

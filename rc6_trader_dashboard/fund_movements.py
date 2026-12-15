@@ -15,6 +15,39 @@ STATES = {
 }
 
 
+def _rejected_nav(attempt, key, event_at, now):
+    """Use only a failed read of this cycle's exact subscription or redemption date."""
+    from bs_instrument_contracts import aware_datetime
+    from co_market_sessions_hf6 import byma_eod_publication_floor
+    from rc6_fund_nav_history import NAV_CLOCK_REJECTED, SAME_DAY_NAV_CONFLICT
+    from rc6_iol_daily_bar import MAX_DAILY_SOURCE_ROWS
+
+    try:
+        day = aware_datetime(event_at).astimezone(TZ).date()
+        floor = byma_eod_publication_floor(day)
+        reason = attempt.get("nav_attempt_reason")
+        if ((attempt.get("lifecycle_id"), attempt.get("nav_attempt_valuation_date"),
+             attempt.get("nav_attempt_stage"), attempt.get("nav_attempt_state")) !=
+                (key, day.isoformat(), "DAILY_BARS", "READ_FAILED")
+                or reason not in (NAV_CLOCK_REJECTED, SAME_DAY_NAV_CONFLICT)
+                or not floor <= aware_datetime(attempt["nav_attempt_at"]) <= now):
+            return ""
+        when = floor.strftime("%d/%m a las %H:%M ART")
+        count = attempt.get("nav_attempt_preliminary_rows")
+        if type(count) is int and 0 < count <= MAX_DAILY_SOURCE_ROWS:
+            return f"Los {count} registros de IOL son anteriores al horario de publicación del {when}." if count > 1 else (
+                f"El único registro de IOL es anterior al horario de publicación del {when}.")
+        if reason == SAME_DAY_NAV_CONFLICT:
+            return f"IOL informó cuotapartes incompatibles para el {day:%d/%m}."
+        if "nav_attempt_provider_at" in attempt:
+            native = aware_datetime(attempt["nav_attempt_provider_at"]).astimezone(TZ)
+            if native.date() == day and native < floor:
+                return f"El dato de IOL de las {native:%H:%M:%S} ART es anterior al horario de publicación del {when}."
+        return f"La hora de origen de IOL no acredita el cierre del {day:%d/%m}."
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return ""
+
+
 def _movement(p, item, attempts):
     from rc6_fund_paper_runtime import validate_native_lifecycle, _native_redemption_schedule
     db = p.store.connection
@@ -52,7 +85,8 @@ def _movement(p, item, attempts):
                           ("Efectivo acreditado", number(events[-1]["amount"]) + " ARS"),
                           ("Resultado realizado", number(result["realized"]) + " ARS")])
         elif state == "REDEEM_REQUESTED":
-            text = "Espera la cuotaparte exacta de la fecha solicitada."
+            rejected = _rejected_nav(attempts.get(symbol, {}), key, request["occurred_at"], p.now)
+            text = rejected or "Espera la cuotaparte exacta de la fecha solicitada."
             if p.now.astimezone(TZ).date().isoformat() < due:
                 text = f"Espera la fecha prevista del {due} a partir de las {result['entry']['paper_policy']['settlement_hhmm']} ART."
             elif attempts.get(symbol, {}).get("code") == "FCI_NATIVE_PAPER_REDEMPTION_WAITING_WINDOW":
@@ -62,8 +96,9 @@ def _movement(p, item, attempts):
             hint = "Espera el valor de la cuotaparte de la fecha de suscripción."
             if attempts.get(symbol, {}).get("nav_attempt_state") == "READ_FAILED":
                 hint = "La consulta de IOL no entregó un valor diario verificable. Se conserva el importe comprometido."
-            if attempts.get(symbol, {}).get("nav_attempt_reason") == "FCI_DAILY_NAV_PROVENANCE_INVALID":
-                hint = "La hora informada por IOL no acredita una cuotaparte de cierre. Se conserva el importe comprometido."
+            rejected = _rejected_nav(attempts.get(symbol, {}), key, opened["occurred_at"], p.now)
+            if rejected:
+                hint = rejected + " Se conserva el importe comprometido."
             lines.append(("Pendiente", hint))
         lines.append(("Secuencia", " → ".join(STATES[v["to_state"]] for v in events)))
     except (ArithmeticError, KeyError, IndexError, TypeError, ValueError, OSError, sqlite3.Error):

@@ -59,6 +59,8 @@ FUTURE_MILESTONES = frozenset({"M10", "M11"})
 IOL_CACHE = "market/iol_shadow_latest.json"
 IOL_REVIEW = "iol_shadow_validation_latest.json"
 IOL_REVIEW_SCHEMA = "rc6.iol-shadow-validation.v1"
+IOL_EXCLUSIONS = frozenset({"PREVIOUS", "ABSENT", "DUPLICATE", "SOURCE", "CAPTURE_CLOCK",
+                            "UNAVAILABLE", "SOURCE_CLOCK", "PRICE", "IDENTITY"})
 _SIZE_LIMIT = 48 * 1024**2
 _ART = ZoneInfo("America/Argentina/Buenos_Aires")
 
@@ -163,54 +165,79 @@ def iol_coverage_from_payload(payload, *, now, release):
     recorded_release = recorded_release if isinstance(recorded_release, dict) else {}
     installed = instant(release.get("recorded_at"))
     publication_day = published.astimezone(_ART).date()
-    active = bool(installed and started >= installed
-                  and publication_day == now.astimezone(_ART).date()
-                  and all(recorded_release.get(key) and recorded_release[key] == release.get(key) for key in IDENTITY))
+    unbound = [key for key in IDENTITY if not recorded_release.get(key) or recorded_release[key] != release.get(key)]
+    active = bool(installed and started >= installed and publication_day == now.astimezone(_ART).date() and not unbound)
     scope = {(symbol, market, term) for symbol in scheduled}
     keys = Counter((row.get("symbol"), row.get("market"), row.get("term"))
                    for row in rows if isinstance(row, dict)
                    and all(isinstance(row.get(k), str) and row[k] for k in ("symbol", "market", "term")))
-    valid, aged, unresolved = set(), set(), set()
+    # Each scheduled key has one outcome. Extra symbols never compensate for
+    # gaps. Count a duplicate once, before examining the content of either row.
+    gaps = Counter(ABSENT=len(scope - keys.keys()), DUPLICATE=sum(keys[k] > 1 for k in scope))
+    valid = 0
     last_capture = None
     for row in rows:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("symbol", "market", "term")):
             continue
         key = (row["symbol"], row["market"], row["term"])
-        if key not in scope or keys[key] != 1 or row.get("source") != IOL_REST:
+        if key not in scope or keys[key] != 1:
+            continue
+        if row.get("source") != IOL_REST:
+            gaps["SOURCE"] += 1
             continue
         captured = instant(row.get("captured_at"))
         # The same rotation may continue across trading days. Republishing
         # its cache does not turn a prior-day response into today's IOL read.
         if captured and (captured < started or captured.astimezone(_ART).date() < publication_day):
-            aged.add(key)
+            gaps["PREVIOUS"] += 1
             continue
         quote = row.get("quote")
         native = instant(quote.get("provider_observed_at")) if isinstance(quote, dict) else None
         last = quote.get("last") if isinstance(quote, dict) else None
-        if (captured and native and started <= captured <= published and native <= captured
-                and row.get("state") == "READY" and type(last) in (int, float)
-                and math.isfinite(last) and last > 0):
+        if not captured or captured > published:
+            gaps["CAPTURE_CLOCK"] += 1
+        elif row.get("state") != "READY":
+            gaps["UNAVAILABLE"] += 1
+        elif not native or native > captured:
+            gaps["SOURCE_CLOCK"] += 1
+        elif type(last) not in (int, float) or not math.isfinite(last) or last <= 0:
+            gaps["PRICE"] += 1
+        else:
             try:
                 _canonical_identity(row)
             except ValueError:
-                unresolved.add(key)
+                gaps["IDENTITY"] += 1
                 continue
-            valid.add(key)
+            valid += 1
             if last_capture is None or captured > last_capture:
                 last_capture = captured
     evidence = criterion("OBSERVADO" if active else "STALE", source=f"{IOL_REST} · {IOL_CACHE}",
                          observed_at=published, release=recorded_release,
                          detail="Solicitudes IOL por símbolo, mercado y plazo con familia y moneda observadas. La autoridad de identidad, calendario y settlement se acreditan por variante.",
                          scope="IOL_SHADOW")
-    evidence.update(observed=len(valid), target=count,
+    evidence.update(observed=valid, target=count,
                     last_capture_at=last_capture.isoformat() if last_capture else None,
-                    missing_keys=len(scope - valid),
-                    extra_keys=len(set(keys) - scope), previous_keys=len(aged),
-                    ambiguous_keys=sum(keys[key] > 1 for key in scope),
-                    unresolved_keys=len(unresolved),
+                    missing_keys=count - valid, missing_by_reason=dict(+gaps), unbound_release_fields=unbound,
+                    extra_keys=len(set(keys) - scope), previous_keys=gaps["PREVIOUS"],
+                    ambiguous_keys=gaps["DUPLICATE"], unresolved_keys=gaps["IDENTITY"],
                     generation_started_at=started.isoformat(), generation=progress["cycle_id"],
                     universe_source=progress.get("universe_source"))
     return evidence
+
+
+def iol_exclusions_reconcile(coverage):
+    """A versioned breakdown must account for every scheduled key exactly once."""
+    if "missing_by_reason" not in coverage:
+        return True  # Older compacts did not publish the full breakdown.
+    groups = coverage["missing_by_reason"]
+    return (isinstance(groups, dict) and groups.keys() <= IOL_EXCLUSIONS
+            and all(type(n) is int and n > 0 for n in groups.values())
+            and all(type(coverage.get(k)) is int and coverage[k] >= 0
+                    for k in ("missing_keys", "observed", "target", "previous_keys", "ambiguous_keys", "unresolved_keys"))
+            and sum(groups.values()) == coverage["missing_keys"] == coverage["target"] - coverage["observed"]
+            and groups.get("PREVIOUS", 0) == coverage["previous_keys"]
+            and groups.get("DUPLICATE", 0) == coverage["ambiguous_keys"]
+            and groups.get("IDENTITY", 0) == coverage["unresolved_keys"])
 
 
 def iol_read_check(coverage, safety, release, now):
@@ -237,6 +264,29 @@ def iol_read_check(coverage, safety, release, now):
     published = instant(coverage.get("observed_at"))
     start = instant(coverage.get("generation_started_at"))
     read_at = instant(coverage.get("last_capture_at"))
+    if not iol_exclusions_reconcile(coverage):
+        return criterion("NO_VERIFICADO", detail="El desglose de exclusiones IOL no concilia con el universo programado.")
+    unbound = coverage.get("unbound_release_fields", [])
+    if coverage.get("status") == "STALE" or unbound != []:
+        causes = []
+        if published and published.astimezone(_ART).date() != now.astimezone(_ART).date():
+            causes.append("publicación de otra fecha ART")
+        if any(coverage.get(field) and coverage[field] != release.get(key)
+               for field, key in (("deployment_sha", "deployment_sha"), ("source_sha", "candidate_sha"))):
+            causes.append("recibo de otra versión")
+        if start and installed and start < installed:
+            causes.append("generación iniciada antes de instalar esta versión")
+        labels = {"candidate_sha": "fuente", "candidate_tree_sha": "árbol", "deployment_sha": "despliegue",
+                  "image_id": "imagen", "download_receipt_sha256": "recibo de descarga"}
+        if isinstance(unbound, list) and (fields := [title for key, title in labels.items() if key in unbound]):
+            causes.append("sin coincidencia de " + ", ".join(fields))
+        reason = ", ".join(causes) or "sin vínculo vigente entre la generación y esta instalación"
+        return criterion("NO_VERIFICADO", detail=f"Lectura IOL vencida. Motivo registrado · {reason}. "
+                         "Falta una captura válida de la generación actual con los controles PAPER del mismo corte.")
+    if (coverage.get("status") == "OBSERVADO" and bound(coverage)
+            and type(observed) is int and observed == 0 and type(target) is int and target > 0):
+        return criterion("NO_VERIFICADO", detail=f"La rotación IOL acredita 0 de {target} solicitudes. "
+                         "El detalle de cobertura separa las causas de exclusión.")
     if (coverage.get("status") != "OBSERVADO" or coverage.get("scope") != "IOL_SHADOW"
             or coverage.get("source") != f"{IOL_REST} · {IOL_CACHE}" or not bound(coverage)
             or not start or not read_at or not installed <= start <= read_at <= published

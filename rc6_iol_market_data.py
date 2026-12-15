@@ -174,17 +174,27 @@ def _best_level(levels, *, bid):
     return price, size
 
 
-def _book_unit(depth, bid, ask):
-    """A provider size label, never a default derived from asset class or lot."""
+def _book_unit_result(depth, bid, ask):
+    """Preserve the reason an exact top of book lacks an explicit size basis."""
     units = []
     for name, price in (("bids", bid), ("asks", ask)):
         level = next(row for row in depth[name] if _positive(row["price"]) == price)
-        values = [str(row["size_unit"]).upper() for row in (depth, level) if "size_unit" in row]
-        if not values or len(set(values)) != 1:
-            return None
-        units.append(values[0])
-    if units[0] == units[1] and units[0] in {"SHARES", "UNITS"}:
-        return units[0]
+        values = {str(row["size_unit"]).upper() for row in (depth, level) if "size_unit" in row}
+        if len(values) > 1:
+            return None, "IOL_UNIT_CONFLICT"
+        units.extend(values)
+    if len(units) < 2:
+        return None, "IOL_UNIT_ONE_SIDE" if units else "IOL_UNIT_MISSING"
+    if units[0] != units[1]:
+        return None, "IOL_UNIT_CONFLICT"
+    if units[0] not in {"SHARES", "UNITS"}:
+        return None, "IOL_UNIT_UNSUPPORTED"
+    return units[0], None
+
+
+def _book_unit(depth, bid, ask):
+    """A provider size label, never a default derived from asset class or lot."""
+    return _book_unit_result(depth, bid, ask)[0]
 
 
 def _capture(data, *, received, venue_key, currency, source_time):
@@ -297,12 +307,15 @@ class IOLMarketReader:
         if isinstance(evidence, dict) and family in {"CEDEARS", "ACCIONES", "ETFS"}:
             # Preserve explicit units with the exact existing receipt. Nothing
             # reported for a different trade, term or snapshot is transferable.
-            unit = _book_unit(depth, bid, ask)
+            unit, reason = _book_unit_result(depth, bid, ask)
+            evidence = {k: v for k, v in evidence.items() if k not in ("depth_basis", "depth_unit_reason")}
             if unit:
-                evidence = {**evidence, "depth_basis": dict(
+                evidence["depth_basis"] = dict(
                     unit=unit, source="IOL_REST_DEPTH_SIZE_UNIT", digest=book.data_sha256,
                     book_at=book.provider_at, received_at=book.received_at,
-                    bid_size=str(bid_size), ask_size=str(ask_size))}
+                    bid_size=str(bid_size), ask_size=str(ask_size))
+            else:
+                evidence["depth_unit_reason"] = reason
         quote = Quote(symbol, family, term, last if current else bid, bid, ask, bid_size, ask_size,
                       book.received_at, contract=contract, currency=currency, market=market,
                       metadata_source="IOL_REST", book_at=book.provider_at,

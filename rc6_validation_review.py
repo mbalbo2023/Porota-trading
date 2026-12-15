@@ -59,7 +59,7 @@ def _catalog_observation(db, now, marker):
     confirmed = sum(row["corroborated"] for row in groups.values())
     contracts = sum(row["contract_verified"] for row in groups.values())
     stamp = instant(next(iter(groups.values()))["assessment_at"])
-    if not checked or not stamp or not installed <= stamp <= now:
+    if not checked or not stamp or stamp > now:
         return {}
     latest = max((when for group in groups.values()
                   if (when := instant(group.get("source_as_of"))) is not None), default=None)
@@ -68,6 +68,13 @@ def _catalog_observation(db, now, marker):
     # The file has its own assessment clock and hash but no deployment
     # binding. Preserve that distinction. It cannot supply a grade.
     source = "market/" + SUMMARY
+    if stamp < installed:
+        # The deployment collector can finish before the installation marker
+        # exists. Preserve its real clock without attributing it to the release.
+        return {"catalog_before_install": criterion(
+            "HISTORICAL", source=source, observed_at=stamp, scope="CATALOG_REVIEW",
+            detail=f"Evaluación anterior a la instalación. Identidad corroborada en {confirmed} de {checked} "
+                   f"variantes y contrato estático en {contracts}. {source_time} Sin crédito para M2.")}
     return {name: criterion("OBSERVADO", source=source, observed_at=stamp,
                             release={"candidate_sha": marker.get("candidate_sha")},
                             detail=f"{count} de {checked} variantes revisadas con {text}. "
@@ -83,6 +90,16 @@ def _iol_cut(live, campaign, daily):
     for name, source in (("CAMPAIGN", campaign), ("LIVE_SESSION", live.get("live_iol") or {})):
         current = instant(selected.get("M2", {}).get("evaluated_at"))
         offered = instant(source.get("M2", {}).get("evaluated_at"))
+        # A later computation of an old cache can mask the live receipt of
+        # its replacement. Compare publication clocks when both exist. Never
+        # carry safety from a previous publication or prefer a passing grade.
+        if name == "LIVE_SESSION" and current and offered:
+            prior = (selected.get("M2", {}).get("context_evidence") or {}).get("iol_coverage") or {}
+            latest = (source.get("M2", {}).get("context_evidence") or {}).get("iol_coverage") or {}
+            if isinstance(prior, dict) and isinstance(latest, dict):
+                left, right = instant(prior.get("observed_at")), instant(latest.get("observed_at"))
+                if left and right and left <= current and right <= offered and left != right:
+                    current, offered = left, right
         if offered and (not current or offered > current):
             origin, selected = name, source
     return origin, selected
@@ -146,7 +163,9 @@ def current_review(live, campaign, marker, now, db):
             if coverage:
                 row["context_evidence"]["iol_coverage"] = coverage
             for name, context in _catalog_observation(db, now, marker).items():
-                if checks[name]["status"] == "NO_VERIFICADO":
+                if name == "catalog_before_install":
+                    row["context_evidence"][name] = context
+                elif checks[name]["status"] == "NO_VERIFICADO":
                     checks[name] = {**context, "review_source": "CATALOG"}
         if code == "M4":
             activity = (daily.get("M4", {}).get("context_evidence") or {}).get("paper_activity")

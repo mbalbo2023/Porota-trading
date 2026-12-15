@@ -11,7 +11,7 @@ import hashlib
 import json
 import sqlite3
 from collections import Counter, defaultdict
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from statistics import stdev
@@ -35,6 +35,7 @@ MAX_ROW_BYTES = 128 * 1024
 MAX_CHECKPOINT_BYTES = 16 * 1024**2
 MAX_ACTIVE = 512
 MAX_ARCHIVED = 128
+MAX_HISTORY_SESSIONS = 20
 MAX_BOOKS = 96
 STRATEGIES = ("SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE", "futures-dlr-paper-v1")
 FAMILIES = ("ACCIONES", "CEDEARS", "ETFS", "FUTUROS")
@@ -548,6 +549,115 @@ def _cohorts(records):
     return reports
 
 
+def _paper_close(data):
+    """A source may publish T+1 prices after the PAPER session has ended."""
+    from co_market_sessions_hf6 import session_for
+
+    _, family, _, _, market = data["identity"]
+    if family == "FUTUROS" and str(data["strategy_id"]).lower() == "futures-dlr-paper-v1":
+        family = "DLR"
+    window = session_for(market, family)
+    if window:
+        local = stamp(data["decision_at"]).astimezone(ART)
+        return local.replace(hour=window.regular_close.hour, minute=window.regular_close.minute,
+                             second=0, microsecond=0)
+    return None
+
+
+def _retire_case(history, record, close):
+    """Count a case once, at retirement in the same commit as its input cursor."""
+    local = stamp(record["input"]["decision_at"]).astimezone(ART)
+    sessions = history["sessions"]
+    day = sessions.setdefault(local.date().isoformat(), {
+        "cases": 0, "evaluations": 0, "scored": 0, "horizons": {}})
+    day["cases"] += 1
+    for variant in record["variants"].values():
+        decision = variant["decision"]
+        day["evaluations"] += 1
+        day["scored"] += int(decision.get("status") == "EVALUATED" and decision.get("score") is not None)
+    for label in record["labels"]:
+        seconds = label["horizon_seconds"]
+        totals = day["horizons"].setdefault(str(seconds), dict(measured=0, outside=0, missing=0))
+        target = local + timedelta(seconds=seconds)
+        if label["status"] == "MEDIDO":
+            totals["measured"] += 1
+        elif close is not None and target >= close:
+            totals["outside"] += 1
+        else:
+            totals["missing"] += 1
+    if len(sessions) > MAX_HISTORY_SESSIONS:
+        history["expired"] += sessions.pop(min(sessions))["cases"]
+
+
+def checked_session_history(history, registered, as_of):
+    """Validate the bounded, counts-only projection at publication and display."""
+    if history is None:
+        return None  # legacy projection
+
+    def counts(row, *fields):
+        if any(type(row[k]) is not int or row[k] < 0 for k in fields):
+            raise ValueError("ENTRY_SESSION_COUNT_INVALID")
+        return [row[k] for k in fields]
+
+    sessions = history["sessions"]
+    if (set(history) != {"prior_retired", "expired", "sessions", "active"}
+            or not isinstance(sessions, dict) or len(sessions) > MAX_HISTORY_SESSIONS):
+        raise ValueError("ENTRY_SESSION_SCOPE_INVALID")
+    total = sum(counts(history, "prior_retired", "expired", "active"))
+    current = stamp(as_of).astimezone(ART).date()
+    for key, row in sessions.items():
+        day = date.fromisoformat(key)
+        cases, scored, evaluations = counts(row, "cases", "scored", "evaluations")
+        if (day > current or key != day.isoformat() or cases == 0 or scored > evaluations
+                or not cases <= evaluations <= cases * 16
+                or set(row) != {"cases", "scored", "evaluations", "horizons"}
+                or not 1 <= len(row["horizons"]) <= 4):
+            raise ValueError("ENTRY_SESSION_SCOPE_INVALID")
+        total += cases
+        for seconds, values in row["horizons"].items():
+            if (not 1 <= int(seconds) <= 7200 or str(int(seconds)) != seconds
+                    or set(values) != {"measured", "outside", "missing"}
+                    or sum(counts(values, "measured", "outside", "missing")) != cases):
+                raise ValueError("ENTRY_SESSION_HORIZON_INVALID")
+    if total != registered:
+        raise ValueError("ENTRY_SESSION_TOTAL_INVALID")
+    return history
+
+
+def _hourly_sample(records, limit):
+    """Balance occupied ART hours without consulting prices, scores or labels."""
+    if len(records) <= limit:
+        return records
+    hours = defaultdict(list)
+    for row in records:
+        clock = stamp(row["input"]["decision_at"]).astimezone(ART)
+        hours[clock.hour].append(row)
+    # Equal turns per hour, stable bottom-k within each bucket. A closing
+    # burst cannot evict all of the morning's input snapshots.
+    ranked = [(i, hour, row) for hour, cases in hours.items()
+              for i, row in enumerate(sorted(cases, key=lambda r: digest(r["decision_key"])))]
+    return [row for _, _, row in sorted(ranked)[:limit]]
+
+
+def _seal_entry_checkpoint(checkpoint):
+    """Only optional sampled detail can yield to active state and counters."""
+    archive = checkpoint["archive"]
+    if archive:
+        def session(case):
+            return stamp(case["input"]["decision_at"]).astimezone(ART).date()
+        latest = max(map(session, archive + list(checkpoint["active"].values())))
+        archive = [row for row in archive if session(row) == latest]
+    archive = _hourly_sample(archive, MAX_ARCHIVED)
+    while True:
+        checkpoint["archive"] = archive
+        checkpoint["checkpoint_sha256"] = _fingerprint(checkpoint)
+        if len(canonical(checkpoint).encode()) <= MAX_CHECKPOINT_BYTES:
+            return
+        if not archive:
+            raise ValueError("ENTRY_CHECKPOINT_CAPACITY_EXCEEDED")
+        archive = _hourly_sample(archive, len(archive) // 2)
+
+
 def evaluate_runtime_entry_signals(database, *, as_of, previous=None, row_limit=200, registry_config=None):
     """Return (report, checkpoint) for the canonical worker's existing writer."""
     at = stamp(as_of)
@@ -582,10 +692,16 @@ def evaluate_runtime_entry_signals(database, *, as_of, previous=None, row_limit=
         checkpoint = {"schema": SCHEMA, "source_key": source["source_key"], "started_at": at.isoformat(),
             "last_as_of": at.isoformat(), "configuration_fingerprint": fingerprint, "cursors": source["tails"],
             "registries": registries, "active": {}, "archive": [], "registered": 0, "retired": 0,
-            "censored": 0, "rejections": {}, "native_decisions_observed": 0}
+            "censored": 0, "rejections": {}, "native_decisions_observed": 0,
+            "session_history": {"prior_retired": 0, "expired": 0, "sessions": {}}}
         status = "START_AT_CURRENT_TAIL"
     else:
         checkpoint = _json(prior)
+        # A v1 checkpoint may contain only the last 128 of many thousands
+        # of retired cases. Preserve its cursor and disclose the uncovered
+        # prefix instead of treating that tail as a complete session.
+        history = checkpoint.setdefault("session_history", {
+            "prior_retired": checkpoint["retired"], "expired": 0, "sessions": {}})
         status = "PROSPECTIVE_ENTRY_SHADOW_EVALUATED"
         for row in source["rows"]["decision_evidence_snapshots"]:
             # Integrity errors abort the entire tick so the caller cannot
@@ -640,9 +756,14 @@ def evaluate_runtime_entry_signals(database, *, as_of, previous=None, row_limit=
                 rejections["FUTURE_LABEL_BOOK_INVALID"] += 1
         for key, record in list(checkpoint["active"].items()):
             record["path_censored"] |= bool(source["truncated"])
-            inp, seen = record["input"], {b["book_at"] for b in record["books"]}
+            inp = record["input"]
+            close = _paper_close(inp)
+            if close is not None and at >= close:
+                record["books"] = [b for b in record["books"] if stamp(b["observed_at"]) < close]
+            seen = {b["book_at"] for b in record["books"]}
             for book in books:
                 if (tuple(inp["identity"]) == identity(book) and stamp(inp["decision_at"]) < stamp(book["book_at"])
+                        and (close is None or stamp(book["observed_at"]) < close)
                         and stamp(book["observed_at"]) > stamp(record["registered_at"]) and book["book_at"] not in seen):
                     record["books"].append(book); seen.add(book["book_at"])
             record["books"].sort(key=lambda b: (stamp(b["observed_at"]), stamp(b["book_at"])))
@@ -668,17 +789,15 @@ def evaluate_runtime_entry_signals(database, *, as_of, previous=None, row_limit=
                     label["economic_sensitivity"] = _label_cost(record["payload"], label, book, entry_price)
             record["labels"] = _json(labels)
             if at > stamp(inp["decision_at"]) + timedelta(seconds=max(record["horizons"]) + 120):
+                _retire_case(history, record, close)
                 del record["books"]; del record["payload"]
                 checkpoint["archive"].append(record)
                 del checkpoint["active"][key]
                 checkpoint["retired"] += 1
-        checkpoint["archive"] = checkpoint["archive"][-MAX_ARCHIVED:]
         checkpoint["last_as_of"] = at.isoformat()
     for reason, count in rejections.items():
         checkpoint["rejections"][reason] = checkpoint["rejections"].get(reason, 0) + count
-    checkpoint["checkpoint_sha256"] = _fingerprint(checkpoint)
-    if len(canonical(checkpoint).encode()) > MAX_CHECKPOINT_BYTES:
-        raise ValueError("ENTRY_CHECKPOINT_CAPACITY_EXCEEDED")
+    _seal_entry_checkpoint(checkpoint)
     records = checkpoint["archive"] + list(checkpoint["active"].values())
     report = {"schema": SCHEMA, "as_of": at.isoformat(), "status": status, "mode": "SHADOW",
         "entry_authority": False, "decision_effect": "NONE", "real_orders_sent": 0, "real_routes": "NOT_CALLED",
@@ -686,6 +805,7 @@ def evaluate_runtime_entry_signals(database, *, as_of, previous=None, row_limit=
         "configuration_fingerprint": fingerprint, "checkpoint_sha256": checkpoint["checkpoint_sha256"],
         "checkpoint_invalidation": invalidation, "registries": checkpoint["registries"], "registered": checkpoint["registered"],
         "retired": checkpoint["retired"], "censored": checkpoint["censored"], "rejections": checkpoint["rejections"],
+        "session_history": {**checkpoint["session_history"], "active": len(checkpoint["active"])},
         "source_read_truncated": source["truncated"], "native_decisions_observed": checkpoint["native_decisions_observed"],
         "experiments": [{k: v for k, v in r.items() if k not in {"books", "payload"}} for r in records],
         "cohorts": _cohorts(records), "cohort_scope": {"basis": "bounded strictly postfreeze prospective inputs",

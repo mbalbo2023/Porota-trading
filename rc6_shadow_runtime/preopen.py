@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 import ak_byma_calendar as calendar
 from co_market_sessions_hf6 import BYMA_PAPER_SPOT_CLOSE, BYMA_PAPER_SPOT_OPEN
-from cu_history_store_v2_hf6 import source_rank
+from cu_history_store_v2_hf6 import SOURCE_REPORTED, source_rank
 from rc6_dynamic_universe.common import identity, stamp
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -320,6 +320,33 @@ def _has_index(connection, table, index):
       WHERE type='index' AND tbl_name=? AND name=?""", (table, index)).fetchone() is not None
 
 
+def _sample_iol_scope(connection, sessions, cutoff, stats, limit):
+    """Explain empty exact reads without feeding provider-only siblings to the rank.
+
+    History V2 stores version_known_at as UTC with microseconds. Seek backwards
+    from the cut, inspecting at most 128 rows per IOL source, never all revisions.
+    """
+    if not _has_index(connection, "history_versions_v2", "idx_history_versions_v2_source"):
+        stats["sample_index_missing"] += 1
+        return
+    query = """SELECT date,currency,settlement,observed_at,version_known_at
+               FROM history_versions_v2 INDEXED BY idx_history_versions_v2_source
+               WHERE source=? AND version_known_at<=?
+               ORDER BY version_known_at DESC LIMIT ?"""
+    for source in ("IOL_REST", "IOL_MCP"):
+        for row in connection.execute(query, (source, cutoff.isoformat(timespec="microseconds"), min(limit, 128))):
+            try:
+                if not stamp(row["observed_at"]) <= stamp(row["version_known_at"]) <= cutoff:
+                    continue
+            except (ValueError, TypeError, OverflowError):
+                continue
+            stats["iol_sample_rows"] += 1
+            if row["date"] in sessions:
+                stats["iol_sample_in_window"] += 1
+                stats["iol_sample_unknown_currency"] += int(row["currency"] == "UNKNOWN")
+                stats["iol_sample_unknown_settlement"] += int(row["settlement"] == "UNKNOWN")
+
+
 def _read_history_versions(connection, tables, indexes, sessions, cutoff, quality, rejected, limit):
     if "history_versions_v2" not in tables:
         if "history_canonical_v2" in tables:
@@ -328,12 +355,15 @@ def _read_history_versions(connection, tables, indexes, sessions, cutoff, qualit
     slots = ",".join("?" for _ in sessions)
     scope = ""
     params = ()
+    stats = Counter(quality.get("history_version_diagnostics", {}))
     if _has_index(connection, "history_versions_v2", "idx_history_versions_v2_identity"):
         # The index is ordered by the five normalized identity columns
         # before date. Skipping market/currency scans every historical
         # revision of the symbol, including other terms and old sessions.
         # Keep all source siblings in the independent ambiguity check below.
         requests = sorted(indexes[0])
+        stats["indexed_sources"] += 1
+        stats["searched_identities"] += len(requests)
         scope = """id IN (
           SELECT h.id FROM json_each(?) r CROSS JOIN history_versions_v2 h
           INDEXED BY idx_history_versions_v2_identity
@@ -346,25 +376,44 @@ def _read_history_versions(connection, tables, indexes, sessions, cutoff, qualit
       WHERE {scope} date IN ({slots}) AND julianday(observed_at)<=julianday(?)
       ORDER BY date DESC,julianday(observed_at) DESC,id DESC LIMIT ?""",
       (*params, *sessions, cutoff.isoformat()), limit, quality, "history_versions_v2")
+    if scope and not rows:
+        stats["empty_exact_queries"] += 1
+        _sample_iol_scope(connection, sessions, cutoff, stats, limit)
     records = []
     for sqlite_row in rows:
         row = dict(sqlite_row)
         metadata = _object(row.get("metadata_json"))
         event = metadata.get("source_at") or metadata.get("event_at") or metadata.get("provider_observed_at")
+        # The V2 writer puts the native clock in provider_at. The event_at
+        # column is just a session label; observed_at is a receipt.
+        using_provider = not event
+        if using_provider:
+            event = row.get("provider_at")
         if not event:
             rejected["HISTORY_SOURCE_EVENT_TIME_NO_VERIFICADO"] += 1
+            continue
+        if using_provider and (not row.get("version_known_at") or not row.get("price_basis")
+                or row["price_basis"] == SOURCE_REPORTED or metadata.get("readiness_implication") == "NONE"
+                or not row.get("currency") or metadata.get("currency") != row["currency"]):
+            rejected["HISTORY_PROVIDER_SCOPE_NO_VERIFICADO"] += 1
             continue
         # The stored clock is the first engine availability of this immutable
         # version; an earlier provider publication never backdates availability.
         try:
             availability = _availability(row["observed_at"], metadata)
+            if "version_known_at" in row:
+                known = stamp(row["version_known_at"])
+                if not stamp(event) <= stamp(row["observed_at"]) <= known:
+                    rejected["SOURCE_CLOCK_ORDER_INVALID"] += 1
+                    continue
+                availability = max(stamp(availability), known).isoformat()
         except (ValueError, TypeError, OverflowError):
             rejected["SOURCE_TIMESTAMP_NO_VERIFICADO"] += 1
             continue
         clocks = _clock_pair(event, availability, cutoff, rejected)
         if clocks is None:
             continue
-        if clocks[0][:10] != row["date"]:
+        if stamp(clocks[0]).astimezone(TZ).date().isoformat() != row["date"]:
             rejected["SESSION_SOURCE_CLOCK_MISMATCH"] += 1
             continue
         if stamp(clocks[1]) < datetime.combine(date.fromisoformat(row["date"]), BYMA_PAPER_SPOT_CLOSE, TZ):
@@ -378,10 +427,14 @@ def _read_history_versions(connection, tables, indexes, sessions, cutoff, qualit
             rejected["SOURCE_IDENTITY_NO_VERIFICADO"] += 1
             continue
         if key is not None:
+            if using_provider:
+                stats["provider_clock_used"] += 1
             records.append({**key, "session": row["date"], "observed_at": clocks[0], "published_at": clocks[1],
                             "source": row["source"], "adjusted": bool(row["adjusted"]),
                             "source_clock_meaning": "EXPLICIT_PROVIDER_EVENT",
                             **_daily_metrics(row, metadata, key, rejected)})
+    stats["accepted_versions"] += len(records)
+    quality["history_version_diagnostics"] = dict(stats)
     return records
 
 
@@ -397,11 +450,29 @@ def _reported_unit(row, key, rejected):
                 or basis.get("book_at") != row["book_at"] or basis.get("received_at") != row["observed_at"]
                 or any(basis.get(field) != row[field] for field in ("bid_size", "ask_size"))):
             rejected["DEPTH_EVIDENCE_MISMATCH"] += 1
-            return "NO_VERIFICADO"
+            return "NO_VERIFICADO", "DEPTH_EVIDENCE_MISMATCH"
         units.add(str(basis.get("unit")).upper())
     if len(units) > 1:
         rejected["DEPTH_UNIT_CONFLICT"] += 1
-    return next(iter(units)) if len(units) == 1 and units <= {"UNITS", "SHARES"} else "NO_VERIFICADO"
+        return "NO_VERIFICADO", "DEPTH_UNIT_CONFLICT"
+    if units:
+        unit = next(iter(units))
+        if unit in {"UNITS", "SHARES"}:
+            return unit, "VERIFIED_" + unit
+        return "NO_VERIFICADO", "DEPTH_UNIT_UNSUPPORTED"
+    if row.get("metadata_source") != "IOL_REST":
+        return "NO_VERIFICADO", "DEPTH_UNIT_ABSENT"
+    if key["instrument_type"] not in {"ACCIONES", "CEDEARS", "ETFS"}:
+        return "NO_VERIFICADO", "IOL_OUTSIDE_SPOT_UNIT_SCOPE"
+    if row.get("oversized_receipt"):
+        return "NO_VERIFICADO", "IOL_RECEIPT_OVERSIZE"
+    if not native:
+        return "NO_VERIFICADO", "IOL_RECEIPT_UNAVAILABLE"
+    reason = native.get("depth_unit_reason")
+    if (native.get("identity") == list(identity(key)) and reason in (
+            "IOL_UNIT_MISSING", "IOL_UNIT_ONE_SIDE", "IOL_UNIT_CONFLICT", "IOL_UNIT_UNSUPPORTED")):
+        return "NO_VERIFICADO", reason
+    return "NO_VERIFICADO", "IOL_BASIS_UNRECORDED"
 
 
 def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected, limit):
@@ -415,6 +486,7 @@ def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected
     fields = sorted(needed | ({"contract_json", "depth_unit", "source", "metadata_source"} & columns))
     if "iol_trade_evidence" in columns:
         fields.append("CASE WHEN length(CAST(iol_trade_evidence AS BLOB))<=4096 THEN iol_trade_evidence END AS native_evidence")
+        fields.append("length(CAST(iol_trade_evidence AS BLOB))>4096 AS oversized_receipt")
     # A usable receipt cannot precede its book. Bound both ends of the
     # existing receipt index before sorting by id. Otherwise a quiet close
     # scans every old payload looking for row_limit + 1 matching books.
@@ -426,7 +498,7 @@ def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected
         AND julianday(book_at) BETWEEN julianday(?) AND julianday(?)
       ORDER BY id DESC LIMIT ?""", (first, last, first, last),
       limit, quality, "market_snapshots")
-    records = []
+    records, stats = [], Counter()
     for sqlite_row in rows:
         row = dict(sqlite_row)
         clocks = _clock_pair(row["book_at"], row["observed_at"], cutoff, rejected)
@@ -444,7 +516,8 @@ def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected
         usable = bid is not None and ask is not None and bid <= ask and bid_size is not None and ask_size is not None and min(bid_size, ask_size) > 0
         # The productive contract has no quantity-unit field. Only an explicit
         # source attestation can establish a unit, never the family or ticker.
-        unit = _reported_unit(row, key, rejected)
+        unit, reason = _reported_unit(row, key, rejected)
+        stats[reason] += 1
         if unit not in {"SHARES", "UNITS"}:
             rejected["DEPTH_UNIT_NO_VERIFICADO"] += 1
         records.append({**key, "session": session, "observed_at": clocks[0], "published_at": clocks[1],
@@ -452,6 +525,7 @@ def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected
                         "spread_bps": (ask-bid)/((ask+bid)/2)*10000 if bid is not None and ask is not None and bid <= ask else None,
                         "depth_units": min(bid_size, ask_size) if bid_size is not None and ask_size is not None else None,
                         "depth_unit": unit})
+    quality["depth_unit_diagnostics"] = dict(stats)
     return records
 
 

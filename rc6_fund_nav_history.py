@@ -9,10 +9,10 @@ import re
 
 from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
 from bs_instrument_contracts import aware_datetime
-from co_market_sessions_hf6 import TZ
+from co_market_sessions_hf6 import TZ, byma_eod_publication_floor
 from iol_rest_readonly_rc6 import CURRENCIES, SYMBOL
 from rc6_cafci_fci_reference import FCI_COMPARISON_SHA256, dated_iol_fund_comparison, fund_class_observation
-from rc6_iol_daily_bar import (MAX_DAILY_SOURCE_ROWS, bar_interval, daily_rows_in_window, valid_daily_selection,
+from rc6_iol_daily_bar import (DAILY_BAR_POLICY_VERSION, MAX_DAILY_SOURCE_ROWS, bar_interval, daily_rows_in_window, valid_daily_selection,
                                valid_normalization_diagnostic)
 
 
@@ -21,6 +21,7 @@ LEGACY_SCHEMA = "rc6.fci.daily-nav-history.v1"
 MAX_MARKS = 64
 NATIVE_NAV_REFERENCE_POLICY = "LAST_KNOWN_NAV_PAPER_MODEL"
 SAME_DAY_NAV_CONFLICT = "FCI_DAILY_NAV_CONFLICTING_SAME_DATE"
+NAV_CLOCK_REJECTED = "FCI_DAILY_NAV_PROVENANCE_INVALID"
 ARCHIVE_FILE = Path(__file__).parent / "rc6_shadow_runtime/fci_iol_history_20261205.json"
 # The independent IOL receipt is also recorded in the dated IOL/CAFCI comparison.
 ARCHIVE_SHA256 = "7a7b28f59c58ff17009bd87205f9af273e2bf2552791c982bebaae8cde64f562"
@@ -69,10 +70,34 @@ def valid_nav_attempt_kind(stage, state, reason=None):
     """Only publish whitelisted daily rejection codes from verified diagnostics."""
     if reason is not None:
         return ((stage, state) == ("DAILY_BARS", "READ_FAILED") and
-                reason in (SAME_DAY_NAV_CONFLICT, "FCI_DAILY_NAV_PROVENANCE_INVALID"))
+                reason in (SAME_DAY_NAV_CONFLICT, NAV_CLOCK_REJECTED))
     return ((stage == "DAILY_BARS" and state in ("BARS_OBSERVED", "NO_BARS_RETURNED", "HISTORY_NOT_FOUND",
                                                 "READ_FAILED", "DEFERRED"))
             or (stage == "ASSET_INFO" and state in ("SYMBOL_NOT_FOUND", "READ_FAILED", "DEFERRED")))
+
+
+def _exact_close_rejected(read, attempted):
+    """The collector can reject a normalized history row after the ART date change."""
+    if ((read.get("normalization_policy"), read.get("nav_window_policy")) !=
+            (DAILY_BAR_POLICY_VERSION, EXACT_NAV_WINDOW_POLICY) or "normalization_diagnostic" in read):
+        return False
+    day = date.fromisoformat(read["requested_valuation_date"])
+    if day.isoformat() != read["requested_valuation_date"] or day >= attempted.astimezone(TZ).date():
+        return False
+    if "nav_close_rejection" not in read:
+        # Prior collector receipts identify the exact failed check but no source time.
+        return True
+    proof = read["nav_close_rejection"]
+    if not isinstance(proof, dict) or set(proof) != {
+            "valuation_date", "provider_bar_at", "publication_floor", "received_at", "response_sha256"}:
+        return False
+    native = aware_datetime(proof["provider_bar_at"])
+    received = aware_datetime(proof["received_at"])
+    floor = byma_eod_publication_floor(day)
+    return (proof["valuation_date"] == day.isoformat() and native.astimezone(TZ).date() == day
+            and aware_datetime(proof["publication_floor"]) == floor and native < floor <= received <= attempted
+            and received.astimezone(TZ).date() > day and isinstance(proof["response_sha256"], str)
+            and bool(_SHA.fullmatch(proof["response_sha256"])))
 
 
 def nav_attempt(read, symbol, currency, at, history):
@@ -101,11 +126,28 @@ def nav_attempt(read, symbol, currency, at, history):
             result["nav_attempt_reason"] = SAME_DAY_NAV_CONFLICT
         elif ((stage, state, read.get("reason")) ==
               ("DAILY_BARS", "READ_FAILED", "IOL_FUND_DAILY_BARS_UNVERIFIED")):
-            from rc6_iol_daily_bar import valid_normalization_diagnostic
             diagnostic = read.get("normalization_diagnostic")
             if (valid_normalization_diagnostic(diagnostic)
-                    and diagnostic["specific_validation_reason"] == "FCI_DAILY_NAV_PROVENANCE_INVALID"):
+                    and diagnostic["specific_validation_reason"] == NAV_CLOCK_REJECTED):
                 result["nav_attempt_reason"] = diagnostic["specific_validation_reason"]
+        elif ((stage, state, read.get("reason")) == ("DAILY_BARS", "READ_FAILED", NAV_CLOCK_REJECTED)
+              and _exact_close_rejected(read, stamp)):
+            result["nav_attempt_reason"] = NAV_CLOCK_REJECTED
+            if "nav_close_rejection" in read:
+                result["nav_attempt_provider_at"] = aware_datetime(read["nav_close_rejection"]["provider_bar_at"]).isoformat()
+        if "nav_attempt_reason" in result and read.get("requested_valuation_date"):
+            day = date.fromisoformat(read["requested_valuation_date"])
+            if valuation_complete(day, stamp):
+                result["nav_attempt_valuation_date"] = day.isoformat()
+                # Only summarize a complete, verified diagnostic for the exact obligation.
+                diagnostic = read.get("normalization_diagnostic", {})
+                layout = diagnostic.get("bar_layout", {})
+                if (layout.get("truncated") is False and not layout["invalid_clock_rows"]
+                        and diagnostic["response_sha256"] and diagnostic["declared_row_count"] == diagnostic["row_count"]
+                        == layout["scanned_rows"] == sum(r["rows"] for r in layout["dates"])):
+                    matching = [r for r in layout["dates"] if r["valuation_date"] == day.isoformat()]
+                    if len(matching) == 1 and matching[0]["rows"] == matching[0].get("before_publication_rows"):
+                        result["nav_attempt_preliminary_rows"] = matching[0]["rows"]
         return result
     except (KeyError, TypeError, ValueError, OverflowError):
         return {}
@@ -218,9 +260,6 @@ def frozen_histories():
 
 def valuation_complete(day, at):
     """A same-date read needs the audited close and publication floor."""
-    from ak_byma_calendar import es_dia_habil_operativo
-    from co_market_sessions_hf6 import byma_eod_publication_floor
-
     local = at.astimezone(TZ)
     return day < local.date() or (
         day == local.date() and day.year in ANIOS_AUDITADOS
