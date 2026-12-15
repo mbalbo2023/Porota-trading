@@ -25,6 +25,12 @@ _CAUSES = {
     "IOL_HTTP_403": "IOL rechazó el acceso a una consulta (HTTP 403).",
     "IOL_HTTP_429": "IOL indicó límite de consultas (HTTP 429).",
     "IOL_TRADE_STREAM_NOT_READY": "El flujo de negocios no estaba listo para los instrumentos consultados.",
+    "IOL_WS_EXIT_401_OAUTH_200": ("El flujo de negocios no estaba listo. En los últimos 60 s se registraron "
+                                  "HTTP 401 en el lector de salidas y HTTP 200 en la autenticación."),
+    "IOL_WS_401_OAUTH_200": ("El flujo de negocios no estaba listo. En los últimos 60 s el Gateway recibió "
+                             "HTTP 401 en una solicitud y HTTP 200 al autenticar."),
+    "IOL_WS_RENEWAL_PARTIAL": ("Tras la renovación de sesión, el flujo tiene suscripciones parciales. "
+                               "La muestra quedó sin pares útiles."),
     "IOL_TRADE_SAMPLE_ABSENT": "Faltó una operación reciente en la muestra.",
     "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED": "Faltó verificar la plaza en dólares de la especie.",
     "IOL_HTTP_404_ASSET": "IOL no encontró la especie consultada (HTTP 404).",
@@ -35,11 +41,14 @@ _CAUSES = {
 }
 _ASSET_MISSES = frozenset(("IOL_HTTP_404_ASSET", "IOL_LAST_TRADE_STALE",
                            "IOL_TRADE_SAMPLE_ABSENT", "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED"))
+_ASSET_HOLDS = {reason: reason + "_HOLD" for reason in _ASSET_MISSES}
+_CAUSES.update({_ASSET_HOLDS[reason]: _CAUSES[reason] for reason in _ASSET_MISSES})
 
 
-def single_asset_gap(evidence, previous, last_success, checked):
-    """One asset-level miss following a live success cannot prove a service outage."""
-    if previous != "VERDE" or evidence not in _ASSET_MISSES or not last_success:
+def single_sample_gap(evidence, previous, last_success, checked):
+    """Only the first qualifying miss immediately after a live success is advisory."""
+    if (previous != "VERDE" or not last_success
+            or (evidence not in _ASSET_MISSES and evidence != "IOL_WS_RENEWAL_PARTIAL")):
         return False
     try:
         last = aware_datetime(last_success).astimezone(TZ)
@@ -60,6 +69,96 @@ def sample_cause(outcomes, *, limited=False):
         if reason in codes:
             return reason
     return codes[0] if len(codes) == 1 and codes[0] in _ASSET_MISSES else None
+
+
+def _wire_results(status):
+    usage = status.get("wire_usage") if isinstance(status, dict) else None
+    results = usage.get("http_results") if isinstance(usage, dict) else None
+    if not isinstance(results, dict):
+        return {}
+    # Counts are a rolling 60 s window for the whole owner, not a causal
+    # ordering of requests. Route names and raw errors never enter a notice.
+    return {key: count for key, count in results.items()
+            if type(key) is str and type(count) is int and count > 0}
+
+
+def _healthy_cut(status, results, *, asset_miss):
+    usage = status["wire_usage"]
+    cover = status["trade_coverage"]
+    held = status["exit_wire_plan"]["position_count"]
+    desired = cover["protected_desired"]
+    protected = cover["protected_subscribed"]
+    cooldown = status["wire_budget"]["cooldown_seconds"]
+    return (status["provider"] == "IOL_REST" and status["authenticated"] is True
+            and status["wire_budget_attached"] is True and status["catalog_scope_state"] == "CURRENT"
+            and status["trade_stream_state"] == "SUBSCRIBED"
+            and type(cooldown) in (int, float) and cooldown == 0
+            and type(held) is type(desired) is type(protected) is int and held == desired == protected >= 0
+            and cover["degradation_reason"] in ("", "IOL_WS_ROTATION_CAPACITY")
+            and bool(results) and len(results) == len(usage["http_results"])
+            and type(usage["attempts_last_minute"]) is type(status["wire_attempts"]) is int
+            and sum(results.values()) == usage["attempts_last_minute"] <= status["wire_attempts"]
+            and all(re.fullmatch(r"[a-z_]+/[a-z_]+/200", k)
+                    # A missing independent catalogue reference stays on HOLD
+                    # for that asset. No such exception applies to an EXIT book.
+                    or k in ("collector/asset/404", "collector/quote/404")
+                    or (asset_miss and k == "scanner/asset/404") for k in results))
+
+
+def market_sample_cause(outcomes, before, after, *, counted, limited, measured_at, checked_at):
+    """Describe a red sample. Never convert a missing pair into evidence of health."""
+    reason = sample_cause(outcomes, limited=limited)
+    asset_miss = reason in _ASSET_MISSES
+    if not asset_miss and reason != "IOL_TRADE_STREAM_NOT_READY":
+        return reason
+    prior, current = _wire_results(before), _wire_results(after)
+    grants = sum(n for k, n in current.items() if k.endswith("/oauth/200"))
+    if not asset_miss and grants and any(k.endswith("/401") for k in current):
+        if any(k.startswith("exit_reader/") and k.endswith("/401") for k in current):
+            return "IOL_WS_EXIT_401_OAUTH_200"
+        return "IOL_WS_401_OAUTH_200"
+    fallback = _ASSET_HOLDS.get(reason, reason)
+    try:
+        if (not counted or not _healthy_cut(before, prior, asset_miss=asset_miss)
+                or not _healthy_cut(after, current, asset_miss=asset_miss)
+                or after["wire_attempts"] <= before["wire_attempts"]):
+            return fallback
+        if asset_miss:
+            return reason
+        # Require a real change of bearer in this cycle, not a recent start,
+        # a socket reconnect or normal rotation of instruments.
+        from rc6_iol_trade_stream import MAX_CONNECTIONS, MAX_TRADES, POOL_POLL_SECONDS, SUBSCRIPTION_SYNC_SECONDS
+        cover = after["trade_coverage"]
+        old = before["trade_coverage"]["depth_shadow"]["generation"]
+        new = cover["depth_shadow"]["generation"]
+        age = cover["depth_shadow"]["generation_ms"]
+        connections = cover["open_connections"]
+        continuous, rotating = cover["continuous_subscribed"], cover["rotating_subscribed"]
+        catalog = cover["catalog_transport_keys"]
+        lag = (aware_datetime(checked_at) - aware_datetime(measured_at)).total_seconds()
+        # Production opens at most one socket per second. Allow a single pass
+        # through those slots, one subscription sync and one poll.
+        window = MAX_CONNECTIONS * 1.0 + SUBSCRIPTION_SYNC_SECONDS + POOL_POLL_SECONDS
+        if (all(type(v) is int and v >= 0 for v in (old, new, age, connections, continuous, rotating, catalog))
+                and old > 0 and new == old + 1 and 0 <= lag and age / 1000 + lag <= window
+                and grants == 1 and not any(k.endswith("/oauth/200") for k in prior)
+                and cover["pool_state"] in ("SUBSCRIBING", "DEGRADED")
+                and 0 < connections <= MAX_CONNECTIONS
+                and 0 < continuous + rotating <= connections * MAX_TRADES
+                and continuous + rotating < min(catalog, MAX_CONNECTIONS * MAX_TRADES)
+                and all(row.get("read_started") is True and row.get("reason") == reason for row in outcomes)):
+            return "IOL_WS_RENEWAL_PARTIAL"
+    except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+        pass
+    return fallback
+
+
+def stream_notice(evidence):
+    """The health row and the alert use the same closed description."""
+    if evidence in _ASSET_HOLDS.values():
+        return _CAUSES[evidence]
+    return _CAUSES.get(evidence) if evidence in {
+        "IOL_WS_RENEWAL_PARTIAL", "IOL_WS_EXIT_401_OAUTH_200", "IOL_WS_401_OAUTH_200"} else None
 
 
 def report_admission_recovery(store, now):

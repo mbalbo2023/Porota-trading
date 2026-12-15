@@ -1473,6 +1473,13 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             result = super().dispatch(request, peer_pid=peer_pid)
             if operation == "owner_status" and result.get("provider") == "IOL_REST":
                 result["wire_usage"] = self._wire_usage()
+                # Numeric bounds from the last successful local grant only.
+                # No authority, access material, absolute times or identities.
+                window = getattr(self._rest, "access_window", None)
+                if isinstance(window, dict):
+                    result["access_window"] = {key: window[key] for key in (
+                        "limit_s", "renew_after_s", "relative_over_cap", "absolute")
+                        if type(window.get(key)) in (bool, int)}
                 with self._ipc_lock:
                     result["local_ipc"] = {"peer_closed": dict(self._peer_closed),
                                            "peer_closed_max_ms": dict(self._peer_closed_max_ms)}

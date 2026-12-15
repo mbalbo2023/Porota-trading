@@ -24,6 +24,10 @@ API = "https://api.iolinversiones.com"
 CONFIG = Path("/opt/porota-trading/.env")
 RESPONSE_LIMIT = 1024 * 1024
 AUTH_RETRY_SECONDS = 10 * 60  # Existing pre-market guardian cadence.
+# https://developers.iolinversiones.com/docs/auth documents a 15-minute access
+# lifetime. Relative or absolute server deadlines can only shorten that ceiling.
+ACCESS_LIFETIME_LIMIT = 15 * 60
+ACCESS_RENEW_MARGIN = 60
 SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,39}\Z")
 MARKETS = frozenset({"BCBA", "NYSE", "NASDAQ"})
 CURRENCIES = frozenset({"ARS", "USD", "USD_MEP", "USD_CCL"})
@@ -151,6 +155,26 @@ def _token_text(value):
     return isinstance(value, str) and re.fullmatch(r"[!-~]{16,16384}", value) is not None
 
 
+def _access_window(data, started):
+    seconds = data.get("expires_in")
+    if not _positive(seconds) or seconds > 86400:
+        raise IOLRestError("IOL_REST_TOKEN_UNVERIFIED", status_code=401)
+    lifetime = min(ACCESS_LIFETIME_LIMIT, seconds)
+    if "expires_at" in data:
+        try:
+            deadline = datetime.fromisoformat(_aware_time(data["expires_at"])).timestamp()
+        except (ValueError, TypeError, OverflowError, OSError):
+            raise IOLRestError("IOL_REST_TOKEN_UNVERIFIED", status_code=401) from None
+        lifetime = min(lifetime, deadline - started)
+    if not _positive(lifetime):
+        raise IOLRestError("IOL_REST_TOKEN_UNVERIFIED", status_code=401)
+    early = lifetime - min(ACCESS_RENEW_MARGIN, lifetime / 4)
+    return started + early, {
+        "relative_over_cap": seconds > ACCESS_LIFETIME_LIMIT,
+        "absolute": "expires_at" in data, "renew_after_s": int(early), "limit_s": ACCESS_LIFETIME_LIMIT,
+    }
+
+
 class IOLRestReadOnly:
     """Read-only wire and OAuth session for the IOL gateway owner."""
 
@@ -172,6 +196,7 @@ class IOLRestReadOnly:
         self.wire_guard = None
         self.wire_attempts = 0
         self.oauth_attempts = 0
+        self.access_window = None
         self.wire_reserve = 0
         self.oauth_wire_reserve = 0
 
@@ -293,19 +318,27 @@ class IOLRestReadOnly:
         return (_token_text(cached.get("access_token")) and _positive(cached.get("renew_at"))
                 and now < cached["renew_at"])
 
+    @classmethod
+    def _reusable(cls, cached, now):
+        # Older releases stored only the computed refresh deadline. A process
+        # restart must never reinterpret that as the start of a new lifetime.
+        started = cached.get("grant_started_at")
+        return (cls._current(cached, now) and type(started) in (int, float) and 0 <= started <= now
+                and cached["renew_at"] <= started + ACCESS_LIFETIME_LIMIT - ACCESS_RENEW_MARGIN)
+
     def _session(self, now):
         from scripts.porota_rootless_host import private_dir, user_lock, write_json
 
         if not self.allow_renew:
             cached = self._cached()
-            if self._current(cached, now):
+            if self._reusable(cached, now):
                 return cached
             raise IOLRestError("IOL_REST_AUTH_ON_HOLD", status_code=401)
 
         private_dir(self.directory)
         with user_lock(self.directory / "session.lock"):
             cached = self._cached()
-            if self._current(cached, now):
+            if self._reusable(cached, now):
                 return cached
             if _positive(cached.get("retry_at")) and now < cached["retry_at"]:
                 raise IOLRestError("IOL_REST_AUTH_ON_HOLD", status_code=401)
@@ -321,8 +354,11 @@ class IOLRestReadOnly:
                 else:
                     data = self._request("/auth/token", auth=self._credentials())
                 data = _object(data)
-                access, refresh, seconds = data.get("access_token"), data.get("refresh_token"), data.get("expires_in")
-                if not _token_text(access) or not _token_text(refresh) or not _positive(seconds) or seconds > 86400:
+                access, refresh = data.get("access_token"), data.get("refresh_token")
+                if not _token_text(access) or not _token_text(refresh):
+                    raise IOLRestError("IOL_REST_TOKEN_UNVERIFIED", status_code=401)
+                renew_at, window = _access_window(data, now)
+                if renew_at <= self.clock():
                     raise IOLRestError("IOL_REST_TOKEN_UNVERIFIED", status_code=401)
             except IOLRestError as error:
                 if error.failure_class == "WIRE_WINDOW":
@@ -330,10 +366,11 @@ class IOLRestReadOnly:
                 write_json(self.store, {"retry_at": now + max(AUTH_RETRY_SECONDS, error.retry_after or 0)})
                 raise
             state = {"access_token": access, "refresh_token": refresh,
-                     "renew_at": now + seconds - min(60, seconds / 4)}
+                     "grant_started_at": now, "renew_at": renew_at}
             if self.owner_managed_auth and _positive(cached.get("reauth_after")):
                 state["reauth_after"] = cached["reauth_after"]
             write_json(self.store, state)
+            self.access_window = window
             return state
 
     def authenticate(self):

@@ -810,11 +810,15 @@ def _record_health(c, component, state, detail, source, success, checked, *, evi
     previous_state = previous[0] if previous else None
     previous_success = previous[1] if previous else None
     if component == "IOL_REST_MARKETDATA" and source == "IOL REST" and state == "ROJO" and not success:
-        from rc6_operational_alerts import single_asset_gap
-        if single_asset_gap(evidence, previous_state, previous_success, checked):
+        from rc6_operational_alerts import single_sample_gap, stream_notice
+        notice = stream_notice(evidence)
+        if notice:
+            detail = f"{evidence} · {notice} {detail}"
+        if single_sample_gap(evidence, previous_state, previous_success, checked):
             # No new success. A second miss or an expired last success is RED.
             state = "AMARILLO"
-            detail = f"{evidence} · Una especie sin par útil. {detail}"
+            if not notice:
+                detail = f"{evidence} · Una especie sin par útil. {detail}"
     last_success = checked if success else previous_success
     c.execute("""INSERT INTO api_health VALUES(?,?,?,?,?,?)
       ON CONFLICT(component) DO UPDATE SET state=excluded.state,detail=excluded.detail,checked_at=excluded.checked_at,last_success_at=excluded.last_success_at,source=excluded.source""",
@@ -5180,9 +5184,10 @@ def run():
                 market_state = "VERDE" if cycle_ok or fresh_observation else "ROJO" if cycle_requested else "AMARILLO"
             market_cause = None
             if iol and market_state == "ROJO":
-                from rc6_operational_alerts import sample_cause
-                _, limited = _iol_rate_evidence(iol_metrics, metrics, interruption)
-                market_cause = sample_cause(outcomes, limited=limited)
+                from rc6_operational_alerts import market_sample_cause
+                counted, limited = _iol_rate_evidence(iol_metrics, metrics, interruption)
+                market_cause = market_sample_cause(outcomes, iol_metrics, metrics, counted=counted,
+                    limited=limited, measured_at=cycle_finished, checked_at=now_iso())
             recorded = _health(store, market_component, market_state, market_detail, source_label,
                                success=market_state == "VERDE", evidence=market_cause)
             if iol and recorded and market_state == "VERDE":
