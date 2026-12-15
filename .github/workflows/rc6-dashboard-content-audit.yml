@@ -1,4 +1,4 @@
-name: RC6 299 · Dimensionar evidencia y controles de velas READ_ONLY
+name: RC6 299 · Corte de Equity y cupos con pares intradiarios READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
