@@ -535,10 +535,10 @@ class IOLTradeStreamPool:
         self._trade_timings = deque(maxlen=2048)
         self.depth_shadow = DepthShadow()
 
-    def compare_exit_depth(self, identity, payload, received):
+    def compare_exit_depth(self, identity, payload, received, *, asset=None):
         token = self._bearer()
         if token and token == self._token and self._active():
-            self.depth_shadow.compare(identity, payload, received)
+            self.depth_shadow.compare(identity, payload, received, asset=asset)
 
     def record_trade_activity(self, key, evidence, arrived, decoded_ms, *, token=None,
                               slot=None, revision=None):

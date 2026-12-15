@@ -462,11 +462,20 @@ def _iol_activity(connection, books, sessions, cutoff, quality, rejected, limit,
         return []
     source = "iol_exact_activity"
     keys = sorted(keys)
+    # Filter before LIMIT so a later delivery of the same trade cannot erase
+    # an earlier receipt. julianday alone rounds to milliseconds at the cut.
+    def in_window(value):
+        try:
+            return start <= stamp(value) <= end
+        except (ValueError, TypeError, OverflowError, AttributeError):
+            return False
+    connection.create_function("rc6_iol_receipt_in_window", 1, in_window)
     sql = """SELECT trade_at,observed_at,last,CASE WHEN length(CAST(iol_trade_evidence AS BLOB))<=4096
                THEN iol_trade_evidence END AS receipt,metadata_source,last_kind
              FROM market_snapshots INDEXED BY idx_snapshot_trade_window
              WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=?
                AND trade_at IS NOT NULL AND julianday(trade_at) BETWEEN julianday(?) AND julianday(?)
+               AND rc6_iol_receipt_in_window(observed_at)
              ORDER BY julianday(trade_at) DESC,julianday(substr(trade_at,1,10)) DESC,id DESC LIMIT 1"""
     rows = []
     seen = 0

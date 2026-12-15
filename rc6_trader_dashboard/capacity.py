@@ -206,14 +206,14 @@ def _three_cycles(p):
               THEN detail END AS payload FROM universe_cycle_metrics ORDER BY id DESC LIMIT 3"""),
         ("SCALPING", "Scalping", "intraday_scalping_iol_cycles",
          """SELECT attempted_at AS a, completed_at AS b, CASE WHEN length(CAST(detail AS BLOB))<=32768
-              THEN detail END AS payload FROM intraday_scalping_iol_cycles ORDER BY attempted_at DESC LIMIT 12""")):
+              THEN detail END AS payload FROM intraday_scalping_iol_cycles
+              WHERE CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN
+                 CASE WHEN json_valid(detail) THEN json_extract(detail,'$.cycle_trigger') END
+              END IS NOT 'REST_CONFIRMATION'
+              ORDER BY attempted_at DESC LIMIT 3""")):
         samples = []
         for row in p.store.query(query) if p.store.columns(table) else ():
-            if engine == "SCALPING" and json_object(row["payload"]).get("cycle_trigger") == "REST_CONFIRMATION":
-                continue
             samples.append((row["a"], row["b"], row["payload"]))
-            if len(samples) == 3:
-                break
         summary = measured_dispatch(samples[::-1], engine=engine, now=p.now, source_sha=os.getenv("POROTA_BUILD_SHA"),
                                     source_tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"))
         parts.append(f"<strong>{label}</strong>")

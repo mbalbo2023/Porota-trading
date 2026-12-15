@@ -158,7 +158,7 @@ class DepthShadow:
             except (KeyError, ValueError, TypeError, ArithmeticError, AttributeError, OverflowError):
                 self._stats["invalid"] += 1
 
-    def compare(self, identity, payload, received):
+    def compare(self, identity, payload, received, *, asset=None):
         """Compare at the native REST receipt. Never backdate a later frame."""
         with self._lock:
             for slot, (stamp, top, arrived) in self._latest.items():
@@ -171,11 +171,17 @@ class DepthShadow:
                 self._stats["absent"] += 1
                 return
         try:
-            from rc6_iol_market_data import _best_level
+            from rc6_iol_market_data import _best_level, validate_asset_identity
             if (payload["symbol"], payload["market"], payload["settlement_term"]) != wire:
                 raise ValueError
             origin = aware_datetime(payload["last_updated"])
-            if origin > received or payload.get("currency") not in (None, identity[3]):
+            native = identity[3]
+            if native in ("USD_MEP", "USD_CCL") and asset is not None:
+                # Same evidence as the market reader, without trusting a
+                # generic USD label to identify the settlement venue.
+                validate_asset_identity(asset, identity)
+                native = asset["currency"]
+            if origin > received or payload.get("currency") not in (None, native):
                 raise ValueError
             actual = (_best_level(payload["bids"], bid=True), _best_level(payload["asks"], bid=False))
             if actual[0][0] > actual[1][0]:

@@ -32,6 +32,23 @@ def owned():
     return shadow
 
 
+@pytest.mark.parametrize("venue,field", [("USD_MEP","dollar"),("USD_CCL","cable")])
+def test_dollar_depth_only_accepts_native_usd_with_a_valid_venue(venue,field):
+    shadow = DepthShadow()
+    key = ("TEST", "CEDEARS", "BYMA", venue, "A-24HS")
+    shadow.track({W:key})
+    shadow.acknowledge(2,shadow.target(2))
+    shadow.record(2,frame(),NOW)
+    payload = dict(rest(),currency="USD")
+    asset = dict(symbol="TEST", market="BCBA", type="CEDEARS", currency="USD", related_symbols={field:"TEST"})
+    shadow.compare(key,payload,NOW,asset=asset)
+    assert shadow.metrics()["same_top"] == 1 and payload["currency"]=="USD"
+    for bad in (None, dict(asset,related_symbols={}), dict(asset,related_symbols={"cable":"TEST","dollar":"TEST"}),
+                dict(asset,symbol="OTHER"), dict(asset,type="ACCIONES"),dict(asset,currency="ARS")):
+        shadow.compare(key,payload,NOW,asset=bad)
+    assert shadow.metrics()["same_top"] == 1 and shadow.metrics()["rest_invalid"] == 6
+
+
 def test_gateway_watches_only_an_unambiguous_open_wire_and_never_returns_a_price():
     pool = IOLTradeStreamPool(lambda: "mock", clock=lambda: NOW)
     other = ("NEW", *K[1:])
