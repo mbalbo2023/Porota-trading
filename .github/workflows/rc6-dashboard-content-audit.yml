@@ -1,4 +1,4 @@
-name: RC6 299 · cross-check ETF lot, EXIT observations, validation clocks and family status READ_ONLY
+name: RC6 299 · check dated futures chains, sampling, protected exits and IOL alerts READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

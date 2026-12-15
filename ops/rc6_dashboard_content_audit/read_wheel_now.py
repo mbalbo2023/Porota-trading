@@ -46,6 +46,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         if isinstance(value,str):
             if re.fullmatch("Aprendiendo serie: [0-9]{1,3}/[0-9]{1,3} muestras",value):return 'SIGNAL_WARMUP'
             if value=="Score paper debajo del umbral versionado":return 'BASELINE_SCORE_THRESHOLD'
+            if value=="Todos los portones aprobaron; compra simulada registrada":return "PAPER_SIMULATED_BUY"
+            match=re.fullmatch(r"Portón patrimonial/liquidez: (riesgo|caja|profundidad|tope_posicion|exposicion_total) dejó cantidad ejecutable en 0(?:\.0+)?",value)
+            if match:return "NO_LOT_"+match[1].upper()
+            match=re.fullmatch(r"STRATEGY_NOT_VALIDATED: (FI_[A-Z0-9_]{3,78})",value)
+            if match:return match[1]
             if value=="Momentum positivo y friccion admisible":return 'MOMENTUM_SPREAD_OK'
         if value is None:return None
         if isinstance(value,str) and re.fullmatch(r"[A-Z0-9_\-+./$%&() ÁÉÍÓÚÑ]{1,100}",value):return value
@@ -636,13 +641,15 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         samples=[]
         for i,a,b,sel,ok,bad,detail in db.execute("""SELECT id,started_at,finished_at,selected_count,successful_count,0,CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END FROM universe_cycle_metrics ORDER BY id DESC LIMIT 750"""):
             if datetime.fromisoformat(a)<datetime.fromisoformat(start):break
-            if not b or not any(-70<=(datetime.fromisoformat(b)-red).total_seconds()<=20 for red in reds):continue
+            if not b or not any(-70<=(datetime.fromisoformat(b)-red).total_seconds()<=40 for red in reds):continue
             try:obj=json.loads(detail[detail.index('{'):])
             except (TypeError,ValueError,AttributeError):obj={}
             scan=obj.get("paper_family_scan") or {}
             c=obj.get("iol_capacity_cycle") or {}
             samples.append(dict(cycle=i,begin=stamp(a),end=stamp(b),ok=ok,sel=sel,requested=compact(obj.get('observation_counts')),
-                reasons=Counter(safe(row["reason"])for row in scan.get("outcomes",[])),
+                reasons=Counter(safe(row.get("reason")) or "NONE" for row in scan.get("outcomes",[]) if isinstance(row,dict)),
+                wire={k:v for k,v in ((obj.get("iol_wire_usage") or {}).get("http_results") or {}).items() if type(v)==int and v>0 and re.fullmatch(r"[a-z_]{1,32}/(?:[a-z_]{1,32}/(?:401|403|429)|oauth/200)",k)},
+                stream=subset(obj.get('iol_trade_coverage') or {},"pool_state degradation_reason protected_subscribed protected_desired"),
                 markets=subset(scan,"hold_reason reads_started fresh_pairs"),
                 auth=subset(c,"authenticated subscribed rate_limited_attempts complete")))
         closed=[]
@@ -672,6 +679,28 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     if int(sys.argv[3])==34:
         db.rollback()
         deadline=time.monotonic()+4
+
+        observe("notice_proof",notice_proof)
+        db.rollback()
+        deadline=time.monotonic()+3
+        def sampling():
+            nowrow=db.execute("SELECT state,checked_at,detail FROM api_health WHERE component='PAPER_SIGNAL_SAMPLING'").fetchone()
+            result={}
+            if nowrow:
+                state0,ts,detail=nowrow
+                data=json.loads(detail[detail.index("{"):]) if "{" in detail and detail.endswith("}") else {}
+                result=dict(state=safe(state0),at=stamp(ts),catalog_error=detail.startswith("CATALOG_READ_ERROR"),
+                    metrics=subset(data,"feasible focus_feasible rotation_feasible full_catalog_feasible dispatch_limit rotation_slots rotation_pool focus_count required_samples estimated_samples_per_window rotation_estimated_samples_per_window scanner_batch_limit planned_exit_calls planned_auth_calls"))
+            result["previous"]=[]
+            for kind,t,raw in db.execute("""SELECT event_type,event_at,substr(detail,1,1000) FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                WHERE event_type IN ('SAMPLING_INFEASIBLE','CATALOG_READ_ERROR') AND julianday(event_at) BETWEEN julianday('2026-12-15T17:52:20+00:00') AND julianday('2026-12-15T17:52:30+00:00') LIMIT 8"""):
+                try:raw_budget=json.JSONDecoder().raw_decode(raw.split('"active_budget":',1)[1].lstrip())[0]
+                except (IndexError,ValueError,TypeError,AttributeError):raw_budget={}
+                result["previous"].append([safe(kind),stamp(t),subset(raw_budget,"slots active_observable_requested catalog_ready required_samples")])
+            return result
+        observe("sampling",sampling)
+        db.rollback()
+        deadline=time.monotonic()+3
 
     def local_events():
         result={}
@@ -725,7 +754,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             assert st.connection.execute("PRAGMA query_only").fetchone()[0]==1
             pp=Projection(st)
             lab={}
-            for role,cut in (("now",pp.shadow),("history",pp.shadow_history)):
+            for role,cut in (("now",pp.shadow),("history",pp.shadow_history),("selected",pp.live_selection),("live_learning",getattr(pp,"live_learning",{}))):
                 rep=cut.get("report") or {}
                 entry=rep.get("entry_signal_lab") or {}
                 exp=entry.get("cohorts") or []
@@ -810,21 +839,43 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         asset=defaultdict(set)
         gates=defaultdict(Counter)
         after=defaultdict(Counter)
-        for a,b,k,action,why,result,code,underlying,block in db.execute("""SELECT d.id,d.decided_at,d.decision_key,d.action,d.reason,g.final_result,g.reason,
+        from rc6_signal_contracts import spaced_event_indices
+        fut=defaultdict(Counter)
+        debt=defaultdict(Counter)
+        for a,b,k,action,why,result,code,underlying,block,vector in db.execute("""SELECT d.id,d.decided_at,d.decision_key,d.action,d.reason,g.final_result,g.reason,
              CASE WHEN d.reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY' AND json_valid(d.features_json) THEN json_extract(d.features_json,'$.observed_signal.action') END,
-             CASE WHEN d.reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY' AND json_valid(d.features_json) THEN json_extract(d.features_json,'$.scanner_opening_block_reason') END
+             CASE WHEN d.reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY' AND json_valid(d.features_json) THEN json_extract(d.features_json,'$.scanner_opening_block_reason') END,
+             CASE WHEN d.reason IN ('SIGNAL_EVENT_INTERVAL_TOO_SHORT','SIGNAL_EVENT_SPAN_INSUFFICIENT') AND json_valid(d.features_json) THEN json_extract(d.features_json,'$.entry_signal_inputs') END
             FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON g.decision_key=CASE WHEN d.action='BUY' THEN d.decision_key END
             WHERE d.id BETWEEN ? AND ? AND d.source='PRODUCTION_PAPER' AND julianday(d.decided_at) BETWEEN julianday(?) AND julianday(?)""",(lo,top,start,cutoff)):
             parts=k.split(":",6)
             f=safe(parts[2]) if len(parts)>=6 else "UNKNOWN"
             agg[f][safe(action)]+=1
             if datetime.fromisoformat(b)>=datetime.fromisoformat("2026-12-15T14:30:00+00:00"):after[f][safe(why)]+=1
+            if f=="LETRAS" and len(parts)>=6:
+                ident="_".join(safe(x) for x in parts[1:6])
+                if len(debt)<40 or ident in debt:debt[ident][safe(why)]+=1
+            if f=="FUTUROS" and why in ("SIGNAL_EVENT_INTERVAL_TOO_SHORT","SIGNAL_EVENT_SPAN_INSUFFICIENT"):
+                try:
+                    x=json.loads(vector); contract=x["temporal_contract"];rows=x["price_samples"]
+                    if not rows or not all(z.get('metadata_source')=="A3_VISOR_SEQUENCED" and z.get("asset_class")=="FUTUROS" for z in rows):raise ValueError
+                    if len({tuple(r0[k0] for k0 in ("symbol","asset_class","currency","market","settlement")) for r0 in rows})!=1:raise ValueError
+                    at=datetime.fromisoformat(b)
+                    times=[datetime.fromisoformat(z["source_at"]) for z in rows]
+                    if not all(t<=datetime.fromisoformat(z["received_at"])<=datetime.fromisoformat(z["known_at"])<=at for t,z in zip(times,rows)):raise ValueError
+                    gap=contract["maximum_gap_seconds"]
+                    idx=spaced_event_indices(times,max(contract["scored_event_count"],contract["minimum_samples"]),minimum_gap_seconds=contract["safety_floor_seconds_per_interval"],maximum_gap_seconds=gap)
+                    if (at-times[-1]).total_seconds()>gap:label="STALE"
+                    elif idx and idx[-1]==len(times)-1:label="TEMPORAL_CHAIN"
+                    else:label="NO_CHAIN"
+                    fut[safe(rows[-1]["symbol"])][label]+=1
+                except (ValueError,KeyError,TypeError,AttributeError,IndexError):fut["UNVERIFIED"]["MISSING"]+=1
             asset[f].add(tuple(parts[1:6]))
             reason[f][safe(why)]+=1
             if underlying:outcomes[f][safe(underlying)+"_"+(safe(block) or "NONE")]+=1
             if action=="BUY":gates[f][(safe(result)or"UNSEEN")+"_"+(safe(code)or"UNKNOWN")]+=1
         return dict(first_retained=stamp(first[0]) if first else None,last_id=top,lo=lo,
-            actions=agg,after1130=after,variants={k:len(v) for k,v in asset.items()},observed=outcomes,gate=gates,
+            futures_spacing=fut,debt=debt,actions=agg,after1130=after,variants={k:len(v) for k,v in asset.items()},observed=outcomes,gate=gates,
             why={k:v.most_common(20) for k,v in reason.items()})
     def census(engine):
         scanner=engine=="scanner"
@@ -866,7 +917,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 if specialist.get("family")=="OPCIONES" and len(option_turns)<8:
                     option_turns.append(dict(at=stamp(begin),turn=compact(specialist),read=[subset(x,"request priority reason read_started fresh_pair stage") for x in s["outcomes"] if x["request"] in (specialist.get("candidate"),specialist.get("planned"))]))
                 wire=obj.get("iol_wire_usage") or {}
-                calls=wire.get("by_route_status") or wire.get("by_route") or {}
+                calls=wire.get("http_results") or wire.get("by_route_status") or wire.get("by_route") or {}
                 if isinstance(calls,dict):
                     for route,n in calls.items():
                         if type(n)==int and re.fullmatch("[a-z_]{1,30}/[a-z_]{1,32}/(401|429|403)",str(route)):
