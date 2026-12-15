@@ -1,4 +1,4 @@
-name: RC6 Learning measure cohorts and independent views against published receipts READ_ONLY
+name: RC6 reconcile registered observations with retained entry signal labels READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

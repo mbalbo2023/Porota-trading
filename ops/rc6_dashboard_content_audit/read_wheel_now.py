@@ -1686,6 +1686,38 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 except Exception as exc:lab[role]=type(exc).__name__
             return lab
     if int(sys.argv[3])==38:observe("lab_check",learning_audit)
+    def lab_window():
+        from cg_paper_workspace import artifact_root
+        from rc6_shadow_runtime.persistence import EvidenceFiles,checkpoint_ascii_chunks
+        from rc6_shadow_runtime.checkpoint_parts import CheckpointParts,_index
+        from rc6_shadow_runtime.entry_signals import _fingerprint,SCHEMA
+        files=EvidenceFiles(artifact_root(path)/"dynamic-shadow")
+        q=files.path("checkpoint.json.gz")
+        assert q.is_file() and not q.is_symlink()
+        with q.open('rb') as stream:assert _index(stream) is not None
+        with CheckpointParts(files,checkpoint_ascii_chunks) as parts:
+            assert not parts.temporary_bytes
+            cp=parts.load("entry_signals")
+        assert cp["schema"]==SCHEMA and _fingerprint(cp)==cp["checkpoint_sha256"]
+        rec=list(cp["active"].values())+cp["archive"]
+        rows=Counter()
+        strategies=Counter()
+        evaluated=Counter()
+        for r in rec:
+            inp=r["input"]
+            ident=inp.get("identity") or []
+            strategies[(safe(inp.get("strategy_id")),safe(ident[1]))]+=1
+            for label in r.get("labels",[]):
+                rows[(label.get("horizon_seconds"),safe(label.get("status")),safe(label.get("reason")))]+=1
+            for variant,item in r.get("variants",{}).items():
+                result=item.get("decision") or {}
+                evaluated[(safe(result.get("status")),result.get("score") is not None)]+=1
+        return dict(counts={k:cp.get(k) for k in ("registered","retired","censored","native_decisions_observed")},
+            at=stamp(cp["last_as_of"]),rejected=[[safe(k),v] for k,v in Counter(cp["rejections"]).most_common(20)],
+            active=len(cp["active"]),archived=len(cp["archive"]),registry=[safe(k) for k in cp["registries"]],
+            decisions=[[list(k),v] for k,v in evaluated.items()],labels=[[list(k),v] for k,v in rows.items()],
+            strategy=[[list(k),v] for k,v in strategies.items()],cut=[min((stamp(r["input"]["decision_at"]) for r in rec),default=None),max((stamp(r["input"]["decision_at"]) for r in rec),default=None)])
+    if int(sys.argv[3])==39:observe("lab_window",lab_window)
     def intent_crosscheck():
         from collections import Counter
         by_state=Counter()
@@ -1821,7 +1853,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [38]:
+        for top in [39]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
