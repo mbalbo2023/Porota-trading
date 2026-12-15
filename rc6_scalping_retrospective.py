@@ -84,10 +84,13 @@ def _comparison(encoded, evaluated, currency):
 
 ALGORITHM = "rc6.scalping-stream-reconciliation.v3"
 PROCESSING_SHA256 = sha256(Path(__file__).read_bytes()).hexdigest()
-# #274 and #289 used the same native projection. Only a finished census can cross
+# #274, #289 and #299 used the same native projection. Only a finished census can cross
 # this publisher change, keeping the source SHA and processing hash intact.
 _COMPATIBLE_COMPLETED_PROJECTION = "707b023f865c62b53d9b630a78f5beefe381000ad3aab068632e17c1cbc0f4ee"
 _COMPLETED_PROJECTION_289 = "5faa1d113350329400431b9e5be6e75a0f9e2ec48da21103a9c54f128978d9c6"
+_COMPLETED_PROJECTION_299 = "621a62c3a41302537d1a1937ace9a5d60c008b44d36c5cfe6db324a60adcf6af"
+# At most the two chunks already earmarked for publication in the drain loop.
+MAX_PUBLICATION_RESERVE = 2 * MAX_SECONDS
 BATCH = 128
 DETAIL_BYTES = 4 * 1024 * 1024
 MAX_CYCLE_LINK_DETAIL = 32
@@ -209,11 +212,11 @@ def _run(out, read, source_meta, dataset, at):
              "cycle_table": int("intraday_scalping_iol_cycles" in tables)}
     previous = out.execute("""SELECT r.* FROM scalping_audit_runs r WHERE dataset=? AND source_dev=?
         AND source_inode=? AND algorithm=?
-        AND (processing_sha256=? OR (processing_sha256 IN (?,?) AND stage='DONE')) AND NOT EXISTS
+        AND (processing_sha256=? OR (processing_sha256 IN (?,?,?) AND stage='DONE')) AND NOT EXISTS
         (SELECT 1 FROM scalping_audit_publications p WHERE p.run_id=r.id AND p.working_state='COMPACTED')
         ORDER BY id DESC LIMIT 1""",
         (dataset, source_meta.st_dev, source_meta.st_ino, ALGORITHM, PROCESSING_SHA256,
-         _COMPATIBLE_COMPLETED_PROJECTION, _COMPLETED_PROJECTION_289)).fetchone()
+         _COMPATIBLE_COMPLETED_PROJECTION, _COMPLETED_PROJECTION_289, _COMPLETED_PROJECTION_299)).fetchone()
     if previous is not None:
         run = dict(previous)
         if aware_datetime(run["cutoff"]) > at:
@@ -797,6 +800,8 @@ def _confirm_publication(out, run, report, digest, deadline):
         placeholders = ",".join("?" for _ in keep)
         out.execute(f"UPDATE scalping_audit_publications SET working_state='COMPACTED' WHERE run_id NOT IN ({placeholders})", keep)
         _compact_working(out)
+        if time.monotonic() >= deadline:
+            raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
         out.commit()
         return {"retained_run_ids": keep, "compaction": "COMPLETE",
                 "history": "AGGREGATES_MANIFESTS_AND_PUBLICATION_HASHES_PRESERVED"}
@@ -812,7 +817,7 @@ def _confirm_publication(out, run, report, digest, deadline):
         out.set_progress_handler(None, 0)
 
 
-def _materialize(*, at, db_path, root, completion_deadline):
+def _materialize(*, at, db_path, root, completion_deadline, publication_reserve_seconds=0):
     at = aware_datetime(at)
     source = database_path()
     if db_path is not None and Path(db_path).absolute() != source:
@@ -859,6 +864,12 @@ def _materialize(*, at, db_path, root, completion_deadline):
             return None
         if time.monotonic() >= publication_deadline:
             raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
+        # The census is committed and the same writer still owns the lock.
+        # Only a full, reconciled cohort can use the release publication
+        # reserve. The scan deadline and all resumable chunk limits stand.
+        if (publication_reserve_seconds and run["stage"] == "DONE"
+                and all(run[k + "_scanned"] == run[k + "_expected"] for k in ("candidate", "cycle"))):
+            publication_deadline += publication_reserve_seconds
         out.set_progress_handler(lambda: int(time.monotonic() >= publication_deadline), 1000)
         try:
             report = _report(out, run, aggregate, at, reason)
@@ -888,12 +899,17 @@ def materialize(*, at, db_path=None, root=None):
     return _materialize(at=at, db_path=db_path, root=root, completion_deadline=None)
 
 
-def materialize_until_complete(*, at, db_path=None, root=None, budget_seconds=45):
-    """Drain existing five-second chunks within the close producer's budget."""
+def materialize_until_complete(*, at, db_path=None, root=None, budget_seconds=45,
+                               publication_reserve_seconds=0):
+    """Bound the scan separately from an optional, release-only publication reserve."""
     if type(budget_seconds) not in (int, float) or not MAX_SECONDS <= budget_seconds <= 45:
         raise ValueError("SCALPING_RETROSPECTIVE_COMPLETION_BUDGET_INVALID")
+    if (type(publication_reserve_seconds) not in (int, float)
+            or not 0 <= publication_reserve_seconds <= MAX_PUBLICATION_RESERVE):
+        raise ValueError("SCALPING_RETROSPECTIVE_PUBLICATION_BUDGET_INVALID")
     deadline = time.monotonic() + budget_seconds
     while True:
-        result = _materialize(at=at, db_path=db_path, root=root, completion_deadline=deadline)
+        result = _materialize(at=at, db_path=db_path, root=root, completion_deadline=deadline,
+                              publication_reserve_seconds=publication_reserve_seconds)
         if result is not None:
             return result

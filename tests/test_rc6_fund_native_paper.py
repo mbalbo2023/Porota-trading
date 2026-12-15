@@ -988,3 +988,49 @@ def test_native_owner_handoff_pending_due_and_settled_preserves_cash_and_writer(
                    "WHERE lifecycle_id=? AND to_state='SUBSCRIBE_REQUESTED'", (key,))
     with pytest.raises(host.Hold, match="FUND_LEDGER_UNVERIFIED"):
         previous.confirm(path)
+
+
+@pytest.mark.parametrize("count", [5, 7])
+def test_same_book_reserves_each_native_subscription_once_before_spot_sizing(
+        native, monkeypatch, count):
+    """Same signed FCI path for both concentration levels seen on 9–15 December."""
+    from dh_paper_dynamic_risk_gate_hf6 import portfolio_capacity
+
+    store, _, _, reference, publish, tick, _ = native
+    monkeypatch.setenv("PAPER_RISK_PER_TRADE", "0.002")
+    monkeypatch.setenv("PAPER_DAILY_SOFT_STOP_PCT", "1.5")
+    assets = frozen_native_assets()
+    marks = frozen_histories()
+    reference.unlink()
+    funds = ("ADBAICA", "ADBARFA", "CNXPOPA", "CONIOLA", "CONRETO", "ADRDOLA", "PRCPPEB")[:count]
+    for symbol in funds:
+        publish(price=marks[symbol]["2026-12-04"]["nav"], symbol=symbol, description=assets[symbol]["description"])
+    results = tick()["instrument_results"]
+    assert {r["symbol"]: r["state"] for r in results} == dict.fromkeys(funds, "SUBSCRIBE_REQUESTED")
+    for _ in range(2):
+        # A restart retains the full principal without reserving it a second time.
+        broker = broker_from_environment(PaperStore(store.path))
+        candidate = portfolio_capacity(broker, "ARS", OPEN, candidate_risk=Decimal("2000"))
+        assert candidate.soft_stop_budget == 15000
+        assert candidate.open_stop_risk == 2000 * count
+        assert candidate.remaining_before_candidate == 15000 - 2000 * count
+        assert candidate.admitted is (count == 5)
+        assert broker._cash(OPEN, "ARS") == 1000000 - 2000 * count
+        with store.connect() as db:
+            assert db.execute("SELECT count(*) FROM paper_family_lifecycle_events "
+                              "WHERE to_state='SUBSCRIBE_REQUESTED'").fetchone()[0] == count
+            assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+    # A synthetic one-unit loss, including the cost of both legs, crosses
+    # the threshold while cash still covers the lot. FCI needs no spot GO.
+    from dh_paper_dynamic_risk_gate_hf6 import candidate_stop_risk
+    for family in ("ACCIONES", "CEDEARS"):
+        loss = candidate_stop_risk(broker, entry_price="40000", stop_price="39200",
+                                   modeled_stop_fill=Decimal("39200"), quantity=1,
+                                   cash_multiplier=1, asset_class=family, currency="ARS")
+        assert 1000 < loss < 2000
+        projected = portfolio_capacity(broker, "ARS", OPEN, candidate_risk=loss)
+        assert projected.admitted is (count == 5)
+        assert projected.remaining_before_candidate == candidate.remaining_before_candidate
+        assert not spot_gate.admission_status(now=datetime.fromisoformat(OPEN))[0]
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM paper_fills").fetchone()[0] == 0
