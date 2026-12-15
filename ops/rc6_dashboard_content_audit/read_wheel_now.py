@@ -43,6 +43,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.row_factory=sqlite3.Row
     db.execute("BEGIN")
     def safe(value):
+        if isinstance(value,str):
+            if re.fullmatch("Aprendiendo serie: [0-9]{1,3}/[0-9]{1,3} muestras",value):return 'SIGNAL_WARMUP'
+            if value=="Score paper debajo del umbral versionado":return 'BASELINE_SCORE_THRESHOLD'
+            if value=="Momentum positivo y friccion admisible":return 'MOMENTUM_SPREAD_OK'
         if value is None:return None
         if isinstance(value,str) and re.fullmatch(r"[A-Z0-9_\-+./$%&() ÁÉÍÓÚÑ]{1,100}",value):return value
         return "HASH-"+hashlib.sha256(str(value).encode()).hexdigest()[:24]
@@ -597,6 +601,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 item['codes']=codes
             if kind in ('SESSION_PHASE','PAPER_EXIT_STATE','OPERATIONAL_HEALTH_RED','OPERATIONAL_HEALTH_RECOVERY','PAPER_ADMISSION_CHANGE') or kind.startswith('IOL_MCP'):
                 item['labels']=list(dict.fromkeys(re.findall(r'\b(?:GO|HOLD|(?:PAPER|IOL|EXIT|OPEN|SESSION)_[A-Z_0-9]{2,80})\b',body)))[:12]
+            if kind=="OPERATIONAL_HEALTH_RED":
+                item["cause_flags"]=[k for k,t0 in (("401","401"),("429","429"),("EXIT","lector de salidas"),("WS","flujo de negocios"),("GATEWAY","Gateway local"),("404","404"),("STALE","vencido"),("RENEWAL","renovación de sesión")) if t0 in body]
             snaps.append(item)
         recent=db.execute("SELECT incident_key IS NOT NULL,auth_at,first_pair_at,checked_at FROM paper_iol_health_incident WHERE id=1").fetchone()
         incident=[bool(recent[0]),*(stamp(i) for i in recent[1:])] if recent else None
@@ -682,6 +688,69 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return result
     deadline=time.monotonic()+2
     observe("local_events",local_events)
+    def dashboard_read():
+        from rc6_trader_dashboard.projection import Store,Projection
+        from rc6_trader_dashboard.views_trading import fund_paper_receipt
+        from rc6_trader_dashboard.fund_movements import render_movements
+        from rc6_trader_dashboard.views_validation import _review_at_cut
+        from rc6_validation_projection import read
+        with Store(path,now=now) as st:
+            assert st.connection.execute("PRAGMA query_only").fetchone()[0]==1
+            pp=Projection(st)
+            tick=fund_paper_receipt(pp)
+            html=render_movements(pp,tick)
+            visible=re.findall("data-fund-movement='([A-Z_]+)' data-fund-instrument='([A-Z0-9.-]+)'",html)
+            numbers=[int(x) for x in re.findall("data-fund-count='([0-9]+)'",html)]
+            result=dict(overall=numbers,shown=len(visible),matching=sum(i=="ADBARFA" for k,i in visible),
+                     statuses=Counter(k for k,i in visible),unreconciled=html.count("no concilia"),
+                     tick=bool(tick),two_pages=len(numbers)==2 and sum(min(n,10)for n in numbers)==len(visible))
+        review=read(now=now)
+        check=review.get("current_review") or {}
+        audits=_review_at_cut(review,now)
+        evidence={safe(k):dict(verified=v["verified"],state=safe(v["status"]),flags=Counter(safe(w.get("status"))for w in v.get("checks",{}).values()))for k,v in audits.items()}
+        return dict(fci=result,snapshot=safe(review.get("snapshot_status")),source=check.get("source_sha")==sys.argv[1],
+                    deployment=check.get("deployment_sha")==marker["deployment_sha"],milestones=evidence)
+    db.rollback()
+    deadline=time.monotonic()+4
+    observe("dashboard_read",dashboard_read)
+    def learning_audit():
+        from rc6_trader_dashboard.projection import Store,Projection
+        from rc6_trader_dashboard.datasets import shadow_rows
+        from rc6_counterfactual_results import read_page as outcomes
+        from rc6_counterfactual_close import read_page as close
+        from rc6_trader_dashboard import counterfactuals as cf
+        with Store(path,now=now) as st:
+            assert st.connection.execute("PRAGMA query_only").fetchone()[0]==1
+            pp=Projection(st)
+            lab={}
+            for role,cut in (("now",pp.shadow),("history",pp.shadow_history)):
+                rep=cut.get("report") or {}
+                entry=rep.get("entry_signal_lab") or {}
+                exp=entry.get("cohorts") or []
+                lab[role]=dict(coverage=compact(entry.get('experiment_coverage')),state=safe(cut.get("state")),reason=safe(cut.get("reason")),as_of=stamp(rep.get("as_of")),
+                    published=safe(entry.get("status")),lab_at=stamp(entry.get("as_of")),exposed=len(exp),fields=sorted(k for k in entry if re.fullmatch('[a-z_]{1,48}',k)),
+                    counts={k:v for k,v in entry.items() if type(v) in (int,bool) and re.fullmatch('[a-z_]{1,48}',k)},
+                    families=[[safe(i.get("family")),i.get("observations")] for i in exp[:10]])
+            def report(page):
+                return dict(rows=len(page.rows or []),total=page.total,state=safe(page.state),
+                            reason=safe(page.reason),as_of=stamp(page.as_of) if isinstance(page.as_of,str) else None)
+            for slot in ("signals","experiments"):lab[slot]=report(shadow_rows(pp,slot))
+            for role,func in (("moment",cf.current_profiles),("profiles",cf.profile_decisions),("gates",cf.gates),("exits",cf.exits)):
+                try:lab[role]=report(func(pp))
+                except Exception as exc:lab[role]=type(exc).__name__
+            for role,func in (("results",outcomes),("decisions",close)):
+                try:
+                    v=func(as_of=now,offset=0,db_path=path,session="2026-12-14")
+                    lab[role]={k:t for k,t in v.items() if (type(t) in (int,bool) or k in ("state","session")) and re.fullmatch('[a-z_]{1,48}',k)}
+                except Exception as exc:lab[role]=type(exc).__name__
+            return lab
+    db.rollback()
+    deadline=time.monotonic()+4
+    observe("learning_ledger",learning_audit)
+    def outbox_schema():
+        return [x[0] for x in db.execute("select name from sqlite_master where type='trigger' and name in ('paper_events_notify_v17','paper_events_notify_native_fi_v1') order by 1")]
+    deadline=time.monotonic()+2
+    observe("outbox_triggers",outbox_schema)
     def portfolio():
         active=[]
         for row in db.execute("""SELECT p.symbol,p.asset_class,p.opened_at,p.features_json,x.state,x.cause,x.due_at,x.supervised_at FROM paper_positions p LEFT JOIN paper_exit_intents x USING(paper_id) WHERE p.source='PRODUCTION_PAPER' AND p.status='OPEN' LIMIT 32"""):
@@ -1082,7 +1151,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={34:("portfolio","notifications","cycles","telemetry","exit_check","t10","daily")}
+    required={34:("dashboard_read","learning_ledger","portfolio","notifications","cycles","telemetry","exit_check","t10","daily")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
