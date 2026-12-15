@@ -1,4 +1,4 @@
-name: RC6 · Verificación física del relevo de fondos, velas y custodia en 299 READ_ONLY
+name: RC6 · Reanudación del postflight de 299 sobre el mismo runtime PAPER
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -20,7 +20,7 @@ jobs:
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 33
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -40,7 +40,9 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = f0ef02737a2aa5f11f2fce6b668cb25d7df2f421
           gh run download 49637744749 --name porota-runtime-49637744749-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Cross-check scheduler, scanner and PAPER evidence
+      - name: Resume the interrupted release evidence producer for the pinned, still running installation
+        id: runtime_host
+        working-directory: installed-code
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -49,18 +51,55 @@ jobs:
         run: |
           set -Eeuo pipefail
           umask 077
-          mkdir -p "$RUNNER_TEMP/evidence"
-          result=0
-          for mode in inspect; do
-            echo "Checking $mode"
-            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
-          done
-          exit "$result"
-      - name: Preserve sanitized observations by session
+          mkdir -p "$RUNNER_TEMP/porota"
+          PYTHONPATH="$PWD" python3 -B "$GITHUB_WORKSPACE/ops/rc6_dashboard_content_audit/read_wheel_now.py" "$RUNNER_TEMP/rc6-attestation" "$RUNNER_TEMP/porota"
+
+      - name: Prepare Chromium on the Actions runner
+        working-directory: installed-code
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -m venv "$RUNNER_TEMP/porota/playwright-venv"
+          "$RUNNER_TEMP/porota/playwright-venv/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome >/dev/null
+
+      - name: Verify the actual authenticated dashboard with Playwright
+        id: dashboard
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        working-directory: installed-code
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/porota/playwright-venv/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy \
+            --runtime-receipt "$RUNNER_TEMP/porota/runtime.json" \
+            --receipt "$RUNNER_TEMP/porota/dashboard-playwright.json" \
+            --require-explained
+
+      - name: Record the integral audit verdict
+        if: always() && steps.runtime_host.outcome == 'success'
+        env:
+          OPERATION: deploy
+          HOST_OUTCOME: ${{ steps.runtime_host.outcome }}
+          DASHBOARD_OUTCOME: ${{ steps.dashboard.outcome }}
+        working-directory: installed-code
+        shell: bash
+        run: |
+          python3 -B -m scripts.porota_actions_host audit-promotion \
+            --receipt "$RUNNER_TEMP/porota/runtime.json" \
+            --dashboard-receipt "$RUNNER_TEMP/porota/dashboard-playwright.json" \
+            --promotion-operation "$OPERATION" --host-outcome "$HOST_OUTCOME" \
+            --dashboard-outcome "$DASHBOARD_OUTCOME"
+
+      - name: Preserve independent results without modifying the original job
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-wheel-${{ github.run_id }}
-          path: ${{ runner.temp }}/evidence/
+          name: rc6-postflight-299-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/porota/*.json
+            ${{ runner.temp }}/porota/reports/*.json
           retention-days: 30
           if-no-files-found: error
