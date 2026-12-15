@@ -1,4 +1,4 @@
-name: RC6 297 · postrelease evidence, authenticated dashboard and ledger READ_ONLY
+name: RC6 298 · preopen and funds before transfer READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -35,7 +35,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-14-23|2026-12-15-0[0-9]) ;; *) exit 1 ;; esac
+          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-15-09|2026-12-15-1[0-3]) ;; *) exit 1 ;; esac
           test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 2d81c55de8d12c5302eae93d1c23b8fa917c578e
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = d30b7860140f4699892688e4e80383d82104e11a
           gh run download 49533171119 --name porota-runtime-49533171119-1 --dir "$RUNNER_TEMP/rc6-attestation"
