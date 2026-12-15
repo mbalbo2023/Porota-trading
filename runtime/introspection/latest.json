@@ -6,14 +6,12 @@
     "missing_offer_requirements": [],
     "missing_policy_requirements": [],
     "observed_contracts": 10,
-    "offer_checked_at": "2026-12-14T16:35:05.636691-03:00",
+    "offer_checked_at": "2026-12-15T10:35:05.923376-03:00",
     "placed_today": 0,
     "queries": 0,
     "state": "NO_CURRENT_VALID_OFFER"
   },
   "changes": [
-    "trading.closed_today: 0 -> 7",
-    "trading.net_pnl_today: 0 -> -552.92792",
     "ingestion.rows: 15624 -> 242636"
   ],
   "coherence": {
@@ -26,13 +24,13 @@
   "currency_funnel": [
     {
       "currency": "ARS",
-      "last_observed_at": "2026-12-14T19:35:05.301523+00:00",
-      "observed_symbols": 317
+      "last_observed_at": "2026-12-15T13:35:02.635146+00:00",
+      "observed_symbols": 41
     }
   ],
   "economics": {
-    "blocked_1h": 138,
-    "evaluated_1h": 138,
+    "blocked_1h": 14,
+    "evaluated_1h": 14,
     "opened_1h": 0
   },
   "family_readiness": [
@@ -334,17 +332,17 @@
     "branch": "runtime-observability",
     "day": "2026-12-14",
     "detail": null,
-    "recorded_at": "2026-12-14T18:42:47.013249+00:00",
+    "recorded_at": "2026-12-14T19:42:40.728681+00:00",
     "retention_days": 90,
     "status": "PUBLISHED"
   },
   "ingestion": {
-    "candle_versions": 251007,
+    "candle_versions": 252174,
     "instruments": 1151,
     "last_download": "2026-09-25T20:02:13.939573+00:00",
     "last_market_date": "2026-09-25",
-    "latest_candle_known_at": "2026-12-14T19:35:03.764789+00:00",
-    "raw": 43492,
+    "latest_candle_known_at": "2026-12-15T13:35:01.634160+00:00",
+    "raw": 44394,
     "rows": 242636
   },
   "learning_expectancy": [
@@ -383,20 +381,20 @@
   ],
   "market_regime_observation": {
     "binding": false,
-    "falling": 115,
+    "falling": 7,
     "method": "FIRST_LAST_TRADE_SAMPLE_BREADTH_NOT_AN_INDEX",
     "minimum_symbols": 4,
     "policy": "ALERT_ONLY",
-    "rising": 97,
+    "rising": 13,
     "state": "MIXED_OR_POSITIVE",
-    "symbols": 317,
-    "unchanged": 105
+    "symbols": 41,
+    "unchanged": 21
   },
   "observer": {
-    "heartbeat_at": "2026-12-14T19:34:52.022044+00:00",
+    "heartbeat_at": "2026-12-15T13:34:47.508247+00:00",
     "http_allowed": 66,
     "http_blocked": 0,
-    "last_market_data_at": "2026-12-14T19:35:05.301523+00:00",
+    "last_market_data_at": "2026-12-15T13:34:59.936842+00:00",
     "market_provider": "IOL_REST",
     "mode": "PRODUCTION_PAPER",
     "ppi_auth": "NOT_ATTEMPTED",
@@ -408,9 +406,9 @@
   "quick_check": "DELEGATED_TO_RC6_FULL_DB_INTEGRITY",
   "scalping": {
     "approved_1h": 0,
-    "evaluated_1h": 35,
-    "paper_positions_today": 1,
-    "rejected_1h": 35
+    "evaluated_1h": 0,
+    "paper_positions_today": 0,
+    "rejected_1h": 0
   },
   "schema": "porota-introspection-public-v1",
   "sector_concentration": {
@@ -424,24 +422,24 @@
     "unmapped_positions": 0
   },
   "storage": {
-    "database_bytes": 4409589760,
-    "filesystem_free": 21813465088,
+    "database_bytes": 4439986176,
+    "filesystem_free": 21614063616,
     "filesystem_total": 61285326848,
-    "filesystem_used": 39455084544,
-    "filesystem_used_pct": 64.38,
-    "wal_bytes": 12108712
+    "filesystem_used": 39654486016,
+    "filesystem_used_pct": 64.7,
+    "wal_bytes": 7593192
   },
   "telegram": {
     "DEAD": 1,
-    "SENT": 1015,
+    "SENT": 1025,
     "SUPPRESSED_WEEKEND": 6
   },
-  "timestamp": "2026-12-14T16:35:05-03:00",
+  "timestamp": "2026-12-15T10:35:05-03:00",
   "trading": {
     "buys_1h": 0,
-    "closed_today": 7,
-    "decisions_1h": 818,
-    "net_pnl_today": -552.92792,
+    "closed_today": 0,
+    "decisions_1h": 135,
+    "net_pnl_today": 0.0,
     "open": 0,
     "sells_1h": 0
   },
@@ -452,33 +450,33 @@
   ],
   "workers": {
     "candles": {
-      "heartbeat_age_seconds": 1.871902,
-      "heartbeat_at": "2026-12-14T19:35:03.764789+00:00",
+      "heartbeat_age_seconds": 4.289216,
+      "heartbeat_at": "2026-12-15T13:35:01.634160+00:00",
       "state": "RUNNING"
     },
     "caucion_cash_sweep": {
-      "heartbeat_age_seconds": 23.148421,
-      "heartbeat_at": "2026-12-14T19:34:42.488270+00:00",
-      "state": "HOLD"
+      "heartbeat_age_seconds": 19.410005,
+      "heartbeat_at": "2026-12-15T13:34:46.513371+00:00",
+      "state": "WAITING_WINDOW"
     },
     "exit_reader": {
-      "heartbeat_age_seconds": 4.777509,
-      "heartbeat_at": "2026-12-14T19:35:00.859182+00:00",
+      "heartbeat_age_seconds": 2.93448,
+      "heartbeat_at": "2026-12-15T13:35:02.988896+00:00",
       "state": "READY"
     },
     "scalping": {
-      "heartbeat_age_seconds": 8.290703,
-      "heartbeat_at": "2026-12-14T19:34:57.345988+00:00",
+      "heartbeat_age_seconds": 61.187418,
+      "heartbeat_at": "2026-12-15T13:34:04.735958+00:00",
       "state": "OBSERVING_IOL"
     },
     "supervisor": {
-      "heartbeat_age_seconds": 4.616229,
-      "heartbeat_at": "2026-12-14T19:35:01.020462+00:00",
+      "heartbeat_age_seconds": 7.613403,
+      "heartbeat_at": "2026-12-15T13:34:58.309973+00:00",
       "state": "RUNNING"
     },
     "telegram": {
-      "heartbeat_age_seconds": 0.627333,
-      "heartbeat_at": "2026-12-14T19:35:05.009358+00:00",
+      "heartbeat_age_seconds": 3.70173,
+      "heartbeat_at": "2026-12-15T13:35:02.221646+00:00",
       "state": "RUNNING"
     }
   }
