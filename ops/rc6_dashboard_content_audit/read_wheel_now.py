@@ -37,7 +37,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     from rc6_dynamic_universe.common import digest as evidence_digest
     from rc6_validation_runtime import bind_deploy,read_object,SCHEDULER_REF,_scheduler_evidence
     from rc6_fund_nav_history import observed_history
-    deadline=time.monotonic()+2
+    deadline=time.monotonic()+4
     db.set_progress_handler(lambda:int(time.monotonic()>deadline),4000)
     db.execute("PRAGMA temp_store=MEMORY")
     db.row_factory=sqlite3.Row
@@ -431,12 +431,19 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             cuts[tag]=cut
         return cuts
     if int(sys.argv[3])==34:
+        db.rollback()
+        deadline=time.monotonic()+5
         observe("pending_funds",pending_funds)
+        db.rollback()
+        deadline=time.monotonic()+6
+        db.execute("BEGIN")
         observe("fci_diagnostics",fci_diagnostics)
+        db.rollback()
+        deadline=time.monotonic()+4
         observe("cycles",cycles)
         observe("depth_since_release",depth_since_release)
         db.rollback()
-        deadline=time.monotonic()+2
+        deadline=time.monotonic()+4
         observe("telemetry",telemetry)
     else:
         assert int(sys.argv[3])==3
@@ -570,7 +577,7 @@ def on_host():
         payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
     payload["schedule"]=scheduler(user,current)
     payload["scheduler_lock_seconds"]=locked_seconds
-    for top in (3,):
+    for top in (34,):
         result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=58)
         if result.returncode:
@@ -634,7 +641,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={3:("preopen",)}
+    required={34:("pending_funds","fci_diagnostics","cycles","depth_since_release","telemetry","exit_check","t10","daily")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))

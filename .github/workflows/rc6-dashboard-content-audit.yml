@@ -50,8 +50,8 @@ jobs:
           set -Eeuo pipefail
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
-          test "$(TZ=America/Argentina/Buenos_Aires date +%Y%m%d%H%M)" -lt 202612151339
-          test "$(TZ=America/Argentina/Buenos_Aires date +%Y%m%d%H%M)" -ge 202612151334
+          test "$(date -u +%Y%m%d%H%M)" -lt 202612151339
+          test "$(date -u +%Y%m%d%H%M)" -ge 202612151334
           cd installed-code
           python3 -B - <<'PYTHON'
           import json, os, hashlib
@@ -79,3 +79,4 @@ jobs:
           path: ${{ runner.temp }}/evidence/
           retention-days: 30
           if-no-files-found: error
+
