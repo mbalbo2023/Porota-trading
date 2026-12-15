@@ -1,4 +1,4 @@
-name: RC6 299 · Riesgo, lote y evidencia original de Equity READ_ONLY
+name: RC6 299 · Conciliacion por indice de decisiones de compra READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

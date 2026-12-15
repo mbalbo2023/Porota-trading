@@ -180,7 +180,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             why={k:v.most_common(20) for k,v in reason.items()})
     observe("strategy_increment",strategy)
     db.rollback()
-    deadline=time.monotonic()+3
+    deadline=time.monotonic()+6
     def equity_gate():
         assert db.execute('PRAGMA query_only').fetchone()[0]==1
         stop=db.execute("SELECT max(id) FROM paper_decisions").fetchone()[0]
@@ -191,8 +191,18 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         data=[]
         def numbers(d,ks):
             return {k:str(d[k]) for k in ks.split() if k in d and re.fullmatch(r'-?[0-9]{1,24}(?:[.][0-9]{1,40})?(?:E[+-]?[0-9]{1,2})?',str(d[k]))}
-        for did,dt,key,symbol,act in db.execute("""SELECT id,decided_at,decision_key,symbol,action FROM paper_decisions
-                  WHERE id BETWEEN 142878 AND ? AND source='PRODUCTION_PAPER' AND julianday(decided_at) BETWEEN julianday(?) AND julianday(?)""",(stop,start,now.isoformat())):
+        gtop=db.execute("SELECT max(id) FROM trade_gate_evaluations").fetchone()[0]
+        low=max(1,gtop-1152)
+        gh=db.execute("SELECT evaluated_at FROM trade_gate_evaluations WHERE id=?",(low,)).fetchone()
+        assert gh and datetime.fromisoformat(gh[0])<datetime.fromisoformat(start)
+        keys=db.execute("""SELECT decision_key FROM trade_gate_evaluations INDEXED BY sqlite_autoindex_trade_gate_evaluations_1
+              WHERE id BETWEEN ? AND ? AND (decision_key LIKE '%:ACCIONES:%' OR decision_key LIKE '%:CEDEARS:%')""",(low,gtop)).fetchall()
+        assert len(keys)<=320
+        for (key,) in keys:
+            drow=db.execute("""SELECT id,decided_at,symbol,action FROM paper_decisions WHERE decision_key=? AND id BETWEEN 142878 AND ?
+                          AND source='PRODUCTION_PAPER' AND julianday(decided_at) BETWEEN julianday(?) AND julianday(?)""",(key,stop,start,now.isoformat())).fetchone()
+            if not drow:continue
+            did,dt,symbol,act=drow
             parts=key.split(":",6)
             if len(parts)<6 or parts[2] not in ("ACCIONES","CEDEARS"):continue
             f=parts[2];stats[f][safe(act)]+=1
@@ -218,7 +228,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 price=numbers(qq,"ask bid ask_size bid_size"),capital_source=safe(ff.get("risk_capital_source")),
                 concurrent=numbers(ff.get("concurrent_risk_before")or{},"soft_stop_pct soft_stop_budget realized_loss_consumed open_stop_risk remaining_before_candidate"),
                 economic=numbers(cost,"net_loss_per_unit net_reward_per_unit full_leg_rate rebated_leg_rate net_reward_risk minimum_net_reward_risk"))
-        return dict(through=now.isoformat(),totals=stats,events=data)
+        return dict(through=now.isoformat(),buy_gate_scan=stats,events=sorted(data,key=lambda v:v["id"]),range_checked=[low,gtop],prior=stamp(gh[0]))
     observe("equity_gate",equity_gate)
     db.rollback()
     deadline=time.monotonic()+3
