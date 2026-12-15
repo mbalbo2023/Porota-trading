@@ -1668,7 +1668,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 rep=cut.get("report") or {}
                 entry=rep.get("entry_signal_lab") or {}
                 exp=entry.get("cohorts") or []
-                lab[role]=dict(state=safe(cut.get("state")),reason=safe(cut.get("reason")),as_of=stamp(rep.get("as_of")),
+                lab[role]=dict(coverage=entry.get('experiment_coverage'),state=safe(cut.get("state")),reason=safe(cut.get("reason")),as_of=stamp(rep.get("as_of")),
                     published=safe(entry.get("status")),lab_at=stamp(entry.get("as_of")),exposed=len(exp),fields=sorted(k for k in entry if re.fullmatch('[a-z_]{1,48}',k)),
                     counts={k:v for k,v in entry.items() if type(v) in (int,bool) and re.fullmatch('[a-z_]{1,48}',k)},
                     families=[[safe(i.get("family")),i.get("observations")] for i in exp[:10]])
@@ -1712,12 +1712,144 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             for variant,item in r.get("variants",{}).items():
                 result=item.get("decision") or {}
                 evaluated[(safe(result.get("status")),result.get("score") is not None)]+=1
-        return dict(counts={k:cp.get(k) for k in ("registered","retired","censored","native_decisions_observed")},
+        from rc6_performance.shadow import usable_book
+        from rc6_performance.common import identity
+        from rc6_shadow_runtime.entry_signals import _book
+        from datetime import timedelta
+        start=min(datetime.fromisoformat(v["input"]["decision_at"]) for v in rec)
+        end=max(datetime.fromisoformat(v["input"]["decision_at"]) for v in rec)+timedelta(seconds=1020)
+        buckets=defaultdict(list)
+        total=Counter()
+        for row in db.execute("""SELECT source,metadata_source,symbol,asset_class,settlement,currency,market,
+                    observed_at,book_at,trade_at,last_kind,last,bid,ask,bid_size,ask_size
+                    FROM market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd
+                    WHERE julianday(observed_at) BETWEEN julianday(?) AND julianday(?) LIMIT 10001""",(start.isoformat(),end.isoformat())):
+            if total['read']>=10000:raise ValueError('LIMIT_EXCEEDED')
+            total['read']+=1
+            book=_book(dict(row))
+            try: ident=identity(book)
+            except (TypeError,ValueError):total['unbound']+=1;continue
+            reason=usable_book(book,book['observed_at'])
+            buckets[ident].append((datetime.fromisoformat(book["observed_at"]),book["book_at"],reason))
+        by_horizon=defaultdict(Counter)
+        for x in rec:
+            inp=x['input']
+            placed=datetime.fromisoformat(inp['decision_at'])
+            registered=datetime.fromisoformat(x['registered_at'])
+            for label in x['labels']:
+                h=label['horizon_seconds']
+                t=placed+timedelta(seconds=h)
+                group=by_horizon[str(h)]
+                if t.astimezone(TZ).date()!=placed.astimezone(TZ).date() or t.astimezone(TZ).hour>=17:group['at_or_after_close']+=1
+                scope=[b for b in buckets.get(tuple(inp['identity']),()) if t<=b[0]<=t+timedelta(seconds=120)]
+                if not scope:group["no_same_identity"]+=1
+                elif not any(not b[2] for b in scope):group["all_invalid"]+=1
+                elif not any(not b[2] and b[0]>registered and datetime.fromisoformat(b[1])>placed for b in scope):group["clock_excluded"]+=1
+                else:group["eligible_in_store"]+=1
+        return dict(books_scanned=total,by_horizon=by_horizon,counts={k:cp.get(k) for k in ("registered","retired","censored","native_decisions_observed")},
             at=stamp(cp["last_as_of"]),rejected=[[safe(k),v] for k,v in Counter(cp["rejections"]).most_common(20)],
             active=len(cp["active"]),archived=len(cp["archive"]),registry=[safe(k) for k in cp["registries"]],
             decisions=[[list(k),v] for k,v in evaluated.items()],labels=[[list(k),v] for k,v in rows.items()],
             strategy=[[list(k),v] for k,v in strategies.items()],cut=[min((stamp(r["input"]["decision_at"]) for r in rec),default=None),max((stamp(r["input"]["decision_at"]) for r in rec),default=None)])
     if int(sys.argv[3])==39:observe("lab_window",lab_window)
+    def seven_sections():
+        from html.parser import HTMLParser
+        from urllib.parse import urlsplit,parse_qs
+        from rc6_trader_dashboard.views_analytics import render
+        from rc6_trader_dashboard.navigation import BY_KEY
+        from rc6_trader_dashboard.projection import Projection,Store
+        class Sections(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.reading=False
+                self.nav=0
+                self.total=0
+                self.destinations=[]
+                self.current=[]
+                self.tables=0
+                self.results=[]
+                self.headers=[]
+                self.cases=[]
+            def handle_starttag(self,tag,attrs):
+                v=dict(attrs)
+                if tag=="nav" and v.get("aria-label")=="Aprendizaje":
+                    self.reading=True
+                    self.nav+=1
+                if tag=="a" and self.reading:
+                    url=urlsplit(v['href'])
+                    assert url.path=="/analitica/contrafactuales" and not url.netloc
+                    key=parse_qs(url.query).get("channel",["resultados"])[0]
+                    self.destinations.append(key)
+                    if v.get("aria-current")=="page":self.current.append(key)
+                if tag=="table":self.tables+=1
+                if tag=="th":self.headers.append(1)
+                if tag=="tr":self.total+=1
+                if v.get("id")=="profile-outcomes":self.results.append(int(v['data-comparable']))
+                if "data-experiment-cases" in v:self.cases.append(int(v['data-experiment-cases']))
+            def handle_endtag(self,tag):
+                if tag=="nav":self.reading=False
+        receipts={}
+        expected=("resultados","profiles","momento","gates","exits","rendimiento","receipts")
+        for key in (*expected,"experimentos"):
+            with Store(path,now=now) as st:
+                assert st.connection.execute("PRAGMA query_only").fetchone()[0]==1
+                p=Projection(st,{} if key in ("resultados","experimentos") else {"channel":key})
+                page=render(p,BY_KEY["analitica"],"experimentos" if key=="experimentos" else "contrafactuales")
+                evidence=Sections()
+                evidence.feed(page)
+                evidence.close()
+                receipts[key]=dict(nav=evidence.nav,unique=len(set(evidence.destinations)),count=len(evidence.destinations),
+                    match=set(evidence.destinations)==set(expected),selected=evidence.current==[key],
+                    tables=evidence.tables,headers=len(evidence.headers),rows=evidence.total,summary=evidence.results,
+                    experiments=evidence.cases,repeated="Clases contrafácticas" in page,
+                    displayed_error="Traceback" in page or "Internal Server Error" in page)
+        return receipts
+    if int(sys.argv[3])==40:observe("learning_sections",seven_sections)
+    def health_reasons():
+        report={}
+        for name,state,detail,checked,good in db.execute("SELECT component,state,detail,checked_at,last_success_at FROM api_health WHERE component IN ('PAPER_SIGNAL_ROTATION','PAPER_SPOT_PIT_READINESS','IOL_REST_MARKETDATA','IOL_REST_AUTH')"):
+            data=dict(state=safe(state),at=stamp(checked),last=stamp(good),
+                      codes=[safe(k) for k in re.findall(r"\b(?:IOL|PAPER|PIT|NATIVE|POINT_IN_TIME)_[A-Z_0-9]{2,65}\b",detail)[:4]])
+            pair=re.search(r"\b(\d{1,7})/(\d{1,7})\b",detail)
+            if pair:data["success_ratio"]=list(map(int,pair.groups()))
+            if name=="IOL_REST_MARKETDATA":
+                data.update(rate_limited="HTTP 429" in detail,interrupted="Ciclo interrumpido" in detail,
+                            no_pair="cotización útil" in detail and detail.startswith("0/"),
+                            no_fresh="no se acreditó un negocio" in detail)
+            elif name=="PAPER_SIGNAL_ROTATION":
+                obj=detail[detail.find("{"):]
+                try:
+                    v=json.loads(obj)
+                    data["capacity"]={k:v[k] for k in ("feasible","focus_feasible","rotation_feasible","rotation_pool","rotation_slots","full_catalog_feasible","estimated_cycle_seconds","rotation_turns","required_samples","rotation_estimated_samples_per_window") if type(v.get(k)) in (int,bool,float)}
+                except ValueError:data["capacity"]=None
+            report[safe(name)]=data
+        return report
+    if int(sys.argv[3])==41:observe("health_reasons",health_reasons)
+    def ledger_crosscheck():
+        from rc6_trader_dashboard.fund_movements import render_movements
+        from rc6_trader_dashboard.projection import Projection,Store
+        from rc6_trader_dashboard.components import number
+        with Store(path,now=now) as st:
+            c=st.connection
+            assert c.execute('PRAGMA query_only').fetchone()[0]==1
+            html=render_movements(Projection(st,{}),{})
+            rows=c.execute("""SELECT x.instrument,x.state,x.lifecycle_id,
+                 (select amount from paper_family_lifecycle_events where lifecycle_id=x.lifecycle_id and to_state='SUBSCRIBE_REQUESTED' order by rowid limit 1) sub,
+                 (select amount from paper_family_lifecycle_events where lifecycle_id=x.lifecycle_id and to_state='REDEEMED' order by rowid desc limit 1) credit
+                 from paper_family_lifecycle x where x.family='FCI' and utc_clock(x.updated_at)<=utc_clock(?) limit 41""",(now.isoformat(),)).fetchall()
+            from decimal import Decimal
+            records=Counter()
+            for v in rows:
+                k="data-fund-movement='"+v["state"]+"' data-fund-instrument='"+v["instrument"]+"'"
+                subs=number(abs(Decimal(v["sub"])))+" ARS"
+                detail=next((t.split("</details>",1)[0] for t in html.split(k)[1:] if subs in t.split("</details>",1)[0]),"")
+                records["visible"]+=int(bool(detail))
+                if v["state"]=="REDEEMED":
+                    records["paid"]+=1
+                    records["matching_amount"]+=int(v["credit"]!=None and "Efectivo acreditado" in detail and number(v["credit"])+" ARS" in detail)
+                else:records["phantom_credit"]+=int("Efectivo acreditado" in detail)
+            return dict(sql=len(rows),rendered=html.count("data-fund-movement="),sequence=html.count("<dt>Secuencia</dt>"),checks=records)
+    if int(sys.argv[3])==41:observe("ledger_crosscheck",ledger_crosscheck)
     def intent_crosscheck():
         from collections import Counter
         by_state=Counter()
@@ -1729,7 +1861,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             counted+=1
             by_state[safe(status) or "MISSING",safe(state),int(has_sale),safe(family)]+=1
         assert counted<10001
-        return dict(raw=counted,grouped=[list(k)+[n] for k,n in by_state.items()],
+        from scripts.rc6_paper_state_inventory import exit_intent_counts
+        return dict(reconciled=exit_intent_counts(db),raw=counted,grouped=[list(k)+[n] for k,n in by_state.items()],
                     open_count=db.execute("SELECT count(*) FROM paper_positions where status='OPEN'").fetchone()[0],
                     by_position=[(safe(k),n) for k,n in db.execute("SELECT status,count(*) FROM paper_positions GROUP BY status")])
     if int(sys.argv[3])==35:observe("intent_crosscheck",intent_crosscheck)
@@ -1853,7 +1986,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [39]:
+        for top in [34,3,35,36,7,5,0,4,37,38,39,40,41]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
@@ -1968,9 +2101,9 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "ee06e41a52663c7a6789534d47d5c308669dbc67" and coordinates["source_tree"] == "13a6882fb42bc5d7d3f18ec48208dc3a4185b1cc"
-    assert coordinates["source_sha"] == "ef48c6b5221c76304cd5361ddbf3acfc54e6bd30" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:4bcf6bd8566cdd0343cf38be07b6a05b12a1178f71b8ad5322afe415e9788d57" and coordinates["attempt"]=="49429452418-1"
+    assert coordinates["deployment_sha"] == "ce1dc7daa02ac80b7c628c366f3ae197ae10be64" and coordinates["source_tree"] == "864b774be8ff6198c6780ca5bccf8f41f99a6860"
+    assert coordinates["source_sha"] == "85cc4b49bd7249eb2660cf26c1090dd7eb7dd7d7" and coordinates["real_orders_sent"] == 0
+    assert coordinates["image_id"] == "sha256:5aaf7454ef0981b24f79911512a13c4a2c219fb82fd218219bd257dc8d9814b0" and coordinates["attempt"]=="49437946205-1"
     from datetime import datetime
     installed=datetime.fromisoformat(coordinates["deployment_phases"]["physical_installation"]["observed_at"]).isoformat()
     source += f"\nINSTALLED={installed!r}\n"
@@ -1979,7 +2112,7 @@ def main():
               " print(json.dumps({'state':'BLOQUEADO','reason':reason if re.fullmatch('[A-Z_]{3,100}', reason) else type(error).__name__}))\n"
     try:
         with connection(os.environ) as (ssh,_,_target):
-            received=ssh_run(ssh,["/usr/bin/python3","-I","-B","-"],data=source.encode(),timeout=85)
+            received=ssh_run(ssh,["/usr/bin/python3","-I","-B","-"],data=source.encode(),timeout=130)
         if received.returncode or len(received.stdout)>8388608:
             raise ValueError("REMOTE_OBSERVATION_UNAVAILABLE")
         receipt=json.loads(received.stdout)
