@@ -776,130 +776,50 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                      fees_bps=bps(full),adjusted_bps=bps(q.bid-src.ask-full),optimistic_bps=bps(q.bid-src.ask-full+rebate))
         return result
     if int(sys.argv[3])==20:observe("follow_up",follow_up)
-    def family_min(db, now, safe, deadline):
-        """RC6 2026-12-14. Call with an existing query_only connection and 2s SQL progress deadline."""
-        import json, time
-        from collections import Counter
-        from datetime import datetime
-        if db.execute("PRAGMA query_only").fetchone()[0] != 1:
-            raise ValueError("READ_ONLY_REQUIRED")
-        if tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()) != ("PRODUCTION_PAPER",0):
-            raise ValueError("PAPER_STATE_UNVERIFIED")
-        limit = min(time.monotonic() + 1.65, deadline - .12)
-        lo, hi = "2026-12-14T03:00:00+00:00", "2026-12-15T03:00:00+00:00"
-        if not datetime.fromisoformat(lo) <= now < datetime.fromisoformat(hi):
-            raise ValueError("WINDOW_MISMATCH")
-        result = {"as_of":now.isoformat(), "incomplete":[]}
-        def end():
-            return time.monotonic() >= limit
-        def rows(c):
-            return [list(k)+[n] for k,n in c.items()]
-        if end():
-            return dict(result, incomplete=["NO_REMAINING_BUDGET"])
-        fills = []
-        for a in db.execute("""SELECT f.id,f.filled_at,f.side,f.quantity,f.price,f.costs,p.symbol,p.asset_class,
-                  p.market,p.currency,p.settlement,p.status,p.close_reason,p.net_pnl,
-                  CASE WHEN json_valid(p.features_json) THEN json_extract(p.features_json,'$.execution_style') END,
-                  CASE WHEN json_valid(p.features_json) THEN json_extract(p.features_json,'$.contract_cash_multiplier') END,
-                  p.gross_pnl, p.entry_cost, p.exit_cost, p.opened_at, p.closed_at
-               FROM paper_fills f LEFT JOIN paper_positions p ON p.paper_id=f.paper_id AND p.source=f.source
-               WHERE f.id BETWEEN 379 AND 635 AND f.source='PRODUCTION_PAPER'
-               AND julianday(f.filled_at) >= julianday(?) AND julianday(f.filled_at) <= julianday(?)
-               ORDER BY f.id LIMIT 257""", (lo,now.isoformat())):
-            fills.append([a[0],datetime.fromisoformat(a[1]).isoformat(),safe(a[2]),*a[3:6],*map(safe,a[6:13]),a[13],safe(a[14]),
-                *[safe(str(v)) if v is not None else None for v in a[15:19]],stamp(a[19]),stamp(a[20])])
-            if end():
-                result["incomplete"].append("FILLS_DEADLINE")
-                break
-        if db.execute("SELECT 1 FROM paper_fills WHERE id>635 LIMIT 1").fetchone():
-            result["incomplete"].append("FILLS_ID_RANGE")
-        result["fills"] = fills
-        candidates=[]
-        for ts,sym,family,market,cur,term in db.execute("""SELECT evaluated_at,symbol,asset_class,market,currency,settlement
-              FROM scalping_candidates INDEXED BY idx_shadow_candidate_evaluated_jd WHERE julianday(evaluated_at)
-              BETWEEN julianday(?) AND julianday(?) AND action='BUY_CANDIDATE' ORDER BY julianday(evaluated_at) LIMIT 64""",
-              (lo,now.isoformat())):
-            decision=":".join(["SCALPING",sym,family,market,cur,term,ts])
-            receipt=db.execute("""SELECT d.id,d.decided_at,g.final_result,substr(g.reason,1,120)
-                 FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON d.decision_key=g.decision_key
-                 WHERE d.decision_key=? and d.source='PRODUCTION_PAPER'""",(decision,)).fetchone()
-            match=None
-            if receipt:
-                code=receipt[3] or ""
-                buckets=("portón patrimonial","ya existe","posición abierta","portón técnico","saldo","exposición",
-                        "caja","stop","costo","riesgo","límite","recompra","enfriamiento","instrumento","operación",
-                        "señal","ganancia","spread","pérdida","bloqueo","liquidez","capital","precio","horario")
-                match=[receipt[0],stamp(receipt[1]),safe(receipt[2]),safe(receipt[3]),
-                       [k for k in buckets if k in code.lower()]]
-            candidates.append([stamp(ts),safe(sym),safe(family),safe(cur),safe(term),match])
-        result["scalp_buys"]=candidates
-        scalp = Counter()
-        if not end():
-            for i,row in enumerate(db.execute("""SELECT symbol,asset_class,market,currency,settlement,action,reason
-                FROM scalping_candidates INDEXED BY idx_shadow_candidate_evaluated_jd
-                WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?)
-                ORDER BY julianday(evaluated_at),id LIMIT 1025""", (lo,now.isoformat()))):
-                if i==1024 or end():
-                    result["incomplete"].append("SCALPING_LIMIT")
-                    break
-                scalp[tuple(map(safe,row))]+=1
-            result["scalp_rows"]=rows(scalp)
-        else:
-            result["incomplete"].append("SCALPING_NOT_READ")
-        if end():
-            result["incomplete"].append("DECISIONS_AND_WINDOWS_NOT_READ")
-            return result
-        highest = db.execute("SELECT id FROM paper_decisions WHERE id>0 ORDER BY id DESC LIMIT 1").fetchone()
-        top = int(highest[0]) if highest else 0
-        result["tail"]=top
-        if int(sys.argv[3])==3:
-            bottom,top=137700,140249
-        else:
-            bottom=140250
-        assert 140250<=result["tail"]<=143600
-        oldest = db.execute("SELECT decided_at FROM paper_decisions WHERE id BETWEEN ? AND ? ORDER BY id LIMIT 1",
-                            (bottom,top)).fetchone()
-        if bottom==137700 and (not oldest or datetime.fromisoformat(oldest[0])>=datetime.fromisoformat(lo)):
-            result["incomplete"].append("DECISIONS_ONLY_TAIL")
-        agg = Counter()
-        bad = 0
-        for row in db.execute("""SELECT d.id,d.decision_key,d.symbol,d.action,g.final_result,substr(g.reason,1,120),
-                       g.evaluated_at=d.decided_at AND g.symbol=d.symbol
-              FROM paper_decisions d LEFT JOIN trade_gate_evaluations g
-                ON g.decision_key=CASE WHEN d.action IN ('BUY','SELL') THEN d.decision_key END
-              WHERE d.id BETWEEN ? AND ? AND d.source='PRODUCTION_PAPER'
-                AND julianday(d.decided_at) BETWEEN julianday(?) AND julianday(?)
-              ORDER BY d.id LIMIT 8192""",(bottom,top,lo,now.isoformat())):
-            if end():
-                result["incomplete"].append("DECISIONS_DEADLINE")
-                break
-            i,key,sym,action,gate,reason,match=row
-            if action=="SELL" and re.fullmatch(r"FI_SELL:[a-f0-9]{64}",key):
-                k=db.execute("""SELECT json_extract(features_json,'$.fixed_income_market_sale.identity')
-                       FROM paper_decisions WHERE id=? AND json_valid(features_json)""",(i,)).fetchone()
-                exact=json.loads(k[0]) if k and k[0] else []
-                if len(exact)==5 and exact[0]==sym and exact[1] in ("BONOS","LETRAS","OBLIGACIONES"):
-                    agg[(*map(safe,exact),"FIXED_INCOME_ANALYTICS","SELL",safe(gate),safe(reason),match)]+=1
-                    continue
-            parts=key.split(":",6)
-            if len(parts)!=7 or parts[1]!=sym:
-                bad+=1
-                continue
-            if parts[0]=="SCALPING":
-                k=tuple(parts[1:6])
-                engine="SCALPING"
-            else:
-                k=(sym,parts[2],parts[5],parts[4],parts[3])
-                engine={"FUTUROS":"FUTURES_LIFECYCLE","BONOS":"FIXED_INCOME_ANALYTICS",
-                        "OBLIGACIONES":"FIXED_INCOME_ANALYTICS","LETRAS":"FIXED_INCOME_ANALYTICS",
-                        "OPCIONES":"OPTION_STRUCTURE"}.get(k[1],"EQUITY_SPOT")
-            agg[(*map(safe,k),engine,safe(action),safe(gate),safe(reason),match)]+=1
-        result["decisions"]=dict(lo=bottom,hi=top,unclassified=bad,rows=rows(agg))
-        return result
-
-    if int(sys.argv[3])==1:
-        observe("trades" if int(sys.argv[3])==1 else "early_trades",lambda:family_min(db,now,safe,deadline))
-        db.rollback()
+    def all_receipts():
+        from cr_pending_settlement_diagnostics_hf6 import receipt_page
+        from rc6_trader_dashboard.projection import Store
+        from bt_caucion_paper import pending_proceeds
+        out={}
+        lo=datetime.fromisoformat("2026-08-31T00:00:00-03:00")
+        with Store(path,now=now) as st:
+            c=st.connection
+            assert c.execute("PRAGMA query_only").fetchone()[0]==1
+            c.set_progress_handler(lambda:int(time.monotonic()>deadline),4000)
+            for unit in ("ARS","USD_MEP"):
+                expected={}
+                for rec in c.execute("""SELECT f.id,p.paper_id,f.filled_at,f.price,f.quantity,f.costs,
+                    CASE WHEN json_valid(p.features_json) THEN json_extract(p.features_json,'$.contract_cash_multiplier') END
+                    FROM paper_positions p JOIN paper_fills f ON f.paper_id=p.paper_id
+                    WHERE f.side='SELL_SIMULATED' AND p.currency=? ORDER BY f.id LIMIT 801""",(unit,)):
+                    k,pid,at,pr,qty,fee,mult=rec
+                    assert k not in expected
+                    expected[k]=(pid,stamp(at),Decimal(pr)*Decimal(qty)*Decimal(str(mult if mult is not None else '1'))-Decimal(fee))
+                assert len(expected)<=800
+                answer=[]
+                for offset in range(0,801,40):
+                    rows,total=receipt_page(st,currency=unit,start=lo,end=now,cut=now,offset=offset,limit=40)
+                    answer.extend(rows)
+                    if len(answer)>=total:break
+                assert len(answer)==total and not st.errors
+                keys=[]
+                states=Counter()
+                bad=0
+                waiting=Decimal(0)
+                for row in answer:
+                    ref=row["reference"]or""
+                    k=int(ref[5:]) if re.fullmatch(r"FILL:[0-9]{1,15}",ref) else -1
+                    keys.append(k)
+                    states[safe(row["state"])]+=1
+                    amt=Decimal(row['net_proceeds']) if row["net_proceeds"] is not None else None
+                    bad+=int(expected.get(k)!=(row['paper_id'],stamp(row['closed_at']),amt))
+                    if row["state"] in ("PENDING_EXPECTED","PENDING_CONFIRMATION") and amt is not None:waiting+=amt
+                out[unit]=dict(sales=len(expected),rows=total,unique=len(set(keys)),missing=len(set(expected)-set(keys)),
+                    unknown=len(set(keys)-set(expected)),mismatch=bad,states=states,pending=str(waiting),
+                    ledger=str(pending_proceeds(None,now,unit,connection=c)),
+                    digest=hashlib.sha256(','.join(map(str,sorted(keys))).encode()).hexdigest())
+        return out
+    if int(sys.argv[3])==43:observe("all_receipts",all_receipts)
     def budget_observations():
         items=[]
         for i,t,sym,key,act,raw in db.execute("""SELECT id,decided_at,symbol,decision_key,action,
@@ -2012,7 +1932,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [34,3,35,36,7,5,0,4,37,38,39,40,41,42]:
+        for top in [34,3,35,36,7,5,0,4,37,38,39,40,41,42,43]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
@@ -2127,9 +2047,9 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "c15b004640c5b17f11696d52f7d8cb72a5c84956" and coordinates["source_tree"] == "efd91a355687e72aea1e8df5bbafad64ec140ea4"
-    assert coordinates["source_sha"] == "610f5631ecd32b7928e47129922ecd73d271fe79" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:153695c01cd89a140b4569ca79c6429074fdd56baf0e5c59c40288cffac1b1d9" and coordinates["attempt"]=="49451562654-1"
+    assert coordinates["deployment_sha"] == "27fb732290abd564bf10d0145de573175e4c5ccb" and coordinates["source_tree"] == "4de7b51789905c6f903d1e317fd0c91fc2310baf"
+    assert coordinates["source_sha"] == "9a8efb4d0206dbdf106d29c9f7bb235102592095" and coordinates["real_orders_sent"] == 0
+    assert coordinates["image_id"] == "sha256:55710e08cd819a94839e2ab528c5a0315d92da175ccc0c1b56d8c59a3b3ca5a0" and coordinates["attempt"]=="49455797609-1"
     from datetime import datetime
     installed=datetime.fromisoformat(coordinates["deployment_phases"]["physical_installation"]["observed_at"]).isoformat()
     source += f"\nINSTALLED={installed!r}\n"
