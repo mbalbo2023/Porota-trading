@@ -217,11 +217,20 @@ def test_history_seek_keeps_exact_term_and_does_not_scan_unrelated_versions(tmp_
         c.execute(f"""WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<12000)
                     INSERT INTO history_versions_v2 ({','.join(fields)})
                     SELECT {projection} FROM history_versions_v2 CROSS JOIN seq WHERE id=1""")
+        # Use the same symbol and family as a real request. A partial index
+        # seek must still traverse all these unrelated historical revisions.
+        unrelated = {"settlement":"'UNKNOWN'", "currency":"'EUR'", "market":"'OTHER'", "date":"'2018-01-02'"}
+        for field, value in unrelated.items():
+            projection = ",".join(value if name == field else "'outside-'||seq.n" if name == "payload_hash"
+                                  else name for name in fields)
+            c.execute(f"""WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<3000)
+                        INSERT INTO history_versions_v2 ({','.join(fields)})
+                        SELECT {projection} FROM history_versions_v2 CROSS JOIN seq WHERE id=1""")
         c.execute("PRAGMA query_only=ON")
         c.row_factory = sqlite3.Row
         c.set_progress_handler(lambda: 1, 15000)
         quality = {"source_rows_read": {}, "truncated_sources": []}
-        # Currency siblings share a seek. They do not grant an ambiguous match.
+        # Separate currency seeks must not duplicate results or relax identity checks.
         catalog = [A, {**A, "currency": "USD"}]
         records = preopen._read_history_versions(c, {"history_versions_v2"},
             preopen._identity_indexes(catalog, catalog), _sessions(), datetime.fromisoformat(CUT),
@@ -229,6 +238,27 @@ def test_history_seek_keeps_exact_term_and_does_not_scan_unrelated_versions(tmp_
         assert len(records) == quality["source_rows_read"]["history_versions_v2"] == 20
         assert not quality["truncated_sources"]
         assert all((r["currency"], r["settlement"]) == ("ARS", "A-24HS") for r in records)
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_history_does_not_reassign_a_version_to_a_different_currency_or_market(tmp_path, indexed):
+    catalog = [A, {**A, "currency": "USD"}, {**A, "market": "OTHER"}]
+    source = _make_database(tmp_path/"trading.db", catalogue=catalog)
+    history = tmp_path/"history.db"
+    _history(history)
+    with sqlite3.connect(history) as c:
+        if not indexed:
+            c.execute("DROP INDEX idx_history_versions_v2_identity")
+        # The payload still claims ARS for row 1 and BYMA for row 2.
+        c.execute("UPDATE history_versions_v2 SET currency='USD' WHERE id=1")
+        c.execute("""UPDATE history_versions_v2 SET market='OTHER',
+                     metadata_json=json_set(metadata_json,'$.market','BYMA') WHERE id=2""")
+        c.execute("""UPDATE history_versions_v2 SET metadata_json=json_remove(metadata_json,'$.currency')
+                     WHERE id=3""")
+    result = _read(source, history)
+    assert len(result["history"]) == 17
+    assert {v["session"] for v in result["history"]} == set(_sessions()[3:])
+    assert result["quality"]["rejected_inputs"]["SOURCE_IDENTITY_NO_VERIFICADO"] == 3
 
 
 def test_unindexed_history_preserves_valid_results(tmp_path):
