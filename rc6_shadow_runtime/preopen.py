@@ -14,6 +14,7 @@ from collections import Counter, defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 import json
+import re
 from math import isfinite
 from pathlib import Path
 import sqlite3
@@ -378,6 +379,25 @@ def _read_history_versions(connection, tables, indexes, sessions, cutoff, qualit
     return records
 
 
+def _reported_unit(row, key, rejected):
+    contract = _object(row.get("contract_json"))
+    units = {str(x).upper() for x in (row.get("depth_unit"), contract.get("quantity_unit")) if x is not None}
+    native = _object(row.get("native_evidence"))
+    basis = native.get("depth_basis")
+    if basis is not None and row.get("metadata_source") == "IOL_REST":
+        if (not isinstance(basis, dict) or native.get("identity") != list(identity(key))
+                or basis.get("source") != "IOL_REST_DEPTH_SIZE_UNIT"
+                or not re.fullmatch("[0-9a-f]{64}", str(basis.get("digest")))
+                or basis.get("book_at") != row["book_at"] or basis.get("received_at") != row["observed_at"]
+                or any(basis.get(field) != row[field] for field in ("bid_size", "ask_size"))):
+            rejected["DEPTH_EVIDENCE_MISMATCH"] += 1
+            return "NO_VERIFICADO"
+        units.add(str(basis.get("unit")).upper())
+    if len(units) > 1:
+        rejected["DEPTH_UNIT_CONFLICT"] += 1
+    return next(iter(units)) if len(units) == 1 and units <= {"UNITS", "SHARES"} else "NO_VERIFICADO"
+
+
 def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected, limit):
     if "market_snapshots" not in tables:
         return []
@@ -387,6 +407,8 @@ def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected
         rejected["BOOK_SCHEMA_NO_VERIFICADO"] += 1
         return []
     fields = sorted(needed | ({"contract_json", "depth_unit", "source", "metadata_source"} & columns))
+    if "iol_trade_evidence" in columns:
+        fields.append("CASE WHEN length(CAST(iol_trade_evidence AS BLOB))<=4096 THEN iol_trade_evidence END AS native_evidence")
     # A usable receipt cannot precede its book. Bound both ends of the
     # existing receipt index before sorting by id. Otherwise a quiet close
     # scans every old payload looking for row_limit + 1 matching books.
@@ -416,16 +438,73 @@ def _read_books(connection, tables, indexes, sessions, cutoff, quality, rejected
         usable = bid is not None and ask is not None and bid <= ask and bid_size is not None and ask_size is not None and min(bid_size, ask_size) > 0
         # The productive contract has no quantity-unit field. Only an explicit
         # source attestation can establish a unit, never the family or ticker.
-        contract = _object(row.get("contract_json"))
-        unit = str(row.get("depth_unit") or contract.get("quantity_unit") or "NO_VERIFICADO").upper()
+        unit = _reported_unit(row, key, rejected)
         if unit not in {"SHARES", "UNITS"}:
             rejected["DEPTH_UNIT_NO_VERIFICADO"] += 1
         records.append({**key, "session": session, "observed_at": clocks[0], "published_at": clocks[1],
-                        "source": row.get("source") or row.get("metadata_source") or "PPI_MARKETDATA_BOOK", "usable": usable,
+                        "source": row.get("metadata_source") or row.get("source") or "PPI_MARKETDATA_BOOK", "usable": usable,
                         "spread_bps": (ask-bid)/((ask+bid)/2)*10000 if bid is not None and ask is not None and bid <= ask else None,
                         "depth_units": min(bid_size, ask_size) if bid_size is not None and ask_size is not None else None,
                         "depth_unit": unit})
     return records
+
+
+def _iol_activity(connection, books, sessions, cutoff, quality, rejected, limit, deadline):
+    """One indexed witness per exact variant/session. A print proves activity,
+    never a daily total, an inferred volume unit or a complete closing bar.
+    """
+    from decimal import Decimal, InvalidOperation
+    keys = {identity(row) for row in books if row["source"] == "IOL_REST" and row["usable"]
+            and row["market"] == "BYMA" and row["instrument_type"] in {"ACCIONES", "CEDEARS", "ETFS"}}
+    if not keys or not _has_index(connection, "market_snapshots", "idx_snapshot_trade_window"):
+        return []
+    if not {"last", "trade_at", "last_kind", "iol_trade_evidence"} <= _columns(connection, "market_snapshots"):
+        return []
+    source = "iol_exact_activity"
+    keys = sorted(keys)
+    sql = """SELECT trade_at,observed_at,last,CASE WHEN length(CAST(iol_trade_evidence AS BLOB))<=4096
+               THEN iol_trade_evidence END AS receipt,metadata_source,last_kind
+             FROM market_snapshots INDEXED BY idx_snapshot_trade_window
+             WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=?
+               AND trade_at IS NOT NULL AND julianday(trade_at) BETWEEN julianday(?) AND julianday(?)
+             ORDER BY julianday(trade_at) DESC,julianday(substr(trade_at,1,10)) DESC,id DESC LIMIT 1"""
+    rows = []
+    seen = 0
+    for day in reversed(sessions):
+        start = datetime.combine(date.fromisoformat(day), BYMA_PAPER_SPOT_OPEN, TZ)
+        end = min(cutoff, datetime.combine(start.date(), BYMA_PAPER_SPOT_CLOSE, TZ))
+        for sym, family, market, currency, term in keys:
+            if seen >= limit or monotonic() >= deadline:
+                quality["truncated_sources"].append(source)
+                quality["source_rows_read"][source] = seen
+                return rows
+            item = connection.execute(sql, (sym, family, term, currency, market,
+                                             start.isoformat(), end.isoformat())).fetchone()
+            if item is None:
+                continue
+            seen += 1
+            if item["metadata_source"] != "IOL_REST" or item["last_kind"] != "TRADE":
+                continue
+            key = (sym, family, market, currency, term)
+            receipt = _object(item["receipt"])
+            try:
+                trade, received = stamp(item["trade_at"]), stamp(item["observed_at"])
+                price = Decimal(str(receipt["price"]))
+                if (receipt["identity"] != list(key) or not price.is_finite() or price <= 0
+                        or price != Decimal(str(item["last"])) or stamp(receipt["trade_at"]) != trade
+                        or not re.fullmatch("[0-9a-f]{64}", str(receipt["gateway_generation"]))
+                        or not start <= trade <= stamp(receipt["received_at"])
+                        <= stamp(receipt["quote_received_at"]) <= received <= end):
+                    raise ValueError
+            except (KeyError, InvalidOperation, ValueError, TypeError, OverflowError):
+                rejected["IOL_EXACT_ACTIVITY_UNVERIFIED"] += 1
+                continue
+            rows.append({**dict(zip(IDENTITY_FIELDS, key)), "session": day,
+                         "source": "IOL_REST_MATCHED_TRADE", "observed_at": trade.isoformat(),
+                         "published_at": received.isoformat(), "activity_only": True,
+                         "source_clock_meaning": "EXPLICIT_PROVIDER_EVENT"})
+    quality["source_rows_read"][source] = seen
+    return rows
 
 
 def _read_intraday(connection, tables, indexes, sessions, cutoff, quality, rejected, limit):
@@ -521,7 +600,7 @@ def build_preopen_inputs(database, history_database=None, *, as_of, session_open
                "volume_policy": "EXPLICIT_UNIT_AND_SEMANTICS_REQUIRED",
                "real_orders_sent": 0}
     rejected = Counter()
-    records, books, intraday = [], [], []
+    records, books, intraday, activity = [], [], [], []
     deadline = monotonic()+query_budget_seconds
     # Safety failures and catalogue truncation are contract violations, not
     # ordinary unavailable optional evidence, and must propagate to the worker.
@@ -549,6 +628,7 @@ def build_preopen_inputs(database, history_database=None, *, as_of, session_open
                 records.extend(_read_history_versions(connection, tables, indexes, sessions, cut, quality, rejected, row_limit))
                 intraday = _read_intraday(connection, tables, indexes, sessions, cut, quality, rejected, row_limit)
                 records.extend(_read_daily(connection, tables, indexes, set(sessions), cut, quality, rejected, row_limit, deadline))
+                activity = _iol_activity(connection, books, sessions, cut, quality, rejected, row_limit, deadline)
     except (sqlite3.Error, OSError) as exc:
         quality["unavailable_sources"].append(f"trading:{type(exc).__name__}")
     if history_database is not None and sessions and "indexes" in locals():
@@ -561,10 +641,15 @@ def build_preopen_inputs(database, history_database=None, *, as_of, session_open
         except (sqlite3.Error, OSError) as exc:
             quality["unavailable_sources"].append(f"history:{type(exc).__name__}")
     history = _chosen_daily(records)
+    occupied = {(identity(row), row["session"]) for row in history}
+    added = [row for row in activity if (identity(row), row["session"]) not in occupied]
+    quality["iol_activity_only"] = len(added)
+    has_daily = bool(history)
+    history.extend(added)
     quality["truncated_sources"] = sorted(set(quality["truncated_sources"]))
     quality["rejected_inputs"] = dict(sorted(rejected.items()))
     quality["accepted_rows"] = {"history": len(history), "preopen_observations": len(books), "intraday_history": len(intraday)}
-    if (calendar_status == "VERIFIED_INPUT" and history and books
+    if (calendar_status == "VERIFIED_INPUT" and has_daily and books
             and not quality["truncated_sources"] and not quality["unavailable_sources"]
             and not any("NO_VERIFICADO" in reason for reason in rejected)):
         quality["status"] = "VERIFIED_INPUT"

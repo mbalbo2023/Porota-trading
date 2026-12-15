@@ -338,8 +338,15 @@ def test_native_unit_is_required_before_model_scanner_or_sizing(tmp_path, tmp_pa
                                   "units_per_lot": units}
         register(client, "scanner")
         reader = IOLGatewayMarketReader(client, consumer="scanner", clock=lambda: http.now)
-        with pytest.raises(IOLRestError, match="IOL_LOCAL_ETF_UNIT_UNVERIFIED"):
+        with pytest.raises(IOLRestError, match="IOL_LOCAL_ETF_UNIT_UNVERIFIED") as error:
             reader.observe(key, priority="HOT")
+        fact = error.value.scanner_evidence
+        assert fact["unit_state"] == ("MISSING" if units is None else "CONFLICT_OR_INVALID")
+        assert fact["term"] == key[4] and len(fact["asset_sha256"]) == 64
+        from rc6_iol_market_gateway import _venue_rejection_digest
+        digest = lambda k, f: _venue_rejection_digest("d"*64, "scanner", "asset", k, str(error.value), f)
+        assert digest(key, fact) and not digest((*key[:4], "INMEDIATA"), fact)
+        assert not digest(key, dict(fact, comment="private"))
         assert http.calls == ["token", "MERV"]
 
 

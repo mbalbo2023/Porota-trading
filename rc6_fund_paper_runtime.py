@@ -780,6 +780,46 @@ def validate_native_lifecycle(db, lifecycle_id, at):
             "mark": mark, "realized": realized, "entry": entry}
 
 
+def pending_native_observation(lifecycle, at, ref):
+    """Read the two independent clocks for the exact obligation, without advancing it."""
+    state = lifecycle["state"]
+    if state not in {"SUBSCRIBE_REQUESTED", "PENDING", "REDEEM_REQUESTED"}:
+        return {}
+    redemption = state == "REDEEM_REQUESTED"
+    raw = lifecycle["detail_json"]
+    entry = json.loads(raw)["fci_entry_v1"]
+    requested = aware_datetime(lifecycle["redemption_at" if redemption else "opening_at"])
+    if (entry["schema"] != NATIVE_SCHEMA or entry["symbol"] != lifecycle["instrument"]
+            or entry["paper_policy"] != NATIVE_PAPER_POLICY or requested > at):
+        raise ValueError("FCI_NATIVE_OPENING_SCOPE_INVALID")
+    day = requested.astimezone(TZ).date()
+    complete = valuation_complete(day, at)
+    result = dict(expected_valuation_date=day.isoformat(), lifecycle_state=state,
+                  obligation_clock="VALUATION_COMPLETE" if complete else "BEFORE_PUBLICATION",
+                  obligation_nav="NOT_DUE" if not complete else "UNVERIFIED")
+    if redemption:
+        schedule = _native_redemption_schedule(raw, requested)
+        result.update(schedule)
+        local = at.astimezone(TZ)
+        first = schedule.get("redemption_earliest_settlement_date")
+        policy = entry["paper_policy"]
+        window = (first and local.date().isoformat() >= first and not _native_session_error(at, policy, entry=False)
+                  and local.strftime("%H:%M") >= policy["settlement_hhmm"])
+        result.update(obligation_clock="SETTLEMENT_WINDOW" if window else "WAIT_SETTLEMENT_WINDOW",
+                      settlement_hhmm=policy["settlement_hhmm"])
+    if complete:
+        try:
+            mark = _native_mark(ref, entry, day, at)
+            if mark["valuation_date"] == day.isoformat():
+                result["obligation_nav"] = "DATED_MARK_OBSERVED"
+        except (KeyError, ValueError, TypeError) as exc:
+            if str(exc) == SAME_DAY_NAV_CONFLICT:
+                result["obligation_nav"] = "CONFLICT"
+            elif str(exc) == NAV_MISSING:
+                result["obligation_nav"] = "MISSING"
+    return result
+
+
 def _native_tick(store, at, ref, report):
     from rc6_paper_family_lifecycle import FamilyPaperExecutor
     executor = FamilyPaperExecutor(store)
@@ -865,6 +905,12 @@ def _native_tick(store, at, ref, report):
                         item["state"] = lifecycle["state"]
                 if lifecycle["state"] == "REDEEM_REQUESTED" and event_at:
                     item.update(_native_redemption_schedule(lifecycle["detail_json"], event_at))
+        if (len(active) == 1 and item.get("state") in {"HOLD", active[0]["state"]}
+                and item.get("expected_valuation_date")):
+            try:
+                item.update(pending_native_observation(active[0], at, ref))
+            except (TypeError, ValueError, KeyError, OverflowError):
+                item["obligation_nav"] = "UNVERIFIED"
         results.append(item)
     report.update(instrument_results=results, paper_policy=NATIVE_PAPER_POLICY["schema"], mandated_classes=0,
                   unevaluated_instruments=max(0, len(symbols) - 64))

@@ -1705,6 +1705,10 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                         metrics = getattr(reader, "metrics", None)
                         if isinstance(metrics, dict):
                             at = aware_datetime(clock_fn())
+                            if metrics.get("authenticated") is True and metrics.get("provider") == "IOL_REST":
+                                cycle_capacity.update(source_sha=os.getenv("POROTA_BUILD_SHA"),
+                                                      source_tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"),
+                                                      scan_generation=metrics.get("session_generation"))
                             capacity, report = iol_capacity.read_paper_selection(store, metrics, as_of=at)
                             at = aware_datetime(clock_fn())
                             shadow, reason = iol_capacity.paper_scalping_priority(

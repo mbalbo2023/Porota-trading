@@ -68,6 +68,36 @@ def test_busy_scanner_health_cannot_kill_dispatch_or_claim_a_recovery(store, mon
         observe(store, monkeypatch, AUTH, 'ROJO', 7)
 
 
+@pytest.mark.parametrize("superseded", [False, True, "invalid"])
+def test_deferred_readiness_uses_next_transaction_with_original_clock(store, monkeypatch, capsys, superseded):
+    import json
+    name = "PAPER_FOCUS_COVERAGE"
+    pending = {}
+    at = START.isoformat()
+    monkeypatch.setattr(observer, "now_iso", lambda: at)
+    with store.connect() as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        assert not observer._health(store, name, "AMARILLO", "private", "test", deferred=pending)
+    assert set(pending) == {name}
+    later = (START + timedelta(seconds=1)).isoformat()
+    monkeypatch.setattr(observer, "now_iso", lambda: later)
+    if superseded:
+        observer._health(store, name, "ROJO", "newer", "test")
+        if superseded == "invalid":
+            later = "invalid"
+            with store.connect() as db:
+                db.execute("UPDATE api_health SET checked_at=? WHERE component=?", (later, name))
+    assert observer._health(store, "PAPER_SPOT_PIT_READINESS", "AMARILLO", "x", "test", deferred=pending)
+    assert not pending
+    logs = [json.loads(s) for s in capsys.readouterr().err.splitlines()]
+    assert len(logs) == (1 if superseded else 2) and "private" not in str(logs)
+    if not superseded:
+        assert logs[-1]["event"] == "SCANNER_HEALTH_PERSISTED" and logs[-1]["observed_at"] == at
+    with store.connect() as db:
+        row = db.execute("select state,checked_at,last_success_at from api_health where component=?", (name,)).fetchone()
+        assert tuple(row) == (("ROJO", later, None) if superseded else ("AMARILLO", at, None))
+
+
 def test_iol_incident_survives_restart_and_recovers_once(store, monkeypatch):
     pair(store, monkeypatch, 0)
     observe(store, monkeypatch, AUTH, 'ROJO', 2)

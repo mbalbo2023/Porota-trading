@@ -476,6 +476,17 @@ def fund_paper_status(p):
                 "FCI_DAILY_NAV_CONFLICTING_SAME_DATE"}:
             waiting = definition_list({"expected": expected.isoformat(), "lifecycle": lifecycle},
                                       fields("expected|Fecha de valuación pendiente;lifecycle|Estado en el ledger PAPER"))
+        if waiting:
+            phase = {"SETTLEMENT_WINDOW": "Ventana de acreditación abierta",
+                     "WAIT_SETTLEMENT_WINDOW": "A la espera de la ventana de acreditación",
+                     "BEFORE_PUBLICATION": "A la espera del cierre de valuación",
+                     "VALUATION_COMPLETE": "Cierre de valuación cumplido"}.get(item.get("obligation_clock"))
+            mark = {"NOT_DUE": "Aún no exigible", "UNVERIFIED": "Sin acreditar para esa fecha",
+                    "CONFLICT": "Valores en conflicto", "MISSING": "Falta el valor de esa fecha",
+                    "DATED_MARK_OBSERVED": "Valor de la fecha observado"}.get(item.get("obligation_nav"))
+            if phase and mark:
+                waiting += definition_list({"phase":phase, "mark":mark}, fields(
+                    "phase|Ventana del modelo PAPER;mark|Cuotaparte de la fecha exigida"))
         native_fields = ("nav_value|Valor cuotaparte (ARS);nav_provider_at|Hora nativa de la cuotaparte|time;"
                          if "nav_value" in values else "")
         return (f"<div{attrs}>" + waiting + attempt_details + definition_list(values, fields(

@@ -79,7 +79,8 @@ TRADE_POOL_COUNTS = ("catalog_transport_keys", "continuous_desired", "continuous
                      "rotating_sweep_acknowledged", "rotating_sweeps_completed",
                      "rotating_last_full_acknowledged", "rotating_last_full_seconds", "rotating_rejected",
                      "protected_desired", "protected_subscribed", "live_candidates", "live_subscribed",
-                     "live_eligible", "live_rejected",
+                     "live_eligible", "live_rejected", "ws_resubscriptions",
+                     "ws_last_resubscribe_ms", "ws_max_resubscribe_ms",
                      "live_sweep_acknowledged", "live_sweeps_completed", "live_last_full_acknowledged",
                      "live_last_full_seconds", "rotating_sockets", "retained_for_continuity")
 TRADE_POOL_STATES = frozenset({"WAITING_FOR_SESSION", "WAITING_FOR_SCANNER", "WAITING_FOR_BEARER",
@@ -112,16 +113,24 @@ def _fi_book_rejection(error):
 
 
 def _venue_rejection_digest(generation, consumer, endpoint, identity, state, evidence):
-    if (state != "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED" or consumer != "scanner" or endpoint != "asset"
+    if (consumer != "scanner" or endpoint != "asset" or not isinstance(identity, (tuple, list)) or len(identity) != 5
             or identity[1] not in EQUITY_FAMILIES or identity[2] != "BYMA"
-            or identity[3] not in ("USD_MEP", "USD_CCL")
             or not isinstance(evidence, dict)
+            or not isinstance(evidence.get("asset_sha256"), str)
+            or not re.fullmatch("[a-f0-9]{64}", evidence["asset_sha256"])):
+        return None
+    if state == "IOL_LOCAL_ETF_UNIT_UNVERIFIED":
+        from rc6_etf_native_paper_model import exact_variant
+        if (not exact_variant(tuple(identity))
+                or set(evidence) != {"unit_field", "unit_state", "term", "asset_at", "asset_sha256"}
+                or evidence["unit_field"] != "units_per_lot" or evidence["term"] != identity[4]
+                or evidence["unit_state"] not in ("MISSING", "CONFLICT_OR_INVALID")):
+            return None
+    elif (state != "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED" or identity[3] not in ("USD_MEP", "USD_CCL")
             or set(evidence) != {"venue_field", "venue_reason", "asset_at", "asset_sha256"}
             or evidence["venue_field"] != ("dollar" if identity[3] == "USD_MEP" else "cable")
             or evidence["venue_reason"] not in ("LINKS_ABSENT", "LINKS_INVALID", "LINK_MISSING",
-                                                 "LINK_MISMATCH", "LINK_DUPLICATE")
-            or not isinstance(evidence["asset_sha256"], str)
-            or not re.fullmatch("[a-f0-9]{64}", evidence["asset_sha256"])):
+                                                 "LINK_MISMATCH", "LINK_DUPLICATE")):
         return None
     try:
         if datetime.fromisoformat(evidence["asset_at"]).tzinfo is None:
@@ -430,6 +439,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             schedule(scope.stream_identities,
                      opened=(scope.stream_keys[k] for k in scope.opened if k in scope.stream_keys),
                      live_candidates=(scope.stream_keys[k] for k in self._live_candidates if k in scope.stream_keys))
+            depth = getattr(self.trade_stream, "depth_shadow", None)
+            if depth is not None:
+                # stream_keys excludes ambiguous symbol/venue/term bindings.
+                depth.track({scope.stream_keys[k]: k for k in scope.opened if k in scope.stream_keys})
             return
         sync = getattr(self.trade_stream, "sync_catalog", None)
         if callable(sync):
@@ -569,6 +582,9 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         timing = getattr(self.trade_stream, "trade_latency", None)
         if callable(timing):
             result["trade_latency"] = timing()
+        depth = getattr(self.trade_stream, "depth_shadow", None)
+        if depth is not None:
+            result["depth_shadow"] = depth.metrics()
         return result
 
     def _reference_permitted(self, peer_pid):
@@ -933,6 +949,14 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             received_ns = time.monotonic_ns()
             if not isinstance(payload, dict):
                 raise ValueError("IOL_GATEWAY_MARKET_PAYLOAD_INVALID")
+            if endpoint == "depth" and consumer == "exit_reader" and scope is self._scope:
+                compare = getattr(self.trade_stream, "compare_exit_depth", None)
+                if callable(compare):
+                    try:
+                        compare(identity, payload, received)
+                    except Exception:
+                        # A diagnostic must never suppress the native sale witness.
+                        pass
             if endpoint == "quote":
                 payload = dict(payload)
                 payload.pop(TRADE_EVIDENCE, None)
@@ -962,7 +986,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 try:
                     validate_asset_identity(payload, identity)
                 except IOLRestError as exc:
-                    if consumer == "scanner" and str(exc) == "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED":
+                    if consumer == "scanner" and str(exc) in ("IOL_ASSET_DOLLAR_VENUE_UNVERIFIED", "IOL_LOCAL_ETF_UNIT_UNVERIFIED"):
                         evidence = {**exc.scanner_evidence, "asset_at": received.isoformat(),
                                     "asset_sha256": _sha(payload)}
                         proof = _venue_rejection_digest(self._generation, consumer, endpoint, identity,
@@ -1714,6 +1738,13 @@ def connect_iol_gateway_reader(database, *, consumer, trade_clock=None):
         time.sleep(.2)
 
 
+def _repo_read_cause(stage, error):
+    code = error.status_code
+    reason = ("AUTH" if code in (401, 403) else "RATE_LIMIT" if code == 429 else
+              "SERVER" if type(code) is int and 500 <= code <= 599 else "UNVERIFIED")
+    return stage + "_" + reason
+
+
 class IOLGatewayReferenceClient(IOLGatewayClient):
     """Bounded read-only client for jobs executed inside the observer."""
 
@@ -1735,7 +1766,11 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
             attempts = []
             self.repo_observation = {"currency": arguments["currency"], "side": "COLOCADORA",
                                      "terms": attempts, "entry_authority": False}
-            terms = self._read_reference("get_caucion_terms", arguments)["term_days"]
+            try:
+                terms = self._read_reference("get_caucion_terms", arguments)["term_days"]
+            except IOLRestError as exc:
+                self.repo_observation["failure"] = _repo_read_cause("TERMS", exc)
+                raise
             rates = []
             for days in terms:
                 attempt = {"term_days": days, "status": "READ_FAILED"}
@@ -1745,6 +1780,7 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
                     rate = result["rate"]
                 except IOLRestError as exc:
                     if exc.status_code != 404:
+                        self.repo_observation["failure"] = _repo_read_cause("BOOK", exc)
                         raise  # Keep auth, rate and shared source failures on the existing circuit.
                     attempt["status"] = "TENOR_NOT_FOUND"
                     continue  # A vanished tenor does not void the other exact books.
@@ -1757,6 +1793,8 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
                                    due_date=rate.get("due_date"), bid="bid" in sides, ask="ask" in sides)
                     if result.get("first_level_resolution") in ("SEPARATE_SIDES", "REPEATED_LEVEL"):
                         attempt["first_level_resolution"] = result["first_level_resolution"]
+                    elif result.get("first_level_resolution") is None and rate.get("book_position") == 1:
+                        attempt["first_level_resolution"] = "SINGLE_LEVEL"
                 else:
                     attempt["status"] = "NO_VERIFIED_BOOK"
                     if result.get("book_reason") in (

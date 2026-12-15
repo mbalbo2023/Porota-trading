@@ -101,7 +101,11 @@ def validate_asset_identity(asset, identity):
             if type(value) is bool or decimal_value(value, "MERV units per lot", positive=True) != 1:
                 raise ValueError("unit conflict")
         except (ValueError, TypeError, ArithmeticError):
-            raise IOLRestError("IOL_LOCAL_ETF_UNIT_UNVERIFIED") from None
+            error = IOLRestError("IOL_LOCAL_ETF_UNIT_UNVERIFIED")
+            error.scanner_evidence = {"term": identity[4], "unit_field": "units_per_lot",
+                                      "unit_state": "MISSING" if asset.get("units_per_lot") is None else
+                                      "CONFLICT_OR_INVALID"}
+            raise error from None
         trading = asset.get("provider_trading_info", {})
         try:
             if not isinstance(trading, dict):
@@ -170,6 +174,19 @@ def _best_level(levels, *, bid):
     return price, size
 
 
+def _book_unit(depth, bid, ask):
+    """A provider size label, never a default derived from asset class or lot."""
+    units = []
+    for name, price in (("bids", bid), ("asks", ask)):
+        level = next(row for row in depth[name] if _positive(row["price"]) == price)
+        values = [str(row["size_unit"]).upper() for row in (depth, level) if "size_unit" in row]
+        if not values or len(set(values)) != 1:
+            return None
+        units.append(values[0])
+    if units[0] == units[1] and units[0] in {"SHARES", "UNITS"}:
+        return units[0]
+
+
 def _capture(data, *, received, venue_key, currency, source_time):
     if not isinstance(data, dict) or (
             data.get("symbol"), data.get("market"), data.get("settlement_term")) != venue_key:
@@ -221,7 +238,7 @@ class IOLMarketReader:
         try:
             validate_asset_identity(asset, identity)
         except IOLRestError as exc:
-            if str(exc) == "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED" and self.gateway_evidence:
+            if str(exc) in {"IOL_ASSET_DOLLAR_VENUE_UNVERIFIED", "IOL_LOCAL_ETF_UNIT_UNVERIFIED"} and self.gateway_evidence:
                 from rc6_ppi_shared_feed import _sha
                 exc.scanner_evidence.update(asset_at=asset_at.isoformat(), asset_sha256=_sha(asset))
             raise
@@ -277,6 +294,15 @@ class IOLMarketReader:
         ask, ask_size = _best_level(depth.get("asks"), bid=False)
         if bid > ask:
             raise IOLRestError("IOL_BOOK_CROSSED")
+        if isinstance(evidence, dict) and family in {"CEDEARS", "ACCIONES", "ETFS"}:
+            # Preserve explicit units with the exact existing receipt. Nothing
+            # reported for a different trade, term or snapshot is transferable.
+            unit = _book_unit(depth, bid, ask)
+            if unit:
+                evidence = {**evidence, "depth_basis": dict(
+                    unit=unit, source="IOL_REST_DEPTH_SIZE_UNIT", digest=book.data_sha256,
+                    book_at=book.provider_at, received_at=book.received_at,
+                    bid_size=str(bid_size), ask_size=str(ask_size))}
         quote = Quote(symbol, family, term, last if current else bid, bid, ask, bid_size, ask_size,
                       book.received_at, contract=contract, currency=currency, market=market,
                       metadata_source="IOL_REST", book_at=book.provider_at,

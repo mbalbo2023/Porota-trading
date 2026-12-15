@@ -1280,6 +1280,8 @@ class PaperBroker:
                        signal_at=lineage.get("signal_at"), observed_action=observed.get("action"),
                        signal_veto=(signal.get("entry_gate_trace") or {}).get("first_veto")
                        if not features.get("pre_signal_rejection") else None)
+        if "exit_signal_shadow" in features:
+            receipt["exit_signal_shadow"] = features["exit_signal_shadow"]
 
     def record_observation_rejection(self, q, reason_code, *, observed_signal=None,
                                      scanner_opening_block_reason="", scanner_receipt=None):
@@ -1318,6 +1320,8 @@ class PaperBroker:
                 "reason_code": detail.get("reason_code"), "strategy_id": lineage["strategy_id"],
                 "entry_gate_trace": detail.get("entry_gate_trace"),
             })
+            if "exit_signal_shadow" in detail:
+                features["exit_signal_shadow"] = detail["exit_signal_shadow"]
         key = f"{STRATEGY_VERSION}:{q.symbol}:{q.asset_class}:{q.settlement}:{q.currency}:{q.market}:{q.observed_at[:16]}:OBSERVATION_REJECTED:{reason_code}"
         persisted = self.store.record_decision(key, q, "HOLD", ZERO, reason_code, features)
         self._scanner_decision_receipt(scanner_receipt, key, persisted, "HOLD", features)
@@ -2106,7 +2110,17 @@ class PaperBroker:
             features = {"samples": 0}
             if exit_evidence and (error.startswith("EXIT_") or "NEEDS_SUPERVISION" in error):
                 features["exit_admission"] = {**exit_evidence, "reason": error}
+                if q.metadata_source == "IOL_REST":
+                    from rc6_exit_signal_shadow import observe, withheld
+                    features["exit_signal_shadow"] = observe(
+                        self.store, q, at, lambda: self._signal_at(
+                            q, at, family, currency, {}, lambda gate, passed, **kw: passed,
+                            withheld, shadow=True))
             return hold("PRE_SIGNAL", error, error, features)
+        return self._signal_at(q, at, family, currency, exit_evidence, check, hold)
+
+    def _signal_at(self, q, at, family, currency, exit_evidence, check, hold, *, shadow=False):
+        """Pure signal path shared by admitted decisions and EXIT observations."""
         if family in {"OPCIONES", "BONOS", "LETRAS", "OBLIGACIONES"}:
             decide_specialized = self._decide_option if family == "OPCIONES" else self._decide_fixed_income
             action, score, reason, features = decide_specialized(q, at)
@@ -2178,7 +2192,7 @@ class PaperBroker:
                         "market_admission": True,
                         "real_orders_blocked": True,
                     }}
-        if family in {"ACCIONES", "CEDEARS"}:
+        if not shadow and family in {"ACCIONES", "CEDEARS"}:
             try:
                 from rc6_spot_horizon import entry_horizon
                 features["entry_horizon_shadow"] = entry_horizon(
@@ -2189,7 +2203,7 @@ class PaperBroker:
                     "state": "NO_VERIFICADO", "error": type(exc).__name__}
         # Historical/candle features are intentionally SHADOW-only. They are
         # persisted beside the baseline decision and cannot alter BUY/HOLD.
-        if os.getenv("PAPER_HISTORICAL_CANDLE_SHADOW", "ON").upper() in {"ON", "SHADOW", "TRUE", "1"}:
+        if not shadow and os.getenv("PAPER_HISTORICAL_CANDLE_SHADOW", "ON").upper() in {"ON", "SHADOW", "TRUE", "1"}:
             try:
                 import historical_candle_shadow_rc6
                 from cv_history_store_adapter_hf6 import default_history_store
@@ -3262,6 +3276,12 @@ class PaperBroker:
             if error:
                 if exit_evidence and (error.startswith("EXIT_") or "NEEDS_SUPERVISION" in error):
                     features["exit_admission"] = {**exit_evidence, "reason": error}
+                    if (_family_operable("FUTUROS") and not q.opening_block_reason
+                            and q.a3_book_evidence is not None and D(q.ask) >= D(q.bid) > 0
+                            and D(q.ask_size) > 0):
+                        from rc6_exit_signal_shadow import observe
+                        features["exit_signal_shadow"] = observe(
+                            self.store, q, at, lambda: self._future_score(q, at, {}, dict(features)))
                 raise ValueError(error)
             if not _family_operable("FUTUROS") or q.opening_block_reason:
                 raise ValueError(q.opening_block_reason or "FUTURES_DISABLED_BY_SCOPE")
@@ -3269,6 +3289,9 @@ class PaperBroker:
                 raise ValueError("FUTURES_BOOK_INVALID")
         except (ValueError, TypeError) as exc:
             return "HOLD", ZERO, str(exc), features
+        return self._future_score(q, at, exit_evidence, features)
+
+    def _future_score(self, q, at, exit_evidence, features):
         values = self.store.signal_prices(q, at, limit=max(20, self.signal_min_samples),
                                           window_minutes=self.signal_window_minutes)
         features["samples"] = len(values)

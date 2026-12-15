@@ -1,5 +1,5 @@
 """Last-trade evidence from the authenticated, read-only IOL market stream."""
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
@@ -10,6 +10,7 @@ from threading import Condition, Lock, Thread
 import time
 
 from bs_instrument_contracts import aware_datetime, decimal_value
+from rc6_iol_depth_shadow import DepthShadow
 from rc6_iol_intraday import FRESH_SECONDS
 from rc6_signal_contracts import SCALPING_TEMPORAL_CONTRACT
 
@@ -344,6 +345,8 @@ class IOLTradeStream:
 
     def _session(self, socket, token, stop, *, pool=None, slot=None):
         active = {}
+        depth = getattr(pool, "depth_shadow", None)
+        book = None
         stream_session = token_hex(32)
 
         def session_open():
@@ -354,6 +357,9 @@ class IOLTradeStream:
             if pool is not None and not session_open():
                 return  # A receive started in-session may finish after the close.
             received = self._clock()
+            if message.get("type") == "B" and depth is not None:
+                depth.record(slot, message, arrived or received)
+                return
             if message.get("type") == "Q" and self._quotes_enabled:
                 sample, field = _best_quote(message, received), "quote_at"
             else:
@@ -426,6 +432,41 @@ class IOLTradeStream:
                             for key in keys:
                                 active.pop(key)
                         self._set_state("SUBSCRIBED" if active else "SUBSCRIBING", token, active)
+                        if pool is not None and active and action == "subscribe":
+                            pool._subscription_restored(slot, token)
+                # B has its own ACK. It never participates in the T/Q batch,
+                # never opens a socket and cannot mark a trade subscription bad.
+                if depth is not None and active and session_open():
+                    target = depth.target(slot)
+                    if target != book:
+                        adding = book is None
+                        wire = (target if adding else book)[0]
+                        try:
+                            _send(socket, "subscribe" if adding else "unsubscribe",
+                                  trades=[], quotes=[], order_book=["|".join(wire)])
+                            if not _ack(socket, "Subscribed" if adding else "Unsubscribed",
+                                        record, clock=self._clock, active=session_open):
+                                return
+                        except StreamError as exc:
+                            if not session_open():
+                                return
+                            depth.disable("subscribe" if adding else "unsubscribe")
+                            if exc.code not in (400, 403, 404):
+                                raise
+                            # A rejection of this B request does not revoke T/Q.
+                            # Quarantine the book even if the server keeps sending.
+                            book = None
+                            depth.close(slot)
+                        except (TimeoutError, OSError, ValueError):
+                            # Late ACKs cannot be attributed safely on this socket.
+                            depth.disable()
+                            raise
+                        else:
+                            book = target if adding else None
+                            if adding:
+                                depth.acknowledge(slot, book)
+                            else:
+                                depth.close(slot)
                 sync_at = time.monotonic() + SUBSCRIPTION_SYNC_SECONDS
             if not session_open():
                 break
@@ -480,6 +521,8 @@ class IOLTradeStreamPool:
         self._claims = set()
         self._open = set()
         self._authenticated = {}
+        self._reconnect_started = {}
+        self._reconnect_metrics = Counter()
         self._issues = {}
         self._suspended = set()
         self._token = None
@@ -490,6 +533,12 @@ class IOLTradeStreamPool:
         self._trade_cursor = 0
         self._trade_arrivals = OrderedDict()
         self._trade_timings = deque(maxlen=2048)
+        self.depth_shadow = DepthShadow()
+
+    def compare_exit_depth(self, identity, payload, received):
+        token = self._bearer()
+        if token and token == self._token and self._active():
+            self.depth_shadow.compare(identity, payload, received)
 
     def record_trade_activity(self, key, evidence, arrived, decoded_ms, *, token=None,
                               slot=None, revision=None):
@@ -890,6 +939,9 @@ class IOLTradeStreamPool:
         changed = bool(token and token != self._token)
         if changed:
             self._token = token
+            self._reconnect_started.clear()
+            self._reconnect_metrics.clear()
+            self.depth_shadow.reset()
             with self._activity:
                 self._trade_arrivals.clear()
             self._blocked = ""
@@ -934,6 +986,18 @@ class IOLTradeStreamPool:
             self._authenticated[slot] = token
             self._issues.pop(slot, None)
 
+    def _subscription_restored(self, slot, token):
+        with self._lock:
+            if self._token != token or self._authenticated.get(slot) != token:
+                return
+            start = self._reconnect_started.pop(slot, None)
+            if start is not None:
+                elapsed = max(0, round((time.monotonic() - start) * 1000))
+                self._reconnect_metrics["ws_resubscriptions"] += 1
+                self._reconnect_metrics["ws_last_resubscribe_ms"] = elapsed
+                self._reconnect_metrics["ws_max_resubscribe_ms"] = max(
+                    self._reconnect_metrics["ws_max_resubscribe_ms"], elapsed)
+
     def _session_allowed(self, token, *, authenticate=False):
         with self._lock:
             if not self._active() or self._token != token:
@@ -948,12 +1012,17 @@ class IOLTradeStreamPool:
 
     def _connection_closed(self, slot, token, failure):
         with self._lock:
+            self.depth_shadow.close(slot)
             self._slot_ack.pop(slot, None)
             self._claims.discard(slot)
             self._open.discard(slot)
             self._authenticated.pop(slot, None)
             if token != self._token:
                 return
+            if failure is not None and self._streams[slot]._has_wanted():
+                self._reconnect_started.setdefault(slot, time.monotonic())
+            elif not self._streams[slot]._has_wanted():
+                self._reconnect_started.pop(slot, None)
             if failure is None:
                 if self._blocked == "IOL_WS_FORBIDDEN":
                     self._reconcile_locked()
@@ -1103,6 +1172,7 @@ class IOLTradeStreamPool:
                       "catalog_transport_keys": len(self._catalog), "continuous_desired": len(self._assigned),
                       "continuous_subscribed": len(continuous), "rotating_desired": overflow,
                       "rotating_subscribed": len(rotating)}
+            counts.update(self._reconnect_metrics)
             frames = [stream._frame_counts() for stream in self._streams]
             counts["accepted_trade_frames_total"] = sum(trade for trade, _ in frames)
             counts["accepted_quote_frames_total"] = sum(quote for _, quote in frames)

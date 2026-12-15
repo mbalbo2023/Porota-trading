@@ -73,7 +73,8 @@ def build_page(path, params, database_path):
         document = shell(destination, tab, projection, content)
         count = store.query_count
     return document, {"X-Porota-Projection": SCHEMA, "X-Porota-Read-Queries": str(count),
-                      "Server-Timing": f"projection;dur={(perf_counter() - start) * 1000:.2f}"}
+                      "Server-Timing": (f"projection;dur={(perf_counter() - start) * 1000:.2f}, "
+                                        f"store;dur={store.query_seconds * 1000:.2f}")}
 
 
 def install(app, check_auth, database_path):

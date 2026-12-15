@@ -163,6 +163,8 @@ def _activity(by_session, sessions, window):
         volume, _ = _volume(row)
         if trades is not None or volume is not None:
             known.append(bool((trades or 0) > 0 or (volume or 0) > 0))
+        elif row.get("activity_only") is True and row.get("source") == "IOL_REST_MATCHED_TRADE":
+            known.append(True)
     complete = len(recent) == window and len(known) == window
     return {"value": sum(known) / window if complete else None,
             "active_sessions": sum(known), "observed_sessions": len(known),

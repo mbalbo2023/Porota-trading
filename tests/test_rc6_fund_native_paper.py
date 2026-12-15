@@ -31,6 +31,29 @@ DESCRIPTION = "IOL Cash Management"
 KEY = runtime.PREFIX + OPEN[:10] + ":" + SYMBOL
 
 
+def test_exact_requested_nav_is_separate_from_redemption_window(monkeypatch):
+    entry = {"symbol":SYMBOL, "schema":runtime.NATIVE_SCHEMA, "paper_policy":runtime.NATIVE_PAPER_POLICY,
+             "redemption_terms":{"business_days":1}}
+    row = dict(detail_json=json.dumps({"fci_entry_v1":entry}), instrument=SYMBOL, state="REDEEM_REQUESTED",
+               opening_at=OPEN, redemption_at=OPEN)
+    seen = []
+    def mark(ref, source, day, at):
+        seen.append(day)
+        return {"valuation_date":day.isoformat()}
+    monkeypatch.setattr(runtime, "_native_mark", mark)
+    before = datetime.fromisoformat("2026-12-10T09:59:59-03:00")
+    status = runtime.pending_native_observation(row, before, {})
+    assert status["obligation_clock"] == "WAIT_SETTLEMENT_WINDOW"
+    assert status["obligation_nav"] == "DATED_MARK_OBSERVED" and seen == [date(2026,12,9)]
+    status = runtime.pending_native_observation(row, before+timedelta(seconds=1), {})
+    assert status["obligation_clock"] == "SETTLEMENT_WINDOW"
+    assert status["expected_valuation_date"] == "2026-12-09"
+    sub = runtime.pending_native_observation(dict(row, state="SUBSCRIBE_REQUESTED"), datetime.fromisoformat(OPEN), {})
+    assert sub["obligation_nav"] == "NOT_DUE" and sub["obligation_clock"] == "BEFORE_PUBLICATION"
+    with pytest.raises(ValueError):
+        runtime.pending_native_observation(dict(row,instrument="OTHER"), before,{})
+
+
 def test_nav_attempt_empty_then_deferred_without_inventing_a_mark(tmp_path):
     store = PaperStore(str(tmp_path / "paper.db"))
     at = datetime.fromisoformat("2026-12-12T12:00:00-03:00")
