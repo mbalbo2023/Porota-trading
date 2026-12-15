@@ -1654,6 +1654,38 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             result.append(row)
         return result
     if int(sys.argv[3])==37:observe("fci_diagnostics",fci_diagnostics)
+    def learning_audit():
+        from rc6_trader_dashboard.projection import Store,Projection
+        from rc6_trader_dashboard.datasets import shadow_rows
+        from rc6_counterfactual_results import read_page as outcomes
+        from rc6_counterfactual_close import read_page as close
+        from rc6_trader_dashboard import counterfactuals as cf
+        with Store(path,now=now) as st:
+            assert st.connection.execute("PRAGMA query_only").fetchone()[0]==1
+            pp=Projection(st)
+            lab={}
+            for role,cut in (("now",pp.shadow),("history",pp.shadow_history)):
+                rep=cut.get("report") or {}
+                entry=rep.get("entry_signal_lab") or {}
+                exp=entry.get("cohorts") or []
+                lab[role]=dict(state=safe(cut.get("state")),reason=safe(cut.get("reason")),as_of=stamp(rep.get("as_of")),
+                    published=safe(entry.get("status")),lab_at=stamp(entry.get("as_of")),exposed=len(exp),fields=sorted(k for k in entry if re.fullmatch('[a-z_]{1,48}',k)),
+                    counts={k:v for k,v in entry.items() if type(v) in (int,bool) and re.fullmatch('[a-z_]{1,48}',k)},
+                    families=[[safe(i.get("family")),i.get("observations")] for i in exp[:10]])
+            def report(page):
+                return dict(rows=len(page.rows or []),total=page.total,state=safe(page.state),
+                            reason=safe(page.reason),as_of=stamp(page.as_of) if isinstance(page.as_of,str) else None)
+            for slot in ("signals","experiments"):lab[slot]=report(shadow_rows(pp,slot))
+            for role,func in (("moment",cf.current_profiles),("profiles",cf.profile_decisions),("gates",cf.gates),("exits",cf.exits)):
+                try:lab[role]=report(func(pp))
+                except Exception as exc:lab[role]=type(exc).__name__
+            for role,func in (("results",outcomes),("decisions",close)):
+                try:
+                    v=func(as_of=now,offset=0,db_path=path,session="2026-12-14")
+                    lab[role]={k:t for k,t in v.items() if (type(t) in (int,bool) or k in ("state","session")) and re.fullmatch('[a-z_]{1,48}',k)}
+                except Exception as exc:lab[role]=type(exc).__name__
+            return lab
+    if int(sys.argv[3])==38:observe("lab_check",learning_audit)
     def intent_crosscheck():
         from collections import Counter
         by_state=Counter()
@@ -1789,7 +1821,7 @@ def on_host():
         except Exception as exc:
             payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
         payload["schedule"]=scheduler(user,current)
-        for top in [37]:
+        for top in [38]:
             result=manager.docker.command_result("container","exec",current["roles"]["observer"],
                    "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=50)
             if result.returncode:
