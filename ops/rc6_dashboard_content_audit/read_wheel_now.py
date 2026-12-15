@@ -221,120 +221,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 exclusions=dict(Counter(x[5] or x[4] or "NONE" for x in cohort if not x[1])),capacity=cap(engine.get("capacity") or {}),count=len(selected),
                 fields=sorted(k for k in engine if re.fullmatch("[a-z_]+",k)),
                 summary=subset(engine,"status phase pipeline reason_codes exclusions_by_reason"))
-        # Inside telemetry(), immediately before return result. Aggregate only.
-        def live_link():
-            from rc6_dynamic_universe import iol_capacity as ic
-            from rc6_trader_dashboard.datasets import shadow_rows
-            from rc6_trader_dashboard.projection import Projection, Store, json_object
-            if live.get("state")!="LIVE_SELECTION":
-                return subset(live,"state reason last_attempt_at")
-            def clock(s):
-                t=datetime.fromisoformat(s)
-                assert t.tzinfo is not None
-                return t.astimezone(timezone.utc)
-            def keys(items):
-                return {tuple(k) for k in items if isinstance(k,(tuple,list)) and len(k)==5}
-            def same_release(row):
-                return (row.get("source_sha"),row.get("source_tree"))==tuple(sys.argv[1:3])
-            with Store(path,now=at) as st:
-                assert st.connection.execute("PRAGMA query_only").fetchone()[0]==1
-                st.connection.set_progress_handler(lambda:int(time.monotonic()>deadline),4000)
-                pp=Projection(st)
-                if pp.live_selection.get("pointer")!=live.get("pointer") or not live.get("pointer"):
-                    return dict(state="NO_VERIFICADO",reason="SELECTOR_CHANGED_DURING_READ")
-                capacity_page=shadow_rows(pp,"capacity")
-                worker=json_object(pp.scalping_worker.get("detail"))
-            selection=clock(publication["as_of"])
-            out=dict(at=at.isoformat(),plan=selection.isoformat(),page=subset(vars(capacity_page),"state as_of"),
-                     heartbeat=subset(worker,"cycle_trigger attempted_at batch_limit limit_source dispatched_count evaluated_count"),
-                     engines={},scanner=[])
-            # Intraday priorities have their own source. A matching key alone
-            # does not prove that a reader used this particular recommendation.
-            fresh=defaultdict(list)
-            selected={}
-            proofs={}
-            for row in capacity_page.rows:
-                name=row["engine"]
-                if name not in ("SCALPING","EQUITY_SPOT"):continue
-                engine=publication["engines"][name]
-                picked=selected[name]=keys(engine["selected"])
-                opened=keys(engine.get("opened_priority",[]))
-                cap0=engine["capacity"]
-                proofs[name]=cap0.get("evidence_digest")
-                measured=keys(cap0.get("measured_identities",[]))
-                counts=Counter()
-                for item in engine["telemetry"]:
-                    k=tuple(item["identity"])
-                    if k not in picked or k in opened:continue
-                    counts[safe(item.get("state") or "UNKNOWN")]+=1
-                    if k in measured:
-                        counts["MEASURED"]+=1
-                        if ic._sampling_eligible(item,cap0,at):
-                            counts["SAMPLING_ELIGIBLE"]+=1
-                            if ic._hot_signal_ready(item,at):counts["HOT_SIGNAL_READY"]+=1
-                out["engines"][name]=dict(
-                    page=subset(row,"state safe_capacity capacity_pairs capacity_cycles exit_priority_count hot warm discovery retained evaluated"),
-                    exact_selected=len(picked),selected_open_positions=len(picked & opened),
-                    remaining=counts,rechecked=len((picked-opened)&keys(group.get("measured_identities",[]))))
-            if set(selected)!={"EQUITY_SPOT","SCALPING"}:return dict(state="NO_VERIFICADO",reason="MISSING_ENGINE")
-            # Match only the three rows already seen by read_cycles. No unbounded
-            # timestamp search. Check raw trade, book and observation clocks.
-            by_end={clock(c["finished_at"]):c for c in cycles if c.get("finished_at")}
-            for begin,end,raw_row in db.execute("""SELECT started_at,finished_at,
-                CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
-                FROM universe_cycle_metrics ORDER BY id DESC LIMIT 4"""):
-                final=clock(end)
-                if not raw_row or final not in by_end:continue
-                recorded=json.loads(raw_row[raw_row.index("{"):])
-                scan=recorded["paper_family_scan"]
-                c=by_end[final]
-                if (not same_release(scan) or c.get("authenticated") is not True or c.get("subscribed") is not True
-                        or c.get("started_at")!=begin or c.get("pairs")!=recorded["iol_capacity_cycle"].get("pairs")):continue
-                owner=ic._cycle_owner(c)
-                pairs=ic._pair_clocks(c,owner,clock(begin),final)
-                promoted=keys([v.get("identity") for v in scan["outcomes"] if v.get("equity_priority") is True])
-                dispatch=c.get("equity_dispatch") or {}
-                proof=proofs["EQUITY_SPOT"]
-                matched=set()
-                for v in scan["outcomes"]:
-                    k=tuple(v.get("identity") or ())
-                    if k not in pairs or v.get("fresh_pair") is not True or v.get("read_started") is not True:continue
-                    points=tuple(clock(v[field]) for field in ("trade_at","book_at","quote_at"))
-                    if points!=pairs[k]:continue
-                    matched.add(k)
-                    if all(0<=(at-t).total_seconds()<=ic.CADENCE_SECONDS for t in points):
-                        fresh[k].append((points,owner))
-                out["scanner"].append(dict(end=final.isoformat(),complete=c["complete"],
-                    funding_receipt_present="funded_dispatch" in c,paired=len(pairs),linked=len(matched),
-                    overlap=len(selected["EQUITY_SPOT"]&matched),promoted=len(promoted),
-                    promoted_with_pair=len(promoted&matched),
-                    same_capacity=bool(proof and proof==dispatch.get("evidence_digest") and selection<=clock(begin)),
-                    limits=subset(dispatch,"status reason_codes measured_limit pinned_equity_slots priority_room applied_limit promoted_slots")))
-            for name,picked in selected.items():
-                out["engines"][name]["fresh_overlap"]=len(picked & fresh.keys())
-            out["fresh_exact_keys"]=len(fresh)
-            for begin,end,raw_row in db.execute("""SELECT attempted_at,completed_at,
-                CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END
-                FROM intraday_scalping_iol_cycles ORDER BY attempted_at DESC LIMIT 24"""):
-                if not raw_row or not end or clock(end)>at:continue
-                cycle=json.loads(raw_row)
-                if cycle.get("cycle_trigger")!="FULL_SELECTION":continue
-                if not same_release(cycle):break
-                same_print=Counter()
-                for item in cycle.get("variant_results",[]):
-                    k=tuple(item.get("identity") or ())
-                    if not item.get("local_trade_at") or k not in fresh:continue
-                    if any(owner==cycle.get("scan_generation") and pts[0]==clock(item["local_trade_at"])
-                           and pts[2]<=clock(cycle["evaluated_at"]) for pts,owner in fresh[k]):
-                        same_print[safe(item["result"])]+=1
-                proof=proofs["SCALPING"]
-                out["full_selection"]=dict(end=stamp(end),same_current_trade_by_result=same_print,
-                    same_capacity=bool(proof and proof==cycle.get("capacity_evidence_digest") and selection<=clock(begin)),
-                    limits=subset(cycle,"incomplete base_batch_limit batch_limit ranking_limit measured_safe_limit limit_source capacity_reason shadow_prioritized_count priority_source dispatched_count fresh_count evaluated_count"))
-                break
-            return out
-        observe("live_link",live_link)
-
         return result
     def exit_check():
         from types import SimpleNamespace
@@ -818,63 +704,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
 
     if int(sys.argv[3])==34:
         db.rollback()
-        deadline=time.monotonic()+4
-        def equity_probe():
-            from rc6_dynamic_universe.iol_capacity import read_cycles,safe_iol_capacity
-            assert db.execute("PRAGMA query_only").fetchone()[0]==1 and state()==("PRODUCTION_PAPER",0)
-            tx=["TXAR","ACCIONES","BYMA","ARS","A-24HS"]
-            req=[tx[0],tx[1],tx[4]]
-            out=dict(rows=[],complete=True)
-            high=db.execute("SELECT max(id) FROM universe_cycle_metrics").fetchone()[0]
-            sql="""SELECT id,started_at,finished_at,selected_count,successful_count,
-                   CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
-                   FROM universe_cycle_metrics WHERE id BETWEEN 20572 AND 20624 OR id BETWEEN ? AND ?
-                   ORDER BY id DESC LIMIT 86"""
-            for i,a,b,n,k,raw in db.execute(sql,(high-31,high)):
-                if time.monotonic()>deadline-.5:out["complete"]=False;break
-                if not b or datetime.fromisoformat(b)>now:continue
-                item=dict(id=i,start=stamp(a),end=stamp(b),selected=n,ok=k)
-                out["rows"].append(item)
-                try:
-                    o=json.loads(raw[raw.index("{"):])
-                    s=o["paper_family_scan"]
-                    if (s.get("source_sha"),s.get("source_tree"))!=tuple(sys.argv[1:3]):
-                        item["state"]="OTHER_RELEASE";continue
-                    p=o["active_plan"];c=o["iol_capacity_cycle"]
-                    d=p.get("iol_shadow_selection") or c.get("equity_dispatch") or {}
-                    rows=s.get("outcomes") or []
-                    item.update(complete=c.get("complete") is True,hold=safe(s.get("hold_reason")),
-                        auth=c.get("authenticated") is True,sub=c.get("subscribed") is True,
-                        previous=stamp(s.get("previous_scanner_started_at")),proof=bool(c.get("funded_dispatch")),
-                        equity_pairs=len(c.get("pairs",[])),started=sum(r.get("read_started") is True for r in rows),
-                        turns=Counter(safe(r.get("scanner_turn")) or "UNKNOWN" for r in rows),
-                        txar_pinned=req in (p.get("pinned") or []),
-                        txar_pair=any(v[0]==tx for v in c.get("pairs",[])),
-                        txar=[subset(r,"priority scanner_turn read_started fresh_pair reason") for r in rows if r.get("identity")==tx][:1],
-                        txar_excluded=[safe(r.get("reason")) for r in p.get("iol_equity_exclusions",[]) if r.get("identity")==tx][:1],
-                        plan=subset(o,"feasible required_samples estimated_samples_per_window focus_count rotation_slots rotation_pool"),
-                        batch=subset(p.get("iol_adaptive_batch") or {},"window_slots rolling_slots protected_positions dispatch_limit fresh_candidates"),
-                        budget=subset(c.get("budget") or {},"scanner_batch_limit planned_exit_calls uncached_exit_calls calls_per_minute"),
-                        equity=subset(d,"status measured_limit applied_limit reserved_slots pinned_equity_slots priority_room eligible_candidates promoted_slots promoted_started promoted_fresh reason_codes excluded_by_reason"))
-                    # Offline cut at the recorded end, never the decision at the start.
-                    cut=datetime.fromisoformat(b)
-                    chain=read_cycles(db,through=cut)
-                    if not chain or chain[-1].get("finished_at")!=b:
-                        item["end_replay"]={"state":"NO_VERIFICADO"};continue
-                    replay=safe_iol_capacity(chain,as_of=cut)
-                    item["end_replay"]=dict(**subset(replay,"safe_limit reason_codes"),
-                        txar_measured=tuple(tx) in map(tuple,replay.get("measured_identities",[])),
-                        **subset(replay.get("observation") or {},"completed_cycles distinct_pairs_per_cycle fresh_measured_identities minimum_useful_batch safety_reserved"))
-                except (TypeError,ValueError,IndexError,KeyError,AttributeError,OverflowError):
-                    item["state"]="NO_VERIFICADO"
-            return out
-        observe("equity_probe",equity_probe)
-        db.rollback()
-        deadline=time.monotonic()+3
-
-    if int(sys.argv[3])==34:
-        db.rollback()
-        deadline=time.monotonic()+5
+        deadline=time.monotonic()+12
         def capacity_series():
             # Exact clocks at each historic cutoff. Hash equality-only identifiers.
             from rc6_dynamic_universe.iol_capacity import _rate_receipt, safe_iol_capacity
@@ -896,7 +726,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                    FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1300"""):
                 if datetime.fromisoformat(t0)<base:
                     result["complete"]=True;break
-                if time.monotonic()>deadline-.28 or size>3000000:break
+                if time.monotonic()>deadline-.28 or size>4300000:break
                 if not t1 or datetime.fromisoformat(t1)>now:continue
                 meta=dict(id=idx,started_at=stamp(t0),finished_at=stamp(t1))
                 try:
@@ -906,6 +736,18 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     if (scan['source_sha'],scan['source_tree'])!=tuple(sys.argv[1:3]):raise ValueError
                     if "funded_dispatch" in c:raise ValueError
                     meta.update(hold=safe(scan.get("hold_reason")),previous=stamp(scan.get("previous_scanner_started_at")))
+                    facts=scan["outcomes"]
+                    if len(facts)>200:raise ValueError
+                    def lane(r):return len(key5(r.get("identity")))==5 and r["identity"][1] in ("ACCIONES","CEDEARS","ETFS")
+                    plan=obj["active_plan"]
+                    unstarted=Counter("|".join(safe(v) or "NONE" for v in [r.get("stage"),r.get("reason"),r.get("scanner_turn"),r.get("priority")]) for r in facts if r.get("read_started") is False)
+                    meta.update(unstarted=unstarted,total=len(facts),started=sum(r.get("read_started") is True for r in facts),turns=Counter(safe(r.get("scanner_turn")) or "NONE" for r in facts if lane(r)),
+                        budget_at_dispatch=subset(plan.get("iol_adaptive_batch") or {},"window_slots dispatch_limit rolling_slots protected_positions requested_reads"),
+                        equity=subset(plan.get("iol_shadow_selection") or {},"status measured_limit applied_limit reserved_slots pinned_equity_slots priority_room eligible_candidates promoted_slots promoted_started promoted_fresh reason_codes excluded_by_reason"),
+                        interrupted=scan.get("interrupted_before_dispatch"),
+                        missing_service=any(r.get('read_started') is False and any(k in r for k in ('started_at','quote_at','trade_at','book_at','fresh_pair')) for r in facts))
+                    if idx==20643:
+                        meta['details']=[subset(r,"stage reason scanner_turn read_started priority at identity") for r in facts if r.get('read_started') is False]
                     b=c["budget"]
                     if any(k not in fields or (k!="exit_scope_sha256" and type(v)!=int) for k,v in b.items()):raise ValueError
                     r=_rate_receipt(obj["iol_wire_budget"])
@@ -941,6 +783,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         observe("capacity_series",capacity_series)
         db.rollback()
         deadline=time.monotonic()+3
+
 
     def local_events():
         result={}
@@ -1204,208 +1047,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         for f in stats:
             stats[f]["counts"].update(unique=len(unique[f]),unique_fresh=len(fresh[f]))
         return dict(earliest=earliest,latest=latest,bounded=bound,totals=totals,stats=stats,recent=recent,option_turns=option_turns,merv=merv,exit_recovery=exit_recovery,wire_epochs=epochs[:36])
-    def latency_probe():
-        """Trailing 2h, capped rows and existing SQL progress deadline. No provider or sender."""
-        import math,time,sys,json,re
-        from datetime import datetime,timedelta
-        from collections import Counter,defaultdict
-        assert db.execute("PRAGMA query_only").fetchone()[0]==1
-        eq=("ACCIONES","CEDEARS","ETFS")
-        def clock(v):
-            try:
-                t=datetime.fromisoformat(v)
-                return t if t.tzinfo else None
-            except (TypeError,ValueError,OverflowError):return None
-        floor=max(now-timedelta(hours=2),clock(start),clock(marker["recorded_at"]))
-        times=defaultdict(list)
-        def put(name,v):
-            if type(v) in (int,float) and -86400000<=v<=86400000:times[name].append(v)
-        def quant(values):
-            x=sorted(values)
-            return [len(x),*[round(x[math.ceil(len(x)*q)-1],2) for q in (.5,.95,1)]]
-        def code(v):
-            return v if type(v)==str and re.fullmatch("[A-Z0-9_]{1,72}",v) else "OTHER"
-        def key(r):
-            k=r.get("identity")
-            if type(k)==list and len(k)==5 and all(type(part)==str and 0<len(part)<=64 for part in k):
-                return tuple(k)
-        def elapsed(a,b):
-            if a and b and a<=b:return round((b-a).total_seconds()*1000,2)
-        meta={}
-        def rows(lane,sql,limit):
-            m=meta[lane]=dict(n=0,missing=0,cut=False)
-            for ix,(a,b,d) in enumerate(db.execute(sql,(limit+1,))):
-                begin,end=clock(a),clock(b)
-                if begin and begin<floor:break
-                if ix>=limit or time.monotonic()>deadline-.25:
-                    m["cut"]=True
-                    break
-                if not begin or not end or end<begin:
-                    m["missing"]+=1
-                    continue
-                if end>now:continue
-                try:obj=json.loads(d[d.index("{"):])
-                except (ValueError,AttributeError,TypeError):obj=None
-                if not isinstance(obj,dict):
-                    m["missing"]+=1
-                    continue
-                m["n"]+=1
-                m.setdefault("latest",end.isoformat())
-                m["first"]=begin.isoformat()
-                yield begin,end,obj
-        latest=[]
-        work=Counter()
-        binding=Counter()
-        stages=Counter()
-        families=defaultdict(Counter)
-        fresh=defaultdict(set)
-        pairs=defaultdict(list)
-        seen=defaultdict(set)
-        outcomes=Counter()
-        prev=None
-        for begin,end,obj in rows("scanner","""SELECT started_at,finished_at,
-                 CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
-                 FROM universe_cycle_metrics ORDER BY id DESC LIMIT ?""",600):
-            scan=obj.get("paper_family_scan") or {}
-            if (scan.get("source_sha"),scan.get("source_tree"))!=tuple(sys.argv[1:3]):
-                work["other_release_or_unknown"]+=1
-                continue
-            work["cycles"]+=1
-            put("scanner_cycle_ms",elapsed(begin,end))
-            put("scanner_start_gap_ms",elapsed(begin,prev))
-            prev=begin
-            t=obj.get("iol_scan_timings_ms") or {}
-            for name in ("dispatch_setup","readiness","ws_priority_read"):
-                put(name+"_ms",t.get(name))
-            for name in ("contract_lookup_ms","rest_confirmation_ms","receipt_and_persistence_ms",
-                         "broker_ms","ws_received_to_confirmation_ms","dispatched_key_ms","entry_work_ms","position_work_ms"):
-                data=(t.get("stages") or {}).get(name) or {}
-                put("cycle_p95_"+name,data.get("p95"))
-                if type(data.get("n"))==int:stages[name]+=data["n"]
-            plan=obj.get("active_plan") or {}
-            batch=plan.get("iol_adaptive_batch") or {}
-            budget=plan.get("iol_rest_budget") or {}
-            wire=obj.get("iol_wire_usage") or {}
-            limits=obj.get("iol_wire_budget") or {}
-            cover=obj.get("iol_trade_coverage") or {}
-            for fields,names in ((batch,"requested_reads funded_per_batch window_slots rolling_slots dispatch_limit service_ms_per_key local_tail_ms protected_positions"),
-                (budget,"calls_per_minute planned_exit_calls planned_collector_calls scanner_calls_per_instrument"),
-                (wire,"attempts_last_minute latency_ms_p50 latency_ms_p95"),
-                (limits,"available_scanner reserved_exit capacity_per_minute min_interval_seconds"),
-                (cover,"live_last_full_seconds rotating_last_full_seconds live_subscribed rotating_subscribed protected_desired protected_subscribed ws_max_resubscribe_ms")):
-                for name in names.split():put(name,fields.get(name))
-            for route in ("scanner/asset","scanner/quote","scanner/depth","exit_reader/depth"):
-                timing=(wire.get("latency_by_route_ms") or {}).get(route) or {}
-                for q in ("p50","p95"):put("rolling_"+route+"_"+q+"_ms",timing.get(q))
-            if limits.get("cooldown_seconds",0):work["cooldown_cycles"]+=1
-            if any(str(k).endswith("/429") and v for k,v in (wire.get("http_results") or {}).items()):
-                work["cycles_reporting_429_previous_60s"]+=1
-            if type(cover.get("protected_desired"))==int and type(cover.get("protected_subscribed"))==int:
-                work["protected_measured"]+=1
-                work["protected_shortfall"]+=int(cover["protected_subscribed"]<cover["protected_desired"])
-            if scan.get("hold_reason")=="IOL_SERVICE_WINDOW_DEFERRED":work["service_hold_cycles"]+=1
-            keys=("funded_per_batch","rolling_slots","window_slots","requested_reads")
-            if all(type(batch.get(k))==int for k in (*keys,"dispatch_limit")):
-                n=batch["dispatch_limit"]
-                if n==min(batch[k] for k in keys):
-                    binding["+".join(k for k in keys if batch[k]==n)]+=1
-                else:binding["other"]+=1
-            else:binding["missing"]+=1
-            for row in scan.get("outcomes") or []:
-                identity=key(row)
-                fam=code(identity[1]) if identity else "UNKNOWN"
-                if fam not in eq:continue
-                f=families[fam]
-                f["selected"]+=1
-                if row.get("read_started") is not True:
-                    f["before_read"]+=1
-                    continue
-                f["started"]+=1
-                seen[fam].add(identity)
-                why=code(row.get("reason"))
-                a,b,q,tr,bk=(clock(row.get(k)) for k in ("started_at","at","quote_at","trade_at","book_at"))
-                duration=elapsed(a,b)
-                if duration is None:f["missing_lookup_clock"]+=1
-                label="position" if row.get("priority")=="OPENED_CRITICAL" else "entry"
-                put("equity_key_ms",duration)
-                put(label+"_equity_key_ms",duration)
-                put("equity_to_receipt_ms",elapsed(a,q))
-                put("equity_after_receipt_ms",elapsed(q,b))
-                ok=row.get("fresh_pair") is True
-                if ok:
-                    f["fresh_pair"]+=1
-                    fresh[fam].add(identity)
-                    put("equity_trade_age_at_receipt_ms",elapsed(tr,q))
-                    put("equity_book_age_at_receipt_ms",elapsed(bk,q))
-                    if tr and bk and q and max(tr,bk)<=q<=end:pairs[(identity,tr)].append((q,bk))
-                else:outcomes[why]+=1
-                if len(latest)<24:
-                    ticker=identity[0] if re.fullmatch("[A-Z0-9.-]{1,12}",identity[0]) else "OTHER"
-                    latest.append([begin.isoformat(),ticker,fam,code(identity[4].replace("-","_")),
-                                   label,duration,elapsed(a,q),elapsed(q,b),ok,why])
-        for fam in families:
-            families[fam].update(unique_started=len(seen[fam]),unique_fresh=len(fresh[fam]))
-        scalp=defaultdict(Counter)
-        pending=Counter()
-        reasons=Counter()
-        variants=defaultdict(set)
-        last={}
-        for begin,end,obj in rows("scalping","""SELECT attempted_at,completed_at,
-                CASE WHEN length(CAST(detail AS BLOB))<=65536 THEN detail END
-                FROM intraday_scalping_iol_cycles ORDER BY attempted_at DESC LIMIT ?""",1600):
-            kind=obj.get("cycle_trigger")
-            if kind not in ("FULL_SELECTION","REST_CONFIRMATION"):kind="OTHER"
-            f=scalp[kind]
-            f["cycles"]+=1
-            if obj.get("incomplete") is not False:
-                f["incomplete_or_unknown"]+=1
-                continue
-            put(kind+"_cycle_ms",elapsed(begin,end))
-            put(kind+"_start_gap_ms",elapsed(begin,last.get(kind)))
-            last[kind]=begin
-            for k in ("dispatched_count","deferred_count","fresh_count","native_window_count","evaluated_count"):
-                if type(obj.get(k))==int:f[k]+=obj[k]
-            at=clock(obj.get("evaluated_at"))
-            for r in obj.get("variant_results") or []:
-                k=key(r)
-                if not k or k[1] not in eq:continue
-                why=code(r.get("result"))
-                reasons[why]+=1
-                p=r.get("confirmation_pending") or {}
-                if why=="IOL_SCALPING_REST_CONFIRMATION_PENDING":
-                    pending[code(p.get("reason"))]+=1
-                    put("pending_ws_minus_rest_s",p.get("ws_minus_rest_seconds"))
-                    put("pending_book_age_s",p.get("book_age_seconds"))
-                if why.endswith("_DEFERRED"):continue
-                tr=clock(r.get("local_trade_at"))
-                if not at or not tr or not 0<=(at-tr).total_seconds()<=120:continue
-                f["trade_120s"]+=1
-                variants["trade_120s"].add(k)
-                age=r.get("rest_book_age_s")
-                put("reported_book_age_s",age)
-                if type(age) in (int,float) and 0<=age<=120:f["trade_and_book_clocks_120s"]+=1
-                # Exact variant and trade clock. Correlation only, never proof of execution.
-                aligned=any(q<=at and 0<=(at-bk).total_seconds()<=120 for q,bk in pairs.get((k,tr),()))
-                if aligned:
-                    f["same_scanner_pair_trade_clock_120s"]+=1
-                    variants["same_scanner_pair_trade_clock_120s"].add(k)
-                if why=="EVALUATED":
-                    variants["evaluated"].add(k)
-                    if aligned:f["evaluated_same_scanner_pair_clock"]+=1
-                    if r.get("source")=="IOL_GATEWAY_TRADE_SERIES":f["native_evaluated"]+=1
-        return dict(since=floor.isoformat(),through=now.isoformat(),coverage=meta,scanner=work,
-                    limiting_slots=binding,equity=families,no_pair=outcomes.most_common(12),
-                    stage_samples=stages,columns=["n","p50","p95","max"],
-                    distributions={k:quant(v) for k,v in times.items()},
-                    latest_columns="cycle symbol family settlement lane key_ms until_quote_ms after_quote_ms pair reason",
-                    latest_equity_reads=latest,scalping=scalp,scalping_result=reasons.most_common(18),
-                    scalping_pending=pending.most_common(12),scalping_unique={k:len(v) for k,v in variants.items()})
-
     def scalp_reason():
         return [[safe(k),safe(a),safe(v),n] for k,a,v,n in db.execute("""SELECT asset_class,action,reason,count(*) FROM scalping_candidates
              WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?) GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 100""",(start,now.isoformat()))]
     if int(sys.argv[3])==34:
-        for key,fn in (("latency",latency_probe),("portfolio",portfolio),("pending_funds",pending_funds),("records",family_records),("scanner",lambda:census("scanner")),("scalping",lambda:census("scalping")),("strategy",strategy),("independent",independent)):
+        for key,fn in (("portfolio",portfolio),("pending_funds",pending_funds),("records",family_records),("scanner",lambda:census("scanner")),("scalping",lambda:census("scalping")),("strategy",strategy),("independent",independent)):
             db.rollback()
             deadline=time.monotonic()+5
             observe(key,fn)
