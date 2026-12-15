@@ -289,8 +289,15 @@ class UniverseOrchestrator:
             return not s["selected_at"] or (at-stamp(s["selected_at"])).total_seconds() >= seconds
         warm_due = sorted([s for s in current.values() if s["state"] == "WARM" and due(s, self.policy.warm_seconds)],
                           key=lambda s: (s["selected_at"] or "", priority(s)))[:warm_slots]
-        discovery_due = sorted([s for s in current.values() if s["state"] == "DISCOVERY" and due(s, self.policy.discovery_seconds)],
-                               key=lambda s: (s["selected_at"] or "", s["last_touched_at"] or "", priority(s)))[:discovery_slots]
+        def discovery_order(s):
+            # Preserve scheduling fairness, native evidence and EXIT priority.
+            # A reference for the symbol can break a tie before lexical order.
+            event, score, key = priority(s)
+            hint = iol and bool(ranks.get(tuple(key), {}).get("discovery_reference"))
+            return (s["selected_at"] or "", s["last_touched_at"] or "", event, score, not hint, key)
+        discovery_due = sorted([s for s in current.values() if s["state"] == "DISCOVERY"
+                                and due(s, self.policy.discovery_seconds)],
+                               key=discovery_order)[:discovery_slots]
         selected = opened + [k for k in sorted(hot) if due(current[digest(k)], self.policy.hot_seconds)]
         selected += [tuple(s["identity"]) for s in warm_due + discovery_due if tuple(s["identity"]) not in selected]
         if phase != "OPEN" or at < opening:

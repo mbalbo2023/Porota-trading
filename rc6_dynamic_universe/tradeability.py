@@ -11,11 +11,13 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 import json
 from statistics import median, stdev
+from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import family_name
 from .common import digest, identity, number, percentile, stamp
 
-VERSION = "WS-PERF-03-TRADEABILITY-v1"
+VERSION = "WS-PERF-03-TRADEABILITY-v2"
+_MARKET_TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 EQUITY_FAMILIES = frozenset({"ACCIONES", "CEDEARS", "ETFS"})
 # These are prospective hypotheses, deliberately unrelated to historical P&L.
 DEFAULT_CONFIG = {
@@ -106,11 +108,21 @@ def _family(record, key):
     return canonical, declared != canonical
 
 
-def _partition(records, cutoff, allowed=None):
+def _daily_clock(row, session, cutoff, knowledge_cutoff):
+    """Only prior-session daily data can arrive after the book observation cut."""
+    if (knowledge_cutoff == cutoff or row.get("activity_only")
+            or row.get("source") == "IOL_REST_MATCHED_TRADE"):
+        return cutoff
+    if stamp(row["observed_at"]).astimezone(_MARKET_TZ).date().isoformat() != session:
+        return cutoff
+    return knowledge_cutoff
+
+
+def _partition(records, cutoff, allowed=None, *, knowledge_cutoff=None):
     by_identity = defaultdict(list)
     rejected = defaultdict(int)
     for row in records:
-        ok, reason = _available(row, cutoff)
+        ok, reason = _available(row, knowledge_cutoff if knowledge_cutoff is not None else cutoff)
         if not ok:
             rejected[reason] += 1
             continue
@@ -129,6 +141,10 @@ def _partition(records, cutoff, allowed=None):
         if allowed is not None and session not in allowed:
             rejected["SESSION_OUTSIDE_AUDITED_CUT"] += 1
             continue
+        if knowledge_cutoff is not None and stamp(row["published_at"]) > cutoff:
+            if _daily_clock(row, session, cutoff, knowledge_cutoff) == cutoff:
+                rejected["FUTURE_INFORMATION_REJECTED"] += 1
+                continue
         by_identity[key].append(row)
     return by_identity, dict(rejected)
 
@@ -165,11 +181,21 @@ def _activity(by_session, sessions, window):
             known.append(bool((trades or 0) > 0 or (volume or 0) > 0))
         elif row.get("activity_only") is True and row.get("source") == "IOL_REST_MATCHED_TRADE":
             known.append(True)
-    complete = len(recent) == window and len(known) == window
-    return {"value": sum(known) / window if complete else None,
-            "active_sessions": sum(known), "observed_sessions": len(known),
-            "required_sessions": window,
-            "status": "VERIFIED_INPUT" if complete else "NO_VERIFICADO"}
+    # Each missing session can contribute either 0 or 1 to the numerator.
+    # Only a complete audited calendar establishes the denominator. A bound
+    # may prove the threshold without establishing the actual activity rate.
+    calendar_complete = len(recent) == window
+    complete = calendar_complete and len(known) == window
+    active = sum(known)
+    result = {"value": active / window if complete else None,
+              "active_sessions": active, "observed_sessions": len(known),
+              "required_sessions": window,
+              "status": "VERIFIED_INPUT" if complete else "NO_VERIFICADO"}
+    # Keep the common no-evidence and exact reports as compact as v1.
+    if known and not complete and calendar_complete:
+        result.update(lower_bound=active / window,
+                      upper_bound=(active + window - len(known)) / window)
+    return result
 
 
 def _cedear_features(record, observations, cutoff):
@@ -193,22 +219,27 @@ def _cedear_features(record, observations, cutoff):
     return result
 
 
-def rank_tradeability(catalog, history, observations, *, cutoff, sessions, paper_size=1, config=None):
+def rank_tradeability(catalog, history, observations, *, cutoff, sessions, paper_size=1, config=None,
+                      knowledge_cutoff=None):
     """Rank attention inside comparable groups; preserve every catalog identity.
 
     ``sessions`` is the explicit audited calendar, not a guessed weekday list.
     Daily rows need session/volume/volume_unit and may supply currency-qualified
     turnover/trades/interarrival/range. Quotes may supply spread_bps/depth_units,
-    usable and source. Later publications of earlier sessions remain excluded.
+    usable and source. Only daily history can use a later preopen knowledge
+    clock. Neither book freshness nor activity-only prints use that extension.
     """
     cut = stamp(cutoff)
+    known_at = cut if knowledge_cutoff is None else stamp(knowledge_cutoff)
+    if known_at < cut:
+        raise ValueError("PREOPEN_KNOWLEDGE_BEFORE_CUTOFF")
     cfg = _configuration(config)
     size = number(paper_size, minimum=0.000000001)
     audited = sorted(set(_session(value) for value in sessions))
     if any(day > cut.date().isoformat() for day in audited):
         raise ValueError("AUDITED_SESSION_AFTER_CUTOFF")
     catalog, history, observations = list(catalog), list(history), list(observations)
-    daily, rejected_history = _partition(history, cut, set(audited))
+    daily, rejected_history = _partition(history, cut, set(audited), knowledge_cutoff=known_at)
     quotes, rejected_quotes = _partition(observations, cut)
     rows = []
     seen = set()
@@ -264,13 +295,15 @@ def rank_tradeability(catalog, history, observations, *, cutoff, sessions, paper
         if family not in EQUITY_FAMILIES:
             reasons.extend(["SPECIALIZED_LIFECYCLE", "STRATEGY_NOT_VALIDATED"])
         for name, threshold in (("activity5", cfg["min_activity5"]), ("activity20", cfg["min_activity20"])):
-            value = features[name]["value"]
-            if value is None:
-                reasons.append("INSUFFICIENT_ACTIVITY_EVIDENCE")
-            elif value == 0:
+            activity = features[name]
+            lower = activity.get("lower_bound", activity["value"])
+            upper = activity.get("upper_bound", activity["value"])
+            if activity["value"] == 0:
                 reasons.append("NO_RECENT_TRADES")
-            elif value < threshold:
+            elif upper is not None and upper < threshold:
                 reasons.append("LOW_ACTIVITY")
+            elif lower is None or lower == 0 or lower < threshold:
+                reasons.append("INSUFFICIENT_ACTIVITY_EVIDENCE")
         if not volume and not turnover:
             reasons.append("LIQUIDITY_UNITS_NO_VERIFICADO")
         elif (not volume or median(volume) == 0) and (not turnover or median(turnover) == 0):
@@ -301,7 +334,10 @@ def rank_tradeability(catalog, history, observations, *, cutoff, sessions, paper
                                     "latest_observation_at": latest.get("observed_at") if latest else None,
                                     "evidence": [{"session": item["session"], "observed_at": item["observed_at"],
                                                   "published_at": item["published_at"], "source": item.get("source"),
-                                                  "input_hash": digest(item)} for item in [*recent_daily, *all_quotes]]},
+                                                  "input_hash": digest(item),
+                                                  "kind": "DAILY" if i < len(recent_daily) and not item.get("activity_only")
+                                                          else "INTRADAY"}
+                                                 for i, item in enumerate([*recent_daily, *all_quotes])]},
                      "cedear_features": _cedear_features(record, quote_rows, cut) if family == "CEDEARS" else {}})
     groups = defaultdict(list)
     for row in rows:
@@ -342,7 +378,10 @@ def rank_tradeability(catalog, history, observations, *, cutoff, sessions, paper
             age = parts["quote_age_seconds"]["value"]
             row["score_components"] = {
                 "liquidity_group_percentile": sum(liquidity) / len(liquidity) if liquidity else None,
-                "activity5": parts["activity5"]["value"], "activity20": parts["activity20"]["value"],
+                # Score partial evidence by its guaranteed fraction. Omitting
+                # a qualifying lower bound could reward less complete history.
+                "activity5": parts["activity5"].get("lower_bound", parts["activity5"]["value"]),
+                "activity20": parts["activity20"].get("lower_bound", parts["activity20"]["value"]),
                 "usable_fraction": parts["usable_observation_fraction"]["value"],
                 "spread_quality": max(0, 1 - spread / max(cfg["max_spread_bps"], 1e-9)) if spread is not None else None,
                 "depth_quality": min(1, depth / max(cfg["min_depth_paper_multiple"], 1e-9)) if depth is not None else None,
@@ -355,11 +394,15 @@ def rank_tradeability(catalog, history, observations, *, cutoff, sessions, paper
             row["rank"] = index
     rejected = {"history": rejected_history, "observations": rejected_quotes}
     return {"version": VERSION, "mode": "SHADOW", "evaluation": "OOS_PENDING",
+            "knowledge_cutoff": known_at.isoformat(),
             "cutoff": cut.isoformat(), "sessions": audited, "config": cfg,
             "config_fingerprint": digest(cfg), "rows": rows, "concentration_curves": curves,
-            "inputs_hash": digest({"catalog": catalog, "history": history, "observations": observations, "sessions": audited}),
+            "inputs_hash": digest({"catalog": catalog, "history": history, "observations": observations,
+                                   "sessions": audited, "knowledge_cutoff": known_at.isoformat()}),
             "provenance": {"cutoff": cut.isoformat(), "audited_sessions": audited,
-                           "input_policy": "OBSERVED_AND_PUBLISHED_BEFORE_CUT"},
+                           "knowledge_cutoff": known_at.isoformat(),
+                           "input_policy": ("DAILY_KNOWN_BY_PREOPEN" if known_at > cut
+                                            else "OBSERVED_AND_PUBLISHED_BEFORE_CUT")},
             "rejected_inputs": rejected,
             "rejected_future_count": sum(counts.get("FUTURE_INFORMATION_REJECTED", 0) for counts in rejected.values()),
             "real_orders_sent": 0}
@@ -393,12 +436,22 @@ def _preopen_payload(report, *, frozen_at, session_open, capacity_fingerprint):
     if (report.get("version") != VERSION or report.get("config_fingerprint") != digest(report["config"])
             or stamp(report["provenance"]["cutoff"]) != cut):
         raise ValueError("REPORT_PROVENANCE_OR_CONFIG_MISMATCH")
+    known_at = stamp(report["knowledge_cutoff"])
+    if not cut <= known_at <= frozen or stamp(report["provenance"]["knowledge_cutoff"]) != known_at:
+        raise ValueError("PREOPEN_KNOWLEDGE_CLOCK_MISMATCH")
     # The row clocks must attest the same causal cut, not just the wrapper.
     if any(stamp(row["provenance"]["cutoff"]) != cut for row in report["rows"]):
         raise ValueError("ROW_CUTOFF_MISMATCH")
-    if any(not _available(item, cut)[0] or _session(item["session"]) > cut.date().isoformat()
-           for row in report["rows"] for item in row["provenance"]["evidence"]):
-        raise ValueError("PREOPEN_FUTURE_EVIDENCE_REJECTED")
+    for row in report["rows"]:
+        proof = row["provenance"]
+        for index, item in enumerate(proof["evidence"]):
+            session = _session(item["session"])
+            daily = index < proof["history_rows"] and item["kind"] == "DAILY"
+            if (session > cut.date().isoformat() or (daily and session not in report["sessions"])
+                    or not _available(item, known_at if daily else cut)[0]
+                    or (daily and stamp(item["published_at"]) > cut
+                        and _daily_clock(item, session, cut, known_at) == cut)):
+                raise ValueError("PREOPEN_FUTURE_EVIDENCE_REJECTED")
     payload = {**report, "version": VERSION, "frozen_at": frozen.isoformat(),
                "session_open": opening.isoformat(), "capacity_fingerprint": capacity_fingerprint,
                "config_fingerprint": report["config_fingerprint"], "inputs_hash": report["inputs_hash"]}

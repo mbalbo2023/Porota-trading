@@ -678,7 +678,24 @@ def database_snapshot(path):
             "paper_mode": "PRODUCTION_PAPER", "real_orders_sent": 0}
 
 
-def pending_native_fund_handoff(connection, at):
+def _fund_owner_297(current, local):
+    """One operator-authorized owner change. Never a persisted or supplied switch."""
+    from co_market_sessions_hf6 import BYMA_PAPER_SPOT
+
+    return (local.date().isoformat() == "2026-12-15"
+            and local.time() < BYMA_PAPER_SPOT.regular_close
+            and isinstance(current, dict) and current.get("state") == "VALIDADO_RUNTIME"
+            and current.get("market_provider") == "IOL_REST"
+            and current.get("operating_mode") == "PRODUCTION_PAPER"
+            and current.get("execution_mode") == "SIMULATION"
+            and type(current.get("real_orders_sent")) is int and current["real_orders_sent"] == 0
+            and current.get("attempt") == "49533171119-1"
+            and current.get("source_sha") == "0349acaad55927ee04e5675b154d12cb2b6101f0"
+            and current.get("source_tree") == "d30b7860140f4699892688e4e80383d82104e11a"
+            and current.get("image_id") == "sha256:2c98a3039cef8aa135ab8350be61cf5fcab1595a31dc509ee6a881a178922555")
+
+
+def pending_native_fund_handoff(connection, at, *, predecessor=None, transfer_receipt=None):
     """Carry verified obligations under writer reservation through owner retirement."""
     from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
     from bs_instrument_contracts import aware_datetime
@@ -699,6 +716,8 @@ def pending_native_fund_handoff(connection, at):
     # midnight. A weekend must never manufacture a Saturday preopen.
     business_today = es_dia_habil_operativo(session)
     before_open = local.time() < BYMA_PAPER_SPOT.regular_open
+    transfer = business_today and _fund_owner_297(predecessor, local)
+    prior_day = business_date(local.date(), -1) if transfer else None
     try:
         if not business_today or before_open:
             session = business_date(local.date(), -1)
@@ -706,13 +725,15 @@ def pending_native_fund_handoff(connection, at):
             next_work = business_date(session, 1)
             first_work = min(datetime.combine(next_work, BYMA_PAPER_SPOT.regular_open, TZ)
                              - timedelta(minutes=45), datetime.combine(next_work, fund_open, TZ))
-            require(command_deadline < first_work, window_error)
+            require(command_deadline < first_work or transfer, window_error)
     except ValueError as error:
         raise Hold(window_error) from error
     connection.row_factory = sqlite3.Row
     liabilities = connection.execute("""SELECT lifecycle_id,state,updated_at FROM paper_family_lifecycle
         WHERE family='FCI' AND state<>'REDEEMED' LIMIT ?""", (MAX_OPEN_PER_FAMILY + 1,)).fetchall()
     require(0 < len(liabilities) <= MAX_OPEN_PER_FAMILY, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+    opening_days = {prior_day, local.date()} if transfer else {session}
+    due_redemptions = 0
     for fund in liabilities:
         # Only a verified, priced holding may cross a non-session day.
         require(business_today or fund["state"] == "SETTLED", window_error)
@@ -731,8 +752,8 @@ def pending_native_fund_handoff(connection, at):
                 settled_at = aware_datetime(fund["updated_at"]).astimezone(TZ)
                 policy = ledger["entry"]["paper_policy"]
                 mark = ledger["mark"]
-                require(ledger["state"] == "SETTLED" and opened_at.date() == session
-                        and mark["valuation_date"] == session.isoformat()
+                require(ledger["state"] == "SETTLED" and opened_at.date() in opening_days
+                        and mark["valuation_date"] == opened_at.date().isoformat()
                         and json.loads(events[2]["detail_json"])["mark"] == mark
                         and json.loads(events[3]["detail_json"])["mark"] == mark
                         and opened_at <= aware_datetime(mark["known_at"]) <= settled_at
@@ -743,7 +764,8 @@ def pending_native_fund_handoff(connection, at):
                 # holding only if no redemption request can become due
                 # before the new observer is fully running.
                 earliest = business_date(opened_at.date(), policy["holding_horizon_business_days"])
-                require(command_deadline < datetime.combine(earliest, fund_open, TZ), window_error)
+                require(command_deadline < datetime.combine(earliest, fund_open, TZ)
+                        or (transfer and earliest == local.date()), window_error)
             except (ValueError, TypeError, KeyError, ArithmeticError) as error:
                 raise Hold("PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED") from error
             continue
@@ -764,7 +786,12 @@ def pending_native_fund_handoff(connection, at):
                 # Never carry it into the next regular settlement window.
                 due = business_date(request_at.date(), max(1, entry["redemption_terms"]["business_days"]))
                 clock = datetime.strptime(entry["paper_policy"]["settlement_hhmm"], "%H:%M").time()
-                require(command_deadline < datetime.combine(due, clock, TZ), window_error)
+                if command_deadline >= datetime.combine(due, clock, TZ):
+                    # A due T+1 remains a liability. Only the new native worker
+                    # can price and credit it after its own exact NAV checks.
+                    require(transfer and request_at.date() == prior_day and due == local.date()
+                            and entry["redemption_terms"]["business_days"] == 1, window_error)
+                    due_redemptions += 1
             except (ValueError, TypeError, KeyError, ArithmeticError) as error:
                 raise Hold("PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED") from error
             continue
@@ -775,7 +802,7 @@ def pending_native_fund_handoff(connection, at):
                 "PAPER_EXIT_CONTINUITY_OPEN_FUND")
         try:
             opened_at = aware_datetime(events[0]["occurred_at"])
-            require(opened_at.astimezone(TZ).date() == session, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+            require(opened_at.astimezone(TZ).date() in opening_days, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
             require(opened_at <= local and aware_datetime(fund["updated_at"]) == opened_at,
                     "PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED")
             # Carry only the unpriced subscription; its exact NAV is applied
@@ -783,12 +810,16 @@ def pending_native_fund_handoff(connection, at):
             validate_native_lifecycle(connection, fund["lifecycle_id"], at)
         except (ValueError, TypeError, KeyError, ArithmeticError) as error:
             raise Hold("PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED") from error
+    if transfer and transfer_receipt is not None:
+        transfer_receipt.update(fund_handoff_policy="RC6_297_NATIVE_PAPER_20261215",
+                                predecessor_attempt=predecessor["attempt"],
+                                due_within_handoff_t1=due_redemptions)
     return len(liabilities)
 
 
 @contextmanager
 def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carried_by_state=None,
-                       read_only=False):
+                       read_only=False, predecessor=None, transfer_receipt=None):
     """Check exit liabilities, reserving the writer for the actual handoff."""
     from scripts.rc6_paper_deploy_preflight import EXPOSURES
 
@@ -814,7 +845,8 @@ def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carri
                                       "WHERE family='FCI' AND state<>'REDEEMED' LIMIT 1").fetchone()
             if fund is not None:
                 require(allow_native_fund_handoff, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
-                pending_funds = pending_native_fund_handoff(connection, datetime.now(timezone.utc))
+                pending_funds = pending_native_fund_handoff(connection, datetime.now(timezone.utc),
+                                                           predecessor=predecessor, transfer_receipt=transfer_receipt)
                 if carried_by_state is not None:
                     carried_by_state.update(connection.execute(
                         "SELECT state,COUNT(*) FROM paper_family_lifecycle "
@@ -1709,12 +1741,15 @@ class Host:
             committed = False
             same_iol = bool(current and current.get("market_provider") == self.receipt.get("market_provider")
                             == "IOL_REST")
+            predecessor = (current if transition is None and same_iol and current.get("source_sha") != source_sha
+                           and current.get("source_tree") != source_tree and current.get("attempt") != attempt else None)
             try:
                 if transition is None:
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY_PREFLIGHT"
                     if self.observer_owns_exit(current):
                         with paper_exit_handoff(self.root / DB_RELATIVE, before,
-                                                allow_native_fund_handoff=same_iol, read_only=True):
+                                                allow_native_fund_handoff=same_iol, read_only=True,
+                                                predecessor=predecessor):
                             pass
                 self.receipt["phase"] = "LOAD"
                 self.docker.call("image", "load", "--input", release_dir / "porota-predeploy-image.tar.gz", timeout=600)
@@ -1749,12 +1784,15 @@ class Host:
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY"
                     protect_exit = self.observer_owns_exit(current)
                 carried_by_state = {}
+                transfer_receipt = {}
                 handoff = (paper_exit_handoff(self.root / DB_RELATIVE, before, allow_native_fund_handoff=same_iol,
-                                              carried_by_state=carried_by_state)
+                                              carried_by_state=carried_by_state, predecessor=predecessor,
+                                              transfer_receipt=transfer_receipt)
                            if protect_exit else nullcontext())
                 with handoff as carried_funds:
                     if carried_funds is not None:
                         self.receipt["paper_exit_continuity"] = {
+                            **transfer_receipt,
                             "pending_native_fund_subscriptions": (carried_funds
                                 - carried_by_state.get("REDEEM_REQUESTED", 0) - carried_by_state.get("SETTLED", 0)),
                             "pending_native_fund_redemptions": carried_by_state.get("REDEEM_REQUESTED", 0),

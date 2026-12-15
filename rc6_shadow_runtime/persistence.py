@@ -547,7 +547,7 @@ class EvidenceFiles:
             return None
         if path.stat().st_size > self.payload_limit:
             raise EvidencePayloadLimit(name, path.stat().st_size, self.payload_limit)
-        if compact_preopen and not re.fullmatch(r"preopen-\d{4}-\d{2}-\d{2}\.json\.gz", name):
+        if compact_preopen and not re.fullmatch(r"preopen-\d{4}-\d{2}-\d{2}(?:-t(?:45|20|10))?\.json\.gz", name):
             raise ValueError("SHADOW_COMPACT_PREOPEN_ROLE_REQUIRED")
         opener = gzip.open if name.endswith(".gz") else open
         if compact_preopen:
@@ -576,7 +576,7 @@ class EvidenceFiles:
             raw = stream.read(self.payload_limit + 1)
         if len(raw) > self.payload_limit:
             raise EvidencePayloadLimit(name, len(raw), self.payload_limit)
-        if compact_preopen and not re.fullmatch(r"preopen-\d{4}-\d{2}-\d{2}\.json\.gz", name):
+        if compact_preopen and not re.fullmatch(r"preopen-\d{4}-\d{2}-\d{2}(?:-t(?:45|20|10))?\.json\.gz", name):
             raise ValueError("SHADOW_COMPACT_PREOPEN_ROLE_REQUIRED")
         # json.loads(bytes) retains the byte document while constructing the
         # decoded object graph. Release it before construction. Preserve the

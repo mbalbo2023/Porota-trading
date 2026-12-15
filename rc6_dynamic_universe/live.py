@@ -58,7 +58,19 @@ def run_shadow(bundle, *, previous=None, frozen_only=False, owned_frozen=False):
     # Tradeability uses yesterday's availability cutoff and stays frozen.
     rankings = bundle.get("rankings") or rank_tradeability(bundle["catalog"], bundle.get("history", []),
         bundle.get("preopen_observations", []), cutoff=bundle["preopen_cutoff"],
-        sessions=bundle["sessions"], config=bundle.get("tradeability_config"))
+        sessions=bundle["sessions"], config=bundle.get("tradeability_config"),
+        knowledge_cutoff=bundle.get("knowledge_cutoff"))
+    if iol and owned_frozen and bundle.get("discovery_references") and not bundle.get("rankings"):
+        # Only the private preopen writer can add these dated, non-directional
+        # tie breakers. Never feed symbol-level data to the variant scorer.
+        for row in rankings["rows"]:
+            hint = bundle["discovery_references"].get(tuple(row["identity"][:4]))
+            if hint is not None:
+                if (hint["entry_authority"] is not False or hint["scope"] != "SYMBOL_ONLY"
+                        or hint["settlement"] != "UNREPORTED" or hint["session"] != bundle["sessions"][-1]
+                        or not stamp(hint["provider_at"]) <= stamp(hint["known_at"]) <= stamp(rankings["knowledge_cutoff"])):
+                    raise ValueError("INVALID_DISCOVERY_REFERENCE")
+                row["discovery_reference"] = hint
     anomaly_rows = []
     for row in observations:
         key = tuple(row["identity"])
