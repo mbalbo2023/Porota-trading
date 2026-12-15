@@ -22,7 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from time import monotonic
+from time import monotonic, monotonic_ns
 
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
@@ -475,13 +475,24 @@ def publish_validation(manager, current, root, identity):
 def _observer_iol_job(manager, current, arguments, *, timeout):
     require(manager.check_role(current, "observer")["State"].get("Running") is True,
             "SCHEDULER_RUNTIME_STOPPED")
-    return manager.docker.command_result("container", "exec",
+    # Docker CLI expiry says nothing about the lifetime of a daemon-side exec.
+    # Charge startup to the same budget, even if delivery to the child is late.
+    dispatch = ()
+    if "--oauth-health" not in arguments:
+        started = monotonic_ns()
+        dispatch = ("--env", f"POROTA_IOL_COLLECTOR_DISPATCH={started},{timeout}")
+    child = manager.docker.command_result("container", "exec",
         "--env", "POROTA_IOL_SHADOW_MODE=OBSERVE_ONLY",
         "--env", "POROTA_IOL_SHADOW_SCOPE=AUDIT_ALL",
         "--env", "POROTA_IOL_SHADOW_ROOT=/app/data/market",
         "--env", "POROTA_IOL_OPERATIONAL_DB=/app/data/paper_v17/observer_v17.db",
+        *dispatch,
         current["roles"]["observer"], "python", "-B", "-m", "scripts.rc6_iol_shadow_collect",
         *arguments, timeout=timeout)
+    if dispatch and monotonic_ns() >= started + timeout * 1_000_000_000:
+        # Never publish a successful receipt delivered beyond its deadline.
+        return subprocess.CompletedProcess((), 124, stdout="")
+    return child
 
 
 def fund_collection_receipt(raw):

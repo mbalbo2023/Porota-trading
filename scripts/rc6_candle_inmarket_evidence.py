@@ -335,6 +335,18 @@ def journal_evidence(summary: dict[str, Any], sample_source: str) -> dict[str, A
             if type(count) is not int or not 0 <= count < 2**63:
                 return None
             receipt[key] = count
+        # The host validates the public receipt a second time. Preserve only
+        # bounded numeric diagnostics, never raw worker or DB output.
+        age = summary.get("oldest_due_age_s")
+        age_ms = summary.get("oldest_due_ms")
+        if type(age) in (int, float) and 0 <= age < 2**52:
+            age_ms = round(age * 1000)
+        if (receipt["dirty_due_bars"] and type(age_ms) is int and 0 <= age_ms < 2**63):
+            receipt["oldest_due_ms"] = age_ms
+        observations = summary.get("boundary_observations")
+        rounds = len(observations) if isinstance(observations, list) else summary.get("boundary_rechecks")
+        if type(rounds) is int and 1 <= rounds <= 6:
+            receipt["boundary_rechecks"] = rounds
     else:
         # The CLI builds a fallback RED on a collection exception. Its zeros are unmeasured.
         reason = summary.get("collection_failure")

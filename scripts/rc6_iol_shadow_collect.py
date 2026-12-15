@@ -7,13 +7,17 @@ by arbitrary rows accumulated in cache across older cycles.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
 import re
 from pathlib import Path
+import signal
 import sqlite3
+import stat
+from time import monotonic_ns
 from typing import Any
 
 from iol_rest_readonly_rc6 import IOLRestError, SOURCE as REST_SOURCE
@@ -776,6 +780,93 @@ def oauth_health(*, verify_rest=False):
     return 0
 
 
+# This is the verified observer's private tmpfs, never the shared data volume.
+_CUSTODY = Path("/tmp/.porota-iol-collector")
+
+
+def _claim_dispatch(started: int) -> bool:
+    """Consume one dispatch under the child flock, even if the job later fails."""
+    path = _CUSTODY / "claimed"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    try:
+        meta = os.fstat(fd)
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
+                or stat.S_IMODE(meta.st_mode) != 0o600 or meta.st_nlink != 1
+                or meta.st_size not in (0, 20) or not os.path.samestat(meta, path.lstat())):
+            raise OSError("collector dispatch custody")
+        if meta.st_size:
+            previous = os.pread(fd, 20, 0)
+            if not re.fullmatch(rb"[0-9]{20}", previous):
+                raise OSError("collector dispatch state")
+            if started <= int(previous):
+                return False
+        if os.pwrite(fd, f"{started:020d}".encode("ascii"), 0) != 20:
+            raise OSError("collector dispatch write")
+        return True
+    finally:
+        os.close(fd)
+
+
+def _expire_collector(_signal, _frame):
+    raise SystemExit(124)
+
+
+def _run_collector(options):
+    if options.oauth_health:
+        return oauth_health(verify_rest=options.verify_rest)
+
+    def collect():
+        return (collect_funds(max_steps=options.max_fund_steps, pending_only=options.pending_funds_only)
+                if options.funds_only else main())
+
+    raw = os.getenv("POROTA_IOL_COLLECTOR_DISPATCH")
+    if (raw is None and DEFAULT_ROOT != Path("/app/data/market")
+            and Path(__file__).resolve().parents[1] != Path("/app")):
+        # The direct host dispatcher owns the actual child, not a Docker client.
+        return collect()
+    match = re.fullmatch(r"([1-9][0-9]{0,19}),(45|110|300)", raw or "")
+    if not match:
+        return 78
+    started, budget = map(int, match.groups())
+    expected = (45 if options.pending_funds_only else
+                300 if options.funds_only and options.max_fund_steps == 64 else 110)
+    if budget != expected:
+        return 78
+    deadline = started + budget * 1_000_000_000
+    if not started <= monotonic_ns() < deadline:
+        return 124
+
+    from scripts.rc6_source_cycle_dispatch import SourceCycleBlocked, source_cycle_lock
+    with ExitStack() as owner:
+        try:
+            _CUSTODY.mkdir(mode=0o700, exist_ok=True)
+            meta = _CUSTODY.lstat()
+            if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid()
+                    or stat.S_IMODE(meta.st_mode) != 0o700):
+                return 78
+            owner.enter_context(source_cycle_lock(_CUSTODY / "owner.lock"))
+            if not _claim_dispatch(started):
+                return 75
+        except SourceCycleBlocked as exc:
+            return 75 if str(exc) == "SOURCE_CYCLE_LOCK_BUSY" else 78
+        except OSError:
+            return 78
+        remaining = deadline - monotonic_ns()
+        if remaining <= 0:
+            return 124
+        # The child retains the lock even if the Docker CLI disappears.
+        previous = signal.signal(signal.SIGALRM, _expire_collector)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, remaining / 1_000_000_000)
+            if monotonic_ns() >= deadline:
+                return 124  # Descheduled between measuring and arming the timer.
+            code = collect()
+            return code if monotonic_ns() < deadline else 124
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--oauth-health", action="store_true")
@@ -792,6 +883,4 @@ if __name__ == "__main__":
         parser.error("--max-fund-steps requires --funds-only")
     if options.pending_funds_only and not options.funds_only:
         parser.error("--pending-funds-only requires --funds-only")
-    raise SystemExit(collect_funds(max_steps=options.max_fund_steps, pending_only=options.pending_funds_only)
-                     if options.funds_only else
-                     oauth_health(verify_rest=options.verify_rest) if options.oauth_health else main())
+    raise SystemExit(_run_collector(options))

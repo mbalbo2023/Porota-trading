@@ -64,9 +64,11 @@ if git -C "$REPOSITORY" diff --cached --quiet; then
   PUBLISHED_COMMIT="$(git -C "$REPOSITORY" rev-parse HEAD)"
   PUBLISH_STATUS=UNCHANGED
 else
+  # Skip Git's diffstat over both full ledgers. The receipt below verifies
+  # the published commit and blob independently of human-readable output.
   git -C "$REPOSITORY" -c user.name='Porota Runtime Evidence' \
     -c user.email='runtime-evidence@porota.invalid' \
-    commit -m "observability: runtime evidence $DAY"
+    commit --quiet -m "observability: runtime evidence $DAY"
   PUBLISHED_COMMIT="$(git -C "$REPOSITORY" rev-parse HEAD)"
   git -C "$REPOSITORY" push origin "HEAD:$BRANCH"
   PUBLISH_STATUS=PUBLISHED
