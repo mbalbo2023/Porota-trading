@@ -12,6 +12,29 @@ RELATED = {"ars": "AAPL", "dollar": "AAPLD", "cable": "AAPLC"}
 
 
 @pytest.mark.parametrize("key", (MEP, CCL))
+def test_exit_diagnostic_reuses_verified_dollar_asset_without_another_read(tmp_path, tmp_path_factory, key):
+    from types import SimpleNamespace
+    from rc6_iol_market_gateway import IOLGatewayMarketReader
+    from tests.test_rc6_iol_migration_offhost import register
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, key) as (server, client, transport, _):
+        register(client, "exit_reader")
+        transport.currency = "USD"
+        transport.overrides[key[0]] = {"related_symbols": RELATED}
+        transport.overrides["depth"] = {"currency": "USD"}
+        seen = []
+        def inspect(identity, payload, received, *, asset=None):
+            seen.append((identity, payload.get("currency"), asset))
+        server.trade_stream = SimpleNamespace(compare_exit_depth=inspect, state="SUBSCRIBED")
+        exit_reader = IOLGatewayMarketReader(client, consumer="exit_reader", clock=lambda: transport.now)
+        exit_reader.observe(key, priority="EXIT_CRITICAL", exit_only=True)
+        (identity, raw, asset), = seen
+        assert identity == key and raw == asset["currency"] == "USD"
+        validate_asset_identity(asset, key)
+        assert asset["related_symbols"] == RELATED
+        assert transport.calls.count(key[0]) == transport.calls.count("depth") == 1
+
+
+@pytest.mark.parametrize("key", (MEP, CCL))
 def test_spot_entry_and_exit_use_the_qualified_dollar_key(tmp_path, tmp_path_factory, monkeypatch, key):
     with open_fixture_iol_gateway(tmp_path, tmp_path_factory, key) as gateway:
         transport = gateway[2]

@@ -149,7 +149,18 @@ def test_exact_iol_trade_activity_and_depth_never_manufacture_daily_volume(tmp_p
     assert witness["activity_only"] and "volume" not in witness and "trades" not in witness
     assert preopen.identity(witness) == preopen.identity(A)
     with sqlite3.connect(path) as db:
+        db.execute("""INSERT INTO market_snapshots SELECT 4,source,?,symbol,asset_class,market,
+                      currency,settlement,book_at,bid,ask,bid_size,ask_size,contract_json,
+                      metadata_source,iol_trade_evidence,trade_at,last,last_kind
+                      FROM market_snapshots WHERE id=3""", ("2026-10-02T20:00:00.000001+00:00",))
+    assert _read(path)["history"] == inputs["history"]
+    with sqlite3.connect(path) as db:
         db.execute("UPDATE market_snapshots SET observed_at=? WHERE id=3", (AS_OF,))
+    earlier, = _read(path)["history"]
+    assert earlier["published_at"] == "2026-10-02T19:59:53+00:00"
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE market_snapshots SET observed_at=? WHERE id=2", (AS_OF,))
+    # The remaining in-window receipt belongs to another settlement term.
     assert not _read(path)["history"]
     _production(path)
     assert len(_read(path)["history"]) == 20

@@ -21,7 +21,7 @@ A, B, C, D = EXACT
 
 
 @pytest.mark.parametrize("engine", ["SCANNER", "SCALPING"])
-def test_three_completed_cycles_must_match_the_release_generation_and_exact_consumption(engine):
+def test_three_completed_cycles_must_match_the_release_generation_and_exact_consumption(engine, tmp_path, monkeypatch):
     from rc6_iol_intraday import SOURCE
     def measure(rows):
         return iol_capacity.measured_dispatch(rows, engine=engine, source_sha="b"*40, source_tree="c"*40, now=AT)
@@ -48,6 +48,30 @@ def test_three_completed_cycles_must_match_the_release_generation_and_exact_cons
     assert not proof["entry_authority"] and len(proof["cycles"]) == 3
     assert all(c["started"] == 1 and c["families"]["ACCIONES"]["evaluated"] == 1 for c in proof["cycles"])
     assert measure(rows[:2])["state"] == "NO_VERIFICADO"
+    if engine == "SCALPING":
+        import sqlite3
+        from rc6_trader_dashboard.capacity import _three_cycles
+        from rc6_trader_dashboard.projection import Store, Projection
+        monkeypatch.setenv("POROTA_BUILD_SHA", "b"*40)
+        monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "c"*40)
+        path = tmp_path / "cycles.db"
+        with sqlite3.connect(path) as c:
+            c.execute("CREATE TABLE intraday_scalping_iol_cycles(attempted_at TEXT PRIMARY KEY,completed_at TEXT,detail TEXT)")
+            def save(a,b,detail):
+                c.execute("INSERT INTO intraday_scalping_iol_cycles VALUES(?,?,?)",(a.isoformat(),b.isoformat(),detail))
+            for a,b,detail in rows:
+                save(a,b,detail)
+                if a != rows[-1][0]:
+                    for i in range(1,6):
+                        t = b + timedelta(milliseconds=600*i)
+                        save(t,t,json.dumps(dict(cycle_trigger="REST_CONFIRMATION")))
+        with Store(path, now=AT) as store:
+            assert _three_cycles(Projection(store)).count("consumo 1/2") == 3
+        # Never skip a corrupt full receipt just to reach a prior good one.
+        with sqlite3.connect(path) as c:
+            save(AT, AT, "bad-json")
+        with Store(path, now=AT) as store:
+            assert "consumo 1/2" not in _three_cycles(Projection(store))
     for old, new in [(GEN, "d"*64), ("b"*40, "d"*40), ("c"*40, "a"*40), ("true", "false" if engine == "SCANNER" else "true")]:
         if old == new: continue
         tampered = rows[:]

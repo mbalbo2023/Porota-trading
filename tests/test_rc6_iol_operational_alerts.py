@@ -37,6 +37,35 @@ def pair(store, monkeypatch, seconds):
     observe(store, monkeypatch, MARKET, 'VERDE', seconds + 1)
 
 
+@pytest.mark.parametrize("feasible", [True, False])
+def test_scanner_health_counts_only_selected_candidates_and_persists_complete_rotation(store, monkeypatch, feasible):
+    import json
+    import rc6_iol_market_gateway as gateway
+    all_candidates = [(f"SYM{n}", "ACCIONES", "A-24HS") for n in range(41)]
+    selected = all_candidates[:10] + [("TEST", "BONOS", "A-24HS"), ("SYM0", "ACCIONES", "INMEDIATA")]
+    plan = dict(opening_identities=all_candidates, feasible=feasible, focus_feasible=True,
+                catalog_status="AVAILABLE", active_budget={"status":"FEASIBLE"},
+                iol_stream_coverage={"dispatch":{"rest_full_signal_window_possible":False}},
+                read_scopes=[{"identity":x} for x in all_candidates])
+    monkeypatch.setattr(gateway, "iol_primary_enabled", lambda: True)
+    monkeypatch.setattr(observer, "_focus_coverage", lambda _: {"matched":[]})
+    monkeypatch.setattr(observer, "_publish_focus_health", lambda *a, **kw: None)
+    monkeypatch.setattr(observer, "_cycle_plan", lambda *a, **kw: (selected,150,0,12,plan))
+    focus, symbols, _, _, _, result = observer._runtime_readiness(store)
+    assert symbols == selected and focus["matched"] == all_candidates
+    assert not focus["allow_new_openings"] and result["active_plan"] == plan
+    with store.connect() as c:
+        details = dict(c.execute("SELECT component,detail FROM api_health"))
+    pit = details["PAPER_SPOT_PIT_READINESS"]
+    assert "10/12" in pit and "41" in pit and "41/12" not in pit
+    for component in ("PAPER_SIGNAL_ROTATION","PAPER_SIGNAL_SAMPLING"):
+        text = details[component]
+        payload = json.loads(text[text.index("{"):])
+        assert len(text) < 1000 and "read_scopes" not in text
+        assert payload["focus_count"] == 10 and payload["feasible"] is feasible
+        assert payload["rotation_feasible"] is False and payload["full_catalog_feasible"] is False
+
+
 def notices(store):
     with store.connect() as c:
         return c.execute('SELECT * FROM paper_notification_outbox ORDER BY id').fetchall()

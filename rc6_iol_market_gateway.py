@@ -953,7 +953,17 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 compare = getattr(self.trade_stream, "compare_exit_depth", None)
                 if callable(compare):
                     try:
-                        compare(identity, payload, received)
+                        if identity[3] in ("USD_MEP", "USD_CCL"):
+                            # Use only the matching EXIT receipt from the same
+                            # scope. No new request, cache refresh or pop.
+                            prior = self._fi_assets.get(consumer) if fixed_income else None
+                            cached = None if fixed_income else self._cached_asset(consumer, identity, scope)
+                            bound_asset = (prior[1] if prior and prior[0] == identity else
+                                           cached.payload if cached is not None else None)
+                            if scope is self._scope:
+                                compare(identity, payload, received, asset=bound_asset)
+                        else:
+                            compare(identity, payload, received)
                     except Exception:
                         # A diagnostic must never suppress the native sale witness.
                         pass
