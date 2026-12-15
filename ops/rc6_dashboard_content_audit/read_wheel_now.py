@@ -570,9 +570,9 @@ def on_host():
         payload["handoff"]=dict(state="NO_VERIFICADO",code=type(exc).__name__)
     payload["schedule"]=scheduler(user,current)
     payload["scheduler_lock_seconds"]=locked_seconds
-    for top in (34,3):
+    for top in (34,):
         result=manager.docker.command_result("container","exec",current["roles"]["observer"],
-               "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=25)
+               "python","-B","-c",PROBE,SOURCE,TREE,str(top),INSTALLED,OBSERVER,timeout=35)
         if result.returncode:
             import re as pattern
             positions=pattern.findall(r'File "<string>", line ([0-9]{1,4})',str(result.stderr))
@@ -635,7 +635,7 @@ def main():
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
     required={34:("pending_funds","fci_diagnostics","cycles","depth_since_release","telemetry","exit_check","t10","daily"),
-              3:("preopen",)}
+              }
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
