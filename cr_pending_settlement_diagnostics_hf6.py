@@ -77,9 +77,18 @@ def _receipt_queries(columns):
     terms = {"paper_id", "net_proceeds", "available_at"}
     spot = columns("paper_spot_sales")
     has_spot = terms | {"fill_id", "basis"} <= spot and has_fills
+    has_native = has_fills and terms | {"fill_id", "applied_at", "settlement_basis"} <= columns("paper_fi_native_sales")
     if terms | {"basis", "currency"} <= columns("paper_sale_receivables"):
         exclude = (" AND NOT EXISTS (SELECT 1 FROM paper_spot_sales s WHERE s.paper_id=p.paper_id)"
                    if "paper_id" in spot else "")
+        if has_native:
+            # Older restarts could also backfill a position-level receipt for
+            # a native SELL. Prefer the same linked fills as the native arm,
+            # before counting or paging. Never collapse distinct partial fills.
+            exclude += """ AND NOT EXISTS (
+                SELECT 1 FROM paper_fi_native_sales n
+                JOIN paper_fills f ON f.id=n.fill_id AND f.paper_id=n.paper_id
+                WHERE n.paper_id=p.paper_id AND f.side='SELL_SIMULATED')"""
         sale_kind = "'Cierre en un fill'"
         reference = "'PAPER_ID:' || p.paper_id"
         # New schemas let the operator tie a single-close receipt to its SELL.
@@ -97,7 +106,7 @@ def _receipt_queries(columns):
             'PAPER_SPOT_SALES' AS origin,'FILL:' || s.fill_id AS reference
             FROM paper_spot_sales s JOIN paper_positions p ON p.paper_id=s.paper_id
             JOIN paper_fills f ON f.id=s.fill_id AND f.paper_id=s.paper_id WHERE f.side='SELL_SIMULATED'""")
-    if terms | {"fill_id", "applied_at", "settlement_basis"} <= columns("paper_fi_native_sales") and has_fills:
+    if has_native:
         queries.append(f"""SELECT {common},s.applied_at AS closed_at,s.net_proceeds,s.available_at,
             s.settlement_basis AS basis,'Venta nativa de renta fija' AS sale_kind,
             'PAPER_FI_NATIVE_SALES' AS origin,'FILL:' || s.fill_id AS reference
