@@ -1,4 +1,4 @@
-name: RC6 299 · Riesgo compartido entre FCI y Equity por instante READ_ONLY
+name: RC6 · Equity y cauciones en la ventana de las 1630 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

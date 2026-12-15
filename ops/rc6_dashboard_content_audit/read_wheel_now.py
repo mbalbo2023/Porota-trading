@@ -265,6 +265,80 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     observe("commitments",commitments)
     db.rollback()
     deadline=time.monotonic()+3
+    def p2_clock():
+        from di_caucion_cash_sweep_runtime_hf6 import configured_paper_schedule,paper_sweep_enabled
+        schedule=configured_paper_schedule(now) or {}
+        state=db.execute("SELECT heartbeat_at,state,code,real_orders_sent,last_attempt_at FROM paper_caucion_cash_sweep_state WHERE id=1").fetchone()
+        assert state[3]==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
+        worker=[stamp(state[0]),safe(state[1]),safe(state[2]),stamp(state[4])]
+        def subset(d,keys):
+            return {k:(v if type(v) in (int,bool,float) else safe(v)) for k in keys.split() if (v:=d.get(k)) is not None}
+        from types import SimpleNamespace
+        from rc6_caucion_repo_book import iol_offers_from_store
+        from rc6_fixed_income_paper_model import reference_snapshot
+        store=SimpleNamespace(path=path)
+        snap=reference_snapshot(store) or {}
+        when=stamp(snap.get("section_observed_at",{}).get("caucion:ARS"))
+        offers, holds=iol_offers_from_store(store, at=now,connection=db)
+        attempts=[]
+        for at,status,code,res in db.execute("""select evaluated_at,status,code,case when length(result_json)<65536 then result_json end
+            from paper_caucion_cash_sweep_attempts where evaluated_at>=? order by rowid desc limit 6""",(start,)):
+            obj=json.loads(res or '{}')
+            attempts.append([stamp(at),safe(status),safe(code),list(map(safe,obj.get("offer_rejections") or []))[:8]])
+        audit=(snap.get("caucion_observations") or {}).get("ARS") or {}
+        terms=[dict(days=z.get("term_days") if type(z.get("term_days")) is int else None,
+                    checked=stamp(z.get("checked_at")),status=safe(z.get("status")),
+                    reason=safe(z.get("book_reason")),resolution=safe(z.get("first_level_resolution")),
+                    comparison=subset(z.get("first_level_comparison") or {},"rows bid_count ask_count bid_diff ask_diff parsed_rows_sha256"),
+                    bid=z.get("bid") is True, ask=z.get("ask") is True)
+               for z in audit.get("terms",[])[:12] if isinstance(z,dict)]
+        return dict(sweep=paper_sweep_enabled(),worker=worker,clocks={k:v.isoformat() for k,v in schedule.items() if isinstance(v,datetime)},cut=now.isoformat(),attempt_at=stamp(audit.get("cycle_at")),terms=terms,state=safe(snap.get("section_states",{}).get("caucion:ARS")),reference=when,
+                    failure=safe(audit.get("failure")),qualified=len(offers),holds=list(map(safe,holds))[:15],attempts=attempts,
+                    open_count=db.execute("select count(*) from paper_cauciones where status='OPEN'").fetchone()[0])
+    observe("cash_window",p2_clock)
+    db.rollback()
+    deadline=time.monotonic()+3
+    def equity_tail():
+        # The first 683 plans were audited through the end of #20753.
+        prev=db.execute("SELECT finished_at FROM universe_cycle_metrics WHERE id=20753").fetchone()
+        assert prev and datetime.fromisoformat(prev[0])==datetime.fromisoformat("2026-12-15T19:12:20.568610+00:00")
+        counts=Counter()
+        pairs=Counter()
+        turns=Counter()
+        motives=Counter()
+        scope=Counter()
+        last=20753;last_time=prev[0]
+        deadline_id=20753+350
+        for idx,begin,end,body in db.execute("""SELECT id,started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
+                FROM universe_cycle_metrics WHERE id>20753 ORDER BY id LIMIT 351"""):
+            assert idx<=deadline_id
+            if not end or datetime.fromisoformat(end)>now:break
+            assert idx==last+1
+            last=idx;last_time=end
+            obj=json.loads(body[body.index("{"):])
+            scan=obj["paper_family_scan"]
+            assert (scan["source_sha"],scan["source_tree"])==tuple(sys.argv[1:3])
+            plan=obj["active_plan"]; capacity=obj.get("iol_capacity_cycle") or {}
+            sel=plan['iol_shadow_selection']
+            counts["records"]+=1
+            counts["promoted"]+=int(sel["promoted_slots"])
+            counts["promoted_fresh"]+=int(sel.get("promoted_fresh",0))
+            for k in sel.get('reason_codes',[]):motives[safe(k)]+=1
+            for triplet in capacity.get('pairs',[]):
+                pairs[safe(triplet[0][1])]+=1
+            for item in scan["outcomes"]:
+                key=item.get("identity") or []
+                if len(key)!=5 or key[1] not in ('ACCIONES','CEDEARS','ETFS'):continue
+                turns[safe(item.get("scanner_turn")) or 'NONE']+=1
+            if sel.get('measured_limit'):
+                scope['measured']+=1
+                scope['with_room']+=int(sel["priority_room"]>0)
+                scope['eligible']+=int(sel["eligible_candidates"]>0)
+                scope['both']+=int(sel["eligible_candidates"]>0 and sel["priority_room"]>0)
+        return dict(last=last,at=stamp(last_time),counts=counts,pairs=pairs,turns=turns,motives=motives,scope=scope)
+    observe('equity_tail',equity_tail)
+    db.rollback()
+    deadline=time.monotonic()+3
     def exposure_now():
         assert db.execute('PRAGMA query_only').fetchone()[0]==1
         EXPOSURES=(("spot","paper_positions","OPEN"),("caucion","paper_cauciones","OPEN"),("future","paper_future_positions","ACTIVE"))
@@ -573,7 +647,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={34:("exposure_now","latest","exit_check","scheduler","cohort","strategy_increment","equity_gate","commitments")}
+    required={34:("exposure_now","latest","exit_check","scheduler","cohort","strategy_increment","equity_gate","commitments","cash_window","equity_tail")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
