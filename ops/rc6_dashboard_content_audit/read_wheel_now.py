@@ -124,12 +124,15 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     def strategy():
         cutoff=now.isoformat()
         top=db.execute("SELECT max(id) FROM paper_decisions").fetchone()[0] or 0
-        # Continue the exact #209 snapshot after its highest immutable decision id.
-        # Date conditions stay at the session boundary so a delayed row is still counted.
-        lo=146718
-        anchor=db.execute("SELECT id,decided_at FROM paper_decisions WHERE id=?",(lo-1,)).fetchone()
-        assert anchor and anchor[0]==146717 and datetime.fromisoformat(start)<=datetime.fromisoformat(anchor[1])<=datetime.fromisoformat("2026-12-15T19:08:18.548605+00:00")
-        assert lo-1<=top<lo+2600
+        # #209 collected the clock before reading the table horizon. Re-read
+        # its tail and reconcile both the timestamp and high-water mark.
+        prior="2026-12-15T19:08:18.548605+00:00"
+        lo=146590
+        anchor=db.execute("SELECT id,decided_at FROM paper_decisions WHERE id=?",(lo,)).fetchone()
+        assert anchor and anchor[0]==lo and datetime.fromisoformat(start)<=datetime.fromisoformat(anchor[1])<datetime.fromisoformat(prior)
+        edge=db.execute("SELECT decided_at FROM paper_decisions WHERE id=146717").fetchone()
+        assert edge and datetime.fromisoformat(start)<=datetime.fromisoformat(edge[0])<=now
+        assert 146717<=top<lo+2600
         first=db.execute("SELECT decided_at FROM paper_decisions WHERE id=?",(lo,)).fetchone()
         agg=defaultdict(Counter)
         outcomes=defaultdict(Counter)
@@ -145,7 +148,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
              CASE WHEN d.reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY' AND json_valid(d.features_json) THEN json_extract(d.features_json,'$.scanner_opening_block_reason') END,
              CASE WHEN d.reason IN ('SIGNAL_EVENT_INTERVAL_TOO_SHORT','SIGNAL_EVENT_SPAN_INSUFFICIENT') AND json_valid(d.features_json) THEN json_extract(d.features_json,'$.entry_signal_inputs') END
             FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON g.decision_key=CASE WHEN d.action='BUY' THEN d.decision_key END
-            WHERE d.id BETWEEN ? AND ? AND d.source='PRODUCTION_PAPER' AND julianday(d.decided_at) BETWEEN julianday(?) AND julianday(?)""",(lo,top,start,cutoff)):
+            WHERE d.id BETWEEN ? AND ? AND (d.id>146717 OR julianday(d.decided_at)>julianday('2026-12-15T19:08:18.548605+00:00')) AND d.source='PRODUCTION_PAPER' AND julianday(d.decided_at) BETWEEN julianday(?) AND julianday(?)""",(lo,top,start,cutoff)):
             parts=k.split(":",6)
             f=safe(parts[2]) if len(parts)>=6 else "UNKNOWN"
             agg[f][safe(action)]+=1
@@ -172,7 +175,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             reason[f][safe(why)]+=1
             if underlying:outcomes[f][safe(underlying)+"_"+(safe(block) or "NONE")]+=1
             if action=="BUY":gates[f][(safe(result)or"UNSEEN")+"_"+(safe(code)or"UNKNOWN")]+=1
-        return dict(baseline_run=49623431249,baseline_last_id=146717,anchor=stamp(anchor[1]),through=cutoff,first_retained=stamp(first[0]) if first else None,last_id=top,lo=lo,
+        return dict(baseline_run=49623431249,baseline_last_id=146717,edge=stamp(edge[0]),anchor=stamp(anchor[1]),through=cutoff,first_retained=stamp(first[0]) if first else None,last_id=top,lo=lo,
             futures_spacing=fut,debt=debt,actions=agg,after1130=after,variants={k:len(v) for k,v in asset.items()},observed=outcomes,gate=gates,
             why={k:v.most_common(20) for k,v in reason.items()})
     observe("strategy_increment",strategy)

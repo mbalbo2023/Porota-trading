@@ -1,4 +1,4 @@
-name: RC6 299 · Estrategia por tramo desde el corte de las 1608 READ_ONLY
+name: RC6 299 · Cruce de hora de corte y ultimo ID de estrategia READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
