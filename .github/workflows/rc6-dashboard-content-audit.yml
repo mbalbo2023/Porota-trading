@@ -1,4 +1,4 @@
-name: RC6 1399 identify passive WAL spans by verified RC6 role READ_ONLY
+name: RC6 1399 match observer parent WAL spans to committed risk and health clocks READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
