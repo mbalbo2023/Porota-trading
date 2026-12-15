@@ -89,6 +89,20 @@ class DailyRisk:
         day = at.astimezone(TZ).date().isoformat()
         start = datetime.combine(at.astimezone(TZ).date(),time.min,TZ)
         results = {}
+        # _positions_at validates every currency, including historical fills
+        # and native FI receipts. Share that one projection only in this call,
+        # at this cutoff and inside the caller's pinned SQLite transaction.
+        positions = None
+        expected_changes = None
+
+        def risk_write(sql, params):
+            nonlocal expected_changes
+            cursor = c.execute(sql, params)
+            if expected_changes is not None:
+                # rowcount covers this direct risk write. total_changes also
+                # sees trigger and other side effects, which force a new walk.
+                expected_changes += cursor.rowcount
+
         for currency, capital in sorted(self.broker.initial_balances.items()):
             previous = c.execute('SELECT * FROM paper_daily_risk WHERE day=? AND currency=?',
                                  (day,currency)).fetchone()
@@ -125,15 +139,14 @@ class DailyRisk:
                     'clock_skew_seconds':rollback_seconds,
                 }
                 continue
-            c.execute('INSERT OR IGNORE INTO paper_risk_capital VALUES(?,?)',(currency,str(capital)))
+            risk_write('INSERT OR IGNORE INTO paper_risk_capital VALUES(?,?)',(currency,str(capital)))
             saved_capital = Decimal(c.execute('SELECT initial_capital FROM paper_risk_capital WHERE currency=?',
                                              (currency,)).fetchone()[0])
             baseline, equity, daily, budget = None, None, None, None
             state, detail = 'READY', 'Base del ledger; valuación neta de costos y deslizamiento de salida'
             latched = previous['latched_at'] if previous else None
             try:
-                rows = [dict(r) for r in c.execute('SELECT * FROM paper_positions WHERE currency=?',(currency,))]
-                for p in rows:
+                for p in c.execute('SELECT opened_at,closed_at FROM paper_positions WHERE currency=?',(currency,)):
                     if any(p[k] and aware_datetime(p[k])>at for k in ('opened_at','closed_at')):
                         raise ValueError('Ledger con fechas futuras')
                 if c.execute("""SELECT 1 FROM paper_spot_sales s JOIN paper_fills f ON f.id=s.fill_id
@@ -141,8 +154,18 @@ class DailyRisk:
                     AND rc6_instant_us(f.filled_at)>rc6_instant_us(?) LIMIT 1""",
                     (currency,at.isoformat())).fetchone():
                     raise ValueError('Ledger parcial con fechas futuras')
-                opened_rows,closed_rows = self.broker._positions_at(at,c)
-                rows = [p for p in opened_rows+closed_rows if p['currency']==currency]
+                if positions is None or not c.in_transaction or expected_changes != c.total_changes:
+                    expected_changes = None
+                    before_walk = c.total_changes
+                    opened_rows, closed_rows = self.broker._positions_at(at, c)
+                    if before_walk != c.total_changes:
+                        raise ValueError('Ledger modificado durante la proyección')
+                    # All ledger fields are scalar. Detach the rows both from
+                    # the producer and from consumers of each currency.
+                    positions = tuple(dict(p) for batch in (opened_rows, closed_rows) for p in batch)
+                    if c.in_transaction:
+                        expected_changes = before_walk
+                rows = [p.copy() for p in positions if p['currency'] == currency]
                 cauciones = self.broker.cauciones.positions(currency=currency,connection=c)
                 from rc6_paper_family_lifecycle import fund_risk_snapshot, future_risk_snapshot
                 future_before = future_risk_snapshot(
@@ -276,10 +299,10 @@ class DailyRisk:
                 else:
                     if not latched and loss_limit_crossed(daily, today_realized, budget):
                         latched = at.isoformat()
-                        c.execute('INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)',
+                        risk_write('INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)',
                             (latched,'PRODUCTION_PAPER','PAPER_DAILY_LOSS',None,
                              f'{day} {currency}: corte diario. PnL {daily}; realizado {today_realized}; límite {budget}'))
-                        c.execute('''INSERT INTO paper_exit_intents
+                        risk_write('''INSERT INTO paper_exit_intents
                           SELECT paper_id,'EXIT_DUE','DAILY_LOSS_PAPER',?,
                             'Corte diario; espera libro ejecutable',?,0
                           FROM paper_positions WHERE status='OPEN' AND currency=?
@@ -297,7 +320,7 @@ class DailyRisk:
                 state, detail = 'LATCHED', 'Corte persistente hasta otra fecha local; las salidas siguen activas'
             if previous and previous['loss_budget'] is not None:
                 budget = Decimal(previous['loss_budget'])
-            c.execute('''INSERT INTO paper_daily_risk VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            risk_write('''INSERT INTO paper_daily_risk VALUES(?,?,?,?,?,?,?,?,?,?,?)
               ON CONFLICT(day,currency) DO UPDATE SET last_equity=excluded.last_equity,
                 daily_pnl=excluded.daily_pnl,state=excluded.state,latched_at=excluded.latched_at,
                 evaluated_at=excluded.evaluated_at,detail=excluded.detail''',

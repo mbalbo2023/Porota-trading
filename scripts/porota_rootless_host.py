@@ -678,30 +678,115 @@ def database_snapshot(path):
             "paper_mode": "PRODUCTION_PAPER", "real_orders_sent": 0}
 
 
-def _fund_owner_297(current, local):
-    """One operator-authorized owner change. Never a persisted or supplied switch."""
-    from co_market_sessions_hf6 import BYMA_PAPER_SPOT
+_FUND_LEDGER = "PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED"
+_FUND_OWNER = "PAPER_EXIT_CONTINUITY_FUND_OWNER_UNVERIFIED"
 
-    return (local.date().isoformat() == "2026-12-15"
-            and local.time() < BYMA_PAPER_SPOT.regular_close
-            and isinstance(current, dict) and current.get("state") == "VALIDADO_RUNTIME"
-            and current.get("market_provider") == "IOL_REST"
-            and current.get("operating_mode") == "PRODUCTION_PAPER"
-            and current.get("execution_mode") == "SIMULATION"
-            and type(current.get("real_orders_sent")) is int and current["real_orders_sent"] == 0
-            and current.get("attempt") == "49533171119-1"
-            and current.get("source_sha") == "0349acaad55927ee04e5675b154d12cb2b6101f0"
-            and current.get("source_tree") == "d30b7860140f4699892688e4e80383d82104e11a"
-            and current.get("image_id") == "sha256:2c98a3039cef8aa135ab8350be61cf5fcab1595a31dc509ee6a881a178922555")
+
+def _fund_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def _fund_chain(connection, fund, at):
+    """Verify the entire journal, including rows outside the as-of validator's view."""
+    from bs_instrument_contracts import aware_datetime
+    from co_market_sessions_hf6 import TZ
+    from rc6_fund_nav_history import business_date
+    from rc6_fund_paper_runtime import PREFIX, validate_native_lifecycle
+    from scripts.rc6_paper_deploy_preflight import MAX_SUPPORT_ROWS
+
+    try:
+        key = fund["lifecycle_id"]
+        events = [dict(row) for row in connection.execute("""SELECT * FROM paper_family_lifecycle_events
+            WHERE lifecycle_id=? ORDER BY rowid LIMIT ?""", (key, MAX_SUPPORT_ROWS + 1))]
+        require(0 < len(events) <= MAX_SUPPORT_ROWS and events[0]["family"] == "FCI"
+                and events[0]["from_state"] is None and events[0]["event_id"] == key + ":subscribe"
+                and events[-1]["detail_json"] == fund["metadata_json"]
+                and events[-1]["to_state"] == fund["state"]
+                and aware_datetime(events[-1]["occurred_at"]) == aware_datetime(fund["updated_at"]) <= at
+                and all(aware_datetime(row["occurred_at"]) <= at for row in events), _FUND_LEDGER)
+        verified = validate_native_lifecycle(connection, key, at)
+        entry = verified["entry"]
+        opened_at = aware_datetime(events[0]["occurred_at"]).astimezone(TZ)
+        day = opened_at.date().isoformat()
+        require(key == PREFIX + day + ":" + entry["symbol"] and entry["calendar_date"] == day
+                and verified["state"] == fund["state"], _FUND_LEDGER)
+        if len(events) > 1:
+            require([row["to_state"] for row in events[:4]] ==
+                    ["SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED"], _FUND_LEDGER)
+            mark = json.loads(events[2]["detail_json"])["mark"]
+            require(mark["valuation_date"] == day and json.loads(events[3]["detail_json"])["mark"] == mark
+                    and opened_at < aware_datetime(events[3]["occurred_at"])
+                    and opened_at <= aware_datetime(mark["known_at"])
+                    <= aware_datetime(events[3]["occurred_at"]), _FUND_LEDGER)
+        for row in events[1:]:
+            detail = json.loads(row["detail_json"])
+            suffix = detail.get("mark", {}).get("valuation_date", "")
+            require(row["event_id"] == key + ":" + row["to_state"] + ":" + suffix, _FUND_LEDGER)
+            if row["to_state"] == "REDEEM_REQUESTED":
+                request = aware_datetime(row["occurred_at"]).astimezone(TZ)
+                due = business_date(request.date(), entry["redemption_terms"]["business_days"])
+                require(detail["due_date"] == due.isoformat(), _FUND_LEDGER)
+        return entry, opened_at, events
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, ArithmeticError) as error:
+        raise Hold(_FUND_LEDGER) from error
+
+
+@dataclass
+class NativeFundTransfer:
+    """Bound to the inspected owner under deploy.lock. No operator-supplied exception."""
+    identity: Identity
+    current: dict
+    successor: dict
+    prefixes: tuple = ()
+
+    def verify_owner(self, connection):
+        # Re-read both the private deployment receipt and its hash-bound manifest.
+        # check_inventory/observer_owns_exit verify the actual container labels.
+        owner, _ = read_release_state(self.identity)
+        roles = owner.get("roles")
+        db_path = next((item[2] for item in connection.execute("PRAGMA database_list") if item[1] == "main"), "")
+        require(owner == self.current and owner.get("market_provider") == self.successor.get("market_provider")
+                == "IOL_REST" and isinstance(roles, dict) and set(roles) == set(runtime_roles(owner))
+                and all(isinstance(cid, str) and CID.fullmatch(cid) for cid in roles.values())
+                and len(set(roles.values())) == len(roles)
+                and isinstance(owner.get("attempt"), str) and ATTEMPT.fullmatch(owner["attempt"])
+                and all(isinstance(self.successor.get(key), str) and pattern.fullmatch(self.successor[key])
+                        and self.successor[key] != owner[key] for key, pattern in (
+                            ("attempt", ATTEMPT), ("source_sha", SHA), ("source_tree", SHA), ("image_id", IMAGE_ID)))
+                and db_path and owner.get("database") == database_snapshot(db_path), _FUND_OWNER)
+
+    def confirm(self, path):
+        """After startup the successor may append valid events, never rewrite a debit or mark."""
+        require(self.prefixes and self.current.get("database") == database_snapshot(path), _FUND_OWNER)
+        observed = []
+        try:
+            with closing(sqlite3.connect(no_alias(path).as_uri() + "?mode=ro", uri=True, timeout=3)) as connection:
+                connection.row_factory = sqlite3.Row
+                connection.execute("BEGIN")
+                deadline = time.monotonic() + 3
+                connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+                for key, count, digest in self.prefixes:
+                    fund = connection.execute("SELECT * FROM paper_family_lifecycle WHERE lifecycle_id=?",
+                                              (key,)).fetchone()
+                    require(fund is not None, _FUND_LEDGER)
+                    _, _, events = _fund_chain(connection, fund, datetime.now(timezone.utc))
+                    prefix = events[:count]
+                    actual = _fund_digest(prefix)
+                    require(len(prefix) == count and actual == digest, _FUND_LEDGER)
+                    observed.append((key, len(prefix), actual))
+        except sqlite3.Error as error:
+            raise Hold(_FUND_LEDGER) from error
+        return _fund_digest(observed)
 
 
 def pending_native_fund_handoff(connection, at, *, predecessor=None, transfer_receipt=None):
-    """Carry verified obligations under writer reservation through owner retirement."""
+    """Carry only native obligations the successor can resume from the same PAPER book."""
     from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
     from bs_instrument_contracts import aware_datetime
     from co_market_sessions_hf6 import BYMA_PAPER_SPOT, TZ
     from rc6_fund_nav_history import business_date
-    from rc6_fund_paper_runtime import NATIVE_PAPER_POLICY, validate_native_lifecycle
+    from rc6_fund_paper_runtime import NATIVE_PAPER_POLICY
     from scripts.porota_release import ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS
     from scripts.rc6_paper_deploy_preflight import MAX_OPEN_PER_FAMILY
 
@@ -709,110 +794,78 @@ def pending_native_fund_handoff(connection, at, *, predecessor=None, transfer_re
     session = local.date()
     command_deadline = local + timedelta(seconds=ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS)
     window_error = "PAPER_EXIT_CONTINUITY_OPEN_FUND_WINDOW"
-    require(session.year in ANIOS_AUDITADOS and command_deadline.year in ANIOS_AUDITADOS,
-            window_error)
+
+    def working_day(day, offset):
+        try:
+            return business_date(day, offset)
+        except ValueError as error:
+            raise Hold(window_error) from error
+
+    require(session.year in ANIOS_AUDITADOS and command_deadline.year in ANIOS_AUDITADOS, window_error)
     fund_open = datetime.strptime(NATIVE_PAPER_POLICY["open_hhmm"], "%H:%M").time()
-    # Use the first *working* session, including a command that crosses
-    # midnight. A weekend must never manufacture a Saturday preopen.
     business_today = es_dia_habil_operativo(session)
-    before_open = local.time() < BYMA_PAPER_SPOT.regular_open
-    transfer = business_today and _fund_owner_297(predecessor, local)
-    prior_day = business_date(local.date(), -1) if transfer else None
-    try:
+    transfer = predecessor is not None
+    if transfer:
+        require(isinstance(predecessor, NativeFundTransfer), _FUND_OWNER)
+        predecessor.verify_owner(connection)
+    else:
+        # Without a verified successor retain the original quiet-window policy.
+        before_open = local.time() < BYMA_PAPER_SPOT.regular_open
         if not business_today or before_open:
-            session = business_date(local.date(), -1)
+            session = working_day(local.date(), -1)
         if not business_today or before_open or command_deadline.date() != local.date():
-            next_work = business_date(session, 1)
+            next_work = working_day(session, 1)
             first_work = min(datetime.combine(next_work, BYMA_PAPER_SPOT.regular_open, TZ)
                              - timedelta(minutes=45), datetime.combine(next_work, fund_open, TZ))
-            require(command_deadline < first_work or transfer, window_error)
-    except ValueError as error:
-        raise Hold(window_error) from error
+            require(command_deadline < first_work, window_error)
     connection.row_factory = sqlite3.Row
-    liabilities = connection.execute("""SELECT lifecycle_id,state,updated_at FROM paper_family_lifecycle
-        WHERE family='FCI' AND state<>'REDEEMED' LIMIT ?""", (MAX_OPEN_PER_FAMILY + 1,)).fetchall()
+    liabilities = connection.execute("""SELECT * FROM paper_family_lifecycle
+        WHERE family='FCI' AND state<>'REDEEMED' ORDER BY lifecycle_id LIMIT ?""",
+        (MAX_OPEN_PER_FAMILY + 1,)).fetchall()
     require(0 < len(liabilities) <= MAX_OPEN_PER_FAMILY, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
-    opening_days = {prior_day, local.date()} if transfer else {session}
-    due_redemptions = 0
+    require(len({fund["instrument"] for fund in liabilities}) == len(liabilities), _FUND_LEDGER)
+    prefixes = []
+    due_redemptions = prior_subscriptions = 0
     for fund in liabilities:
-        # Only a verified, priced holding may cross a non-session day.
-        require(business_today or fund["state"] == "SETTLED", window_error)
-        if fund["state"] == "SETTLED":
-            try:
-                ledger = validate_native_lifecycle(connection, fund["lifecycle_id"], at)
-                # The validator reads as-of rows. Inspect the complete stream
-                # too so that a later or duplicate event cannot be hidden.
-                events = connection.execute("""SELECT occurred_at,to_state,detail_json
-                    FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid LIMIT 5""",
-                    (fund["lifecycle_id"],)).fetchall()
-                require([row["to_state"] for row in events] ==
-                        ["SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED"],
-                        "PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED")
-                opened_at = aware_datetime(events[0]["occurred_at"]).astimezone(TZ)
-                settled_at = aware_datetime(fund["updated_at"]).astimezone(TZ)
-                policy = ledger["entry"]["paper_policy"]
-                mark = ledger["mark"]
-                require(ledger["state"] == "SETTLED" and opened_at.date() in opening_days
-                        and mark["valuation_date"] == opened_at.date().isoformat()
-                        and json.loads(events[2]["detail_json"])["mark"] == mark
-                        and json.loads(events[3]["detail_json"])["mark"] == mark
-                        and opened_at <= aware_datetime(mark["known_at"]) <= settled_at
-                        and aware_datetime(events[3]["occurred_at"]) == settled_at
-                        and opened_at < settled_at <= local,
-                        "PAPER_EXIT_CONTINUITY_OPEN_FUND")
-                # The persisted NAV and debit are immutable. Carry this
-                # holding only if no redemption request can become due
-                # before the new observer is fully running.
-                earliest = business_date(opened_at.date(), policy["holding_horizon_business_days"])
-                require(command_deadline < datetime.combine(earliest, fund_open, TZ)
-                        or (transfer and earliest == local.date()), window_error)
-            except (ValueError, TypeError, KeyError, ArithmeticError) as error:
-                raise Hold("PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED") from error
-            continue
-        if fund["state"] == "REDEEM_REQUESTED":
-            try:
-                verified = validate_native_lifecycle(connection, fund["lifecycle_id"], at)
-                event = connection.execute("""SELECT to_state,occurred_at FROM paper_family_lifecycle_events
-                    WHERE lifecycle_id=? ORDER BY rowid DESC LIMIT 1""", (fund["lifecycle_id"],)).fetchone()
-                request_at = aware_datetime(event["occurred_at"]).astimezone(TZ)
-                require(verified["state"] == event["to_state"] == "REDEEM_REQUESTED"
-                        and aware_datetime(fund["updated_at"]) == request_at <= local,
-                        "PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED")
-                entry = verified["entry"]
-                # This deadline bounds handoff, not valuation. As for a
-                # subscription, T+0 may receive its closing NAV tonight.
-                # BEGIN IMMEDIATE serializes a completed transition before
-                # this inventory or leaves it entirely to the new owner.
-                # Never carry it into the next regular settlement window.
-                due = business_date(request_at.date(), max(1, entry["redemption_terms"]["business_days"]))
-                clock = datetime.strptime(entry["paper_policy"]["settlement_hhmm"], "%H:%M").time()
-                if command_deadline >= datetime.combine(due, clock, TZ):
-                    # A due T+1 remains a liability. Only the new native worker
-                    # can price and credit it after its own exact NAV checks.
-                    require(transfer and request_at.date() == prior_day and due == local.date()
-                            and entry["redemption_terms"]["business_days"] == 1, window_error)
-                    due_redemptions += 1
-            except (ValueError, TypeError, KeyError, ArithmeticError) as error:
-                raise Hold("PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED") from error
-            continue
-        require(fund["state"] == "SUBSCRIBE_REQUESTED", "PAPER_EXIT_CONTINUITY_OPEN_FUND")
-        events = connection.execute("""SELECT occurred_at,to_state FROM paper_family_lifecycle_events
-            WHERE lifecycle_id=? LIMIT 2""", (fund["lifecycle_id"],)).fetchall()
-        require(len(events) == 1 and events[0]["to_state"] == "SUBSCRIBE_REQUESTED",
+        state = fund["state"]
+        require(state in {"SUBSCRIBE_REQUESTED", "SETTLED", "REDEEM_REQUESTED"},
                 "PAPER_EXIT_CONTINUITY_OPEN_FUND")
-        try:
-            opened_at = aware_datetime(events[0]["occurred_at"])
-            require(opened_at.astimezone(TZ).date() in opening_days, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
-            require(opened_at <= local and aware_datetime(fund["updated_at"]) == opened_at,
-                    "PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED")
-            # Carry only the unpriced subscription; its exact NAV is applied
-            # by the successor after a later authenticated source receipt.
-            validate_native_lifecycle(connection, fund["lifecycle_id"], at)
-        except (ValueError, TypeError, KeyError, ArithmeticError) as error:
-            raise Hold("PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED") from error
+        require(transfer or business_today or state == "SETTLED", window_error)
+        entry, opened_at, events = _fund_chain(connection, fund, at)
+        prefixes.append((fund["lifecycle_id"], len(events), _fund_digest(events)))
+        policy = entry["paper_policy"]
+        if state == "REDEEM_REQUESTED":
+            request_day = aware_datetime(fund["updated_at"]).astimezone(TZ).date()
+            days = entry["redemption_terms"]["business_days"]
+            due = working_day(request_day, max(1, days))
+            clock = datetime.strptime(policy["settlement_hhmm"], "%H:%M").time()
+            if command_deadline >= datetime.combine(due, clock, TZ):
+                # A due redemption is still an outstanding liability. Only the
+                # worker may settle it after validating the exact dated NAV.
+                require(transfer, window_error)
+                due_redemptions += int(days == 1)
+            continue
+        require(transfer or opened_at.date() == session, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+        if state == "SUBSCRIBE_REQUESTED":
+            prior_subscriptions += int(opened_at.date() < local.date())
+            continue
+        earliest = working_day(opened_at.date(), policy["holding_horizon_business_days"])
+        if transfer:
+            # A settled holding must retain its opportunity to request redemption.
+            # After cutoff, the next opening is the earliest possible request.
+            cutoff = datetime.strptime(policy["cutoff_hhmm"], "%H:%M").time()
+            if business_today and earliest <= local.date():
+                require(not local < datetime.combine(local.date(), cutoff, TZ) <= command_deadline, window_error)
+        else:
+            require(command_deadline < datetime.combine(earliest, fund_open, TZ), window_error)
     if transfer and transfer_receipt is not None:
-        transfer_receipt.update(fund_handoff_policy="RC6_297_NATIVE_PAPER_20261215",
-                                predecessor_attempt=predecessor["attempt"],
+        predecessor.prefixes = tuple(prefixes)
+        transfer_receipt.update(fund_handoff_policy="RC6_NATIVE_PAPER_JOURNAL_V1",
+                                predecessor_attempt=predecessor.current["attempt"],
+                                predecessor_source_sha=predecessor.current["source_sha"],
+                                prior_date_subscriptions=prior_subscriptions,
+                                native_events=sum(item[1] for item in prefixes),
+                                native_ledger_sha256=_fund_digest(predecessor.prefixes),
                                 due_within_handoff_t1=due_redemptions)
     return len(liabilities)
 
@@ -1741,7 +1794,8 @@ class Host:
             committed = False
             same_iol = bool(current and current.get("market_provider") == self.receipt.get("market_provider")
                             == "IOL_REST")
-            predecessor = (current if transition is None and same_iol and current.get("source_sha") != source_sha
+            predecessor = (NativeFundTransfer(self.identity, current, self.receipt)
+                           if transition is None and same_iol and current.get("source_sha") != source_sha
                            and current.get("source_tree") != source_tree and current.get("attempt") != attempt else None)
             try:
                 if transition is None:
@@ -1828,6 +1882,10 @@ class Host:
                 if guard:
                     guard()
                 require(database_snapshot(self.root / DB_RELATIVE) == before, "DATABASE_CHANGED_IDENTITY")
+                if transfer_receipt:
+                    preserved = predecessor.confirm(self.root / DB_RELATIVE)
+                    require(preserved == transfer_receipt["native_ledger_sha256"], _FUND_LEDGER)
+                    self.receipt["paper_exit_continuity"]["native_prefixes_verified_after_start"] = True
                 phases["initial_health"].update(state="VALIDADO_RUNTIME", observed_at=datetime.now(timezone.utc).isoformat())
                 if host_sources:
                     self.receipt["phase"] = "PRESERVED_HOST_SOURCES"

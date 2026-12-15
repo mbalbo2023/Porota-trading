@@ -11,7 +11,7 @@ import json
 import os
 import sqlite3
 import uuid
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_DOWN
@@ -53,6 +53,7 @@ def _family_operable(family: str) -> bool:
 
 
 SOURCE = "PRODUCTION_PAPER"
+VISOR_SPACING_POLICY = "A3_VISOR_MINIMUM_EVENT_SPACING_V1"
 FCI_PAPER_TICK_DETAIL_LIMIT = 32768
 STRATEGY_VERSION = f"paper-momentum-v{VERSION}"
 # Snapshot contemporáneo de evidencia por decisión. No es un replay, no consulta
@@ -612,11 +613,18 @@ class PaperStore:
         return fixed_income_strategy_inputs(self, quote, at)
 
     def state(self, **updates):
+        with self._state_transaction(**updates):
+            pass
+
+    @contextmanager
+    def _state_transaction(self, **updates):
+        """Yield the writer only after the guarded heartbeat has succeeded."""
         allowed = {"process_state", "session_state", "ppi_auth", "heartbeat_at",
                    "last_market_data_at", "real_orders_sent", "http_allowed",
                    "http_blocked", "detail"}
         updates = {k: v for k, v in updates.items() if k in allowed}
         if not updates:
+            yield None
             return
         has_counter = "real_orders_sent" in updates
         if has_counter:
@@ -642,6 +650,7 @@ class PaperStore:
                 # No silent success when the current row was positive, corrupt,
                 # absent or changed concurrently; the heartbeat rolls back.
                 raise RuntimeError("PAPER_REAL_ORDERS_COUNTER_REGRESSION")
+            yield c
 
     def add_quote(self, q: Quote, *, iol_candle_observation=None, iol_sample_as_of=None,
                   iol_exit_observation=None, iol_catalog_receipt=None):
@@ -789,6 +798,8 @@ class PaperStore:
         currency, market = q.monetary_identity()
         start = end - timedelta(minutes=window_minutes)
         iol = _iol_spot_signal(q)
+        visor = q.asset_class == "FUTUROS" and q.metadata_source == "A3_VISOR_SEQUENCED"
+        visor_contract = json.dumps(asdict(q.contract), default=str) if visor and q.contract else None
         generation = None
         if iol:
             try:
@@ -805,7 +816,9 @@ class PaperStore:
         conditions = """FROM market_snapshots INDEXED BY idx_snapshot_trade_window
             WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=?
               AND trade_at IS NOT NULL"""
-        if not iol:
+        # For sequenced A3 books the latest revision at cutoff must win
+        # even when that revision withdrew a previously valid last trade.
+        if not (iol or visor):
             conditions += " AND last_kind='TRADE'"
         with self.connect() as c:
             rows = c.execute(f"""SELECT *, rc6_instant_us(trade_at) AS source_us FROM (
@@ -863,6 +876,10 @@ class PaperStore:
                     "symbol": q.symbol, "asset_class": q.asset_class,
                     "settlement": q.settlement, "currency": currency, "market": market,
                 }
+                if visor:
+                    observation["visor_snapshot_matches"] = bool(
+                        visor_contract and row["contract_json"] == visor_contract
+                        and row["book_at"] == row["observed_at"] and not row["opening_block_reason"])
                 if iol:
                     observation["iol_trade_evidence"] = {field: evidence[field] for field in (
                         "identity", "gateway_generation", "trade_at", "received_at", "quote_received_at", "price",
@@ -1614,6 +1631,8 @@ class PaperBroker:
                          aware_datetime(observations[0]["source_at"])).total_seconds() if exact and len(observations)>1 else None),
                       "strategy_validation": "PAPER_HYPOTHESIS; OOS_EDGE_NO_VERIFICADO"},
                   "eod_at": None, "eod_reason": "EOD_POLICY_UNAVAILABLE"}
+        if q.asset_class == "FUTUROS" and q.metadata_source == "A3_VISOR_SEQUENCED":
+            result["source"] = "A3_VISOR_SEQUENCED; exact factual signal_prices query"
         if momentum is not None:
             result["momentum"] = str(momentum)
         if spread is not None:
@@ -1688,12 +1707,42 @@ class PaperBroker:
             return result | {'reason_code':'SIGNAL_EVENT_SOURCE_STALE'}
         return result | {'temporal_ready':True,'reason_code':'SIGNAL_TEMPORAL_READY'}
 
+    def _visor_selection_clocks(self, values, q, at):
+        """Bind every candidate to the same reviewed DLR book and causal revision."""
+        from rc6_futures_visor import CONTRACTS, SOURCE as visor_source
+
+        if (q.metadata_source != visor_source or not q.contract or q.contract != CONTRACTS.get(q.symbol)
+                or self._future_market_source_error(q, at)
+                or q.time_error(at, require_trade=True, max_age_seconds=self.quote_max_age_seconds,
+                                max_trade_age_seconds=self.trade_max_age_seconds)):
+            return []
+        cutoff = aware_datetime(at)
+        earliest = max(cutoff - timedelta(minutes=self.signal_window_minutes),
+                       aware_datetime(q.a3_book_evidence["subscribed_at"]))
+        latest = aware_datetime(q.observed_at)
+        previous_id, previous_received = 0, earliest
+        clocks = []
+        for row in values.observations:
+            key = tuple(row[k] for k in ("symbol", "asset_class", "market", "currency", "settlement"))
+            source, received, known = (aware_datetime(row[k]) for k in ("source_at", "received_at", "known_at"))
+            row_id = row["source_row_id"]
+            if (key != q.contract.key or row["metadata_source"] != visor_source or row["source"] != SOURCE
+                    or row["visor_snapshot_matches"] is not True
+                    or type(row_id) is not int or row_id <= previous_id
+                    or received < previous_received or not earliest <= source <= received == known <= latest):
+                return []
+            q.contract.price(row["price"], price_kind="TRADE")
+            previous_id, previous_received = row_id, received
+            clocks.append(source)
+        if clocks[-1] != aware_datetime(q.trade_at) or previous_received != latest or values[-1] != q.last:
+            return []
+        return clocks
+
     def _signal_prices_for_scoring(self, values, q, at):
         from rc6_signal_contracts import spaced_event_indices
 
         temporal = self._signal_temporal_check(values, q, at)
-        if (q.metadata_source != "IOL_REST" or temporal["reason_code"] not in {
-                "SIGNAL_EVENT_SPAN_INSUFFICIENT", "SIGNAL_EVENT_INTERVAL_TOO_SHORT"}):
+        if temporal["reason_code"] not in {"SIGNAL_EVENT_SPAN_INSUFFICIENT", "SIGNAL_EVENT_INTERVAL_TOO_SHORT"}:
             return values, temporal
 
         # Keep the newest verified event, then choose older events by clock
@@ -1701,8 +1750,15 @@ class PaperBroker:
         # contract again before scoring the selected events.
         observations = values.observations
         try:
-            clocks = [aware_datetime(row["source_at"]) for row in observations]
-        except (KeyError, ValueError, TypeError):
+            if q.asset_class == "FUTUROS":
+                clocks = self._visor_selection_clocks(values, q, at)
+                policy = VISOR_SPACING_POLICY
+            elif q.metadata_source == "IOL_REST":
+                clocks = [aware_datetime(row["source_at"]) for row in observations]
+                policy = "IOL_MINIMUM_EVENT_SPACING"
+            else:
+                return values, temporal
+        except (KeyError, ValueError, TypeError, ArithmeticError, OverflowError):
             return values, temporal
         required = max(self.signal_min_samples, temporal["scored_event_count"])
         selection = spaced_event_indices(clocks, required,
@@ -1713,7 +1769,7 @@ class PaperBroker:
 
         spaced = NativeSignalPrices([values[index] for index in selection],
                                     [observations[index] for index in selection],
-                                    vector_selection="IOL_MINIMUM_EVENT_SPACING")
+                                    vector_selection=policy)
         rechecked = self._signal_temporal_check(spaced, q, at)
         return (spaced, rechecked) if rechecked["temporal_ready"] else (values, temporal)
 
@@ -3264,6 +3320,7 @@ class PaperBroker:
         configuration["configuration_fingerprint"] = digest({
             "engine_configuration": configuration["configuration_fingerprint"],
             "strategy_version": "futures-dlr-paper-v1",
+            **({"event_selection": VISOR_SPACING_POLICY} if q.metadata_source == "A3_VISOR_SEQUENCED" else {}),
             "future_fee_rate": str(au_fee_schedule.costo_por_tramo("FUTUROS")),
             "future_policy": "EXACT_DLR_2026_CONSERVATIVE_NOTIONAL_RATE_1"})
         configuration["configuration_scope"] = "RESOLVED_FUTURES_DLR_PAPER_ENGINE+FEE+EXACT_POLICY"
@@ -3314,11 +3371,11 @@ class PaperBroker:
     def _future_score(self, q, at, exit_evidence, features):
         values = self.store.signal_prices(q, at, limit=max(20, self.signal_min_samples),
                                           window_minutes=self.signal_window_minutes)
+        values, temporal = self._signal_prices_for_scoring(values, q, at)
         features["samples"] = len(values)
         features["entry_signal_inputs"] = self._entry_signal_inputs(values, q, at)
         if len(values) < self.signal_min_samples:
             return "HOLD", ZERO, "FUTURES_NATIVE_WARMUP_INCOMPLETE", features
-        temporal = self._signal_temporal_check(values,q,at)
         if not temporal['temporal_ready']:
             return 'HOLD', ZERO, temporal['reason_code'], features
         short = sum(values[-3:], ZERO) / D(3)

@@ -77,7 +77,7 @@ EVIDENCE_LABELS = {
     "CONFIGURADO": "Configurado",
     "PUBLISHED": "Informe emitido",
     "SUSPENDIDO_POR_OPERADOR": "Suspendido por el operador",
-    "NOT_DUE": "Sin rueda normal",
+    "NOT_DUE": "Aún no exigible",
     "HISTORICAL": "Histórico",
     "PARCIAL": "Parcial",
     "FUERA_DE_PERFIL": "Fuera del perfil operativo",
@@ -252,6 +252,8 @@ def _review_at_cut(snapshot, now):
                         and observed and observed <= stamp):
                     continue
                 gaps[name] = "Falta vincular la fuente, el reloj o el despliegue al corte actual."
+                checks[name] = {**check, "status": "NO_VERIFICADO", "detail": gaps[name],
+                                "review_source": "UNAVAILABLE"}
             else:
                 explanation = check.get("detail") or pending[name]["detail"]
                 label = EVIDENCE_LABELS.get(status)
@@ -418,8 +420,10 @@ def _journeys(snapshot, *, campaign):
 
 def render_receipts(p, *, activity_url, campaign_url, campaign):
     """Use the same release-bound publication for both dashboard entry points."""
-    snapshot = projection.read(now=p.now) or {}
-    reviews = _review_at_cut(snapshot, p.now)
+    cut = None if getattr(getattr(p, "store", None), "live_clock", False) else p.now
+    snapshot = projection.read(now=cut) or {}
+    cut = cut or projection.datetime.now(projection.timezone.utc)
+    reviews = _review_at_cut(snapshot, cut)
     complete = [m.code for m in PAPER if reviews[m.code]["status"] == "VERIFIED_CURRENT"]
     measured = [reviews[m.code] for m in PAPER if reviews[m.code].get("checks")]
     criteria = sum(v["verified"] for v in measured)
@@ -452,7 +456,7 @@ def render_receipts(p, *, activity_url, campaign_url, campaign):
         title += notice("Sin rueda PAPER normal en la fecha ART.")
     grade = snapshot.get("snapshot_status") == "CURRENT"
     day = snapshot.get("session_date")
-    interval = next_postclose_window(p.now, completed_day=day if grade else None)
+    interval = next_postclose_window(cut, completed_day=day if grade else None)
     window = (f"{interval[0]:%d/%m/%Y %H:%M}–{interval[1]:%H:%M} ART" if interval
               else "El calendario disponible no acredita la próxima sesión.")
     receipt_release = snapshot.get("release")
@@ -464,6 +468,9 @@ def render_receipts(p, *, activity_url, campaign_url, campaign):
                "campaign_release": receipt_release.get("deployment_sha") or "Sin release publicado",
                "campaign_scope": scope, "next_window": window}
     title += notice(f"Campaña de poscierre · {scope} · Siguiente ventana programada {window}")
+    if (snapshot.get("live_postclose") or {}).get("reason") == "BYMA_EOD_PUBLICATION_FLOOR_NOT_REACHED":
+        title += notice("M3 revisa por separado la preapertura y la publicación de cierre. "
+                        "M4 necesita varias ruedas. Los resultados y las lecciones de M8 se revisan al cierre.")
     daily = snapshot.get("daily_evidence") or {}
     if daily.get("status") == "OBSERVADO":
         title += notice("Lectura diaria de hechos · " + clock_text(daily.get("observed_at")) +

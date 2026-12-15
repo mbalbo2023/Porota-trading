@@ -495,6 +495,8 @@ class IOLTradeStreamPool:
         self._streams = tuple(IOLTradeStream(bearer, connect=connect, clock=clock, quotes=True)
                               for _ in range(max_connections))
         self._catalog = set()
+        self._families = {}
+        self._family_source = None
         self._opened = set()
         self._live = set()
         self._order = {}
@@ -625,6 +627,20 @@ class IOLTradeStreamPool:
         live = self._wire_keys(live_candidates) & catalog
         with self._lock:
             self._refresh_locked(self._bearer())
+            # The gateway supplies its exact, de-duplicated transport map.
+            # Do not classify a symbol by spelling. Legacy lists have no
+            # family evidence and keep their existing discovery order.
+            if self._family_source is not keys or self._catalog != catalog:
+                self._families = {}
+                self._family_source = None
+                if isinstance(keys, dict):
+                    families = {k: identity[1] for k, identity in keys.items()
+                                if isinstance(identity, tuple) and len(identity) == 5
+                                and identity[0] == k[0] and isinstance(identity[1], str)
+                                and identity[1]}
+                    if families.keys() == catalog:
+                        self._families = families
+                        self._family_source = keys
             if (catalog, opened, live) != (self._catalog, self._opened, self._live):
                 retired = self._catalog.difference(catalog)
                 with self._activity:
@@ -649,6 +665,47 @@ class IOLTradeStreamPool:
         return sorted(keys, key=lambda k: (not general and k not in self._live,
                                           self._visited.get(k, -1.0), k not in self._rotation_hints,
                                           self._order[k]))
+
+    def _discovery_slice(self, ordered, count):
+        """Keep the oldest waiting key, then give missing families a turn.
+
+        These are subscriptions only. A receipt still needs the socket ACK
+        and dwell. A trade, REST book and entry decision have independent gates.
+        """
+        if not self._families or count < 2 or len(ordered) <= count:
+            return ordered[:count]
+        first = {}
+        for key in ordered:
+            family = self._families.get(key)
+            if family:
+                first.setdefault(family, key)
+        chosen = dict.fromkeys(list(first.values())[:count])
+        for key in ordered:
+            if len(chosen) == count:
+                break
+            chosen[key] = None
+        return list(chosen)
+
+    def _spare_discovery(self, movable):
+        """Bound general discovery by unused live revisit time and physical slots."""
+        if not self._families or not movable or not self._live or self._suspended or self._rejected_keys:
+            return 0
+        period = max(HEARTBEAT_SECONDS + SUBSCRIPTION_SYNC_SECONDS + POOL_POLL_SECONDS,
+                     self.open_spacing_seconds * len(self._streams))
+        # Keep one complete dwell in reserve. A late or incomplete sweep
+        # immediately hands all extra slots back to the live cohort.
+        if (self._live_last_full != len(self._live) or self._live_started is None
+                or not 0 < self._live_last_seconds < FRESH_SECONDS - period
+                or not 0 <= time.monotonic() - self._live_started < FRESH_SECONDS - period):
+            return 0
+        turns = int(FRESH_SECONDS // period) - 1
+        room = sum(s != self._rotating_slot and k not in self._retained for k, s in self._rotation.items())
+        if not room or turns <= 0:
+            return 0
+        demand = len(self._live.difference(self._assigned, self._retained))
+        spare = max(0, room - ceil(demand / turns))
+        return min(movable * spare // room,
+                   int(movable * (FRESH_SECONDS - period - self._live_last_seconds) / FRESH_SECONDS))
 
     def _allocate_locked(self):
         """Preserve socket affinity, including partial windows on a scope refresh."""
@@ -769,7 +826,21 @@ class IOLTradeStreamPool:
         # A key released by another worker may still be subscribed until
         # that socket receives its Unsubscribed ACK.
         waiting = overflow.difference(self._rotation, *(s._retiring() for s in self._streams))
-        additions = self._waiting_order(waiting, general=general)[:len(movable)]
+        count = len(movable)
+        discovery = count if general else self._spare_discovery(count)
+        if discovery:
+            ordered = self._waiting_order(waiting, general=True)
+            if general:
+                additions = self._discovery_slice(ordered, count)
+            else:
+                # Protect the live share and preserve oldest-first admission
+                # for every remaining key, including the small families.
+                additions = [k for k in ordered if k in self._live][:count - discovery]
+                reserved = set(additions)
+                additions.extend(self._discovery_slice(
+                    [k for k in ordered if k not in reserved], count - len(additions)))
+        else:
+            additions = self._waiting_order(waiting, general=False)[:count]
         if not additions:
             return
         removed = set(self._waiting_order(movable, general=general)[-len(additions):])
@@ -922,6 +993,9 @@ class IOLTradeStreamPool:
     def retire(self, keys):
         retired = self._wire_keys(keys)
         with self._lock:
+            for key in retired:
+                self._families.pop(key, None)
+            self._family_source = None
             self._reset_sweeps_locked(live=not retired.isdisjoint(self._live))
             self._catalog.difference_update(retired)
             self._opened.difference_update(retired)

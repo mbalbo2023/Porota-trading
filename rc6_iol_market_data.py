@@ -76,6 +76,18 @@ def _wire_currency(asset, identity):
     return native
 
 
+def _one_rest_lot(value):
+    # The REST schema specifies a number. A boolean is not a quoted lot.
+    return type(value) in (int, float) and value == 1
+
+
+def _check_local_etf_lot(response, endpoint, *, required):
+    """Require independent confirmation on the economic leg being read."""
+    if ((required and "lot_size" not in response)
+            or any(not _one_rest_lot(response[k]) for k in ("lot_size", "units_per_lot") if k in response)):
+        raise IOLRestError(f"IOL_LOCAL_ETF_{endpoint}_LOT_UNVERIFIED")
+
+
 def validate_asset_identity(asset, identity):
     symbol, family, market, currency, _ = identity
     if (not isinstance(asset, dict)
@@ -93,12 +105,17 @@ def validate_asset_identity(asset, identity):
         raise error
     from rc6_etf_native_paper_model import exact_variant
     if exact_variant(identity):
-        # The complementary local contract models one fund unit per quoted
-        # lot. Bind that quantity basis to the current asset response; a
-        # missing/changing unit must not silently keep the released model.
+        # IOL's REST asset schema (developers.iolinversiones.com/api/llms)
+        # uses trading_info.lot_size, distinct from the MCP units_per_lot.
+        # Only the exact local ETF may proceed to REST quote and depth
+        # corroboration. Never use the old stock alias or override a conflict.
+        trading = asset.get("provider_trading_info", {})
         try:
             value = asset.get("units_per_lot")
-            if type(value) is bool or decimal_value(value, "MERV units per lot", positive=True) != 1:
+            if value is None:
+                if family != "ETFS" or not isinstance(trading, dict) or not _one_rest_lot(trading.get("lot_size")):
+                    raise ValueError("native lot absent")
+            elif type(value) is bool or decimal_value(value, "MERV units per lot", positive=True) != 1:
                 raise ValueError("unit conflict")
         except (ValueError, TypeError, ArithmeticError):
             error = IOLRestError("IOL_LOCAL_ETF_UNIT_UNVERIFIED")
@@ -106,7 +123,6 @@ def validate_asset_identity(asset, identity):
                                       "unit_state": "MISSING" if asset.get("units_per_lot") is None else
                                       "CONFLICT_OR_INVALID"}
             raise error from None
-        trading = asset.get("provider_trading_info", {})
         try:
             if not isinstance(trading, dict):
                 raise ValueError("trading terms")
@@ -299,6 +315,9 @@ class IOLMarketReader:
         # Preserve the unmodified asset, quote, depth and hashes. The quote
         # emitted to the ledger always uses the exact five-part local key.
         wire_currency = asset["currency"]
+        from rc6_etf_native_paper_model import exact_variant
+        local_etf = family == "ETFS" and exact_variant(identity)
+        require_rest_lots = local_etf and asset.get("units_per_lot") is None
         native_term = asset.get("term")
         if self.catalog_received and isinstance(native_term, str) and native_term.strip().upper() == venue_key[2]:
             self.catalog_received()
@@ -311,6 +330,8 @@ class IOLMarketReader:
                 raise IOLRestError("IOL_QUOTE_CURRENCY_UNVERIFIED")
             if (raw.get("symbol"), raw.get("market"), raw.get("settlement_term")) != venue_key:
                 raise IOLRestError("IOL_MARKET_IDENTITY_MISMATCH")
+            if local_etf:
+                _check_local_etf_lot(raw, "QUOTE", required=require_rest_lots)
             if self.catalog_received:
                 self.catalog_received()
             evidence = raw.get(TRADE_EVIDENCE) if self.gateway_evidence else None
@@ -344,6 +365,8 @@ class IOLMarketReader:
         depth, received = self._read("depth", identity)
         book = _capture(depth, received=received, venue_key=venue_key, currency=wire_currency,
                         source_time=depth.get("last_updated") if isinstance(depth, dict) else None)
+        if local_etf:
+            _check_local_etf_lot(depth, "DEPTH", required=require_rest_lots)
         bid, bid_size = _best_level(depth.get("bids"), bid=True)
         ask, ask_size = _best_level(depth.get("asks"), bid=False)
         if bid > ask:
@@ -353,7 +376,13 @@ class IOLMarketReader:
             # reported for a different trade, term or snapshot is transferable.
             unit, reason, labels = _depth_units(depth, bid, ask)
             evidence = {k: v for k, v in evidence.items()
-                        if k not in ("depth_basis", "depth_unit_reason", "depth_trace")}
+                        if k not in ("depth_basis", "depth_unit_reason", "depth_trace", "local_etf_lot")}
+            if require_rest_lots:
+                # This proves the lot, never the unit of a resting order's size.
+                evidence["local_etf_lot"] = {
+                    "source": "IOL_REST_ASSET_QUOTE_DEPTH", "lot_size": depth["lot_size"],
+                    "asset_received_at": asset_at.isoformat(), "quote_sha256": current.data_sha256,
+                    "depth_sha256": book.data_sha256}
             trace = dict(labels=labels, projection=_depth_projection(
                 identity, book.data_sha256, labels, unit or reason, book.provider_at,
                 book.received_at, bid, ask, bid_size, ask_size))

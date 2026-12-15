@@ -1,0 +1,100 @@
+{
+  "authority": "DATED_REFERENCE_ONLY",
+  "entry_authority": false,
+  "instruments": [
+    {
+      "identity": [
+        "S26F7",
+        "LETRAS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-15T14:43:01.096276+00:00",
+      "public_receipt_sha256": "bb0d932b569940c62925b9b0dff458cd181ff35abb29a7d8fa0e540467d70a5d",
+      "record": {
+        "currency": "ARS",
+        "description": "LETRA TESORO NACIONAL CAPITALIZABLE 26/02/27 $",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "LETRAS",
+          "fixed_income_evidence": {
+            "amount_invested": "1.03149",
+            "amount_invested_ars": "1.03149",
+            "dirty_price_per100": 103.149,
+            "iol_lot_price": 103.149,
+            "iol_unit_price": 1.03149,
+            "maturity_date": "2027-02-26T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 10000,
+            "source_amount_invested": 10314.9,
+            "source_amount_invested_ars": 10314.9
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_RETURNED_NOMINALS",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "NORMALIZED_CASH_PER_NOMINAL",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "S26F7",
+          "dirty_price": 103.149,
+          "flows": {
+            "analytics_calculated_at": "2026-12-15T11:42:20.307192-03:00",
+            "calculation_gap_seconds": 40,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "flow_basis": "IOL_EXPLICIT_FINAL_AMOUNT_AND_DATED_ISSUER_TERMS",
+            "payment_currency": "ARS",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-15T14:43:01.096276+00:00",
+            "simulated_nominals": 10000,
+            "simulation_calculated_at": "2026-12-15T11:43:00.937357-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+RETURNED_NOMINALS_SIMULATION",
+            "source_at": "2026-12-15T11:42:20.307192-03:00",
+            "source_total_to_collect": 10836.7620173136,
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "1.08367620173136",
+                "currency": "ARS",
+                "payment_date": "2027-02-26"
+              }
+            ]
+          },
+          "maturity_date": "2027-02-26T00:00:00",
+          "model_tir": 0.2842840189564657,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_received_at": "2026-12-15T14:43:01.096276+00:00",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "ARS",
+          "simulation_payment_currency": "ARS",
+          "simulation_symbol": "S26F7",
+          "technical_value": 103.237973544389
+        },
+        "instrument_type": "LETRAS",
+        "market": "BYMA",
+        "observed_at": "2026-12-15T14:43:01.096276+00:00",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "S26F7",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      }
+    }
+  ],
+  "issuer_terms_verified": false,
+  "real_orders_sent": 0,
+  "source": "IOL_MCP"
+}

@@ -1268,6 +1268,8 @@ class ReadOnlyUnixFeedServer:
         class _Handler(socketserver.StreamRequestHandler):
             def handle(self):
                 self.connection.settimeout(1.0)
+                started_ns = time.monotonic_ns()
+                request = None
                 try:
                     request_data = self.rfile.readline(4097)
                     if not request_data.endswith(b"\n") or len(request_data) > 4096:
@@ -1286,7 +1288,16 @@ class ReadOnlyUnixFeedServer:
                 data = _canonical_bytes(response)
                 if len(data) > 131_072:
                     data = _canonical_bytes({"state": "RESPONSE_TOO_LARGE"})
-                self.wfile.write(data + b"\n")
+                try:
+                    self.wfile.write(data + b"\n")
+                except (BrokenPipeError, ConnectionResetError):
+                    # A disconnected peer cannot certify delivery. Never rerun
+                    # dispatch, which might already have consumed a wire call.
+                    observe = getattr(outer, "_observe_disconnected_peer", None)
+                    if not callable(observe):
+                        raise
+                    operation = request.get("op") if isinstance(request, dict) else None
+                    observe(operation, (time.monotonic_ns() - started_ns) // 1_000_000)
 
         server = _Server(str(self.socket_path), _Handler, bind_and_activate=True)
         os.chmod(self.socket_path, 0o600)
@@ -1408,7 +1419,10 @@ class ReadOnlyUnixFeedClient:
 
     def owner_status(self) -> dict:
         """Pin Linux AF_UNIX peer PID and one owner generation for this client."""
-        response = self._request({"op": "owner_status"}, require_owner_identity=True)
+        return self._checked_owner_status("owner_status")
+
+    def _checked_owner_status(self, operation: str) -> dict:
+        response = self._request({"op": operation}, require_owner_identity=True)
         if (response.get("schema") != self.control_schema
                 or response.get("state") != "OPEN"
                 or type(response.get("owner_pid")) is not int

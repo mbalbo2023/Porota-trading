@@ -759,14 +759,18 @@ def _support_schema(store):
     financial_catalog.init_schema(store)
 
 
-def _health(store, component, state, detail, source, success=False, *, deferred=None):
+def _health(store, component, state, detail, source, success=False, *, deferred=None, evidence=None):
     checked = now_iso()
     # Scanner health is telemetry, distinct from the current gateway receipt.
     # Keep the transaction and its alert atomic even under writer contention.
     optional = component in {"IOL_REST_AUTH", "IOL_REST_MARKETDATA", "PAPER_FOCUS_COVERAGE",
                              "PAPER_SPOT_PIT_READINESS", "PAPER_SIGNAL_SAMPLING", "PAPER_SIGNAL_ROTATION"}
+    continuity = None
+    if source == "IOL REST" and component in {"IOL_REST_AUTH", "IOL_REST_MARKETDATA"}:
+        from rc6_operational_alerts import iol_continuity
+        continuity = iol_continuity(store, checked)
     # Only advisory readings from this readiness pass can share the next
-    # successful transaction. Never replay authentication, market or alert state.
+    # successful transaction. Never replay authentication or market state.
     pending = deferred if deferred is not None and component.startswith("PAPER_") and optional else {}
     pending.pop(component, None)
     recovered = []
@@ -786,17 +790,30 @@ def _health(store, component, state, detail, source, success=False, *, deferred=
                         continue
                 _record_health(c, name, *args)
                 recovered.append((name, args[-1]))
-            _record_health(c, component, state, detail, source, success, checked)
+            bridged = _record_health(c, component, state, detail, source, success, checked,
+                                     evidence=evidence, continuity=continuity)
     except sqlite3.OperationalError as exc:
         code = getattr(exc, "sqlite_errorcode", None)
         if not optional or not isinstance(code, int) or code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             raise
         if component in {"PAPER_FOCUS_COVERAGE", "PAPER_SPOT_PIT_READINESS", "PAPER_SIGNAL_SAMPLING"}:
             pending[component] = (state, str(detail)[:1000], source, success, checked)
-        print(json.dumps({"event": "SCANNER_HEALTH_DEFERRED", "component": component,
+        extra = {}
+        if continuity is not None:
+            continuity.interrupted(component, state, checked, evidence)
+            extra = {"state": state if state in ("ROJO", "VERDE", "AMARILLO") else "OTHER",
+                     "red_pending": bool(continuity.pending_red)}
+        print(json.dumps({"event": "SCANNER_HEALTH_DEFERRED", "component": component, **extra,
                           "sqlite_errorcode": code, "observed_at": checked, "persisted": False}),
               file=sys.stderr, flush=True)
         return False
+    # Retire the pending notice only after SQLite committed the outbox and
+    # incident. The health row alone does not prove a successful transition.
+    if continuity is not None:
+        if bridged:
+            continuity.committed(component, checked, state == "VERDE" and success)
+        elif bridged is False:
+            continuity.interrupted(component, state, checked, evidence)
     pending.clear()
     for name, at in recovered:
         print(json.dumps({"event": "SCANNER_HEALTH_PERSISTED", "component": name,
@@ -805,10 +822,24 @@ def _health(store, component, state, detail, source, success=False, *, deferred=
     return True
 
 
-def _record_health(c, component, state, detail, source, success, checked):
+def _record_health(c, component, state, detail, source, success, checked, *, evidence=None,
+                   continuity=None):
     previous = c.execute("SELECT state,last_success_at FROM api_health WHERE component=?", (component,)).fetchone()
     previous_state = previous[0] if previous else None
     previous_success = previous[1] if previous else None
+    if (component in {"IOL_REST_AUTH", "IOL_REST_MARKETDATA"} and source == "IOL REST"
+            and state == "ROJO" and not success):
+        from rc6_operational_alerts import single_sample_gap, stream_notice
+        notice = stream_notice(evidence)
+        if notice:
+            detail = f"{evidence} · {notice} {detail}"
+        if (component == "IOL_REST_MARKETDATA"
+                and (continuity is None or continuity.market_success == previous_success)
+                and single_sample_gap(evidence, previous_state, previous_success, checked)):
+            # No new success. A second miss or an expired last success is RED.
+            state = "AMARILLO"
+            if not notice:
+                detail = f"{evidence} · Una especie sin par útil. {detail}"
     last_success = checked if success else previous_success
     c.execute("""INSERT INTO api_health VALUES(?,?,?,?,?,?)
       ON CONFLICT(component) DO UPDATE SET state=excluded.state,detail=excluded.detail,checked_at=excluded.checked_at,last_success_at=excluded.last_success_at,source=excluded.source""",
@@ -816,20 +847,33 @@ def _record_health(c, component, state, detail, source, success, checked):
     try:
         from rc6_operational_alerts import enqueue_transition
         row=c.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        enqueue_transition(c,component=component,previous_state=previous_state,state=state,detail=detail,checked_at=checked,last_success_at=last_success,source=source,real_orders_sent=(row[0] if row else 0))
+        result = enqueue_transition(c, component=component, previous_state=previous_state, state=state,
+                                    detail=detail, checked_at=checked, last_success_at=last_success,
+                                    source=source, real_orders_sent=(row[0] if row else 0),
+                                    evidence=evidence, continuity=continuity)
+        return None if result is None else True  # ignore duplicate/out-of-order clocks
     except Exception as exc:
         c.execute("INSERT INTO paper_events(event_at,source,event_type,paper_id,detail) VALUES(?,?,?,?,?)",(checked,'OPERATIONAL_ALERT_BRIDGE','OPERATIONAL_ALERT_ERROR',None,type(exc).__name__))
+        return False
+
+
+def _iol_rate_evidence(before, after, interruption):
+    """Return whether the counters are comparable and whether this cycle hit a limit."""
+    before, after = before or {}, after or {}
+    generation = after.get("session_generation")
+    same_owner = (isinstance(generation, str) and re.fullmatch(r"[0-9a-f]{64}", generation)
+                  and generation == before.get("session_generation"))
+    start, end = before.get("rate_limited_attempts"), after.get("rate_limited_attempts")
+    counted = bool(same_owner and type(start) is int and type(end) is int and 0 <= start <= end)
+    return counted, interruption == "IOL_HTTP_429" or (counted and end > start)
 
 
 def _iol_market_health(before, after, *, requested, samples, at, broker, interruption):
     """Only a fresh native pair in an uninterrupted cycle can count toward recovery."""
     before, after = before or {}, after or {}
     generation = after.get("session_generation")
-    same_owner = (isinstance(generation, str) and re.fullmatch(r"[0-9a-f]{64}", generation)
-                  and generation == before.get("session_generation"))
-    start, end = before.get("rate_limited_attempts"), after.get("rate_limited_attempts")
-    counted = same_owner and type(start) is int and type(end) is int and 0 <= start <= end
-    if interruption == "IOL_HTTP_429" or (counted and end > start):
+    counted, limited = _iol_rate_evidence(before, after, interruption)
+    if limited:
         return ("AMARILLO" if samples or not requested else "ROJO"), "El Gateway registró HTTP 429 en el ciclo."
     if interruption:
         # A local reservation, shutdown or reattachment is not a provider outage.
@@ -2548,7 +2592,69 @@ def _publish_focus_health(store, coverage, *, deferred=None):
             "Catálogo normalizado", success=coverage["state"] == "VERDE", deferred=deferred)
 
 
-def _iol_batch_service(metrics, previous, checked_at, wire_seconds, calls, catalog_ms):
+def _iol_service_history(metrics, previous, checked_at):
+    """Bound local timing samples by the scanner's own session and freshness window."""
+    from bs_instrument_contracts import aware_datetime
+    from rc6_dynamic_universe.iol_dispatch import DEFERRED
+    from rc6_iol_intraday import FRESH_SECONDS
+
+    try:
+        owner = metrics["session_generation"]
+        capacity = previous["iol_capacity_cycle"]
+        receipt = previous["iol_scan_timings_ms"]
+        if (not owner or metrics["provider"] != "IOL_REST" or metrics["authenticated"] is not True
+                or metrics["trade_stream_state"] != "SUBSCRIBED" or capacity["generation"] != owner
+                or capacity["authenticated"] is not True or capacity["subscribed"] is not True
+                or capacity["rate_limited_attempts"] != metrics["rate_limited_attempts"]
+                or receipt["generation"] != owner
+                or previous["paper_family_scan"]["hold_reason"] not in (None, DEFERRED)):
+            return []
+        prior = previous["active_plan"]["iol_adaptive_batch"].get("recent_service", [])
+        latest = {"at": receipt["measured_at"], "owner": owner,
+                  **{k: receipt["stages"][k] for k in ("entry_work_ms", "position_work_ms")
+                     if k in receipt["stages"]}}
+        now = aware_datetime(checked_at)
+        samples = []
+        for row in [latest, *prior[:2]]:
+            at = aware_datetime(row["at"])
+            if (row["owner"] != owner or not 0 <= (now - at).total_seconds() <= FRESH_SECONDS
+                    or samples and at >= aware_datetime(samples[-1]["at"])):
+                break
+            for kind in ("entry_work_ms", "position_work_ms"):
+                if kind in row:
+                    stage = row[kind]
+                    if (type(stage["n"]) is not int or stage["n"] < 1
+                            or not all(type(stage[k]) in (int, float) and math.isfinite(stage[k])
+                                       for k in ("total", "p95"))
+                            or not 0 < stage["p95"] <= stage["total"]):
+                        return []
+            samples.append(row)
+        return samples
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return []
+
+
+def _iol_service_window(cadence, setup, per_key, protected, samples):
+    """Charge the observed local tail once per lane, preserving the wire floor for every read."""
+    def service(kind, fallback):
+        rows = [s[kind] for s in samples if kind in s]
+        if not rows:
+            return fallback, 0
+        mean = max(per_key, sum(r["total"] for r in rows) / (1000 * sum(r["n"] for r in rows)))
+        return mean, max(0, max(r["p95"] for r in rows) / 1000 - mean)
+
+    ordinary, tail = service("entry_work_ms", per_key)
+    position, position_tail = service("position_work_ms", ordinary)
+    available = max(0, cadence - setup - (position_tail if protected else 0))
+    pinned = min(protected, math.floor(available / position))
+    room = max(0, available - protected * position - tail)
+    return ordinary, pinned + math.floor(room / ordinary), {
+        "position_ms_per_key": round(1000 * position, 3),
+        "local_tail_ms": round(1000 * (tail + (position_tail if protected else 0)), 3),
+    }
+
+
+def _iol_batch_service(metrics, previous, checked_at, wire_seconds, calls, catalog_ms, *, samples=()):
     """Bound the next serial batch by measured provider and local service, in seconds."""
     from rc6_iol_intraday import FRESH_SECONDS
     from bs_instrument_contracts import aware_datetime
@@ -2584,7 +2690,11 @@ def _iol_batch_service(metrics, previous, checked_at, wire_seconds, calls, catal
             observed = timing["stages"]["dispatched_key_ms"]["p95"] / 1000
             dispatch_setup = timing.get("dispatch_setup", timing["readiness"]) / 1000
             if math.isfinite(observed) and observed > 0 and math.isfinite(dispatch_setup) and dispatch_setup >= 0:
-                per_key, setup = max(per_key, observed), max(setup, dispatch_setup)
+                # Keep the legacy estimate until local entry work is measured.
+                # A position-only round cannot size the next entry batch.
+                if not any("entry_work_ms" in row for row in samples):
+                    per_key = max(per_key, observed)
+                setup = max(setup, dispatch_setup)
     except (KeyError, TypeError, ValueError, OverflowError):
         pass
     return per_key, setup
@@ -2740,9 +2850,11 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
             demand = len(protected | fresh)
             # One discovery turn inside, never above, the funded wire budget.
             requested = demand + int(len(exact) > demand)
+            recent_service = _iol_service_history(iol_metrics, previous_receipt, checked_at)
             seconds_per_key, setup = _iol_batch_service(iol_metrics, previous_receipt, checked_at,
-                seconds_per_key / scanner_calls, scanner_calls, catalog_ms)
-            window = max(0, math.floor((cadence - setup) / seconds_per_key))
+                seconds_per_key / scanner_calls, scanner_calls, catalog_ms, samples=recent_service)
+            seconds_per_key, window, service = _iol_service_window(
+                cadence, setup, seconds_per_key, len(protected), recent_service)
             dispatch_limit = min(dispatch_limit or 0, window, requested)
             adaptive_batch = {"funded_per_batch": limit, "window_slots": window,
                 "fresh_candidates": len(fresh), "protected_positions": len(protected),
@@ -2752,6 +2864,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
                 "deferred_by_capacity": max(0, demand - dispatch_limit),
                 "demand_by_family": dict(Counter(req[1] for req in protected | fresh)),
                 "service_ms_per_key": round(1000 * seconds_per_key, 3),
+                "recent_service": recent_service, **service,
                 "setup_ms": round(1000 * setup, 3), "dispatch_limit": dispatch_limit}
         # The independent EXIT reader supervises the whole portfolio even when
         # existing positions exhaust the scanner's observation budget.
@@ -2854,7 +2967,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
             symbols = prioritize_ws_reads(symbols, plan, exact, opened, iol_trades,
                                           at=checked_at, confirmed=iol_confirmed,
                                           previous_specialized_family=prior_specialized.get("family"),
-                                          option_underlyings=dependencies)
+                                          option_underlyings=dependencies, returning=budget.get("returning", ()))
             if symbols:
                 from rc6_dynamic_universe.iol_capacity import prioritize_paper_equities, read_paper_selection
 
@@ -3006,7 +3119,7 @@ def _iol_activity_order(symbols, plan, trades):
         protected.update(map(tuple, plan.get("iol_specialized_openings", ())))
         protected.update(map(tuple, plan.get("iol_shadow_priorities", ())))
         specialized = plan.get("iol_specialized_turn") or {}
-        for request in (plan.get("iol_mature_turn"), specialized.get("planned")):
+        for request in (plan.get("iol_mature_turn"), specialized.get("planned"), specialized.get("then")):
             if request:
                 protected.add(tuple(request))
 
@@ -4255,7 +4368,21 @@ def _pulse_observed_progress(store, last_pulse, *, monotonic_now=None):
     return instant
 
 
-def _write_scanner_metrics(store, stage, values):
+def _deferred_scanner_metric(stage, values, exc):
+    # The service journal preserves a redacted header even if SQLite cannot
+    # accept the cycle row. It is never ingested as usable capacity.
+    header = {}
+    if stage == "UNIVERSE":
+        header = dict(zip(("started_at", "finished_at", "eligible", "selected", "ok", "failed"), values[:6]))
+    print(json.dumps({"event": "SCANNER_METRICS_DEFERRED", "stage": stage, **header,
+                      "sqlite_errorcode": exc.sqlite_errorcode,
+                      "sqlite_errorname": getattr(exc, "sqlite_errorname", None),
+                      "observed_at": now_iso(), "persisted": False}),
+          file=sys.stderr, flush=True)
+    return False
+
+
+def _write_scanner_metrics(store, stage, values, *, heartbeat=None):
     """Persist optional telemetry without making contention fatal to scanning.
 
     Trading writes never use this path. A deferred metric remains missing and
@@ -4270,33 +4397,52 @@ def _write_scanner_metrics(store, stage, values):
           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
     }
     statement = statements[stage]
+
+    def persist(c):
+        c.execute(statement, values)
+        if stage == "UNIVERSE":
+            c.execute("""DELETE FROM symbol_cycle_metrics WHERE id <
+                (SELECT id FROM symbol_cycle_metrics ORDER BY id DESC LIMIT 1 OFFSET 9999)""")
+            c.execute("""DELETE FROM universe_cycle_metrics WHERE id <
+                (SELECT id FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1 OFFSET 4999)""")
+
+    if heartbeat is not None:
+        if stage != "UNIVERSE" or heartbeat.get("real_orders_sent") != 0 or not heartbeat.get("heartbeat_at"):
+            raise ValueError("SCANNER_CYCLE_HEARTBEAT_REQUIRED")
+        # The scanner already needs this writer once per cycle. Acquire it
+        # for the guarded heartbeat, then use it for the finished receipt. No
+        # new wait, network I/O, health transition or business retry here.
+        deferred = None
+        with store._state_transaction(**heartbeat) as c:
+            budget = c.execute("PRAGMA busy_timeout").fetchone()[0]
+            c.execute("PRAGMA busy_timeout=0")
+            c.execute("SAVEPOINT scanner_receipt")
+            try:
+                persist(c)
+            except sqlite3.Error as exc:
+                code = getattr(exc, "sqlite_errorcode", None)
+                if (not c.in_transaction or type(code) is not int or code & 0xff not in (
+                        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_CONSTRAINT)):
+                    # Includes SQLITE_FULL, corruption and schema errors.
+                    raise
+                c.execute("ROLLBACK TO scanner_receipt")
+                deferred = exc
+            c.execute("RELEASE scanner_receipt")
+            c.execute(f"PRAGMA busy_timeout={budget}")
+        return deferred is None or _deferred_scanner_metric(stage, values, deferred)
+
     try:
         with closing(store.connect()) as c:
             # Local budget for optional metrics, never the broker connection.
             c.execute("PRAGMA busy_timeout=200")
             with c:
-                c.execute(statement, values)
-                if stage == "UNIVERSE":
-                    c.execute("""DELETE FROM symbol_cycle_metrics WHERE id <
-                        (SELECT id FROM symbol_cycle_metrics ORDER BY id DESC LIMIT 1 OFFSET 9999)""")
-                    c.execute("""DELETE FROM universe_cycle_metrics WHERE id <
-                        (SELECT id FROM universe_cycle_metrics ORDER BY id DESC LIMIT 1 OFFSET 4999)""")
+                persist(c)
     except sqlite3.OperationalError as exc:
         code = getattr(exc, "sqlite_errorcode", None)
         # Extended BUSY/LOCKED codes retain the primary code in the low byte.
         if not isinstance(code, int) or code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             raise
-        # The service journal preserves this redacted header even if SQLite
-        # cannot accept the cycle row. It is never ingested as usable capacity.
-        header = {}
-        if stage == "UNIVERSE":
-            header = dict(zip(("started_at", "finished_at", "eligible", "selected", "ok", "failed"), values[:6]))
-        print(json.dumps({"event": "SCANNER_METRICS_DEFERRED", "stage": stage, **header,
-                          "sqlite_errorcode": code,
-                          "sqlite_errorname": getattr(exc, "sqlite_errorname", None),
-                          "observed_at": now_iso(), "persisted": False}),
-              file=sys.stderr, flush=True)
-        return False
+        return _deferred_scanner_metric(stage, values, exc)
     return True
 
 
@@ -4354,6 +4500,7 @@ def run():
 
     iol = iol_primary_enabled()
     sampled_coverage = SampledTradeCoverage() if iol else None
+    previous_scanner_started_at = None
     source_label = "IOL REST" if iol else "PPI Producción"
     auth_component = "IOL_REST_AUTH" if iol else "PPI_PRODUCTION_AUTH"
     market_component = "IOL_REST_MARKETDATA" if iol else "PPI_PRODUCTION_MARKETDATA"
@@ -4409,6 +4556,7 @@ def run():
     next_caucion_ledger_recheck = 0.0
     next_login_at = 0.0
     last_phase = None  # Publicar BOOT_* antes de resolver el calendario.
+    admission_notice_day = None
     activity_reader, activity_after, new_trades = None, None, ()
     startup_watchdog_armed = True
     try:
@@ -4822,8 +4970,10 @@ def run():
                             cedear_window=cedear_window, pair=pair)
                         if iol:
                             entry_options["scanner_receipt"] = dispatch.rows[request_key]
+                        broker_started = time.perf_counter() if iol else None
                         broker.on_quote(q, **entry_options)
                         if iol:
+                            symbol_timings["broker_ms"] = (time.perf_counter() - broker_started) * 1000
                             dispatch.record(request_key, now_iso(), failure_phase,
                                             entry_options["opening_block_reason"] or "PAPER_BROKER_CALLED",
                                             scanner_reason=entry_options["scanner_opening_block_reason"],
@@ -4876,6 +5026,12 @@ def run():
                            "VERDE" if latency < INTERVAL * 500 else "AMARILLO",
                            f"current + book; {source_label} sólo lectura"))
                     last_cycle_pulse = _pulse_observed_progress(store, last_cycle_pulse)
+                    if iol and dispatch.rows[request_key].get("stage") == "PAPER_ENTRY":
+                        # Count the complete service path including the state,
+                        # metric and heartbeat writes. A failed lookup is not
+                        # evidence of how quickly a usable pair can be served.
+                        kind = "position_work_ms" if request_key in opened_identities else "entry_work_ms"
+                        iol_stages.setdefault(kind, []).append((time.perf_counter() - symbol_clock) * 1000)
             if (not iol and not observation_hold and not cycle_session_invalid
                     and os.getenv("POROTA_PPI_DIRECT_REST_RECOVERY") == "1"
                     and last_direct_rest_probe + 60 <= time.monotonic() < cycle_deadline
@@ -4965,6 +5121,7 @@ def run():
                                ("IOL_SESSION_UNVERIFIED" if cycle_session_invalid else
                                 "SCANNER_STOP_REQUESTED" if STOP else DEFERRED if cycle_window_deferred else None))
                 feasibility["paper_family_scan"] = {
+                    "previous_scanner_started_at": previous_scanner_started_at,
                     "source_sha": os.getenv("POROTA_BUILD_SHA"),
                     "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA"),
                     "eligible": (coverage or {}).get("eligible_by_family", {}) if not catalog_read_error else None,
@@ -4981,13 +5138,13 @@ def run():
                     "ws_priority_read": round(ws_elapsed_ms, 3) if ws_elapsed_ms is not None else None,
                     "readiness": round(readiness_ms, 3),
                     "dispatch_setup": round(dispatch_setup_ms, 3),
-                    "stages": {name: {"n": len(values), "p95": round(
+                    "stages": {name: {"n": len(values), "total": round(sum(values), 3), "p95": round(
                         sorted(values)[math.ceil(len(values) * .95) - 1], 3)}
                         for name, values in iol_stages.items()},
                 }
                 feasibility["iol_capacity_cycle"] = cycle_evidence(
                     metrics, capacity_pairs, active_plan.get("iol_rest_budget", {}),
-                    complete=not hold_reason)
+                    complete=not hold_reason, owner_before=iol_metrics, scan=feasibility["paper_family_scan"])
                 receipt = feasibility["iol_capacity_cycle"]
                 equity_dispatch = active_plan.get("iol_shadow_selection")
                 if equity_dispatch:
@@ -5005,27 +5162,34 @@ def run():
                     feasibility["iol_wire_budget"] = metrics["wire_budget"]
                 if metrics and isinstance(metrics.get("trade_coverage"), dict):
                     feasibility["iol_trade_coverage"] = metrics["trade_coverage"]
-            _write_scanner_metrics(store, "UNIVERSE",
-                  (cycle_started, cycle_finished, eligible_total, len(symbols), cycle_ok,
-                   cycle_failures, duration, cursor_before, cursor_after, recommended,
-                   f"Límite={scanner_limit}; foco+rotación; factibilidad={json.dumps(feasibility,sort_keys=True)}"))
+            # Link to the previous actual scan even if its receipt was deferred.
+            previous_scanner_started_at = cycle_started
             if cycle_session_invalid:
+                cause = None
+                if iol:
+                    from rc6_operational_alerts import auth_failure_cause
+                    cause = auth_failure_cause(dispatch.abort_reason, iol_metrics, metrics)
                 _health(store, auth_component, "ROJO",
                         "Sesión del gateway pendiente de recuperación o de nueva conexión local.",
-                        source_label)
+                        source_label, evidence=cause)
             cycle_detail = (f"{cycle_ok}/{len(symbols)} instrumentos actualizados de "
                             f"{eligible_total} elegibles; rotación activa; operaciones solo simuladas.")
             if observation_hold:
                 cycle_detail = f"{observation_hold}: observación sin nuevas aperturas PAPER. " + cycle_detail
             if cycle_session_invalid:
                 cycle_detail = "Login fallo: sesión del gateway pendiente o desconectada. " + cycle_detail
-            store.state(process_state="DEGRADED" if observation_hold or cycle_session_invalid or not cycle_ok else "RUNNING",
+            _write_scanner_metrics(store, "UNIVERSE",
+                  (cycle_started, cycle_finished, eligible_total, len(symbols), cycle_ok,
+                   cycle_failures, duration, cursor_before, cursor_after, recommended,
+                   f"Límite={scanner_limit}; foco+rotación; factibilidad={json.dumps(feasibility,sort_keys=True)}"),
+                  heartbeat=dict(
+                        process_state="DEGRADED" if observation_hold or cycle_session_invalid or not cycle_ok else "RUNNING",
                         session_state="MARKET_OPEN", heartbeat_at=now_iso(),
                         ppi_auth="NOT_ATTEMPTED" if iol else "ERROR" if cycle_session_invalid else "OK",
                         **({"http_allowed": metrics["http_allowed"],
                             "http_blocked": metrics["http_blocked"]} if metrics and not iol else {}),
                         real_orders_sent=0,
-                        detail=cycle_detail)
+                        detail=cycle_detail))
             market_detail = f"{active_plan['catalog_status']} sin consultas de cotización en el ciclo."
             if fresh_observation:
                 market_detail = "Par Current/Book nativo fresco en observación."
@@ -5045,7 +5209,23 @@ def run():
                     market_detail += " " + note
             else:
                 market_state = "VERDE" if cycle_ok or fresh_observation else "ROJO" if cycle_requested else "AMARILLO"
-            _health(store, market_component, market_state, market_detail, source_label, success=market_state == "VERDE")
+            market_cause = None
+            if iol and market_state == "ROJO":
+                from rc6_operational_alerts import market_sample_cause
+                counted, limited = _iol_rate_evidence(iol_metrics, metrics, interruption)
+                market_cause = market_sample_cause(outcomes, iol_metrics, metrics, counted=counted,
+                    limited=limited, measured_at=cycle_finished, checked_at=now_iso())
+            recorded = _health(store, market_component, market_state, market_detail, source_label,
+                               success=market_state == "VERDE", evidence=market_cause)
+            if iol and recorded and market_state == "VERDE":
+                try:
+                    from rc6_operational_alerts import report_admission_recovery
+                    observed = datetime.fromisoformat(now_iso()).astimezone(TZ)
+                    if admission_notice_day != observed.date() and report_admission_recovery(store, observed):
+                        admission_notice_day = observed.date()
+                except Exception as error:
+                    # Loss of optional notification evidence never changes admission or stops EXIT.
+                    print("PAPER_ADMISSION_NOTICE_DEFERRED", type(error).__name__, file=sys.stderr, flush=True)
             _publish_economic_shadow_health(store)
             if cycle_session_invalid:
                 reader.close()

@@ -47,6 +47,43 @@ def init_schema(store):
                  WHEN NEW.event_type='PAPER_EXIT_STATE' THEN 10 ELSE 20 END,
             NEW.event_at,NEW.event_at);
         END;
+
+        -- Native sales also emit an event for each partial fill. Only the
+        -- terminal transaction owns the close, with a distinct key from
+        -- the initial pending message. New trigger, no historical replay.
+        CREATE TRIGGER IF NOT EXISTS paper_events_notify_native_fi_v1 AFTER INSERT ON paper_events
+        WHEN NEW.source='PRODUCTION_PAPER'
+          AND NEW.event_type IN ('FI_NATIVE_PAPER_MARKET_SALE','FI_NATIVE_MATURITY_NO_SELL')
+        BEGIN
+          INSERT OR IGNORE INTO paper_notification_outbox
+            (event_key,kind,body,priority,created_at,next_attempt_at)
+          SELECT 'paper-event:fi-close:' || p.paper_id,
+            CASE WHEN NEW.event_type='FI_NATIVE_PAPER_MARKET_SALE' THEN 'PAPER_FILLED_SELL'
+                 ELSE NEW.event_type END,
+            'POROTA · POSICIÓN PAPER CERRADA · SIN ÓRDENES REALES' || char(10) ||
+            p.symbol || ' · ' || p.asset_class || ' · ' || p.settlement || char(10) ||
+            CASE WHEN EXISTS(SELECT 1 FROM paper_notification_outbox
+                             WHERE event_key='paper-exit:' || p.paper_id AND kind='PAPER_EXIT_STATE')
+                 THEN 'Se resolvió la salida pendiente. ' ELSE '' END ||
+            CASE WHEN NEW.event_type='FI_NATIVE_PAPER_MARKET_SALE'
+                 THEN 'Venta simulada completada. La disponibilidad del dinero depende de la liquidación.'
+                 ELSE 'Vencimiento conciliado con el pago ya registrado. Sin venta ni nuevo crédito.' END ||
+            char(10) || strftime('%d/%m/%Y %H:%M:%S', NEW.event_at, '-3 hours') || ' ART · ' || p.paper_id,
+            20, NEW.event_at, NEW.event_at
+          FROM paper_positions p
+          WHERE p.paper_id=NEW.paper_id AND p.source=NEW.source
+            AND p.status='CLOSED' AND p.closed_at=NEW.event_at
+            AND ((NEW.event_type='FI_NATIVE_PAPER_MARKET_SALE'
+                  AND p.close_reason='FI_PAPER_MARKET_SALE_MODELED_SETTLEMENT'
+                  AND EXISTS(SELECT 1 FROM paper_fi_native_sales s JOIN paper_fills f ON f.id=s.fill_id
+                             WHERE s.paper_id=p.paper_id AND s.applied_at=NEW.event_at
+                               AND f.paper_id=p.paper_id AND f.side='SELL_SIMULATED'
+                               AND f.source=p.source AND f.filled_at=NEW.event_at))
+              OR (NEW.event_type='FI_NATIVE_MATURITY_NO_SELL'
+                  AND p.close_reason='FI_NATIVE_MATURITY_REVIEWED'
+                  AND EXISTS(SELECT 1 FROM paper_fi_native_maturities m
+                             WHERE m.paper_id=p.paper_id AND m.closed_at=NEW.event_at)));
+        END;
         """)
 
 

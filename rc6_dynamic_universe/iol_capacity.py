@@ -47,7 +47,108 @@ def _rate_receipt(wire):
     return receipt
 
 
-def cycle_evidence(metrics, pairs, budget, *, complete):
+def _dispatch_binding(cycle, proof):
+    return digest([proof, *(cycle[key] for key in (
+        "generation", "budget", "complete", "pairs", "wire_attempts", "rate_limited_attempts")),
+        cycle.get(_ASSET_REUSE_COUNTER)])
+
+
+def _local_trade_rejection(row, request):
+    """An exact WS veto before REST is neither a served pair nor a deferred request."""
+    key = row["identity"]
+    return (row["stage"] == "TRADE_REFRESH" and row["scanner_turn"] == "REJECTED"
+            and row["reason"] in ("SUBSCRIPTION_PENDING", "TRADE_OUTSIDE_WINDOW")
+            and row["first_veto"] == row["reason"]
+            and row["priority"] in ("HOT", "WARM", "STRATEGY_HOT", "DISCOVERY")
+            and row["planned_turn"] in ("RECURRING", "SPECIALIZED", "EQUITY_HOT", "OBSERVATION")
+            and isinstance(key, (tuple, list)) and len(key) == 5 and key[2] == "BYMA"
+            and all(isinstance(part, str) and part for part in key)
+            and (key[0], key[1], key[4]) == request
+            # Admit only the pre-read receipt. Reject clocks, pair evidence,
+            # failures from later stages and any broker or EXIT decision.
+            and row.keys() <= {"identity", "request", "priority", "ordinal", "equity_priority",
+                               "read_started", "at", "stage", "reason", "engine", "planned_turn",
+                               "scanner_turn", "first_veto", "budget_cause"})
+
+
+def _dispatch_proof(before, cycle, scan):
+    """Bind service to the owner's actual funding and the exact scanner outcomes.
+
+    A time-boxed batch can finish its useful work before the final REST
+    requests even start. This receipt never marks that scan complete and
+    gives zero credit to its unstarted requests.
+    """
+    from rc6_iol_market_gateway import _scoped_exit_budget
+    from .iol_dispatch import DEFERRED
+
+    try:
+        budget, wire = cycle["budget"], before["wire_budget"]
+        count = _wire_count(before["exit_wire_plan"]["position_count"])
+        protected, scope = _scoped_exit_budget(count, budget["exit_scope_sha256"], before)
+        if (not scope or scope["uncached_exit_calls"] != budget["uncached_exit_calls"]
+                or protected != budget["planned_exit_calls"]
+                or before["session_generation"] != _cycle_owner(cycle)
+                or before["trade_stream_state"] != "SUBSCRIBED"
+                or _wire_count(before["rate_limited_attempts"]) != cycle["rate_limited_attempts"]
+                or wire["cooldown_seconds"] != 0 or wire["capacity_per_minute"] != budget["calls_per_minute"]
+                or wire["reserved_auth"] != budget.get("planned_auth_calls", 1)
+                or wire.get("collector_slots_per_minute", 0) != budget.get("planned_collector_calls", 0)):
+            return None
+        outside = _wire_count(wire["available_non_exit"])
+        room = _wire_count(wire["available_scanner"] if budget.get("planned_collector_calls") else outside)
+        outcomes = scan["outcomes"]
+        release = [scan["source_sha"], scan["source_tree"]]
+        if (not all(fullmatch("[0-9a-f]{40}", sha) for sha in release)
+                or not 0 < len(outcomes) <= budget["scanner_batch_limit"]
+                or not 3 * len(outcomes) <= room <= outside <= wire["capacity_per_minute"]
+                or scan["complete"] is not cycle["complete"]
+                or scan["hold_reason"] != (None if cycle["complete"] else DEFERRED)
+                or scan["interrupted_before_dispatch"] != 0):
+            return None
+        selected, started, fresh = Counter(), Counter(), Counter()
+        requests, served = set(), []
+        deferred = 0
+        for row in outcomes:
+            request = tuple(row["request"])
+            if len(request) != 3 or request in requests or row["stage"] == "NOT_DISPATCHED":
+                return None
+            requests.add(request)
+            selected[request[1]] += 1
+            if row["read_started"] is False:
+                if row["stage"] == "TRADE_REFRESH" and _local_trade_rejection(row, request):
+                    continue
+                if (row["stage"] != "BEFORE_REST" or row["reason"] != DEFERRED
+                        or row["scanner_turn"] != "DEFERRED" or row["priority"] == "OPENED_CRITICAL"
+                        or row.get("fresh_pair")):
+                    return None
+                deferred += 1
+                continue
+            if (row["read_started"] is not True or row["stage"] in ("BEFORE_REST", "TRADE_REFRESH")
+                    or row["scanner_turn"] in ("NOT_DISPATCHED", "DEFERRED") or row["reason"] == DEFERRED):
+                return None
+            started[request[1]] += 1
+            if row.get("fresh_pair") is True:
+                fresh[request[1]] += 1
+                if request[1] in EQUITY_FAMILIES:
+                    key = row["identity"]
+                    if (key[0], key[1], key[4]) != request:
+                        return None
+                    served.append([key, row["trade_at"], row["book_at"], row["quote_at"], cycle["generation"]])
+        reused = (_wire_count(cycle.get(_ASSET_REUSE_COUNTER, 0))
+                  - _wire_count(before.get("wire_usage", {}).get(_ASSET_REUSE_COUNTER, 0)))
+        calls = _wire_count(cycle["wire_attempts"]) - _wire_count(before["wire_attempts"])
+        if (not served or digest(served) != digest(cycle["pairs"])
+                or dict(selected) != scan["selected"] or dict(started) != scan["reads_started"]
+                or dict(fresh) != scan["fresh_pairs"] or (deferred == 0) is not cycle["complete"]
+                or reused < 0 or calls < 3 * len(served) - min(reused, len(served))):
+            return None
+        return {"release": release, "deferred": deferred, "started": sum(started.values()),
+                "scan_digest": digest(scan)}
+    except (KeyError, TypeError, ValueError, IndexError, OverflowError, AttributeError):
+        return None
+
+
+def cycle_evidence(metrics, pairs, budget, *, complete, owner_before=None, scan=None):
     metrics = metrics or {}
     receipt = {"schema": SCHEMA, "complete": complete,
                "provider": metrics.get("provider"), "authenticated": metrics.get("authenticated") is True,
@@ -61,7 +162,30 @@ def cycle_evidence(metrics, pairs, budget, *, complete):
     rate = _rate_receipt(metrics.get("wire_budget"))
     if rate is not None:
         receipt["rate_control"] = rate
+    if owner_before and scan:
+        proof = _dispatch_proof(owner_before, receipt, scan)
+        if proof:
+            receipt["funded_dispatch"] = {**proof, "binding": _dispatch_binding(receipt, proof)}
     return receipt
+
+
+def _check_scan_binding(recorded, item):
+    if "funded_dispatch" in item:
+        proof = item["funded_dispatch"]
+        scan, plan = recorded["paper_family_scan"], recorded["active_plan"]
+        # Even deferred requests consumed an assignment in this funded batch.
+        limit = _wire_count(plan["iol_dispatch_limit"])
+        if (proof["scan_digest"] != digest(scan) or item["budget"] != plan["iol_rest_budget"]
+                or not len(scan["outcomes"]) <= limit <= _wire_count(item["budget"]["scanner_batch_limit"])):
+            raise ValueError("IOL_CAPACITY_CYCLE_UNVERIFIED")
+
+
+def _scanner_follows(scan, previous_start, linked):
+    # A missing SQLite row leaves no id gap and fast cycles may still fit
+    # the cadence. The actual predecessor is bound to the family scan digest.
+    return (previous_start is None
+            or not linked and "previous_scanner_started_at" not in scan
+            or scan.get("previous_scanner_started_at") == previous_start)
 
 
 def read_cycles(connection, *, through=None):
@@ -72,10 +196,12 @@ def read_cycles(connection, *, through=None):
         FROM universe_cycle_metrics WHERE (? IS NULL OR julianday(finished_at) <= julianday(?))
         ORDER BY id DESC LIMIT ?""", (cutoff, cutoff, _CYCLE_COUNT)).fetchall()
     cycles = []
+    linked = False
     for started, finished, detail in reversed(rows):
         try:
             recorded = json.loads(detail[detail.index("{"):])
             item = recorded.get("iol_capacity_cycle", {})
+            _check_scan_binding(recorded, item)
             # Release #245 recorded the full rate transition in the same SQLite
             # row as its compact end-of-cycle owner receipt.
             rate = _rate_receipt(recorded.get("iol_wire_budget"))
@@ -85,8 +211,12 @@ def read_cycles(connection, *, through=None):
                         or any(rate.get(key) != value for key, value in compact.items())):
                     raise ValueError("IOL_CAPACITY_RATE_CONTROL_UNVERIFIED")
                 item = {**item, "rate_control": rate}
+            scan = recorded.get("paper_family_scan", {})
+            if cycles and not _scanner_follows(scan, cycles[-1].get("started_at"), linked):
+                cycles.clear()  # Warm up again after a restart or deferred receipt.
+            linked = linked or "previous_scanner_started_at" in scan
             cycles.append({**item, "started_at": started, "finished_at": finished})
-        except (ValueError, TypeError, AttributeError):
+        except (ValueError, TypeError, AttributeError, KeyError):
             cycles.append({})
     return cycles
 
@@ -100,9 +230,11 @@ def measured_dispatch(rows, *, engine, source_sha, source_tree, now):
     try:
         if not all(fullmatch("[0-9a-f]{40}", s) for s in (source_sha, source_tree)):
             return missing
-        previous = generation = None
+        previous = generation = previous_start = None
+        linked = False
         records = []
         for start, end, raw in rows:
+            raw_start = start
             start, end = stamp(start), stamp(end)
             if (not start <= end <= now or (now - end).total_seconds() > (_CYCLE_COUNT + 1)*CADENCE_SECONDS
                     or (previous is not None and (previous > start or (start-previous).total_seconds() > CADENCE_SECONDS))
@@ -114,11 +246,19 @@ def measured_dispatch(rows, *, engine, source_sha, source_tree, now):
             limits = {}
             if engine == "SCANNER":
                 scan = payload["paper_family_scan"]
+                if not _scanner_follows(scan, previous_start, linked):
+                    return missing
+                previous_start = raw_start
+                linked = linked or "previous_scanner_started_at" in scan
                 capacity = payload["iol_capacity_cycle"]
                 owner = _cycle_owner(capacity)
-                if not all(x is True for x in (scan["complete"], capacity["complete"],
-                                               capacity["authenticated"], capacity["subscribed"])):
+                if (scan["complete"] is not capacity["complete"]
+                        or capacity["authenticated"] is not True or capacity["subscribed"] is not True):
                     return missing
+                _check_scan_binding(payload, capacity)
+                _, deferred = _window_service([capacity])
+                if deferred:
+                    limits["deferred_before_rest"] = deferred
                 budget = _wire_count(capacity["budget"]["scanner_batch_limit"])
                 outcomes = scan["outcomes"]
                 plan = payload.get("active_plan", {})
@@ -129,10 +269,10 @@ def measured_dispatch(rows, *, engine, source_sha, source_tree, now):
                     dispatch_limit = _wire_count(plan["iol_dispatch_limit"])
                     if not (plan["iol_rest_budget"] == wire and len(outcomes) <= dispatch_limit <= budget):
                         return missing
-                    limits = {"dispatch_limit": dispatch_limit,
-                              "planned_exit_calls": _wire_count(wire["planned_exit_calls"]),
-                              "planned_auth_calls": _wire_count(wire.get("planned_auth_calls", 1)),
-                              "planned_collector_calls": _wire_count(wire.get("planned_collector_calls", 0))}
+                    limits.update(dispatch_limit=dispatch_limit,
+                                  planned_exit_calls=_wire_count(wire["planned_exit_calls"]),
+                                  planned_auth_calls=_wire_count(wire.get("planned_auth_calls", 1)),
+                                  planned_collector_calls=_wire_count(wire.get("planned_collector_calls", 0)))
                 if len({tuple(item["request"]) for item in outcomes}) != len(outcomes):
                     return missing
                 dispatch = capacity.get("equity_dispatch") or {}
@@ -320,6 +460,33 @@ def _policy_basis(config):
     return policy
 
 
+def _service_policy(config):
+    """Comparable throughput only. The published plan retains its exact EXIT binding."""
+    policy = _policy_basis(config)
+    policy["budget"] = {k: v for k, v in policy["budget"].items()
+                        if k not in {"exit_scope_sha256", "uncached_exit_calls"}}
+    return policy
+
+
+def _window_service(cycles):
+    sources, deferred = [], 0
+    for cycle in cycles:
+        if "funded_dispatch" not in cycle:
+            if cycle["complete"] is not True:
+                raise ValueError("IOL_CAPACITY_CYCLE_UNVERIFIED")
+            continue
+        proof = dict(cycle["funded_dispatch"])
+        if (proof.pop("binding") != _dispatch_binding(cycle, proof)
+                or _wire_count(proof["started"]) < len(cycle["pairs"])
+                or (_wire_count(proof["deferred"]) == 0) is not cycle["complete"]):
+            raise ValueError("IOL_CAPACITY_CYCLE_UNVERIFIED")
+        sources.append(proof["release"])
+        deferred += proof["deferred"]
+    if sources and any(release != sources[0] for release in sources):
+        raise ValueError("IOL_CAPACITY_CYCLE_UNVERIFIED")
+    return len(sources) == len(cycles), deferred
+
+
 def _pair_clocks(cycle, generation, start, end):
     pairs = {}
     for identity, trade, book, received, owner in cycle["pairs"]:
@@ -413,7 +580,12 @@ def safe_iol_capacity(cycles, *, as_of):
             raise ValueError("IOL_CAPACITY_WARMING")
         config = _configuration(cycles[-1])
         generation = config["generation"]
-        policy = _policy_basis(config)
+        # Compare only *served* throughput across verified EXIT changes.
+        # Neither a cached EXIT lease nor an opening grant crosses portfolios.
+        bound, deferred = _window_service(cycles)
+        basis = _service_policy if bound else _policy_basis
+        policy = basis(config)
+        changes = 0
         previous_start, previous_end, previous_wire, previous_reuses = None, None, None, None
         no_rate_limits = _wire_count(cycles[0]["rate_limited_attempts"])
         sustained = None
@@ -425,10 +597,11 @@ def safe_iol_capacity(cycles, *, as_of):
         max_gap = 0
         for cycle in cycles:
             current = _configuration(cycle)
-            if (_policy_basis(current) != policy or (previous_config is not None and not _follows(previous_config, current))
-                    or cycle["complete"] is not True
+            if (basis(current) != policy or (previous_config is not None and not _follows(previous_config, current))
                     or cycle["authenticated"] is not True or cycle["subscribed"] is not True):
                 raise ValueError("IOL_CAPACITY_CYCLE_UNVERIFIED")
+            if previous_config and bound:
+                changes += current["budget"]["exit_scope_sha256"] != previous_config["budget"]["exit_scope_sha256"]
             previous_config = current
             common_limit = min(common_limit, current["funded_batch_limit"])
             start, end = stamp(cycle["started_at"]), stamp(cycle["finished_at"])
@@ -474,6 +647,19 @@ def safe_iol_capacity(cycles, *, as_of):
         fresh = sorted(key for key, clocks in last_pair.items()
                        if all(0 <= (now - clock).total_seconds() <= FRESH_SECONDS for clock in clocks))
         verified_pairs = min(distinct_counts)
+        if changes:
+            # Size against the largest cold EXIT demand even in the slowest
+            # of the three windows. Dispatch still rechecks the latest scope.
+            cold = max(c["budget"]["uncached_exit_calls"] for c in cycles)
+            for cycle in cycles:
+                b = cycle["budget"]
+                rate = cycle.get("rate_control") or {}
+                calls = min(b["calls_per_minute"], rate.get("capacity_per_minute", b["calls_per_minute"]))
+                room = calls - cold - b.get("planned_auth_calls", 1) - b.get("planned_collector_calls", 0)
+                common_limit = min(common_limit, max(0, room) // (3 * b["batches_per_minute"]))
+            observation.update(exit_scope_changes=changes, protected_uncached_exit_calls=cold)
+        if deferred:
+            observation.update(serviced_cycles=len(cycles), deferred_before_rest=deferred)
         observation.update(funded_batch_limit=common_limit, sustained_pair_count=len(sustained),
                            distinct_pairs_per_cycle=distinct_counts, fresh_measured_identities=len(fresh))
         if common_limit == 0:
@@ -501,9 +687,9 @@ def safe_iol_capacity(cycles, *, as_of):
             raise ValueError("IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS")
         result.update(status="SHADOW_RECOMMENDATION", safe_limit=safe,
                       slots_by_endpoint={name: safe for name in ("current", "book", "intraday")},
-                      shared_global_slots=safe, configuration_fingerprint=digest(policy),
+                      shared_global_slots=safe, configuration_fingerprint=digest(_policy_basis(config)),
                       evidence_digest=digest(cycles), generated_at=previous_end.isoformat(),
-                      expires_at=expires.isoformat(), completed_cycles=len(cycles),
+                      expires_at=expires.isoformat(), completed_cycles=observation["completed_cycles"],
                       max_cycle_gap_seconds=max_gap, measured_identities=fresh,
                       measured_clocks={digest(key): [clock.isoformat() for clock in last_pair[key]]
                                        for key in fresh})
@@ -675,11 +861,17 @@ def valid_sampling_pair(proof, key, capacity, at):
     try:
         clocks = proof["clocks"]
         missing = proof["missing_preopen"]
+        if proof.get("observation_only") is True:
+            trades = list(map(stamp, proof["observed_trade_clocks"]))
+            if (len(trades) < DEFAULT_CONFIG["min_observations"] or sorted(set(trades)) != trades
+                    or trades[0] < at - timedelta(minutes=DEFAULT_CONFIG["anomaly_window_minutes"])
+                    or trades[-1] != stamp(clocks[0])):
+                return False
         return (isinstance(missing, list) and bool(missing) and set(missing) <= _MISSING_PREOPEN
                 and number(proof["spread_bps"]) <= DEFAULT_CONFIG["max_spread_bps"]
                 and len(clocks) == 3 and clocks == capacity["measured_clocks"][digest(key)]
                 and all(0 <= (at - stamp(clock)).total_seconds() <= FRESH_SECONDS for clock in clocks))
-    except (KeyError, TypeError, ValueError, OverflowError):
+    except (KeyError, TypeError, ValueError, OverflowError, IndexError, AttributeError):
         return False
 
 
@@ -687,6 +879,9 @@ def _sampling_eligible(row, capacity, at):
     pipeline = row["pipeline"]
     if pipeline.get("STRATEGY_ELIGIBLE") is not True:
         return False
+    if (row.get("iol_sampling_pair") or {}).get("observation_only") is True:
+        if row.get("state") != "WARM" or pipeline.get("TRADEABLE") is not False or pipeline.get("SIGNAL_READY"):
+            return False
     if pipeline.get("TRADEABLE") is True:
         return True
     return (pipeline.get("TRADEABLE") is False and pipeline.get("CATALOG_READY") is True
@@ -746,7 +941,8 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
         measured = set(map(tuple, capacity["measured_identities"]))
         cold = set(map(tuple, plan["cold"]))
         pinned = {request for request in symbols if request in opened}
-        turns = (plan.get("iol_mature_turn"), (plan.get("iol_specialized_turn") or {}).get("planned"))
+        specialized = plan.get("iol_specialized_turn") or {}
+        turns = (plan.get("iol_mature_turn"), specialized.get("planned"), specialized.get("then"))
         urgent = pinned | {tuple(turn) for turn in turns if turn}
         urgent.update(map(tuple, plan.get("iol_specialized_openings", ())))
         opening = set(map(tuple, plan["opening_identities"]))

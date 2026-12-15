@@ -374,13 +374,19 @@ class SampleMaterializer:
                 c.execute('DELETE FROM candle_dirty WHERE series_id=? AND bar_start=?',
                           (series.key,pending['bar_start']))
             more=c.execute('SELECT 1 FROM market_snapshots WHERE id>? LIMIT 1',(cursor,)).fetchone()
-            pending=c.execute('SELECT 1 FROM candle_dirty WHERE bar_end<=? LIMIT 1',(now,)).fetchone()
+            # The same snapshot tells a live worker when the first pending
+            # bar becomes due. A replay retains its explicit observation cut.
+            next_end=c.execute('SELECT MIN(bar_end) FROM candle_dirty').fetchone()[0]
+            pending=next_end is not None and next_end<=now
             state='BACKLOG' if more or pending else 'RUNNING'
             c.execute('''INSERT INTO candle_worker_state VALUES(1,?,?,?,?)
               ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor,heartbeat_at=excluded.heartbeat_at,
                 state=excluded.state,detail=excluded.detail''',
               (cursor,now,state,f'{accepted} lecturas aceptadas; {rejected} rechazadas; {written} versiones'))
-        return {'cursor':cursor,'accepted':accepted,'rejected':rejected,'versions':written,'state':state}
+        result={'cursor':cursor,'accepted':accepted,'rejected':rejected,'versions':written,'state':state}
+        if clock_fn is not None and next_end is not None:
+            result['next_bar_end']=next_end
+        return result
 
 
 def archive_raw(c,*,origin,row_key,payload,recorded_at,quality='UNVERIFIED'):
@@ -528,14 +534,28 @@ def migrate_legacy(source_path,store,*,recorded_at,batch_size=500):
     return result
 
 
+def _live_candle_wait(result, completed_at, caught_up_once):
+    """Wake at a known close, with at most one immediate follow-up per batch."""
+    if 'next_bar_end' not in result:
+        return result.get('next_poll_seconds', 2)
+    seconds = (aware_datetime(result['next_bar_end']) - aware_datetime(completed_at)).total_seconds()
+    if seconds <= 0:
+        # Release the writer between batches. Do not spin on a stuck series.
+        return 2 if caught_up_once else 0
+    return min(2, seconds)
+
+
 def run_worker(store,stop,*,clock_fn):
     worker=SampleMaterializer(store)
+    caught_up_once = False
     try:
         while not stop.is_set():
             wait_seconds = 2
             try:
                 result = worker.tick(clock_fn(), clock_fn=clock_fn)
-                wait_seconds = result.get('next_poll_seconds', wait_seconds)
+                wait_seconds = _live_candle_wait(result, clock_fn() if 'next_bar_end' in result else None,
+                                                 caught_up_once)
+                caught_up_once = wait_seconds == 0 and 'next_bar_end' in result
                 if 'next_poll_seconds' in result and not stop.is_set():
                     # Only a verified empty, closed-market poll has spare
                     # time. Finish the existing archive in bounded batches.

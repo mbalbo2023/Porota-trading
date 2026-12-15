@@ -87,6 +87,7 @@ REASONS = {
     "FI_SHADOW_PROVIDER_FLOW_ROWS_UNAVAILABLE_OR_MISMATCHED": "Faltan flujos de pago o las filas de los recibos difieren.",
     "FI_SHADOW_PROVIDER_TERMINAL_PRINCIPAL_RESIDUAL_MISMATCH": "El capital al vencimiento difiere del residual acreditado.",
     "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED": "Falta un cronograma de pagos por valor nominal para esta especie.",
+    "FI_SHADOW_PROVIDER_CER_PAYMENT_UNVERIFIED": "Falta conciliar el capital ajustado por CER. El valor técnico actual es una estimación del pago.",
     "FI_SHADOW_IOL_PROJECTION_NOT_FOUND": "IOL devolvió sin proyección de flujos para esta especie.",
     "FI_SHADOW_IOL_ONE_NOMINAL_UNAVAILABLE": "IOL no aportó la simulación de un nominal para conciliar los pagos.",
     "FI_SHADOW_IOL_PRINCIPAL_RESIDUAL_MISMATCH": "La suma de las amortizaciones difiere del capital residual informado.",

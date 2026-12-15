@@ -49,8 +49,10 @@ def catalog(path, size=1):
 
 def test_new_identity_and_terms_are_mandatory_runtime_inputs():
     from scripts.porota_validate_deploy_artifact import is_runtime_relevant
+    from rc6_shadow_runtime import debt_execution as debt
     assert is_runtime_relevant("POROTA_SECTOR_IDENTITIES_V2.json")
-    assert is_runtime_relevant("rc6_shadow_runtime/debt_schedule_coverage_20261213.json")
+    for path, _ in debt.SUPPLEMENTS:
+        assert is_runtime_relevant("rc6_shadow_runtime/" + path.name)
 
 
 def test_all_keys_including_distinct_times_ambiguous_and_non_ohlcv(tmp_path):

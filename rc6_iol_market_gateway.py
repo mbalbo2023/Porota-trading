@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from hashlib import sha256
+import logging
 from math import ceil, inf
 import os
 from pathlib import Path
@@ -29,7 +30,9 @@ from rc6_ppi_option_contract_policy import BYMA_OPTION_REFERENCE_LOTS
 from rc6_iol_market_data import (
     IOLMarketReader, MARKETS, SPOT, TERMS, iol_trade_stream_key, read_iol_market_payload, validate_asset_identity,
 )
-from rc6_iol_trade_stream import MAX_CONNECTIONS, MAX_TRADES, TRADE_EVIDENCE, TRADE_STATUS, WINDOW_BUCKETS, matched_trade
+from rc6_iol_trade_stream import (
+    IOLTradeStreamPool, MAX_CONNECTIONS, MAX_TRADES, TRADE_EVIDENCE, TRADE_STATUS, WINDOW_BUCKETS, matched_trade,
+)
 from rc6_iol_daily_bar import normalization_diagnostic, valid_normalization_diagnostic
 from rc6_ppi_shared_feed import (
     NATIVE_RPC_WAIT_SECONDS, ReadOnlyUnixFeedClient, ReadOnlyUnixFeedServer,
@@ -94,6 +97,15 @@ _REASON = re.compile(r"IOL_[A-Z0-9_]{1,100}\Z")
 DAILY_RATE_CAUSES = frozenset({"CIRCUIT_OPEN", "RESERVED_CAPACITY", "MINUTE_BUDGET",
                                "PACING_WAIT", "ADMISSION_RECHECK"})
 PROFILE_ENV = "POROTA_RC6_MARKET_PROVIDER"
+_IPC_OPERATIONS = frozenset({
+    "owner_status", "iol_exit_status", "register_client", "iol_market_read", "iol_scheduled_reference",
+    "iol_prepare_trades", "iol_trade_coverage", "iol_recent_trades", "iol_scalping_trades",
+    "iol_trade_activity", "iol_native_sale_book2",
+})
+
+
+class IOLExitStatusUnavailable(SharedFeedUnavailable):
+    """Only a lost local EXIT status probe. No provider read can be in that RPC."""
 
 
 def _fi_book_rejection(error):
@@ -360,6 +372,9 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         # attempt time so a previous rate cannot evict still-active EXIT reads.
         self._wire = deque()
         self._wire_lock = Lock()
+        self._ipc_lock = Lock()
+        self._peer_closed = Counter()
+        self._peer_closed_max_ms = {}
         self._wire_consumer = None
         self._fi_assets = {}
         self._fi_exit_books = deque(maxlen=SALE_BOOK_RETENTION)
@@ -368,7 +383,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._generation = token_hex(32)
         super().__init__(None, socket_path=socket_path, supervisor_pid=supervisor_pid,
-                         native_acquirer=self._capture, owner_status=self._status)
+                         native_acquirer=self._capture, owner_status=partial(self._status, include_coverage=True))
 
     @property
     def allowed(self):
@@ -510,7 +525,24 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         return (collector_slots, max(0, collector_slots - used["collector"]),
                 max(0, entry_slots - collector_slots - used["scanner"] - used_outside_entries))
 
-    def _status(self):
+    def _observe_disconnected_peer(self, operation, elapsed_ms):
+        # A fixed vocabulary bounds memory. Never store the request or peer.
+        if type(operation) is not str or operation not in _IPC_OPERATIONS:
+            operation = "other"
+        with self._ipc_lock:
+            self._peer_closed[operation] += 1
+            self._peer_closed_max_ms[operation] = max(elapsed_ms, self._peer_closed_max_ms.get(operation, 0))
+            count = self._peer_closed[operation]
+        if count & (count - 1) == 0:
+            logging.getLogger(__name__).warning(
+                "IOL_IPC_PEER_CLOSED op=%s elapsed_ms=%d count=%d", operation, elapsed_ms, count)
+
+    def _owner_identity(self):
+        return {"state": "OPEN", "provider": "IOL_REST", "wire_budget_attached": True,
+                "owner_pid": os.getpid(), "session_generation": self._generation,
+                "authenticated": self._rest.session_current}
+
+    def _status(self, *, include_coverage=False):
         scope = self._scope
         planned = self._exit_wire_plan(scope)
         exit_reserve, auth_reserve = self._wire_reserves(scope, planned)
@@ -519,11 +551,18 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if collector_slots:
             budget.update(collector_slots_per_minute=collector_slots,
                           available_scanner=max(0, budget["available_non_exit"] - collector_left))
-        return {"state": "OPEN", "provider": "IOL_REST", "wire_budget_attached": True,
-                "owner_pid": os.getpid(), "session_generation": self._generation,
-                "authenticated": self._rest.session_current,
+        coverage = self._trade_pool_metrics() if include_coverage else None
+        if include_coverage and isinstance(self.trade_stream, IOLTradeStreamPool):
+            # Same rule as IOLTradeStreamPool.state. The counts and state must
+            # describe one set of current ACKs, without reacquiring every lock.
+            stream_state = ("SUBSCRIBED" if coverage["continuous_subscribed"] or coverage["rotating_subscribed"]
+                            else coverage["pool_state"])
+        else:
+            stream_state = self.trade_stream.state if self.trade_stream else "NOT_CONFIGURED"
+        return {**self._owner_identity(),
+                **({"trade_coverage": coverage} if include_coverage else {}),
                 "trade_stream_configured": self.trade_stream is not None,
-                "trade_stream_state": self.trade_stream.state if self.trade_stream else "NOT_CONFIGURED",
+                "trade_stream_state": stream_state,
                 "wire_attempts": self._rest.governor.calls_total,
                 "rate_limited_attempts": self._rest.governor.calls_429,
                 "catalog_scope_state": scope.state, "catalog_scope_revision": scope.revision,
@@ -1397,6 +1436,14 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if not isinstance(request, dict):
             return self._response("IOL_GATEWAY_REQUEST_DENIED")
         operation = request.get("op")
+        if operation == "iol_exit_status":
+            # A fresh control-plane check for the registered EXIT reader only.
+            # No ranking, catalogue work, provider access or cached session.
+            if (set(request) != {"op"} or peer_pid is None or not self._role_permitted("exit_reader", peer_pid)):
+                return {"schema": self.control_schema, "state": "IOL_GATEWAY_UNREGISTERED_CLIENT",
+                        "owner_pid": os.getpid()}
+            return {"schema": self.control_schema, **self._owner_identity(),
+                    "registered_clients": self.role_registry_status()}
         if operation in ("iol_prepare_trades", "iol_trade_coverage"):
             try:
                 identities = self._trade_request(request, peer_pid)
@@ -1426,7 +1473,16 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             result = super().dispatch(request, peer_pid=peer_pid)
             if operation == "owner_status" and result.get("provider") == "IOL_REST":
                 result["wire_usage"] = self._wire_usage()
-                result["trade_coverage"] = self._trade_pool_metrics()
+                # Numeric bounds from the last successful local grant only.
+                # No authority, access material, absolute times or identities.
+                window = getattr(self._rest, "access_window", None)
+                if isinstance(window, dict):
+                    result["access_window"] = {key: window[key] for key in (
+                        "limit_s", "renew_after_s", "relative_over_cap", "absolute")
+                        if type(window.get(key)) in (bool, int)}
+                with self._ipc_lock:
+                    result["local_ipc"] = {"peer_closed": dict(self._peer_closed),
+                                           "peer_closed_max_ms": dict(self._peer_closed_max_ms)}
             return result
         if operation != "iol_market_read" or set(request) != REQUEST_FIELDS:
             return self._response("IOL_GATEWAY_REQUEST_DENIED")
@@ -1455,6 +1511,23 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
     def _owner_status_matches_provider(self, response):
         return (response.get("provider") == "IOL_REST" and
                 response.get("wire_budget_attached") is True)
+
+    def exit_status(self):
+        if self._pinned_owner is None:
+            raise SharedFeedUnavailable("IOL_GATEWAY_OWNER_NOT_PINNED")
+        try:
+            status = self._checked_owner_status("iol_exit_status")
+        except SharedFeedUnavailable as exc:
+            if str(exc) == "PPI_GATEWAY_UNAVAILABLE":
+                raise IOLExitStatusUnavailable("IOL_EXIT_STATUS_IPC_UNAVAILABLE") from exc
+            raise
+        pid = os.getpid()
+        tick = ReadOnlyUnixFeedServer.process_starttime(pid)
+        clients = status.get("registered_clients")
+        if (tick is None or not isinstance(clients, dict)
+                or clients.get("exit_reader") != {"pid": pid, "proc_starttime": tick}):
+            raise SharedFeedUnavailable("IOL_GATEWAY_UNREGISTERED_CLIENT")
+        return status
 
     def _scanner_trade_query(self, operation, *, consumer="scanner", **fields):
         if self._pinned_owner is None:
@@ -1730,6 +1803,11 @@ class IOLGatewayMarketReader:
     def metrics(self):
         return self.client.owner_status()
 
+    def exit_status(self):
+        if self.consumer != "exit_reader":
+            raise IOLRestError("IOL_GATEWAY_ROLE_SCOPE_DENIED")
+        return self.client.exit_status()
+
     def close(self):
         # Every RPC opens its own bounded socket. There is no provider session
         # on this side of the transport.
@@ -1762,6 +1840,26 @@ def _repo_read_cause(stage, error):
     reason = ("AUTH" if code in (401, 403) else "RATE_LIMIT" if code == 429 else
               "SERVER" if type(code) is int and 500 <= code <= 599 else "UNVERIFIED")
     return stage + "_" + reason
+
+
+def _valid_repo_comparison(value):
+    """Allow only bounded counts, difference labels and the parsed-level digest."""
+    if not isinstance(value, dict) or set(value) != {
+            "rows", "bid_count", "ask_count", "bid_diff", "ask_diff", "parsed_rows_sha256"}:
+        return False
+    rows = value["rows"]
+    digest = value["parsed_rows_sha256"]
+    if (type(rows) is not int or not 2 <= rows <= 1_048_576
+            or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+        return False
+    for side in ("bid", "ask"):
+        count, labels = value[side + "_count"], value[side + "_diff"]
+        if (type(count) is not int or not 0 <= count <= rows or not isinstance(labels, list)
+                or len(labels) > 4 or (labels and count < 2)
+                or any(label not in ("RATE", "AMOUNT", "OTHER", "NUMERIC_TYPE") for label in labels)
+                or labels != sorted(set(labels))):
+            return False
+    return bool(value["bid_diff"] or value["ask_diff"])
 
 
 class IOLGatewayReferenceClient(IOLGatewayClient):
@@ -1805,12 +1903,16 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
                     continue  # A vanished tenor does not void the other exact books.
                 finally:
                     attempt["checked_at"] = datetime.now(timezone.utc).isoformat()
+                comparison = result.get("first_level_comparison")
+                if _valid_repo_comparison(comparison):
+                    attempt["first_level_comparison"] = comparison
                 if rate is not None:
                     rates.append(rate)
                     sides = rate.get("provider_book_sides") or {}
                     attempt.update(status="BOOK_REFERENCE", term_id=rate.get("term_id"),
                                    due_date=rate.get("due_date"), bid="bid" in sides, ask="ask" in sides)
-                    if result.get("first_level_resolution") in ("SEPARATE_SIDES", "REPEATED_LEVEL"):
+                    if result.get("first_level_resolution") in (
+                            "SEPARATE_SIDES", "REPEATED_LEVEL", "REPEATED_NUMERIC_LEVEL"):
                         attempt["first_level_resolution"] = result["first_level_resolution"]
                     elif result.get("first_level_resolution") is None and rate.get("book_position") == 1:
                         attempt["first_level_resolution"] = "SINGLE_LEVEL"
@@ -1821,7 +1923,7 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
                             "REPO_FIRST_LEVEL_METADATA_CONFLICT", "REPO_FIRST_LEVEL_INCOMPLETE",
                             "REPO_FIRST_LEVEL_BID_CONFLICT", "REPO_FIRST_LEVEL_ASK_CONFLICT",
                             "REPO_FIRST_LEVEL_MISSING", "REPO_IDENTITY_MISMATCH", "REPO_MATURITY_INVALID",
-                            "REPO_MATURITY_MISMATCH", "REPO_NO_POSITIVE_RATE_AND_AMOUNT"):
+                            "REPO_MATURITY_MISMATCH", "REPO_NO_POSITIVE_RATE_AND_AMOUNT", "REPO_CROSSED_BID_ASK"):
                         attempt["book_reason"] = result["book_reason"]
             if rates:
                 return {"rates": rates}

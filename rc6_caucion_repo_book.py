@@ -260,7 +260,8 @@ def _native_reference_offers(store, connection, at):
                 if (type(days) is not int or not 1 <= days <= 90 or type(term_id) is not int or term_id <= 0
                         or ids[term_id] != 1 or tenors[days] != 1 or row.get("transport") != "IOL_REST"
                         or row.get("reference_only") is not True or row.get("currency") != "ARS"
-                        or row.get("side") != "COLOCADORA" or row.get("book_position") != 1):
+                        or row.get("side") != "COLOCADORA" or type(row.get("book_position")) is not int
+                        or row["book_position"] != 1):
                     raise ValueError("IOL_REPO_REFERENCE_IDENTITY_UNVERIFIED")
                 ticker = "PESOS" + str(days)
                 key = (ticker, "CAUCIONES", "BYMA", "ARS", "INMEDIATA")
@@ -275,13 +276,32 @@ def _native_reference_offers(store, connection, at):
                 if (due != theoretical_liquidity_date(start, ticker) or (due - start).days != days
                         or not es_dia_habil_operativo(start) or not es_dia_habil_operativo(due)):
                     raise ValueError("IOL_REPO_REFERENCE_MATURITY_UNVERIFIED")
-                bid = row.get("provider_book_sides", {}).get("bid", {})
+                sides = row.get("provider_book_sides", {})
+                if "first_level_comparison" in row:
+                    # Only repeated levels with the same sides and equal
+                    # economics can carry comparison metadata into an offer.
+                    # A valid conflict diagnostic is never a usable quote.
+                    from rc6_iol_market_gateway import _valid_repo_comparison
+                    proof = row["first_level_comparison"]
+                    if (not _valid_repo_comparison(proof) or not isinstance(sides, dict)
+                            or set(sides) not in ({"bid"}, {"bid", "ask"})
+                            or any(not isinstance(level, dict) for level in sides.values())
+                            or any(proof[side + "_count"] != (proof["rows"] if side in sides else 0)
+                                   or proof[side + "_diff"] not in ([], ["NUMERIC_TYPE"])
+                                   for side in ("bid", "ask"))):
+                        raise ValueError("IOL_REPO_REFERENCE_COMPARISON_UNVERIFIED")
+                bid = sides.get("bid", {})
                 rate = decimal_value(bid.get("rate"), "repo rate", positive=True)
                 amount = decimal_value(bid.get("amount"), "repo amount", positive=True)
                 minimum = decimal_value(row.get("minimum_amount"), "repo minimum", positive=True)
                 if (decimal_value(row.get("tna"), "repo rate", positive=True) != rate
                         or decimal_value(row.get("available_amount"), "repo amount", positive=True) != amount):
                     raise ValueError("IOL_REPO_REFERENCE_BID_CONFLICT")
+                ask = row["provider_book_sides"].get("ask")
+                if ask is not None:
+                    decimal_value(ask.get("amount"), "repo ask amount", positive=True)
+                    if rate > decimal_value(ask.get("rate"), "repo ask rate", positive=True):
+                        raise ValueError("IOL_REPO_REFERENCE_CROSSED")
                 reason = _catalog_reason(connection, key, at=at, pending=pending)
                 if reason:
                     raise ValueError(reason)

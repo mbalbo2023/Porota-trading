@@ -1,6 +1,11 @@
 """Clock and freshness contract for the existing RC6 systemd export."""
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import os
+from pathlib import Path
 import re
+import stat
+from zoneinfo import ZoneInfo
 
 INTERVAL_SECONDS = 5 * 60
 ACCURACY_SECONDS = 15
@@ -64,16 +69,47 @@ def scheduled_export_published(row, captured):
                 and 0 <= (captured - started).total_seconds() <= INTERVAL_SECONDS)
 
 
+def observation_calendar(day):
+    """Bound the 05-Dec Market Watch review to its exact 2026 calendar.
+
+    This module is staged separately on the host. Keep calendar resolution
+    local and lazy so an incomplete checkout cannot disable the full export.
+    No market admission or source-session contract consumes this review.
+    """
+    if type(day) is not date or day.year != 2026:
+        return None
+    path = Path(__file__).with_name("ak_byma_calendar.py")
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            meta = os.fstat(source.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_size > 65536:
+                return None
+            raw = source.read(65537)
+        blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes(1) + raw).hexdigest()
+        if len(raw) != meta.st_size or blob != "add88988456ba8d327c0a239d1172a9a45b36bc2":
+            return None
+        import ak_byma_calendar as calendar
+        if (Path(calendar.__file__).absolute() != path.absolute() or day.year not in calendar.ANIOS_AUDITADOS
+                or calendar.FUENTE_OFICIAL != "https://www.byma.com.ar/mercado/calendario-bursatil"
+                or calendar.CALENDARIO_ACTUALIZADO_EL != date(2026, 10, 14)):
+            return None
+        review = date(2026, 12, 5)
+        audited = review if day >= review else calendar.CALENDARIO_ACTUALIZADO_EL
+        return calendar if 0 <= (day - audited).days <= 60 else None
+    except (AttributeError, ImportError, OSError, TypeError, ValueError):
+        return None
+
+
 def snapshot_phase(now):
     if now.tzinfo is None:
         return "UNKNOWN"
-    try:
-        import ak_byma_calendar as calendar
-        from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
-    except ImportError:
+    day = now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).date()
+    if observation_calendar(day) is None:
         return "UNKNOWN"
-    day = now.astimezone(TZ).date()
-    if day.year not in calendar.ANIOS_AUDITADOS or not 0 <= (day - calendar.CALENDARIO_ACTUALIZADO_EL).days <= 60:
+    try:
+        from co_market_sessions_hf6 import byma_paper_spot_phase
+    except ImportError:
         return "UNKNOWN"
     return byma_paper_spot_phase(now)
 

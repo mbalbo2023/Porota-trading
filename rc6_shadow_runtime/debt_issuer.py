@@ -13,20 +13,23 @@ from co_market_sessions_hf6 import TZ
 
 ISSUER_FILE = Path(__file__).with_name("debt_issuer_terms_20261212.json")
 ISSUER_SHA256 = "9d5a33b1b39041be4f57a00bb35c6439b1b4f1077bdb7b54eff79cfb17831c8e"
-_TREASURY_KEY = ("S26F7", "LETRAS", "BYMA", "ARS", "A-24HS")
+DEC15_FILE = Path(__file__).with_name("debt_issuer_terms_20261215.json")
+DEC15_SHA256 = "18e71e64678c3fe8bfca737607068cc89513add437bf521c2dfef0af93c3a514"
+_TREASURY_KEYS = frozenset((symbol, "LETRAS", "BYMA", "ARS", "A-24HS") for symbol in ("S26F7", "S29E7"))
 
 
 @lru_cache(maxsize=1)
 def _registry():
-    raw = ISSUER_FILE.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != ISSUER_SHA256:
-        raise ValueError("FI_SHADOW_ISSUER_REFERENCE_DIGEST")
     terms = {}
-    for row in json.loads(raw)["instruments"]:
-        key = tuple(row["identity"])
-        if len(key) != 5 or key in terms:
-            raise ValueError("FI_SHADOW_ISSUER_IDENTITY_CONFLICT")
-        terms[key] = row
+    for path, pin in ((ISSUER_FILE, ISSUER_SHA256), (DEC15_FILE, DEC15_SHA256)):
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != pin:
+            raise ValueError("FI_SHADOW_ISSUER_REFERENCE_DIGEST")
+        for row in json.loads(raw)["instruments"]:
+            key = tuple(row["identity"])
+            if len(key) != 5 or key in terms:
+                raise ValueError("FI_SHADOW_ISSUER_IDENTITY_CONFLICT")
+            terms[key] = {**row, "issuer_digest": pin}
     return terms
 
 
@@ -38,8 +41,8 @@ def _known(key, at):
 
 
 def single_payment(key, at):
-    """Independent Treasury capitalization for a single dated LECAP, per original VN."""
-    if tuple(key) != _TREASURY_KEY:
+    """Independent Treasury capitalization per original VN for dated fixed-rate LECAPs."""
+    if tuple(key) not in _TREASURY_KEYS:
         return None
     ref = _known(key, at)
     if not ref:
@@ -144,7 +147,7 @@ def check_terms(key, terms, at):
             if not actual.is_finite() or abs(amount - actual) > Decimal("1e-12"):
                 kind = "AMOUNT" if ref.get("day_count") else "DAY_COUNT"
                 raise IssuerConflict(kind, terms, amount, actual, day)
-    return {**terms, "issuer_check": {"digest": ISSUER_SHA256, "known_at": ref["known_at"],
+    return {**terms, "issuer_check": {"digest": ref["issuer_digest"], "known_at": ref["known_at"],
                                      "status": "PARTIAL_CHECK", "entry_authority": False}}
 
 
@@ -167,7 +170,7 @@ def investment_review(key, at, day, terms, receipt, reason, conflict=None):
         clocks.append(ref["known_at"])
         result.update(issuer=ref["issuer"], series=ref.get("series"), sources=list(ref["sources"]),
                       maturity=ref.get("maturity"), maturity_month=ref.get("maturity_month"),
-                      issuer_reference_sha256=ISSUER_SHA256, day_count=ref.get("day_count"),
+                      issuer_reference_sha256=ref["issuer_digest"], day_count=ref.get("day_count"),
                       issuer_known_at=ref["known_at"], annual_rate=ref.get("annual_rate"), tem=ref.get("tem"),
                       payment_currency=ref.get("payment_currency") or result["payment_currency"])
         if conflict:
@@ -189,7 +192,11 @@ def investment_review(key, at, day, terms, receipt, reason, conflict=None):
             if ref.get("day_count") and projected[1] is not None:
                 result["next_payment_per_vn"] = str(projected[1].quantize(Decimal("1e-12")))
         payment = (receipt or {}).get("payment_reference")
-        if (tuple(key) == _TREASURY_KEY and not conflict and not flows and projected
+        if ref.get("indexation") == "CER" and not conflict and not flows:
+            result.update(next_payment_date=ref["maturity"], payment_basis="CER_INDEXED",
+                          risk="El capital se ajusta por CER hasta diez días hábiles antes del vencimiento. "
+                               "El valor técnico de hoy es una estimación y falta conciliar el importe final.")
+        if (tuple(key) in _TREASURY_KEYS and not conflict and not flows and projected
                 and isinstance(payment, dict) and payment.get("entry_authority") is False
                 and receipt.get("identity") == list(key) and aware_datetime(receipt["known_at"]) <= at
                 and aware_datetime(payment["received_at"]) <= at

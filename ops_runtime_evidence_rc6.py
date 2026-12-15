@@ -489,13 +489,13 @@ def _instrument_rows(catalog: list[dict[str, Any]], retries: list[dict[str, Any]
         if (candidate.get("can_simulate") == 1 and candidate.get("status") == "AVAILABLE"):
             exact_ready_by_short_key[_candidate_key(candidate)] += 1
 
-    symbol_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
-    primary_symbol_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    symbol_groups: Counter[tuple[str, str, str]] = Counter()
+    primary_symbol_groups: Counter[tuple[str, str, str]] = Counter()
     for row in catalog:
         symbol_key = _candidate_key(row)
-        symbol_groups[symbol_key].append(row)
+        symbol_groups[symbol_key] += 1
         if _primary_identity(row):
-            primary_symbol_groups[symbol_key].append(row)
+            primary_symbol_groups[symbol_key] += 1
 
     instruments: list[dict[str, Any]] = []
     for row in sorted(catalog, key=_identity_key):
@@ -511,14 +511,16 @@ def _instrument_rows(catalog: list[dict[str, Any]], retries: list[dict[str, Any]
         key = _catalog_key(row)
         retry_rows = retry_by_key.get(key, [])
         symbol_key = _candidate_key(row)
-        primary_count = len(primary_symbol_groups[symbol_key])
+        primary_count = primary_symbol_groups[symbol_key]
         ambiguity = ((exact_ready_by_short_key[symbol_key] > 1 if exact_ledger_present
                       else primary_count > 1)
-                     or (primary_count == 0 and len(symbol_groups[symbol_key]) > 1))
+                     or (primary_count == 0 and symbol_groups[symbol_key] > 1))
         retry_ambiguity = any("AMBIG" in str(item.get("reason") or "").upper() for item in retry_rows)
         capability = safe_text(row.get("capability"), "UNKNOWN_CAPABILITY")
         catalog_status = safe_text(row.get("status"), "UNKNOWN_STATUS")
         witness, settlement_reason = _settlement_witness(row, metadata, current, database=database)
+        # Private SELECT rows. Later anomaly checks need the keys only.
+        row.pop("metadata_json", None)
         ppi_fresh = source_state["PPI"]["freshness"]["state"] == "FRESH"
         reasons: list[str] = []
         if not primary:
@@ -669,8 +671,7 @@ def _instrument_rows(catalog: list[dict[str, Any]], retries: list[dict[str, Any]
             instrument["market_observation"] = market
         instruments.append(instrument)
 
-    catalog_candidates = {_candidate_key(row) for row in catalog}
-    ghosts = sorted(set(candidate_by_key) - catalog_candidates)
+    ghosts = sorted(candidate_by_key.keys() - symbol_groups.keys())
     if ghosts:
         issues.append(f"CANDIDATE_GHOSTS:{len(ghosts)}")
     if exact_ledger_present:
@@ -744,14 +745,24 @@ def _summaries(instruments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def _delta(previous: dict[str, Any], instruments: list[dict[str, Any]]) -> dict[str, Any]:
+def _prior_statuses(previous: dict[str, Any]) -> dict[str, str] | None:
+    """Keep only the two fields needed for delta. An empty valid list differs from no receipt."""
     if previous.get("schema") != SCHEMA or not isinstance(previous.get("instruments"), list):
-        return {"state": "NO_VERIFICADO", "promotions": [], "demotions": [], "changed": []}
-    before = {
+        return None
+    return {
         str(item.get("identity", {}).get("identity_key") or ""):
         str(item.get("readiness", {}).get("status") or "")
         for item in previous["instruments"] if isinstance(item, dict)
     }
+
+
+def _delta(previous: dict[str, Any], instruments: list[dict[str, Any]]) -> dict[str, Any]:
+    return _status_delta(_prior_statuses(previous), instruments)
+
+
+def _status_delta(before: dict[str, str] | None, instruments: list[dict[str, Any]]) -> dict[str, Any]:
+    if before is None:
+        return {"state": "NO_VERIFICADO", "promotions": [], "demotions": [], "changed": []}
     after = {
         item["identity"]["identity_key"]: item["readiness"]["status"]
         for item in instruments
@@ -1019,6 +1030,9 @@ def build_bundle(*, db_path: Path, operation_mode_path: Path | None,
                  freshness_seconds: int, include_ppi_watch: bool = True,
                  current: datetime | None = None) -> dict[str, Any]:
     current = current or utcnow()
+    # Release the previous full JSON before allocating any SQLite inventory.
+    # The publisher owns its shared lock across both reads.
+    before = _prior_statuses(_json_object(previous_path))
     gaps: list[str] = []
     refresh = {"state": "NO_VERIFICADO", "checked_at": None}
     snapshots, market_rows = None, 0
@@ -1078,11 +1092,14 @@ def build_bundle(*, db_path: Path, operation_mode_path: Path | None,
     if not catalog:
         gaps.append("CATALOG_EMPTY")
 
+    market_read = snapshots is not None
+    exact_count = len(exact_candidates) if exact_ledger_present else None
     instruments, ledger_issues = _instrument_rows(
         catalog, retries, candidates, exact_candidates, exact_ledger_present,
         current, freshness_seconds, snapshots, _native_wire_reads(native_wire_events, current),
         database=db_path,
     )
+    del exact_candidates, retries, native_wire_events, snapshots
     gaps.extend(ledger_issues)
     if len(instruments) != len(catalog):
         gaps.append("CATALOG_LEDGER_COUNT_MISMATCH")
@@ -1099,7 +1116,6 @@ def build_bundle(*, db_path: Path, operation_mode_path: Path | None,
     if "deployment_sha" in deploy and provenance["deploy_sha"] == "NO_VERIFICADO":
         gaps.append("PROVENANCE_DEPLOYMENT_SHA_UNVERIFIED")
     missing_provenance = sorted(key for key, value in provenance.items() if value in {None, "NO_VERIFICADO"})
-    previous = _json_object(previous_path)
     source_sync = [
         {
             "source": safe_text(row.get("source")),
@@ -1139,11 +1155,11 @@ def build_bundle(*, db_path: Path, operation_mode_path: Path | None,
             "schema_allowlist": sorted(ALLOWED_TABLES),
             "catalog_rows": len(catalog),
             "candidate_rows": len(candidates),
-            "exact_candidate_rows": len(exact_candidates) if exact_ledger_present else None,
+            "exact_candidate_rows": exact_count,
             "candidate_readiness_source": "candidate_identity_v2" if exact_ledger_present else "candidate_universe",
             "candidate_refresh": refresh,
             "market_snapshot_window": {
-                "state": "READ" if snapshots is not None else "NO_VERIFICADO",
+                "state": "READ" if market_read else "NO_VERIFICADO",
                 "provider_origin": "NO_VERIFICADO",
                 "rows": min(market_rows, MARKET_SNAPSHOT_LIMIT),
                 "row_limit": MARKET_SNAPSHOT_LIMIT,
@@ -1164,7 +1180,7 @@ def build_bundle(*, db_path: Path, operation_mode_path: Path | None,
         "families": _summaries(instruments),
         "identity_anomalies": _identity_anomalies(catalog, candidates, instruments),
         "instruments": instruments,
-        "delta": _delta(previous, instruments),
+        "delta": _status_delta(before, instruments),
         "gaps": sorted(set(gaps)),
         "blockers": sorted(set(blockers)),
         "publication": {
@@ -1178,17 +1194,31 @@ def build_bundle(*, db_path: Path, operation_mode_path: Path | None,
 
 
 def assert_sanitized(payload: Any, trail: tuple[str, ...] = ()) -> None:
+    # One traversal only. Keys and values have different rules, and arbitrary
+    # high-cardinality input must not create an unbounded or persistent cache.
+    _sanitize_tree(payload, set(), set())
+
+
+def _sanitize_tree(payload: Any, keys: set[str], values: set[str]) -> None:
     if isinstance(payload, dict):
         for key, value in payload.items():
-            if SECRET_WORD.search(str(key)):
-                raise EvidenceError("SANITIZER_FORBIDDEN_KEY")
-            assert_sanitized(value, trail + (str(key),))
+            name = str(key)
+            if name not in keys:
+                if SECRET_WORD.search(name):
+                    raise EvidenceError("SANITIZER_FORBIDDEN_KEY")
+                if len(keys) < 512 and len(name) <= 80:
+                    keys.add(name)
+            _sanitize_tree(value, keys, values)
     elif isinstance(payload, list):
         for item in payload:
-            assert_sanitized(item, trail)
+            _sanitize_tree(item, keys, values)
     elif isinstance(payload, str):
+        if type(payload) is str and payload in values:
+            return
         if SECRET_WORD.search(payload) or ABSOLUTE_PATH.search(payload):
             raise EvidenceError("SANITIZER_FORBIDDEN_VALUE")
+        if type(payload) is str and len(values) < 512 and len(payload) <= 80:
+            values.add(payload)
 
 
 def validate_bundle(payload: dict[str, Any]) -> None:

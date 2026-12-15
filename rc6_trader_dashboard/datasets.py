@@ -251,6 +251,7 @@ def capacity_observation(capacity, report_at, now):
     observed = {"observed_at": raw["observed_at"], "age_seconds": age(raw["observed_at"], now),
                 "freshness": "FRESH" if (now - end).total_seconds() <= CADENCE_SECONDS else "STALE"}
     for key in ("completed_cycles", "latest_pair_count", "funded_batch_limit", "sustained_pair_count", "fresh_measured_identities",
+                "serviced_cycles", "deferred_before_rest", "exit_scope_changes", "protected_uncached_exit_calls",
                 "scanner_batch_limit", "planned_exit_calls", "cohort_turns", "cohort_reserved",
                 "planned_collector_calls", "calls_per_minute", "capacity_per_minute", "rate_changes_total"):
         value = raw.get(key)
@@ -332,7 +333,8 @@ CAPACITY_BLOCKER_TEXT = {
     "IOL_CAPACITY_NO_SCANNER_SLOT": "El cálculo del escáner dejó cero turnos después de aplicar el presupuesto y las reservas.",
     "IOL_CAPACITY_BUDGET_UNVERIFIED": "Falta conciliar el presupuesto REST del escáner con las reservas y las lecturas del ciclo.",
     "IOL_CAPACITY_RATE_LIMITED": "IOL registró una espera HTTP 429 dentro de la ventana.",
-    "IOL_CAPACITY_WARMING": "La recomendación requiere tres ciclos completos del escáner IOL.",
+    "IOL_CAPACITY_WARMING": "La recomendación requiere tres ciclos completos de medición del escáner IOL. "
+                            "Un lote parcial sólo aporta los pares que se pudieron conciliar.",
     "IOL_CAPACITY_CADENCE_UNVERIFIED": "El intervalo entre ciclos quedó fuera de la cadencia exigida.",
     "IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED": "Cambió la generación del Gateway o el presupuesto acreditado.",
     "IOL_CAPACITY_STALE_OR_FUTURE": "El reloj de la medición quedó fuera de la ventana.",
@@ -358,6 +360,10 @@ def _published_empty_signal_lab(entry):
 def _lab_cut(p):
     now = getattr(p, "now", None)
     phase = byma_paper_spot_phase(now) if now is not None else None
+    if phase == "OPEN":
+        sample = getattr(p, "live_learning", {})
+        if sample.get("state") == "LIVE_LEARNING":
+            return sample, phase, True, False
     cut = p.shadow
     explicit_empty = _published_empty_signal_lab((cut.get("report") or {}).get("entry_signal_lab"))
     previous_empty_format = explicit_empty and p.shadow_fresh
@@ -374,7 +380,11 @@ def _signal_lab_rows(p):
     cut, phase, live, previous_empty_format = _lab_cut(p)
     source = "CURRENT.json · laboratorio de entrada SHADOW"
     report = cut.get("report") or {}
-    if now is None:
+    if live and cut.get("state") == "LIVE_LEARNING":
+        expected = "LIVE_LEARNING"
+        accepted = True
+        source = "live-learning.json.gz · laboratorio SHADOW de la rueda"
+    elif now is None:
         # Other readers can supply an already observed cut without projection clocks.
         expected = "OBSERVE_ONLY"
         accepted = p.shadow_fresh and utc_clock(report.get("as_of")) is not None
@@ -555,12 +565,23 @@ def shadow_rows(p, kind):
                     evidence["scanner"] = capacity_observation(capacity, report.get("as_of"), p.now)
                     if engine == "EQUITY_SPOT" and evidence["scanner"].get("freshness") == "FRESH":
                         native = json_object(json_object(capacity.get("observation")).get("equity_dispatch"))
-                        if native.get("status") in {"APPLIED", "BASELINE"}:
+                        if native.get("status") in ("APPLIED", "BASELINE"):
                             dispatch = {key: native[key] for key in
-                                        ("funded_dispatch_limit", "applied_limit", "promoted_slots",
+                                        ("funded_dispatch_limit", "reserved_slots", "measured_limit",
+                                         "applied_limit", "promoted_slots", "funded_hot_turns",
                                          "pinned_slots", "pinned_equity_slots", "priority_room", "eligible_candidates",
                                          "promoted_started", "promoted_fresh")
                                         if type(native.get(key)) is int and native[key] >= 0}
+                            # These counters belong to the same finished batch. The
+                            # new SHADOW recommendation can already have changed.
+                            for name, total, used in (("unassigned_slots", "priority_room", "promoted_slots"),
+                                                       ("promoted_not_started", "promoted_slots", "promoted_started")):
+                                if total in dispatch and used in dispatch and dispatch[used] <= dispatch[total]:
+                                    dispatch[name] = dispatch[total] - dispatch[used]
+                                else:
+                                    dispatch[name + "_reason"] = "El lote carece de contadores conciliados."
+                            if "measured_limit" not in dispatch:
+                                dispatch["measured_limit_reason"] = "El lote no acredita su cupo SHADOW original."
                             dispatch["status"] = native["status"]
                             for key in ("promoted_by_reason", "excluded_by_reason"):
                                 counts = native.get(key)
@@ -574,6 +595,9 @@ def shadow_rows(p, kind):
                                 code = reasons[0]
                                 dispatch["reason"] = CAPACITY_BLOCKER_TEXT.get(code, PAGE_REASONS.get(code, code))
                             evidence["equity_dispatch"] = dispatch
+                    if engine == "EQUITY_SPOT" and "equity_dispatch" not in evidence:
+                        evidence["equity_dispatch"] = {
+                            "status": UNKNOWN, "status_reason": "Falta un registro vigente de la asignación de Equity."}
                 if getattr(p, "market_provider", None) != "IOL_REST":
                     evidence.update(capacity_baseline(report.get("capacity_policy"), engine))
                 if live_selection and engine == "SCALPING":
@@ -600,7 +624,8 @@ def shadow_rows(p, kind):
                              "capacity_clock": capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of"),
                              "capacity_pairs": len(capacity["measured_identities"]) if open_verified
                                  and isinstance(capacity.get("measured_identities"), list) else None,
-                             "capacity_cycles": capacity.get("completed_cycles") if open_verified else None,
+                             "capacity_cycles": evidence.get("scanner", {}).get(
+                                 "serviced_cycles", capacity.get("completed_cycles")) if open_verified else None,
                              "scanner_capacity_rejects": (metrics["reason_counts"].get("SCANNER_CAPACITY", 0)
                                                          if isinstance(metrics.get("reason_counts"), dict) else None),
                              "evaluated": metrics.get("evaluated", plan.get("telemetry_total")),

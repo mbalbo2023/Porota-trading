@@ -34,18 +34,28 @@ def _rejected_nav(attempt, key, event_at, now):
             return ""
         when = floor.strftime("%d/%m a las %H:%M ART")
         count = attempt.get("nav_attempt_preliminary_rows")
-        if type(count) is int and 0 < count <= MAX_DAILY_SOURCE_ROWS:
-            return f"Los {count} registros de IOL son anteriores al horario de publicación del {when}." if count > 1 else (
-                f"El único registro de IOL es anterior al horario de publicación del {when}.")
         if reason == SAME_DAY_NAV_CONFLICT:
             return f"IOL informó cuotapartes incompatibles para el {day:%d/%m}."
+        if type(count) is int and 0 < count <= MAX_DAILY_SOURCE_ROWS:
+            rows = f"Los {count} registros de IOL son anteriores" if count > 1 else "El único registro de IOL es anterior"
+            return f"{rows} al inicio de consultas de cierre de Porota del {when}. Falta confirmar el valor diario."
         if "nav_attempt_provider_at" in attempt:
             native = aware_datetime(attempt["nav_attempt_provider_at"]).astimezone(TZ)
             if native.date() == day and native < floor:
-                return f"El dato de IOL de las {native:%H:%M:%S} ART es anterior al horario de publicación del {when}."
+                return (f"IOL fechó la cuotaparte a las {native:%H:%M:%S} ART. Porota inicia las consultas de cierre "
+                        f"el {when}. Falta otra lectura del mismo día de valuación que confirme el dato.")
         return f"La hora de origen de IOL no acredita el cierre del {day:%d/%m}."
     except (KeyError, ValueError, TypeError, OverflowError):
         return ""
+
+
+def _valuation_clocks(mark):
+    lines = [("Fecha del valor diario", mark["valuation_date"]),
+             ("Hora de origen en IOL", clock(mark["provider_bar_at"], include_year=True))]
+    if "nav_confirmation" in mark:
+        lines.append(("Primera lectura del valor", clock(mark["nav_confirmation"]["first_received_at"], include_year=True)))
+    lines.append(("Valor confirmado en Porota", clock(mark["known_at"], include_year=True)))
+    return lines
 
 
 def _movement(p, item, attempts):
@@ -70,6 +80,7 @@ def _movement(p, item, attempts):
             lines.extend([("Suscripción liquidada", clock(allocation["occurred_at"], include_year=True)),
                           ("Cuotapartes", number(detail["units"], 7)),
                           ("Valor de suscripción", number(detail["mark"]["nav"], 6) + " ARS")])
+            lines.extend(_valuation_clocks(detail["mark"]))
         if request:
             schedule = _native_redemption_schedule(opened["detail"], request["occurred_at"])
             due = schedule["redemption_due_date"]
@@ -80,6 +91,7 @@ def _movement(p, item, attempts):
                            "1 día hábil" if days == 1 else f"{days} días hábiles"),
                           ("Fecha prevista por plazo", due)])
         if state == "REDEEMED":
+            lines.extend(_valuation_clocks(result["mark"]))
             lines.extend([("Cuotaparte de rescate", number(result["mark"]["nav"], 6) + " ARS"),
                           ("Acreditación", clock(events[-1]["occurred_at"], include_year=True)),
                           ("Efectivo acreditado", number(events[-1]["amount"]) + " ARS"),

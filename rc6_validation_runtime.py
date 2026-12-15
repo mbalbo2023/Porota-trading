@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 from shutil import disk_usage
+from zoneinfo import ZoneInfo
 
 from rc6_scheduler_snapshot import EXPORT_UNIT, freshness_budget, instant, scheduled_export_published, systemd_clock
 
@@ -133,6 +134,21 @@ def _disk_evidence(policy, proof, stamp, release):
                      release=release, detail=detail)
 
 
+def _telegram_check(observer, marker, now, *, safe):
+    clocks = tuple(instant(value) for value in observer.get("telegram_pair", ()))
+    installed = instant(marker.get("recorded_at"))
+    art = ZoneInfo("America/Argentina/Buenos_Aires")
+    if (safe and marker.get("market_provider") == "IOL_REST" and installed and len(clocks) == 4
+            and all(clocks) and installed <= clocks[0] <= clocks[1] <= clocks[2] <= clocks[3] <= now
+            and clocks[0].astimezone(art).date() == now.astimezone(art).date()):
+        return criterion("VERIFICADO", source="observer_v17.db/paper_notification_outbox",
+                         observed_at=clocks[3], release=marker, scope="LOCAL_RUNTIME",
+                         detail="Telegram confirmó por API la alerta y la recuperación del mismo incidente IOL. "
+                                "La lectura en el dispositivo requiere una prueba independiente.")
+    return criterion("NO_VERIFICADO", detail="Falta conciliar en esta rueda y versión los acuses de Telegram "
+                     "de una alerta IOL y su recuperación con los controles PAPER vigentes.")
+
+
 def technical_observations(data, observer, marker, now):
     """Expose install and local observations independently of campaign grades."""
     policy = _policy()
@@ -197,6 +213,8 @@ def technical_observations(data, observer, marker, now):
         },
         "M7": {
             "scheduler host truth": _scheduler_check(snapshot, now, marker, marker, scope=local_scope),
+            "Telegram": _telegram_check(observer, marker, now,
+                                        safe=paper_ok and counter_ok and route and mode.get("execution") == "SIMULATED"),
         },
     }
 
@@ -253,5 +271,7 @@ def observations(data, observer, proof, *, build, tree, now=None):
                    stamp if bound else None, f"Heartbeat {beat.isoformat()}. Guard BLOCKED." if criteria["order routing blocked"] else None),
               )}
     return {"M0": infrastructure, "M1": safety,
+            "M7": {"scheduler host truth": infrastructure["timers"],
+                   "Telegram": _telegram_check(observer, marker, now, safe=all(criteria.values()))},
             "release": identity, "observed_at": stamp.isoformat() if bound else None,
             "heartbeat_at": beat.isoformat() if live else None}

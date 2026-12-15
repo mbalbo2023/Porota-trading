@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
+from hashlib import sha256
 import json
 import math
 import os
@@ -22,6 +24,10 @@ API = "https://api.iolinversiones.com"
 CONFIG = Path("/opt/porota-trading/.env")
 RESPONSE_LIMIT = 1024 * 1024
 AUTH_RETRY_SECONDS = 10 * 60  # Existing pre-market guardian cadence.
+# https://developers.iolinversiones.com/docs/auth documents a 15-minute access
+# lifetime. Relative or absolute server deadlines can only shorten that ceiling.
+ACCESS_LIFETIME_LIMIT = 15 * 60
+ACCESS_RENEW_MARGIN = 60
 SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,39}\Z")
 MARKETS = frozenset({"BCBA", "NYSE", "NASDAQ"})
 CURRENCIES = frozenset({"ARS", "USD", "USD_MEP", "USD_CCL"})
@@ -61,8 +67,17 @@ def _positive(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def _repo_first_level(rows):
-    """Only reconcile identical copies or two non-overlapping sides in one term response."""
+def _repo_float(token):
+    # The published references carry JSON numbers. Refuse a wire value which
+    # would collapse to a different rate or amount on that round trip.
+    value = float(token)
+    if not math.isfinite(value) or Decimal(token) != Decimal(str(value)):
+        raise ValueError("REPO_NUMBER_UNVERIFIED")
+    return value
+
+
+def _repo_first_level(rows, *, diagnostic=None):
+    """Reconcile exact economics or two disjoint sides, never add duplicate size."""
     if not rows:
         return None, "REPO_FIRST_LEVEL_MISSING"
     if len(rows) == 1:
@@ -70,6 +85,8 @@ def _repo_first_level(rows):
     sides = {}
     labels = []
     metadata = None
+    differences = {"bid": set(), "ask": set()}
+    conflict = None
     for row in rows:
         extra = {k: v for k, v in row.items() if k not in ("bid", "ask")}
         native = json.dumps(extra, sort_keys=True)
@@ -84,15 +101,40 @@ def _repo_first_level(rows):
             if (not isinstance(level, dict) or not _positive(level.get("rate"))
                     or not _positive(level.get("amount"))):
                 return None, "REPO_FIRST_LEVEL_INCOMPLETE"
-            if side in sides and json.dumps(sides[side], sort_keys=True) != json.dumps(level, sort_keys=True):
-                return None, "REPO_FIRST_LEVEL_" + side.upper() + "_CONFLICT"
+            if side in sides:
+                original = sides[side]
+                fields = differences[side]
+                for key in ("rate", "amount"):
+                    if Decimal(str(original[key])) != Decimal(str(level[key])):
+                        fields.add(key.upper())
+                    elif type(original[key]) is not type(level[key]):
+                        fields.add("NUMERIC_TYPE")
+                # Every other side field, including clocks and identifiers,
+                # must retain the same JSON value AND type.
+                def other(value):
+                    return json.dumps({k: v for k, v in value.items()
+                                       if k not in ("rate", "amount")}, sort_keys=True)
+                if other(original) != other(level):
+                    fields.add("OTHER")
+                if fields - {"NUMERIC_TYPE"} and conflict is None:
+                    conflict = "REPO_FIRST_LEVEL_" + side.upper() + "_CONFLICT"
+            else:
+                sides[side] = level
             present.add(side)
-            sides[side] = level
         if not present:
             return None, "REPO_FIRST_LEVEL_AMBIGUOUS"
         labels.append(present)
+    changed = any(differences.values())
+    if changed and diagnostic is not None:
+        encoded = json.dumps(rows, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        diagnostic["first_level_comparison"] = {
+            "rows": len(rows), "parsed_rows_sha256": sha256(encoded).hexdigest(),
+            "bid_count": sum("bid" in keys for keys in labels), "ask_count": sum("ask" in keys for keys in labels),
+            "bid_diff": sorted(differences["bid"]), "ask_diff": sorted(differences["ask"])}
+    if conflict:
+        return None, conflict
     if all(keys == labels[0] for keys in labels):
-        return rows[0], "REPEATED_LEVEL"
+        return rows[0], "REPEATED_NUMERIC_LEVEL" if changed else "REPEATED_LEVEL"
     if len(labels) == 2 and labels[0].isdisjoint(labels[1]):
         return {**rows[0], **sides}, "SEPARATE_SIDES"
     return None, "REPO_FIRST_LEVEL_AMBIGUOUS"
@@ -111,6 +153,26 @@ def _aware_time(value):
 
 def _token_text(value):
     return isinstance(value, str) and re.fullmatch(r"[!-~]{16,16384}", value) is not None
+
+
+def _access_window(data, started):
+    seconds = data.get("expires_in")
+    if not _positive(seconds) or seconds > 86400:
+        raise IOLRestError("IOL_REST_TOKEN_UNVERIFIED", status_code=401)
+    lifetime = min(ACCESS_LIFETIME_LIMIT, seconds)
+    if "expires_at" in data:
+        try:
+            deadline = datetime.fromisoformat(_aware_time(data["expires_at"])).timestamp()
+        except (ValueError, TypeError, OverflowError, OSError):
+            raise IOLRestError("IOL_REST_TOKEN_UNVERIFIED", status_code=401) from None
+        lifetime = min(lifetime, deadline - started)
+    if not _positive(lifetime):
+        raise IOLRestError("IOL_REST_TOKEN_UNVERIFIED", status_code=401)
+    early = lifetime - min(ACCESS_RENEW_MARGIN, lifetime / 4)
+    return started + early, {
+        "relative_over_cap": seconds > ACCESS_LIFETIME_LIMIT,
+        "absolute": "expires_at" in data, "renew_after_s": int(early), "limit_s": ACCESS_LIFETIME_LIMIT,
+    }
 
 
 class IOLRestReadOnly:
@@ -134,6 +196,7 @@ class IOLRestReadOnly:
         self.wire_guard = None
         self.wire_attempts = 0
         self.oauth_attempts = 0
+        self.access_window = None
         self.wire_reserve = 0
         self.oauth_wire_reserve = 0
 
@@ -206,7 +269,8 @@ class IOLRestReadOnly:
             try:
                 if len(raw) > RESPONSE_LIMIT:
                     raise ValueError
-                payload = json.loads(raw)
+                payload = (json.loads(raw, parse_float=_repo_float, parse_constant=_repo_float)
+                           if path == "/broker/market-data/repos/quotes" else json.loads(raw))
                 if not isinstance(payload, dict) or payload.get("error") is not None or payload.get("data") is None:
                     raise ValueError
             except (UnicodeError, ValueError):
@@ -254,19 +318,27 @@ class IOLRestReadOnly:
         return (_token_text(cached.get("access_token")) and _positive(cached.get("renew_at"))
                 and now < cached["renew_at"])
 
+    @classmethod
+    def _reusable(cls, cached, now):
+        # Older releases stored only the computed refresh deadline. A process
+        # restart must never reinterpret that as the start of a new lifetime.
+        started = cached.get("grant_started_at")
+        return (cls._current(cached, now) and type(started) in (int, float) and 0 <= started <= now
+                and cached["renew_at"] <= started + ACCESS_LIFETIME_LIMIT - ACCESS_RENEW_MARGIN)
+
     def _session(self, now):
         from scripts.porota_rootless_host import private_dir, user_lock, write_json
 
         if not self.allow_renew:
             cached = self._cached()
-            if self._current(cached, now):
+            if self._reusable(cached, now):
                 return cached
             raise IOLRestError("IOL_REST_AUTH_ON_HOLD", status_code=401)
 
         private_dir(self.directory)
         with user_lock(self.directory / "session.lock"):
             cached = self._cached()
-            if self._current(cached, now):
+            if self._reusable(cached, now):
                 return cached
             if _positive(cached.get("retry_at")) and now < cached["retry_at"]:
                 raise IOLRestError("IOL_REST_AUTH_ON_HOLD", status_code=401)
@@ -282,8 +354,11 @@ class IOLRestReadOnly:
                 else:
                     data = self._request("/auth/token", auth=self._credentials())
                 data = _object(data)
-                access, refresh, seconds = data.get("access_token"), data.get("refresh_token"), data.get("expires_in")
-                if not _token_text(access) or not _token_text(refresh) or not _positive(seconds) or seconds > 86400:
+                access, refresh = data.get("access_token"), data.get("refresh_token")
+                if not _token_text(access) or not _token_text(refresh):
+                    raise IOLRestError("IOL_REST_TOKEN_UNVERIFIED", status_code=401)
+                renew_at, window = _access_window(data, now)
+                if renew_at <= self.clock():
                     raise IOLRestError("IOL_REST_TOKEN_UNVERIFIED", status_code=401)
             except IOLRestError as error:
                 if error.failure_class == "WIRE_WINDOW":
@@ -291,10 +366,11 @@ class IOLRestReadOnly:
                 write_json(self.store, {"retry_at": now + max(AUTH_RETRY_SECONDS, error.retry_after or 0)})
                 raise
             state = {"access_token": access, "refresh_token": refresh,
-                     "renew_at": now + seconds - min(60, seconds / 4)}
+                     "grant_started_at": now, "renew_at": renew_at}
             if self.owner_managed_auth and _positive(cached.get("reauth_after")):
                 state["reauth_after"] = cached["reauth_after"]
             write_json(self.store, state)
+            self.access_window = window
             return state
 
     def authenticate(self):
@@ -523,7 +599,10 @@ class IOLRestReadOnly:
                  and type(row.get("position")) is int and row["position"] == 1]
         if len(book) == 1 and isinstance(book[0], dict) and "position" not in book[0]:
             first = book  # Historical single-level responses remain reference only.
-        best, resolution = _repo_first_level(first)
+        comparison = {}
+        best, resolution = _repo_first_level(first, diagnostic=comparison)
+        if diagnostic is not None:
+            diagnostic.update(comparison)
         if best is None:
             return unavailable(resolution)
         if any(key in best and (type(best[key]) is not type(expected) or best[key] != expected)
@@ -545,13 +624,16 @@ class IOLRestReadOnly:
                 sides[side] = {"rate": level["rate"], "amount": level["amount"]}
         if not sides:
             return unavailable("REPO_NO_POSITIVE_RATE_AND_AMOUNT")
+        if ("bid" in sides and "ask" in sides
+                and Decimal(str(sides["bid"]["rate"])) > Decimal(str(sides["ask"]["rate"]))):
+            return unavailable("REPO_CROSSED_BID_ASK")
         if resolution and diagnostic is not None:
             diagnostic["first_level_resolution"] = resolution
         bid = sides.get("bid", {})
         return {"term_days": days, "term_id": term["term_id"], "side": "COLOCADORA", "currency": currency,
                 "due_date": term.get("due_date"), "minimum_amount": term.get("min_amount"),
                 "tna": bid.get("rate"), "available_amount": bid.get("amount"),
-                "provider_book_sides": sides, "book_position": best.get("position"),
+                "provider_book_sides": sides, "book_position": best.get("position"), **comparison,
                 "received_at": datetime.fromtimestamp(self.clock(), timezone.utc).isoformat(),
                 # The published envelope has no per-book provider timestamp.
                 "reference_only": True, "transport": SOURCE}

@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from time import monotonic, monotonic_ns
 
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
@@ -146,6 +147,9 @@ INTROSPECTION = "porota-introspection-rc6.service"
 IOL_COLLECTOR = "porota-iol-shadow-collector-rc6.service"
 IOL_HEALTH = "porota-iol-oauth-health-rc6.service"
 IOL_JOBS = frozenset({IOL_COLLECTOR, IOL_HEALTH})
+# Existing systemd TimeoutStartSec limits. Leave margin for launch and DB postflight.
+IOL_JOB_TIMEOUT_SECONDS = {IOL_COLLECTOR: 210, IOL_HEALTH: 60}
+IOL_JOB_MARGIN_SECONDS = 5
 ADAPTED_SERVICES = frozenset((*DOCKER_JOBS, PREOPEN, PUBLISH, INMARKET))
 PRESERVED_SERVICES = frozenset({
     "porota-runtime-evidence-rc6.service", "porota-iol-shadow-collector-rc6.service",
@@ -471,13 +475,24 @@ def publish_validation(manager, current, root, identity):
 def _observer_iol_job(manager, current, arguments, *, timeout):
     require(manager.check_role(current, "observer")["State"].get("Running") is True,
             "SCHEDULER_RUNTIME_STOPPED")
-    return manager.docker.command_result("container", "exec",
+    # Docker CLI expiry says nothing about the lifetime of a daemon-side exec.
+    # Charge startup to the same budget, even if delivery to the child is late.
+    dispatch = ()
+    if "--oauth-health" not in arguments:
+        started = monotonic_ns()
+        dispatch = ("--env", f"POROTA_IOL_COLLECTOR_DISPATCH={started},{timeout}")
+    child = manager.docker.command_result("container", "exec",
         "--env", "POROTA_IOL_SHADOW_MODE=OBSERVE_ONLY",
         "--env", "POROTA_IOL_SHADOW_SCOPE=AUDIT_ALL",
         "--env", "POROTA_IOL_SHADOW_ROOT=/app/data/market",
         "--env", "POROTA_IOL_OPERATIONAL_DB=/app/data/paper_v17/observer_v17.db",
+        *dispatch,
         current["roles"]["observer"], "python", "-B", "-m", "scripts.rc6_iol_shadow_collect",
         *arguments, timeout=timeout)
+    if dispatch and monotonic_ns() >= started + timeout * 1_000_000_000:
+        # Never publish a successful receipt delivered beyond its deadline.
+        return subprocess.CompletedProcess((), 124, stdout="")
+    return child
 
 
 def fund_collection_receipt(raw):
@@ -946,15 +961,25 @@ def host_job_environment(root, identity, current, source):
     return env
 
 
-def run_paper_revalidation(root, identity, current, run, *, timeout):
-    db = root / DB_RELATIVE
-    require(database_snapshot(db) == current.get("database"), "PAPER_RELEASE_DATABASE_IDENTITY_UNVERIFIED")
-    source = source_directory(identity, current)
-    env = host_job_environment(root, identity, current, source)
-    command = ("/usr/bin/python3", "-B", str(source / "rc6_preopen.py"),
-               "--revalidate-release", current["source_sha"])
+def run_paper_revalidation(root, identity, current, run, *, timeout, automatic_deadline=None):
     try:
         with user_lock(identity.state / "paper-preopen-revalidation.lock"):
+            # Check under the same lock as publication. An overlapping health
+            # or collector tick must not replace a freshly recovered GO.
+            if automatic_deadline is not None and not iol_recovery_due(
+                    identity.operator, now=datetime.now(timezone.utc)):
+                return None
+            db = root / DB_RELATIVE
+            require(database_snapshot(db) == current.get("database"), "PAPER_RELEASE_DATABASE_IDENTITY_UNVERIFIED")
+            source = source_directory(identity, current)
+            env = host_job_environment(root, identity, current, source)
+            command = ("/usr/bin/python3", "-B", str(source / "rc6_preopen.py"),
+                       "--revalidate-release", current["source_sha"])
+            if automatic_deadline is not None:
+                timeout = min(timeout, automatic_deadline - monotonic())
+                if timeout <= 0:
+                    return {"source": "PAPER_RELEASE_REVALIDATION", "result": "NO_GO_PAPER_SCALPING",
+                            "reason": "PAPER_INTRADAY_REVALIDATION_TIMEOUT", "exit_code": 2}
             with tempfile.TemporaryFile(dir=identity.state) as output:
                 result = run(command, cwd=root, env=env, check=False, stdout=output,
                              stderr=subprocess.DEVNULL, timeout=timeout)
@@ -971,6 +996,7 @@ def run_paper_revalidation(root, identity, current, run, *, timeout):
 
 def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_rest=False,
             revalidate_paper_gate=False, run=subprocess.run):
+    started_at = monotonic()
     identity = identity or Identity.current()
     require(unit in ADAPTED_SERVICES | IOL_JOBS and (not verify_rest or unit == IOL_HEALTH)
             and (not revalidate_paper_gate or unit == PREOPEN), "SCHEDULER_UNIT_SCOPE")
@@ -1003,12 +1029,18 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
                                                          now=datetime.now(timezone.utc))
                 if pending_funds is not None:
                     job_receipt["fci_pending_nav"] = pending_funds
-            # Revalidation verifies the live owner, clock, release and PAPER
-            # safety itself. The auxiliary OAuth result is a separate receipt.
-            if (unit == IOL_HEALTH and not verify_rest and current.get("market_provider") == "IOL_REST"
-                    and iol_recovery_due(identity.operator, now=datetime.now(timezone.utc))):
+            # At 10:30 the first health tick can precede the observer's first
+            # RUNNING pulse. Recheck after a completed capture releases the
+            # source lock, without waiting ten minutes for health. Neither
+            # capture nor OAuth is admission authority. Only the installed
+            # preopen probe can publish the separate live session receipt.
+            if (not verify_rest and current.get("market_provider") == "IOL_REST"
+                    and (unit == IOL_HEALTH or result["source_cycle"]["status"] == "COMPLETE")):
+                deadline = started_at + IOL_JOB_TIMEOUT_SECONDS[unit] - IOL_JOB_MARGIN_SECONDS
                 try:
-                    paper_recovery = run_paper_revalidation(root, identity, current, run, timeout=45)
+                    paper_recovery = run_paper_revalidation(
+                        root, identity, current, run, timeout=45 if unit == IOL_HEALTH else 15,
+                        automatic_deadline=deadline)
                 except subprocess.TimeoutExpired:
                     paper_recovery = {"source": "PAPER_RELEASE_REVALIDATION", "result": "NO_GO_PAPER_SCALPING",
                                       "reason": "PAPER_INTRADAY_REVALIDATION_TIMEOUT", "exit_code": 2}

@@ -945,13 +945,13 @@ def _collect_iol_exit_round(reader, store, policy, at, stop, *, beat, deadline_s
     start = time.monotonic()
     proof_required = iol_exit_proof_required()
     owner_socket = iol_exit_socket_digest(store) if proof_required else None
-    before = reader.metrics
+    before = reader.exit_status()
     verified = set()
     book_expiries = []
     failures = collect_exit_books(reader, store, policy, at, should_stop=stop.is_set,
                                   beat=beat, portfolio=portfolio, verified=verified,
                                   sale_witness=sale_witness, book_expiries=book_expiries)
-    after = reader.metrics
+    after = reader.exit_status()
     remaining, now_invalid = _exit_portfolio(store, include_futures=False)
     elapsed = time.monotonic() - start
     scoped = {p["paper_id"]: p for p in positions}
@@ -996,7 +996,8 @@ def run_reader(store, stop):
     from bd_ppi_readonly_guard import session_invalid
     from bf_production_paper_observer import _support_schema, _market_phase
     from rc6_iol_market_gateway import (
-        EXIT_POLL_SECONDS, connect_iol_gateway_reader, iol_gateway_reader_needs_reattach, iol_primary_enabled,
+        EXIT_POLL_SECONDS, IOLExitStatusUnavailable, connect_iol_gateway_reader,
+        iol_gateway_reader_needs_reattach, iol_primary_enabled,
     )
     from rc6_ppi_gateway_reader_adapter import (
         connect_paper_gateway_reader, gateway_reader_needs_reattach)
@@ -1114,7 +1115,11 @@ def run_reader(store, stop):
                 status("ERROR", "Gateway ausente, rotado o auth inválida; reconexión local")
                 reader.close()
                 reader = None
-                next_login = time.monotonic() + 60
+                # Only a lost local status probe is safe to re-pin next pulse.
+                # Preserve the cooldown for a possible in-flight provider GET,
+                # a changed owner, failed authentication and every PPI failure.
+                local_probe = iol and isinstance(exc, IOLExitStatusUnavailable) and not session_invalid(exc)
+                next_login = time.monotonic() + (EXIT_POLL_SECONDS if local_probe else 60)
                 stop.wait(5)
                 continue
             missed=cadence is not None and elapsed>cadence

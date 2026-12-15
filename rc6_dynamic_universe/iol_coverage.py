@@ -7,7 +7,7 @@ from uuid import uuid4
 from rc6_iol_intraday import FRESH_SECONDS
 from rc6_fixed_income_paper_strategy import FAMILIES as FIXED_INCOME_FAMILIES
 
-from .common import stamp
+from .common import digest, stamp
 from .routing import EQUITY_FAMILIES, strategy_route
 
 
@@ -17,6 +17,8 @@ SPECIALIZED_SCANNER_FAMILIES = FIXED_INCOME_FAMILIES | {"OPCIONES"}
 
 def scanner_rotation(previous, generation):
     """Resume read order from actual starts. No signal, quote or grant is reusable."""
+    from .iol_dispatch import DEFERRED, DOLLAR_VENUE_ERROR
+
     state = {"generation": generation, "lanes": {}}
     if not generation or not isinstance(previous, dict):
         return state
@@ -27,6 +29,8 @@ def scanner_rotation(previous, generation):
     if prior.get("last_native_family") in SPECIALIZED_SCANNER_FAMILIES:
         state.update(last_native_family=prior["last_native_family"],
                      equity_due=prior.get("equity_due") is True)
+    if isinstance(prior.get("prepared_option"), dict):
+        state["prepared_option"] = prior["prepared_option"]
     lanes = prior.get("lanes")
     if isinstance(lanes, dict):
         for name, lane in lanes.items():
@@ -41,6 +45,17 @@ def scanner_rotation(previous, generation):
     outcomes = scan.get("outcomes") if isinstance(scan, dict) else None
     if not isinstance(outcomes, list):
         return state
+    # A failed lookup still advances its own cursor. On the next ordinary
+    # turn we may revisit a different live equity, never the denied identity.
+    # Alternate with normal rotation even if the revisit itself failed.
+    proof = previous.get("iol_capacity_cycle")
+    if (isinstance(proof, dict) and proof.get("generation") == generation
+            and proof.get("authenticated") is True and proof.get("subscribed") is True
+            and not plan.get("iol_pair_revisit") and proof.get("pairs") == []):
+        if scan.get("hold_reason") in (None, DEFERRED):
+            state["equity_gap"] = ("DOLLAR_UNVERIFIED" if any(
+                isinstance(row, dict) and row.get("reason") == DOLLAR_VENUE_ERROR
+                and row.get("read_started") is True for row in outcomes) else "NO_PAIR")
     opening = set(map(tuple, plan.get("opening_identities", ())))
     turn = plan.get("iol_specialized_turn") or {}
     for row in outcomes:
@@ -53,7 +68,24 @@ def scanner_rotation(previous, generation):
         priority = row.get("priority")
         if priority not in ("HOT", "WARM", "STRATEGY_HOT"):
             continue
-        if request == tuple(turn.get("planned") or ()) and turn.get("family") in SPECIALIZED_SCANNER_FAMILIES:
+        # Rebuild this hint from the immediately preceding receipt only.
+        # A failed mismatch never becomes an asset rejection or an entry veto.
+        marker = plan.get("iol_mature_marker")
+        if (isinstance(marker, str) and len(marker) == 64
+                and plan.get("iol_mature_turn") in (request, list(request))
+                and row.get("request") in (request, list(request))
+                and row.get("stage") == "QUOTE_READ" and row.get("reason") == "IOL_TRADE_QUOTE_MISMATCH"
+                and not row.get("fresh_pair") and isinstance(proof, dict) and proof.get("generation") == generation
+                and proof.get("authenticated") is True and proof.get("subscribed") is True
+                and scan.get("hold_reason") in (None, DEFERRED)):
+            try:
+                failed = stamp(row["at"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                pass
+            else:
+                state["mature_miss"] = {"marker": marker, "at": failed.isoformat(), "identity": list(key)}
+        if request in (tuple(turn.get("planned") or ()), tuple(turn.get("then") or ())) and (
+                turn.get("family") in SPECIALIZED_SCANNER_FAMILIES):
             state.update(last_native_family=turn["family"], equity_due=True)
             # A parent read prepares the option. The option's own identity
             # must not be advanced until the option was actually requested.
@@ -61,6 +93,9 @@ def scanner_rotation(previous, generation):
                 native = state["lanes"].setdefault("NATIVE", {"after": {}})
                 native["family"] = key[1]
                 native["after"][key[1]] = tuple(key)
+            elif (turn["family"] == "OPCIONES" and row.get("fresh_pair") is True
+                  and key[1] in EQUITY_FAMILIES):
+                state["prepared_option"] = dict(candidate=turn["candidate"], parent=key, at=row.get("at"))
             # Native turns must not overwrite the ordinary rotation cursor.
             continue
         if key[1] in EQUITY_FAMILIES:
@@ -72,6 +107,10 @@ def scanner_rotation(previous, generation):
         lane = state["lanes"].setdefault(name, {"after": {}})
         lane["family"] = key[1]
         lane["after"][key[1]] = tuple(key)
+    pending = state.get("prepared_option")
+    if pending and any(isinstance(row, dict) and row.get("read_started") is True
+                       and row.get("request") == pending.get("candidate") for row in outcomes):
+        state.pop("prepared_option")
     return state
 
 
@@ -174,7 +213,7 @@ def scanner_turns(outcomes, plan):
     return {family: dict(values) for family, values in by_family.items()}
 
 
-def stream_priorities(rows, *, at, confirmed=None):
+def stream_priorities(rows, *, at, confirmed=None, mature_events=None):
     """Classify gateway receipts for observation. Only REST can confirm a pair."""
     checked = stamp(at)
     confirmed = confirmed or {}
@@ -195,6 +234,8 @@ def stream_priorities(rows, *, at, confirmed=None):
                 if type(spread) in (int, float) and 0 <= spread < 20_000:
                     priority = "HOT"
             priorities[key] = priority
+            if mature_events is not None and row.get("scalping_span") is True:
+                mature_events[key] = (trade, received)
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
     return priorities
@@ -291,17 +332,41 @@ def prioritize_funded_discovery(symbols, plan):
     return ordered
 
 
+def _prior_pair_current(key, confirmed, at):
+    try:
+        trade, received = confirmed[key]
+        checked = stamp(at)
+        return (stamp(trade) <= stamp(received) <= checked
+                and (checked - stamp(trade)).total_seconds() <= FRESH_SECONDS)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _prepared_option(rotation, ranked, identities, parents, confirmed, at):
+    """Scheduling hint only. Both the series and its exact parent must still be live."""
+    try:
+        pending = rotation["prepared_option"]
+        target, key = tuple(pending["candidate"]), tuple(pending["parent"])
+        if (len(target) == 3 and target[1] == "OPCIONES" and len(key) == 5
+                and 0 <= (stamp(at) - stamp(pending["at"])).total_seconds() <= FRESH_SECONDS
+                and _prior_pair_current(key, confirmed, at)):
+            if target in ranked and identities.get(parents.get(target)) == key:
+                return target
+            return None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    rotation.pop("prepared_option", None)
+    return None
+
+
 def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirmed=None,
-                        previous_specialized_family=None, option_underlyings=None):
+                        previous_specialized_family=None, option_underlyings=None, returning=()):
     """Spend existing scanner slots on fresh activity, preserving EXIT and discovery."""
     rows = tuple(rows or ())
-    priorities = stream_priorities(rows, at=at, confirmed=confirmed)
+    mature = {}
+    priorities = stream_priorities(rows, at=at, confirmed=confirmed, mature_events=mature)
     matched = {request: priorities[key] for request, key in identities.items() if key in priorities}
     ordered = {key: i for i, key in enumerate(priorities)}
-    mature = {tuple(row["identity"]): stamp(row["trade_at"]) for row in rows if isinstance(row, dict)
-              and row.get("scalping_span") is True and isinstance(row.get("identity"), (list, tuple))
-              and all(isinstance(part, str) for part in row["identity"])
-              and tuple(row["identity"]) in ordered}
     cold = set(map(tuple, plan["cold"]))
     reserved = set(map(tuple, plan["pinned"])) | cold
     adaptive = bool(plan.get("iol_adaptive_batch"))
@@ -322,8 +387,29 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
                                   key=lambda r: identities[r] not in resumed)]
     # Use the existing normal slot for the mature window nearest its freshness
     # deadline. Its WS receipt still has no authority to open a position.
-    preferred = min((r for r in ranked if identities[r] in mature),
-                    key=lambda r: (mature[identities[r]], ordered[identities[r]]), default=None)
+    eligible_mature = sorted((r for r in ranked if identities[r] in mature),
+                             key=lambda r: (mature[identities[r]][0], ordered[identities[r]]))
+    preferred = eligible_mature[0] if eligible_mature else None
+    yielded = False
+    rotation = plan.get("iol_read_rotation") or {}
+
+    def marker(request):
+        key = identities[request]
+        return digest([rotation.get("generation"), key, *mature[key]])
+
+    # Fair rotation of ordinary reads cannot help when the oldest mature
+    # event keeps winning this reserved turn despite a failed REST match.
+    # Yield only that turn, once, to another already eligible mature event.
+    miss = rotation.get("mature_miss")
+    if (adaptive and len(eligible_mature) > 1 and isinstance(miss, dict)
+            and miss.get("identity") == list(identities[preferred]) and miss.get("marker") == marker(preferred)):
+        try:
+            trade, received = mature[identities[preferred]]
+            failed, now = stamp(miss["at"]), stamp(at)
+            if trade <= received <= failed < now and (now - trade).total_seconds() <= FRESH_SECONDS:
+                preferred, yielded = eligible_mature[1], True
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
     if preferred is not None:
         ranked.remove(preferred)
         ranked.insert(0, preferred)
@@ -334,44 +420,70 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
             if replaceable is not None:
                 protected.remove(replaceable)
                 free = 1
-    specialist = None
+    specialist = followup = None
     if adaptive and plan.get("feasible") is True and free > int(preferred is not None):
         # Use a funded turn for a fresh native candidate. Rotate among the
         # requesting families so a busy feed cannot monopolize these turns.
         specialists = [request for request in ranked if request[1] in SPECIALIZED_SCANNER_FAMILIES
                        and request != preferred]
         families = sorted({request[1] for request in specialists})
-        rotation = plan.get("iol_read_rotation") or {}
+        prepared = _prepared_option(rotation, specialists, identities, option_underlyings or {}, confirmed, at)
         equity = next((request for request in ranked if request[1] in EQUITY_FAMILIES), None)
-        if families and free == 1 and rotation.get("equity_due") and equity:
+        if families and free == 1 and rotation.get("equity_due") and equity and not prepared:
             # When only one ordinary read fits, a permanent native backlog
             # must not consume every visit. This is still only a read.
             ranked.remove(equity)
             ranked.insert(0, equity)
         elif families:
             index = bisect_right(families, rotation.get("last_native_family") or previous_specialized_family or "")
-            family = families[index % len(families)]
+            family = prepared[1] if prepared else families[index % len(families)]
             candidates = [request for request in specialists if request[1] == family]
-            target = min(fair_reads(candidates, identities, plan, "NATIVE"),
-                         key=lambda request: identities[request] not in resumed)
+            target = prepared or min(fair_reads(candidates, identities, plan, "NATIVE"),
+                                     key=lambda request: identities[request] not in resumed)
             parent = (option_underlyings or {}).get(target)
             # Give the same turn to an exact underlying first when there is
             # a current trade to read. Its receipt still has to pass the
             # option strategy's independent window and generation checks.
             specialist = target
-            if parent in ranked and identities[parent] not in (confirmed or {}):
+            if parent in ranked and not _prior_pair_current(identities[parent], confirmed, at):
                 specialist = parent
             if specialist != preferred:
                 ranked.remove(specialist)
                 ranked.insert(int(preferred is not None), specialist)
             plan["iol_specialized_turn"] = {"family": family, "candidate": target, "planned": specialist}
+            # An independently funded second read can serve the original
+            # series in this batch. Never consume a protected or cold slot.
+            offset = len({preferred, specialist} - {None})
+            if specialist != target and offset < free:
+                followup = target
+                ranked.remove(followup)
+                ranked.insert(offset, followup)
+                plan["iol_specialized_turn"]["then"] = followup
+    revisit = None
+    gap = (plan.get("iol_read_rotation") or {}).get("equity_gap")
+    offset = len({preferred, specialist, followup} - {None})
+    if adaptive and gap and offset < free and plan.get("feasible") is True:
+        from am_us_equity_calendar_rc6 import cedear_opening_gate
+        # The gateway already authenticated both the prior pair and the
+        # strictly newer print. Retain any supported currency with that proof.
+        eligible = [r for r in ranked[offset:] if r[1] in EQUITY_FAMILIES
+                    and cedear_opening_gate(r[1], stamp(at))[0]]
+        proven = set(returning)
+        revisit = next((r for r in eligible if r in proven), None)
+        if revisit is None and gap == "DOLLAR_UNVERIFIED":
+            revisit = next((r for r in eligible if identities[r][3] == "ARS"), None)
+        if revisit:
+            ranked.remove(revisit)
+            ranked.insert(offset, revisit)
+            plan["iol_pair_revisit"] = {"request": revisit, "reason": gap,
+                                        "returning": revisit in proven}
     chosen = tuple(dict.fromkeys((*pinned, *protected, *ranked[:free], *symbols)))[:len(symbols)]
     # A ranking changes the read order only. In particular, a freshly
     # discovered key cannot use this result as opening authority.
     selected = {request: matched[request] for request in chosen if request in matched
                 and request not in cold and request not in pinned}
     ordered_chosen = tuple(sorted(chosen, key=lambda r: (
-        r not in pinned, r != preferred, r != specialist, adaptive and r not in opening,
+        r not in pinned, r != preferred, r != specialist, r != followup, r != revisit, adaptive and r not in opening,
         selected.get(r) != "HOT", selected.get(r) != "WARM")))
     plan["read_scopes"] = [{"request": request, "identity": identities[request],
         "priority": ("OPENED_CRITICAL" if request in pinned else selected.get(request, "DISCOVERY"))}
@@ -380,6 +492,9 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
         assign_signal_observations(plan, matched)
         if preferred in chosen:
             plan["iol_mature_turn"] = preferred
+            plan["iol_mature_marker"] = marker(preferred)
+            if yielded:
+                plan["iol_mature_yielded"] = True
     plan["iol_dynamic_selection"] = {"status": "APPLIED" if selected else "BASELINE",
         "source": "IOL_WEBSOCKET", "warm_slots": sum(p == "WARM" for p in selected.values()),
         "hot_slots": sum(p == "HOT" for p in selected.values()), "promoted_slots": len(selected),

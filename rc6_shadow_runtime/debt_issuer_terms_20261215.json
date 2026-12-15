@@ -1,0 +1,49 @@
+{
+  "schema": "rc6.debt-issuer-terms.v1",
+  "entry_authority": false,
+  "instruments": [
+    {
+      "identity": [
+        "S29E7",
+        "LETRAS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Tesoro Nacional",
+      "series": "LECAP",
+      "known_at": "2026-12-15T18:11:23.671020+00:00",
+      "quote_vn": "100",
+      "issue_date": "2026-08-31",
+      "maturity": "2027-01-29",
+      "tem": "0.0225",
+      "day_count": "30/360",
+      "payment_currency": "ARS",
+      "sources": [
+        "https://www.argentina.gob.ar/noticias/llamado-licitacion-de-instrumentos-del-tesoro-nacional-denominados-en-pesos-y-en-dolares-11",
+        "https://www.argentina.gob.ar/noticias/resultado-de-la-licitacion-por-efectivo-de-instrumentos-del-tesoro-nacional-denominados-11"
+      ]
+    },
+    {
+      "identity": [
+        "X29E7",
+        "LETRAS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Tesoro Nacional",
+      "series": "LECER",
+      "known_at": "2026-12-15T18:11:23.671020+00:00",
+      "quote_vn": "100",
+      "issue_date": "2026-08-14",
+      "maturity": "2027-01-29",
+      "payment_currency": "ARS",
+      "indexation": "CER",
+      "business_day_lag": 10,
+      "sources": [
+        "https://www.argentina.gob.ar/noticias/llamado-licitacion-de-instrumentos-del-tesoro-nacional-denominados-en-pesos-y-en-dolares-10"
+      ]
+    }
+  ]
+}

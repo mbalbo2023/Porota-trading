@@ -288,9 +288,11 @@ def gates(p):
 
 
 def exits(p):
-    cut=p.shadow_history
+    sample = getattr(p, "live_learning", {})
+    live = sample.get("state") == "LIVE_LEARNING"
+    cut = sample if live else p.shadow_history
     report=cut.get('report') or {}
-    if cut.get('state')!='HISTORICAL_COHERENT_SHADOW' or age(report.get('as_of'),p.now) is None:
+    if (not live and cut.get('state')!='HISTORICAL_COHERENT_SHADOW') or age(report.get('as_of'),p.now) is None:
         return Page('Committed historical economic_exit_lab',reason=cut.get('reason') or 'HISTORICAL_CUT_NOT_PUBLISHED')
     lab=report.get('economic_exit_lab') or {}
     source=lab.get('rows') if isinstance(lab,dict) else None
@@ -314,9 +316,12 @@ def exits(p):
                              'COUNTERFACTUAL_NOT_EVALUABLE' if row.get('state') != 'EVALUABLE' else
                              'MODELED_NET_NOT_VERIFIED')
             row.update(modeled_net=None,state='INSUFFICIENT_EVIDENCE')
-        row.update(source='committed retrospective SHADOW; same factual entry',as_of=report['as_of'],
+        row.update(source='Laboratorio SHADOW en rueda' if live else 'committed retrospective SHADOW; same factual entry',as_of=report['as_of'],
                    entry_authority=False,economic_edge_validated=False)
         rows.append(row)
-    return Page('CURRENT.json → committed HISTORICAL economic_exit_lab',rows[p.offset:p.offset+10],
-        len(rows) if rows else None,'HISTORICAL_OBSERVABLE' if rows else UNKNOWN,p.offset,report.get('as_of'),
-        'Últimas 100 observaciones por política de salida. Los importes modelados no son ejecuciones ni autorizan cambios.')
+    source = 'live-learning.json.gz · salidas SHADOW' if live else 'CURRENT.json → committed HISTORICAL economic_exit_lab'
+    note = 'Últimas 100 observaciones por política de salida. Los importes modelados no son ejecuciones ni autorizan cambios.'
+    if live and lab.get("source_read_truncated") is True:
+        note += ' Lectura parcial con registros pendientes.'
+    return Page(source,rows[p.offset:p.offset+10],
+        len(rows) if rows else None,'HISTORICAL_OBSERVABLE' if rows else UNKNOWN,p.offset,report.get('as_of'), note)
