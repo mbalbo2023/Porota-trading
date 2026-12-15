@@ -1,4 +1,4 @@
-name: RC6 · Resultados por fecha y clase de fondo tras la ventana de publicación del 15 READ_ONLY
+name: RC6 · Auditoría de veinte jornadas por decisión, ejecución y riesgo PAPER READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
