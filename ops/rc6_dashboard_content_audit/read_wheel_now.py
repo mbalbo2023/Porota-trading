@@ -248,6 +248,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     proof["diagnostic"]=safe(diagnostic.get("specific_validation_reason"))
                     proof["declared_rows"]=diagnostic.get("declared_row_count")
                     proof["returned_rows"]=diagnostic.get("row_count")
+                    dates_seen=diagnostic.get("bar_layout",{}).get("dates",[])
+                    proof["shape"]=[{k:t[k] for k in ("rows","unique_source_clocks","distinct_nav_values","distinct_ohlcv_values","before_publication_rows") if type(t.get(k))is int} for t in dates_seen if t.get("valuation_date")==date]
             mark=next((json.loads(r["detail_json"])["mark"] for r in events if r["to_state"]=="NAV_APPLIED"),{})
             if mark:
                 assert mark["valuation_date"]==datetime.fromisoformat(opened["occurred_at"]).astimezone(TZ).date().isoformat()
@@ -258,8 +260,17 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 due_date=safe(pending.get("redemption_due_date")),applied=safe(mark.get("valuation_date")),
                 known=stamp(mark.get("known_at")),native_time=stamp(mark.get("provider_bar_at")),
                 confirmation=safe(conf.get("match")),first=stamp(conf.get("first_received_at"))))
+        inventory=ref.get("fci_nav_reads",{}) or {}
+        assert len(inventory)<=5000
+        by_read=Counter()
+        t0=datetime.fromisoformat("2026-12-15T23:09:14+00:00")
+        t1=datetime.fromisoformat("2026-12-15T23:15:48+00:00")
+        for info in inventory.values():
+            if not isinstance(info,dict) or not info.get("attempted_at"):continue
+            if t0<=datetime.fromisoformat(info["attempted_at"])<t1:
+                by_read[".".join((safe(info.get(k))or"EMPTY")for k in ("state","stage","reason"))]+=1
         hash_value=digest_of(prefix)
-        return dict(snapshot_at=now.isoformat(),active_digest=digest_of(active),records=items,selected=plan,cut=cut.isoformat(),prior_liabilities=len(prefix),
+        return dict(snapshot_at=now.isoformat(),source_window_latest=by_read,active_digest=digest_of(active),records=items,selected=plan,cut=cut.isoformat(),prior_liabilities=len(prefix),
                     prior_events=sum(i[1] for i in prefix),sha256=hash_value,
                     runtime_receipt_match=hash_value==sys.argv[7] if sys.argv[7] else None)
     observe("fund_dates",fund_dates)
@@ -578,6 +589,12 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             e=read_receipt(path,datetime.now(timezone.utc))
             result["eod"]={k:(v if type(v) is int else safe(v))for k in ("session","coverage_state","verified_native_series","required_native_series","reference_verified_native_series","reference_required_native_series")if (v:=e.get(k)) is not None}
             result["eod"].update(at=stamp(e.get("known_at")),current=e.get("source_sha")==sys.argv[1])
+            item=result["eod"]
+            item.update(reference_coverage_state=safe(e.get("reference_coverage_state")),authority=e.get("paper_entry_authority") is True)
+            for nk in ("reason_counts","reference_reason_counts"):
+                item[nk]={safe(k):v for k,v in (e.get(nk)or{}).items() if type(v)is int}
+            diag=e.get("batch_diagnostic")or{}
+            item["progress"]={k:v if type(v) in (bool,int) else safe(v)for k,v in diag.items() if k in ("catalog_attempted","catalog_unattempted","next_turn","stop_reason","backpressure","http_status","last_family","next_family")}
         except (OSError,ValueError,KeyError,sqlite3.Error) as exc:
             result["eod"]=dict(state="NO_VERIFICADO",reason=safe(str(exc)) if re.fullmatch("[A-Z_0-9]{1,90}",str(exc)) else type(exc).__name__)
         return result
