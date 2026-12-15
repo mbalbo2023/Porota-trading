@@ -124,12 +124,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     def strategy():
         cutoff=now.isoformat()
         top=db.execute("SELECT max(id) FROM paper_decisions").fetchone()[0] or 0
-        lo=max(1,top-255)
-        while lo>1 and top-lo<14000:
-            t=db.execute("SELECT decided_at FROM paper_decisions WHERE id>=? ORDER BY id LIMIT 1",(lo,)).fetchone()
-            if t and datetime.fromisoformat(t[0])<datetime.fromisoformat(start):break
-            lo=max(1,lo-256)
-        first=db.execute("SELECT decided_at FROM paper_decisions WHERE id>=? ORDER BY id LIMIT 1",(lo,)).fetchone()
+        # Continue the exact #209 snapshot after its highest immutable decision id.
+        # Date conditions stay at the session boundary so a delayed row is still counted.
+        lo=146718
+        anchor=db.execute("SELECT id,decided_at FROM paper_decisions WHERE id=?",(lo-1,)).fetchone()
+        assert anchor and anchor[0]==146717 and datetime.fromisoformat(start)<=datetime.fromisoformat(anchor[1])<=datetime.fromisoformat("2026-12-15T19:08:18.548605+00:00")
+        assert lo-1<=top<lo+2600
+        first=db.execute("SELECT decided_at FROM paper_decisions WHERE id=?",(lo,)).fetchone()
         agg=defaultdict(Counter)
         outcomes=defaultdict(Counter)
         reason=defaultdict(Counter)
@@ -171,10 +172,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             reason[f][safe(why)]+=1
             if underlying:outcomes[f][safe(underlying)+"_"+(safe(block) or "NONE")]+=1
             if action=="BUY":gates[f][(safe(result)or"UNSEEN")+"_"+(safe(code)or"UNKNOWN")]+=1
-        return dict(first_retained=stamp(first[0]) if first else None,last_id=top,lo=lo,
+        return dict(baseline_run=49623431249,baseline_last_id=146717,anchor=stamp(anchor[1]),through=cutoff,first_retained=stamp(first[0]) if first else None,last_id=top,lo=lo,
             futures_spacing=fut,debt=debt,actions=agg,after1130=after,variants={k:len(v) for k,v in asset.items()},observed=outcomes,gate=gates,
             why={k:v.most_common(20) for k,v in reason.items()})
-    observe("strategy",strategy)
+    observe("strategy_increment",strategy)
     db.rollback()
     deadline=time.monotonic()+3
     def exposure_now():
@@ -485,7 +486,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={34:("exposure_now","latest","exit_check","scheduler","cohort","strategy")}
+    required={34:("exposure_now","latest","exit_check","scheduler","cohort","strategy_increment")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))

@@ -1,4 +1,4 @@
-name: RC6 299 · Conciliacion de prioridades y decisiones PAPER READ_ONLY
+name: RC6 299 · Estrategia por tramo desde el corte de las 1608 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
