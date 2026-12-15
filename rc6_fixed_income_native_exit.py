@@ -15,7 +15,9 @@ from dataclasses import asdict
 from datetime import timezone
 
 from bs_instrument_contracts import aware_datetime, decimal_value
-from rc6_fixed_income_event_ledger import NATIVE_MATURITY_MODE, _canonical, _hash, _seed
+from rc6_fixed_income_event_ledger import (
+    NATIVE_MATURITY_MODE, _canonical, _hash, _seed, complete_native_exit_intent,
+)
 from rc6_fixed_income_portfolio_bridge import position_at, valuation_at
 from rc6_fixed_income_runtime import _digest
 
@@ -346,6 +348,7 @@ def apply_reviewed_maturity(store, *, paper_id, request_id,
              str(pnl) if pnl is not None else None, paper_id))
         if db.execute("SELECT changes()").fetchone()[0] != 1:
             raise ValueError("FI_TERMINAL_ATOMIC_POSITION_CONFLICT")
+        complete_native_exit_intent(db, paper_id)
         db.execute("""INSERT INTO paper_events
             (event_at,source,event_type,paper_id,detail) VALUES(?,?,?,?,?)""",
             (at_iso, "PRODUCTION_PAPER", "FI_NATIVE_MATURITY_NO_SELL", paper_id,

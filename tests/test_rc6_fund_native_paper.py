@@ -54,6 +54,53 @@ def test_exact_requested_nav_is_separate_from_redemption_window(monkeypatch):
         runtime.pending_native_observation(dict(row,instrument="OTHER"), before,{})
 
 
+def test_t0_requires_actual_publication_and_t1_still_waits_for_next_business_session():
+    from co_market_sessions_hf6 import byma_eod_publication_floor
+    day = date(2026, 12, 10)
+    floor = byma_eod_publication_floor(day)
+    policy = runtime.NATIVE_PAPER_POLICY
+    assert not runtime._redemption_window(floor - timedelta(microseconds=1), day, day, policy)
+    assert runtime._redemption_window(floor, day, day, policy)
+    assert not runtime._redemption_window(floor, day, date(2026, 12, 11), policy)
+    assert not runtime._redemption_window(datetime.fromisoformat("2026-12-12T12:00:00-03:00"), day, day, policy)
+
+
+def test_same_day_redemption_credits_one_exact_published_mark_and_survives_restart(native):
+    store, broker, clock, reference, publish, tick, _ = native
+    symbol = "ADBARFA"
+    meta = frozen_native_assets()[symbol]
+    reference.unlink()
+    def quote(day, price):
+        publish(day, price, symbol=symbol, description=meta["description"])
+    quote("2026-12-04", frozen_histories()[symbol]["2026-12-04"]["nav"])
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    key = runtime.PREFIX + OPEN[:10] + ":" + symbol
+    clock[0] = "2026-12-10T12:00:00-03:00"
+    quote("2026-12-09", "10")
+    assert tick()["state"] == "SETTLED"
+    assert tick()["state"] == "REDEEM_REQUESTED"
+    assert tick()["code"] == "FCI_NATIVE_PAPER_REDEMPTION_WAITING_WINDOW"
+    before = broker._cash(clock[0], "ARS")
+    clock[0] = "2026-12-10T19:10:00-03:00"
+    assert tick()["code"] == runtime.REDEMPTION_WAITING_NAV
+    assert broker._cash(clock[0], "ARS") == before
+    quote("2026-12-10", "11")
+    assert tick()["state"] == "REDEEMED"
+    after = broker._cash(clock[0], "ARS")
+    assert after > before
+    runtime.run_tick(PaperStore(store.path), datetime.fromisoformat(clock[0]))
+    assert states(store, key).count("REDEEMED") == 1
+    assert broker._cash(clock[0], "ARS") == after
+    from rc6_trader_dashboard.projection import Store, Projection
+    from rc6_trader_dashboard.fund_movements import render_movements
+    with Store(Path(store.path), now=datetime.fromisoformat(clock[0])) as reader:
+        page = render_movements(Projection(reader), None)
+        assert "Rescate acreditado" in page and "Efectivo acreditado" in page, page
+        assert "ADBARFA" in page and "11,000000" in page
+        assert "Rescates acreditados · 1" in page and "Ciclos activos · 0" in page
+        assert not reader.errors
+
+
 def test_nav_attempt_empty_then_deferred_without_inventing_a_mark(tmp_path):
     store = PaperStore(str(tmp_path / "paper.db"))
     at = datetime.fromisoformat("2026-12-12T12:00:00-03:00")
@@ -323,7 +370,7 @@ def test_postclose_native_fund_handoff_preserves_and_resumes_all_five_liabilitie
         assert waiting[symbol]["code"] == "FCI_NATIVE_PAPER_REDEMPTION_WAITING_WINDOW"
         assert waiting[symbol]["expected_valuation_date"] == "2026-12-10"
         assert waiting[symbol]["redemption_due_date"] == ("2026-12-10" if symbol == "ADBARFA" else "2026-12-11")
-        assert waiting[symbol]["redemption_earliest_settlement_date"] == "2026-12-11"
+        assert waiting[symbol]["redemption_earliest_settlement_date"] == waiting[symbol]["redemption_due_date"]
     assert broker._cash(clock[0], "ARS") == opening_cash
 
     clock[0] = "2026-12-11T10:00:00-03:00"

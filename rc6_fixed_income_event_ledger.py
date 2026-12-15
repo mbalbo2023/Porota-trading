@@ -50,6 +50,20 @@ def _time(value):
     return aware_datetime(value).astimezone(timezone.utc).isoformat()
 
 
+def complete_native_exit_intent(db, paper_id):
+    """Finish an existing supervisor intent in the same terminal transaction.
+
+    The issuer can pay a lot without a SELL or a previous supervisor decision.
+    Preserve the original cause, clocks and attempts. Never synthesize a row.
+    """
+    if not db.in_transaction:
+        raise ValueError("FI_EXIT_INTENT_REQUIRES_TERMINAL_TRANSACTION")
+    db.execute("""UPDATE paper_exit_intents SET state='CLOSED', blocked_reason=''
+        WHERE paper_id=? AND state NOT IN ('CLOSED','CANCELLED','CANCELLED_ADMIN')
+          AND EXISTS (SELECT 1 FROM paper_positions p WHERE p.paper_id=paper_exit_intents.paper_id
+                      AND p.status='CLOSED' AND p.closed_at IS NOT NULL)""", (paper_id,))
+
+
 def init_schema(store):
     """Migration owner only; never called from an event's hot write path."""
     with store.connect() as db:

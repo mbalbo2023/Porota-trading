@@ -66,9 +66,10 @@ def same_day_nav_conflict(read, symbol, currency, at):
 
 
 def valid_nav_attempt_kind(stage, state, reason=None):
-    """The only detailed rejection published is a verified same-date conflict."""
+    """Only publish whitelisted daily rejection codes from verified diagnostics."""
     if reason is not None:
-        return (stage, state, reason) == ("DAILY_BARS", "READ_FAILED", SAME_DAY_NAV_CONFLICT)
+        return ((stage, state) == ("DAILY_BARS", "READ_FAILED") and
+                reason in (SAME_DAY_NAV_CONFLICT, "FCI_DAILY_NAV_PROVENANCE_INVALID"))
     return ((stage == "DAILY_BARS" and state in ("BARS_OBSERVED", "NO_BARS_RETURNED", "HISTORY_NOT_FOUND",
                                                 "READ_FAILED", "DEFERRED"))
             or (stage == "ASSET_INFO" and state in ("SYMBOL_NOT_FOUND", "READ_FAILED", "DEFERRED")))
@@ -98,6 +99,13 @@ def nav_attempt(read, symbol, currency, at, history):
         result = {"nav_attempt_at": stamp.isoformat(), "nav_attempt_stage": stage, "nav_attempt_state": state}
         if same_day_nav_conflict(read, symbol, currency, at):
             result["nav_attempt_reason"] = SAME_DAY_NAV_CONFLICT
+        elif ((stage, state, read.get("reason")) ==
+              ("DAILY_BARS", "READ_FAILED", "IOL_FUND_DAILY_BARS_UNVERIFIED")):
+            from rc6_iol_daily_bar import valid_normalization_diagnostic
+            diagnostic = read.get("normalization_diagnostic")
+            if (valid_normalization_diagnostic(diagnostic)
+                    and diagnostic["specific_validation_reason"] == "FCI_DAILY_NAV_PROVENANCE_INVALID"):
+                result["nav_attempt_reason"] = diagnostic["specific_validation_reason"]
         return result
     except (KeyError, TypeError, ValueError, OverflowError):
         return {}

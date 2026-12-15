@@ -474,6 +474,9 @@ class PaperStore:
             CREATE INDEX IF NOT EXISTS idx_paper_retrospective_intents
               ON paper_decisions(id)
               WHERE source='PRODUCTION_PAPER' AND action IN ('BUY','SELL');
+            CREATE INDEX IF NOT EXISTS idx_decision_hold_session
+              ON paper_decisions(julianday(decided_at))
+              WHERE source='PRODUCTION_PAPER' AND action='HOLD';
             CREATE TABLE IF NOT EXISTS paper_positions(
               paper_id TEXT PRIMARY KEY, source TEXT NOT NULL, strategy_version TEXT NOT NULL,
               symbol TEXT NOT NULL, asset_class TEXT NOT NULL, settlement TEXT NOT NULL,
@@ -522,6 +525,9 @@ class PaperStore:
               technical_gate TEXT NOT NULL, ai_gate TEXT NOT NULL,
               patrimonial_gate TEXT NOT NULL, final_result TEXT NOT NULL,
               reason TEXT NOT NULL, paper_id TEXT, detail_json TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS idx_gate_hold_session
+              ON trade_gate_evaluations(julianday(evaluated_at))
+              WHERE final_result IN ('HOLD','BLOCKED');
             CREATE TABLE IF NOT EXISTS decision_evidence_snapshots(
               decision_key TEXT PRIMARY KEY, captured_at TEXT NOT NULL,
               schema_version TEXT NOT NULL, payload_sha256 TEXT NOT NULL,

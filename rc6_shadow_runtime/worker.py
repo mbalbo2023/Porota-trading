@@ -394,6 +394,48 @@ def durable_exit_observations(lab):
             'economic_edge_validated':False,'decision_effect':'NONE'}
 
 
+def experiment_coverage(entry):
+    """Summarize the retained trials even when none has a forward price."""
+    try:
+        return _experiment_groups(entry)
+    except (KeyError, TypeError, IndexError, AttributeError):
+        # Old receipts may only contain measured cohorts. Keep those visible.
+        return None
+
+
+def _experiment_groups(entry):
+    import re
+    from .entry_signals import MAX_ACTIVE, MAX_ARCHIVED
+    records = entry.get("experiments")
+    if not isinstance(records, list) or len(records) > MAX_ACTIVE + MAX_ARCHIVED:
+        return None
+    groups = {}
+    for row in records:
+        data = row["input"]
+        strategy, family = data["strategy_id"], data["identity"][1]
+        if not all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", name)
+                   for name in (strategy, family)):
+            return None
+        group = groups.setdefault((strategy,family), dict(strategy=strategy, family=family,
+            cases=0, evaluations=0, scored=0, horizons={}))
+        if len(groups) > 64:
+            return None
+        group["cases"] += 1
+        for variant in row["variants"].values():
+            decision = variant["decision"]
+            group["evaluations"] += 1
+            group["scored"] += int(decision.get("status") == "EVALUATED" and decision.get("score") is not None)
+        for label in row.get("labels", []):
+            seconds = label.get("horizon_seconds")
+            if type(seconds) is not int or seconds <= 0 or len(group["horizons"]) > 16:
+                return None
+            counter = group["horizons"].setdefault(str(seconds), {"measured":0,"unavailable":0,"other":0})
+            field = ("measured" if label.get("status") == "MEDIDO" else
+                     "unavailable" if label.get("reason") == "horizon_or_book_unavailable" else "other")
+            counter[field] += 1
+    return {"retained": len(records), "groups": [groups[k] for k in sorted(groups)]}
+
+
 def durable_report_view(report, *, catalog_ready_count, engine_views=None, family_view=None):
     """Persist a bounded selection contract; preserve full in-memory evaluation.
 
@@ -478,6 +520,7 @@ def durable_report_view(report, *, catalog_ready_count, engine_views=None, famil
                 "net_economic_observations", "auc_gross", "auc_modeled_net",
                 "registry_sha256")
         view["entry_signal_lab"] = {
+            "experiment_coverage": experiment_coverage(entry),
             "status": entry.get("status"), "as_of": entry.get("as_of"),
             "registered": entry.get("registered"),
             "registry_total": len(entry.get("registries")) if isinstance(entry.get("registries"), dict) else None,

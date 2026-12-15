@@ -12,7 +12,7 @@ from bs_instrument_contracts import (aware_datetime, cash_currency, contract_fro
 from cf_sale_settlement import (modeled_sale_settlement, modeled_sale_settlement_date,
                                 validated_sale_settlement)
 import cc_spot_liquidity as liquidity
-from rc6_fixed_income_event_ledger import _canonical, _hash, _seed
+from rc6_fixed_income_event_ledger import _canonical, _hash, _seed, complete_native_exit_intent
 from rc6_fixed_income_event_reducer import EconomicEvent
 from rc6_fixed_income_portfolio_bridge import position_at
 from rc6_fixed_income_runtime import _digest, _json
@@ -604,6 +604,7 @@ def _commit_reviewed_sale(store, broker, *, paper_id, request_id, nominal,
                  paper_id))
             if db.execute("SELECT changes()").fetchone()[0] != 1:
                 raise ValueError("FI_NATIVE_SALE_TERMINAL_WRITE_CONFLICT")
+            complete_native_exit_intent(db, paper_id)
         db.execute("""INSERT INTO paper_events
             (event_at,source,event_type,paper_id,detail) VALUES(?,?,?,?,?)""",
             (at_iso,"PRODUCTION_PAPER","FI_NATIVE_PAPER_MARKET_SALE",paper_id,

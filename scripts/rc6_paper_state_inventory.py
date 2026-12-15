@@ -53,6 +53,22 @@ def dbstat(c):
         return [{"state":"UNAVAILABLE","detail":type(exc).__name__}]
 
 
+def exit_intent_counts(c):
+    """Reconcile older intent snapshots against their positions without editing history."""
+    keys = ("pending_exit_intents", "terminal_positions_with_stale_intent",
+            "unmatched_exit_intents")
+    try:
+        row = c.execute("""SELECT count(CASE WHEN p.status='OPEN' THEN 1 END),
+            count(CASE WHEN p.status IN ('CLOSED','CANCELLED_ADMIN') THEN 1 END),
+            count(CASE WHEN p.status IS NULL OR p.status NOT IN
+                       ('OPEN','CLOSED','CANCELLED_ADMIN') THEN 1 END)
+            FROM paper_exit_intents x LEFT JOIN paper_positions p USING(paper_id)
+            WHERE x.state NOT IN ('CLOSED','CANCELLED','CANCELLED_ADMIN')""").fetchone()
+    except sqlite3.Error:
+        return dict.fromkeys(keys)
+    return dict(zip(keys, row))
+
+
 def inspect_observer(path: Path):
     out={"path":str(path),"exists":path.exists()}
     if not path.exists():
@@ -72,7 +88,7 @@ def inspect_observer(path: Path):
             "market_snapshots":table_count(c,'market_snapshots'),
             "learning_samples":table_count(c,'paper_learning_samples'),
             "pending_outbox":int(scalar(c,"SELECT COUNT(*) FROM paper_notification_outbox WHERE status='PENDING'",default=0) or 0) if table_exists(c,'paper_notification_outbox') else None,
-            "pending_exit_intents":int(scalar(c,"SELECT COUNT(*) FROM paper_exit_intents WHERE state NOT IN ('CLOSED','CANCELLED')",default=0) or 0) if table_exists(c,'paper_exit_intents') else None,
+            **exit_intent_counts(c),
             "snapshot_first":scalar(c,'SELECT MIN(observed_at) FROM market_snapshots') if table_exists(c,'market_snapshots') else None,
             "snapshot_last":scalar(c,'SELECT MAX(observed_at) FROM market_snapshots') if table_exists(c,'market_snapshots') else None,
             "position_first":scalar(c,'SELECT MIN(opened_at) FROM paper_positions') if table_exists(c,'paper_positions') else None,

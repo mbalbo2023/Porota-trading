@@ -679,7 +679,7 @@ def database_snapshot(path):
 
 
 def pending_native_fund_handoff(connection, at):
-    """Carry only verified native obligations with no cash event during the transition."""
+    """Carry verified obligations under writer reservation through owner retirement."""
     from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
     from bs_instrument_contracts import aware_datetime
     from co_market_sessions_hf6 import BYMA_PAPER_SPOT, TZ
@@ -757,9 +757,11 @@ def pending_native_fund_handoff(connection, at):
                         and aware_datetime(fund["updated_at"]) == request_at <= local,
                         "PAPER_EXIT_CONTINUITY_FUND_LEDGER_UNVERIFIED")
                 entry = verified["entry"]
-                # The immutable NAV contract accepts a completed daily value
-                # only after its local valuation day. No credit can post while
-                # the predecessor is stopped before this audited cash window.
+                # This deadline bounds handoff, not valuation. As for a
+                # subscription, T+0 may receive its closing NAV tonight.
+                # BEGIN IMMEDIATE serializes a completed transition before
+                # this inventory or leaves it entirely to the new owner.
+                # Never carry it into the next regular settlement window.
                 due = business_date(request_at.date(), max(1, entry["redemption_terms"]["business_days"]))
                 clock = datetime.strptime(entry["paper_policy"]["settlement_hhmm"], "%H:%M").time()
                 require(command_deadline < datetime.combine(due, clock, TZ), window_error)

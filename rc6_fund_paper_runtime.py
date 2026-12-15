@@ -549,8 +549,8 @@ def _native_obligation_mark(ref, entry, day, at, waiting_code):
     symbol = entry["symbol"]
     read = ref.get("fci_nav_reads", {}).get(symbol)
     history = ref["fci_nav_histories"][symbol]
-    # The ledger's valuation date becomes eligible on the next local day.
-    # A confirmed absence requires the collector's exact-dated empty response.
+    # Even after the publication floor, a same-day empty response can be
+    # provisional. Confirm absence only on a later exact-dated empty read.
     day_text = day.isoformat()
     if (isinstance(read, dict)
             and (read.get("symbol"), read.get("market"), read.get("currency")) == (symbol, "BCBA", "ARS")
@@ -594,13 +594,16 @@ def _native_redemption_schedule(opening_detail, requested_at):
     days = json.loads(opening_detail)["fci_entry_v1"]["redemption_terms"]["business_days"]
     schedule = {"expected_valuation_date": request_day.isoformat(),
                 "redemption_due_date": business_date(request_day, days).isoformat()}
-    # IOL daily bars are only eligible after their valuation date has ended.
-    # Compute the first audited settlement session on which both clocks can pass.
-    try:
-        earliest = business_date(request_day, max(1, days))
-    except ValueError:
-        return schedule
-    return {**schedule, "redemption_earliest_settlement_date": earliest.isoformat()}
+    # For T+0 the first possible date is the valuation day. A same-day
+    # publication still needs the close clock and a verified exact NAV.
+    return {**schedule, "redemption_earliest_settlement_date": schedule["redemption_due_date"]}
+
+
+def _redemption_window(at, request_day, due, policy):
+    local = at.astimezone(TZ)
+    return (local.date() >= due and valuation_complete(request_day, at)
+            and not _native_session_error(at, policy, entry=False)
+            and local.strftime("%H:%M") >= policy["settlement_hhmm"])
 
 
 def native_advancement(store, db, lifecycle_id, at, ref):
@@ -659,9 +662,7 @@ def native_advancement(store, db, lifecycle_id, at, ref):
         requested = rows[-1]
         request_day = aware_datetime(requested["occurred_at"]).astimezone(TZ).date()
         due = business_date(request_day, entry["redemption_terms"]["business_days"])
-        local = at.astimezone(TZ)
-        if (local.date() <= request_day or local.date() < due or _native_session_error(at, policy, entry=False)
-                or local.strftime("%H:%M") < policy["settlement_hhmm"]):
+        if not _redemption_window(at, request_day, due, policy):
             return []
         mark = _native_obligation_mark(ref, entry, request_day, at, REDEMPTION_WAITING_NAV)
         value = _native_value(settled, mark)
@@ -766,8 +767,7 @@ def validate_native_lifecycle(db, lifecycle_id, at):
             value = _native_value(allocation, mark)
             fee = Decimal(policy["redemption_fee_ars"])
             expected = (value - fee).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            if (stamp.date() < due or _native_session_error(stamp, policy, entry=False)
-                    or stamp.strftime("%H:%M") < policy["settlement_hhmm"]
+            if (not _redemption_window(stamp, request_day, due, policy)
                     or mark["valuation_date"] != request_day.isoformat()
                     or event["units"] != allocation["units"] or Decimal(row["amount"]) != expected
                     or Decimal(event["redemption_fee_ars"]) != fee
@@ -800,11 +800,8 @@ def pending_native_observation(lifecycle, at, ref):
     if redemption:
         schedule = _native_redemption_schedule(raw, requested)
         result.update(schedule)
-        local = at.astimezone(TZ)
-        first = schedule.get("redemption_earliest_settlement_date")
         policy = entry["paper_policy"]
-        window = (first and local.date().isoformat() >= first and not _native_session_error(at, policy, entry=False)
-                  and local.strftime("%H:%M") >= policy["settlement_hhmm"])
+        window = _redemption_window(at, day, datetime.fromisoformat(schedule["redemption_due_date"]).date(), policy)
         result.update(obligation_clock="SETTLEMENT_WINDOW" if window else "WAIT_SETTLEMENT_WINDOW",
                       settlement_hhmm=policy["settlement_hhmm"])
     if complete:

@@ -34,6 +34,11 @@ def build_page(path, params, database_path):
         filters["inversion"] = "cartera"
         filters["horizonte"] = {"1": "1", "3": "3", "12": "12"}.get(params.get("horizonte"), "12")
         filters["history_cursor"] = str(params.get("history_cursor", ""))[:2049]
+    if (destination.key, tab) == ("trading", "tesoreria"):
+        for key in ("fci_activos", "fci_rescates"):
+            value = str(params.get(key, ""))
+            if value.isascii() and value.isdigit() and len(value) <= 7 and int(value) % 10 == 0:
+                filters[key] = str(int(value))
     if (destination.key, tab) == ("riesgo", "resumen") and params.get("caja") == "cobros":
         filters["caja"] = "cobros"
         if params.get("sale_day"):
