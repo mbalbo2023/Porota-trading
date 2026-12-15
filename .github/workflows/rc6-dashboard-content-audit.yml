@@ -1,4 +1,4 @@
-name: RC6 298 · FCI settlement and preopen before transfer READ_ONLY
+name: RC6 298 · FCI after full settlement tick READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
