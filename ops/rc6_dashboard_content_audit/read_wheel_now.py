@@ -1496,7 +1496,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
              FROM universe_cycle_metrics ORDER BY id DESC LIMIT 3"""),
             ("SCALPING","""SELECT attempted_at,completed_at,
              CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END
-             FROM intraday_scalping_iol_cycles ORDER BY attempted_at DESC LIMIT 12""")]:
+             FROM intraday_scalping_iol_cycles
+             WHERE CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN
+                 CASE WHEN json_valid(detail) THEN json_extract(detail,'$.cycle_trigger') END
+             END IS NOT 'REST_CONFIRMATION'
+             ORDER BY attempted_at DESC LIMIT 3""")]:
             attempts=[]
             inspected=[]
             for a,b,detail in db.execute(query):
@@ -1812,6 +1816,12 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                       codes=[safe(k) for k in re.findall(r"\b(?:IOL|PAPER|PIT|NATIVE|POINT_IN_TIME)_[A-Z_0-9]{2,65}\b",detail)[:4]])
             pair=re.search(r"\b(\d{1,7})/(\d{1,7})\b",detail)
             if pair:data["success_ratio"]=list(map(int,pair.groups()))
+            if name=="PAPER_SPOT_PIT_READINESS":
+                plan=re.search(r"Candidatas del plan · (\d+)",detail)
+                data["plan_count"]=int(plan.group(1)) if plan else None
+                data["checked_on_release"]=datetime.fromisoformat(checked)>=datetime.fromisoformat(sys.argv[4])
+                data["in_range"]=bool(pair and int(pair.group(1))<=int(pair.group(2)))
+            if name=="PAPER_SIGNAL_ROTATION":data["complete"]=len(detail)<1000 and detail.endswith("}")
             if name=="IOL_REST_MARKETDATA":
                 data.update(rate_limited="HTTP 429" in detail,interrupted="Ciclo interrumpido" in detail,
                             no_pair="cotización útil" in detail and detail.startswith("0/"),
@@ -1850,6 +1860,21 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 else:records["phantom_credit"]+=int("Efectivo acreditado" in detail)
             return dict(sql=len(rows),rendered=html.count("data-fund-movement="),sequence=html.count("<dt>Secuencia</dt>"),checks=records)
     if int(sys.argv[3])==41:observe("ledger_crosscheck",ledger_crosscheck)
+    def family_clocks():
+        from rc6_trader_dashboard.datasets import family_catalog_counts
+        from rc6_trader_dashboard.projection import Store,Projection
+        from rc6_trader_dashboard.catalog_controls import WINDOW
+        with Store(path,now=now) as st:
+            assert st.connection.execute("PRAGMA query_only").fetchone()[0]
+            p=Projection(st)
+            assert p.market_provider=="IOL_REST"
+            result={}
+            for k,v in family_catalog_counts(p).items():
+                label=v.get("catalog_check","")
+                source=label.split(" · ")[0]
+                result[safe(k)]=[v.get("catalog_variants"),v.get("ledger_rows"),stamp(v.get("readiness_as_of")),safe(source.upper()),re.findall(r"\d\d/\d\d \d\d:\d\d:\d\d",label)[:1],re.findall(r"vigentes (\d+) de (\d+)",v.get("identity_controls",""))[:1]]
+            return dict(days=WINDOW.days,families=result,errors=len(st.errors))
+    if int(sys.argv[3])==41:observe("family_clocks",family_clocks)
     def intent_crosscheck():
         from collections import Counter
         by_state=Counter()
@@ -2101,9 +2126,9 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "ce1dc7daa02ac80b7c628c366f3ae197ae10be64" and coordinates["source_tree"] == "864b774be8ff6198c6780ca5bccf8f41f99a6860"
-    assert coordinates["source_sha"] == "85cc4b49bd7249eb2660cf26c1090dd7eb7dd7d7" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:5aaf7454ef0981b24f79911512a13c4a2c219fb82fd218219bd257dc8d9814b0" and coordinates["attempt"]=="49437946205-1"
+    assert coordinates["deployment_sha"] == "905ac3e562de8bff2d7321464fef6add697f46e3" and coordinates["source_tree"] == "3b326fc9abeb6bba8a0653908029630d54ac3528"
+    assert coordinates["source_sha"] == "3a446c6d7272f8187f7623e425448c808726f39c" and coordinates["real_orders_sent"] == 0
+    assert coordinates["image_id"] == "sha256:03378ce208b9278d7dd5a789ae0583521cb9d8f51e53bbce2500cbf6f346a724" and coordinates["attempt"]=="49444416179-1"
     from datetime import datetime
     installed=datetime.fromisoformat(coordinates["deployment_phases"]["physical_installation"]["observed_at"]).isoformat()
     source += f"\nINSTALLED={installed!r}\n"

@@ -1,4 +1,4 @@
-name: RC6 1400 reverify FCI and full postrelease audit READ_ONLY
+name: RC6 1401 verify installed capacity, cycles, exits, FCI and learning READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ce1dc7daa02ac80b7c628c366f3ae197ae10be64
+          ref: 905ac3e562de8bff2d7321464fef6add697f46e3
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,9 +36,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-14
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = ce1dc7daa02ac80b7c628c366f3ae197ae10be64
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 864b774be8ff6198c6780ca5bccf8f41f99a6860
-          gh run download 49437946205 --name porota-runtime-49437946205-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 905ac3e562de8bff2d7321464fef6add697f46e3
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 3b326fc9abeb6bba8a0653908029630d54ac3528
+          gh run download 49444416179 --name porota-runtime-49444416179-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
       - name: Cross-check scheduler, scanner and PAPER evidence
         env:
