@@ -1,4 +1,4 @@
-name: RC6 298 · morning ranking excluding prior archived cut READ_ONLY
+name: RC6 298 · validate PAPER admission with the installed scheduler
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -40,7 +40,7 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 6a88a9f34a0248cf5ddb3d5cd554a70138d2b315
           gh run download 49548847414 --name porota-runtime-49548847414-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Cross-check scheduler, scanner and PAPER evidence
+      - name: Repeat the official paper_opening postflight on 298 only
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -50,12 +50,27 @@ jobs:
           set -Eeuo pipefail
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
-          result=0
-          for mode in inspect; do
-            echo "Checking $mode"
-            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
-          done
-          exit "$result"
+          test "$(TZ=America/Argentina/Buenos_Aires date +%Y%m%d%H%M)" -lt 202612151339
+          test "$(TZ=America/Argentina/Buenos_Aires date +%Y%m%d%H%M)" -ge 202612151334
+          cd installed-code
+          python3 -B - <<'PYTHON'
+          import json, os, hashlib
+          from pathlib import Path
+          from scripts.porota_actions_host import connection, scheduler_postflight
+          root=Path(os.environ['RUNNER_TEMP'])
+          raw=(root/'rc6-attestation'/'runtime.json').read_bytes()
+          assert hashlib.sha256(raw).hexdigest()=='5c6f9dd0a50de407d3285859d1f81bea53179e68542fe2d7e2d3618d064f1ae3'
+          r=json.loads(raw)
+          assert r['state']=='VALIDADO_RUNTIME' and r['attempt']=='49548847414-1'
+          assert r['source_sha']=='741f9ff2228129bc6b6fef99d8cc7822830c8435' and r['image_id']=='sha256:73a34180ced00c954f359657ce1b4655375ee51e29feb111258250824bab08da'
+          assert r['market_provider']=='IOL_REST' and r['operating_mode']=='PRODUCTION_PAPER'
+          assert r['execution_mode']=='SIMULATION' and r['real_orders_sent']==0 and r['health']['orders_guard']=='BLOCKED'
+          with connection(os.environ) as (ssh,_,_target):
+              check=scheduler_postflight(ssh,r,'paper_opening','PAPER_RELEASE_REVALIDATION')
+          (root/'evidence'/'paper_opening.json').write_text(json.dumps(check,sort_keys=True))
+          print(check.get("state"),check.get("result"),check.get("reason"))
+          assert check.get("state")=="OBSERVED" and check.get("source_sha")==r["source_sha"] and check.get("image_id")==r["image_id"]
+          PYTHON
       - name: Preserve sanitized observations by session
         if: success() || failure()
         uses: actions/upload-artifact@v4
