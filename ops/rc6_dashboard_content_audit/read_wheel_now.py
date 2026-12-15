@@ -349,6 +349,17 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             try:
                 hist=validate_native_lifecycle(db,k,now)
                 row["verified"]=hist["state"]==state
+                rows=db.execute("SELECT event_id,to_state,detail_json FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid LIMIT 257",(k,)).fetchall()
+                meta=db.execute("SELECT metadata_json FROM paper_family_lifecycle WHERE lifecycle_id=?",(k,)).fetchone()[0]
+                row["prefix"]=(meta==rows[-1][2] and k=='paper-fci-parking:v1:'+hist['entry']['calendar_date']+':'+symbol
+                       and rows[0][0]==k+':subscribe' and all(i==k+':'+t+':'+json.loads(d).get('mark',{}).get('valuation_date','') for i,t,d in rows[1:]))
+                if symbol=="ADBARFA":
+                    history=prior.get("fci_nav_histories",{}).get(symbol)
+                    bars=observed_history(history,symbol,"ARS",now) if history else {}
+                    for mark in bars.values():
+                        if mark.get("valuation_date")=="2026-12-14":
+                            row["native"]=subset(mark,"valuation_date provider_bar_at known_at")
+                            row["confirmation"]=subset(mark.get("nav_confirmation",{}),"first_received_at match")
             except Exception as exc:
                 row["reason"]=safe(str(exc)) if re.fullmatch("FCI_[A-Z_0-9]{1,90}",str(exc)) else type(exc).__name__
             flow=db.execute("SELECT to_state,occurred_at,amount FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid LIMIT 32",(k,)).fetchall()
@@ -555,6 +566,33 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 snap.append([safe(sym),stamp(t),stamp(tr),stamp(b),all(Decimal(u or '0')>0 for u in (bid,ask,bs,az)),safe(hold)])
         return dict(sweep=paper_sweep_enabled(),cash=cash,clocks={k:v.isoformat() for k,v in schedule.items() if isinstance(v,datetime)},
             changes=changes,snap=snap)
+    def portfolio():
+        active=[]
+        for row in db.execute("""SELECT p.symbol,p.asset_class,p.opened_at,p.features_json,x.state,x.cause,x.due_at,x.supervised_at FROM paper_positions p LEFT JOIN paper_exit_intents x USING(paper_id) WHERE p.source='PRODUCTION_PAPER' AND p.status='OPEN' LIMIT 32"""):
+            f=json.loads(row[3])
+            active.append(dict(key=[safe(row[0]),safe(row[1]),stamp(row[2])],exit=[safe(row[4]),safe(row[5]),stamp(row[6]),stamp(row[7])],
+                policy=subset(f.get("exit_policy")or{},"max_hold_minutes eod_at eod_disposition"),
+                style=subset(f,"execution_style scalping_max_hold_minutes"),
+                deadline=stamp((f.get("fixed_income_exit_plan")or{}).get("exit_at"))))
+        audit=defaultdict(Counter)
+        top=db.execute("SELECT max(id) FROM trade_gate_evaluations").fetchone()[0] or 0
+        for row in db.execute("""SELECT decision_key,detail_json FROM trade_gate_evaluations WHERE id BETWEEN ? AND ? AND reason='FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY' AND julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?)""",(max(1,top-2047),top,start,now.isoformat())):
+            proof=json.loads(row[1]).get("size_diagnostics") or {}
+            f=safe(row[0].split(':')[2])
+            labels=[label for label in proof.get("binding_limits",[]) if label in ("risk","cash","position_cap","total_cap","liquidity")]
+            audit[f][",".join(labels) or "unverified"]+=1
+        return dict(active=active,binding=audit)
+    def structural():
+        sample=sectors.snapshot(path,now)
+        stats=defaultdict(Counter)
+        symbols=defaultdict(list)
+        for item in sample['rows']:
+            if item['scanner']:
+                family=safe(item['family'])
+                stats[family][safe(item['reason'])]+=1
+                if item['entry']=="REQUIRES_LIVE_GATES" and family in ("LETRAS","OPCIONES") and len(symbols[family])<8:
+                    symbols[family].append([safe(item["symbol"]),safe(item["settlement"])])
+        return dict(counts=compact(sample["by_family"]),holds=stats,examples=symbols,totals=compact(sample["totals"]))
     def family_records():
         when="julianday(?) AND julianday(?)"
         def summary(q):
@@ -607,6 +645,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         fresh=defaultdict(set)
         totals=Counter()
         recent=[]
+        option_turns=[]
         bound=True
         earliest=latest=None
         for begin,end,detail in db.execute("SELECT "+first+","+last+",CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END FROM "+table+" ORDER BY "+by+" DESC LIMIT ?",(limit,)):
@@ -625,7 +664,14 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 totals["this_release"]+=int(ok)
                 plan0=obj.get("active_plan") or {}
                 specialist=plan0.get("iol_specialized_turn") or {}
+                batch0=plan0.get("iol_adaptive_batch") or {}
+                for fam,n in (batch0.get("demand_by_family")or{}).items():
+                    if type(n)==int:stats[safe(fam)]["counts"]["demand"]+=n
+                for cold in (plan0.get("cold")or[]):
+                    if type(cold)==list and len(cold)==3:stats[safe(cold[1])]["counts"]["cold_plan"]+=1
                 if specialist:totals["SPECIAL_"+(safe(specialist.get("family")) or "NONE")]+=1
+                if specialist.get("family")=="OPCIONES" and len(option_turns)<8:
+                    option_turns.append(dict(at=stamp(begin),turn=compact(specialist),read=[subset(x,"request priority reason read_started fresh_pair stage") for x in s["outcomes"] if x["request"] in (specialist.get("candidate"),specialist.get("planned"))]))
                 if len(recent)<12:
                     t=obj.get("iol_scan_timings_ms") or {}
                     plan=(obj.get("active_plan")or{}).get("iol_adaptive_batch")or{}
@@ -658,12 +704,12 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if totals["cycles"]>=limit:bound=False
         for f in stats:
             stats[f]["counts"].update(unique=len(unique[f]),unique_fresh=len(fresh[f]))
-        return dict(earliest=earliest,latest=latest,bounded=bound,totals=totals,stats=stats,recent=recent)
+        return dict(earliest=earliest,latest=latest,bounded=bound,totals=totals,stats=stats,recent=recent,option_turns=option_turns)
     def scalp_reason():
         return [[safe(k),safe(a),safe(v),n] for k,a,v,n in db.execute("""SELECT asset_class,action,reason,count(*) FROM scalping_candidates
              WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?) GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 100""",(start,now.isoformat()))]
     if int(sys.argv[3])==34:
-        for key,fn in (("records",family_records),("scanner",lambda:census("scanner")),("strategy",strategy),("scalping",lambda:census("scalping")),("scalp_reason",scalp_reason),("cash",p2_clock),("contracts",contract_sources),("independent",independent)):
+        for key,fn in (("records",family_records),("scanner",lambda:census("scanner")),("strategy",strategy),("scalping",lambda:census("scalping")),("scalp_reason",scalp_reason),("cash",p2_clock),("contracts",contract_sources),("independent",independent),("portfolio",portfolio),("structural",structural)):
             db.rollback()
             deadline=time.monotonic()+5
             observe(key,fn)
@@ -860,7 +906,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={34:("strategy","records","scanner","scalping","scalp_reason","independent","cash","contracts","pending_funds","fci_diagnostics","cycles","depth_since_release","telemetry","exit_check","t10","daily")}
+    required={34:("portfolio","structural","strategy","records","scanner","scalping","scalp_reason","independent","cash","contracts","pending_funds","fci_diagnostics","cycles","depth_since_release","telemetry","exit_check","t10","daily")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
