@@ -622,6 +622,38 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             db.rollback()
             deadline=time.monotonic()+4
             observe(key,fn)
+    def notice_proof():
+        delivery=report["notifications"]["events"]
+        reds=[datetime.fromisoformat(item["at"]) for item in delivery if item["kind"]=="OPERATIONAL_HEALTH_RED"]
+        samples=[]
+        for i,a,b,sel,ok,bad,detail in db.execute("""SELECT id,started_at,finished_at,selected_count,successful_count,0,CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END FROM universe_cycle_metrics ORDER BY id DESC LIMIT 750"""):
+            if datetime.fromisoformat(a)<datetime.fromisoformat(start):break
+            if not b or not any(-70<=(datetime.fromisoformat(b)-red).total_seconds()<=20 for red in reds):continue
+            try:obj=json.loads(detail[detail.index('{'):])
+            except (TypeError,ValueError,AttributeError):obj={}
+            scan=obj.get("paper_family_scan") or {}
+            c=obj.get("iol_capacity_cycle") or {}
+            samples.append(dict(cycle=i,begin=stamp(a),end=stamp(b),ok=ok,sel=sel,requested=compact(obj.get('observation_counts')),
+                reasons=Counter(safe(row["reason"])for row in scan.get("outcomes",[])),
+                markets=subset(scan,"hold_reason reads_started fresh_pairs"),
+                auth=subset(c,"authenticated subscribed rate_limited_attempts complete")))
+        closed=[]
+        for item in db.execute("""SELECT paper_id,symbol,asset_class,status,opened_at,closed_at,close_reason FROM paper_positions
+              WHERE source='PRODUCTION_PAPER' AND julianday(opened_at) BETWEEN julianday(?) AND julianday(?) ORDER BY rowid DESC LIMIT 80""",(start,now.isoformat())):
+            key,sym,family,st,op,cl,cause=item
+            events=[]
+            for evt in ('PAPER_EXIT_STATE','FI_NATIVE_PAPER_MARKET_SALE','PAPER_FILLED_BUY','PAPER_FILLED_SELL'):
+                events.extend([[safe(e[0]),stamp(e[1])] for e in db.execute("""SELECT event_type,event_at FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                      WHERE event_type=? AND julianday(event_at)>=julianday(?) AND paper_id=? LIMIT 24""",(evt,start,key))])
+            messages=[[safe(k),stamp(t),safe(s)] for k,t,s in db.execute("""SELECT kind,created_at,state FROM paper_notification_outbox
+                   WHERE event_key=? OR (event_key LIKE 'paper-event:%' AND instr(body,?)>0 AND julianday(created_at)>=julianday(?)) LIMIT 24""",("paper-exit:"+key,key,start))]
+            closed.append(dict(symbol=safe(sym),family=safe(family),status=safe(st),entry=stamp(op),end=stamp(cl),
+                               why=safe(cause),events=events,bus=messages))
+        return dict(cycles=samples,investments=closed)
+    if int(sys.argv[3])==34:
+        db.rollback()
+        deadline=time.monotonic()+4
+        observe("notice_proof",notice_proof)
     def portfolio():
         active=[]
         for row in db.execute("""SELECT p.symbol,p.asset_class,p.opened_at,p.features_json,x.state,x.cause,x.due_at,x.supervised_at FROM paper_positions p LEFT JOIN paper_exit_intents x USING(paper_id) WHERE p.source='PRODUCTION_PAPER' AND p.status='OPEN' LIMIT 32"""):
@@ -965,7 +997,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==34)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={34:("notifications","bad_cycles","portfolio","strategy","records","scanner","scalping","scalp_reason","independent","cash","contracts","pending_funds","fci_diagnostics","cycles","depth_since_release","telemetry","exit_check","t10","daily")}
+    required={34:("notice_proof","notifications","bad_cycles","portfolio","strategy","records","scanner","scalping","scalp_reason","independent","cash","contracts","pending_funds","fci_diagnostics","cycles","depth_since_release","telemetry","exit_check","t10","daily")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
