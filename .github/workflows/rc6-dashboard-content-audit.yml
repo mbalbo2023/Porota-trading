@@ -1,4 +1,4 @@
-name: RC6 1401 verify installed capacity, cycles, exits, FCI and learning READ_ONLY
+name: RC6 preopen evidence timing and index ranges on 294 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
