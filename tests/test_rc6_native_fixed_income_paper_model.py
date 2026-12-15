@@ -236,6 +236,36 @@ def test_native_model_opens_restarts_and_sells_only_signed_later_book(
             assert connection.execute("SELECT COUNT(*) FROM paper_fi_native_sales").fetchone()[0] == 1
         assert not store.open_positions()
 
+        from bt_caucion_paper import init_schema, pending_proceeds
+        from cr_pending_settlement_diagnostics_hf6 import receipt_page, snapshot
+        from rc6_trader_dashboard.projection import Store
+
+        # A schema restart must not manufacture a generic receivable from
+        # the same SELL that the native fixed-income ledger already owns.
+        init_schema(store)
+        with store.connect() as db:
+            native = db.execute("SELECT * FROM paper_fi_native_sales").fetchone()
+            assert db.execute("SELECT COUNT(*) FROM paper_sale_receivables").fetchone()[0] == 0
+            # Simulate a copy left by an older release. Its proceeds and clock
+            # must not replace or supplement the authoritative native receipt.
+            db.execute("INSERT INTO paper_sale_receivables VALUES(?,?,?,?,?)",
+                       (native["paper_id"], "ARS", "99999", None, "PENDING_CONFIRMATION"))
+        init_schema(store)
+        expected = Decimal(native["net_proceeds"])
+        assert pending_proceeds(store, http.now) == expected
+        with Store(store.path, now=http.now) as view:
+            rows, total = receipt_page(view, currency="ARS", start=AT, end=AT + timedelta(days=1),
+                                       cut=http.now, offset=0, limit=1)
+            assert not view.errors and total == len(rows) == 1
+            assert rows[0]["origin"] == "PAPER_FI_NATIVE_SALES"
+            assert rows[0]["reference"] == f"FILL:{native['fill_id']}"
+            assert Decimal(rows[0]["net_proceeds"]) == expected
+        audit = snapshot(store, http.now)
+        assert len(audit["rows"]) == 1
+        assert Decimal(audit["by_currency"]["ARS"]["live_pending"]) == expected
+        with store.connect() as db:
+            assert db.execute("SELECT net_proceeds FROM paper_sale_receivables").fetchone()[0] == "99999"
+
 
 def test_versioned_model_starts_exit_signer_without_private_policy_file(model_env):
     model = deployed_exit_signing_model()
@@ -318,6 +348,22 @@ def test_native_letter_partial_and_final_sales_reconcile_in_historical_consumers
                 position, = PaperStore(str(path)).open_positions()
                 assert Decimal(position["quantity"]) == 5
                 http.now += timedelta(seconds=2)
+
+
+    # Native partial sales must keep their own fill, time and proceeds even
+    # when paging one at a time. A later closing fill cannot hide the first.
+    from cr_pending_settlement_diagnostics_hf6 import receipt_page
+    from rc6_trader_dashboard.projection import Store
+    with Store(path, now=cuts[1]) as view:
+        for index, cut in enumerate(cuts):
+            refs = []
+            for offset in range(index + 1):
+                rows, total = receipt_page(view, currency="ARS", start=AT, end=AT + timedelta(days=1),
+                                           cut=cut, offset=offset, limit=1)
+                assert not view.errors and total == index + 1 and len(rows) == 1
+                assert rows[0]["origin"] == "PAPER_FI_NATIVE_SALES"
+                refs.append(rows[0]["reference"])
+            assert refs == [f"FILL:{receipt['fill_id']}" for receipt in reversed(partials[:index+1])]
 
     # Select this isolated fixture as the historical reader's native source;
     # the trading fixture above uses its ordinary explicit-store constructor.

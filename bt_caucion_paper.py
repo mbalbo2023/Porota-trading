@@ -105,7 +105,12 @@ def init_schema(store):
         closed = c.execute("""SELECT p.* FROM paper_positions p
           LEFT JOIN paper_sale_receivables r USING(paper_id)
           WHERE p.status='CLOSED' AND r.paper_id IS NULL""").fetchall()
+        from rc6_fixed_income_paper_market_sale import REASON as fi_sale_reason
         for p in closed:
+            # Native FI sales have a receipt per fill. Maturities are issuer
+            # cash, not spot sales. Mirror the split in pending_proceeds.
+            if "close_reason" in p.keys() and p["close_reason"] in ("FI_NATIVE_MATURITY_REVIEWED", fi_sale_reason):
+                continue
             if spot_ledger.sales(c,p['paper_id']):
                 continue
             try:

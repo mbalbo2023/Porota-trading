@@ -183,3 +183,30 @@ def test_fi_entitlement_uses_trading_currency_not_payment_currency(currency, set
 def test_fi_ambiguous_usd_cannot_establish_entitlement():
     with pytest.raises(ValueError, match="FI_LEDGER_SETTLEMENT_MODEL_UNVERIFIED"):
         _fi_entitlement("USD", NOV12)
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("native_table", [False, True])
+def test_legacy_receipt_survives_without_a_linked_native_sell(partial, native_table):
+    """A native table, an orphan or a row tied to a BUY is not a replacement sale."""
+    from cr_pending_settlement_diagnostics_hf6 import _receipt_queries
+
+    db = _sale_db(partial=partial, family="BONOS", currency="USD_CCL")
+    try:
+        if native_table:
+            db.execute("PRAGMA query_only=OFF")
+            db.executescript("""
+              CREATE TABLE paper_fi_native_sales (
+                fill_id INTEGER, paper_id TEXT, net_proceeds TEXT, available_at TEXT,
+                applied_at TEXT, settlement_basis TEXT);
+              INSERT INTO paper_fi_native_sales VALUES
+                (1,'PAPER-SYNTHETIC','999',NULL,NULL,NULL),
+                (3,'PAPER-SYNTHETIC','999',NULL,NULL,NULL),
+                (2,'OTHER','999',NULL,NULL,NULL);
+            """)
+            db.execute("PRAGMA query_only=ON")
+        queries = _receipt_queries(lambda table: {row[1] for row in db.execute(f"PRAGMA table_info({table})")})
+        row, = db.execute(" UNION ALL ".join(queries)).fetchall()
+        assert row["reference"] == "FILL:2" and row["net_proceeds"] == "110"
+        assert row["origin"] == ("PAPER_SPOT_SALES" if partial else "PAPER_SALE_RECEIVABLE")
+    finally:
+        db.close()
