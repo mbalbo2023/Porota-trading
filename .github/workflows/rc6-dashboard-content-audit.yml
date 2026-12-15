@@ -1,4 +1,4 @@
-name: RC6 · Continuidad de fondos y evidencia del Droplet posterior a la promoción 300 READ_ONLY
+name: RC6 · Lectura tras el intervalo FCI y verificación de capturas, cierre e índices en 300 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

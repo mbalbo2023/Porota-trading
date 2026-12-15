@@ -450,6 +450,43 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     observe("causal",causal)
     db.rollback()
     deadline=time.monotonic()+3
+    def daily_and_captures():
+        from contextlib import closing
+        from types import SimpleNamespace
+        from rc6_performance.capture import BoundedCapture, REPORT_TABLES
+        from rc6_performance.segments import evidence_paths
+        from rc6_performance.common import digest as event_digest
+        base=Path(str(path)+".performance.sqlite")
+        archives=evidence_paths(base)
+        assert 1<=len(archives)<=12
+        desc=BoundedCapture(path,SimpleNamespace(path=base),report_only=True)
+        targets={k:[row[0]for row in db.execute("SELECT rowid FROM "+k+" ORDER BY rowid DESC LIMIT 3")] for k in REPORT_TABLES}
+        tally={k:0 for k in targets}
+        for archive in reversed(archives):
+            assert not archive.is_symlink() and archive.is_file()
+            with closing(sqlite3.connect(archive.as_uri()+"?mode=ro",uri=True,timeout=.15)) as read:
+                read.execute("PRAGMA query_only=ON")
+                assert read.execute("PRAGMA query_only").fetchone()[0]==1
+                read.set_progress_handler(lambda:int(time.monotonic()>deadline),500)
+                for table,ids in targets.items():
+                    for ident in ids:
+                        key=event_digest([desc.source_key,table,ident])
+                        stored=read.execute("SELECT source_table,source_rowid,payload_sha256,CASE WHEN length(CAST(payload_json AS BLOB))<=65536 THEN payload_json END FROM events WHERE event_key=?",(key,)).fetchone()
+                        if stored:
+                            assert stored[:2]==(table,ident) and stored[3] and hashlib.sha256(stored[3].encode()).hexdigest()==stored[2]
+                            tally[table]+=1
+        assert evidence_paths(base)==archives
+        result=dict(checked={k:len(v) for k,v in targets.items()},found=tally)
+        try:
+            e=read_receipt(path,datetime.now(timezone.utc))
+            result["eod"]={k:(v if type(v) is int else safe(v))for k in ("session","coverage_state","verified_native_series","required_native_series","reference_verified_native_series","reference_required_native_series")if (v:=e.get(k)) is not None}
+            result["eod"].update(at=stamp(e.get("known_at")),current=e.get("source_sha")==sys.argv[1])
+        except (OSError,ValueError,KeyError,sqlite3.Error) as exc:
+            result["eod"]=dict(state="NO_VERIFICADO",reason=safe(str(exc)) if re.fullmatch("[A-Z_0-9]{1,90}",str(exc)) else type(exc).__name__)
+        return result
+    deadline=time.monotonic()+5
+    observe("daily_and_captures",daily_and_captures)
+    deadline=time.monotonic()+3
     def daily_shadow_rotation():
         from rc6_validation_dynamic import _iol_coverage, iol_exclusions_reconcile
         coverage=_iol_coverage(path.parent.parent,now=now,release=marker)
@@ -720,6 +757,8 @@ def on_host():
         (re.search(r"PERFORMANCE_CAPTURE_UNVERIFIED[: ]+([A-Za-z0-9_]{1,42})",line)[1] if re.search(r"PERFORMANCE_CAPTURE_UNVERIFIED[: ]+([A-Za-z0-9_]{1,42})",line) else "UNKNOWN")
         + "_" + "_".join(re.findall(r"\b(?:stage|sqlite_code|reason)=([0-9A-Z_]{1,40})\b",line)[:3])
         for line in lines if "PERFORMANCE_CAPTURE_UNVERIFIED" in line))
+    payload["logs"]["capture_stamps"]=[dict(utc=match[1]+"Z",stage=match[2],reason=match[3]) for line in lines
+        if (match:=re.search(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d).*?PERFORMANCE_CAPTURE_UNVERIFIED:.*?stage=([A-Z0-9_]{1,80}).*?reason=([A-Z_]{1,74})",line))][-24:]
     payload["postflight"]=dict(observed_at=payload["chunks"][-1]["observed_at_utc"],source_sha=SOURCE,orders=0)
     if database_snapshot(ROOT / DB_RELATIVE) != current["database"]:raise ValueError("DATABASE_CHANGED_IDENTITY")
     started=time.monotonic()
@@ -777,7 +816,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
+    required={35:("daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
