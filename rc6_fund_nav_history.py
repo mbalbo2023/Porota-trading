@@ -88,8 +88,10 @@ def _exact_close_rejected(read, attempted):
         # Prior collector receipts identify the exact failed check but no source time.
         return True
     proof = read["nav_close_rejection"]
-    if not isinstance(proof, dict) or set(proof) != {
-            "valuation_date", "provider_bar_at", "publication_floor", "received_at", "response_sha256"}:
+    fields = {"valuation_date", "provider_bar_at", "publication_floor", "received_at", "response_sha256"}
+    if (not isinstance(proof, dict) or set(proof) not in (fields, fields | {"bar_sha256"})
+            or "bar_sha256" in proof and (not isinstance(proof["bar_sha256"], str)
+                                          or not _SHA.fullmatch(proof["bar_sha256"]))):
         return False
     native = aware_datetime(proof["provider_bar_at"])
     received = aware_datetime(proof["received_at"])
@@ -259,7 +261,7 @@ def frozen_histories():
 
 
 def valuation_complete(day, at):
-    """A same-date read needs the audited close and publication floor."""
+    """Earliest local attempt for a same-date read. It never proves an IOL publication."""
     local = at.astimezone(TZ)
     return day < local.date() or (
         day == local.date() and day.year in ANIOS_AUDITADOS
@@ -271,6 +273,62 @@ def valid_nav_clock(day, native, known):
     """Keep the source clock and first receipt causal, including on valuation day."""
     return (day == native.astimezone(TZ).date() and native <= known
             and (day < known.astimezone(TZ).date() or valuation_complete(day, native)))
+
+
+def nav_bar_digest(symbol, currency, mark):
+    """Bind the selected IOL bar independently of padding or decimal formatting."""
+    return digest([symbol, "BCBA", "FCI", currency, mark["valuation_date"],
+                   aware_datetime(mark["provider_bar_at"]).astimezone(timezone.utc).isoformat(),
+                   Decimal(nav_text(mark["nav"])).as_integer_ratio()])
+
+
+def valid_nav_confirmation(symbol, currency, mark):
+    """Verify a repeated early-stamped daily value on cache read and ledger replay."""
+    if "nav_confirmation" not in mark:
+        return True  # Ordinary marks and immutable prior releases.
+    try:
+        proof = mark["nav_confirmation"]
+        if not isinstance(proof, dict) or set(proof) != {
+                "first_received_at", "first_response_sha256", "bar_sha256", "match"}:
+            return False
+        day = date.fromisoformat(mark["valuation_date"])
+        native = aware_datetime(mark["provider_bar_at"])
+        first = aware_datetime(proof["first_received_at"])
+        response = proof["first_response_sha256"]
+        return (day.year in ANIOS_AUDITADOS and es_dia_habil_operativo(day)
+                and native.astimezone(TZ).date() == day < first.astimezone(TZ).date()
+                and native < byma_eod_publication_floor(day) and first < aware_datetime(mark["known_at"])
+                and type(mark["equivalent_source_rows"]) is int and mark["equivalent_source_rows"] == 1
+                and mark["provider_bar_clocks"] == [mark["provider_bar_at"]]
+                and isinstance(response, str) and bool(_SHA.fullmatch(response))
+                and proof["bar_sha256"] == nav_bar_digest(symbol, currency, mark)
+                and (proof["match"] == "DAILY_BAR" or proof["match"] == "EXACT_RESPONSE"
+                     and mark["reference"] == f"{response}:{symbol}:{day}"))
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def confirm_historical_nav(prior, symbol, currency, mark):
+    """A second exact-day GET can confirm a pre-floor bar only after the date ends.
+
+    Release 298 stored the digest of the full response. Its first observation
+    is usable only with an identical response. New receipts also bind the bar,
+    so changing out-of-window dates cannot block an unchanged valuation.
+    """
+    received = aware_datetime(mark["known_at"])
+    attempt = nav_attempt(prior, symbol, currency, received, None)
+    if (attempt.get("nav_attempt_valuation_date") != mark["valuation_date"]
+            or attempt.get("nav_attempt_reason") != NAV_CLOCK_REJECTED
+            or not attempt.get("nav_attempt_provider_at")
+            or aware_datetime(attempt["nav_attempt_provider_at"]) != aware_datetime(mark["provider_bar_at"])
+            or aware_datetime(attempt["nav_attempt_at"]) >= received):
+        return None
+    previous = prior["nav_close_rejection"]
+    proof = {"first_received_at": previous["received_at"], "first_response_sha256": previous["response_sha256"],
+             "bar_sha256": previous.get("bar_sha256", nav_bar_digest(symbol, currency, mark)),
+             "match": "DAILY_BAR" if "bar_sha256" in previous else "EXACT_RESPONSE"}
+    confirmed = {**mark, "nav_confirmation": proof}
+    return confirmed if valid_nav_confirmation(symbol, currency, confirmed) else None
 
 
 EXACT_NAV_WINDOW_POLICY = "rc6.fci.exact-valuation-window.v1"
@@ -330,6 +388,10 @@ def market_capture(asset, raw, start, end, *, received_at):
                          len(daily)-selection["unique_selected_dates"])
         selected = daily
     selected, selection, provisional = exact_closing_rows(selected, start, end, selection)
+    for record in [raw, *(row for _, _, row in selected)]:
+        if (record.get("is_final", True) is not True or record.get("is_provisional", False) is not False
+                or record.get("provisional", False) is not False or record.get("is_partial", False) is not False):
+            raise ValueError(NAV_CLOCK_REJECTED)
     groups = {}
     for key, native, bar in selected:
         if not valid_nav_clock(date.fromisoformat(key), native, at):
@@ -506,7 +568,8 @@ def observed_history(history, symbol, currency, at):
         known, native = aware_datetime(mark["known_at"]), aware_datetime(mark["provider_bar_at"])
         pieces = mark["reference"].split(":")
         if (pieces[1:] != [symbol, key] or not _SHA.fullmatch(pieces[0]) or mark["valuation_date"] != key
-                or not valid_nav_clock(day, native, known) or known > read_at):
+                or not valid_nav_clock(day, native, known) or known > read_at
+                or not valid_nav_confirmation(symbol, currency, mark)):
             raise ValueError("FCI_DAILY_NAV_PROVENANCE_INVALID")
         nav_text(mark["nav"])
         if "provider_bar_clocks" in mark or "equivalent_source_rows" in mark:

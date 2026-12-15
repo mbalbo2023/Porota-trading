@@ -11,7 +11,7 @@ import json
 import os
 import sqlite3
 import uuid
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_DOWN
@@ -612,11 +612,18 @@ class PaperStore:
         return fixed_income_strategy_inputs(self, quote, at)
 
     def state(self, **updates):
+        with self._state_transaction(**updates):
+            pass
+
+    @contextmanager
+    def _state_transaction(self, **updates):
+        """Yield the writer only after the guarded heartbeat has succeeded."""
         allowed = {"process_state", "session_state", "ppi_auth", "heartbeat_at",
                    "last_market_data_at", "real_orders_sent", "http_allowed",
                    "http_blocked", "detail"}
         updates = {k: v for k, v in updates.items() if k in allowed}
         if not updates:
+            yield None
             return
         has_counter = "real_orders_sent" in updates
         if has_counter:
@@ -642,6 +649,7 @@ class PaperStore:
                 # No silent success when the current row was positive, corrupt,
                 # absent or changed concurrently; the heartbeat rolls back.
                 raise RuntimeError("PAPER_REAL_ORDERS_COUNTER_REGRESSION")
+            yield c
 
     def add_quote(self, q: Quote, *, iol_candle_observation=None, iol_sample_as_of=None,
                   iol_exit_observation=None, iol_catalog_receipt=None):

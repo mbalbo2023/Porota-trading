@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
+import hashlib
 import json
 import re
 from math import isfinite
@@ -693,6 +694,69 @@ def _iol_activity(connection, books, sessions, cutoff, quality, rejected, limit,
     return rows
 
 
+def _archived_activity(connection, books, sessions, cutoff, occupied, quality, rejected, limit, deadline):
+    """Fill missing activity days from exact, hashed IOL trade receipts.
+
+    The candle writer also records observations independent of the retained
+    snapshot. Require the stored IOL counter and session evidence. TS is
+    neither an end-of-day aggregate nor a unit on the order book.
+    """
+    from rc6_iol_intraday import FRESH_SECONDS, TRADE_SAMPLE_IDENTITY_SQL
+    index = "idx_iol_trade_sample_identity_time"
+    if not _has_index(connection, "historical_raw_archive", index):
+        return []
+    keys = {identity(row) for row in books if row["source"] == "IOL_REST" and row["usable"]
+            and row["market"] == "BYMA" and row["instrument_type"] in {"ACCIONES", "CEDEARS", "ETFS"}}
+    query = f"""SELECT row_key,body_hash,recorded_at,
+                       CASE WHEN length(CAST(body_json AS BLOB))<=4096 THEN body_json END AS body
+                  FROM historical_raw_archive INDEXED BY {index}
+                 WHERE origin='IOL_REST_TRADE_SAMPLE' AND quality='SAMPLED'
+                   AND {TRADE_SAMPLE_IDENTITY_SQL}=? AND recorded_at BETWEEN ? AND ?
+                 ORDER BY recorded_at DESC,id DESC LIMIT 1"""
+    rows = []
+    stage = "iol_archived_activity"
+    hashes = re.compile("[0-9a-f]{64}")
+    requests = [(key, json.dumps(key, ensure_ascii=False, separators=(",", ":"))) for key in sorted(keys)]
+    for day in reversed(sessions):
+        start = datetime.combine(date.fromisoformat(day), BYMA_PAPER_SPOT_OPEN, TZ)
+        end = min(cutoff, datetime.combine(start.date(), BYMA_PAPER_SPOT_CLOSE, TZ))
+        bounds = tuple(stamp(clock).isoformat(timespec="microseconds") for clock in (start, end))
+        for key, encoded in requests:
+            if (key, day) in occupied:
+                continue
+            if quality["source_rows_read"].get(stage, 0) >= limit or monotonic() >= deadline:
+                if monotonic() >= deadline:
+                    quality["budget_exhausted"].append(stage)
+                quality["truncated_sources"].append(stage)
+                return rows
+            item = connection.execute(query, (encoded, *bounds)).fetchone()
+            if item is None:
+                continue
+            quality["source_rows_read"][stage] = quality["source_rows_read"].get(stage, 0) + 1
+            try:
+                raw = item["body"]
+                body = _object(raw)
+                counter = body["iol_day_counter"]
+                trade, received = stamp(body["trade_at"]), stamp(item["recorded_at"])
+                if (body["identity"] != list(key) or body["wire_sha256"] != item["row_key"]
+                        or hashlib.sha256(raw.encode()).hexdigest() != item["body_hash"]
+                        or not all(hashes.fullmatch(value) for value in (
+                            item["row_key"], counter["gateway_generation"], counter["stream_session"]))
+                        or _number(body["price"], positive=True) is None
+                        or _number(counter["nominals"], positive=True) is None
+                        or not start <= trade <= received <= end
+                        or (received - trade).total_seconds() > FRESH_SECONDS):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError, OverflowError, AttributeError, RecursionError):
+                rejected["IOL_ARCHIVED_ACTIVITY_UNVERIFIED"] += 1
+                continue
+            rows.append({**dict(zip(IDENTITY_FIELDS, key)), "session": day, "activity_only": True,
+                         "source": "IOL_REST_TRADE_SAMPLE", "observed_at": trade.isoformat(),
+                         "published_at": received.isoformat(), "receipt_sha256": item["body_hash"],
+                         "source_clock_meaning": "EXPLICIT_PROVIDER_EVENT"})
+    return rows
+
+
 def _read_intraday(connection, tables, indexes, sessions, cutoff, quality, rejected, limit, deadline=None):
     _check_budget(deadline)
     if "ppi_intraday_points" not in tables:
@@ -842,6 +906,13 @@ def build_preopen_inputs(database, history_database=None, *, as_of, session_open
             with _stage(quality, "trading", "legacy_daily", deadline):
                 records.extend(_read_daily(connection, tables, indexes, set(sessions), known,
                                            quality, rejected, row_limit, deadline))
+            if books and knowledge_cutoff is not None and monotonic() < deadline:
+                with _stage(quality, "trading", "iol_archived_activity", deadline):
+                    occupied = {(identity(row), row["session"]) for row in [*records, *activity]}
+                    additions = _archived_activity(connection, books, sessions, cut, occupied, quality,
+                        rejected, row_limit - quality["source_rows_read"].get("iol_exact_activity", 0), deadline)
+                    activity.extend(additions)
+                    quality["iol_archived_activity_only"] = len(additions)
     history = _chosen_daily(records)
     occupied = {(identity(row), row["session"]) for row in history}
     added = [row for row in activity if (identity(row), row["session"]) not in occupied]

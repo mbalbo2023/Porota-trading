@@ -21,7 +21,7 @@ from cg_paper_workspace import artifact_root, identity_from_connection, read_ide
 from co_market_sessions_hf6 import TZ
 from rc6_fund_nav_history import (SAME_DAY_NAV_CONFLICT, business_date, digest, latest_eligible_nav, observed_history,
                                  required_valuation_date, same_day_nav_conflict, same_fund_description,
-                                 valid_nav_clock, valuation_complete)
+                                 valid_nav_clock, valid_nav_confirmation, valuation_complete)
 from rc6_fund_paper_allocator import FundAllocationBudget, FundAllocationEvidence, FundNavMark
 from rc6_fund_paper_reconciler import FundClassEvidence, FundReceipt, fund_evidence_digest
 from rc6_fund_paper_strategy import (
@@ -739,8 +739,11 @@ def validate_native_lifecycle(db, lifecycle_id, at):
             day = native.astimezone(TZ).date()
             if (mark["valuation_date"] != day.isoformat()
                     or not valid_nav_clock(day, native, known) or "conflict_known_at" in mark
+                    or not valid_nav_confirmation(entry["symbol"], entry["currency"], mark)
                     or known > aware_datetime(row["occurred_at"])
                     or not re.fullmatch(r"[0-9a-f]{64}:" + re.escape(entry["symbol"]) + ":" + mark["valuation_date"], mark["reference"])):
+                raise ValueError("FCI_NATIVE_MARK_INVALID")
+            if state == "SETTLED" and mark != prior_mark:
                 raise ValueError("FCI_NATIVE_MARK_INVALID")
             if state in {"NAV_APPLIED", "SETTLED"} and day != aware_datetime(opening["occurred_at"]).astimezone(TZ).date():
                 raise ValueError("FCI_NATIVE_ALLOCATION_VALUATION_DAY_INVALID")

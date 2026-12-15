@@ -36,6 +36,7 @@ def policy_digest():
                    "schedule_supplement": debt.SUPPLEMENT_SHA256,
                    "normalized_nominals": debt.ADAPTIVE_SHA256,
                    "schedule_review": debt.REVIEW_SHA256,
+                   "quote_recovery": debt.QUOTE_RECOVERY_SHA256,
                    "issuer_checks": debt.debt_issuer.ISSUER_SHA256,
                    "market": debt.MARKET_SHA256, "max_quantity_vn": debt.MAX_QUANTITY,
                    "max_cash_ars": debt.MAX_CASH_ARS, "horizon_seconds": debt.HORIZON.total_seconds(),

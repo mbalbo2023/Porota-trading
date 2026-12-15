@@ -223,7 +223,7 @@ def _three_cycles(p):
                                     source_tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"))
         parts.append(f"<strong>{label}</strong>")
         if summary["state"] != "OBSERVED":
-            parts.append("<p>Faltan tres ciclos completos y conciliados de esta versión y sesión.</p>")
+            parts.append("<p>Faltan tres ciclos conciliados de esta versión y sesión.</p>")
             continue
         for sample in summary["cycles"]:
             detail = []
@@ -238,7 +238,9 @@ def _three_cycles(p):
                 funding = (f"techo por lote {sample['limit']} · reservas por minuto en llamadas REST "
                            f"· EXIT {sample['planned_exit_calls']} · autenticación {sample['planned_auth_calls']} "
                            f"· colector {sample['planned_collector_calls']} · ")
-            parts.append("<p>" + e(f"{clock_text(sample['finished_at'])} · consumo {sample['started']}/{limit} · "
+            deferred = sample.get("deferred_before_rest", 0)
+            partial = f"lote parcial · {deferred} postergadas antes de REST · " if deferred else ""
+            parts.append("<p>" + e(f"{clock_text(sample['finished_at'])} · {partial}consumo {sample['started']}/{limit} · "
                                     + funding + " / ".join(detail)) + "</p>")
     return ("<section><h3>Últimos tres ciclos · consumo por motor y familia</h3>"
             "<p>El denominador es el límite del lote de lectura. Cada motor tiene su propio reloj. "
@@ -254,7 +256,9 @@ def capacity_panel(p):
             "<p class='source-line'>" + e(operator_text(page.reason)) + " El corte reúne todas las monedas. "
             "Equity Spot, renta fija y opciones comparten las lecturas del escáner IOL. "
             "Scalping publica su lote por separado. Futuros, cauciones y fondos tienen circuitos propios. "
-            "La tabla SHADOW mide los cupos dinámicos de Equity Spot y Scalping. "
+            "La tabla SHADOW muestra la prioridad de lectura que comparten Equity Spot y Scalping. "
+            "Un cupo prioritario de cero permite que PAPER continúe su selección habitual. "
+            "En los lotes parciales sólo cuentan los pares verificados. "
             "Los pares frescos acreditan negocio y libro. Cada entrada exige admisión de rueda y controles por instrumento.</p>"
             + _three_cycles(p) + "".join(_details(row) for row in page.rows)
             + "<nav class='pager' aria-label='Evidencia por motor'>"

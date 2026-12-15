@@ -2,6 +2,7 @@
 
 Input: one <symbol>.json array [asset, analytics, simulation, T+1 quote]
 and <symbol>.utc capture timestamp for each unambiguous prior simulation gap.
+With --recover-quote, revisit only validated payments missing the price basis.
 Output: a separate snapshot. Never update prior knowledge or retrieve accounts.
 """
 from __future__ import annotations
@@ -51,20 +52,57 @@ def dated_reference(key, raw, captured_at):
     return {**item, "record": row}
 
 
-def supplement(prior, directory):
-    keys = [tuple(row["identity"]) for row in prior["instruments"]
-            if row.get("reason") == "FI_SHADOW_PROVIDER_SIMULATION_UNAVAILABLE"]
+def _check_quote_recovery(key, gap, raw, item):
+    """A payment cannot supply a price. Require an independently complete new capture."""
+    from rc6_shadow_runtime import debt_execution as debt
+
+    prior = debt._coverage(debt.ADAPTIVE_FILE, debt.ADAPTIVE_SHA256).get(key)
+    if not prior or prior != {**gap, "schedule_sha256": debt.ADAPTIVE_SHA256}:
+        raise ValueError("DEBT_RECEIPT_PRIOR_UNVERIFIED")
+    at = debt._source_date(item["known_at"])
+    quote = json.loads(raw)[3]
+    trade = quote.get("trade") or {}
+    for view in (quote, trade):
+        for name, expected in (("symbol", key[0]), ("ticker", key[0]), ("term", "T1"),
+                               ("currency", key[3]), ("market", "BCBA")):
+            if name in view and view[name] != expected:
+                raise ValueError("DEBT_RECEIPT_QUOTE_IDENTITY_UNVERIFIED")
+    if "record" not in item or None in _quote_price_bases(quote):
+        raise ValueError("DEBT_RECEIPT_QUOTE_BASIS_UNVERIFIED")
+    if not debt._source_date(prior["known_at"]) < debt._source_date(trade.get("timestamp")) <= at:
+        raise ValueError("DEBT_RECEIPT_QUOTE_CLOCK_UNVERIFIED")
+    terms = debt._archived_schedule(item, key, at)
+    checked = debt.debt_issuer.check_terms(key, terms, at)
+    payment = prior.get("payment_reference") or {}
+    if (not checked.get("issuer_check") or payment.get("entry_authority") is not False
+            or payment.get("status") != "RECONCILED_PROVIDER_CALCULATION"
+            or payment.get("nominal_unit") != "CASH_PER_NOMINAL"
+            or payment.get("flows") != checked["flows"]):
+        raise ValueError("DEBT_RECEIPT_PAYMENT_UNVERIFIED")
+
+
+def supplement(prior, directory, *, recover_quote=False):
+    reason = ("FI_SHADOW_PROVIDER_QUOTE_UNIT_UNAVAILABLE" if recover_quote
+              else "FI_SHADOW_PROVIDER_SIMULATION_UNAVAILABLE")
+    gaps = [row for row in prior["instruments"] if row.get("reason") == reason]
+    keys = [tuple(row["identity"]) for row in gaps]
     if not keys or len(set(k[0] for k in keys)) != len(keys):
         raise ValueError("DEBT_RECEIPT_SCOPE_UNVERIFIED")
     rows = []
-    for key in keys:
+    for key, gap in zip(keys, gaps):
         if not SYMBOL.fullmatch(key[0]):
             raise ValueError("DEBT_RECEIPT_SYMBOL_INVALID")
         raw = (directory / (key[0] + ".json")).read_bytes()
         clock = (directory / (key[0] + ".utc")).read_text(encoding="utf-8")
-        rows.append(dated_reference(key, raw, clock))
-    return {"source": "IOL_MCP", "authority": "DATED_REFERENCE_ONLY",
-            "real_orders_sent": 0, "instruments": rows}
+        item = dated_reference(key, raw, clock)
+        if recover_quote:
+            _check_quote_recovery(key, gap, raw, item)
+        rows.append(item)
+    result = {"source": "IOL_MCP", "authority": "DATED_REFERENCE_ONLY",
+              "real_orders_sent": 0, "instruments": rows}
+    if recover_quote:
+        result.update(entry_authority=False, issuer_terms_verified=False)
+    return result
 
 
 if __name__ == "__main__":
@@ -72,6 +110,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prior", type=Path)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--recover-quote", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(supplement(json.loads(args.prior.read_bytes()), args.directory),
+    print(json.dumps(supplement(json.loads(args.prior.read_bytes()), args.directory, recover_quote=args.recover_quote),
                      ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False))

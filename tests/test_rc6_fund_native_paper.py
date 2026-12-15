@@ -770,9 +770,10 @@ def test_friday_valuation_settled_on_saturday_preserves_monday_rescue(native):
 
 
 def test_rejected_clock_reaches_real_worker_and_treasury_before_settlement(native):
-    from co_market_sessions_hf6 import byma_eod_publication_floor
-    from rc6_fund_nav_history import EXACT_NAV_WINDOW_POLICY, NAV_CLOCK_REJECTED
+    from rc6_fund_nav_history import (EXACT_NAV_WINDOW_POLICY, NAV_CLOCK_REJECTED, confirm_historical_nav,
+                                      nav_bar_digest)
     from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION
+    from rc6_iol_family_reference import _FundCloseRejected
     from rc6_trader_dashboard.fund_movements import render_movements
     from rc6_trader_dashboard.projection import Projection, Store
 
@@ -803,9 +804,16 @@ def test_rejected_clock_reaches_real_worker_and_treasury_before_settlement(nativ
         assert not reader.errors
 
     later = now + timedelta(hours=1)
-    closing = byma_eod_publication_floor(day) + timedelta(minutes=15)
-    observed = market_capture(dict(identity, type="FCI", description=description),
-        dict(identity, bars=[bar(closing, "10.21")], total_bars=1), day, day, received_at=later)
+    closing = datetime.fromisoformat(f"{day}T17:48:52-03:00")
+    asset = dict(identity, type="FCI", description=description)
+    response = dict(identity, bars=[bar(closing, "10.21")], total_bars=1)
+    first = market_capture(asset, response, day, day, received_at=now)
+    read = ref["fci_nav_reads"][symbol]
+    read["nav_close_rejection"] = _FundCloseRejected(day, closing, now, first["last_response_sha256"],
+        nav_bar_digest(symbol, "ARS", first["marks"][day.isoformat()])).proof
+    observed = market_capture(asset, response, day, day, received_at=later)
+    mark = observed["marks"][day.isoformat()]
+    observed["marks"][day.isoformat()] = confirm_historical_nav(read, symbol, "ARS", mark)
     histories = ref["fci_nav_histories"]
     histories[symbol] = merge_history(histories[symbol], observed)
     ref["fci_nav_reads"][symbol] = dict(identity, state="BARS_OBSERVED", stage="DAILY_BARS",
@@ -817,38 +825,98 @@ def test_rejected_clock_reaches_real_worker_and_treasury_before_settlement(nativ
     tick()
     assert states(store, key) == ["SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED"]
     assert broker._cash(clock[0], "ARS") == cash
+    with Store(Path(store.path), now=later) as reader:
+        html = render_movements(Projection(reader), resumed)
+        assert "17:48:52 ART" in html and "00:38:28 ART" in html and "01:38:28 ART" in html
+        assert "Primera lectura del valor" in html and not reader.errors
+    with store.connect() as db:
+        replay = runtime.validate_native_lifecycle(db, key, later)
+        assert replay["state"] == "SETTLED" and replay["mark"]["nav"] == "10.21"
+        db.execute("""UPDATE paper_family_lifecycle_events SET detail_json=json_set(detail_json,
+                      '$.mark.nav_confirmation.bar_sha256', 'invalid') WHERE to_state='SETTLED'""")
+        with pytest.raises(ValueError, match="FCI_NATIVE_MARK_INVALID"):
+            runtime.validate_native_lifecycle(db, key, later)
 
 
-def _owner_297():
-    return dict(attempt="49533171119-1", source_sha="0349acaad55927ee04e5675b154d12cb2b6101f0",
-                source_tree="d30b7860140f4699892688e4e80383d82104e11a",
-                image_id="sha256:2c98a3039cef8aa135ab8350be61cf5fcab1595a31dc509ee6a881a178922555",
-                market_provider="IOL_REST", operating_mode="PRODUCTION_PAPER",
-                execution_mode="SIMULATION", real_orders_sent=0, state="VALIDADO_RUNTIME")
-
-
-def test_native_owner_297_is_exact_and_expires_at_the_regular_close(native):
+def _transfer(store):
+    import hashlib
     from scripts import porota_rootless_host as host
+
+    home = host.private_dir(Path(store.path).parent / "handoff-owner")
+    owner = host.Identity(os.getuid(), os.getgid(), "paper", home)
+    host.private_dir(owner.state)
+    source = dict(source_sha="a" * 40, source_tree="b" * 40, image_id="sha256:" + "c" * 64,
+                  operating_mode="PRODUCTION_PAPER", execution_mode="SIMULATION")
+    release_path = owner.state / "releases" / source["source_sha"] / "release.json"
+    host.write_json(release_path, dict(source, schema="porota.release.v1", real_order_capability="BLOCKED",
+                                       real_orders_sent_required=0))
+    current = dict(source, schema="porota.rootless.deploy.v1", attempt="101-1", market_provider="IOL_REST",
+                   roles=dict(observer="1" * 64, dashboard="2" * 64, shadow="3" * 64), shadow_isolated=True,
+                   real_orders_sent=0, state="VALIDADO_RUNTIME", database=host.database_snapshot(Path(store.path)),
+                   release_manifest_sha256=hashlib.sha256(release_path.read_bytes()).hexdigest())
+    host.write_json(owner.state / "current.json", current)
+    successor = dict(attempt="102-1", market_provider="IOL_REST", source_sha="d" * 40, source_tree="e" * 40,
+                     image_id="sha256:" + "f" * 64)
+    return host.NativeFundTransfer(owner, current, successor)
+
+
+def test_native_owner_proves_release_dataset_and_delayed_debit_even_after_spot_close(native):
+    from dataclasses import replace
+    from scripts import porota_rootless_host as host
+
     store, _, clock, _, publish, tick, _ = native
     clock[0] = "2026-12-14T10:04:00-03:00"
     publish("2026-12-11", "10")
     assert tick()["state"] == "SUBSCRIBE_REQUESTED"
-    previous = _owner_297()
+    previous = _transfer(store)
     at = datetime.fromisoformat("2026-12-15T10:32:00-03:00")
     with store.connect() as db:
-        assert host.pending_native_fund_handoff(db, at, predecessor=previous) == 1
-        for field in previous:
-            with pytest.raises(host.Hold, match="OPEN_FUND"):
-                host.pending_native_fund_handoff(db, at, predecessor={**previous, field: None})
-        for instant in (at.replace(hour=17, minute=0), at+timedelta(days=1)):
-            with pytest.raises(host.Hold, match="OPEN_FUND"):
-                host.pending_native_fund_handoff(db, instant, predecessor=previous)
+        for instant in (at, at.replace(hour=13, minute=52), at.replace(hour=17, minute=0), at+timedelta(days=1)):
+            assert host.pending_native_fund_handoff(db, instant, predecessor=previous) == 1
+        for field in previous.current:
+            with pytest.raises(host.Hold, match="FUND_OWNER_UNVERIFIED"):
+                host.pending_native_fund_handoff(db, at, predecessor=replace(
+                    previous, current={**previous.current, field: None}))
+        for field in previous.successor:
+            with pytest.raises(host.Hold, match="FUND_OWNER_UNVERIFIED"):
+                host.pending_native_fund_handoff(db, at, predecessor=replace(
+                    previous, successor={**previous.successor, field: None}))
+        with pytest.raises(host.Hold, match="FUND_OWNER_UNVERIFIED"):
+            host.pending_native_fund_handoff(db, at, predecessor=previous.current)
+        wrong_db = dict(previous.current, database={**previous.current["database"], "inode": 0})
+        host.write_json(previous.identity.state / "current.json", wrong_db)
+        with pytest.raises(host.Hold, match="FUND_OWNER_UNVERIFIED"):
+            host.pending_native_fund_handoff(db, at, predecessor=replace(previous, current=wrong_db))
+        host.write_json(previous.identity.state / "current.json", previous.current)
         db.execute("UPDATE paper_family_lifecycle SET ledger_total='0' WHERE family='FCI'")
         with pytest.raises(host.Hold, match="FUND_LEDGER_UNVERIFIED"):
             host.pending_native_fund_handoff(db, at, predecessor=previous)
+        db.rollback()
+        release = previous.identity.state / "releases" / previous.current["source_sha"] / "release.json"
+        host.write_json(release, {"real_order_capability": "UNKNOWN"})
+        with pytest.raises(host.Hold, match="MANIFEST_CHANGED"):
+            host.pending_native_fund_handoff(db, at, predecessor=previous)
 
 
-def test_native_owner_297_handoff_pending_due_and_settled_preserves_cash_and_writer(native, monkeypatch):
+def test_native_settled_owner_protects_due_redemption_until_its_own_cutoff(native):
+    from scripts import porota_rootless_host as host
+    store, _, clock, _, publish, tick, _ = native
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    clock[0] = "2026-12-09T19:21:00-03:00"
+    publish("2026-12-09", "12.827")
+    assert tick()["state"] == "SETTLED"
+    previous = _transfer(store)
+    with store.connect() as db:
+        for hhmm in ("10:25", "13:19", "14:00", "15:01", "17:30"):
+            at = datetime.fromisoformat("2026-12-10T" + hhmm + ":00-03:00")
+            assert host.pending_native_fund_handoff(db, at, predecessor=previous) == 1
+        for hhmm in ("13:20", "13:59"):
+            at = datetime.fromisoformat("2026-12-10T" + hhmm + ":00-03:00")
+            with pytest.raises(host.Hold, match="FUND_WINDOW"):
+                host.pending_native_fund_handoff(db, at, predecessor=previous)
+
+
+def test_native_owner_handoff_pending_due_and_settled_preserves_cash_and_writer(native, monkeypatch):
     from scripts import porota_rootless_host as host
     store, broker, clock, _, publish, tick, _ = native
     monkeypatch.setenv("PAPER_RISK_PER_TRADE", "0.002")
@@ -882,14 +950,18 @@ def test_native_owner_297_handoff_pending_due_and_settled_preserves_cash_and_wri
     with pytest.raises(host.Hold, match="OPEN_FUND_WINDOW"):
         with host.paper_exit_handoff(path, identity, allow_native_fund_handoff=True, read_only=True):
             pytest.fail("Unscoped owner change")
+    previous = _transfer(store)
     for read_only in (True, False):
         counts, report = {}, {}
         with host.paper_exit_handoff(path, identity, allow_native_fund_handoff=True, read_only=read_only,
-                                    predecessor=_owner_297(), carried_by_state=counts,
+                                    predecessor=previous, carried_by_state=counts,
                                     transfer_receipt=report) as carried:
             assert carried == 3 and counts == dict(SUBSCRIBE_REQUESTED=1, SETTLED=1, REDEEM_REQUESTED=1)
-            assert report == dict(fund_handoff_policy="RC6_297_NATIVE_PAPER_20261215",
-                                  predecessor_attempt="49533171119-1", due_within_handoff_t1=1)
+            assert report["fund_handoff_policy"] == "RC6_NATIVE_PAPER_JOURNAL_V1"
+            assert report["predecessor_attempt"] == previous.current["attempt"]
+            assert report["predecessor_source_sha"] == previous.current["source_sha"]
+            assert report["due_within_handoff_t1"] == report["prior_date_subscriptions"] == 1
+            assert report["native_events"] == 10 and len(report["native_ledger_sha256"]) == 64
             if not read_only:
                 with store.connect() as writer:
                     writer.execute("PRAGMA busy_timeout=0")
@@ -906,5 +978,13 @@ def test_native_owner_297_handoff_pending_due_and_settled_preserves_cash_and_wri
     assert states(store, pending) == ["SUBSCRIBE_REQUESTED"]
     with store.connect() as db:
         assert host.pending_native_fund_handoff(db, datetime.fromisoformat(clock[0]),
-                                                predecessor=_owner_297()) == 2
+                                                predecessor=previous) == 2
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+    # The successor has legitimately appended a redemption, but rewriting
+    # an earlier event must fail even when all recomputed totals still match.
+    assert previous.confirm(path) == report["native_ledger_sha256"]
+    with store.connect() as db:
+        db.execute("UPDATE paper_family_lifecycle_events SET detail_json=detail_json || ' ' "
+                   "WHERE lifecycle_id=? AND to_state='SUBSCRIBE_REQUESTED'", (key,))
+    with pytest.raises(host.Hold, match="FUND_LEDGER_UNVERIFIED"):
+        previous.confirm(path)

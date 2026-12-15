@@ -458,7 +458,7 @@ def _valid_iol_revalidation(receipt, t10, digest, *, now, intent):
 
 
 def iol_recovery_due(operator_directory, *, now):
-    """Retry missing or rejected session evidence on the existing IOL health tick."""
+    """Check whether an existing IOL host tick may retry missing session evidence."""
     now = now.astimezone(TZ)
     if not _iol_live_session(now):
         return False

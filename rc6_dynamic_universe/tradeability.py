@@ -10,6 +10,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
 import json
+import re
 from statistics import median, stdev
 from zoneinfo import ZoneInfo
 
@@ -111,7 +112,7 @@ def _family(record, key):
 def _daily_clock(row, session, cutoff, knowledge_cutoff):
     """Only prior-session daily data can arrive after the book observation cut."""
     if (knowledge_cutoff == cutoff or row.get("activity_only")
-            or row.get("source") == "IOL_REST_MATCHED_TRADE"):
+            or row.get("source") in ("IOL_REST_MATCHED_TRADE", "IOL_REST_TRADE_SAMPLE")):
         return cutoff
     if stamp(row["observed_at"]).astimezone(_MARKET_TZ).date().isoformat() != session:
         return cutoff
@@ -179,7 +180,10 @@ def _activity(by_session, sessions, window):
         volume, _ = _volume(row)
         if trades is not None or volume is not None:
             known.append(bool((trades or 0) > 0 or (volume or 0) > 0))
-        elif row.get("activity_only") is True and row.get("source") == "IOL_REST_MATCHED_TRADE":
+        elif row.get("activity_only") is True and (
+                row.get("source") == "IOL_REST_MATCHED_TRADE"
+                or (row.get("source") == "IOL_REST_TRADE_SAMPLE"
+                    and re.fullmatch("[a-f0-9]{64}", str(row.get("receipt_sha256"))))):
             known.append(True)
     # Each missing session can contribute either 0 or 1 to the numerator.
     # Only a complete audited calendar establishes the denominator. A bound

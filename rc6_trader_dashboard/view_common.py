@@ -117,6 +117,10 @@ _CAPACITY_RECOMMENDATION = fields(
 _CAPACITY_SAMPLE = fields(
     "scanner.observed_at|Último ciclo observado del scanner IOL|datetime;scanner.age_seconds|Antigüedad de la medición (s)|number;"
     "scanner.freshness|Vigencia del último ciclo observado|status;scanner.completed_cycles|Ciclos completos en la ventana observada|count;scanner.latest_pair_count|Pares de negocio y libro en el último ciclo|count;"
+    "scanner.serviced_cycles|Ciclos con servicio conciliado, incluidos los parciales|count;"
+    "scanner.deferred_before_rest|Lecturas aplazadas antes de REST sin crédito de capacidad|count;"
+    "scanner.exit_scope_changes|Cambios de cartera con reserva de salida verificada|count;"
+    "scanner.protected_uncached_exit_calls|Mayor reserva de salida sin caché por minuto|count;"
     "scanner.funded_batch_limit|Menor techo financiado por lote en los tres ciclos|count;"
     "scanner.sustained_pair_count|Variantes con pares frescos sostenidos en tres ciclos|count;"
     "scanner.distinct_pairs_per_cycle|Pares con negocio nuevo por ciclo, del primero al último;"

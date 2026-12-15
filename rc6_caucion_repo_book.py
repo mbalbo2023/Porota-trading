@@ -260,7 +260,8 @@ def _native_reference_offers(store, connection, at):
                 if (type(days) is not int or not 1 <= days <= 90 or type(term_id) is not int or term_id <= 0
                         or ids[term_id] != 1 or tenors[days] != 1 or row.get("transport") != "IOL_REST"
                         or row.get("reference_only") is not True or row.get("currency") != "ARS"
-                        or row.get("side") != "COLOCADORA" or row.get("book_position") != 1):
+                        or row.get("side") != "COLOCADORA" or type(row.get("book_position")) is not int
+                        or row["book_position"] != 1):
                     raise ValueError("IOL_REPO_REFERENCE_IDENTITY_UNVERIFIED")
                 ticker = "PESOS" + str(days)
                 key = (ticker, "CAUCIONES", "BYMA", "ARS", "INMEDIATA")
@@ -282,6 +283,11 @@ def _native_reference_offers(store, connection, at):
                 if (decimal_value(row.get("tna"), "repo rate", positive=True) != rate
                         or decimal_value(row.get("available_amount"), "repo amount", positive=True) != amount):
                     raise ValueError("IOL_REPO_REFERENCE_BID_CONFLICT")
+                ask = row["provider_book_sides"].get("ask")
+                if ask is not None:
+                    decimal_value(ask.get("amount"), "repo ask amount", positive=True)
+                    if rate > decimal_value(ask.get("rate"), "repo ask rate", positive=True):
+                        raise ValueError("IOL_REPO_REFERENCE_CROSSED")
                 reason = _catalog_reason(connection, key, at=at, pending=pending)
                 if reason:
                     raise ValueError(reason)

@@ -251,6 +251,7 @@ def capacity_observation(capacity, report_at, now):
     observed = {"observed_at": raw["observed_at"], "age_seconds": age(raw["observed_at"], now),
                 "freshness": "FRESH" if (now - end).total_seconds() <= CADENCE_SECONDS else "STALE"}
     for key in ("completed_cycles", "latest_pair_count", "funded_batch_limit", "sustained_pair_count", "fresh_measured_identities",
+                "serviced_cycles", "deferred_before_rest", "exit_scope_changes", "protected_uncached_exit_calls",
                 "scanner_batch_limit", "planned_exit_calls", "cohort_turns", "cohort_reserved",
                 "planned_collector_calls", "calls_per_minute", "capacity_per_minute", "rate_changes_total"):
         value = raw.get(key)
@@ -332,7 +333,8 @@ CAPACITY_BLOCKER_TEXT = {
     "IOL_CAPACITY_NO_SCANNER_SLOT": "El cálculo del escáner dejó cero turnos después de aplicar el presupuesto y las reservas.",
     "IOL_CAPACITY_BUDGET_UNVERIFIED": "Falta conciliar el presupuesto REST del escáner con las reservas y las lecturas del ciclo.",
     "IOL_CAPACITY_RATE_LIMITED": "IOL registró una espera HTTP 429 dentro de la ventana.",
-    "IOL_CAPACITY_WARMING": "La recomendación requiere tres ciclos completos del escáner IOL.",
+    "IOL_CAPACITY_WARMING": "La recomendación requiere tres ciclos completos de medición del escáner IOL. "
+                            "Un lote parcial sólo aporta los pares que se pudieron conciliar.",
     "IOL_CAPACITY_CADENCE_UNVERIFIED": "El intervalo entre ciclos quedó fuera de la cadencia exigida.",
     "IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED": "Cambió la generación del Gateway o el presupuesto acreditado.",
     "IOL_CAPACITY_STALE_OR_FUTURE": "El reloj de la medición quedó fuera de la ventana.",
@@ -600,7 +602,8 @@ def shadow_rows(p, kind):
                              "capacity_clock": capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of"),
                              "capacity_pairs": len(capacity["measured_identities"]) if open_verified
                                  and isinstance(capacity.get("measured_identities"), list) else None,
-                             "capacity_cycles": capacity.get("completed_cycles") if open_verified else None,
+                             "capacity_cycles": evidence.get("scanner", {}).get(
+                                 "serviced_cycles", capacity.get("completed_cycles")) if open_verified else None,
                              "scanner_capacity_rejects": (metrics["reason_counts"].get("SCANNER_CAPACITY", 0)
                                                          if isinstance(metrics.get("reason_counts"), dict) else None),
                              "evaluated": metrics.get("evaluated", plan.get("telemetry_total")),

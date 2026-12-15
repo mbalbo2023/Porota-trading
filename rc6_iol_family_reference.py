@@ -277,9 +277,17 @@ def _fund_asset_reference(client, symbol, variants, now):
 
 
 def _prior_exact_close_rejection(read):
-    from rc6_fund_nav_history import EXACT_NAV_WINDOW_POLICY
+    from rc6_fund_nav_history import EXACT_NAV_WINDOW_POLICY, NAV_CLOCK_REJECTED
 
     diagnostic = read.get("normalization_diagnostic")
+    proof = read.get("nav_close_rejection")
+    if (read.get("stage") == "DAILY_BARS" and read.get("state") == "READ_FAILED"
+            and read.get("reason") == NAV_CLOCK_REJECTED and isinstance(proof, dict)
+            and read.get("requested_valuation_date") == proof.get("valuation_date")
+            and "bar_sha256" not in proof):
+        # The preceding release did not compare repeated dated reads. Give
+        # that observation one ordinary collector turn under the new policy.
+        return True
     return (read.get("stage") == "DAILY_BARS" and read.get("state") == "READ_FAILED"
             and bool(read.get("requested_valuation_date")) and isinstance(diagnostic, dict)
             and diagnostic.get("specific_validation_reason") == "FCI_DAILY_NAV_PROVENANCE_INVALID"
@@ -536,15 +544,15 @@ _FUND_NORMALIZATION_FAILURES = frozenset({"IOL_FUND_DAILY_BARS_UNVERIFIED", "IOL
 
 
 class _FundCloseRejected(ValueError):
-    """A normalized historical value can still lack a closing timestamp for PAPER."""
-    def __init__(self, day, native, received, response_sha):
+    """Hold the first exact historical observation until independently reread."""
+    def __init__(self, day, native, received, response_sha, bar_sha):
         from co_market_sessions_hf6 import byma_eod_publication_floor
         from rc6_fund_nav_history import NAV_CLOCK_REJECTED
 
         super().__init__(NAV_CLOCK_REJECTED)
         self.proof = {"valuation_date": day.isoformat(), "provider_bar_at": native.isoformat(),
                       "publication_floor": byma_eod_publication_floor(day).isoformat(),
-                      "received_at": received.isoformat(), "response_sha256": response_sha}
+                      "received_at": received.isoformat(), "response_sha256": response_sha, "bar_sha256": bar_sha}
 
 
 def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
@@ -574,9 +582,11 @@ def _fund_error_read(symbol, stage, exc, at, *, currency=None, variants=()):
     return read
 
 
-def _fund_daily_reference(client, symbol, currency, history, valuation_date=None, *, paper_obligation=False):
+def _fund_daily_reference(client, symbol, currency, history, valuation_date=None, *, paper_obligation=False,
+                          prior_read=None):
     from bs_instrument_contracts import aware_datetime
-    from rc6_fund_nav_history import merge_history, observed_history, valuation_complete
+    from rc6_fund_nav_history import (confirm_historical_nav, merge_history, nav_bar_digest,
+                                      observed_history, valuation_complete)
 
     # The gateway binds this single GET to the preceding exact fund read.
     arguments = {"symbol": symbol, "market": "BCBA"}
@@ -600,7 +610,16 @@ def _fund_daily_reference(client, symbol, currency, history, valuation_date=None
                 raise ValueError("FCI_DAILY_HISTORY_CAPTURE_INVALID")
             native = aware_datetime(mark["provider_bar_at"])
             if not valuation_complete(day, native):
-                raise _FundCloseRejected(day, native, received, fresh["last_response_sha256"])
+                # The EOD attempt floor does not dictate IOL's bar timestamp.
+                # Never promote a same-day snapshot or choose among duplicates.
+                if (fresh.get("response_selection", {}).get("in_window_rows") != 1
+                        or mark.get("equivalent_source_rows") != 1):
+                    raise ValueError("FCI_DAILY_HISTORY_WINDOW_OR_COUNT_INVALID")
+                confirmed = confirm_historical_nav(prior_read, symbol, currency, mark)
+                if confirmed is None:
+                    raise _FundCloseRejected(day, native, received, fresh["last_response_sha256"],
+                                             nav_bar_digest(symbol, currency, mark))
+                fresh = {**fresh, "marks": {valuation_date: confirmed}}
     combined = merge_history(history, fresh)
     read = {"symbol": symbol, "market": "BCBA", "currency": currency, "attempted_at": fresh["last_read_at"],
             "state": fresh["last_read_state"], "stage": "DAILY_BARS", "response_sha256": fresh["last_response_sha256"]}
@@ -1197,11 +1216,18 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
             symbol, variants = _fund_asset_candidate(catalog, seeds, state,
                 due=(lambda symbol, variants: _fund_due(prior, symbol, variants, clock)) if funds_only else None)
         if symbol:
-            from rc6_fund_nav_history import daily_read_due, required_valuation_date, same_day_nav_conflict, same_fund_description
+            from rc6_fund_nav_history import (daily_read_due, nav_attempt, required_valuation_date,
+                                              same_day_nav_conflict, same_fund_description)
 
             section = "fci:" + symbol
             nav_section = "fci_nav:" + symbol
             prior_read = fund_reads.get(symbol)
+            # A shared quota deferral supplies no new value. Preserve the
+            # previous exact receipt across such turns, never across a new
+            # empty response, changed bar, failed normalization or conflict.
+            prior_nav = prior_read
+            if isinstance(prior_read, dict) and prior_read.get("state") == "DEFERRED":
+                prior_nav = prior_read.get("pending_confirmation")
             history = fund_history.get(symbol) or {}
             try:
                 retry_pending = _fund_retry_pending(prior_read, clock)
@@ -1234,7 +1260,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                             # The preceding range was ambiguous. Qualify the needed NAV through the same gateway.
                             valuation_date = required_valuation_date(clock).isoformat()
                         fund_history[symbol], fund_reads[symbol] = _fund_daily_reference(
-                            client, symbol, currency, history, valuation_date, paper_obligation=obligation is not None)
+                            client, symbol, currency, history, valuation_date, paper_obligation=obligation is not None,
+                            prior_read=prior_nav)
                         section_observed_at[nav_section] = fund_reads[symbol]["attempted_at"]
                     except Exception as exc:
                         fund_reads[symbol] = _fund_error_read(symbol, "DAILY_BARS", exc, now or datetime.now(timezone.utc),
@@ -1248,6 +1275,10 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
             if symbol in fund_reads:
                 if valuation_date is not None:
                     fund_reads[symbol]["requested_valuation_date"] = valuation_date
+                    if (obligation and fund_reads[symbol]["state"] == "DEFERRED"
+                            and nav_attempt(prior_nav, symbol, "ARS", clock, None).get("nav_attempt_provider_at")
+                            and prior_nav.get("requested_valuation_date") == valuation_date):
+                        fund_reads[symbol]["pending_confirmation"] = prior_nav
                 section_states[nav_section] = fund_reads[symbol]["state"]
         latest_read = fund_reads.get(symbol) if symbol else None
         fund_collection = {"symbol": symbol, "maximum_symbols": 1,

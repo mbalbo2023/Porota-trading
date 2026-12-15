@@ -1,5 +1,6 @@
 from __future__ import annotations
 import hashlib,re
+from contextlib import closing
 from datetime import timedelta
 
 from bn_telegram_bus import enqueue
@@ -19,7 +20,84 @@ def _class(s):
     s=str(s or '').upper(); return 'BAD' if s in MATERIAL_BAD else ('GOOD' if s in GOOD else 'OTHER')
 
 
-def _iol_transition(c, *, component, state, checked_at, last_success_at, real_orders_sent):
+_CAUSES = {
+    "IOL_HTTP_401": "IOL rechazó la autenticación de una consulta (HTTP 401).",
+    "IOL_HTTP_403": "IOL rechazó el acceso a una consulta (HTTP 403).",
+    "IOL_HTTP_429": "IOL indicó límite de consultas (HTTP 429).",
+    "IOL_TRADE_STREAM_NOT_READY": "El flujo de negocios no estaba listo para los instrumentos consultados.",
+    "IOL_TRADE_SAMPLE_ABSENT": "Faltó una operación reciente en la muestra.",
+    "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED": "Faltó verificar la plaza en dólares de la especie.",
+    "IOL_HTTP_404_ASSET": "IOL no encontró la especie consultada (HTTP 404).",
+    "IOL_LAST_TRADE_STALE": "El último negocio de la muestra estaba vencido.",
+    "IOL_GATEWAY_UNAVAILABLE": "El lector perdió la conexión con el Gateway local.",
+    "IOL_GATEWAY_METRICS_UNVERIFIED": "No se pudo verificar la respuesta del Gateway local.",
+    "SCANNER_SQLITE_ERROR": "El escáner encontró un error local de SQLite.",
+}
+_ASSET_MISSES = frozenset(("IOL_HTTP_404_ASSET", "IOL_LAST_TRADE_STALE",
+                           "IOL_TRADE_SAMPLE_ABSENT", "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED"))
+
+
+def single_asset_gap(evidence, previous, last_success, checked):
+    """One asset-level miss following a live success cannot prove a service outage."""
+    if previous != "VERDE" or evidence not in _ASSET_MISSES or not last_success:
+        return False
+    try:
+        last = aware_datetime(last_success).astimezone(TZ)
+        at = aware_datetime(checked).astimezone(TZ)
+        from rc6_iol_intraday import FRESH_SECONDS
+        return last.date() == at.date() and 0 < (at - last).total_seconds() <= FRESH_SECONDS
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def sample_cause(outcomes, *, limited=False):
+    """Classify only dispatched observations. Never interpolate a provider's error string."""
+    if limited:
+        return "IOL_HTTP_429"
+    codes = [r.get("reason") for r in outcomes if r.get("read_started") is True]
+    for reason in ("IOL_HTTP_401", "IOL_HTTP_403", "IOL_HTTP_429", "IOL_GATEWAY_UNAVAILABLE",
+                   "IOL_TRADE_STREAM_NOT_READY", "SCANNER_SQLITE_ERROR"):
+        if reason in codes:
+            return reason
+    return codes[0] if len(codes) == 1 and codes[0] in _ASSET_MISSES else None
+
+
+def report_admission_recovery(store, now):
+    """Resolve an actual opening HOLD once, only with a subsequent verified live GO."""
+    from rc6_paper_admission_gate import RECOVERY_PHASE, paper_admission_check
+    at = aware_datetime(now).astimezone(TZ)
+    if not byma_paper_spot_open(at):
+        return False
+    day = at.date().isoformat()
+    key = "session-phase:OPEN:" + day
+    resolved = "session-admission:GO:" + day
+    with closing(store.connect()) as c:
+        c.execute("PRAGMA busy_timeout=100")
+        initial = c.execute("""SELECT created_at,body,state FROM paper_notification_outbox
+            WHERE event_key=? AND kind='SESSION_PHASE'""", (key,)).fetchone()
+        if (not initial or "Admisión PAPER HOLD · " not in initial[1]
+                or initial[2] not in {"PENDING", "SENDING", "SENT"}
+                or c.execute("SELECT 1 FROM paper_notification_outbox WHERE event_key=?", (resolved,)).fetchone()):
+            return True
+        check = paper_admission_check(now=at)
+        if (check.allowed is not True or check.source != RECOVERY_PHASE or check.receipt_at is None
+                or check.reason != "PAPER_INTRADAY_PREOPEN_RECOVERED"):
+            return False
+        opened = aware_datetime(initial[0]).astimezone(TZ)
+        issued = aware_datetime(check.receipt_at).astimezone(TZ)
+        if not (opened.date() == at.date() and opened < issued <= at):
+            return False
+        # Keep the original message and its ACK. A restart or a publisher race
+        # must not send a second resolution for this session.
+        body = ("🟢 POROTA — ADMISIÓN PAPER RECUPERADA\n"
+                f"El HOLD de apertura pasó a GO a las {issued:%H:%M:%S} ART.\n"
+                f"{check.reason}\nCada instrumento conserva sus controles. Sólo simulación.")
+        with c:
+            enqueue(c, resolved, "PAPER_ADMISSION_CHANGE", body, at.isoformat(), priority=15)
+        return True
+
+
+def _iol_transition(c, *, component, state, checked_at, last_success_at, real_orders_sent, evidence=None):
     """One incident for the scanner. AUTH failure often also breaks MARKETDATA.
 
     The scanner records AUTH, possibly invalidates it, then records MARKETDATA.
@@ -50,7 +128,8 @@ def _iol_transition(c, *, component, state, checked_at, last_success_at, real_or
             incident = f'operational-health:{component}:BAD:{digest}'
             reason = ('Sesión o conexión sin verificar.' if component == IOL_AUTH
                       else 'El ciclo no obtuvo cotizaciones útiles.')
-            body = (f'POROTA · ALERTA OPERATIVA IOL REST\n{component} · {reason}\n'
+            reason = _CAUSES.get(evidence, reason)
+            body = (f'POROTA · ALERTA OPERATIVA IOL REST · {checked:%H:%M:%S} ART\n{component} · {reason}\n'
                     f'Órdenes reales enviadas {int(real_orders_sent or 0)}')
             outgoing = (incident, 'OPERATIONAL_HEALTH_RED', body, 5)
     elif not incident or category != 'GOOD' or last_success_at != checked_at:
@@ -67,7 +146,7 @@ def _iol_transition(c, *, component, state, checked_at, last_success_at, real_or
             first = when
         else:
             key = incident.replace(':BAD:', ':GOOD:')
-            body = ('POROTA · RECUPERACIÓN OPERATIVA IOL REST\n'
+            body = (f'POROTA · RECUPERACIÓN OPERATIVA IOL REST · {checked:%H:%M:%S} ART\n'
                     'Dos ciclos consecutivos con sesión verificada y cotizaciones útiles '
                     'en la muestra.\n'
                     f'Órdenes reales enviadas {int(real_orders_sent or 0)}\n'
@@ -95,11 +174,11 @@ def _iol_transition(c, *, component, state, checked_at, last_success_at, real_or
         c.execute('RELEASE iol_health_notice')
 
 
-def enqueue_transition(c,*,component,previous_state,state,detail,checked_at,last_success_at=None,source='',real_orders_sent=0):
+def enqueue_transition(c,*,component,previous_state,state,detail,checked_at,last_success_at=None,source='',real_orders_sent=0,evidence=None):
     component=str(component or '').upper()
     if component in (IOL_AUTH, IOL_MARKET) and source == 'IOL REST':
         return _iol_transition(c, component=component, state=state, checked_at=checked_at,
-                               last_success_at=last_success_at, real_orders_sent=real_orders_sent)
+                               last_success_at=last_success_at, real_orders_sent=real_orders_sent, evidence=evidence)
     if component not in CRITICAL_COMPONENTS:return False
     before,after=_class(previous_state),_class(state)
     if after=='OTHER' or before==after:return False

@@ -5,6 +5,7 @@
     JSON evidence, never written into the trading DB by this package.
 """
 from dataclasses import dataclass, asdict
+from datetime import timedelta
 from copy import deepcopy
 from math import ceil, floor
 import re
@@ -15,6 +16,33 @@ from .routing import strategy_route, PIPELINE, EQUITY_FAMILIES
 NATIVE_PPI_BOOK_SOURCES = frozenset({
     "PPI_MARKETDATA_CURRENT", "PPI_MARKETDATA_INTRADAY", "PPI_MARKETDATA_BOOK",
 })
+
+
+def _observed_activity(states, pairs, available, at, opening, config):
+    """Rank observation-only reads of irregularly sampled native trades.
+
+    The anomaly model needs a same-minute baseline. Observing distinct
+    trades does not: count their actual source clocks, never elapsed minutes
+    or repeated book deliveries. The latest trade must be the measured pair
+    of this tick. A missing prior-session metric stays missing.
+    """
+    from .tradeability import DEFAULT_CONFIG
+    required = max(DEFAULT_CONFIG["min_observations"], config.get("min_observations", 0))
+    minutes = min(DEFAULT_CONFIG["anomaly_window_minutes"],
+                  config.get("anomaly_window_minutes", DEFAULT_CONFIG["anomaly_window_minutes"]))
+    since = max(opening, at - timedelta(minutes=minutes))
+    candidates = {}
+    for key in pairs.keys() & available:
+        state = states[digest(key)]
+        trade, book, received = map(stamp, pairs[key]["clocks"])
+        if (state["source_failures"] or state["event_at"] or min(trade, book) < since
+                or max(trade, book) > received or state["book_at"] != book.isoformat()
+                or state["last_useful_observation_at"] != trade.isoformat()):
+            continue
+        times = [t for t in state["samples"] if since <= stamp(t) <= trade]
+        if len(times) >= required and times[-1] == trade.isoformat():
+            candidates[key] = times[-required:]
+    return candidates
 
 
 @dataclass(frozen=True)
@@ -267,16 +295,28 @@ class UniverseOrchestrator:
         hot_slots = min(max(0, free-discovery_slots), floor(free*self.policy.hot_share))
         if iol and free > discovery_slots:
             hot_slots = max(1, hot_slots)
-        hot = {tuple(s["identity"]) for s in prospects if warmed(s) and s["state"] in {"WARM", "HOT"}}
+        hot = {tuple(s["identity"]) for s in prospects if warmed(s) and s["state"] in {"WARM", "HOT"}
+               and not states.get(digest(s["identity"]), {}).get("observation_only")}
         hot = set(sorted(hot, key=lambda k: priority(current[digest(k)]))[:hot_slots])
         warm_slots = max(0, free - discovery_slots - (len(hot) if iol else hot_slots))
         warm_capacity = warm_slots * max(1, floor(self.policy.warm_seconds/self.policy.hot_seconds))
         warm = {tuple(s["identity"]) for s in prospects if tuple(s["identity"]) not in hot}
         warm = set(sorted(warm, key=lambda k: priority(current[digest(k)]))[:warm_capacity])
+        # Only use otherwise idle Equity reads. No preopen/event prospect is
+        # displaced, no extra slot is created and this path cannot seed HOT.
+        activity = {}
+        if (iol and self.policy.engine == "EQUITY_SPOT" and not prospects and warm_slots
+                and valid_capacity and phase == "OPEN" and at >= opening and sampling_pairs):
+            activity = _observed_activity(current, sampling_pairs, prospective_keys, at, opening,
+                                          payload.get("config", {}))
+            warm = set(sorted(activity, key=lambda k: (current[digest(k)]["selected_at"] or "",
+                              priority(current[digest(k)])))[:warm_slots])
         for s in current.values():
             k = tuple(s["identity"])
             before = s["state"]
             state = "HOT" if k in opened_keys or k in hot else "WARM" if k in warm else "DISCOVERY"
+            if k in warm and k in activity:
+                s["observation_only"] = True
             if before != state:
                 s["state"] = state
                 if {"DISCOVERY": 0, "WARM": 1, "HOT": 2}[state] > {"DISCOVERY": 0, "WARM": 1, "HOT": 2}[before]:
@@ -336,7 +376,7 @@ class UniverseOrchestrator:
                 reasons.append("DISCOVERY_ONLY")
             elif not warmed(s):
                 reasons.append("WARMUP_INCOMPLETE")
-            if k in eligible and not row.get("tradeable") and not s.get("event_at"):
+            if k in eligible and not row.get("tradeable") and not s.get("event_at") and not s.get("observation_only"):
                 reasons.extend(row.get("reason_codes", ["NO_RECENT_TRADES"]))
             signal_ready = bool(state == "HOT" and warmed(s) and valid_capacity)
             telemetry.append({"identity": k, "family": k[1], "engine": route["engine"], "strategy": route["strategy"],
@@ -367,7 +407,11 @@ class UniverseOrchestrator:
                     "TRADEABLE": k in tradeable, "OBSERVABLE": bool(fresh(s)), "SIGNAL_READY": signal_ready,
                     "ECONOMICS": "NO_VERIFICADO", "RISK": "NOT_CALLED", "PAPER": "NOT_CALLED"},
                 "entry_authority": False})
-            if (k in sampling_pairs and phase == "OPEN" and valid_capacity and k in measured
+            if s.get("observation_only"):
+                telemetry[-1]["promotion_reasons"] = ["IOL_RECENT_TRADES_OBSERVATION_ONLY"]
+                telemetry[-1]["iol_sampling_pair"] = {**sampling_pairs[k], "observed_trade_clocks": activity[k],
+                                                        "observation_only": True}
+            elif (k in sampling_pairs and phase == "OPEN" and valid_capacity and k in measured
                     and k not in opened_keys and s.get("event_at") and not s["source_failures"]
                     and state in {"WARM", "HOT"}):
                 telemetry[-1]["iol_sampling_pair"] = sampling_pairs[k]
@@ -429,9 +473,10 @@ def reconcile_endpoint_slots(plans, slots_by_endpoint, *, global_slots=None, pai
             priority = 0 if opened else 1 if state == "HOT" and policy.engine == "SCALPING" else {"HOT": 2, "WARM": 3, "DISCOVERY": 4}.get(state, 5)
             row = next((r for r in plan["telemetry"] if tuple(r["identity"]) == tuple(k)), {})
             financial_rank = -float(row.get("tradeability_score") or 0)
-            tasks.append((priority, financial_rank, policy.engine, tuple(k), policy.endpoints))
+            observation_only = (row.get("iol_sampling_pair") or {}).get("observation_only") is True
+            tasks.append((priority, observation_only, financial_rank, policy.engine, tuple(k), policy.endpoints))
     accepted, rejected, shared = [], [], set()
-    for priority, _, engine, key, endpoints in sorted(tasks):
+    for priority, _, _, engine, key, endpoints in sorted(tasks):
         consumed = {e: endpoint_for.get(e, e) for e in endpoints}
         needed = [e for e, budget in consumed.items() if (budget, key) not in shared]
         enough = all(remaining.get(consumed[e], 0) > 0 for e in needed) and (key in global_paid or global_remaining > 0)
