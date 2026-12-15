@@ -118,3 +118,27 @@ class TestScalpingCapacityIntegration(unittest.TestCase):
             self.assertEqual((row["batch_limit"], row["dispatched_count"], row["deferred_count"]), (1, 1, 1))
             self.assertEqual({tuple(v["identity"]) for v in row["variant_results"]}, {FIRST, SECOND})
         self.assertEqual(rows[1]["variant_results"][1]["result"], "IOL_SCALPING_CAPACITY_DEFERRED")
+
+
+class TestPITReadinessCadence(unittest.TestCase):
+    def test_closed_market_pit_uses_the_bounded_readiness_clock_only_for_the_check(self):
+        from unittest.mock import Mock
+        from rc6_trader_dashboard.projection import Page, Projection
+
+        store = Mock(now=AT.replace(hour=23))
+        store.columns.return_value = {"component"}
+        for interval, age, fresh in ((300, 185, True), (300, 315, True), (300, 316, False),
+                                     (3600, 185, False)):
+            with self.subTest(interval=interval, age=age), patch.dict("os.environ", {
+                    "POROTA_RC6_MARKET_PROVIDER": "IOL_REST", "PAPER_READINESS_CHECK_SECONDS": str(interval)}):
+                checked = (store.now - timedelta(seconds=age)).isoformat()
+                store.page.return_value = Page("api_health", [
+                    dict(component="PAPER_SPOT_PIT_READINESS", state="AMARILLO", checked_at=checked)
+                ], 1, "AVAILABLE")
+                row = Projection(store, {"offset": "10"}).sources().rows[0]
+                self.assertEqual(row["state"], "AMARILLO" if fresh else "NO_VERIFICADO")
+                self.assertEqual(row["check_freshness"], "FRESH" if fresh else "STALE")
+                self.assertEqual(row["grain"], "SERVICE_CHECK")
+                self.assertEqual(row["data_freshness"], "NO_VERIFICADO")
+                self.assertEqual(row["decision_effect"], "OBSERVE_ONLY")
+                self.assertIsNone(row["provider_clock"])

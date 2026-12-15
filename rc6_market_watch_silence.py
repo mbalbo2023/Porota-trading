@@ -17,11 +17,11 @@ from zoneinfo import ZoneInfo
 
 from _version import MODE, EXECUTION, REAL_ORDER_CAPABILITY
 from bn_telegram_bus import DeliveryError, TelegramTransport
-import ak_byma_calendar as calendar
+from rc6_scheduler_snapshot import observation_calendar
 
 
 RUNS_URL = ("https://api.github.com/repos/mbalbo2023/Porota-trading/actions/"
-            "workflows/rc6-market-watch-readonly.yml/runs?event=schedule&per_page=1")
+            "workflows/rc6-market-watch-readonly.yml/runs?event=schedule&per_page=3")
 STATE = Path("/app/data/paper_v17/market_watch_silence.json")
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 WORKFLOW = ".github/workflows/rc6-market-watch-readonly.yml"
@@ -29,13 +29,15 @@ MAX_AGE_SECONDS = 25 * 60  # Two ten-minute intervals plus five minutes of jitte
 
 
 def active_window(now: datetime) -> bool:
+    if now.tzinfo is None:
+        return False
     local = now.astimezone(ART)
     minutes = local.hour * 60 + local.minute
     # First expected scheduled run is 10:37 ART. Give two full intervals.
-    return (local.year in calendar.ANIOS_AUDITADOS and
-            0 <= (local.date()-calendar.CALENDARIO_ACTUALIZADO_EL).days <= 60 and
-            calendar.es_dia_habil_operativo(local.date()) and
-            11 * 60 + 2 <= minutes < 17 * 60 + 15)
+    if not 11 * 60 + 2 <= minutes < 17 * 60 + 15:
+        return False
+    calendar = observation_calendar(local.date())
+    return calendar is not None and calendar.es_dia_habil_operativo(local.date())
 
 
 def latest_schedule(*, opener=urlopen):
@@ -49,20 +51,20 @@ def latest_schedule(*, opener=urlopen):
     runs = payload.get("workflow_runs")
     if not isinstance(runs, list):
         raise ValueError("GITHUB_RESPONSE_INVALID")
-    if not runs:
-        return None
-    run = runs[0]
-    if not isinstance(run, dict) or run.get("event") != "schedule" or (
-            run.get("path") != WORKFLOW or run.get("head_branch") != "main"):
-        raise ValueError("GITHUB_RUN_IDENTITY_INVALID")
-    # A queued, in-progress or manually retried run never proves that the
-    # scheduler completed a probe. Creation time is not execution time.
-    if run.get('status') != 'completed' or run.get('run_attempt') != 1:
-        return None
-    stamp = datetime.fromisoformat(str(run["run_started_at"]).replace("Z", "+00:00"))
-    if stamp.tzinfo is None:
-        raise ValueError("GITHUB_RUN_CLOCK_INVALID")
-    return stamp.astimezone(timezone.utc)
+    # A newly queued run must neither count as a completed check nor hide
+    # the preceding genuine observation within the existing 25-minute window.
+    for run in runs[:3]:
+        if not isinstance(run, dict) or run.get("event") != "schedule" or (
+                run.get("path") != WORKFLOW or run.get("head_branch") != "main"):
+            raise ValueError("GITHUB_RUN_IDENTITY_INVALID")
+        if (run.get("status") != "completed" or type(run.get("run_attempt")) is not int
+                or run["run_attempt"] != 1):
+            continue
+        stamp = datetime.fromisoformat(str(run["run_started_at"]).replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            raise ValueError("GITHUB_RUN_CLOCK_INVALID")
+        return stamp.astimezone(timezone.utc)
+    return None
 
 
 def classify(now: datetime, last: datetime | None) -> str:

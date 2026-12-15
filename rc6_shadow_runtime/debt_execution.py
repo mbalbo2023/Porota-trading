@@ -36,8 +36,11 @@ REVIEW_FILE = Path(__file__).with_name("debt_schedule_coverage_20261213.json")
 REVIEW_SHA256 = "d0cda32a24c18935041d74cbfdbbe40ffc937586e35adb6779b0b838ae3a12d1"
 QUOTE_RECOVERY_FILE = Path(__file__).with_name("debt_schedule_coverage_20261215.json")
 QUOTE_RECOVERY_SHA256 = "e1de1e1b141ee9e8b245a01ebe6786ecee4392ca6bd8f20f2edca74126502f74"
+LECAP_FILE = Path(__file__).with_name("debt_schedule_lecap_20261215.json")
+LECAP_SHA256 = "a1ab6ce829eb30d965f2fdd898cd4538ff4dc5d5f0038ae77dc59238793f63e1"
 SUPPLEMENTS = ((SUPPLEMENT_FILE, SUPPLEMENT_SHA256), (ADAPTIVE_FILE, ADAPTIVE_SHA256),
-               (REVIEW_FILE, REVIEW_SHA256), (QUOTE_RECOVERY_FILE, QUOTE_RECOVERY_SHA256))
+               (REVIEW_FILE, REVIEW_SHA256), (QUOTE_RECOVERY_FILE, QUOTE_RECOVERY_SHA256),
+               (LECAP_FILE, LECAP_SHA256))
 OBSERVED = "OBSERVED_INPUT_MODEL"
 REPLAY = "HISTORICAL_REPLAY"
 FAMILIES = ("BONOS", "LETRAS", "OBLIGACIONES")
@@ -778,7 +781,7 @@ def evaluate(sources, as_of):
                 case = _row(key, day, OBSERVED, missing)
                 case["source_at"] = exc.known_at
                 case["evidence"].update(schedule_check=exc.reference,
-                                        issuer_reference_sha256=debt_issuer.ISSUER_SHA256)
+                                        issuer_reference_sha256=debt_issuer._registry()[key]["issuer_digest"])
             if isinstance(exc, _RejectedSchedule):
                 case = _row(key, day, OBSERVED, missing)
                 case["source_at"] = exc.received.isoformat()

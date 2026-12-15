@@ -765,8 +765,12 @@ def _health(store, component, state, detail, source, success=False, *, deferred=
     # Keep the transaction and its alert atomic even under writer contention.
     optional = component in {"IOL_REST_AUTH", "IOL_REST_MARKETDATA", "PAPER_FOCUS_COVERAGE",
                              "PAPER_SPOT_PIT_READINESS", "PAPER_SIGNAL_SAMPLING", "PAPER_SIGNAL_ROTATION"}
+    continuity = None
+    if source == "IOL REST" and component in {"IOL_REST_AUTH", "IOL_REST_MARKETDATA"}:
+        from rc6_operational_alerts import iol_continuity
+        continuity = iol_continuity(store, checked)
     # Only advisory readings from this readiness pass can share the next
-    # successful transaction. Never replay authentication, market or alert state.
+    # successful transaction. Never replay authentication or market state.
     pending = deferred if deferred is not None and component.startswith("PAPER_") and optional else {}
     pending.pop(component, None)
     recovered = []
@@ -786,17 +790,30 @@ def _health(store, component, state, detail, source, success=False, *, deferred=
                         continue
                 _record_health(c, name, *args)
                 recovered.append((name, args[-1]))
-            _record_health(c, component, state, detail, source, success, checked, evidence=evidence)
+            bridged = _record_health(c, component, state, detail, source, success, checked,
+                                     evidence=evidence, continuity=continuity)
     except sqlite3.OperationalError as exc:
         code = getattr(exc, "sqlite_errorcode", None)
         if not optional or not isinstance(code, int) or code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             raise
         if component in {"PAPER_FOCUS_COVERAGE", "PAPER_SPOT_PIT_READINESS", "PAPER_SIGNAL_SAMPLING"}:
             pending[component] = (state, str(detail)[:1000], source, success, checked)
-        print(json.dumps({"event": "SCANNER_HEALTH_DEFERRED", "component": component,
+        extra = {}
+        if continuity is not None:
+            continuity.interrupted(component, state, checked, evidence)
+            extra = {"state": state if state in ("ROJO", "VERDE", "AMARILLO") else "OTHER",
+                     "red_pending": bool(continuity.pending_red)}
+        print(json.dumps({"event": "SCANNER_HEALTH_DEFERRED", "component": component, **extra,
                           "sqlite_errorcode": code, "observed_at": checked, "persisted": False}),
               file=sys.stderr, flush=True)
         return False
+    # Retire the pending notice only after SQLite committed the outbox and
+    # incident. The health row alone does not prove a successful transition.
+    if continuity is not None:
+        if bridged:
+            continuity.committed(component, checked, state == "VERDE" and success)
+        elif bridged is False:
+            continuity.interrupted(component, state, checked, evidence)
     pending.clear()
     for name, at in recovered:
         print(json.dumps({"event": "SCANNER_HEALTH_PERSISTED", "component": name,
@@ -805,16 +822,20 @@ def _health(store, component, state, detail, source, success=False, *, deferred=
     return True
 
 
-def _record_health(c, component, state, detail, source, success, checked, *, evidence=None):
+def _record_health(c, component, state, detail, source, success, checked, *, evidence=None,
+                   continuity=None):
     previous = c.execute("SELECT state,last_success_at FROM api_health WHERE component=?", (component,)).fetchone()
     previous_state = previous[0] if previous else None
     previous_success = previous[1] if previous else None
-    if component == "IOL_REST_MARKETDATA" and source == "IOL REST" and state == "ROJO" and not success:
+    if (component in {"IOL_REST_AUTH", "IOL_REST_MARKETDATA"} and source == "IOL REST"
+            and state == "ROJO" and not success):
         from rc6_operational_alerts import single_sample_gap, stream_notice
         notice = stream_notice(evidence)
         if notice:
             detail = f"{evidence} · {notice} {detail}"
-        if single_sample_gap(evidence, previous_state, previous_success, checked):
+        if (component == "IOL_REST_MARKETDATA"
+                and (continuity is None or continuity.market_success == previous_success)
+                and single_sample_gap(evidence, previous_state, previous_success, checked)):
             # No new success. A second miss or an expired last success is RED.
             state = "AMARILLO"
             if not notice:
@@ -826,9 +847,14 @@ def _record_health(c, component, state, detail, source, success, checked, *, evi
     try:
         from rc6_operational_alerts import enqueue_transition
         row=c.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        enqueue_transition(c,component=component,previous_state=previous_state,state=state,detail=detail,checked_at=checked,last_success_at=last_success,source=source,real_orders_sent=(row[0] if row else 0),evidence=evidence)
+        result = enqueue_transition(c, component=component, previous_state=previous_state, state=state,
+                                    detail=detail, checked_at=checked, last_success_at=last_success,
+                                    source=source, real_orders_sent=(row[0] if row else 0),
+                                    evidence=evidence, continuity=continuity)
+        return None if result is None else True  # ignore duplicate/out-of-order clocks
     except Exception as exc:
         c.execute("INSERT INTO paper_events(event_at,source,event_type,paper_id,detail) VALUES(?,?,?,?,?)",(checked,'OPERATIONAL_ALERT_BRIDGE','OPERATIONAL_ALERT_ERROR',None,type(exc).__name__))
+        return False
 
 
 def _iol_rate_evidence(before, after, interruption):
@@ -5141,7 +5167,8 @@ def run():
             if cycle_session_invalid:
                 cause = None
                 if iol:
-                    cause = dispatch.abort_reason or ("IOL_GATEWAY_METRICS_UNVERIFIED" if metrics is None else None)
+                    from rc6_operational_alerts import auth_failure_cause
+                    cause = auth_failure_cause(dispatch.abort_reason, iol_metrics, metrics)
                 _health(store, auth_component, "ROJO",
                         "Sesión del gateway pendiente de recuperación o de nueva conexión local.",
                         source_label, evidence=cause)

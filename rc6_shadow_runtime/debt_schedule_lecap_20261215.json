@@ -1,0 +1,112 @@
+{
+  "authority": "DATED_REFERENCE_ONLY",
+  "entry_authority": false,
+  "instruments": [
+    {
+      "identity": [
+        "S29E7",
+        "LETRAS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-15T18:11:32.673313+00:00",
+      "public_receipt_sha256": "b9ae2f1151d1e60ff84f84ad0cddc48cbae577c12999e947b6362aaa8f40a245",
+      "record": {
+        "currency": "ARS",
+        "description": "LETRA TESORO NACIONAL CAPITALIZABLE 29/01/27 $",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "LETRAS",
+          "fixed_income_evidence": {
+            "amount_invested": "1.0837",
+            "amount_invested_ars": "1.0837",
+            "dirty_price_per100": 108.37,
+            "iol_lot_price": 108.37,
+            "iol_unit_price": 1.0837,
+            "maturity_date": "2027-01-29T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 10000,
+            "source_amount_invested": 10837,
+            "source_amount_invested_ars": 10837
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_RETURNED_NOMINALS",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "NORMALIZED_CASH_PER_NOMINAL",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "S29E7",
+          "dirty_price": 108.37,
+          "flows": {
+            "analytics_calculated_at": "2026-12-15T15:11:13.691262-03:00",
+            "calculation_gap_seconds": 18,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "flow_basis": "IOL_EXPLICIT_FINAL_AMOUNT_AND_DATED_ISSUER_TERMS",
+            "payment_currency": "ARS",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-15T18:11:32.673313+00:00",
+            "simulated_nominals": 10000,
+            "simulation_calculated_at": "2026-12-15T15:11:32.026542-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+RETURNED_NOMINALS_SIMULATION",
+            "source_at": "2026-12-15T15:11:13.691262-03:00",
+            "source_total_to_collect": 11168.4903382708,
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "1.11684903382708",
+                "currency": "ARS",
+                "payment_date": "2027-01-29"
+              }
+            ]
+          },
+          "maturity_date": "2027-01-29T00:00:00",
+          "model_tir": 0.28395362134630275,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_received_at": "2026-12-15T18:11:32.673313+00:00",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "ARS",
+          "simulation_payment_currency": "ARS",
+          "simulation_symbol": "S29E7",
+          "technical_value": 108.179188413012
+        },
+        "instrument_type": "LETRAS",
+        "market": "BYMA",
+        "observed_at": "2026-12-15T18:11:32.673313+00:00",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "S29E7",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      }
+    },
+    {
+      "identity": [
+        "X29E7",
+        "LETRAS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer_reference_sha256": "18e71e64678c3fe8bfca737607068cc89513add437bf521c2dfef0af93c3a514",
+      "known_at": "2026-12-15T18:11:23.671020+00:00",
+      "reason": "FI_SHADOW_PROVIDER_CER_PAYMENT_UNVERIFIED"
+    }
+  ],
+  "issuer_terms_verified": false,
+  "real_orders_sent": 0,
+  "source": "IOL_MCP_AND_ISSUER_TERMS"
+}

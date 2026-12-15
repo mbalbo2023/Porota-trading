@@ -1,11 +1,14 @@
 """A recent CLOSED scheduler snapshot avoids repeated host systemctl scans."""
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import shlex
+
+import pytest
 
 import ak_byma_calendar as calendar
 from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
@@ -15,12 +18,27 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/porota_export_scheduler_
 
 
 def test_scheduler_snapshot_closed_skip_and_corrupt_fail_open(tmp_path):
-    # Only relocate the host lock; retain the real shell/flock/export logic.
+    _exercise_exporter(tmp_path, None)
+
+
+@pytest.mark.parametrize("fixed_now", [datetime(2026, 12, 15, 15, 3, tzinfo=TZ),
+                                     datetime(2026, 12, 15, 18, 3, tzinfo=TZ)])
+def test_exporter_observation_calendar_on_15_december(tmp_path, fixed_now):
+    _exercise_exporter(tmp_path, fixed_now)
+
+
+def _exercise_exporter(tmp_path, fixed_now):
+    # Relocate the host lock and optionally fix the observation instant.
+    # Keep the real shell/flock/export logic and the PYTHONPATH used on host.
     # Offhost tests must never need access to the host's /run/lock directory.
     lock = tmp_path / 'scheduler-export.lock'
     lock_assignment = 'LOCK="/run/lock/porota-scheduler-export-rc6.lock"'
     source = SCRIPT.read_text()
     assert source.count(lock_assignment) == 1
+    if fixed_now:
+        clock = "now=datetime.now(timezone.utc)"
+        assert source.count(clock) == 1
+        source = source.replace(clock, f"now=datetime.fromisoformat({fixed_now.isoformat()!r})")
     script = tmp_path / SCRIPT.name
     script.write_text(source.replace(lock_assignment, 'LOCK=' + shlex.quote(str(lock))))
     directory = tmp_path / 'scheduler'
@@ -66,12 +84,17 @@ fi
             env=env, capture_output=True, text=True, timeout=15)
         assert result.returncode == 0, result.stderr
 
-    before = datetime.now(TZ)
+    before = fixed_now or datetime.now(TZ)
     write_snapshot(recorded_at=before.isoformat())
     invoke()
-    after = datetime.now(TZ)
-    audited = (before.year in calendar.ANIOS_AUDITADOS and
-               0 <= (before.date() - calendar.CALENDARIO_ACTUALIZADO_EL).days <= 60)
+    after = fixed_now or datetime.now(TZ)
+    # Independent oracle for the exact calendar covered by the observation
+    # review. Use the original cutoff for historical clocks before 05-Dec.
+    raw = Path(calendar.__file__).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == "32c5b024e6166b91adaff473b4884ec838f2cb2c0f9197427ab9b6f276b15c7a"
+    review = date(2026, 12, 5)
+    audited_at = review if before.date() >= review else calendar.CALENDARIO_ACTUALIZADO_EL
+    audited = before.year in calendar.ANIOS_AUDITADOS and 0 <= (before.date() - audited_at).days <= 60
     if before.date() == after.date() and byma_paper_spot_phase(before) == byma_paper_spot_phase(after):
         closed = audited and byma_paper_spot_phase(before) == 'CLOSED'
         assert log.exists() is not closed

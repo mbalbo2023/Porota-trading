@@ -1,7 +1,8 @@
 from __future__ import annotations
-import hashlib,re
+import hashlib,os,re
 from contextlib import closing
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 from bn_telegram_bus import enqueue
 from bs_instrument_contracts import aware_datetime
@@ -24,6 +25,11 @@ _CAUSES = {
     "IOL_HTTP_401": "IOL rechazó la autenticación de una consulta (HTTP 401).",
     "IOL_HTTP_403": "IOL rechazó el acceso a una consulta (HTTP 403).",
     "IOL_HTTP_429": "IOL indicó límite de consultas (HTTP 429).",
+    "IOL_AUTH_EXIT_401": ("Sesión sin vigencia acreditada. Durante el ciclo el Gateway registró "
+                          "HTTP 401 en una consulta del lector de salidas."),
+    "IOL_TRADE_QUOTE_MISMATCH": "No se pudo conciliar el negocio con la cotización de la muestra.",
+    "IOL_TRADE_QUOTE_MISMATCH_AND_VENUE": ("La muestra tuvo negocios sin conciliar con la cotización "
+                                           "y especies sin plaza en dólares verificada."),
     "IOL_TRADE_STREAM_NOT_READY": "El flujo de negocios no estaba listo para los instrumentos consultados.",
     "IOL_WS_EXIT_401_OAUTH_200": ("El flujo de negocios no estaba listo. En los últimos 60 s se registraron "
                                   "HTTP 401 en el lector de salidas y HTTP 200 en la autenticación."),
@@ -59,6 +65,46 @@ def single_sample_gap(evidence, previous, last_success, checked):
         return False
 
 
+@dataclass
+class _IOLContinuity:
+    """One scanner's last commit and at most one undelivered incident opening."""
+    scope: tuple
+    last_commit: datetime | None = None
+    market_success: str | None = None
+    pending_red: tuple | None = None
+
+    def interrupted(self, component, state, checked, evidence):
+        # Never carry a successful observation through a failed transaction.
+        self.last_commit = None
+        code = evidence if type(evidence) is str and evidence in _CAUSES else None
+        advisory = (component == IOL_MARKET and state == "ROJO" and
+                    single_sample_gap(code, "VERDE", self.market_success, checked))
+        if component == IOL_MARKET:
+            self.market_success = None
+        if not self.pending_red and not advisory and _class(state) == "BAD":
+            at = aware_datetime(checked).astimezone(TZ)
+            if byma_paper_spot_open(at):
+                self.pending_red = (component, at, code)
+
+    def committed(self, component, checked, success):
+        self.last_commit = aware_datetime(checked)
+        if self.pending_red and self.pending_red[1] <= self.last_commit:
+            self.pending_red = None
+        if component == IOL_MARKET:
+            self.market_success = checked if success else None
+
+
+def iol_continuity(store, checked):
+    # A fork, release change, new store or new session must not inherit a
+    # pending alert or count its predecessor's pair toward recovery.
+    scope = (os.getpid(), os.getenv("POROTA_BUILD_SHA"), os.getenv("POROTA_CANDIDATE_TREE_SHA"),
+             aware_datetime(checked).astimezone(TZ).date())
+    cursor = getattr(store, "_iol_alert_continuity", None)
+    if cursor is None or cursor.scope != scope:
+        cursor = store._iol_alert_continuity = _IOLContinuity(scope)
+    return cursor
+
+
 def sample_cause(outcomes, *, limited=False):
     """Classify only dispatched observations. Never interpolate a provider's error string."""
     if limited:
@@ -68,6 +114,9 @@ def sample_cause(outcomes, *, limited=False):
                    "IOL_TRADE_STREAM_NOT_READY", "SCANNER_SQLITE_ERROR"):
         if reason in codes:
             return reason
+    mismatch, venue = "IOL_TRADE_QUOTE_MISMATCH", "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED"
+    if mismatch in codes and all(code in (mismatch, venue) for code in codes):
+        return "IOL_TRADE_QUOTE_MISMATCH_AND_VENUE" if venue in codes else mismatch
     return codes[0] if len(codes) == 1 and codes[0] in _ASSET_MISSES else None
 
 
@@ -82,22 +131,49 @@ def _wire_results(status):
             if type(key) is str and type(count) is int and count > 0}
 
 
-def _healthy_cut(status, results, *, asset_miss):
+def _verified_wire_totals(status, results):
     usage = status["wire_usage"]
+    return (status["provider"] == "IOL_REST" and isinstance(usage["http_results"], dict)
+            and len(results) == len(usage["http_results"])
+            and type(usage["attempts_last_minute"]) is type(status["wire_attempts"]) is int
+            and sum(results.values()) == usage["attempts_last_minute"] <= status["wire_attempts"])
+
+
+def auth_failure_cause(abort, before, after):
+    """Only a new EXIT rejection from the same owner may annotate an unverified session."""
+    if abort:
+        return abort if type(abort) is str and abort in _CAUSES else None
+    if after is None:
+        return "IOL_GATEWAY_METRICS_UNVERIFIED"
+    try:
+        owner = after["session_generation"]
+        if (after["authenticated"] is not False or type(owner) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}", owner) or before["session_generation"] != owner
+                or before["wire_attempts"] >= after["wire_attempts"]):
+            return None
+        prior, current = _wire_results(before), _wire_results(after)
+        if (_verified_wire_totals(before, prior) and _verified_wire_totals(after, current)
+                and any(current.get(route, 0) > prior.get(route, 0)
+                        for route in ("exit_reader/asset/401", "exit_reader/depth/401"))):
+            return "IOL_AUTH_EXIT_401"
+    except (KeyError, TypeError):
+        pass
+    return None
+
+
+def _healthy_cut(status, results, *, asset_miss):
     cover = status["trade_coverage"]
     held = status["exit_wire_plan"]["position_count"]
     desired = cover["protected_desired"]
     protected = cover["protected_subscribed"]
     cooldown = status["wire_budget"]["cooldown_seconds"]
-    return (status["provider"] == "IOL_REST" and status["authenticated"] is True
+    return (status["authenticated"] is True
             and status["wire_budget_attached"] is True and status["catalog_scope_state"] == "CURRENT"
             and status["trade_stream_state"] == "SUBSCRIBED"
             and type(cooldown) in (int, float) and cooldown == 0
             and type(held) is type(desired) is type(protected) is int and held == desired == protected >= 0
             and cover["degradation_reason"] in ("", "IOL_WS_ROTATION_CAPACITY")
-            and bool(results) and len(results) == len(usage["http_results"])
-            and type(usage["attempts_last_minute"]) is type(status["wire_attempts"]) is int
-            and sum(results.values()) == usage["attempts_last_minute"] <= status["wire_attempts"]
+            and bool(results) and _verified_wire_totals(status, results)
             and all(re.fullmatch(r"[a-z_]+/[a-z_]+/200", k)
                     # A missing independent catalogue reference stays on HOLD
                     # for that asset. No such exception applies to an EXIT book.
@@ -158,7 +234,8 @@ def stream_notice(evidence):
     if evidence in _ASSET_HOLDS.values():
         return _CAUSES[evidence]
     return _CAUSES.get(evidence) if evidence in {
-        "IOL_WS_RENEWAL_PARTIAL", "IOL_WS_EXIT_401_OAUTH_200", "IOL_WS_401_OAUTH_200"} else None
+        "IOL_WS_RENEWAL_PARTIAL", "IOL_WS_EXIT_401_OAUTH_200", "IOL_WS_401_OAUTH_200",
+        "IOL_AUTH_EXIT_401", "IOL_TRADE_QUOTE_MISMATCH", "IOL_TRADE_QUOTE_MISMATCH_AND_VENUE"} else None
 
 
 def report_admission_recovery(store, now):
@@ -196,7 +273,8 @@ def report_admission_recovery(store, now):
         return True
 
 
-def _iol_transition(c, *, component, state, checked_at, last_success_at, real_orders_sent, evidence=None):
+def _iol_transition(c, *, component, state, checked_at, last_success_at, real_orders_sent, evidence=None,
+                    continuity=None):
     """One incident for the scanner. AUTH failure often also breaks MARKETDATA.
 
     The scanner records AUTH, possibly invalidates it, then records MARKETDATA.
@@ -206,8 +284,13 @@ def _iol_transition(c, *, component, state, checked_at, last_success_at, real_or
     row = c.execute("""SELECT incident_key,auth_at,first_pair_at,checked_at
                        FROM paper_iol_health_incident WHERE id=1""").fetchone()
     incident, auth, first, latest = row or (None, None, None, None)
-    if latest and checked <= aware_datetime(latest):
-        return False
+    latest = aware_datetime(latest) if latest else None
+    if latest and checked <= latest:
+        # A duplicate cannot re-establish continuity after a missing cycle.
+        # False means a new observation committed without a notification.
+        return None if continuity is not None else False
+    if continuity is not None and continuity.last_commit != latest:
+        auth = first = None
 
     def recent(stamp):
         if not stamp:
@@ -217,20 +300,31 @@ def _iol_transition(c, *, component, state, checked_at, last_success_at, real_or
 
     outgoing = None
     when = checked.isoformat()
+    created = checked_at
     category = _class(state)
+    red = (component, checked, evidence) if category == 'BAD' else None
+    pending = continuity.pending_red if continuity is not None else None
+    if pending and (not latest or latest < pending[1]) and pending[1] <= checked:
+        red = pending
     if not byma_paper_spot_open(checked):
         auth = first = None
-    elif category == 'BAD':
+    elif red:
         auth = first = None
         if not incident:
-            digest = hashlib.sha256(when.encode()).hexdigest()[:16]
-            incident = f'operational-health:{component}:BAD:{digest}'
-            reason = ('Sesión o conexión sin verificar.' if component == IOL_AUTH
+            failed, observed, code = red
+            digest = hashlib.sha256(observed.isoformat().encode()).hexdigest()[:16]
+            incident = f'operational-health:{failed}:BAD:{digest}'
+            reason = ('Sesión o conexión sin verificar.' if failed == IOL_AUTH
                       else 'El ciclo no obtuvo cotizaciones útiles.')
-            reason = _CAUSES.get(evidence, reason)
-            body = (f'POROTA · ALERTA OPERATIVA IOL REST · {checked:%H:%M:%S} ART\n{component} · {reason}\n'
+            reason = _CAUSES.get(code, reason)
+            if red is pending:
+                created = observed.isoformat()
+            body = (f'POROTA · ALERTA OPERATIVA IOL REST · {observed:%H:%M:%S} ART\n{failed} · {reason}\n'
                     f'Órdenes reales enviadas {int(real_orders_sent or 0)}')
             outgoing = (incident, 'OPERATIONAL_HEALTH_RED', body, 5)
+        # This transaction can also contain the first live AUTH after a gap.
+        if component == IOL_AUTH and category == 'GOOD' and last_success_at == checked_at:
+            auth = when
     elif not incident or category != 'GOOD' or last_success_at != checked_at:
         # AMARILLO, cached successes and gateway attachment are not evidence.
         auth = first = None
@@ -264,7 +358,7 @@ def _iol_transition(c, *, component, state, checked_at, last_success_at, real_or
                      checked_at=excluded.checked_at""", (incident, auth, first, when))
         if outgoing:
             key, kind, body, priority = outgoing
-            return enqueue(c, key, kind, body, checked_at, priority=priority)
+            return enqueue(c, key, kind, body, created, priority=priority)
         return False
     except Exception:
         c.execute('ROLLBACK TO iol_health_notice')
@@ -273,11 +367,12 @@ def _iol_transition(c, *, component, state, checked_at, last_success_at, real_or
         c.execute('RELEASE iol_health_notice')
 
 
-def enqueue_transition(c,*,component,previous_state,state,detail,checked_at,last_success_at=None,source='',real_orders_sent=0,evidence=None):
+def enqueue_transition(c,*,component,previous_state,state,detail,checked_at,last_success_at=None,source='',real_orders_sent=0,evidence=None,continuity=None):
     component=str(component or '').upper()
     if component in (IOL_AUTH, IOL_MARKET) and source == 'IOL REST':
         return _iol_transition(c, component=component, state=state, checked_at=checked_at,
-                               last_success_at=last_success_at, real_orders_sent=real_orders_sent, evidence=evidence)
+                               last_success_at=last_success_at, real_orders_sent=real_orders_sent, evidence=evidence,
+                               continuity=continuity)
     if component not in CRITICAL_COMPONENTS:return False
     before,after=_class(previous_state),_class(state)
     if after=='OTHER' or before==after:return False

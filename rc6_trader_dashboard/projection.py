@@ -1425,13 +1425,14 @@ class Projection:
             "PPI_PRODUCTION_HISTORY": 48 * 3600,
             "PPI_BACKGROUND_INGEST": 48 * 3600,
         }
-        # These four service checks are written together by _runtime_readiness
+        # The observer writes these service checks in the same readiness pass
         # every PAPER_READINESS_CHECK_SECONDS while MARKET_CLOSED. Keep this
         # bounded service-check clock distinct from quote/provider freshness.
         readiness_interval = self.integer(os.getenv("PAPER_READINESS_CHECK_SECONDS", "300"), 0)
         readiness_budget = readiness_interval + 15 if 60 <= readiness_interval <= 600 else 180
         paper_readiness_components = ("PAPER_ECONOMIC_GATE_SHADOW", "PAPER_FOCUS_COVERAGE",
-                                      "PAPER_SIGNAL_ROTATION", "PAPER_SIGNAL_SAMPLING")
+                                      "PAPER_SIGNAL_ROTATION", "PAPER_SIGNAL_SAMPLING",
+                                      "PAPER_SPOT_PIT_READINESS")
         for component in paper_readiness_components:
             budgets[component] = readiness_budget
         cols = self.store.columns("api_health")
