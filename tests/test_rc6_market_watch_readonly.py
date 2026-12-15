@@ -1,5 +1,6 @@
 """Adversarial offline contracts for the remote READ_ONLY RC6 market monitor."""
 import ast
+import gzip
 import importlib.util
 import hashlib
 import io
@@ -929,6 +930,7 @@ class MonitorContracts(unittest.TestCase):
             self.assertNotIn("DEPLOY_PROVENANCE_INVALID", self.codes(observation))
             self.assertEqual(observation["provenance_identity"], "ROOTLESS_PRODUCT_TREE_MATCHED")
             self.assertEqual(set(observation["containers"]), set(current["roles"]))
+            self.assertEqual(observation["market_provider"], "IOL_REST" if isolated_iol else "PPI")
             # End-to-end through the real strict private current+Docker adapter:
             # a product HEAD tree ahead of this exact release is pending, not
             # a claim that the ahead tree is deployed.
@@ -1429,6 +1431,182 @@ class MonitorContracts(unittest.TestCase):
     def test_shadow_stale_when_market_open(self):
         self.write_shadow(as_of=(NOW - timedelta(minutes=10)).isoformat())
         self.assertIn("DYNAMIC_SHADOW_NOT_PROGRESSING", self.codes(self.capture(), "P1"))
+
+    def iol_open(self):
+        roles = self.rootless_release(source_sha=SHA, source_tree="c" * 40)
+        roles["shadow"] = dict(roles["observer"], cid="3" * 64)
+        for role in roles.values():
+            role["market_provider"] = "IOL_REST"
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE observer_state SET ppi_auth='NOT_ATTEMPTED'")
+            db.execute("""CREATE TABLE api_health(component TEXT PRIMARY KEY, state TEXT,
+                        detail TEXT, checked_at TEXT, last_success_at TEXT, source TEXT)""")
+            db.executemany("INSERT INTO api_health VALUES(?, 'VERDE', 'PRIVATE_DETAIL', ?, ?, 'IOL REST')",
+                           [(component, NOW.isoformat(), NOW.isoformat())
+                            for component in ("IOL_REST_AUTH", "IOL_REST_MARKETDATA")])
+        self.archive = dict(phase="CLOSED", as_of=(NOW - timedelta(hours=2)).isoformat(),
+                            status="SHADOW_OBSERVING", real_orders_sent=0, real_routes="NOT_CALLED")
+        self.shadow_path.write_text(json.dumps({"payload": self.archive,
+            "digest": monitor.canonical_digest(self.archive)}))
+        return roles
+
+    def write_live_pair(self, *, selection=None, learning=None, nested_digest=None):
+        release = dict(source_sha=SHA, source_tree="c" * 40)
+        base = dict(as_of=(NOW - timedelta(seconds=15)).isoformat(), phase="OPEN", mode="SHADOW",
+                    session=NOW.astimezone(monitor.ART).date().isoformat(), source_database_effect="READ_ONLY",
+                    provider_requests=0, real_orders_sent=0, real_routes="NOT_CALLED",
+                    source_identity="d" * 64, runtime_configuration="e" * 64)
+        report = dict(base, status="SHADOW_OBSERVING", factual_execution="NOT_CALLED",
+                      engines={"PRIVATE_ENGINE": "PRIVATE_RAW"})
+        report.update(selection or {})
+        lab = dict(as_of=NOW.isoformat(), source_read_truncated=False)
+        labs = dict(base, **release, schema="rc6.live-learning.v1", selector_as_of=base["as_of"],
+                    as_of=NOW.isoformat(), entry_authority=False, decision_effect="NONE",
+                    entry_signal_lab=dict(lab, status="PROSPECTIVE_ENTRY_SHADOW_EVALUATED"),
+                    economic_exit_lab=dict(lab, status="SHADOW_RUNTIME_EVALUATED", rows=["PRIVATE_POSITION"]))
+        labs.update(learning or {})
+        selector = dict(release, schema="rc6.live-selection.v1", report=report,
+                        sha256=nested_digest or monitor.canonical_digest(report))
+        for name, payload in [("live-selection", selector), ("live-learning", labs)]:
+            path = self.shadow_path.with_name(name + ".json.gz")
+            content = {"payload": payload, "digest": monitor.canonical_digest(payload)}
+            path.write_bytes(gzip.compress(json.dumps(content).encode()))
+
+    def test_live_pair_replaces_only_closed_liveness_and_retains_independent_clocks(self):
+        roles = self.iol_open()
+        self.write_live_pair()
+        result = self.private_probe(roles, expected_tree_sha="c" * 40)
+        self.assertEqual(result["severity"], "GREEN", result["findings"])
+        self.assertEqual(result["market_provider"], "IOL_REST")
+        self.assertEqual(result["observer"]["ppi_auth"], "NOT_ATTEMPTED")
+        self.assertEqual(result["shadow"]["source"], "LIVE_SELECTION")
+        self.assertEqual(result["shadow_age_seconds"], 15)
+        self.assertEqual(result["shadow"]["learning"]["source"], "LIVE_LEARNING")
+        self.assertEqual(result["shadow"]["learning"]["age_seconds"], 0)
+        self.assertEqual(result["shadow_archive_age_seconds"], 7200)
+        self.assertNotIn("PRIVATE_", json.dumps(result))
+        self.assertFalse(result["ppi_watch_accessed"])
+        self.assertEqual(result["broker_requests"], 0)
+        self.write_shadow(real=1)
+        self.assertIn("DYNAMIC_SHADOW_SAFETY_INVALID", self.codes(
+            self.private_probe(roles, expected_tree_sha="c" * 40), "P0"))
+
+    def test_iol_requires_private_identity_and_fresh_source_bound_health(self):
+        roles = self.iol_open()
+        self.write_live_pair()
+        self.inspect = roles
+        injected = self.capture(expected_tree_sha="c" * 40)
+        self.assertIn("PPI_AUTH_NOT_OK", self.codes(injected, "P1"))
+        self.assertIn("DYNAMIC_SHADOW_NOT_PROGRESSING", self.codes(injected, "P1"))
+        for field, bad in (("source", "OTHER"), ("checked_at", (NOW + timedelta(seconds=1)).isoformat()),
+                           ("checked_at", (NOW - timedelta(seconds=301)).isoformat()), ("state", "ROJO")):
+            with self.subTest(field=field), sqlite3.connect(self.db) as db:
+                db.execute("UPDATE api_health SET source='IOL REST',state='VERDE',checked_at=?",
+                           (NOW.isoformat(),))
+                db.execute("UPDATE api_health SET " + field + "=? WHERE component='IOL_REST_AUTH'", (bad,))
+                db.execute("UPDATE api_health SET last_success_at=NULL WHERE component='IOL_REST_MARKETDATA'")
+                db.commit()
+                result = self.private_probe(roles, expected_tree_sha="c" * 40)
+                self.assertIn("IOL_AUTH_NOT_OK", self.codes(result, "P1"))
+                self.assertIn("IOL_MARKETDATA_NOT_FRESH", self.codes(result, "P1"))
+                self.assertNotIn("PRIVATE_", json.dumps(result))
+
+    def test_live_selection_requires_valid_digest_release_phase_clock_and_safety(self):
+        roles = self.iol_open()
+        for selection in ({"phase": "PREOPEN"}, {"as_of": (NOW + timedelta(seconds=1)).isoformat()},
+                          {"as_of": (NOW - timedelta(seconds=121)).isoformat()},
+                          {"session": "2026-10-13"}, {"provider_requests": False},
+                          {"factual_execution": "CALLED"}, {"real_orders_sent": 1}, {}):
+            with self.subTest(selection=selection):
+                self.write_live_pair(selection=selection, nested_digest=None if selection else "1" * 64)
+                result = self.private_probe(roles, expected_tree_sha="c" * 40)
+                self.assertIn("DYNAMIC_SHADOW_NOT_PROGRESSING", self.codes(result, "P1"))
+                if "real_orders_sent" in selection or "provider_requests" in selection or "factual_execution" in selection:
+                    self.assertIn("DYNAMIC_SHADOW_SAFETY_INVALID", self.codes(result, "P0"))
+        self.write_live_pair()
+        other = self.rootless_release(source_sha="f" * 40, source_tree="c" * 40)
+        for role in roles.values():
+            role["source_sha"] = other["observer"]["source_sha"]
+        result = self.private_probe(roles, expected_tree_sha="c" * 40)
+        self.assertIn("DYNAMIC_SHADOW_NOT_PROGRESSING", self.codes(result, "P1"))
+
+    def test_learning_failure_does_not_mask_selector_or_leak_any_payload(self):
+        roles = self.iol_open()
+        for change in ({"source_sha": "b" * 40}, {"source_tree": "f" * 40},
+                       {"runtime_configuration": "1" * 64}, {"source_identity": "2" * 64},
+                       {"selector_as_of": NOW.isoformat()}, {"as_of": (NOW + timedelta(seconds=1)).isoformat()},
+                       {"entry_authority": True}, {"real_orders_sent": False},
+                       {"economic_exit_lab": {"status": "PRIVATE_RAW"}}):
+            with self.subTest(change=change):
+                self.write_live_pair(learning=change)
+                result = self.private_probe(roles, expected_tree_sha="c" * 40)
+                self.assertEqual(result["shadow"]["source"], "LIVE_SELECTION")
+                self.assertIn("DYNAMIC_SHADOW_LEARNING_UNVERIFIED", self.codes(result, "P1"))
+                self.assertNotIn("PRIVATE_", json.dumps(result))
+                if "entry_authority" in change or "real_orders_sent" in change:
+                    self.assertIn("DYNAMIC_SHADOW_SAFETY_INVALID", self.codes(result, "P0"))
+
+    def test_live_gzip_reader_rejects_bad_digest_links_and_inflated_size(self):
+        roles = self.iol_open()
+        self.write_live_pair()
+        path = self.shadow_path.with_name("live-learning.json.gz")
+        raw = json.loads(gzip.decompress(path.read_bytes()))
+        raw["digest"] = "f" * 64
+        for content in (gzip.compress(json.dumps(raw).encode()), b"bad gzip",
+                        gzip.compress(b" " * monitor.MAX_JSON_BYTES + b"{}")):
+            path.write_bytes(content)
+            result = self.private_probe(roles, expected_tree_sha="c" * 40)
+            self.assertIn("DYNAMIC_SHADOW_LEARNING_UNVERIFIED", self.codes(result, "P1"))
+        self.write_live_pair()
+        path.rename(path.with_suffix(".original"))
+        path.symlink_to(path.with_suffix(".original"))
+        result = self.private_probe(roles, expected_tree_sha="c" * 40)
+        self.assertIn("DYNAMIC_SHADOW_LEARNING_UNVERIFIED", self.codes(result, "P1"))
+
+    def test_live_failure_cannot_be_hidden_by_a_fresh_archive_or_a_previous_lab(self):
+        roles = self.iol_open()
+        self.write_shadow()
+        self.write_live_pair()
+        path = self.shadow_path.with_name("live-selection.json.gz")
+        failure = dict(source_sha=SHA, source_tree="c"*40, status="FAIL_CLOSED",
+                       real_orders_sent=0, real_routes="NOT_CALLED", provider_requests=0,
+                       as_of=NOW.isoformat(), error_class="PRIVATE_FAILURE")
+        failure["failure_digest"] = monitor.canonical_digest(failure)
+        data = {"payload": failure, "digest": monitor.canonical_digest(failure)}
+        path.write_bytes(gzip.compress(json.dumps(data).encode()))
+        result = self.private_probe(roles, expected_tree_sha="c" * 40)
+        self.assertIn("DYNAMIC_SHADOW_FAIL_CLOSED", self.codes(result, "P1"))
+        self.assertIn("DYNAMIC_SHADOW_NOT_PROGRESSING", self.codes(result, "P1"))
+        self.assertEqual(result["shadow_archive_age_seconds"], 0)
+        self.assertIsNone(result["shadow_age_seconds"])
+        self.assertNotIn("PRIVATE_", json.dumps(result))
+
+    def test_live_pair_reads_lab_first_and_uses_completed_file_clock(self):
+        self.write_live_pair()
+        earlier = NOW - timedelta(seconds=2)
+        parts = (self.shadow_path.parent, earlier, SHA, "c" * 40, Mock())
+        with patch.object(monitor, "now_utc", return_value=NOW), \
+                patch.object(monitor, "_live_payload", wraps=monitor._live_payload) as reader:
+            receipt = monitor._live_shadow(*parts, live_clock=True)
+            self.assertEqual([call.args[0].name for call in reader.call_args_list],
+                             ["live-learning.json.gz", "live-selection.json.gz"])
+            self.assertEqual(receipt["learning"]["source"], "LIVE_LEARNING")
+            self.assertEqual(receipt["checked_at"], NOW.isoformat())
+        self.assertEqual(monitor._live_shadow(*parts)["learning"]["source"], "NO_VERIFICADO")
+
+    def test_iol_closed_session_keeps_archive_and_never_reads_the_live_pair(self):
+        roles = self.iol_open()
+        self.write_shadow()
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE observer_state SET session_state='MARKET_CLOSED'")
+        with patch.object(monitor, "_docker_inspect", return_value=roles), \
+                patch.object(monitor, "independent_session", return_value={"state": "CLOSED"}), \
+                patch.object(monitor, "_resources", return_value=self.resources), \
+                patch.object(monitor, "_live_shadow", side_effect=AssertionError("live in CLOSED")), \
+                patch.object(monitor, "_host_control_state", return_value={}):
+            result = monitor.probe(root=self.root, at=NOW, expected_sha=SHA, expected_tree_sha="c" * 40)
+        self.assertEqual(result["severity"], "GREEN")
+        self.assertNotIn("shadow_archive", result)
 
     def test_source_stale_is_not_replaced_by_synthetic_data(self):
         with sqlite3.connect(self.db) as connection:
@@ -2273,6 +2451,28 @@ class A367CalendarSubprocessRegression(unittest.TestCase):
         result = self.session_at("2027-01-04T14:05:00-03:00")
         self.assertEqual("UNKNOWN", result["state"])
         self.assertIsNone(result["operational_day"])
+
+    def test_remote_observation_review_tracks_runner_pin_and_rejects_stale_drift(self):
+        import rc6_market_watch_calendar as runner
+        self.assertEqual(monitor.OBSERVATION_CALENDAR_BLOB, runner.CALENDAR_GIT_BLOB)
+        self.assertEqual(monitor.OBSERVATION_REVIEWED_ON, runner.OBSERVATION_REVIEWED_ON)
+        calendar = self.fixture_root / "ak_byma_calendar.py"
+        raw = calendar.read_bytes().replace(b"SYNTHETIC_CALENDAR_ONLY",
+                                           runner.BYMA_OFFICIAL_CALENDAR_SOURCE.encode())
+        calendar.write_bytes(raw)
+        pin = hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes(1) + raw).hexdigest()
+        instant = "2026-12-15T12:23:00-03:00"
+        self.assertEqual(self.session_at(instant)["state"], "UNKNOWN")
+        with patch.object(monitor, "OBSERVATION_CALENDAR_BLOB", pin):
+            result = self.session_at(instant)
+            self.assertEqual(result["state"], "OPEN")
+            self.assertEqual(result["audited_at"], "2026-12-05")
+            self.assertEqual(result["product_audited_at"], "2026-10-14")
+            self.assertEqual(self.session_at("2026-12-15T17:00:00-03:00")["state"], "CLOSED")
+            self.assertEqual(self.session_at("2026-12-07T14:05:00-03:00")["state"], "CLOSED")
+            self.assertEqual(self.session_at("2027-01-04T14:05:00-03:00")["state"], "UNKNOWN")
+            calendar.write_bytes(raw + b"\n")
+            self.assertEqual(self.session_at(instant)["state"], "UNKNOWN")
 
 
 
