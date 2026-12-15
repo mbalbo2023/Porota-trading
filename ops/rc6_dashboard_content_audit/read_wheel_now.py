@@ -21,7 +21,7 @@ os.nice(8)
 now = datetime.now(timezone.utc)
 path = database_path()
 from zoneinfo import ZoneInfo
-assert "2026-12-15T09:45"<=now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).isoformat()<"2026-12-15T13:30"
+assert "2026-12-15T09:45"<=now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).isoformat()<"2026-12-15T19:00"
 with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.execute("PRAGMA query_only=ON")
     assert db.execute("PRAGMA query_only").fetchone()==(1,)
@@ -483,6 +483,108 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         assert int(sys.argv[3])==3
         db.rollback()
         observe("preopen",saved_rankings)
+    start="2026-12-15T13:30:00+00:00"
+    def family_records():
+        when="julianday(?) AND julianday(?)"
+        def summary(q):
+            return [[*(safe(x) for x in row[:-1]),row[-1]] for row in db.execute(q,(start,now.isoformat()))]
+        return dict(start=start,
+            positions=summary("SELECT asset_class,status,count(*) FROM paper_positions WHERE source='PRODUCTION_PAPER' AND julianday(opened_at) BETWEEN "+when+" GROUP BY 1,2"),
+            fills=summary("SELECT p.asset_class, f.side,count(*) FROM paper_fills f JOIN paper_positions p USING(paper_id) WHERE f.source='PRODUCTION_PAPER' AND julianday(f.filled_at) BETWEEN "+when+" GROUP BY 1,2"),
+            transitions=summary("SELECT family,to_state,count(*) FROM paper_family_lifecycle_events WHERE julianday(occurred_at) BETWEEN "+when+" GROUP BY 1,2"),
+            native=summary("SELECT family,state,count(*) FROM paper_family_lifecycle WHERE julianday(updated_at) BETWEEN "+when+" GROUP BY 1,2"),
+            caucion=summary("SELECT status,code,count(*) FROM paper_caucion_cash_sweep_attempts WHERE julianday(evaluated_at) BETWEEN "+when+" GROUP BY 1,2"),
+            caucion_fills=summary("SELECT status,count(*) FROM paper_cauciones WHERE julianday(opened_at) BETWEEN "+when+" GROUP BY 1"),
+            census=[[safe(f),safe(k),n] for f,k,n in db.execute("SELECT instrument_type,status,count(*) FROM financial_instrument_catalog GROUP BY 1,2")])
+    def strategy():
+        cutoff=now.isoformat()
+        top=db.execute("SELECT max(id) FROM paper_decisions").fetchone()[0] or 0
+        lo=max(1,top-16383)
+        first=db.execute("SELECT decided_at FROM paper_decisions WHERE id>=? ORDER BY id LIMIT 1",(lo,)).fetchone()
+        agg=defaultdict(Counter)
+        outcomes=defaultdict(Counter)
+        reason=defaultdict(Counter)
+        asset=defaultdict(set)
+        gates=defaultdict(Counter)
+        for a,b,k,action,why,result,code,underlying,block in db.execute("""SELECT d.id,d.decided_at,d.decision_key,d.action,d.reason,g.final_result,g.reason,
+             CASE WHEN d.reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY' AND json_valid(d.features_json) THEN json_extract(d.features_json,'$.observed_signal.action') END,
+             CASE WHEN d.reason='IOL_CONFIRMED_SIGNAL_OBSERVATION_ONLY' AND json_valid(d.features_json) THEN json_extract(d.features_json,'$.scanner_opening_block_reason') END
+            FROM paper_decisions d LEFT JOIN trade_gate_evaluations g ON g.decision_key=CASE WHEN d.action='BUY' THEN d.decision_key END
+            WHERE d.id BETWEEN ? AND ? AND d.source='PRODUCTION_PAPER' AND julianday(d.decided_at) BETWEEN julianday(?) AND julianday(?)""",(lo,top,start,cutoff)):
+            parts=k.split(":",6)
+            f=safe(parts[2]) if len(parts)>=6 else "UNKNOWN"
+            agg[f][safe(action)]+=1
+            asset[f].add(tuple(parts[1:6]))
+            reason[f][safe(why)]+=1
+            if underlying:outcomes[f][safe(underlying)+"_"+(safe(block) or "NONE")]+=1
+            if action=="BUY":gates[f][(safe(result)or"UNSEEN")+"_"+(safe(code)or"UNKNOWN")]+=1
+        return dict(first_retained=stamp(first[0]) if first else None,last_id=top,lo=lo,
+            actions=agg,variants={k:len(v) for k,v in asset.items()},observed=outcomes,gate=gates,
+            why={k:v.most_common(20) for k,v in reason.items()})
+    def census(engine):
+        scanner=engine=="scanner"
+        fields=("universe_cycle_metrics","started_at","finished_at","id",1100) if scanner else ("intraday_scalping_iol_cycles","attempted_at","completed_at","attempted_at",5200)
+        table,first,last,by,limit=fields
+        stats=defaultdict(lambda:defaultdict(Counter))
+        unique=defaultdict(set)
+        fresh=defaultdict(set)
+        totals=Counter()
+        recent=[]
+        bound=True
+        earliest=latest=None
+        for begin,end,detail in db.execute("SELECT "+first+","+last+",CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END FROM "+table+" ORDER BY "+by+" DESC LIMIT ?",(limit,)):
+            if datetime.fromisoformat(begin)<datetime.fromisoformat(start):break
+            if not end or datetime.fromisoformat(end)>now:continue
+            if time.monotonic()>deadline-.12:bound=False;break
+            earliest=stamp(begin)
+            if not latest:latest=stamp(end)
+            totals["cycles"]+=1
+            try:obj=json.loads(detail[detail.index("{"):])
+            except (TypeError,ValueError,AttributeError):totals["invalid"]+=1;continue
+            s=obj.get("paper_family_scan") if scanner else obj
+            if not isinstance(s,dict):totals["missing"]+=1;continue
+            if scanner:
+                ok=s.get("source_sha")==sys.argv[1] and s.get("source_tree")==sys.argv[2]
+                totals["this_release"]+=int(ok)
+                if len(recent)<12:
+                    t=obj.get("iol_scan_timings_ms") or {}
+                    plan=(obj.get("active_plan")or{}).get("iol_adaptive_batch")or{}
+                    recent.append(dict(start=stamp(begin),end=stamp(end),hold=safe(s.get("hold_reason")),
+                        counts=subset(s,"selected reads_started fresh_pairs eligible"),
+                        budget=subset((obj.get("iol_capacity_cycle") or {}).get("budget") or {},"planned_exit_calls scanner_batch_limit"),
+                        timing=subset(t,"readiness ws_priority_read dispatch_setup stages"),
+                        batch={k:v for k,v in plan.items() if type(v) in (int,float) and re.fullmatch("[a-z0-9_]+",k)} if isinstance(plan,dict) else {},
+                        latency=compact((obj.get("iol_wire_usage") or {}).get("latency_by_route_ms")),
+                        variants=[dict(key=key5(item.get("identity")),proof=subset(item,"priority stage reason decision_state decision_action gate_state read_started fresh_pair equity_priority")) for item in (s.get("outcomes") or [])[:48]]))
+                for key in ("selected","reads_started","fresh_pairs"):
+                    for f,n in (s.get(key)or{}).items():
+                        if type(n)==int:stats[safe(f)]["counts"][key]+=n
+                totals[safe(s.get("hold_reason") or "COMPLETE")]+=1
+            else:
+                totals[safe(s.get("cycle_trigger") or "UNKNOWN")]+=1
+                totals[safe(s.get("reason") or "NONE")]+=1
+            for row in (s.get("outcomes") if scanner else s.get("variant_results")) or []:
+                key=key5(row.get("identity"))
+                f=key[1] if key else "UNKNOWN"
+                if key:unique[f].add(key)
+                if key and row.get("fresh_pair") is True:fresh[f].add(key)
+                stats[f]["counts"]["rows"]+=1
+                for field in ("stage","reason","decision_state","gate_result","gate_reason","priority","result","admission_result"):
+                    if row.get(field):stats[f][field][safe(row[field])]+=1
+        else:
+            if totals["cycles"]>=limit:bound=False
+        for f in stats:
+            stats[f]["counts"].update(unique=len(unique[f]),unique_fresh=len(fresh[f]))
+        return dict(earliest=earliest,latest=latest,bounded=bound,totals=totals,stats=stats,recent=recent)
+    def scalp_reason():
+        return [[safe(k),safe(a),safe(v),n] for k,a,v,n in db.execute("""SELECT asset_class,action,reason,count(*) FROM scalping_candidates
+             WHERE julianday(evaluated_at) BETWEEN julianday(?) AND julianday(?) GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 100""",(start,now.isoformat()))]
+    if int(sys.argv[3])==34:
+        for key,fn in (("records",family_records),("scanner",lambda:census("scanner")),("strategy",strategy),("scalping",lambda:census("scalping")),("scalp_reason",scalp_reason)):
+            db.rollback()
+            deadline=time.monotonic()+5
+            observe(key,fn)
+    db.rollback()
     deadline=time.monotonic()+.5
     assert state()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
