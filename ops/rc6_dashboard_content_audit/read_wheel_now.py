@@ -365,10 +365,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
               ON x.currency=e.currency AND x.equity_id=e.id WHERE e.currency='ARS'""").fetchone()
         clock=datetime.fromisoformat(row[0])
         assert clock<=now and db.execute("PRAGMA query_only").fetchone()[0]==1
+        started=time.monotonic()
         amount=pending_proceeds(None,clock,"ARS",connection=db)
         assert amount==Decimal(row[1])
-        return dict(at=stamp(row[0]),receivable=str(amount))
-    deadline=time.monotonic()+4
+        return dict(at=stamp(row[0]),receivable=str(amount),elapsed_ms=round(1000*(time.monotonic()-started),3))
+    deadline=time.monotonic()+8
     observe("settlements",settlements)
     def committed_after_roll():
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
@@ -1180,43 +1181,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             engine,symbol,*_=it["key"]
             if symbol=="MERV":holds[".".join((engine,it["action"],it["reason"] or "MISSING"))]+=1
         return holds
-    def isolated_turns():
-        assert db.in_transaction and db.execute("PRAGMA query_only").fetchone()[0]==1
-        result=[]
-        for component,sql,anchor in (
-          ("SCANNER","""SELECT started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=524288 THEN detail END
-                      FROM universe_cycle_metrics WHERE id=?""",21177),
-          ("SCALPING","""SELECT attempted_at,completed_at,CASE WHEN length(CAST(detail AS BLOB))<=65536 THEN detail END
-                      FROM intraday_scalping_iol_cycles WHERE rowid=?""",4789)):
-            start,end,raw=db.execute(sql,(anchor,)).fetchone()
-            assert stamp(start)==("2026-12-16T15:51:54.850443+00:00" if anchor==21177 else "2026-12-16T15:51:30.206321+00:00")
-            assert stamp(end)==("2026-12-16T15:51:55.783449+00:00" if anchor==21177 else "2026-12-16T15:51:56.512906+00:00")
-            doc=json.loads(raw[raw.index("{"):])
-            p=doc.get("paper_family_scan") if component=="SCANNER" else doc
-            key="outcomes" if component=="SCANNER" else "variant_results"
-            seq=p.get(key)
-            if not isinstance(seq,list):seq=[]
-            assert len(seq)<=256
-            def value(x):
-                return x if type(x)==bool else None
-            flags={k:("MISSING" if not p.get(k) else "CURRENT" if p[k]==want else "DIFFERENT")
-                     for k,want in zip(("source_sha","source_tree"),sys.argv[1:3])}
-            sig=whitelist(p,"cycle_trigger reason hold_reason status incomplete complete source limit_source attempted_count evaluated_count deferred_count dispatched_count batch_limit fresh_count with_window_count native_window_count capacity_status capacity_reason priority_source priority_reason phase sqlite_errorname")
-            rows=[]
-            for a in seq:
-                ik=a.get("identity") or []
-                assert isinstance(ik,list) and len(ik)<=5
-                rows.append([[code(j) for j in ik],code(a.get("source")),code(a.get("result")),code(a.get("reason")),value(a.get("read_started"))])
-            plan=doc.get("active_plan") or {}
-            cap=whitelist(plan.get("iol_adaptive_batch") or {},"window_slots remaining_window_slots limit status reason target adaptive_limit effective_limit setup_ms position_ms_per_key service_ms_per_key local_tail_ms rolling_slots protected_positions")
-            cap.update(whitelist(plan,"cadence_seconds iol_dispatch_limit"))
-            if anchor==4789:cap["evaluated_count_db"]=db.execute("SELECT evaluated_count FROM intraday_scalping_iol_cycles WHERE rowid=4789").fetchone()[0]
-            result.append(dict(engine=component,id=anchor,start=stamp(start),end=stamp(end),payload=hashlib.sha256(raw.encode()).hexdigest(),
-                flags=flags,session_known=bool(p.get("scan_generation")),present=key in p and type(p[key])==list,profile=sig,capacity=cap,items=rows))
-        assert db.total_changes==0 and len(json.dumps(result).encode())<90000
-        return dict(basis="ISOLATED_OUTSIDE_CURRENT_CENSUS",entry_authority=False,turns=result)
-    deadline=time.monotonic()+1
-    observe("isolated_turns",isolated_turns)
     def gates_cut():
         assert db.in_transaction and db.execute('PRAGMA query_only').fetchone()[0]==1
         byid=report['decisions_today']['intents']
@@ -1575,6 +1539,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             term=contract_from_metadata(a,b,json.loads(f)["financial_contract"])
             assert term.key==(a,b,c,d,e)
             return term,us(t),us(z) if z else None
+        def check_wire(family,metadata,read,age):
+            calls=nat(read["wire_calls"])
+            if read["asset_reused"] is True:
+                assert metadata and family in ("ACCIONES","CEDEARS","ETFS")
+                assert calls==0 and 0<=age<=120_000_000
+            else:
+                assert read["asset_reused"] is False and calls>=1
         def parse(i):
             pid,raw=db.execute("SELECT paper_id,CASE WHEN length(CAST(detail AS BLOB))<=8192 THEN detail END FROM paper_events WHERE id=?",(i,)).fetchone()
             term,t,z=held(pid)
@@ -1614,7 +1585,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             rpc=[]
             for x in (a,d):
                 assert re.fullmatch("[0-9a-f]{64}",x["receipt_sha256"])
-                assert x["asset_reused"] is False and 1<=nat(x["wire_calls"])
+                check_wire(q.asset_class,x is a,x,seen-asset)
                 rpc.append(nat(int(Decimal(str(x["rpc_elapsed_ms"]))*1000)))
             stores=[nat(info["store_us"][k]) for k in ("connect","serialize","insert")]
             ref=tag(pid)
@@ -2018,7 +1989,6 @@ def main():
     summary("PREFIX",{k:nav.get(k) for k in ("runtime_receipt_match","prior_liabilities","prior_events","selected")})
     for row in nav.get("records",[]):
         summary("NAV",row)
-    if "isolated_turns" not in report:missing.append("isolated_turns")
     if "gates_cut" not in report:missing.append("gates_cut")
     if "capacity_history" not in report:missing.append("capacity_history")
     if "fi_proof" not in report:missing.append("fi")

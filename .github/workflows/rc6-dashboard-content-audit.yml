@@ -1,4 +1,4 @@
-name: RC6 · Verify all proposal hashes and separate PAPER ledger and mark timings READ_ONLY
+name: RC6 · Reconcile ARS receivables and discriminate equity asset calls from depth READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

@@ -9,6 +9,21 @@ def check():
     embedded,=[ast.literal_eval(n.value) for n in ast.parse(source).body
                if isinstance(n,ast.Assign) and getattr(n.targets[0],'id','')=='OBSERVER']
     fn,=[node for node in ast.walk(ast.parse(embedded)) if isinstance(node,ast.FunctionDef) and node.name=='exit_latency']
+    space={}
+    for name in ("nat","check_wire"):
+        only,=[n for n in ast.walk(fn) if isinstance(n,ast.FunctionDef) and n.name==name]
+        exec(compile(ast.Module(body=[only],type_ignores=[]),'wire','exec'),space)
+    wire=space["check_wire"]
+    def run(family,metadata,reuse,calls,age):
+        wire(family,metadata,dict(asset_reused=reuse,wire_calls=calls),age)
+    run("ACCIONES",True,True,0,10000000)
+    run("BONOS",False,False,1,0)
+    for case in [("ACCIONES",False,True,0,1),("ACCIONES",True,True,False,1),
+                 ("BONOS",True,True,0,1),("ETFS",True,True,1,1),("ETFS",True,True,0,120000001),
+                 ("CEDEARS",True,False,0,1),("CEDEARS",False,False,0,0)]:
+        try:run(*case)
+        except AssertionError:continue
+        raise AssertionError(case)
     sql,=[x.value for x in ast.walk(fn) if isinstance(x,ast.Constant) and isinstance(x.value,str)
           and 'SELECT * FROM market_snapshots WHERE id=?' in x.value]
     db=sqlite3.connect(':memory:')
