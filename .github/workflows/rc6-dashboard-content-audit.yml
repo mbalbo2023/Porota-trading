@@ -1,4 +1,4 @@
-name: RC6 · Limit debt reconstruction to causal book window plus ETF unit diagnosis READ_ONLY
+name: RC6 · Verify installed debt plans and cash by maturity after 303 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: cb35cd48e462500c5b08e94cedc051ab9fe110d3
+          ref: ef02acfae219aefa06a0ec576c1bd0d0764a068d
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -35,10 +35,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-15-1[89]|2026-12-15-2[0-3]) ;; *) exit 1 ;; esac
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = cb35cd48e462500c5b08e94cedc051ab9fe110d3
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 28e535a096a576c816e8f4193a4eca109f7890cc
-          gh run download 49691511096 --name porota-runtime-49691511096-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-15-23|2026-12-16-0[0-7]) ;; *) exit 1 ;; esac
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = ef02acfae219aefa06a0ec576c1bd0d0764a068d
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 83606834e13aac65d8f88ea2bca8bd2a6d674368
+          gh run download 49702472469 --name porota-runtime-49702472469-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
       - name: Cross-check scheduler, scanner and PAPER evidence
         env:
