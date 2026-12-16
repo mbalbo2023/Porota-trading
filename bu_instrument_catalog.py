@@ -7,6 +7,7 @@ SearchInstrument no prueba multiplicador, margen ni vencimiento estructurado.
 import json
 import time
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, getcontext
@@ -1119,6 +1120,29 @@ def persist_iol_etf_observation(store, record, observation):
 # of successful, deterministic metadata checks from the last pass. Never
 # cache rows, market evidence, dates, rejected contracts or executable keys.
 _EOD_VERIFIED_ROWS = frozenset()
+_SCANNER_VERIFIED_ROWS = frozenset()
+
+
+class _ScannerCatalog(Mapping):
+    """Current-cycle SQL rows. Decode only records needed by the read plan."""
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def __getitem__(self, key):
+        row = self._rows[key]
+        # Independent reviews and local references are already materialized.
+        if "raw" in row.keys():
+            return row
+        record = dict(row)
+        record["raw"] = json.loads(record.pop("metadata_json"))
+        return record
 
 
 def _eod_row_digest(row, key, etf_hint, decimal_context):
@@ -1137,12 +1161,17 @@ def _eod_row_digest(row, key, etf_hint, decimal_context):
     return digest.digest()
 
 
-def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_keys_only=False):
+def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_keys_only=False,
+                     scanner_plan=False):
     """Select exact stored keys for requalification against IOL market data."""
     from contextlib import closing
     from rc6_dynamic_universe.routing import EQUITY_FAMILIES
     from rc6_performance.costs import local_etf_reference_keys
-    global _EOD_VERIFIED_ROWS
+    global _EOD_VERIFIED_ROWS, _SCANNER_VERIFIED_ROWS
+
+    if scanner_plan and (identity is not None or eod_keys_only or not include_contracts):
+        raise ValueError("SCANNER_PLAN_REQUIRES_FULL_CATALOG")
+    static_checks = eod_keys_only or scanner_plan
 
     families = set(EQUITY_FAMILIES)
     references = tuple(key for key in local_etf_reference_keys(now)
@@ -1232,8 +1261,9 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
     replaceable = {unverified_term, "PPI_NATIVE_SETTLEMENT_RECEIPT_INVALID",
                    "PPI_FRESHNESS_STALE"}
     stamp = now.isoformat()
-    if eod_keys_only:
-        previous, verified = _EOD_VERIFIED_ROWS, set()
+    if static_checks:
+        previous = _SCANNER_VERIFIED_ROWS if scanner_plan else _EOD_VERIFIED_ROWS
+        verified = set()
         decimal_context = repr(getcontext())
     # Release the serialized inputs as their parsed counterparts accumulate.
     # Keep the SQL order, without holding an open cursor during validation.
@@ -1251,12 +1281,12 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
             freshness[seen] = _candidate_timestamp_is_fresh(seen, stamp, None)
         if not freshness[seen]:
             continue
-        if eod_keys_only:
+        if static_checks:
             # SQL scope, ambiguity, clocks and independent reviews are always
             # fresh. A hit saves only the CPU work *after* those guards.
             token = _eod_row_digest(row, key, (key[0], "ETFS", *key[2:]) in references, decimal_context)
             if token in previous:
-                result[key] = None
+                result[key] = row if scanner_plan else None
                 if len(verified) < 16384:
                     verified.add(token)
                 continue
@@ -1300,8 +1330,8 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
             # asset response to attest the ETF before its book can be used.
             continue
         if ledger_proved or awaiting_iol:
-            result[key] = None if eod_keys_only else record
-            if eod_keys_only and token is not None and len(verified) < 16384:
+            result[key] = row if scanner_plan else (None if eod_keys_only else record)
+            if static_checks and token is not None and len(verified) < 16384:
                 verified.add(token)
     if include_contracts:
         for key, record in reviewed.items():
@@ -1311,6 +1341,9 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
             # stock alias even when the ETF itself has a pending veto.
             if key not in ambiguities and (identity is None or tuple(identity) == key):
                 result.setdefault(key, _iol_local_etf_reference(key))
+    if scanner_plan:
+        _SCANNER_VERIFIED_ROWS = frozenset(verified)
+        return _ScannerCatalog(result)
     if eod_keys_only:
         _EOD_VERIFIED_ROWS = frozenset(verified)
         return frozenset(result)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from collections import Counter
+from collections.abc import Mapping
 from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import replace
 
@@ -2743,7 +2744,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
             from rc6_iol_market_gateway import iol_gateway_identities
 
             iol_keys = financial_catalog.iol_spot_catalog(
-                store, now=aware_datetime(checked_at), include_contracts=True)
+                store, now=aware_datetime(checked_at), include_contracts=True, scanner_plan=True)
             supported = iol_gateway_identities(iol_keys)
             identities = {(key[0], key[1], key[4]): key for key in iol_keys if key in supported}
             gateway_rejections = dict(Counter(key[1] for key in iol_keys if key not in supported))
@@ -2960,7 +2961,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
             from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
 
             dependencies = (_iol_option_dependencies(iol_keys, exact, priorities)
-                            if adaptive_batch is not None and isinstance(iol_keys, dict) else {})
+                            if adaptive_batch is not None and isinstance(iol_keys, Mapping) else {})
             prior_specialized = (previous or {}).get("iol_specialized_turn") or {}
             if (previous or {}).get("iol_read_rotation"):
                 prior_specialized = {}  # New receipts advance on a started read, not on a plan.

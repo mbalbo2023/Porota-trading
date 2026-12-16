@@ -1,5 +1,6 @@
 """Causal scanner receipts. Neither queue ordering nor these receipts grant entry."""
 from collections import Counter
+from collections.abc import Mapping
 from decimal import Decimal
 import re
 
@@ -92,7 +93,7 @@ def family_rechecks(previous, catalog, opened, *, at, generation, ttl):
     Never suppress an open position, a changed catalog record or a different
     Gateway owner. The first rejection clock is carried, never refreshed by a skip.
     """
-    if not isinstance(catalog, dict) or not generation or not isinstance(previous, dict):
+    if not isinstance(catalog, Mapping) or not generation or not isinstance(previous, dict):
         return {}
     pending = {}
     rows = previous.get("iol_family_rechecks")
@@ -128,7 +129,7 @@ def trace_plan(plan, catalog, priorities, exact, selected, pending, *, generatio
                                "reason": "IOL_WS_OUTSIDE_FUNDED_BATCH"})
     plan["iol_ws_not_selected"] = ranked_out
     plan["iol_family_rechecks"] = list(pending.values())
-    if generation and isinstance(catalog, dict):
+    if generation and isinstance(catalog, Mapping):
         # Fingerprint the selected records only. No raw catalog content is copied.
         for row in plan.get("read_scopes", ()):
             key = tuple(row["identity"])
