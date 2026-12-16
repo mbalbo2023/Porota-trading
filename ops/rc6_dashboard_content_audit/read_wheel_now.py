@@ -633,6 +633,9 @@ def main():
     report=pages[35]
     print("FCI_CLOCKS",json.dumps(dict(clocks=report.get("review_clocks"),marks=report.get("mark_day"),next_read=report.get("fund_dates",{}).get("selected")),allow_nan=False,sort_keys=True))
     if report.get("fund_dates",{}).get("runtime_receipt_match") is not True:missing.append("fund_prefix")
+    for row in report.get("fund_dates",{}).get("records",[]):
+        if row["symbol"] in ("ADBARFA","ADRDOLA","ADBAICA"):
+            print("RETRY_OBSERVATION",json.dumps(row,allow_nan=False,sort_keys=True))
     if not missing:
         from decimal import Decimal
         from collections import Counter

@@ -1,4 +1,4 @@
-name: RC6 · Check fund NAV at rollover and project timing with no writes READ_ONLY
+name: RC6 · Cross-check native prior date retries after their first availability READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
