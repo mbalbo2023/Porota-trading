@@ -13,7 +13,7 @@ from ak_byma_calendar import es_dia_habil_operativo
 from bs_instrument_contracts import aware_datetime, decimal_value
 from bt_caucion_paper import CaucionOffer, TZ, caucion_cash_amounts, money
 from df_caucion_end_of_day_sweep_hf6 import plan_sweep
-from di_caucion_cash_sweep_runtime_hf6 import paper_schedule
+from rc6_caucion_horizon import compare_terms, reference_deadline as _deadline
 from rc6_caucion_repo_book import MAX_BOOK_AGE_SECONDS, reference_maximum
 from rc6_cauciones_contract import (COLOCADORA_CLOSE, COLOCADORA_OPEN, gross_interest,
                                     parse_ticker, theoretical_liquidity_date)
@@ -75,19 +75,6 @@ def _fees(currency, ticker, amount, rate, days):
         "market_rights_90_day_percent": "0.045", "market_rights_basis": "MODELED_MATURITY_VALUE_ACT_90",
         "vat_percent": "21", "vat_basis": "COMMISSION_AND_MARKET_RIGHTS", "rounding": "TOTAL_HALF_UP_CENTS",
         "unverified_costs": ["ACCOUNT_SPECIFIC_CUSTODY_OR_OTHER_CHARGES"]}
-
-
-def _deadline(start):
-    # The reference book publishes the next three BYMA settlement sessions.
-    cutoff = None
-    cursor = datetime.combine(start, COLOCADORA_OPEN, TZ)
-    for _ in range(3):
-        schedule = paper_schedule(cursor)
-        if not schedule:
-            break
-        cursor = schedule["liquidity_deadline"].astimezone(TZ)
-        cutoff = datetime.combine(cursor.date(), COLOCADORA_CLOSE, TZ)
-    return cutoff
 
 
 def _plan(offers, at, currency, participation, deadline):
@@ -262,6 +249,20 @@ def _history(at):
                     "maturity_date_basis": "OBSERVED_TENOR_PLUS_CALENDAR",
                     "fill_assumption": "PUBLISHED_MINIMUM_ONCE_WITH_UNOBSERVED_DEPTH"},
     )
+    # One historical placement. Compare the other observed rates on the
+    # same notional without claiming their unrecorded depth or crediting cash.
+    alternatives = []
+    for term, quoted in zip(rates["terms_days"], rates["rates_percent"], strict=True):
+        tna = Decimal(str(quoted))
+        ticker = "PESOS" + str(term)
+        maturity = theoretical_liquidity_date(observed.astimezone(TZ).date(), ticker)
+        if not es_dia_habil_operativo(maturity):
+            continue
+        fees, _ = _fees("ARS", ticker, minimum, tna, term)
+        net = money(gross_interest(minimum, tna, term)) - fees
+        if net > 0:
+            alternatives.append((term, tna, minimum, net))
+    opened["tenor_comparison"] = compare_terms(alternatives)
     return [_advance(opened, at)]
 
 
@@ -350,9 +351,13 @@ def _new_cases(snapshot, currency, at):
         return output
     selected = _plan([offer for _, offer in candidates], at, currency, PARTICIPATION,
                      _deadline(at.astimezone(TZ).date())).instrument_id
+    comparison = compare_terms((offer.interest_days, offer.annual_rate_fraction * 100,
+                                Decimal(case["entry_cash"]), Decimal(case["projected_net_pnl"]))
+                               for case, offer in candidates)
     for opened, offer in candidates:
         if offer.instrument_id == selected:
-            output.append(opened)
+            # Preserve the existing gross-horizon baseline as a distinct sleeve.
+            output.append({**opened, "tenor_comparison": comparison})
         else:
             output.append({k: opened[k] for k in ("family", "instrument", "currency", "basis", "reference",
                                                    "source_at", "term_days", "tna_percent", "provenance")} |

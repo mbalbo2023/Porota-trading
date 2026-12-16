@@ -130,6 +130,21 @@ def journal_details(store, groups, condition, params):
         FROM paper_positions JOIN visible ON currency IS ccy AND asset_class IS family
           AND strategy_version IS strategy WHERE {condition}
         ORDER BY closed,identifier""", (*[key for cohort in cohorts for key in cohort], *params))
+    from rc6_paper_retrospective import FI_SETTLEMENT, fi_exit_cause
+    # Group the initiating decision, not the accounting operation. Keep the
+    # closed position in the denominator even when its intent is unavailable.
+    sales = [item for item in closed if item["reason"] == FI_SETTLEMENT]
+    for offset in range(0, len(sales), 100):
+        batch = sales[offset:offset+100]  # by_keys returns at most 200 rows, two phases per position
+        ids = [item["identifier"] for item in batch]
+        intents = {x["paper_id"]: x for x in store.by_keys("paper_exit_intents", "paper_id", ids)}
+        originals = {x["paper_id"]: x for x in store.by_keys("paper_exit_assessments", "paper_id", ids)
+                     if x.get("phase") == "ORIGINAL"}
+        for item in batch:
+            key = item["identifier"]
+            position = dict(paper_id=key, asset_class=item["asset_class"], opened_at=item["opened"],
+                            closed_at=item["closed"], source="PRODUCTION_PAPER")
+            item["reason"] = fi_exit_cause(position, intents.get(key), originals.get(key), store.now)
     records = defaultdict(list)
     for item in closed:
         records[(item["currency"], item["asset_class"], item["strategy_version"])].append(item)

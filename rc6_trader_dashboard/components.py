@@ -236,7 +236,8 @@ def value_html(row, field):
                    "mejor neto SHADOW del lote hasta la intención", "neto SHADOW al retroceso",
                    "diferencia del retroceso frente al neto realizado", "neto SHADOW al primer libro posterior",
                    "diferencia del primer libro posterior frente al neto realizado", "neto de salida inmediata",
-                   "neto medio modelado al continuar", "riesgo de salto descontado", "ventaja de continuar tras estrés"}
+                   "neto medio modelado al continuar", "riesgo de salto descontado", "ventaja de continuar tras estrés",
+                   "neto modelado al continuar", "neto bajo estrés"}
         items = []
         for key, raw in sanitized(value).items():
             if key in amounts:

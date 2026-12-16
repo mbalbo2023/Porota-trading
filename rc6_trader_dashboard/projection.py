@@ -188,7 +188,7 @@ TABLE_FIELDS = {
     "paper_causal_decision_freezes": "decision_key freeze_payload_json freeze_sha256",
     "paper_position_marks": "paper_id mark_price book_at marked_at",
     "paper_exit_triggers": "paper_id cause evaluated_at book_at received_at threshold_price bid bid_size market_source",
-    "paper_exit_assessments": "paper_id phase evaluated_at evidence_json",
+    "paper_exit_assessments": "paper_id phase evaluated_at clock_us evidence_json",
     "paper_book_consumption": "fill_id book_at book_json",
     "paper_exit_intents": "paper_id state cause due_at blocked_reason supervised_at attempts",
     "paper_spot_sales": "fill_id paper_id entry_cost gross_pnl net_pnl net_proceeds available_at basis reason",

@@ -17,6 +17,7 @@ import sqlite3
 from tempfile import NamedTemporaryFile
 import time
 
+from bs_instrument_contracts import utc_microseconds
 from cg_paper_workspace import artifact_root, capital_profile, checked_path, database_path, identity_from_connection
 from rc6_counterfactual_close import MAX_INPUT_BYTES, _clock, _error, source_reader
 from rc6_postclose_source_contract import ART
@@ -31,6 +32,7 @@ MAX_SECONDS = 5
 MAX_JSON_BYTES = 65536
 MAX_BODY_BYTES = 24 * 1024 * 1024
 MAX_REPORT_BYTES = 128 * 1024 * 1024
+FI_SETTLEMENT = "FI_PAPER_MARKET_SALE_MODELED_SETTLEMENT"
 DECISION_INDEX = "idx_paper_retrospective_intents"
 DECISION_PREDICATE = "source='PRODUCTION_PAPER' AND action IN ('BUY','SELL')"
 CURRENCIES = {"ARS", "USD", "USD_MEP", "USD_CCL"}
@@ -247,10 +249,88 @@ def _entry(reader, position, features, gates, sample, at):
     return result
 
 
-def _exit(position, originals, triggers):
+def fi_exit_cause(position, intent, original, at):
+    """A native sale posts settlement. Only the first supervisor round explains why."""
+    try:
+        due = utc_microseconds(intent["due_at"])
+        if (position["asset_class"] not in {"BONOS", "LETRAS", "OBLIGACIONES"}
+                or position["source"] != "PRODUCTION_PAPER" or not position["paper_id"]
+                or not position["paper_id"] == intent["paper_id"] == original["paper_id"]
+                or original["phase"] != "ORIGINAL"
+                or not utc_microseconds(position["opened_at"]) <= due <= utc_microseconds(
+                    position["closed_at"]) <= utc_microseconds(at)
+                or not due == utc_microseconds(original["evaluated_at"]) == original["clock_us"]):
+            return None
+        evidence = _object(original["evidence_json"])
+        cause = intent["cause"]
+        if ((cause == "MAX_HOLD_PAPER" and evidence.get("hold_cause") == cause)
+                or (cause == "EOD_PAPER" and evidence.get("eod_due") is True)
+                or (cause in ("TAKE_PROFIT_PAPER", "STOP_PAPER") and evidence.get("price_state") == cause)):
+            return cause
+    except (KeyError, ValueError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def fi_reviews(position, features, evidence, due_at):
+    """Export dated decisions from ORIGINAL only, never a later executable quote."""
+    result = {}
+    try:
+        plan = features["fixed_income_exit_plan"]["intraday_review"]
+        start, end = (utc_microseconds(plan[k]) for k in ("review_at", "deadline_at"))
+        due = utc_microseconds(due_at)
+        identity = [position[k] for k in ("symbol", "asset_class", "market", "currency", "settlement")]
+        if (plan["schema"] != "rc6.fi-intraday-review.v1" or plan["identity"] != identity
+                or plan["deadline_at"] != features["fixed_income_exit_plan"]["exit_at"]
+                or not utc_microseconds(position["opened_at"]) < start < end):
+            return result
+    except (KeyError, ValueError, TypeError):
+        return result
+    for key, decision in (("first_max_hold_review", "HOLD"), ("max_hold_review", "EXIT")):
+        try:
+            proof = evidence[key]
+            evaluated = utc_microseconds(proof["evaluated_at"])
+            if (not all(proof[k] == plan[k] for k in plan)
+                    or proof["decision"] != decision or not re.fullmatch("[A-Z][A-Z_0-9]{2,79}", proof["reason"])
+                    or not start <= evaluated <= due or (decision == "HOLD" and (
+                        evaluated >= end or proof["qualified"] is not True or proof["reason"] != "FI_REVIEW_QUALIFIED"))
+                    or (decision == "EXIT" and evaluated != due)):
+                continue
+            result[key] = {k: proof[k] for k in ("schema", "review_at", "deadline_at", "evaluated_at", "decision", "reason")}
+            fields = ("immediate_exit_net", "continuation_net", "stressed_net", "net_advantage_after_stress")
+            if decision == "HOLD" or any(field in proof for field in fields):
+                if any(len(str(proof[field])) > 100 for field in fields):
+                    raise ValueError("FI_REVIEW_AMOUNT_INVALID")
+                now, later, adverse, advantage = values = tuple(_decimal(proof[field]) for field in fields)
+                stress = max(Decimal(0), now - adverse)
+                # A better exit can still realize a loss. Verify the relative
+                # advantage independently of the hypothetical full recovery.
+                recovered = later - stress > 0
+                if (later - now - stress != advantage or
+                        ("full_recovery" in proof and proof["full_recovery"] is not recovered) or
+                        ("stress_debit" in proof and _decimal(proof["stress_debit"]) != stress) or
+                        (decision == "HOLD" and (advantage <= 0 or
+                         ("projected_move" in proof and _decimal(proof["projected_move"]) <= 0)))):
+                    raise ValueError("FI_REVIEW_AMOUNT_UNRECONCILED")
+                result[key].update(zip(fields, map(str, values)))
+                result[key]["full_recovery"] = recovered
+        except (KeyError, ValueError, TypeError, DecimalException):
+            result.pop(key, None)
+    return result
+
+
+def _exit(position, originals, triggers, intent, features, at):
     original, trigger = originals.get(position["paper_id"]), triggers.get(position["paper_id"])
     result = {"original_exit_reason": position["close_reason"], "optimality": "NO_VERIFICADO",
               "state": "HISTORICAL_INPUTS_NOT_RETAINED", "missing_inputs": []}
+    if position["close_reason"] == FI_SETTLEMENT:
+        cause = fi_exit_cause(position, intent, original, at)
+        result.update(ledger_close_reason=FI_SETTLEMENT, original_exit_reason=cause)
+        if cause:
+            result["intent_due_at"] = intent["due_at"]
+            result.update(fi_reviews(position, features, _object(original["evidence_json"]), intent["due_at"]))
+        else:
+            result["missing_inputs"].append("FI_ORIGINAL_EXIT_INTENT_UNVERIFIED")
     if original:
         evidence = _object(original["evidence_json"])
         allowed = ("eod_due", "hold_cause", "price_state", "remaining_before", "book_at", "received_at",
@@ -270,6 +350,8 @@ def _exit(position, originals, triggers):
                 "UNRECONCILED_CLOCKS")
         except (ValueError, TypeError):
             result["first_trigger"]["clock_state"] = "UNVERIFIED_CLOCKS"
+    elif result["original_exit_reason"] in ("MAX_HOLD_PAPER", "SCALPING_MAX_HOLD_PAPER", "EOD_PAPER"):
+        result["trigger_scope"] = "TEMPORAL_INTENT_NOT_A_PRICE_TRIGGER"
     elif position["status"] != "OPEN":
         result["missing_inputs"].append("FIRST_TRIGGER_NOT_RETAINED")
     result["missing_inputs"].append("COMPLETE_RECEIVED_EXECUTABLE_BOOK_TRAJECTORY_NOT_RECONSTRUCTED")
@@ -278,7 +360,7 @@ def _exit(position, originals, triggers):
     return result
 
 
-def _operation(reader, position, fills, gates, samples, originals, triggers, at):
+def _operation(reader, position, fills, gates, samples, originals, triggers, intent, at):
     from cd_spot_ledger import partition
 
     reader.phase = "OPERATION_RECONCILIATION"
@@ -293,7 +375,7 @@ def _operation(reader, position, fills, gates, samples, originals, triggers, at)
     row["fills"] = legs
     buys = [leg for leg in legs if leg["side"] == "BUY_SIMULATED"]
     row["entry_assessment"] = _entry(reader, position, features, gates, samples.get(key), at)
-    row["exit_assessment"] = _exit(position, originals, triggers)
+    row["exit_assessment"] = _exit(position, originals, triggers, intent, features, at)
     try:
         if (position["features_json"] is None or position["source"] != "PRODUCTION_PAPER"
                 or position["currency"] not in CURRENCIES or position["currency_source"] in {None, "", "LEGACY_ASSUMED_ARS"}):
@@ -575,7 +657,9 @@ def _build(reader, identity, at, source):
         by_gate[row["paper_id"]].append(row)
     original_map = {row["paper_id"]: row for row in originals}
     trigger_map = {row["paper_id"]: row for row in triggers}
-    operations = [_operation(reader, row, by_position, by_gate, samples, original_map, trigger_map, at) for row in positions]
+    intents = {r["paper_id"]: r for r in reader.rows("paper_exit_intents", "paper_id cause due_at", MAX_POSITIONS)}
+    operations = [_operation(reader, row, by_position, by_gate, samples, original_map, trigger_map,
+                             intents.get(row["paper_id"]), at) for row in positions]
     specialized = _specialized(reader, at)
     family_ids = {row["lifecycle_id"] for row in specialized["family_lifecycles"]}
     orphan_futures = sum(row["lifecycle_id"] not in family_ids for row in specialized["futures"])

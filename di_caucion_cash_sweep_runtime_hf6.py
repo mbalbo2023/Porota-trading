@@ -119,7 +119,7 @@ def fee_authorized_offers(offers) -> list[CaucionOffer]:
 def run_paper_sweep(broker, offers, *, obligation_snapshot: ObligationSnapshot,
                     currency, as_of, sweep_start_at, order_cutoff_at,
                     liquidity_deadline, schedule_source, request_id,
-                    participation=Decimal("0.10"), max_quote_age_seconds=30):
+                    participation=Decimal("0.10"), max_quote_age_seconds=30, review_native_terms=False):
     """Plan and, only when fully verified, invoke the existing PAPER allocator.
 
     The allocator rechecks cash, risk, depth, fees and idempotency under its own
@@ -151,7 +151,21 @@ def run_paper_sweep(broker, offers, *, obligation_snapshot: ObligationSnapshot,
         order_cutoff_at=order_cutoff_at, liquidity_deadline=liquidity_deadline,
         schedule_source=schedule_source, participation=participation,
         max_quote_age_seconds=max_quote_age_seconds)
+    comparisons = []
+    if review_native_terms and ccy == "ARS":
+        from rc6_caucion_horizon import native_review
+        chosen, comparisons = native_review(
+            verified, at=at, schedule=dict(sweep_start_at=sweep_start_at, order_cutoff_at=order_cutoff_at,
+                                         liquidity_deadline=liquidity_deadline, schedule_source=schedule_source),
+            snapshot=obligation_snapshot, cash=cash, participation=participation, max_age=max_quote_age_seconds)
+        if chosen is not None and aware_datetime(chosen.maturity_at) > aware_datetime(liquidity_deadline):
+            plan = chosen
+            reserve = plan.required_reserve
+            liquidity_deadline = plan.maturity_at
+            schedule_source = plan.schedule_source
     result={"status":"HOLD","code":plan.reason,"plan":asdict(plan),"allocation":None}
+    if comparisons:
+        result["tenor_comparison"] = comparisons
     if plan.state != "PAPER_CANDIDATE":
         return result
 
@@ -619,7 +633,7 @@ def run_worker(store, stop, *, clock_fn):
                                 result = run_paper_sweep(
                                     broker, offers, obligation_snapshot=snapshot,
                                     currency="ARS", as_of=at, request_id=request_id,
-                                    participation=broker.participation,
+                                    participation=broker.participation, review_native_terms=iol,
                                     max_quote_age_seconds=int(os.getenv("PAPER_CAUCION_QUOTE_MAX_AGE_SECONDS", "90")),
                                     **schedule)
                             except ValueError as exc:

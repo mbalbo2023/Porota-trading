@@ -235,6 +235,9 @@ def strategy_inputs(store, quote, at, *, proposal_broker=None):
                "projected_payments_booked": False, "paper_only": True, "real_routes_used": []}
     if propose:
         receipt["quantity_proposal"] = dict(opened["detail"]["quantity_proposal"])
+        from rc6_fixed_income_horizon import review_plan
+        if review := review_plan(proposal_broker, quote, at):
+            receipt.update(intraday_review=review, exit_at=review["deadline_at"])
     return {"paper_model": SCHEMA, "case": opened, "runtime_evidence": receipt,
             "cost_contract": costs.diagnostic(), "source_kind": "IOL_REST"}
 
@@ -261,6 +264,8 @@ def decide(quote, engine, at, inputs):
             "paper_model": SCHEMA, "model_policy_sha256": policy_digest(),
             "model_terms_sha256": evidence["terms_sha256"],
             "projected_payments_booked": False}
+    if review := evidence.get("intraday_review"):
+        plan.update(intraday_review=review, exit_at=review["deadline_at"], max_hold_minutes=review["max_minutes"])
     authorized = getattr(engine, "fixed_income_native_exit_authorized", None)
     if not callable(authorized) or authorized(quote, plan, at) is not True:
         return _hold("FI_NATIVE_EVENT_EXIT_ENGINE_NOT_BOUND", family)
@@ -289,10 +294,12 @@ def verify_admission(store, quote, plan, evidence, at, *, proposal_broker=None, 
     from rc6_fixed_income_iol_evidence import iol_entry_market_evidence
     from rc6_shadow_runtime.debt_execution import HORIZON
     now, decision = aware_datetime(at), aware_datetime(evidence.get("decision_at"))
-    if (not decision <= now < aware_datetime(evidence.get("exit_at"))
-            or aware_datetime(evidence["exit_at"]) != decision + HORIZON
-            or plan.get("exit_at") != evidence["exit_at"]
-            or plan.get("max_hold_minutes") != int(HORIZON.total_seconds() // 60)):
+    review = evidence.get("intraday_review")
+    horizon = aware_datetime(review["deadline_at"]) if review else decision + HORIZON
+    minutes = review["max_minutes"] if review else int(HORIZON.total_seconds() // 60)
+    if (not decision <= now < decision + HORIZON or aware_datetime(evidence["exit_at"]) != horizon
+            or plan.get("exit_at") != evidence["exit_at"] or plan.get("intraday_review") != review
+            or plan.get("max_hold_minutes") != minutes):
         raise ValueError("FI_MODEL_HORIZON_CHANGED_BEFORE_ADMISSION")
     iol_entry_market_evidence(quote, quote.contract.key, now)
     if digest(nominal_terms(quote.contract.key, quote.contract, now, store=store)) != evidence["terms_sha256"]:

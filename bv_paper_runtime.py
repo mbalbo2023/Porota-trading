@@ -181,7 +181,7 @@ def run_ppi_gateway_worker(store, stop):
 
 
 def iol_reference_inventory(store, *, now=None, routes=None, daily_only=None, identity_counts=None,
-                            spot_catalog=None, row_causes=None):
+                            spot_catalog=None, row_causes=None, eod_keys_only=False):
     from datetime import datetime, timezone
     from bu_instrument_catalog import iol_spot_catalog
     from rc6_iol_market_gateway import iol_gateway_identities
@@ -189,10 +189,14 @@ def iol_reference_inventory(store, *, now=None, routes=None, daily_only=None, id
 
     now = now or datetime.now(timezone.utc)
     if spot_catalog is None:
-        spot_catalog = iol_spot_catalog(store, now=now, include_contracts=True)
+        spot_catalog = iol_spot_catalog(store, now=now, include_contracts=True, eod_keys_only=eod_keys_only)
     scan_keys = iol_gateway_identities(spot_catalog)
     # Reference collection needs provider metadata for catalogue candidates before PAPER admission.
     with closing(store.connect()) as connection:
+        if eod_keys_only:
+            # The reference projection reads only positional columns. Avoid
+            # constructing a sqlite3.Row wrapper per observation on this pass.
+            connection.row_factory = None
         if not connection.in_transaction:
             connection.execute("BEGIN")
         inventory = connection.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,settlement_source
