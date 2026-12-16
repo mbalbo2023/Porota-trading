@@ -158,7 +158,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             same=[family.get(k) for k in ("source_sha","source_tree")]==sys.argv[1:3]
             provenance.update(raw_sha256=hashlib.sha256(raw).hexdigest(),raw_bytes=len(raw),archived_sha256=archived[1],
                 archived_bytes=len(expected),release=same,started=stamp(sqlrow["started_at"]),hash_verified=True)
-            historical=False
+            historical=[family.get(k) for k in ("source_sha","source_tree")]==["08f9a136deb51a80b087960865fd1d7a6cb4c71b","e308014261182503e5c12baf32cac50d44a2e2ee"]
             provenance["prior_release"]=historical
             if rawbudget.get("active_plan") and not provenance["gap"] and not historical:
                 assert same and gate["status"]==("FEASIBLE" if rawbudget["feasible"] else "INFEASIBLE")
@@ -1198,13 +1198,13 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "ed2d41ab621c51c541e8ca2b7d688e60eb07d49e" and coordinates["source_tree"] == "e308014261182503e5c12baf32cac50d44a2e2ee"
-    assert coordinates["source_sha"] == "08f9a136deb51a80b087960865fd1d7a6cb4c71b" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:18f048888923e4749ffa0681db38df3de64f4720957bfa825849cf154503b532" and coordinates["attempt"]=="49800227920-1"
+    assert coordinates["deployment_sha"] == "bb273c3fb27c405d6db1c228341ea316df5a9166" and coordinates["source_tree"] == "38e8ceca31a6c5ae869c575c0912a636e44e50eb"
+    assert coordinates["source_sha"] == "5d5dbdab403dcf2b3bf579441b7fd9779738d596" and coordinates["real_orders_sent"] == 0
+    assert coordinates["image_id"] == "sha256:b929de1c50dcff01e1be2d16c19bd26989ba0b082646b4fde85b65250c89ddcf" and coordinates["attempt"]=="49906216114-1"
     from datetime import datetime
     transfer=coordinates["paper_exit_continuity"]
     assert transfer["native_prefixes_verified_after_start"] and transfer["writer_reserved_through_retire"]
-    assert transfer["predecessor_source_sha"]=="db75e9d5721b9788bffb7c8568c47d098a664d0e" and transfer["predecessor_attempt"]=="49702472469-1"
+    assert transfer["predecessor_source_sha"]=="08f9a136deb51a80b087960865fd1d7a6cb4c71b" and transfer["predecessor_attempt"]=="49800227920-1"
     expected=transfer["native_ledger_sha256"]
     assert re.fullmatch("[0-9a-f]{64}",expected)
     cut=datetime.fromisoformat(transfer["checked_at"]).isoformat()

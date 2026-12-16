@@ -1,4 +1,4 @@
-name: RC6 · Attest release 304 SQL balances, results, handover and fund clocks READ_ONLY
+name: RC6 · Attest release 305 SQL balances, results, handover and fund clocks READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 08f9a136deb51a80b087960865fd1d7a6cb4c71b
+          ref: 5d5dbdab403dcf2b3bf579441b7fd9779738d596
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,10 +36,10 @@ jobs:
         run: |
           set -Eeuo pipefail
           case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-18) ;; *) exit 1 ;; esac
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = ed2d41ab621c51c541e8ca2b7d688e60eb07d49e
-          test "$(git -C installed-code rev-parse HEAD)" = 08f9a136deb51a80b087960865fd1d7a6cb4c71b
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = e308014261182503e5c12baf32cac50d44a2e2ee
-          gh run download 49800227920 --name porota-runtime-49800227920-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = bb273c3fb27c405d6db1c228341ea316df5a9166
+          test "$(git -C installed-code rev-parse HEAD)" = 5d5dbdab403dcf2b3bf579441b7fd9779738d596
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 38e8ceca31a6c5ae869c575c0912a636e44e50eb
+          gh run download 49906216114 --name porota-runtime-49906216114-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
       - name: Check probe syntax and embedded Python before the read
         run: |
