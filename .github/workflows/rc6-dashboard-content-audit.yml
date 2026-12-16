@@ -1,4 +1,4 @@
-name: RC6 · Check PAPER admission, actual books, live plan and captured scanner rows at first OPEN READ_ONLY
+name: RC6 · Bind EXIT holds to captured reader states, reconcile A3 and BYMA clocks and verify opening throughput READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
