@@ -1,4 +1,4 @@
-name: RC6 · Check ADRDOLA retry, first FI reviews and half hour including complete scanner and confirmation results READ_ONLY
+name: RC6 · Verify original exit comparisons, sector evidence and paired asset and depth cadence on the first 17 proposals and new entries READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -52,8 +52,8 @@ jobs:
                   compile(ast.literal_eval(stmt.value), "embedded", "exec")
           PY
           python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
-      - name: Verify half-hour boundaries and preserve full and confirmation cycles
-        run: python3 -B ops/rc6_dashboard_content_audit/halfhour_guard_20261216.py
+      - name: Check evidence projection and separate exact ETF terms
+        run: python3 -B ops/rc6_dashboard_content_audit/gates_guard_20261216.py
       - name: Read a single PAPER snapshot with event counts and the active release
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
