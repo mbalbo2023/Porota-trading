@@ -608,6 +608,73 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     observe("rollover",rollover)
 
 
+    db.rollback()
+    assert not db.in_transaction
+    def source_matrix():
+        import math
+        import rc6_validation_dynamic as v
+        from rc6_validation_projection import _freshness_pulse
+        clock=datetime.now(timezone.utc)
+        def summary(x):
+            out={k:x[k] for k in ("available","fresh_total","target_total","observed","target","previous_keys","extra_keys",
+                    "ambiguous_keys","missing_keys","unresolved_keys","generation") if type(x.get(k)) in (int,bool)}
+            for k in ("observed_at","generation_started_at","last_capture_at"):
+                if x.get(k):out[k]=stamp(x[k])
+            for k in ("status","expected_session_date","date_ar","store_latest_date","universe_source"):
+                if x.get(k):out[k]=safe(x[k])
+            for k in ("depth_counts","missing_by_reason"):
+                if isinstance(x.get(k),dict):out[k]={safe(a):b for a,b in x[k].items() if type(b)==int}
+            return out
+        fresh=_freshness_pulse(now=clock,release=marker)
+        cache=v.iol_cache_path(path.parent.parent)
+        result=dict(preopen=summary(fresh),snapshot=clock.isoformat(),rows=[],entry_authority=False)
+        if not cache.exists():return dict(result,observation="NO_CACHE")
+        inode=v.iol_cache_identity(cache)
+        if cache.stat().st_size>16*1024**2:return dict(result,observation="LARGE_RECEIPT")
+        x=read_object(cache,max_bytes=16*1024**2)
+        if v.iol_cache_identity(cache)!=inode:return dict(result,observation="GENERATION_CHANGED")
+        clock=datetime.now(timezone.utc)
+        c=v.iol_coverage_from_payload(x,now=clock,release=marker)
+        result["coverage"]=summary(c)
+        result["unbound"]=[safe(k.upper()) for k in c.get("unbound_release_fields",[])]
+        if not c.get("target"):return dict(result,observation="UNVERIFIED_SOURCE")
+        assert v.iol_exclusions_reconcile(c)
+        assert c["target"]<=16000 and len(x["symbols"])<=40000
+        first=v.instant(c['generation_started_at'])
+        end=v.instant(x['refreshed_at'])
+        bykey=defaultdict(list)
+        for r in x["symbols"]:
+            if isinstance(r,dict) and (r.get("market"),r.get("term"))==("BCBA","t1") and isinstance(r.get("symbol"),str):
+                bykey[r["symbol"]].append(r)
+        counts=Counter()
+        for sym in x["progress"]["scheduled_symbols"]:
+            recs=bykey[sym]
+            why=key=native=received=None
+            if not recs:why="ABSENT"
+            elif len(recs)>1:why="DUPLICATE"
+            elif recs[0].get("source")!=v.IOL_REST:why="SOURCE"
+            else:
+                rec,=recs
+                received=v.instant(rec.get("captured_at"))
+                quote=rec.get("quote") if isinstance(rec.get("quote"),dict) else {}
+                native=v.instant(quote.get("provider_observed_at"))
+                last=quote.get("last")
+                if received and (received<first or received.astimezone(TZ).date()<end.astimezone(TZ).date()):why="PREVIOUS"
+                elif not received or received>end:why="CAPTURE_CLOCK"
+                elif rec.get("state")!="READY":why="UNAVAILABLE"
+                elif not native or native>received:why="SOURCE_CLOCK"
+                elif type(last) not in (int,float) or not math.isfinite(last) or last<=0:why="PRICE"
+                else:
+                    try:key=list(map(safe,v._canonical_identity(rec)))
+                    except ValueError:why="IDENTITY"
+            if why:counts[why]+=1
+            result["rows"].append([safe(sym),why or "OBSERVED",key,received.isoformat() if received else None,
+                                     native.isoformat() if native else None])
+        assert dict(counts)==c["missing_by_reason"] and len(result["rows"])==c["target"]
+        assert len(result["rows"])-sum(counts.values())==c["observed"]
+        result.update(snapshot=clock.isoformat(),observation="RECONCILED",published=end.isoformat(),term="t1",market="BCBA")
+        return result
+    observe("source_matrix",source_matrix)
     deadline=time.monotonic()+.5
     assert state()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -915,6 +982,8 @@ def main():
     summary("SESSION",{k:report.get(k) for k in ("check","scheduler","weekday","spot","futures","rollover","performance_progress")})
     eod=report.get("eod") or {}
     if not eod.get("eod",{}).get("contracts"):missing.append("eod/contracts")
+    if "source_matrix" not in report:missing.append("source_matrix")
+    summary("SOURCES",{k:v for k,v in report.get("source_matrix",{}).items() if k!="rows"})
     summary("EOD",eod)
     for key in ("worker_evidence","deliveries","exposure_now","exit_check"):
         if key not in report:missing.append(key)

@@ -1,4 +1,4 @@
-name: RC6 · Match first fund payment with native ledger, risk and tablet READ_ONLY
+name: RC6 · Check tablet dialogs and desktop headings against first settlement READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

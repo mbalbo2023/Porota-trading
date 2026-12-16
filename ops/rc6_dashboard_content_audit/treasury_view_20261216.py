@@ -21,6 +21,48 @@ def amount(value, places=2):
     return format(Decimal(value), f",.{places}f").translate(str.maketrans(",.", ".,"))
 
 
+def open_facts(row, labels):
+    # At <= 1024 px secondary cells and their headers are hidden. Verify
+    # every field in the focusable details that are visible to this user.
+    trigger = row.locator("button[data-detail-dialog]")
+    assert trigger.is_visible()
+    trigger.click()
+    box = row.locator("dialog[open]")
+    assert box.is_visible() and trigger.get_attribute("aria-controls") == box.get_attribute("id")
+    values = {}
+    for label in labels:
+        term = box.get_by_text(label, exact=True).and_(box.locator(".dialog-body > dl.facts > div > dt"))
+        assert term.count() == 1 and term.is_visible()
+        data = term.locator("..").locator("dd")
+        assert data.is_visible()
+        shown = " ".join(data.inner_text().split())
+        ref = row.locator(f"td[data-label='{label}']")
+        assert shown and " ".join(data.text_content().split()) == " ".join(ref.text_content().split())
+        values[label] = data
+    return values
+
+
+def close_facts(row):
+    row.locator("dialog[open] form button").click()
+    assert row.locator("dialog[open]").count() == 0
+
+
+def tablet_receipts(page, base, proof):
+    url = "/riesgo?caja=cobros&currency=ARS"
+    link = page.get_by_role("link", name="Ver recibos ARS", exact=True)
+    assert link.is_visible() and release.click_document(page, link, base + url, {}).ok
+    assert page.get_by_label("Fecha de venta ART", exact=True).is_visible()
+    sales = page.get_by_role("table", name="Cobros de ventas PAPER", exact=True)
+    rows = sales.locator("tbody tr[data-row]").all()
+    assert rows
+    proof["sales_available"] = len(rows)
+    proof["sales_checked"] = 0
+    for row in rows:
+        open_facts(row, ("Fecha hábil esperada", "Disponibilidad modelada PAPER", "Estado al corte"))
+        close_facts(row)
+        proof["sales_checked"] += 1
+
+
 def compare(page, base, cut, proof):
     assert page.goto(base + "/health").json().get("status") == "ok"
     assert page.goto(base + "/trading/tesoreria", wait_until="domcontentloaded").ok
@@ -62,12 +104,14 @@ def compare(page, base, cut, proof):
     rows = [r for r in balances.locator("tbody tr").all() if r.locator("td[data-label='Moneda']").count()
             and r.locator("td[data-label='Moneda']").inner_text().strip() == "ARS"]
     bal, = rows
-    asof = bal.locator("td[data-label='Corte del ledger'] time").get_attribute("datetime")
+    assert page.viewport_size == {"width": 800, "height": 1100}
+    fields = open_facts(bal, ("Moneda", "Corte del ledger", "Caja disponible", "Cobros a liquidar", "Patrimonio PAPER"))
+    asof = fields["Corte del ledger"].locator("time").get_attribute("datetime")
     proof["ledger_at"] = datetime.fromisoformat(asof).isoformat()
-    assert bal.locator("time").first.inner_text() == art(asof)
+    assert fields["Corte del ledger"].locator("time").inner_text() == art(asof)
     proof["equal_ledger_clock"] = datetime.fromisoformat(asof) == datetime.fromisoformat(cut["after_roll"]["measured_at"])
     for label, key in [("Caja disponible", "cash"), ("Cobros a liquidar", "pending"), ("Patrimonio PAPER", "equity")]:
-        cell = bal.locator("td[data-label='" + label + "']")
+        cell = fields[label]
         visible = cell.locator("data")
         value = Decimal(visible.get_attribute("value"))
         assert value.is_finite() and cell.locator(".currency").inner_text() == "ARS"
@@ -75,6 +119,12 @@ def compare(page, base, cut, proof):
         proof[key + "_agrees"] = value == Decimal(cut["after_roll"][key])
         if proof["equal_ledger_clock"]:
             assert proof[key + "_agrees"]
+        elif cut["spot"] == "CLOSED":
+            assert proof[key + "_agrees"]
+    close_facts(bal)
+    proof["tablet_balance_visible"] = True
+    tablet_receipts(page, base, proof)
+    page.set_viewport_size({"width": 1440, "height": 900})
     release.audit_cash_receipts(page, base, proof)
 
 
