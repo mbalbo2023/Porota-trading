@@ -1,4 +1,4 @@
-name: RC6 · Classify postclose command receipts and required bars READ_ONLY
+name: RC6 · Test changing EOD receipt against SQL and file clocks READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

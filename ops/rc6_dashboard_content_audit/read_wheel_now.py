@@ -889,6 +889,38 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     results=results,funds=funds,book=book,totals=totals,entry_authority=False)
     deadline=time.monotonic()+4
     observe("home_reference",home_reference)
+    def classify_eod():
+        import rc6_iol_daily_eod as day
+        import stat
+        def mark(s):return s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns
+        rp=receipt_path(path)
+        a=rp.lstat()
+        assert stat.S_ISREG(a.st_mode) and a.st_nlink==1 and 0<a.st_size<=day.FILE_LIMIT
+        root=_read(rp)
+        loaded=datetime.now(timezone.utc)
+        witness=datetime.fromisoformat(root["known_at"])
+        ds,targets,_,_=day._cohort(path,root["session"])
+        required=lambda m:{k:v for k,v in m.items() if v.get("required") is True}
+        gates=dict(schema=root.get("schema")==day.SCHEMA,scope=root.get("scope")==day.SCOPE,
+            query=root.get("query_policy")==day.EOD_QUERY_POLICY,source=root.get("source")=="IOL_REST",
+            dataset=root.get("paper_dataset_id")==ds,settlement=root.get("settlement")=="UNREPORTED",
+            authority=all(root.get(k) is False for k in ("density_authority","all_families_approved","paper_entry_authority")),
+            digest=day.digest({k:v for k,v in root.items() if k!="receipt_sha256"})==root["receipt_sha256"],
+            cohort=root["source_cohort_sha256"]==day.digest(root["targets"]),
+            required=required(root["targets"])==required(targets),source_sha=root.get("source_sha")==sys.argv[1],
+            before_sql=witness<=now,before_read=witness<=loaded)
+        tested=datetime.now(timezone.utc)
+        try:
+            validated=read_receipt(path,tested)
+            statecode="VERIFIED" if validated["receipt_sha256"]==root["receipt_sha256"] else "CHANGED"
+        except ValueError as exc:statecode=code(str(exc)) if re.fullmatch(r"IOL_EOD_[A-Z_]+",str(exc)) else "VALUE_ERROR"
+        same=mark(rp.lstat())==mark(a)
+        return dict(asof=now.isoformat(),known=witness.isoformat(),loaded=loaded.isoformat(),tested=tested.isoformat(),
+            same=same,verdict=statecode,receipthash=code(root["receipt_sha256"]),targets_hash=code(root["source_cohort_sha256"]),
+            gates=gates,totals=whitelist(root,"verified_native_series required_native_series reference_verified_native_series reference_required_native_series"),
+            reasons=tally(root.get("reference_reason_counts")),missing=[[code(row["symbol"]),code(row["market"]),row["required"],code((root["entries"].get(k) or {}).get("reason"))] for k,row in root["targets"].items() if not ((root["entries"].get(k) or {}).get("capture") or {}).get("bar")][:100])
+    deadline=time.monotonic()+8
+    observe("classify_eod",classify_eod)
     def post_sources():
         import stat
         from cg_paper_workspace import artifact_root
@@ -898,7 +930,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         from rc6_postclose_source_contract import postclose_eod_receipt
         assert db.in_transaction and db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
         parent=artifact_root(path)
-        fields="phase state reason schema_version mode status real_orders_sent decision_count read_only paper_safety_status postclose_report_status postclose_report_reason projection_status projection_reason source_error_code learning_production_state session session_date required_native_series verified_native_series coverage_state source source_sha decisions_total inspected decisions auxiliary revision reconciliation_error"
+        fields="phase state reason schema_version mode status real_orders_sent decision_count read_only paper_safety_status postclose_report_status postclose_report_reason projection_status projection_reason source_error_code learning_production_state session session_date required_native_series verified_native_series coverage_state source source_sha source_detail_sha256 source_cohort_sha256 decisions_total inspected decisions auxiliary revision reconciliation_error"
         def meta(x):
             if type(x)!=dict:return {}
             r=whitelist({k:v for k,v in x.items() if type(v) in (str,int,bool)},fields)
@@ -1309,6 +1341,7 @@ def main():
     sched=receipt["schedule"]
     summary("T10",sched.get("scheduled"))
     summary("GATE",report["gate_ten"])
+    summary("EOD_GATES",report.get("classify_eod"))
     summary("POST_SOURCES",report.get("post_sources"))
     summary("PROJECTION",report.get("postclose_evidence"))
     ref=report.get("home_reference") or {}
