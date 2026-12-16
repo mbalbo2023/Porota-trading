@@ -1,4 +1,4 @@
-name: RC6 · Verify four native clocks across two Scalping cycles, inspect two scanner windows READ_ONLY
+name: RC6 · Bind sweep attempts, maturities and income reviews inside the repo window READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
