@@ -18,10 +18,10 @@ from rc6_iol_daily_bar import valid_normalization_diagnostic
 assert (os.getenv("POROTA_BUILD_SHA"), os.getenv("POROTA_CANDIDATE_TREE_SHA"),
         os.getenv("POROTA_RC6_MARKET_PROVIDER")) == (*sys.argv[1:3], "IOL_REST")
 os.nice(8)
-now = datetime.now(timezone.utc)
+started = datetime.now(timezone.utc)
 path = database_path()
 from zoneinfo import ZoneInfo
-assert "2026-12-16T08:00"<=now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).isoformat()<"2026-12-16T10:00"
+assert "2026-12-16T09:00"<=started.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).isoformat()<"2026-12-16T10:00"
 with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.execute("PRAGMA query_only=ON")
     assert db.execute("PRAGMA query_only").fetchone()==(1,)
@@ -41,7 +41,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.set_progress_handler(lambda:int(time.monotonic()>deadline),4000)
     db.execute("PRAGMA temp_store=MEMORY")
     db.row_factory=sqlite3.Row
-    db.execute("BEGIN")
     def safe(value):
         if isinstance(value,str):
             if re.fullmatch("Aprendiendo serie: [0-9]{1,3}/[0-9]{1,3} muestras",value):return 'SIGNAL_WARMUP'
@@ -59,8 +58,15 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return datetime.fromisoformat(x).isoformat() if x else None
     def state():
         return tuple(db.execute("select mode,real_orders_sent from observer_state where id=1").fetchone())
-    assert state()==("PRODUCTION_PAPER",0)
+    def pin_snapshot(conn, clock):
+        conn.execute("BEGIN")
+        row=conn.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+        assert tuple(row)==("PRODUCTION_PAPER",0)
+        return clock()
+    now=pin_snapshot(db, lambda: datetime.now(timezone.utc))
+    assert started<=now
     local=now.astimezone(TZ)
+    assert local.date().isoformat()=="2026-12-16" and 9<=local.hour<10
     check=admission.paper_admission_check(now=now)
     report=dict(weekday=calendar.es_dia_habil_operativo(local.date()),spot=byma_paper_spot_phase(now),
              futures=paper_session_state(now),admission=[check.allowed,safe(check.reason),safe(check.source)])
@@ -353,8 +359,37 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return result
     deadline=time.monotonic()+3
     observe("mark_day",mark_day)
+    def read_eod():
+        result={}
+        try:
+            e=read_receipt(path,now)
+            result["eod"]={k:(v if type(v) is int else safe(v))for k in ("session","coverage_state","verified_native_series","required_native_series","reference_verified_native_series","reference_required_native_series")if (v:=e.get(k)) is not None}
+            result["eod"].update(at=stamp(e.get("known_at")),current=e.get("source_sha")==sys.argv[1])
+            item=result["eod"]
+            item.update(reference_coverage_state=safe(e.get("reference_coverage_state")),authority=e.get("paper_entry_authority") is True)
+            for nk in ("reason_counts","reference_reason_counts"):
+                item[nk]={safe(k):v for k,v in (e.get(nk)or{}).items() if type(v)is int}
+            extension=e.get("catalog_extension") or {}
+            def progress_counts(record):
+                return {k:v for k in ("series","observed","unqueried","held","deferred","retry_wait","retry_due")
+                        if type(v:=record.get(k)) is int}
+            item["reference_catalog_truncated"]=e.get("reference_catalog_truncated") is True
+            item["catalog_extension"]=dict(progress_counts(extension),
+                state=safe(extension.get("state")),inventory_reason=safe(extension.get("inventory_reason")),
+                sessions={safe(k):safe(v) for k,v in (extension.get("sessions") or {}).items()},
+                reason_counts={safe(k):v for k,v in (extension.get("reason_counts") or {}).items() if type(v) is int},
+                by_family={(k if re.fullmatch(r"BCBA\|(ACCIONES|BONOS|CEDEARS|ETFS|OBLIGACIONES|LETRAS|OPCIONES)",k) else safe(k)):
+                    dict(progress_counts(v),reason_counts={safe(code):count for code,count in (v.get("reason_counts") or {}).items() if type(count)is int})
+                    for k,v in (extension.get("by_family") or {}).items()})
+            diag=e.get("batch_diagnostic")or{}
+            item["progress"]={k:v if type(v) in (bool,int) else safe(v)for k,v in diag.items() if k in ("catalog_attempted","catalog_unattempted","next_turn","stop_reason","backpressure","http_status","last_family","next_family")}
+        except (OSError,ValueError,KeyError,sqlite3.Error) as exc:
+            result["eod"]=dict(state="NO_VERIFICADO",reason=safe(str(exc)) if re.fullmatch("[A-Z_0-9]{1,90}",str(exc)) else type(exc).__name__)
+        return result
+    deadline=time.monotonic()+3
+    observe("eod", read_eod)
     def rollover():
-        assert local.date().isoformat()=="2026-12-16" and 8<=local.hour<10
+        assert local.date().isoformat()=="2026-12-16" and 9<=local.hour<10
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
         rows=db.execute("""SELECT state,baseline_equity,evaluated_at,latched_at FROM paper_daily_risk
             WHERE day=? AND currency='ARS' LIMIT 2""",(local.date().isoformat(),)).fetchall()
@@ -375,85 +410,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     deadline=time.monotonic()+3
     observe("rollover",rollover)
 
-
-    def dated_exit_sample():
-        """Fixed, independent 30-minute marks. No reconstruction of fills or calls to a provider."""
-        from datetime import timedelta
-        from bisect import bisect_right
-        from be_paper_engine import PaperStore
-        from rc6_fixed_income_iol_evidence import iol_quote_book_fields
-        from rc6_shadow_runtime.debt_execution import HORIZON
-        from bs_instrument_contracts import aware_datetime
-        assert db.in_transaction and db.execute("PRAGMA query_only").fetchone()[0] == 1
-        age=int(os.getenv("PAPER_BOOK_MAX_AGE_SECONDS","120"))
-        assert HORIZON==timedelta(minutes=30) and age==120
-        by_id=defaultdict(list)
-        for did,dt,key,symbol,gt in db.execute("""SELECT d.id,d.decided_at,d.decision_key,d.symbol,g.evaluated_at
-                FROM paper_decisions d INDEXED BY idx_paper_retrospective_intents
-                JOIN trade_gate_evaluations g ON g.decision_key=d.decision_key AND g.symbol=d.symbol
-                WHERE d.source='PRODUCTION_PAPER' AND d.action IN ('BUY','SELL') AND (d.action||'')='BUY'
-                  AND d.decided_at>=? AND d.decided_at<? AND g.reason='FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY'
-                ORDER BY d.id LIMIT 452""",("2026-12-15T03:00:00+00:00","2026-12-16T03:00:00+00:00")):
-            parts=key.split(":",6)
-            assert dt==gt and safe(symbol)==symbol==parts[1] and parts[2] in ("OBLIGACIONES","BONOS")
-            assert parts[3:5]==["A-24HS","ARS"]
-            at=aware_datetime(dt)
-            assert at.astimezone(TZ).date().isoformat()=="2026-12-15"
-            by_id[(symbol,parts[2],"BYMA","ARS","A-24HS")].append((did,at,at+HORIZON))
-        count=sum(map(len,by_id.values()))
-        if count!=451 or len(by_id)!=40:
-            return dict(state="NO_VERIFICADO",reason="ORIGINAL_COHORT_MISMATCH",count=count,instruments=len(by_id))
-        out=[]
-        scan=Counter()
-        for identity,windows in sorted(by_id.items()):
-            symbol,family,market,currency,term=identity
-            begin=min(x[2] for x in windows)-timedelta(seconds=age)
-            end=max(x[2] for x in windows)
-            rows=db.execute("""SELECT id,observed_at FROM market_snapshots INDEXED BY idx_snapshot_identity
-                WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=?
-                  AND source='PRODUCTION_PAPER' AND julianday(observed_at) BETWEEN julianday(?) AND julianday(?)
-                ORDER BY id DESC LIMIT 4097""",(symbol,family,term,currency,market,begin.isoformat(),end.isoformat())).fetchall()
-            scan["considered"]+=len(rows)
-            points=sorted((aware_datetime(r[1]),r[0]) for r in rows)
-            times=[x[0] for x in points]
-            for did,at,review in windows:
-                item=dict(id=did,symbol=symbol,family=family,decision=at.isoformat(),review=review.isoformat())
-                out.append(item)
-                if len(rows)>4096:
-                    item["status"]="ROW_BUDGET"
-                    continue
-                i=bisect_right(times,review)-1
-                if i<0 or review-times[i]>timedelta(seconds=age):
-                    item["status"]="NO_RECENT_RECEIPT"
-                    continue
-                seen,rid=points[i]
-                if i>0 and times[i-1]==seen:
-                    item["status"]="SIMULTANEOUS_RECEIPTS"
-                    continue
-                try:
-                    # No search backwards for a better bid if the latest quote fails.
-                    row=db.execute("SELECT * FROM market_snapshots WHERE id=?",(rid,)).fetchone()
-                    q=PaperStore.quote_from_snapshot(row)
-                    consumer=q.iol_native_rest_book["consumer"]
-                    assert consumer.upper() in ("SCANNER","EXIT_READER")
-                    iol_quote_book_fields(q,identity,consumer=consumer)
-                    assert q.contract.key==identity and aware_datetime(q.observed_at)==seen
-                    assert re.fullmatch("[a-f0-9]{64}",q.iol_native_rest_book["receipt_sha256"])
-                    if q.time_error(review,max_age_seconds=age):
-                        item["status"]="STALE_OR_UNVERIFIED_CLOCK"
-                        continue
-                    assert at<aware_datetime(q.book_at)<=seen<=review and 0<q.bid<=q.ask and q.bid_size>0
-                    item.update(status="QUOTED",received=seen.isoformat(),book=stamp(q.book_at),
-                                bid=str(q.bid),bid_size=str(q.bid_size),multiplier=str(q.contract.cash_multiplier),
-                                minimum=str(q.contract.minimum_quantity),step=str(q.contract.quantity_step),
-                                consumer=consumer.upper(),evidence=q.iol_native_rest_book["receipt_sha256"])
-                except (ValueError,TypeError,KeyError,AssertionError,ArithmeticError,AttributeError) as exc:
-                    item.update(status="BOOK_UNVERIFIED",error=type(exc).__name__)
-        assert len(out)==len({x["id"] for x in out})==451 and db.total_changes==0
-        return dict(count=count,instruments=len(by_id),age=age,scan=scan,rows=out,
-                    counts=Counter(x["status"] for x in out))
-    deadline=time.monotonic()+6
-    observe("exit_sample",dated_exit_sample)
 
     deadline=time.monotonic()+.5
     assert state()==("PRODUCTION_PAPER",0)
@@ -507,7 +463,9 @@ def scheduler(user,current):
     try:
         r=run(["/usr/bin/journalctl","--no-pager","-o","json","--since","2026-12-16 03:00:00 UTC","-n","155",
               *["--unit="+u for u in units]])
-        lines=r.stdout.splitlines()
+        preopen=run(["/usr/bin/journalctl","--no-pager","-o","json","--since","2026-12-15 12:40:00 UTC",
+                     "--unit="+PREOPEN,"-n","48"])
+        lines=list(dict.fromkeys(preopen.stdout.splitlines()+r.stdout.splitlines()))
         report["journal"]={"code":r.returncode,"sampled":len(lines),"receipts":[]}
         for line in lines:
             try:
@@ -523,7 +481,7 @@ def scheduler(user,current):
                 item["match"]=d.get("source_sha")==SOURCE and d.get("image_id")==IMAGE
                 if d.get("candle_evidence"):
                     item["candles"]=fields(d["candle_evidence"],"status reason checks worker_state dirty_due_bars dirty_open_bars invalid_dirty_timestamp_count observed_at")
-                item["commands"]=[fields(c,"result source exit_code http_status") for c in d.get("commands",[]) if type(c)==dict][:5]
+                item["commands"]=[dict(fields(c,"result source exit_code http_status"),cycle=fields(c.get("source_cycle") or {}, "status reason stages iol_effects fci_effects real_orders_sent")) for c in d.get("commands",[]) if type(c)==dict][:5]
                 item["funds"]=fields(d.get("fci_pending_nav") or {},"state reason checked_at wire_calls oauth_calls steps observed unavailable nav_values remaining")
                 item["recovery"]=fields(d.get("paper_recovery") or {},"result reason exit_code preopen_red_checks preopen_red_reasons t10_timer_state t10_state")
                 report["journal"]["receipts"].append(item)
@@ -725,7 +683,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("performance_progress","rollover","review_clocks","after_roll","mark_day","budget","fund_dates","scheduler")}
+    required={35:("eod","performance_progress","rollover","review_clocks","after_roll","mark_day","budget","fund_dates","scheduler")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
@@ -735,6 +693,7 @@ def main():
         print(name,json.dumps(data,sort_keys=True,allow_nan=False,separators=(",",":")))
     summary("CUT",{k:receipt[k] for k in ("postflight","operating_mode","execution_mode","orders_guard","shadow_isolated","provider_requests","roles_running","scheduler_lock_seconds","deployment_sha","source_tree")})
     summary("SESSION",{k:report.get(k) for k in ("check","scheduler","weekday","spot","futures","rollover","performance_progress")})
+    summary("EOD",report.get("eod"))
     summary("FUNDS",{k:report.get(k) for k in ("budget","after_roll","review_clocks","mark_day")})
     nav=report.get("fund_dates",{})
     if nav.get("runtime_receipt_match") is not True:missing.append("fund_prefix")
@@ -742,14 +701,11 @@ def main():
     for row in nav.get("records",[]):
         summary("NAV",row)
     sched=receipt["schedule"]
-    sample=report.get("exit_sample",{})
-    summary("EXIT_SAMPLE",{k:v for k,v in sample.items() if k!="rows"})
-    if len(sample.get("rows",[]))!=451:missing.append("exit_sample")
     summary("T10",sched.get("scheduled"))
     summary("TIMERS",{k:{a:v for a,v in u.items() if a in {"LastTriggerUSec","NextElapseUSecRealtime","ActiveState","Result","ExecMainStatus","ExecMainExitTimestamp"}} for k,u in sched.get("units",{}).items()})
     last={}
     for record in sched.get("journal",{}).get("receipts",[]):
-        last[(record.get("unit"),record.get("phase"))]=record
+        last[(record.get("unit"),record.get("phase"),record["at"] if "preopen" in record["unit"] else "")]=record
     for r in last.values():summary("WORKER",r)
     summary("LOGS",{k:receipt["logs"].get(k) for k in ("counts","sqlite_contention","performance","health_contention")})
     assert receipt["postflight"]["orders"]==0
