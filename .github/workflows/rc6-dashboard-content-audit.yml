@@ -1,4 +1,4 @@
-name: RC6 · Reconcile installed dashboard 304 with SQL 320 READ_ONLY
+name: RC6 · Follow Trading navigation then reconcile dashboard 304 with SQL 320 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
