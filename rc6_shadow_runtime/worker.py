@@ -1038,6 +1038,13 @@ class ShadowRuntime:
                 files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA,
                     "report": live, "sha256": fingerprint, "source_sha": source,
                     "source_tree": tree, "retained_receipt": receipt})
+                if live["phase"] == "OPEN" and live["status"] == "SHADOW_OBSERVING":
+                    try:
+                        from .selection_trace import publish
+                        publish(files, report, live, fingerprint, started=tick_started, stop=self.shutdown_requested)
+                    except Exception as error:
+                        # A diagnostic cannot revoke an already committed selection.
+                        LOG.warning("SHADOW_SELECTION_TRACE_UNAVAILABLE:%s", type(error).__name__)
                 return live
             hot = report
             if spool:
