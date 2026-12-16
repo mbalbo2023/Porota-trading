@@ -1543,3 +1543,52 @@ def test_missing_optional_nav_does_not_hide_independent_redemption_needs(treasur
     assert tick()["state"] == "REDEEMED"
     assert states(store, key).count("REDEEM_REQUESTED") == states(store, key).count("REDEEMED") == 1
     assert broker._cash(clock[0], "ARS") == cash + Decimal("1010.00")
+
+
+@pytest.mark.parametrize("stamp,expected", [
+    ("2026-12-16T12:59:59+00:00", "FCI_NATIVE_SUBSCRIPTION_NOT_OPEN"),
+    ("2026-12-16T10:00:00-03:00", ""),
+    ("2026-12-16T13:59:59-03:00", ""),
+    ("2026-12-16T17:00:00+00:00", "FCI_NATIVE_SUBSCRIPTION_CLOSED"),
+    ("2026-12-20T09:59:59-03:00", "FCI_NATIVE_CALENDAR_CLOSED_OR_UNKNOWN"),
+])
+def test_native_subscription_clock_is_distinct_from_redemption_and_calendar(stamp, expected):
+    now = datetime.fromisoformat(stamp)
+    assert runtime._native_session_error(now, runtime.NATIVE_PAPER_POLICY) == expected
+    settlement = expected if expected == "FCI_NATIVE_CALENDAR_CLOSED_OR_UNKNOWN" else ""
+    assert runtime._native_session_error(now, runtime.NATIVE_PAPER_POLICY, entry=False) == settlement
+
+
+@pytest.mark.parametrize("hhmm,expected,wording", [
+    ("09:28", "FCI_NATIVE_SUBSCRIPTION_NOT_OPEN", "abre a las 10:00 ART"),
+    ("14:00", "FCI_NATIVE_SUBSCRIPTION_CLOSED", "cerró a las 14:00 ART"),
+])
+def test_treasury_explains_native_window_without_placing_a_subscription(tmp_path, monkeypatch, hhmm,
+                                                                        expected, wording):
+    from rc6_trader_dashboard.projection import Projection, Store
+    from rc6_trader_dashboard.views_trading import fund_paper_status
+
+    at = datetime.fromisoformat(f"2026-12-16T{hhmm}:19-03:00")
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b" * 40)
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setattr(lifecycle, "_now", at.isoformat)
+    monkeypatch.setattr("be_paper_engine.now_iso", at.isoformat)
+    ref = dict(schema="rc6-iol-family-reference-v1", source="IOL_REST",
+               decision_effect="OBSERVE_ONLY", real_money_authorized=False,
+               fci_asset_references={SYMBOL: {"currency": "ARS"}})
+    (tmp_path / "iol_family_reference_latest.json").write_text(json.dumps(ref))
+    store = PaperStore(str(tmp_path / "paper.db"))
+    lifecycle.FamilyPaperExecutor(store)
+    receipt = runtime.run_tick(store, at)
+    assert receipt["state"] == "HOLD" and receipt["real_routes_used"] == []
+    assert receipt["code"] == expected
+    assert receipt["instrument_results"][0]["code"] == expected
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM paper_family_lifecycle_events").fetchone()[0] == 0
+    with Store(Path(store.path), now=at) as reader:
+        html = fund_paper_status(Projection(reader))
+        assert f"data-fci-reason='{expected}'" in html and wording in html
+        assert "Pasó el corte de suscripción de la clase" not in html
+        assert not reader.errors
