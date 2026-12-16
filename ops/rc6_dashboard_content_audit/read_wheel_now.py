@@ -376,6 +376,85 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     observe("rollover",rollover)
 
 
+    def dated_exit_sample():
+        """Fixed, independent 30-minute marks. No reconstruction of fills or calls to a provider."""
+        from datetime import timedelta
+        from bisect import bisect_right
+        from be_paper_engine import PaperStore
+        from rc6_fixed_income_iol_evidence import iol_quote_book_fields
+        from rc6_shadow_runtime.debt_execution import HORIZON
+        from bs_instrument_contracts import aware_datetime
+        assert db.in_transaction and db.execute("PRAGMA query_only").fetchone()[0] == 1
+        age=int(os.getenv("PAPER_BOOK_MAX_AGE_SECONDS","120"))
+        assert HORIZON==timedelta(minutes=30) and age==120
+        by_id=defaultdict(list)
+        for did,dt,key,symbol,gt in db.execute("""SELECT d.id,d.decided_at,d.decision_key,d.symbol,g.evaluated_at
+                FROM paper_decisions d INDEXED BY idx_paper_retrospective_intents
+                JOIN trade_gate_evaluations g ON g.decision_key=d.decision_key AND g.symbol=d.symbol
+                WHERE d.source='PRODUCTION_PAPER' AND d.action IN ('BUY','SELL') AND (d.action||'')='BUY'
+                  AND d.decided_at>=? AND d.decided_at<? AND g.reason='FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY'
+                ORDER BY d.id LIMIT 452""",("2026-12-15T03:00:00+00:00","2026-12-16T03:00:00+00:00")):
+            parts=key.split(":",6)
+            assert dt==gt and safe(symbol)==symbol==parts[1] and parts[2] in ("OBLIGACIONES","BONOS")
+            assert parts[3:5]==["A-24HS","ARS"]
+            at=aware_datetime(dt)
+            assert at.astimezone(TZ).date().isoformat()=="2026-12-15"
+            by_id[(symbol,parts[2],"BYMA","ARS","A-24HS")].append((did,at,at+HORIZON))
+        count=sum(map(len,by_id.values()))
+        if count!=451 or len(by_id)!=40:
+            return dict(state="NO_VERIFICADO",reason="ORIGINAL_COHORT_MISMATCH",count=count,instruments=len(by_id))
+        out=[]
+        scan=Counter()
+        for identity,windows in sorted(by_id.items()):
+            symbol,family,market,currency,term=identity
+            begin=min(x[2] for x in windows)-timedelta(seconds=age)
+            end=max(x[2] for x in windows)
+            rows=db.execute("""SELECT id,observed_at FROM market_snapshots INDEXED BY idx_snapshot_identity
+                WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=?
+                  AND source='PRODUCTION_PAPER' AND julianday(observed_at) BETWEEN julianday(?) AND julianday(?)
+                ORDER BY id DESC LIMIT 4097""",(symbol,family,term,currency,market,begin.isoformat(),end.isoformat())).fetchall()
+            scan["considered"]+=len(rows)
+            points=sorted((aware_datetime(r[1]),r[0]) for r in rows)
+            times=[x[0] for x in points]
+            for did,at,review in windows:
+                item=dict(id=did,symbol=symbol,family=family,decision=at.isoformat(),review=review.isoformat())
+                out.append(item)
+                if len(rows)>4096:
+                    item["status"]="ROW_BUDGET"
+                    continue
+                i=bisect_right(times,review)-1
+                if i<0 or review-times[i]>timedelta(seconds=age):
+                    item["status"]="NO_RECENT_RECEIPT"
+                    continue
+                seen,rid=points[i]
+                if i>0 and times[i-1]==seen:
+                    item["status"]="SIMULTANEOUS_RECEIPTS"
+                    continue
+                try:
+                    # No search backwards for a better bid if the latest quote fails.
+                    row=db.execute("SELECT * FROM market_snapshots WHERE id=?",(rid,)).fetchone()
+                    q=PaperStore.quote_from_snapshot(row)
+                    consumer=q.iol_native_rest_book["consumer"]
+                    assert consumer.upper() in ("SCANNER","EXIT_READER")
+                    iol_quote_book_fields(q,identity,consumer=consumer)
+                    assert q.contract.key==identity and aware_datetime(q.observed_at)==seen
+                    assert re.fullmatch("[a-f0-9]{64}",q.iol_native_rest_book["receipt_sha256"])
+                    if q.time_error(review,max_age_seconds=age):
+                        item["status"]="STALE_OR_UNVERIFIED_CLOCK"
+                        continue
+                    assert at<aware_datetime(q.book_at)<=seen<=review and 0<q.bid<=q.ask and q.bid_size>0
+                    item.update(status="QUOTED",received=seen.isoformat(),book=stamp(q.book_at),
+                                bid=str(q.bid),bid_size=str(q.bid_size),multiplier=str(q.contract.cash_multiplier),
+                                minimum=str(q.contract.minimum_quantity),step=str(q.contract.quantity_step),
+                                consumer=consumer.upper(),evidence=q.iol_native_rest_book["receipt_sha256"])
+                except (ValueError,TypeError,KeyError,AssertionError,ArithmeticError,AttributeError) as exc:
+                    item.update(status="BOOK_UNVERIFIED",error=type(exc).__name__)
+        assert len(out)==len({x["id"] for x in out})==451 and db.total_changes==0
+        return dict(count=count,instruments=len(by_id),age=age,scan=scan,rows=out,
+                    counts=Counter(x["status"] for x in out))
+    deadline=time.monotonic()+6
+    observe("exit_sample",dated_exit_sample)
+
     deadline=time.monotonic()+.5
     assert state()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -663,6 +742,9 @@ def main():
     for row in nav.get("records",[]):
         summary("NAV",row)
     sched=receipt["schedule"]
+    sample=report.get("exit_sample",{})
+    summary("EXIT_SAMPLE",{k:v for k,v in sample.items() if k!="rows"})
+    if len(sample.get("rows",[]))!=451:missing.append("exit_sample")
     summary("T10",sched.get("scheduled"))
     summary("TIMERS",{k:{a:v for a,v in u.items() if a in {"LastTriggerUSec","NextElapseUSecRealtime","ActiveState","Result","ExecMainStatus","ExecMainExitTimestamp"}} for k,u in sched.get("units",{}).items()})
     last={}

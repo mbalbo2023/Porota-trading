@@ -1,4 +1,4 @@
-name: RC6 · Verify pre-market ledger, native fund retries and timers on Dec 16 READ_ONLY
+name: RC6 · Check a dated bid for each of 451 independent sizing decisions READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
