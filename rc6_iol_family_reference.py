@@ -399,7 +399,14 @@ def _fund_due(prior, symbol, variants, at):
         return True
 
 
-def _fund_valuation_obligation(db_path, prior, at, *, reserved=None, waiting=None):
+class _FundLedgerUnavailable(Exception):
+    """The collector cannot tell which symbols require exact-date confirmation."""
+
+
+_LEDGER_HOLD = "FCI_OBLIGATION_LEDGER_UNAVAILABLE"
+
+
+def _fund_valuation_obligation(db_path, prior, at, *, reserved=None, waiting=None, pending_only=False):
     """Prefer the missing official mark of an open native PAPER obligation."""
     from bs_instrument_contracts import aware_datetime
     from rc6_fund_nav_history import observed_history, required_valuation_date, valuation_complete
@@ -407,9 +414,25 @@ def _fund_valuation_obligation(db_path, prior, at, *, reserved=None, waiting=Non
 
     zone = ZoneInfo("America/Argentina/Buenos_Aires")
     try:
-        uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+        path = Path(db_path).resolve()
+        # Standalone discovery can start from a reference inventory or a
+        # catalogue without PAPER tables. Never infer that from a failed query.
+        standalone = not pending_only and path != Path(DEFAULT_DB).resolve()
+        if standalone:
+            try:
+                path.stat()
+            except FileNotFoundError:
+                return None
+        uri = path.as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=.2)) as connection:
             connection.execute("PRAGMA query_only=ON")
+            if standalone:
+                tables = {name for (name,) in connection.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='table' AND "
+                    "name IN ('financial_instrument_catalog','observer_state',"
+                    "'paper_family_lifecycle','paper_family_lifecycle_events')")}
+                if tables == {"financial_instrument_catalog"}:
+                    return None
             rows = connection.execute("""SELECT l.instrument, e.occurred_at, l.state, l.updated_at
                 FROM paper_family_lifecycle l
                 JOIN paper_family_lifecycle_events opening ON opening.lifecycle_id=l.lifecycle_id
@@ -425,9 +448,11 @@ def _fund_valuation_obligation(db_path, prior, at, *, reserved=None, waiting=Non
                             AND json_extract(opening.detail_json,'$.fci_entry_v1.currency') = l.currency
                             AND json_extract(opening.detail_json,'$.fci_entry_v1.market') = 'BCBA' END
                 ORDER BY l.state IN ('SETTLED','NAV_MARKED'), e.occurred_at, l.lifecycle_id
-                LIMIT 64""", (NATIVE_SCHEMA,)).fetchall()
-    except (OSError, sqlite3.Error):
-        return None
+                LIMIT 65""", (NATIVE_SCHEMA,)).fetchall()
+            if len(rows) > 64:
+                raise _FundLedgerUnavailable  # A partial reservation set is unsafe.
+    except (OSError, sqlite3.Error) as exc:
+        raise _FundLedgerUnavailable from exc
 
     histories = prior.get("fci_nav_histories") or {}
     reads = prior.get("fci_nav_reads") or {}
@@ -502,7 +527,11 @@ def fund_daily_read_due(*, root:Path|str|None=None, db_path:str|None=None, now=N
     prior = _load(base / "iol_family_reference_latest.json")
     db = db_path or DEFAULT_DB
     reserved, waiting = set(), []
-    obligation = _fund_valuation_obligation(db, prior, at, reserved=reserved, waiting=waiting)
+    try:
+        obligation = _fund_valuation_obligation(db, prior, at, reserved=reserved, waiting=waiting,
+                                                pending_only=pending_only)
+    except _FundLedgerUnavailable:
+        return {"due": False, "status": "BLOCKED", "reason": _LEDGER_HOLD}
     inventory = prior.get("fci") if isinstance(prior.get("fci"), list) else []
     if obligation:
         symbol, required = obligation
@@ -548,7 +577,10 @@ def cash_reference_priority(*, root, db_path, now):
     if _caucion_sweep_window(now):
         return True
     prior = _load(Path(root) / "iol_family_reference_latest.json")
-    return _fund_valuation_obligation(db_path, prior, now) is not None
+    try:
+        return _fund_valuation_obligation(db_path, prior, now) is not None
+    except _FundLedgerUnavailable:
+        return False  # No priority over other families. collect() checks again.
 
 
 def _collect_caucion_reference(client, collection, states, clocks, errors, *, currency, at, rest,
@@ -1138,7 +1170,15 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     path=root/"iol_family_reference_latest.json"
     prior=_load(path)
     reserved = set()
-    obligation = _fund_valuation_obligation(db, prior, clock, reserved=reserved) if rest else None
+    ledger_hold = None
+    try:
+        obligation = (_fund_valuation_obligation(db, prior, clock, reserved=reserved,
+                                                 pending_only=pending_only) if rest else None)
+    except _FundLedgerUnavailable:
+        ledger_hold = {"state": "DEFERRED", "symbol": None, "reason": _LEDGER_HOLD}
+        if funds_only:
+            return {"fci_collection": ledger_hold}
+        obligation = None
     if pending_only and obligation is None:
         return {"fci_collection": {"state": "NOT_DUE", "symbol": None}}
     prior_transport = prior.get("source", "IOL_MCP")
@@ -1266,7 +1306,13 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     fund_history = dict(prior["fci_nav_histories"]) if isinstance(prior.get("fci_nav_histories"), dict) else {}
     fund_reads = dict(prior["fci_nav_reads"]) if isinstance(prior.get("fci_nav_reads"), dict) else {}
     fund_collection = {"state": "NOT_REQUESTED", "symbol": None, "maximum_symbols": 1}
-    if rest:
+    if ledger_hold:
+        # Continue unrelated references without replacing the last NAV,
+        # its attempt clock, or the first half of an exact confirmation.
+        fund_collection = ledger_hold
+        section_states["fci"] = _LEDGER_HOLD
+        errors.append("FCI:" + _LEDGER_HOLD)
+    elif rest:
         fci=[{**row, "transport": row.get("transport", prior_transport)}
              for row in fci if isinstance(row, dict)]
         section_states["fci"] = "REST_CATALOGUE_UNVERIFIED"

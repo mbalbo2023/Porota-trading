@@ -139,6 +139,13 @@ def evidence_report(path, *, event_limit=10000):
         if offset >= 0:
             try:
                 budget = json.loads(text[offset:])
+                if "paper_family_scan" in budget:
+                    scan = budget["paper_family_scan"]
+                    scanner_source["started_at"] = latest.get("started_at")
+                    for field in ("source_sha", "source_tree"):
+                        value = scan.get(field) if isinstance(scan, dict) else None
+                        scanner_source[field] = (value if isinstance(value, str)
+                                                 and re.fullmatch(r"[0-9a-f]{40}", value) else None)
                 scanner = ScanBudget(int(budget["rotation_pool"]), int(budget["rotation_pool"]),
                                      int(budget["rotation_slots"]), float(budget["estimated_cycle_seconds"]),
                                      int(budget["required_samples"]), float(budget["window_minutes"])*60).report()
@@ -174,6 +181,26 @@ def evidence_report(path, *, event_limit=10000):
             "shadow_gate": {"status": "NO_VERIFICADO", "reason": "expected_move_not_calibrated"}}
 
 
+def _scanner_publication_gap(source, publication):
+    """Bind the IOL budget to the publishing release and Argentine session."""
+    for field in ("source_sha", "source_tree"):
+        if not source.get(field) or not publication.get(field):
+            return "scanner_release_unverified"
+        if source[field] != publication[field]:
+            return "scanner_release_mismatch"
+    try:
+        started, finished = stamp(source["started_at"]), stamp(source["finished_at"])
+        published = stamp(publication["observed_at"])
+        if not started <= finished <= published:
+            return "scanner_clock_invalid"
+        zone = ZoneInfo("America/Argentina/Buenos_Aires")
+        if started.astimezone(zone).date() != published.astimezone(zone).date():
+            return "scanner_other_session"
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return "scanner_clock_invalid"
+    return None
+
+
 def worker_report_bytes(path, cycle, *, segment_limit, disk_reserve):
     """Publish one compact current-segment summary. The CLI reads the archive."""
     shards = evidence_paths(path)
@@ -188,6 +215,15 @@ def worker_report_bytes(path, cycle, *, segment_limit, disk_reserve):
     for field, key in (("source_sha", "POROTA_BUILD_SHA"), ("source_tree", "POROTA_CANDIDATE_TREE_SHA")):
         value = os.getenv(key, "")
         report["publication"][field] = value if re.fullmatch(r"[0-9a-f]{40}", value) else None
+    source = report["scanner_source"]
+    # Every live worker supplies a poll window, even after restart on an old
+    # projection. Standalone replays of pre-provenance budgets stay historical.
+    if (report["scanner"]["status"] in {"FEASIBLE", "INFEASIBLE"}
+            and ("source_sha" in source or "polls" in cycle)):
+        gap = _scanner_publication_gap(source, report["publication"])
+        if gap:
+            source["recorded_status"] = report["scanner"]["status"]
+            report["scanner"] = {"status": "NO_VERIFICADO", "reason": gap}
     report["capture"] = {"status": cycle["status"], "rows": cycle["rows"]}
     if "polls" in cycle:
         report["capture"]["polls"] = cycle["polls"]

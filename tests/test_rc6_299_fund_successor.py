@@ -2,8 +2,10 @@
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from be_paper_engine import PaperStore
 from rc6_fund_nav_history import market_capture
@@ -14,6 +16,12 @@ from rc6_paper_family_lifecycle import init_schema
 
 class FundSuccessorTest(unittest.TestCase):
     def test_empty_exact_read_cannot_be_replaced_by_one_range_read_after_midnight(self):
+        self.check_successor(locked=False)
+
+    def test_unreadable_ledger_preserves_the_exact_lane_across_midnight(self):
+        self.check_successor(locked=True)
+
+    def check_successor(self, *, locked):
         symbol = "ADBARFA"
         opening = datetime.fromisoformat("2026-12-14T10:01:31-03:00")
         day = opening.date()
@@ -60,6 +68,38 @@ class FundSuccessorTest(unittest.TestCase):
             self.assertEqual(empty["fci_nav_reads"][symbol]["state"], "NO_BARS_RETURNED")
             client.now = first + timedelta(minutes=20)
             self.assertFalse(fund_daily_read_due(now=client.now, **args)["due"])
+            if locked:
+                # A failed ledger read must not expose the cooling-down symbol
+                # to discovery, even when the next SQLite call succeeds.
+                connect = sqlite3.connect
+                def busy_then_recover():
+                    pending = True
+                    def read(*a, **kw):
+                        nonlocal pending
+                        if pending:
+                            pending = False
+                            raise sqlite3.OperationalError("database is locked")
+                        return connect(*a, **kw)
+                    return patch("rc6_iol_family_reference.sqlite3.connect", side_effect=read)
+                for pending in (False, True):
+                    with busy_then_recover():
+                        plan = fund_daily_read_due(now=client.now, pending_only=pending, **args)
+                    self.assertEqual((plan["due"], plan["status"], plan["reason"]),
+                                     (False, "BLOCKED", "FCI_OBLIGATION_LEDGER_UNAVAILABLE"))
+                for funds_only, pending in ((True, True), (True, False), (False, False)):
+                    before = cache.read_bytes()
+                    with busy_then_recover():
+                        blocked = collect(client, now=client.now, funds_only=funds_only,
+                                          pending_only=pending, **args)
+                    outcome = blocked["fci_collection"]
+                    self.assertEqual((outcome["state"], outcome["reason"]),
+                                     ("DEFERRED", "FCI_OBLIGATION_LEDGER_UNAVAILABLE"))
+                    if funds_only:
+                        self.assertEqual(cache.read_bytes(), before)
+                    else:
+                        self.assertEqual(blocked["fci_nav_reads"], empty["fci_nav_reads"])
+                        self.assertEqual(blocked["fci_nav_histories"], empty["fci_nav_histories"])
+                    self.assertEqual(calls, [day.isoformat()])
             for funds_only in (False, True):
                 ref = collect(client, now=client.now, funds_only=funds_only, **args)
                 self.assertNotIn(day.isoformat(), ref["fci_nav_histories"][symbol]["marks"])
