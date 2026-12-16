@@ -1,4 +1,4 @@
-name: RC6 · Reconcile day change without a fabricated risk baseline READ_ONLY
+name: RC6 · Tie midnight cash delta to each dated PAPER receipt READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

@@ -244,6 +244,80 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
           per_trade=str(limits[2]),per_scalp=str(limits[3]),increment=str(Decimal(daily[1])*Decimal("0.005")))
     deadline=time.monotonic()+4
     observe("prior_baseline",treasury_ledger)
+    def by_sale():
+        from cf_sale_settlement import validated_sale_settlement, modeled_sale_settlement_date, t1_full_date_release_enabled
+        from datetime import timedelta
+        from bs_instrument_contracts import utc_microseconds
+        from bt_caucion_paper import pending_proceeds
+        assert db.execute("PRAGMA query_only").fetchone()[0]==1
+        db.create_function("rc6_instant_us",1,utc_microseconds,deterministic=True)
+        cut=datetime.fromisoformat("2026-12-16T03:00:00+00:00")
+        records=list(db.execute("""SELECT id,measured_at,cash,pending_proceeds,equity,realized_pnl FROM paper_equity_by_currency
+                 WHERE currency='ARS' ORDER BY id DESC LIMIT 4000"""))
+        older=next(r for r in records if datetime.fromisoformat(r[1])<cut)
+        newer=records[0]
+        lo,hi=(datetime.fromisoformat(r[1]) for r in (older,newer))
+        assert cut-timedelta(minutes=12)<lo<cut<=hi<=now
+        delta=Decimal(newer[2])-Decimal(older[2])
+        released=Decimal(older[3])-Decimal(newer[3])
+        result=dict(prior=older[0],at=stamp(older[1]),current=newer[0],now=stamp(newer[1]),policy=t1_full_date_release_enabled(),
+             cash=str(Decimal(newer[2])),pending=str(Decimal(newer[3])),delta=str(delta),released=str(released),
+             equity_change=str(Decimal(newer[4])-Decimal(older[4])),realized_change=str(Decimal(newer[5])-Decimal(older[5])))
+        sales=[]
+        for category,source in [
+          ("SPOT","SELECT s.paper_id,f.filled_at,s.net_proceeds,s.available_at,s.basis FROM paper_spot_sales s JOIN paper_fills f ON f.id=s.fill_id"),
+          ("FI","SELECT paper_id,applied_at,net_proceeds,available_at,settlement_basis FROM paper_fi_native_sales"),
+          ("OTHER","SELECT r.paper_id,k.closed_at,r.net_proceeds,r.available_at,r.basis FROM paper_sale_receivables r JOIN paper_positions k USING(paper_id) WHERE NOT EXISTS (SELECT 1 FROM paper_spot_sales u WHERE u.paper_id=k.paper_id) AND NOT EXISTS (SELECT 1 FROM paper_fi_native_sales n WHERE n.paper_id=k.paper_id)")]:
+            sql="SELECT s.*,p.symbol,p.asset_class,p.market,p.currency,p.settlement FROM ("+source+") s JOIN paper_positions p ON s.paper_id=p.paper_id WHERE p.currency='ARS' AND p.source='PRODUCTION_PAPER' LIMIT 2001"
+            items=db.execute(sql).fetchall()
+            assert len(items)<=2000
+            for _,dt,amount,planned,basis,symbol,fam,market,unit,term in items:
+                origin=datetime.fromisoformat(dt)
+                if origin>hi or origin<lo-timedelta(days=10):continue
+                key=dict(family=fam,market=market,currency=unit)
+                release=validated_sale_settlement(term,origin,planned,basis,**key)
+                if release and lo<release<=hi or (release is None or release>hi) and origin<=hi:
+                    sales.append(dict(symbol=safe(symbol),lane=category,day=origin.astimezone(TZ).date().isoformat(),term=safe(term),
+                        amount=str(Decimal(amount)),due=modeled_sale_settlement_date(term,origin,**key),
+                        available=stamp(release.isoformat()) if release else None,paid=bool(release and release<=hi)))
+        assert len(sales)<=40
+        result["sales"]=sales
+        result["conserved"]=delta==released==sum((Decimal(i["amount"]) for i in sales if i["paid"]),Decimal(0))
+        result["pending_match"]=Decimal(newer[3])==sum((Decimal(i["amount"]) for i in sales if not i["paid"]),Decimal(0))
+        try:
+            result["both_clocks"]=all(pending_proceeds(None,ts,"ARS",connection=db)==Decimal(row[3]) for row,ts in ((older,lo),(newer,hi)))
+        except Exception as exc:
+            result["pending_replay_error"]=type(exc).__name__
+        return result
+    deadline=time.monotonic()+4
+    observe("by_sale",by_sale)
+    def mark_day():
+        from bs_instrument_contracts import utc_microseconds
+        from rc6_fund_paper_runtime import validate_native_lifecycle
+        from rc6_paper_family_lifecycle import fund_risk_snapshot
+        from rc6_fund_nav_history import business_date
+        assert db.execute("PRAGMA query_only").fetchone()[0]==1
+        db.create_function("rc6_instant_us",1,utc_microseconds,deterministic=True)
+        settle=business_date(local.date(),-1).isoformat()
+        current=db.execute("SELECT state,baseline_equity,evaluated_at FROM paper_daily_risk WHERE currency='ARS' AND day=?",(local.date().isoformat(),)).fetchone()
+        mark=db.execute("SELECT state,stale_positions,measured_at FROM paper_valuation_quality WHERE currency='ARS'").fetchone()
+        rows=db.execute("SELECT lifecycle_id,instrument,state FROM paper_family_lifecycle WHERE family='FCI' AND currency='ARS' AND state<>'REDEEMED' LIMIT 40").fetchall()
+        dates={}
+        for key,sym,st in rows:
+            check=validate_native_lifecycle(db,key,now)
+            dates[safe(sym)]=(check.get("mark") or {}).get("valuation_date")
+        result=dict(required=settle,marks=dates,stale=[k for k,v in dates.items() if v and v<settle],
+            risk_state=safe(current[0]),has_base=current[1] is not None,risk_at=stamp(current[2]),
+            quality=safe(mark[0]),stale_positions=mark[1],measured=stamp(mark[2]),
+            open_spot=db.execute("SELECT COUNT(*) FROM paper_positions WHERE currency='ARS' AND status='OPEN'").fetchone()[0])
+        try:
+            snap=fund_risk_snapshot(None,"ARS",now,connection=db)
+            result["projection"]=[bool(snap[k]) for k in ("stale","unpriced")]
+        except Exception as exc:
+            result["projection_error"]=type(exc).__name__
+        return result
+    deadline=time.monotonic()+3
+    observe("mark_day",mark_day)
     def rollover():
         assert local.date().isoformat()=="2026-12-16" and local.hour<8
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
@@ -537,12 +611,13 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("performance_progress","rollover","prior_baseline","fund_dates","scheduler")}
+    required={35:("performance_progress","rollover","by_sale","mark_day","prior_baseline","fund_dates","scheduler")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
     if receipt["chunks"][0]["real_orders_sent"]!=0:missing.append("safety")
     report=pages[35]
+    print("MIDNIGHT_LEDGER",json.dumps([report.get(k) for k in ("by_sale","mark_day")],allow_nan=False,sort_keys=True))
     if report.get("fund_dates",{}).get("runtime_receipt_match") is not True:missing.append("fund_prefix")
     if not missing:
         from decimal import Decimal
