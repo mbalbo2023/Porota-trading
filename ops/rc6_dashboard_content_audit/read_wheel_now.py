@@ -124,7 +124,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
         start="2026-12-15T03:00:00+00:00"; end="2026-12-16T03:00:00+00:00"
         units=("ARS","USD","USD_MEP","USD_CCL")
-        lanes=Counter();causes=Counter();contracts=defaultdict(set);unique=defaultdict(set)
+        wire=Counter();distinct=defaultdict(set);lanes=Counter();causes=Counter();contracts=defaultdict(set);unique=defaultdict(set)
         first=last=None; n=0
         for i,dt,body in db.execute("""SELECT id,started_at,CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
              FROM universe_cycle_metrics WHERE id>0 ORDER BY id DESC LIMIT 120"""):
@@ -148,6 +148,16 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                         for v in value:
                             if isinstance(v,(list,dict)):walk(v,scope,tag)
                 elif isinstance(value,dict):
+                    if "venue_reason" in value:
+                        f=value.get("venue_field")
+                        reason=value.get("venue_reason")
+                        if f in ("cable","dollar") and reason in ("LINKS_ABSENT","LINKS_INVALID","LINK_MISSING","LINK_MISMATCH","LINK_DUPLICATE"):
+                            tag2=scope+"."+f+"."+reason
+                            wire[tag2]+=1
+                            sig=value.get("asset_sha256")
+                            if isinstance(sig,str) and re.fullmatch(r"[a-f0-9]{64}",sig):
+                                distinct[tag2].add(sig)
+                        else:wire[scope+".UNCLASSIFIED"]+=1
                     code=next((safe(value[k]) for k in ("reason","code","reason_code","hold_reason","exclusion_reason","status","state","stage","outcome") if isinstance(value.get(k),str)),tag)
                     for k,v in value.items():
                         if isinstance(v,(list,dict)):walk(v,scope,code)
@@ -166,7 +176,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             catalog[safe(family)+"."+safe(ccy)+"."+safe(flag)]+=total
         assert len(catalog)<=180
         return dict(cycles=n,first=first,last=last,appearances=dict(lanes.most_common(140)),identities={k:len(v)for k,v in unique.items()},
-                non_ars_by_family={k:len(v) for k,v in contracts.items() if ".ARS." not in k},top=causes.most_common(60),catalog=catalog,entry_authority=False)
+                non_ars_by_family={k:len(v) for k,v in contracts.items() if ".ARS." not in k},top=causes.most_common(60),catalog=catalog,entry_authority=False,link_reasons=wire,distinct_payloads={k:len(v) for k,v in distinct.items()})
     deadline=time.monotonic()+5
     observe("dollar_funnel",dollar_funnel)
 
