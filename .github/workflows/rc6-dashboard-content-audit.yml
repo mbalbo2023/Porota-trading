@@ -1,4 +1,4 @@
-name: RC6 · Tie updated fund marks to cash, risk and retry response READ_ONLY
+name: RC6 · Verify pre-market ledger, native fund retries and timers on Dec 16 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -35,7 +35,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-0[0-7]) ;; *) exit 1 ;; esac
+          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-0[89]) ;; *) exit 1 ;; esac
           test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = ef02acfae219aefa06a0ec576c1bd0d0764a068d
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 83606834e13aac65d8f88ea2bca8bd2a6d674368
           gh run download 49702472469 --name porota-runtime-49702472469-1 --dir "$RUNNER_TEMP/rc6-attestation"
@@ -51,7 +51,7 @@ jobs:
               if isinstance(stmt, ast.Assign) and getattr(stmt.targets[0], "id", "") in ("OBSERVER", "PROBE"):
                   compile(ast.literal_eval(stmt.value), "embedded", "exec")
           PY
-      - name: Check liabilities and distinguish previous and new risk baselines
+      - name: Read a single PAPER snapshot with event counts and the active release
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}

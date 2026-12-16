@@ -1,4 +1,4 @@
-"""Read only the installed PAPER scenario and the session of 15 December 2026 for issue 1093."""
+"""Read only the installed PAPER scenario and the session of 16 December 2026 for issue 1093."""
 
 import json
 import os
@@ -21,7 +21,7 @@ os.nice(8)
 now = datetime.now(timezone.utc)
 path = database_path()
 from zoneinfo import ZoneInfo
-assert "2026-12-15T18:45"<=now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).isoformat()<"2026-12-16T08:00"
+assert "2026-12-16T08:00"<=now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).isoformat()<"2026-12-16T10:00"
 with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.execute("PRAGMA query_only=ON")
     assert db.execute("PRAGMA query_only").fetchone()==(1,)
@@ -82,8 +82,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 reason=str(exc) if re.fullmatch(r"[A-Z_0-9]{4,96}",str(exc)) else None)
     report["check"]=[check.allowed,safe(check.reason),safe(check.source),
                      check.receipt_at.isoformat() if check.receipt_at else None,safe(check.t10_state)]
-    start="2026-12-15T13:30:00+00:00"
-    db.rollback()
+    # The same short read transaction pins the admission and all ledger checks.
     deadline=time.monotonic()+4
     def performance_progress():
         from contextlib import closing
@@ -181,7 +180,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if mark:
                 assert mark["valuation_date"]==datetime.fromisoformat(opened["occurred_at"]).astimezone(TZ).date().isoformat()
             conf=mark.get("nav_confirmation") or {}
-            items.append(dict(symbol=safe(sym),state=safe(st),requested_day=safe(date),before=len(prior),after=len(events),
+            payouts=[r for r in events if r["to_state"]=="REDEEMED"]
+            assert len(payouts)==int(st=="REDEEMED") and sum(r["to_state"]=="REDEEM_REQUESTED" for r in events)<=1
+            observed_events=[dict(state=safe(r["to_state"]),at=stamp(r["occurred_at"]),amount=str(Decimal(r["amount"])),
+                             review=safe((json.loads(r["detail_json"]).get("review") or {}).get("code")))
+                             for r in events if datetime.fromisoformat(r["occurred_at"]).astimezone(TZ).date()==local.date()]
+            items.append(dict(symbol=safe(sym),events_today=observed_events,credits=len(payouts),
+                principal=str(valid["paid"]),net=str(valid["realized"]) if payouts else None,state=safe(st),requested_day=safe(date),before=len(prior),after=len(events),
                 before_state=safe(prior[-1]['to_state']) if prior else None,
                 attempt=proof,clock=safe(pending.get("obligation_clock")),nav=safe(pending.get("obligation_nav")),
                 due_date=safe(pending.get("redemption_due_date")),applied=safe(mark.get("valuation_date")),
@@ -189,19 +194,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 confirmation=safe(conf.get("match")),first=stamp(conf.get("first_received_at"))))
         inventory=ref.get("fci_nav_reads",{}) or {}
         assert len(inventory)<=5000
-        by_read=Counter()
-        t0=datetime.fromisoformat("2026-12-15T23:09:14+00:00")
-        t1=datetime.fromisoformat("2026-12-15T23:15:48+00:00")
-        for info in inventory.values():
-            if not isinstance(info,dict) or not info.get("attempted_at"):continue
-            if t0<=datetime.fromisoformat(info["attempted_at"])<t1:
-                by_read[".".join((safe(info.get(k))or"EMPTY")for k in ("state","stage","reason"))]+=1
         hash_value=digest_of(prefix)
-        return dict(snapshot_at=now.isoformat(),source_window_latest=by_read,active_digest=digest_of(active),records=items,selected=plan,cut=cut.isoformat(),prior_liabilities=len(prefix),
+        return dict(snapshot_at=now.isoformat(),active_digest=digest_of(active),records=items,selected=plan,cut=cut.isoformat(),prior_liabilities=len(prefix),
                     prior_events=sum(i[1] for i in prefix),sha256=hash_value,
                     runtime_receipt_match=hash_value==sys.argv[7] if sys.argv[7] else None)
+    deadline=time.monotonic()+4
     observe("fund_dates",fund_dates)
-    def treasury_ledger():
+    def current_budget():
         import rc6_fund_treasury as treasury
         from rc6_fixed_income_paper_model import PROPOSAL_POLICY
         from rc6_fund_paper_runtime import validate_native_lifecycle
@@ -212,7 +211,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         assert os.getenv('PAPER_FI_PROPOSAL_POLICY')==PROPOSAL_POLICY=="PRE_REVIEW_FULL_PRINCIPAL_V1"
         limits=[Decimal(os.getenv(field)) for field in ("PAPER_DAILY_SOFT_STOP_PCT","MAX_DAILY_LOSS_PCT","PAPER_RISK_PER_TRADE","PAPER_SCALPING_RISK_PER_TRADE")]
         assert limits==list(map(Decimal,("2","2.5","0.002","0.001")))
-        daily=db.execute("SELECT state,baseline_equity,evaluated_at,latched_at FROM paper_daily_risk WHERE day=? AND currency='ARS'",("2026-12-15",)).fetchone()
+        daily=db.execute("SELECT state,baseline_equity,evaluated_at,latched_at FROM paper_daily_risk WHERE day=? AND currency='ARS'",(local.date().isoformat(),)).fetchone()
         assert daily and Decimal(daily[1])>0 and datetime.fromisoformat(daily[2])<=now
         soft=Decimal(daily[1])*limits[0]/100
         cap=soft*treasury.share()
@@ -243,10 +242,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
           latched=bool(daily[3]),last_mark=stamp(daily[2]),retained=str(retained),classifications=proof,one_cent=check(Decimal(".01")),
           per_trade=str(limits[2]),per_scalp=str(limits[3]),increment=str(Decimal(daily[1])*Decimal("0.005")))
     deadline=time.monotonic()+4
-    observe("prior_baseline",treasury_ledger)
+    observe("budget",current_budget)
     def review_clocks():
         from types import SimpleNamespace
-        from rc6_fund_paper_runtime import _reference, native_advancement, validate_native_lifecycle, _native_mark, NATIVE_PAPER_POLICY
+        from rc6_fund_paper_runtime import _reference, validate_native_lifecycle, _native_mark, NATIVE_PAPER_POLICY
         from rc6_fund_nav_history import business_date
         import rc6_fund_treasury as treasury
         from bs_instrument_contracts import utc_microseconds
@@ -258,12 +257,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         desired=business_date(local.date(),-1)
         assert desired.isoformat()=="2026-12-15" and local.date().isoformat()=="2026-12-16"
         assert NATIVE_PAPER_POLICY["open_hhmm"]==NATIVE_PAPER_POLICY["settlement_hhmm"]=="10:00"
-        opening=local.replace(hour=10,minute=0,second=0,microsecond=0)
         focus=("ADBAICA","ADBARFA","ADRDOLA","CNXPOPA","CONIOLA","CONRETO","PRCPPEB")
         rows=db.execute("SELECT lifecycle_id,instrument,state FROM paper_family_lifecycle WHERE family='FCI' AND currency='ARS' AND state<>'REDEEMED' LIMIT 40").fetchall()
         output={}
         for key,sym,st in rows:
-            assert sym in focus and sym not in output
+            assert safe(sym)==sym and sym not in output
             observed=validate_native_lifecycle(db,key,now)
             entry=observed["entry"]
             held=(observed.get("mark") or {}).get("valuation_date")
@@ -279,21 +277,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 info["mandate"]="CLASSIC"
             except ValueError as exc:
                 info["mandate"]=safe(str(exc))
-            # Only calculate a list of next transitions. No executor, connection
+            # Use the actual worker receipt. No executor, connection
             # factory or order client, no writes to the attached read-only book.
-            # Class-qualified cash review would require an execution broker,
-            # so exclude that path. Use only today's already available data.
-            for label,clock in (("now",now),("if_1000",opening)):
-                if st in ("SETTLED","NAV_MARKED") and label=="if_1000" and info["mandate"]!=treasury.UNSUITABLE:
-                    continue
-                try:
-                    proposal=native_advancement(store,db,key,clock,ref)
-                    assert all(t["amount"]=="0" or t["state"]=="REDEEMED" for t in proposal)
-                    info[label]=[dict(action=safe(t["state"]),amount=str(Decimal(t["amount"])),
-                        review=safe((t["detail"].get("review") or {}).get("code")),
-                        mark=(t["detail"].get("mark") or {}).get("valuation_date")) for t in proposal]
-                except (KeyError,ValueError,TypeError) as exc:
-                    info[label]=dict(reason=safe(str(exc)),kind=type(exc).__name__)
             output[sym]=info
         end=location.stat(follow_symlinks=False)
         assert (end.st_dev,end.st_ino,end.st_size,end.st_mtime_ns)==(stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns)
@@ -337,8 +322,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                first=stamp(cert.get("first_received_at")),provider=stamp(mark["provider_bar_at"]))
         return dict(measured_at=stamp(row[0]),cash=str(Decimal(row[1])),pending=str(Decimal(row[2])),delta_cash=str(delta),
             equity=str(Decimal(row[3])),base=str(Decimal(row[4])) if row[4] else None,nominal_soft=str(soft) if soft else None,
-            current_state=safe(row[5]),latched=bool(row[6]),credited=bool(delta),active_principal=str(total),outside_mandate_held=str(outside),
-            stale=book["stale"],committed=str(book["committed"]),redeeming=str(book["redeeming"]),proof=proof)
+            current_state=safe(row[5]),latched=bool(row[6]),active_principal=str(total),outside_mandate_held=str(outside),
+            exposures={k:str(v) for k,v in book.items() if isinstance(v,Decimal)},stale=book["stale"],committed=str(book["committed"]),redeeming=str(book["redeeming"]),proof=proof)
     deadline=time.monotonic()+4
     observe("after_roll",committed_after_roll)
     def mark_day():
@@ -369,7 +354,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     deadline=time.monotonic()+3
     observe("mark_day",mark_day)
     def rollover():
-        assert local.date().isoformat()=="2026-12-16" and local.hour<8
+        assert local.date().isoformat()=="2026-12-16" and 8<=local.hour<10
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
         rows=db.execute("""SELECT state,baseline_equity,evaluated_at,latched_at FROM paper_daily_risk
             WHERE day=? AND currency='ARS' LIMIT 2""",(local.date().isoformat(),)).fetchall()
@@ -441,7 +426,7 @@ def scheduler(user,current):
             if v.get("Id") in timed:report["units"][v["Id"]]={k:v[k][:72] for k in keys.split() if k in v}
     except Exception as exc:report["systemctl"]=type(exc).__name__
     try:
-        r=run(["/usr/bin/journalctl","--no-pager","-o","json","--since","2026-12-15 12:35:00 UTC","-n","155",
+        r=run(["/usr/bin/journalctl","--no-pager","-o","json","--since","2026-12-16 03:00:00 UTC","-n","155",
               *["--unit="+u for u in units]])
         lines=r.stdout.splitlines()
         report["journal"]={"code":r.returncode,"sampled":len(lines),"receipts":[]}
@@ -661,30 +646,31 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("performance_progress","rollover","review_clocks","after_roll","mark_day","prior_baseline","fund_dates","scheduler")}
+    required={35:("performance_progress","rollover","review_clocks","after_roll","mark_day","budget","fund_dates","scheduler")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
     if receipt["chunks"][0]["real_orders_sent"]!=0:missing.append("safety")
     report=pages[35]
-    print("NAV_STATUS",json.dumps(report.get("after_roll",{}),sort_keys=True,allow_nan=False))
-    print("FCI_CLOCKS",json.dumps(dict(clocks=report.get("review_clocks"),marks=report.get("mark_day"),next_read=report.get("fund_dates",{}).get("selected")),allow_nan=False,sort_keys=True))
-    if report.get("fund_dates",{}).get("runtime_receipt_match") is not True:missing.append("fund_prefix")
-    for row in report.get("fund_dates",{}).get("records",[]):
-        if row["symbol"] in ("ADBARFA","ADRDOLA","ADBAICA"):
-            print("RETRY_OBSERVATION",json.dumps(row,allow_nan=False,sort_keys=True))
-    if not missing:
-        from decimal import Decimal
-        from collections import Counter
-        prev=report["prior_baseline"]
-        nav=report["fund_dates"]
-        actual=Counter(r["state"] for r in prev["classifications"])
-        perf=report["performance_progress"]
-        print("POST_MIDNIGHT",json.dumps(dict(
-              at=receipt["chunks"][0]["observed_at_utc"],post=receipt["postflight"],day=report["rollover"],
-              allowed=report["admission"][0],funds=actual,prefix=nav["prior_events"],prior_retained_matches=Decimal(prev["retained"])==Decimal("12675.05"),
-              prior_budget_one_cent_reason=prev["one_cent"],next_read_due=nav["selected"].get("due"),
-              requests=receipt["provider_requests"],polls=perf["polls"],cursors=perf["rows"]),sort_keys=True,allow_nan=False))
+    def summary(name,data):
+        print(name,json.dumps(data,sort_keys=True,allow_nan=False,separators=(",",":")))
+    summary("CUT",{k:receipt[k] for k in ("postflight","operating_mode","execution_mode","orders_guard","shadow_isolated","provider_requests","roles_running","scheduler_lock_seconds","deployment_sha","source_tree")})
+    summary("SESSION",{k:report.get(k) for k in ("check","scheduler","weekday","spot","futures","rollover","performance_progress")})
+    summary("FUNDS",{k:report.get(k) for k in ("budget","after_roll","review_clocks","mark_day")})
+    nav=report.get("fund_dates",{})
+    if nav.get("runtime_receipt_match") is not True:missing.append("fund_prefix")
+    summary("PREFIX",{k:nav.get(k) for k in ("runtime_receipt_match","prior_liabilities","prior_events","selected")})
+    for row in nav.get("records",[]):
+        summary("NAV",row)
+    sched=receipt["schedule"]
+    summary("T10",sched.get("scheduled"))
+    summary("TIMERS",{k:{a:v for a,v in u.items() if a in {"LastTriggerUSec","NextElapseUSecRealtime","ActiveState","Result","ExecMainStatus","ExecMainExitTimestamp"}} for k,u in sched.get("units",{}).items()})
+    last={}
+    for record in sched.get("journal",{}).get("receipts",[]):
+        last[(record.get("unit"),record.get("phase"))]=record
+    for r in last.values():summary("WORKER",r)
+    summary("LOGS",{k:receipt["logs"].get(k) for k in ("counts","sqlite_contention","performance","health_contention")})
+    assert receipt["postflight"]["orders"]==0
     if missing:print("Pending checks:",",".join(missing))
     return int(bool(missing))
 
