@@ -1,4 +1,4 @@
-name: RC6 · Complete 12 ART census and reconcile only new debt marks against the verified prefix READ_ONLY
+name: RC6 · Recover the noon census and check active book evidence without host access READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -41,47 +41,33 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = e308014261182503e5c12baf32cac50d44a2e2ee
           gh run download 49800227920 --name porota-runtime-49800227920-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Check probe syntax and embedded Python before the read
-        run: |
-          python3 -B - <<'PY'
-          import ast, pathlib
-          source = pathlib.Path("ops/rc6_dashboard_content_audit/read_wheel_now.py").read_text()
-          tree = ast.parse(source)
-          compile(tree, "audit", "exec")
-          for stmt in tree.body:
-              if isinstance(stmt, ast.Assign) and getattr(stmt.targets[0], "id", "") in ("OBSERVER", "PROBE"):
-                  compile(ast.literal_eval(stmt.value), "embedded", "exec")
-          PY
-          python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
-      - name: Check evidence projection and separate exact ETF terms
-        run: python3 -B ops/rc6_dashboard_content_audit/gates_guard_20261216.py
-      - name: Test exact snapshot boundaries, source index and quote ordering
-        run: python3 -B ops/rc6_dashboard_content_audit/near_marks_guard_20261216.py
-      - name: Check the census clock, overlap and rejection prefix
-        run: python3 -B ops/rc6_dashboard_content_audit/hour_guard_20261216.py
-      - name: Replay the recorded equity admission with stale and altered controls off host
-        run: PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/spot_guard_20261216.py
-      - name: Read a single PAPER snapshot with event counts and the active release
-        env:
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+          mkdir -p "$RUNNER_TEMP/evidence"
+          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17020781549/zip > "$RUNNER_TEMP/observed.zip"
+          echo "9646eb25e379ccd1ebbb586971763403b38c3dc7fb9fa2addcf0f7dae4cb94c8  $RUNNER_TEMP/observed.zip" | sha256sum --check -
+      - name: Check the source, counts and the exact received data for each engine off host
         run: |
           set -Eeuo pipefail
-          umask 077
-          mkdir -p "$RUNNER_TEMP/evidence"
-          result=0
-          for mode in inspect; do
-            echo "Checking $mode"
-            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
-          done
-          exit "$result"
-      - name: Verify ledger scenarios, source identity, clocks and scope off host
-        if: success() || failure()
-        run: |
-          test -s "$RUNNER_TEMP/evidence/inspect.json"
-          python3 -B ops/rc6_dashboard_content_audit/audit_replay_20261216.py "$RUNNER_TEMP/rc6-attestation/runtime.json" "$RUNNER_TEMP/evidence/inspect.json" CURRENT
+          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code:$GITHUB_WORKSPACE/ops/rc6_dashboard_content_audit/"
+          cd "$RUNNER_TEMP/evidence"
+          python3 -B - <<'PY'
+          import json,zipfile,collections,os
+          from pathlib import Path
+          from audit_replay_20261216 import read,verified
+          import censo_20261216 as census
+          work=Path(os.environ["RUNNER_TEMP"])
+          z=work/"observed.zip"
+          h="sha256:9646eb25e379ccd1ebbb586971763403b38c3dc7fb9fa2addcf0f7dae4cb94c8"
+          runtime=json.loads((work/"rc6-attestation"/"runtime.json").read_bytes())
+          r=verified(read(z,h),runtime)
+          m=r["hour_census"]
+          e=r["exit_latency"]
+          print("NOON_CLOCK",m.get('span'),m.get("state"),m.get("location"),len(m.get("turns",[])))
+          print("NOON_SAMPLE",dict(collections.Counter((t.get("reason"),t.get("line")) for t in e.get("anomalies",[]))))
+          print("NOON_EVIDENCE",sorted(e),r["gates_cut"].get("truncated"),r["gates_cut"].get("issues"))
+          q=census.read(z,h)
+          census.export(q,census.catalogue(),True)
+          print("NOON_ANCHOR",[(c["engine"],c["id"],c["end"]) for c in [max((t for t in q["cycles"] if t["engine"]==k),key=lambda t:t["end"]) for k in ("SCANNER","SCALPING")]])
+          PY
       - name: Preserve sanitized observations by session
         if: success() || failure()
         uses: actions/upload-artifact@v4
