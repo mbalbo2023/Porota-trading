@@ -525,6 +525,70 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return lots
     deadline=time.monotonic()+4
     observe("debt_lots",debt_lots)
+    def rejected_clocks():
+        from be_paper_engine import PaperStore
+        from rc6_fixed_income_iol_evidence import iol_reviewed_position_book
+        from types import SimpleNamespace
+        from porota_mode_manager import PAPER_DEFAULTS
+        from datetime import timedelta
+        cap=int(os.getenv('PAPER_BOOK_MAX_AGE_SECONDS') or PAPER_DEFAULTS['PAPER_BOOK_MAX_AGE_SECONDS'])
+        positions=list(db.execute("""SELECT * FROM paper_positions
+           WHERE source='PRODUCTION_PAPER' AND status IN ('CLOSED','OPEN')
+           AND (closed_at IS NULL OR julianday(closed_at)>=julianday(?)) LIMIT 101""",(start,)))
+        assert len(positions)<101
+        def point(cut):return datetime.fromisoformat(cut)
+        def mark(p,at):
+            ids=tuple(p[k] for k in ('symbol','asset_class','settlement','currency','market'))
+            data=db.execute("""SELECT * FROM market_snapshots INDEXED BY idx_snapshot_identity
+                   WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=?
+                   AND julianday(observed_at) BETWEEN julianday(?) AND julianday(?) ORDER BY id DESC LIMIT 512""",
+                   (*ids,(at-timedelta(seconds=cap+5)).isoformat(), (at+timedelta(seconds=12)).isoformat())).fetchall()
+            assert len(data)<512
+            before=next((r for r in data if point(r['observed_at'])<=at),None)
+            after=next((r for r in reversed(data) if point(r['observed_at'])>at and (not before or r['id']>before['id'])),None)
+            reason='ABSENT';reason2='ABSENT';book=None
+            if before:
+                q=PaperStore.quote_from_snapshot(before)
+                reason=q.time_error(at,max_age_seconds=cap) or "OK"
+                if not (0<q.bid<=q.ask):reason="BID_ASK"
+                if q.monetary_identity()!=(ids[3],ids[4]):reason="IDENTITY"
+                if q.metadata_source=='IOL_REST' and p['asset_class'] in ('BONOS','LETRAS','OBLIGACIONES'):
+                    try:iol_reviewed_position_book(SimpleNamespace(path=path),p,q,at)
+                    except (KeyError,ValueError,ArithmeticError,TypeError,OSError) as exc: reason='DEBT.'+safe(str(exc))
+                book=stamp(q.book_at)
+            if after:
+                reason2=PaperStore.quote_from_snapshot(after).time_error(at,max_age_seconds=cap) or "OK"
+            def ref(row):
+                if row:
+                    return [row['id'],int((point(row['observed_at'])-at).total_seconds()*1000000), safe(row['opening_block_reason'] or 'OK')]
+            return [safe(ids[0]),safe(reason),book,ref(before),ref(after),safe(reason2)]
+        gates=[]
+        for i,dt,k,gt,j,h in db.execute("""SELECT d.id,d.decided_at,d.decision_key,g.evaluated_at,
+                CASE WHEN length(e.payload_json)<=2000000 THEN e.payload_json END,e.payload_sha256
+            FROM paper_decisions d INDEXED BY idx_paper_retrospective_intents
+            JOIN trade_gate_evaluations g ON g.decision_key=d.decision_key AND g.symbol=d.symbol
+            JOIN decision_evidence_snapshots e ON e.decision_key=d.decision_key
+            WHERE d.source='PRODUCTION_PAPER' AND d.action IN ('BUY','SELL') AND (d.action||'')='BUY'
+              AND d.decided_at>=? AND g.reason LIKE '%DAILY_RISK_STALE_MARKS%' ORDER BY d.id LIMIT 201""",(start,)):
+            tag=k.split(':',6);observed=point(gt)
+            assert len(tag)>=6 and dt==gt and j and hashlib.sha256(j.encode()).hexdigest()==h
+            payload=json.loads(j);assert payload["decision_key"]==k
+            issued=payload.get('decision_at'); tick=point(issued or gt)
+            events=db.execute("""SELECT id,event_at FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                WHERE event_type='DECISION_PAPER' AND julianday(event_at) BETWEEN julianday(?) AND julianday(?)
+                AND detail LIKE ? ORDER BY id LIMIT 8""",(tick.isoformat(),(tick+timedelta(seconds=20)).isoformat(),tag[1]+" BUY:%")).fetchall()
+            t=point(events[0][1]) if len(events)==1 else tick
+            book=[mark(p,t) for p in positions if p['currency']==tag[4] and point(p['opened_at'])<=t and (not p['closed_at'] or point(p['closed_at'])>t)]
+            inp=payload.get("inputs_used",{})
+            line=inp.get("performance_lineage",{})
+            gates.append(dict(id=i,quote=stamp(gt),decision=stamp(issued),intent=stamp(payload.get("intent_at")),events=len(events),
+                 event=stamp(events[0][1]) if len(events)==1 else None,position=book,asset=safe(tag[1]),family=safe(tag[2]),
+                 clock=safe(line.get("clock_mode")),stage=safe(inp.get("reason_code")),entry=bool(inp.get("exit_admission")),
+                 observed_cut=stamp((inp.get("exit_admission") or {}).get("evaluated_at")),locked=(inp.get("exit_admission") or {}).get("locked") is True,signal_cut=stamp((inp.get("signal_exit_admission") or {}).get("evaluated_at")),capacity=bool(inp.get("concurrent_risk_before")),preview=bool(inp.get("concurrent_risk_preview"))))
+        assert len(gates)<=200
+        return dict(cap=cap,rows=gates)
+    deadline=time.monotonic()+10
+    observe("rejected_clocks",rejected_clocks)
     def marks_census():
         from be_paper_engine import PaperStore
         from rc6_fund_nav_history import business_date
@@ -1251,7 +1315,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("marks_census","futures_replay","hold_census","letras","debt_lots","profile","realized_clocks","sector_snapshots","cycle_sizes","daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
+    required={35:("rejected_clocks","marks_census","futures_replay","hold_census","letras","debt_lots","profile","realized_clocks","sector_snapshots","cycle_sizes","daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))

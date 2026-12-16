@@ -1,4 +1,4 @@
-name: RC6 · A3 microsecond replay, gate marks and complete family census 301 READ_ONLY
+name: RC6 · Bound decision events against adjacent position snapshots 301 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
