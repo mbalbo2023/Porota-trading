@@ -1,4 +1,4 @@
-name: RC6 · Project prior FCI receipts in isolated memory at exact settlement bounds READ_ONLY
+name: RC6 · Tie updated fund marks to cash, risk and retry response READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
