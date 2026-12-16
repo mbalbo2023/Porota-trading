@@ -1,10 +1,11 @@
-"""Reconcile 10:30 <= completion < 11:00 ART with 10:21 catalogue. Input: Actions ZIP and SHA256.
+"""Reconcile one completed window in ART with 10:21 catalogue. Input: Actions ZIP and SHA256.
 
 Ordinal, trigger and native decisions remain separate. One observation is
 not a market admission. Missing evidence is never a negative quote or veto.
 """
 from collections import Counter,defaultdict
 import csv
+from zoneinfo import ZoneInfo
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -41,8 +42,17 @@ def read(path,digest):
     with ZipFile(path) as z:
         x=json.loads(z.read('inspect.json'))
     assert x['source_sha']==SOURCE and x['source_tree']==TREE
-    q=r['first_half_hour']
-    assert q['span']==['2026-12-16T13:30:00+00:00','2026-12-16T14:00:00+00:00']
+    key, = [k for k in ('first_half_hour','hour_census') if k in r]
+    q=r[key]
+    low,high=map(DT,q['span'])
+    assert low.tzinfo and high.tzinfo and low<high<=DT(x['chunks'][0]['observed_at_utc'])
+    if key=='first_half_hour':
+        assert q['span']==['2026-12-16T13:30:00+00:00','2026-12-16T14:00:00+00:00']
+    else:
+        a,b=(v.astimezone(ZoneInfo('America/Argentina/Buenos_Aires')) for v in (low,high))
+        assert a.date().isoformat()==b.date().isoformat()=='2026-12-16'
+        assert 11<=a.hour<17 and not (a.minute or a.second or a.microsecond)
+        assert (b-a).total_seconds()==3600
     assert q['basis']=='COMPLETED' and q['entry_authority'] is False
     assert q['key_order']=='symbol family market currency term' and q['row_order']=='cycle_index ordinal key_index pattern_index'
     assert q['native_order']=='id at key_index action score points reason'
@@ -86,6 +96,7 @@ def explode(q):
 
 
 def export(q,origin,detail=False):
+    label=DT(q['span'][0]).astimezone(ZoneInfo('America/Argentina/Buenos_Aires')).strftime('%H%M')
     groups,native=explode(q)
     cycles=q['cycles']
     allkeys=set(origin) | set(native) | {k for eng,k in groups}
@@ -108,17 +119,17 @@ def export(q,origin,detail=False):
                        coded(Counter(r[2] for r in rows)),coded(Counter(r[5] for r in rows))])
     assert sum(row[7]+row[14] for row in matrix)==len(q['turns']) and sum(row[21] for row in matrix)==len(q['native'])
     schema=['turns','rest_confirmation','started_true','fresh_true','first_veto','result','reason']
-    write(Path('censo_'+DAY+'_1030.csv'),[*KEY,'scope_1021','turn_state',
+    write(Path('censo_'+DAY+'_'+label+'.csv'),[*KEY,'scope_1021','turn_state',
           *[e+'_'+c for e in ('scanner','scalping') for c in schema],'native_n','native_action','native_reason'],matrix)
     if detail:
         cols=q['pattern_order'].split()
         rows=[[v['engine'],v['id'],v['start'],v['end'],v['digest'],v['complete'],i,*k,*[p[c] for c in cols]]
               for (eng,k),events in groups.items() for v,i,p in events]
-        write(Path('eventos_'+DAY+'_1030.csv'),['plan','id','start','end','digest','complete','ordinal',*KEY,*cols],rows)
-        write(Path('nativos_'+DAY+'_1030.csv'),[*KEY,'id','at','action','score','points','reason'],
+        write(Path('eventos_'+DAY+'_'+label+'.csv'),['plan','id','start','end','digest','complete','ordinal',*KEY,*cols],rows)
+        write(Path('nativos_'+DAY+'_'+label+'.csv'),[*KEY,'id','at','action','score','points','reason'],
               [[*k,*item] for k,sub in native.items() for item in sub])
     cycle_columns='engine id start end n complete trigger reason digest'.split()
-    write(Path('ciclos_'+DAY+'_1030.csv'),cycle_columns,[[v.get(k) for k in cycle_columns] for v in cycles])
+    write(Path('ciclos_'+DAY+'_'+label+'.csv'),cycle_columns,[[v.get(k) for k in cycle_columns] for v in cycles])
     print('gaps',q['gaps'],'cycles',Counter((v['engine'],v.get('trigger'),v.get('complete')) for v in cycles))
     print('turns',Counter((e,k[1],p['trigger']) for (e,k),items in groups.items() for v,i,p in items))
     print('review scope',Counter((r[1],bool(r[7]),bool(r[14]),bool(r[21])) for r in matrix if r[5]=='IOL_REVIEW_SCOPE'))
