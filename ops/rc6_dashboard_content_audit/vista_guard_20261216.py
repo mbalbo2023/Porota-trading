@@ -1,6 +1,6 @@
 """Exercise the report boundary offline before connecting to the dashboard."""
 import json
-from vista_20261216 import summarize
+from vista_20261216 import summarize, measured_cases
 
 
 def test_reduction():
@@ -24,3 +24,15 @@ def test_reduction():
 if __name__=="__main__":
     assert __debug__
     test_reduction()
+    base=dict(summary="Acumulado del laboratorio · 4 decisiones observadas · 2 casos registrados.\n"
+                      "Grupos con resultados medidos en el corte · 1.\nÚltima muestra conservada · 2 casos",
+              retained="2",cards=[dict(size="2",heading="2 casos · 2 de 6 evaluaciones con puntaje",
+                          items=["30 min · 1 con medición · 0 sin horizonte cumplido o libro válido · 1 sin otra evidencia necesaria"])])
+    assert measured_cases(base)["cards"][0]["horizons"]=={1800:[1,0,1]}
+    assert measured_cases(dict(summary="",retained=None))["state"]=="NO_VERIFICADO"
+    for x in (dict(base,retained="3"),dict(base,cards=[]),dict(base,cards=[
+                  dict(base["cards"][0],items=["60 s · 2 con medición · 1 sin horizonte cumplido o libro válido"])])):
+        try:measured_cases(x)
+        except AssertionError:pass
+        else:raise AssertionError("unreconciled experiment")
+    print("PASS laboratory sample and horizon rollups")

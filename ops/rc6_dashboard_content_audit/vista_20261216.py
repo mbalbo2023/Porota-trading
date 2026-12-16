@@ -62,6 +62,37 @@ def summarize(item, symbols):
                 apparent_render_errors=[k for k in LEAK if counts[k]])
 
 
+def measured_cases(scope):
+    """Reconcile the text read in the laboratory. Never export headings or page content."""
+    block=scope["summary"]
+    match=re.search(r"Acumulado del laboratorio · (\d{1,12}) decisiones observadas · (\d{1,12}) casos registrados\.",block)
+    totals=re.search(r"Grupos con resultados medidos en el corte · (\d{1,10})\.",block)
+    if not match or not totals or scope["retained"] is None:
+        assert "no concilia" not in block.lower()
+        return dict(state="NO_VERIFICADO")
+    seen,registered=map(int,match.groups())
+    retained=int(scope["retained"])
+    assert retained<=registered<=seen and "no concilia" not in block.lower()
+    assert re.search(rf"Última muestra conservada · {retained} casos\b",block)
+    rows=[]
+    for entry in scope["cards"]:
+        n=int(entry["size"])
+        m=re.fullmatch(r"(\d+) casos · (\d+) de (\d+) evaluaciones con puntaje",entry["heading"])
+        assert m and int(m[1])==n and n>0 and int(m[2])<=int(m[3])
+        horizons={}
+        for t in entry["items"]:
+            measured=re.fullmatch(r"(\d+) (min|s) · (\d+) con medición · (\d+) sin horizonte cumplido o libro válido(?: · (\d+) sin otra evidencia necesaria)?",t)
+            assert measured
+            seconds=int(measured[1])*(60 if measured[2]=="min" else 1)
+            counts=[int(u or 0) for u in measured.groups()[2:]]
+            assert seconds>0 and seconds not in horizons and sum(counts)==n
+            horizons[seconds]=counts
+        rows.append(dict(n=n,scored=int(m[2]),assessed=int(m[3]),horizons=horizons))
+    assert sum(r["n"] for r in rows)==retained
+    return dict(state="RECONCILED",seen=seen,registered=registered,retained=retained,
+                measured_groups=int(totals[1]),cards=rows,partial="Muestra parcial" in block)
+
+
 def inspect(page, base, deadline, output, symbols):
     routes=[(p,v,True) for p,v in release.CANONICAL_PATHS.items()]
     routes.extend((p,v,False) for p,v in release.SECONDARY_ROUTES.items())
@@ -90,6 +121,15 @@ def inspect(page, base, deadline, output, symbols):
                 assert time.monotonic()<deadline
                 evidence=ui.contents(page,root,deadline)
                 summary=summarize(evidence,symbols)
+                if path=="/analitica/experimentos":
+                    panel=root.locator("[data-experiment-lab]")
+                    assert panel.count()==1 and panel.is_visible()
+                    scope=panel.evaluate("""n => ({summary:n.innerText,
+                      retained:n.querySelector('[data-experiment-retained]')?.dataset.experimentRetained ?? null,
+                      cards:[...n.querySelectorAll('[data-experiment-cases]')].map(card => ({
+                        size:card.dataset.experimentCases, heading:card.querySelector('p').innerText,
+                        items:[...card.querySelectorAll('li')].map(li=>li.innerText)}))})""")
+                    summary["experiments"]=measured_cases(scope)
                 summary['overflow']=root.evaluate("n => Math.max(0, document.documentElement.scrollWidth-window.innerWidth)")
                 summary['unexplained']=root.evaluate(release.UNKNOWN_AUDIT)['unexplained']
                 row[device]=summary
