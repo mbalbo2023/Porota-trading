@@ -1,4 +1,4 @@
-name: RC6 · Attest the scheduled T-45 and match health incident pairs READ_ONLY
+name: RC6 · Match first fund payment with native ledger, risk and tablet READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ef02acfae219aefa06a0ec576c1bd0d0764a068d
+          ref: ed2d41ab621c51c541e8ca2b7d688e60eb07d49e
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -35,10 +35,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-09) ;; *) exit 1 ;; esac
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = ef02acfae219aefa06a0ec576c1bd0d0764a068d
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 83606834e13aac65d8f88ea2bca8bd2a6d674368
-          gh run download 49702472469 --name porota-runtime-49702472469-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-10) ;; *) exit 1 ;; esac
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = ed2d41ab621c51c541e8ca2b7d688e60eb07d49e
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = e308014261182503e5c12baf32cac50d44a2e2ee
+          gh run download 49800227920 --name porota-runtime-49800227920-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
       - name: Check probe syntax and embedded Python before the read
         run: |
@@ -52,6 +52,12 @@ jobs:
                   compile(ast.literal_eval(stmt.value), "embedded", "exec")
           PY
           python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
+      - name: Prepare the paired tablet check outside the host
+        run: |
+          python3 -m venv "$RUNNER_TEMP/treasury"
+          "$RUNNER_TEMP/treasury/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome >/dev/null
+          python3 -B -c 'compile(open("ops/rc6_dashboard_content_audit/treasury_view_20261216.py").read(),"ui","exec")'
       - name: Read a single PAPER snapshot with event counts and the active release
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -67,6 +73,9 @@ jobs:
             echo "Checking $mode"
             PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
           done
+          if test -f "$RUNNER_TEMP/evidence/inspect.json"; then
+            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/treasury/bin/python" -B ops/rc6_dashboard_content_audit/treasury_view_20261216.py "$RUNNER_TEMP/rc6-attestation/runtime.json" "$RUNNER_TEMP/evidence/inspect.json" "$RUNNER_TEMP/evidence/treasury.json" || result=1
+          fi
           exit "$result"
       - name: Preserve sanitized observations by session
         if: success() || failure()

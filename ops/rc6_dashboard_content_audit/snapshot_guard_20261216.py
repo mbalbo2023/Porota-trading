@@ -62,5 +62,22 @@ def test_snapshot():
     print("SQLite WAL regression passed: race reproduced, snapshot pinned, unsafe state rejected")
 
 
+def test_journal():
+    import json
+    tree = ast.parse(Path(__file__).with_name("read_wheel_now.py").read_bytes())
+    f, = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "unique_journal"]
+    ns = {"json": json}
+    exec(compile(ast.Module(body=[f], type_ignores=[]), "<journal>", "exec"), ns)
+    events = ns["unique_journal"]
+    a = {"__CURSOR": "s=1", "MESSAGE": "ok", "__REALTIME_TIMESTAMP": "11"}
+    b = dict(reversed(list(a.items())))
+    c = dict(b, __CURSOR="s=2")
+    assert list(events(json.dumps(a), "\n".join(map(json.dumps, [b, c])))) == [a, c]
+    del a["__CURSOR"], b["__CURSOR"]
+    assert list(events(json.dumps(a), json.dumps(b))) == [a]
+    print("Journal overlap: one execution per cursor and stable fallback if absent")
+
+
 if __name__ == "__main__":
     test_snapshot()
+    test_journal()
