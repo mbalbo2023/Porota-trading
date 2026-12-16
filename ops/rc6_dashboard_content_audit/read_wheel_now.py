@@ -830,7 +830,9 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 required_rows=[x for x in data if x[2]][:500],references=[x for x in data if not x[2]][:160],
                 authority=receipt["paper_entry_authority"])
         except (OSError,ValueError,KeyError,AssertionError,TypeError) as ex:
-            out["eod"]=dict(status="NO_VERIFICADO",kind=type(ex).__name__,reason=code(str(ex)) if re.fullmatch(r"IOL_EOD_[A-Z_]+",str(ex)) else None)
+            import traceback
+            where=traceback.extract_tb(ex.__traceback__)[-6:]
+            out["eod"]=dict(status="NO_VERIFICADO",kind=type(ex).__name__,at=[[code(x.name),x.lineno] for x in where],reason=code(str(ex)) if re.fullmatch(r"IOL_EOD_[A-Z_]+",str(ex)) else None)
         return out
     deadline=time.monotonic()+7
     observe("postclose_evidence",postclose_evidence)
@@ -887,6 +889,52 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     results=results,funds=funds,book=book,totals=totals,entry_authority=False)
     deadline=time.monotonic()+4
     observe("home_reference",home_reference)
+    def post_sources():
+        import stat
+        from cg_paper_workspace import artifact_root
+        from rc6_snapshot import OUTPUT
+        from rc6_postclose_review import OUTPUT as REVIEW
+        from rc6_decision_evidence_report import output_path, LEARNING_PRODUCERS, COUNTERFACTUAL_NAME
+        from rc6_postclose_source_contract import postclose_eod_receipt
+        assert db.in_transaction and db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
+        parent=artifact_root(path)
+        fields="phase state reason schema_version mode status real_orders_sent decision_count read_only paper_safety_status postclose_report_status postclose_report_reason projection_status projection_reason source_error_code learning_production_state session session_date required_native_series verified_native_series coverage_state source source_sha decisions_total inspected decisions auxiliary revision reconciliation_error"
+        def meta(x):
+            if type(x)!=dict:return {}
+            r=whitelist({k:v for k,v in x.items() if type(v) in (str,int,bool)},fields)
+            for k in ("generated_at","known_at","completed_at","source_success_at","last_success_at","as_of"):
+                if type(x.get(k))==str:r[k]=stamp(x[k])
+            for k in ("urgent_alerts","findings","issues","postclose_paper_safety_findings"):
+                if type(x.get(k))==list:r[k]=[safe(v) for v in x[k][:12]]
+            for k in ("operations","decisions","records"):
+                if type(x.get(k))==list:r["n_"+k]=len(x[k])
+            for k in ("counts","coverage"):
+                if type(x.get(k))==dict:r[k]=tally(x[k])
+            return r
+        def info(f):
+            import os
+            if f.is_symlink():return dict(error="SYMLINK")
+            if not f.is_file():return dict(error="ABSENT")
+            if not any(f.resolve().is_relative_to(z.resolve()) for z in (path.parent,Path("data/paper_v17"))):return dict(error="ROOT")
+            def mark(s):return s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns
+            a=f.lstat()
+            if not (stat.S_ISREG(a.st_mode) and a.st_nlink==1 and 0<a.st_size<32*1024**2):return dict(error="FILE",bytes=a.st_size)
+            b=f.read_bytes()
+            if len(b)!=a.st_size or mark(f.lstat())!=mark(a):return dict(error="REPLACED")
+            try:q=json.loads(b)
+            except (ValueError,UnicodeError):return dict(error="JSON")
+            return dict(bytes=a.st_size,sha256=hashlib.sha256(b).hexdigest(),mtime=datetime.fromtimestamp(a.st_mtime,timezone.utc).isoformat(),
+                summary=meta(q),steps={k:meta(q[k]) for k in (*LEARNING_PRODUCERS,"postclose_eod_source","aggregate") if k in q})
+        dst=output_path()
+        checks={"snapshot":OUTPUT,"review":REVIEW,"decision":dst,"alternatives":parent/"reports"/COUNTERFACTUAL_NAME,
+                "paper":parent/"reports"/"rc6_paper_retrospective_latest.json","scalp":parent/"reports"/"scalping_retrospective_latest.json"}
+        result={k:info(f) for k,f in checks.items()}
+        try:result["latest"]=meta(postclose_eod_receipt(now,db_path=path))
+        except Exception as exc:result["latest"]=dict(error=type(exc).__name__)
+        assert db.total_changes==0
+        return result
+    deadline=time.monotonic()+8
+    observe("post_sources",post_sources)
     def rollover():
         assert local.date().isoformat()=="2026-12-16" and 18<=local.hour<19
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
@@ -1261,6 +1309,7 @@ def main():
     sched=receipt["schedule"]
     summary("T10",sched.get("scheduled"))
     summary("GATE",report["gate_ten"])
+    summary("POST_SOURCES",report.get("post_sources"))
     summary("PROJECTION",report.get("postclose_evidence"))
     ref=report.get("home_reference") or {}
     summary("HOME_REFERENCE",{k:ref.get(k) for k in ("totals","open","error","line")})
