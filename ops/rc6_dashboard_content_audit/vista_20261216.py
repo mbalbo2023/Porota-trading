@@ -98,11 +98,6 @@ def inspect(page, base, deadline, output, symbols, report):
     routes.extend((p,v,False) for p,v in release.SECONDARY_ROUTES.items())
     routes.extend((p,v,False) for p,v in ui.RELATED.items() if p.startswith("/analitica/contrafactuales?channel=")
                   and p not in release.SECONDARY_ROUTES and "&" not in p)
-    requested={'/','/trading/tesoreria'}
-    required=requested|{p.rsplit('/',1)[0] for p in requested if p.count('/')>1}
-    routes=[t for t in routes if t[0] in required]
-    assert [t[0] for t in routes]==['/','/trading','/trading/tesoreria']
-    assert all(t[2] for t in routes)
     output['expected']=len(routes)
     page.goto(base+"/",wait_until="domcontentloaded",timeout=10000)
     for path,view,menu in routes:
