@@ -108,10 +108,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             data=db.execute("""SELECT * FROM market_snapshots INDEXED BY idx_snapshot_identity
                  WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=? AND source='PRODUCTION_PAPER'
                  AND julianday(observed_at) BETWEEN julianday(?) AND julianday(?) ORDER BY id ASC LIMIT 600""",
-                 (*key,p['opened_at'],(original+timedelta(minutes=30)).isoformat()))
+                 (*key,(original-timedelta(seconds=3*int(raw['exit_policy']['book_max_age_seconds']))).isoformat(),original.isoformat()))
             for row in data:
                 clock=datetime.fromisoformat(row['observed_at'])
-                if not hold_date<=clock<=original+timedelta(minutes=30):continue
+                if not max(hold_date,original-timedelta(seconds=3*int(raw['exit_policy']['book_max_age_seconds'])))<=clock<=original:continue
                 side='before' if clock<=original else 'after'
                 try:
                     q=PaperStore.quote_from_snapshot(row)
@@ -189,6 +189,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 elif isinstance(x,dict):
                     if 'MERV' in x:counts[scope+':KEY']+=1
                     labels=[safe(x.get(k)) for k in ('reason','code','status','reason_code','state','hold_reason','exclusion_reason','stage','outcome','error','eligibility') if isinstance(x.get(k),str)]
+                    def lot(row):
+                        if isinstance(row,dict):
+                            if row.get('unit_field')=='units_per_lot':
+                                counts[scope+':MERV.UNIT.'+(safe(row.get("unit_state")) or "UNKNOWN")]+=1
+                            for value in row.values():
+                                if isinstance(value,dict):lot(value)
+                    if any(isinstance(v,list) and "MERV" in v for v in x.values()):lot(x)
                     if labels:code=','.join(labels)
                     if 'MERV' in x.values():
                         detail=next((x.get(key) for key in ('reason','code','status','reason_code','state','hold_reason','exclusion_reason') if isinstance(x.get(key),str)),None)
