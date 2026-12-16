@@ -1,4 +1,4 @@
-name: RC6 · Reconcile 14–15 ART cycles, exits and obligations READ_ONLY
+name: RC6 · Resolve scanner windows and rejected native clocks READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -67,8 +67,6 @@ jobs:
         run: PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/ternas_20261216.py
       - name: Check duplicate and unexecuted decision receipts
         run: python3 -B ops/rc6_dashboard_content_audit/ventas_guard_20261216.py
-      - name: Check session boundary and engine anchor clocks
-        run: python3 -B ops/rc6_dashboard_content_audit/hour_guard_20261216.py
       - name: Recheck reserve assumptions and earlier timestamps on the runner
         run: PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/trayectorias_guard_20261216.py
       - name: Read a single PAPER snapshot with event counts and the active release

@@ -770,11 +770,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                      if x["id"]<limit and x["key"][1] in ("BONOS","LETRAS","OBLIGACIONES") and x["gate"]=="BLOCKED" and (x.get("eq") or x.get("binding_only") is True)])
             assert len(old)==total and hashlib.sha256(json.dumps(old,separators=(",",":")).encode()).hexdigest()==digest
             return {item[0] for item in old}
-        prior=prefix(prev.get("prior",[]),149530,129,"7258beef5ef6dbd69701a92713e06b24c1edea88f6bbb5398816f5cf2a7763b7")
+        prior=prefix(prev.get("prior",[]),149790,156,"e1acc90e374f4f75ea980034e829ff3a899c732bebfd2dc4e356067f72681b2a")
         assert len(prior)==len(prior&{v[0] for v in cases})
         cases=[row for row in cases if row[0] not in prior]
         result=dict(mode="SHADOW",entry_authority=False,real_orders_sent=0,changes=0,asof=now.isoformat(),
-            previous_sha256="sha256:91edda8c58b21fe7a053bad45c9a58c72317e2281df904ed3bfc6c34d737a459",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
+            previous_sha256="sha256:b4d4a9bf0a4ca880dd7748e28c24e55604d509fef88a9a4384906e3307372a16",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
             soft=num(soft),trade=num(trade),share=num(share),cap=cap,cap_source=safe(kind),policy=PROPOSAL_POLICY,age=age,
             initial=num(initial),slip_bps=2,depth_pct=10,after=cursor,coverage={},
             verification="LOCAL_RECEIPTS_AND_PROPOSAL_ONLY",mark_anchor="PAPER_DECIDED_AT_PLUS_30M",buy_scan=len(raw),fi_seen=len(cases),rows=[],
@@ -958,7 +958,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             assert who in ("scanner","exit_reader")
             iol_quote_book_fields(q,spec.key,consumer=who)
             if q.contract!=spec:return dict(status="CONTRACT_MISMATCH")
-            if q.time_error(review,max_age_seconds=age):return dict(status="STALE_OR_UNVERIFIED_CLOCK")
+            err=q.time_error(review,max_age_seconds=age)
+            if err:
+                return dict(status="STALE_OR_UNVERIFIED_CLOCK",error=safe(err),received=stamp(q.observed_at),
+                    book=stamp(q.book_at),consumer=who.upper(),digest=sha(q.iol_native_rest_book["receipt_sha256"]))
             assert at<dt(q.book_at)<=seen==dt(q.observed_at)<=review and 0<q.bid<=q.ask and q.bid_size>0
             obs=dict(status="DEPTH",bid=num(q.bid),bid_size=num(q.bid_size),received=stamp(q.observed_at),
                 book=stamp(q.book_at),consumer=who.upper(),digest=sha(q.iol_native_rest_book["receipt_sha256"]))
@@ -1106,6 +1109,40 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         result["coverage"]=Counter(r["stage"] for r in result["rows"])
         assert len(json.dumps(result,allow_nan=False))<1490000 and db.total_changes==0
         return result
+    def service_proof():
+        assert db.in_transaction and db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
+        def small(m,names):
+            return {k:m[k] for k in names.split() if type(m.get(k)) in (int,float,bool) and abs(m[k])<10000000}
+        rows=[]
+        for base in [20919,21035,21050,21177,21299,21301,21414]:
+            for ident in range(base-1,base+2):
+                p=db.execute("""SELECT started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
+                              FROM universe_cycle_metrics WHERE id=?""",(ident,)).fetchone()
+                assert p and datetime.fromisoformat(p[1])<=now and datetime.fromisoformat(p[0]).astimezone(TZ).date()==local.date()
+                raw=p[2]
+                data=json.loads(raw[raw.index("{"):])
+                scan=data["paper_family_scan"]
+                assert (scan["source_sha"],scan["source_tree"])==tuple(sys.argv[1:3])
+                plan=data.get("active_plan") or {}
+                w=plan.get("iol_adaptive_batch") or {}
+                board=data.get("iol_wire_budget") or {}
+                perf=data.get("iol_scan_timings_ms") or {}
+                stages=perf.get("stages") or {}
+                assert len(w.get("recent_service",[]))<128
+                samples=[{k:small(v[k],"p95 total n") for k in ("entry_work_ms","position_work_ms") if k in v}
+                         for v in w.get("recent_service",[])]
+                rows.append(dict(anchor=base,id=ident,begin=stamp(p[0]),end=stamp(p[1]),digest=hashlib.sha256(raw.encode()).hexdigest(),
+                    cause=code(scan.get("hold_reason")),complete=scan.get("complete") is True,
+                    plan=small(plan,"cadence_seconds"),catalog=small(plan.get("iol_catalog_timings_ms") or {},"wall cpu"),
+                    batch=small(w,"funded_per_batch window_slots fresh_candidates protected_positions candidate_demand rolling_slots requested_reads service_ms_per_key setup_ms dispatch_limit position_ms_per_key local_tail_ms"),
+                    wire=small(board,"available_scanner available_non_exit capacity_per_minute cooldown_seconds"),
+                    timings=small(perf,"ws_priority_read readiness dispatch_setup"),
+                    sample=samples,stage={k:small(stages[k],"n p95 total") for k in ("dispatched_key_ms","entry_work_ms","position_work_ms") if k in stages}))
+        assert len(rows)==21 and db.total_changes==0 and len(json.dumps(rows,allow_nan=False))<=135000
+        return dict(rows=rows,entry_authority=False)
+    deadline=time.monotonic()+3
+    observe("service_proof",service_proof)
+
     def merv_mentions(doc):
         rows=[]
         def exact(d):
@@ -1143,80 +1180,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             engine,symbol,*_=it["key"]
             if symbol=="MERV":holds[".".join((engine,it["action"],it["reason"] or "MISSING"))]+=1
         return holds
-    def hour_census():
-        assert db.in_transaction and db.execute('PRAGMA query_only').fetchone()[0]==1
-        lower=local.replace(hour=14,minute=0,second=0,microsecond=0)
-        upper=lower.replace(hour=15,minute=0)
-        assert lower.date().isoformat()=="2026-12-16" and now>=upper
-        stamps=(lower.astimezone(timezone.utc).isoformat(),upper.astimezone(timezone.utc).isoformat())
-        out=dict(span=list(stamps),key_order="symbol family market currency term",basis="COMPLETED",cycles=[],keys=[],patterns=[],turns=[],
-                 pattern_order="engine trigger stage plan turn result veto reason budget action gate gate_veto decision source started fresh",
-                 row_order="cycle_index ordinal key_index pattern_index",native=[],native_order="id at key_index action score points reason",
-                 gaps=Counter(),entry_authority=False)
-        keys={};patterns={}
-        def add_key(identity,request):
-            if not identity:
-                if not request or len(request)!=3:return -1
-                identity=[request[0],request[1],None,None,request[2]]
-            if len(identity)!=5:return -1
-            key=tuple(code(x) for x in identity)
-            if request:assert [key[0],key[1],key[4]]==[code(x) for x in request]
-            if key not in keys:
-                keys[key]=len(keys);out["keys"].append(key)
-            return keys[key]
-        # Last complete rows before 14:00 ART from #295. Bind the lower
-        # bound to both IDs and native clocks. Include the preceding 200 IDs as overlap.
-        anchor=db.execute("SELECT finished_at FROM universe_cycle_metrics WHERE id=21313").fetchone()
-        previous=db.execute("SELECT completed_at FROM intraday_scalping_iol_cycles WHERE rowid=4930").fetchone()
-        assert stamp(anchor[0])=="2026-12-16T16:59:23.320494+00:00"
-        assert stamp(previous[0])=="2026-12-16T16:59:41.004705+00:00"
-        out.update(anchor=[21313,4930],minimum_id=[21113,4730])
-        for component,sql in (
-            ("SCANNER","""SELECT id,started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=524288 THEN detail END
-             FROM universe_cycle_metrics WHERE id>=21113 AND julianday(finished_at)>=julianday(?) AND julianday(finished_at)<julianday(?) ORDER BY id LIMIT 361"""),
-            ("SCALPING","""SELECT rowid,attempted_at,completed_at,CASE WHEN length(CAST(detail AS BLOB))<=65536 THEN detail END
-             FROM intraday_scalping_iol_cycles WHERE rowid>=4730 AND julianday(completed_at)>=julianday(?) AND julianday(completed_at)<julianday(?) ORDER BY rowid LIMIT 361""")):
-            for rid,begin,end,raw in db.execute(sql,stamps):
-                idx=len(out["cycles"])
-                event=dict(id=rid,engine=component,start=stamp(begin),end=stamp(end))
-                out["cycles"].append(event)
-                assert lower<=datetime.fromisoformat(end)<upper and datetime.fromisoformat(begin)<=datetime.fromisoformat(end)
-                if not raw or "{" not in raw:
-                    out["gaps"][component+"_UNREADABLE"]+=1;continue
-                obj=json.loads(raw[raw.index("{"):])
-                p=(obj.get("paper_family_scan") or {}) if component=="SCANNER" else obj
-                if (p.get("source_sha"),p.get("source_tree"))!=tuple(sys.argv[1:3]):
-                    out["gaps"][component+"_SOURCE"]+=1;continue
-                rows=p.get("outcomes" if component=="SCANNER" else "variant_results") or []
-                assert len(rows)<=512
-                event.update(digest=hashlib.sha256(raw.encode()).hexdigest(),n=len(rows),
-                    complete=p.get("complete") if component=="SCANNER" else p.get("incomplete") is False,
-                    trigger=code(p.get("cycle_trigger")),reason=code(p.get("hold_reason") or p.get("reason")))
-                if not rows:out["gaps"][component+"_WITHOUT_ROWS"]+=1
-                for number,v in enumerate(rows,1):
-                    m=add_key(v.get("identity"),v.get("request"))
-                    if m<0:out["gaps"][component+"_KEY"]+=1
-                    fs=v.get("first_veto")
-                    pattern=tuple(code(z) if z else None for z in (v.get("engine") or component,p.get("cycle_trigger"),v.get("stage"),
-                      v.get("planned_turn"),v.get("scanner_turn"),v.get("result"),fs,v.get("reason"),v.get("budget_cause"),
-                      v.get("action"),v.get("gate_result") or v.get("admission_result"),v.get("gate_veto"),v.get("decision_state"),v.get("source")))
-                    pattern+=tuple(v.get(k) if type(v.get(k)) is bool else None for k in ("read_started","fresh_pair"))
-                    if pattern not in patterns:
-                        patterns[pattern]=len(patterns);out["patterns"].append(pattern)
-                    out["turns"].append([idx,number,m,patterns[pattern]])
-                    assert len(out["turns"])<=30000
-        for rid,at,sym,fam,mkt,ccy,term,action,score,pts,reason in db.execute("""SELECT id,evaluated_at,symbol,asset_class,market,currency,
-               settlement,action,score,points,reason FROM scalping_candidates INDEXED BY idx_shadow_candidate_evaluated_jd
-               WHERE julianday(evaluated_at)>=julianday(?) AND julianday(evaluated_at)<julianday(?) ORDER BY julianday(evaluated_at),id LIMIT 5001""",stamps):
-            number=Decimal(score)
-            assert number.is_finite() and len(str(number))<=48
-            out["native"].append([rid,stamp(at),add_key([sym,fam,mkt,ccy,term],None),code(action),str(number),pts,safe(reason)])
-        assert len(out["native"])<=5000 and len(out["cycles"])<360 and len(json.dumps(out).encode())<=1850000
-        assert db.total_changes==0
-        return out
-    deadline=time.monotonic()+4
-    observe("hour_census",hour_census)
-
     def gates_cut():
         assert db.in_transaction and db.execute('PRAGMA query_only').fetchone()[0]==1
         byid=report['decisions_today']['intents']
@@ -1348,7 +1311,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             try:
                 # Rebind the immutable blocked prefix separately. Its original JSON was
                 # already decoded at the digest-pinned prior cut. No decision state is synthesized.
-                if (ident<149530 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
+                if (ident<149790 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
                     prior=db.execute("""SELECT g.symbol,g.evaluated_at,g.final_result,g.reason,e.payload_sha256
                         FROM paper_decisions p JOIN trade_gate_evaluations g USING(decision_key)
                         JOIN decision_evidence_snapshots e USING(decision_key)
@@ -2074,7 +2037,7 @@ def main():
     if "capacity_history" not in report:missing.append("capacity_history")
     if "fi_proof" not in report:missing.append("fi")
     elif report["fi_proof"].get("truncated"):missing.append("fi_capacity")
-    if "hour_census" not in report:missing.append("hour_census")
+    if "service_proof" not in report:missing.append("service_proof")
     if "exit_history" not in report:missing.append("exit_decisions")
     elif report["exit_history"].get("truncated"):missing.append("exit_history_capacity")
     if "exit_latency" not in report:missing.append("latency")
