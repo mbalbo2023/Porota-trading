@@ -1,4 +1,4 @@
-name: RC6 · Validate BuildKit boot, exact policy and affected active contract tests offhost READ_ONLY
+name: RC6 · Attest release 304 SQL balances, results, handover and fund clocks READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -20,111 +20,62 @@ jobs:
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: b1bec04e0d86cee9635c2e4869aba41ab20e121c
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          python-version: '3.11'
-      - name: Check the two proposed blobs and compare their tree
+          ref: 08f9a136deb51a80b087960865fd1d7a6cb4c71b
+          path: installed-code
+          persist-credentials: false
+      - name: Check the exact installed release and pinned tree
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          test "$(git rev-parse HEAD)" = b1bec04e0d86cee9635c2e4869aba41ab20e121c
-          test "$(git rev-parse 'HEAD^{tree}')" = 9b0433647c015bd17494882cf32049872627d1f0
-          gh api repos/mbalbo2023/Porota-trading/git/blobs/ffe78c9aa219fdafa3f10f4c8d72b25e0503553e --jq .content | base64 --decode > tests/test_rc6_305_buildkit_origin.py
-          gh api repos/mbalbo2023/Porota-trading/git/blobs/274e675b7423768ca436c3a410baa320ae718e31 --jq .content | base64 --decode > "$RUNNER_TEMP/proposed.yml"
-          test "$(git hash-object tests/test_rc6_305_buildkit_origin.py)" = ffe78c9aa219fdafa3f10f4c8d72b25e0503553e
-          test "$(git hash-object "$RUNNER_TEMP/proposed.yml")" = 274e675b7423768ca436c3a410baa320ae718e31
-      - name: Exercise the old contract, verify the new source and run the related CI tests
-        run: |
-          set -Eeuo pipefail
-          python3 -m pip install --disable-pip-version-check -q -r requirements.lock.txt
-          mkdir -p "$RUNNER_TEMP/evidence"
-          set +e
-          python3 -B -m unittest discover -s tests -p test_rc6_305_buildkit_origin.py > "$RUNNER_TEMP/before" 2>&1
-          rc=$?
-          set -e
-          test "$rc" = 1 && grep -q 'FAILED (failures=7)' "$RUNNER_TEMP/before" || exit 1
-          cp "$RUNNER_TEMP/proposed.yml" .github/workflows/porota-predeploy-v2.yml
-          git add -- tests/test_rc6_305_buildkit_origin.py .github/workflows/porota-predeploy-v2.yml
-          git diff --cached --check
-          test "$(git write-tree)" = 38e8ceca31a6c5ae869c575c0912a636e44e50eb
-          python3 -B scripts/porota_secret_scan.py --repo-root .
-          test "$(git hash-object ops/policy/retired-release-tests.json)" = 80f68c84dde0274d53f70e1bef09ac65c3507d6a
-          python3 -B - <<'PY'
-          import os,sys,pytest
-          from pathlib import Path
-          from scripts.porota_ci import _policy
-          files=["tests/test_rc6_305_buildkit_origin.py","tests/test_ci_productive_predeploy_contract.py","tests/test_rc6_ci_predeploy_24x7.py","tests/test_rc6_predeploy_incremental.py","tests/test_rc6_r162_predeploy_resource_lifecycle.py","tests/test_rc6_r254_trusted_predeploy_bridge.py","tests/test_porota_predeploy_impact.py"]
-          _,retired=_policy(Path.cwd())
-          prior=["tests/test_ci_productive_predeploy_contract.py::test_a210_early_host_incident_replay_covers_all_known_failure_families","tests/test_ci_productive_predeploy_contract.py::test_governed_gate_rejects_actual_pytest_skip_and_xfail_receipts","tests/test_ci_productive_predeploy_contract.py::test_predeploy_reports_truthful_collection_and_execution_counts","tests/test_rc6_ci_predeploy_24x7.py::TestPredeployTwentyFourSeven::test_diagnostic_rca_is_always_observed_without_logs_or_go","tests/test_rc6_ci_predeploy_24x7.py::TestPredeployTwentyFourSeven::test_parallel_pilot_is_exact_pr776_or_explicit_opt_in_and_sequential_mandatory","tests/test_rc6_ci_predeploy_24x7.py::TestPredeployTwentyFourSeven::test_pr_lifecycle_exact_candidate_checked_before_all_tests","tests/test_rc6_predeploy_incremental.py::test_real_native_step_binds_only_one_offhost_orderer","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_changed_image_id_between_inspections_causes_hold_without_delete","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_cleanup_no_resource_must_have_two_explicit_skipped_receipts","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_cleanup_owned_image_and_stage_both_retained_hold79","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_cleanup_owned_stage_never_follows_foreign_symlink","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_cleanup_unknown_or_foreign_image_never_deleted","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_missing_receipt_after_attempt_is_unknown_not_noop","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_native_host_parent_remains_mode700_and_exclusive","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_native_live_evidence_gate_holds_before_mutable_path_read","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_native_owner_exact_cid_only_and_never_foreign_name","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_native_receipts_never_alias_or_publish_undeclared_files","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_native_upload_is_exact_file_allowlist_not_mutable_directory","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_predeploy_lifecycle_no_elevation_or_global_docker_and_immutable_source_gate","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_predeploy_lifecycle_scripts_are_valid_bash","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_retag_after_exact_image_receipt_cannot_delete_foreign_image","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_same_id_new_foreign_sole_tag_is_not_removed","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_same_uid_stat_to_delete_swap_cannot_remove_foreign_stage","tests/test_rc6_r162_predeploy_resource_lifecycle.py::test_unresolved_same_uid_native_stage_swap_is_held_before_any_write","tests/test_rc6_r254_trusted_predeploy_bridge.py::test_r254_draft_cannot_invoke_trusted_release_even_if_checker_would_accept","tests/test_rc6_r254_trusted_predeploy_bridge.py::test_r254_exact_candidate_tree_and_untrusted_selector_hints","tests/test_rc6_r254_trusted_predeploy_bridge.py::test_r254_fail_closed_draft_and_stale_same_run_evidence","tests/test_rc6_r254_trusted_predeploy_bridge.py::test_r254_keeps_untrusted_artifact_gate_disabled_for_1087","tests/test_rc6_r254_trusted_predeploy_bridge.py::test_r254_never_ships_old_main_as_r252_trusted_verifier_pin","tests/test_rc6_r254_trusted_predeploy_bridge.py::test_r254_ready_does_not_publish_green_if_de_receipt_verifier_fails","tests/test_rc6_r254_trusted_predeploy_bridge.py::test_r254_ready_with_successful_verifier_reports_only_offhost_receipt","tests/test_rc6_r254_trusted_predeploy_bridge.py::test_r254_required_job_runs_on_skipped_artifact_gate_for_product_pr","tests/test_rc6_r254_trusted_predeploy_bridge.py::test_r254_uses_immutable_trusted_main_script_not_pr_head","tests/test_rc6_r254_trusted_predeploy_bridge.py::test_r254_wrong_verifier_mode_cannot_count_as_invocation"]
-          assert len(prior)==34 and all(k in retired for k in prior)
-          targets={n for n in retired if n.split('::')[0] in files}
-          assert len(targets)==35
-          class Registered:
-              def pytest_collection_modifyitems(self,session,config,items):
-                  old=[i for i in items if i.nodeid.split('[',1)[0] in targets]
-                  assert {i.nodeid.split('[',1)[0] for i in old}==targets
-                  config.hook.pytest_deselected(items=old)
-                  items[:]=[i for i in items if i not in old]
-          suite=pytest.main(["-o","addopts=","-q","--tb=short","-p","no:cacheprovider","--junitxml="+os.environ['RUNNER_TEMP']+"/check.xml",*files],plugins=[Registered()])
-          sys.exit(suite)
-          PY
-      - name: Select a digest-verified BuildKit origin
-        id: buildkit_origin
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          # Same multi-platform manifest as the validated #1599 runner.
-          digest=806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
-          manifest="$RUNNER_TEMP/rc6-buildkit.manifest"
-          for registry in mirror.gcr.io docker.io; do
-            image="$registry/moby/buildkit@sha256:$digest"
-            if ! timeout 30 docker buildx imagetools inspect --raw "$image" > "$manifest"; then
-              continue
-            fi
-            echo "$digest  $manifest" | sha256sum --check --status
-            if timeout 120 docker pull "$image"; then
-              echo "image=$image" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done
-          echo "::error::No verified BuildKit image available"
-          exit 1
+          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-17) ;; *) exit 1 ;; esac
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = ed2d41ab621c51c541e8ca2b7d688e60eb07d49e
+          test "$(git -C installed-code rev-parse HEAD)" = 08f9a136deb51a80b087960865fd1d7a6cb4c71b
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = e308014261182503e5c12baf32cac50d44a2e2ee
+          gh run download 49800227920 --name porota-runtime-49800227920-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-      - name: Set up reusable dependency layers
-        uses: docker/setup-buildx-action@v4
-        with:
-          driver-opts: image=${{ steps.buildkit_origin.outputs.image }}
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["mirror.gcr.io"]
-      - name: Check the selected builder without building or accessing the host
+      - name: Check probe syntax and embedded Python before the read
+        run: |
+          python3 -B - <<'PY'
+          import ast, pathlib
+          source = pathlib.Path("ops/rc6_dashboard_content_audit/read_wheel_now.py").read_text()
+          tree = ast.parse(source)
+          compile(tree, "audit", "exec")
+          for stmt in tree.body:
+              if isinstance(stmt, ast.Assign) and getattr(stmt.targets[0], "id", "") in ("OBSERVER", "PROBE"):
+                  compile(ast.literal_eval(stmt.value), "embedded", "exec")
+          PY
+          python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
+      - name: Read a single PAPER snapshot with event counts and the active release
         env:
-          CHOSEN: ${{ steps.buildkit_origin.outputs.image }}
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
         run: |
           set -Eeuo pipefail
-          docker buildx inspect --bootstrap > "$RUNNER_TEMP/inspection"
-          grep -q 'v0.35.2' "$RUNNER_TEMP/inspection"
-          python3 -B - <<'PY'
-          import json,os,pathlib,xml.etree.ElementTree as ET
-          p=pathlib.Path(os.environ['RUNNER_TEMP'])
-          img=os.environ['CHOSEN']
-          assert img in ('mirror.gcr.io/moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c','docker.io/moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c')
-          cases=ET.parse(p/'check.xml').findall('.//testcase')
-          assert len(cases)>7 and not any(x.find(tag) is not None for x in cases for tag in ('skipped','failure','error'))
-          assert sum("test_rc6_305_buildkit_origin" in x.get("classname") for x in cases)==7
-          receipt=dict(candidate="5d5dbdab403dcf2b3bf579441b7fd9779738d596",tree="38e8ceca31a6c5ae869c575c0912a636e44e50eb",buildkit=img,version="v0.35.2",red=7,
-              retired_failed_cases=53,retired_failed_identities=34,passed=len(cases),host_access=False,release_built=False)
-          print("BUILDER_VERIFIED",json.dumps(receipt,sort_keys=True))
-          (p/'evidence'/'builder.json').write_text(json.dumps(receipt,sort_keys=True))
-          PY
-      - name: Preserve the independent checks
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evidence"
+          result=0
+          for mode in inspect; do
+            echo "Checking $mode"
+            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
+          done
+          exit "$result"
+      - name: Verify ledger scenarios, source identity, clocks and scope off host
+        if: success() || failure()
+        run: |
+          test -s "$RUNNER_TEMP/evidence/inspect.json"
+          python3 -B ops/rc6_dashboard_content_audit/post_release_20261216.py "$RUNNER_TEMP/rc6-attestation/runtime.json" "$RUNNER_TEMP/evidence/inspect.json"
+      - name: Preserve sanitized observations by session
+        if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
           name: rc6-wheel-${{ github.run_id }}

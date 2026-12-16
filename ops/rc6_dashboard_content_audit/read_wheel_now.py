@@ -834,43 +834,45 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return out
     deadline=time.monotonic()+7
     observe("postclose_evidence",postclose_evidence)
-    def trace_scalping():
+    def home_reference():
         assert db.in_transaction and db.execute("PRAGMA query_only").fetchone()[0]==1 and db.total_changes==0
-        expected=[[4789,"2026-12-16T15:51:30.206321+00:00","2026-12-16T15:51:56.512906+00:00",""],[5145,"2026-12-16T18:42:57.674039+00:00","2026-12-16T18:43:10.480903+00:00",""],[5283,"2026-12-16T19:50:16.221056+00:00","2026-12-16T19:50:51.681684+00:00","6ecb8aaab325d5320e426c851368db8bb3634f31bd419fc3382643f23248881d"]]
-        result=[]
-        for ref,start,stop,want in expected:
-            source=db.execute("""SELECT attempted_at, completed_at, evaluated_count,
-              CASE WHEN length(CAST(detail AS BLOB))<=65536 THEN detail END
-              FROM intraday_scalping_iol_cycles WHERE rowid=?""",(ref,)).fetchone()
-            a,b,count,raw=source
-            assert (stamp(a),stamp(b))==(start,stop) and raw and 0<=count<=512
-            digest=hashlib.sha256(raw.encode()).hexdigest()
-            if want: assert digest==want
-            p=json.loads(raw[raw.index("{"):])
-            linked=[p.get("source_sha"),p.get("source_tree")]==sys.argv[1:3]
-            assert p.get("evaluated_count")==count
-            keys=p.get("evaluated") or []
-            rows=p.get("variant_results") or []
-            assert len(keys)<=512 and len(rows)<=512
-            native=[]
-            for i,at,sym,asset,market,currency,term,action,reason in db.execute("""SELECT id,evaluated_at,symbol,asset_class,market,currency,settlement,action,reason
-             FROM scalping_candidates INDEXED BY idx_shadow_candidate_evaluated_jd
-             WHERE julianday(evaluated_at)>=julianday(?) AND julianday(evaluated_at)<=julianday(?) ORDER BY julianday(evaluated_at),id LIMIT 4""",(a,b)):
-                if not datetime.fromisoformat(a)<=datetime.fromisoformat(at)<=datetime.fromisoformat(b):continue
-                k=[sym,asset,market,currency,term]
-                variants=[r for r in rows if r.get("identity")==k]
-                native.append(dict(id=i,key=[safe(t) for t in k],at=stamp(at),action=safe(action),reason=safe(reason),
-                    exact_clock=stamp(at)==stamp(p.get("evaluated_at")),exact_key=k in keys,
-                    variants=[safe(r.get("result")) for r in variants[:2]],same_attempt=p.get("attempted_key")==k))
-            assert len(native)<=2
-            result.append(dict(cycle=ref,at=stamp(p.get("evaluated_at")),sha256=digest,release_match=linked,
-                present=[bool(p.get(v)) for v in ("source_sha","source_tree")],incomplete=p.get("incomplete") is True,
-                code=safe(p.get("reason")),stage=safe(p.get("phase")),error=safe(p.get("sqlite_errorname")),
-                count=count,completed_keys=len(keys),variants=len(rows),native=native,entry_authority=False))
+        asof=now.isoformat()
+        low=local.replace(hour=0,minute=0,second=0,microsecond=0).isoformat()
+        a=report["after_roll"]
+        dt,cash,exposure,equity=db.execute("""SELECT measured_at,cash,exposure,equity
+            FROM paper_equity_by_currency WHERE currency='ARS' ORDER BY id DESC LIMIT 1""").fetchone()
+        assert stamp(dt)==a["measured_at"] and Decimal(cash)==Decimal(a["cash"]) and Decimal(equity)==Decimal(a["equity"])
+        assert datetime.fromisoformat(dt)<=now
+        opened=db.execute("""SELECT count(*) FROM paper_positions WHERE status='OPEN' AND source='PRODUCTION_PAPER'""").fetchone()[0]
+        data=defaultdict(list)
+        for cur,asset,version,pnl,fee1,fee2 in db.execute("""SELECT currency,asset_class,strategy_version,net_pnl,entry_cost,exit_cost
+          FROM paper_positions WHERE source='PRODUCTION_PAPER' AND status='CLOSED'
+          AND julianday(closed_at)>=julianday(?) AND julianday(closed_at)<=julianday(?) LIMIT 101""",(low,asof)):
+            assert cur=="ARS" and version and len(version)<128 and len(asset)<40
+            value,cost=Decimal(pnl),Decimal(fee1)+Decimal(fee2)
+            assert value.is_finite() and cost.is_finite() and cost>=0
+            data[asset,hashlib.sha256(version.encode()).hexdigest()].append((value,cost))
+        results=[dict(strategy=h,family=safe(f),n=len(rows),net=str(sum(x for x,y in rows)),fees=str(sum(y for x,y in rows)))
+                 for (f,h),rows in sorted(data.items())]
+        fills=report["decisions_today"]["fills"]
+        sales=[v for v in fills if v["side"]=="SELL_SIMULATED"]
+        assert len(data)<=10 and sum(z["n"] for z in results)==len(sales)==39 and len(fills)==78
+        assert sum(Decimal(r["net"]) for r in results)==sum(Decimal(v["net_pnl"]) for v in sales)
+        assert sum(Decimal(r["fees"]) for r in results)==sum(Decimal(v["costs"]) for v in fills)
+        funds=[]
+        for op in ("<>","="):
+            records=db.execute("""SELECT instrument,state FROM paper_family_lifecycle WHERE family='FCI'
+                AND state"""+op+"""'REDEEMED' AND rc6_instant_us(updated_at)<=rc6_instant_us(?)
+                ORDER BY rc6_instant_us(updated_at) DESC,lifecycle_id LIMIT 10""",(asof,)).fetchall()
+            funds.extend([[safe(x),safe(s)] for x,s in records])
+        counts=report["exposure_now"]["by_fund_state"]
+        totals=[sum(v for k,v in counts.items() if k!="REDEEMED"),counts.get("REDEEMED",0)]
+        assert sum(min(k,10) for k in totals)==len(funds)
         assert db.total_changes==0
-        return result
-    deadline=time.monotonic()+2
-    observe("scalping_cut",trace_scalping)
+        return dict(balances={"cash":str(cash),"equity":str(equity),"exposure":str(exposure)},open=opened,
+                    results=results,funds=funds,totals=totals,entry_authority=False)
+    deadline=time.monotonic()+4
+    observe("home_reference",home_reference)
     def rollover():
         assert local.date().isoformat()=="2026-12-16" and 17<=local.hour<18
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
@@ -1246,8 +1248,9 @@ def main():
     summary("T10",sched.get("scheduled"))
     summary("GATE",report["gate_ten"])
     summary("PROJECTION",report.get("postclose_evidence"))
-    summary("EXACT_CYCLES",report.get("scalping_cut"))
-    if not isinstance(report.get("scalping_cut"),list):missing.append("scalping_cut")
+    ref=report.get("home_reference") or {}
+    summary("HOME_REFERENCE",{k:ref.get(k) for k in ("totals","open","error","line")})
+    if not ref.get("results"):missing.append("home_reference")
     summary("INCIDENTS_END",{k:report.get("incidents",{}).get(k) for k in ("health_at","open_incident","delay_max")})
     summary("PREOPEN",dict(records=[x for x in sched.get("journal",{}).get("receipts",[])
          if x.get("unit")=="porota-preopen-rc6.service" and x.get("at","")>="2026-12-16T03:00"]))
